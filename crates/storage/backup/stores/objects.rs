@@ -10,7 +10,6 @@ use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
 use http::StatusCode;
 use jiff::Timestamp;
-use object_store::client::{HttpError, HttpErrorKind};
 use object_store::path::Path;
 use object_store::{Attribute, Attributes, Error, GetOptions, GetResult, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, RetryError};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -25,7 +24,7 @@ const UPLOAD: &str = "upload the archive";
 
 const PART: u64 = 16 * 1024 * 1024;
 
-const CONCURRENT_PARTS: u8 = 4;
+const CONCURRENT_PARTS: usize = 4;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -39,7 +38,7 @@ pub struct Objects {
 impl Store for Objects {
     async fn list(&self, prefix: &str) -> Result<Vec<(String, Timestamp)>, ProviderError> {
         let directory = self.path(prefix.rsplit_once('/').map_or("", |(directory, _)| directory))?;
-        let listed = self.store.list(Some(&directory)).map_err(self.read_error("list the archives")).try_filter_map(async |found| {
+        let listed = self.store.list(Some(&directory)).map_err(self.failed("list the archives")).try_filter_map(async |found| {
             let saved = Timestamp::try_from(SystemTime::from(found.last_modified)).unwrap_or(Timestamp::MAX);
             Ok(Some((String::from(found.location), saved)).filter(|(key, _)| key.starts_with(prefix)))
         });
@@ -68,7 +67,7 @@ impl Store for Objects {
                 let contents = fs_err::tokio::read(file).await.map_err(ProviderError::sdk(self.provider, UPLOAD))?;
                 match self.store.put_opts(&path, contents.into(), PutOptions { mode: PutMode::Create, attributes, ..PutOptions::default() }).await {
                     Err(Error::AlreadyExists { .. }) => Ok(Uploaded::Held),
-                    answer => answer.map(|stored| Uploaded::Stored { version: stored.version }).map_err(self.write_error(UPLOAD)),
+                    answer => answer.map(|stored| Uploaded::Stored { version: stored.version }).map_err(|source| self.failed(UPLOAD)(source).mutation()),
                 }
             }
             _ if self.head(&path).await?.is_some() => Ok(Uploaded::Held),
@@ -85,7 +84,7 @@ impl Store for Objects {
         written.set_len(0).await.map_err(&unwritten)?;
         written.rewind().await.map_err(&unwritten)?;
         let parts = stream::iter(0..bytes.div_ceil(PART)).map(async |index| self.store.get_range(&path, index * PART..bytes.min((index + 1) * PART)).await);
-        let filled = parts.buffered(CONCURRENT_PARTS.into()).map_err(self.read_error(DOWNLOAD)).try_fold(written, async |mut target, contents| {
+        let filled = parts.buffered(CONCURRENT_PARTS).map_err(self.failed(DOWNLOAD)).try_fold(written, async |mut target, contents| {
             target.write_all(&contents).await.map_err(&unwritten)?;
             Ok(target)
         });
@@ -102,7 +101,7 @@ impl Store for Objects {
         match self.store.delete(&self.path(key)?).await {
             Ok(()) | Err(Error::NotFound { .. }) => Ok(()),
             Err(source) if HELD.iter().any(|stated| source.to_string().contains(stated)) => Err(self.provider.refuse(key, Refusal::State("a retention policy or hold keeps it"))),
-            Err(source) => Err(self.write_error("delete the archive")(source)),
+            Err(source) => Err(self.failed("delete the archive")(source).mutation()),
         }
     }
 }
@@ -116,25 +115,20 @@ impl Objects {
     }
 
     async fn head(&self, path: &Path) -> Result<Option<GetResult>, ProviderError> {
-        present(self.store.get_opts(path, GetOptions::new().with_head(true)).await.map_err(self.read_error("read the archive's metadata")))
+        present(self.store.get_opts(path, GetOptions::new().with_head(true)).await.map_err(self.failed("read the archive's metadata")))
     }
 
     async fn create_in_parts(&self, path: &Path, file: &FilePath, length: u64, attributes: Attributes) -> Result<Uploaded, ProviderError> {
-        let most_parts = match self.provider {
-            Provider::Azure => 50_000,
-            _ => 10_000,
-        };
-        let part = length.div_ceil(most_parts).max(PART);
-        let count = |quantity: u64| usize::try_from(quantity).map_err(ProviderError::sdk(self.provider, UPLOAD));
-        let (capacity, concurrency) = (count(part)?, count((u64::from(CONCURRENT_PARTS) * PART / part).max(1))?);
+        const MOST_PARTS: u64 = 10_000;
+        let capacity = usize::try_from(length.div_ceil(MOST_PARTS).max(PART)).map_err(ProviderError::sdk(self.provider, UPLOAD))?;
         let file = fs_err::tokio::File::open(file).await.map_err(ProviderError::sdk(self.provider, UPLOAD))?;
-        let mut upload = self.store.put_multipart_opts(path, attributes.into()).await.map_err(self.read_error(UPLOAD))?;
+        let mut upload = self.store.put_multipart_opts(path, attributes.into()).await.map_err(self.failed(UPLOAD))?;
         let created = async {
-            let sent = stream::try_unfold((file, capacity), next_part).map_ok(|contents| upload.put_part(contents)).try_buffer_unordered(concurrency).try_collect::<()>();
-            sent.await.map_err(self.read_error(UPLOAD))?;
+            let sent = stream::try_unfold((file, capacity), next_part).map_ok(|contents| upload.put_part(contents)).try_buffer_unordered(CONCURRENT_PARTS).try_collect::<()>();
+            sent.await.map_err(self.failed(UPLOAD))?;
             match self.head(path).await? {
                 Some(_) => Ok(Uploaded::Held),
-                None => upload.complete().await.map(|stored| Uploaded::Stored { version: stored.version }).map_err(|source| self.read_error(UPLOAD)(source).unconfirmed()),
+                None => upload.complete().await.map(|stored| Uploaded::Stored { version: stored.version }).map_err(|source| self.failed(UPLOAD)(source).unconfirmed()),
             }
         }
         .await;
@@ -146,7 +140,7 @@ impl Objects {
 
     fn unlockable(&self, key: &str) -> ProviderError { self.provider.refuse(key, Refusal::Unsupported("the store locks no single archive. Set a retention policy on its bucket")) }
 
-    fn read_error(&self, operation: &'static str) -> impl Fn(Error) -> ProviderError + use<> {
+    fn failed(&self, operation: &'static str) -> impl Fn(Error) -> ProviderError + use<> {
         let provider = self.provider;
         move |source| {
             let answered = |cause: &(dyn error::Error + 'static)| cause.downcast_ref::<RetryError>().and_then(RetryError::status).or_else(|| cause.downcast_ref::<ProviderError>()?.status());
@@ -154,19 +148,9 @@ impl Objects {
                 Error::NotFound { .. } => Some(StatusCode::NOT_FOUND),
                 Error::PermissionDenied { .. } => Some(StatusCode::FORBIDDEN),
                 Error::Unauthenticated { .. } => Some(StatusCode::UNAUTHORIZED),
-                source => causes(source).find_map(answered),
+                source => iter::successors(Some(source as &(dyn error::Error + 'static)), |&cause| cause.source()).find_map(answered),
             };
             ProviderError::Sdk { provider, operation, status, after: None, source: source.into() }
-        }
-    }
-
-    fn write_error(&self, operation: &'static str) -> impl Fn(Error) -> ProviderError + use<> {
-        let failed = self.read_error(operation);
-        move |source| {
-            let is_unsent = matches!(source, Error::NotImplemented { .. } | Error::NotSupported { .. })
-                || causes(&source).any(|cause| cause.is::<ProviderError>() || cause.downcast_ref::<HttpError>().is_some_and(|failure| failure.kind() == HttpErrorKind::InvalidRequest));
-            let error = failed(source);
-            if is_unsent { error } else { error.mutation() }
         }
     }
 }
@@ -176,5 +160,3 @@ async fn next_part((mut file, capacity): (fs_err::tokio::File, usize)) -> Result
     let read = (&mut file).take(capacity as u64).read_to_end(&mut contents).await.map_err(|source| Error::Generic { store: "local file", source: source.into() })?;
     Ok((read > 0).then(|| (contents.into(), (file, capacity))))
 }
-
-fn causes(source: &Error) -> impl Iterator<Item = &(dyn error::Error + 'static)> { iter::successors(Some(source as &(dyn error::Error + 'static)), |&cause| cause.source()) }
