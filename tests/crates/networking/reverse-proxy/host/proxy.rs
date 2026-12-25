@@ -75,7 +75,7 @@ impl Host for Container {
     async fn get(&self, url: &str) -> Result<Vec<u8>, Failure> { Ok(self.exec(&format!("wget -qO - '{url}'"), "")?.into_bytes()) }
 
     async fn peers(&self) -> Result<BTreeSet<SocketAddr>, Failure> {
-        let connections = self.exec("netstat -tn | awk '$6 == \"ESTABLISHED\" { print $5 }'", "")?;
+        let connections = self.exec("netstat -tn | awk '$6 ~ /^(ESTABLISHED|SYN_SENT)$/ { print $5 }'", "")?;
         connections.lines().map(|peer| peer.trim_start_matches("::ffff:").parse().map_err(|_| Failure::Address(peer.to_owned()))).collect()
     }
 
