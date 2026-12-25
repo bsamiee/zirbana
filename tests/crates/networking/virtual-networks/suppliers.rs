@@ -135,7 +135,7 @@ fn every_droplet_stands_behind_the_firewall_and_a_rule_for_one_opens_nothing_for
     let shelf = Shelf::digitalocean(|objects| {
         ["vpcs", "subnets"].into_iter().for_each(|kind| objects.publish(kind, &json!({ "region": "fra1" })));
         for (id, size) in [(8, "s-1vcpu-1gb"), (9, "gpu-h100x1-80gb")] {
-            objects.stock("droplets", &format!("droplets/{id}"), &json!({ "id": id, "vpc_uuid": "1", "size_slug": size, "tags": [] }));
+            objects.stock("droplets", &format!("droplets/{id}"), &json!({ "id": id, "vpc_uuid": Uuid::from_u128(1), "size_slug": size, "tags": [] }));
         }
         let by_hand = json!({ "id": "by-hand", "name": "by-hand", "droplet_ids": [8], "inbound_rules": [{ "protocol": "tcp", "ports": "5432", "sources": { "addresses": ["0.0.0.0/0"] } }] });
         objects.stock("firewalls", "firewalls/by-hand", &by_hand);
@@ -150,7 +150,7 @@ fn every_droplet_stands_behind_the_firewall_and_a_rule_for_one_opens_nothing_for
         assert_eq!((&firewall.unmanaged, firewall.undecoded.len()), (&BTreeSet::new(), 1), "a rule for one Droplet is no rule of the network: {firewall:?}");
         for (query, kind) in [([].as_slice(), "a Droplet"), ([("type", "gpus")].as_slice(), "a GPU Droplet")] {
             let droplets = team.client.list::<Value>(["droplets"], query.iter().copied()).await?;
-            let tagged = droplets.iter().filter(|droplet| droplet["tags"].as_array().is_some_and(|tags| tags.contains(&json!("vpc:1")))).count();
+            let tagged = droplets.iter().filter(|droplet| droplet["tags"].as_array().is_some_and(|tags| tags.contains(&json!(format!("vpc:{}", Uuid::from_u128(1)))))).count();
             assert_eq!((droplets.len(), tagged), (1, 1), "{kind} of the network stands behind its firewall");
         }
         Ok(())
