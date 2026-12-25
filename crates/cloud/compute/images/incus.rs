@@ -12,16 +12,9 @@ use zirbana_accounts::{Kind, Observation, Operation, Owner, ProviderError, Recor
 use super::{Image, check_stopped};
 use crate::hardware::architecture;
 use crate::machines::Machine;
-use crate::machines::incus::{InstanceSnapshot, PROVIDER};
+use crate::machines::incus::{InstanceSnapshot, PROVIDER, VIRTUAL_MACHINE};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy)]
-pub enum ImageSource<'image> {
-    Local(&'image str),
-    Fingerprint(&'image str),
-    SimpleStreams { server: &'image Url, alias: &'image str },
-}
 
 #[derive(Deserialize)]
 struct LocalImage {
@@ -60,9 +53,8 @@ impl Kind<Project> for Image {
     }
 
     async fn create(project: &Project, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let current = current(project, machine).await?;
-        check_stopped(&current, PROVIDER)?;
-        publish(project, "instance", &current.identity.id, owner).await
+        check_stopped(&current(project, machine).await?, PROVIDER)?;
+        publish(project, "instance", &machine.identity.id, owner).await
     }
 
     async fn mark(project: &Project, found: &Observation<Self>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -72,7 +64,8 @@ impl Kind<Project> for Image {
 }
 
 pub async fn capture_snapshot(project: &Project, snapshot: &Observation<InstanceSnapshot>, owner: Uuid) -> Result<Submission, ProviderError> {
-    publish(project, "snapshot", &current(project, snapshot).await?.identity.id, owner).await
+    current(project, snapshot).await?;
+    publish(project, "snapshot", &snapshot.identity.id, owner).await
 }
 
 async fn current<T: Kind<Project, Native = Row>>(project: &Project, source: &Observation<T>) -> Result<Observation<T>, ProviderError> {
@@ -86,24 +79,20 @@ async fn publish(project: &Project, kind: &str, name: &str, owner: Uuid) -> Resu
     project.client.submit(Method::POST, &["images"], None, Some(body)).await.map(|operation| Submission { id: None, operation })
 }
 
-pub(crate) async fn launch_source(project: &Project, source: ImageSource<'_>) -> Result<(Value, Option<Vec<String>>), ProviderError> {
+pub(crate) async fn launch_source(project: &Project, image: &str, remote: Option<&Url>) -> Result<(Value, Option<Vec<String>>), ProviderError> {
     #[derive(Deserialize)]
     struct Target {
         target: String,
     }
 
-    match source {
-        ImageSource::SimpleStreams { server, alias } => Ok((json!({ "type": "image", "alias": alias, "server": server.as_str(), "protocol": "simplestreams", "mode": "pull" }), None)),
-        ImageSource::Local(reference) => {
-            let alias = project.client.find::<Target>(&["images", "aliases", reference], &[]).await?;
-            local(project, alias.as_ref().map_or(reference, |alias| &alias.target)).await
+    match remote {
+        Some(server) => Ok((json!({ "type": "image", "alias": image, "server": server.as_str(), "protocol": "simplestreams" }), None)),
+        None => {
+            let alias = project.client.find::<Target>(&["images", "aliases", image], &[]).await?;
+            let fingerprint = alias.as_ref().map_or(image, |alias| &alias.target);
+            let held = project.client.find::<LocalImage>(&["images", fingerprint], &[]).await?.ok_or_else(|| PROVIDER.refuse(image, "the project holds no such image. Name the server that does"))?;
+            (held.kind == VIRTUAL_MACHINE).ok_or_else(|| PROVIDER.refuse(image, Refusal::Unsupported("it starts a container. Name an image of a virtual machine")))?;
+            Ok((json!({ "type": "image", "fingerprint": held.fingerprint }), held.profiles))
         }
-        ImageSource::Fingerprint(fingerprint) => local(project, fingerprint).await,
     }
-}
-
-async fn local(project: &Project, fingerprint: &str) -> Result<(Value, Option<Vec<String>>), ProviderError> {
-    let image = project.client.find::<LocalImage>(&["images", fingerprint], &[]).await?.ok_or_else(|| PROVIDER.refuse(fingerprint, "the project holds no such image. Name the server that does"))?;
-    (image.kind == "virtual-machine").ok_or_else(|| PROVIDER.refuse(fingerprint, Refusal::Unsupported("it starts a container. Name an image of a virtual machine")))?;
-    Ok((json!({ "type": "image", "fingerprint": image.fingerprint }), image.profiles))
 }

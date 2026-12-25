@@ -1,18 +1,22 @@
+use core::iter;
 use core::net::IpAddr;
+use std::collections::BTreeMap;
 
 use async_trait::async_trait;
+use azure_core::http::Method;
 use azure_core::http::poller::PollerStatus;
-use futures::future::join_all;
+use futures::future::OptionFuture;
+use futures::stream::BoxStream;
 use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{InterfaceAddress, NETWORK_API, NetworkInterface, Reference, Resource, ResourceId, ResourceType, Subscription};
-use zirbana_accounts::{Kind, Observation, Operation, Owner, ProviderError, Refusal, Submission, is_same};
+use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, ProviderError, Refusal, Submission, is_same};
 
-use super::{Address, AddressFamily, Change, Request, selected};
-use crate::disks::Attachment;
-use crate::machines::azure::{NETWORK_INTERFACES, PROVIDER};
+use super::{Address, AddressFamily, Change, Request, finished, selected};
+use crate::disks::{Attachment, Placement};
+use crate::machines::azure::{DeleteOption, NETWORK_INTERFACES, PROVIDER, cards, joined, public, read};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -26,8 +30,25 @@ pub(crate) struct PublicIp {
     resource_guid: Option<String>,
     provisioning_state: Option<PollerStatus>,
     pub ip_address: Option<IpAddr>,
+    delete_option: Option<DeleteOption>,
     ip_configuration: Option<Reference>,
     nat_gateway: Option<Reference>,
+    assigned: Option<Vec<Attachment>>,
+}
+
+impl PublicIp {
+    pub(crate) fn is_deleted(&self) -> bool { self.delete_option == Some(DeleteOption::Delete) }
+
+    fn holders(&self) -> impl Iterator<Item = &str> { [&self.ip_configuration, &self.nat_gateway].into_iter().flatten().filter_map(|holder| holder.id.as_deref()) }
+
+    fn assignments(&self, interfaces: &BTreeMap<String, Resource<NetworkInterface>>) -> Vec<Attachment> {
+        let machine = |interface: &str| interfaces.get(&interface.to_ascii_lowercase())?.properties.as_ref()?.virtual_machine.as_ref()?.id.clone();
+        let assigned = self.holders().map(|holder| match interface_of(holder) {
+            Some(interface) => Attachment { machine: machine(interface).unwrap_or_else(|| interface.to_owned()), interface: Some(holder.to_owned()) },
+            None => Attachment { machine: holder.to_owned(), interface: None },
+        });
+        assigned.collect()
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -38,10 +59,19 @@ impl Kind<Subscription> for Address {
 
     const ENDPOINT: ResourceType = PUBLIC_ADDRESSES;
 
+    fn rows<'scope>(subscription: &'scope Subscription, lookup: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Resource<Value>, ProviderError>> {
+        let is_assigned = |address: &Resource<Value>| address.decode::<PublicIp>().is_ok_and(|address| address.holders().next().is_some());
+        joined(subscription.rows(PUBLIC_ADDRESSES, lookup), is_assigned, read::<NetworkInterface>(subscription, NETWORK_INTERFACES, None, None), |address, interfaces| {
+            Ok(json!({ "assigned": address.decode::<PublicIp>()?.assignments(interfaces) }))
+        })
+    }
+
     async fn observe(subscription: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
         let address = native.decode::<PublicIp>()?;
-        let holders = [address.ip_configuration, address.nat_gateway].into_iter().flatten().filter_map(|holder| holder.id);
-        let assigned = join_all(holders.map(|holder| attachment(subscription, holder))).await.into_iter().collect::<Result<_, _>>()?;
+        let assigned = match &address.assigned {
+            Some(assigned) => assigned.clone(),
+            None => address.assignments(&read(subscription, NETWORK_INTERFACES, Some(address.holders().filter_map(interface_of).collect()), None).await?),
+        };
         native.observe(address.resource_guid, address.provisioning_state.as_ref(), Self { ip: address.ip_address, assigned })
     }
 
@@ -57,29 +87,41 @@ impl Kind<Subscription> for Address {
         let id = &found.identity.id;
         let (Change::Assign(place) | Change::Move { to: place, .. } | Change::Unassign(place)) = change;
         let selection = selected(place, PROVIDER)?;
-        let is_held = |held: &InterfaceAddress| held.public_ip_address.as_ref().and_then(|address| address.id.as_deref()).is_some_and(|held| is_same(PROVIDER, held, id));
-        let edited = |interface: &mut NetworkInterface| -> Result<(), ProviderError> {
+        let interface = interface_of(selection).unwrap_or(selection);
+        let holds = |held: &InterfaceAddress, address: &str| held.public_ip_address.as_ref().and_then(|held| held.id.as_deref()).is_some_and(|held| is_same(PROVIDER, held, address));
+        let bundled = if matches!(change, Change::Unassign(_)) { None } else { bundled(subscription, place, interface, selection, found.observed.ip).await? };
+        let edited = |card: &mut NetworkInterface| -> Result<(), ProviderError> {
             match change {
                 Change::Assign(_) | Change::Move { .. } => {
                     let ip = found.observed.ip.ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
-                    let configuration = configuration(interface, selection, ip).ok_or_else(|| PROVIDER.refuse(selection, "select one IP configuration of the address's family"))?;
-                    (configuration.public_ip_address.is_none() || is_held(configuration))
-                        .ok_or_else(|| PROVIDER.refuse(selection, Refusal::State("another address is assigned there. Unassign it first")))?;
+                    let configuration = configuration(card, selection, ip).ok_or_else(|| PROVIDER.refuse(selection, "select one IP configuration of the address's family"))?;
+                    let is_free = configuration.public_ip_address.is_none() || iter::once(id).chain(&bundled).any(|address| holds(configuration, address));
+                    is_free.ok_or_else(|| PROVIDER.refuse(selection, Refusal::State("another address is assigned there. Unassign it first")))?;
                     configuration.public_ip_address = Some(Reference { id: Some(id.clone()), ..Reference::default() });
                 }
-                Change::Unassign(_) => interface.ip_configurations.iter_mut().filter_map(|held| held.properties.as_mut()).filter(|held| is_held(held)).for_each(|held| held.public_ip_address = None),
+                Change::Unassign(_) => card.ip_configurations.iter_mut().filter_map(|held| held.properties.as_mut()).filter(|held| holds(held, id)).for_each(|held| held.public_ip_address = None),
             }
             Ok(())
         };
-        subscription.edit::<NetworkInterface>(NETWORK_INTERFACES, interface_of(selection).unwrap_or(selection), request, edited).await
+        let sent = subscription.edit::<NetworkInterface>(NETWORK_INTERFACES, interface, request, edited).await?;
+        match bundled {
+            None => Ok(sent),
+            Some(replaced) => {
+                OptionFuture::from(sent.as_ref().map(|sent| finished(subscription, sent, "assign the address"))).await.transpose()?;
+                let url = subscription.url(PUBLIC_ADDRESSES, &replaced)?;
+                subscription.client.change(Method::Delete, &url, None, request, None::<&Value>).await.map_err(ProviderError::unconfirmed)
+            }
+        }
     }
 }
 
-async fn attachment(subscription: &Subscription, holder: String) -> Result<Attachment, ProviderError> {
-    let Some(interface) = interface_of(&holder) else { return Ok(Attachment { machine: holder, interface: None }) };
-    let held = subscription.client.find::<Resource<NetworkInterface>>(&subscription.url(NETWORK_INTERFACES, interface)?).await?;
-    let machine = held.and_then(|held| held.properties?.virtual_machine?.id).unwrap_or_else(|| interface.to_owned());
-    Ok(Attachment { machine, interface: Some(holder) })
+async fn bundled(subscription: &Subscription, place: &Placement<'_>, interface: &str, selection: &str, ip: Option<IpAddr>) -> Result<Option<String>, ProviderError> {
+    let machine = place.machine;
+    let read = OptionFuture::from((!machine.observed.public.is_empty()).then(|| cards(subscription, vec![interface]))).await.transpose()?;
+    let card = read.and_then(|cards| cards.into_values().next()?.properties);
+    let address = card.and_then(|mut card| public(configuration(&mut card, selection, ip?)?).transpose()).transpose()?;
+    let own = address.filter(|held| machine.owner.is_some() && held.owner() == machine.owner && held.properties.as_ref().is_some_and(PublicIp::is_deleted));
+    Ok(own.and_then(|held| held.id))
 }
 
 fn configuration<'interface>(interface: &'interface mut NetworkInterface, selection: &str, address: IpAddr) -> Option<&'interface mut InterfaceAddress> {
@@ -90,9 +132,6 @@ fn configuration<'interface>(interface: &'interface mut NetworkInterface, select
     fitting.into_iter().filter(|held| is_only || held.primary == Some(true)).exactly_one().ok()
 }
 
-fn interface_of(configuration: &str) -> Option<&str> {
-    let interface = ResourceId::parse(configuration)?.parent(NETWORK_INTERFACES.name, "ipConfigurations")?;
-    ResourceId::parse(interface)?.parent("providers", NETWORK_INTERFACES.name).map(|_| interface)
-}
+fn interface_of(configuration: &str) -> Option<&str> { ResourceId::parse(configuration)?.parent(NETWORK_INTERFACES.name, "ipConfigurations") }
 
 const fn version(is_ipv4: bool) -> &'static str { if is_ipv4 { "IPv4" } else { "IPv6" } }

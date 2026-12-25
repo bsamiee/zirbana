@@ -1,10 +1,13 @@
 use async_trait::async_trait;
+use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt};
 use jiff::Timestamp;
+use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::{Endpoint, Team, marked, owner_tag};
+use zirbana_accounts::digitalocean::{Answer, Endpoint, Team, marked, owner_tag};
+use zirbana_accounts::http::stated;
 use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Replay, Scope, Submission};
 
 use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot, bytes};
@@ -72,15 +75,19 @@ impl Kind<Team> for Disk {
     async fn create(team: &Team, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let is_plain = request.kind.is_none_or(|kind| kind.iops.is_none() && kind.throughput.is_none());
         is_plain.ok_or_else(|| PROVIDER.refuse("the volume", Refusal::Unsupported("its performance class fixes its IOPS and throughput")))?;
+        let size = PROVIDER.gibibytes::<u64>(request.bytes)?;
         let body = json!({
             "name": Owner::name("volume", owner),
             "region": team.region()?,
             "tags": [owner_tag(owner)],
-            "size_gigabytes": PROVIDER.gibibytes::<u64>(request.bytes)?,
+            "size_gigabytes": size,
             "performance_class": request.kind.map(|kind| &kind.name),
             "snapshot_id": request.snapshot.map(|snapshot| &snapshot.id),
         });
-        team.post::<Self>(&["volumes"], body).await
+        let made = team.client.write::<Answer<Volume>>(Method::POST, ["volumes"], &stated(body)).await?.item;
+        let grown = OptionFuture::from((made.size_gigabytes < size).then(|| team.act::<Self>(&made.id, json!({ "type": "resize", "size_gigabytes": size }))));
+        let operation = grown.await.transpose().map_err(ProviderError::unconfirmed)?;
+        Ok(Submission::new(made.id, operation))
     }
 
     async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {

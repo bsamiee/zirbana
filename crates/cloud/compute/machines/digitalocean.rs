@@ -40,7 +40,6 @@ struct Droplet {
     size: Option<Size>,
     vcpus: Option<u32>,
     memory: Option<u64>,
-    disk_info: Option<Vec<OwnDisk>>,
     networks: BTreeMap<String, Vec<Interface>>,
     volume_ids: Option<Vec<String>>,
     tags: Option<Vec<String>>,
@@ -49,12 +48,6 @@ struct Droplet {
 #[derive(Deserialize)]
 struct Size {
     gpu_info: Option<Gpus>,
-}
-
-#[derive(Deserialize)]
-struct OwnDisk {
-    #[serde(rename = "type")]
-    role: String,
 }
 
 #[derive(Deserialize)]
@@ -85,23 +78,22 @@ impl Kind<Team> for Machine {
 
     async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let droplet = PROVIDER.decode::<Droplet>(native)?;
-        let power = match (droplet.status.as_str(), droplet.locked) {
-            ("new", _) => PowerState::Starting,
-            ("active", _) => PowerState::Running,
-            ("off", Some(true)) => PowerState::Stopping,
-            ("off", _) => PowerState::Stopped,
+        let power = match droplet.status.as_str() {
+            "new" => PowerState::Starting,
+            "active" => PowerState::Running,
+            "off" => PowerState::Stopped,
             _ => PowerState::Unknown,
         };
         let addresses = |scope: &str| droplet.networks.values().flatten().filter(|interface| interface.scope == scope).map(|interface| interface.ip_address).unique().collect();
-        let is_ready = power.is_settled() && droplet.networks.values().any(|interfaces| !interfaces.is_empty());
-        let scratch = droplet.disk_info.into_iter().flatten().filter(|disk| disk.role == "scratch").map(|_| MachineDisk { boot: false, ..MachineDisk::ephemeral() });
+        let has_address = droplet.networks.values().any(|interfaces| !interfaces.is_empty());
+        let is_ready = droplet.locked != Some(true) && (power == PowerState::Stopped || power == PowerState::Running && has_address);
         let data = droplet.volume_ids.into_iter().flatten().map(|volume| MachineDisk { id: Some(volume), interface: None, retention: DiskRetention::Retain, boot: false });
         let observed = Self {
             state: droplet.status,
             power,
             size: droplet.size_slug,
             hardware: Hardware { gpus: droplet.size.and_then(|size| size.gpu_info.map_or(Some(0), |gpus| gpus.count)), ..Hardware::sized(droplet.vcpus, droplet.memory) },
-            disks: iter::once(MachineDisk::ephemeral()).chain(scratch).chain(data).collect(),
+            disks: iter::once(MachineDisk::ephemeral()).chain(data).collect(),
             interfaces: Vec::new(),
             public: addresses("public"),
             private: addresses("private"),
@@ -144,7 +136,7 @@ impl Kind<Team> for Machine {
             Change::Power(Power::Off) => json!({ "type": "shutdown" }),
             Change::Power(Power::Cut) => json!({ "type": "power_off" }),
             Change::Resize(size) => json!({ "type": "resize", "size": size.name(PROVIDER)?, "disk": false }),
-            Change::Retain(_) => return Err(PROVIDER.refuse(id, Refusal::Unsupported("a Droplet's own disks go with it and its volumes stay"))),
+            Change::Retain(_) => return Err(PROVIDER.refuse(id, Refusal::Unsupported("a Droplet's boot disk goes with it and its volumes stay"))),
         };
         let started = team.act::<Self>(id, body).await?;
         Ok((!matches!(change, Change::Power(Power::Off))).then_some(started))

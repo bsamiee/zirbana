@@ -1,8 +1,13 @@
+use core::future::ready;
 use core::num::NonZero;
+use core::pin::pin;
 
 use async_trait::async_trait;
+use aws_sdk_ec2::error::{ProvideErrorMetadata, SdkError};
+use aws_sdk_ec2::operation::attach_volume::AttachVolumeError;
 use aws_sdk_ec2::types::{self, ResourceType, SnapshotState, VolumeAttachmentState, VolumeModification, VolumeModificationState, VolumeState};
 use aws_smithy_types_convert::date_time::DateTimeExt;
+use futures::{StreamExt, stream};
 use itertools::iproduct;
 use reqwest::StatusCode;
 use uuid::Uuid;
@@ -26,7 +31,7 @@ impl Kind<Account> for Disk {
         let held = native.attachments().iter().filter(|held| held.state() != Some(&VolumeAttachmentState::Detached));
         let is_settled = held.clone().all(|held| held.state() == Some(&VolumeAttachmentState::Attached));
         let attached = held
-            .filter(|held| !matches!(held.state(), Some(VolumeAttachmentState::Detaching | VolumeAttachmentState::Busy)))
+            .filter(|held| matches!(held.state(), Some(VolumeAttachmentState::Attached | VolumeAttachmentState::Attaching)))
             .filter_map(|held| Some(Attachment { machine: held.instance_id().or_else(|| held.associated_resource())?.to_owned(), interface: held.device().map(str::to_owned) }))
             .collect();
         let count = |value: Option<i32>| value?.try_into().ok().and_then(NonZero::new);
@@ -76,18 +81,18 @@ impl Kind<Account> for Disk {
             }
             Change::Attach(place) => {
                 let instance = &place.machine.identity.id;
-                let is_free = |name: &String| !place.machine.observed.disks.iter().filter_map(|disk| disk.interface.as_deref()).any(|held| name.ends_with(held));
+                let is_free = |name: &&String| !place.machine.observed.disks.iter().filter_map(|disk| disk.interface.as_deref()).any(|held| name.ends_with(held));
                 let names = iproduct!('a'..='d', 'a'..='z').map(|(series, letter)| format!("/dev/xvd{series}{letter}")).filter(|name| name.as_str() <= "/dev/xvddx").collect::<Vec<_>>();
-                let number = u128::from_str_radix(id.trim_start_matches("vol-"), 16).unwrap_or_default();
-                let first = usize::try_from(number % names.len() as u128).unwrap_or_default();
-                let free = || names.iter().cycle().skip(first).take(names.len()).find(|name| is_free(name)).cloned();
-                let device = place.interface.map(str::to_owned).or_else(free).ok_or_else(|| PROVIDER.refuse(instance, Refusal::State("it has no free device for a data disk")))?;
-                client.attach_volume().instance_id(instance).volume_id(id).device(device).send().await.map(drop).map_err(write_error("attach the EBS volume"))
+                let first = id.bytes().map(usize::from).sum::<usize>();
+                let free = || names.iter().cycle().skip(first).take(names.len()).filter(is_free).cloned().collect();
+                let devices = place.interface.map_or_else(free, |name| vec![name.to_owned()]);
+                let is_taken = |refused: &SdkError<AttachVolumeError>| refused.code() == Some("InvalidParameterValue") && refused.message().is_some_and(|reason| reason.contains("already in use"));
+                let sends = stream::iter(devices).then(|device| client.attach_volume().instance_id(instance).volume_id(id).device(device).send());
+                let sent = pin!(sends.skip_while(|sent| ready(sent.as_ref().is_err_and(is_taken)))).next().await;
+                let sent = sent.ok_or_else(|| PROVIDER.refuse(instance, Refusal::State("every device name open to the disk is in use")))?;
+                sent.map(drop).map_err(write_error("attach the EBS volume"))
             }
-            Change::Detach(place) => {
-                let call = client.detach_volume().instance_id(&place.machine.identity.id).volume_id(id).set_device(place.interface.map(str::to_owned));
-                call.send().await.map(drop).map_err(write_error("detach the EBS volume"))
-            }
+            Change::Detach(place) => client.detach_volume().instance_id(&place.machine.identity.id).volume_id(id).send().await.map(drop).map_err(write_error("detach the EBS volume")),
         }
         .map(|()| None)
     }

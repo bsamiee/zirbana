@@ -1,31 +1,28 @@
 use core::future::ready;
 use core::iter;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytesize::ByteSize;
-use futures::future::{OptionFuture, join_all};
+use futures::future::OptionFuture;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryFutureExt, TryStreamExt, stream};
+use itertools::Itertools;
 use jiff::Timestamp;
 use reqwest::{Method, Url};
 use serde::Deserialize;
-use serde::de::IgnoredAny;
 use serde_json::{Value, json};
-use tokio::sync::OnceCell;
 use uuid::Uuid;
 use zirbana_accounts::incus::{Endpoint, Project, Row, snapshots};
-use zirbana_accounts::{Identity, Kind, Lookup, Natives, Observation, Operation, Owner, ProviderError, Refusal, Submission, Supplier};
+use zirbana_accounts::{Identity, Kind, Lookup, Natives, Observation, Operation, Owner, ProviderError, Refusal, Submission};
 
 use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot};
-use crate::machines::incus::{PROVIDER, Properties, edit, is_volume, mark_key, marked, member, volume};
-use crate::machines::{Machine, PowerState};
+use crate::machines::Machine;
+use crate::machines::incus::{PROVIDER, Properties, edit, is_volume, mark_key, marked, member, tasks, volume};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const BLOCK: &str = "block";
 const FILESYSTEM: &str = "filesystem";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -47,8 +44,6 @@ struct Volume {
     location: String,
     config: Option<Properties>,
     used_by: Option<Vec<String>>,
-    #[serde(default)]
-    attached: Vec<Attachment>,
 }
 
 impl Volume {
@@ -58,12 +53,6 @@ impl Volume {
         let size = self.config.as_ref().and_then(|config| config.get("size")).filter(|size| !size.is_empty()).map(|size| size.parse::<ByteSize>()).transpose();
         Ok(size.map_err(ProviderError::sdk(PROVIDER, "decode the Incus volume size"))?.map(|size| size.as_u64()).filter(|&bytes| bytes > 0))
     }
-}
-
-enum User<'volume> {
-    Machine(String),
-    Profile(&'volume str),
-    Other(&'volume str),
 }
 
 #[derive(Deserialize)]
@@ -85,40 +74,42 @@ impl Kind<Project> for Disk {
     fn id(project: &Project, _: &Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { volume_id(project, owner).map(Some) }
 
     fn rows<'scope>(project: &'scope Project, _: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Row, ProviderError>> {
-        let machines = Arc::new(OnceCell::new());
-        volumes(project, "1").and_then(move |row| attributed(project, Some(Arc::clone(&machines)), row)).boxed()
+        let listed = async move { attributed(project, volumes(project, "1").collect().await).await.map(stream::iter) };
+        listed.try_flatten_stream().boxed()
     }
 
     async fn fetch(project: &Project, id: &str) -> Result<Option<Row>, ProviderError> {
-        let found = project.fetch(<Self as Kind<Project>>::ENDPOINT, id).await?;
-        OptionFuture::from(found.map(|row| attributed(project, None, row))).await.transpose()
+        let found = project.fetch(<Self as Kind<Project>>::ENDPOINT, id).await.transpose();
+        attributed(project, found.into_iter().collect()).await?.next().transpose()
     }
 
     async fn observe(_: &Project, Row { id, native }: Row) -> Result<Observation<Self>, ProviderError> {
-        let native = PROVIDER.decode::<Volume>(native)?;
-        let (bytes, immutable) = (native.bytes()?, native.immutable(&id));
-        let observed = Self { bytes, kind: Some(DiskKind { name: native.content_type, iops: None, throughput: None }), attached: native.attached };
+        let (volume, attached) = PROVIDER.decode::<(Volume, Vec<Attachment>)>(native)?;
+        let (bytes, immutable) = (volume.bytes()?, volume.immutable(&id));
+        let observed = Self { bytes, kind: Some(DiskKind { name: volume.content_type, iops: None, throughput: None }), attached };
         let name = id.split_once('/').map(|(_, name)| name.to_owned());
-        Ok(Observation { name, location: member(&native.location), ..Observation::new(id, immutable, marked(native.config.as_ref()), true, observed) })
+        Ok(Observation { name, location: member(&volume.location), ..Observation::new(id, immutable, marked(volume.config.as_ref()), true, observed) })
     }
 
     async fn recover(project: &Project, request: &Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
-        let is_copying = OptionFuture::from(request.snapshot.map(|_| is_copying(project))).await.transpose()?.unwrap_or_default();
-        let found = Supplier::<Self>::find(project, Lookup::Id(&volume_id(project, owner)?)).await?;
-        Ok(found.map(|found| Observation { ready: !is_copying, ..found }))
+        match <Self as Kind<Project>>::fetch(project, &volume_id(project, owner)?).await? {
+            None => Ok(None),
+            Some(row) => {
+                let (Volume { created_at, .. }, _) = PROVIDER.decode::<(Volume, Vec<Attachment>)>(&row.native)?;
+                let is_copying = OptionFuture::from(request.snapshot.map(|_| is_copying(project, created_at))).await.transpose()?.unwrap_or_default();
+                let found = <Self as Kind<Project>>::observe(project, row).await?;
+                Ok(Some(Observation { ready: !is_copying, ..found }))
+            }
+        }
     }
 
     async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let id = volume_id(project, owner)?;
-        let is_unlimited = request.kind.is_none_or(|kind| kind.iops.is_none() && kind.throughput.is_none());
+        let is_unlimited = request.kind.is_none_or(|kind| (kind.iops, kind.throughput) == (None, None));
         is_unlimited.ok_or_else(|| PROVIDER.refuse(&id, Refusal::Unsupported("Incus limits the rate of a volume on the device of its instance")))?;
         let (content, config, source) = match request.snapshot {
-            None => (request.kind.map_or(BLOCK, |kind| kind.name.as_str()).to_owned(), Properties::new(), json!({})),
-            Some(source) => {
-                let held = copied(project, &request, source).await?;
-                let (pool, name) = source.id.split_once('/').unwrap_or_default();
-                (held.content_type, held.config.unwrap_or_default(), json!({ "type": "copy", "pool": pool, "name": name }))
-            }
+            None => (request.kind.map_or("block", |kind| kind.name.as_str()).to_owned(), Properties::new(), json!({})),
+            Some(source) => copied(project, &request, source).await?,
         };
         let stated = [(mark_key(), owner.to_string()), ("size".to_owned(), format!("{}B", request.bytes))];
         let config = config.into_iter().filter(|(key, _)| key != "dependent").chain(stated).collect::<Properties>();
@@ -133,12 +124,13 @@ impl Kind<Project> for Disk {
         match change {
             Change::Grow(bytes) => {
                 found.observed.bytes.is_some().ok_or_else(|| PROVIDER.refuse(id, "growing it requires a known smaller size"))?;
-                let is_held = holds(found, BLOCK) && !found.observed.attached.is_empty();
-                OptionFuture::from(is_held.then(|| check_growth(project, found))).await.transpose()?;
-                configure(project, found, "size".to_owned(), format!("{bytes}B")).await
+                let grown = configure(project, found, "size".to_owned(), format!("{bytes}B")).await;
+                let is_running = matches!(&grown, Err(ProviderError::Unconfirmed(source)) if matches!(&**source, ProviderError::Answered { body, .. } if body.contains(r#""In use""#)));
+                if is_running { Err(PROVIDER.refuse(id, Refusal::State("its pool grows a volume while no running instance holds it. Stop the instance first"))) } else { grown }
             }
             Change::Attach(place) => {
-                (!holds(found, FILESYSTEM)).ok_or_else(|| PROVIDER.refuse(id, Refusal::Unsupported("a filesystem volume needs a path in the guest. Mount it with one")))?;
+                let is_mounted = found.observed.kind.as_ref().is_some_and(|kind| kind.name == FILESYSTEM);
+                (!is_mounted).ok_or_else(|| PROVIDER.refuse(id, Refusal::Unsupported("a filesystem volume needs a path in the guest. Mount it with one")))?;
                 let label = place.interface.or(found.name.as_deref()).ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
                 attach(project, place.machine, label, volume(id)).await
             }
@@ -161,8 +153,6 @@ impl Kind<Project> for Disk {
         snapshots.is_empty().ok_or_else(|| PROVIDER.refuse(&found.identity.id, Refusal::State("Incus deletes a volume with its snapshots. Remove them first")))
     }
 }
-
-fn holds(disk: &Observation<Disk>, content: &str) -> bool { disk.observed.kind.as_ref().is_some_and(|kind| kind.name == content) }
 
 // --- [READS]
 
@@ -194,97 +184,58 @@ async fn pooled(project: &Project, pool: String, recursion: &str) -> Result<BoxS
     Ok(stream::iter(volumes).map(move |native| PROVIDER.decode::<Named>(&native).map(|held| Row { id: format!("{pool}/{}", held.name), native })).boxed())
 }
 
-async fn attributed(project: &Project, listed: Option<Arc<OnceCell<Vec<Holder>>>>, Row { id, mut native }: Row) -> Result<Row, ProviderError> {
-    let attached = attachments(project, &id, &PROVIDER.decode::<Volume>(&native)?, listed.as_deref()).await?;
-    native.as_object_mut().into_iter().for_each(|fields| fields.extend([("attached".to_owned(), json!(attached))]));
-    Ok(Row { id, native })
+async fn attributed(project: &Project, rows: Vec<Result<Row, ProviderError>>) -> Result<impl Iterator<Item = Result<Row, ProviderError>>, ProviderError> {
+    let read = |row: Result<Row, ProviderError>| row.and_then(|row| Ok((PROVIDER.decode::<Volume>(&row.native)?, row)));
+    let volumes = rows.into_iter().map(read).collect::<Vec<_>>();
+    let is_near = |address: &&String| address.starts_with("/1.0/profiles/") || instance(project, address).is_some();
+    let users = volumes.iter().flatten().flat_map(|(volume, _)| volume.used_by.iter().flatten()).filter(is_near).collect::<BTreeSet<_>>();
+    let named = users.iter().exactly_one().ok().and_then(|address| instance(project, address)).map(|name| format!("name eq {name}"));
+    let query = iter::chain([("recursion", "1")], named.as_deref().map(|filter| ("filter", filter))).collect::<Vec<_>>();
+    let holders = OptionFuture::from((!users.is_empty()).then(|| project.client.read::<Vec<Holder>>(&["instances"], &query))).await.transpose()?.unwrap_or_default();
+    Ok(volumes.into_iter().map(move |held| {
+        let (volume, Row { id, native }) = held?;
+        let attached = attachments(project, &id, &volume, &holders);
+        Ok(Row { id, native: json!([native, attached]) })
+    }))
 }
 
-async fn attachments(project: &Project, id: &str, volume: &Volume, listed: Option<&OnceCell<Vec<Holder>>>) -> Result<Vec<Attachment>, ProviderError> {
-    let users = volume.used_by.iter().flatten().map(|address| user(project, address)).collect::<Result<Vec<_>, _>>()?;
-    let machines = match (users.as_slice(), listed) {
-        (users, _) if users.iter().all(|user| matches!(user, User::Other(_))) => &Vec::new(),
-        (_, Some(listed)) => listed.get_or_try_init(|| holders(project, None)).await?,
-        ([User::Machine(name)], None) => &holders(project, Some(&format!("name eq {name}"))).await?,
-        (_, None) => &holders(project, None).await?,
-    };
-    let is_near = |machine: &&Holder| volume.location.is_empty() || volume.location == machine.location;
-    let seen = machines.iter().filter(is_near).flat_map(|machine| {
-        let devices = machine.expanded_devices.iter().flatten().filter(move |(_, device)| is_volume(device, id));
-        devices.map(move |(label, _)| Attachment { machine: machine.name.clone(), interface: Some(label.clone()) })
+fn attachments(project: &Project, id: &str, volume: &Volume, holders: &[Holder]) -> Vec<Attachment> {
+    let near = holders.iter().filter(|machine| volume.location.is_empty() || volume.location == machine.location);
+    let seen = near.flat_map(|machine| {
+        let devices = machine.expanded_devices.iter().flatten().filter(|(_, device)| is_volume(device, id));
+        devices.map(|(label, _)| Attachment { machine: machine.name.clone(), interface: Some(label.clone()) })
     });
     let seen = seen.collect::<Vec<_>>();
-    let unseen = users.into_iter().filter_map(|user| match user {
-        User::Machine(name) => seen.iter().all(|held| held.machine != name).then_some(name),
-        User::Profile(address) => seen.is_empty().then(|| address.to_owned()),
-        User::Other(address) => Some(address.to_owned()),
-    });
-    let unseen = unseen.map(|machine| Attachment { machine, interface: None }).collect::<Vec<_>>();
-    Ok(iter::chain(seen, unseen).collect())
+    let users = volume.used_by.iter().flatten().map(|address| instance(project, address).unwrap_or_else(|| address.clone()));
+    let unseen = users.filter(|user| seen.iter().all(|held| held.machine != *user)).map(|machine| Attachment { machine, interface: None }).collect::<Vec<_>>();
+    iter::chain(seen, unseen).collect()
 }
 
-fn user<'volume>(project: &Project, address: &'volume str) -> Result<User<'volume>, ProviderError> {
-    let place = Url::parse("http://localhost").and_then(|root| root.join(address)).map_err(ProviderError::sdk(PROVIDER, "decode the volume's user"))?;
-    let holder = place.query_pairs().find(|(key, _)| key == "project").map_or_else(|| "default".into(), |(_, named)| named);
-    Ok(match place.path_segments().into_iter().flatten().collect::<Vec<_>>().as_slice() {
-        [_, "instances", name] if holder == project.client.project() => User::Machine((*name).to_owned()),
-        [_, "profiles", _] => User::Profile(address),
-        _ => User::Other(address),
-    })
+fn instance(project: &Project, address: &str) -> Option<String> {
+    let place = Url::parse("http://localhost").ok()?.join(address).ok()?;
+    let holder = place.query_pairs().find_map(|(key, named)| (key == "project").then_some(named));
+    let name = place.path().strip_prefix("/1.0/instances/")?;
+    (holder.as_deref().unwrap_or("default") == project.client.project()).then(|| name.to_owned())
 }
 
-async fn holders(project: &Project, filter: Option<&str>) -> Result<Vec<Holder>, ProviderError> {
-    let query = iter::chain([("recursion", "1")], filter.map(|filter| ("filter", filter))).collect::<Vec<_>>();
-    project.client.read(&["instances"], &query).await
-}
-
-async fn is_copying(project: &Project) -> Result<bool, ProviderError> {
-    #[derive(Deserialize)]
-    struct Operations {
-        #[serde(default)]
-        running: Vec<Task>,
-    }
-
-    #[derive(Deserialize)]
-    struct Task {
-        description: String,
-    }
-
-    let operations = project.client.read::<Operations>(&["operations"], &[("recursion", "1")]).await?;
-    Ok(operations.running.iter().any(|task| task.description == "Copying storage volume"))
+async fn is_copying(project: &Project, recorded: Timestamp) -> Result<bool, ProviderError> {
+    Ok(tasks(project).await?.any(|task| task.created_at <= recorded && task.resources.as_ref().is_none_or(BTreeMap::is_empty)))
 }
 
 // --- [CHANGES]
 
-async fn copied(project: &Project, request: &Request<'_>, source: &Identity) -> Result<Volume, ProviderError> {
+async fn copied(project: &Project, request: &Request<'_>, source: &Identity) -> Result<(String, Properties, Value), ProviderError> {
     let refuse = |refusal: Refusal| PROVIDER.refuse(&source.id, refusal);
     let held = project.client.find::<Volume>(&<Snapshot as Kind<Project>>::ENDPOINT.at(&source.id)?, &[]).await?.ok_or_else(|| refuse(Refusal::Absent))?;
-    let (wanted, is_same_pool) = (request.bytes.get(), source.id.split_once('/').map(|(pool, _)| pool) == project.pool.as_deref());
+    let (wanted, (pool, name)) = (request.bytes.get(), source.id.split_once('/').unwrap_or_default());
     match held.bytes()? {
         _ if held.immutable(&source.id) != source.immutable => Err(refuse(Refusal::Replaced)),
         _ if request.kind.is_some_and(|kind| kind.name != held.content_type) => Err(refuse(Refusal::Unsupported("a copy keeps the content type of its snapshot"))),
         Some(bytes) if bytes > wanted => Err(refuse(Refusal::Unsupported("a copy cannot be smaller than its snapshot"))),
-        Some(bytes) if bytes < wanted && !is_same_pool && held.content_type != FILESYSTEM =>
+        Some(bytes) if bytes < wanted && project.pool.as_deref() != Some(pool) && held.content_type != FILESYSTEM =>
             Err(refuse(Refusal::Unsupported("a copy into another pool keeps the size of its snapshot. Order that size and grow the copy"))),
-        _ => Ok(held),
+        _ => Ok((held.content_type, held.config.unwrap_or_default(), json!({ "type": "copy", "pool": pool, "name": name }))),
     }
-}
-
-async fn check_growth(project: &Project, disk: &Observation<Disk>) -> Result<(), ProviderError> {
-    #[derive(Deserialize)]
-    struct Pool {
-        driver: String,
-    }
-
-    let (pool, _) = disk.identity.id.split_once('/').unwrap_or_default();
-    let Pool { driver } = project.client.read(&["storage-pools", pool], &[]).await?;
-    let holders = disk.observed.attached.iter().filter(|held| matches!(driver.as_str(), "btrfs" | "dir") && held.interface.is_some());
-    let checks = holders.map(async |held| {
-        let machine = Supplier::<Machine>::find(project, Lookup::Id(&held.machine)).await?;
-        let is_idle = machine.is_none_or(|machine| machine.observed.power == PowerState::Stopped);
-        is_idle.ok_or_else(|| PROVIDER.refuse(&held.machine, Refusal::State("its pool keeps block volumes in files, which grow while the instance is stopped. Stop it first")))
-    });
-    join_all(checks).await.into_iter().collect()
 }
 
 pub async fn mount(project: &Project, disk: &Observation<Disk>, machine: &Observation<Machine>, mount: VolumeMount<'_>) -> Result<Submission, ProviderError> {
@@ -350,14 +301,7 @@ impl Kind<Project> for Snapshot {
 }
 
 fn reported(row: Row) -> Result<Row, ProviderError> {
-    #[derive(Deserialize)]
-    struct Held {
-        #[serde(default)]
-        location: String,
-        state: Option<IgnoredAny>,
-    }
-
-    let Held { location, state } = PROVIDER.decode(&row.native)?;
-    let is_read = state.is_some() || member(&location).region.is_none();
+    let location = row.native.get("location").and_then(Value::as_str).unwrap_or_default();
+    let is_read = row.native.get("state").is_some_and(Value::is_object) || member(location).region.is_none();
     is_read.ok_or_else(|| PROVIDER.refuse(&row.id, Refusal::State("its cluster member is offline, so its snapshots are unknown"))).map(|()| row)
 }

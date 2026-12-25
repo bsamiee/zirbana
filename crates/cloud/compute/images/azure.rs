@@ -18,32 +18,16 @@ use crate::machines::azure::{InstanceView, PROVIDER};
 #[serde(rename_all = "camelCase")]
 struct ManagedImage {
     provisioning_state: Option<PollerStatus>,
-    storage_profile: Option<StorageProfile>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StorageProfile {
-    os_disk: Option<BootDisk>,
-}
-
-#[derive(Deserialize)]
-struct BootDisk {
-    #[serde(rename = "diskSizeGB")]
-    size: Option<u64>,
+    #[serde(default)]
+    storage_profile: Value,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Source {
-    security_profile: Option<SecurityProfile>,
+    #[serde(default)]
+    security_profile: Value,
     instance_view: Option<InstanceView>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SecurityProfile {
-    security_type: Option<String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -56,7 +40,7 @@ impl Kind<Subscription> for Image {
 
     async fn observe(_: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
         let image = native.decode::<ManagedImage>()?;
-        let size = image.storage_profile.and_then(|storage| storage.os_disk?.size);
+        let size = image.storage_profile.pointer("/osDisk/diskSizeGB").and_then(Value::as_u64);
         let observed = Self { architecture: Some(Arch::Amd64), minimum_disk_bytes: bytes(size), created_at: None };
         let id = native.id.clone();
         native.observe(id, image.provisioning_state.as_ref(), observed)
@@ -64,15 +48,14 @@ impl Kind<Subscription> for Image {
 
     async fn create(subscription: &Subscription, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {
         let id = &machine.identity.id;
-        let mut url = subscription.url(<Machine as Kind<Subscription>>::ENDPOINT, id)?;
-        url.query_pairs_mut().append_pair("$expand", "instanceView");
-        let source = subscription.client.get::<Resource<Source>>(url).await?.properties.ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
-        let security = source.security_profile.and_then(|profile| profile.security_type);
-        let view = match (security.as_deref(), source.instance_view) {
+        let source = <Machine as Kind<Subscription>>::fetch(subscription, id).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?.decode::<Source>()?;
+        let security = source.security_profile.get("securityType").and_then(Value::as_str);
+        let view = match (security, source.instance_view) {
             _ if machine.observed.hardware.architectures.contains(&Arch::ARM64) => Err(Refusal::Unsupported("a managed image holds no Arm machine. Capture it in an Azure Compute Gallery")),
-            (Some("TrustedLaunch" | "ConfidentialVM"), _) =>
-                Err(Refusal::Unsupported("a managed image holds only a machine of security type `Standard`. Change it before it is generalized, or capture it in an Azure Compute Gallery")),
-            (_, Some(view)) if view.is_generalized() => Ok(view),
+            (Some("TrustedLaunch" | "ConfidentialVM"), _) => Err(Refusal::Unsupported(
+                "a managed image holds only a machine of security type `Standard`. Launch it so, change it before it is generalized, or capture it in an Azure Compute Gallery",
+            )),
+            (_, Some(view)) if view.has("OSState/generalized") => Ok(view),
             _ => Err(Refusal::State("an image is captured from a stopped and generalized virtual machine, which never starts again")),
         };
         let view = view.map_err(|refusal| PROVIDER.refuse(id, refusal))?;

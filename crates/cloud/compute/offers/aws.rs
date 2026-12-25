@@ -28,20 +28,20 @@ impl Catalog for Account {
         let size = size.map(|size| size.name(PROVIDER)).transpose()?;
         let types = async {
             match size {
-                Some(size) => instance_type(self, &client, region, size).await.map(|found| found.into_iter().collect()),
-                None => client.describe_instance_types().into_paginator().items().send().try_collect().await.map_err(read_error("list the EC2 instance types")),
+                Some(size) => instance_type(self, region, size).await.map(|found| found.into_iter().collect()),
+                None => client.describe_instance_types().max_results(100).into_paginator().items().send().try_collect().await.map_err(read_error("list the EC2 instance types")),
             }
         };
         let filter = size.map(|size| vec![Filter::builder().name("instance-type").values(size).build()]);
-        let offered = client.describe_instance_type_offerings().location_type(LocationType::AvailabilityZoneId).set_filters(filter).into_paginator().items().send().try_collect();
+        let offered = client.describe_instance_type_offerings().location_type(LocationType::AvailabilityZoneId).set_filters(filter).max_results(1000).into_paginator().items().send().try_collect();
         let quoted = async {
             match selected {
                 None => join(zones(&client), machine_prices(self, region, size)).await,
                 Some(name) => {
                     let zones = zones(&client).await;
-                    let listing = match zones.as_ref().ok().and_then(|zones| price_region(zones, name)) {
-                        Some(group) => machine_prices(self, group, size).await,
-                        None => unpriced(name).into(),
+                    let listing = match price_region(zones.as_deref().unwrap_or_default(), name) {
+                        Ok(group) => machine_prices(self, group, size).await,
+                        Err(unpriced) => unpriced.into(),
                     };
                     (zones, listing)
                 }
@@ -76,7 +76,7 @@ impl Catalog for Account {
 
     async fn storage_prices(&self, kind: Option<&str>, _: Timestamp) -> Result<Vec<Price>, ProviderError> {
         let region = match self.location().zone.as_deref() {
-            Some(name) => price_region(&zones(&Client::new(self.config())).await?, name).ok_or_else(|| unpriced(name))?.to_owned(),
+            Some(name) => price_region(&zones(&Client::new(self.config())).await?, name)?.to_owned(),
             None => self.region()?.to_owned(),
         };
         let terms = [("regionCode", region.as_str()), ("productFamily", "Storage"), ("volumeApiName", kind.unwrap_or("gp3")), ("ebsAzConfiguration", "single-az")];
@@ -97,14 +97,19 @@ async fn machine_prices(account: &Account, region: &str, size: Option<&str>) -> 
     on_demand(account.config(), "AmazonEC2", terms.into_iter().chain(size.map(|size| ("instanceType", size)))).await
 }
 
-fn price_region<'zones>(zones: &'zones [AvailabilityZone], name: &str) -> Option<&'zones str> { named(zones, name)?.network_border_group() }
-
-fn unpriced(zone: &str) -> ProviderError { PROVIDER.refuse(zone, Refusal::Unsupported("its prices follow from its network border group, and none was read for a zone of this name")) }
+fn price_region<'zones>(zones: &'zones [AvailabilityZone], name: &str) -> Result<&'zones str, ProviderError> {
+    let group = named(zones, name).and_then(AvailabilityZone::network_border_group);
+    group.ok_or_else(|| PROVIDER.refuse(name, Refusal::Unsupported("its prices follow from its network border group, and none was read for a zone of this name")))
+}
 
 // --- [SPECIFICATIONS]
 
-pub(crate) async fn instance_type(account: &Account, client: &Client, region: &str, name: &str) -> Result<Option<InstanceTypeInfo>, ProviderError> {
-    account.cached(&format!("{region}/{name}"), async || Ok(instance_types(client, vec![name.into()]).await?.into_values().next())).await
+pub(crate) async fn instance_type(account: &Account, region: &str, name: &str) -> Result<Option<InstanceTypeInfo>, ProviderError> {
+    account.cached(&format!("{region}/{name}"), async || {
+        let client = Client::new(&account.at(&zirbana_accounts::Location { region: Some(region.to_owned()), zone: None }));
+        Ok(instance_types(&client, vec![name.into()]).await?.into_values().next())
+    })
+    .await
 }
 
 pub(crate) async fn instance_types(client: &Client, names: Vec<InstanceType>) -> Result<BTreeMap<String, InstanceTypeInfo>, ProviderError> {

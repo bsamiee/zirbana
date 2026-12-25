@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use google_cloud_compute_v1::model::{self, image};
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{Native, marks, zone_of};
+use zirbana_accounts::compute_engine::{Native, marks};
 use zirbana_accounts::google::Project;
 use zirbana_accounts::{Kind, Observation, Owner, ProviderError, Refusal, Submission};
 
@@ -25,7 +25,7 @@ impl Kind<Project> for Image {
         check_stopped(machine, PROVIDER)?;
         let boot = machine.observed.disks.iter().find(|disk| disk.boot).and_then(|disk| disk.id.as_deref());
         let boot = boot.ok_or_else(|| PROVIDER.refuse(id, Refusal::Unsupported("an image needs a persistent boot disk")))?;
-        let image = model::Image::new().set_source_disk(source(project, zone_of(project, &machine.location)?, boot)).set_labels(marks(owner));
+        let image = model::Image::new().set_source_disk(source(project, &machine.location, boot)?).set_labels(marks(owner));
         project.insert(Owner::name(<Self as Kind<Project>>::ENDPOINT, owner), image).await
     }
 

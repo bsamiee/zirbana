@@ -81,7 +81,7 @@ fn azure_keeps_the_contract() -> Outcome {
         let client = azure::Client::connect(azure::Credential::AccessToken("token"), Some("login.microsoftonline.com"))?;
         let subscription = &azure::Subscription { client, id: "prod".to_owned(), group: Some("shop".to_owned()), location: Location { region: Some("westus".to_owned()), zone: None } };
         let image = machines::azure::Image::Marketplace { publisher: "Debian".to_owned(), offer: "debian-13".to_owned(), sku: "13-gen2".to_owned(), version: "latest".to_owned() };
-        let launch = machines::azure::Launch { image, network_interface: None, private: false, user: "deploy".to_owned() };
+        let launch = machines::azure::Launch { image, network_interface: None, private: false, security: None, user: "deploy".to_owned() };
         let network = NetworkAttachment { provider: Provider::Azure, network: "shop".to_owned(), subnet: "web".to_owned(), ip_forwarding: false };
         let server = &Server { network: Some(network), ..Server::new("Standard_DS3_v2", launch) };
         keeps_the_contract::<Machine, _>(internet, subscription, async || Ok(server.clone()), Server::request).await?;

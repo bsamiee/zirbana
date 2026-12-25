@@ -50,6 +50,8 @@ impl Kind<Team> for Address {
         Ok(Observation { location, ..Observation::new(id, immutable, None, address.locked != Some(true), observed) })
     }
 
+    async fn recover(_: &Team, _: &Request<'_>, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { Ok(None) }
+
     async fn create(team: &Team, request: Request<'_>, _: Uuid) -> Result<Submission, ProviderError> {
         let (path, body) = match (request.family, request.machine) {
             (AddressFamily::Ipv4, Some(machine)) => ("reserved_ips", json!({ "droplet_id": numeric(&machine.identity.id)? })),

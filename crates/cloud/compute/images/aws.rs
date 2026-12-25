@@ -8,8 +8,8 @@ use zirbana_accounts::{Kind, Observation, Owner, ProviderError, Submission};
 use super::{Image, check_stopped};
 use crate::disks::bytes;
 use crate::hardware::architecture;
-use crate::machines::aws::PROVIDER;
 use crate::machines::Machine;
+use crate::machines::aws::PROVIDER;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

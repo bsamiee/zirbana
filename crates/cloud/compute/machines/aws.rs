@@ -1,26 +1,18 @@
-use core::future::ready;
 use core::net::IpAddr;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use aws_sdk_ec2::Client;
 use aws_sdk_ec2::types::{
-    self, AttributeValue, BlockDeviceMapping, DeviceType, EbsBlockDevice, EbsInstanceBlockDeviceSpecification, Filter, HttpTokensState, InstanceBlockDeviceMappingSpecification,
-    InstanceMetadataOptionsRequest, InstanceNetworkInterfaceSpecification, InstanceStateName, Ipv6AddressAttribute, Placement, ResourceType, Subnet,
-    SubnetCidrBlockStateCode, SubnetIpv6CidrBlockAssociation, Tag, TagSpecification, VolumeType,
+    self, AttributeValue, BlockDeviceMapping, DeviceType, EbsBlockDevice, EbsInstanceBlockDeviceSpecification, HttpTokensState, InstanceBlockDeviceMappingSpecification,
+    InstanceMetadataOptionsRequest, InstanceNetworkInterfaceSpecification, InstanceStateName, Placement, ResourceType, TagSpecification, VolumeType,
 };
 use aws_smithy_types::base64;
-use futures::future::{BoxFuture, OptionFuture, join};
-use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
 use itertools::{Either, Itertools};
-use tokio::sync::OnceCell;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, read_error, write_error};
-use zirbana_accounts::ec2::{Native, Regional, filter, made, owner_tags, tag};
+use zirbana_accounts::ec2::{Regional, made, owner_tags, tag};
 use zirbana_accounts::{Kind, Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request, user_data};
@@ -32,7 +24,7 @@ use crate::offers;
 
 pub(crate) const PROVIDER: Provider = Provider::Aws;
 
-pub(crate) const TOKEN: Replay = Replay::Token { valid: Duration::from_hours(24) };
+pub(crate) const TOKEN: Replay = Replay::Token { valid: Duration::from_hours(12) };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -46,37 +38,17 @@ pub struct Launch {
     pub user: String,
 }
 
-#[derive(Debug, Clone)]
-pub struct Instance {
-    native: types::Instance,
-    client: Client,
-    public_subnets: Arc<OnceCell<BTreeSet<String>>>,
-}
-
-impl Native for Instance {
-    fn list(client: &Client, filters: Option<Vec<Filter>>) -> BoxStream<'static, Result<Self, ProviderError>> {
-        let (client, public_subnets) = (client.clone(), Arc::default());
-        types::Instance::list(&client, filters).map_ok(move |native| Self { native, client: client.clone(), public_subnets: Arc::clone(&public_subnets) }).boxed()
-    }
-
-    fn id(&self) -> Option<&str> { self.native.id() }
-
-    fn marks(&self) -> &[Tag] { self.native.marks() }
-
-    fn delete(client: Client, id: String) -> BoxFuture<'static, Result<(), ProviderError>> { types::Instance::delete(client, id) }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
 impl Kind<Account> for Machine {
-    type Native = Regional<Instance>;
+    type Native = Regional<types::Instance>;
 
     const ENDPOINT: &'static str = "instance-id";
     const REPLAY: Replay = TOKEN;
 
-    async fn observe(account: &Account, native: Regional<Instance>) -> Result<Observation<Self>, ProviderError> {
-        let Instance { native: instance, client, public_subnets } = &native.native;
+    async fn observe(account: &Account, native: Regional<types::Instance>) -> Result<Observation<Self>, ProviderError> {
+        let instance = &native.native;
         let missing = || ProviderError::incomplete(PROVIDER, instance.instance_id().unwrap_or("an EC2 instance"));
         let state = instance.state().and_then(|state| state.name()).ok_or_else(missing)?;
         let power = match state {
@@ -103,13 +75,11 @@ impl Kind<Account> for Machine {
             let primary = interface.attachment().is_some_and(|attachment| attachment.device_index() == Some(0) && attachment.network_card_index().unwrap_or_default() == 0);
             Some(NetworkInterface { id: interface.network_interface_id()?.to_owned(), primary })
         });
-        let has_ipv6 = instance.network_interfaces().iter().any(|interface| !interface.ipv6_addresses().is_empty());
-        let subnets = OptionFuture::from(has_ipv6.then(|| public_subnets.get_or_try_init(|| public_ipv6_subnets(client))));
-        let (specification, subnets) = join(offers::aws::instance_type(account, client, &native.region, &size), subnets).await;
+        let specification = offers::aws::instance_type(account, &native.region, &size).await;
         let specification = specification.as_ref().map_or_else(Hardware::unknown, |found| found.as_ref().map_or_else(Hardware::default, offers::aws::hardware));
         let vcpus = instance.cpu_options().and_then(|options| u32::try_from(options.core_count()?.checked_mul(options.threads_per_core()?)?).ok()).filter(|&cpus| cpus > 0);
         let architectures = instance.architecture().map_or(specification.architectures, |arch| vec![architecture(arch.as_str())]);
-        let (public, private) = addresses(instance, subnets.transpose()?)?;
+        let (public, private) = addresses(instance)?;
         let observed = Self {
             state: state.as_str().to_owned(),
             power,
@@ -123,7 +93,7 @@ impl Kind<Account> for Machine {
         let found = native.observation(power.is_settled(), observed)?;
         Ok(Observation {
             location: Location { zone: instance.placement().and_then(|placement| account.zone([placement.availability_zone_id(), placement.availability_zone()])), ..found.location },
-            failure: (power == PowerState::Deleted).then(|| instance.state_reason().and_then(|reason| reason.message()).unwrap_or("the instance ended while launching").to_owned()),
+            failure: (power == PowerState::Deleted).then(|| instance.state_reason().and_then(|reason| reason.message()).unwrap_or("the instance was terminated").to_owned()),
             ..found
         })
     }
@@ -215,25 +185,12 @@ pub(crate) fn performance(kind: Option<&DiskKind>) -> (VolumeType, Option<i32>, 
     (kind.map_or(VolumeType::Gp3, |kind| kind.name.as_str().into()), kind.and_then(|kind| kind.iops).map(count), kind.and_then(|kind| kind.throughput).map(count))
 }
 
-// --- [ADDRESSES]
-
-async fn public_ipv6_subnets(client: &Client) -> Result<BTreeSet<String>, ProviderError> {
-    let associated = SubnetCidrBlockStateCode::Associated;
-    let filters = vec![filter("ipv6-cidr-block-association.state", associated.as_str())];
-    let is_public = |block: &SubnetIpv6CidrBlockAssociation| {
-        block.ipv6_address_attribute() == Some(&Ipv6AddressAttribute::Public) && block.ipv6_cidr_block_state().and_then(|held| held.state()) == Some(&associated)
-    };
-    let id = |subnet: Subnet| subnet.ipv6_cidr_block_association_set().iter().any(is_public).then_some(subnet.subnet_id).flatten();
-    Subnet::list(client, Some(filters)).try_filter_map(|subnet| ready(Ok(id(subnet)))).try_collect().await
-}
-
-fn addresses(instance: &types::Instance, public_subnets: Option<&BTreeSet<String>>) -> Result<(Vec<IpAddr>, Vec<IpAddr>), ProviderError> {
+fn addresses(instance: &types::Instance) -> Result<(Vec<IpAddr>, Vec<IpAddr>), ProviderError> {
     let held = instance.network_interfaces().iter().flat_map(|interface| {
-        let is_public = public_subnets.zip(interface.subnet_id()).is_some_and(|(public, subnet)| public.contains(subnet));
-        let ipv4 = interface.private_ip_addresses().iter().flat_map(|ip| [(true, ip.association().and_then(|held| held.public_ip())), (false, ip.private_ip_address())]);
-        ipv4.chain(interface.ipv6_addresses().iter().map(move |ip| (is_public, ip.ipv6_address())))
+        let ipv4 = interface.private_ip_addresses().iter();
+        let ipv4 = ipv4.flat_map(|ip| [(Some(true), ip.association().and_then(|held| held.public_ip())), (Some(false), ip.private_ip_address())]);
+        ipv4.chain(interface.ipv6_addresses().iter().map(|ip| (None, ip.ipv6_address())))
     });
-    let held = held.filter_map(|(is_public, ip)| Some(ip?.parse::<IpAddr>().map(|ip| if is_public { Either::Left(ip) } else { Either::Right(ip) })));
-    let held = held.collect::<Result<Vec<_>, _>>().map_err(ProviderError::sdk(PROVIDER, "decode an EC2 address"))?;
-    Ok(held.into_iter().partition_map(|ip| ip))
+    let held = held.filter_map(|(is_public, ip)| Some(ip?.parse::<IpAddr>().map(|ip| if is_public.unwrap_or_else(|| ip.is_global()) { Either::Left(ip) } else { Either::Right(ip) })));
+    held.process_results(|parsed| parsed.partition_map(|ip| ip)).map_err(ProviderError::sdk(PROVIDER, "decode an EC2 address"))
 }

@@ -14,7 +14,8 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
     let place = path.iter().join("/");
     match (method, path) {
         ("GET", ["storage-pools"]) => done(&json!(["/1.0/storage-pools/default"])),
-        ("GET", ["profiles", _]) => done(&objects.published("profiles")),
+        ("GET", ["profiles"]) => done(&json!([objects.published("profiles")])),
+        ("GET", ["operations"]) => done(&json!({})),
         ("GET", ["operations", _]) => done(&objects.published("operations")),
         ("GET", [.., "images" | "instances" | "custom" | "snapshots"]) => {
             let listed = objects.held.keys().filter(|held| held.rsplit_once('/').is_some_and(|(parent, _)| parent == place));

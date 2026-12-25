@@ -109,6 +109,7 @@ pub(crate) fn launch(capacity: &Capacity, login: &ServerConnection) -> Option<La
             },
             network_interface: spec.network_interface.clone(),
             private: login.private,
+            security: None,
             user,
         }
         .into(),

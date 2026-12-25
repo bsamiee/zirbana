@@ -19,20 +19,15 @@ use zirbana_accounts::{ProviderError, Refusal, Scope};
 use super::{Allowance, Quota, QuotaScope, Reservation};
 use crate::machines::Size;
 use crate::machines::google::PROVIDER;
-use crate::offers::google::{bundled_gibibytes, chips, custom_machine_type, hardware, machine_type};
+use crate::offers::google::{bundled_gibibytes, chips, hardware, machine_type};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Demand {
-    pool: Pool,
-    everywhere: Option<&'static str>,
+    family: Option<&'static str>,
+    name: String,
+    everywhere: &'static str,
     count: Option<u64>,
-}
-
-enum Pool {
-    Region(String),
-    Family(&'static str, String),
-    Withheld(&'static str),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -44,30 +39,22 @@ impl Allowance for Project {
         let everywhere = async { self.client.open(Projects::builder()).await?.get().set_project(&self.id).send().await.map_err(ProviderError::sdk(PROVIDER, "read project-wide quotas")) };
         let regional = async { self.client.open(Regions::builder()).await?.get().set_project(&self.id).set_region(region).send().await.map_err(ProviderError::sdk(PROVIDER, "read regional quotas")) };
         let measured = async {
-            let machine =
-                machine_type(self, zone, name).await?.or_else(|| custom_machine_type(name)).ok_or_else(|| PROVIDER.refuse(name, Refusal::Unsupported("the zone lists no such machine type")))?;
+            let machine = machine_type(self, zone, name).await?.ok_or_else(|| PROVIDER.refuse(name, Refusal::Unsupported("the zone lists no such machine type")))?;
             let demand = demand(&machine);
-            let (family, refused) = match &demand.pool {
-                Pool::Region(_) => (None, None),
-                Pool::Family(metric, family) => (Some((*metric, family.clone(), demand.count)), None),
-                Pool::Withheld(reason) => (None, Some(Err(PROVIDER.refuse(name, Refusal::Unsupported(reason))))),
-            };
-            let read = future::join_all(family.into_iter().chain(local_disks(&machine)).map(|family| family_quotas(self, [region, zone], family, at))).await;
-            let quotas = read.into_iter().flat_map(|quotas| quotas.unwrap_or_else(|error| vec![Err(error)]));
-            Ok::<_, ProviderError>((demand, quotas.chain(refused).collect::<Vec<_>>()))
+            let families = demand.family.map(|metric| (metric, demand.name.clone(), demand.count)).into_iter().chain(local_disks(&machine));
+            let read = future::join_all(families.map(|family| family_quotas(self, [region, zone], family, at))).await;
+            Ok::<_, ProviderError>((demand, read.into_iter().flat_map(|quotas| quotas.unwrap_or_else(|error| vec![Err(error)])).collect::<Vec<_>>()))
         };
         let (everywhere, regional, measured) = Box::pin(future::join3(everywhere, regional, measured)).await;
         let (demand, measured) = measured?;
         let within = |place: Option<&str>| QuotaScope { account: self.id.clone(), region: place.map(str::to_owned) };
-        let shared = demand.everywhere.and_then(|metric| everywhere.map(|project| recorded(&project.quotas, metric, within(None), demand.count)).transpose()).map(Result::flatten);
+        let shared = everywhere.map(|project| recorded(&project.quotas, demand.everywhere, within(None), demand.count)).transpose().map(Result::flatten);
         let regional = match regional {
             Err(error) => vec![Err(error)],
             Ok(found) => {
                 let held = |metric: &str, count| recorded(&found.quotas, metric, within(Some(region)), count);
-                let pool = match &demand.pool {
-                    Pool::Region(metric) => Some(held(metric, demand.count).unwrap_or_else(|| Err(ProviderError::sdk(PROVIDER, "read regional quotas")(format!("{region} lists no {metric}"))))),
-                    Pool::Family(..) | Pool::Withheld(_) => None,
-                };
+                let unlisted = || Err(ProviderError::sdk(PROVIDER, "read regional quotas")(format!("{region} lists no {}", demand.name)));
+                let pool = demand.family.is_none().then(|| held(&demand.name, demand.count).unwrap_or_else(unlisted));
                 held("INSTANCES", Some(1)).into_iter().chain(pool).collect()
             }
         };
@@ -82,7 +69,7 @@ impl Allowance for Project {
             rows.map_err(ProviderError::sdk(PROVIDER, "observe available Compute Engine reservation slots"))
         };
         let (machine, rows) = future::join(machine_type(self, zone, name), rows).await;
-        let machine = machine?.or_else(|| custom_machine_type(name)).unwrap_or_default();
+        let machine = machine?.unwrap_or_default();
         let expected = card_counts(machine.accelerators.iter().map(|unit| (unit.guest_accelerator_type.as_deref(), unit.guest_accelerator_count)));
         let disks = machine.bundled_local_ssds.as_ref().and_then(|disks| disks.partition_count?.try_into().ok()).unwrap_or(0);
         let open = rows?.into_iter().filter_map(|row| {
@@ -104,53 +91,45 @@ impl Allowance for Project {
 }
 
 fn demand(machine: &MachineType) -> Demand {
-    let name = machine.name.as_deref().unwrap_or_default();
-    let words = name.split('-').collect::<Vec<_>>();
+    let size = machine.name.as_deref().unwrap_or_default();
+    let words = size.split('-').collect::<Vec<_>>();
     let series = words.first().copied().unwrap_or_default().to_ascii_uppercase();
-    match words.as_slice() {
-        ["a2" | "a3" | "a4" | "a4x" | "a5x" | "g2" | "g4", ..] => Demand {
-            pool: match words.as_slice() {
-                ["a2", "ultragpu", ..] => Pool::Region("NVIDIA_A100_80GB_GPUS".to_owned()),
-                ["a2", ..] => Pool::Region("NVIDIA_A100_GPUS".to_owned()),
-                ["a3", "megagpu", ..] => Pool::Family("gpus_per_gpu_family", "NVIDIA_H100_MEGA".to_owned()),
-                ["a3", "highgpu" | "edgegpu", ..] => Pool::Family("gpus_per_gpu_family", "NVIDIA_H100".to_owned()),
-                ["g2", ..] => Pool::Family("gpus_per_gpu_family", "NVIDIA_L4".to_owned()),
-                ["g4", ..] => Pool::Family("gpus_per_gpu_family", "NVIDIA_RTX_PRO_6000".to_owned()),
-                _ => Pool::Withheld("Compute Engine grants no on-demand quota for its GPUs. Use a reservation, Spot or Flex-start"),
-            },
-            everywhere: Some("GPUS_ALL_REGIONS"),
-            count: hardware(machine).gpus.map(u64::from),
-        },
-        ["ct3" | "ct3p" | "ct4p" | "ct5l" | "ct5lp" | "ct5p" | "ct6e" | "tpu7x", ..] => Demand {
-            pool: match words.as_slice() {
-                ["ct4p", ..] => Pool::Region("TPU_PODSLICE_V4".to_owned()),
-                ["ct5l", ..] => Pool::Region("TPU_LITE_DEVICE_V5".to_owned()),
-                ["ct5lp", ..] => Pool::Region("TPU_LITE_PODSLICE_V5".to_owned()),
-                ["ct5p", ..] => Pool::Withheld("Google publishes no API name for its quota. The console lists it as TPU v5p chips"),
-                ["tpu7x", ..] => Pool::Family("tpus_per_tpu_family", "tpu7x".to_owned()),
-                _ => Pool::Family("tpus_per_tpu_family", series),
-            },
-            everywhere: None,
-            count: chips(name).map(u64::from),
-        },
-        _ => Demand {
-            pool: match words.as_slice() {
-                ["n1", "megamem" | "ultramem", ..] => Pool::Region("M1_CPUS".to_owned()),
-                ["custom" | "e2" | "f1" | "g1" | "n1", ..] => Pool::Region("CPUS".to_owned()),
-                ["c2" | "c2d" | "c3" | "m1" | "m2" | "m3" | "n2" | "n2d" | "t2a" | "t2d", ..] => Pool::Region(format!("{series}_CPUS")),
-                ["m4n", ..] => Pool::Family("cpus_per_vm_family", "M4".to_owned()),
-                _ => Pool::Family("cpus_per_vm_family", series),
-            },
-            everywhere: Some("CPUS_ALL_REGIONS"),
-            count: machine.guest_cpus.and_then(|count| count.try_into().ok()),
-        },
+    let card = machine.accelerators.iter().filter_map(|unit| unit.guest_accelerator_type.as_deref()).find(|kind| kind.starts_with("nvidia-"));
+    match (chips(size), card) {
+        (Some(chips), _) => {
+            let (family, name) = match words.as_slice() {
+                ["ct4p", ..] => (None, "TPU_PODSLICE_V4".to_owned()),
+                ["ct5l", ..] => (None, "TPU_LITE_DEVICE_V5".to_owned()),
+                ["ct5lp", ..] => (None, "TPU_LITE_PODSLICE_V5".to_owned()),
+                _ => (Some("tpus_per_tpu_family"), series),
+            };
+            Demand { family, name, everywhere: "GPUS_ALL_REGIONS", count: Some(chips.into()) }
+        }
+        (None, Some(card)) => {
+            let (family, name) = match card {
+                "nvidia-tesla-a100" => (None, "NVIDIA_A100_GPUS".to_owned()),
+                "nvidia-a100-80gb" => (None, "NVIDIA_A100_80GB_GPUS".to_owned()),
+                _ => (Some("gpus_per_gpu_family"), card.split('-').filter(|word| !word.ends_with("gb")).join("_").to_ascii_uppercase()),
+            };
+            Demand { family, name, everywhere: "GPUS_ALL_REGIONS", count: hardware(machine).gpus.map(u64::from) }
+        }
+        (None, None) => {
+            let (family, name) = match words.as_slice() {
+                ["n1", "megamem" | "ultramem", ..] => (None, "M1_CPUS".to_owned()),
+                ["custom" | "e2" | "f1" | "g1" | "n1", ..] => (None, "CPUS".to_owned()),
+                ["c2" | "c2d" | "c3" | "m1" | "m2" | "m3" | "n2" | "n2d" | "t2a" | "t2d", ..] => (None, format!("{series}_CPUS")),
+                ["m4n", ..] => (Some("cpus_per_vm_family"), "M4".to_owned()),
+                _ => (Some("cpus_per_vm_family"), series),
+            };
+            Demand { family, name, everywhere: "CPUS_ALL_REGIONS", count: machine.guest_cpus.and_then(|count| count.try_into().ok()) }
+        }
     }
 }
 
 fn local_disks(machine: &MachineType) -> Option<(&'static str, String, Option<u64>)> {
-    let family = machine.name.as_deref()?.split('-').next().filter(|series| !matches!(*series, "a2" | "a3" | "a4" | "a4x" | "a5x" | "g4"))?;
+    let series = machine.name.as_deref()?.split('-').next()?.to_ascii_uppercase();
     let gigabytes = bundled_gibibytes(machine);
-    (gigabytes != Some(0)).then(|| ("local_ssd_total_storage_per_vm_family", family.to_ascii_uppercase(), gigabytes))
+    (machine.accelerators.is_empty() && gigabytes != Some(0)).then_some(("local_ssd_total_storage_per_vm_family", series, gigabytes))
 }
 
 fn recorded(rows: &[model::Quota], name: &str, scope: QuotaScope, required: Option<u64>) -> Option<Result<Quota, ProviderError>> {
@@ -171,8 +150,9 @@ async fn family_quotas(
     let read = async |measurement: &str, span: SignedDuration| {
         let filter = format!(
             "project={:?} AND resource.type=\"compute.googleapis.com/Location\" AND resource.labels.location=one_of({region:?},{zone:?}) \
-             AND metric.type=\"compute.googleapis.com/quota/{metric}/{measurement}\" AND metric.labels.{label}={family:?}",
-            project.id
+             AND metric.type=\"compute.googleapis.com/quota/{metric}/{measurement}\" AND metric.labels.{label}=one_of({family:?},{:?})",
+            project.id,
+            family.to_ascii_lowercase()
         );
         let interval = TimeInterval::new().set_start_time(sampled(at - span)).set_end_time(sampled(at));
         let listed = metrics.list_time_series().set_name(format!("projects/{}", project.id)).set_filter(filter).set_interval(interval).set_view(TimeSeriesView::Full).by_item();

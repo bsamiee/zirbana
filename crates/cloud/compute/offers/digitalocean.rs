@@ -47,9 +47,9 @@ impl Catalog for Team {
 
     async fn storage_prices(&self, kind: Option<&str>, _: Timestamp) -> Result<Vec<Price>, ProviderError> {
         let group = match kind {
-            None => "volume-volumes",
+            None | Some("b1") => "volume-volumes",
             Some("snapshot") => "volume-volume-snapshots",
-            Some(kind) => return Err(PROVIDER.refuse(kind, Refusal::Unsupported("DigitalOcean sells one kind of volume"))),
+            Some(kind) => return Err(PROVIDER.refuse(kind, Refusal::Unsupported("the catalog prices standard volumes alone"))),
         };
         skus(&self.client, &[group]).await.prices()
     }

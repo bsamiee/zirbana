@@ -44,14 +44,14 @@ pub async fn builder(token: &str, public_key: &str, owner: Uuid) -> Result<Obser
     let lookup = submission.id.as_deref().map_or(Lookup::Owner(owner), Lookup::Id);
     loop {
         match machines.read(lookup).await? {
-            Some(machine) if machine.ready => break Ok(machine),
+            Some(machine) if machine.ready || machine.failure.is_some() => break Ok(machine),
             _ => sleep(Duration::from_secs(5)).await,
         }
     }
 }
 ```
 
-Store `owner` before the call. After a lost reply, read `Lookup::Owner(owner)`. `Supplier::replay` states whether the same request can be sent again.
+A machine that will never become ready states why in `failure`. Store `owner` before the call. After a lost reply, read `Lookup::Owner(owner)`. `Supplier::replay` states whether the same request can be sent again.
 
 ## [03]-[CHANGES]
 
@@ -64,13 +64,13 @@ Store `owner` before the call. After a lost reply, read `Lookup::Owner(owner)`. 
 |  [05]   | `Address`  | Address family, with a machine where supported | Assign, move and unassign                                    |
 
 - `Resource::compare` answers what a change would do to an observed resource, before anything is sent
-- Stop a machine before removing it, and detach a disk or address first. A machine that failed to start can be removed as it is
+- Stop a machine before removing it, and detach a disk or address first. A removal sent while it still stops does nothing, so send it again. A machine that failed to start can be removed as it is
 - `Change::Retain` decides whether each disk outlives its machine. Set it before the removal
-- `Power::Off` asks the guest to stop, and `Power::Cut` stops it without the guest. Hostinger only stops gracefully
+- `Power::Off` asks the guest to stop, and `Power::Cut` stops it without the guest. Hostinger has one stop, `Power::Off`
 - `Power::On` resumes a suspended machine. On Google Cloud, resume one before you stop it
 - `PowerState::Halted` is an Azure machine that is off and still billed. Send `Power::Off` again to release it
 - `Address::moves_directly` is true on AWS and DigitalOcean. Elsewhere, unassign the address before assigning it
-- Repeat a change until `compare` answers `Settled`. Google Cloud keeps one disk, and frees an interface before it assigns an address, in one request each
+- Repeat a change until `compare` answers `Settled`. Google Cloud keeps one disk with each request
 - An image is captured from a stopped machine
 - `Observation::failure` holds the reason a provider gives for a resource that will never become ready
 
@@ -99,18 +99,22 @@ pub async fn review(account: &dyn Compute, records: &Records, machine: &str, siz
 
 AWS:
 - `Launch::public_ip` states whether an instance gets a public address. Without it, the setting of the subnet at that moment decides
-- Quotas count the vCPUs of running On-Demand instances and unused Capacity Reservations against the quota of the family
+- Quotas count the vCPUs of running On-Demand instances against the quota of their family, with every slot of the Capacity Reservations the account owns
+- An IPv6 address counts as public by its range
 - Deregistering an image keeps its snapshots until they are removed
 
 Azure:
 - Creating needs a resource group. Reading and changing work in any group. Interfaces created with a machine are deleted with it
 - For an address, name the full IP configuration ID and use its address family
+- Assigning a reserved address deletes the public address the machine was launched with
+- `Launch::security` chooses the security type. Without it, Azure uses Trusted Launch where the image and size support it
 - Snapshots are incremental. A managed image comes from a generalized x64 machine of security type `Standard`
 
 Google Cloud:
 - Prices cover machine types, bundled disks, GPUs and TPUs that the public price list sells on demand. Any other type is listed without a price
 - A machine takes its SSH key from its metadata, so OS Login is off for it. An organization that enforces OS Login refuses the order
-- GPU, bare metal and H4D machines stop for host maintenance
+- GPU, TPU, bare metal and H4D machines, and Z3, Z4D and Z4M with much local SSD, stop for host maintenance
+- Stopping a machine discards its local SSDs. Assigning an address replaces the ephemeral one of the interface
 
 DigitalOcean:
 - A reserved address records no owner. Keep the returned IP, as a lost reply leaves nothing to search for
@@ -122,6 +126,7 @@ Hostinger:
 - After a lost reply, `awaiting_setup` lists the machines bought since a time. `set_up` completes the one you choose
 
 Incus:
+- `Restore::Disk` brings back the disk of a snapshot and keeps the configuration. It needs Incus 6.0.6
 - Volume IDs are `{pool}/{name}`. Deleting an instance deletes its root disk
 - A selected region is the cluster member that a new instance or volume starts on
 - An address counts as public by its range, so a machine on a private bridge has none

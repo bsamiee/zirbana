@@ -15,7 +15,7 @@ use zirbana_accounts::{ProviderError, Scope};
 use zirbana_costs::prices::{Charge, Period, Price, PriceScope};
 
 use super::{Availability, Catalog, Location, LocationKind, Offer, Storage};
-use crate::hardware::{Hardware, architecture};
+use crate::hardware::Hardware;
 use crate::machines::Size;
 use crate::machines::hostinger::{Account, PROVIDER};
 use crate::quotas::Allowance;
@@ -97,20 +97,17 @@ impl Catalog for Account {
 }
 
 impl Plan {
-    pub(crate) fn sells(&self, price: &str) -> bool { self.prices.iter().flatten().any(|item| item.id.as_deref() == Some(price)) }
-
     fn offer(self) -> Offer {
         let name = self.id.unwrap_or_default();
         let quoted = self.prices.into_iter().flatten().map(|price| price.price().ok_or_else(|| format!("The billing catalog holds an incomplete price for {name}")));
         let (prices, incomplete): (Vec<_>, Vec<_>) = quoted.partition_result();
         let unpriced = (prices.is_empty() && incomplete.is_empty()).then(|| format!("The billing catalog names no price for {name}"));
         let untaxed = (!prices.is_empty()).then(|| "Hostinger adds VAT to each amount when it is ordered".to_owned());
-        let stated = |field: &str| self.metadata.as_ref()?.get(field);
-        let count = |field: &str| stated(field).and_then(|value| value.as_u64().or_else(|| value.as_str()?.trim().parse().ok())).filter(|count| *count > 0);
+        let count = |field: &str| self.metadata.as_ref()?.get(field).and_then(|value| value.as_u64().or_else(|| value.as_str()?.trim().parse().ok())).filter(|count| *count > 0);
         Offer {
             provider: PROVIDER,
             name,
-            hardware: Hardware { architectures: stated("architecture").and_then(Value::as_str).map(architecture).into_iter().collect(), ..Hardware::sized(count("cpus"), count("memory")) },
+            hardware: Hardware::sized(count("cpus"), count("memory")),
             storage: count("disk_space").and_then(|mib| mib.checked_mul(MIB)).map(Storage::Included),
             locations: BTreeSet::new(),
             prices,
