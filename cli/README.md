@@ -67,7 +67,7 @@ zirbana apply --plan release.json
 |  [06]   | `daemon restart daemon:sync production`   | Restarts the installed daemon, and does not update it             |
 
 - `connect <address> production -- <command>` runs one command there. It gets no database login
-- After Ctrl+C such a command ends in its container too, and also when the reader of its output leaves, as in `| head`
+- After Ctrl+C such a command ends on the other side too, and also when the reader of its output leaves, as in `| head`
 - Databases and buckets at a provider are out of reach of `connect`
 
 ### [01.4]-[STATE]
