@@ -230,7 +230,15 @@ impl<'run> LocalEnvironment<'run> {
 
     async fn claimed<T>(&self, run: &Run, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         let (_holding, claim) = run.bounded(async || checkouts::claimed(self.host, &self.project, ClaimStore::checkout(&self.host.home, &self.project.name).renaming(self.document)).await).await?;
-        let worked = Box::pin(work(&claim)).await;
+        let worked = async {
+            let keeping = claim.update(|state| {
+                state.keep_key(&Snapshot::fresh_key());
+                Ok::<_, DeploymentError>(())
+            });
+            keeping.await?;
+            Box::pin(work(&claim)).await
+        };
+        let worked = worked.await;
         released(claim, worked).await
     }
 

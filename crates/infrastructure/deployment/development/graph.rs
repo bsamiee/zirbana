@@ -16,7 +16,6 @@ use zirbana_docker::{Docker, Label};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::resources::runs;
 use zirbana_provisioning::graph::{Action, Graph};
-use zirbana_state::records::Fingerprint;
 
 use super::{Lifetime, LocalEnvironment, guest};
 use crate::DeploymentError;
@@ -32,7 +31,7 @@ use crate::services::ServiceTarget;
 use crate::services::ports::{Operations, part};
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::services::postgres::{Reached, Review};
-use crate::state::Snapshot;
+use crate::state::{Snapshot, sealed};
 use crate::worker::exchanges;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -63,7 +62,7 @@ impl LocalEnvironment<'_> {
     // --- [CHANGES]
 
     pub(super) fn graph(&self, state: &Snapshot, is_docker_used: bool, Reading { effects, live, leaving, refusals }: &Reading) -> Result<Graph<Address, Value>, DeploymentError> {
-        let (name, resources, works, record) = (&literal!(Name, LOCAL), &self.resources, self.works()?, &state.services);
+        let (name, resources, works, record) = (&literal!(Name, LOCAL), &self.resources, self.works(state)?, &state.services);
         let instances = resources.instances.iter().filter(|_| is_docker_used).collect::<Vec<_>>();
         let engine = (!self.scopes().is_empty()).then(|| Wanted::step(here(None), Action::Check));
         let left = leaving.iter().map(|address| Wanted { part_of: Some(here(Some(Segment::Daemons))), ..Wanted::new(address.clone(), Goal::Withdrawn, Value::Null) });
@@ -87,14 +86,14 @@ impl LocalEnvironment<'_> {
         Graph::new(stated, []).map_err(|invalid| DeploymentError::Reported(invalid.to_string()))
     }
 
-    fn works(&self) -> Result<BTreeMap<Address, Value>, DeploymentError> {
-        let Self { document, resources, .. } = self;
+    fn works(&self, state: &Snapshot) -> Result<BTreeMap<Address, Value>, DeploymentError> {
+        let (Self { document, resources, .. }, key) = (self, state.key().unwrap_or_else(Snapshot::fresh_key));
         let runtimes = resources.instances.iter().map(|instance| {
             let settings = (instance.placed == ServiceEngine::Postgres).then_some(&document.local.postgres);
             Ok((instance.address().child(Segment::Runtime), json!({ "image": pinned(instance.placed.image()).reference, "settings": settings })))
         });
-        let environments = resources.containers.iter().map(|container| ((&container.id).into(), Fingerprint::of(&container.env)));
-        let environments = environments.chain(resources.daemons.iter().map(|daemon| ((&daemon.id).into(), Fingerprint::of(&daemon.env))));
+        let environments = resources.containers.iter().map(|container| ((&container.id).into(), sealed(&key, &container.env)));
+        let environments = environments.chain(resources.daemons.iter().map(|daemon| ((&daemon.id).into(), sealed(&key, &daemon.env))));
         runtimes.chain(environments.map(|(address, environment)| Ok((address, json!({ "environment": environment? }))))).collect()
     }
 

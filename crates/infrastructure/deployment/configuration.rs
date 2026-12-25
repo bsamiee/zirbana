@@ -43,32 +43,30 @@ pub(crate) async fn write_bounded<'app>(backend: &Name, apps: impl IntoIterator<
 
 pub(crate) async fn render<'app>(host: &Host, root: &Path, located: Vec<(&'app App, GeneratedFile)>, bound: NonZero<usize>) -> Result<Vec<(&'app App, PathBuf, String)>, DeploymentError> {
     let databases = located.iter().flat_map(|&(app, _)| {
-        app.resources.iter().filter_map(move |(key, request)| if let Request::Postgres(database) = request { Some((app, key, database, database.queries.as_ref()?)) } else { None })
+        app.resources.iter().filter_map(move |(key, request)| match request {
+            Request::Postgres(database) => Some((app, key, database, root.join(&*app.source.folder()?.join(database.queries.as_ref()?)))),
+            _ => None,
+        })
     });
-    let read = join_all(databases.map(async |(app, key, database, folder)| {
-        let source = app.source.folder().ok_or_else(|| Site::from(&app.id).keys(&["resources", key.as_ref(), "queries"]).refuse("needs an app with source files"))?;
-        let directory = root.join(&*source.join(folder));
+    let read = join_all(databases.map(async |(app, key, database, directory)| {
         let statements = statements(app, key, &directory).await?;
         let subject = Request::Postgres(database.clone()).address(&app.id, key);
         Ok::<_, DeploymentError>(((app.id.name(), key, directory), (subject, app.fixture(database), statements)))
-    }))
-    .await;
-    let (named, requests): (Vec<_>, Vec<_>) = collected(read)?.into_iter().unzip();
+    }));
+    let (named, requests): (Vec<_>, Vec<_>) = collected(read.await)?.into_iter().unzip();
     let described = Box::pin(describe(root, host, bound, requests)).await?;
-    let described = collected(iter::zip(named, described).map(|((app, resource, directory), described)| match described {
-        Ok(described) => Ok((app, resource, described)),
-        Err(source) => Err(DeploymentError::QueryFiles { app: app.clone(), resource: resource.clone(), directory, source: Box::new(source) }),
+    let queries = collected(iter::zip(named, described).map(|((app, resource, directory), described)| {
+        let described = described.map_err(|source| DeploymentError::QueryFiles { app: app.clone(), resource: resource.clone(), directory, source: Box::new(source) })?;
+        Ok(described.into_iter().map(move |(statement, description)| (app, Query { resource: resource.as_ref(), statement, description })))
     }))?;
-    let queries =
-        described.into_iter().flat_map(|(app, resource, described)| described.into_iter().map(move |(statement, description)| (app, Query { resource: resource.as_ref(), statement, description })));
-    let queries = queries.into_group_map();
-    let rendered = located.into_iter().map(|(app, file)| {
+    let queries = queries.into_iter().flatten().into_group_map();
+    collected(located.into_iter().map(|(app, file)| {
         let statements = queries.get(app.id.name()).map_or(&[][..], Vec::as_slice);
+        let text = file.target.render_with_queries(app, statements);
         let text =
-            file.target.render_with_queries(app, statements).map_err(|source| DeploymentError::foreign(FailureClass::Refused, source).during(format!("generate SQL for app `{}`", app.id.name())))?;
+            text.map_err(|source| DeploymentError::foreign(FailureClass::Refused, source).during(format!("generate SQL for app `{}`", app.id.name())))?;
         Ok((app, file.path, text))
-    });
-    collected(rendered)
+    }))
 }
 
 fn collected<T>(outcomes: impl IntoIterator<Item = Result<T, DeploymentError>>) -> Result<Vec<T>, DeploymentError> {
