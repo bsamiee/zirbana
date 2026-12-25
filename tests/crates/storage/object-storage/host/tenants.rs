@@ -9,9 +9,9 @@ use aws_sdk_s3::primitives::ByteStream;
 use aws_types::SdkConfig;
 use rstest::rstest;
 use uuid::Uuid;
+use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_docker_tests::{Store, store};
 use zirbana_faults::{Fault, Line};
-use zirbana_object_storage::AccessKey;
 use zirbana_object_storage::buckets::BucketSpec;
 use zirbana_object_storage::seaweedfs::{Grant, Server, Tenancy, TenantChange};
 

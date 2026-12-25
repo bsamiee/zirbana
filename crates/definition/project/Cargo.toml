@@ -40,7 +40,8 @@ sha2.workspace = true
 strum.workspace = true
 thiserror.workspace = true
 url = { workspace = true, features = ["serde"] }
-zirbana-service-manager.workspace = true
+zirbana-postgres.workspace = true
+zirbana-service-manager = { workspace = true, features = ["schema"] }
 
 [lints]
 workspace = true

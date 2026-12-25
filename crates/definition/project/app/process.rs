@@ -17,17 +17,18 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 use serde_untagged::UntaggedEnumVisitor;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
+use zirbana_service_manager::supervision::{Attempts, Check, Restart, Start, Stop};
 
 use crate::decoding::read;
 use crate::errors::{InvalidValue, led};
 use crate::literal;
 use crate::names::{Key, Name, pattern, text};
 use crate::quantities::{Duration, Size};
-use crate::schema::{Annotation, record, words};
+use crate::schema::{Annotation, record};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(super) static IMPLIED: LazyLock<(Name, Process)> = LazyLock::new(|| (literal!(Name, "web"), Process { .. }));
+pub(super) static IMPLIED: LazyLock<(Name, Process)> = LazyLock::new(|| (literal!(Name, "web"), Process::default()));
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -52,7 +53,7 @@ pub struct Process {
     #[schemars(description = "Time one run of a task may take before it is stopped and counts as failed. Omit for no limit. Continuous processes take none.")]
     pub timeout: Option<Duration> = None,
     #[schemars(description = "Readiness criteria and shutdown behavior.")]
-    pub keep: Lifecycle = Lifecycle { .. },
+    pub keep: Lifecycle,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, JsonSchema, derive_more::Display)]
@@ -119,7 +120,7 @@ pub struct Lifecycle<P = Option<NonZero<u16>>> {
     #[schemars(description = "Readiness probe. By default the health check of the image decides, then a connection to `port`. Without either, it is ready once it runs.")]
     pub ready: Option<Ready<P>> = None,
     #[schemars(description = "Shutdown signal and grace period.")]
-    pub stop: Stop = Stop { .. },
+    pub stop: Stop<Duration>,
 }
 
 impl Lifecycle {
@@ -276,6 +277,16 @@ pub enum Probe<P = Option<NonZero<u16>>> {
     Exec(#[schemars(with = "Vec<String>", length(min = 1))] NEVec<String>),
 }
 
+impl From<&Probe<NonZero<u16>>> for Check {
+    fn from(probe: &Probe<NonZero<u16>>) -> Self {
+        match probe {
+            Probe::Http(Http { port, path }) => Self::Http { port: *port, path: path.to_string() },
+            Probe::Tcp(port) => Self::Tcp(*port),
+            Probe::Exec(command) => Self::Command(command.clone()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema)]
 #[schemars(description = "HTTP probe path with an optional port prefix, such as `/health` or `:9100/metrics`.")]
 #[schemars(with = "String", rename = "HttpProbe")]
@@ -326,7 +337,7 @@ pub struct Supervision<S = Option<Start>, R = Option<Restart>, P = Option<NonZer
     #[schemars(description = "Readiness probe. A daemon is ready at startup by default.")]
     pub ready: Option<Ready<P>> = None,
     #[schemars(description = "Shutdown signal and grace period.")]
-    pub stop: Stop = Stop { .. },
+    pub stop: Stop<Duration>,
 }
 
 impl<P> fmt::Display for Supervision<Start, Restart, P>
@@ -338,65 +349,4 @@ where Ready<P>: fmt::Display
         let ready = ready.as_ref().map_or(Either::Left("ready when started"), Either::Right);
         write!(f, "start {start}, restart {restart}{}, {ready}{}, stop within {within}", led(" with at most ", limit), led(", stop with ", *signal))
     }
-}
-
-#[words]
-#[schemars(description = "When a daemon starts.")]
-pub enum Start {
-    #[schemars(description = "Start at system boot.")]
-    Boot,
-    #[schemars(description = "Start when the user signs in.")]
-    Login,
-    #[schemars(description = "Start on request.")]
-    Manual,
-}
-
-#[words]
-#[schemars(description = "Restart policy after a daemon exits.")]
-pub enum Restart {
-    #[schemars(description = "Leave it stopped after exit.")]
-    Never,
-    #[schemars(description = "Restart after a failed exit.")]
-    OnFailure,
-    #[schemars(description = "Restart after every exit.")]
-    Always,
-}
-
-#[record(Copy)]
-#[schemars(description = "Maximum start attempts. Accepts a positive count or `unlimited`.")]
-#[serde(expecting = "expected `unlimited`, or a count above zero")]
-pub enum Attempts {
-    #[schemars(description = "Retry without an attempt limit.")]
-    Unlimited,
-    #[serde(untagged)]
-    Count(NonZero<u32>),
-}
-
-#[record(Default, Copy)]
-#[schemars(description = "Shutdown signal and time before forced termination.")]
-pub struct Stop {
-    #[schemars(description = "Initial shutdown signal. Defaults to `TERM` or the container image's stop signal.")]
-    pub signal: Option<Signal> = None,
-    #[schemars(description = "Grace period before forced termination. Defaults to 10 seconds.")]
-    pub within: Duration = Self::within(),
-}
-
-impl Stop {
-    #[must_use]
-    pub const fn within() -> Duration { Duration::from_secs(const { NonZero::new(10).unwrap() }) }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema, derive_more::Display)]
-#[schemars(description = "Shutdown signal name without the `SIG` prefix.")]
-#[serde(rename_all = "UPPERCASE")]
-#[display(rename_all = "UPPERCASE")]
-pub enum Signal {
-    Hup,
-    Int,
-    Quit,
-    Kill,
-    Usr1,
-    Usr2,
-    Term,
-    Winch,
 }

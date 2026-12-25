@@ -10,7 +10,7 @@ use secrecy::SecretString;
 use sqlx::{AssertSqlSafe, ConnectOptions, PgPool};
 use zirbana_docker::DockerError;
 use zirbana_postgres::databases::{Acquisition, DatabaseRefusal, Effect, ServerPlan};
-use zirbana_postgres::roles::RoleNames;
+use zirbana_postgres::installation::RoleNames;
 use zirbana_postgres::schema::Declaration;
 use zirbana_postgres::schema::changes::{HazardKind, Lock, Work};
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, PostgresError, Server, ServerSpec};

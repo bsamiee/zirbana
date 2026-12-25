@@ -4,9 +4,10 @@ use std::error::Report;
 use itertools::Itertools;
 use shlex::Quoter;
 use zirbana::container::Container;
-use zirbana::daemon::{Daemon, Limits};
+use zirbana::daemon::Daemon;
 use zirbana_placement::resources::Run;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement};
+use zirbana_service_manager::supervision::Limits;
 
 use super::{Application, Archiving, ObservedContainer, Plan, Process, Scope, Service};
 use crate::continuity::Coverage;

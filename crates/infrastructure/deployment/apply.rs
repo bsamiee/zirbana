@@ -17,7 +17,7 @@ use serde_json::Value;
 use tokio::sync::OnceCell;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
-use zirbana::app::process::{Ready, Stop};
+use zirbana::app::process::Ready;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
@@ -26,6 +26,7 @@ use zirbana_placement::connection::HostedEndpoint;
 use zirbana_placement::services::{Hosting, ServicePlacement};
 use zirbana_provisioning::execution::{Event, Execution, Outputs, Run as Execute, Step};
 use zirbana_provisioning::graph::{Action, Graph};
+use zirbana_service_manager::supervision::Stop;
 use zirbana_provisioning::record::Record;
 use zirbana_state::records::Revision;
 use zirbana_state::{Scope, StateFailure};
@@ -196,7 +197,7 @@ pub(crate) async fn execute(
     stop.cancel();
     let hurrying = async {
         tokio::select! {
-            () = sleep(Duration::from(Stop::within())) => (),
+            () = sleep(<Stop>::GRACE) => (),
             () = run.signalled() => (),
         }
         abandoned.cancel();

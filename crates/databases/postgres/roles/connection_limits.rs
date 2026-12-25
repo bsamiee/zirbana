@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 
-use crate::connection::ADMINISTRATOR;
 use crate::databases::{DatabaseSpec, ServerSpec};
+use crate::installation::ADMINISTRATOR;
 use crate::pgbouncer::{PoolerLimits, UserLimits};
 use crate::server::LiveState;
 

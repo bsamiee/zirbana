@@ -1,3 +1,5 @@
+use core::num::NonZero;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
@@ -6,9 +8,40 @@ use serde::{Deserialize, Serialize};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
+pub const ADMINISTRATOR: &str = "postgres";
+
+pub const MAX_IDENTIFIER_LENGTH: usize = 63;
+
+pub const PORT: NonZero<u16> = NonZero::new(5432).unwrap();
+
+pub const LOCK_TIMEOUT: Duration = Duration::from_secs(3);
+
 pub const IDLE_IN_TRANSACTION: (&str, &str) = ("idle_in_transaction_session_timeout", "1min");
 
+pub(crate) const REVISION: &str = "configuration.revision";
+
+pub const KEPT_SETTINGS: [&str; 11] =
+    [REVISION, "config_file", "data_directory", "hba_file", "ident_file", "include", "include_dir", "include_if_exists", "listen_addresses", "port", "unix_socket_directories"];
+
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleNames {
+    pub writer: String,
+    pub reader: String,
+    pub owner: String,
+    pub additional: Vec<String>,
+}
+
+impl RoleNames {
+    #[must_use]
+    pub fn derived(database: &str) -> Self { Self { writer: database.to_owned(), reader: format!("{database}_read"), owner: format!("{database}_owner"), additional: Vec::new() } }
+
+    pub fn iter(&self) -> impl Iterator<Item = &str> { [&self.writer, &self.reader, &self.owner].into_iter().chain(&self.additional).map(String::as_str) }
+
+    #[must_use]
+    pub fn runtime(&self) -> [&str; 2] { [&self.writer, &self.reader] }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("PostgreSQL setting `{name}` {reason}")]

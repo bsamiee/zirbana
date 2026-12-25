@@ -6,13 +6,13 @@ use async_trait::async_trait;
 use itertools::Itertools;
 use secrecy::ExposeSecret;
 use tokio::process::Command;
-use zirbana::app::process::Stop;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Kind, LOCAL};
 use zirbana_placement::connection::{Access, Bindings};
 use zirbana_placement::resources::Resources;
+use zirbana_service_manager::supervision::Stop;
 use zirbana_telemetry::ServiceIdentity;
 use zirbana_terminal::process::{ExitStatus, Group};
 
@@ -60,7 +60,7 @@ impl requests::Command for Exec {
                     cancel = run.interrupted() => cancel,
                 }
             };
-            let captured = Box::pin(Group::capture(&mut command, self.stdin.as_deref().map(str::as_bytes), (stdout, stderr), Stop::within().into(), interrupted)).await;
+            let captured = Box::pin(Group::capture(&mut command, self.stdin.as_deref().map(str::as_bytes), (stdout, stderr), <Stop>::GRACE, interrupted)).await;
             let captured = captured.map_err(|source| DeploymentError::from(source).during("run the command"));
             session.finish(DeploymentError::cleaned(captured, lost.map_or(Ok(()), Err))).await
         }))

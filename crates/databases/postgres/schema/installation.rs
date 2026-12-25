@@ -9,8 +9,9 @@ use sqlx::{Connection, PgConnection, Postgres};
 
 use super::changes::{Catalog, HazardKind};
 use super::digest;
-use crate::connection::{LOCK_TIMEOUT, execute, execute_formatted, identifier, literal, milliseconds};
+use crate::connection::{execute, execute_formatted, identifier, literal, milliseconds};
 use crate::errors::PostgresError;
+use crate::installation::LOCK_TIMEOUT;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

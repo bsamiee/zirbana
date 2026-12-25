@@ -51,6 +51,7 @@ zirbana-leases.workspace = true
 zirbana-machine.workspace = true
 zirbana-mcp.workspace = true
 zirbana-registry.workspace = true
+zirbana-service-manager.workspace = true
 zirbana-telemetry = { workspace = true, features = ["export", "viewer"] }
 zirbana-terminal = { workspace = true, features = ["program"] }
 
@@ -108,7 +109,7 @@ zirbana-monitoring = { workspace = true, features = ["storage"] }
 zirbana-object-storage = { workspace = true, features = ["seaweedfs"] }
 zirbana-placement.workspace = true
 zirbana-placement-tests.workspace = true
-zirbana-postgres.workspace = true
+zirbana-postgres = { workspace = true, features = ["client"] }
 zirbana-project-tests.workspace = true
 zirbana-ssh-tests.workspace = true
 zirbana-provisioning.workspace = true
