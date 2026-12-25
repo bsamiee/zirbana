@@ -197,3 +197,5 @@ Certificates take no tag at DigitalOcean, so the name holds the owner and `MARKS
 - `look_once` runs work that looks once at each host and each issuer of credentials. One that never answered fails each later request with the same `Unreachable`
 - Hosts that answered are asked again after a failure. All APIs of Google Cloud count as one host
 - Tasks that the work of `look_once` spawns look for themselves
+
+Build an AWS or S3 client of your own on `aws_sdk::http_client`. These services can repeat your session token when they refuse a request, and this transport removes it before an error or the log shows it.
