@@ -106,6 +106,7 @@ impl Model {
         let Some(&(number, key)) = self.log.get(position).filter(|_| position - self.finished_through().min(position) < PARTITION) else { return false };
         let fed = Job { position: Some(position), ..Job::new(number, key, self.now) };
         match self.job(number) {
+            Some(former) if former.is_open() => {}
             Some(former) => *former = Job { id: former.id.clone(), enqueued: former.enqueued, ..fed },
             None => self.jobs.push(fed),
         }

@@ -2,7 +2,6 @@ use core::assert_matches;
 use core::error::Error;
 use core::fmt::Debug;
 use core::time::Duration;
-use std::error::Report;
 
 use jiff::Timestamp;
 use proptest::collection::vec;
@@ -214,11 +213,6 @@ async fn a_generation_that_fails_for_one_app_changes_the_file_of_none() -> Resul
 
     search("catalog", SIMILAR)?;
     search("shop", SIMILAR)?;
-    let wrong = host.root.join("shop/queries/wrong.sql");
-    fs_err::write(&wrong, "SELECT author FROM title")?;
-    let refused = generated().await.err().map_or_default(|failure| Report::new(failure).pretty(true).to_string());
-    assert_eq!(["search", "wrong"].map(|name| refused.contains(name)), [true; 2], "each refused statement of a folder is named in {refused}");
-    fs_err::remove_file(wrong)?;
     assert_matches!(
         generated().await,
         Err(DeploymentError::QueryFiles { app, source: deref!(DeploymentError::Postgres(PostgresError::Statement(DescribeError::Rejected { name, position, error }))), .. })

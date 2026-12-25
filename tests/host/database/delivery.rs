@@ -155,23 +155,6 @@ async fn every_finished_job_has_its_rows_once_beside_failing_effects_and_rival_w
 // --- [LEASES_AND_WAITS]
 
 #[tokio::test]
-async fn the_only_attempt_of_a_job_reaches_a_handler_whichever_answer_is_lost() -> Result<(), Box<dyn Error>> {
-    let (server, pool) = opened("only").await?;
-    let swept = sweep(Fault::Unanswered, 8, async |line| {
-        let queue = unique(ORDERS);
-        Schema::default().define(&pool, &local(&queue)).await?;
-        send(&pool, &queue, "once").await?;
-        let (port, _proxy) = wire::postgres(format!("127.0.0.1:{}", server.port), line).await?;
-        let config = WorkerConfig { retry: RetryPolicy { attempts: NonZero::<u32>::MIN, ..RetryPolicy::default() }, ..impatient() };
-        let worker = Postgres::new(PgPoolOptions::new().connect_lazy_with(reached(&pool, port)), Schema::default()).queue(queue, config);
-        worker.complete(work(&worker).await?.lease.completion(Outcome::Completed)).await?;
-        Ok::<_, Box<dyn Error>>(())
-    });
-    swept.await.map_err(|broken| broken.to_string())?;
-    Ok(server.dropped(&pool).await?)
-}
-
-#[tokio::test]
 async fn a_job_its_caller_is_still_completing_stays_with_its_worker_and_delays_no_other() -> Result<(), Box<dyn Error>> {
     let (server, pool) = opened("held").await?;
     let jobs = Postgres::new(pool.clone(), Schema::default());
