@@ -23,6 +23,7 @@ use zirbana::machine::Reach;
 use zirbana::names::Name;
 use zirbana::project::{Declaration, Document};
 use zirbana::reference::{Address, Id, Kind, LOCAL, Origin, Segment};
+use zirbana::route::Ingress;
 use zirbana_placement::placement::{Intent, Placement, placed};
 use zirbana_placement::resources::{Resources, resolved};
 use zirbana_placement::scheduling::Evidence;
@@ -158,6 +159,7 @@ pub(crate) struct Artifacts<'project> {
 
 pub(crate) struct Opening<'project> {
     pub planner: Planner<'project>,
+    pub ingress: Option<&'project Ingress>,
     pub state: Snapshot,
 }
 
@@ -249,7 +251,8 @@ async fn observe<'project>(
         let leaving = planner.operator.topology(named).obsolete(state);
         let undeclared = undeclared.into_iter().filter(|address| !leaving.contains(address));
         let awaited = inventory.awaited.iter().map(|name| (state.services.address(name), Stays::Awaited));
-        let departed = state.departed(named).map(|machine| (machine, Stays::Read));
+        let former = state.former(named).map(|machine| ((&machine.id).into(), Stays::Former));
+        let departed = state.departed(named).map(|machine| (machine, Stays::Read)).chain(former);
         inventory.undeclared = undeclared.map(|address| (address.clone(), Stays::of(state, &address))).chain(departed).chain(awaited).collect();
     }
     let basis = state.as_ref().and_then(|state| inventory.settle(&named.id, state.basis()));
@@ -267,7 +270,7 @@ async fn observe<'project>(
     let Some(state) = state.filter(|_| basis.is_some()) else { return nothing(plan, None) };
     if !plan.backup_unavailable() && plan.inventory().is_some_and(Inventory::excludes_operators) {
         review.saved().map_or(Ok(()), |saved| saved.compare(None, &state))?;
-        return nothing(plan, Some(Opening { planner, state }));
+        return nothing(plan, Some(Opening { planner, ingress: named.public_ingress(&candidates.routes), state }));
     }
     match assigned.zip(plan.inventory().filter(|reviewed| !reviewed.is_blocked())) {
         Some((placement, _)) => planner.propose(plan, artifacts, placement, machines, &state).await,

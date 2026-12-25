@@ -2,7 +2,7 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 
@@ -14,14 +14,15 @@ pub const MAX_IDENTIFIER_LENGTH: usize = 63;
 
 pub const PORT: NonZero<u16> = NonZero::new(5432).unwrap();
 
+pub const POOLER: &str = "pgbouncer";
+
+pub const POOLER_PORT: NonZero<u16> = NonZero::new(6432).unwrap();
+
 pub const LOCK_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub const IDLE_IN_TRANSACTION: (&str, &str) = ("idle_in_transaction_session_timeout", "1min");
 
 pub(crate) const REVISION: &str = "configuration.revision";
-
-pub const KEPT_SETTINGS: [&str; 11] =
-    [REVISION, "config_file", "data_directory", "hba_file", "ident_file", "include", "include_dir", "include_if_exists", "listen_addresses", "port", "unix_socket_directories"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -94,18 +95,15 @@ impl Installation {
         let requests = requests.into_iter().flat_map(|(database, extensions)| extensions.into_iter().map(move |extension| (extension, database)));
         let required =
             requests.into_grouping_map().collect::<BTreeSet<_>>().into_iter().sorted_unstable().filter_map(|(name, databases)| Some((name, Requirement::of(name)?, databases))).collect_vec();
-        let dedicated = required.iter().filter_map(|(name, requirement, databases)| match requirement {
-            Requirement::Worker(setting) => {
-                let database = databases.iter().exactly_one().map(|database| ((*setting).to_owned(), (*database).to_owned()));
-                Some(database.map_err(|several| InvalidSetting::new(setting, format!("names one database of a server, requested by {}", several.format(", ")))))
-            }
-            Requirement::Unavailable => Some(Err(unavailable(name))),
-            Requirement::Preload | Requirement::Spatial => None,
+        let dedicated = required.iter().filter_map(|(_, requirement, databases)| if let Requirement::Worker(setting) = requirement { Some((*setting, databases)) } else { None });
+        let (databases, conflicts): (BTreeMap<_, _>, Vec<_>) = dedicated.partition_map(|(setting, databases)| match databases.iter().exactly_one() {
+            Ok(database) => Either::Left((setting.to_owned(), (*database).to_owned())),
+            Err(several) => Either::Right(InvalidSetting::new(setting, format!("names one database of a server, requested by {}", several.format(", ")))),
         });
-        let (databases, conflicts): (BTreeMap<_, _>, Vec<_>) = dedicated.partition_result();
-        accepted(conflicts)?;
-        let loaded = required.iter().filter(|(_, requirement, _)| matches!(requirement, Requirement::Preload | Requirement::Worker(_)));
-        Ok(Self { spatial: required.iter().any(|(_, requirement, _)| *requirement == Requirement::Spatial), libraries: loaded.map(|(name, ..)| (*name).to_owned()).collect(), databases })
+        let (spatial, loaded): (Vec<_>, Vec<_>) = required.iter().partition(|(_, requirement, _)| *requirement == Requirement::Spatial);
+        let libraries = loaded.into_iter().map(|(name, ..)| (*name).to_owned()).collect();
+        accepted(conflicts.into_iter().chain(unavailable(&libraries)))?;
+        Ok(Self { spatial: !spatial.is_empty(), libraries, databases })
     }
 
     #[must_use]
@@ -121,13 +119,12 @@ impl Installation {
             let requested = self.databases.entry(key.clone()).or_insert_with(|| owner.clone());
             (requested != owner).then(|| InvalidSetting::new(key, format!("already belongs to retained database {owner}, but is requested for {requested}")))
         });
-        let missing = self.libraries.iter().filter(|name| Requirement::of(name) == Some(Requirement::Unavailable)).map(|name| unavailable(name));
-        accepted(conflicts.chain(missing))?;
+        accepted(conflicts.chain(unavailable(&self.libraries)))?;
         Ok(self)
     }
 
-    pub fn parameters(&self, settings: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, InvalidSettings> {
-        let settings = settings.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.clone())).collect::<BTreeMap<_, _>>();
+    pub fn parameters(&self, settings: &BTreeMap<String, impl ToString>) -> Result<BTreeMap<String, String>, InvalidSettings> {
+        let settings = settings.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.to_string())).collect::<BTreeMap<_, _>>();
         let setting = |name: &str| settings.get(name).map(|value| value.trim_ascii());
         let replicator = self.libraries.get("pgactive").map(String::as_str);
         let replication = replicator.map(|_| [("wal_level", "logical"), ("track_commit_timestamp", "on")]).into_iter().flatten();
@@ -138,8 +135,8 @@ impl Installation {
             let configured = settings.get(key).filter(|configured| *configured != database)?;
             Some(InvalidSetting::new(key, format!("names {configured}, but the extension belongs to {database}")))
         });
-        let is_other = |held: &str, wanted: &str| !(held.eq_ignore_ascii_case(wanted) || wanted == "on" && is_on(held));
-        let differing = replication.clone().filter(|&(name, wanted)| setting(name).is_some_and(|held| is_other(held, wanted)));
+        let is_set = |held: String, wanted: &str| held == wanted || wanted == "on" && !held.is_empty() && ["true", "yes", "1"].iter().any(|word| word.starts_with(&held));
+        let differing = replication.clone().filter(|&(name, wanted)| setting(name).is_some_and(|held| !is_set(held.to_ascii_lowercase(), wanted)));
         let differing = differing.map(|(name, wanted)| InvalidSetting::new(name, format!("must be `{wanted}` for pgactive")));
         let unquoted = "must list library names without quotes when an extension adds its own";
         let quoted = loaded.iter().filter(|(_, listed, _)| listed.contains('"')).map(|(name, ..)| InvalidSetting::new(name, unquoted));
@@ -156,10 +153,19 @@ impl Installation {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+#[must_use]
+pub fn is_reserved(setting: &str) -> bool {
+    matches!(
+        setting,
+        REVISION | "config_file" | "data_directory" | "hba_file" | "ident_file" | "include" | "include_dir" | "include_if_exists" | "listen_addresses" | "port" | "unix_socket_directories"
+    )
+}
+
 fn accepted(refused: impl IntoIterator<Item = InvalidSetting>) -> Result<(), InvalidSettings> {
     NEVec::try_from_vec(refused.into_iter().collect()).map_or(Ok(()), |refused| Err(InvalidSettings(refused)))
 }
 
-fn unavailable(library: &str) -> InvalidSetting { InvalidSetting::new("shared_preload_libraries", format!("requires the `{library}` library, which the bundled PostgreSQL images do not contain")) }
-
-fn is_on(value: &str) -> bool { ["true", "tru", "tr", "t", "yes", "ye", "y", "1"].iter().any(|word| value.eq_ignore_ascii_case(word)) }
+fn unavailable(libraries: &BTreeSet<String>) -> impl Iterator<Item = InvalidSetting> {
+    let missing = libraries.iter().filter(|library| Requirement::of(library) == Some(Requirement::Unavailable));
+    missing.map(|library| InvalidSetting::new("shared_preload_libraries", format!("requires the `{library}` library, which the bundled PostgreSQL images do not contain")))
+}

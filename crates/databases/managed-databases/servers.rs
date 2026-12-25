@@ -1,6 +1,4 @@
 use core::fmt;
-#[cfg(any(feature = "digitalocean", feature = "google"))]
-use core::net::IpAddr;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
 use std::collections::BTreeSet;
@@ -51,6 +49,9 @@ impl Server {
         let is_within = |actual: &str, line: &str| actual == line || actual.strip_prefix(line).is_some_and(|rest| rest.starts_with(['.', '_']));
         self.engine == Software::Known(engine) && version.is_none_or(|version| self.version.as_deref().is_some_and(|actual| is_within(actual, version)))
     }
+
+    #[must_use]
+    pub fn admits(&self, network: &IpNet) -> bool { self.sources.iter().flatten().any(|source| matches!(source, Source::Network(held) if held.contains(network))) }
 }
 
 impl Resource for Server {
@@ -86,22 +87,6 @@ pub enum State {
     Native(String),
 }
 
-#[cfg(any(feature = "aws", feature = "azure"))]
-struct States {
-    ready: &'static [&'static str],
-    ended: &'static [&'static str],
-    deleting: &'static [&'static str],
-}
-
-#[cfg(any(feature = "aws", feature = "azure"))]
-impl States {
-    fn read(&self, status: Option<&str>) -> (Option<State>, bool, Option<String>) {
-        let is_among = |states: &[&str]| status.is_some_and(|status| states.contains(&status));
-        let state = status.map(|native| if is_among(self.deleting) { State::Deleting } else { State::Native(native.to_owned()) });
-        (state, is_among(self.ready), status.filter(|_| is_among(self.ended)).map(|native| format!("the server is {native}")))
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, derive_more::From)]
 #[serde(untagged)]
 pub enum Software {
@@ -130,7 +115,18 @@ impl Capacity {
     pub fn holds(&self, wanted: &Self) -> bool { self.size.eq_ignore_ascii_case(&wanted.size) && (wanted.nodes.is_none() || self.nodes == wanted.nodes) && self.storage_bytes >= wanted.storage_bytes }
 
     #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-    fn growth(&self, found: &Observation<Server>) -> Option<NonZero<u64>> { self.storage_bytes.filter(|bytes| Some(*bytes) > found.observed.capacity.as_ref().and_then(|held| held.storage_bytes)) }
+    fn growth(&self, held: Option<&Self>) -> Option<NonZero<u64>> { self.storage_bytes.filter(|bytes| Some(*bytes) > held.and_then(|held| held.storage_bytes)) }
+
+    #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+    fn difference<Count>(&self, held: Option<&Self>, provider: Provider) -> Result<(Option<bool>, Option<Count>), ProviderError>
+    where Count: TryFrom<u64, Error: Into<Box<dyn core::error::Error + Send + Sync>>> {
+        let has_standby = match self.nodes.filter(|nodes| held.and_then(|held| held.nodes) != Some(*nodes)).map(NonZero::get) {
+            None => Ok(None),
+            Some(nodes @ 1..=2) => Ok(Some(nodes == 2)),
+            Some(_) => Err(provider.refuse(self, Refusal::Unsupported("the provider keeps one standby at most"))),
+        }?;
+        Ok((has_standby, self.growth(held).map(|bytes| provider.gibibytes(bytes)).transpose()?))
+    }
 
     #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
     fn observed(size: String, has_standby: bool, gibibytes: Option<impl TryInto<u64>>) -> Self {
@@ -187,7 +183,7 @@ impl Source {
     pub fn is_everyone(&self) -> bool { matches!(self, Self::Network(network) if network.prefix_len() == 0) }
 
     #[cfg(any(feature = "digitalocean", feature = "google"))]
-    fn network(text: String) -> Self { text.parse::<IpNet>().or_else(|_| text.parse::<IpAddr>().map(IpNet::from)).map_or(Self::Other(text), Self::Network) }
+    fn network(text: String) -> Self { text.parse::<IpNet>().or_else(|_| text.parse::<core::net::IpAddr>().map(IpNet::from)).map_or(Self::Other(text), Self::Network) }
 }
 
 // --- [REQUESTS]
@@ -205,8 +201,26 @@ pub struct Request<'input> {
 #[derive(Debug, Clone, Copy)]
 pub enum Origin<'input> {
     Empty { version: Option<&'input str>, administrator: Option<&'input Login> },
-    Backup { server: &'input str, backup: &'input str },
-    Time { server: &'input str, at: Timestamp },
+    Restored { server: &'input str, point: &'input Point },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[serde(rename_all = "camelCase")]
+pub enum Point {
+    #[display("backup {_0}")]
+    Backup(String),
+    #[display("{_0}")]
+    Time(Timestamp),
+}
+
+impl Point {
+    #[cfg(any(feature = "azure", feature = "digitalocean"))]
+    fn timestamp(&self) -> String {
+        match self {
+            Self::Backup(at) => at.clone(),
+            Self::Time(at) => at.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,7 +250,15 @@ pub enum Change<'input> {
 
 #[async_trait]
 pub trait Access: Supplier<Server> {
-    async fn connection(&self, server: &Observation<Server>, private: bool) -> Result<Connection, ProviderError>;
+    async fn connection(&self, server: &Observation<Server>, private: bool) -> Result<Connection, ProviderError> {
+        let Server { endpoints, role, engine, .. } = &server.observed;
+        let selected = endpoints.iter().find(|endpoint| endpoint.role == *role && endpoint.private.is_none_or(|held| held == private)).cloned();
+        let endpoint = selected.ok_or_else(|| self.provider().refuse(&server.identity.id, Refusal::State("it has no endpoint on the selected network")))?;
+        let database = (*engine == Software::Known(Engine::Postgres)).then(|| "postgres".to_owned());
+        self.sign_in(server, Connection { endpoint, database, .. }).await
+    }
+
+    async fn sign_in(&self, _: &Observation<Server>, connection: Connection) -> Result<Connection, ProviderError> { Ok(connection) }
 
     async fn backups(&self, server: &str) -> Result<Vec<Backup>, ProviderError>;
 }
@@ -244,9 +266,9 @@ pub trait Access: Supplier<Server> {
 #[derive(Debug)]
 pub struct Connection {
     pub endpoint: Endpoint,
-    pub login: Option<Login>,
-    pub database: Option<String>,
-    pub authority: Option<String>,
+    pub login: Option<Login> = None,
+    pub database: Option<String> = None,
+    pub authority: Option<String> = None,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -265,26 +287,8 @@ fn check_engine(request: &Request<'_>, provider: Provider) -> Result<(), Provide
     (request.engine == Engine::Postgres).ok_or_else(|| provider.refuse(request.engine, Refusal::Unsupported("the provider runs PostgreSQL alone")))
 }
 
-#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-fn has_standby(capacity: &Capacity, provider: Provider) -> Result<Option<bool>, ProviderError> {
-    match capacity.nodes.map(NonZero::get) {
-        None => Ok(None),
-        Some(nodes @ 1..=2) => Ok(Some(nodes == 2)),
-        Some(_) => Err(provider.refuse(capacity, Refusal::Unsupported("the provider keeps one standby at most"))),
-    }
-}
-
-#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-fn reachable(server: &Observation<Server>, provider: Provider, private: bool) -> Result<Endpoint, ProviderError> {
-    let found = server.observed.endpoints.iter().find(|endpoint| endpoint.private.is_none_or(|held| held == private)).cloned();
-    found.ok_or_else(|| provider.refuse(&server.identity.id, Refusal::State("it has no endpoint on the selected network")))
-}
-
-#[cfg(feature = "google")]
-fn networks<'input>(sources: &'input BTreeSet<Source>, provider: Provider) -> Result<Vec<&'input IpNet>, ProviderError> {
-    let of = |source: &'input Source| match source {
-        Source::Network(network) => Ok(network),
-        source => Err(provider.refuse(source, Refusal::Unsupported("the provider admits networks alone"))),
-    };
-    sources.iter().map(of).collect()
+#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+fn admitted<Rule, Rules>(sources: &BTreeSet<Source>, provider: Provider, admits: &'static str, rule: impl Fn(&Source) -> Option<Rule>) -> Result<Rules, ProviderError>
+where Rules: FromIterator<Rule> {
+    sources.iter().map(|source| rule(source).ok_or_else(|| provider.refuse(source, Refusal::Unsupported(admits)))).collect()
 }

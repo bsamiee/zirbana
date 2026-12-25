@@ -68,6 +68,9 @@ impl Image {
     pub fn label(&self, key: &str) -> Option<&str> { self.config.as_ref()?.labels.as_ref()?.get(key).map(String::as_str) }
 
     #[must_use]
+    pub fn portable(&self) -> String { self.digests.first().cloned().unwrap_or_else(|| self.id.to_string()) }
+
+    #[must_use]
     pub fn reference(&self) -> PinnedImage { PinnedImage { reference: self.id.to_string(), digest: self.id.clone(), credential: None } }
 }
 
@@ -85,6 +88,11 @@ impl Docker {
             answer => found(answer)?,
         };
         held.map(|held| Image::read(name, platform, held)).transpose()
+    }
+
+    pub async fn image_of(&self, container: &str) -> Result<Image, DockerError> {
+        let id = self.container(container).await?.and_then(|held| held.image).ok_or_else(|| DockerError::missing(format!("image of container {container}")))?;
+        self.image(&id, None).await?.ok_or_else(|| DockerError::missing(format!("image {id}")))
     }
 }
 
@@ -189,7 +197,7 @@ impl Docker {
     async fn pull_layout(&self, client: &zirbana_ssh::Client, layout: &Layout, platform: &Platform) -> Result<String, DockerError> {
         let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let listener = TcpListener::bind(loopback).await?;
-        let forward = client.forward_remote(loopback, Some(listener.local_addr()?.into())).await.map_err(ConnectionError::from)?;
+        let forward = client.forward_remote(loopback.into(), Some(listener.local_addr()?.into())).await.map_err(ConnectionError::from)?;
         let served = format!("{}/{}@{}", forward.address(), layout.digest().digest(), layout.digest());
         tokio::select! {
             Err(stopped) = layout.serve(listener) => Err(stopped.into()),

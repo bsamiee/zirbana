@@ -52,7 +52,7 @@ In a named environment, a path that the image declares as `VOLUME` is kept in a 
 |  [05]   | Nothing, with a `port`     | Port accepts a connection                 |
 |  [06]   | Nothing, without a `port`  | Program started                           |
 
-State `ready` for each process that has to load something before it can answer. With a `port` alone, a copy gets requests as soon as that port accepts a connection. A worker without a port counts as ready once it runs, also when it ends right after. To ask on another port, write it before the path, as in `:9100/health`. Requests and connections reach the container through its network address, which a program that listens on `127.0.0.1` alone does not answer.
+State `ready` for each process that has to load something before it can answer. With a `port` alone, a copy gets requests as soon as that port accepts a connection. A worker without a port counts as ready once it runs, also when it ends right after. To ask on another port, write it before the path, as in `:9100/health`. Requests and connections reach the container through its network address, which a program that listens on `127.0.0.1` alone does not answer. A copy that starts beside its predecessor can get another address once it is ready, and its program runs on, so let it listen on every address and never on the one it read at its start.
 
 Copies have 60 seconds to become ready, or what `ready` states as `within`. When a copy starts beside its predecessor, its first exit ends the attempt. Where no older copy runs beside it, Docker restarts the program until the time is over.
 
@@ -145,7 +145,14 @@ When a machine restarts, Docker starts everything at once. No task runs, no chec
 
 Routes lead to the address each copy had when it was released. When a container starts again, Docker can give it another address, or another port if the proxy is on a different machine. If a route fails after a crash or a reboot, run `apply`, which reads the addresses again. `plan` does not show the difference.
 
-Declared containers are replaced like processes, but their old version is removed. Everything declared runs from the end of `apply` or the start of `up`, until its declaration goes or its `lifetime` ends. What the image keeps under `VOLUME` stays through new versions and a rename through `aliases`. The state records each volume under the container that owns it, and the record follows the rename. When the container leaves the definition, its volumes stay on the machine, and each `plan` names them with their owner. They return to that container when you declare it again, and to no other: a container under a name that a renamed one had before starts with empty volumes. `plan` refuses to move a container that keeps volumes to another machine, as its files stay behind. To start empty there, declare it under another name. The record of a volume goes once the volume is gone from its machine. With a `lifetime`, the volumes go with the container, and a rename keeps the time that is left.
+Declared containers are replaced like processes, but their old version is removed. Everything declared runs from the end of `apply` or the start of `up`, until its declaration goes or its `lifetime` ends.
+
+What the image of a declared container keeps under `VOLUME` belongs to that container:
+- New versions find the files again, and so does the container after a rename through `aliases`
+- Without its declaration, the volumes stay on the machine, and each `plan` names them with their owner. Declare it again to get them back
+- Containers under a name that a renamed one had before start with empty volumes
+- `plan` refuses to move a container with volumes to another machine, as its files stay behind. To start empty there, declare it under another name
+- With a `lifetime`, the volumes go with the container, and a rename keeps the time that is left
 
 ## [07]-[NOT_BUILT]
 

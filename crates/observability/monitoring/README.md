@@ -102,11 +102,11 @@ use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 use zirbana_monitoring::MonitoringStore;
-use zirbana_monitoring::storage::{Definition, StoreError};
+use zirbana_monitoring::storage::StoreError;
 
-pub async fn forget_location(store: &MonitoringStore, stated: &Definition<'_>, location: &str) -> Result<u64, StoreError> {
+pub async fn forget_location(store: &MonitoringStore, definition: &str, location: &str) -> Result<u64, StoreError> {
     let subject = BTreeMap::from([("location".to_owned(), location.to_owned())]);
-    store.end_subject(stated, &subject, Timestamp::now()).await
+    store.end_subject(definition, &subject, Timestamp::now()).await
 }
 ```
 
@@ -132,7 +132,7 @@ pub async fn judge_queue(file: &Path) -> Result<(), Box<dyn Error>> {
     let measured = TelemetryStore::new(file).series(&query, now).await?;
     let stated = Definition { name: "queue", rules: &[&rule.name], destinations: &["oncall"] };
     let store = MonitoringStore::new(file);
-    let alerts = store.evaluate_series(&stated, &rule, &measured.records, |sample| sample.value, now).await?;
+    let alerts = store.evaluate_series(stated.name, &rule, &measured.records, |sample| sample.value, now).await?;
     store.record_alerts(&stated, alerts, now).await?;
     Ok(())
 }

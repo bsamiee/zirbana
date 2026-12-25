@@ -1,4 +1,4 @@
-use core::net::Ipv4Addr;
+use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,12 +34,11 @@ use crate::application::{application, launching};
 use crate::changes::{self, within};
 use crate::containers::{self, ContainerHost, Routed};
 use crate::errors::both;
-use crate::hosted::{Shared, release_pools, share, unclaimed};
-use crate::ingress::{Exposure, Gateway, retained_backends};
+use crate::hosted::{Shared, share, unclaimed};
+use crate::ingress::{self, Exposure, retained_backends};
 use crate::inventory::ssh::GpuWorkloads;
 use crate::inventory::{Provision, Reached, demand, ssh};
 use crate::machines::bootstrap::{Destination, destination, install_remote};
-use crate::machines::connections::enrolled;
 use crate::machines::daemons::{located, manager, service, service_prefix, supervise};
 use crate::machines::{Target, allow_registries, registries, servers};
 use crate::network::connectivity::{Connectivity, Paths};
@@ -131,8 +130,8 @@ impl<'run> Deploying<'run> {
         let known = self.hosts.iter().filter(|(name, host)| host.runtime.initialized() || self.is_known(name)).filter_map(|(&name, host)| Some((name, host.facts()?))).collect::<BTreeMap<_, _>>();
         let (evidence, _) = demand::evidence(known.iter().map(|(&name, &facts)| (name, facts)), &self.inventory.peers);
         let (routes, _) = self.placement.admit(self.operator.document, self.named, &evidence);
-        let interfaces = known.into_iter().map(|(name, facts)| (name, &facts.connectivity.0)).collect();
-        read(&Paths { environment: self.named, placement: &self.placement, routes: &routes, interfaces })
+        let addresses = known.into_iter().filter_map(|(name, facts)| Some((name, facts.addresses()?))).collect();
+        read(&Paths { environment: self.named, placement: &self.placement, routes: &routes, addresses })
     }
 
     pub(super) async fn exposure(&self, host: &Host<'_>) -> Result<Exposure, DeploymentError> {
@@ -154,7 +153,7 @@ impl<'run> Deploying<'run> {
         let (host, project) = (self.host(name)?, &self.operator.project);
         let id = &host.machine.id;
         let connection = self.login(host, step).await?.clone();
-        let trusted = enrolled(host.machine, self.state, &connection)?;
+        let trusted = self.connections.enrolled(host.machine, self.state, &connection).await?;
         let connection = servers::initialized(host.machine, connection, self.state, within(&changes::machine(name, Some(Segment::Runtime)))).await?;
         if self.state.hosts.get(name) != Some(&trusted) {
             servers::record_host(self.claim, name, trusted).await?;
@@ -175,7 +174,7 @@ impl<'run> Deploying<'run> {
         allow_registries(&connection, &declared).await?;
         let docker = self.claim.fenced(docker);
         for (address, publication) in self.unfinished()?.into_iter().filter(|(_, publication)| publication.gateway == *id) {
-            match Gateway::new(&docker, project, id).restore(&publication).await {
+            match ingress::restore(&docker, project, &publication.change).await {
                 Ok(()) => self.claim.record(&address, |held| held.reject(format!("release {} replaced it", self.release.revision))).await?,
                 Err(error) => tracing::error!(%address, %error, "the routes of an unfinished release remain"),
             }
@@ -278,15 +277,15 @@ impl<'run> Deploying<'run> {
             let address = services.address(instance);
             self.claim.writes(&address) && owners.is_none_or(|owners| owners.contains(&address)) && refused.iter().all(|(owner, _)| *owner != address)
         };
-        let reserve = async |port: Option<NonZero<u16>>| match connection.forward_remote((Ipv4Addr::LOCALHOST, port.map_or(0, NonZero::get)).into(), None).await {
+        let reserve = async |port: Option<NonZero<u16>>| match connection.forward_remote(SocketAddr::from((Ipv4Addr::LOCALHOST, port.map_or(0, NonZero::get))).into(), None).await {
             Err(SshError::Forward { .. }) if port.is_some() => Ok(None),
-            reserved => reserved.map(|reserved| Some((reserved.port(), reserved))),
+            reserved => reserved.map(|reserved| Some((reserved.address().port()?, reserved))),
         };
         let wanted = services.ports().filter(|(part, _)| is_drawn(part));
         let (record, _, reserved) = assign_ports(record, wanted, &published(&observed.containers), taken, reserve).await?;
         let closed = join_all(reserved.into_iter().map(Forward::close)).await;
         DeploymentError::all(closed.into_iter().filter_map(Result::err).map(DeploymentError::from))?;
-        let (declared, private) = (host.target.containers.as_slice(), connectivity.publications(id));
+        let (declared, private) = (host.target.containers.as_slice(), connectivity.publications.get(id));
         let keeping = self.claim.update(|next| {
             next.kept = containers::volumes(project, id.name(), declared, &observed, &next.kept, |owner| self.claim.writes(owner));
             next.volumes.extend(services.volumes().filter(|volume| is_drawn(volume)).map(|volume| (volume.clone(), id.name().clone())));
@@ -295,7 +294,7 @@ impl<'run> Deploying<'run> {
         });
         keeping.await?;
         let serving = retained_backends(&state)?.remove(id.name()).unwrap_or_default();
-        let routed = Routed { origin: self.paths(|paths| crate::ingress::origin(paths, id))?, containers: &self.routed_containers, serving: &serving };
+        let routed = Routed { origin: self.paths(|paths| ingress::origin(paths, id))?, containers: &self.routed_containers, serving: &serving };
         let storage = self.claim.state().kept.iter().filter(|(_, held)| held.machine == *id.name()).map(|(owner, held)| (owner.clone(), held.paths.clone())).collect();
         let machine = ContainerHost { files: self.host, docker, daemon, declared, ingress: Some(routed), private, kept: storage, lifetime: ServiceLifetime::Durable };
         let image = |image: &_| self.deployment.artifacts.images.get(image).cloned().ok_or_else(|| DockerError::Missing { subject: image.whole() }.into());
@@ -338,8 +337,7 @@ impl<'run> Deploying<'run> {
             (Hosting::Provider(_), Some(change)) if change.held.is_some() => {
                 let Shared { reconciled: Reconciled { failures, .. }, .. } =
                     Box::pin(share((change, None), instance, &self.operator, self.claim, &|owner| self.includes(owner), true, self.bound)).await?;
-                let released = release_pools(change, &unclaimed, &self.operator.accounts).await;
-                both(DeploymentError::all(failures), released).map(drop)
+                DeploymentError::all(failures)
             }
             (Hosting::Provider(_) | Hosting::Unserved(_), _) => Ok(()),
         }

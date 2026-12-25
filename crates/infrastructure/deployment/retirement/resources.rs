@@ -56,7 +56,7 @@ pub(crate) fn undeclared(state: &Snapshot, named: &Environment, declares: impl F
 }
 
 impl Inputs<'_> {
-    pub(super) const fn topology(&self) -> Topology<'_> { Topology { backend: &self.operator.document.backend, environment: &self.recorded, accounts: &self.accounts } }
+    pub(super) const fn topology(&self) -> Topology<'_> { Topology { backend: &self.operator.document.backend, environment: &self.recorded, accounts: &self.accounts, .. } }
 
     pub(super) async fn objects(
         &self,
@@ -147,7 +147,13 @@ impl Inputs<'_> {
         let asking = (server.is_none() && (is_named || !is_data)).then(|| Box::pin(self.unnamed(state, target, data, bound)));
         let looking = async {
             match &server {
-                Some(server) => Ok(Ok(server.describe(target, data, machines)?)),
+                Some(server) => match server.unread(machines) {
+                    None => Ok(Ok(server.describe(target, data, machines)?)),
+                    Some(name) => {
+                        let machine = crate::changes::machine(name, None);
+                        Ok(Err(Reason::Unnamed(format!("{machine} left the definition and was not read. Run `destroy` once it answers, or forget both with `--delete {target} --delete {machine}`"))))
+                    }
+                },
                 None => Box::pin(self.look(state, target)).await.map(|found| found.map(Effect::Object)),
             }
         };
@@ -172,7 +178,7 @@ impl Inputs<'_> {
         let held = state.removable(target)?;
         match target.segments() {
             [Segment::Disk(_) | Segment::Snapshot(_) | Segment::Address(_) | Segment::Image(_)] => self.asset(state, target, held).await,
-            [Segment::Instance(_), Segment::Runtime] => Ok(Ok(crate::hosted::find(&self.accounts, state, target, held).await?.map(|found| found.identity.id))),
+            [Segment::Instance(_), Segment::Runtime] => Ok(Ok(crate::hosted::Opened::of(&self.accounts, state, target, held).await?.map(|opened| opened.server.identity.id))),
             [Segment::Zone(_)] => Ok(Ok(dns::held(&self.accounts, state, target).await?.map(|(zone, _)| zone.zone().observed.to_string()))),
             [Segment::Zone(_), Segment::Tunnel] => Ok(Ok(edge::find(&self.recorded, &self.accounts, target, held).await?)),
             _ => Ok(Ok(self.topology().find(state, target).await?)),
@@ -206,8 +212,7 @@ impl Inputs<'_> {
                 let known = shares.filter(|(_, owner)| data.contains(&owner.to_string())).map(|(name, _)| name.as_str()).collect();
                 crate::hosted::others(target, &known, &self.accounts, state, bound).await?
             }
-            [Segment::Network(name)] => self.topology().others(state, target, name, &self.named.retire_machines).await?,
-            [Segment::Network(name), Segment::Subnet(_)] => self.topology().occupants(state, target, name, &self.named.retire_machines).await?,
+            [Segment::Network(_), ..] => self.topology().others(state, target, &self.named.retire_machines).await?,
             [Segment::Zone(_)] => dns::others(&self.accounts, state, target).await?,
             _ => BTreeSet::new(),
         };

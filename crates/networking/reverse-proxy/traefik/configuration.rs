@@ -2,19 +2,11 @@ use core::net::SocketAddr;
 use std::collections::{BTreeMap, BTreeSet};
 
 use hex::FromHex;
-use serde::de::Error;
 use serde::{Deserialize, Serialize};
 use url::{Position, Url};
 
-use crate::routes::RouteError;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const BRACES: &str = "{{";
-
-const TEMPLATED_BRACES: &str = r#"{{"{{"}}"#;
-
-const RESERVED: &[u8] = b":/?#[]@!$&'()*+,;=%";
+use super::RouteError;
+use super::proxy::decode;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -67,29 +59,22 @@ pub struct Tls {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Middleware {
-    pub headers: Headers,
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[non_exhaustive]
+pub enum Middleware {
+    Headers { custom_request_headers: BTreeMap<String, String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Headers {
-    pub custom_request_headers: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Service {
-    pub load_balancer: LoadBalancer,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LoadBalancer {
-    #[serde(default)]
-    pub servers: Vec<Server>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub servers_transport: Option<String>,
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase")]
+#[non_exhaustive]
+pub enum Service {
+    LoadBalancer {
+        #[serde(default)]
+        servers: Vec<Server>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        servers_transport: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,14 +103,11 @@ pub struct ForwardingTimeouts {
 // --- [ENCODING]
 
 impl Routes {
-    pub fn read(file: &[u8]) -> Result<Self, RouteError> {
-        let document = str::from_utf8(file).map_err(toml::de::Error::custom)?.replace(TEMPLATED_BRACES, BRACES);
-        Ok(toml::from_str::<Document<Self>>(&document)?.http.unwrap_or_default())
-    }
+    pub fn read(file: &[u8]) -> Result<Self, RouteError> { Ok(decode::<Document<Self>>(file)?.http.unwrap_or_default()) }
 
     pub fn render(&self) -> Result<Vec<u8>, RouteError> {
-        let document = toml::to_string(&Document { http: Some(self).filter(|routes| **routes != Self::default()) })?;
-        Ok(document.replace(BRACES, TEMPLATED_BRACES).into_bytes())
+        let document = Document { http: Some(self).filter(|routes| **routes != Self::default()) };
+        Ok(serde_json::to_string(&document)?.replace("{{", r"{\u007b").into_bytes())
     }
 }
 
@@ -147,7 +129,7 @@ pub(super) fn routing_path(path: &str) -> Vec<u8> {
     let (first, escaped) = path.split_once('%').map_or((path, None), |(first, escaped)| (first, Some(escaped)));
     let decoded =
         escaped.into_iter().flat_map(|escaped| escaped.split('%')).flat_map(|part| match part.split_at_checked(2).and_then(|(digits, rest)| Some((<[u8; 1]>::from_hex(digits).ok()?, rest))) {
-            Some(([byte], rest)) if RESERVED.contains(&byte) => format!("%{byte:02X}{rest}").into_bytes(),
+            Some(([byte], rest)) if b":/?#[]@!$&'()*+,;=%".contains(&byte) => format!("%{byte:02X}{rest}").into_bytes(),
             Some((byte, rest)) => [byte.as_slice(), rest.as_bytes()].concat(),
             None => format!("%25{part}").into_bytes(),
         });
@@ -165,8 +147,11 @@ pub fn segment_rule(path: &str) -> String {
 
 // --- [UPSTREAMS]
 
-impl LoadBalancer {
-    pub fn upstreams(&self) -> impl Iterator<Item = SocketAddr> + '_ { self.servers.iter().filter_map(|server| server.endpoint().map(|(_, socket)| socket)) }
+impl Service {
+    pub fn upstreams(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        let Self::LoadBalancer { servers, .. } = self;
+        servers.iter().filter_map(|server| server.endpoint().map(|(_, socket)| socket))
+    }
 }
 
 impl Server {

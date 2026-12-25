@@ -16,7 +16,7 @@ tokio = { version = "1", features = ["macros", "process", "rt", "time"] }
 zirbana-reverse-proxy = "0.0.0"
 ```
 
-The package needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml). This program moves `orders.example.com` to the address you pass it. Traefik runs in a container `traefik` and reads its routes from the folder `/srv/traefik` of the host.
+Build with the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml). This program moves `orders.example.com` to the address you pass it. Traefik runs in a container `traefik` and reads its routes from the folder `/srv/traefik` of the host.
 
 ```rust
 use core::error::Error;
@@ -31,7 +31,7 @@ use nonempty_collections::NEBTreeSet;
 use tokio::process::Command;
 use zirbana_reverse_proxy::traefik::proxy::Switch;
 use zirbana_reverse_proxy::traefik::{Administration, Host, Proxy, Routes};
-use zirbana_reverse_proxy::{Listener, Route, RouteError};
+use zirbana_reverse_proxy::{Route, RouteError};
 
 const CHANGE: &str = "orders.json";
 
@@ -90,8 +90,8 @@ impl Host for Container {
 
 pub async fn release(proxy: &Proxy<Container>, backend: SocketAddr) -> Result<BTreeSet<SocketAddr>, Box<dyn Error>> {
     let backends = NEBTreeSet::new(backend);
-    let listener = Listener::Https { entry_point: "websecure" };
-    let routes = Routes::new([Route { host: "orders.example.com", path: None, listener, backends: &backends, response_timeout: None }])?;
+    let route = Route { host: "orders.example.com", path: None, entry_point: "websecure", terminates_tls: true, backends: &backends, response_timeout: None };
+    let routes = Routes::new([route])?;
 
     let unfinished = fs::read(CHANGE).ok().map(|held| serde_json::from_slice::<Switch>(&held)).transpose()?;
     let change = proxy.prepare("orders", &routes, &proxy.loaded().await?, unfinished.as_ref()).await?;
@@ -114,13 +114,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 Wait until the new backend answers before you call `release`, and make sure that Traefik can reach it. Otherwise visitors get 502.
 
-`hand_over` writes `orders.toml`, waits up to 30 seconds until Traefik runs it, and then up to 5 minutes until the old backends hold no connection.
+`hand_over` writes `orders.yml`, waits up to 30 seconds until Traefik runs it, and then up to 5 minutes until the old backends hold no connection.
 
 ## [02]-[OLD_BACKENDS]
 
 New requests go to the new backends as soon as Traefik loads the file. Open requests, downloads and WebSockets stay at their old backend for as long as it runs, and stopping it cuts them.
 
-A drain that runs out of time is no error. Read the returned `Drain` before you stop anything:
+Drains that run out of time are no error. Read the returned `Drain` before you stop anything:
 - `connected` names old backends with open connections. A WebSocket can last for hours, so decide how long you wait
 - `routed` names backends that another file still sends requests to. Leave them running
 
@@ -138,7 +138,7 @@ When a hostname changes its entry point, visitors can already use the new one be
 |  [02]   | `Unrestored` | Unknown                               | Stop no backend, repair what `restoring` names, then call `restore` |
 |  [03]   | `Unobserved` | New backends, old connections unknown | Run it again, or keep the old ones                                  |
 
-One invalid file in the folder keeps Traefik from loading any change, in other files too. If you call `switch` and `drain` yourself, call `restore` after a failed `switch`, as its file stays.
+One invalid file in the folder keeps Traefik from loading any change, in other files too. If you call `install` and `drain` yourself, call `restore` after a failed `install`, as its file stays.
 
 ## [04]-[ROUTES]
 

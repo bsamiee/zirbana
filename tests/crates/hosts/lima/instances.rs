@@ -56,8 +56,8 @@ fn a_machine_made_from_a_configuration_needs_no_change_until_its_disk_or_lima_is
     let made = async {
         let home = TempDir::with_prefix("a=b")?;
         let lima = lima(home.path(), "")?;
-        lima.apply("linux", &wanted, &wanted.change("linux", lima.instance("linux").await?.as_ref())?).await?;
-        let change = wanted.change("linux", lima.instance("linux").await?.as_ref())?;
+        lima.apply("linux", &wanted, &wanted.change(lima.instance("linux").await?.as_ref())).await?;
+        let change = wanted.change(lima.instance("linux").await?.as_ref());
         lima.stop("linux").await?;
         fs_err::remove_file(home.path().join("machines/linux/disk"))?;
         let status = lima.instance("linux").await?.map(|held| held.status);
@@ -92,7 +92,7 @@ async fn a_machine_that_ran_runs_and_limas_words_are_told_when_lima_refuses(
     }
     let script = "x".repeat(if was_running.is_some() { 1 } else { 1 << 20 });
     let wanted = Configuration { cpus: NonZero::new(3), provision: vec![Provision::System { script }], ..Configuration::default() };
-    let change = wanted.change("linux", willing.instance("linux").await?.as_ref())?;
+    let change = wanted.change(willing.instance("linux").await?.as_ref());
     let outcome = lima(home.path(), refused)?.apply("linux", &wanted, &change).await;
     lima(home.path(), "")?;
     let held = willing.instance("linux").await?.map(|held| held.status);
@@ -101,16 +101,21 @@ async fn a_machine_that_ran_runs_and_limas_words_are_told_when_lima_refuses(
 }
 
 #[rstest]
-#[case::started(r#"["Running",7]"#, &["ha.pid", "disk"], r#"{"status":{"running":true}}"#, Status::Running)]
-#[case::scripts_still_run(r#"["Running",7]"#, &["ha.pid", "disk"], r#"{"status":{"sshLocalPort":22}}"#, Status::Busy)]
-#[case::agent_boots_without_its_machine(r#"["Broken",7]"#, &["ha.pid", "disk", "listening"], "", Status::Busy)]
-#[case::agent_has_no_socket_yet(r#"["Broken",7]"#, &["ha.pid", "disk"], "", Status::Busy)]
-#[case::process_id_of_a_dead_agent_was_reused(r#"["Broken",7]"#, &["ha.pid", "disk", "refusing"], "", Status::Stopped)]
-#[case::agent_was_killed(r#"["Broken",0]"#, &["disk"], "", Status::Stopped)]
-#[case::image_was_copied(r#"["Stopped",0]"#, &["image"], "", Status::Stopped)]
-#[case::download_failed(r#"["Stopped",0]"#, &[], "", Status::Uninitialized)]
+#[case::started(r#"["Running",7]"#, &["ha.pid", "disk"], r#"{"status":{"running":true}}"#, Some(Status::Running))]
+#[case::scripts_still_run(r#"["Running",7]"#, &["ha.pid", "disk"], r#"{"status":{"sshLocalPort":22}}"#, None)]
+#[case::agent_boots_without_its_machine(r#"["Broken",7]"#, &["ha.pid", "disk", "listening"], "", None)]
+#[case::agent_has_no_socket_yet(r#"["Broken",7]"#, &["ha.pid", "disk"], "", None)]
+#[case::process_id_of_a_dead_agent_was_reused(r#"["Broken",7]"#, &["ha.pid", "disk", "refusing"], "", Some(Status::Stopped))]
+#[case::agent_was_killed(r#"["Broken",0]"#, &["disk"], "", Some(Status::Stopped))]
+#[case::image_was_copied(r#"["Stopped",0]"#, &["image"], "", Some(Status::Stopped))]
+#[case::download_failed(r#"["Stopped",0]"#, &[], "", Some(Status::Uninitialized))]
 #[tokio::test]
-async fn a_status_follows_the_agent_and_the_files_lima_keeps(#[case] listed: &str, #[case] files: &[&str], #[case] event: &str, #[case] want: Status) -> Result<(), Box<dyn Error>> {
+async fn a_status_follows_the_agent_and_the_files_lima_keeps_and_a_busy_machine_is_refused(
+    #[case] listed: &str,
+    #[case] files: &[&str],
+    #[case] event: &str,
+    #[case] want: Option<Status>,
+) -> Result<(), Box<dyn Error>> {
     let home = TempDir::new_in("/tmp")?;
     let lima = listing(home.path(), listed)?;
     let machine = home.path().join("machines/linux");
@@ -119,7 +124,11 @@ async fn a_status_follows_the_agent_and_the_files_lima_keeps(#[case] listed: &st
     files.iter().filter(|file| !matches!(**file, "listening" | "refusing")).try_for_each(|file| fs_err::write(machine.join(file), "7\n"))?;
     let listener = files.iter().any(|file| matches!(*file, "listening" | "refusing")).then(|| UnixListener::bind(machine.join("ha.sock"))).transpose()?;
     let _listening = listener.filter(|_| files.contains(&"listening"));
-    assert_eq!(lima.instance("linux").await?.map(|held| held.status), Some(want), "{listed} {files:?}");
+    let status = match lima.instance("linux").await {
+        Err(LimaError::Busy { instance }) if instance == "linux" => None,
+        held => Some(held?.ok_or("the machine is absent")?.status),
+    };
+    assert_eq!(status, want, "{listed} {files:?}");
     Ok(())
 }
 
@@ -134,6 +143,6 @@ async fn a_template_written_after_the_agent_started_restarts_the_machine() -> Re
     fs_err::write(machine.join("lima.yaml"), serde_json::Value::Object(Configuration::default().template()).to_string())?;
     let held = lima.instance("linux").await?;
     assert_eq!(held.as_ref().map(|held| held.status), Some(Status::Outdated));
-    assert_eq!(Configuration::default().change("linux", held.as_ref())?, Change::Restart(Map::new()));
+    assert_eq!(Configuration::default().change(held.as_ref()), Change::Restart(Map::new()));
     Ok(())
 }

@@ -1,8 +1,6 @@
-use core::error::Error;
 use core::net::{IpAddr, SocketAddr};
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use itertools::Itertools;
 use nonempty_collections::{NEVec, NonEmptyIterator};
@@ -18,9 +16,7 @@ use zirbana::reference::{Id, Kind};
 use zirbana_docker::containers::name_of;
 use zirbana_docker::containers::ports::{PublishedPort, publish, requested};
 use zirbana_docker::projects::Observation;
-use zirbana_docker::{ContainerSpec, Docker, Project};
-use zirbana_machine::MachineError;
-use zirbana_machine::facts::network::Interface;
+use zirbana_docker::{ContainerSpec, Docker, DockerError, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Routing, interface, ports};
 use zirbana_placement::connection::{Access, Binding, Bindings, HostedEndpoint, ServiceEndpoint, Serving};
@@ -37,15 +33,15 @@ use crate::services::serving;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub(crate) struct Connectivity {
-    links: BTreeMap<(Id<{ Kind::Machine }>, Id<{ Kind::Machine }>), Result<NEVec<IpAddr>, Arc<PathError>>>,
-    publications: BTreeMap<Id<{ Kind::Machine }>, Publications>,
+    links: BTreeMap<(Id<{ Kind::Machine }>, Id<{ Kind::Machine }>), NEVec<IpAddr>>,
+    pub publications: BTreeMap<Id<{ Kind::Machine }>, Publications>,
 }
 
 pub(crate) struct Paths<'deployment> {
     pub environment: &'deployment Environment,
     pub placement: &'deployment Placement,
     pub routes: &'deployment Routes,
-    pub interfaces: BTreeMap<&'deployment Name, &'deployment Result<Vec<Interface>, Arc<MachineError>>>,
+    pub addresses: BTreeMap<&'deployment Name, BTreeSet<IpAddr>>,
 }
 
 #[derive(Default)]
@@ -55,35 +51,21 @@ pub(crate) struct Publications {
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("{machine} {reason}")]
-pub struct PathError {
-    machine: Id<{ Kind::Machine }>,
-    reason: String,
-    source: Option<Box<dyn Error + Send + Sync>>,
-}
-
-impl PathError {
-    fn new(machine: &Id<{ Kind::Machine }>, reason: impl Into<String>) -> Arc<Self> { Arc::new(Self { machine: machine.clone(), reason: reason.into(), source: None }) }
-
-    fn caused(machine: &Id<{ Kind::Machine }>, reason: impl Into<String>, source: impl Into<Box<dyn Error + Send + Sync>>) -> Arc<Self> {
-        Arc::new(Self { machine: machine.clone(), reason: reason.into(), source: Some(source.into()) })
-    }
-
-    fn missing(source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> Arc<Self> { Self::new(source, format!("has no private path to {destination}")) }
+pub enum PathError {
+    #[error("{0} has no private path to {1}")]
+    Missing(Id<{ Kind::Machine }>, Id<{ Kind::Machine }>),
+    #[error("{0} did not report connections from its application network")]
+    Unreported(Id<{ Kind::Machine }>, #[source] Box<DockerError>),
+    #[error("{machine} could not reach {endpoint} from its application network: {reason}")]
+    Unreached { machine: Id<{ Kind::Machine }>, endpoint: SocketAddr, reason: String },
 }
 
 // --- [PATHS]
 
 impl Paths<'_> {
-    pub(crate) fn active(&self, machine: &Id<{ Kind::Machine }>) -> Result<impl Iterator<Item = IpAddr> + '_, Arc<PathError>> {
-        let interfaces = self.interfaces.get(machine.name()).ok_or_else(|| PathError::new(machine, "is unavailable for private connectivity"))?;
-        let interfaces = interfaces.as_ref().map_err(|source| PathError::caused(machine, "did not report its active interfaces", Arc::clone(source)))?;
-        Ok(interfaces.iter().flat_map(Interface::routable_addresses))
-    }
-
-    pub(crate) fn between(&self, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> Result<NEVec<IpAddr>, Arc<PathError>> {
+    pub(crate) fn between(&self, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> Result<NEVec<IpAddr>, PathError> {
         let addresses = self.routes.between(source, destination).iter().filter_map(|path| path.observed).unique().collect();
-        NEVec::try_from_vec(addresses).ok_or_else(|| PathError::missing(source, destination))
+        NEVec::try_from_vec(addresses).ok_or_else(|| PathError::Missing(source.clone(), destination.clone()))
     }
 }
 
@@ -92,19 +74,16 @@ impl Paths<'_> {
 impl Connectivity {
     pub(crate) fn observe(document: &Document, paths: &Paths<'_>) -> Self {
         let connections = paths.placement.connections(&document.apps);
-        let links = connections.keys().map(|&[source, destination]| ((source.clone(), destination.clone()), paths.between(source, destination))).collect::<BTreeMap<_, _>>();
-        let reached = connections.iter().zip(links.values()).filter_map(|((&[_, destination], instances), link)| Some((destination, instances, link.as_ref().ok()?)));
-        let bindings = reached.flat_map(|(destination, instances, addresses)| instances.iter().map(move |&instance| (destination, [(instance.clone(), addresses.iter().copied())])));
+        let reached = connections.iter().filter_map(|(&[source, destination], instances)| Some((source, destination, instances, paths.between(source, destination).ok()?))).collect::<Vec<_>>();
+        let bindings = reached.iter().flat_map(|(_, destination, instances, addresses)| instances.iter().map(move |&instance| (*destination, [(instance.clone(), addresses.iter().copied())])));
         let mut bindings = grouped::<_, _, Vec<_>>(bindings);
         let publications = paths.environment.machines.iter().map(|machine| {
-            let active = paths.active(&machine.id).ok().map(|addresses| addresses.filter(|&ip| private_address(ip)).collect());
-            (machine.id.clone(), Publications { bindings: grouped(bindings.remove(&machine.id).unwrap_or_default()), active })
+            let bindings = grouped(bindings.remove(&machine.id).unwrap_or_default());
+            (machine.id.clone(), Publications { bindings, active: paths.addresses.get(machine.id.name()).cloned() })
         });
         let publications = publications.collect();
-        Self { links, publications }
+        Self { links: reached.into_iter().map(|(source, destination, _, addresses)| ((source.clone(), destination.clone()), addresses)).collect(), publications }
     }
-
-    pub(crate) fn publications(&self, machine: &Id<{ Kind::Machine }>) -> Option<&Publications> { self.publications.get(machine) }
 
     pub(crate) async fn values(
         &self,
@@ -128,11 +107,11 @@ impl Connectivity {
         let services = services.collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
         let endpoints = services.values().flat_map(|(link, ports)| link.iter().cartesian_product(ports)).map(|(&address, port)| SocketAddr::new(address, port.get())).collect::<BTreeSet<_>>();
         let probing = docker.unreachable(project, &endpoints, Ready::within().into()).await;
-        let unreached = probing.map_err(|source| PathError::caused(machine, "did not report connections from its application network", source))?;
+        let unreached = probing.map_err(|source| PathError::Unreported(machine.clone(), Box::new(source)))?;
         let hosts = services.into_iter().map(|(service, (link, ports))| {
             let dialed = link.nonempty_iter().map(|&address| {
                 let failed = ports.iter().find_map(|port| unreached.get_key_value(&SocketAddr::new(address, port.get())));
-                failed.map_or(Ok(address), |(endpoint, source)| Err(PathError::caused(machine, format!("could not reach {endpoint} from its application network"), source.to_string())))
+                failed.map_or(Ok(address), |(endpoint, source)| Err(PathError::Unreached { machine: machine.clone(), endpoint: *endpoint, reason: source.to_string() }))
             });
             dialed.reduce(|held, next| held.or_else(|first| next.map_err(|_| first))).map(|address| (service.clone(), address))
         });
@@ -158,7 +137,7 @@ impl Connectivity {
             (Some(target), Some(ServiceEndpoint::Machine(published))) => (target, published),
             _ => return Err(PlanError::unrecorded(service).into()),
         };
-        let link = self.links.get(&(machine.clone(), target.clone())).ok_or_else(|| PathError::missing(machine, target))?.as_ref().map_err(Arc::clone)?;
+        let link = self.links.get(&(machine.clone(), target.clone())).ok_or_else(|| PathError::Missing(machine.clone(), target.clone()))?;
         let listening = instance.placed.engine().map_or_default(ports).iter().map(|&port| published.get(&port).copied().ok_or_else(|| PlanError::unpublished(service, &[port])));
         Ok(Some((service, (link, listening.collect::<Result<_, _>>()?))))
     }

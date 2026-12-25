@@ -56,8 +56,7 @@
   const timing = side => side ? `${side.failed} of ${side.requests} requests failed, p50 ${ms(side.p50_ns)}, p95 ${ms(side.p95_ns)}, p99 ${ms(side.p99_ns)}` : 'no requests';
   const titles = {
     batches: ({ sequence, batch, received }) => [`#${sequence}`, batch.signal, received],
-    errors: ({ service, kind, message, span, log, evidence, last }) =>
-      [service, kind ?? span?.name ?? (log?.eventName || log?.body?.stringValue), message, evidence.replace('_', ' '), last],
+    errors: ({ service, kind, name, message, last }) => [service, kind ?? name, message, last],
     series: ({ name, unit, resource, attributes, samples }) => {
       const { at, value, rate } = samples.at(-1);
       const labels = Object.entries(attributes).map(([key, held]) => `${key}=${held}`);

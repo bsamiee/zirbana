@@ -66,7 +66,8 @@ Your list is complete: `plan` removes every service under the prefix that the li
 
 - `Scope::System` starts a service at boot, as `root` unless `user` names somebody else
 - `Scope::User` starts it at login and stops it with the last session of the user, so use system scope on a server
-- `home` has to be the home of the user whose systemd runs. Under another one, or while no systemd of the user runs, `apply` writes the units, starts nothing and warns, and `control` fails with `ServiceError::Offline`
+- `home` has to be the home of the user whose systemd runs
+- Without a systemd of the user in that `home`, `apply` writes the units and warns, and `control` fails with `ServiceError::Offline`
 - `upload` sends a file of this computer. Without it, `program` is a path on the host, whose updates no plan notices
 - `restart` is `Never` by default. `OnFailure` leaves a program alone that ended with success, `Always` starts it again
 - `after` names services of your list, or units of the host such as `postgresql`, that start first
@@ -120,6 +121,10 @@ fn export() -> Result<Service, Box<dyn std::error::Error>> {
 - Without a `zone`, the clock of the host counts, and times that it skips in spring are skipped
 - Missed calendar times are made up by one run, under systemd at the next boot, under launchd after sleep alone
 - `Timing::Interval` takes a `Period`, which divides a day into whole minutes or a week into whole hours, so 36 hours is none
+
+launchd also starts an entry for 29 February on 1 April of each common year. A job with that day therefore looks at the date before it runs your program, and ends at once, with success, when launchd moved the start:
+- Missed runs are still made up after sleep, however long it lasted
+- Runs you start with `control`, and repeats of a failed run, start your program on any date
 
 Under launchd, `within` ends a run with the signal `ALRM`, so the program has to leave that signal alone. A `background` service there also runs each time it is loaded.
 

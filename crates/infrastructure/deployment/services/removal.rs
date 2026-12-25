@@ -10,10 +10,10 @@ use zirbana_docker::containers::ports::{PublishedPort, publish, served};
 use zirbana_docker::expiry::Lifetime;
 use zirbana_docker::{ContainerSpec, DockerError, Gateway, Project};
 use zirbana_placement::catalog::{ServiceEngine, requirements};
-use zirbana_postgres::pgbouncer;
+use zirbana_postgres::installation::POOLER;
 
 use super::containers::{Definition, ServiceInstance, ServiceLifetime, specs};
-use super::postgres::{InstalledServer, invalid, role_names};
+use super::postgres::{configuration, invalid, role_names};
 use super::{ServiceTarget, container, seaweedfs, valkey};
 use crate::DeploymentError;
 use crate::changes::within;
@@ -47,7 +47,7 @@ impl ServiceTarget<'_> {
 
     pub(crate) async fn occupants(self) -> Result<Occupants, DeploymentError> {
         let Self { docker, project, stored: InstanceRecord { name, instance }, .. } = self;
-        let (volume, pooler) = (self.container(), unit(project, name, Some(pgbouncer::NAME))?);
+        let (volume, pooler) = (self.container(), unit(project, name, Some(POOLER))?);
         let listed = docker.project_containers(project).await?;
         let holds = |held: &ContainerSummary| held.mounts.iter().flatten().any(|mount| mount.name.as_ref() == Some(&volume));
         let pools = |held: &ContainerSummary| held.names.iter().flatten().any(|alias| alias.trim_start_matches('/') == pooler);
@@ -78,7 +78,7 @@ impl ServiceTarget<'_> {
         match self.stored.ownership()?.engine {
             ServiceEngine::Postgres => Ok(self.postgres()?.drop_database(share, &role_names(share)).await?),
             ServiceEngine::Seaweedfs => seaweedfs::dispose(self, share).await,
-            ServiceEngine::Redis | ServiceEngine::Valkey => valkey::dispose(self, share).await,
+            ServiceEngine::Redis | ServiceEngine::Valkey => valkey::connected(self, async |server| Ok(server.clear(share).await?)).await,
             engine => Err(DeploymentError::Unsupported { target: self.stored.name.clone(), reason: format!("{engine} keeps no data of its own") }),
         }
     }
@@ -113,9 +113,9 @@ impl ServiceTarget<'_> {
         requirements.secrets.iter().try_for_each(|&secret| self.stored.secret(secret).map(drop))?;
         let (image, containers) = match &instance.postgres {
             Some(installation) => {
-                let installed = InstalledServer::new(installation, &BTreeMap::new(), None).map_err(invalid(name))?;
-                let containers = self.postgres()?.containers(&installed.configuration())?;
-                (installed.image, Definition::Specified(containers))
+                let configuration = configuration(installation, &BTreeMap::new(), None).map_err(invalid(name))?;
+                let containers = self.postgres()?.containers(&configuration)?;
+                (configuration.image, Definition::Specified(containers))
             }
             None => (pinned(engine.image()), Definition::Described(Box::new(container(engine, category, None, &instance.secrets).ok_or_else(unsupported)?))),
         };

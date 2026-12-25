@@ -66,7 +66,7 @@ impl Machine {
         let is_closed = created.is_some_and(|offering| offering.login == Login::Root) && port.is_some_and(|port| port != Ssh::default_port());
         let closed = is_closed.then(|| format!("`{id}` launches with SSH on port {} alone. Another port needs a post-install script in the order that sets it", Ssh::default_port()));
 
-        let faults: [(&[&str], _); 8] = [
+        at.faults([
             (&["capacity"], issued),
             (&["capacity"], relaunched),
             (&["capacity"], lacking),
@@ -75,9 +75,7 @@ impl Machine {
             (&["connection"], doubled),
             (&["connection", "user"], unnamed),
             (&["connection", "port"], closed),
-        ];
-        let at = at.clone();
-        faults.into_iter().filter_map(move |(field, reason)| Some(at.keys(field).refuse(reason?)))
+        ])
     }
 }
 
@@ -190,22 +188,22 @@ text! {
         r"[a-z0-9-]+-cert(?:-v01@openssh\.com)? AAAA[A-Za-z0-9+/]+={0,2}(?: [^\n]*)?\s*"
     );
     KeyExchange(
-        named "an SSH key exchange such as `mlkem768x25519-sha256`, `curve25519-sha256`, `ecdh-sha2-nistp256` or `diffie-hellman-group16-sha512`",
+        verbatim "an SSH key exchange such as `mlkem768x25519-sha256`, `curve25519-sha256`, `ecdh-sha2-nistp256` or `diffie-hellman-group16-sha512`",
         concat!(
             r"mlkem768(?:x25519|nistp256)-sha256|mlkem1024nistp384-sha384|curve25519-sha256(?:@libssh\.org)?|ecdh-sha2-nistp(?:256|384|521)",
             "|diffie-hellman-group(?:-exchange-sha(?:1|256)|1-sha1|14-sha(?:1|256)|1[5-8]-sha512)"
         )
     );
     HostKeyAlgorithm(
-        named "an SSH host key algorithm such as `ssh-ed25519`, `ecdsa-sha2-nistp256` or `rsa-sha2-512`",
+        verbatim "an SSH host key algorithm such as `ssh-ed25519`, `ecdsa-sha2-nistp256` or `rsa-sha2-512`",
         "ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|rsa-sha2-(?:256|512)|ssh-rsa|ssh-mldsa(?:44-ed25519|87-p384)"
     );
     Cipher(
-        named "an SSH cipher such as `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com` or `aes256-ctr`",
+        verbatim "an SSH cipher such as `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com` or `aes256-ctr`",
         r"chacha20-poly1305@openssh\.com|aes(?:128|256)-gcm@openssh\.com|aes(?:128|192|256)-(?:ctr|cbc)"
     );
-    Mac(named "an SSH message authentication code such as `hmac-sha2-256-etm@openssh.com` or `hmac-sha2-512`", r"hmac-sha(?:1|2-256|2-512)(?:-etm@openssh\.com)?");
-    Compression(named "an SSH compression: `none`, `zlib` or `zlib@openssh.com`", r"none|zlib(?:@openssh\.com)?");
+    Mac(verbatim "an SSH message authentication code such as `hmac-sha2-256-etm@openssh.com` or `hmac-sha2-512`", r"hmac-sha(?:1|2-256|2-512)(?:-etm@openssh\.com)?");
+    Compression(verbatim "an SSH compression: `none`, `zlib` or `zlib@openssh.com`", r"none|zlib(?:@openssh\.com)?");
 }
 
 // --- [CAPACITY]

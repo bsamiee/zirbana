@@ -407,7 +407,6 @@ converted! {
 
 foreign! {
     io::Error => FailureClass::from,
-    Arc<PathError> => |_| FailureClass::Unavailable,
     Arc<RegistryError> => |error: &Arc<RegistryError>| class::registry(error),
     Arc<PostgresError> => |error: &Arc<PostgresError>| class::postgres(error),
     DeviceError => class::device,
@@ -421,6 +420,7 @@ foreign! {
     InvalidHost => |_| FailureClass::Refused,
     LimaError => class::lima,
     MachineError => class::machine,
+    PathError => |_| FailureClass::Unavailable,
     ProjectError => |error: &_| match error {
         ProjectError::Inaccessible { source, .. } => source.as_ref().into(),
         ProjectError::Unavailable { .. } => FailureClass::Unavailable,

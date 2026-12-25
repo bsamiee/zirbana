@@ -1,3 +1,4 @@
+use core::{iter, slice};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use itertools::{EitherOrBoth, Itertools, chain};
@@ -9,10 +10,6 @@ use serde::{Deserialize, Serialize};
 use crate::errors::PostgresError;
 use crate::hazards::{Hazard, HazardKind};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const STATEMENTS_PER_COMMIT: usize = 64;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [CHANGES]
@@ -20,16 +17,14 @@ const STATEMENTS_PER_COMMIT: usize = 64;
 #[derive(Debug, Clone, Default, PartialEq, Eq, derive_more::Display)]
 #[display("{}", self.statements().format("; "))]
 pub struct Changes {
-    pub before: Vec<String>,
-    pub transactions: Vec<Vec<String>>,
-    pub online: Vec<Online>,
+    pub steps: Vec<Step>,
     pub hazards: Vec<Hazard>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Online {
-    pub statement: String,
-    pub blocks: bool,
+pub enum Step {
+    Alone(String),
+    Transaction(Vec<String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
@@ -125,14 +120,6 @@ enum Fate {
     Dropped,
 }
 
-#[derive(PartialEq, Eq, Hash)]
-enum Departure {
-    Obsolete,
-    Aside,
-    Stated,
-    Retired,
-}
-
 struct Comparison<'schema> {
     live: &'schema BTreeMap<String, Object>,
     desired: &'schema BTreeMap<String, Object>,
@@ -142,11 +129,21 @@ struct Comparison<'schema> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl Step {
+    #[must_use]
+    pub const fn statements(&self) -> &[String] {
+        match self {
+            Self::Alone(statement) => slice::from_ref(statement),
+            Self::Transaction(statements) => statements.as_slice(),
+        }
+    }
+}
+
 impl Changes {
     #[must_use]
-    pub const fn is_empty(&self) -> bool { self.before.is_empty() && self.transactions.is_empty() && self.online.is_empty() }
+    pub const fn is_empty(&self) -> bool { self.steps.is_empty() }
 
-    pub fn statements(&self) -> impl Iterator<Item = &String> { chain!(&self.before, self.transactions.iter().flatten(), self.online.iter().map(|online| &online.statement)) }
+    pub fn statements(&self) -> impl Iterator<Item = &String> { self.steps.iter().flat_map(Step::statements) }
 }
 
 impl Object {
@@ -199,8 +196,7 @@ impl Catalog {
     }
 
     pub(crate) fn installed(self, known: &BTreeSet<String>) -> Result<Self, String> {
-        let is_known = |id: &str| core::iter::successors(Some(id), |held| self.objects.get(*held)?.parent.as_deref()).any(|held| known.contains(held));
-        let foreign = self.objects.keys().filter(|id| !is_known(id)).cloned().collect::<BTreeSet<_>>();
+        let foreign = self.objects.keys().filter(|id| !lineage(&self.objects, id).any(|held| known.contains(held))).cloned().collect::<BTreeSet<_>>();
         let routine = foreign.iter().find(|id| id.starts_with("routine ")).cloned();
         routine.map_or_else(|| Ok(Self { objects: self.objects.into_iter().filter(|(id, _)| !foreign.contains(id)).collect(), ..Self::default() }), Err)
     }
@@ -217,8 +213,7 @@ impl Catalog {
     pub fn changes(&self, desired: &Self, database: &str, allowed: &BTreeSet<HazardKind>) -> Result<Changes, PostgresError> {
         let refused = |reason: String| PostgresError::refused(format_args!("database `{database}`"), reason);
         let named = [("reserved", &desired.reserved), ("unsupported", &desired.unsupported)].into_iter().filter(|(_, objects)| !objects.is_empty());
-        let named = named.map(|(kind, objects)| format!("declares {kind} {}", objects.iter().format(", "))).join(", ");
-        named.is_empty().ok_or_else(|| refused(named))?;
+        PostgresError::unless(format_args!("database `{database}`"), named.map(|(kind, objects)| format!("declares {kind} {}", objects.iter().format(", "))))?;
         let compared = Comparison::new(&self.objects, &desired.objects).map_err(refused)?;
         let (permitted, denied): (BTreeSet<_>, BTreeSet<_>) = compared.hazards().partition(|hazard| allowed.contains(&hazard.kind));
         NEVec::try_from_vec(denied.into_iter().collect()).map_or(Ok(()), |hazards| Err(PostgresError::Hazards { database: database.to_owned(), hazards }))?;
@@ -265,11 +260,6 @@ impl<'schema> Comparison<'schema> {
 
     fn converts(&self, id: &str) -> bool { self.fates.get(id) == Some(&Fate::Altered) && self.desired[id].converts.is_some() }
 
-    fn only_creates(&self) -> bool {
-        let root = |id| core::iter::successors(Some(id), |held| self.desired.get(*held)?.parent.as_deref()).last();
-        self.fates.keys().all(|id| root(*id).is_some_and(|root| self.fates.get(root) == Some(&Fate::Created)))
-    }
-
     fn hazards(&self) -> impl Iterator<Item = Hazard> {
         let is_leaving = |parent: &String| self.leaves(parent) || self.live[parent].parent.as_ref().is_some_and(|parent| self.leaves(parent));
         let lost = self.fates.iter().filter_map(move |(&id, fate)| {
@@ -293,43 +283,45 @@ impl<'schema> Comparison<'schema> {
 
     fn changes(&self) -> Result<Changes, String> {
         let live = self.live;
-        let extended = live.iter().filter_map(|(id, held)| held.extended_by(self.desired.get(id)?)).flatten();
         let is_within = |id: &str| live[id].parent.as_ref().is_some_and(|parent| self.leaves(parent));
         let crosses = |id: &str| live[id].needs.iter().any(|need| self.leaves(need) && live[id].parent.as_ref() != Some(need));
         let renamed = self.desired.values().filter_map(|wanted| wanted.index.as_deref()).collect::<BTreeSet<_>>();
-        let mut departures = self.fates.keys().copied().filter(|id| self.leaves(id)).into_group_map_by(|id| match &live[*id] {
-            held if held.aside.is_none() || crosses(id) || is_within(id) => Departure::Stated,
-            held if held.stated().ends_with(" INVALID") => Departure::Obsolete,
-            _ if self.arrives(id) || renamed.contains(id) => Departure::Aside,
-            _ => Departure::Retired,
-        });
-        let mut departing = |departure| departures.remove(&departure).unwrap_or_default();
+        let extended = live.iter().filter_map(|(id, held)| held.extended_by(self.desired.get(id)?)).flatten();
+        let (mut before, mut together, mut after, mut stated) = (extended.collect::<Vec<_>>(), Vec::new(), Vec::new(), Vec::new());
+        for id in self.fates.keys().copied().filter(|id| self.leaves(id)) {
+            let held = &live[id];
+            let unlocked = held.drop.as_deref().map(concurrently);
+            match &held.aside {
+                aside if aside.is_none() || crosses(id) || is_within(id) => stated.push(id),
+                _ if held.stated().ends_with(" INVALID") => before.extend(unlocked),
+                Some((rename, drop)) if self.arrives(id) || renamed.contains(id) => {
+                    together.push(rename.clone());
+                    after.push(drop.clone());
+                }
+                _ => after.extend(unlocked),
+            }
+        }
         let is_stated = |id: &str| !is_within(id) || live[id].loses.is_none() && live[id].drop.is_some() && crosses(id);
-        let leaving = ordered(live, departing(Departure::Stated).into_iter(), is_stated)?.into_iter().rev().sorted_by_key(|id| live[*id].place >= 0);
+        let leaving = ordered(live, stated.into_iter(), is_stated)?.into_iter().rev().sorted_by_key(|id| live[*id].place >= 0);
         let (dropped, trailing) = leaving.fold((Vec::new(), Vec::new()), |(mut dropped, mut trailing), id| {
             let is_held = self.dependents.get(id).into_iter().flatten().any(|dependent| self.converts(dependent) || trailing.contains(dependent));
             if is_held { &mut trailing } else { &mut dropped }.push(id);
             (dropped, trailing)
         });
-        let stated = |ids: Vec<&str>| ids.into_iter().filter_map(|id| live[id].drop.clone()).collect::<Vec<_>>();
-        let (asides, set_aside): (Vec<_>, Vec<_>) = departing(Departure::Aside).into_iter().filter_map(|id| live[id].aside.clone()).unzip();
-        let [obsolete, retired] = [Departure::Obsolete, Departure::Retired].map(|departure| stated(departing(departure)).into_iter().map(|drop| concurrently(&drop)));
+        let drops = |ids: Vec<&str>| ids.into_iter().filter_map(|id| live[id].drop.clone()).collect::<Vec<_>>();
         let (created, arriving) = self.arrivals()?;
-        let together = [asides, stated(dropped), created, stated(trailing)].concat();
-        let retired = set_aside.into_iter().chain(retired).map(|statement| Online { statement, blocks: false });
-        Ok(Changes {
-            before: extended.chain(obsolete).collect(),
-            transactions: together.chunks(if self.only_creates() { STATEMENTS_PER_COMMIT } else { usize::MAX }).map(<[_]>::to_vec).collect(),
-            online: arriving.into_iter().chain(retired).collect(),
-            ..Changes::default()
-        })
+        together.extend(chain!(drops(dropped), created, drops(trailing)));
+        let only_creates = self.fates.keys().all(|id| lineage(self.desired, id).last().is_some_and(|root| self.fates.get(root) == Some(&Fate::Created)));
+        let grouped = together.chunks(if only_creates { 64 } else { usize::MAX }).map(|statements| Step::Transaction(statements.to_vec()));
+        let steps = chain!(before.into_iter().map(Step::Alone), grouped, arriving, after.into_iter().map(Step::Alone));
+        Ok(Changes { steps: steps.collect(), ..Changes::default() })
     }
 
-    fn arrivals(&self) -> Result<(Vec<String>, Vec<Online>), String> {
+    fn arrivals(&self) -> Result<(Vec<String>, Vec<Step>), String> {
         let desired = self.desired;
         let has_new_parent = |id: &str| desired[id].parent.as_ref().is_some_and(|parent| self.arrives(parent));
         let arriving = ordered(desired, self.fates.iter().filter(|(_, fate)| **fate != Fate::Dropped).map(|(id, _)| *id), |id| !(desired[id].is_inline && has_new_parent(id)))?;
-        let (mut late, mut together, mut online) = (BTreeSet::new(), Vec::new(), Vec::new());
+        let (mut late, mut together, mut following) = (BTreeSet::new(), Vec::new(), Vec::new());
         for id in arriving {
             let (fate, wanted) = (self.fates.get(id).copied().unwrap_or(Fate::Created), &desired[id]);
             let completion = wanted.online.as_ref().filter(|_| fate == Fate::Altered || !has_new_parent(id) && (fate == Fate::Created || wanted.index.is_none()));
@@ -350,18 +342,22 @@ impl<'schema> Comparison<'schema> {
             (is_late || built.is_some()).then(|| late.insert(id));
             let (delayed, prompt) = if is_late { (stated, None) } else { (None, stated) };
             together.extend(prompt);
-            online.extend([(delayed, true), (built, false), (attached, true)].into_iter().filter_map(|(statement, blocks)| Some(Online { statement: statement?, blocks })));
+            let locked = |statement| Step::Transaction(vec![statement]);
+            following.extend([delayed.map(locked), built.map(Step::Alone), attached.map(locked)].into_iter().flatten());
         }
-        Ok((together, online))
+        Ok((together, following))
     }
 }
 
 fn concurrently(statement: &str) -> String { statement.replacen(" INDEX ", " INDEX CONCURRENTLY ", 1) }
 
+fn lineage<'schema>(objects: &'schema BTreeMap<String, Object>, id: &'schema str) -> impl Iterator<Item = &'schema str> {
+    iter::successors(Some(id), move |held| objects.get(*held)?.parent.as_deref())
+}
+
 fn ordered<'schema>(objects: &'schema BTreeMap<String, Object>, selected: impl Iterator<Item = &'schema str>, is_stated: impl Fn(&str) -> bool) -> Result<Vec<&'schema str>, String> {
     let selected = selected.collect::<BTreeSet<_>>();
-    let parent = |id: &&'schema str| objects.get(*id)?.parent.as_deref();
-    let stating = |id: &'schema str| core::iter::successors(Some(id), parent).find(|held| selected.contains(held) && is_stated(held)).unwrap_or(id);
+    let stating = |id: &'schema str| lineage(objects, id).find(|held| selected.contains(held) && is_stated(held)).unwrap_or(id);
     let mut graph = DiGraphMap::<_, ()>::new();
     for id in selected.iter().copied().sorted_by_key(|id| (objects[*id].place, *id)).rev() {
         graph.add_node(stating(id));

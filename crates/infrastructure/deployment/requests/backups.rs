@@ -6,12 +6,12 @@ use serde_with::DeserializeFromStr;
 use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, LOCAL};
+use zirbana_managed_databases::servers::Point;
 
 use super::releases::{Review, SavedFile, reviewed};
 use super::{Moment, Reply, declared};
 use crate::DeploymentError;
-use crate::continuity::restoration::{self, Point};
-use crate::continuity::{self, Backups, Database, removal};
+use crate::continuity::{self, Backups, Database, removal, restoration};
 use crate::host::{Host, Run};
 use crate::plan::Target;
 

@@ -1,37 +1,56 @@
 use core::fmt;
 use core::ops::Range;
+use core::str::FromStr;
 use core::time::Duration;
 use std::collections::BTreeSet;
 
+use itertools::Itertools;
 use jiff::Timestamp;
-use jiff::fmt::friendly::SpanPrinter;
 use rust_decimal::Decimal;
 use serde::Serialize;
 
-use crate::alerts::{BurnRateRule, BurnRateState};
-use crate::errors::InvalidSetting;
-use crate::probes::{CheckResult, ProbeIdentity};
+use crate::alerts::{Alert, duration, rule};
+use crate::probes::{CheckResult, Interval, InvalidSetting, ProbeIdentity, shown};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ServiceLevelObjective {
     name: String,
+    #[serde(with = "rust_decimal::serde::float")]
     target: Decimal,
     pub(crate) window: Duration,
     interval: Interval,
+    #[serde(skip)]
     alerts: Vec<BurnRateRule>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ObjectiveReport<'probe> {
-    pub probe: ProbeIdentity<'probe>,
-    pub objective: String,
-    pub through: Timestamp,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
+#[display("{name}={budget}:{}:{}", shown(*short), shown(*long))]
+pub struct BurnRateRule {
+    pub name: String,
     #[serde(with = "rust_decimal::serde::float")]
-    pub target: Decimal,
-    pub window: Duration,
-    pub interval: Duration,
+    pub budget: Decimal,
+    pub short: Duration,
+    pub long: Duration,
+}
+
+impl FromStr for BurnRateRule {
+    type Err = InvalidSetting;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        rule(text, "name=budget:short-window:long-window, such as page=0.02:5m:1h", |name, stated| {
+            let &[budget, short, long] = stated.as_array()?;
+            Some(Self { name, budget: budget.parse().ok()?, short: duration(short)?, long: duration(long)? })
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ObjectiveReport<'stated> {
+    pub probe: ProbeIdentity<'stated>,
+    pub objective: &'stated ServiceLevelObjective,
+    pub through: Timestamp,
     pub measured: Availability,
     #[serde(with = "rust_decimal::serde::float_option")]
     pub availability: Option<Decimal>,
@@ -40,6 +59,18 @@ pub struct ObjectiveReport<'probe> {
     pub budget_consumed: Decimal,
     pub outages: Vec<Outage>,
     pub alerts: Vec<BurnRateState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BurnRateState {
+    pub rule: BurnRateRule,
+    #[serde(with = "rust_decimal::serde::float")]
+    pub limit: Decimal,
+    #[serde(with = "rust_decimal::serde::float")]
+    pub burn_rate: Decimal,
+    pub long: Availability,
+    pub short: Availability,
+    pub firing: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -57,28 +88,7 @@ pub struct Outage {
     pub causes: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Interval(Duration);
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [INTERVALS]
-
-impl Interval {
-    pub(crate) fn new(length: Duration) -> Result<Self, InvalidSetting> { (!length.is_zero()).then_some(Self(length)).ok_or(InvalidSetting::new("interval", "is zero")) }
-
-    fn start(self, time: Timestamp) -> Timestamp {
-        let length = self.0.as_nanos().cast_signed();
-        Timestamp::from_nanosecond(time.as_nanosecond().div_euclid(length) * length).unwrap_or(Timestamp::MIN)
-    }
-
-    pub(crate) fn rest(self, started: Timestamp, now: Timestamp) -> Option<Duration> {
-        let current = self.start(now);
-        (self.start(started) == current).then(|| self.0.saturating_sub(now.duration_since(current).unsigned_abs()))
-    }
-
-    fn count(self, window: Duration) -> u32 { u32::try_from(window.as_nanos() / self.0.as_nanos()).unwrap_or(u32::MAX) }
-}
 
 // --- [EVALUATION]
 
@@ -94,8 +104,7 @@ impl ServiceLevelObjective {
             (Decimal::ZERO < *budget && *budget <= Decimal::ONE && objective.errors(*budget) < objective.interval.count(*long).into())
                 .ok_or_else(|| InvalidSetting::new("alert", format!("{rule} spends {budget} of the budget, more than {} can spend", shown(*long))))
         })?;
-        let names = objective.alerts.iter().map(|rule| &rule.name).collect::<BTreeSet<_>>();
-        (names.len() == objective.alerts.len()).ok_or_else(|| InvalidSetting::new("alert", "names more than one rule alike"))?;
+        objective.alerts.iter().map(|rule| &rule.name).all_unique().ok_or_else(|| InvalidSetting::new("alert", "names more than one rule alike"))?;
         Ok(objective)
     }
 
@@ -105,7 +114,7 @@ impl ServiceLevelObjective {
         end.saturating_sub(self.window).unwrap_or(Timestamp::MIN)..end
     }
 
-    pub fn evaluate<'probe>(&self, probe: ProbeIdentity<'probe>, results: impl IntoIterator<Item = CheckResult>, through: Timestamp) -> ObjectiveReport<'probe> {
+    pub fn evaluate<'stated>(&'stated self, probe: ProbeIdentity<'stated>, results: impl IntoIterator<Item = CheckResult>, through: Timestamp) -> ObjectiveReport<'stated> {
         let range = self.range(through);
         let mut checks = results.into_iter().map(|check| (self.interval.start(check.started), check)).filter(|(slot, _)| range.contains(slot)).collect::<Vec<_>>();
         checks.sort_by_key(|(slot, check)| (*slot, check.failure.is_none(), check.started));
@@ -130,44 +139,57 @@ impl ServiceLevelObjective {
                 })
             })
             .collect();
-        let alerts = self.alerts.iter().map(|rule| rule.evaluate(self, |window| measure(range.end, window))).collect();
+        let error_budget = Decimal::ONE - self.target;
+        let burn_rate = |measured: Availability| Decimal::from(measured.failed) / (Decimal::from(measured.expected()) * error_budget);
+        let alerts = self.alerts.iter().map(|rule| {
+            let [long, short] = [rule.long, rule.short].map(|window| measure(range.end, window));
+            let (errors, expected) = (self.errors(rule.budget), Decimal::from(long.expected()));
+            let firing = match (long.within(errors), short.within(errors * Decimal::from(short.expected()) / expected)) {
+                (Some(false), Some(false)) => Some(true),
+                (Some(true), _) | (_, Some(true)) => Some(false),
+                _ => None,
+            };
+            BurnRateState { rule: rule.clone(), limit: errors / (expected * error_budget), burn_rate: burn_rate(long).min(burn_rate(short)), long, short, firing }
+        });
         let measured = measure(range.end, self.window);
         ObjectiveReport {
             probe,
-            objective: self.name.clone(),
+            objective: self,
             through,
-            target: self.target,
-            window: self.window,
-            interval: self.interval.0,
             measured,
             availability: Decimal::from(measured.available).checked_div(Decimal::from(measured.available + measured.failed)),
             met: measured.within(self.errors(Decimal::ONE)),
-            budget_consumed: self.burn_rate(measured),
+            budget_consumed: burn_rate(measured),
             outages,
-            alerts,
+            alerts: alerts.collect(),
         }
     }
 
-    pub(crate) fn burn_rate(&self, measured: Availability) -> Decimal { Decimal::from(measured.failed) / (Decimal::from(measured.expected()) * self.error_budget()) }
-
-    pub(crate) fn errors(&self, share: Decimal) -> Decimal { share * self.error_budget() * Decimal::from(self.interval.count(self.window)) }
-
-    pub(crate) fn error_budget(&self) -> Decimal { Decimal::ONE - self.target }
+    fn errors(&self, share: Decimal) -> Decimal { share * (Decimal::ONE - self.target) * Decimal::from(self.interval.count(self.window)) }
 }
 
 impl Availability {
     #[must_use]
     pub const fn expected(self) -> u32 { self.available + self.failed + self.unobserved }
 
-    pub(crate) fn within(self, errors: Decimal) -> Option<bool> {
+    fn within(self, errors: Decimal) -> Option<bool> {
         let [proven, possible] = [self.failed + self.unobserved, self.failed].map(|failed| Decimal::from(failed) <= errors);
         (proven == possible).then_some(proven)
     }
 }
 
-// --- [PRESENTATION]
+// --- [REPORTS]
 
-pub(crate) fn shown(length: Duration) -> String { SpanPrinter::new().unsigned_duration_to_string(&length) }
+impl ObjectiveReport<'_> {
+    #[must_use]
+    pub fn definition(&self) -> String { format!("{} · {}", self.probe, self.objective.name) }
+
+    pub fn rules(&self) -> impl Iterator<Item = &str> { self.alerts.iter().map(|state| state.rule.name.as_str()) }
+
+    pub fn alerts(&self) -> impl Iterator<Item = Alert<&Self>> {
+        self.alerts.iter().map(move |state| Alert { rule: state.rule.name.clone(), subject: self.probe.into(), firing: state.firing, evidence: self })
+    }
+}
 
 impl fmt::Display for ObjectiveReport<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -177,7 +199,8 @@ impl fmt::Display for ObjectiveReport<'_> {
             None => "undetermined",
         };
         let met = decided(self.met, "met", "missed");
-        writeln!(out, "{} through {} · objective {} of {}% {met} over {}", self.probe, self.through, self.objective, (Decimal::ONE_HUNDRED * self.target).normalize(), shown(self.window))?;
+        let ServiceLevelObjective { name, target, window, .. } = self.objective;
+        writeln!(out, "{} through {} · objective {name} of {}% {met} over {}", self.probe, self.through, (Decimal::ONE_HUNDRED * target).normalize(), shown(*window))?;
         writeln!(out, "{} available, {} failed, {} unobserved", self.measured.available, self.measured.failed, self.measured.unobserved)?;
         self.availability.iter().try_for_each(|availability| writeln!(out, "Availability {:.3}%", Decimal::ONE_HUNDRED * availability))?;
         self.outages.iter().try_for_each(|outage| {

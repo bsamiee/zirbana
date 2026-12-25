@@ -22,7 +22,7 @@ use zirbana_postgres::databases::ServerPlan;
 use zirbana_postgres::docker::{Configuration, Container, sample};
 use zirbana_postgres::installation::RoleNames;
 use zirbana_postgres::pgbouncer::PoolerSample;
-use zirbana_postgres::roles::LoginSpec;
+use zirbana_postgres::roles::{LoginSpec, RoleChange};
 use zirbana_postgres::statistics::ServerSample;
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, Endpoints, PostgresError, Server, ServerSpec};
 use zirbana_registry::PinnedImage;
@@ -70,7 +70,7 @@ impl Own {
         Server { endpoints: Endpoints { server, pooler: Some(pooler), password: &self.password, container: Some(container), .. }, owner: "tests", concurrency: const { NonZero::new(2).unwrap() }, .. }
     }
 
-    pub(crate) const fn configuration<'held>(&'held self, settings: &'held BTreeMap<String, String>) -> Configuration<'held> { Configuration { image: &self.image, settings, memory: Some(MEMORY) } }
+    pub(crate) fn configuration(&self, settings: &BTreeMap<String, String>) -> Configuration { Configuration { image: self.image.clone(), settings: settings.clone(), memory: Some(MEMORY) } }
 
     pub(crate) async fn login(&self, port: NonZero<u16>, database: &str) -> Result<PgConnection, sqlx::Error> { self.connected(port, "postgres", database).await }
 
@@ -177,7 +177,7 @@ async fn a_new_value_reaches_pooled_clients_between_transactions(own: &Own) -> R
     let mut client = own.connected(own.ports[1], "store", "store").await?;
     sqlx::raw_sql("BEGIN").execute(&mut client).await?;
     let undrained = limited("2s", Duration::from_millis(100)).await?;
-    assert!(matches!(undrained.changes.as_slice(), [DatabaseChange::Configure { .. }]), "{undrained:?} while a pooled transaction keeps the former value");
+    assert!(matches!(undrained.databases.values().flatten().collect::<Vec<_>>().as_slice(), [DatabaseChange::Configure { .. }]), "{undrained:?} while a pooled transaction keeps the former value");
     sqlx::raw_sql("COMMIT").execute(&mut client).await?;
     assert_eq!(sqlx::query_scalar::<_, String>("SHOW statement_timeout").fetch_one(&mut client).await?, "2s", "the next transaction of the same client");
     assert_eq!(limited("2s", PATIENCE).await?, ServerPlan::default(), "a plan after the drain");
@@ -198,8 +198,8 @@ async fn each_role_gets_its_share_and_samples_name_who_waits(own: &Own) -> Resul
 
     let users = planned.pooler_limits.ok_or("a plan without limits of PgBouncer")?.users;
     let mut sessions = BTreeMap::new();
-    for change in &planned.changes {
-        let DatabaseChange::LimitConnections { role, connections } = change else { continue };
+    let limits = planned.roles.iter().flat_map(|(role, changes)| changes.iter().filter_map(move |change| if let RoleChange::LimitConnections(limit) = change { Some((role, limit)) } else { None }));
+    for (role, connections) in limits {
         let (total, through) = (usize::try_from(*connections)?, usize::try_from(users.get(role).ok_or("a role PgBouncer does not limit")?.connections)?);
         let homes = if role == COURIER { ["blog", "shop"] } else { [role.trim_end_matches("_read"); 2] };
         let mut held = Vec::with_capacity(total);

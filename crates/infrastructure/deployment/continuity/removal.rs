@@ -5,22 +5,19 @@ use futures::future::OptionFuture;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::Store;
 use zirbana::reference::{Address, Origin};
-use zirbana_backup::{Defect, Hold, Repository, RepositoryError};
+use zirbana_backup::{Defect, Hold, RepositoryError};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_provisioning::record::Request;
 
-use super::{Database, destination, storage};
+use super::{Archives, Database};
 use crate::DeploymentError;
-use crate::accounts::requirements::Scope;
 use crate::changes::origin;
 use crate::disclosure::Withheld;
 use crate::host::{Host, Run};
-use crate::operator::Operator;
 use crate::record::InstanceRecord;
 use crate::retirement::{RemovalError, protected};
 use crate::state::Snapshot;
@@ -70,10 +67,9 @@ impl fmt::Display for Removed {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Host, database: &Database, archive: Uuid) -> Result<Removal, DeploymentError> {
-    let named = crate::plan::environment(document, environment)?;
-    let operator = Operator::open(run, document, Some(named), host, Scope::Backup).await?;
+    let archives = Archives::open(run, document, environment, host).await?;
     run.bounded(async || {
-        let found = planned(&operator, named, &storage(&operator, named).await?, &operator.state().await?, (database, archive)).await?;
+        let found = archives.removal(&archives.operator.state().await?, database, archive).await?;
         Ok(found.ok_or_else(|| RepositoryError::Missing { subject: database.subject(), id: archive })?)
     })
     .await
@@ -83,19 +79,18 @@ impl Removal {
     pub async fn apply(self, run: &Run, document: &Document, host: &Host) -> Result<Removed, DeploymentError> {
         let Self { backend, environment, store, database, archive, version, .. } = &self;
         let named = crate::plan::environment(document, environment)?;
-        let is_declared = (&document.backend, &Withheld::from(destination(named)?.clone())) == (backend, store);
+        let is_declared = document.backend == *backend && named.backup.as_ref().is_some_and(|declared| *store == declared.store.clone().into());
         is_declared.ok_or_else(|| refused(database, *archive, "the definition names another backend or backup store than its plan. Plan its removal again"))?;
-        let operator = Operator::open(run, document, Some(named), host, Scope::Backup).await?;
-        let state = run.bounded(async || operator.state().await).await?;
+        let archives = Archives::open(run, document, environment, host).await?;
+        let state = run.bounded(async || archives.operator.state().await).await?;
         let read = owner(&state, database).cloned().unwrap_or_else(|| state.services.address(&database.instance));
-        let removing = operator.claimed(run, zirbana_state::Scope::default().reading([read]), format!("backup remove {environment}"), async |claim| {
+        let removing = archives.operator.claimed(run, zirbana_state::Scope::default().reading([read]), format!("backup remove {environment}"), async |claim| {
             run.bounded(async || {
-                let storage = storage(&operator, named).await?;
-                let found = planned(&operator, named, &storage, &claim.state(), (database, *archive)).await?;
+                let found = archives.removal(&claim.state(), database, *archive).await?;
                 let removed = OptionFuture::from(found.map(async |standing| {
                     (standing == self).ok_or_else(|| refused(database, *archive, "it is another one than its plan shows. Plan its removal again"))?;
                     claim.require_current().await?;
-                    Ok::<_, DeploymentError>(storage.remove(&database.subject(), *archive, version.as_deref()).await?)
+                    Ok::<_, DeploymentError>(archives.repository().await?.remove(&database.subject(), *archive, version.as_deref()).await?)
                 }));
                 let was_absent = removed.await.transpose()?.is_none();
                 Ok(Removed { database: database.clone(), archive: *archive, was_absent })
@@ -106,27 +101,25 @@ impl Removal {
     }
 }
 
-async fn planned(operator: &Operator<'_>, named: &Environment, storage: &Repository, state: &Snapshot, (database, archive): (&Database, Uuid)) -> Result<Option<Removal>, DeploymentError> {
-    let stored = match storage.find(&database.subject(), archive).await {
-        Err(RepositoryError::Unread(unread)) => Some(match unread.defect {
-            Defect::Field { version, bytes, hold, .. } => (version, Some(bytes), hold, None),
-            Defect::Undescribed { .. } => (None, None, None, None),
-        }),
-        read => read?.map(|read| (read.version, Some(read.bytes), read.hold, Some(read.captured))),
-    };
-    let planned = stored.map(|(version, bytes, hold, captured)| {
-        kept(state, database, hold, Timestamp::now()).map_or(Ok(()), |reason| Err(refused(database, archive, reason)))?;
-        let (backend, environment, store) = (operator.document.backend.clone(), named.id.name().clone(), destination(named)?.clone().into());
-        Ok(Removal { backend, environment, store, database: database.clone(), archive, version, bytes, captured })
-    });
-    planned.transpose()
-}
-
-fn kept(state: &Snapshot, database: &Database, hold: Option<Hold>, now: Timestamp) -> Option<String> {
-    protection(state, database).map(protected).or_else(|| match hold.filter(|hold| hold.is_active(now))? {
-        Hold::Until(end) => Some(format!("a lock keeps it until {end}")),
-        Hold::Indefinite => Some("a hold without an end keeps it. Lift that hold in the bucket first".to_owned()),
-    })
+impl Archives<'_> {
+    async fn removal(&self, state: &Snapshot, database: &Database, archive: Uuid) -> Result<Option<Removal>, DeploymentError> {
+        let (version, bytes, hold, captured) = match self.repository().await?.find(&database.subject(), archive).await {
+            Ok(None) => return Ok(None),
+            Ok(Some(read)) => (read.version, Some(read.bytes), read.hold, Some(read.captured)),
+            Err(RepositoryError::Unread(unread)) => match unread.defect {
+                Defect::Field { version, bytes, hold, .. } => (version, Some(bytes), hold, None),
+                Defect::Undescribed { .. } => (None, None, None, None),
+            },
+            Err(source) => return Err(source.into()),
+        };
+        let kept = protection(state, database).map(protected).or_else(|| match hold.filter(|hold| hold.is_active(Timestamp::now()))? {
+            Hold::Until(end) => Some(format!("a lock keeps it until {end}")),
+            Hold::Indefinite => Some("a hold without an end keeps it. Lift that hold in the bucket first".to_owned()),
+        });
+        kept.map_or(Ok(()), |reason| Err(refused(database, archive, reason)))?;
+        let (backend, environment, store) = (self.operator.document.backend.clone(), self.named.id.name().clone(), self.store.clone().into());
+        Ok(Some(Removal { backend, environment, store, database: database.clone(), archive, version, bytes, captured }))
+    }
 }
 
 fn protection<'state>(state: &'state Snapshot, database: &Database) -> Option<&'state Address> {

@@ -70,6 +70,7 @@ Each package lists the rights its kinds need. Connecting asks the provider nothi
 None of these calls waits for the provider. They return a `Submission`, which you can store as JSON. When it holds an operation, ask `status` until that is `Finished`. Then `read` until the object is `ready`, or until `failure` says why it never will be.
 
 - While the provider works on the object, `change` and `remove` can return without sending anything. Repeat them until `read` shows the result
+- Compute Engine refuses a change while the object is not ready or a peering is under way. The call then sends it again, for up to 4 minutes
 - `Progress::Awaiting` needs a person, as for an unpaid order
 - `Progress::Ending` needs nobody. The object goes by itself when its paid term ends
 - Failed objects stay, and can cost money until you remove them
@@ -248,5 +249,5 @@ What differs by account is in `Scope`:
 - No order to a real account has tested this package. What `replay` promises comes from the documentation of the providers
 - Stored operations of your own company can be read back. A `Provider` in other JSON is read only when this package names it
 - Run work that looks once in `look_once`. A host that never answered then fails each later request at once
-- Build a client of the AWS SDK on `aws_sdk::http_client`, and one of `object_store` on `object_store::RedactingConnector`. Both keep your session token out of errors and logs
+- To keep session tokens out of errors, build AWS clients on `aws_sdk::http_client`, and `object_store` clients on `object_store::RedactingConnector`
 - For a request that no kind covers, `http::Client` sends JSON to any endpoint of these providers

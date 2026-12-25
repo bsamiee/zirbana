@@ -8,25 +8,14 @@ use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME,
 use serde_json::Value;
 
 use super::errors::is_failed;
-use super::records::{labels, trace_id};
-use super::{ErrorGroup, Latency, LatencyChange, Page, QueryResult, RouteStatistics, StoredBatch, StoredSeries};
+use super::records::{identifier, labels};
+use super::{ErrorGroup, Latency, LatencyChange, Page, RouteStatistics, StoredBatch, StoredSeries};
 use crate::metrics::{Point, points};
 use crate::signals::{json, record_time, severity, timestamp};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [PAGES]
-
-impl fmt::Display for QueryResult {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Batches(page) => write!(out, "{page}"),
-            Self::Errors(page) => write!(out, "{page}"),
-            Self::Series(page) => write!(out, "{page}"),
-            Self::Services(page) => write!(out, "{page}"),
-        }
-    }
-}
+// --- [RECORDS]
 
 impl<T: fmt::Display> fmt::Display for Page<T> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -37,14 +26,12 @@ impl<T: fmt::Display> fmt::Display for Page<T> {
     }
 }
 
-// --- [RECORDS]
-
 impl fmt::Display for StoredBatch {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let logs = self.batch.log_records().map(|(resource, log)| {
             let body = log.body.as_ref().map_or_default(|body| json(body).to_string());
             let said = joined(" ", [body, labelled(&labels(&log.attributes))]);
-            let line = joined(" · ", [severity(log).unwrap_or_default().to_owned(), log.event_name.clone(), said, named("trace", trace_id(&log.trace_id))]);
+            let line = joined(" · ", [severity(log).unwrap_or_default().to_owned(), log.event_name.clone(), said, named("trace", identifier::<16>(&log.trace_id))]);
             (record_time(log, self.received), resource, line)
         });
         let spans = self.batch.spans().map(|(resource, span)| {
@@ -52,7 +39,7 @@ impl fmt::Display for StoredBatch {
             let took = start.zip(end).filter(|(begun, ended)| begun <= ended).map_or_default(|(begun, ended)| elapsed(ended.duration_since(begun).as_nanos(), Direction::Auto));
             let failed = if is_failed(span) { "failed".to_owned() } else { String::new() };
             let message = span.status.as_ref().filter(|status| !status.message.is_empty()).map_or_default(|status| Value::from(status.message.as_str()).to_string());
-            (start.or(end).unwrap_or(self.received), resource, joined(" · ", [span.name.clone(), took, failed, message, named("trace", trace_id(&span.trace_id))]))
+            (start.or(end).unwrap_or(self.received), resource, joined(" · ", [span.name.clone(), took, failed, message, named("trace", identifier::<16>(&span.trace_id))]))
         });
         let readings = self.batch.metrics().flat_map(|(resource, metric)| points(metric).flat_map(Point::readings).map(move |reading| (resource, reading)));
         let readings = readings.map(|(resource, reading)| {

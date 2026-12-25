@@ -13,6 +13,8 @@ use zirbana_accounts::Provider;
 use zirbana_compute::machines::{DiskRetention, MachineDisk, PowerState, Removal};
 use zirbana_dns::records::RecordSet;
 
+use crate::machines::removal::Emptying;
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, derive_more::From)]
@@ -65,6 +67,7 @@ pub enum Effect {
     Network { before: BTreeSet<String> },
     Units,
     Machine(ProviderImpact),
+    Host(Emptying),
     Records(BTreeSet<RecordSet>),
     Object(Option<String>),
     Abandoned(Address),
@@ -82,6 +85,7 @@ impl Effect {
                 let is_named = |held: &Allocation| reviewed.allocation.as_ref().is_some_and(|named| held.disks_to(DiskRetention::Delete).all(|disk| named.disks.contains(disk)));
                 found.allocation.as_ref().is_none_or(is_named) && *found == ProviderImpact { allocation: found.allocation.clone(), ..reviewed.clone() }
             }
+            (Self::Host(reviewed), Self::Host(found)) => reviewed.is_confirmed(found),
             (Self::Object(_), Self::Object(None)) => true,
             (Self::Network { before }, Self::Network { before: left }) => left.is_subset(before),
             (Self::Container { owner, stage, status, before, volumes }, Self::Container { owner: held, stage: level, status: now, before: left, volumes: stored }) =>
@@ -142,6 +146,7 @@ pub enum Settlement {
     Removed,
     Absent,
     Forgotten,
+    Emptied,
     Kept(Reason),
     Unavailable(String),
 }
@@ -194,6 +199,7 @@ impl fmt::Display for Outcome {
             Settlement::Removed => write!(out, "removed {target}"),
             Settlement::Absent => write!(out, "{target} was already absent"),
             Settlement::Forgotten => write!(out, "forgot {target}, and deleted nothing"),
+            Settlement::Emptied => write!(out, "emptied {target}, whose server runs on"),
             Settlement::Kept(reason) => write!(out, "kept {target}: {reason}"),
             Settlement::Unavailable(error) => write!(out, "{target}: {error}"),
         }
@@ -227,10 +233,11 @@ impl fmt::Display for Effect {
                     kept => write!(out, ". It leaves {}, which can cost money", kept.iter().format(", ")),
                 }
             }
+            Self::Host(emptying) => emptying.fmt(out),
             Self::Records(records) if records.is_empty() => out.write_str("forget it, as its zone holds no record of it"),
             Self::Records(records) => write!(out, "withdraw {}", records.iter().map(RecordSet::key).format(", ")),
             Self::Object(Some(object)) => write!(out, "delete {object}"),
-            Self::Abandoned(machine) => write!(out, "forget it, as {machine} left the definition. Its volume stays there if the machine still exists"),
+            Self::Abandoned(machine) => write!(out, "forget it, as {machine} left the definition. What is on that server stays there"),
             Self::Object(None) => out.write_str("forget it, as its provider holds none"),
         }
     }

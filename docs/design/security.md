@@ -60,7 +60,7 @@ One random data key encrypts the records of an environment, and the public key o
 - When it stops at one environment, those before it have the new readers and the others the old. Run it again
 - New environments take the readers of one beside them
 
-Keep the key of a second reader offline. If the last key is lost, nobody can open the state. The apps keep running, but the only copies of the service passwords are the variables of the containers. With a new state, the engine refuses each server whose volume holds data under a password it does not know.
+Keep the key of a second reader offline. If the last key is lost, nobody can open the state. The apps keep running, but the only copies of the service passwords are the variables of the containers. A new state [starts without them](definition.md#032-lost_state).
 
 ## [04]-[CHANGED_VALUES]
 

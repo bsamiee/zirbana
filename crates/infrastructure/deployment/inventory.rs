@@ -41,6 +41,7 @@ use crate::ingress::{Exposure, dns, edge};
 use crate::machines::connections::Connections;
 use crate::machines::registries;
 use crate::machines::servers::{self, Access};
+use crate::network::Topology;
 use crate::plan::Planner;
 use crate::report::ErrorReport;
 use crate::retirement::data::holds_data;
@@ -123,6 +124,8 @@ pub enum Stays {
     Protected(Address),
     #[display(" as it is, and the next complete `apply` forgets it")]
     Read,
+    #[display(" as it is until `destroy` empties it")]
+    Former,
 }
 
 impl Stays {
@@ -441,7 +444,8 @@ impl Inventory {
 
     pub(crate) async fn observe(planner: &Planner<'_>, requested: &Intent, missing: Vec<Refusal>, stored: Result<Snapshot, DeploymentError>) -> Result<(Self, Observed), DeploymentError> {
         let Planner { operator, named, bound, .. } = planner;
-        let (accounts, topology, bound, mesh) = (&operator.accounts, operator.topology(named), *bound, operator.document.network.as_ref());
+        let topology = Topology { ingress: named.public_ingress(&requested.routes), ..operator.topology(named) };
+        let (accounts, unrecorded, bound, mesh) = (&operator.accounts, Snapshot::default(), *bound, operator.document.network.as_ref());
         let instances = &requested.resources.instances;
         let look_up = async |held: &Snapshot| {
             let databases = instances.iter().filter_map(|instance| Some((instance.address(), hosted::managed(instance)?))).collect();
@@ -462,7 +466,7 @@ impl Inventory {
                 held.map(|held| each(hosts, bound, async |machine| (machine.id.name().clone(), observe_machine(&operator.project, requested, &connections, machine, held, &registries, bound).await)));
             tokio::join!(
                 OptionFuture::from(seeing),
-                topology.observe(held, named.public_ingress(&requested.routes), bound),
+                topology.observe(held.unwrap_or(&unrecorded), bound),
                 OptionFuture::from(mesh.map(|mesh| accounts.mesh_peers(mesh))),
                 OptionFuture::from(held.map(|held| Box::pin(look_up(held)))),
             )
@@ -556,8 +560,9 @@ impl Inventory {
         for (instance, change) in observed {
             let Some(change) = self.settle(instance.address(), change) else { continue };
             let runtime = instance.address().child(Segment::Runtime);
-            self.live.extend(change.live().map(|live| (runtime.clone(), live)));
-            self.notes.extend(change.notes().map(|note| format!("{} {note}", instance.address())));
+            let (live, notes) = change.shown();
+            self.live.extend(live.map(|live| (runtime.clone(), live)));
+            self.notes.extend(notes.map(|note| format!("{} {note}", instance.address())));
             self.standing.extend((change.action == Action::Keep).then_some(runtime));
             self.managed.insert(instance.name().clone(), change);
         }

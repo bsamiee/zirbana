@@ -1,15 +1,14 @@
 use std::collections::BTreeMap;
 
-use itertools::{Either, Itertools};
+use itertools::Itertools;
 use serde::Serialize;
 use sqlx::types::Json;
 use sqlx::{FromRow, PgConnection};
 
-use crate::connection::{identifier, literal};
+use crate::connection::{Server, identifier, literal};
 use crate::databases::{Database, DatabaseSpec};
 use crate::errors::PostgresError;
 use crate::maintenance::change;
-use crate::server::Server;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -42,7 +41,10 @@ impl Server<'_> {
         databases: &[DatabaseSpec<'_>],
         held: &BTreeMap<String, Database>,
     ) -> Result<(BTreeMap<String, Vec<ExtensionChange>>, Vec<(String, PostgresError)>), PostgresError> {
-        let wanted = databases.iter().filter(|database| !database.extensions.is_empty()).into_group_map_by(|database| paths(database.settings));
+        let wanted = databases
+            .iter()
+            .filter(|database| !database.extensions.is_empty())
+            .into_group_map_by(|database| PATHS.into_iter().filter_map(|path| Some((path.to_owned(), database.setting(path)?.clone()))).collect::<BTreeMap<_, _>>());
         if wanted.is_empty() {
             return Ok(Default::default());
         }
@@ -58,10 +60,6 @@ impl Server<'_> {
         });
         Ok(resolving.await?.into_iter().partition_result())
     }
-}
-
-fn paths(settings: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    settings.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.clone())).filter(|(name, _)| PATHS.contains(&name.as_str())).collect()
 }
 
 async fn select_paths(connection: &mut PgConnection, paths: &BTreeMap<String, String>) -> Result<(), sqlx::Error> {
@@ -85,14 +83,11 @@ async fn resolved(
         refusal: Option<String>,
     }
     let rows = sqlx::query_as::<_, Row>(include_str!("extensions.sql")).bind(Json(requested)).bind(installed.map(Json)).fetch_all(connection).await?;
-    let mut rows = rows.into_iter().into_group_map_by(|row| row.database.clone());
+    let mut found = rows.into_iter().map(|Row { database, change, refusal }| (database, refusal.map_or(Ok(change), Err))).into_group_map();
     let outcomes = requested.keys().map(|&database| {
-        let (changes, refused): (Vec<_>, Vec<_>) = rows.remove(database).into_iter().flatten().partition_map(|Row { change, refusal, .. }| match refusal {
-            None => Either::Left(change),
-            Some(reason) => Either::Right(format!("extension {} {reason}", change.name)),
-        });
-        let refusal = || (database.to_owned(), PostgresError::refused(format_args!("database `{database}`"), refused.iter().format(", ")));
-        refused.is_empty().then(|| (database.to_owned(), changes)).ok_or_else(refusal)
+        let (changes, refused): (Vec<_>, Vec<_>) = found.remove(database).into_iter().flatten().partition_result();
+        let supplied = PostgresError::unless(format_args!("database `{database}`"), refused);
+        supplied.map(|()| (database.to_owned(), changes)).map_err(|refusal| (database.to_owned(), refusal))
     });
     Ok(outcomes.collect())
 }
@@ -101,10 +96,11 @@ async fn resolved(
 
 pub(crate) async fn apply(connection: &mut PgConnection, database: &str, requested: &BTreeMap<String, Option<String>>, paths: &BTreeMap<String, String>) -> Result<(), PostgresError> {
     select_paths(connection, paths).await?;
-    let resolved = resolved(connection, &BTreeMap::from([(database, requested)]), None).await?;
-    let changes = resolved.into_iter().collect::<Result<BTreeMap<_, _>, _>>().map_err(|(_, refusal)| refusal)?;
-    for update in changes.into_values().flatten() {
-        change(connection, database, update.statement()).await?;
+    for outcome in resolved(connection, &BTreeMap::from([(database, requested)]), None).await? {
+        let (_, changes) = outcome.map_err(|(_, refusal)| refusal)?;
+        for update in changes {
+            change(connection, database, update.statement()).await?;
+        }
     }
     Ok(())
 }

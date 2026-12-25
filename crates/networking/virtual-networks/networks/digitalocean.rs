@@ -13,10 +13,12 @@ use serde_with::{NoneAsEmptyString, serde_as};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Answer, Endpoint, Team, network_tag};
 use zirbana_accounts::http::stated;
-use zirbana_accounts::{CONCURRENT_READS, Discovery, Identity, Kind, Location, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier, present};
+use zirbana_accounts::{
+    CONCURRENT_READS, Discovery, Identity, Kind, Location, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier, present, uncontended,
+};
 
-use super::{Networks, Reach, named, named_owner, uncontended, untranslatable};
-use crate::resources::{Connection, NatGateway, Network, Occupant, Peering, Placement, Segment, State, Subnet, TimeoutSeconds, Translation};
+use super::{Capabilities, Claim, NAME, Networks, Reach, named};
+use crate::resources::{Connection, NatGateway, Network, NextHop, Occupant, Peering, Placement, Segment, State, Subnet, TimeoutSeconds, Translation};
 use crate::topology::{NetworkSpec, Source};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -28,29 +30,22 @@ mod routes;
 
 const PROVIDER: Provider = Provider::Digitalocean;
 
-const DROPLET: &str = "do:droplet";
-
-const NAT_GATEWAY: &str = "do:nat_gateway";
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
 impl Networks for Team {
-    fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
-        let is_placed = made(spec).all(|range| is_private(&range)) && (spec.source != Source::Create || default_range(spec).is_some());
-        let ranges = made(spec).chain(spec.prefixes.iter().copied()).format(", ");
-        let unplaced = (!is_placed).then(|| PROVIDER.refuse(ranges, Refusal::Unsupported("a new network or subnet needs a private IPv4 range between /16 and /28")));
-        let gateway = untranslatable(PROVIDER, spec, |_, nat| {
-            (nat.source == Source::Create && (nat.size.is_none() || nat.addresses.len() > 1)).then_some(Refusal::Invalid("a new one needs a size and takes one fixed address"))
-        });
-        let route = spec.subnets.values().flat_map(|subnet| subnet.routes.keys()).find(|destination| destination.addr().is_ipv6());
-        let route = route.map(|destination| PROVIDER.refuse(format_args!("the route to {destination}"), Refusal::Unsupported("a route leads to an IPv4 range")));
-        unplaced.or(gateway).or(route).map_or(Ok(()), Err)
+    fn capabilities(&self) -> Capabilities { Capabilities { admits: Reach::Nothing, .. } }
+
+    fn fault(&self, spec: &NetworkSpec, claim: Claim<'_>) -> Option<Refusal> {
+        let unplaced = Refusal::Unsupported("a new network or subnet needs a private IPv4 range between /16 and /28");
+        Some(match claim {
+            Claim::Network(_) if default_range(spec).is_none() => unplaced,
+            Claim::Subnet(range, _) if !is_private(&range) => unplaced,
+            Claim::NatGateway(_, nat) if nat.source == Source::Create && (nat.size.is_none() || nat.addresses.len() > 1) => Refusal::Invalid("a new one needs a size and takes one fixed address"),
+            Claim::Route { destination, .. } if destination.addr().is_ipv6() => Refusal::Unsupported("a route leads to an IPv4 range"),
+            _ => return None,
+        })
     }
-
-    fn nat_gateways(&self) -> Option<&dyn Supplier<NatGateway>> { Some(self) }
-
-    fn admits(&self) -> Reach { Reach::Nothing }
 
     async fn occupants(&self, network: &str, subnet: &str) -> Result<Vec<Occupant>, ProviderError> {
         #[derive(Deserialize)]
@@ -59,9 +54,9 @@ impl Networks for Team {
         }
 
         let members = present(self.client.list::<Member>(["vpcs", network, "subnets", subnet, "members"], []).await)?;
-        let occupant = |Member { urn }| match urn.rsplit_once(':') {
-            Some((DROPLET, id)) => Occupant::Machine(Identity { id: id.to_owned(), immutable: id.to_owned() }),
-            Some((NAT_GATEWAY, id)) => Occupant::NatGateway(id.to_owned()),
+        let occupant = |Member { urn }| match next_hop(&urn) {
+            Some(NextHop::Machine(id)) => Occupant::Machine(Identity { id: id.clone(), immutable: id }),
+            Some(NextHop::NatGateway(id)) => Occupant::NatGateway(id),
             _ => Occupant::Other(urn),
         };
         Ok(members.into_iter().flatten().map(occupant).collect())
@@ -224,26 +219,31 @@ impl Kind<Team> for NatGateway {
     }
 
     async fn create(team: &Team, wanted: Translation<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let TimeoutSeconds { tcp, udp, icmp } = wanted.timeouts;
-        let egresses = wanted.addresses.first().map(|address| json!({ "public_gateways": [{ "ipv4": address }] }));
-        let body = json!({
-            "name": named(owner), "type": "PUBLIC", "region": team.region()?, "size": wanted.size, "egresses": egresses,
-            "vpcs": [{ "vpc_uuid": wanted.network, "subnet_uuid": wanted.subnet }],
-            "tcp_timeout_seconds": tcp, "udp_timeout_seconds": udp, "icmp_timeout_seconds": icmp,
-        });
+        let place = Placement { network: wanted.network.to_owned(), subnet: Some(wanted.subnet.to_owned()), default_gateway: false };
+        let body = gateway(Some(&named(owner)), wanted.size, wanted.timeouts, [&place], Some((team.region()?, wanted.addresses.first())));
         team.post(&["vpc_nat_gateways"], body).await
     }
 
     async fn apply(team: &Team, found: &Observation<Self>, wanted: &Translation<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let held = &found.observed;
-        let TimeoutSeconds { tcp, udp, icmp } = wanted.timeouts.or(held.timeouts);
-        let vpcs = held.placements.iter().map(|Placement { network, subnet, default_gateway }| json!({ "vpc_uuid": network, "subnet_uuid": subnet, "default_gateway": default_gateway }));
-        let body = json!({
-            "name": found.name, "size": wanted.size.or(held.size), "vpcs": vpcs.collect_vec(),
-            "tcp_timeout_seconds": tcp, "udp_timeout_seconds": udp, "icmp_timeout_seconds": icmp,
-        });
+        let body = gateway(found.name.as_deref(), wanted.size.or(held.size), wanted.timeouts.or(held.timeouts), &held.placements, None);
         team.client.submit(Method::PUT, <Self as Kind<Team>>::ENDPOINT.at(&found.identity.id), Some(&stated(body))).await.map(|()| None)
     }
+}
+
+fn gateway<'held>(
+    name: Option<&str>,
+    size: Option<NonZero<u64>>,
+    TimeoutSeconds { tcp, udp, icmp }: TimeoutSeconds,
+    placements: impl IntoIterator<Item = &'held Placement>,
+    creation: Option<(&str, Option<&Ipv4Addr>)>,
+) -> Value {
+    let (region, address) = creation.unzip();
+    let vpcs = placements.into_iter().map(|Placement { network, subnet, default_gateway }| json!({ "vpc_uuid": network, "subnet_uuid": subnet, "default_gateway": default_gateway }));
+    json!({
+        "name": name, "size": size, "vpcs": vpcs.collect_vec(), "tcp_timeout_seconds": tcp, "udp_timeout_seconds": udp, "icmp_timeout_seconds": icmp,
+        "type": region.map(|_| "PUBLIC"), "region": region, "egresses": address.flatten().map(|address| json!({ "public_gateways": [{ "ipv4": address }] })),
+    })
 }
 
 // --- [OBSERVATIONS]
@@ -258,12 +258,21 @@ fn state(status: String) -> (State, Option<String>) {
 }
 
 fn observed<T>(id: &str, name: String, region: Option<String>, ready: bool, resource: T) -> Observation<T> {
-    let owner = named_owner(&name);
+    let owner = Owner::named(NAME, &name);
     Observation { name: Some(name), location: Location { region, zone: None }, ..Observation::new(id, id, owner, ready, resource) }
 }
 
-fn made(spec: &NetworkSpec) -> impl Iterator<Item = IpNet> { spec.subnets.iter().filter(|(_, subnet)| subnet.source == Source::Create).map(|(range, _)| *range) }
+fn next_hop(urn: &str) -> Option<NextHop> {
+    match urn.rsplit_once(':')? {
+        ("do:droplet", machine) => Some(NextHop::Machine(machine.to_owned())),
+        ("do:nat_gateway", gateway) => Some(NextHop::NatGateway(gateway.to_owned())),
+        _ => None,
+    }
+}
 
-fn default_range(spec: &NetworkSpec) -> Option<IpNet> { made(spec).chain(spec.prefixes.iter().copied()).find(is_private) }
+fn default_range(spec: &NetworkSpec) -> Option<IpNet> {
+    let made = spec.subnets.iter().filter(|(_, subnet)| subnet.source == Source::Create).map(|(range, _)| range);
+    made.chain(&spec.prefixes).copied().find(is_private)
+}
 
 fn is_private(range: &IpNet) -> bool { matches!(range, IpNet::V4(prefix) if (16..=28).contains(&prefix.prefix_len()) && prefix.network().is_private()) }

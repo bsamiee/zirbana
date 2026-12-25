@@ -12,13 +12,13 @@ use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Project};
 use zirbana_registry::PinnedImage;
 
-use self::containers::{CONFIG, LIMITS, READY, SETTINGS_FILE, USER, VOLUME, settings, upload};
-use self::helpers::query;
-use crate::configuration::SettingChanges;
+use self::containers::{CONFIG, DATA, LIMITS, READY, settings, upload};
+use self::programs::Session;
+use crate::configuration::{self, SettingChanges};
+use crate::connection::Server;
 use crate::errors::PostgresError;
-use crate::installation::KEPT_SETTINGS;
+use crate::installation::{POOLER, is_reserved};
 use crate::pgbouncer::PoolerLimits;
-use crate::server::Server;
 use crate::statistics::Sample;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -27,19 +27,11 @@ mod backup;
 mod comparison;
 mod containers;
 mod fixtures;
-mod helpers;
+mod programs;
 
 pub use self::backup::rehearse;
 pub use self::containers::readiness;
 pub use self::fixtures::{Fixture, FixtureDatabase, Isolation};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const CHECK: &str = r#"
-staged=$(mktemp -d) && trap 'rm -rf "$staged"' EXIT &&
-cat >"$staged/checked.conf" && ln -s "$PGDATA"/* "$staged" && rm -f "$staged/postmaster.pid" &&
-postgres -C "$0" -D "$staged" --config-file="$staged/checked.conf"
-"#;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -56,14 +48,14 @@ pub struct Container<'server> {
     pub name: &'server str,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Configuration<'server> {
-    pub image: &'server PinnedImage,
-    pub settings: &'server BTreeMap<String, String> = const { &BTreeMap::new() },
+#[derive(Debug, Clone)]
+pub struct Configuration {
+    pub image: PinnedImage,
+    pub settings: BTreeMap<String, String> = BTreeMap::new(),
     pub memory: Option<NonZero<u64>> = None,
 }
 
-impl Configuration<'_> {
+impl Configuration {
     fn planned(&self) -> Option<u64> {
         let bytes = self.memory?;
         let step = bytes.ilog2().saturating_sub(3);
@@ -79,7 +71,7 @@ impl Configuration<'_> {
         let sized = sized.into_iter().flatten().map(|(name, kibibytes)| (name.to_owned(), format!("{kibibytes}kB")));
         let stated = self.settings.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.clone()));
         let parameters = sized.chain(stated).collect::<BTreeMap<_, _>>();
-        match KEPT_SETTINGS.into_iter().find(|&name| parameters.contains_key(name)) {
+        match parameters.keys().find(|name| is_reserved(name)) {
             Some(name) => Err(PostgresError::refused(format_args!("setting `{name}`"), "belongs to the service")),
             None => Ok(parameters),
         }
@@ -109,16 +101,11 @@ impl Container<'_> {
 
     pub(crate) fn unit(&self) -> String { self.project.container_name(self.name) }
 
-    fn pooler(&self) -> String { containers::pooler(self.project, self.name) }
+    fn pooler(&self) -> String { self.project.container_name(format_args!("{}-{POOLER}", self.name)) }
 
     pub async fn stop(&self) -> Result<(), PostgresError> {
         let pooler = self.docker.stop(&self.pooler()).await;
         PostgresError::cleaned(self.docker.stop(&self.unit()).await.map_err(PostgresError::from), pooler.map_err(PostgresError::from))
-    }
-
-    async fn image(&self) -> Result<String, DockerError> {
-        let unit = self.unit();
-        self.docker.container(&unit).await?.and_then(|held| held.image).ok_or_else(|| DockerError::Missing { subject: format!("image of container {unit}") })
     }
 
     pub(crate) async fn write_limits(&self, limits: &PoolerLimits) -> Result<(), PostgresError> {
@@ -126,13 +113,18 @@ impl Container<'_> {
     }
 
     pub(crate) async fn free_bytes(&self) -> Result<Option<u64>, PostgresError> {
-        let command = ["df", "--output=avail", "--block-size=1", VOLUME].map(str::to_owned).into();
+        let command = ["df", "--output=avail", "--block-size=1", DATA].map(str::to_owned).into();
         let answer = self.docker.output(&self.unit(), ExecConfig { cmd: Some(command), ..ExecConfig::default() }).await?;
         Ok(String::from_utf8_lossy(&answer).lines().last().and_then(|bytes| bytes.trim().parse().ok()))
     }
 
     async fn check(&self, settings: &[u8], computed: &str) -> Result<(), PostgresError> {
-        let config = ExecConfig { cmd: Some(["sh", "-c", CHECK, computed].map(str::to_owned).into()), user: Some(USER.to_string()), ..ExecConfig::default() };
+        const CHECK: &str = r#"
+staged=$(mktemp -d) && trap 'rm -rf "$staged"' EXIT &&
+cat >"$staged/checked.conf" && ln -s "$PGDATA"/* "$staged" && rm -f "$staged/postmaster.pid" &&
+postgres -C "$0" -D "$staged" --config-file="$staged/checked.conf"
+"#;
+        let config = ExecConfig { cmd: Some(["sh", "-c", CHECK, computed].map(str::to_owned).into()), user: Some("postgres".to_owned()), ..ExecConfig::default() };
         let checked = self.docker.capture(&self.unit(), config, Some(settings), Limits { .. }).await?.success(|| "postgres".to_owned());
         checked.map(drop).map_err(|refused| PostgresError::refused("server", format_args!("cannot start with these settings: {}", refused.diagnostic)))
     }
@@ -143,12 +135,11 @@ impl<'server> Server<'server> {
         self.endpoints.container.ok_or_else(|| PostgresError::refused("server", "names no container to run its programs in"))
     }
 
-    pub fn containers(&self, configuration: &Configuration<'_>) -> Result<NEVec<ContainerSpec>, PostgresError> {
-        let Container { project, name, .. } = self.container()?;
-        containers::specs((project, name, self.endpoints.password), configuration, Some((self.endpoints.server, self.endpoints.pooler)), true)
+    pub fn containers(&self, configuration: &Configuration) -> Result<NEVec<ContainerSpec>, PostgresError> {
+        self.container()?.specs(self.endpoints.password, configuration, Some((self.endpoints.server, self.endpoints.pooler)), true)
     }
 
-    pub async fn run(&self, configuration: &Configuration<'_>) -> Result<(), PostgresError> {
+    pub async fn run(&self, configuration: &Configuration) -> Result<(), PostgresError> {
         let Container { docker, project, .. } = self.container()?;
         let containers = self.containers(configuration)?;
         docker.recover_replacements(project, |_| true).await?;
@@ -170,19 +161,19 @@ impl<'server> Server<'server> {
 // --- [SETTINGS]
 
 impl Server<'_> {
-    pub async fn setting_changes(&self, configuration: &Configuration<'_>) -> Result<SettingChanges, PostgresError> {
+    pub async fn setting_changes(&self, configuration: &Configuration) -> Result<SettingChanges, PostgresError> {
         let desired = configuration.parameters()?;
-        self.endpoints.with_session(self.endpoints.database, async |connection| SETTINGS_FILE.plan(connection, &desired, self.system).await).await
+        self.endpoints.with_session(self.endpoints.database, async |connection| configuration::plan(connection, &desired, self.system).await).await
     }
 
-    pub async fn needs_restart(&self, spec: &ContainerSpec, configuration: &Configuration<'_>, observed: &Observation) -> Result<Option<String>, PostgresError> {
+    pub async fn needs_restart(&self, spec: &ContainerSpec, configuration: &Configuration, observed: &Observation) -> Result<Option<String>, PostgresError> {
         let Some(Standing::Restarting { id }) = self.standing(spec, configuration, observed).await? else { return Ok(None) };
         Ok(Some(id))
     }
 
-    pub async fn reload(&self, configuration: &Configuration<'_>) -> Result<(), PostgresError> { self.settle(configuration, self.setting_changes(configuration).await?).await }
+    pub async fn reload(&self, configuration: &Configuration) -> Result<(), PostgresError> { self.settle(configuration, self.setting_changes(configuration).await?).await }
 
-    async fn standing(&self, spec: &ContainerSpec, configuration: &Configuration<'_>, observed: &Observation) -> Result<Option<Standing>, PostgresError> {
+    async fn standing(&self, spec: &ContainerSpec, configuration: &Configuration, observed: &Observation) -> Result<Option<Standing>, PostgresError> {
         let is_ours = |held: &&ContainerInspectResponse| name_of(held) == Some(&spec.name) && spec.project.owns(labels(held));
         let Some(held) = observed.containers.iter().find(is_ours) else { return Ok(None) };
         let (container, id, wanted) = (self.container()?, id_of(held)?.to_owned(), configuration.file()?);
@@ -202,7 +193,7 @@ impl Server<'_> {
         }
     }
 
-    async fn settle(&self, configuration: &Configuration<'_>, changes: SettingChanges) -> Result<(), PostgresError> {
+    async fn settle(&self, configuration: &Configuration, changes: SettingChanges) -> Result<(), PostgresError> {
         let is_applied = changes.loaded && changes.reload.is_empty();
         let outdated = if is_applied { changes.outdated } else { self.install(&configuration.file()?).await? };
         match outdated.as_slice() {
@@ -219,7 +210,7 @@ impl Server<'_> {
         let previous = held?.ok_or_else(|| DockerError::Missing { subject: format!("{CONFIG} of container {unit}") })?;
         let load = async |content: &[u8]| {
             docker.replace_file(&container.project.namespace, &unit, upload(CONFIG, content)).await?;
-            self.endpoints.with_session(self.endpoints.database, async |connection| SETTINGS_FILE.reload(connection, READY).await).await
+            self.endpoints.with_session(self.endpoints.database, async |connection| configuration::reload(connection, READY).await).await
         };
         match load(wanted).await {
             Err(source) if previous != wanted => PostgresError::cleaned(Err(source), load(&previous).await.map(drop)),
@@ -230,10 +221,9 @@ impl Server<'_> {
 
 // --- [OBSERVATION]
 
-pub async fn sample<T: Sample>(docker: &Docker, container: &str) -> Result<T, PostgresError> { PostgresError::decode("psql", &query(docker, container, "postgres", T::QUERY).await?) }
+pub async fn sample<T: Sample>(docker: &Docker, container: &str) -> Result<T, PostgresError> { Session { docker, container, .. }.read(T::QUERY.as_bytes()).await }
 
 pub async fn identity(docker: &Docker, container: &str, database: &str) -> Result<Identity, PostgresError> {
-    let answer =
-        query(docker, container, database, "SELECT json_build_object('system', (pg_control_system()).system_identifier, 'oid', oid::bigint) FROM pg_database WHERE datname = current_database()");
-    PostgresError::decode("psql", &answer.await?)
+    let query = b"SELECT json_build_object('system', (pg_control_system()).system_identifier, 'oid', oid::bigint) FROM pg_database WHERE datname = current_database()";
+    Session { docker, container, database, .. }.read(query).await
 }

@@ -1,6 +1,6 @@
 use core::net::Ipv4Addr;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use itertools::Itertools;
 use secrecy::SecretString;
@@ -9,7 +9,6 @@ use tokio::net::TcpStream;
 use zirbana::app::process::{Probe, Ready};
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::quantities::Size;
-use zirbana_docker::DockerError;
 use zirbana_placement::catalog::Generated;
 use zirbana_valkey::container::{DATA, Dataset, Engine, ServerConfig, Storage};
 use zirbana_valkey::{PORT, Server, copy_dataset};
@@ -30,26 +29,21 @@ pub(super) fn container(engine: Engine, category: ServiceKind, memory: Option<Si
     ServiceContainer { command: server.command(), env: vec![(Engine::PASSWORD_VARIABLE, password.clone())], uploads: vec![server.users()], volume: Some(DATA), port, ready }
 }
 
-async fn connected<T>(target: ServiceTarget<'_>, work: impl AsyncFnOnce(Server) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+pub(super) async fn connected<T>(target: ServiceTarget<'_>, work: impl AsyncFnOnce(Server) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
     let connecting = async |port| work(Server::connect(port, target.stored.secret(Generated::Password)?, Ready::within().into()).await?).await;
     target.docker.with_loopback(target.stored.port(PORT)?, connecting).await
 }
 
 pub(crate) async fn copy(target: ServiceTarget<'_>, engine: Engine, output: &mut File) -> Result<Dataset, DeploymentError> {
-    let (docker, container) = (target.docker, target.container());
-    let captured = connected(target, async |server| Ok(server.statistics().await?.time)).await?;
-    let copying = async |port: NonZero<u16>| Ok::<_, DeploymentError>(copy_dataset(TcpStream::connect((Ipv4Addr::LOCALHOST, port.get())).await?, target.stored.secret(Generated::Password)?, output).await?);
-    docker.with_loopback(target.stored.port(PORT)?, copying).await?;
-    let id = docker.container(&container).await?.and_then(|held| held.image).ok_or_else(|| DockerError::Missing { subject: format!("image of container {container}") })?;
-    let digests = docker.image(&id, None).await?.map(|image| image.digests);
-    Ok(Dataset { engine, captured, image: digests.into_iter().flatten().next().unwrap_or(id) })
+    let password = target.stored.secret(Generated::Password)?;
+    let copying = async |port: NonZero<u16>| {
+        let captured = Server::connect(port, password, Ready::within().into()).await?.statistics().await?.time;
+        copy_dataset(TcpStream::connect((Ipv4Addr::LOCALHOST, port.get())).await?, password, output).await?;
+        Ok::<_, DeploymentError>(captured)
+    };
+    let captured = target.docker.with_loopback(target.stored.port(PORT)?, copying).await?;
+    Ok(Dataset { engine, captured, image: target.docker.image_of(&target.container()).await?.portable() })
 }
-
-pub(super) async fn others(target: ServiceTarget<'_>, known: &BTreeSet<&str>) -> Result<BTreeSet<String>, DeploymentError> {
-    connected(target, async |server| Ok(server.other_data(known).await?)).await
-}
-
-pub(super) async fn dispose(target: ServiceTarget<'_>, name: &str) -> Result<(), DeploymentError> { connected(target, async |server| Ok(server.clear(name).await?)).await }
 
 pub(super) async fn reconcile(target: ServiceTarget<'_>, requests: &[ShareRequest<'_>]) -> Result<Vec<DeploymentError>, DeploymentError> {
     let users = target.shares(requests).into_iter().map(|user| {

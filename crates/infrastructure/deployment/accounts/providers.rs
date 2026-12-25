@@ -17,7 +17,7 @@ use zirbana_compute::inventory::{Compute, Stock};
 use zirbana_compute::machines::{Machine, hostinger};
 use zirbana_dns::zones::Zone;
 use zirbana_dns::{ZoneClient, ZoneProvider};
-use zirbana_edge::cloudflare::{CacheRules, Tunnels};
+use zirbana_edge::{CacheRules, Tunnels};
 use zirbana_managed_databases::offers::{Catalog, Offer, Terms};
 use zirbana_managed_databases::servers::{self, Engine};
 use zirbana_mesh_networks::peers::Peer;
@@ -192,7 +192,7 @@ impl Accounts {
 
     pub(crate) async fn database_account(&self, target: impl fmt::Display, offering: &HostedService) -> Result<Arc<dyn Cloud>, AccountError> {
         let place = Place::of_service(offering).ok_or_else(|| AccountError::Unavailable { target: offering.to_string(), missing: "managed databases" })?;
-        self.scope(offering.credential_scope()).cloud(place, target).await
+        self.scope(offering.terms().credential).cloud(place, target).await
     }
 
     pub(crate) fn pooling_account(&self, target: impl fmt::Display, offering: &HostedService) -> Result<Option<digitalocean::Team>, AccountError> {
@@ -201,7 +201,7 @@ impl Accounts {
     }
 
     pub(crate) async fn database_offer(&self, offering: &HostedService, major: Option<NonZero<u16>>, at: Timestamp) -> Result<Option<Offer>, AccountError> {
-        let Some(size) = offering.size() else { return Ok(None) };
+        let Some(size) = offering.terms().size else { return Ok(None) };
         let tier = if let HostedService::AzurePostgres(spec) = offering { Some(spec.tier.as_ref()) } else { None };
         let catalog: Arc<dyn Catalog> = self.database_account(offering, offering).await?;
         Ok(Some(catalog.offer(&Terms { engine: Engine::Postgres, size, tier, major, at }).await?))
@@ -247,12 +247,10 @@ impl Accounts {
         })
     }
 
-    pub(crate) async fn edge(&self, zone: &DnsZone, tunnel: &provider::cloudflare::Tunnel) -> Result<(Tunnels, CacheRules), DeploymentError> {
+    pub(crate) async fn edge(&self, zone: &DnsZone, tunnel: &provider::cloudflare::Tunnel) -> Result<Tunnels, DeploymentError> {
         let bound = self.zone_client(zone).await?;
-        let unavailable = || AccountError::Unavailable { target: zone.id().to_string(), missing: "Cloudflare account for its tunnel" };
-        let rules = self.cache_rules(zone, bound.zone())?.ok_or_else(unavailable)?;
         let account = cloudflare::Account { client: self.scope(tunnel.credential.as_ref()).cloudflare(zone.id())?, id: bound.zone().observed.account.clone() };
-        Ok((Tunnels::open(account).await?, rules))
+        Ok(Tunnels::open(account).await?)
     }
 
     pub(crate) fn cache_rules(&self, zone: &DnsZone, authority: &Observation<Zone>) -> Result<Option<CacheRules>, AccountError> {

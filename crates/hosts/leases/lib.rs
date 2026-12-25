@@ -1,11 +1,8 @@
 #![feature(default_field_values, error_reporter, nonpoison_mutex, sync_nonpoison)]
 
 mod client;
-#[cfg(unix)]
 pub mod endpoint;
 mod errors;
-#[cfg(unix)]
-mod process;
 mod protocol;
 pub mod server;
 

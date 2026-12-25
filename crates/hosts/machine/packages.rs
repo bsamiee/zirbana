@@ -23,20 +23,20 @@ impl Machine {
         const FIND: &str = r#"found=$(command -v -- "$1") && test "$(basename -- "$(readlink -f -- "$found")")" != busybox && echo "$found""#;
         let find = async || self.run(shell(FIND, [program]), &[], Privilege::User).await;
         if find().await?.stdout.is_empty() {
-            self.install_packages(INSTALL, package, &[], within).await?;
+            self.change_packages(INSTALL, package, &[], within).await?;
             self.require_success(find().await?, || format!("find `{program}` of the package `{package}`"))?;
         }
         Ok(())
     }
 
-    pub(crate) async fn install_packages(&self, script: &str, argument: &str, input: &[u8], within: Duration) -> Result<(), MachineError> {
+    pub(crate) async fn change_packages(&self, script: &str, argument: &str, input: &[u8], within: Duration) -> Result<(), MachineError> {
         const RESUME: &str = r#"
             export DEBIAN_FRONTEND=noninteractive
             test -z "$(ls /var/lib/dpkg/updates 2>/dev/null)" || dpkg --configure -a </dev/null || :"#;
         let command = shell(&format!("{RESUME}\n{script}"), [argument]);
-        let install = || self.exec(&command, input, Privilege::Root);
+        let change = || self.exec(&command, input, Privilege::Root);
         let pauses = ExponentialBuilder::default().with_jitter().with_max_delay(Duration::from_secs(10)).without_max_times().with_total_delay(Some(within));
-        install.retry(pauses).when(is_locked).await.map(drop)
+        change.retry(pauses).when(is_locked).await.map(drop)
     }
 }
 

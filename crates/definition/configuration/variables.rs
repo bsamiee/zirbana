@@ -9,6 +9,7 @@ use zirbana::app::source::Source;
 use zirbana::names::VariableName;
 use zirbana::resource::Request;
 use zirbana::resource::connection::{Encoding, Interface, Property};
+use zirbana::resource::queue::{Queue, Receive, Received};
 
 use crate::location::Library;
 use crate::messages::{Definition, Messages, Type};
@@ -99,7 +100,11 @@ impl<'app> Variables<'app> {
                 Request::Postgres(postgres) if !browser => Some(format!("{:#}", json!(Request::Postgres(app.fixture(postgres))))),
                 _ => None,
             };
-            let message = connection.request.message().filter(|_| !browser).map(|message| messages.define(key, message));
+            let named = match connection.request {
+                Request::Queue(Queue { name: Some(name), .. }) | Request::Receive(Receive { queue: Received { name, .. }, .. }) => name.as_ref(),
+                _ => key.as_ref(),
+            };
+            let message = connection.request.message().filter(|_| !browser).map(|message| messages.define(named, message));
             Entry { name: name(key.as_ref()), variable: connection.variable, typed: Typed::Record(connection.interface), message, fixture }
         });
         let settings = app.settings.iter().map(|(key, setting)| Entry { name: name(key.as_ref()), variable: key.into(), typed: Typed::Value(setting.into()), message: None, fixture: None });

@@ -47,18 +47,13 @@ use zirbana_telemetry::receive::Limits;
 use zirbana_telemetry::storage::Query;
 use zirbana_telemetry::{Batch, OtlpExporter, OtlpReceiver, Protocol, Signal};
 
-use crate::fixtures::{Failure, at, gauge, history, line, logs};
+use crate::fixtures::{Failure, PROTOBUF, at, exporter, gauge, history, line, logs, over};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const PROTOBUF: &str = "application/x-protobuf";
 const LATER: Duration = Duration::from_mins(1);
 
 fn note(text: &str) -> Batch { logs(&[], vec![line(1, text), line(2, text)]) }
-
-fn over(endpoint: &str, protocol: Protocol) -> Result<Destinations, Failure> { Ok(Destination { endpoint: endpoint.parse()?, protocol: Some(protocol) }.into()) }
-
-fn exporter(endpoint: &str, protocol: Protocol) -> Result<OtlpExporter, Failure> { Ok(OtlpExporter::new(&over(endpoint, protocol)?, [])?) }
 
 fn receipt(rejected_log_records: i64, error_message: &str) -> ExportLogsServiceResponse {
     ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess { rejected_log_records, error_message: error_message.to_owned() }) }
@@ -155,7 +150,7 @@ async fn an_answer_settles_a_batch_or_holds_back_its_signal_alone(#[case] protoc
         store.record(&batch, at(9), None, &["collector"]).await?;
     }
     let (endpoint, _serving) = answering(answer).await?;
-    let exporter = exporter(&endpoint, protocol)?;
+    let exporter = exporter(&endpoint, protocol, &[])?;
     let runs = [store.deliver(&exporter, "collector", at(9)).await?, store.deliver(&exporter, "collector", at(9)).await?];
     let seen = runs.each_ref().map(|run| (run.accepted, run.warnings.len(), run.refused.iter().map(|batch| batch.records).collect::<Vec<_>>(), run.pending));
     let expected = match expected {
@@ -180,7 +175,7 @@ async fn a_batch_is_passed_on_as_it_is_stored() -> Result<(), Failure> {
     let arrived = Arc::<Mutex<Vec<Bytes>>>::default();
     let answer = async |State(taken): State<Arc<Mutex<Vec<Bytes>>>>, body: Bytes| taken.lock().push(body);
     let (endpoint, _serving) = served(Router::new().fallback(answer).with_state(Arc::clone(&arrived))).await?;
-    let export = store.deliver(&exporter(&endpoint, Protocol::HttpProtobuf)?, "collector", at(9)).await?;
+    let export = store.deliver(&exporter(&endpoint, Protocol::HttpProtobuf, &[])?, "collector", at(9)).await?;
     assert_eq!((export.accepted, arrived.lock().as_slice()), (1, [Bytes::from(stored)].as_slice()), "a batch that is read into messages loses the field");
     Ok(())
 }
@@ -194,7 +189,7 @@ async fn a_refused_batch_is_named_with_its_reason_though_the_store_fails_after_i
     let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(folder.path().join("history.sqlite"))).await?;
     sqlx::raw_sql("CREATE TRIGGER failing BEFORE UPDATE OF settled ON delivery BEGIN SELECT RAISE(ABORT, 'disk full'); END").execute(&mut file).await?;
     let (endpoint, _serving) = served(Router::new().fallback(async || (StatusCode::BAD_REQUEST, "page ".repeat(100_000)))).await?;
-    let export = store.deliver(&exporter(&endpoint, Protocol::HttpProtobuf)?, "collector", at(9)).await?;
+    let export = store.deliver(&exporter(&endpoint, Protocol::HttpProtobuf, &[])?, "collector", at(9)).await?;
     assert!(export.refused.iter().all(|batch| batch.reason.contains("page page") && batch.reason.len() < 65_536), "{:?}", export.refused);
     assert_eq!((export.refused.len(), export.failures.len(), export.pending), (2, 2, 2), "both are named, and both are asked again");
     Ok(())
@@ -229,8 +224,8 @@ async fn a_delivery_cut_at_any_request_loses_no_batch(#[values(Fault::Unsent, Fa
             async move { wire.call(async { Ok(next.run(request).await) }, || http(StatusCode::SERVICE_UNAVAILABLE)).await.unwrap_or_else(|lost| lost) }
         });
         let (torn, _torn) = served(receiver.router().layer(cutting)).await?;
-        let ended = line.until_killed(store.deliver(&exporter(&torn, Protocol::HttpProtobuf)?, "collector", at(9))).await;
-        let whole = exporter(&sound, Protocol::HttpProtobuf)?;
+        let ended = line.until_killed(store.deliver(&exporter(&torn, Protocol::HttpProtobuf, &[])?, "collector", at(9))).await;
+        let whole = exporter(&sound, Protocol::HttpProtobuf, &[])?;
         store.deliver(&whole, "collector", at(9)).await?;
         assert_eq!(store.deliver(&whole, "collector", at(9)).await?.accepted, 0, "a settled batch is not sent again");
         let held = collected.batches(&Query { since: Some(at(0)), ..Query::default() }, Timestamp::now()).await?.records;

@@ -33,11 +33,11 @@ use self::containers::{Definition, ServiceContainer, ServiceInstance, specs};
 use self::ports::{Installing, Operations};
 use self::postgres::queues::{QueueRequest, roles};
 use self::postgres::schemas::{SchemaInput, SchemaInputs};
-use self::postgres::{DatabaseRequest, InstalledServer, Reconciled};
+use self::postgres::{DatabaseRequest, Reconciled};
 use crate::application::task::intend_seeds;
 use crate::containers::{ContainerHost, pinned, planned};
 use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
-use crate::state::Claim;
+use crate::state::{Claim, Snapshot};
 use crate::worker::transfers;
 use crate::{DeploymentError, RecordError};
 
@@ -77,7 +77,7 @@ impl<'target> ServiceTarget<'target> {
         match ownership.map(|held| held.engine) {
             Some(ServiceEngine::Postgres) => Ok(self.postgres()?.other_databases(&known).await?),
             Some(ServiceEngine::Seaweedfs) => seaweedfs::others(self, &known).await,
-            Some(ServiceEngine::Redis | ServiceEngine::Valkey) => valkey::others(self, &known).await,
+            Some(ServiceEngine::Redis | ServiceEngine::Valkey) => valkey::connected(self, async |server| Ok(server.other_data(&known).await?)).await,
             _ => Err(DeploymentError::Unsupported { target: self.stored.name.clone(), reason: "no question lists what this server holds".to_owned() }),
         }
     }
@@ -95,7 +95,7 @@ impl<'definition> ShareRequest<'definition> {
         let (instance, owner) = (source.name(), &share.owner);
         match &share.kind {
             ShareKind::Database { structure, queues, streams, .. } => {
-                let captured = |requested| inputs.get(instance, owner, requested).ok_or_else(|| std::io::Error::other(format!("no matching captured schema for {owner} on {instance}")));
+                let captured = |requested| inputs.get(instance, owner, requested).cloned().ok_or_else(|| std::io::Error::other(format!("no matching captured schema for {owner} on {instance}")));
                 let queued = QueueRequest::resolve(&share.native_name, queues, streams, bindings)?;
                 Ok(Self { share, is_selected: true, schema: structure.as_ref().map(captured).transpose()?, queues: queued })
             }
@@ -103,9 +103,8 @@ impl<'definition> ShareRequest<'definition> {
         }
     }
 
-    fn database(&self) -> Option<DatabaseRequest<'_>> {
-        let ShareKind::Database { extensions, settings, limits, .. } = &self.share.kind else { return None };
-        Some(DatabaseRequest { is_selected: self.is_selected, schema: self.schema.as_ref(), queues: &self.queues, ..DatabaseRequest::new(self.share, (extensions, settings), *limits) })
+    fn database(&self, state: &Snapshot) -> Option<DatabaseRequest<'_>> {
+        Some(DatabaseRequest { is_selected: self.is_selected, schema: self.schema.as_ref(), queues: &self.queues, ..DatabaseRequest::new(self.share, state)? })
     }
 
     fn logins(&self) -> impl Iterator<Item = (String, CredentialKind)> {
@@ -261,7 +260,7 @@ impl<'definition> Services<'definition> {
         record: &'run Record,
         docker: &Docker,
         observed: &Observation,
-    ) -> Result<(Option<(InstalledServer, Installation)>, ServiceInstance<'run>), DeploymentError> {
+    ) -> Result<(Option<(docker::Configuration, Installation)>, ServiceInstance<'run>), DeploymentError> {
         let (source, name) = (plan.source, plan.source.name());
         let stored = record.stored(name)?;
         let (image, containers, postgres) = match &plan.installation {
@@ -273,9 +272,9 @@ impl<'definition> Services<'definition> {
                 let unit = self.project.container_name(name);
                 let is_held = observed.volumes.iter().any(|volume| volume.name == unit);
                 let preserved = if is_held { requested.clone().preserving(stored.instance.postgres.as_deref()) } else { Ok(requested.clone()) };
-                let installed = preserved.and_then(|installation| Ok((InstalledServer::new(&installation, self.postgres, plan.memory)?, installation)));
+                let installed = preserved.and_then(|installation| Ok((postgres::configuration(&installation, self.postgres, plan.memory)?, installation)));
                 let (server, installation) = installed.map_err(postgres::invalid(name))?;
-                let containers = self.target(docker, stored).postgres()?.containers(&server.configuration())?;
+                let containers = self.target(docker, stored).postgres()?.containers(&server)?;
                 (server.image.clone(), Definition::Specified(containers), Some((server, installation)))
             }
         };
@@ -301,7 +300,7 @@ impl<'definition> Services<'definition> {
             let restarting = async {
                 let Some((server, _)) = postgres else { return Ok(None) };
                 let target = self.target(host.docker, record.stored(plan.source.name())?);
-                Ok::<_, DeploymentError>(target.postgres()?.needs_restart(set.first(), &server.configuration(), &observed).await?)
+                Ok::<_, DeploymentError>(target.postgres()?.needs_restart(set.first(), server, &observed).await?)
             };
             (plan.source.address(), restarting.await)
         });
@@ -376,7 +375,7 @@ impl<'definition> Services<'definition> {
             ServiceEngine::Seaweedfs => seaweedfs::reconcile(store, &plan.requests).await.map(others),
             ServiceEngine::Postgres => {
                 let transfers = transfers((docker, self.project), self.names(), self.instances, record, self.bound).await?;
-                let databases = plan.requests.iter().filter_map(ShareRequest::database).map(|request| request.beside(&state)).collect::<Vec<_>>();
+                let databases = plan.requests.iter().filter_map(|request| request.database(&state)).collect::<Vec<_>>();
                 let created = async |made: &BTreeSet<&Address>| intend_seeds(document, made, claim).await;
                 postgres::reconcile(&store.postgres()?, store.stored, &databases, (&transfers, retires), created, async |_, _| Ok(()), settled).await
             }

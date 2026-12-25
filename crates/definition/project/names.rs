@@ -27,8 +27,9 @@ const KEY: &str = "[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*";
 
 macro_rules! text {
     (@named($expected:literal, $text:ident)) => { $crate::errors::InvalidValue::new($expected, $text) };
+    (@verbatim($expected:literal, $text:ident)) => { $crate::errors::InvalidValue { expected: $expected.into(), found: Some($text.to_owned()) } };
     (@withheld($expected:literal, $text:ident)) => { $crate::errors::InvalidValue::withheld($expected) };
-    ($($name:ident($found:ident $expected:literal $(, $pattern:expr $(, $longest:expr)?)?) $(where $held:expr)?;)+) => {$(
+    ($($name:ident($found:ident $expected:literal $(, $pattern:expr $(, $longest:expr)?)?) $(like $example:literal)? $(where $held:expr)?;)+) => {$(
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde_with::DeserializeFromStr, serde_with::SerializeDisplay, derive_more::AsRef, derive_more::Display)]
         #[as_ref(str)]
         pub struct $name(String);
@@ -64,7 +65,7 @@ macro_rules! text {
             fn schema_name() -> std::borrow::Cow<'static, str> { stringify!($name).into() }
 
             fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
-                schemars::json_schema!({ "type": "string" $(, "pattern": $crate::names::pattern($pattern).as_str() $(, "maxLength": $longest)?)? })
+                schemars::json_schema!({ "type": "string" $(, "pattern": $crate::names::pattern($pattern).as_str() $(, "maxLength": $longest)?)? $(, "examples": [$example])? })
             }
         }
     )+};
@@ -88,7 +89,7 @@ text! {
     Threshold(
         named "a rule such as `disk=above:0.9:10m:3m` or `heartbeat=absent:5m`: a name, then `above` or `below` with a limit, a duration and a freshness, or `absent` with a duration",
         r"[^=:\s]+=(?:(?:above|below):-?[0-9]+(?:\.[0-9]+)?(?::[^:]+){2}|absent:[^:]+)"
-    )
+    ) like "disk=above:0.9:10m:3m"
         where |rule: &str| rule.split(':').skip(1 + usize::from(!rule.contains("=absent:"))).all(|length| length.parse::<Duration>().is_ok());
     ContainerVariable(withheld "a container's variable name such as `LOG_LEVEL`: any text without `=` and NUL", r"[^=\x00]+");
     Folder(withheld "a path such as `./apps/web`: relative, with no `..`, `://` or NUL")

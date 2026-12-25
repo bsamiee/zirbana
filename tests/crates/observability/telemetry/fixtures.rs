@@ -17,13 +17,16 @@ use opentelemetry_proto::tonic::trace::v1::{Span, Status};
 use opentelemetry_proto::transform::common::tonic::Attributes;
 use tempfile::TempDir;
 use zirbana_faults::unflushed;
+use zirbana_telemetry::export::{Destination, Destinations};
 use zirbana_telemetry::metrics::{Instrument, Series, number};
 use zirbana_telemetry::signals::{resource_logs, resource_metrics, resource_spans};
-use zirbana_telemetry::{Batch, TelemetryStore};
+use zirbana_telemetry::{Batch, OtlpExporter, Protocol, TelemetryStore};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(crate) type Failure = Box<dyn Error + Send + Sync>;
+
+pub(crate) const PROTOBUF: &str = "application/x-protobuf";
 
 pub(crate) const SECOND: u64 = 1_000_000_000;
 
@@ -44,6 +47,12 @@ pub(crate) async fn emptied() -> Result<TelemetryStore, Failure> {
         store.abandon(destination, Timestamp::MAX).await?;
     }
     Ok(store)
+}
+
+pub(crate) fn over(endpoint: &str, protocol: Protocol) -> Result<Destinations, Failure> { Ok(Destination { endpoint: endpoint.parse()?, protocol: Some(protocol) }.into()) }
+
+pub(crate) fn exporter(endpoint: &str, protocol: Protocol, variables: &[(&str, &str)]) -> Result<OtlpExporter, Failure> {
+    Ok(OtlpExporter::new(&over(endpoint, protocol)?, variables.iter().map(|(name, value)| (name.into(), value.into())))?)
 }
 
 pub(crate) fn at(second: u64) -> Timestamp { Timestamp::UNIX_EPOCH + SignedDuration::from_secs(second.cast_signed()) }

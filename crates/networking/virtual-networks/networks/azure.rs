@@ -14,9 +14,9 @@ use zirbana_accounts::azure::{NETWORK_API, NETWORK_INTERFACES, Reference, Resour
 use zirbana_accounts::http::stated;
 use zirbana_accounts::{Identity, Kind, Lookup, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission, Supplier};
 
-use super::{Networks, looped, named, named_owner, untranslatable};
-use crate::resources::{Connection, NatGateway, Network, Occupant, Peering, Protocol, Segment, State, Subnet};
-use crate::topology::{NetworkSpec, Source};
+use super::{Claim, NAME, Networks, named};
+use crate::resources::{Connection, Network, Occupant, Peering, Protocol, Segment, State, Subnet};
+use crate::topology::NetworkSpec;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -105,22 +105,16 @@ impl NativePeering {
 
 #[async_trait]
 impl Networks for Subscription {
-    fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
-        let is_ranged = spec.source != Source::Create || spec.prefixes.iter().any(|range| range.addr().is_ipv4());
-        let misfit = spec.subnets.iter().find(|(range, subnet)| subnet.source == Source::Create && !matches!(range, IpNet::V4(range) if (2..=29).contains(&range.prefix_len())));
-        let unfiltered = spec.ingress.iter().flatten().find(|rule| rule.protocol == Protocol::Icmp && rule.source.addr().is_ipv6());
-        let limits = "it takes no size and no uplink, at most 16 addresses, and a timeout for TCP alone, of 4 to 120 whole minutes";
-        let faults = [
-            (!is_ranged).then(|| PROVIDER.refuse("a virtual network", "creating it needs an IPv4 address range")),
-            misfit.map(|(range, _)| PROVIDER.refuse(range, Refusal::Unsupported("a subnet needs an IPv4 range between /2 and /29"))),
-            looped(PROVIDER, spec),
-            unfiltered.map(|rule| PROVIDER.refuse(rule, Refusal::Unsupported("a network security group filters no ICMPv6"))),
-            untranslatable(PROVIDER, spec, |range, nat| (!nat_gateway::is_supported(range, nat)).then_some(Refusal::Unsupported(limits))),
-        ];
-        faults.into_iter().flatten().next().map_or(Ok(()), Err)
+    fn fault(&self, _: &NetworkSpec, claim: Claim<'_>) -> Option<Refusal> {
+        Some(match claim {
+            Claim::Network(ranges) if !ranges.iter().any(|range| range.addr().is_ipv4()) => "creating it needs an IPv4 address range".into(),
+            Claim::Subnet(range, _) if !(range.addr().is_ipv4() && (2..=29).contains(&range.prefix_len())) => Refusal::Unsupported("a subnet needs an IPv4 range between /2 and /29"),
+            Claim::NatGateway(range, nat) if !nat_gateway::is_supported(range, nat) =>
+                Refusal::Unsupported("it takes no size and no uplink, at most 16 addresses, and a timeout for TCP alone, of 4 to 120 whole minutes"),
+            Claim::Ingress(rule) if rule.protocol == Protocol::Icmp && rule.source.addr().is_ipv6() => Refusal::Unsupported("a network security group filters no ICMPv6"),
+            _ => return None,
+        })
     }
-
-    fn nat_gateways(&self) -> Option<&dyn Supplier<NatGateway>> { Some(self) }
 
     async fn occupants(&self, _: &str, subnet: &str) -> Result<Vec<Occupant>, ProviderError> {
         let Some(found) = self.fetch(SUBNETS, subnet).await? else { return Ok(Vec::new()) };
@@ -153,7 +147,7 @@ impl Kind<Subscription> for Network {
     }
 
     async fn create(account: &Subscription, spec: &NetworkSpec, owner: Uuid) -> Result<Submission, ProviderError> {
-        account.put::<Self>(&named(owner), owner, json!({ "properties": { "addressSpace": { "addressPrefixes": spec.prefixes } } })).await
+        account.put::<Self>(&spec, owner, json!({ "properties": { "addressSpace": { "addressPrefixes": spec.prefixes } } })).await
     }
 
     async fn apply(account: &Subscription, found: &Observation<Self>, spec: &&NetworkSpec, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -191,8 +185,8 @@ impl Kind<Subscription> for Subnet {
         observed(native, subnet)
     }
 
-    async fn create(account: &Subscription, Segment { network, prefix, .. }: Segment<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        account.put::<Self>(&child(network, SUBNETS, owner), owner, json!({ "properties": { "addressPrefix": prefix } })).await
+    async fn create(account: &Subscription, wanted: Segment<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        account.put::<Self>(&wanted, owner, json!({ "properties": { "addressPrefix": wanted.prefix } })).await
     }
 }
 
@@ -214,13 +208,13 @@ impl Kind<Subscription> for Peering {
         Ok(Observation { ready: peering.state == State::Active, ..observed(native, peering)? })
     }
 
-    async fn create(account: &Subscription, Connection { network, remote, .. }: Connection<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let body = json!({ "properties": { "remoteVirtualNetwork": { "id": remote }, "allowVirtualNetworkAccess": true } });
-        let refused = match account.put::<Self>(&child(network, PEERINGS, owner), owner, body).await {
+    async fn create(account: &Subscription, wanted: Connection<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let body = json!({ "properties": { "remoteVirtualNetwork": { "id": wanted.remote }, "allowVirtualNetworkAccess": true } });
+        let refused = match account.put::<Self>(&wanted, owner, body).await {
             Err(error) if matches!(&error, ProviderError::Answered { body: answer, .. } if answer.contains("RemotePeeringIsDisconnected")) => error,
             sent => return sent,
         };
-        let severed = Supplier::<Self>::find(account, Lookup::Id(&child(remote, PEERINGS, owner))).await?.filter(|found| found.observed.state == State::Stale).ok_or(refused)?;
+        let severed = Supplier::<Self>::find(account, Lookup::Id(&child(wanted.remote, PEERINGS, owner))).await?.filter(|found| found.observed.state == State::Stale).ok_or(refused)?;
         Self::delete(account, &severed, owner).await.map(|operation| Submission { id: None, operation })
     }
 
@@ -254,7 +248,7 @@ fn parent(id: &str) -> String { id.rsplitn(3, '/').nth(2).unwrap_or_default().to
 
 fn attached(reference: Option<&Reference>) -> Option<String> { reference?.id.as_deref().map(str::to_ascii_lowercase) }
 
-fn owner_of(id: &str) -> Option<Owner> { id.rsplit('/').next().and_then(named_owner) }
+fn owner_of(id: &str) -> Option<Owner> { Owner::named(NAME, id.rsplit('/').next()?) }
 
 // --- [REQUESTS]
 

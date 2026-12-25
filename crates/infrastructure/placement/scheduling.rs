@@ -26,7 +26,6 @@ use crate::dependencies::{Link, Relation};
 use crate::errors::{PlacementConflict, none};
 use crate::network::Routes;
 use crate::placement::{Candidates, Intent, Placement};
-use crate::postgres::parameters;
 use crate::resources::{Resources, Run};
 use crate::selection::{Change, Role};
 use crate::services::{DeliveryMode, Hosting, Instance, InstancePlacement, ServicePlacement, collisions, reverse_proxy};
@@ -200,7 +199,7 @@ impl Schedule {
             None => Ok(requested),
         };
         let requested = instance.postgres_installation();
-        let set = requested.and_then(|requested| requested.map(|requested| settled(requested).and_then(|installation| parameters(&installation, &self.settings))).transpose());
+        let set = requested.and_then(|requested| requested.map(|requested| settled(requested).and_then(|installation| installation.parameters(&self.settings))).transpose());
         let invalid = set.err().into_iter().flat_map(|invalid| invalid.0).map(|invalid| {
             let site = if self.settings.contains_key(&invalid.name) { Site::from(self.within.clone()).keys(&["postgres", &invalid.name]) } else { instance.site(&self.within) };
             PlacementConflict::Invalid(site.refuse(invalid.to_string()))

@@ -11,7 +11,7 @@ zirbana-postgres = { version = "0.0.0", features = ["docker"] }
 zirbana-registry = "0.0.0"
 ```
 
-Feature `docker` adds servers in containers, archives, declared schemas and test databases. Feature `opentelemetry` turns samples of a server into metrics. Feature `client`, on by default, holds sessions with a server. Without it, `installation`, `pgbouncer` and `hazards` still state names, ports, limits, libraries and the kinds of loss a schema change can bring. Feature `schema` adds the JSON Schema of those kinds. The package needs a nightly Rust toolchain, and a server of a provider needs PostgreSQL 17 or later.
+Feature `docker` adds servers in containers, archives, declared schemas and test databases. Feature `opentelemetry` turns samples of a server into metrics. Feature `client`, on by default, holds sessions with a server. Without it, `installation` and `hazards` still state names, ports, libraries and the kinds of loss a schema change can bring. Feature `schema` adds the JSON Schema of those kinds. The package needs a nightly Rust toolchain, and a server of a provider needs PostgreSQL 17 or later.
 
 ## [01]-[SERVER_ON_DOCKER]
 
@@ -39,7 +39,7 @@ async fn operate(image: &str, password: &SecretString, logins: [&SecretString; 3
     let container = Some(Container { docker: &docker, project: &project, name: "main" });
     let endpoints = Endpoints { server: NonZero::new(5432).unwrap(), pooler: NonZero::new(6432), password, container, .. };
     let server = Server { endpoints, owner: "platform", concurrency: NonZero::new(4).unwrap(), .. };
-    server.run(&Configuration { image: &image, memory: NonZero::new(8 << 30), .. }).await?;
+    server.run(&Configuration { image, memory: NonZero::new(8 << 30), .. }).await?;
 
     let (roles, files, allowed_hazards) = (RoleNames::derived("orders"), read(folder).await?, BTreeSet::new());
     let credentials = [&roles.writer, &roles.reader, &roles.owner].into_iter().cloned().zip(logins).collect::<BTreeMap<_, _>>();
@@ -57,7 +57,7 @@ async fn operate(image: &str, password: &SecretString, logins: [&SecretString; 3
 ```
 
 - `image` names an image by digest that holds PostgreSQL 19 and PgBouncer, such as `ghcr.io/bsamiee/zirbana-postgres:19`
-- `logins` are passwords you draw and store, for `orders`, `orders_read` and `orders_owner`. The app signs in as `orders`, through the pooler on port 6432
+- `logins` are passwords you draw and store for each login. The app signs in as `orders`, through the pooler on port 6432
 - `replicas` counts the running copies of your app, by which connections are divided
 - `memory` sizes the caches of PostgreSQL. It does not limit the container
 
@@ -116,7 +116,7 @@ use zirbana_registry::PinnedImage;
 
 async fn types_of_a_query(docker: &Docker, project: &Project, image: &PinnedImage, lock: &Path) -> Result<Vec<(String, Description)>, PostgresError> {
     let orders = FixtureDatabase { name: "orders", .. };
-    let mut fixture = Fixture::lease(docker, project, &Configuration { image, .. }, &orders, Isolation::Shared { lock }).await?;
+    let mut fixture = Fixture::lease(docker, project, &Configuration { image: image.clone(), .. }, &orders, Isolation::Shared { lock }).await?;
     let queries = BTreeMap::from([("clock".to_owned(), "SELECT now() AS at".to_owned())]);
     let described = fixture.describe(queries).await;
     fixture.release().await?;
@@ -132,7 +132,7 @@ async fn types_of_a_query(docker: &Docker, project: &Project, image: &PinnedImag
 
 Tests of a restart take `Durable`. `Fixture::stop` ends the server as an orderly shutdown does, `Fixture::crash` kills it, and `Fixture::start` brings it back with what was committed. Read `Fixture::ports` again after `start`, as Docker assigns others. `crash` ends a process and not the machine, so it proves nothing about a lost power supply.
 
-A killed process leaves its database, or its server and volume, behind. Set an `Owner` on the `Project` and hold `Docker::reaper` for its scope, and Docker removes them when the process is gone.
+Killed processes leave their database, or their server and volume, behind. Set an `Owner` on the `Project` and hold `Docker::reaper` for its scope, and Docker removes them when the process is gone.
 
 ### [05.1]-[STATEMENT_DESCRIPTION]
 
@@ -140,7 +140,7 @@ A killed process leaves its database, or its server and volume, behind. Set an `
 
 ## [06]-[LOSSES_AND_LIMITS]
 
-- Without its volume, a server starts empty. Store the number from `docker::identity` and state it as `Server::system`, and `run` refuses any other cluster
+- Without its volume, a server starts empty. To refuse that in `run`, store the number from `docker::identity` and state it as `Server::system`
 - PostgreSQL takes the administrator's password when the volume is created. To change it, run `ALTER ROLE` first, then pass the new one
 - Archives hold one moment each. Nothing restores to a time between them, and nothing replicates or fails over
 - Extensions such as `pg_cron` load at the start of the server. Pass `parameters` of `Installation::requested` as `Configuration::settings`

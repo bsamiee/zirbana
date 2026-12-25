@@ -16,9 +16,8 @@ use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Project};
 use zirbana_placement::catalog::{ServiceEngine, requirements};
 use zirbana_placement::placement::Placement;
-use zirbana_placement::postgres::installation;
 use zirbana_placement::selection::Role;
-use zirbana_placement::services::{Instance, InstancePlacement, ServicePlacement, ShareKind};
+use zirbana_placement::services::{Instance, InstancePlacement, ServicePlacement};
 use zirbana_postgres::configuration::SettingChanges;
 use zirbana_postgres::extensions::ExtensionChange;
 
@@ -29,7 +28,7 @@ use crate::plan::Planner;
 use crate::services::ServiceTarget;
 use crate::services::postgres::indexes::OutdatedIndexes;
 use crate::services::postgres::schemas::SchemaInputs;
-use crate::services::postgres::{self, DatabaseRequest, InstalledServer, Review, invalid};
+use crate::services::postgres::{self, Review, invalid};
 use crate::state::Snapshot;
 use crate::{DeploymentError, RecordError};
 
@@ -113,23 +112,17 @@ impl Machine<'_> {
         let volume = volume.map(|held| held.name.clone());
         let running = self.running(&unit);
         let running_image = running.and_then(|held| held.image.clone());
-        let databases = instance.shares.iter().filter_map(|share| match &share.kind {
-            ShareKind::Database { extensions, settings, limits, .. } => Some((extensions, DatabaseRequest::new(share, (extensions, settings), *limits))),
-            _ => None,
-        });
-        let (requested, databases): (Vec<_>, Vec<_>) = databases.unzip();
         let unsupported = invalid(target);
-        let (image, desired) = match engine {
-            ServiceEngine::Postgres => {
-                let requested = installation(databases.iter().map(|database| database.native_name).zip(requested)).map_err(&unsupported)?;
+        let (image, desired) = match instance.postgres_installation().map_err(&unsupported)? {
+            Some(requested) => {
                 let installed = match &volume {
                     Some(_) => requested.preserving(stored.and_then(|record| record.instance.postgres.as_deref())).map_err(&unsupported)?,
                     None => requested,
                 };
-                let installed = InstalledServer::new(&installed, self.settings, self.memory).map_err(&unsupported)?;
+                let installed = postgres::configuration(&installed, self.settings, self.memory).map_err(&unsupported)?;
                 (installed.image.clone(), Some(installed))
             }
-            _ => (pinned(engine.image()), None),
+            None => (pinned(engine.image()), None),
         };
         let digest = image.digest.to_string();
         let running_manifest = running.and_then(|held| held.image_manifest_descriptor.as_ref()?.digest.as_deref());
@@ -153,7 +146,7 @@ impl Machine<'_> {
         let is_included = |owner: &Address| self.placement.selection.role(owner) == Some(Role::Included);
         let server = service.map(ServiceTarget::postgres).transpose()?;
         let (parameters, reviewed) = tokio::join!(
-            OptionFuture::from(server.zip(desired.as_ref()).map(async |(live, installed)| live.setting_changes(&installed.configuration()).await)),
+            OptionFuture::from(server.zip(desired.as_ref()).map(async |(live, installed)| live.setting_changes(installed).await)),
             Review::of(instance, (self.schemas, self.state), is_compatible, is_included, reached),
         );
         let pull = answer(cached, &mut failures).map(|cached| !cached);

@@ -41,7 +41,7 @@ Each app commits by itself. If one fails, its previous containers and routes com
 
 ## [03]-[INTERRUPTION]
 
-Ctrl-C, `SIGTERM` and the end of `timeout` stop a run in order. No further change starts, orders under way get ten seconds to record their reply, and each unreleased app returns to its previous version. Runs that are killed, or lose their power or terminal, cannot do this. Start long ones in `tmux` or on a runner.
+Ctrl-C, `SIGTERM` and the end of `timeout` stop a run in order. No further change starts, orders under way get ten seconds to record their reply, and each unreleased app returns to its previous version. Commands that still run on a server get `TERM`, and the engine waits for that before it exits, at most the `connection.timeout` of the machine. Another signal ends this wait. Runs that are killed, or lose their power or terminal, cannot do this. Start long ones in `tmux` or on a runner.
 
 | [INDEX] | [PART]                  | [LEFT_BEHIND]                | [NEXT_APPLY]                                      |
 | :-----: | :---------------------- | :--------------------------- | :------------------------------------------------ |
@@ -65,13 +65,16 @@ With state in local files, a claim ends with its process. In a shared store, a r
 
 [`state unlock`](../../cli/README.md#042-another_run_holds_an_address) ends a claim at once. Make sure that its program has ended. Its writes to the state are refused from then on, and it starts no further step. In Docker it only removes the container it was starting. A request that it already sent to a machine or supplier takes effect.
 
-State holds the generated passwords of databases, the owner of each object and the releases a [rollback](#05-rollback) can return to. Machines cannot replace it. Without its state, the engine refuses to start a server on an existing volume, and takes objects at suppliers back only [by their marks](definition.md#032-lost_state). Backups of databases do not contain the state, so turn on versioning in the bucket that holds it. [Stores](definition.md#05-stores)
+State holds the generated passwords of databases, the owner of each object and the releases a [rollback](#05-rollback) can return to. Machines cannot replace it, and little can be taken back [after its loss](definition.md#032-lost_state). Backups of databases do not contain the state, so turn on versioning in the [store](definition.md#05-stores) that holds it.
 
 ## [05]-[ROLLBACK]
 
 `rollback production` plans the return to the release before the present one, or to the last complete one while a release is unfinished. An interrupted rollback goes first: it plans the same return again for the apps of that rollback, also when a later `apply` of another app was cut off. The other apps stay as they run, and the next `rollback` takes up their unfinished release. Rollbacks make a release of their own, so a second one goes forward again.
 
-While the firewall of a network shuts the declared `operators` out, `apply`, `rollback --apply` and a saved plan open SSH first. Each stops before that if the record of that firewall changed since its plan. `rollback --apply` also stops if anything else in the state did, and a saved plan if a record it depends on did. A computer that is shut out cannot save a plan. One saved elsewhere runs there: the opening is its own first step, also when the run was killed right behind it. A release of another app in between stops no saved plan of chosen apps.
+While the firewall of a network shuts the declared `operators` out, `apply`, `rollback --apply` and a saved plan open SSH as their first step:
+- Each stops before that if the record of that firewall changed since its plan
+- `rollback --apply` also stops if anything else in the state changed, and a saved plan if a record it depends on did
+- Computers that are shut out cannot save a plan, and can apply one that was saved elsewhere
 
 | [INDEX] | [PART]                                                         | [COMES_FROM]                      |
 | :-----: | :------------------------------------------------------------- | :-------------------------------- |
@@ -158,17 +161,18 @@ Take a declaration out of the definition to remove it. `apply` for the whole env
 |  [05]   | Network, subnet, tunnel, reserved address | Stays                      | Removed                      |
 |  [06]   | Managed server, disk, snapshot, image     | Stays                      | With `--delete`              |
 |  [07]   | Machine at a provider                     | Stays, and costs money     | With `retireMachine`         |
-|  [08]   | Object under `existing`                   | Forgotten, never touched   | Never touched                |
-|  [09]   | Object under `adopt`                      | Stays                      | With `--delete`              |
-|  [10]   | Object under `protect`                    | Stays                      | Stays until `protect` is off |
+|  [08]   | Server you own                            | Stays                      | Emptied, and runs on         |
+|  [09]   | Object under `existing`                   | Forgotten, never touched   | Never touched                |
+|  [10]   | Object under `adopt`                      | Stays                      | With `--delete`              |
+|  [11]   | Object under `protect`                    | Stays                      | Stays until `protect` is off |
 
-Provider machines are deleted once [`retireMachine`](machines.md#08-retirement) names them. If DNS records led to one, `destroy` first waits until their TTL has passed.
+Servers you own [run on after they are emptied](machines.md#09-servers_you_keep). Provider machines are deleted once [`retireMachine`](machines.md#08-retirement) names them. If DNS records led to one, `destroy` first waits until their TTL has passed.
 
 `destroy --workloads` stops an environment, removes the images of its releases and keeps its machines, managed servers and volumes. It also gives an unfinished release up, which every other `destroy` refuses to touch.
 
 `destroy --apply` and saved removals leave alone what changed since they were planned. The `next:` line then names the `destroy` that plans the same removal again, with its `--workloads` or each `--delete`.
 
-Keep a machine in the definition until nothing is left on it. If you took it out too early, `destroy` names what it holds, keeps service containers and provider machines, and exits with status 69. Declare the machine again to continue.
+Keep an ordered machine in the definition until nothing is left on it. If you took it out too early, `destroy` names what it holds, keeps service containers and provider machines, and exits with status 69. Declare the machine again to continue.
 
 To close an environment for good, take out its apps, delete their data and retire its machines, in this order. Take `environment(...)` itself out last. No command can reach an environment that the definition does not name, and nothing reports what still runs there.
 

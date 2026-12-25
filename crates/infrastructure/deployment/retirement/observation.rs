@@ -10,7 +10,7 @@ use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana_docker::containers::{labels, name_of, ports};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Label, Project};
-use zirbana_postgres::pgbouncer;
+use zirbana_postgres::installation::POOLER;
 
 use super::discovery::Inputs;
 use super::report::{Effect, Outcome, Reason, Stage, Target};
@@ -142,7 +142,7 @@ impl<'run> Observing<'run> {
     }
 
     fn unit(&self, slot: &Id<{ Kind::Container }>, is_service: bool) -> (Address, Stage, bool) {
-        let parts = |instance| [(None, Stage::Service), (Some(pgbouncer::NAME), Stage::ServiceFrontend)].map(|(part, stage)| (instance, part, stage));
+        let parts = |instance| [(None, Stage::Service), (Some(POOLER), Stage::ServiceFrontend)].map(|(part, stage)| (instance, part, stage));
         let mut units = self.state.services.instances.keys().chain(self.instances).flat_map(parts).filter(|(.., stage)| is_service || *stage == Stage::ServiceFrontend);
         match units.find(|(instance, part, _)| unit_name(instance, *part).is_ok_and(|unit| unit == *slot.name())) {
             Some((instance, _, stage)) => (self.state.services.address(instance), stage, self.instances.contains(instance)),
@@ -200,14 +200,16 @@ impl<'run> Observing<'run> {
         let claimed = self.runtime.view.volumes.iter().filter(|volume| self.project().owns(Some(&volume.labels))).map(|volume| (volume.name.as_str(), labelled(Some(&volume.labels), Label::Name)));
         let staying = judged.iter().filter(|held| held.verdict.is_err()).flat_map(|held| self.runtime.view.storage(held.container).removed.into_iter().map(|volume| (volume, Some(held.name))));
         let kept = claimed.chain(staying).collect::<BTreeMap<_, _>>().into_iter().map(|(name, owner)| {
-            let reason = self.stored(name).map_or_else(|| Reason::Unrecorded(owner.map(str::to_owned)), Reason::Data);
+            let reason = self.inputs.owners(self.state, name).map_or_else(|| Reason::Unrecorded(owner.map(str::to_owned)), Reason::Data);
             Outcome::kept(Target::Volume { machine: self.machine.clone(), name: name.to_owned() }, reason)
         });
         kept.collect()
     }
+}
 
-    fn stored(&self, volume: &str) -> Option<BTreeSet<Address>> {
-        let (name, held) = self.state.services.instances.iter().find(|(name, _)| self.project().container_name(name) == volume)?;
+impl Inputs<'_> {
+    pub(super) fn owners(&self, state: &Snapshot, volume: &str) -> Option<BTreeSet<Address>> {
+        let (name, held) = state.services.instances.iter().find(|(name, _)| self.operator.project.container_name(name) == volume)?;
         let owners = held.ownership.iter().flat_map(|held| held.shares.values()).cloned().collect::<BTreeSet<_>>();
         let whole = owners.is_empty().then(|| held.address(name).child(Segment::Runtime));
         Some(whole.into_iter().chain(owners).collect())
