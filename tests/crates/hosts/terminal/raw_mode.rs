@@ -8,6 +8,7 @@ use std::panic::resume_unwind;
 
 use futures::FutureExt;
 use rstest::rstest;
+use rustix::io::{Errno, read};
 use rustix::termios::{InputModes, LocalModes, OptionalActions, OutputModes, Winsize, tcgetattr, tcsetattr};
 use tokio::io::duplex;
 use tokio::time::timeout;
@@ -35,13 +36,13 @@ const fn sized(rows: u16) -> Winsize { Winsize { ws_row: rows, ws_col: 80, ws_xp
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::returned(async || Ok(()))]
-#[case::failed(async || Err(io::ErrorKind::Other.into()))]
-#[case::dropped(async || pending().await)]
-#[case::panicked(async || resume_unwind(Box::new("the transport broke an invariant")))]
+#[case::returned(async || Ok(()), false)]
+#[case::failed(async || Err(io::ErrorKind::Other.into()), true)]
+#[case::dropped(async || pending().await, true)]
+#[case::panicked(async || resume_unwind(Box::new("the transport broke an invariant")), true)]
 #[tokio::test]
-async fn a_console_gives_the_terminal_back_however_it_ends(#[case] transport: impl AsyncFn() -> io::Result<()>) -> Result<(), Box<dyn Error>> {
-    let (_pty, peer) = operator()?;
+async fn a_console_gives_the_terminal_back_however_it_ends(#[case] transport: impl AsyncFn() -> io::Result<()>, #[case] is_broken: bool) -> Result<(), Box<dyn Error>> {
+    let (pty, peer) = operator()?;
     let before = modes(&peer)?;
     let (input, _typing) = duplex(64);
     let console = Console::new(input, Vec::new(), Vec::new(), Some(opened(&peer)?));
@@ -51,7 +52,10 @@ async fn a_console_gives_the_terminal_back_however_it_ends(#[case] transport: im
         transport().await
     };
     let ended = AssertUnwindSafe(console.interact(Vec::new(), receive, async |_| Ok(()), |failure| failure.source)).catch_unwind().now_or_never();
-    assert_eq!((during.is_some_and(|raw| raw != before), modes(&peer)?), (true, before), "{ended:?}");
+    let mut shown = [0; 256];
+    let length = read(&pty, &mut shown).or_else(|error| (error == Errno::AGAIN).then_some(0).ok_or(error))?;
+    let is_left = String::from_utf8_lossy(&shown).contains("\x1b[?1049l");
+    assert_eq!((during.is_some_and(|raw| raw != before), modes(&peer)?, is_left), (true, before, is_broken), "{ended:?}, {length} bytes shown");
     Ok(())
 }
 
