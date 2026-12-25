@@ -9,7 +9,7 @@ use sqlx::types::Json;
 use zirbana_telemetry::storage::{Database, UnixNanos};
 pub use zirbana_telemetry::storage::{Queued, StoreError};
 
-pub use self::notifications::{Affected, Definition, Deliveries, Notification, Webhook, WebhookError};
+pub use self::notifications::{Definition, Deliveries, Notification, Webhook, WebhookError};
 use crate::objectives::{ObjectiveReport, ServiceLevelObjective, shown};
 use crate::probes::{Check, CheckResult, ProbeIdentity};
 
@@ -34,7 +34,7 @@ impl MonitoringStore {
 
     pub async fn retention(&self) -> Result<Duration, StoreError> { Ok(self.database.retention().await?.remove("checks").unwrap_or_default()) }
 
-    pub async fn record_check(&self, Check { probe, started, elapsed, answer, .. }: &Check<'_>) -> Result<(), StoreError> {
+    pub async fn record_check(&self, Check { probe, started, elapsed, failure, certificate_expires, .. }: &Check<'_>) -> Result<(), StoreError> {
         let mut transaction = self.database.writer().await?.begin().await?;
         sqlx::query(
             "
@@ -48,8 +48,8 @@ impl MonitoringStore {
         .bind(Json(BTreeMap::from(*probe)))
         .bind(UnixNanos::from(*started))
         .bind(i64::try_from(elapsed.as_nanos()).unwrap_or(i64::MAX))
-        .bind(answer.failure.as_ref().map(|failure| failure.kind.as_str()))
-        .bind(answer.certificate_expires.map(UnixNanos::from))
+        .bind(failure.as_ref().map(|failure| failure.kind.as_str()))
+        .bind(certificate_expires.map(UnixNanos::from))
         .execute(&mut *transaction)
         .await?;
         Ok(transaction.commit().await?)
@@ -76,7 +76,7 @@ impl MonitoringStore {
     pub async fn evaluate<'probe>(&self, probe: ProbeIdentity<'probe>, objective: &ServiceLevelObjective, through: Timestamp, now: Timestamp) -> Result<ObjectiveReport<'probe>, StoreError> {
         (through <= now).ok_or_else(|| StoreError::Query(format!("objective end {through} is later than its evaluation at {now}")))?;
         let age = self.retention().await?;
-        (objective.window() <= age).ok_or_else(|| StoreError::Query(format!("a window of {} is longer than the {} the store keeps checks", shown(objective.window()), shown(age))))?;
+        (objective.window <= age).ok_or_else(|| StoreError::Query(format!("a window of {} is longer than the {} the store keeps checks", shown(objective.window), shown(age))))?;
         Ok(objective.evaluate(probe, self.results(probe, objective.range(through)).await?, through))
     }
 }

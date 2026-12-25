@@ -105,11 +105,6 @@ pub struct LeaseRequest<R> {
     pub ttl_ms: Option<NonZero<u64>>,
 }
 
-impl<R> LeaseRequest<R> {
-    #[must_use]
-    pub const fn new(request: R, instance: Isolation) -> Self { Self { request, instance, ttl_ms: None } }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Lease<V> {
     pub handle: Handle,
@@ -136,8 +131,8 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
 
     pub async fn attach(transport: T, limit: NonZero<usize>) -> Result<(Self, LeaseKey), LeaseError> {
         let mut client = Self { next: 1, ..Self::new(transport).with_frame_limit(limit) };
-        let key = protocol::answer_to(&Id::Number(0), &mut client.stream).await?;
-        Ok((client, key))
+        let (_, key) = Exchange { client: &mut client, awaited: BTreeSet::from([0]) }.answer().await?;
+        Ok((client, key?))
     }
 
     #[must_use]
@@ -155,13 +150,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
 
     pub async fn ping(&mut self) -> Result<(), LeaseError> { self.call(Method::Ping, None::<&()>).await }
 
-    pub async fn closed(&mut self) -> LeaseError {
-        let mut idle = Exchange { client: self, awaited: BTreeSet::new() };
-        match idle.answer::<IgnoredAny>().await {
-            Err(error) => error,
-            Ok((id, _)) => protocol::unasked(&Id::Number(id)),
-        }
-    }
+    pub async fn closed(&mut self) -> LeaseError { Exchange { client: self, awaited: BTreeSet::new() }.answer::<IgnoredAny>().await.err().unwrap_or(LeaseError::Closed) }
 
     pub async fn acquire<R: Serialize, V: DeserializeOwned>(&mut self, requests: impl IntoIterator<Item = LeaseRequest<R>>) -> Result<Vec<Result<Lease<V>, LeaseError>>, LeaseError> {
         let mut asked = self.ask(Method::Fixture, requests.into_iter().map(Some))?;
@@ -180,8 +169,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
     }
 
     fn ask(&mut self, method: Method, requests: impl Iterator<Item = Option<impl Serialize>>) -> Result<Exchange<'_, T>, LeaseError> {
-        let limit = self.stream.codec().limit();
-        let encoded = (self.next..).zip(requests).map(|(id, params)| protocol::request(id, method, params.as_ref(), limit).map(|frame| (id, frame)));
+        let encoded = (self.next..).zip(requests).map(|(id, params)| protocol::request(id, method, params.as_ref()).map(|frame| (id, frame)));
         let (awaited, frames) = encoded.collect::<Result<(BTreeSet<_>, Vec<_>), LeaseError>>()?;
         self.next = awaited.last().map_or(self.next, |last| last + 1);
         frames.into_iter().try_for_each(|frame| self.stream.start_send_unpin(frame))?;
@@ -205,7 +193,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Exchange<'_, T> {
             match protocol::answer(&mut lines).await? {
                 (Id::Number(id), answer) if awaited.remove(&id) => break Ok((id, answer)),
                 (Id::Number(abandoned), _) if abandoned < *next => (),
-                (id, _) => break Err(protocol::unasked(&id)),
+                (id, _) => break Err(LeaseError::protocol(format!("an answer to request {id}, which nobody asked"))),
             }
         }
     }
@@ -214,14 +202,12 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Exchange<'_, T> {
 impl<T: AsyncWrite + Unpin> Drop for Exchange<'_, T> {
     fn drop(&mut self) {
         let Self { client: Client { stream: transport, .. }, awaited } = self;
-        drop(awaited.iter().try_for_each(|id| transport.start_send_unpin(cancellation(*id)?)));
+        drop(awaited.iter().try_for_each(|id| transport.start_send_unpin(serde_json::to_string(&Notification::new(<&str>::from(Method::Cancel).into(), json!({ "id": id })))?)));
         drop(transport.flush().now_or_never());
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn cancellation(id: u64) -> Result<String, LeaseError> { Ok(serde_json::to_string(&Notification::new(<&str>::from(Method::Cancel).into(), json!({ "id": id })))?) }
 
 fn millis(ttl: Duration) -> Result<NonZero<u64>, LeaseError> {
     u64::try_from(ttl.as_nanos().div_ceil(Duration::from_millis(1).as_nanos())).ok().and_then(NonZero::new).ok_or(LeaseError::InvalidLifetime { ttl })

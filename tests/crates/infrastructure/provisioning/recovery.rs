@@ -73,7 +73,7 @@ async fn run(environment: &Environment, cloud: &Cloud, graph: &Graph<String, Sta
     let execution = graph.clone().execute(&run, async |step, stage| {
         let held = step.standing().and_then(|outputs| Recorded::deserialize(outputs.values.get("made")?).ok());
         let made = match (stage, held) {
-            (Stage::Create, _) => Recorded { identity: step.create(cloud, 1).await?.identity, owner: Some(step.request.id) },
+            (Stage::Create, _) => Recorded { identity: step.create(cloud, 1).await?.identity, owner: Some(step.request.id), account: None },
             (Stage::Resize, Some(held)) => {
                 step.change(cloud, &held, Alteration::Stop, None).await?;
                 step.change(cloud, &held, Alteration::Resize(2), None).await?;

@@ -57,9 +57,22 @@ pub struct Holdings {
     pub held: Held,
 }
 
+impl Held {
+    fn unreachable(&self) -> Option<ProviderError> {
+        let failures = match self {
+            Self::Compute(stock) => &stock.machines.failures,
+            Self::Networks { networks, .. } => &networks.failures,
+            Self::Databases(servers) => &servers.failures,
+            Self::Zones(zones) => &zones.failures,
+        };
+        failures.iter().find_map(|failure| ProviderError::unreachable(failure))
+    }
+}
+
 impl Holdings {
-    async fn of<D: Sync>(scope: &dyn Scope, claims: &NEVec<Claim<'_, D>>, survey: impl Future<Output = Held> + Send) -> (Self, Vec<Adoption>) {
+    async fn of<D: Sync>(scope: &dyn Scope, claims: &NEVec<Claim<'_, D>>, survey: impl Future<Output = Held> + Send) -> Reading {
         let (account, held) = join(scope.account(), survey).await;
+        held.unreachable().map_or(Ok(()), |failure| Err(DeploymentError::from(failure)))?;
         let holdings = Self { provider: scope.provider(), account: account.ok().flatten(), location: scope.location().clone(), held };
         let stated = claims.iter().filter_map(|claim| Some((&claim.address, claim.adopted()?))).collect::<Vec<_>>();
         let adoptions = match &holdings.held {
@@ -75,7 +88,7 @@ impl Holdings {
             Held::Zones(zones) => vec![holdings.adoptions(Kind::Zone, Some(zones), &stated)],
         };
         let adoptions = adoptions.into_iter().flatten().collect();
-        (holdings, adoptions)
+        Ok((holdings, adoptions))
     }
 
     fn adoptions<T>(&self, kind: Kind, survey: Option<&Survey<T>>, stated: &[(&Address, &str)]) -> Vec<Adoption> {
@@ -241,7 +254,7 @@ impl<'plan> Surveying<'plan> {
             addresses: adopted(Kind::Address).map(|(placed, _)| placed).collect(),
         };
         let stock = account.stock();
-        Ok(Holdings::of(stock, &claims, async { Held::Compute(Box::new(stock.survey(records, &declared).await)) }).await)
+        Holdings::of(stock, &claims, async { Held::Compute(Box::new(stock.survey(records, &declared).await)) }).await
     }
 
     async fn networks(&self, records: &Records, claims: NEVec<Claim<'plan, Part<'plan>>>) -> Reading {
@@ -259,7 +272,7 @@ impl<'plan> Surveying<'plan> {
         });
         let parts = parts.collect::<Vec<_>>();
         let survey = join((&*client as &dyn Supplier<Network>).survey(records, &wholes), (&*client as &dyn Supplier<resources::Subnet>).survey(records, &parts));
-        Ok(Holdings::of(&*client, &claims, survey.map(|(networks, subnets)| Held::Networks { networks, subnets })).await)
+        Holdings::of(&*client, &claims, survey.map(|(networks, subnets)| Held::Networks { networks, subnets })).await
     }
 
     async fn database(&self, records: &Records, claims: NEVec<Claim<'plan, (&'plan Instance, &'plan Postgres)>>) -> Reading {
@@ -270,13 +283,13 @@ impl<'plan> Surveying<'plan> {
             Some(id) => hosted::survey(accounts, instance.id.name(), provider, id, records).await?,
             None => (&team as &dyn Supplier<Server>).survey(records, &[]).await,
         };
-        Ok(Holdings::of(&team, &claims, ready(Held::Databases(servers))).await)
+        Holdings::of(&team, &claims, ready(Held::Databases(servers))).await
     }
 
     async fn zone(&self, records: &Records, claims: NEVec<Claim<'plan, &'plan DnsZone>>) -> Reading {
         let bound = self.planner.operator.accounts.zone_client(claims.first().declared).await?;
         let zones: &dyn Supplier<Zone> = bound.managed()?;
         let declared = claims.iter().filter_map(Claim::adopted).map(|id| Declaration { id, changes: Vec::new() }).collect::<Vec<_>>();
-        Ok(Holdings::of(zones, &claims, zones.survey(records, &declared).map(Held::Zones)).await)
+        Holdings::of(zones, &claims, zones.survey(records, &declared).map(Held::Zones)).await
     }
 }

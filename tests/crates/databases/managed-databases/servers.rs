@@ -163,7 +163,7 @@ fn rds_is_asked_for_a_final_snapshot_wherever_it_can_take_one() -> Outcome {
         for (states, removal) in [(UNABLE, [None, Some("true"), Some("false")]), (ABLE, [Some(copy.as_str()), None, None]), (&[REPLICA], [None, Some("true"), None])] {
             for state in states {
                 let identity = Identity { id: (*state).to_owned(), immutable: format!("db-{state}") };
-                servers.remove(&Recorded { identity, owner: Some(OWNER) }, REMOVAL).await?;
+                servers.remove(&Recorded { identity, owner: Some(OWNER), account: None }, REMOVAL).await?;
                 assert_eq!(removals.try_recv()?, removal.map(|field| field.map(str::to_owned)), "{state}: the copy, no copy, and whether automated backups go");
             }
         }

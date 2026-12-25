@@ -51,7 +51,7 @@ impl Catalog for Account {
         let (types, offered, (zones, listing)) = join3(types, offered, quoted).await;
         let types: Vec<InstanceTypeInfo> = types?;
         let offered = offered.map_err(read_error("list the zones that offer EC2 instance types"));
-        let warnings = [offered.as_ref().err(), zones.as_ref().err()].into_iter().flatten().map(|error| Report::new(error).to_string()).collect::<Vec<_>>();
+        let notes = [offered.as_ref().err(), zones.as_ref().err()].into_iter().flatten().map(|error| Report::new(error).to_string()).collect::<Vec<_>>();
         let sold = offered.as_ref().ok().map(|rows| rows.iter().filter_map(|row| Some((row.instance_type()?, row.location()?))).collect::<BTreeSet<_>>());
         let places = zones.as_ref().ok().map(|zones| places(zones, region, selected));
         let offers = types.iter().filter_map(|spec| {
@@ -67,7 +67,7 @@ impl Catalog for Account {
                 storage: local.or_else(|| (spec.instance_storage_supported() == Some(false)).then_some(0)).map(Storage::Local),
                 locations: locations(region, places.as_deref(), sells_on_demand(spec), is_offered),
                 prices,
-                warnings: warnings.clone(),
+                notes: notes.clone(),
                 price_warnings,
                 ..
             })

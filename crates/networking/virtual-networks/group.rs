@@ -61,7 +61,7 @@ impl<'topology> Group<'topology> {
 
     #[must_use]
     pub fn recorded(&self, held: Option<Recorded>, request: Uuid) -> Recorded {
-        let held = held.unwrap_or_else(|| Recorded { identity: named(self.name()), owner: None });
+        let held = held.unwrap_or_else(|| Recorded { identity: named(self.name()), owner: None, account: None });
         Recorded { owner: held.owner.or(Some(request)), ..held }
     }
 
@@ -85,7 +85,12 @@ impl<'topology> Group<'topology> {
 impl Scope for Group<'_> {
     fn provider(&self) -> Provider { self.provider }
 
-    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(None) }
+    async fn account(&self) -> Result<Option<String>, ProviderError> {
+        match self.keys.first().and_then(|key| self.topology.supplier(&key.network)) {
+            Some(networks) => networks.account().await,
+            None => Ok(None),
+        }
+    }
 
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
         let asked = self.keys.iter().filter_map(|key| self.topology.supplier(&key.network)).map(|networks| networks.status(operation));

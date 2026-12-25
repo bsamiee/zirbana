@@ -77,7 +77,7 @@ where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
         let (answered, failure) = (source.raw_response(), Answer::of(&source));
         let status = code(&source).and_then(status).or_else(|| StatusCode::from_u16(answered?.status().as_u16()).ok()).or(failure.status);
         let after = answered.and_then(|answer| retry_after(|name| answer.headers().get(name)));
-        ProviderError::Sdk { provider, operation, status, after, source: Box::new(source) }
+        ProviderError::unreachable(&source).unwrap_or_else(|| ProviderError::Sdk { provider, operation, status, after, source: Box::new(source) })
     }
 }
 

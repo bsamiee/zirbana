@@ -115,30 +115,39 @@ pub struct Account {
     pub id: Option<String>,
 }
 
+#[derive(Deserialize, Display)]
+#[display("{name} ({id})")]
+struct Reached {
+    id: String,
+    name: String,
+}
+
 impl Account {
     pub async fn id(&self) -> Result<String, ProviderError> {
-        #[derive(Deserialize, Display)]
-        #[display("{name} ({id})")]
-        struct Reached {
-            id: String,
-            name: String,
-        }
-
         match &self.id {
             Some(id) => Ok(id.clone()),
             None => {
-                let reached = self.client.list::<Reached>(|| self.client.request(Method::GET, ["accounts"])).await?.into_iter().exactly_one();
+                let reached = self.reached().await?.into_iter().exactly_one();
                 reached.map(|account| account.id).map_err(|listed| PROVIDER.refuse(format_args!("the accounts [{}] of the token", listed.format(", ")), "the request needs one. State its ID"))
             }
         }
     }
 
     pub async fn at<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Client, ProviderError> { self.client.at(["accounts", &self.id().await?])?.at(path).map(Client) }
+
+    async fn reached(&self) -> Result<Vec<Reached>, ProviderError> { self.client.list(|| self.client.request(Method::GET, ["accounts"])).await }
 }
 
 #[async_trait]
 impl Scope for Account {
     fn provider(&self) -> Provider { PROVIDER }
 
-    async fn account(&self) -> Result<Option<String>, ProviderError> { self.id().await.map(Some) }
+    async fn account(&self) -> Result<Option<String>, ProviderError> {
+        match &self.id {
+            Some(id) => Ok(Some(id.clone())),
+            None => Ok(self.reached().await?.into_iter().exactly_one().ok().map(|account| account.id)),
+        }
+    }
+
+    async fn reaches(&self, account: &str) -> Result<bool, ProviderError> { Ok(self.reached().await?.iter().any(|reached| reached.id == account)) }
 }

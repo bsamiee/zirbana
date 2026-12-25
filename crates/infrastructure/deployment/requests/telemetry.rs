@@ -223,6 +223,8 @@ pub struct Objective {
     #[command(flatten)]
     #[serde(flatten)]
     pub history: History,
+    #[arg(help = "Name of the objective, such as pages. It tells its alerts from those of other objectives for the same probe")]
+    pub objective: Name,
     #[command(flatten)]
     pub identity: ProbeArguments,
     #[arg(long, help = "Target availability as a fraction between zero and one")]
@@ -233,12 +235,12 @@ pub struct Objective {
     pub window: Duration,
     #[arg(long, help = "End of the period in RFC 3339 or Unix seconds. Defaults to the current time")]
     pub until: Option<Moment>,
-    #[arg(long = "alert", help = "Alert rule as name=budget:short-window:long-window. The name identifies the alert when its settings change")]
+    #[arg(long = "alert", help = "Alert rule as name=budget:short-window:long-window. Both names identify the alert when its settings change")]
     #[serde(default)]
     #[serde_as(as = "Vec<DisplayFromStr>")]
     #[schemars(with = "Vec<String>")]
     pub alerts: Vec<BurnRateRule>,
-    #[arg(long, help = "POST firing and recovery transitions to this URL. An alert whose rule is no longer stated recovers")]
+    #[arg(long, help = "POST firing and recovery transitions to this URL. An alert of this objective whose rule is no longer stated recovers")]
     #[serde_as(as = "Option<DisplayFromStr>")]
     #[schemars(with = "Option<Url>")]
     pub webhook: Option<Url>,
@@ -301,7 +303,7 @@ pub(super) async fn sample(Metrics { environment, otlp, retain, history }: Metri
 pub(super) async fn cost(Cost { environment, billed }: Cost, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     let dates = billed.map(|BillingPeriod { from, until }| from..until);
     declared(lifetime, host, Some(&environment), async |run, document| {
-        let costs = run.bounded(async || observation::cost::read(run, document, &environment, host, dates).await).await?;
+        let costs = run.observing(async || observation::cost::read(run, document, &environment, host, dates).await).await?;
         reply.send_partial(costs, |costs| costs.partial().then_some(DeploymentError::Unresolved("cost observations")))
     })
     .await
@@ -342,7 +344,7 @@ pub(super) async fn probe(request: Probe, run: &Run, host: &Host, reply: &mut dy
     let mut record = async |check: Check<'_>| {
         let sent = reply.send(&check);
         store.record_check(&check).await?;
-        sent.map(|()| check.answer.failure.is_none())
+        sent.map(|()| check.failure.is_none())
     };
     if watch {
         let mut checks = pin!(probe.checks());
@@ -359,17 +361,16 @@ pub(super) async fn probe(request: Probe, run: &Run, host: &Host, reply: &mut dy
 }
 
 pub(super) async fn evaluate(request: Objective, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-    let Objective { history, identity, target, window, until, alerts, webhook, webhook_timeout } = request;
-    let objective = ServiceLevelObjective::new(target, window.into(), identity.every.into(), alerts)?;
+    let Objective { history, objective, identity, target, window, until, alerts, webhook, webhook_timeout } = request;
+    let objective = ServiceLevelObjective::new(objective.to_string(), target, window.into(), identity.every.into(), alerts)?;
     let receiver = webhook.map(|endpoint| Webhook::new(endpoint, webhook_timeout.into())).transpose()?;
     let (store, probe) = (MonitoringStore::new(&history.path(host)), identity.identity());
-    let definition = probe.to_string();
     run.bounded(async || {
         let now = Timestamp::now();
         let report = store.evaluate(probe, &objective, until.map_or(now, |moment| moment.0), now).await?;
         let sent = reply.send(&report);
         let notifying = receiver.as_ref().map(async |held| {
-            let rules = report.rules().collect::<Vec<_>>();
+            let (definition, rules) = (report.definition(), report.rules().collect::<Vec<_>>());
             let stated = Definition { name: &definition, rules: &rules, destinations: &[&definition] };
             store.record_alerts(&stated, report.alerts(), report.through).await?;
             store.deliver(&definition, held).await

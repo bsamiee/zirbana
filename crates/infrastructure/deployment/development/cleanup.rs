@@ -16,6 +16,7 @@ use nonempty_collections::NEVec;
 use semver::Version;
 use serde::Serialize;
 use tokio::task;
+use tokio_util::sync::CancellationToken;
 use zirbana_docker::expiry::Sweep;
 use zirbana_docker::projects::removal::Scope;
 use zirbana_docker::Docker;
@@ -70,12 +71,12 @@ pub(crate) async fn collect_if_due(folder: &Path) {
         None
     });
     if !timer.is_some_and(|timer| timer.is_active() && timer.enabled != Some(false)) {
-        let collected = collect(home).await.and_then(|removed| DeploymentError::all(removed.failures));
+        let collected = Box::pin(collect(home, &CancellationToken::new())).await.and_then(|removed| DeploymentError::all(removed.failures));
         collected.unwrap_or_else(|failure| tracing::warn!(error = %Report::new(failure), "cleanup could not finish"));
     }
 }
 
-pub async fn collect(home: EngineHome<'_>) -> Result<Removed, DeploymentError> {
+pub async fn collect(home: EngineHome<'_>, stop: &CancellationToken) -> Result<Removed, DeploymentError> {
     let bound = processors();
     let lock = home.path(Location::MaintenanceLock);
     let Some(_holding) = vacant(lock.clone()).await? else {
@@ -92,7 +93,7 @@ pub async fn collect(home: EngineHome<'_>) -> Result<Removed, DeploymentError> {
     };
     let services = Machine::Local.while_locked(&installation, home.scope().into(), pruning, |failed| NEVec::new(ServiceError::from(failed)));
     let caches = Cache::prune(home.path(Location::Directory(Directory::Readings)));
-    let objects = async {
+    let reaching = async {
         let (docker, unreachable) = match guest::connect(home).await {
             Ok(docker) => (Some(docker), None),
             Err(failure) if failure.is_stopped() => (None, None),
@@ -100,15 +101,20 @@ pub async fn collect(home: EngineHome<'_>) -> Result<Removed, DeploymentError> {
         };
         let expired = OptionFuture::from(docker.as_ref().map(|docker| expire(docker, home, now, bound)));
         let (expired, sessions) = tokio::join!(expired, collect_sessions(docker.as_ref(), home, bound));
+        let failures = unreachable.into_iter().chain(expired.and_then(Result::err)).chain(sessions.err()).collect::<Vec<_>>();
+        (docker, failures)
+    };
+    let objects = async {
+        let (docker, unfinished) = stop.run_until_cancelled(Box::pin(reaching)).await.unwrap_or_default();
         let abandoned = match home {
-            EngineHome::User(folder) => checkouts::collect(docker.as_ref(), folder, bound).await.unwrap_or_else(|failure| (Vec::new(), vec![failure])),
+            EngineHome::User(folder) => checkouts::collect(docker.as_ref(), folder, bound, stop).await.unwrap_or_else(|failure| (Vec::new(), vec![failure])),
             EngineHome::System => (Vec::new(), Vec::new()),
         };
-        (abandoned, unreachable.into_iter().chain(expired.and_then(Result::err)).chain(sessions.err()).collect::<Vec<_>>())
+        (abandoned, unfinished)
     };
-    let (services, caches, ((checkouts, kept), unfinished)) = tokio::join!(services, caches, Box::pin(objects));
-    let (engines, failed) = services.unwrap_or_else(|failures| (BTreeSet::new(), failures.into_iter().collect()));
-    let (readings, unread) = caches.map_or_else(|failure| (0, Some(failure.into())), |readings| (readings, None));
+    let (services, caches, ((checkouts, kept), unfinished)) = tokio::join!(stop.run_until_cancelled(services), stop.run_until_cancelled(caches), Box::pin(objects));
+    let (engines, failed) = services.map_or_default(|pruned| pruned.unwrap_or_else(|failures| (BTreeSet::new(), failures.into_iter().collect())));
+    let (readings, unread) = caches.map_or_default(|pruned| pruned.map_or_else(|failure| (0, Some(failure.into())), |readings| (readings, None)));
     Ok(Removed { engines, checkouts, readings, failures: failed.into_iter().map(DeploymentError::from).chain(unread).chain(unfinished).chain(kept).collect() })
 }
 

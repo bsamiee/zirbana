@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use bollard::container::StartContainerResult;
 use bollard::errors::Error;
 use bollard::models::{
-    ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, MountType,
+    ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, MountType, MountVolumeOptions,
     NetworkingConfig, RestartPolicy, RestartPolicyNameEnum,
 };
 use bollard::query_parameters::{CreateContainerOptions, ListContainersOptions, RemoveContainerOptions, RenameContainerOptions, WaitContainerOptions};
@@ -140,6 +140,22 @@ impl ContainerSpec {
         let mounts = self.body.host_config.iter().flat_map(|host| host.mounts.iter().flatten()).filter(|mount| mount.typ == Some(MountType::VOLUME));
         mounts.filter_map(|mount: &Mount| mount.source.as_deref()).unique()
     }
+
+    pub(crate) fn is_temporary(&self) -> bool {
+        let expires = self.project.namespace.value(self.body.labels.as_ref(), Label::Time).is_some();
+        self.project.owner.is_some() || expires || auto_removes(self.body.host_config.as_ref())
+    }
+
+    pub(crate) fn storage(&self, target: &str) -> Mount {
+        let digest = sha256(format!("{}:{target}", self.identity).as_bytes());
+        Mount {
+            typ: Some(MountType::VOLUME),
+            source: Some(self.project.container_name(format_args!("{:.12}", digest.digest()))),
+            target: Some(target.to_owned()),
+            volume_options: Some(MountVolumeOptions { labels: Some(self.project.volume_labels(&self.identity)), ..MountVolumeOptions::default() }),
+            ..Mount::default()
+        }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -237,7 +253,7 @@ impl Docker {
 
     pub(crate) async fn stop_and_retire(&self, container: &str, carried: &BTreeSet<String>) -> Result<(), DockerError> {
         let Some(held) = self.container(container).await? else { return Ok(()) };
-        let left = self.anonymous_volumes(&held).await?.into_iter().filter(|volume| !carried.contains(volume)).collect::<Vec<_>>();
+        let left = mounted_volumes(&held).filter(|volume| !carried.contains(*volume)).collect::<Vec<_>>();
         self.stop(container).await?;
         if !left.is_empty() {
             tracing::warn!(
@@ -268,8 +284,7 @@ impl Docker {
     }
 
     async fn anonymous_volumes(&self, held: &ContainerInspectResponse) -> Result<Vec<String>, DockerError> {
-        let mounted = held.mounts.iter().flatten().filter(|mount| mount.typ.as_deref() == Some("volume")).filter_map(|mount| mount.name.as_deref()).unique();
-        let volumes = future::join_all(mounted.map(|name| self.volume(name))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let volumes = future::join_all(mounted_volumes(held).map(|name| self.volume(name))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
         Ok(volumes.into_iter().flatten().filter(|volume| volume.labels.contains_key(ANONYMOUS)).map(|volume| volume.name).collect())
     }
 }
@@ -285,6 +300,10 @@ pub fn labels(held: &ContainerInspectResponse) -> Option<&HashMap<String, String
 pub fn name_of(held: &ContainerInspectResponse) -> Option<&str> { held.name.as_deref().map(|name| name.trim_start_matches('/')) }
 
 pub fn names(held: &ContainerSummary) -> impl Iterator<Item = &str> { held.names.iter().flatten().map(|name| name.trim_start_matches('/')) }
+
+pub(crate) fn mounted_volumes(held: &ContainerInspectResponse) -> impl Iterator<Item = &str> {
+    held.mounts.iter().flatten().filter(|mount| mount.typ.as_deref() == Some("volume")).filter_map(|mount| mount.name.as_deref()).unique()
+}
 
 pub fn id_of(held: &ContainerInspectResponse) -> Result<&str, DockerError> { held.id.as_deref().ok_or_else(|| DockerError::missing(format!("ID of container {}", name_of(held).unwrap_or_default()))) }
 

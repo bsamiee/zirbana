@@ -229,14 +229,21 @@ impl Accounts {
 
     // --- [ZONES]
 
+    pub(crate) async fn zone_provider(&self, zone: &DnsZone) -> Result<Option<Arc<dyn ZoneProvider>>, AccountError> {
+        let account = self.scope(zone.credential_scope());
+        Ok(match (zone, Place::of_zone(zone)) {
+            (DnsZone::Cloudflare(place), _) => Some(Arc::new(cloudflare::Account { client: account.cloudflare(zone.id())?, id: place.at.account.as_ref().map(ToString::to_string) })),
+            (_, Some(place)) => Some(account.cloud(place, zone.id()).await?),
+            (_, None) => None,
+        })
+    }
+
     pub(crate) async fn zone_client(&self, zone: &DnsZone) -> Result<ZoneClient, AccountError> {
-        let (account, domain) = (self.scope(zone.credential_scope()), zone.id().domain().as_ref());
-        let provider: Arc<dyn ZoneProvider> = match (zone, Place::of_zone(zone)) {
-            (DnsZone::Cloudflare(place), _) => Arc::new(cloudflare::Account { client: account.cloudflare(zone.id())?, id: place.at.account.as_ref().map(ToString::to_string) }),
-            (_, Some(place)) => account.cloud(place, zone.id()).await?,
-            (_, None) => return Ok(ZoneClient::external(domain).await?),
-        };
-        Ok(ZoneClient::open(provider, domain, zone.managed().and_then(|(origin, _)| origin.id())).await?)
+        let domain = zone.id().domain().as_ref();
+        Ok(match self.zone_provider(zone).await? {
+            Some(provider) => ZoneClient::open(provider, domain, zone.managed().and_then(|(origin, _)| origin.id())).await?,
+            None => ZoneClient::external(domain).await?,
+        })
     }
 
     pub(crate) async fn edge(&self, zone: &DnsZone, tunnel: &provider::cloudflare::Tunnel) -> Result<(Tunnels, CacheRules), DeploymentError> {

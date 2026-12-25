@@ -103,3 +103,33 @@ async fn what_an_app_keeps_in_a_volume_follows_its_rename_and_holds_it_to_its_ma
     assert!(!status.success() && printed.lines().any(|line| line.contains("app:shop") && line.contains("volume")), "a move leaves the volume behind: {printed}");
     Ok(())
 }
+
+#[tokio::test]
+async fn what_a_declared_container_keeps_in_a_volume_follows_its_rename() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("container-volume").await?;
+    let declare = |containers: &[(&str, Value)]| {
+        let stated = containers.iter().map(|(name, options)| {
+            let store = json!({ "id": format!("container:{name}"), "image": ServiceEngine::Seaweedfs.image().to_string(), "command": ["master"], "keep": { "stop": { "within": "1s" } } });
+            with(store, options)
+        });
+        machine.define(&json!([]), &json!({ "containers": stated.collect::<Vec<_>>() }))
+    };
+    let run = async |name: &str, script: &str| -> Result<String, Box<dyn Error>> {
+        let command = ExecConfig { cmd: Some(["sh", "-c", script].map(str::to_owned).into()), ..ExecConfig::default() };
+        Ok(String::from_utf8(machine.docker.output(&machine.project.container_name(name), command).await?)?)
+    };
+    declare(&[("store", json!({}))])?;
+    machine.converge().await?;
+    run("store", "printf kept > /data/mark").await?;
+
+    for aliases in [json!({ "aliases": ["container:store"] }), json!({})] {
+        declare(&[("archive", aliases.clone())])?;
+        machine.converge().await?;
+        assert_eq!(run("archive", "cat /data/mark").await?, "kept", "the renamed container finds what it wrote, with {aliases}");
+        assert_eq!(machine.running().await?.into_keys().collect::<Vec<_>>(), ["archive"], "the former container is gone");
+    }
+    declare(&[("archive", json!({})), ("store", json!({}))])?;
+    machine.converge().await?;
+    assert_eq!((run("archive", "cat /data/mark").await?.as_str(), run("store", "ls /data").await?.contains("mark")), ("kept", false), "another container under the former name has a volume of its own");
+    Ok(())
+}

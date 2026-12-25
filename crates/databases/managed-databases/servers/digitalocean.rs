@@ -6,7 +6,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytesize::{GB, MIB};
 use futures::future::OptionFuture;
-use ipnet::IpNet;
 use jiff::Timestamp;
 use reqwest::Method;
 use rust_decimal::Decimal;
@@ -188,7 +187,7 @@ impl Access for Team {
 
 async fn original(team: &Team, id: &str) -> Result<Observation<Server>, ProviderError> { Supplier::<Server>::find(team, Lookup::Id(id)).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent)) }
 
-fn everyone() -> BTreeSet<Source> { [Source::Network(IpNet::default())].into() }
+fn everyone() -> BTreeSet<Source> { [Source::EVERYONE].into() }
 
 fn source(Rule { kind, value }: Rule) -> Source {
     match kind.as_str() {

@@ -360,7 +360,7 @@ impl Supplier<Bucket> for Buckets {
     }
 
     async fn mark(&self, found: &Observation<Bucket>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let wanted = |native: Native| match Owner::among(native.marks()) {
+        let wanted = |native: Native| match Owner::among(native.marks()).filter(|held| !held.is_nobody()) {
             held if held == found.owner || held == Some(Owner::Request(owner)) => Ok(native.marked([(Owner::KEY, Some(owner.to_string()))])),
             _ => Err(PROVIDER.refuse(&found.identity.id, Refusal::Foreign)),
         };

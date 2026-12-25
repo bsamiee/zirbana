@@ -198,7 +198,7 @@ With `Run::settles`, a run asks suppliers about recorded orders and sends nothin
 
 ## [04]-[SUPPLIERS]
 
-`create`, `adopt`, `change` and `remove` of `Step` work with each `Supplier<T>` of [`zirbana-accounts`](../../cloud/accounts/README.md). They return when the object is ready, has the wanted state or is gone.
+`create`, `adopt`, `release`, `change` and `remove` of `Step` work with each `Supplier<T>` of [`zirbana-accounts`](../../cloud/accounts/README.md). They return when the object is ready, has the wanted state or is gone.
 
 Store `identity` and the ID of the request that created or adopted the object, as the example does. Later changes prove with both that it is yours. When an update writes new outputs, repeat the owner in them.
 

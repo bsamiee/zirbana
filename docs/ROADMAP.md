@@ -242,7 +242,7 @@ Missing:
 - Objectives, rules and receivers in the definition, evaluated on the team's machines
 - Rules that hold unless changed: unreachable route, late backup, ending certificate, full disk, dead job, stuck relay, process in a restart loop
 - Probes of public routes from another machine
-- PagerDuty, Slack and mail beside the webhook, by severity. Separate commands for one probe end each other's alerts
+- PagerDuty, Slack and mail beside the webhook, by severity
 - Silence, acknowledgement, a list of what fires and fired, and a heartbeat to an outside receiver
 - Rehearsed restores on a schedule, with an alert when the last good one is too old
 

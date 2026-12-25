@@ -9,6 +9,7 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
+use std::sync::nonpoison::Mutex;
 
 use futures::future::{OptionFuture, join_all};
 use itertools::{Either, Itertools};
@@ -35,7 +36,7 @@ use self::graph::{Assignment, CONTAINERS, Planning};
 use self::hosts::Host;
 use self::releases::AppRelease;
 use crate::DeploymentError;
-use crate::changes::{change, protected};
+use crate::changes::{Protections, change, machine, protected};
 use crate::disclosure::Kept;
 use crate::host::Run;
 use crate::ingress::{Ingress, dns};
@@ -65,6 +66,7 @@ struct Deploying<'run> {
     hosts: &'run BTreeMap<&'run Name, Host<'run>>,
     apps: BTreeMap<Name, AppRelease<'run>>,
     databases: BTreeMap<&'run Name, OnceCell<HostedEndpoint>>,
+    leaving: Mutex<BTreeSet<Address>>,
     ingress: OnceCell<Ingress<'run>>,
     checksums: OnceCell<Vec<u8>>,
 }
@@ -128,7 +130,7 @@ async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Grap
     let planning = Planning::new(assignment, plan.inventory().ok_or_else(|| DeploymentError::Unplanned { name: named.id.name().clone() })?, &state)?;
     let hosts = named.machines.iter().map(|machine| (machine.id.name(), Host::new(machine, assignment, &planning, refusals))).collect::<BTreeMap<_, _>>();
     let covered = if apps.is_empty() { BTreeSet::from([environment()]) } else { apps.iter().map(Address::from).collect() };
-    let release = begin(&planning, deployment, &graph, &protected, source, &covered, claim).await?;
+    let release = begin(&planning, deployment, &graph, source, &covered, claim).await?;
     let begun = claim.state();
     let releases = planning.deployed().filter_map(|app| Some((app.id.name().clone(), Some(app), Some(contents.get(app.id.name())?))));
     let releases = releases.chain(planning.undeclared().into_iter().map(|name| (name, None, None)));
@@ -147,6 +149,7 @@ async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Grap
         hosts: &hosts,
         apps: releases,
         databases: hosted.map(|instance| (instance.name(), OnceCell::new())).collect(),
+        leaving: Mutex::default(),
         ingress: OnceCell::new(),
         checksums: OnceCell::new(),
     };
@@ -319,8 +322,10 @@ impl Deploying<'_> {
             }
             if unfinished.is_empty() && self.is_complete() {
                 state.forget(|address| self.includes_placed(address) || !self.claim.writes(address));
-                let is_read = |address: &Address| self.inventory.undeclared.iter().any(|(left, stays)| *stays == Stays::Read && left.contains(address));
-                state.records.retain(|address, _| !(is_read(address) && self.claim.writes(address)));
+                let is_left = |address: &Address| self.claim.writes(address) && self.inventory.undeclared.iter().any(|(left, stays)| *stays == Stays::Read && left.contains(address));
+                state.records.retain(|address, _| !is_left(address));
+                state.hosts.retain(|name, _| !is_left(&machine(name, None)));
+                state.declared = Some(Box::new(state.declaration(self.named)));
             }
             if unfinished.is_empty() {
                 state.prune(|address| covers(covered, address) && self.claim.writes(address));
@@ -368,7 +373,6 @@ async fn begin(
     planning: &Planning<'_>,
     deployment: &Deployment<'_>,
     graph: &Graph<Address, Value>,
-    protected: &BTreeSet<Address>,
     source: Option<Commit>,
     covered: &BTreeSet<Address>,
     claim: &Claim,
@@ -407,7 +411,7 @@ async fn begin(
         if graph.changes().next().is_some() {
             state.begin_release(&identity, covered)?;
         }
-        state.guard(protected, |address| claim.writes(address));
+        state.guard(&Protections::stated(document, Some(named)), |address| claim.writes(address));
         state.services = core::mem::take(&mut state.services).place(owned(placement).filter(|(instance, _)| claim.writes(&instance.address()))).0;
         Ok(identity)
     });

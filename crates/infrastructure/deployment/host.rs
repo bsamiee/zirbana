@@ -19,6 +19,7 @@ use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 use zirbana::project::Version;
 use zirbana::quantities::Duration;
+use zirbana_accounts::look_once;
 use zirbana_placement::resources::Os;
 use zirbana_registry::AuthConfig;
 use zirbana_service_manager::supervision::Signal;
@@ -136,6 +137,8 @@ impl Run {
             done = Box::pin(work()) => done,
         }
     }
+
+    pub(crate) async fn observing<T>(&self, work: impl AsyncFnOnce() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> { self.bounded(async || look_once(work()).await).await }
 
     #[must_use]
     pub(crate) fn unlimited(&self) -> Self { Self { timeout: None, ..self.clone() } }
