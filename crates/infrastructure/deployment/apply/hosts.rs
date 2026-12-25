@@ -329,24 +329,25 @@ impl<'run> Deploying<'run> {
             Some((destination, _)) => destination,
             None => &destination(&machine, name).await?,
         };
-        let mut relays = worker::routes(&host.target.instances, name)?;
-        relays.retain((&runtime.docker, project), &state.services, self.bound).await?;
-        let version = runtime.installed.as_ref().and_then(|(_, version)| version.as_deref());
-        let relay = version.map(|version| relays.daemon(&state.services, version)).transpose()?.flatten();
+        let relaying = async {
+            let mut relays = worker::routes(&host.target.instances, name)?;
+            relays.retain((&runtime.docker, project), &state.services, self.bound).await?;
+            let version = runtime.installed.as_ref().and_then(|(_, version)| version.as_deref());
+            Ok(version.map(|version| relays.daemon(&state.services, version)).transpose()?.flatten())
+        };
+        let (relay, unrelayed) = parted(Box::pin(relaying).await);
         let here = self.placement.resources.daemons.iter().filter(|daemon| daemon.on == host.machine.id).cloned().map(|daemon| Daemon { on: (), ..daemon }).collect();
-        let here = located(&machine, Manager::Systemd.default_path().as_ref(), here, Some(target), self.bound).await;
-        let (here, unlocated) = here.map_or_else(|error| (Vec::new(), Some(error)), |here| (here, None));
-        let archive = continuity::schedule::service(&self.operator, self.named, &host.target.instances, &state.services);
-        let (archive, unscheduled) = archive.map_or_else(|error| (None, Some(error)), |archive| (archive, None));
+        let (here, unlocated) = parted(located(&machine, Manager::Systemd.default_path().as_ref(), here, Some(target), self.bound).await);
+        let (archive, unscheduled) = parted(continuity::schedule::service(&self.operator, self.named, &host.target.instances, &state.services));
         let is_included = |daemon: &Id<{ Kind::Daemon }>| match daemon.name().as_ref() {
             BACKUP => unscheduled.is_none(),
-            OUTBOX_RELAY => true,
+            OUTBOX_RELAY => unrelayed.is_none(),
             _ => unlocated.is_none() && self.includes(&daemon.into()) && !self.keeps(&daemon.into()),
         };
         let prefix = service_prefix(project);
         let services = here.iter().chain(&relay).map(|daemon| service(&prefix, daemon, &destination.home, &self.host.root)).chain(archive).collect::<Vec<_>>();
         let supervised = supervise(&manager(machine, &destination.home), &prefix, Some(target), &services, &is_included, self.bound).await;
-        DeploymentError::all([unlocated, supervised.err(), unscheduled].into_iter().flatten())
+        DeploymentError::all([unrelayed, unlocated, supervised.err(), unscheduled].into_iter().flatten())
     }
 
     // --- [CONTAINERS]
@@ -390,3 +391,5 @@ impl<'run> Deploying<'run> {
         Ok(())
     }
 }
+
+fn parted<Read: Default>(read: Result<Read, DeploymentError>) -> (Read, Option<DeploymentError>) { read.map_or_else(|error| (Read::default(), Some(error)), |held| (held, None)) }
