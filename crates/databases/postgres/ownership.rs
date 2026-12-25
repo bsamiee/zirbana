@@ -78,6 +78,7 @@ impl HeldDatabase {
 pub(crate) struct HeldRole {
     comment: Option<String>,
     pub(crate) is_enabled: bool,
+    pub(crate) is_widened: bool,
     pub(crate) is_expiring: bool,
     pub(crate) is_connected: bool,
     pub(crate) connection_limit: Option<i32>,

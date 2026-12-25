@@ -58,6 +58,7 @@ pub enum RoleState {
 pub struct Role {
     pub state: RoleState,
     pub connection_limit: Option<i32>,
+    pub is_widened: bool = false,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -78,7 +79,8 @@ impl Server<'_> {
                 _ => RoleState::PasswordMismatch,
             },
         };
-        Ok(Role { state, connection_limit: held.connection_limit })
+        let is_widened = held.is_widened && !matches!(state, RoleState::Unmanaged | RoleState::Foreign);
+        Ok(Role { state, connection_limit: held.connection_limit, is_widened })
     }
 
     async fn opens(&self, role: &str, password: &SecretString, verifier: Option<&Verifier>) -> Result<RoleState, PostgresError> {
@@ -119,6 +121,7 @@ pub(crate) fn changes(required: &BTreeMap<&str, i32>, observed: &BTreeMap<String
                 [matches!(held.state, RoleState::Active | RoleState::PasswordMismatch | RoleState::Terminating).then(|| DatabaseChange::DisableRole { role: role.clone() }), None],
         })
         .flatten()
+        .chain(observed.iter().filter(|(_, held)| held.is_widened).map(|(role, _)| DatabaseChange::RestrictRole { role: role.clone() }))
         .collect()
 }
 
@@ -137,10 +140,23 @@ pub(crate) async fn assume(connection: &mut PgConnection, roles: &[&str]) -> Res
     execute_formatted(connection, statement.bind(roles)).await
 }
 
+pub(crate) async fn restrict(connection: &mut PgConnection, role: &str) -> Result<(), sqlx::Error> {
+    let statement = sqlx::query_scalar(
+        "SELECT string_agg(action, '; ') FROM pg_catalog.pg_roles r CROSS JOIN LATERAL (
+             SELECT format('ALTER ROLE %I %s', rolname, attributes) FROM concat_ws(' ', CASE WHEN rolsuper THEN 'NOSUPERUSER' END, CASE WHEN rolcreatedb THEN 'NOCREATEDB' END,
+                 CASE WHEN rolcreaterole THEN 'NOCREATEROLE' END, CASE WHEN rolreplication THEN 'NOREPLICATION' END, CASE WHEN rolbypassrls THEN 'NOBYPASSRLS' END) attributes WHERE attributes <> ''
+             UNION ALL SELECT format('REVOKE %I FROM %I GRANTED BY %I CASCADE', pg_get_userbyid(roleid), rolname, pg_get_userbyid(grantor))
+             FROM pg_catalog.pg_auth_members WHERE member = r.oid AND pg_has_role(grantor, 'USAGE')
+         ) widened(action) WHERE rolname = $1 HAVING count(*) > 0",
+    );
+    execute_formatted(connection, statement.bind(role)).await
+}
+
 impl Server<'_> {
     pub(crate) async fn disable(&self, connection: &mut PgConnection, role: &str) -> Result<(), PostgresError> {
         assume(connection, &[role]).await?;
-        execute(connection, format!("ALTER ROLE {} NOLOGIN PASSWORD NULL", identifier(role))).await?;
+        let (named, mark) = (identifier(role), literal(&role_mark(self.owner)));
+        execute(connection, format!("ALTER ROLE {named} NOLOGIN PASSWORD NULL; COMMENT ON ROLE {named} IS {mark}")).await?;
         let direct = sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1").bind(role).execute(connection);
         let (direct, pooled) = tokio::join!(direct, self.endpoints.disconnect_clients(role));
         direct?;

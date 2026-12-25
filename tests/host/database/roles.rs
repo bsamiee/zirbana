@@ -14,6 +14,7 @@ use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_faults::{Fault, sweep, wire};
 use zirbana_placement::catalog::Generated;
 use zirbana_postgres::databases::Acquisition;
+use zirbana_postgres::roles::LoginSpec;
 use zirbana_postgres::schema::Declaration;
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, Endpoints, PostgresError, Server, ServerSpec};
 
@@ -52,7 +53,7 @@ async fn adopted_from_an_owner_who_can_leave(objects: &str) -> Result<(), Box<dy
     shared.administered(format!("CREATE ROLE {former}; CREATE ROLE {writer} LOGIN PASSWORD 'by hand'")).await?;
     shared.administered(format!("CREATE DATABASE {name} OWNER {former}")).await?;
     let pool = shared.connected(name);
-    sqlx::raw_sql(AssertSqlSafe(format!("SET ROLE {former}; {objects}; RESET ROLE"))).execute(&pool).await?;
+    sqlx::raw_sql(AssertSqlSafe(format!("SET ROLE {former}; {}; RESET ROLE", objects.replace("FORMER", &former)))).execute(&pool).await?;
     let adopting = DatabaseSpec { acquisition: Acquisition::Adopt, ..declared.spec() };
     declared.reconcile(adopting).await?;
     sqlx::raw_sql(AssertSqlSafe(format!("DROP ROLE {former}"))).execute(&pool).await?;
@@ -469,3 +470,85 @@ async fn an_app_given_the_role_of_another_app_by_hand_loses_it_at_its_next_recon
     host.dropped().await?;
     Ok(guest.dropped().await?)
 }
+
+#[tokio::test]
+async fn a_database_adopted_from_a_role_named_as_our_owner_can_be_dropped() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let declared = Declared::new(&shared, "us", &password);
+    let (name, former) = (&declared.name, &declared.roles.owner);
+    shared.administered(format!("CREATE ROLE {former} LOGIN PASSWORD 'by hand'")).await?;
+    shared.administered(format!("CREATE DATABASE {name} OWNER {former}")).await?;
+    sqlx::raw_sql(AssertSqlSafe(format!("SET ROLE {former}; CREATE TABLE note (); GRANT SELECT ON note TO {former}"))).execute(&shared.connected(name)).await?;
+    declared.reconcile(DatabaseSpec { acquisition: Acquisition::Adopt, ..declared.spec() }).await?;
+    declared.dropped().await?;
+    assert_eq!(remaining(&shared, &[&declared]).await?, [""; 0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_role_of_somebody_else_that_we_never_used_stays_and_blocks_no_drop() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let declared = Declared::new(&shared, "us", &password);
+    shared.administered(format!("CREATE ROLE {}", declared.roles.owner)).await?;
+    declared.reconcile(declared.spec()).await?;
+    let dropped = declared.dropped().await;
+    assert_eq!((dropped.map_err(|failure| failure.to_string()), remaining(&shared, &[&declared]).await?), (Ok(()), vec![declared.roles.owner.clone()]));
+    Ok(shared.administered(format!("DROP ROLE {}", declared.roles.owner)).await?)
+}
+
+#[tokio::test]
+async fn an_app_that_reads_and_a_sender_without_a_database_lose_a_role_given_by_hand() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let [host, neighbor, guest] = ["tests"; 3].map(|owner| Declared::new(&shared, owner, &password));
+    let sender = unique("sender").replace('-', "_");
+    let credentials = guest.credentials.clone().into_iter().chain([(sender.clone(), &password)]).collect();
+    let logins = [LoginSpec { role: &sender, direct_connections: 1, pooled_clients: BTreeMap::new() }];
+    let reading = [DatabaseSpec { name: &host.name, acquisition: Acquisition::Read, ..guest.spec() }];
+    for declared in [&host, &neighbor] {
+        declared.reconcile(declared.spec()).await?;
+    }
+    let settle = async || guest.server.reconcile(&ServerSpec { databases: &reading, logins: &logins, recorded: &BTreeMap::new() }, &credentials).await;
+    settle().await?;
+    shared.administered(format!("GRANT {} TO {}, {sender}", neighbor.roles.writer, guest.roles.writer)).await?;
+    settle().await?;
+    let admitted = async |role: &str| permitted(login(shared.port, role, &password, &neighbor.name).await);
+    let left = [admitted(&guest.roles.writer).await?, admitted(&sender).await?];
+    shared.administered(format!("DROP ROLE {sender}")).await?;
+    assert_eq!(left, [false, false], "the reading app, and the sender");
+    for declared in [&guest, &host, &neighbor] {
+        declared.dropped().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_app_leaves_the_database_it_read_and_stays_whole_while_it_owns_a_table_there() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let [host, guest] = ["tests"; 2].map(|owner| Declared::new(&shared, owner, &password));
+    host.reconcile(host.spec()).await?;
+    sqlx::raw_sql("CREATE TABLE note ()").execute(&mut login(shared.port, &host.roles.writer, &password, &host.name).await?).await?;
+    guest.reconcile(DatabaseSpec { name: &host.name, acquisition: Acquisition::Read, ..guest.spec() }).await?;
+    let pool = shared.connected(&host.name);
+    sqlx::raw_sql(AssertSqlSafe(format!("ALTER TABLE note OWNER TO {}", guest.roles.writer))).execute(&pool).await?;
+    let before = remaining(&shared, &[&guest]).await?;
+    assert!(guest.dropped().await.is_err_and(|refused| refused.query().is_none()), "a table of another database belongs to the app");
+    assert_eq!(remaining(&shared, &[&guest]).await?, before, "after the refusal");
+    sqlx::raw_sql(AssertSqlSafe(format!("ALTER TABLE note OWNER TO {}", host.roles.writer))).execute(&pool).await?;
+    let dropped = guest.dropped().await;
+    assert_eq!((dropped.map_err(|failure| failure.to_string()), remaining(&shared, &[&guest]).await?), (Ok(()), Vec::new()));
+    Ok(host.dropped().await?)
+}
+
+#[rstest]
+#[case::search_and_operators(
+    "CREATE TEXT SEARCH DICTIONARY plain (TEMPLATE = simple); CREATE TEXT SEARCH CONFIGURATION plain (COPY = simple); CREATE CONVERSION latin FOR 'LATIN1' TO 'UTF8' FROM iso8859_1_to_utf8;
+     CREATE FUNCTION near(int, int) RETURNS boolean IMMUTABLE LANGUAGE sql RETURN abs($1 - $2) < 2; CREATE OPERATOR ~~~ (LEFTARG = int, RIGHTARG = int, FUNCTION = near)"
+)]
+#[case::a_publication_and_a_policy("CREATE TABLE sale (day int); CREATE POLICY mine ON sale TO CURRENT_USER USING (true); CREATE PUBLICATION sales FOR TABLE sale")]
+#[case::a_user_mapping(
+    "RESET ROLE; CREATE EXTENSION postgres_fdw; CREATE SERVER other FOREIGN DATA WRAPPER postgres_fdw; CREATE SERVER plain FOREIGN DATA WRAPPER postgres_fdw;
+     CREATE USER MAPPING FOR FORMER SERVER plain; CREATE USER MAPPING FOR FORMER SERVER other OPTIONS (user 'a b', password 'x=''y')"
+)]
+#[case::a_grant_on_a_type("CREATE TYPE mood AS ENUM ('good'); REVOKE ALL ON TYPE mood FROM PUBLIC; GRANT USAGE ON TYPE mood TO CURRENT_USER; REVOKE USAGE ON LANGUAGE sql FROM PUBLIC")]
+#[tokio::test]
+async fn an_adopted_database_leaves_its_former_owner_nothing(#[case] objects: &str) -> Result<(), Box<dyn Error>> { adopted_from_an_owner_who_can_leave(objects).await }

@@ -128,6 +128,7 @@ pub enum DatabaseChange {
     ResetPassword { role: String },
     EnableLogin { role: String },
     DisableRole { role: String },
+    RestrictRole { role: String },
     LimitConnections { role: String, connections: i32 },
     CreateDatabase { database: String, owner: String },
     AlterOwner { database: String, owner: String },
@@ -150,7 +151,8 @@ impl DatabaseChange {
     #[must_use]
     pub fn target(&self) -> ChangeTarget<'_> {
         match self {
-            Self::CreateRole { role } | Self::ResetPassword { role } | Self::EnableLogin { role } | Self::DisableRole { role } | Self::LimitConnections { role, .. } => ChangeTarget::Role(role),
+            Self::CreateRole { role } | Self::ResetPassword { role } | Self::EnableLogin { role } | Self::DisableRole { role } | Self::RestrictRole { role } | Self::LimitConnections { role, .. } =>
+                ChangeTarget::Role(role),
             Self::CreateDatabase { database, .. }
             | Self::AlterOwner { database, .. }
             | Self::RefreshCollation { database }
@@ -414,7 +416,7 @@ impl Server<'_> {
             .into_iter()
             .map(|(role, outcome)| match outcome {
                 Ok(held) => ((role.clone(), held), None),
-                Err(failure) => ((role.clone(), Role { state: RoleState::Foreign, connection_limit: None }), Some(blamed(role, failure, spec.users(role)))),
+                Err(failure) => ((role.clone(), Role { state: RoleState::Foreign, connection_limit: None, .. }), Some(blamed(role, failure, spec.users(role)))),
             })
             .unzip();
         let unidentified = unidentified.into_iter().flatten().collect::<Result<Vec<_>, _>>()?;
@@ -530,16 +532,30 @@ impl Server<'_> {
     }
 
     pub async fn drop_database(&self, database: &str, roles: &RoleNames) -> Result<(), PostgresError> {
+        const HELD_ELSEWHERE: &str = "
+            SELECT coalesce(datname::text, current_database()), string_agg(DISTINCT quote_ident(rolname), ', '), deptype = 'o'
+            FROM pg_catalog.pg_shdepend JOIN pg_catalog.pg_roles role ON refclassid = 'pg_catalog.pg_authid'::regclass AND refobjid = role.oid LEFT JOIN pg_catalog.pg_database held ON held.oid = dbid
+            WHERE rolname = ANY($1) AND datname IS DISTINCT FROM $2
+              AND NOT (classid = 'pg_catalog.pg_database'::regclass AND EXISTS (SELECT FROM pg_catalog.pg_database dropped WHERE dropped.oid = objid AND dropped.datname = $2)) GROUP BY 1, 3";
         let names = roles.iter().collect::<Vec<_>>();
         let dropping = self.endpoints.with_session(self.endpoints.database, async |connection| {
             let cluster = Cluster::read(&mut *connection, false, (&[database], &names)).await?;
-            let withheld = names.iter().filter(|role| cluster.withholds_role(role, self.owner, const { &BTreeSet::new() })).map(|role| unowned("role", role));
+            let is_used = |role: &str| roles.runtime().contains(&role) || cluster.databases.values().any(|held| held.owner == role);
+            let withheld = names.iter().filter(|role| is_used(role) && cluster.withholds_role(role, self.owner, const { &BTreeSet::new() })).map(|role| unowned("role", role));
             let refused = withheld.chain(cluster.withholds_database((database, roles), self.owner, Acquisition::Create).then(|| unowned("database", database)));
             NEVec::try_from_vec(refused.collect()).map_or(Ok(()), |refused| Err(PostgresError::independent(refused)))?;
+            let owned = cluster.roles.keys().map(String::as_str).filter(|role| cluster.is_own(role, self.owner)).collect::<Vec<_>>();
+            let elsewhere = sqlx::query_as::<_, (String, String, bool)>(HELD_ELSEWHERE).bind(&owned).bind(database).fetch_all(&mut *connection).await?;
+            let owning = elsewhere.iter().filter(|(.., owns)| *owns).map(|(other, holders, _)| PostgresError::refused(format_args!("database `{other}`"), format_args!("holds objects of {holders}")));
+            NEVec::try_from_vec(owning.collect()).map_or(Ok(()), |refused| Err(PostgresError::independent(refused)))?;
+            roles::assume(&mut *connection, &owned).await?;
+            for (other, holders, _) in &elsewhere {
+                self.endpoints.with_session(other, async |session| Ok(execute(session, format!("DROP OWNED BY {holders}")).await?)).await?;
+            }
             for held in cluster.databases.keys() {
                 execute(&mut *connection, format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", identifier(held))).await?;
             }
-            Ok(execute(connection, cluster.roles.keys().map(|role| format!("DROP ROLE IF EXISTS {}", identifier(role))).join("; ")).await?)
+            Ok(execute(connection, owned.iter().map(|role| format!("DROP ROLE IF EXISTS {}", identifier(role))).join("; ")).await?)
         });
         dropping.await
     }
@@ -656,6 +672,7 @@ impl Server<'_> {
             DatabaseChange::CreateRole { role } => execute(connection, roles::login("CREATE", role, password(role)?, self.owner)).await?,
             DatabaseChange::ResetPassword { role } | DatabaseChange::EnableLogin { role } => execute(connection, roles::login("ALTER", role, password(role)?, self.owner)).await?,
             DatabaseChange::DisableRole { role } => self.disable(connection, role).await?,
+            DatabaseChange::RestrictRole { role } => roles::restrict(connection, role).await?,
             DatabaseChange::LimitConnections { role, connections } => execute(connection, format!("ALTER ROLE {} CONNECTION LIMIT {connections}", identifier(role))).await?,
             DatabaseChange::CreateDatabase { database, owner } => {
                 roles::assume(connection, &[owner]).await?;

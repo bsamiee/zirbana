@@ -84,10 +84,10 @@ async fn operate(image: &PinnedImage, password: &SecretString, logins: &BTreeMap
 `Endpoints` states a server's host, TLS, database and administrator. Set `superuser` to false and omit `pooler` for a server a provider runs. `Tls::Verified` takes the provider's certificate authority as PEM text and verifies the server's certificate and host name. `zirbana_postgres::Server` marks each role and database with the owner you pass and refuses unmarked ones.
 
 - `DatabaseSpec::acquisition` creates, adopts or reads a database. Adopting and reading refuse a missing one
-- `Adopt` gives every object to the owner role, large objects to the writer, and resets the logins in `roles`. It refuses a database another owner marked
+- `Adopt` gives every object to the owner role, large objects, policies and user mappings to the writer, and takes the logins in `roles`. It refuses a database another owner marked
 - Roles made by hand are taken by a first adoption alone. Every other operation refuses them
 - `Read` grants `roles` access to the present objects and changes nothing else
-- `Server::drop_database` drops a database with its roles. It refuses both without the owner's mark, and repeating it finishes an interrupted drop
+- `Server::drop_database` drops a database with its roles, and takes back what they were granted in other databases. It refuses both without the owner's mark, and roles that own objects elsewhere. Repeating it finishes an interrupted drop
 - `DatabaseSpec::extensions` map a name to a version, or to none for the server's default. Plans list their dependencies
 - `DatabaseChange::RefreshCollation` rebuilds text indexes after an operating system change alters their sort order, and drops what an interrupted rebuild left
 - `ServerSpec::pooled_connections` returns how many connections the writer of each database can take from a provider's pool

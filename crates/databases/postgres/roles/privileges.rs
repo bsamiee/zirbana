@@ -47,7 +47,6 @@ impl Server<'_> {
             .bind(&roles.writer)
             .bind(&roles.reader)
             .bind(managed)
-            .bind(role_mark(self.owner))
             .bind(self.reserved_schemas)
             .bind(reach.to_string())
             .fetch_all(connection)
