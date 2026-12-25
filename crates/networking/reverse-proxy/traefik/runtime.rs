@@ -2,6 +2,7 @@ use core::net::SocketAddr;
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use super::FILE_PROVIDER;
 use super::configuration::{LoadBalancer, Middleware, Router, Routes, Server, Service, host_rule};
@@ -39,7 +40,7 @@ pub(super) enum Fault {
 pub(super) fn document(file: &str) -> String { format!("{file}.toml") }
 
 fn revision(routes: &Routes) -> Result<Option<String>, RouteError> {
-    (*routes != Routes::default()).then(|| Ok(hex::encode(hmac_sha256::Hash::hash(&routes.render()?)))).transpose()
+    (*routes != Routes::default()).then(|| Ok(hex::encode(Sha256::digest(&routes.render()?)))).transpose()
 }
 
 pub(super) fn marked(file: &str, routes: &Routes) -> Result<Option<Vec<u8>>, RouteError> {
