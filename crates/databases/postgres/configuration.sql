@@ -27,4 +27,5 @@ select json_build_object(
                           when stated is distinct from running then format('it runs %s %L where its file states %L', $2, running, stated) end from revision),
     'reload', array(select name from changed where not restarts),
     'restart', array(select name from changed where restarts union select name from parameters where pending_restart),
-    'reconnect', array(select name from changed where reconnects and not restarts))
+    'reconnect', array(select name from changed where reconnects and not restarts),
+    'outdated', array(select pid from pg_stat_activity where backend_type = 'client backend' and backend_start < pg_conf_load_time() and pid <> pg_backend_pid()))

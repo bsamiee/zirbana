@@ -23,7 +23,7 @@ const MIGRATOR: &str = "portfolio_db_owner";
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn held(owner: &str, schema: SchemaState) -> Database {
-    Database { owner: owner.to_owned(), schema, claim: Claim::Own, privileges_current: true, temp_file_limits: vec![Some(1_048_576)], ..Database::default() }
+    Database { owner: owner.to_owned(), schema, claim: Claim::Own, granted_writers: [PORTFOLIO.to_owned()].into(), temp_file_limits: vec![Some("1048576".to_owned())], ..Database::default() }
 }
 
 fn runtime() -> Vec<String> { vec![PORTFOLIO.to_owned(), format!("{PORTFOLIO}_read")] }
@@ -63,7 +63,7 @@ fn structured() -> DatabaseChange {
 #[case::recovering_pending_structure(true, Some(held(MIGRATOR, SchemaState::Pending)), false, None, vec![structured()])]
 #[case::matching_receipt_still_checks_the_live_schema(true, Some(held(MIGRATOR, SchemaState::Applied(DIGEST.to_owned()))), false, None, vec![structured()])]
 #[case::already_applied_adding_extension(true, Some(held(MIGRATOR, SchemaState::Applied(DIGEST.to_owned()))), true, None, vec![extensions("$system"), grant(true), structured()])]
-#[case::already_applied_losing_grants(true, Some(Database { privileges_current: false, ..held(MIGRATOR, SchemaState::Applied(DIGEST.to_owned())) }), false, None, vec![grant(true), structured()])]
+#[case::already_applied_losing_grants(true, Some(Database { granted_writers: BTreeSet::new(), ..held(MIGRATOR, SchemaState::Applied(DIGEST.to_owned())) }), false, None, vec![grant(true), structured()])]
 #[case::installing_from_the_declared_path_before_configuring_the_database(
     true, Some(Database { settings_drifted: true, ..held(MIGRATOR, SchemaState::Applied("earlier-receipt".to_owned())) }),
     true, Some(BTreeMap::from([("Extension_Control_Path".to_owned(), "/srv/extensions".to_owned()), ("jit".to_owned(), "false".to_owned())])),

@@ -10541,6 +10541,7 @@ name = "zirbana-postgres"
 version = "0.0.0"
 dependencies = [
  "backon",
+ "base64 0.23.1",
  "bollard",
  "bytesize",
  "derive_more",
@@ -10567,6 +10568,7 @@ dependencies = [
  "sqlx",
  "sqlx-core",
  "sqlx-postgres",
+ "stringprep",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",

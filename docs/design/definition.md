@@ -72,7 +72,7 @@ Data outlasts the last app that uses it. Removing a database, key-value store or
 
 Before a first `existing` or `adopt` in an account, the plan lists what that account holds in the location. Each object is printed with its owner, the fields an owner manages and each field of the declaration that would change or conflict. Machines, disks, snapshots, images, addresses, networks, subnets, DNS zones and managed servers are listed. A later plan reads the declared objects alone.
 
-In an `override`, the native ID is the name of a database or bucket on the server that serves the app. `existing` gives the app its own login with access to the tables that exist at each apply. Its schema, extensions and settings stay as they are, and queues need `adopt`. `adopt` takes over a database with its tables, applies the declared schema to it and gives the login of the same name a new password.
+In an `override`, the native ID is the name of a database or bucket on the server that serves the app. `existing` gives each app that reads the database a login of its own, with access to the tables that exist at each apply. Its schema, extensions and settings stay as they are, and queues need `adopt`. `adopt` takes over a database with its tables, applies the declared schema to it and gives the login of the same name a new password.
 
 Names follow the shared model's DNS label grammar. App keys follow the environment variable rules of every generated language, and readers spell a key that a language reserves as `class_`, `r#type` or `self_`. Checks include keys that become the same variable or property. A key that every .NET or JavaScript object already holds, such as `toString`, is refused for that language, as are whole numbers past 9007199254740991 in a JavaScript app.
 

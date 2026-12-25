@@ -208,8 +208,8 @@ pub(crate) async fn share(
     let requests = requests.update(|desired| _ = desired.settings.entry(IDLE_IN_TRANSACTION.0.to_owned()).or_insert_with(|| IDLE_IN_TRANSACTION.1.to_owned())).collect::<Vec<_>>();
     let open = team.pools(&cluster.identity.id).await?;
     let (named, databases) = (Mutex::new(BTreeMap::new()), Mutex::new(Vec::new()));
-    let pooled = async |database: &str, connections: Option<u64>| {
-        let user = &requests.iter().find(|request| request.native_name == database).ok_or_else(|| unsupported_by(name, format!("declares no database {database}")))?.roles.writer;
+    let pooled = async |request: &DatabaseRequest<'_>, connections: Option<u64>| {
+        let (database, user) = (request.native_name, &request.roles.writer);
         let size = connections.and_then(|connections| NonZero::new(u32::try_from(connections).ok()?)).ok_or_else(|| unsupported_by(name, "invalid pool size"))?;
         let (holder, settings) = (Uuid::new_v5(&owner, user.as_bytes()), pools::Settings { database, user: Some(user), size, .. });
         let changed = match open.iter().find(|pool| pool.is_owned_by(holder)) {
@@ -221,7 +221,7 @@ pub(crate) async fn share(
         let public = pool.endpoints.iter().find(|endpoint| endpoint.private != Some(true)).ok_or_else(|| unsupported_by(name, "the pool has no public endpoint"))?;
         let (at, listening) = endpoint(name, public)?;
         Endpoints { host: &public.host, server: listening, ..endpoints }.verify_login(user, stored.credential(user, Generated::Password)?, &pool.connection_name).await?;
-        named.lock().insert(database.to_owned(), BTreeMap::from([(user.clone(), NamedPool { host: at, port: listening, database: pool.connection_name })]));
+        named.lock().entry(database.to_owned()).or_insert_with(BTreeMap::new).insert(user.clone(), NamedPool { host: at, port: listening, database: pool.connection_name });
         Ok(())
     };
     let created = async |made: &BTreeSet<&Address>| intend_seeds(document, made, claim).await;
@@ -233,7 +233,7 @@ pub(crate) async fn share(
 
 pub(crate) fn unclaimed(instance: &Instance<InstancePlacement>, state: &Snapshot) -> BTreeSet<String> {
     let recorded = state.services.instances.get(instance.name()).map_or_default(|record| postgres::recorded_roles(&[], record));
-    recorded.into_keys().filter(|database| !instance.shares.iter().any(|share| share.native_name == *database)).collect()
+    recorded.into_iter().map(|(database, _)| database).filter(|database| !instance.shares.iter().any(|share| share.native_name == *database)).collect()
 }
 
 pub(crate) async fn release_pools(change: &Change, address: &Address, unclaimed: &BTreeSet<String>, accounts: &Accounts, state: &Snapshot) -> Result<(), DeploymentError> {

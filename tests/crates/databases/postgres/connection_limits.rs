@@ -66,8 +66,8 @@ fn temporary_disk_limits_follow_the_connection_budget(
             owner: database.name.to_owned(),
             schema: SchemaState::Unmanaged,
             claim: Claim::Own,
-            privileges_current: true,
-            temp_file_limits: vec![previous.map(|(_, limit)| limit)],
+            granted_writers: [database.name.to_owned()].into(),
+            temp_file_limits: vec![previous.map(|(_, limit)| limit.to_string())],
             ..Database::default()
         };
         (database.name.to_owned(), held)

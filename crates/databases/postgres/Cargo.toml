@@ -19,11 +19,12 @@ name = "postgres"
 path = "../../../tests/crates/databases/postgres/main.rs"
 
 [features]
-docker = ["dep:bollard", "dep:rand", "dep:tracing", "dep:zirbana-docker", "dep:zirbana-filesystem", "dep:zirbana-registry"]
+docker = ["dep:bollard", "dep:tracing", "dep:zirbana-docker", "dep:zirbana-filesystem", "dep:zirbana-registry"]
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
 
 [dependencies]
 backon.workspace = true
+base64.workspace = true
 bollard = { workspace = true, optional = true }
 bytesize.workspace = true
 derive_more = { workspace = true, features = ["display", "from"] }
@@ -39,7 +40,7 @@ opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "met
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
 pbkdf2.workspace = true
 petgraph = { workspace = true, features = ["graphmap", "std"] }
-rand = { workspace = true, features = ["alloc"], optional = true }
+rand = { workspace = true, features = ["alloc"] }
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -48,6 +49,7 @@ sha2.workspace = true
 sqlx = { workspace = true, features = ["derive", "postgres"] }
 sqlx-core = { workspace = true, features = ["_tls-rustls-aws-lc-rs"] }
 sqlx-postgres = { workspace = true, features = ["json"] }
+stringprep.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time"] }
 tracing = { workspace = true, optional = true }

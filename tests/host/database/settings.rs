@@ -74,7 +74,7 @@ async fn a_database_takes_its_extensions_with_their_dependencies_and_its_setting
         let credentials = roles.runtime().into_iter().map(|role| (role.to_owned(), &password)).collect::<BTreeMap<_, _>>();
         let converge = async |extensions: &BTreeMap<String, Option<String>>, settings: &BTreeMap<String, String>| {
             let databases = [DatabaseSpec { name: "maps", roles: &roles, extensions, settings, schema: None, replicas: 1, .. }];
-            let spec = ServerSpec { databases: &databases, logins: &[], recorded: const { &BTreeMap::new() } };
+            let spec = ServerSpec { databases: &databases, logins: &[], recorded: &[] };
             let (observed, unread) = administered.observe(&spec, &credentials).await.map_err(io::Error::other)?;
             let (plan, refusals) = spec.plan(&observed, administered.concurrency);
             let failures = Mutex::new(Vec::new());
@@ -105,7 +105,7 @@ async fn a_database_takes_its_extensions_with_their_dependencies_and_its_setting
 
         let refused = async |stated: &BTreeMap<String, Option<String>>, parameters: &BTreeMap<String, String>| {
             let databases = [DatabaseSpec { name: "maps", roles: &roles, extensions: stated, settings: parameters, schema: None, replicas: 1, .. }];
-            let spec = ServerSpec { databases: &databases, logins: &[], recorded: const { &BTreeMap::new() } };
+            let spec = ServerSpec { databases: &databases, logins: &[], recorded: &[] };
             administered.observe(&spec, &credentials).await.ok()?.1.remove("maps").map(|error| Report::new(error).to_string())
         };
         let missing =

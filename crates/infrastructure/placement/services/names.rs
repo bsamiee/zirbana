@@ -78,8 +78,7 @@ pub(crate) fn collisions<P: ServicePlacement>(instances: &[Instance<P>], within:
             None => format!("`{server}`"),
         };
         instance.shares.iter().flat_map(move |share| {
-            let is_exclusive = !share.is_read() || matches!(share.kind, ShareKind::Database { .. });
-            let object = is_exclusive.then(|| (Claim::Object { within: scope.clone(), name: share.object() }, Site::from(share.owner.clone())));
+            let object = (!share.is_read()).then(|| (Claim::Object { within: scope.clone(), name: share.object() }, Site::from(share.owner.clone())));
             iter::chain(object, share.logins().map(move |(holder, login)| (Claim::Login { server, login }, Site::from(holder.clone()))))
         })
     });

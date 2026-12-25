@@ -1,15 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use itertools::{EitherOrBoth, Itertools};
-use secrecy::{ExposeSecret, SecretString};
+use itertools::Itertools;
+use secrecy::SecretString;
 use sqlx::PgConnection;
 use tokio::task::spawn_blocking;
 
 use crate::connection::{execute, execute_formatted, identifier, literal};
 use crate::databases::{Claim, DatabaseChange};
 use crate::errors::PostgresError;
-use crate::ownership::{HeldRole, Verifier, role_mark};
+use crate::ownership::{HeldRole, Verifier, role_mark, verifier};
 use crate::server::Server;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -74,58 +74,55 @@ impl Server<'_> {
             Claim::Own if !held.is_enabled => RoleState::Disabled,
             Claim::Own if !required.contains(name) => RoleState::Active,
             Claim::Own => match password {
-                Some(password) if !held.is_expiring => self.opens(name, password, held.verifier.as_ref()).await?,
+                Some(password) if !held.needs_password && self.accepts(name, password, held.verifier.as_ref()).await? => RoleState::Active,
                 _ => RoleState::PasswordMismatch,
             },
         };
         Ok(Role { state, connection_limit: held.connection_limit })
     }
 
-    async fn opens(&self, role: &str, password: &SecretString, verifier: Option<&Verifier>) -> Result<RoleState, PostgresError> {
-        let is_accepted = match verifier {
-            Some(verifier) if password.expose_secret().is_ascii() => {
+    async fn accepts(&self, role: &str, password: &SecretString, verifier: Option<&Verifier>) -> Result<bool, PostgresError> {
+        match verifier {
+            Some(verifier) => {
                 let (verifier, password) = (verifier.clone(), password.clone());
-                spawn_blocking(move || verifier.accepts(&password)).await.map_err(io::Error::from)?
+                Ok(spawn_blocking(move || verifier.accepts(&password)).await.map_err(io::Error::from)?)
             }
-            _ => match self.endpoints.verify_login(role, password, self.endpoints.database).await {
-                Ok(()) => true,
+            None => match self.endpoints.verify_login(role, password, self.endpoints.database).await {
+                Ok(()) => Ok(true),
                 Err(failure) => match failure.answer().map(|answer| (answer.code(), answer.routine())) {
-                    Some(("28P01", _)) => false,
-                    Some(("42501", Some("CheckMyDatabase")) | ("53300", Some("InitializeSessionUserId" | "CheckMyDatabase"))) => true,
-                    _ => return Err(failure),
+                    Some(("28P01", _)) => Ok(false),
+                    Some(("42501", Some("CheckMyDatabase")) | ("53300", Some("InitPostgres" | "InitializeSessionUserId" | "CheckMyDatabase"))) => Ok(true),
+                    _ => Err(failure),
                 },
             },
-        };
-        Ok(if is_accepted { RoleState::Active } else { RoleState::PasswordMismatch })
+        }
     }
 }
 
 // --- [PLANNING]
 
 pub(crate) fn changes(required: &BTreeMap<&str, i32>, observed: &BTreeMap<String, Role>) -> Vec<DatabaseChange> {
-    let limit = |role: &str, connections, previous| (previous != Some(connections)).then(|| DatabaseChange::LimitConnections { role: role.to_owned(), connections });
-    required
-        .iter()
-        .merge_join_by(observed, |(role, _), (held, _)| (**role).cmp(held.as_str()))
-        .flat_map(|joined| match joined {
-            EitherOrBoth::Left((role, &connections)) => [Some(DatabaseChange::CreateRole { role: (*role).to_owned() }), limit(role, connections, None)],
-            EitherOrBoth::Both((role, &connections), (_, held)) => match held.state {
-                RoleState::PasswordMismatch => [Some(DatabaseChange::ResetPassword { role: (*role).to_owned() }), limit(role, connections, held.connection_limit)],
-                RoleState::Terminating | RoleState::Disabled => [Some(DatabaseChange::EnableLogin { role: (*role).to_owned() }), limit(role, connections, held.connection_limit)],
-                RoleState::Active => [None, limit(role, connections, held.connection_limit)],
-                RoleState::Unmanaged | RoleState::Foreign => [None, None],
-            },
-            EitherOrBoth::Right((role, held)) =>
-                [matches!(held.state, RoleState::Active | RoleState::PasswordMismatch | RoleState::Terminating).then(|| DatabaseChange::DisableRole { role: role.clone() }), None],
-        })
-        .flatten()
-        .collect()
+    let names = required.keys().copied().merge(observed.keys().map(String::as_str)).dedup();
+    let changing = names.flat_map(|name| {
+        let (role, wanted, held) = (name.to_owned(), required.get(name), observed.get(name));
+        let drifted = wanted.filter(|&&connections| held.and_then(|held| held.connection_limit) != Some(connections));
+        let limit = drifted.map(|&connections| DatabaseChange::LimitConnections { role: name.to_owned(), connections });
+        match (held.map(|held| held.state), wanted) {
+            (None, Some(_)) => [Some(DatabaseChange::CreateRole { role }), limit],
+            (Some(RoleState::PasswordMismatch), Some(_)) => [Some(DatabaseChange::ResetPassword { role }), limit],
+            (Some(RoleState::Terminating | RoleState::Disabled), Some(_)) => [Some(DatabaseChange::EnableLogin { role }), limit],
+            (Some(RoleState::Active), Some(_)) => [None, limit],
+            (Some(RoleState::Active | RoleState::PasswordMismatch | RoleState::Terminating), None) => [Some(DatabaseChange::DisableRole { role }), None],
+            (Some(RoleState::Unmanaged | RoleState::Foreign | RoleState::Disabled) | None, _) => [None, None],
+        }
+    });
+    changing.flatten().collect()
 }
 
 // --- [EXECUTION]
 
 pub(crate) fn login(verb: &str, role: &str, password: &SecretString, owner: &str) -> String {
-    let (role, password, mark) = (identifier(role), literal(password.expose_secret()), literal(&role_mark(owner)));
+    let (role, password, mark) = (identifier(role), literal(&verifier(password)), literal(&role_mark(owner)));
     format!("{verb} ROLE {role} LOGIN PASSWORD {password} VALID UNTIL 'infinity'; COMMENT ON ROLE {role} IS {mark}")
 }
 

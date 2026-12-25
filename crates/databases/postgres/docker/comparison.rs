@@ -3,12 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::path::PathBuf;
 
+use futures::future::OptionFuture;
 use itertools::Itertools;
 use secrecy::ExposeSecret;
 
-use super::containers::SETTINGS_FILE;
-use super::helpers::{Disposable, Helper, Session, draw, with_disposable};
-use crate::connection::{ADMINISTRATOR, MAINTENANCE_SETTINGS};
+use super::containers::{SETTINGS_FILE, upload};
+use super::helpers::{Disposable, Helper, Session, WORKING_DIRECTORY, draw, with_disposable};
+use crate::connection::{ADMINISTRATOR, MAINTENANCE_SETTINGS, literal};
 use crate::errors::PostgresError;
 use crate::extensions::ExtensionChange;
 use crate::replica::Replica;
@@ -20,10 +21,9 @@ use crate::server::Server;
 
 const REHEARSAL: &str = "SET search_path = '';\nSET check_function_bodies = off;\n";
 
-const OWNER: &[u8] = b"SELECT format('CREATE ROLE %I', :'owner') WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = :'owner') \\gexec
-\\getenv password PGPASSWORD
-ALTER ROLE :\"owner\" LOGIN PASSWORD :'password' CONNECTION LIMIT -1;
-ALTER DATABASE :\"target\" OWNER TO :\"owner\";";
+const OWNER: &str = "SELECT format('CREATE ROLE %I', :'owner') WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = :'owner') \\gexec
+ALTER ROLE :\"owner\" LOGIN CONNECTION LIMIT -1;
+ALTER DATABASE :\"target\" OWNER TO :\"owner\";\n";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -45,7 +45,7 @@ impl Server<'_> {
         });
         let (held, image) = tokio::join!(reading, container.image());
         let ((live, replica, settings), image) = (held?, image?);
-        let around = serde_json::json!([Catalog::QUERY, self.reserved_schemas, image, settings, replica.create, replica.prepare, replica.roles.keys().collect_vec()]);
+        let around = serde_json::json!([Catalog::QUERY, self.reserved_schemas, image, settings, replica.create, replica.prepare]);
         let digest = digest(iter::once(around.to_string()).chain(live.compared()));
         Ok(Basis { live, replica, settings, image, digest })
     }
@@ -57,56 +57,52 @@ impl Server<'_> {
 
     pub(crate) async fn compare(
         &self,
-        (database, owner): (&str, &str),
+        database: &str,
+        owner: &str,
         files: &[(PathBuf, Vec<u8>)],
-        extensions: &[ExtensionChange],
         allowed: &BTreeSet<HazardKind>,
-        known: Option<&str>,
+        planned: Option<(&[ExtensionChange], Option<&str>)>,
     ) -> Result<Option<Comparison>, PostgresError> {
-        let basis = self.basis(database).await?;
-        if extensions.is_empty() && known == Some(&basis.digest) {
+        let Basis { live, replica, settings, image, digest: basis } = self.basis(database).await?;
+        let (extensions, known) = planned.unwrap_or_default();
+        if extensions.is_empty() && known == Some(basis.as_str()) {
             return Ok(None);
         }
-        let Basis { live, replica, settings, image, .. } = basis;
-        let text = |(file, bytes): &(PathBuf, Vec<u8>)| String::from_utf8(bytes.clone()).map_err(|source| PostgresError::refused(format_args!("SQL file `{}`", file.display()), source.utf8_error()));
-        let texts = files.iter().map(text).collect::<Result<Vec<_>, _>>()?;
-        let (container, password, fence) = (self.container()?, draw(), draw());
-        let fence = fence.expose_secret();
-        let shadow = Disposable { image, network: container.project.network().name, password: &password, settings: &settings, in_memory: true };
-        let limits = MAINTENANCE_SETTINGS.iter().copied().filter(|(name, _)| !matches!(*name, "search_path" | "local_preload_libraries")).collect::<Vec<_>>();
+        let (container, password, restricted) = (self.container()?, draw(), format!("\\restrict {}", draw().expose_secret()));
+        let scratch = Disposable { image, network: "none".to_owned(), password: &password, settings: &settings, in_memory: true };
+        let limits = MAINTENANCE_SETTINGS.iter().copied().filter(|(name, _)| !matches!(*name, "search_path" | "local_preload_libraries")).collect_vec();
         let extended = extensions.iter().map(ExtensionChange::statement).join(";\n");
+        let names = files.iter().map(|(file, _)| file.display().to_string()).collect_vec();
+        let declaration = iter::zip(&names, files).map(|(name, (_, bytes))| upload(&format!("{WORKING_DIRECTORY}/{name}"), bytes.clone())).collect_vec();
         let comparing = async |helper: Helper<'_>| {
             let administrator = helper.administrator("127.0.0.1", ADMINISTRATOR, &password);
-            let names = [format!("owner={owner}"), format!("target={database}")];
-            let variables = names.each_ref().map(|name| ["-v", name]).concat();
-            let created = async |held: &BTreeSet<String>| {
-                let scratch = replica.create(administrator, database, held).await?;
-                scratch.psql(replica.prepare.join(";\n").as_bytes(), &[]).await?;
-                scratch.psql(OWNER, &variables).await.map(|_| scratch)
+            let variables = [format!("owner={owner}"), format!("target={database}")];
+            let variables = variables.each_ref().map(|variable| ["-v", variable]).concat();
+            let created = async |held: &BTreeSet<String>, script: &str| {
+                let copy = replica.create(administrator, database, held).await?;
+                copy.psql(format!("{};\n{OWNER}{script}", replica.preparation()).as_bytes(), &variables).await.map(|_| copy)
             };
-            let scratch = created(&BTreeSet::new()).await?;
-            scratch.psql(extended.as_bytes(), &[]).await?;
-            let session = Session { user: owner, settings: &limits, ..scratch };
-            let declaration = format!("\\restrict {fence}\nBEGIN;\n{}\nCOMMIT;\n\\unrestrict {fence}\n", texts.join("\n"));
-            session.psql(declaration.as_bytes(), &[]).await?;
-            let reserved = self.reserved_schemas.iter().format_with(",", |name, out| out(&format_args!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))));
-            let query = format!("BEGIN;\n{};\n{}\n\\bind :reserved \\g\nCOMMIT;\n", Catalog::SETTINGS, Catalog::QUERY.replace("$2", "NULL"));
-            let desired = PostgresError::decode::<Catalog>("psql", &scratch.psql(query.as_bytes(), &["-v", &format!("reserved={{{reserved}}}")]).await?)?;
+            let copy = created(&BTreeSet::new(), &extended).await?;
+            let session = Session { user: owner, settings: &limits, ..copy };
+            helper.docker.upload(helper.id, &declaration).await?;
+            session.psql(b"", &["-c", &restricted].into_iter().chain(names.iter().flat_map(|name| ["-f", name])).collect_vec()).await?;
+            let reserved = self.reserved_schemas.iter().map(|schema| literal(schema)).join(", ");
+            let query = Catalog::QUERY.replace("$2", "NULL").replace("$1", &format!("ARRAY[{reserved}]::text[]"));
+            let desired = copy.psql(format!("BEGIN;\n{};\n{query};\nCOMMIT;\n", Catalog::SETTINGS).as_bytes(), &[]).await?;
+            let desired = PostgresError::decode::<Catalog>("psql", &desired)?;
             let changes = live.changes(&desired, database, allowed)?;
-            if live.is_empty() || changes.is_empty() {
-                return Ok(Some(Comparison { changes, locks: Ok(Vec::new()), desired }));
-            }
             let rehearsing = async {
                 administrator.psql(b"DROP DATABASE :\"target\" WITH (FORCE)", &variables).await?;
-                let restored = created(&replica.roles.keys().cloned().collect()).await?;
+                let restored = created(&replica.roles.keys().cloned().collect(), "").await?;
                 session.psql(format!("{REHEARSAL}{}", live.created(database)?.statements().join(";\n")).as_bytes(), &[]).await?;
                 restored.psql(extended.as_bytes(), &[]).await?;
                 changes.rehearse(session).await
             };
-            let locks = rehearsing.await.map_err(|failure: PostgresError| Report::new(failure).to_string());
-            Ok(Some(Comparison { changes, locks, desired }))
+            let is_rehearsed = planned.is_some() && !live.is_empty() && !changes.is_empty();
+            let locks = OptionFuture::from(is_rehearsed.then_some(rehearsing)).await.unwrap_or(Ok(Vec::new()));
+            Ok(Some(Comparison { changes, locks: locks.map_err(|failure: PostgresError| Report::new(failure).to_string()), desired }))
         };
-        with_disposable(container.docker, &container.project.namespace, shadow, comparing).await
+        with_disposable(container.docker, &container.project.namespace, scratch, comparing).await
     }
 }
 

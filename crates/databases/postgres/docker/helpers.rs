@@ -1,22 +1,21 @@
 use core::iter;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
-use backon::Retryable;
 use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig, Mount};
 use itertools::Itertools;
 use rand::distr::{Alphanumeric, SampleString};
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use secrecy::{ExposeSecret, SecretString};
-use zirbana_docker::containers::exec::Limits;
-use zirbana_docker::containers::health::NotReady;
+use zirbana_docker::containers::exec::{Limits, Output};
 use zirbana_docker::containers::helpers::HelperContainer;
 use zirbana_docker::projects::Namespace;
 use zirbana_docker::{Docker, DockerError};
 
 use super::containers::{self, READY, Storage};
-use crate::connection::{ADMINISTRATOR, MAINTENANCE_SETTINGS, literal, pauses};
+use crate::connection::{ADMINISTRATOR, MAINTENANCE_SETTINGS, literal};
 use crate::errors::PostgresError;
 use crate::replica::Replica;
 use crate::server::{PORT, Server};
@@ -25,12 +24,11 @@ use crate::server::{PORT, Server};
 
 pub(super) const WORKING_DIRECTORY: &str = "/tmp";
 
-const PROGRAM_SETTINGS: [(&str, &str); MAINTENANCE_SETTINGS.len() + 1] = {
-    let mut settings = [("event_triggers", "off"); MAINTENANCE_SETTINGS.len() + 1];
-    let (stated, _) = settings.split_at_mut(MAINTENANCE_SETTINGS.len());
-    stated.copy_from_slice(MAINTENANCE_SETTINGS);
-    settings
-};
+const ANSWERING: &str = "until pg_isready --quiet --host=127.0.0.1 --username=postgres || [ $? -gt 2 ]; do sleep 0.05; done";
+
+const UNLIMITED: Limits = Limits { within: Duration::MAX, bytes: usize::MAX };
+
+static PROGRAM_SETTINGS: LazyLock<Vec<(&str, &str)>> = LazyLock::new(|| [MAINTENANCE_SETTINGS, &[("event_triggers", "off")]].concat());
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -63,7 +61,7 @@ pub(super) struct Disposable<'request> {
 // --- [PROGRAMS]
 
 impl<'run> Helper<'run> {
-    pub(super) const fn administrator<'session>(self, host: &'session str, database: &'session str, password: &'session SecretString) -> Session<'session>
+    pub(super) fn administrator<'session>(self, host: &'session str, database: &'session str, password: &'session SecretString) -> Session<'session>
     where 'run: 'session {
         Session { helper: self, host, database, user: ADMINISTRATOR, password, settings: &PROGRAM_SETTINGS }
     }
@@ -82,10 +80,15 @@ impl Session<'_> {
         ];
         let command = iter::once(&program).chain(arguments).map(|&word| word.to_owned()).collect();
         let config = ExecConfig { cmd: Some(command), env: Some(environment.into()), ..ExecConfig::default() };
-        Ok(docker.capture(id, config, input, Limits { within: Duration::MAX, .. }).await?.success(id, program.to_owned())?)
+        Ok(docker.capture(id, config, input, UNLIMITED).await?.success(id, program.to_owned())?)
     }
 
-    pub(super) async fn psql(self, sql: &[u8], arguments: &[&str]) -> Result<Vec<u8>, PostgresError> { self.run("psql", &[&["-XqAt", "-v", "ON_ERROR_STOP=1"], arguments].concat(), Some(sql)).await }
+    pub(super) async fn psql(self, sql: &[u8], arguments: &[&str]) -> Result<Vec<u8>, PostgresError> {
+        match (sql, arguments) {
+            ([], []) => Ok(Vec::new()),
+            _ => self.run("psql", &[&["-XqAt", "-v", "ON_ERROR_STOP=1"], arguments].concat(), (!sql.is_empty()).then_some(sql)).await,
+        }
+    }
 }
 
 pub(super) fn draw() -> SecretString { Alphanumeric.sample_string(&mut UnwrapErr(SysRng), 32).into() }
@@ -132,8 +135,8 @@ pub(super) async fn with_disposable<T>(
     let id = container.id();
     let serving = async {
         let command = iter::once("docker-entrypoint.sh".to_owned()).chain(server.cmd.into_iter().flatten()).collect();
-        container.run(command, Limits { within: Duration::MAX, bytes: usize::MAX }).await?.success(id, "postgres".to_owned())?;
-        Err(DockerError::NotReady { name: id.to_owned(), reason: NotReady::Exited })
+        let Output { status, stderr, .. } = container.run(command, Limits { within: Duration::MAX, .. }).await?;
+        Err(DockerError::Exited { container: id.to_owned(), command: "postgres".to_owned(), status, stderr: String::from_utf8_lossy_owned(stderr) })
     };
     let outcome = async {
         docker.upload(id, &uploads).await?;
@@ -141,7 +144,8 @@ pub(super) async fn with_disposable<T>(
             biased;
             ended = serving => ended.map_err(PostgresError::from),
             outcome = async {
-                wait_for_server(docker, id).await?;
+                let waiting = ["sh", "-c", ANSWERING].map(str::to_owned).into();
+                container.run(waiting, Limits { within: READY, .. }).await?.success(id, "pg_isready".to_owned())?;
                 run(Helper { docker, id }).await
             } => outcome,
         }
@@ -156,10 +160,4 @@ fn body(image: String, network: String, mounts: Option<Vec<Mount>>) -> Container
         host_config: Some(HostConfig { network_mode: Some(network), mounts, shm_size: Some(1 << 30), ..HostConfig::default() }),
         ..ContainerCreateBody::default()
     }
-}
-
-async fn wait_for_server(docker: &Docker, id: &str) -> Result<(), DockerError> {
-    let config = ExecConfig { cmd: Some(["pg_isready", "-h", "127.0.0.1", "-U", ADMINISTRATOR].map(str::to_owned).into()), ..ExecConfig::default() };
-    let answering = (async || docker.output(id, config.clone()).await).retry(pauses(READY));
-    answering.when(|refused| matches!(refused, DockerError::Exited { status: 1 | 2, .. })).await.map(drop)
 }
