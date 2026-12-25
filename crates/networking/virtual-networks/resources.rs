@@ -233,7 +233,18 @@ impl IngressRule {
             let closed = met.iter().flat_map(|denial| &denial.traffic).flatten().filter(|closed| closed.protocol.covers(part));
             IpNet::aggregate(&closed.map(|closed| closed.source).collect()).iter().any(|source| source.contains(&self.source))
         };
-        let parts = if self.protocol == Protocol::Any { vec![Protocol::Tcp(Ports::ALL), Protocol::Udp(Ports::ALL), Protocol::Icmp] } else { vec![self.protocol] };
+        let edges = met.iter().flat_map(|denial| &denial.traffic).flatten().flat_map(|closed| match closed.protocol {
+            Protocol::Tcp(ports) | Protocol::Udp(ports) => vec![ports.first, ports.last.saturating_add(1)],
+            Protocol::Icmp | Protocol::Any => Vec::new(),
+        });
+        let edges = edges.collect::<BTreeSet<_>>();
+        let split = |ports: Ports| edges.iter().copied().filter(move |edge| (ports.first..=ports.last).contains(edge)).chain([ports.first]).map(Ports::from);
+        let parts = match self.protocol {
+            Protocol::Tcp(ports) => split(ports).map(Protocol::Tcp).collect(),
+            Protocol::Udp(ports) => split(ports).map(Protocol::Udp).collect(),
+            Protocol::Icmp => vec![Protocol::Icmp],
+            Protocol::Any => split(Ports::ALL).flat_map(|port| [Protocol::Tcp(port), Protocol::Udp(port)]).chain([Protocol::Icmp]).collect(),
+        };
         parts.into_iter().all(is_closed).then(|| itertools::join(met.iter().map(|denial| &denial.text), " and "))
     }
 
