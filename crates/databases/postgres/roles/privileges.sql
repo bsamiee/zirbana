@@ -100,7 +100,7 @@
             (1, format('DROP USER MAPPING FOR %s SERVER %I', l.name, srvname))
         ) given(step, action) where umuser = l.oid and (current_setting('is_superuser')::bool or has_server_privilege(l.oid, srvid, 'USAGE'))
         union all
-        select 2, statement from revocations v where role = l.oid and (v.classid, v.oid) not in (select classid, oid from granted)
+        select 2, statement from revocations v where role = l.oid and (v.classid, v.oid) not in (select classid, oid from granted where category is not null)
     ) given(step, action) where not is_superuser
     union all
     select 5, 0, r.oid, 2, format('ALTER ROLE %s IN DATABASE %I SET default_transaction_read_only = on', name, current_database()) from roles r cross join target t

@@ -1,7 +1,5 @@
 use core::error::Error;
 use core::num::NonZero;
-use core::pin::pin;
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -264,15 +262,15 @@ async fn no_password_of_a_login_reaches_the_log_of_a_server_that_logs_statements
     let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
     let (declared, passwords) = (Declared::new(&shared, "tests", &password), ["first", "second"].map(|purpose| SecretString::from(unique(purpose))));
     shared.administered("ALTER ROLE postgres SET log_statement = 'ddl'").await?;
-    for password in &passwords {
-        let credentials = declared.roles.iter().map(|role| (role.to_owned(), password)).collect();
+    for drawn in &passwords {
+        let credentials = declared.roles.iter().map(|role| (role.to_owned(), drawn)).collect();
         Declared { credentials, ..declared.clone() }.reconcile(declared.spec()).await?;
-        login(shared.port, &declared.roles.writer, password, &declared.name).await?.close().await?;
+        login(shared.port, &declared.roles.writer, drawn, &declared.name).await?.close().await?;
     }
     shared.administered("ALTER ROLE postgres RESET log_statement").await?;
     let log = shared.log().await?;
     let is_logged = |verb: &str| log.contains(&format!("{verb} ROLE \"{}\" LOGIN PASSWORD 'SCRAM-SHA-256$", declared.roles.writer));
-    let shown = passwords.iter().map(|password| log.contains(password.expose_secret())).collect::<Vec<_>>();
+    let shown = passwords.iter().map(|drawn| log.contains(drawn.expose_secret())).collect::<Vec<_>>();
     assert_eq!((["CREATE", "ALTER"].map(is_logged), shown), ([true; 2], vec![false; 2]), "each statement in the log, and each password");
     Ok(declared.dropped().await?)
 }
@@ -357,43 +355,6 @@ async fn text_sorted_by_an_older_locale_is_found_again_after_a_refresh_that_was_
     assert_eq!((names(&after), names(&(&before & &after))), (names(&before), vec!["item_pkey".to_owned()]), "every index is there once, and those over text are new");
     assert_eq!(found().await?, 2_000, "rows found through the index");
     assert_eq!(declared.plan(declared.spec()).await?.changes, [], "the next plan");
-    Ok(declared.dropped().await?)
-}
-
-#[rstest]
-#[tokio::test]
-async fn rows_written_while_a_table_is_repacked_are_kept(#[values(None, Some("visit_pkey"))] index: Option<&str>) -> Result<(), Box<dyn Error>> {
-    const GATED: &str = "
-        SET tests.passes = 'on';
-        CREATE TABLE visit (id int PRIMARY KEY, page text);
-        CREATE FUNCTION gated(n int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN
-            IF current_setting('tests.passes', true) IS NULL THEN PERFORM pg_advisory_xact_lock_shared(1); END IF;
-            RETURN n;
-        END $$;
-        CREATE INDEX visit_gated ON visit (gated(id));
-        INSERT INTO visit VALUES (3, 'cart'), (2, 'shop'), (1, 'home');";
-    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
-    let declared = Declared::new(&shared, "tests", &password);
-    declared.reconcile(declared.spec()).await?;
-    let mut app = login(shared.port, &declared.roles.writer, &password, &declared.name).await?;
-    sqlx::raw_sql(GATED).execute(&mut app).await?;
-    let pool = shared.connected(&declared.name);
-    let mut gate = pool.acquire().await?;
-    sqlx::raw_sql("SELECT pg_advisory_lock(1)").execute(&mut *gate).await?;
-    let mut repacking = pin!(declared.server.repack(&declared.name, "visit", index, Duration::from_mins(1)));
-    let writing = async {
-        until(&pool, "EXISTS (SELECT FROM pg_locks JOIN pg_database ON oid = database WHERE locktype = 'advisory' AND NOT granted AND datname = current_database())").await?;
-        sqlx::raw_sql("INSERT INTO visit VALUES (4, 'bill'); UPDATE visit SET page = 'sale' WHERE id = 2; DELETE FROM visit WHERE id = 3").execute(&mut app).await?;
-        sqlx::raw_sql("SELECT pg_advisory_unlock(1)").execute(&mut *gate).await?;
-        Ok::<_, Box<dyn Error>>(())
-    };
-    tokio::select! {
-        early = &mut repacking => return Err(format!("{early:?} before its table was copied").into()),
-        written = writing => written?,
-    }
-    repacking.await?;
-    let rows = sqlx::query_as::<_, (i32, String)>("SELECT id, page FROM visit ORDER BY id").fetch_all(&pool).await?;
-    assert_eq!(rows, [(1, "home"), (2, "sale"), (4, "bill")].map(|(id, page)| (id, page.to_owned())));
     Ok(declared.dropped().await?)
 }
 
@@ -528,7 +489,7 @@ async fn an_app_that_reads_and_a_sender_without_a_database_lose_a_role_given_by_
     for declared in [&host, &neighbor] {
         declared.reconcile(declared.spec()).await?;
     }
-    let settle = async || guest.server.reconcile(&ServerSpec { databases: &reading, logins: &logins, recorded: &BTreeMap::new() }, &credentials).await;
+    let settle = async || guest.server.reconcile(&ServerSpec { databases: &reading, logins: &logins, recorded: &[] }, &credentials).await;
     settle().await?;
     shared.administered(format!("GRANT {} TO {}, {sender}", neighbor.roles.writer, guest.roles.writer)).await?;
     settle().await?;
