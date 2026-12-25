@@ -10,7 +10,7 @@ use zirbana_accounts::compute_engine::{Mutation, Native, Path};
 use zirbana_accounts::google::Project;
 use zirbana_accounts::{Discovery, Observation, Operation, Owner, ProviderError, Submission, Supplier, present};
 
-use super::{PROVIDER, by_network, mark, within};
+use super::{PROVIDER, by_network, mark, together, unless_made, within};
 use crate::networks::part_name;
 use crate::resources::{Firewall, IngressRule, Perimeter, Ports, Protocol};
 
@@ -48,13 +48,16 @@ async fn write(project: &Project, network: &str, owner: Option<Uuid>, wanted: Op
     let stated = parts(network, owner, wanted.map_or_default(|wanted| &(&held.ingress - &held.closes(wanted)) | &held.opens(wanted)));
     let own = natives.iter().filter(|native| mark(native.description.as_deref()) == Some(owner));
     let own = own.filter_map(|native| Some((native.name.as_deref()?, admitted(native)))).collect::<BTreeMap<_, _>>();
-    let changed = stated.iter().find(|(name, native)| own.get(name.as_str()) != Some(&admitted(native)));
-    let dropped = own.keys().filter(|_| wanted.is_none_or(|wanted| wanted.closes)).find(|name| !stated.contains_key(**name));
-    match (changed, dropped) {
-        (Some((name, native)), _) if own.contains_key(name.as_str()) => UpdateRequest::new().set_firewall(name).set_body(native.clone().set_name(name)).submit(project).await.map(Some),
-        (Some((name, native)), _) => native.clone().insert(Path { place: "", name }).submit(project).await.map(Some),
-        (None, Some(name)) => present(model::Firewall::delete(Path { place: "", name }).submit(project).await),
-        (None, None) => Ok(None),
+    let changed = stated.iter().filter(|(name, native)| own.get(name.as_str()) != Some(&admitted(native))).collect_vec();
+    if changed.is_empty() {
+        let dropped = own.keys().filter(|name| wanted.is_none_or(|wanted| wanted.closes) && !stated.contains_key(**name));
+        together(dropped.map(async |name| present(model::Firewall::delete(Path { place: "", name }).submit(project).await))).await
+    } else {
+        let written = changed.into_iter().map(async |(name, native)| match natives.iter().find(|held| held.name.as_ref() == Some(name)) {
+            Some(_) => UpdateRequest::new().set_firewall(name).set_body(native.clone().set_name(name)).submit(project).await.map(Some),
+            None => unless_made(native.clone().insert(Path { place: "", name }).submit(project).await),
+        });
+        together(written).await
     }
 }
 

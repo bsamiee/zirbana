@@ -28,6 +28,7 @@ pub struct Group<'topology> {
     provider: Provider,
     keys: Vec<ResourceKey>,
     goal: Goal,
+    known: Option<Observed>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deref)]
@@ -57,8 +58,11 @@ impl<'topology> Group<'topology> {
     #[must_use]
     pub fn new(topology: &'topology Topology, keys: impl IntoIterator<Item = ResourceKey>, goal: Goal) -> Option<Self> {
         let keys = keys.into_iter().collect_vec();
-        Some(Self { topology, provider: topology.provider(&keys.first()?.network)?, keys, goal })
+        Some(Self { topology, provider: topology.provider(&keys.first()?.network)?, keys, goal, known: None })
     }
+
+    #[must_use]
+    pub fn beside(self, known: Observed) -> Self { Self { known: Some(known), ..self } }
 
     #[must_use]
     pub fn recorded(&self, held: Option<Recorded>, request: Uuid) -> Recorded {
@@ -69,7 +73,7 @@ impl<'topology> Group<'topology> {
     fn name(&self) -> String { self.keys.iter().join(" and ") }
 
     fn members(&self) -> impl Iterator<Item = ResourceKey> {
-        let enclosed = self.keys.iter().filter(|_| self.goal == Goal::Absent).filter_map(ResourceKey::enclosed);
+        let enclosed = self.keys.iter().filter(|_| self.goal == Goal::Absent && self.known.is_none()).filter_map(ResourceKey::enclosed);
         enclosed.chain(self.keys.iter().cloned())
     }
 
@@ -99,7 +103,7 @@ impl Supplier<Members> for Group<'_> {
     fn list(&self) -> Discovery<'_, Members> { stream::empty().boxed() }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Members>>, ProviderError> {
-        let around = self.topology.observe(self.members()).await?;
+        let around = self.topology.observe_beside(self.known.as_ref(), self.members()).await?;
         let due = self.topology.actions(self.goal, self.members(), &around)?.into_iter().collect::<BTreeMap<_, _>>();
         let held = self.members().filter(|key| self.goal != Goal::Absent || due.contains_key(key));
         let found = Observed(held.filter_map(|key| around.get(&key).cloned().map(|found| (key, found))).collect());
@@ -123,7 +127,9 @@ impl Supplier<Members> for Group<'_> {
 
     fn replay(&self) -> Replay { Replay::Mark }
 
-    async fn create(&self, (): <Members as Resource>::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> { self.advance(&self.topology.observe(self.members()).await?, owner).await }
+    async fn create(&self, (): <Members as Resource>::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        self.advance(&self.topology.observe_beside(self.known.as_ref(), self.members()).await?, owner).await
+    }
 
     fn marks(&self) -> bool { false }
 
