@@ -8,11 +8,11 @@ let
     executable = true;
   };
   release =
-    version: source: package:
-    package.overrideAttrs (previous: {
-      inherit version;
-      src = previous.src.override source;
-    });
+    package: version: changes:
+    if lib.versionOlder package.version version then
+      package.overrideAttrs (final: previous: { inherit version; } // changes final previous)
+    else
+      package;
   server =
     spatial:
     postgresql.withPackages (
@@ -55,13 +55,19 @@ let
           ;
       }
       ++ [
-        (release "1.7.0" {
-          hash = "sha256-cKdfNePSS1MntabOItsCLARoa7efGBayMb7PyNXE84M=";
-        } extensions.pg_textsearch)
-        (release "19.0" {
-          tag = "19.0";
-          hash = "sha256-uSk1tZzj371WAKecWDc/CQVyN2e4TcY3grK+tyhDpZ4=";
-        } extensions.pgaudit)
+        (release extensions.pg_textsearch "1.7.0" (
+          _: previous: {
+            src = previous.src.override { hash = "sha256-cKdfNePSS1MntabOItsCLARoa7efGBayMb7PyNXE84M="; };
+          }
+        ))
+        (release extensions.pgaudit "19.0" (
+          final: previous: {
+            src = previous.src.override {
+              tag = final.version;
+              hash = "sha256-uSk1tZzj371WAKecWDc/CQVyN2e4TcY3grK+tyhDpZ4=";
+            };
+          }
+        ))
         (pkgs.runCommand "pg_jsonschema-runtime" { nativeBuildInputs = [ pkgs.removeReferencesTo ]; } ''
           cp -r --no-preserve=mode ${extensions.pg_jsonschema} "$out"
           remove-references-to -t ${postgresql.dev} "$out/lib/pg_jsonschema.so"
@@ -69,28 +75,32 @@ let
       ]
       ++ lib.optionals spatial [
         extensions.pointcloud
-        (release "4.1.0" {
-          hash = "sha256-5y/TzTaJKQm8uhsUh1iRRhi8/iDQRr+Rr8cc2mQPVjw=";
-        } extensions.pgrouting)
+        (release extensions.pgrouting "4.1.0" (
+          _: previous: {
+            src = previous.src.override { hash = "sha256-5y/TzTaJKQm8uhsUh1iRRhi8/iDQRr+Rr8cc2mQPVjw="; };
+          }
+        ))
+        (release extensions.h3-pg "4.5.0" (
+          _: previous: {
+            src = previous.src.override {
+              owner = "postgis";
+              hash = "sha256-ixOPiRhHSG7Rc7LP9GfLM300IiokHF+tABR/iuKu77U=";
+            };
+            postPatch = "";
+            buildInputs = [ ];
+            cmakeFlags = [
+              (lib.cmakeFeature "FETCHCONTENT_SOURCE_DIR_H3" "${pkgs.h3_4.src.override {
+                tag = "v4.5.0";
+                hash = "sha256-P03A3xuGqc58Al1hD2qrOCKyKEqD/HbrY4RhFQZGs84=";
+              }}")
+            ];
+          }
+        ))
         (
-          (release "4.5.0" {
-            owner = "postgis";
-            hash = "sha256-ixOPiRhHSG7Rc7LP9GfLM300IiokHF+tABR/iuKu77U=";
-          } extensions.h3-pg).overrideAttrs
-            {
-              postPatch = "";
-              buildInputs = [ ];
-              cmakeFlags = [
-                (lib.cmakeFeature "FETCHCONTENT_SOURCE_DIR_H3" "${pkgs.h3_4.src.override {
-                  tag = "v4.5.0";
-                  hash = "sha256-P03A3xuGqc58Al1hD2qrOCKyKEqD/HbrY4RhFQZGs84=";
-                }}")
-              ];
+          (release (extensions.postgis.override { withSfcgal = true; }) "3.7.1" (
+            _: previous: {
+              src = previous.src.override { hash = "sha256-+Uc+K2u2IJ/pKS3G4ldcL6xLtFAyWa5hBmn/b1TLTYw="; };
             }
-        )
-        (
-          (release "3.7.1" { hash = "sha256-+Uc+K2u2IJ/pKS3G4ldcL6xLtFAyWa5hBmn/b1TLTYw="; } (
-            extensions.postgis.override { withSfcgal = true; }
           )).overrideAttrs
             (previous: {
               buildInputs = previous.buildInputs ++ [ pkgs.gmp ];
@@ -99,15 +109,15 @@ let
         )
       ]
     );
-  pgbouncer = pkgs.pgbouncer.overrideAttrs (previous: {
-    version = "1.26.2";
-    src = previous.src.overrideAttrs {
-      outputHash = "sha256-vDxyQRYM2hZI00qJvqMXsqC+XbCidrQjK0qIDWA5Vtc=";
-    };
-  });
-  pgbackrest = pkgs.pgbackrest.overrideAttrs (
+  pgbouncer = release pkgs.pgbouncer "1.26.2" (
+    _: previous: {
+      src = previous.src.overrideAttrs {
+        outputHash = "sha256-vDxyQRYM2hZI00qJvqMXsqC+XbCidrQjK0qIDWA5Vtc=";
+      };
+    }
+  );
+  pgbackrest = release pkgs.pgbackrest "2.60.2" (
     final: _: {
-      version = "2.60.2";
       src = pkgs.fetchurl {
         url = "https://github.com/pgbackrest/pgbackrest/releases/download/release/${final.version}/pgbackrest-${final.version}.tar.gz";
         hash = "sha256-7vQef9r7kln8vF/+c1OTOyX7+N3K//WtatjV0SgbOFc=";
@@ -155,6 +165,7 @@ let
                   pkgs.getent
                   pkgs.gosu
                   pkgs.gzip
+                  pkgs.less
                   pkgs.util-linuxMinimal
                   pkgs.xz
                   pkgs.zstd
@@ -199,7 +210,8 @@ let
             jq --slurpfile diffs diffs '{created, architecture, os, config, rootfs:{type:"layers", diff_ids:$diffs}}' ${conf} |
               blob config.v1+json >config
             jq -n '{schemaVersion:2, mediaType:"application/vnd.oci.image.manifest.v1+json", config:input, layers:[inputs]}' config layers |
-              regctl manifest put "$layout:${imageTag}"
+              blob manifest.v1+json |
+              jq '{schemaVersion:2, manifests:[. + {annotations:{"org.opencontainers.image.ref.name":"${imageTag}"}}]}' >"$out/index.json"
           '';
     };
 in
