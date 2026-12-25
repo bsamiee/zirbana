@@ -10,7 +10,7 @@ use nonempty_collections::{NEBTreeSet, nebts};
 use proptest::array::{uniform2, uniform3};
 use proptest::bool::weighted;
 use proptest::collection::vec;
-use proptest::prelude::{ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, prop_oneof};
+use proptest::prelude::{Just, ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, prop_oneof};
 use proptest::sample::select;
 use proptest::{option, property_test};
 use rstest::rstest;
@@ -275,6 +275,16 @@ fn packings() -> impl Strategy<Value = Fleet> {
     (vec(host, 4), vec(work, 4..=5)).prop_map(|(hosts, work)| Fleet { hosts, logins: Vec::new(), work })
 }
 
+fn exchanging() -> Fleet {
+    let host = |cpus, memory_bytes, gpus, disk_bytes| Limits { available: true, cpus, memory_bytes, gpus: Some(gpus), disk_bytes, ..Limits::default() };
+    let work = |demand, copies, on: &[usize], running: [usize; 3]| Work { demand, port: None, copies: Some(copies), on: on.to_vec(), calls: Vec::new(), running: running.to_vec(), limit: None, is_chosen: false };
+    Fleet {
+        hosts: vec![host(Some(2), Some(3 << 30), 5, Some(LOG_BYTES)), host(None, None, 2, None), host(None, None, 2, None)],
+        logins: vec![None; 3],
+        work: vec![work([0, 0, 1], 2, &[1], [0; 3]), work([0, 0, 1], 3, &[0, 1, 2], [0; 3]), work([0, 1, 1], 1, &[0], [0, 1, 0])],
+    }
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[property_test]
@@ -307,7 +317,7 @@ fn an_app_is_refused_only_when_it_does_not_fit_beside_the_placed_ones(#[strategy
 }
 
 #[property_test]
-fn a_reviewed_assignment_that_keeps_every_limit_is_taken_as_it_is_also_where_a_better_one_exists(#[strategy = fleets()] (fleet, _): (Fleet, Vec<Limits>)) {
+fn a_reviewed_assignment_that_keeps_every_limit_is_taken_as_it_is_also_where_a_better_one_exists(#[strategy = prop_oneof![7 => fleets().prop_map(|(fleet, _)| fleet), 1 => Just(exchanging())]] fleet: Fleet) {
     let Some(placement) = fleet.placement()?.filter(|_| fleet.work.iter().all(|work| work.calls.is_empty())) else { return Ok(()) };
     let solved = fleet.placed(&placement).into_keys().collect();
     let (answers, prices) = (fleet.answers(&solved), fleet.prices(&solved));
