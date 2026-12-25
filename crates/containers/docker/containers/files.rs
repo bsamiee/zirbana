@@ -12,7 +12,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, BufReader};
 use tokio_util::io::{ReaderStream, StreamReader};
 use uuid::Uuid;
 
-use crate::client::{Docker, joined};
+use crate::client::Docker;
 use crate::containers::exec::Limits;
 use crate::containers::helpers::HelperContainer;
 use crate::containers::id_of;
@@ -108,19 +108,17 @@ impl Docker {
         let (folder, _) = destination.rsplit_once('/').unwrap_or_default();
         let staged = format!("{folder}/.{}.staged", Uuid::new_v4().simple());
         let (docker, namespace, upload) = (self.clone(), namespace.clone(), Upload { path: staged.clone(), mode, ..upload });
-        joined(
-            tokio::spawn(async move {
-                let replaced = async {
-                    docker.upload(&id, &[upload]).await?;
-                    docker.move_files(&namespace, &id, &["mv", "-fT", "--"], &[&staged, &destination]).await
-                };
-                match replaced.await {
-                    Ok(()) => Ok(()),
-                    failed => DockerError::cleaned(failed, docker.move_files(&namespace, &id, &["rm", "-f", "--"], &[&staged]).await),
-                }
-            })
-            .await,
-        )?
+        let replacing = async move {
+            let replaced = async {
+                docker.upload(&id, &[upload]).await?;
+                docker.move_files(&namespace, &id, &["mv", "-fT", "--"], &[&staged, &destination]).await
+            };
+            match replaced.await {
+                Ok(()) => Ok(()),
+                failed => DockerError::cleaned(failed, docker.move_files(&namespace, &id, &["rm", "-f", "--"], &[&staged]).await),
+            }
+        };
+        self.finishing(replacing).await
     }
 
     async fn move_files(&self, namespace: &Namespace, container: &str, command: &[&str], paths: &[&str]) -> Result<(), DockerError> {

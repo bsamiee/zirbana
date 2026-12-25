@@ -11,6 +11,8 @@ use futures::{Stream, StreamExt, future, stream};
 use oci_spec::image::Platform;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{sleep, timeout};
+use tokio_util::task::TaskTracker;
+use tracing::Instrument;
 use zirbana_registry::platforms;
 
 pub use self::hosts::Host;
@@ -40,12 +42,14 @@ pub struct Daemon {
 pub struct Docker {
     api: bollard::Docker,
     dialer: Dialer,
+    effects: TaskTracker,
 }
 
 impl Docker {
     pub fn connect(host: Host) -> Result<Self, DockerError> {
-        let dialer = Dialer::new(host);
-        Ok(Self { api: transport::connect(dialer.clone())?, dialer })
+        let (dialer, effects) = (Dialer::new(host), TaskTracker::new());
+        effects.close();
+        Ok(Self { api: transport::connect(dialer.clone())?, dialer, effects })
     }
 
     #[must_use]
@@ -64,6 +68,16 @@ impl Docker {
         });
         Self { api, ..self }
     }
+
+    pub(crate) async fn finishing<T, E>(&self, effect: impl Future<Output = Result<T, E>> + Send + 'static) -> Result<T, E>
+    where
+        T: Send + 'static,
+        E: From<DockerError> + Send + 'static,
+    {
+        joined(self.effects.spawn(effect.in_current_span()).await)?
+    }
+
+    pub async fn finished(&self) { self.effects.wait().await; }
 
     pub async fn open_stream(&self) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>, DockerError> { self.dialer.dial().await }
 

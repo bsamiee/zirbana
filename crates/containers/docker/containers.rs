@@ -26,7 +26,7 @@ use zirbana_registry::PinnedImage;
 use self::comparison::{fields, inherited, variable};
 use self::files::{Upload, UploadChange};
 use self::health::Probe;
-use crate::client::{Docker, joined};
+use crate::client::Docker;
 use crate::errors::{Conflict, ConflictOwner, DockerError, found};
 use crate::projects::plan::Resource;
 use crate::projects::replacement::Retention;
@@ -196,7 +196,7 @@ impl Docker {
         self.stop(&id).await?;
         let mounts = held.mounts.into_iter().flatten().filter(|mount| mount.typ.as_deref().is_none_or(|kind| kind == "volume")).filter_map(|mount| mount.name).unique();
         let (docker, volumes) = (self.clone(), mounts.collect::<Vec<_>>());
-        let removing = tokio::spawn(async move {
+        let removing = async move {
             docker.remove(&id).await?;
             let removed = future::join_all(volumes.iter().map(async |name| match docker.volume(name).await? {
                 Some(volume) if volume.labels.contains_key(ANONYMOUS) => match docker.remove_volume(name).await {
@@ -205,9 +205,9 @@ impl Docker {
                 },
                 _ => Ok(()),
             }));
-            removed.await.into_iter().collect()
-        });
-        joined(removing.await)?
+            removed.await.into_iter().collect::<Result<(), DockerError>>()
+        };
+        self.finishing(removing).await
     }
 
     pub async fn remove(&self, container: &str) -> Result<(), DockerError> { self.remove_with(container, true).await }

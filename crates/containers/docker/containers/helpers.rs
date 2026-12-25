@@ -10,7 +10,7 @@ use serde::Deserialize;
 use tokio::io::AsyncWrite;
 use zirbana_registry::{PinnedImage, platforms};
 
-use crate::client::{Docker, joined};
+use crate::client::Docker;
 use crate::containers::exec::{Attached, Limits, Output};
 use crate::containers::health::unchecked;
 use crate::errors::DockerError;
@@ -78,7 +78,7 @@ impl Docker {
         let body =
             ContainerCreateBody { attach_stdin: Some(true), open_stdin: Some(true), stdin_once: Some(true), stop_timeout: Some(0), healthcheck: Some(unchecked()), host_config: Some(host), ..body };
         let docker = self.clone();
-        let starting = tokio::spawn(async move {
+        let starting = async move {
             let ContainerCreateResponse { id, warnings } = docker.api().create_container(Some(options), body).await?;
             warn(&id, warnings);
             let started = async {
@@ -90,7 +90,7 @@ impl Docker {
                 Ok(AttachContainerResults { input, output }) => Ok(Attached { id, input, output }),
                 Err(failure) => DockerError::cleaned(Err(failure), docker.remove(&id).await),
             }
-        });
-        joined(starting.await)?
+        };
+        self.finishing(starting).await
     }
 }

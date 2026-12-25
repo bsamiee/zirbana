@@ -75,13 +75,13 @@ zirbana-ssh = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, optional = true }
 
 [dev-dependencies]
+base64.workspace = true
 opentelemetry-proto.workspace = true
 proptest.workspace = true
 rstest.workspace = true
-tar.workspace = true
+tiny_http.workspace = true
 tokio = { workspace = true, features = ["macros"] }
 zirbana-docker-tests.workspace = true
-zirbana-faults.workspace = true
 
 [lints]
 workspace = true
