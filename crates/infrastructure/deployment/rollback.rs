@@ -12,7 +12,6 @@ use zirbana::resource::queue::Role;
 use zirbana_provisioning::record::Request;
 use zirbana_state::records::{Fingerprint, Revision};
 
-use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
 use crate::application::task::{Attempt, Purpose};
 use crate::host::{Host, Run};
@@ -22,6 +21,7 @@ use crate::release::{Contents, Running, without_apps};
 use crate::report::Plan;
 use crate::rollout::{Applied, Promotion};
 use crate::state::{Committed, Snapshot};
+use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -62,11 +62,7 @@ impl Rollback {
         let source = self.release.and_then(|revision| state.history().find(|committed| committed.release.revision == revision)?.release.source);
         let proposal = Proposal::restoring(run, &document, &self.environment, host, &contents, &selected).await?;
         proposal.basis().is_none_or(is_based).ok_or_else(changed)?;
-        if proposal.report().partial() {
-            Err(DeploymentError::PartialPlan(Box::new(proposal.into_report())))
-        } else {
-            Box::pin(proposal.apply(run, Some(Promotion { source, expected: None }))).await
-        }
+        if proposal.report().partial() { Err(DeploymentError::PartialPlan(Box::new(proposal.into_report()))) } else { Box::pin(proposal.apply(run, Some(Promotion { source, expected: None }))).await }
     }
 }
 
@@ -105,7 +101,7 @@ pub enum RestoreError {
 }
 
 impl From<RestoreError> for DeploymentError {
-    fn from(error: RestoreError) -> Self { Self::Rollback(Box::new(error)) }
+    fn from(error: RestoreError) -> Self { Self::foreign(FailureClass::Refused, error) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

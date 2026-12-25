@@ -1,52 +1,69 @@
 use core::fmt::Display;
 use core::num::NonZero;
 use core::str::FromStr;
+use std::path::PathBuf;
 
 use async_trait::async_trait;
+use futures::future::LocalBoxFuture;
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_with::DeserializeFromStr;
+use tokio::io::AsyncWrite;
 use uuid::Uuid;
 use zirbana::names::Name;
+use zirbana::project::Document;
 use zirbana::quantities::Duration;
 use zirbana_monitoring::probes::ProbeIdentity;
+use zirbana_terminal::process::{ExitStatus, Output};
 
+use self::access::{Connect, Exec, Logs};
+use self::backups::{BackupCreate, BackupList, BackupTest};
+use self::daemons::{Daemon, DaemonAction};
+use self::releases::{Apply, Delivery, Destroy, Generate, Plan, Rollback};
+use self::state::{Adopt, Inspect, Move, Repair, Revisions, Settle, Share, Unlock};
+use self::telemetry::{Cost, Metrics, Objective, Probe, Query, ReleaseImport, Retention};
 use crate::host::{Host, Run};
-use crate::{Definition, DeploymentError};
+use crate::observation::history_path;
+use crate::{Cancel, Definition, DeploymentError, Recovery};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod access;
-mod backups;
-mod daemons;
-mod failures;
-mod releases;
-mod state;
-mod telemetry;
-
-pub use access::{Connect, Exec, Logs};
-pub use backups::{BackupCreate, BackupList, BackupTest};
-pub use daemons::{Daemon, DaemonAction, DaemonError, DaemonInstance, DaemonReport};
-pub use failures::FailureClass;
-pub(crate) use releases::deployed;
-pub use releases::{Apply, Delivery, Destroy, Generate, Plan, Review, Rollback, Selected};
-pub use state::{Adopt, Inspect, Move, Repair, Revisions, Settle, Share, StateLocation, Unlock};
-pub use telemetry::{BillingPeriod, Cost, Metrics, Objective, Probe, Query, ReleaseImport, Retention};
+pub mod access;
+pub mod backups;
+pub mod daemons;
+pub mod releases;
+pub mod state;
+pub mod telemetry;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[async_trait(?Send)]
 pub trait Request: clap::Args + DeserializeOwned + JsonSchema + 'static {
     const NAME: &'static str;
     const ABOUT: &'static str;
     const EFFECT: Effect;
     const REPEATS: bool = false;
 
-    fn environment(&self) -> Option<&Name> { None }
+    fn answer<'run>(self, run: &'run Run, host: &'run Host, reply: &'run mut dyn Reply) -> LocalBoxFuture<'run, Result<(), DeploymentError>>;
+}
 
-    async fn answer(self, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError>;
+#[async_trait(?Send)]
+pub trait Command: clap::Args + DeserializeOwned + JsonSchema + 'static {
+    const NAME: &'static str;
+    const ABOUT: &'static str;
+    const EFFECT: Effect = Effect::Run;
+
+    async fn attach(self, run: &Run, host: &Host) -> Result<ExitStatus, DeploymentError>;
+
+    async fn capture(self, run: &Run, host: &Host, streams: Streams<'_>) -> Result<Output<Cancel>, DeploymentError>;
+}
+
+#[derive(derive_more::Debug)]
+#[debug("Streams")]
+pub struct Streams<'run> {
+    pub stdout: &'run mut (dyn AsyncWrite + Unpin),
+    pub stderr: &'run mut (dyn AsyncWrite + Unpin),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +77,9 @@ pub enum Effect {
 }
 
 pub trait Visitor {
-    fn visit<R: Request>(&mut self);
+    fn request<R: Request>(&mut self);
+
+    fn command<C: Command>(&mut self);
 }
 
 pub trait Answer: erased_serde::Serialize + Display {}
@@ -149,43 +168,93 @@ impl ProbeArguments {
     pub fn identity(&self) -> ProbeIdentity<'_> { ProbeIdentity { namespace: &self.namespace, environment: &self.environment, name: &self.name, location: &self.location } }
 }
 
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+pub struct History {
+    #[arg(long, help = "SQLite observation database. Defaults to `ZIRBANA_OBSERVATIONS`, then the engine's user store")]
+    pub history: Option<PathBuf>,
+}
+
+impl History {
+    #[must_use]
+    pub fn path(self, host: &Host) -> PathBuf { history_path(host, self.history) }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub fn each(visitor: &mut impl Visitor) {
-    visitor.visit::<Generate>();
-    visitor.visit::<Plan>();
-    visitor.visit::<Apply>();
-    visitor.visit::<Rollback>();
-    visitor.visit::<Destroy>();
-    visitor.visit::<Daemon<{ DaemonAction::Status }>>();
-    visitor.visit::<Daemon<{ DaemonAction::Restart }>>();
-    visitor.visit::<Inspect>();
-    visitor.visit::<Revisions>();
-    visitor.visit::<Repair>();
-    visitor.visit::<Settle>();
-    visitor.visit::<Adopt>();
-    visitor.visit::<Unlock>();
-    visitor.visit::<Move>();
-    visitor.visit::<Share>();
-    visitor.visit::<BackupCreate>();
-    visitor.visit::<BackupList>();
-    visitor.visit::<BackupTest>();
-    visitor.visit::<Delivery>();
-    visitor.visit::<Metrics>();
-    visitor.visit::<Query>();
-    visitor.visit::<Probe>();
-    visitor.visit::<Objective>();
-    visitor.visit::<ReleaseImport>();
-    visitor.visit::<Retention>();
-    visitor.visit::<Cost>();
-}
-
-pub async fn answer(request: impl Request, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-    let environment = request.environment().cloned();
-    request.answer(run, host, reply).await.map_err(|error| error.within(environment))
-}
 
 pub async fn defined<T>(run: &Run, host: &Host, work: impl AsyncFnOnce(&Run, &Definition) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
     let definition = Definition::load(run, host).await?;
     work(&run.within(definition.document().timeout), &definition).await.map_err(|error| definition.with_source(error))
+}
+
+async fn declared<T>(lifetime: &Run, host: &Host, environment: Option<&Name>, work: impl AsyncFnOnce(&Run, &Document) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+    let answered = defined(lifetime, host, async |run, definition| work(run, definition.document()).await).await;
+    answered.map_err(|error| error.within(environment.cloned()))
+}
+
+impl Recovery {
+    #[must_use]
+    pub const fn request(self) -> &'static str {
+        match self {
+            Self::Unlock => Unlock::NAME,
+            Self::Replan => Plan::NAME,
+            Self::ResumeRetirement => Destroy::NAME,
+            Self::VerifyBackup => BackupList::NAME,
+            Self::InspectState => Inspect::NAME,
+            Self::RepairState => Repair::NAME,
+            Self::SettleRequest => Settle::NAME,
+        }
+    }
+}
+
+// --- [COMPOSITION] ---------------------------------------------------------------------
+
+macro_rules! requests {
+    ($($name:literal $effect:ident $arguments:ty => $answer:path, $about:literal $(, repeats: $repeats:literal)?;)+) => {
+        $(impl Request for $arguments {
+            const NAME: &'static str = $name;
+            const ABOUT: &'static str = $about;
+            const EFFECT: Effect = Effect::$effect;
+            $(const REPEATS: bool = $repeats;)?
+
+            fn answer<'run>(self, run: &'run Run, host: &'run Host, reply: &'run mut dyn Reply) -> LocalBoxFuture<'run, Result<(), DeploymentError>> {
+                Box::pin($answer(self, run, host, reply))
+            }
+        })+
+
+        pub fn each(visitor: &mut impl Visitor) {
+            visitor.command::<Connect>();
+            visitor.command::<Exec>();
+            visitor.command::<Logs>();
+            $(visitor.request::<$arguments>();)+
+        }
+    };
+}
+
+requests! {
+    "generate" Change Generate => releases::generate, "Write each app's typed interface and list the files";
+    "plan" Read Plan => releases::plan, "Show placement, observed resources and proposed changes without applying them";
+    "apply" Replace Apply => releases::apply, "Apply the definition or a saved plan locally or on the environment's machines";
+    "rollback" Read Rollback => releases::rollback, "Plan or restore an earlier release of the apps";
+    "destroy" Read Destroy => releases::destroy, "Plan or remove the resources an environment no longer declares";
+    "daemon status" Read Daemon<{ DaemonAction::Status }> => daemons::operate, "Read the supervisor's state of an installed daemon";
+    "daemon restart" Run Daemon<{ DaemonAction::Restart }> => daemons::operate, "Ask the supervisor to restart an installed daemon";
+    "state inspect" Read Inspect => state::inspect, "Read stored release identities, claims, assignments and operation receipts";
+    "state history" Read Revisions => state::history, "List retained deployment revisions with the newest first";
+    "state repair" Change Repair => state::repair, "Settle interrupted operations from their recorded and native evidence";
+    "state settle" Change Settle => state::settle, "Decide a request with a lost reply after looking at its supplier";
+    "state adopt" Change Adopt => state::adopt, "Record the native identity of a declared existing machine";
+    "state unlock" Replace Unlock => state::unlock, "Release the claim on an environment's state after the previous holder has stopped";
+    "state move" Replace Move => state::transfer, "Move the state of every environment from the declared store to another one and close the old store";
+    "state share" Replace Share => state::share, "Seal the state of every environment, and the plans saved after it, to the readers in a file";
+    "backup create" Create BackupCreate => backups::create, "Capture PostgreSQL databases and publish them to the declared backup bucket";
+    "backup list" Read BackupList => backups::list, "List archives for the environment, including databases removed from the definition";
+    "backup test" Create BackupTest => backups::test, "Restore an archive or a live database into a temporary PostgreSQL instance and compare its inventory";
+    "delivery" Replace Delivery => releases::deliver, "Deliver an exact GitHub revision and reconcile preview lifetimes", repeats: true;
+    "metrics" Change Metrics => telemetry::sample, "Sample hosts, containers, PostgreSQL, Redis and declared Prometheus endpoints";
+    "cost" Read Cost => telemetry::cost, "Report provider catalog tariffs and optional account billing evidence";
+    "telemetry query" ReadLocal Query => telemetry::query, "Read retained OpenTelemetry evidence or project a service or error report";
+    "telemetry probe" Change Probe => telemetry::probe, "Probe an HTTP, TCP or TLS endpoint from this machine and retain the result";
+    "telemetry slo" Change Objective => telemetry::evaluate, "Evaluate a service level objective against stored independent probes";
+    "telemetry releases" Change ReleaseImport => telemetry::import, "Import recorded release operations from a named environment into observation history";
+    "telemetry retention" Replace Retention => telemetry::retain, "Show or change how long the observation history keeps each signal and probe checks";
 }
