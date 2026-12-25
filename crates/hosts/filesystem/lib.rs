@@ -1,17 +1,16 @@
 #![cfg_attr(feature = "downloads", feature(once_cell_try))]
 
-#[cfg(feature = "digests")]
-use std::io::BufRead;
 use std::io::{self, ErrorKind};
 
 #[cfg(feature = "digests")]
-use sha2::{Digest, Sha256};
+use digest_io::HashWriter;
+#[cfg(feature = "digests")]
+use sha2::Sha256;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 #[cfg(feature = "cache")]
 pub mod cache;
-pub mod directories;
 #[cfg(feature = "downloads")]
 pub mod downloads;
 pub mod locks;
@@ -35,12 +34,8 @@ pub fn existing<T>(held: io::Result<T>) -> io::Result<Option<T>> {
 
 #[cfg(feature = "digests")]
 pub fn digest(source: impl io::Read) -> io::Result<[u8; 32]> {
-    let (mut source, mut hash) = (io::BufReader::with_capacity(1 << 18, source), Sha256::new());
-    while let read @ [_, ..] = source.fill_buf()? {
-        hash.update(read);
-        let count = read.len();
-        source.consume(count);
-    }
+    let mut hash = HashWriter::<Sha256, _>::new(io::sink());
+    io::copy(&mut io::BufReader::with_capacity(1 << 18, source), &mut hash)?;
     Ok(hash.finalize().into())
 }
 

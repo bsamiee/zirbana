@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
 
+use backon::{ConstantBuilder, Retryable};
 use futures::TryStreamExt;
 use futures::future::{OptionFuture, join_all};
 use ipnet::IpNet;
@@ -19,7 +20,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::postgres::PgSslMode;
 use tokio::net::{TcpStream, lookup_host};
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use url::Host;
 use uuid::Uuid;
 use zirbana::environment::Environment;
@@ -86,8 +87,6 @@ impl Configuration {
         let runs = found.observed.runs(Engine::Postgres, Some(&self.major.to_string()));
         runs.then_some(found).ok_or_else(|| refused(address, format!("does not run PostgreSQL {}. Declare the major it runs, or upgrade it at its provider", self.major)))
     }
-
-    async fn recorded(&self, servers: &dyn Supplier<Server>, address: &Address, held: &Recorded) -> Result<Observation<Server>, DeploymentError> { self.running(address, servers.require(held).await?) }
 
     fn ranges(&self) -> impl Iterator<Item = &IpNet> {
         self.provider.terms().admits.into_iter().flatten().filter_map(|admits| if let hosting::Admission::Range(range) = admits { Some(range) } else { None })
@@ -172,7 +171,7 @@ impl Change {
         let is_sent = state.record(&address).and_then(Record::open).is_some_and(|request| request.receipt.is_some());
         let held = state.acquired(&address, origin)?;
         let observed = match (&held, origin.id()) {
-            (Some(held), _) => Some(configuration.recorded(servers, &address, held).await?),
+            (Some(held), _) => Some(configuration.running(&address, servers.require(held).await?)?),
             (None, _) if is_sent => None,
             (None, Some(id)) => Some(configuration.running(&address, found(servers, &address, id).await?)?),
             (None, None) => {
@@ -204,8 +203,8 @@ impl Change {
         let (is_taken, former) = (observed.is_some() && held.is_none(), observed.as_ref().and_then(|server| server.observed.sources.as_ref()));
         let changed = admission.as_ref().filter(|admission| observed.as_ref().is_none_or(|server| !admission.is_reached(server))).map(|Admission { sources, .. }| {
             let stated = configuration.provider.terms().admits.into_iter().flatten().map(ToString::to_string);
-            let accepts = [configuration.machines.iter().map(ToString::to_string).chain(stated).join(", "), sources.iter().join(", "), "nobody".to_owned()];
-            (accepts.into_iter().find(|accepts| !accepts.is_empty()), former.into_iter().flat_map(|former| former.difference(sources)).join(", "))
+            let accepts = [configuration.machines.iter().map(ToString::to_string).chain(stated).join(", "), sources.iter().join(", ")];
+            (accepts.into_iter().find(|accepts| !accepts.is_empty()).unwrap_or_else(|| "nobody".to_owned()), former.into_iter().flat_map(|former| former.difference(sources)).join(", "))
         });
         let live = changed.as_ref().filter(|_| !is_taken).map(|(accepts, closes)| {
             let shown = if closes.is_empty() { json!({ "accepts": accepts }) } else { json!({ "accepts": accepts, "closes": closes }) };
@@ -215,7 +214,7 @@ impl Change {
             Live { standing, effects, shown }
         });
         let taken = changed.filter(|(_, closes)| is_taken && !closes.is_empty());
-        let taken = taken.and_then(|(accepts, closes)| Some(format!("accepts {} alone once `adopt` takes it over, and shuts out {closes}. State in `admits` what still connects", accepts?)));
+        let taken = taken.map(|(accepts, closes)| format!("accepts {accepts} alone once `adopt` takes it over, and shuts out {closes}. State in `admits` what still connects"));
         let is_open = admission.as_ref().map(|admission| &admission.sources).or(former).is_some_and(|sources| sources.iter().any(Source::is_everyone));
         (live, iter::chain(taken, is_open.then(|| "accepts connections from every address, with its password and TLS as the only protection".to_owned())))
     }
@@ -302,12 +301,9 @@ async fn admit(servers: &dyn Supplier<Server>, held: &Recorded, sources: &BTreeS
 
 async fn arrive(address: &Address, Endpoint { host, port, .. }: &Endpoint) -> Result<(), DeploymentError> {
     const WITHIN: Duration = Duration::from_mins(5);
-    let trying = async {
-        while !matches!(timeout(Duration::from_secs(5), TcpStream::connect((host.as_str(), *port))).await, Ok(Ok(_))) {
-            sleep(Duration::from_secs(1)).await;
-        }
-    };
-    timeout(WITHIN, trying).await.map_err(|_| refused(address, format!("did not answer at {host}:{port} within {} minutes after it admitted this computer", WITHIN.as_secs() / 60)))
+    let dialing = async || timeout(Duration::from_secs(5), TcpStream::connect((host.as_str(), *port))).await?;
+    let dialed = timeout(WITHIN, dialing.retry(ConstantBuilder::default().without_max_times())).await;
+    dialed.is_ok_and(|reached| reached.is_ok()).ok_or_else(|| refused(address, format!("did not answer at {host}:{port} within {} minutes after it admitted this computer", WITHIN.as_secs() / 60)))
 }
 
 // --- [DATABASES]
@@ -330,7 +326,7 @@ pub(crate) async fn share(
     let (name, address) = (instance.name(), instance.address().child(Segment::Runtime));
     let held = taken.or_else(|| change.held.clone()).ok_or_else(|| refused(&address, "has no recorded native identity"))?;
     let (account, pooling) = (change.configuration.account(accounts).await?, accounts.pooling_account(name, &change.configuration.provider)?);
-    let observed = change.configuration.recorded(&*account, &address, &held).await?;
+    let observed = change.configuration.running(&address, (&*account as &dyn Supplier<Server>).require(&held).await?)?;
     let opened = Opened { configuration: change.configuration.clone(), account, held, server: observed };
     let logins = instance.shares.iter().flat_map(|share| [share.native_name.clone(), engine_role(&share.native_name, EngineRole::Reader)]).collect::<Vec<_>>();
     let drawing = claim.update(|state| {
@@ -371,7 +367,11 @@ pub(crate) async fn share(
         let reconciled = Reconciled { failures: reconciled.failures.into_iter().chain(closed.err()).collect(), ..reconciled };
         let pool = Some(if pooling.is_some() { PostgresPool::Named(named.into_inner()) } else { PostgresPool::Shared { host: host.clone(), port } });
         let tls = access.authority.clone().map_or(Tls::Require, |authority| Tls::Verified { authority });
-        Ok::<_, DeploymentError>(Shared { endpoint: HostedEndpoint { host, port, pool, reader: None, region: opened.server.location.region.clone(), tls }, databases: databases.into_inner(), reconciled })
+        Ok::<_, DeploymentError>(Shared {
+            endpoint: HostedEndpoint { host, port, pool, reader: None, region: opened.server.location.region.clone(), tls },
+            databases: databases.into_inner(),
+            reconciled,
+        })
     };
     opened.administer(&address, &state, bound, reconciling).await
 }

@@ -16,10 +16,6 @@ use zirbana_accounts::{Kind, Observation, Operation, Provider, ProviderError, Re
 use super::{Access, Backup, Capacity, Change, Endpoint, Engine, Origin, Request, Role, Server, Source, State, admitted, check_engine};
 use crate::offers::azure::{SERVERS, compute};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const PROVIDER: Provider = Provider::Azure;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -74,14 +70,14 @@ impl Kind<Subscription> for Server {
     }
 
     async fn create(subscription: &Subscription, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        check_engine(&request, PROVIDER)?;
+        check_engine(&request, Provider::Azure)?;
         let Request { name, origin, capacity, network, sources, .. } = request;
         let is_closed = sources.is_none_or(|stated| stated.is_empty() && network.is_none());
-        is_closed.ok_or_else(|| PROVIDER.refuse(name, Refusal::Unsupported("a public server admits networks once it exists, and a private one has no firewall")))?;
+        is_closed.ok_or_else(|| Provider::Azure.refuse(name, Refusal::Unsupported("a public server admits networks once it exists, and a private one has no firewall")))?;
         let (version, administrator, restored) = match origin {
             Origin::Empty { version, administrator } => Ok((version, administrator, None)),
-            Origin::Restored { .. } if capacity.storage_bytes.is_some() || capacity.nodes.is_some_and(|nodes| nodes.get() > 1) =>
-                Err(PROVIDER.refuse(capacity, Refusal::Unsupported("a restored server starts with the storage of its source and no standby"))),
+            Origin::Restored { .. } if capacity.difference::<u32>(None, Provider::Azure)?.0 == Some(true) || capacity.storage_bytes.is_some() =>
+                Err(Provider::Azure.refuse(capacity, Refusal::Unsupported("a restored server starts with the storage of its source and no standby"))),
             Origin::Restored { server, point } => Ok((None, None, Some((subscription.url(SERVERS, server)?, point.timestamp())))),
         }?;
         let mode = match &restored {
@@ -129,7 +125,7 @@ impl Access for Subscription {
 }
 
 async fn sized(subscription: &Subscription, region: &str, capacity: &Capacity, held: Option<&Capacity>) -> Result<[Value; 3], ProviderError> {
-    let (standby, gibibytes) = capacity.difference::<u32>(held, PROVIDER)?;
+    let (standby, gibibytes) = capacity.difference::<u32>(held, Provider::Azure)?;
     let (tier, redundancy) = compute(subscription, region, &capacity.size).await?;
     let availability = standby.map(|is_kept| json!({ "mode": if is_kept { redundancy } else { "Disabled" } }));
     Ok([json!({ "name": capacity.size, "tier": tier }), json!(availability), json!(gibibytes.map(|gibibytes| json!({ "storageSizeGB": gibibytes })))])
@@ -138,7 +134,7 @@ async fn sized(subscription: &Subscription, region: &str, capacity: &Capacity, h
 async fn children<P>(subscription: &Subscription, server: &str, kind: &str) -> Result<Vec<Resource<P>>, ProviderError>
 where P: DeserializeOwned + Send + 'static {
     let mut url = subscription.url(SERVERS, server)?;
-    url.path_segments_mut().map_err(|()| ProviderError::incomplete(PROVIDER, server))?.push(kind);
+    url.path_segments_mut().map_err(|()| ProviderError::incomplete(Provider::Azure, server))?.push(kind);
     subscription.client.list(url).try_collect().await
 }
 
@@ -150,7 +146,7 @@ async fn admit(subscription: &Subscription, server: &str, sources: &BTreeSet<Sou
         }
         _ => None,
     };
-    let wanted = admitted::<_, BTreeMap<_, _>>(sources, PROVIDER, "a firewall rule admits an IPv4 network by its first address", opening)?;
+    let wanted = admitted::<_, BTreeMap<_, _>>(sources, Provider::Azure, "a firewall rule admits an IPv4 network by its first address", opening)?;
     let held = children::<FirewallRule>(subscription, server, "firewallRules").await?;
     let held = held.into_iter().filter_map(|rule| rule.name.zip(rule.properties)).collect::<BTreeMap<_, _>>();
     let opened = wanted.iter().filter(|(name, rule)| held.get(*name) != Some(*rule)).map(|(name, rule)| (name.clone(), Some(*rule)));

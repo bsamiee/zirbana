@@ -161,11 +161,10 @@ impl Server<'_> {
             }
             RoleChange::LimitConnections(connections) => execute(connection, format!("ALTER ROLE {} CONNECTION LIMIT {connections}", identifier(role))).await?,
             RoleChange::Restrict(statements) => execute(connection, statements.join("; ")).await?,
-            RoleChange::LeaveDatabases(databases) => {
+            RoleChange::LeaveDatabases(databases) =>
                 for database in databases {
                     self.endpoints.with_session(database, async |session| Ok(execute_formatted(session, sqlx::query_scalar(REVOKING).bind(role)).await?)).await?;
-                }
-            }
+                },
         }
         Ok(())
     }

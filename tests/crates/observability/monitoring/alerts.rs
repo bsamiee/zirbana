@@ -9,7 +9,8 @@ use proptest::sample::select;
 use rstest::rstest;
 use rust_decimal::Decimal;
 use zirbana_monitoring::ServiceLevelObjective;
-use zirbana_monitoring::alerts::{Bound, BurnRateRule, ThresholdRule};
+use zirbana_monitoring::alerts::{Bound, ThresholdRule};
+use zirbana_monitoring::objectives::BurnRateRule;
 use zirbana_monitoring::probes::CheckResult;
 
 use crate::Failure;

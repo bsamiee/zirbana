@@ -14,7 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::unix::pipe::{Receiver, Sender};
 use tokio::task::coop::poll_proceed;
 
-use crate::errors::{Operation, TerminalError};
+use crate::raw_mode::{TerminalError, during};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -27,17 +27,17 @@ pub struct Reader(Transport<Receiver>);
 pub struct Writer(Transport<Sender>);
 
 impl Reader {
-    pub fn stdin() -> Result<Self, TerminalError> { Self::from_fd(io::stdin().as_fd()).map_err(|error| Operation::ReadInput.failure(error.source)) }
+    pub fn stdin() -> Result<Self, TerminalError> { Self::from_fd(io::stdin().as_fd()).map_err(during("read standard input")) }
 
-    pub fn from_fd(fd: BorrowedFd<'_>) -> Result<Self, TerminalError> { Transport::open(fd, OFlags::RDONLY, Receiver::from_owned_fd_unchecked).map(Self).map_err(descriptor_error) }
+    pub fn from_fd(fd: BorrowedFd<'_>) -> io::Result<Self> { Transport::open(fd, OFlags::RDONLY, Receiver::from_owned_fd_unchecked).map(Self) }
 }
 
 impl Writer {
-    pub fn stdout() -> Result<Self, TerminalError> { Self::from_fd(io::stdout().as_fd()).map_err(|error| Operation::WriteOutput.failure(error.source)) }
+    pub fn stdout() -> Result<Self, TerminalError> { Self::from_fd(io::stdout().as_fd()).map_err(during("write standard output")) }
 
-    pub fn stderr() -> Result<Self, TerminalError> { Self::from_fd(io::stderr().as_fd()).map_err(|error| Operation::WriteError.failure(error.source)) }
+    pub fn stderr() -> Result<Self, TerminalError> { Self::from_fd(io::stderr().as_fd()).map_err(during("write standard error")) }
 
-    pub fn from_fd(fd: BorrowedFd<'_>) -> Result<Self, TerminalError> { Transport::open(fd, OFlags::WRONLY, Sender::from_owned_fd_unchecked).map(Self).map_err(descriptor_error) }
+    pub fn from_fd(fd: BorrowedFd<'_>) -> io::Result<Self> { Transport::open(fd, OFlags::WRONLY, Sender::from_owned_fd_unchecked).map(Self) }
 }
 
 impl AsyncRead for Reader {
@@ -121,5 +121,3 @@ fn without_blocking(fd: impl AsFd, ready: PollFlags, act: impl FnOnce() -> rusti
     let count = retry_on_intr(|| poll(&mut [PollFd::new(&fd, ready)], Some(&Timespec::default())))?;
     (count > 0).ok_or(Errno::AGAIN).and_then(|()| act()).map_err(Into::into)
 }
-
-pub(crate) fn descriptor_error(source: impl Into<io::Error>) -> TerminalError { Operation::Control("open a stream for terminal I/O").failure(source) }

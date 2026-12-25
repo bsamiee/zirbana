@@ -31,12 +31,6 @@ pub struct Sample {
     pub rate: Option<f64>,
 }
 
-#[derive(Debug)]
-struct Observed {
-    start: Option<Timestamp>,
-    value: Option<f64>,
-}
-
 impl StoredSeries {
     #[must_use]
     pub fn subject(&self) -> BTreeMap<String, String> {
@@ -74,7 +68,7 @@ impl TelemetryStore {
                     if !omitted.contains(&key) {
                         let series = || StoredSeries { name: name.into_owned(), unit: unit.to_owned(), instrument, resource: resource.clone(), attributes, samples: Vec::new() };
                         let (_, observed) = held.entry(key).or_insert_with(|| (series(), BTreeMap::new()));
-                        observed.entry(timestamp(point.time_unix_nano).unwrap_or(stored.received)).or_insert(Observed { start: timestamp(point.start_time_unix_nano), value });
+                        observed.entry(timestamp(point.time_unix_nano).unwrap_or(stored.received)).or_insert((timestamp(point.start_time_unix_nano), value));
                     }
                     if held.len() > limit {
                         omitted.extend(held.pop_last().map(|(last, _)| last));
@@ -89,21 +83,21 @@ impl TelemetryStore {
     }
 }
 
-fn sampled(instrument: Instrument, observed: &BTreeMap<Timestamp, Observed>, slot: impl Fn(Timestamp) -> i128) -> Vec<Sample> {
+fn sampled(instrument: Instrument, observed: &BTreeMap<Timestamp, (Option<Timestamp>, Option<f64>)>, slot: impl Fn(Timestamp) -> i128) -> Vec<Sample> {
     let priors = iter::once(None).chain(observed.iter().map(Some));
-    let grown = observed.iter().zip(priors).map(|((&at, held), prior)| {
-        let growth = prior.and_then(|(&before, known)| {
+    let grown = observed.iter().zip(priors).map(|((&at, &(start, value)), prior)| {
+        let growth = prior.and_then(|(&before, &(_, known))| {
             let increase = match instrument {
-                Instrument::Delta => held.value?,
-                Instrument::Counter => match (held.value?, known.value?) {
-                    (value, counted) if value < counted || held.start.is_some_and(|start| start > before) => value,
+                Instrument::Delta => value?,
+                Instrument::Counter => match (value?, known?) {
+                    (value, counted) if value < counted || start.is_some_and(|start| start > before) => value,
                     (value, counted) => value - counted,
                 },
                 Instrument::Gauge | Instrument::UpDownCounter | Instrument::UpDownDelta => return None,
             };
             Some([increase, at.duration_since(before).as_secs_f64()])
         });
-        (at, held.value, growth)
+        (at, value, growth)
     });
     let grown = grown.collect::<Vec<_>>();
     let slots = grown.chunk_by(|(left, ..), (right, ..)| slot(*left) == slot(*right)).filter_map(|held| {

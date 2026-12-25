@@ -119,9 +119,7 @@ impl Catalog {
 
 #[cfg(not(feature = "docker"))]
 impl Server<'_> {
-    fn compare(&self, database: &str, _: &DeclaredSchema, _: Option<(Pending<'_>, Option<&str>)>) -> Ready<Result<Option<Comparison>, PostgresError>> {
-        self.incomparable(database)
-    }
+    fn compare(&self, database: &str, _: &DeclaredSchema, _: Option<(Pending<'_>, Option<&str>)>) -> Ready<Result<Option<Comparison>, PostgresError>> { self.incomparable(database) }
 
     fn remaining(&self, database: &str, _: &Catalog, _: &BTreeSet<HazardKind>) -> Ready<Result<(Changes, String), PostgresError>> { self.incomparable(database) }
 

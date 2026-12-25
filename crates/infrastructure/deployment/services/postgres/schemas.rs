@@ -94,9 +94,7 @@ impl SchemaInputs {
 
     pub(crate) fn first(&self) -> impl Iterator<Item = (&Address, Live)> { self.0.iter().map(|((_, owner), input)| (owner, Live::ordered(input.first()))) }
 
-    pub(crate) fn digests(&self) -> impl Iterator<Item = Schema> {
-        self.0.iter().map(|((instance, owner), input)| Schema { instance: instance.clone(), owner: owner.clone(), digest: input.digest() })
-    }
+    pub(crate) fn digests(&self) -> impl Iterator<Item = Schema> { self.0.iter().map(|((instance, owner), input)| Schema { instance: instance.clone(), owner: owner.clone(), digest: input.digest() }) }
 
     pub(crate) fn folders(&self) -> BTreeMap<PathBuf, Arc<BTreeMap<PathBuf, Vec<u8>>>> {
         let captured = self.0.values().filter_map(|input| match input {

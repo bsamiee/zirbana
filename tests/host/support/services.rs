@@ -21,8 +21,8 @@ use zirbana_deployment::state::ClaimStore;
 use zirbana_deployment::{DeploymentError, rollout};
 use zirbana_docker::{Docker, Project};
 use zirbana_placement::catalog::{Generated, instance};
-use zirbana_postgres::installation::{POOLER_PORT, PORT};
 use zirbana_postgres::Endpoints;
+use zirbana_postgres::installation::{POOLER_PORT, PORT};
 use zirbana_state::Files;
 
 use super::endpoint::local_docker;

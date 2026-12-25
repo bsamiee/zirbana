@@ -6,9 +6,8 @@ use std::os::fd::AsFd;
 use rustix::termios::Winsize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::errors::{Operation, TerminalError};
 use crate::process::is_closed;
-use crate::raw_mode::{RawGuard, Terminal, unrestored};
+use crate::raw_mode::{RawGuard, Terminal, TerminalError, during, unrestored};
 use crate::standard_streams::{Reader, Writer};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -82,9 +81,9 @@ impl<Stdout, Stderr> OutputStreams<Stdout, Stderr> {
 impl<Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> OutputStreams<Stdout, Stderr> {
     pub fn close_stdout(&mut self) { self.stdout = None; }
 
-    pub async fn stdout(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { deliver(&mut self.stdout, Operation::WriteOutput, bytes).await }
+    pub async fn stdout(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { deliver(&mut self.stdout, "write standard output", bytes).await }
 
-    pub async fn stderr(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { deliver(&mut self.stderr, Operation::WriteError, bytes).await }
+    pub async fn stderr(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { deliver(&mut self.stderr, "write standard error", bytes).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -93,19 +92,19 @@ pub(crate) async fn send_input(input: impl AsyncRead, destination: impl AsyncWri
     let (mut input, mut destination) = (pin!(input), pin!(destination));
     let mut buffer = Vec::with_capacity(1 << 13);
     loop {
-        let length = input.read_buf(&mut buffer).await.map_err(|source| Operation::ReadInput.failure(source))?;
+        let length = input.read_buf(&mut buffer).await.map_err(during("read standard input"))?;
         let sent = if length == 0 { destination.shutdown().await } else { write(&mut destination, &buffer).await };
         if length == 0 || sent.is_err() {
-            return sent.or_else(|source| is_closed(&source).ok_or_else(|| Operation::SendInput.failure(source)));
+            return sent.or_else(|source| is_closed(&source).ok_or(source)).map_err(during("send input to the attached process"));
         }
         buffer.clear();
     }
 }
 
-pub(crate) async fn deliver(destination: &mut Option<impl AsyncWrite + Unpin>, writing: Operation, bytes: &[u8]) -> Result<(), TerminalError> {
+pub(crate) async fn deliver(destination: &mut Option<impl AsyncWrite + Unpin>, writing: &'static str, bytes: &[u8]) -> Result<(), TerminalError> {
     let Some(writer) = destination else { return Ok(()) };
     let written = write(writer, bytes).await.inspect_err(|_| *destination = None);
-    written.or_else(|source| is_closed(&source).ok_or_else(|| writing.failure(source)))
+    written.or_else(|source| is_closed(&source).ok_or(source)).map_err(during(writing))
 }
 
 async fn write(output: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {

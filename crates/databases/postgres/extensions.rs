@@ -41,9 +41,10 @@ impl Server<'_> {
         databases: &[DatabaseSpec<'_>],
         held: &BTreeMap<String, Database>,
     ) -> Result<(BTreeMap<String, Vec<ExtensionChange>>, Vec<(String, PostgresError)>), PostgresError> {
-        let wanted = databases.iter().filter(|database| !database.extensions.is_empty()).into_group_map_by(|database| {
-            PATHS.into_iter().filter_map(|path| Some((path.to_owned(), database.setting(path)?.clone()))).collect::<BTreeMap<_, _>>()
-        });
+        let wanted = databases
+            .iter()
+            .filter(|database| !database.extensions.is_empty())
+            .into_group_map_by(|database| PATHS.into_iter().filter_map(|path| Some((path.to_owned(), database.setting(path)?.clone()))).collect::<BTreeMap<_, _>>());
         if wanted.is_empty() {
             return Ok(Default::default());
         }
@@ -85,8 +86,8 @@ async fn resolved(
     let mut found = rows.into_iter().map(|Row { database, change, refusal }| (database, refusal.map_or(Ok(change), Err))).into_group_map();
     let outcomes = requested.keys().map(|&database| {
         let (changes, refused): (Vec<_>, Vec<_>) = found.remove(database).into_iter().flatten().partition_result();
-        let refusal = || (database.to_owned(), PostgresError::refused(format_args!("database `{database}`"), refused.iter().format(", ")));
-        refused.is_empty().ok_or_else(refusal).map(|()| (database.to_owned(), changes))
+        let supplied = PostgresError::unless(format_args!("database `{database}`"), refused);
+        supplied.map(|()| (database.to_owned(), changes)).map_err(|refusal| (database.to_owned(), refusal))
     });
     Ok(outcomes.collect())
 }

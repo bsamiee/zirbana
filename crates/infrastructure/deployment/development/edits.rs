@@ -17,12 +17,6 @@ use zirbana_postgres::schema;
 
 use crate::Language;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const QUIET: Duration = Duration::from_millis(200);
-
-const STORES: [&str; 2] = [".git", ".jj"];
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Default, PartialEq, Eq)]
@@ -69,7 +63,7 @@ impl Edits {
     async fn settled(&mut self, schemas: &BTreeSet<PathBuf>) -> Captured {
         let mut read = self.captured(schemas).await;
         loop {
-            sleep(QUIET).await;
+            sleep(Duration::from_millis(200)).await;
             match self.captured(schemas).await {
                 again if again == read => break again,
                 again => read = again,
@@ -101,8 +95,9 @@ impl Edits {
     async fn watch(&mut self, schemas: &[PathBuf]) {
         let (root, named) = (self.root.clone(), schemas.to_vec());
         let listing = spawn_blocking(move || {
-            let is_versioned = root.ancestors().any(|folder| STORES.iter().any(|store| fs_err::exists(folder.join(store)).unwrap_or(false)));
-            let is_source = |entry: &DirEntry| STORES.iter().all(|store| entry.file_name() != *store);
+            let stores = [".git", ".jj"];
+            let is_versioned = root.ancestors().any(|folder| stores.iter().any(|store| fs_err::exists(folder.join(store)).unwrap_or(false)));
+            let is_source = move |entry: &DirEntry| stores.iter().all(|store| entry.file_name() != *store);
             let own = WalkBuilder::new(&root).hidden(false).ignore(false).require_git(is_versioned).filter_entry(is_source).build();
             let named = named.iter().map(|folder| WalkBuilder::new(folder).standard_filters(false).follow_links(true).build());
             let entries = iter::chain([own], named).flatten().filter_map(Result::ok);

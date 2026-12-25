@@ -16,15 +16,10 @@ use zirbana_terminal::raw_mode::Terminal;
 use crate::DeploymentError;
 use crate::host::Run;
 use crate::ownership::NAMESPACE;
-use crate::requests::Streams;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn print(messages: impl Stream<Item = Result<LogOutput, DeploymentError>>, Streams { stdout, stderr }: Streams<'_>) -> Result<(), DeploymentError> {
-    relay(messages, &mut OutputStreams::new(stdout, stderr), false).await.map(drop)
-}
-
-async fn relay(
+pub(super) async fn relay(
     messages: impl Stream<Item = Result<LogOutput, DeploymentError>>,
     output: &mut OutputStreams<impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>,
     is_terminal: bool,
@@ -58,11 +53,8 @@ pub(super) async fn attached(
 ) -> Result<ExitStatus, DeploymentError> {
     let tty = console.terminal().is_some();
     let size = console.terminal().map(Terminal::size).transpose()?;
-    let term = tty.then(|| std::env::var("TERM").ok()).flatten().filter(|value| !value.is_empty()).filter(|_| !execution.env.iter().flatten().any(|entry| entry.starts_with("TERM=")));
-    let env = match (execution.env, term) {
-        (entries, Some(value)) => Some(entries.into_iter().flatten().chain([format!("TERM={value}")]).collect()),
-        (entries, None) => entries,
-    };
+    let term = tty.then(|| std::env::var("TERM").ok()).flatten().filter(|value| !value.is_empty());
+    let env = Some(execution.env.into_iter().flatten().chain(term.map(|value| format!("TERM={value}"))).collect());
     let config = ExecConfig { tty: Some(tty), attach_stdin: Some(true), console_size: size.map(|window| vec![usize::from(window.ws_row), usize::from(window.ws_col)]), env, ..execution };
     let Attached { id, input, output } = run.bounded(async || Ok::<_, DeploymentError>(docker.attach_exec(container, config).await?)).await?;
     let attending = run.bounded(async || {

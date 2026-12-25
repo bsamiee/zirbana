@@ -1,57 +1,52 @@
 use std::collections::BTreeSet;
 
 use aws_sdk_s3::types::{CorsConfiguration, CorsRule};
-use zirbana_accounts::{Provider, ProviderError, present};
+use zirbana_accounts::{ProviderError, Refusal};
 
-use crate::client::{ObjectStorage, settled};
+use super::{UNREPRESENTABLE, replaced};
+use crate::client::ObjectStorage;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(super) const RULE: &str = "browser-access";
 
-const WRITE: &str = "write the bucket's cross-origin rules";
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [MERGING]
 
-pub fn allowing(held: &[CorsRule], origins: &BTreeSet<String>, provider: Provider) -> Result<Option<Vec<CorsRule>>, ProviderError> {
-    let ordered = |rule: &CorsRule| {
-        let mut rule = rule.clone();
-        rule.allowed_methods.sort();
-        rule.allowed_origins.sort();
-        rule
+pub fn allowing(held: &[CorsRule], origins: &BTreeSet<String>) -> Result<Option<Vec<CorsRule>>, Refusal> {
+    let is_same = |actual: &CorsRule, expected: &CorsRule| {
+        let mut ordered = actual.clone();
+        ordered.allowed_methods.sort();
+        ordered.allowed_origins.sort();
+        ordered == *expected
     };
-    let wanted = stated(origins, provider)?;
-    let (owned, others): (Vec<_>, Vec<_>) = held.iter().partition(|rule| rule.id() == Some(RULE));
-    Ok((!owned.into_iter().map(ordered).eq(wanted.clone())).then(|| others.into_iter().cloned().chain(wanted).collect()))
+    Ok(replaced(held, |rule| rule.id() == Some(RULE), stated(origins)?, is_same))
 }
 
-pub(super) fn stated(origins: &BTreeSet<String>, provider: Provider) -> Result<Option<CorsRule>, ProviderError> {
+pub(super) fn stated(origins: &BTreeSet<String>) -> Result<Option<CorsRule>, Refusal> {
     let rule = (!origins.is_empty()).then(|| {
         let rule = CorsRule::builder().id(RULE).allowed_headers("*").expose_headers("ETag").max_age_seconds(3_600);
         rule.set_allowed_methods(Some(["DELETE", "GET", "HEAD", "POST", "PUT"].map(str::to_owned).into())).set_allowed_origins(Some(origins.iter().cloned().collect())).build()
     });
-    rule.transpose().map_err(ProviderError::sdk(provider, WRITE))
+    rule.transpose().map_err(|_| UNREPRESENTABLE)
 }
 
 // --- [REQUESTS]
 
 impl ObjectStorage {
     pub(super) async fn cors(&self, bucket: &str) -> Result<Vec<CorsRule>, ProviderError> {
-        let answer = self.s3.get_bucket_cors().bucket(bucket).send().await.map_err(self.read_error("read the bucket's cross-origin rules"));
-        Ok(present(answer)?.and_then(|answer| answer.cors_rules).unwrap_or_default())
+        let answer = self.read("read the bucket's cross-origin rules", self.s3.get_bucket_cors().bucket(bucket).send()).await?;
+        Ok(answer.and_then(|answer| answer.cors_rules).unwrap_or_default())
     }
 
     pub(super) async fn allow_origins(&self, bucket: &str, origins: &BTreeSet<String>) -> Result<(), ProviderError> {
-        let write = async |rules: Vec<CorsRule>| {
-            if rules.is_empty() {
-                self.s3.delete_bucket_cors().bucket(bucket).send().await.map(drop).map_err(self.write_error("delete the bucket's cross-origin rules"))
-            } else {
-                let rules = CorsConfiguration::builder().set_cors_rules(Some(rules)).build().map_err(ProviderError::sdk(self.provider, WRITE))?;
-                self.s3.put_bucket_cors().bucket(bucket).cors_configuration(rules).send().await.map(drop).map_err(self.write_error(WRITE))
-            }
+        const WRITE: &str = "write the bucket's cross-origin rules";
+        let write = async |rules| match CorsConfiguration::builder().set_cors_rules(Some(rules)).build() {
+            Ok(stated) if stated.cors_rules.is_empty() => self.written("delete the bucket's cross-origin rules", self.s3.delete_bucket_cors().bucket(bucket).send()).await,
+            Ok(stated) => self.written(WRITE, self.s3.put_bucket_cors().bucket(bucket).cors_configuration(stated).send()).await,
+            Err(error) => Err(ProviderError::sdk(self.provider, WRITE)(error)),
         };
-        settled(async || self.cors(bucket).await, |held: &Vec<CorsRule>| allowing(held, origins, self.provider), write).await.map(drop)
+        self.settled(bucket, || self.cors(bucket), |held: &Vec<CorsRule>| allowing(held, origins), write).await.map(drop)
     }
 }

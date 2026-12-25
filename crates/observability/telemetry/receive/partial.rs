@@ -2,49 +2,34 @@ use core::error::Error;
 use core::{iter, mem};
 use std::borrow::Cow;
 
-use prost::DecodeError;
 use prost::bytes::Bytes;
-use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, encode_key, encode_varint, int64, skip_field, string};
+use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, encode_key, encode_varint, skip_field};
+use prost::{DecodeError, Message};
 use regex::{Captures, Regex};
 use serde_json::{Value, json};
 
-use super::excerpt;
-use crate::protocol::Protocol;
-use crate::signals::{Batch, Signal, read_json};
+use crate::Protocol;
+use crate::export::{Receipt, Reply};
+use crate::signals::{Batch, Signal, excerpt, read_json};
 
-// --- [TYPES] ---------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[derive(Debug)]
-pub(super) struct Partial {
-    pub(super) rejected: u64,
-    signal: Signal,
-    reason: String,
-}
-
-struct Form {
-    members: &'static [&'static str],
-    tags: &'static [&'static [u32]],
-    rejected: &'static str,
-}
-
-impl Form {
-    const fn of(signal: Signal) -> Self {
-        match signal {
-            Signal::Metrics => Self { members: &["resourceMetrics", "scopeMetrics", "metrics", "dataPoints"], tags: &[&[1], &[2], &[2], &[5, 7, 9, 10, 11], &[1]], rejected: "rejectedDataPoints" },
-            Signal::Logs => Self { members: &["resourceLogs", "scopeLogs", "logRecords"], tags: &[&[1], &[2], &[2]], rejected: "rejectedLogRecords" },
-            Signal::Traces => Self { members: &["resourceSpans", "scopeSpans", "spans"], tags: &[&[1], &[2], &[2]], rejected: "rejectedSpans" },
+impl Signal {
+    const fn records(self) -> (&'static [&'static str], &'static [&'static [u32]], &'static str) {
+        match self {
+            Self::Metrics => (&["resourceMetrics", "scopeMetrics", "metrics", "dataPoints"], &[&[1], &[2], &[2], &[5, 7, 9, 10, 11], &[1]], "rejectedDataPoints"),
+            Self::Logs => (&["resourceLogs", "scopeLogs", "logRecords"], &[&[1], &[2], &[2]], "rejectedLogRecords"),
+            Self::Traces => (&["resourceSpans", "scopeSpans", "spans"], &[&[1], &[2], &[2]], "rejectedSpans"),
         }
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(super) fn received(signal: Signal, protocol: Protocol, payload: Bytes) -> Result<(Batch, Bytes, Option<Partial>), Box<dyn Error + Send + Sync>> {
+pub(super) fn received(signal: Signal, protocol: Protocol, payload: Bytes) -> Result<(Batch, Bytes, Option<Receipt>), Box<dyn Error + Send + Sync>> {
     let decode = |bytes: &[u8]| Batch::decode(signal, protocol, bytes);
     let (batch, readable, partial) = match decode(&payload) {
         Ok(batch) => (batch, payload, None),
         Err(refusal) => {
-            let Form { members, tags, .. } = Form::of(signal);
+            let (members, tags, _) = signal.records();
             let (sent, readable, reason) = match protocol {
                 Protocol::HttpJson => {
                     let text = without_lone_surrogates(&String::from_utf8_lossy(&payload))?;
@@ -60,28 +45,20 @@ pub(super) fn received(signal: Signal, protocol: Protocol, payload: Bytes) -> Re
                 }
             };
             let batch = decode(&readable)?;
-            let rejected = sent.saturating_sub(batch.record_count() as u64);
-            (batch, readable.into(), Some(Partial { rejected, signal, reason: excerpt(reason) }))
+            let rejected = sent.saturating_sub(batch.record_count() as u64).cast_signed();
+            (batch, readable.into(), Some(Receipt { rejected, error_message: excerpt(&reason.to_string()).unwrap_or_default() }))
         }
     };
     let message = if protocol == Protocol::HttpJson { batch.encode(Protocol::HttpProtobuf)?.into() } else { readable };
     Ok((batch, message, partial))
 }
 
-pub(super) fn reply(protocol: Protocol, partial: Option<Partial>) -> Bytes {
-    match (protocol, partial) {
-        (Protocol::HttpJson, None) => "{}".into(),
-        (Protocol::HttpJson, Some(Partial { rejected, signal, reason })) => {
-            let member = Form::of(signal).rejected;
-            json!({ "partialSuccess": { member: rejected.to_string(), "errorMessage": reason } }).to_string().into()
-        }
-        (Protocol::Grpc | Protocol::HttpProtobuf, None) => Bytes::new(),
-        (Protocol::Grpc | Protocol::HttpProtobuf, Some(Partial { rejected, reason, .. })) => {
-            let mut partial_success = Vec::new();
-            int64::encode(1, &rejected.cast_signed(), &mut partial_success);
-            string::encode(2, &reason, &mut partial_success);
-            framed(1, &partial_success).into()
-        }
+pub(super) fn reply(signal: Signal, protocol: Protocol, partial_success: Option<Receipt>) -> Bytes {
+    match (protocol, partial_success, signal.records()) {
+        (Protocol::HttpJson, None, _) => "{}".into(),
+        (Protocol::HttpJson, Some(Receipt { rejected, error_message }), (.., counted)) =>
+            json!({ "partialSuccess": { counted: rejected.to_string(), "errorMessage": error_message } }).to_string().into(),
+        (Protocol::Grpc | Protocol::HttpProtobuf, partial_success, _) => Reply { partial_success }.encode_to_vec().into(),
     }
 }
 

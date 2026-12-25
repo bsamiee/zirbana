@@ -21,16 +21,30 @@ use serde::de::DeserializeOwned;
 use serde::ser::Error as _;
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::Protocol;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub(crate) const RESERVED: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b',').add(b';').add(b'=').add(b'%').add(b'\\');
+use crate::Protocol;
+use crate::metrics::points;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[cfg(any(feature = "prometheus", feature = "storage"))]
+macro_rules! metric_points {
+    ($($metric:ident = $data:expr),+ => $points:expr $(, _ => $apart:expr)?) => {
+        match ($($data,)+) {
+            ($(opentelemetry_proto::tonic::metrics::v1::metric::Data::Gauge($metric),)+) => $points,
+            ($(opentelemetry_proto::tonic::metrics::v1::metric::Data::Sum($metric),)+) => $points,
+            ($(opentelemetry_proto::tonic::metrics::v1::metric::Data::Histogram($metric),)+) => $points,
+            ($(opentelemetry_proto::tonic::metrics::v1::metric::Data::ExponentialHistogram($metric),)+) => $points,
+            ($(opentelemetry_proto::tonic::metrics::v1::metric::Data::Summary($metric),)+) => $points,
+            $(_ => $apart,)?
+        }
+    };
+}
+
+#[cfg(any(feature = "prometheus", feature = "storage"))]
+pub(crate) use metric_points;
+
 macro_rules! signals {
-    ($($module:ident: $signal:ident($request:ident, $service:literal) $groups:ident: $group:ident, $scopes:ident: $scope:ident, $records:ident: $record:ident),+ $(,)?) => {
+    ($($module:ident: $signal:ident($request:ident, $service:literal) $groups:ident: $group:ident, $scopes:ident: $scope:ident, $records:ident: $record:ident if $kept:expr),+ $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, strum::IntoStaticStr, strum::Display, strum::EnumString, strum::VariantArray)]
         #[serde(rename_all = "snake_case")]
         #[strum(serialize_all = "snake_case")]
@@ -50,21 +64,13 @@ macro_rules! signals {
             pub const fn signal(&self) -> Signal { match self { $(Self::$signal(_) => Signal::$signal),+ } }
 
             pub fn decode(signal: Signal, protocol: Protocol, bytes: &[u8]) -> Result<Self, Box<dyn Error + Send + Sync>> {
-                let batch = match (signal, protocol) {
-                    $((Signal::$signal, Protocol::Grpc | Protocol::HttpProtobuf) => Self::$signal(Message::decode(bytes)?),
-                    (Signal::$signal, Protocol::HttpJson) => Self::$signal(decode_json(bytes)?),)+
-                };
+                let batch = match signal { $(Signal::$signal => Self::$signal(protocol.decode(bytes)?)),+ };
                 let unread = batch.metrics().find(|(_, metric)| protocol == Protocol::HttpJson && metric.data.is_none());
                 let problem = unread.map(|(_, metric)| format!("metric `{}` holds no data that can be read", metric.name));
                 problem.map_or(Ok(batch), |stated| Err(stated.into()))
             }
 
-            pub fn encode(&self, protocol: Protocol) -> serde_json::Result<Vec<u8>> {
-                match (self, protocol) {
-                    $((Self::$signal(request), Protocol::Grpc | Protocol::HttpProtobuf) => Ok(request.encode_to_vec()),
-                    (Self::$signal(request), Protocol::HttpJson) => encode_json(request),)+
-                }
-            }
+            pub fn encode(&self, protocol: Protocol) -> serde_json::Result<Vec<u8>> { match self { $(Self::$signal(request) => protocol.encode(request)),+ } }
 
             $(pub fn $records(&self) -> impl Iterator<Item = (&[KeyValue], &$record)> {
                 match self { Self::$signal(request) => request.$groups.as_slice(), _ => &[] }
@@ -73,18 +79,11 @@ macro_rules! signals {
             })+
 
             #[cfg(feature = "storage")]
-            pub(crate) fn rows(&self, received: Timestamp) -> Vec<(&[KeyValue], Vec<crate::storage::RecordRow<'_>>)> {
-                match self { $(Self::$signal(request) => request.$groups.iter().map(|group| {
-                    let records = group.$scopes.iter().flat_map(|scope| &scope.$records);
-                    (described(group.resource.as_ref()), records.flat_map(|record| crate::storage::Record::rows(record, received)).collect())
-                }).collect()),+ }
-            }
-
-            #[cfg(feature = "storage")]
             pub(crate) fn retain(&mut self, mut held: impl FnMut() -> bool) {
                 match self { $(Self::$signal(request) => request.$groups.retain_mut(|group| {
+                    let is_kept: fn(&mut $record, &mut dyn FnMut() -> bool) -> bool = $kept;
                     group.$scopes.retain_mut(|scope| {
-                        scope.$records.retain_mut(|record| crate::storage::Record::retain(record, &mut held));
+                        scope.$records.retain_mut(|record| is_kept(record, &mut held));
                         !scope.$records.is_empty()
                     });
                     !group.$scopes.is_empty()
@@ -104,9 +103,14 @@ macro_rules! signals {
 }
 
 signals!(
-    metrics: Metrics(ExportMetricsServiceRequest, "MetricsService") resource_metrics: ResourceMetrics, scope_metrics: ScopeMetrics, metrics: Metric,
-    logs: Logs(ExportLogsServiceRequest, "LogsService") resource_logs: ResourceLogs, scope_logs: ScopeLogs, log_records: LogRecord,
-    trace: Traces(ExportTraceServiceRequest, "TraceService") resource_spans: ResourceSpans, scope_spans: ScopeSpans, spans: Span,
+    metrics: Metrics(ExportMetricsServiceRequest, "MetricsService") resource_metrics: ResourceMetrics, scope_metrics: ScopeMetrics, metrics: Metric if |metric, held| {
+        metric.data.as_mut().is_some_and(|data| metric_points!(series = data => {
+            series.data_points.retain(|_| held());
+            !series.data_points.is_empty()
+        }))
+    },
+    logs: Logs(ExportLogsServiceRequest, "LogsService") resource_logs: ResourceLogs, scope_logs: ScopeLogs, log_records: LogRecord if |_, held| held(),
+    trace: Traces(ExportTraceServiceRequest, "TraceService") resource_spans: ResourceSpans, scope_spans: ScopeSpans, spans: Span if |_, held| held(),
 );
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -151,38 +155,19 @@ impl ServiceIdentity {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-macro_rules! metric_points {
-    ($data:expr, $metric:ident => $points:expr) => {
-        match $data {
-            opentelemetry_proto::tonic::metrics::v1::metric::Data::Gauge($metric) => $points,
-            opentelemetry_proto::tonic::metrics::v1::metric::Data::Sum($metric) => $points,
-            opentelemetry_proto::tonic::metrics::v1::metric::Data::Histogram($metric) => $points,
-            opentelemetry_proto::tonic::metrics::v1::metric::Data::ExponentialHistogram($metric) => $points,
-            opentelemetry_proto::tonic::metrics::v1::metric::Data::Summary($metric) => $points,
-        }
-    };
-}
-
-#[cfg(any(feature = "prometheus", feature = "storage"))]
-pub(crate) use metric_points;
-
 impl Batch {
     #[must_use]
     pub fn is_empty(&self) -> bool { self.record_count() == 0 }
 
     #[must_use]
-    pub fn record_count(&self) -> usize {
-        match self {
-            Self::Metrics(_) => self.metrics().filter_map(|(_, metric)| metric.data.as_ref()).map(|data| metric_points!(data, series => series.data_points.len())).sum(),
-            Self::Logs(_) => self.log_records().count(),
-            Self::Traces(_) => self.spans().count(),
-        }
-    }
+    pub fn record_count(&self) -> usize { self.metrics().flat_map(|(_, metric)| points(metric)).count() + self.log_records().count() + self.spans().count() }
 }
 
 pub(crate) fn instrumentation_scope() -> InstrumentationScope {
     InstrumentationScope { name: env!("CARGO_PKG_NAME").to_owned(), version: env!("CARGO_PKG_VERSION").to_owned(), ..InstrumentationScope::default() }
 }
+
+pub(crate) const RESERVED: &AsciiSet = &CONTROLS.add(b' ').add(b'"').add(b',').add(b';').add(b'=').add(b'%').add(b'\\');
 
 #[must_use]
 pub fn resource_attributes(attributes: impl IntoIterator<Item = opentelemetry::KeyValue>) -> String {
@@ -205,20 +190,31 @@ pub fn log_record(at: Timestamp, severity: SeverityNumber, event: &str, body: St
 
 fn described(resource: Option<&Resource>) -> &[KeyValue] { resource.map_or(&[], |resource| &resource.attributes) }
 
-pub(crate) fn decode_json<T: DeserializeOwned>(text: &[u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>> {
-    let has_spelled = str::from_utf8(text).is_ok_and(|text| text.contains("\"NaN\"") || text.contains("Infinity\""));
-    let numbered = has_spelled.then(|| read_json(text).ok().and_then(|message| from_proto_json(message, "").deserialized().ok())).flatten();
-    numbered.map_or_else(|| read_json(text), Ok)
+// --- [MESSAGES]
+
+impl Protocol {
+    pub(crate) fn encode(self, message: &(impl Message + Serialize)) -> serde_json::Result<Vec<u8>> {
+        match self {
+            Self::Grpc | Self::HttpProtobuf => Ok(message.encode_to_vec()),
+            Self::HttpJson => serde_json::to_vec(&proto_json(ciborium::Value::serialized(message).map_err(serde_json::Error::custom)?)),
+        }
+    }
+
+    pub(crate) fn decode<Decoded: Message + Default + DeserializeOwned>(self, bytes: &[u8]) -> Result<Decoded, Box<dyn Error + Send + Sync>> {
+        match self {
+            Self::Grpc | Self::HttpProtobuf => Ok(Decoded::decode(bytes)?),
+            Self::HttpJson => {
+                let has_spelled = str::from_utf8(bytes).is_ok_and(|text| text.contains("\"NaN\"") || text.contains("Infinity\""));
+                let numbered = has_spelled.then(|| read_json(bytes).ok().and_then(|message| from_proto_json(message, "").deserialized().ok())).flatten();
+                Ok(numbered.map_or_else(|| read_json(bytes), Ok)?)
+            }
+        }
+    }
 }
 
 pub(crate) fn read_json<T: DeserializeOwned>(text: &[u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>> {
     let mut json = serde_json::Deserializer::from_slice(text);
     serde_path_to_error::deserialize(&mut json).and_then(|value| json.end().map(|()| value).map_err(|source| serde_path_to_error::Error::new(serde_path_to_error::Track::new().path(), source)))
-}
-
-fn encode_json(message: &impl Serialize) -> serde_json::Result<Vec<u8>> {
-    let message = ciborium::Value::serialized(message).map_err(serde_json::Error::custom)?;
-    serde_json::to_vec(&proto_json(message))
 }
 
 fn proto_json(message: ciborium::Value) -> serde_json::Value {
@@ -263,6 +259,15 @@ pub(crate) fn read(mut source: impl io::Read) -> io::Result<Vec<u8>> {
     source.read_to_end(&mut bytes)?;
     Ok(bytes)
 }
+
+#[cfg(any(feature = "export", feature = "prometheus"))]
+pub(crate) fn excerpt(text: &str) -> Option<String> {
+    let text = text.trim();
+    let (kept, _) = text.split_at(text.floor_char_boundary(4096));
+    (!kept.is_empty()).then(|| kept.to_owned())
+}
+
+// --- [ATTRIBUTES]
 
 pub(crate) fn attribute<'attributes>(attributes: &'attributes [KeyValue], key: &str) -> Option<&'attributes Value> {
     attributes.iter().find(|candidate| candidate.key == key)?.value.as_ref()?.value.as_ref()

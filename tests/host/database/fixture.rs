@@ -28,10 +28,10 @@ use zirbana_docker::projects::Owner;
 use zirbana_docker::{Docker, Label, Project};
 use zirbana_leases::{Client, Isolation, Lease, LeaseError, LeaseRequest};
 use zirbana_placement::catalog::ServiceEngine;
+use zirbana_postgres::PostgresError;
 use zirbana_postgres::docker::{self, Configuration, Fixture, FixtureDatabase};
 use zirbana_postgres::installation::POOLER;
 use zirbana_postgres::schema::Declaration;
-use zirbana_postgres::PostgresError;
 use zirbana_registry::PinnedImage;
 
 use super::server::{login, sqlstate};
@@ -154,7 +154,7 @@ impl Library {
     }
 
     async fn lease(&self, declared: &FixtureDatabase<'_>, isolation: docker::Isolation<'_>) -> Result<Fixture, PostgresError> {
-        Box::pin(Fixture::lease(&self.docker, &self.project, &Configuration { image: &self.image, .. }, declared, isolation)).await
+        Box::pin(Fixture::lease(&self.docker, &self.project, &Configuration { image: self.image.clone(), .. }, declared, isolation)).await
     }
 }
 

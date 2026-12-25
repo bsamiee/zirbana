@@ -22,9 +22,7 @@ pub(crate) struct Order {
 impl Order {
     pub(crate) fn new(size: &str, administrator: Option<Login>) -> Self { Self { capacity: capacity(size, Some(2), Some(100)), administrator, source: None } }
 
-    pub(crate) fn restored(&self, server: &str, point: Point) -> Self {
-        Self { capacity: capacity(&self.capacity.size, None, None), administrator: None, source: Some((server.to_owned(), point)) }
-    }
+    pub(crate) fn restored(&self, server: &str, point: Point) -> Self { Self { capacity: capacity(&self.capacity.size, None, None), administrator: None, source: Some((server.to_owned(), point)) } }
 
     pub(crate) fn request(&self) -> Request<'_> {
         let (name, origin) = match &self.source {

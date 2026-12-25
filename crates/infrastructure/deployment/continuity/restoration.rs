@@ -1,6 +1,5 @@
-use core::fmt;
 use core::future::pending;
-use core::iter;
+use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
@@ -128,12 +127,14 @@ pub(crate) async fn plan(run: &Run, document: &Document, environment: &Name, hos
 
 impl Restoration {
     pub(crate) async fn apply(self, run: &Run, document: &Document, host: &Host) -> Result<Restored, DeploymentError> {
-        let Self { environment, instance, address, order: Order { source, point, .. }, .. } = &self;
+        let Self { backend, environment, instance, address, order: Order { source, point, .. }, .. } = &self;
         let (operator, named) = opened(run, document, environment, host).await?;
+        let outdated = || refused(address, "is served by another server than the plan shows, or its server changed since. Plan the restore again");
+        (*backend == document.backend).ok_or_else(outdated)?;
         let scope = zirbana_state::Scope::write([claimed(address)]).reading([state::environment()]);
         let restoring = operator.claimed(run, scope, format!("backup restore {environment} {instance}"), async |claim| {
             let current = run.bounded(async || planned(&operator, named, &claim.state(), instance, point.clone()).await).await?;
-            (current == self).ok_or_else(|| refused(address, "is served by another server than the plan shows, or its server changed since. Plan the restore again"))?;
+            (current == self).ok_or_else(outdated)?;
             let (state, work, [order, runtime]) = (claim.state(), serde_json::to_value(&self.order)?, [Segment::Backup, Segment::Runtime].map(|part| address.child(part)));
             let earlier = state.record(&order).filter(|record| record.standing.as_ref().is_some_and(|standing| standing.work == work)).and_then(|record| record.outputs());
             let outputs = match earlier {
@@ -192,9 +193,10 @@ async fn serving(operator: &Operator<'_>, named: &Environment, state: &Snapshot,
     let (address, runtime) = (instance.address(), instance.address().child(Segment::Runtime));
     let is_changing = state.record(&runtime).is_some_and(|record| record.open().is_some());
     (!is_changing).ok_or_else(|| refused(&runtime, "has an unfinished order or change. Run `apply` first"))?;
-    let opened = Opened::of(&operator.accounts, state, &runtime, state.held(&runtime)?).await?.ok_or_else(|| refused(&runtime, "has no server at its supplier"))?;
+    let held = state.held(&runtime)?.ok_or_else(|| refused(&runtime, "has no server yet"))?;
+    held.owner.ok_or_else(|| refused(&runtime, "is declared with `existing`, so the engine never replaces it. Restore it at its supplier and state the ID of the new server"))?;
+    let opened = Opened::of(&operator.accounts, state, &runtime, Some(held)).await?.ok_or_else(|| refused(&runtime, "has no server at its supplier"))?;
     opened.configuration.is_at(offering).ok_or_else(|| refused(&runtime, "is declared at another supplier or region than its server, and a restore stays where the server is"))?;
-    opened.held.owner.ok_or_else(|| refused(&runtime, "is declared with `existing`, so the engine never replaces it. Restore it at its supplier and state the ID of the new server"))?;
     Ok((opened, address, instance.shares.iter().map(|share| share.owner.clone()).collect()))
 }
 

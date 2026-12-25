@@ -10281,6 +10281,7 @@ version = "0.0.0"
 dependencies = [
  "atomic-write-file",
  "backon",
+ "digest-io",
  "flate2",
  "fs-err",
  "futures",
@@ -10528,6 +10529,7 @@ name = "zirbana-monitoring"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "derive_more",
  "fs-err",
  "futures",
  "itertools 0.16.0",
@@ -10545,7 +10547,6 @@ dependencies = [
  "serde_json",
  "sqlx",
  "sqlx-sqlite",
- "strum 0.28.0",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
@@ -10841,6 +10842,7 @@ dependencies = [
  "hyper-util",
  "itertools 0.16.0",
  "jiff 1.1.1",
+ "libc",
  "nonempty-collections",
  "petgraph",
  "plist",
@@ -10971,6 +10973,7 @@ dependencies = [
  "axum",
  "backon",
  "ciborium",
+ "derive_more",
  "flate2",
  "fs-err",
  "futures",

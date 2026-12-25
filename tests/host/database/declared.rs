@@ -9,7 +9,7 @@ use rstest::rstest;
 use secrecy::SecretString;
 use sqlx::{AssertSqlSafe, ConnectOptions, PgPool};
 use zirbana_docker::DockerError;
-use zirbana_postgres::databases::{Acquisition, DatabaseRefusal, Effect, Refusal, DeclaredSchema, ServerPlan};
+use zirbana_postgres::databases::{Acquisition, DatabaseRefusal, DeclaredSchema, Effect, Refusal, ServerPlan};
 use zirbana_postgres::hazards::HazardKind;
 use zirbana_postgres::installation::RoleNames;
 use zirbana_postgres::schema::Declaration;
