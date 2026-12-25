@@ -77,7 +77,7 @@ impl Recorded {
         let identity = || {
             let number = self.last.as_ref().map_or(0, |last| last.identity.revision.id.as_u128());
             let revision = Revision { at: Timestamp::now(), id: Uuid::from_u128(number + 1) };
-            Ok::<_, StateFailure>(DeploymentIdentity { revision, fingerprint: Fingerprint::of(&revision)?, source: None })
+            Ok::<_, StateFailure>(DeploymentIdentity { revision, fingerprint: Fingerprint::of(&revision)?, source: None, restores: None })
         };
         match step {
             Step::Apply { chosen, changed, unfinished } => {

@@ -24,7 +24,7 @@ Each declaration and each recorded part has one address, written as `<kind>:<nam
 
 Changing an address declares something new. A database under a new name is a new, empty database, and the old one stays behind with its data. So does a bucket without a name once you name it. `aliases` ties the new name to the old one.
 
-Backend and environment names have no alias, as they are part of every record and container name. Another name there starts a second deployment, and the first one keeps running without a definition.
+Backend and environment names have no alias, as they are part of every record and container name. Another name there starts a second deployment, and the first one keeps running without a definition. Previews of a renamed production environment run on too, and no later delivery ends them. Close their pull requests before you rename it.
 
 ### [02.1]-[ALIASES]
 
@@ -56,6 +56,7 @@ Removing a declaration deletes no data but that of a cache, with or without `pro
 `protect: true` counts from the next `apply` on, for the declaration and everything below its address:
 - After its declaration is gone, the object keeps running, and so does the server of a protected database
 - `destroy` keeps it, also when `--delete` names it, and `retireMachine` refuses a protected machine
+- `backup remove` refuses the archives of a protected database
 - Plans that would remove a part of a protected object are refused whole, such as the peering of a protected network
 
 Protected apps cover their own databases, but not a named bucket or queue they use. Protection also guards the object and not its content. SQL of the app, `allow` in a [declared schema](postgresql.md#03-declarative_schema) and `expire` on a bucket delete as before.

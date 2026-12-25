@@ -36,6 +36,7 @@ use crate::continuity::{Backups, Database};
 use crate::host::Run;
 use crate::host::paths::{EngineHome, Location};
 use crate::record::{InstanceRecord, Record};
+use crate::requests::Reply;
 use crate::services::ServiceTarget;
 use crate::services::postgres::queues::unblocked;
 use crate::services::postgres::recorded_roles;
@@ -374,13 +375,17 @@ pub(crate) async fn finish<T>(relays: RelayGroup<String>, result: Result<T, Depl
 
 // --- [MAINTENANCE]
 
-pub async fn maintain(run: &Run, encoded: &str) -> Result<Option<Backups>, DeploymentError> {
+pub async fn maintain(run: &Run, encoded: &str, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     match zirbana::decoding::read(encoded.as_bytes())? {
         Duty::Relay(bindings) => {
             let relays = relays(&bindings).await?;
             let result = run.held(async || pending().await).await;
-            finish(relays, result).await.map(|()| None)
+            finish(relays, result).await
         }
-        Duty::Archive(scheduled) => schedule::run(run, *scheduled).await.map(Some),
+        Duty::Archive(scheduled) => {
+            let environment = scheduled.environment.clone();
+            let answered = schedule::run(run, *scheduled).await.and_then(|backups| reply.send_partial(backups, Backups::failures));
+            answered.map_err(|error| error.within(Some(environment)))
+        }
     }
 }

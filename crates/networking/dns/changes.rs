@@ -269,12 +269,15 @@ fn check_unchanged(expected: &[Observation<Record>], now: &[Observation<Record>]
     moved.map_or(Ok(()), |row| Err(DnsError::Stale(row.observed.key.to_string())))
 }
 
+#[expect(clippy::result_large_err, reason = "`coalesce` takes back both sets that stay apart")]
 fn merged<'set>(parts: impl IntoIterator<Item = &'set RecordSet>) -> Vec<RecordSet> {
-    let join = |left: RecordSet, right: RecordSet| {
-        let both = left.with_values(left.values() | right.values());
-        (right.is_part_of([&both]) && left.values().is_disjoint(right.values())).then_some(both).ok_or((left, right))
-    };
-    parts.into_iter().cloned().sorted().coalesce(join).collect()
+    parts.into_iter().sorted().fold(Vec::new(), |mut sets: Vec<RecordSet>, part| {
+        match sets.last_mut() {
+            Some(last) if last.with_values(part.values().clone()) == *part && last.values().is_disjoint(part.values()) => *last = last.with_values(last.values() | part.values()),
+            _ => sets.push(part.clone()),
+        }
+        sets
+    })
 }
 
 // --- [REQUESTS]

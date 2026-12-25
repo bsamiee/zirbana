@@ -172,6 +172,40 @@ async fn protected_data_of_a_lost_machine_is_given_up_by_name_and_its_app_starts
     Ok(())
 }
 
+#[tokio::test]
+async fn archives_of_a_protected_database_stay_also_where_an_app_only_reads_it() -> Result<(), Box<dyn Error>> {
+    const KEY: AccessKey<'static> = AccessKey { id: "archive", secret: "archive-secret", session_token: None };
+    let (machine, endpoint) = (Machine::start("archived").await?, store(Store::Seaweedfs, KEY.id, KEY.secret)?);
+    let run = async |arguments: &[&str]| machine.engine(arguments).envs([("S3_ACCESS_KEY_ID", KEY.id), ("S3_SECRET_ACCESS_KEY", KEY.secret)]).output().await;
+    let declare = |names: &[&str], overrides: &Value| {
+        let apps = names.iter().map(|name| holding(name, &json!({ "db": { "postgres": { "protect": true } } }))).collect::<Vec<_>>();
+        let backup = json!({ "store": { "s3Compatible": { "bucket": "archives", "endpoint": endpoint, "region": "us-east-1" } } });
+        machine.define(&json!(apps), &json!({ "instances": [sharing("postgres", "instance:rows", &apps)], "backup": backup, "overrides": overrides }))
+    };
+    let storage = ObjectStorage::compatible(&endpoint, "us-east-1", KEY, AddressingStyle::Path);
+    storage.s3().create_bucket().bucket("archives").send().await?;
+
+    declare(&["blog"], &json!([]))?;
+    machine.converge().await?;
+    sqlx::query("CREATE DATABASE ledger").execute(&mut machine.postgres("postgres").await?).await?;
+    declare(&["blog", "web"], &json!([{ "app": "app:web", "resources": { "db": { "existing": "ledger" } } }]))?;
+    machine.converge().await?;
+    let saved = succeeded(run(&["backup", "create", "--json", "production"]).await?)?.parse::<Value>()?;
+    let archives = saved.pointer("/archives").and_then(Value::as_array).ok_or("a backup lists its archives")?;
+
+    let mut refused = BTreeSet::new();
+    for archive in archives {
+        let part = |path: &str| archive.pointer(path).and_then(Value::as_str).ok_or("an archive names its database and ID");
+        let (service, database) = (part("/subject/service")?, part("/subject/name")?);
+        let removal = run(&["backup", "remove", "production", service, database, part("/id")?, "--apply"]).await?;
+        let owner = ["app:blog/database:db is protected", "app:web/database:db is protected"].into_iter().find(|owner| String::from_utf8_lossy(&removal.stderr).contains(owner));
+        refused.insert((database.to_owned(), removal.status.code(), owner));
+    }
+    assert_eq!(refused, BTreeSet::from([("blog_db".to_owned(), Some(65), Some("app:blog/database:db is protected")), ("ledger".to_owned(), Some(65), Some("app:web/database:db is protected"))]));
+    assert_eq!(storage.s3().list_objects_v2().bucket("archives").send().await?.contents().len(), archives.len());
+    Ok(())
+}
+
 // --- [CONTENT]
 
 #[rstest]

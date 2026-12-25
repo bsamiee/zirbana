@@ -7,9 +7,10 @@ use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, LOCAL};
 
+use super::releases::{Review, SavedFile, reviewed};
 use super::{Reply, declared};
 use crate::DeploymentError;
-use crate::continuity::{self, Database};
+use crate::continuity::{self, Backups, Database, removal};
 use crate::host::{Host, Run};
 use crate::plan::Target;
 
@@ -70,12 +71,28 @@ impl FromStr for ArchiveId {
     }
 }
 
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub struct BackupRemove {
+    #[arg(help = "The named environment")]
+    pub environment: Name,
+    #[arg(help = "The PostgreSQL service the archive came from")]
+    pub instance: Name,
+    #[arg(help = "The database the archive holds")]
+    pub database: String,
+    #[arg(help = "Archive UUID, as `backup list` prints it")]
+    pub archive: Uuid,
+    #[command(flatten)]
+    #[serde(flatten)]
+    pub review: Review,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn create(BackupCreate { environment, database }: BackupCreate, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     declared(lifetime, host, Some(&environment), async |run, document| {
         let backups = Box::pin(continuity::backup(run, document, &environment, host, database.as_ref())).await?;
-        reply.send_partial(backups, |backups| backups.failure())
+        reply.send_partial(backups, Backups::failures)
     })
     .await
 }
@@ -99,4 +116,18 @@ pub(super) async fn test(request: BackupTest, lifetime: &Run, host: &Host, reply
             reason: "state the address of a live database alone, or a named environment with the PostgreSQL service and database of an archive".to_owned(),
         }),
     }
+}
+
+pub(super) async fn remove(
+    BackupRemove { environment, instance, database, archive, review: Review { apply, out } }: BackupRemove,
+    lifetime: &Run,
+    host: &Host,
+    reply: &mut dyn Reply,
+) -> Result<(), DeploymentError> {
+    let out = SavedFile::vacant(host, out).await?;
+    declared(lifetime, host, Some(&environment), async |run, document| {
+        let plan = removal::plan(run, document, &environment, host, &Database { instance, name: database }, archive).await?;
+        Box::pin(reviewed((apply, out), plan, None, run, document, host, reply)).await
+    })
+    .await
 }
