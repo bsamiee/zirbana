@@ -21,7 +21,7 @@ pub enum Directory {
     Lima,
 }
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 macro_rules! product {
     () => {
@@ -34,8 +34,6 @@ pub const SESSION_NAME: &str = "session";
 pub const LIMA_INSTANCE: &str = product!();
 
 pub const RESOURCE_PREFIX: &str = concat!(product!(), ".");
-
-// --- [MODELS] --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineHome<'home> {
@@ -76,8 +74,6 @@ pub enum Location<'name> {
     FixtureLock { instance: &'name str },
     Checkout { project: &'name str },
     CheckoutLock { project: &'name str },
-    Reading { key: &'name str },
-    Snapshot { key: &'name str },
     Guest,
     GuestLock,
     LimaRelease,
@@ -115,8 +111,6 @@ impl EngineHome<'_> {
             Location::FixtureLock { instance } => joined(Directory::Fixture).join(format!("{instance}.lock")),
             Location::Checkout { project } => joined(Directory::Checkouts).join(project),
             Location::CheckoutLock { project } => joined(Directory::Checkouts).with_added_extension("locks").join(project),
-            Location::Reading { key } => joined(Directory::Readings).join(key),
-            Location::Snapshot { key } => joined(Directory::Snapshots).join(key),
             Location::Guest => joined(Directory::Lima).join(LIMA_INSTANCE),
             Location::GuestLock => joined(Directory::Lima).join("start.lock"),
             Location::LimaRelease => data().join("tools/lima"),

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use nonempty_collections::NEVec;
-use zirbana::app::process::{Http as HttpProbe, HttpPath, Probe, Ready, Stop};
+use zirbana::app::process::{Http as HttpProbe, HttpPath, Probe, Ready};
 use zirbana::names::Name;
 use zirbana_docker::containers::files::Upload;
 use zirbana_reverse_proxy::RouteError;
@@ -12,8 +12,8 @@ use zirbana_reverse_proxy::traefik::configuration::{Headers, LoadBalancer, Middl
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Startup};
 use zirbana_reverse_proxy::traefik::{Administration, Proxy, Routes, configuration};
 
+use super::ServiceTarget;
 use super::containers::ServiceContainer;
-use super::{ContainerRequest, Service, ServiceShares, ServiceTarget};
 use crate::DeploymentError;
 use crate::ingress::ProxyContainer;
 
@@ -31,30 +31,18 @@ pub(crate) const ADMINISTRATION: Administration = Administration { port: NonZero
 
 const PING_PORT: NonZero<u16> = NonZero::new(8081).unwrap();
 
-const READY: Ready<NonZero<u16>> = Ready::Probe { probe: Probe::Http(HttpProbe { port: PING_PORT, path: HttpPath::from_static("/ping") }), .. };
+pub(super) const READY: (NonZero<u16>, Ready<NonZero<u16>>) = (PING_PORT, Ready::Probe { probe: Probe::Http(HttpProbe { port: PING_PORT, path: HttpPath::from_static("/ping") }), .. });
 
 pub(super) const RESERVED_PORTS: [NonZero<u16>; 2] = [ADMINISTRATION.port, PING_PORT];
 
-// --- [TYPES] ---------------------------------------------------------------------------
-
-pub(super) struct Traefik;
-
-impl Service for Traefik {
-    fn containers(&self, _: ContainerRequest<'_>) -> NEVec<ServiceContainer> {
-        let ping = EntryPoint { name: "traefik-ping", port: PING_PORT.get(), .. };
-        let startup = Startup { administration: ADMINISTRATION, routes: DIRECTORY, entry_points: &[], ping: Some(ping), resolver: None };
-        NEVec::new(ServiceContainer { command: NEVec::from(("traefik".to_owned(), startup.arguments().collect())), port: PING_PORT, ready: READY, stop: Stop { .. }, .. })
-    }
-
-    fn readiness(&self) -> BTreeMap<NonZero<u16>, Ready<NonZero<u16>>> { BTreeMap::from([(PING_PORT, READY)]) }
-
-    async fn reconcile(&self, target: ServiceTarget<'_>, shares: ServiceShares<'_>) -> Vec<DeploymentError> {
-        let buckets = shares.overwritable.iter().map(|(front, bucket)| (front, bucket.as_str()));
-        load_buckets(target, overwritable(buckets)).await.err().into_iter().collect()
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn container() -> ServiceContainer {
+    let ping = EntryPoint { name: "traefik-ping", port: PING_PORT.get(), .. };
+    let startup = Startup { administration: ADMINISTRATION, routes: DIRECTORY, entry_points: &[], ping: Some(ping), resolver: None };
+    let (port, ready) = READY;
+    ServiceContainer { command: NEVec::from(("traefik".to_owned(), startup.arguments().collect())), port, ready, .. }
+}
 
 // --- [LISTENERS]
 
@@ -77,12 +65,7 @@ pub(super) fn listeners<'front>(fronts: impl IntoIterator<Item = (&'front Name, 
 
 // --- [BUCKETS]
 
-fn overwritable<'route>(buckets: impl IntoIterator<Item = (&'route Name, &'route str)>) -> Routes {
-    let routers = buckets.into_iter().map(|(front, bucket)| bucket_route(front, bucket));
-    Routes { routers: routers.collect(), ..Routes::default() }
-}
-
-fn bucket_route(front: &Name, bucket: &str) -> (String, Router) {
+fn bucket_route((front, bucket): &(Name, String)) -> (String, Router) {
     let front = front.to_string();
     let router = Router { entry_points: BTreeSet::from([front.clone()]), rule: segment_rule(&format!("/{bucket}")), priority: 3, service: front.clone(), ..Router::default() };
     (format!("{front}{BUCKET}{bucket}"), router)
@@ -97,13 +80,16 @@ pub(super) async fn tighten_buckets<'route>(target: ServiceTarget<'_>, desired: 
     let proxy = serving(target);
     let (held, active) = (proxy.installed(BUCKETS).await?, proxy.loaded().await?);
     let recorded = held.filter(|held| active.has(held, |id, _| id.contains(BUCKET))).unwrap_or_default();
-    let retained = desired.iter().filter_map(|entry| {
-        let (name, route) = bucket_route(&entry.0, &entry.1);
-        (recorded.routers.get(&name) == Some(&route)).then_some((entry, (name, route)))
-    });
-    let (retained, routers) = retained.unzip();
-    load_buckets(target, Routes { routers, ..Routes::default() }).await?;
+    let is_retained = |entry: &&(Name, String)| {
+        let (name, route) = bucket_route(entry);
+        recorded.routers.get(&name) == Some(&route)
+    };
+    let retained = desired.iter().filter(is_retained).collect::<BTreeSet<_>>();
+    load_buckets(target, retained.iter().copied()).await?;
     Ok(retained)
 }
 
-async fn load_buckets(target: ServiceTarget<'_>, wanted: Routes) -> Result<(), DeploymentError> { serving(target).install(BUCKETS, &wanted, |id, _| id.contains(BUCKET), Ready::within().into()).await }
+pub(super) async fn load_buckets(target: ServiceTarget<'_>, buckets: impl IntoIterator<Item = &(Name, String)>) -> Result<(), DeploymentError> {
+    let wanted = Routes { routers: buckets.into_iter().map(bucket_route).collect(), ..Routes::default() };
+    serving(target).install(BUCKETS, &wanted, |id, _| id.contains(BUCKET), Ready::within().into()).await
+}

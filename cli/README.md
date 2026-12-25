@@ -23,13 +23,13 @@ Name one or more apps after the environment to change those alone. Their process
 
 `plan` prints the changes `apply` runs. Each states its reason, settings, interruption, effect on data, cost and the changes it waits for. Unknown effects and missing prices are reported as unknown.
 
-`destroy production` lists what the definition no longer declares and removes it with `--apply`. It keeps data and protected objects, and prints why. Add `--delete <address>` for each database, bucket or key-value store whose data should go.
+`destroy production` lists what the definition no longer declares and removes it with `--apply`. It keeps data and protected objects, and prints why. Add `--delete <address>` for each database, bucket or key-value store whose data should go. A volume, managed server, network or zone goes only after it says what it holds. Anything there that you did not name keeps it, and the plan names it. A stopped server answers with what it said when an apply stopped it, and without that answer its volume stays.
 
 Use `daemon status` to read process state and `daemon restart` to request a restart from the supervisor. Local requests address the current checkout. Named requests inspect declared machines and machines retained in deployment state. Use `--machine` to select a host. Restart requires one installed unit across user and system scopes.
 
 To deploy a reviewed release from a second checkout, use the same engine release, evaluated definition, schema files and state store. Development builds (`0.0.0`) require identical engine bytes. Share state across machines through a [store](../docs/design/definition.md#05-stores) of its own, and set `ZIRBANA_ROOT_KEY` to an identity from `age-keygen -pq`. Supply credentials on each runner. Claims left by a stopped runner expire a minute after their last renewal. `state unlock production app:shop` ends those on one app at once, and `state unlock production` ends all of them.
 
-Runs for different apps of one environment can proceed at the same time. A run that needs an address another one holds stops with status 75 and names the address and its holder. `rollback` claims the apps it moves and `destroy` what it removes. `apply` without apps needs the whole environment. `state inspect` lists the holders, and each release with the apps it covers.
+Runs for different apps of one environment can proceed at the same time. A run that needs an address another one holds stops with status 75 and names the address and its holder. `rollback` claims the apps it moves, `destroy` what it removes and `backup create` the databases it captures. `apply` without apps needs the whole environment. `state inspect` lists the holders, and each release with the apps it covers.
 
 ```sh
 zirbana plan production --out release.json
@@ -44,7 +44,8 @@ Every change of a named environment can be saved, including machines, networks, 
 - `-C <folder>` selects another project and `--timeout <duration>` bounds a project operation. An open `connect` or `exec` session outlives it
 - Failures print causes and recovery commands on standard error and return the exit status below
 - `zirbana mcp` serves the same operations to an agent over standard input and output
-- `zirbana prune` removes what ended sessions, expired containers, unused engines and old build inputs left in this home, and `--system` on a machine
+- `zirbana prune` removes what ended sessions, expired containers and unused engines left in this home, and on a machine with `--system`
+- `zirbana prune` also removes the build inputs no existing checkout needs
 - `zirbana internal` holds the commands a service or library starts
 
 | [INDEX] | [STATUS] | [FAILURE]                                                                       |

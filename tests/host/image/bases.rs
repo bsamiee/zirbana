@@ -21,6 +21,7 @@ use zirbana_docker::containers::exec::{Limits, Output};
 use zirbana_docker::containers::helpers::{HelperContainer, IMAGES};
 use zirbana_docker::{Docker, DockerError, Label, Namespace, Project};
 use zirbana_docker_tests::Object;
+use zirbana_filesystem::Cache;
 use zirbana_registry::{AuthConfig, Client, PinnedImage, RegistryError};
 
 use crate::image::commit;
@@ -107,7 +108,7 @@ fn evaluations(docker: &Docker) -> io::Result<Namespace> {
 }
 
 pub(crate) fn evaluating(docker: &Docker, platform: &Platform) -> io::Result<impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, Trial>> {
-    let evaluator = Evaluator::new(Path::new(env!("CARGO_TARGET_TMPDIR")).join("readings"), evaluations(docker)?, AuthConfig::default());
+    let evaluator = Evaluator::new(Cache::new(Path::new(env!("CARGO_TARGET_TMPDIR")).join("readings"), env!("CARGO_MANIFEST_DIR").into()), evaluations(docker)?, AuthConfig::default());
     Ok(async move |evaluation: Evaluation<'_>| evaluator.run(docker, platform, evaluation).await.map_err(Trial::from))
 }
 
@@ -197,11 +198,11 @@ async fn an_evaluation_reuses_identical_inputs_across_callers_and_cache_reopenin
         evaluator.run(&docker, &platform, evaluation).await.map_err(Trial::from)
     };
     let namespace = evaluations(&docker)?;
-    let evaluator = Evaluator::new(home.path().to_owned(), namespace.clone(), AuthConfig::default());
+    let evaluator = Evaluator::new(Cache::new(home.path().join("readings"), home.path().to_owned()), namespace.clone(), AuthConfig::default());
     let (first, joined) = tokio::join!(run(&evaluator, b"alpha\n", "/repo", "first"), run(&evaluator, b"alpha\n", "/repo", "first"));
     let (first, joined) = (first?, joined?);
     drop(evaluator);
-    let reopened = Evaluator::new(home.path().to_owned(), namespace, AuthConfig::default());
+    let reopened = Evaluator::new(Cache::new(home.path().join("readings"), home.path().to_owned()), namespace, AuthConfig::default());
     let repeated = run(&reopened, b"alpha\n", "/repo", "first").await?;
     let (changed, moved, renamed) = tokio::join!(run(&reopened, b"bravo\n", "/repo", "first"), run(&reopened, b"alpha\n", "/", "first"), run(&reopened, b"alpha\n", "/repo", "renamed"));
     let (changed, moved, renamed) = (changed?, moved?, renamed?);
@@ -214,7 +215,7 @@ async fn an_evaluation_reuses_identical_inputs_across_callers_and_cache_reopenin
     read_draw(&changed, b"/repo\nfirst\nbravo\n")?;
     read_draw(&moved, b"/\nfirst\nalpha\n")?;
     read_draw(&renamed, b"/repo\nrenamed\nalpha\n")?;
-    let mut stored = fs_err::read_dir(home.path())?.map(|entry| fs_err::read(entry?.path())).collect::<io::Result<Vec<_>>>()?;
+    let mut stored = fs_err::read_dir(home.path().join("readings"))?.map(|entry| fs_err::read(entry?.path())).collect::<io::Result<Vec<_>>>()?;
     stored.sort_unstable();
     assert_eq!((&joined, &repeated), (&first, &first), "concurrent callers and a fresh evaluator read the first execution's nonce");
     let mut expected = [first, changed, moved, renamed];
@@ -230,14 +231,14 @@ async fn a_failed_evaluation_names_its_exit_and_what_it_said_and_keeps_no_readin
     let script = format!("echo printed; echo {marker} >&2; exit 3");
     let failing = Evaluation { image: IMAGE, files: BTreeMap::new(), folder: "/".to_owned(), command: ["sh", "-c", &script].map(str::to_owned).to_vec() };
     let platform = docker.daemon().await?.platform;
-    let failed = Evaluator::new(home.path().to_owned(), namespace.clone(), AuthConfig::default()).run(&docker, &platform, failing).await;
+    let failed = Evaluator::new(Cache::new(home.path().join("readings"), home.path().to_owned()), namespace.clone(), AuthConfig::default()).run(&docker, &platform, failing).await;
     assert_matches!(
         &failed,
         Err(BuildError::Docker(DockerError::Exited { command, status: 3, stderr, .. })) if command == &format!("sh -c '{script}'") && stderr == &format!("{marker}\n"),
         "exit 3 reports the evaluation command and standard error"
     );
     assert_matches!(evaluator_container(&docker, &namespace).await?, None, "Docker keeps no container for the failed evaluation");
-    assert_matches!(fs_err::read_dir(home.path())?.next(), None, "a failed evaluation keeps no cached output");
+    assert_matches!(fs_err::exists(home.path().join("readings"))?, false, "a failed evaluation keeps no cached output");
     Ok(())
 }
 
@@ -252,7 +253,7 @@ async fn dropping_an_evaluation_releases_its_running_container_without_a_cache_r
     let (docker, home) = (local_docker().await?, TempDir::new()?);
     let platform = docker.daemon().await?.platform;
     let namespace = evaluations(&docker)?;
-    let evaluator = Evaluator::new(home.path().to_owned(), namespace.clone(), AuthConfig::default());
+    let evaluator = Evaluator::new(Cache::new(home.path().join("readings"), home.path().to_owned()), namespace.clone(), AuthConfig::default());
     let evaluation = Evaluation { image: IMAGE, files: BTreeMap::new(), folder: "/".to_owned(), command: ["sleep", "infinity"].map(str::to_owned).to_vec() };
     let mut pending = Box::pin(evaluator.run(&docker, &platform, evaluation));
     let running = async {
@@ -270,7 +271,7 @@ async fn dropping_an_evaluation_releases_its_running_container_without_a_cache_r
     };
     drop(pending);
     removed(&docker, vec![id]).await?;
-    assert_matches!(fs_err::read_dir(home.path())?.next(), None, "an evaluation cancelled after execution starts keeps no cache entry");
+    assert_matches!(fs_err::exists(home.path().join("readings"))?, false, "an evaluation cancelled after execution starts keeps no cache entry");
     Ok(())
 }
 

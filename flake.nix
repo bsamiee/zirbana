@@ -66,10 +66,7 @@
                 pkgs.local.ty
                 pkgs.shellcheck
               ]
-              ++ lib.optionals isLinux [
-                pkgs.gitMinimal
-                pkgs.local.docker
-              ];
+              ++ lib.optional isLinux pkgs.gitMinimal;
               variables = {
                 DOPPLER_CONFIG = "dev";
                 DOPPLER_PROJECT = "zirbana";
@@ -88,6 +85,7 @@
           # --- [SANDBOX]
 
           devSandbox = {
+            docker = true;
             drivers = isLinux;
             programs = [
               "oxlint"
@@ -111,7 +109,7 @@
                 script = "flakenv exec --";
                 github_token = true;
                 env = {
-                  IMAGE_ROOTS = "$HOME/.local/share/pnpm /usr/local/cargo $PWD/.venv";
+                  IMAGE_ROOTS = "$HOME/.local/share/pnpm /usr/local/cargo $PWD/.venv $PWD/.cache/.build/cargo";
                   OTEL_EXPORTER_OTLP_TIMEOUT = "2000";
                   OTEL_RESOURCE_ATTRIBUTES = "host.name=boat,boat.sandbox.name=$BOATPARTY_MEMBER";
                   UV_LINK_MODE = "copy";
@@ -171,37 +169,16 @@
                   check = "test -x .venv/bin/python && test -e node_modules/zirbana/package.json && test -e node_modules/typescript/package.json";
                   run = "flakenv exec -- dev-setup";
                 }
-                {
-                  name = "docker";
-                  check = ''test "$(docker version --format '{{.Server.Version}}' 2>/dev/null)" = ${pkgs.local.docker.version}'';
-                  run = ''
-                    set -eu
-                    engine="$(flakenv exec -- sh -c 'readlink -f "$(command -v dockerd)"')"
-                    printf '%s\n' '${
-                      builtins.toJSON {
-                        default-address-pools = [
-                          {
-                            base = "172.16.0.0/12";
-                            size = 24;
-                          }
-                        ];
-                        log-driver = "local";
-                        userland-proxy = false;
-                      }
-                    }' | sudo install -D -m 644 /dev/stdin /etc/docker/daemon.json
-                    printf '[Service]\nExecStart=\nExecStart=%s -H fd:// --containerd=/run/containerd/containerd.sock\n' "$engine" |
-                        sudo install -D -m 644 /dev/stdin /etc/systemd/system/docker.service.d/engine.conf
-                    sudo systemctl daemon-reload
-                    sudo systemctl reset-failed docker.service docker.socket
-                    sudo systemctl restart docker.socket docker.service
-                  '';
-                }
               ];
               base = {
                 max_age_hours = 24;
                 warm = ''
                   set -eu
                   flakenv exec -- cargo fetch --locked
+                  flakenv exec -- cargo test --workspace --no-run
+                  flakenv exec -- cargo test -p zirbana-cli --test host --no-run
+                  flakenv exec -- cargo clippy --workspace --all-targets --all-features
+                  rm -rf .cache/.build/cargo/debug/incremental
                   mkdir -p "$HOME/.local/images"
                   pack() {
                       image="$HOME/.local/images/$(systemd-escape -p "$1")"

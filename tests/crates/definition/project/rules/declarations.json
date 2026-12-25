@@ -1,0 +1,32 @@
+{
+    "schema": "<version>",
+    "backend": "studio",
+    "apps": [
+        { "related": { "id": "app:docs", "source": { "files": { "folder": "./public" } } } },
+        { "refused": { "id": "app:docs", "source": { "files": { "folder": "./manual" } } } }
+    ],
+    "local": {
+        "containers": [{ "related": { "id": "container:search", "image": "busybox:1.37.0" } }, { "refused": { "id": "container:search", "image": "busybox:1.36.0" } }],
+        "daemons": [{ "id": "daemon:net", "command": ["net"] }]
+    },
+    "state": { "related": { "aws.s3": { "bucket": "studio", "credential": "STATE" } } },
+    "delivery": { "github.delivery": { "production": "environment:production", "preview": { "environment": { "refused": "environment:lost" }, "lifetime": "1d" } } },
+    "environments": [
+        {
+            "id": "environment:production",
+            "backup": { "store": { "refused": { "s3Compatible": { "bucket": "studio", "endpoint": "https://s3.eu-west-1.amazonaws.com/", "region": "eu-west-1", "credential": "ARCHIVE" } } } },
+            "machines": [{ "related": { "id": "machine:web", "capacity": { "ssh": { "host": "203.0.113.7" } } } }],
+            "instances": [{ "related": { "id": "instance:main", "service": "postgres" } }, { "refused": { "id": "instance:main", "service": "cache" } }],
+            "containers": [{ "id": "container:search", "image": "busybox:1.37.0" }],
+            "daemons": [{ "id": "daemon:sync", "command": ["sync"], "after": { "refused": ["daemon:net"] } }]
+        },
+        {
+            "related": {
+                "id": "environment:staging",
+                "backup": { "store": { "refused": { "postgresStore": { "url": "postgresql://zirbana@state.internal/studio" } } } },
+                "machines": [{ "refused": { "id": "machine:web", "capacity": { "ssh": { "host": "203.0.113.9" } } } }]
+            }
+        },
+        { "refused": { "id": "environment:staging", "backup": { "store": { "s3Compatible": { "bucket": "studio", "endpoint": "https://notamazonaws.com", "region": "eu-west-1" } } } } }
+    ]
+}

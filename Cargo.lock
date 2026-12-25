@@ -9592,6 +9592,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "zirbana",
+ "zirbana-project-tests",
 ]
 
 [[package]]
@@ -9711,6 +9712,7 @@ dependencies = [
  "zirbana-deployment",
  "zirbana-docker",
  "zirbana-docker-tests",
+ "zirbana-filesystem",
  "zirbana-jobs",
  "zirbana-jobs-tests",
  "zirbana-leases",
@@ -9733,6 +9735,24 @@ dependencies = [
  "zirbana-telemetry",
  "zirbana-terminal",
  "zirbana-valkey",
+]
+
+[[package]]
+name = "zirbana-code-hosts"
+version = "0.0.0"
+dependencies = [
+ "base64 0.23.1",
+ "gix",
+ "jiff 1.1.1",
+ "secrecy",
+ "serde",
+ "serde_with",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
+ "url",
+ "zirbana-accounts",
+ "zirbana-terminal",
 ]
 
 [[package]]
@@ -9788,7 +9808,6 @@ dependencies = [
  "itertools 0.16.0",
  "nonempty-collections",
  "rstest",
- "secrecy",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -9798,10 +9817,8 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
- "url",
  "zirbana",
  "zirbana-filesystem",
- "zirbana-placement",
  "zirbana-postgres",
  "zirbana-resources",
 ]
@@ -9842,12 +9859,9 @@ dependencies = [
  "bytesize",
  "clap",
  "derive_more",
- "enum_dispatch",
  "erased-serde",
  "fs-err",
  "futures",
- "gix",
- "gix-hash",
  "heck",
  "hex",
  "hmac-sha256",
@@ -9892,6 +9906,7 @@ dependencies = [
  "zirbana-accounts",
  "zirbana-backup",
  "zirbana-build",
+ "zirbana-code-hosts",
  "zirbana-compute",
  "zirbana-configuration",
  "zirbana-costs",
@@ -10357,6 +10372,7 @@ dependencies = [
  "itertools 0.16.0",
  "microlp",
  "nonempty-collections",
+ "proptest",
  "rstest",
  "rust_decimal",
  "secrecy",
@@ -10414,10 +10430,12 @@ dependencies = [
 name = "zirbana-project-tests"
 version = "0.0.0"
 dependencies = [
+ "fs-err",
  "itertools 0.16.0",
  "jiff 1.1.1",
  "nonempty-collections",
  "oci-spec",
+ "proptest",
  "rstest",
  "serde_json",
  "serde_path_to_error",

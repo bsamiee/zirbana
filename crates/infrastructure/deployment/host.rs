@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::{io, thread};
 
-use futures::future::{LocalBoxFuture, OptionFuture};
+use futures::future::OptionFuture;
 use jiff::{SignedDuration, Timestamp};
 use secrecy::SecretString;
 use tokio::signal::unix::{self, SignalKind, signal};
@@ -18,21 +18,18 @@ use tokio_util::sync::CancellationToken;
 use zirbana::app::process::Signal;
 use zirbana::project::Version;
 use zirbana::quantities::Duration;
-use zirbana_docker::Project;
-use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_placement::resources::Os;
 use zirbana_registry::AuthConfig;
 use zirbana_state::Holder;
 
-use crate::host::paths::{EngineHome, Location};
 use crate::state::Claim;
-use crate::{Cancel, DeploymentError, Operation};
+use crate::{Cancel, DeploymentError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub mod paths;
 
-// --- [CONSTANTS] -----------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
 pub const STARTED: &str = "ZIRBANA_STARTED";
 
@@ -41,7 +38,7 @@ pub const SYSTEM: Os = cfg_select! {
     target_os = "linux" => Os::Linux,
 };
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct Engine {
@@ -84,14 +81,8 @@ pub struct Host {
 impl Host {
     pub(crate) fn registries(&self, stated: Option<&SecretString>) -> AuthConfig { AuthConfig { document: stated.or(self.auth_config.as_ref()).cloned(), ..AuthConfig::user(&self.home) } }
 
-    pub(crate) async fn lock(&self, project: &Project) -> io::Result<Lock> {
-        Lock::acquire_async(EngineHome::User(&self.home).path(Location::CheckoutLock { project: &project.name }), Access::Exclusive).await
-    }
-
     pub(crate) fn claimant(&self, command: impl Display) -> Holder { claimant(command, self.started) }
 }
-
-// --- [SERVICES] ------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct Run {
@@ -119,7 +110,7 @@ impl Run {
     pub fn with_parallel(&self, limit: Option<NonZero<usize>>) -> Self { Self { parallel: limit.unwrap_or(self.parallel), ..self.clone() } }
 
     pub fn with_signals(self) -> Result<Self, DeploymentError> {
-        let signals = [SignalKind::interrupt(), SignalKind::terminate()].try_map(signal).map_err(|source| DeploymentError::Io { operation: Operation::Signal, source })?;
+        let signals = [SignalKind::interrupt(), SignalKind::terminate()].try_map(signal).map_err(|source| DeploymentError::from(source).during("listen for signals"))?;
         Ok(Self { signals: Some(Arc::new(Mutex::new(signals))), ..self })
     }
 
@@ -130,14 +121,10 @@ impl Run {
 
     pub async fn bounded<T, E>(&self, work: impl AsyncFnOnce() -> Result<T, E>) -> Result<T, E>
     where E: From<DeploymentError> {
-        self.raced(Box::pin(async { work().await })).await.unwrap_or_else(|cancel| Err(self.ended(cancel).into()))
-    }
-
-    async fn raced<T>(&self, work: LocalBoxFuture<'_, T>) -> Result<T, Cancel> {
         tokio::select! {
             biased;
-            cancel = self.interrupted() => Err(cancel),
-            done = work => Ok(done),
+            cancel = self.interrupted() => Err(self.ended(cancel).into()),
+            done = Box::pin(work()) => done,
         }
     }
 
@@ -210,4 +197,6 @@ pub(crate) fn claimant(command: impl Display, started: Timestamp) -> Holder {
     }
 }
 
-pub(crate) async fn released<T>(claim: Claim, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> { claim.release_after(result, DeploymentError::cleanup).await }
+pub(crate) async fn released<T>(claim: Claim, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+    DeploymentError::cleaned(result, claim.release().await.map_err(DeploymentError::from))
+}
