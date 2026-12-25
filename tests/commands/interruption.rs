@@ -104,7 +104,7 @@ fn the_claim_of_a_checkout_is_named_and_ended_as_local() -> Result<(), Box<dyn E
 }
 
 #[rstest]
-fn a_command_ends_with_the_exec_that_started_it(#[values(Signal::TERM)] signal: Signal) -> io::Result<()> {
+fn a_command_ends_with_the_exec_that_started_it(#[values(Signal::TERM, Signal::HUP)] signal: Signal) -> io::Result<()> {
     let project = Project::declaring(HOLDING)?;
     let lifeline = Lifeline::new(project.folder.path())?;
     let engine = project.engine(&["exec", "app:site", "--", "sh", "-c", "exec 3>alive; echo holding >&3; exec sleep 600"]).spawn()?;
