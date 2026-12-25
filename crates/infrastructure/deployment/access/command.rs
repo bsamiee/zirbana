@@ -78,7 +78,7 @@ async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString
     let addresses = dependencies.needed(&app.id);
     let instances = &declared.instances;
     let needed = instances.iter().filter(|instance| addresses.contains(&instance.address())).cloned().collect::<Vec<_>>();
-    run.bounded(async || crate::configuration::write(&document.backend, [app], host, run.parallel).await).await?;
+    run.bounded(async || crate::configuration::write(document, [app], host, run.parallel).await).await?;
     let resources = Resources { instances: needed, containers: Vec::new(), daemons: Vec::new() };
     let mut session = Box::pin(LocalEnvironment::new(document, host, recorded, resources, Lifetime::Command, run.parallel).start(run)).await?;
     let started = DeploymentError::all(core::mem::take(&mut session.outcome.failures));

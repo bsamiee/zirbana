@@ -35,6 +35,7 @@ use zirbana_postgres::PostgresError;
 use zirbana_provisioning::execution::{ChangeError, Failure, Fault};
 use zirbana_provisioning::graph::Invalid;
 use zirbana_registry::RegistryError;
+use zirbana_registry::credentials::InvalidHost;
 use zirbana_reverse_proxy::RouteError;
 use zirbana_service_manager::ServiceError;
 use zirbana_service_manager::supervision::Signal;
@@ -417,6 +418,7 @@ foreign! {
     CheckoutError => CheckoutError::class,
     ReconcileError => class::delivery,
     Invalid<Address> => |_| FailureClass::Refused,
+    InvalidHost => |_| FailureClass::Refused,
     LimaError => class::lima,
     MachineError => class::machine,
     ProjectError => |error: &_| match error {

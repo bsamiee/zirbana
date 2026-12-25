@@ -24,7 +24,7 @@ use zirbana_docker::devices::DeviceError;
 use zirbana_docker::statistics::Measurements;
 use zirbana_docker::{Daemon, DockerError, Label, Project};
 use zirbana_machine::commands::Privilege;
-use zirbana_machine::docker::{GROUP, Installation, RELEASE};
+use zirbana_machine::docker::{GROUP, Installation, RELEASE, Registries};
 use zirbana_machine::facts::network::Interface;
 use zirbana_machine::facts::storage::Filesystem;
 use zirbana_machine::facts::{Fact, Host};
@@ -92,6 +92,7 @@ pub struct Docker {
     pub cpus: Option<NonZero<u32>>,
     pub memory_bytes: Option<u64>,
     pub filesystem: Fact<Filesystem>,
+    pub missing_registries: Fact<BTreeSet<String>>,
     #[serde_as(as = "Outcome")]
     pub(crate) containers: Result<BTreeMap<String, Container>, DeploymentError>,
     #[serde_as(as = "Option<Outcome>")]
@@ -227,10 +228,11 @@ impl fmt::Display for Observation {
         if limits.reserved_bytes > 0 {
             write!(out, " with {} held by other projects and programs", ByteSize(limits.reserved_bytes))?;
         }
-        known(out, "Docker", docker, |out, Docker { name, version, filesystem, containers, usage, .. }| {
+        known(out, "Docker", docker, |out, Docker { name, version, filesystem, missing_registries, containers, usage, .. }| {
             write!(out, ", Docker {}", version.as_deref().unwrap_or("version unavailable"))?;
             name.iter().try_for_each(|name| write!(out, " on {name}"))?;
             known(out, "Docker storage", &filesystem.0, |out, filesystem| write!(out, ", {} available storage", ByteSize(filesystem.writable_bytes())))?;
+            known(out, "Docker's registries", &missing_registries.0, |out, missing| missing.iter().try_for_each(|host| write!(out, ", `apply` lets its Docker reach {host} as `registries` states")))?;
             known(out, "containers of this project", containers, |_, _| Ok(()))?;
             usage.iter().try_for_each(|usage| known(out, "memory and ports of other projects and programs", usage, |_, _| Ok(())))
         })?;
@@ -274,7 +276,13 @@ pub(crate) fn current<'inventory>(project: &'inventory Project, containers: &'in
 
 pub(crate) type Engine = (zirbana_docker::Docker, Daemon, zirbana_docker::projects::Observation);
 
-pub(crate) async fn observe(connection: &zirbana_ssh::Client, project: &Project, workloads: &GpuWorkloads<'_>, bound: NonZero<usize>) -> Result<(Observation, Option<Engine>), DeploymentError> {
+pub(crate) async fn observe(
+    connection: &zirbana_ssh::Client,
+    project: &Project,
+    workloads: &GpuWorkloads<'_>,
+    registries: &Registries,
+    bound: NonZero<usize>,
+) -> Result<(Observation, Option<Engine>), DeploymentError> {
     let host = zirbana_machine::Machine::from(connection.clone());
     let engine = zirbana_docker::Docker::connect(zirbana_docker::Host::from(connection))?;
     let answered = async {
@@ -293,7 +301,7 @@ pub(crate) async fn observe(connection: &zirbana_ssh::Client, project: &Project,
                     Ok(Accelerators { assignable: inventory.available(&workloads.requests()), inventory })
                 }));
                 let usage = OptionFuture::from(held.as_ref().ok().map(|held| Usage::observe((&engine, &host), project, (held, memory_bytes), bound)));
-                let (filesystem, accelerators, usage) = tokio::join!(storage, accelerators, usage);
+                let (filesystem, accelerators, missing, usage) = tokio::join!(storage, accelerators, registries.missing(&host), usage);
                 let (containers, held) = match held {
                     Ok(held) => (Ok(current(project, &held.listed).filter_map(|(name, native)| Some((name.into_owned(), Container::read(native)?))).collect()), Some(held)),
                     Err(failures) => (Err(failures.into()), None),
@@ -306,6 +314,7 @@ pub(crate) async fn observe(connection: &zirbana_ssh::Client, project: &Project,
                     cpus: info.ncpu.filter(|_| info.cpu_cfs_quota != Some(false)).and_then(|count| NonZero::new(u32::try_from(count).ok()?)),
                     memory_bytes,
                     filesystem: filesystem.into(),
+                    missing_registries: missing.map(|missing| missing.hosts().cloned().collect()).into(),
                     containers,
                     usage,
                     warnings: info.warnings.clone().unwrap_or_default(),

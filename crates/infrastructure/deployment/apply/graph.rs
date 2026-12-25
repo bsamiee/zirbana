@@ -22,6 +22,7 @@ use zirbana_docker::containers::ports::{PublishedPort, publish};
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Storage;
 use zirbana_docker::projects::replacement::stops_first;
+use zirbana_machine::facts::Fact;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::selection::Role;
@@ -361,6 +362,8 @@ impl<'plan> Planning<'plan> {
             };
             let facts = observed.filter(|seen| seen.provision != Some(Provision::Allocate)).and_then(|seen| seen.host.as_ref()).filter(|facts| !facts.bootstrap);
             let (action, work) = match facts {
+                Some(ssh::Observation { docker: Ok(ssh::Docker { id, missing_registries: Fact(Ok(missing)), .. }), .. }) if !missing.is_empty() =>
+                    (Action::Update, json!({ "engine": id, "registries": missing })),
                 Some(facts) => (Action::Check, json!({ "engine": facts.engine() })),
                 None if self.is_silent(name) => (Action::Check, Value::Null),
                 None => (Action::Create, json!({ "docker": zirbana_machine::docker::RELEASE.to_string() })),

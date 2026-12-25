@@ -2,14 +2,17 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeSet;
 
+use itertools::{Either, Itertools};
 use semver::Version;
 use zirbana::app::process::{Lifecycle, Ready, Supervision};
+use zirbana::app::source::RegistryConnection;
 use zirbana::container::{Container, Lifetime};
+use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
 use zirbana_docker::{Daemon, Docker, DockerError};
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
-use zirbana_machine::docker::{GROUP, Installation, RELEASE, prepare};
+use zirbana_machine::docker::{GROUP, Installation, RELEASE, Registries, prepare};
 use zirbana_placement::services::Instance;
 use zirbana_service_manager::supervision::{Restart, Scope, Start};
 
@@ -69,4 +72,21 @@ pub(crate) async fn engine(connection: zirbana_ssh::Client, within: Duration) ->
             machine.while_locked(&EngineHome::System.path(Location::InstallLock), Privilege::Root, preparing, DeploymentError::from).await
         }
     }
+}
+
+pub(crate) fn registries(document: &Document) -> Registries {
+    let (http, authorities) = document.registries.iter().partition_map(|(host, connection)| match connection {
+        RegistryConnection::Http => Either::Left(host.to_string()),
+        RegistryConnection::Authority(certificate) => Either::Right((host.to_string(), certificate.to_string())),
+    });
+    Registries { http, authorities }
+}
+
+pub(crate) async fn allow_registries(connection: &zirbana_ssh::Client, declared: &Registries) -> Result<(), DeploymentError> {
+    let machine = Machine::from(connection.clone());
+    if declared.missing(&machine).await? == Registries::default() {
+        return Ok(());
+    }
+    let allowing = async { Ok(declared.allow(&machine).await?) };
+    machine.while_locked(&EngineHome::System.path(Location::InstallLock), Privilege::Root, allowing, DeploymentError::from).await
 }

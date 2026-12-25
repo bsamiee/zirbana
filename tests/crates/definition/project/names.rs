@@ -7,7 +7,7 @@ use proptest::sample::select;
 use proptest::{prop_assert_eq, property_test};
 use rstest::rstest;
 use zirbana::app::process::{CronExpression, Http, RoutePath};
-use zirbana::app::source::{BinaryName, ImageDigest, ImageRepository};
+use zirbana::app::source::{BinaryName, ImageDigest, ImageRepository, RegistryHost, RootCertificate};
 use zirbana::container::ImageReference;
 use zirbana::daemon::{Program, WorkingDirectory};
 use zirbana::errors::InvalidValue;
@@ -89,6 +89,16 @@ fn found<T: FromStr<Err = InvalidValue>>(text: &str) -> Option<String> { text.pa
 )]
 #[case::image_reference(kept::<ImageReference>, &["ghcr.io/acme/shop:1.2"], &["", "ghcr.io/Acme/shop:1.2", "localhost:0/shop:1", "ghcr.io/acme/shop:"])]
 #[case::image_repository(kept::<ImageRepository>, &["localhost:5000/shop"], &["ghcr.io", "ghcr.io/acme/shop:1", "Acme/shop", "localhost:0/shop", "localhost:65536/shop"])]
+#[case::registry_host(
+    kept::<RegistryHost>,
+    &["registry.internal:5000", "registry:5000", "10.0.0.7", "localhost"],
+    &["", "registry", "Registry.internal", "http://registry.internal", "registry.internal/shop", "studio:hush@registry.internal", "registry.internal:0", "registry.internal:65536", ".."]
+)]
+#[case::root_certificate(
+    kept::<RootCertificate>,
+    &["-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n", "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nMIIC\n-----END CERTIFICATE-----"],
+    &["", "/etc/ssl/authority.pem", "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----"]
+)]
 #[case::probe(kept::<Http>, &["/", ":9100/ready?full=0"], &["health", "9100/a", ":+9100/a", "/a\u{a0}b", "/a#b"])]
 #[case::route(kept::<RoutePath>, &["/", "/api/v%201"], &["", "api", "*", "/api?page=1", "/api#top", "/a pi", "/api\u{a0}"])]
 #[case::email(kept::<Email>, &["ops@example.com"], &["", "ops", "Ops <ops@example.com>", "ops@"])]

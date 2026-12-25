@@ -1,12 +1,12 @@
 use core::fmt;
 use std::borrow::Cow;
-use std::path::PathBuf;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use zirbana::project::Document;
+use zirbana_configuration::Written;
 
 use super::{Reply, declared, defined};
 use crate::DeploymentError;
@@ -49,12 +49,14 @@ struct Evaluated<'text> {
 }
 
 #[derive(Debug, Serialize)]
-struct GeneratedFiles {
-    files: Vec<PathBuf>,
-}
+#[serde(transparent)]
+struct GeneratedFiles(Written);
 
 impl fmt::Display for GeneratedFiles {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.files.iter().try_for_each(|path| writeln!(out, "{}", path.display())) }
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.files.iter().try_for_each(|path| writeln!(out, "{}", path.display()))?;
+        self.0.removed.iter().try_for_each(|path| writeln!(out, "removed {}", path.display()))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -80,8 +82,8 @@ pub(super) async fn config(Config { schema }: Config, lifetime: &Run, host: &Hos
 
 pub(super) async fn generate(_: Generate, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     declared(lifetime, host, None, async |run, document| {
-        let files = run.bounded(async || crate::configuration::write(&document.backend, &document.apps, host, run.parallel).await).await?;
-        reply.send(&GeneratedFiles { files })
+        let written = run.bounded(async || crate::configuration::write(document, &document.apps, host, run.parallel).await).await?;
+        reply.send(&GeneratedFiles(written))
     })
     .await
 }

@@ -12,23 +12,25 @@ use itertools::{Either, Itertools};
 use nonempty_collections::{NEVec, NonEmptyIterator, nev};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
+use secrecy::SecretString;
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::sync::{OnceCell, Semaphore};
 use zirbana::app::App;
-use zirbana::app::source::{Base, Crate, Files, Package, Source};
+use zirbana::app::source::{Base, Crate, Files, NodePackage, Package, Source};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, Segment};
 use zirbana_build::ecosystems::evaluation::{Evaluation, Evaluator};
-use zirbana_build::{Application, Artifact, Build, Builder, Capture, Content, Destination, Ecosystem, EcosystemError, WorkingTree};
-use zirbana_configuration::{GeneratedFile, ProjectError, SourceTree};
+use zirbana_build::{Application, Artifact, Build, Builder, Capture, Content, Destination, Ecosystem, EcosystemError, VariableName, WorkingTree};
+use zirbana_configuration::{GeneratedFile, ProjectError};
 use zirbana_docker::images::Image;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_filesystem::Cache;
 use zirbana_registry::{Client, PinnedImage, platforms};
 
 use crate::DeploymentError;
+use crate::accounts::Secrets;
 use crate::containers::resolve_images;
 use crate::development::guest;
 use crate::errors::both;
@@ -54,12 +56,12 @@ impl Sources {
 
     pub(crate) async fn open(host: &Host, declared: &[App], apps: &[&App], bound: NonZero<usize>) -> Result<Self, DeploymentError> {
         let readings = EngineHome::User(&host.home).path(Location::Directory(Directory::Readings));
-        let evaluator = Evaluator { cache: Cache::new(readings, host.root.clone()), namespace: NAMESPACE };
+        let evaluator = Evaluator { cache: Cache::new(readings, host.root.clone()), namespace: NAMESPACE, .. };
         let working = WorkingTree::read(&host.root).await?;
         let view = working.checkout(apps.iter().filter_map(|app| app.source.base()).map(ecosystem).collect()).await?;
         let [view_root, canonical_root] = &[fs_err::tokio::canonicalize(view.path()).await?, fs_err::tokio::canonicalize(&host.root).await?];
         let packages = apps.iter().filter_map(|app| match app.source.base() {
-            Some(Base::Node(package)) => Some(&*package.path),
+            Some(Base::Node(node)) => Some(&*node.package.path),
             _ => None,
         });
         let linking = packages.flat_map(Path::ancestors).unique().map(async |directory| {
@@ -98,9 +100,9 @@ impl Sources {
         OptionFuture::from(rendering).await.transpose()
     }
 
-    pub(crate) async fn write(&self, app: &App) -> Result<Vec<PathBuf>, DeploymentError> {
-        let files = self.generated(app).await?.map(|(path, text)| (app.id.name(), Path::new(path), text.clone()));
-        Ok(SourceTree { root: &self.host.root, .. }.write(files).await?)
+    pub(crate) async fn write(&self, declared: &[App], app: &App) -> Result<Vec<PathBuf>, DeploymentError> {
+        let files = self.generated(app).await?.map(|(path, text)| (app, PathBuf::from(path), text.clone()));
+        Ok(crate::configuration::place(&self.host, declared, files).await?.files)
     }
 
     pub(crate) async fn capture(&self, backend: &Name, app: &App, platforms: NEVec<Platform>, engine: Option<(&Docker, &Platform)>) -> Result<Capture, DeploymentError> {
@@ -294,7 +296,7 @@ impl Builds<'_> {
         failed
     }
 
-    pub(crate) async fn image(&self, app: &App, engines: &NEVec<Engine<'_>>) -> Result<PinnedImage, DeploymentError> {
+    pub(crate) async fn image(&self, app: &App, engines: &NEVec<Engine<'_>>, held: &BTreeMap<String, SecretString>) -> Result<PinnedImage, DeploymentError> {
         if let Some(image) = self.restored.get(app.id.name()).and_then(|(_, images)| images.get(engines.first().machine.name())) {
             return Ok(image.clone());
         }
@@ -309,9 +311,9 @@ impl Builds<'_> {
         match self.repository {
             Some(repository) => {
                 let builders = join_all(builders.map(|engine| Builder::docker(engine.docker))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-                Ok(Box::pin(capture.build(&Build { registry: &self.registry, repository, destination: Destination::Registry(&builders), .. })).await?)
+                Ok(Box::pin(capture.build(&Build { registry: &self.registry, repository, destination: Destination::Registry(&builders), secrets: supplied(&capture, held), .. })).await?)
             }
-            None => loaded(&capture, &self.registry, (&self.project, app), &engines.nonempty_iter().map(|engine| engine.docker).collect()).await,
+            None => loaded(&capture, &self.registry, (&self.project, app), &engines.nonempty_iter().map(|engine| engine.docker).collect(), held).await,
         }
     }
 }
@@ -332,7 +334,7 @@ fn missing(subject: &impl ToString) -> DockerError { DockerError::Missing { subj
 
 fn ecosystem(base: &Base) -> Ecosystem {
     match base {
-        Base::Node(Package { path, .. }) => Ecosystem::Node { folder: path.to_path_buf() },
+        Base::Node(NodePackage { package: Package { path, .. }, include_workspace_root }) => Ecosystem::Node { folder: path.to_path_buf(), include_workspace_root: *include_workspace_root },
         Base::Python(Package { path, .. }) => Ecosystem::Python { folder: path.to_path_buf() },
         Base::Rust(Crate { package: Package { path, .. }, bin }) => Ecosystem::Rust { folder: path.to_path_buf(), binary: bin.as_ref().map(ToString::to_string) },
         Base::Dotnet(Package { path, .. }) => Ecosystem::Dotnet { project: path.to_path_buf() },
@@ -340,24 +342,31 @@ fn ecosystem(base: &Base) -> Ecosystem {
 }
 
 fn application(backend: &Name, base: &Base) -> Result<Application, EcosystemError> {
-    let Package { build, cache, env, .. } = base.package();
+    let Package { build, cache, env, secrets, .. } = base.package();
     Ok(Application {
         project: backend.to_string(),
         ecosystem: ecosystem(base),
         command: build.clone(),
         cache: cache.iter().map(|folder| folder.to_path_buf()).collect(),
         arguments: env.iter().map(|(variable, value)| Ok((variable.as_ref().parse()?, value.clone()))).collect::<Result<_, EcosystemError>>()?,
+        secrets: secrets.iter().map(|variable| variable.as_ref().parse()).collect::<Result<_, EcosystemError>>()?,
         ..
     })
 }
 
-pub(crate) async fn image((docker, daemon): (&Docker, &Daemon), host: &Host, (project, app): (&Project, &App), capture: Option<Capture>, bound: NonZero<usize>) -> Result<Runnable, DeploymentError> {
+pub(crate) async fn image(
+    (docker, daemon): (&Docker, &Daemon),
+    registry: &Client,
+    (project, app): (&Project, &App),
+    capture: Option<Capture>,
+    bound: NonZero<usize>,
+) -> Result<Runnable, DeploymentError> {
     let platform = &daemon.platform;
     let image = match (&app.source, capture) {
-        (_, Some(capture)) => loaded(&capture, &Client::new(host.registries(None)), (project, app), &nev![docker]).await?,
+        (_, Some(capture)) => loaded(&capture, registry, (project, app), &nev![docker], &Secrets::inherited().names).await?,
         (Source::Image(source), None) => {
             let reference = &source.reference.reference;
-            resolve_images((docker, platform), [reference], host, bound).await?.remove(reference).ok_or_else(|| missing(reference))??
+            resolve_images((docker, platform), [reference], registry, bound).await?.remove(reference).ok_or_else(|| missing(reference))??
         }
         (_, None) => return Err(missing(&app.id).into()),
     };
@@ -383,7 +392,11 @@ pub(crate) async fn discard_unneeded(docker: &Docker, project: &Project, known: 
     Ok(())
 }
 
-async fn loaded(capture: &Capture, registry: &Client, (project, app): (&Project, &App), engines: &NEVec<&Docker>) -> Result<PinnedImage, DeploymentError> {
+async fn loaded(capture: &Capture, registry: &Client, (project, app): (&Project, &App), engines: &NEVec<&Docker>, held: &BTreeMap<String, SecretString>) -> Result<PinnedImage, DeploymentError> {
     let repository = local(project, app.id.name());
-    Ok(Box::pin(capture.build(&Build { registry, repository: &repository, destination: Destination::Engines(engines), .. })).await?)
+    Ok(Box::pin(capture.build(&Build { registry, repository: &repository, destination: Destination::Engines(engines), secrets: supplied(capture, held), .. })).await?)
+}
+
+fn supplied(capture: &Capture, held: &BTreeMap<String, SecretString>) -> BTreeMap<VariableName, SecretString> {
+    capture.definition().secrets.iter().filter_map(|name| Some((name.clone(), held.get::<str>(name.as_ref())?.clone()))).collect()
 }

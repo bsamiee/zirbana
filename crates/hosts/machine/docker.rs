@@ -1,14 +1,20 @@
 use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use backon::{ConstantBuilder, Retryable};
 use itertools::Itertools;
 use semver::Version;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use zirbana_filesystem::Download;
 
 use crate::commands::{Privilege, shell};
 use crate::errors::MachineError;
+use crate::files::{Content, Placement};
 use crate::machine::Machine;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -103,6 +109,80 @@ impl Installation {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Registries {
+    pub http: BTreeSet<String>,
+    pub authorities: BTreeMap<String, String>,
+}
+
+impl Registries {
+    pub fn hosts(&self) -> impl Iterator<Item = &String> { self.http.iter().chain(self.authorities.keys()) }
+
+    pub async fn missing(&self, machine: &Machine) -> Result<Self, MachineError> {
+        const HELD: [&str; 4] = ["docker", "info", "--format", "{{json .RegistryConfig.IndexConfigs}}"];
+        #[derive(Deserialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Registry {
+            secure: bool,
+        }
+        if *self == Self::default() {
+            return Ok(Self::default());
+        }
+        let paths = self.authorities.keys().map(|host| certificate(host)).collect::<Vec<_>>();
+        let (answer, certificates) = tokio::join!(machine.exec(HELD, &[], Privilege::User), machine.read_all(paths.iter().map(PathBuf::as_path), Privilege::Root));
+        let (held, certificates) = (machine.decode::<BTreeMap<String, Registry>>("registries of Docker", &answer?)?, certificates?);
+        let is_encrypted = |host: &&String| held.get(*host).is_none_or(|registry| registry.secure);
+        let is_untrusted = |(host, authority): &(&String, &String)| certificates.get(&certificate(host)).is_none_or(|kept| kept != authority.as_bytes());
+        Ok(Self {
+            http: self.http.iter().filter(is_encrypted).cloned().collect(),
+            authorities: self.authorities.iter().filter(is_untrusted).map(|(host, authority)| (host.clone(), authority.clone())).collect(),
+        })
+    }
+
+    pub async fn allow(&self, machine: &Machine) -> Result<(), MachineError> {
+        const RELOAD: &str = "
+            test ! -d /run/systemd/system || exec systemctl reload docker.service
+            exec rc-service docker reload";
+        const TAKEN_UP: ConstantBuilder = ConstantBuilder::new().with_delay(Duration::from_millis(500)).with_max_times(20);
+        #[derive(Default, Deserialize, Serialize)]
+        struct Settings {
+            #[serde(rename = "insecure-registries", default)]
+            http: BTreeSet<String>,
+            #[serde(flatten)]
+            others: Map<String, Value>,
+        }
+        let file = |path: PathBuf, bytes: Vec<u8>, mode: u32| Placement { path, content: Content::File { bytes, mode } };
+        let Self { http, authorities } = self.missing(machine).await?;
+        if !authorities.is_empty() {
+            machine.place(authorities.into_iter().map(|(host, authority)| file(certificate(&host), authority.into_bytes(), 0o644)).collect(), Privilege::Root).await?;
+        }
+        if http.is_empty() {
+            return Ok(());
+        }
+        let path = Path::new("/etc/docker/daemon.json");
+        let former = machine.read(path, Privilege::Root).await?;
+        let settings = former.as_deref().filter(|text| !text.trim_ascii().is_empty()).map(|text| machine.decode::<Settings>("`/etc/docker/daemon.json`", text)).transpose()?.unwrap_or_default();
+        let settings = Settings { http: &settings.http | &http, ..settings };
+        let settings = serde_json::to_vec_pretty(&settings).map_err(|source| machine.failed("state the registries of Docker", Some(source.into())))?;
+        machine.place(vec![file(path.to_owned(), settings, 0o600)], Privilege::Root).await?;
+        let taking_up = async {
+            machine.exec(shell(RELOAD, [""; 0]), &[], Privilege::Root).await?;
+            let settled = async || match self.missing(machine).await?.http {
+                left if left.is_empty() => Ok(()),
+                left => Err(machine
+                    .failed(format!("reach {} over HTTP, as Docker did not take up its `daemon.json`. Look for `--insecure-registry` among the flags of its service", left.iter().format(", ")), None)),
+            };
+            settled.retry(TAKEN_UP).await
+        };
+        let Err(refused) = taking_up.await else { return Ok(()) };
+        let former = former.map_or_else(|| Placement { path: path.to_owned(), content: Content::Absent }, |bytes| file(path.to_owned(), bytes, 0o600));
+        Err(match machine.place(vec![former], Privilege::Root).await {
+            Ok(()) => refused,
+            Err(kept) => machine.failed(format!("put back `{}`, as {kept}", path.display()), Some(refused.into())),
+        })
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("could not {change} Docker")]
 pub struct PreparationError {
@@ -138,6 +218,8 @@ pub async fn prepare(machine: &mut Machine, changes: &[Change], minimum: &Versio
     }
     Ok(())
 }
+
+fn certificate(host: &str) -> PathBuf { Path::new("/etc/docker/certs.d").join(host).join("ca.crt") }
 
 fn version(stated: &str) -> Result<Version, semver::Error> {
     let parts = stated.trim_start_matches('v').split('.').map(|part| part.strip_prefix('0').filter(|rest| rest.starts_with(|digit: char| digit.is_ascii_digit())).unwrap_or(part));

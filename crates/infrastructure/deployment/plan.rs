@@ -29,7 +29,7 @@ use zirbana_placement::scheduling::Evidence;
 use zirbana_placement::selection::Change;
 use zirbana_placement::services::{Instance, NativeNames, ServicePlacement};
 use zirbana_registry::platforms::linux_architectures;
-use zirbana_registry::{Client, PinnedImage, platforms};
+use zirbana_registry::{PinnedImage, platforms};
 use zirbana_state::records::{Fingerprint, Revision};
 
 use crate::accounts::requirements::Scope;
@@ -303,7 +303,7 @@ impl<'project> Planner<'project> {
 
     async fn survey(&self, candidates: &Intent, stored: Result<Snapshot, DeploymentError>, missing: Vec<Refusal>) -> Result<(Inventory, Artifacts<'project>, Observed), DeploymentError> {
         let (operator, document, users) = (&self.operator, self.operator.document, self.images(candidates));
-        let registry = Client::new(operator.registries());
+        let registry = operator.registry()?;
         let applied = self.restored.and(stored.as_ref().ok()).map(|state| SchemaInputs::applied(&candidates.resources.instances, state));
         let schemas = async {
             match applied {

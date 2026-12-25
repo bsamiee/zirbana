@@ -3,12 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use cargo_lock::Lockfile;
+use cargo_metadata::{DependencyKind, Metadata};
 use itertools::Itertools;
 use url::Url;
 
 use crate::definition::{Steps, copy, exec_form, packaged};
 use crate::ecosystems::evaluation::Evaluation;
-use crate::ecosystems::{Application, BuildInputs, EcosystemError, IMAGES, Workspace, from_repository, in_repository, join, reachable_from};
+use crate::ecosystems::{Application, BuildInputs, EcosystemError, IMAGES, Workspace, decode, from_repository, in_repository, join, reachable_from};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -30,6 +31,7 @@ pub(super) async fn read<E: From<EcosystemError>>(
     run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>,
 ) -> Result<BuildInputs, E> {
     const SCRIPT: &str = r#"export RUSTC_BOOTSTRAP=1
+cargo metadata --offline --no-deps --format-version 1
 printf '%s\n' "$@" | xargs -n 1 -P "$(nproc)" sh -ec 'id=$(cargo pkgid --offline "$1"); echo "$1 $id"' sh"#;
     let images = application.images(|| Ok([&IMAGES.rust, &IMAGES.debian]))?;
     let Workspace { root, folder, held, .. } = workspace;
@@ -40,14 +42,24 @@ printf '%s\n' "$@" | xargs -n 1 -P "$(nproc)" sh -ec 'id=$(cargo pkgid --offline
     let settings = workspace.present(&[MANIFEST, LOCK]).into_iter().chain(workspace.above(root, &CONFIGURATION)).collect::<BTreeSet<_>>();
     let reads = |path: &Path| is_source(path) || path.ends_with(MANIFEST) || settings.iter().any(|file| path == Path::new(file));
     let printed = run(workspace.evaluation(&images.builder, reads, SCRIPT, local.keys().cloned())).await?;
+    let (members, identified) = str::from_utf8(&printed).map_err(EcosystemError::malformed("Cargo's reading of the workspace"))?.split_once('\n').unwrap_or_default();
     let located = |line: &str| {
         let read = line.split_once(" path+").and_then(|(package, id)| Some((Url::parse(id).ok()?.to_file_path().ok()?, *local.get(package)?)));
         let (path, index) = read.ok_or_else(|| EcosystemError::malformed("`cargo pkgid`")(line.to_owned()))?;
         Ok::<_, EcosystemError>((from_repository(&path)?, index))
     };
-    let folders = str::from_utf8(&printed).map_err(EcosystemError::malformed("`cargo pkgid`"))?.lines().map(located).collect::<Result<BTreeMap<_, _>, _>>()?;
+    let folders = identified.lines().map(located).collect::<Result<BTreeMap<_, _>, _>>()?;
     let app = *folders.get(folder).ok_or_else(|| workspace.unlisted())?;
-    let linked = reachable_from([app], |&index| Ok::<_, EcosystemError>(tree.graph().neighbors(index).collect()))?;
+    let Metadata { packages, .. } = decode("`cargo metadata`", members.as_bytes())?;
+    let built = packages.into_iter().filter_map(|member| {
+        let named = member.dependencies.into_iter().filter(|dependency| dependency.kind != DependencyKind::Development).map(|dependency| dependency.name);
+        Some((*local.get(&format!("{}@{}", member.name, member.version))?, named.collect::<BTreeSet<_>>()))
+    });
+    let built = built.collect::<BTreeMap<_, _>>();
+    let linked = reachable_from([app], |user| {
+        let used = tree.graph().neighbors(*user).filter(|&used| built.get(user).is_none_or(|named| named.contains(tree.graph()[used].name.as_str())));
+        Ok::<_, EcosystemError>(used.collect())
+    })?;
     let owner = |path: &str| Path::new(path).ancestors().skip(1).find_map(|at| folders.get(at.to_str()?));
     let placeholders = held.keys().filter(|path| is_source(Path::new(path)) && owner(path).is_some_and(|index| !linked.contains(index))).cloned().collect();
     let sources = folders.iter().filter(|(_, index)| linked.contains(index)).map(|(at, _)| at.clone()).collect();

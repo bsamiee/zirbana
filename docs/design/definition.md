@@ -146,7 +146,7 @@ Run [`state move`](../../cli/README.md#014-state) before you name another store.
 
 ## [06]-[APP_ACCESS]
 
-Resources and settings reach an app as environment variables. `db` under `resources` gives `ZIRBANA_DB_URL`, `ZIRBANA_DB_POOL_URL` and further fields, and a setting `profile` gives `ZIRBANA_PROFILE`. `zirbana generate` writes a typed reader for them into each app. `up`, `exec` and image builds write it anew from the current definition.
+Resources and settings reach an app as environment variables. `db` under `resources` gives `ZIRBANA_DB_URL`, `ZIRBANA_DB_POOL_URL` and further fields, and a setting `profile` gives `ZIRBANA_PROFILE`. `zirbana generate` writes a typed reader for them into each app. `up`, `exec` and image builds write it anew from the current definition. `generate` names every refused SQL statement of the [queries](../SHAPE.md#03-app_access) at once.
 
 | [INDEX] | [SOURCE]              | [FILE]                      | [FOLDER]                                            |
 | :-----: | :-------------------- | :-------------------------- | :-------------------------------------------------- |
@@ -158,6 +158,10 @@ Resources and settings reach an app as environment variables. `db` under `resour
 |  [06]   | Rust                  | `resources/mod.rs`          | Beside the source file of the target                |
 
 Beside the file stands a `.gitignore` that keeps it out of the repository. To check the file in, delete that `.gitignore`, and it stays deleted. Delete it too if you build a wheel of the app with Poetry, which leaves ignored files out.
+
+When you remove an app, move it or run it from an image, the next `generate` deletes its former file with the `.gitignore`, and the folder if nothing else is in it. `up` and `exec` do the same when they write a file. `generate` lists what it deleted. A file whose text you changed and a folder with files of your own stay, and the command warns of them once.
+
+`.zirbana/generated.json` beside the definition lists the files the engine wrote, and git ignores it. Each checkout has its own, and it moves with the folder. Without that record, former files stay until you delete them.
 
 Readers such as `getDb()` check the variables of their own resource. `resources()` checks those of the whole app, so call it at the start of a program that must not run with a part of them.
 

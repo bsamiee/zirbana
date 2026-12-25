@@ -42,10 +42,13 @@ Nothing in this package undoes these changes later.
 
 - `ensure_program` installs a package when its program is missing. It never updates one
 - `docker::prepare` adds Docker's package repository, installs Docker, enables its service and adds the login to its group
+- `Registries::allow` lets Docker reach registries over HTTP or with a certificate of your authority, and keeps its other settings
 - `sysctl::reconcile` sets kernel settings and keeps them in `/etc/sysctl.d/<owner>.conf`
 - Kernel settings you take out leave that file, and keep their value until the host restarts
 
 Show `Installation::changes` before `prepare` runs them. `Install` also updates a Docker that is older than the release you state, which restarts it and stops the containers. `AddToGroup` lets the login act as root on that host through Docker.
+
+`Registries::allow` writes `/etc/docker/certs.d/<host>/ca.crt`, or `insecure-registries` into `/etc/docker/daemon.json`, which Docker reloads without a restart. When Docker does not take them up, the former `daemon.json` returns. Afterwards root alone reads that file, which can hold the password of a proxy. `Registries::missing` shows beforehand what a host lacks.
 
 When a step fails, `PreparationError` names it and earlier steps stay. Observe again and prepare what is left.
 

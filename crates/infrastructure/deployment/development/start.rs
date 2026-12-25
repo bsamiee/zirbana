@@ -266,13 +266,13 @@ impl<'run> Starting<'run> {
                 Source::Base(_) | Source::Files(_) => {
                     let apps = document.apps.iter().collect::<Vec<_>>();
                     let sources = self.sources.get_or_try_init(async || Sources::open(host, &document.apps, &apps, *bound).await).await?;
-                    let written = sources.write(app).await?;
+                    let written = sources.write(&document.apps, app).await?;
                     self.session.lock().files.extend(written);
                     Some(sources.capture(&document.backend, app, nev![daemon.platform.clone()], Some((docker, &daemon.platform))).await?)
                 }
             };
             let source = capture.as_ref().map(|capture| capture.definition().digest());
-            let image = image((docker, daemon), host, (&self.project, app), capture, *bound).await?;
+            let image = image((docker, daemon), &host.registry(document, None)?, (&self.project, app), capture, *bound).await?;
             let source = source.unwrap_or_else(|| image.reference.digest.clone());
             Ok(Acquired { image, source })
         };

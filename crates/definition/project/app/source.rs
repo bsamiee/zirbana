@@ -34,7 +34,7 @@ pub enum Source {
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Tagged {
-    Node(Package),
+    Node(NodePackage),
     Python(Package),
     Dotnet(Package),
     Rust(Crate),
@@ -96,7 +96,7 @@ impl Source {
 #[strum(serialize_all = "lowercase")]
 pub enum Base {
     #[schemars(description = "A package folder of a Node project locked by pnpm, npm, Yarn or Bun. A process without an `entry` runs `npm start`.", transform = builder(&["path"]))]
-    Node(Package),
+    Node(NodePackage),
     #[schemars(description = "A project folder of a uv workspace. Each process states its `entry`.", transform = builder(&["path"]))]
     Python(Package),
     #[schemars(description = "A .NET project file. A process without an `entry` runs the executable named after the file, unless `build` replaces the build.", transform = builder(&["path"]))]
@@ -119,7 +119,7 @@ impl Base {
     #[must_use]
     pub const fn package(&self) -> &Package {
         match self {
-            Self::Node(package) | Self::Python(package) | Self::Dotnet(package) | Self::Rust(Crate { package, .. }) => package,
+            Self::Node(NodePackage { package, .. }) | Self::Python(package) | Self::Dotnet(package) | Self::Rust(Crate { package, .. }) => package,
         }
     }
 
@@ -134,7 +134,7 @@ impl Base {
 
     fn check(&self, root: &Site) -> Vec<Refusal> {
         const ENGINE: [&str; 4] = ["BUILDPLATFORM", "SOURCE_DATE_EPOCH", "TARGETARCH", "TARGETPLATFORM"];
-        let Package { path, cache, env, .. } = self.package();
+        let Package { path, cache, env, secrets, .. } = self.package();
         let plain = |folder: &Folder| folder.components().filter(|&part| part != Component::CurDir).collect::<PathBuf>();
         let source = plain(&self.folder());
 
@@ -143,9 +143,11 @@ impl Base {
         let unbuildable = unbuildable.then(|| root.key("path").refuse(format!("`{path}` is not a project file, such as `api/Api.csproj`")));
         let hiding = root.rows("cache", cache).filter(|(_, kept)| source.starts_with(plain(kept)));
         let hiding = hiding.map(|(at, kept)| at.refuse(format!("a cache at `{kept}` hides the source at `{path}`. Name a folder the build writes")));
-        let owned = env.keys().filter(|name| ENGINE.contains(&name.as_ref()));
-        let owned = owned.map(|name| root.key("env").key(name).refuse(format!("the engine sets `{name}` in every build")));
-        unbuildable.into_iter().chain(hiding).chain(owned).collect()
+        let owned = env.keys().map(|name| (root.key("env").key(name), name)).chain(root.rows("secrets", secrets)).filter(|(_, name)| ENGINE.contains(&name.as_ref()));
+        let owned = owned.map(|(at, name)| at.refuse(format!("the engine sets `{name}` in every build")));
+        let public = root.rows("secrets", secrets).filter(|(_, name)| env.contains_key(*name));
+        let public = public.map(|(at, name)| at.refuse(format!("`env` gives `{name}` a value that every reader of the definition sees. Remove it there")));
+        unbuildable.into_iter().chain(hiding).chain(owned).chain(public).collect()
     }
 }
 
@@ -161,6 +163,17 @@ pub struct Package {
     #[schemars(description = "Build environment. Every environment deploys the same build, so state values that differ between them as app settings.")]
     #[serde(deserialize_with = "variables")]
     pub env: BTreeMap<VariableName, String> = BTreeMap::new(),
+    #[schemars(description = "Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets.")]
+    pub secrets: Vec<VariableName> = Vec::new(),
+}
+
+#[record]
+#[schemars(description = "Build settings for a Node package.")]
+pub struct NodePackage {
+    #[serde(flatten)]
+    pub package: Package,
+    #[schemars(description = "Install the dependencies of a pnpm workspace's root too, for a build that runs tools declared there. npm, Yarn and Bun always install them.")]
+    pub include_workspace_root: bool = false,
 }
 
 #[record]
@@ -195,7 +208,7 @@ macro_rules! located {
     )+};
 }
 
-located!(Package(path), Crate(package), Files(folder));
+located!(Package(path), NodePackage(package), Crate(package), Files(folder));
 
 // --- [IMAGES]
 
@@ -235,6 +248,24 @@ impl FromStr for ImageRepository {
         let named = referenced(text).ok().filter(|_| is_bare).map(|(reference, _)| Self(reference));
         named.ok_or_else(|| InvalidValue::withheld("an image repository, such as `ghcr.io/acme/shop`: a registry and a lowercase path, with no tag, digest or credential"))
     }
+}
+
+text! {
+    RegistryHost(withheld "a registry host as an image names it, such as `registry.internal:5000`: in lowercase, with a dot or a port, and with no scheme, path or credential")
+        where |host: &str| host == host.to_ascii_lowercase() && referenced(&format!("{host}/image")).is_ok_and(|(reference, _)| reference.registry() == host);
+    RootCertificate(
+        withheld "the content of a PEM file with certificates, which starts with `-----BEGIN CERTIFICATE-----`",
+        r"(?:\s*-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----)+\s*"
+    );
+}
+
+#[record]
+#[schemars(description = "How the engine and the Docker of each machine connect to an image registry.")]
+pub enum RegistryConnection {
+    #[schemars(description = "Unencrypted HTTP, which also sends the registry's credential in the clear.")]
+    Http,
+    #[schemars(description = "HTTPS with a certificate of the authority in this PEM file, stated by its content.")]
+    Authority(RootCertificate),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

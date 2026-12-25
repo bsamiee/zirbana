@@ -26,7 +26,7 @@ Where the engine looks for them depends on the environment:
 - Doppler then has to hold SSH keys and supplier credentials too. The shell and a cloud login of this computer no longer count
 - Credentials of the state store and `ZIRBANA_ROOT_KEY` can stay in the shell. Doppler wins when both have them
 
-App settings alone take `secret()`. The `env` of a container or daemon is text in the definition, so everyone who reads the repository can read it. Run a program that needs a secret as an app. Apps made with `files` refuse secrets because browsers download their settings, and no build receives one.
+App settings alone take `secret()`. The `env` of a container or daemon is text in the definition, so everyone who reads the repository can read it. Run a program that needs a secret as an app. Apps made with `files` refuse secrets because browsers download their settings. A [build](builds.md#03-build) gets the secrets its source names, and no app setting.
 
 ## [02]-[READERS]
 

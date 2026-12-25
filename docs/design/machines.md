@@ -44,6 +44,8 @@ On every server, also one you own, the engine changes this beside the containers
 |  [03]   | Units in systemd                                          | Daemon, message relay, backup schedule               |
 |  [04]   | `/usr/local/sbin/zirbana`, `/var/lib/zirbana` and a timer | Daemon, message relay, backups, expiring container   |
 |  [05]   | One file in `/etc/sysctl.d` that enables forwarding       | Machine forwards a static route                      |
+|  [06]   | `insecure-registries` in `/etc/docker/daemon.json`        | Registry stated as `http`                            |
+|  [07]   | `/etc/docker/certs.d/<host>/ca.crt`                       | Registry stated with an `authority`                  |
 
 Docker has to reach `quay.io` for the helper of HTTP and TCP checks and of draining, beside the registries of your images.
 

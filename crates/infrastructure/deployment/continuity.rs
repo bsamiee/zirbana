@@ -28,7 +28,7 @@ use zirbana_postgres::docker::rehearse;
 use zirbana_provisioning::execution::Outputs;
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::{Record, Request};
-use zirbana_registry::{AuthConfig, Client};
+use zirbana_registry::Client;
 
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
@@ -350,7 +350,7 @@ pub async fn verify(run: &Run, document: &Document, environment: &Name, host: &H
         let source = found.read_description::<Snapshot>()?;
         let file = NamedTempFile::new()?;
         storage.open(&found, file.reopen()?).await?;
-        let restored = restore(&docker, &source, &file, operator.registries()).await?;
+        let restored = restore(&docker, &source, &file, &operator.registry()?).await?;
         Ok(Recovery { database: database.clone(), source, archive: Some(found.id), machine: machine.cloned(), restored })
     })
     .await
@@ -368,7 +368,7 @@ pub async fn recover(run: &Run, document: &Document, target: &Target, host: &Hos
         let machine = operator.machine_of(&database.instance, &state)?;
         let docker = operator.docker(machine, &state).await?;
         let (source, file) = capture(ServiceTarget { docker: &docker, project: &operator.project, stored: state.services.stored(&database.instance)?, bound: run.parallel }, &database.name).await?;
-        let restored = restore(&docker, &source, &file, operator.registries()).await?;
+        let restored = restore(&docker, &source, &file, &operator.registry()?).await?;
         Ok(Recovery { database, source, archive: None, machine: machine.cloned(), restored })
     })
     .await
@@ -396,11 +396,11 @@ async fn capture(target: ServiceTarget<'_>, database: &str) -> Result<(Snapshot,
     Ok((snapshot, file))
 }
 
-async fn restore(docker: &Docker, snapshot: &Snapshot, file: &NamedTempFile, credentials: AuthConfig) -> Result<VerifiedRestore, DeploymentError> {
+async fn restore(docker: &Docker, snapshot: &Snapshot, file: &NamedTempFile, registry: &Client) -> Result<VerifiedRestore, DeploymentError> {
     let (reference, platform) = (portable(snapshot)?, docker.daemon().await?.platform);
     let image = match docker.image(&snapshot.image, Some(&platform)).await? {
         Some(found) => found,
-        None => docker.acquire(&Client::new(credentials).resolve(&reference).await?.0, Some(&platform)).await?,
+        None => docker.acquire(&registry.resolve(&reference).await?.0, Some(&platform)).await?,
     };
     Ok(Box::pin(rehearse(docker, &NAMESPACE, image.id.as_ref(), snapshot, tokio::fs::File::from_std(file.reopen()?))).await?)
 }
