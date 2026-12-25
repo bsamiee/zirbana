@@ -93,6 +93,7 @@ After you remove a route, the next `apply` takes its hostname from the proxy. Th
 
 ## [07]-[NOT_BUILT]
 
+- Plans refuse a tunnel hostname that Cloudflare's certificate does not cover. The free one covers one label below the zone, and deeper names fail in the browser
 - Certificates the engine orders are proven over DNS. That works for wildcards, for private routes and before a hostname leads to the ingress
 - Zones that change their supplier keep their records at both until the TTL of the old delegation has passed, as resolvers still ask there
 - Request limits and web filters state per route whether requests pass or stop when the counter or filter fails. Neither is right for every route

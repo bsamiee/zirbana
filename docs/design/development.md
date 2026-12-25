@@ -114,6 +114,7 @@ One background process for each user and engine version removes ended sessions a
 
 ## [07]-[NOT_BUILT]
 
+- Settings of the Mac's virtual machine for all backends together. The backend that ran last decides `cpus` and `memory`, and its restart stops the containers of the others
 - Copy of data into a new checkout: create new passwords and ports, and leave out unsent messages, which both checkouts would deliver
 - Mail, SMS and payments: deliver to a local capture unless the definition names a supplier here, so that no test reaches a customer
 - Fixtures of other services: share one server and isolate each test in it, by bucket and key or by prefix and login
