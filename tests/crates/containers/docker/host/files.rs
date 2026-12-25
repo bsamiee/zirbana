@@ -1,6 +1,7 @@
 use core::assert_matches;
 
 use rstest::rstest;
+use serde_json::{Value, json};
 use tokio::io::sink;
 use zirbana_docker::containers::exec::{Limits, Output};
 use zirbana_docker::containers::files::Upload;
@@ -8,7 +9,7 @@ use zirbana_docker::containers::helpers::IMAGES;
 use zirbana_docker::{ContainerSpec, DockerError};
 use zirbana_registry::PinnedImage;
 
-use crate::{Outcome, PORT, echoing, engine, printing, project, refusal, shell, shown};
+use crate::{Outcome, PORT, echoing, engine, printing, project, refusal, shell, shown, stated};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -17,15 +18,19 @@ const WITHOUT_PROGRAMS: &str = "ghcr.io/static-web-server/static-web-server:2.44
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::with_programs(IMAGES.curl.clone(), "/tmp")]
-#[case::without_programs(PinnedImage::parse(WITHOUT_PROGRAMS)?, "/public")]
+#[case::with_programs(IMAGES.curl.clone(), "/tmp", json!([]))]
+#[case::without_programs(PinnedImage::parse(WITHOUT_PROGRAMS)?, "/public", json!([]))]
+#[case::without_capabilities(IMAGES.curl.clone(), "/tmp", json!(["ALL"]))]
 #[tokio::test]
-async fn a_file_is_replaced_whole_and_keeps_the_mode_it_had(#[case] image: PinnedImage, #[case] folder: &str) -> Outcome<()> {
+async fn a_file_is_replaced_whole_and_keeps_the_mode_it_had(#[case] image: PinnedImage, #[case] folder: &str, #[case] dropped: Value, #[values(true, false)] runs: bool) -> Outcome<()> {
     let (engine, project) = (engine()?, project("files")?);
-    let mut spec = echoing(&project, "web");
+    let mut spec = stated(echoing(&project, "web"), &json!({ "HostConfig": { "CapDrop": dropped } }))?;
     spec.body.entrypoint = spec.body.entrypoint.filter(|_| image == spec.image);
     spec.image = image;
     let id = engine.converge(&spec).await.map_err(shown)?;
+    if !runs {
+        engine.stop(&id).await?;
+    }
     let (path, mut lengths) = (format!("{folder}/settings.toml"), Vec::new());
     for (mode, content) in [(0o640, b"first".as_slice()), (0o600, b"second \0 generation")] {
         engine.replace_file(&project.namespace, &id, Upload { path: path.clone(), mode, bytes: content.to_vec().into(), .. }).await?;
@@ -33,10 +38,10 @@ async fn a_file_is_replaced_whole_and_keeps_the_mode_it_had(#[case] image: Pinne
     }
     assert_eq!(lengths.first(), lengths.last(), "a replaced file leaves another one in {folder}");
     let mode = engine.file_status(&id, &path).await?.map(|held| held.file_mode & 0o777);
-    assert_eq!((mode, engine.read_file(&id, &path, 64).await?.as_deref()), (Some(0o640), Some(b"second \0 generation".as_slice())));
-    assert_matches!(engine.read_file(&id, folder, 64).await, Err(DockerError::NotRegularFile { .. }));
-    assert_matches!(engine.read_file(&id, &path, 4).await, Err(DockerError::OutputLimit { limit: 4, .. }));
-    assert_eq!(engine.read_file(&id, &format!("{folder}/absent"), 64).await?, None);
+    assert_eq!((mode, engine.read_file(&id, &path, Limits { .. }).await?.as_deref()), (Some(0o640), Some(b"second \0 generation".as_slice())));
+    assert_matches!(engine.read_file(&id, folder, Limits { .. }).await, Err(DockerError::NotRegularFile { .. }));
+    assert_matches!(engine.read_file(&id, &path, Limits { bytes: 4, .. }).await, Err(DockerError::OutputLimit { limit: 4, .. }));
+    assert_eq!(engine.read_file(&id, &format!("{folder}/absent"), Limits { .. }).await?, None);
     Ok(())
 }
 

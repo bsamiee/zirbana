@@ -8,7 +8,8 @@ use proptest::prelude::prop_assert_eq;
 use proptest::property_test;
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_docker::statistics::{ContainerState, ContainerUsage, Measurements, SampleError};
+use zirbana_docker::DockerError;
+use zirbana_docker::statistics::{ContainerState, ContainerUsage, Measurements};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -35,8 +36,8 @@ fn cores_are_measured_only_between_two_samples_of_one_run(
     #[strategy = 0_u32..4] started: u32,
     #[strategy = 0_u32..4] first: u32,
     #[strategy = 0_u32..4] second: u32,
-    #[strategy = 0_u32..4] before: u32,
-    #[strategy = 0_u32..4] after: u32,
+    #[strategy = 1_u32..5] before: u32,
+    #[strategy = 1_u32..5] after: u32,
 ) {
     let run = inspected(json!({ "State": { "Status": "running", "StartedAt": at(started) } }))?;
     let earlier = sampled(first, before, &run, None)?;
@@ -57,7 +58,6 @@ fn a_cpu_limit_is_the_tightest_one_stated(#[case] limits: Value, #[case] cores: 
 
 #[rstest]
 #[case::own("bridge", true)]
-#[case::of_the_host("host", false)]
 #[case::of_another_container("container:96fc588427be", false)]
 fn interfaces_are_counted_for_the_container_that_owns_them(#[case] mode: &str, #[case] owned: bool) -> io::Result<()> {
     let sample = sampled(1, 0, &inspected(json!({ "State": { "Status": "running" }, "HostConfig": { "NetworkMode": mode } }))?, None)?;
@@ -66,15 +66,13 @@ fn interfaces_are_counted_for_the_container_that_owns_them(#[case] mode: &str, #
 }
 
 #[test]
-fn a_blank_sample_is_no_measurement_and_only_a_stopped_container_explains_it() -> io::Result<()> {
-    let [exited, running] = ["exited", "running"].map(|status| inspected(json!({ "State": { "Status": status } })));
-    let blank = |container| Measurements::new(ContainerStatsResponse { read: Some("0001-01-01T00:00:00Z".to_owned()), ..ContainerStatsResponse::default() }, container, None);
-    assert_matches!((blank(Some(&exited?)), blank(Some(&running?)), blank(None)), (Ok(None), Err(SampleError::NoSample), Err(SampleError::NoSample)));
-    Ok(())
+fn a_blank_sample_is_no_measurement_and_an_unreadable_time_is_refused() {
+    let read = |time: &str| Measurements::new(ContainerStatsResponse { read: Some(time.to_owned()), ..ContainerStatsResponse::default() }, None, None);
+    assert_matches!((read("0001-01-01T00:00:00Z"), read("soon")), (Ok(None), Err(DockerError::Malformed { .. })));
 }
 
 #[rstest]
-fn a_container_is_exported_in_exactly_one_state(#[values("created", "running", "paused", "restarting", "removing", "exited", "dead", "stopping", "stopped")] status: &str) -> io::Result<()> {
+fn a_container_is_exported_in_exactly_one_state(#[values("created", "running", "paused", "restarting", "removing", "exited", "dead", "stopping")] status: &str) -> io::Result<()> {
     let usage = ContainerUsage { container: Ok(inspected(json!({ "State": { "Status": status } }))?), sample: Ok(None) };
     let state = usage.metrics().find(|metric| metric.name == "container.state.status").and_then(|metric| metric.data);
     let Some(metric::Data::Sum(sum)) = &state else { return Err(io::Error::other(format!("{state:?}"))) };

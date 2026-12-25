@@ -7,7 +7,7 @@ use serde_json::json;
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 use zirbana_docker::containers::name_of;
-use zirbana_docker::expiry::{Deadline, Lifetime};
+use zirbana_docker::expiry::{Deadline, Lifetime, ended_lifetime};
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Owner, Project};
 
 use crate::{BOUND, Outcome, PORT, echoed, echoing, engine, port, project, refusal, remove_expired, shell, shown, stated};
@@ -18,7 +18,7 @@ const HOUR: SignedDuration = SignedDuration::from_hours(1);
 
 fn expiring(project: &Project, name: &str, renews: bool, deadline: Timestamp) -> Outcome<ContainerSpec> {
     let mut spec = echoing(project, name);
-    spec.body.labels = Some(Lifetime::new(HOUR, renews)?.labels(project, name, deadline));
+    spec.body.labels = Some(Lifetime::new(HOUR, renews)?.labels(&project.namespace, deadline));
     Ok(spec)
 }
 
@@ -54,8 +54,8 @@ async fn a_sweep_removes_what_is_past_its_deadline_and_reports_the_record_it_can
     assert_matches!(refusal(remove_expired(&engine, &project, home.path(), now).await)?, DockerError::Decode { .. });
     assert_eq!(names(&engine, &project).await?, ["ahead", "extended", "stable", "theirs", "unread"].map(str::to_owned).into());
     assert_eq!((fs_err::exists(&gone)?, fs_err::exists(&away)?), (false, true), "the record of a container that is gone, and one of a container elsewhere");
-    let left = Deadline::read(&Lifetime::new(HOUR, false)?.record(&project, "ended", home.path())).await?;
-    assert_eq!(left.map(|held| held.at), Some(before), "the next container of this lifetime reads when it ended");
+    let ended = fs_err::read(ended_lifetime(&project, "ended", home.path()))?;
+    assert_eq!((Lifetime::new(HOUR, false)?.has_ended(&ended), Lifetime::new(HOUR, true)?.has_ended(&ended)), (true, false), "one of this lifetime stays ended, and one of another starts");
     Ok(())
 }
 

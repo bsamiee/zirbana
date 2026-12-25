@@ -15,6 +15,7 @@ use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::health::Probe;
 use zirbana_docker::containers::{id_of, is_running, name_of};
 use zirbana_docker::projects::Observation;
@@ -75,7 +76,11 @@ impl Trial {
 
     async fn held(&self) -> Outcome<Held> {
         let service = |held: &ContainerInspectResponse| self.names.iter().copied().find(|name| name_of(held) == Some(self.project.container_name(name).as_str()));
-        Ok(self.containers().await?.iter().map(|held| (service(held), revision(held).to_owned(), is_running(held))).sorted().collect())
+        let answers = |held: &ContainerInspectResponse| {
+            let joined = held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref()?.get(&self.project.network().name));
+            is_running(held) && joined.and_then(|endpoint| endpoint.aliases.as_deref()).unwrap_or_default().iter().any(|alias| self.names.contains(&alias.as_str()))
+        };
+        Ok(self.containers().await?.iter().map(|held| (service(held), revision(held).to_owned(), answers(held))).sorted().collect())
     }
 
     fn serving(&self, revision: &str, aside: &[(&str, bool)]) -> Held {
@@ -90,6 +95,9 @@ impl Trial {
         }
         let (docker, _wire) = cut(self.home.path(), line)?;
         drop(line.until_killed(self.converge(&docker, "second")).await);
+        if line.lives() {
+            docker.finished().await;
+        }
         self.held().await
     }
 
@@ -99,7 +107,7 @@ impl Trial {
         let (refusing, _wire) = cut(self.home.path(), &Arc::new(Line::new(Fault::Unsent, 0)))?;
         self.converge(&refusing, "second").await.map_err(|failure| format!("a run that has nothing to do writes: {failure}"))?;
         if self.names == IN_TURN {
-            assert_eq!(self.engine.read_file(&self.project.container_name("store"), STORED, 64).await?.as_deref(), Some(ORDERS), "the volume after {line}");
+            assert_eq!(self.engine.read_file(&self.project.container_name("store"), STORED, Limits { .. }).await?.as_deref(), Some(ORDERS), "the volume after {line}");
         }
         Ok(())
     }
@@ -151,19 +159,22 @@ async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] name
 #[rstest]
 #[case::rolled_back(Handover::RollBack, "first", &[])]
 #[case::completed(Handover::Complete, "second", &[])]
-#[case::archived(Handover::Archive, "second", &[("first", false)])]
+#[case::archived(Handover::Archive, "second", &[("first", true)])]
 #[tokio::test]
 async fn a_kept_predecessor_stays_until_its_handover_ends_as_asked_though_it_is_cut_at_any_write(#[case] handover: Handover, #[case] serving: &str, #[case] aside: &[(&str, bool)]) -> Outcome<()> {
     let trial = async |line: &Arc<Line>| {
         let trial = Trial { retention: Retention::Keep, ..Trial::new(BESIDE)? };
         let ([first, second], web) = (trial.kept().await?, trial.project.container_name("web"));
         trial.recover().await?;
-        assert_eq!(trial.engine.predecessors(&trial.project, &web).await?, [first], "recovery leaves a kept predecessor");
+        assert_eq!(trial.engine.predecessors(&trial.project, &web).await?, core::slice::from_ref(&first), "recovery leaves a kept predecessor");
         let listed = trial.engine.project_containers(&trial.project).await?;
         assert_eq!(listed.into_iter().filter(|held| trial.project.runs_currently(held)).filter_map(|held| held.id).collect::<Vec<_>>(), [second], "a predecessor is not the current version");
         let (docker, _wire) = cut(trial.home.path(), line)?;
         drop(line.until_killed(docker.settle(&trial.project, &web, handover)).await);
         trial.engine.settle(&trial.project, &web, handover).await.map_err(shown)?;
+        if handover == Handover::Archive {
+            trial.engine.launch(&first).await?;
+        }
         assert_eq!(trial.held().await?, trial.serving(serving, aside), "{handover:?} after {line}");
         Ok(())
     };

@@ -41,6 +41,8 @@ mod comparison;
 mod conflicts;
 mod expiry;
 mod files;
+mod health;
+mod health;
 mod helpers;
 mod images;
 mod replacement;
@@ -82,7 +84,7 @@ fn project(purpose: &str) -> Outcome<Project> {
 
 fn cut(folder: &Path, line: &Arc<Line>) -> Outcome<(Docker, AbortOnDropHandle<io::Result<()>>)> {
     let socket = folder.join(Uuid::new_v4().simple().to_string());
-    let wire = wire::http(&socket, Path::new(SYSTEM_SOCKET), line, |method| !matches!(*method, Method::GET | Method::HEAD))?;
+    let wire = wire::http(&socket, Path::new(SYSTEM_SOCKET), line, |method, _| !matches!(*method, Method::GET | Method::HEAD))?;
     Ok((Docker::connect(Host::socket(&socket))?, wire))
 }
 
@@ -98,7 +100,7 @@ fn changes(engine: &Docker, project: &Project, actions: &[&str]) -> impl Stream<
 }
 
 async fn remove_expired(engine: &Docker, project: &Project, deadlines: &Path, now: Timestamp) -> Result<(), NEVec<DockerError>> {
-    engine.remove_expired(Sweep { namespace: &project.namespace, home: "ours", deadlines, now, helpers_before: now, bound: BOUND }).await
+    engine.remove_expired(Sweep { namespace: &project.namespace, home: "ours", deadlines, now, bound: BOUND }).await
 }
 
 // --- [CONTAINERS]

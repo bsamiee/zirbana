@@ -6,7 +6,7 @@ use crate::{docker, named};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const CLOUD: &str = "motoserver/moto@sha256:9d6a02f85c40484818cece7a5f54cb27ca4a5eabcfe395c8da1462dcd4997219";
+const CLOUD: &str = "ghcr.io/getmoto/motoserver@sha256:9d6a02f85c40484818cece7a5f54cb27ca4a5eabcfe395c8da1462dcd4997219";
 const REGISTRY: &str = "public.ecr.aws/docker/library/registry:3@sha256:b16f50434f3fc0f545c4b340b166b0d80f229c027859729bff1407396d006586";
 
 // --- [TYPES] ---------------------------------------------------------------------------

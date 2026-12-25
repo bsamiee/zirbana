@@ -10,10 +10,10 @@ use serde_json::json;
 use tempfile::TempDir;
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::containers::helpers::{HelperContainer, IMAGES};
-use zirbana_docker::{ConflictOwner, ContainerSpec, Docker, DockerError, Namespace, NotReady, Project};
+use zirbana_docker::{ConflictOwner, ContainerSpec, Docker, DockerError, Namespace, Project};
 use zirbana_faults::{Fault, Line};
 
-use crate::{ENDING, Outcome, PORT, at_each_write, check, cut, echoing, engine, planned, printing, project, refusal, remove_expired, removed, shell, shown, stated};
+use crate::{ENDING, Outcome, PORT, at_each_write, cut, echoing, engine, planned, printing, project, refusal, remove_expired, removed, shown, stated};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -58,20 +58,6 @@ async fn a_wait_past_its_deadline_has_removed_its_helper_even_one_that_was_still
         assert_matches!(refused, DockerError::NotReady { .. }, "{within:?}");
         assert_eq!(engine.project_containers(&Project::helper(project.namespace.clone())).await?, [], "helpers left after {within:?}");
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_container_is_ready_by_a_check_that_ran_during_the_wait_and_not_by_an_older_verdict() -> Outcome<()> {
-    let (engine, project) = (engine()?, project("helpers")?);
-    let checked = |within| Probe { check: Some(check("test ! -e /tmp/broken")), within };
-    let hourly = json!({ "Healthcheck": { "Interval": 3_600_000_000_000_i64 } });
-    let spec = stated(ContainerSpec { probe: checked(ENDING), ..echoing(&project, "web") }, &hourly)?;
-    let id = engine.converge(&spec).await.map_err(shown)?;
-    engine.wait_ready(&spec, &id).await.map_err(shown)?;
-    engine.output(&id, shell("touch /tmp/broken")).await?;
-    let refused = refusal(engine.wait_ready(&ContainerSpec { probe: checked(Duration::from_secs(3)), ..spec }, &id).await)?;
-    assert_matches!(refused, DockerError::NotReady { reason: NotReady::Failed { status: 1, .. }, .. });
     Ok(())
 }
 

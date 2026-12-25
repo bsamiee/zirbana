@@ -27,7 +27,7 @@ fn client() -> Client { Client::new(AuthConfig::default()) }
 fn named(host: &str, repository: &str, tag: &str) -> Reference { Reference::with_tag(host.to_owned(), repository.to_owned(), tag.to_owned()) }
 
 async fn relayed(server: SocketAddr, line: &Arc<Line>) -> io::Result<(String, AbortOnDropHandle<io::Result<()>>)> {
-    let (relay, wire) = wire::http_over_tcp(server, line, |method| !matches!(*method, Method::GET | Method::HEAD)).await?;
+    let (relay, wire) = wire::http_over_tcp(server, line, |method, _| !matches!(*method, Method::GET | Method::HEAD)).await?;
     Ok((relay.to_string(), wire))
 }
 
