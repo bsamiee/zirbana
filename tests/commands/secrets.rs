@@ -101,7 +101,7 @@ fn declared(peer: SocketAddr, state: &Value) -> Value {
             "instances": [{ "id": "instance:main", "service": "postgres", "serves": ["app:shop"] }],
             "daemons": [{ "id": "daemon:sync", "command": ["/bin/sh", "-c", "exit"], "env": { "TOKEN": format!("{MARK}daemon") } }],
             "backup": { "store": store("archives") },
-            "prometheus": [{ "endpoint": format!("http://{peer}/metrics"), "service": "web" }]
+            "prometheus": [{ "endpoint": format!("http://trial:{MARK}scrape@{peer}/metrics"), "service": "web" }]
         }]
     });
     if let Some(members) = document.as_object_mut().filter(|_| state.as_bool() == Some(true)) {
