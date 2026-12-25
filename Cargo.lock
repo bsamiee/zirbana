@@ -9937,6 +9937,7 @@ dependencies = [
  "zirbana-filesystem",
  "zirbana-postgres",
  "zirbana-resources",
+ "zirbana-terminal",
 ]
 
 [[package]]
