@@ -41,7 +41,7 @@ async fn an_engine_that_does_not_run_is_absent_and_a_call_to_it_names_its_socket
     let [stale, missing] = ["stale.sock", "missing.sock"].map(|name| home.path().join(name));
     drop(UnixListener::bind(&stale)?);
     for socket in [&stale, &missing] {
-        assert_matches!(Host::socket(socket).answer().await, Err(DockerError::Stopped { socket: reported, .. }) if reported == *socket);
+        assert_matches!(Host::socket(socket).answer().await, Err(refused) if refused.is_stopped() && refused.to_string().contains(&socket.display().to_string()));
         assert_matches!(
             Docker::connect(Host::socket(socket))?.container("any").await,
             Err(DockerError::Unreachable(ConnectionError::Socket { socket: reported, .. })) if reported == *socket

@@ -25,10 +25,10 @@ use {
 };
 
 use crate::client::Docker;
-#[cfg(feature = "ssh")]
-use crate::client::Host;
 use crate::errors::{DockerError, all, found};
 use crate::projects::filters;
+#[cfg(feature = "ssh")]
+use crate::{client::Host, errors::ConnectionError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -158,7 +158,7 @@ impl Docker {
             let naming = self.clone().give_names(digest.to_owned(), layout.names().to_vec(), served);
             self.finishing(Box::pin(naming)).await?;
         }
-        self.image(digest, Some(platform)).await?.ok_or_else(|| DockerError::ImageMissing { image: digest.to_owned() })
+        self.image(digest, Some(platform)).await?.ok_or_else(|| DockerError::missing(format!("image {digest}")))
     }
 
     async fn give_names(self, digest: String, names: Vec<String>, served: Option<String>) -> Result<(), DockerError> {
@@ -188,14 +188,12 @@ impl Docker {
     async fn pull_layout(&self, client: &zirbana_ssh::Client, layout: &Layout, platform: &Platform) -> Result<String, DockerError> {
         let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let listener = TcpListener::bind(loopback).await?;
-        let forward = client.forward_remote(loopback, Some(listener.local_addr()?.into())).await?;
+        let forward = client.forward_remote(loopback, Some(listener.local_addr()?.into())).await.map_err(ConnectionError::from)?;
         let served = format!("{}/{}@{}", forward.address(), layout.digest().digest(), layout.digest());
-        let serving = async { layout.serve(listener).await.and(Err(io::ErrorKind::ConnectionAborted.into())).map_err(DockerError::from) };
-        let pulled = tokio::select! {
-            stopped = serving => stopped,
-            pulled = self.pull(&served, Some(platform), None) => pulled,
-        };
-        pulled.map(|()| served)
+        tokio::select! {
+            Err(stopped) = layout.serve(listener) => Err(stopped.into()),
+            pulled = self.pull(&served, Some(platform), None) => pulled.map(|()| served),
+        }
     }
 }
 
