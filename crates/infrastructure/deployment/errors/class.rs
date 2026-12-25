@@ -14,6 +14,7 @@ use zirbana_postgres::PostgresError;
 use zirbana_postgres::errors::Cause;
 use zirbana_postgres::statements::DescribeError;
 use zirbana_registry::RegistryError;
+use zirbana_reverse_proxy::RouteError;
 use zirbana_service_manager::ServiceError;
 use zirbana_ssh::SshError;
 use zirbana_state::StateFailure;
@@ -116,6 +117,15 @@ pub(super) fn service(error: &ServiceError) -> FailureClass {
     }
 }
 
+pub(super) const fn route(error: &RouteError) -> FailureClass {
+    match error {
+        RouteError::Path { .. } | RouteError::Duplicate { .. } | RouteError::Upstream(_) => FailureClass::Refused,
+        RouteError::Encode(_) => FailureClass::Defect,
+        RouteError::Unanswered { .. } => FailureClass::Retry,
+        RouteError::Decode(_) | RouteError::Answer(_) | RouteError::Unloaded { .. } | RouteError::Uncertified { .. } => FailureClass::Unavailable,
+    }
+}
+
 pub(super) fn lima(error: &LimaError) -> FailureClass {
     match error {
         LimaError::Io(source) => source.into(),
@@ -199,11 +209,8 @@ pub(super) fn ssh(error: &SshError) -> FailureClass {
 pub(super) fn registry(error: &RegistryError) -> FailureClass {
     match error {
         RegistryError::Io(source) => source.into(),
-        RegistryError::Shared(shared) => registry(shared),
-        _ if error.is_unauthorized() => FailureClass::Forbidden,
-        _ if error.is_rate_limited() => FailureClass::Retry,
-        _ if error.is_missing() => FailureClass::Refused,
-        _ => FailureClass::Unavailable,
+        RegistryError::Credential(_) => FailureClass::Forbidden,
+        _ => error.status().into(),
     }
 }
 

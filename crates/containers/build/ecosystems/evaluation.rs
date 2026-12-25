@@ -3,14 +3,14 @@ use std::collections::BTreeMap;
 
 use bollard::models::{ContainerCreateBody, HostConfig};
 use oci_spec::image::{Digest, Platform};
-use serde::Serialize;
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::helpers::HelperContainer;
 use zirbana_docker::{Docker, DockerError, Namespace};
 use zirbana_filesystem::Cache;
-use zirbana_registry::{Client, PinnedImage, canonical_digest, sha256};
+use zirbana_registry::{PinnedImage, sha256};
 
+use crate::definition::identity;
 use crate::ecosystems::{EcosystemError, in_repository};
 use crate::errors::BuildError;
 
@@ -18,7 +18,7 @@ use crate::errors::BuildError;
 
 #[derive(Debug)]
 pub struct Evaluation<'held> {
-    pub image: &'held str,
+    pub image: &'held PinnedImage,
     pub files: BTreeMap<&'held str, &'held [u8]>,
     pub folder: String,
     pub command: Vec<String>,
@@ -29,32 +29,26 @@ impl Evaluation<'_> {
     #[must_use]
     pub fn key(&self, platform: &Platform) -> Digest {
         let Self { image, files, folder, command, network } = self;
-        stated(&(image, files.iter().map(|(path, bytes)| (path, sha256(bytes))).collect::<BTreeMap<_, _>>(), folder, command, network, platform))
+        identity(&(&image.reference, files.iter().map(|(path, bytes)| (path, sha256(bytes))).collect::<BTreeMap<_, _>>(), folder, command, network, platform))
     }
-
-    fn purpose(&self, platform: &Platform) -> Digest { stated(&(&self.folder, &self.command, platform)) }
 }
 
 #[derive(Debug)]
 pub struct Evaluator {
-    cache: Cache,
-    namespace: Namespace,
-    registry: Client,
+    pub cache: Cache,
+    pub namespace: Namespace,
 }
 
 impl Evaluator {
-    #[must_use]
-    pub const fn new(cache: Cache, namespace: Namespace, registry: Client) -> Self { Self { cache, namespace, registry } }
-
     pub async fn run(&self, docker: &Docker, platform: &Platform, evaluation: Evaluation<'_>) -> Result<Vec<u8>, BuildError> {
-        self.cache.get_or_insert(evaluation.key(platform).digest(), evaluation.purpose(platform).digest(), async || self.evaluate(docker, platform, evaluation).await).await
+        let (key, purpose) = (evaluation.key(platform), identity(&(&evaluation.folder, &evaluation.command, platform)));
+        self.cache.get_or_insert(key.digest(), purpose.digest(), async || self.evaluate(docker, platform, evaluation).await).await
     }
 
     async fn evaluate(&self, docker: &Docker, platform: &Platform, Evaluation { image, files, folder, command, network }: Evaluation<'_>) -> Result<Vec<u8>, BuildError> {
         let invocation = shlex::try_join(command.iter().map(String::as_str)).map_err(EcosystemError::from)?;
-        let image = self.registry.authorize(PinnedImage::parse(image)?).await?;
         let body = ContainerCreateBody {
-            image: Some(docker.acquire(&image, Some(platform)).await?.id.to_string()),
+            image: Some(docker.acquire(image, Some(platform)).await?.id.to_string()),
             working_dir: Some(folder),
             host_config: Some(HostConfig { network_mode: (!network).then(|| "none".to_owned()), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
@@ -67,8 +61,3 @@ impl Evaluator {
         Ok(evaluated.await?)
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-#[expect(clippy::expect_used, reason = "An evaluation holds text, digests and maps of text, which canonical JSON always writes")]
-fn stated(inputs: &impl Serialize) -> Digest { canonical_digest(inputs).expect("canonical JSON of an evaluation") }
