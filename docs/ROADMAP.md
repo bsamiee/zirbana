@@ -8,13 +8,13 @@ Paths start at `crates/` unless they name a repository root. `deployment/` means
 
 These changes use the [operation and recovery contract](design/releases.md). Work on isolated client libraries and native operations can proceed in parallel.
 
+Pass native identities, addresses and host keys as typed outputs of their producers, in place of reads from the state during a run.
+
 Install a matching engine and create a project. Finish the npm, PyPI, NuGet and crates.io distributions in `sdks/` and `.github/workflows/`. Add `init` in `cli/` with working local and deployment definitions.
 
 Continue deployment after the laptop disconnects. Run a controller and machine agent through `deployment/worker` and `hosts/service-manager`. Persist schedules, event cursors, deadlines and missed occurrences. Select a hosted controller when there is no machine.
 
 Run a task on a schedule. In `definition/project` and `deployment/application`, accept a cron expression beside the release and new-database triggers. Record each occurrence with its output and exit status, and state what happens to a missed one.
-
-Run unrelated operations at the same time. Previews, backups, daemon restarts and `state repair` without a machine each claim a whole environment. In `deployment/delivery`, `deployment/continuity`, `deployment/requests` and `deployment/inspection`, claim what each writes and reads, as `apply` does.
 
 Report deliveries through a destination outage. In `deployment/worker` and `messaging/jobs/postgres`, show each relay's current failure, pending work, conflicting receipts and last durable position per source. A machine restart must resume each route independently. Extend `deployment/requests/daemons` beyond status and restart to show versions, logs, restart history and partial changes across machines.
 
@@ -32,7 +32,7 @@ Change a busy database safely. In `databases/postgres/schema`, add explicit rena
 
 Put a recovered database into service. Expose the recovery and name exchange of `databases/postgres` through `deployment/continuity`, `cli/` and `infrastructure/mcp`. Archive key-value stores through the `databases/valkey` snapshot. Add physical backup and WAL archiving to recover to a selected time, and verify recovery against declared targets. Schedule rehearsals and retention locks in `storage/backup`.
 
-Deploy a merge from a clean runner. Split code-host operations into `infrastructure/code-hosts`. In `deployment/delivery`, pin engine and artifacts, use workload identity, report status and retire previews on GitHub, GitLab and Forgejo.
+Deploy a merge from a clean runner. Add GitLab and Forgejo beside GitHub in `infrastructure/code-hosts`. In `deployment/delivery`, pin engine and artifacts, use workload identity, report status and retire previews on each of them.
 
 Diagnose an outage without an attached client. In `observability/telemetry` and `observability/monitoring`, connect persistent collection, external probes, objectives, dashboards, alert delivery, silencing and status pages. Show missing series and delayed samples.
 

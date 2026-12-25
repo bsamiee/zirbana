@@ -33,7 +33,7 @@ Direct `apply` plans from current inputs. A [saved plan](../crates/infrastructur
 
 [State](../crates/infrastructure/state/) claims addresses and keeps one value per address over any store with conditional writes. Holders of unrelated addresses write at the same time. It does not interpret values, so requests and their receipts belong to its callers. `apply` claims the addresses its graph writes and reads, so runs for unrelated apps proceed at the same time. A run for the whole environment claims all of it. Each request is a value of its own, and each release names the apps it covers. A saved plan compares its basis to the snapshot it was prepared against. The basis cannot establish that a live resource is unchanged, so the evidence of each change is compared as well.
 
-[Provisioning](../crates/infrastructure/provisioning/) runs changes as one dependency graph. It passes typed outputs between them, such as the identity, address and host key of a new machine, and no step reads those back from the state during a run. It bounds the work at each supplier account and host, records each request at its address and resumes it after an interruption. A failure withholds its dependents alone. Machines, disks, networks, zones, tunnels, buckets and managed servers supply their operations through the `Supplier` contract of [accounts](../crates/cloud/accounts/README.md). Each provider states whether a request can be sent again and which mark or name recovers a lost reply.
+[Provisioning](../crates/infrastructure/provisioning/) runs changes as one dependency graph. It passes typed outputs between them, bounds the work at each supplier account and host, records each request at its address and resumes it after an interruption. A failure withholds its dependents alone. Machines, disks, networks, zones, tunnels, buckets and managed servers supply their operations through the `Supplier` contract of [accounts](../crates/cloud/accounts/README.md). Each provider states whether a request can be sent again and which mark or name recovers a lost reply.
 
 Named apply runs on that graph. Every order to a supplier is recorded at the address of its object, and apply, removal, `state adopt` and `state repair` perform it through the same [dispatch](../crates/infrastructure/deployment/suppliers.rs). The release of an app, its tasks and seeds, public host names, previews and backups are records of the same kind. Rollback is a named apply of recorded releases.
 
@@ -47,6 +47,7 @@ Named apply runs on that graph. Every order to a supplier is recorded at the add
 - Recheck the claim before another mutation. A claim cannot cancel a request already accepted by a supplier
 - Keep ownership and partial outcomes through failure. A replacement must distinguish the predecessor from the successor before retiring either
 - Register a checkout for SQL fixtures after publishing app files. Hold its lock during registration and cleanup
+- Take the lease of a session before the lock of its checkout. An ending session holds its lease while it waits for that lock
 
 ## [04]-[LIBRARIES]
 
@@ -57,7 +58,7 @@ Paths below start at [crates](../crates/). Each category groups packages. The pu
 |  [01]   | `definition`     | `project`, `bindings`                      | Model and builders                     |
 |  [02]   | `definition`     | `configuration`, `resources`               | App access and connection types        |
 |  [03]   | `infrastructure` | `deployment`, `placement`, `mcp`           | Resolution, execution and requests     |
-|  [04]   | `infrastructure` | `provisioning`, `state`                    | Change graphs, claims and records      |
+|  [04]   | `infrastructure` | `provisioning`, `state`, `code-hosts`      | Change graphs, records and checkouts   |
 |  [05]   | `cloud`          | `accounts`, `compute`, `costs`             | Clients, offers, machines and charges  |
 |  [06]   | `containers`     | `build`, `registry`, `docker`              | BuildKit, OCI and Docker Engine        |
 |  [07]   | `databases`      | `postgres`, `valkey`, `managed-databases`  | Data services and hosted servers       |

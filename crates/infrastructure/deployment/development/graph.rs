@@ -45,7 +45,7 @@ pub(super) struct Reading {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn here(part: Option<Segment>) -> Address { machine(&literal!(Name, LOCAL), part) }
+pub(super) fn here(part: Option<Segment>) -> Address { machine(&literal!(Name, LOCAL), part) }
 
 fn order(of: &Wanted, on: &Wanted) -> Option<Order> {
     match (of.address.segments(), on.address.segments()) {
@@ -61,7 +61,7 @@ impl LocalEnvironment<'_> {
     // --- [CHANGES]
 
     pub(super) fn graph(&self, state: &Snapshot, is_docker_used: bool, Reading { effects, live, leaving, refusals }: &Reading) -> Result<Graph<Address, Value>, DeploymentError> {
-        let (name, resources, works, record) = (&literal!(Name, LOCAL), &self.resources, self.works()?, &state.contents.record);
+        let (name, resources, works, record) = (&literal!(Name, LOCAL), &self.resources, self.works()?, &state.services);
         let instances = resources.instances.iter().filter(|_| is_docker_used).collect::<Vec<_>>();
         let engine = (!self.scopes().is_empty()).then(|| Wanted::step(here(None), Action::Check));
         let left = leaving.iter().map(|address| Wanted { part_of: Some(here(Some(Segment::Daemons))), ..Wanted::new(address.clone(), Goal::Withdrawn, Value::Null) });
@@ -127,7 +127,7 @@ impl LocalEnvironment<'_> {
         let (contained, unplanned, (databases, unanswered)) = match engine.as_ref().filter(|_| is_docker_used) {
             None => (Vec::new(), Vec::new(), self.databases(state, &inputs.0, None).await),
             Some(((docker, daemon), observed)) => {
-                let (record, disposable) = (state.contents.record.clone(), self.disposable(observed.clone(), state));
+                let (record, disposable) = (state.services.clone(), self.disposable(observed.clone(), state));
                 let (_, _, operations) = self.operations(&services, docker, daemon, disposable, record, &services.reserved_ports()).await?;
                 let read = self.databases(state, &inputs.0, Some((docker, observed, &operations))).await;
                 let owner = |name: &str| operations.units.get(name).map_or_else(|| here(Some(Segment::Services)), part);
@@ -156,7 +156,7 @@ impl LocalEnvironment<'_> {
     async fn databases(&self, state: &Snapshot, inputs: &SchemaInputs, reached: Option<(&Docker, &Observation, &Operations)>) -> (BTreeMap<Address, Live>, Vec<(Address, DeploymentError)>) {
         let Self { resources, project, bound, .. } = self;
         let read = resources.instances.iter().filter(|instance| instance.placed == ServiceEngine::Postgres).map(async |instance| {
-            let (stored, unit) = (state.contents.record.stored(instance.name()).ok(), project.container_name(instance.name()));
+            let (stored, unit) = (state.services.stored(instance.name()).ok(), project.container_name(instance.name()));
             let replaces = |change: &Change| matches!(change, Change::Install(members) if members.iter().any(|member| member.spec.name == unit && member.reasons.contains(&Difference::IMAGE)));
             let is_compatible = reached.is_some_and(|(.., operations)| !operations.plan.steps.iter().any(|step| replaces(&step.change)));
             let is_serving = |observed: &Observation| observed.containers.iter().any(|held| name_of(held) == Some(unit.as_str()) && is_running(held));

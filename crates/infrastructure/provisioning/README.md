@@ -106,7 +106,7 @@ Every change starts once the changes it needs are done. A failure withholds its 
 - `Change::within` limits how long one change waits
 - Any type can be the failure of a change. A run that keeps records needs an `Error`, whose text it records
 - Cancelling `Run::stop` starts nothing new and ends each wait. Submissions under way still get their reply recorded
-- Executing with a cancelled token settles what has finished and submits nothing
+- `Run::settles` records what suppliers show as finished, and submits and waits for nothing. Unrecorded changes still run
 - Supplier calls borrow their inputs, so run an execution on the task that made it, or on a `LocalSet`
 
 ## [03]-[RECORDS]

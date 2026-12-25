@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use jiff::SignedDuration;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zirbana::app::App;
 use zirbana::app::process::{Restart, Start, Supervision, Trigger};
@@ -160,6 +160,10 @@ fn effects(change: &Change<Address, Value>, live: Option<&Live>, prices: Option<
     match (change.action, &change.reason) {
         (Action::Keep | Action::Check | Action::Read, _) => (Interruption::None, DataEffect::None, Some(Vec::new())),
         (_, Reason::Declared(fields)) if fields.iter().eq([PROTECT]) => (Interruption::None, DataEffect::None, Some(Vec::new())),
+        (Action::Adopt, Reason::Adopted(_)) => {
+            let (interruption, data) = live.map_or((Interruption::None, DataEffect::Retained), |seen| seen.effects);
+            (interruption.max(Interruption::Connections), data, cost)
+        }
         _ if let Some(Live { effects: (interruption, data), .. }) = live => (*interruption, *data, cost),
         (Action::Run, _) if change.address.kind() == Kind::Process => (Interruption::None, DataEffect::Unknown, cost),
         (Action::Create | Action::Adopt | Action::Run, _) | (_, Reason::Missing) => (Interruption::None, nature.made, cost),
@@ -238,6 +242,7 @@ impl Decisions<'_> {
             Goal::Withdrawn | Goal::Step(Action::Remove) => (Action::Remove, Reason::Undeclared),
             Goal::Step(action) => (action, Reason::Requested),
             Goal::Task { is_due: true } => (Action::Run, Reason::Required(address.parent().as_ref().unwrap_or(address).to_string())),
+            Goal::Workload if let Some(login) = taken_over(address, standing.map(|request| &request.work), &work) => (Action::Adopt, Reason::Adopted(login)),
             Goal::Supplied(_) | Goal::Workload | Goal::Recorded => {
                 let first = if let Goal::Supplied(first) = *goal { first } else { Action::Create };
                 let revision = if first == Action::Read { Action::Read } else { Action::Update };
@@ -315,6 +320,13 @@ pub(crate) fn change(state: &Snapshot, address: Address, action: Action, work: V
         (None, _) => Reason::Requested,
     };
     Change { address, action, reason, work, basis: record.and_then(Record::basis), within, .. }
+}
+
+fn taken_over(address: &Address, held: Option<&Value>, work: &Value) -> Option<String> {
+    let origin = |stated: &Value| Origin::deserialize(stated.get("origin")?).ok();
+    let is_adopted = address.kind() == Kind::Database && matches!((held.and_then(origin), origin(work)), (None | Some(Origin::Existing(_)), Some(Origin::Adopt(_))));
+    let login = work.get("name").filter(|_| is_adopted)?.as_str()?;
+    Some(format!("gives login `{login}` a new password, so clients that hold the present one can no longer connect"))
 }
 
 fn fields(held: &Value, work: &Value) -> BTreeSet<String> {

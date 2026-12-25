@@ -128,7 +128,7 @@ async fn resolve(run: &Run, address: &Address, document: &Document, target: &Tar
             let connections = operator.connections(named);
             if let ([machine], []) = (machines.as_slice(), subject) {
                 let connection = connections.client(machine, &state).await?;
-                return Ok((NEVec::new(Destination::Machine { machine: machine.id.name().clone(), connection }), state.contents.record));
+                return Ok((NEVec::new(Destination::Machine { machine: machine.id.name().clone(), connection }), state.services));
             }
             stream::iter(machines).map(async |machine| (machine.id.name().clone(), connections.docker(machine, &state).await)).buffered(run.parallel.get()).collect().await
         }
@@ -167,7 +167,7 @@ async fn resolve(run: &Run, address: &Address, document: &Document, target: &Tar
             unread.into_iter().for_each(|(machine, error)| {
                 tracing::warn!(%machine, error = %Report::new(error), "could not inspect the requested resource on this machine");
             });
-            Ok((destinations, state.contents.record))
+            Ok((destinations, state.services))
         }
         None => services.and_then(|_| DeploymentError::each(Segment::Machine, unread)).and_then(|()| Err(unavailable(address, format!("no matching deployed resource in {project}")))),
     }

@@ -105,7 +105,7 @@ impl Host<'_> {
 
     async fn relay(&self, services: &ServiceManager, architecture: &Arch, instances: &[Instance]) -> Result<Option<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>, DeploymentError> {
         let Self { planner: Planner { operator, bound, .. }, state, id, reached, checksums, .. } = self;
-        let (mut relays, record) = (worker::routes(instances, id.name())?, &state.contents.record);
+        let (mut relays, record) = (worker::routes(instances, id.name())?, &state.services);
         let Some((docker, ..)) = reached.engine.as_ref().filter(|_| relays.needs_engine(record)) else { return Ok(None) };
         relays.retain((docker, &operator.project), record, *bound).await?;
         let version = released(&services.machine, id.name(), architecture, &operator.host.engine, checksums).await?.version;
@@ -131,7 +131,7 @@ impl Host<'_> {
     }
 
     fn unread(&self, address: &Address, error: DeploymentError) -> Supervised {
-        let is_new = |instance: &Instance<InstancePlacement>| instance.placed.machine() == Some(self.id) && self.state.contents.record.stored(instance.name()).is_err();
+        let is_new = |instance: &Instance<InstancePlacement>| instance.placed.machine() == Some(self.id) && self.state.services.stored(instance.name()).is_err();
         if self.placement.resources.instances.iter().any(is_new) {
             Supervised { live: BTreeMap::from([(address.clone(), Live::unread("it depends on a server of this change"))]), ..Supervised::default() }
         } else {
@@ -141,8 +141,8 @@ impl Host<'_> {
 
     async fn archive(&self, services: &ServiceManager, instances: &[Instance]) -> Result<Supervised, DeploymentError> {
         let Self { planner: Planner { operator, named, .. }, state, id, .. } = self;
-        let (archive, project) = (machine(id.name(), Some(Segment::Daemon(literal!(Name, "backup")))), &operator.project);
-        let wanted = schedule::service((&operator.document.backend, named.id.name()), schedule::required(named, instances), &state.contents.record, &operator.held.names);
+        let (archive, project) = (machine(id.name(), Some(Segment::Daemon(literal!(Name, schedule::TIMER)))), &operator.project);
+        let wanted = schedule::service(&operator.document.backend, named, instances, &state.services, &operator.held.names);
         let wanted = match wanted {
             Ok(wanted) => wanted,
             Err(error) => return Ok(self.unread(&archive, error)),

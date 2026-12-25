@@ -267,14 +267,14 @@ impl Trial {
     }
 
     async fn database(&self, port: NonZero<u16>) -> Result<PgConnection, Box<dyn Error>> {
-        let record = self.state().await?.contents.record;
+        let record = self.state().await?.services;
         let instance = record.instances.into_values().exactly_one().map_err(|held| format!("{} services recorded for one database", held.len()))?;
         let options = PgConnectOptions::new_without_pgpass().host("127.0.0.1").port(recorded_port(&instance, port)?.get()).username("postgres");
         Ok(options.password(secret(&instance, Generated::Password)?.expose_secret()).database("web_db").ssl_mode(PgSslMode::Disable).connect().await?)
     }
 
     async fn shared(&self) -> Result<Instance, Box<dyn Error>> {
-        let record = self.state().await?.contents.record;
+        let record = self.state().await?.services;
         Ok(record.instances.into_iter().find(|(name, _)| name.as_ref() == "rows").map(|(_, held)| held).ok_or("no shared server is recorded")?)
     }
 
@@ -334,7 +334,7 @@ impl Trial {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn assigned(state: &Snapshot) -> Result<&Name, Box<dyn Error>> {
-    let (database, machine) = state.contents.volumes.iter().exactly_one().map_err(|held| format!("{} assignments for one volume", held.len()))?;
+    let (database, machine) = state.volumes.iter().exactly_one().map_err(|held| format!("{} assignments for one volume", held.len()))?;
     assert_eq!(machine.as_ref(), "web", "machine holding {database}");
     Ok(database)
 }
@@ -1010,7 +1010,14 @@ async fn an_app_reads_then_adopts_a_database_made_elsewhere() -> Result<(), Box<
         reader.close().await?;
         assert_eq!(owners().await?, ("ledger".to_owned(), false, vec!["postgres".to_owned(), "ledger".to_owned()]), "`existing` leaves the database to its owner");
 
+        let warns = async || -> Result<bool, Box<dyn Error>> {
+            let plan = succeeded(timeout(WITHIN, trial.command(&trial.author, &["plan", &environment]).output()).await??)?;
+            Ok(String::from_utf8(plan)?.contains("its adoption gives login `ledger` a new password"))
+        };
+        fs_err::write(&definition, overridden("adopt"))?;
+        assert!(warns().await?, "the plan says that adoption changes the password of the login");
         apply(&overridden("adopt"), &[]).await?;
+        assert!(!warns().await?, "the adopted login keeps its password from then on");
         let mut writer = reached("ledger").await?;
         let rows = sqlx::query_scalar::<_, i32>("SELECT n FROM entry ORDER BY n").fetch_all(&mut writer).await?;
         sqlx::query("ALTER TABLE entry ADD COLUMN at timestamptz").execute(&mut writer).await?;

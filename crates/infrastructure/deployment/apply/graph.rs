@@ -118,16 +118,16 @@ impl<'plan> Planning<'plan> {
     fn scope(&self, graph: &Graph<Address, Value>) -> Scope {
         let is_shared = |address: &Address| matches!(address.segments().first(), Some(Segment::Machine(_) | Segment::Network(_) | Segment::Zone(_)));
         let gains = |change: &Change<Address, Value>| match &change.reason {
-            Reason::Missing | Reason::Unfinished => true,
+            Reason::Missing | Reason::Unfinished | Reason::Adopted(_) => true,
             Reason::Declared(fields) | Reason::Drifted(fields) => ["extensions", "queues", "streams"].into_iter().any(|field| fields.contains(field)),
             _ => false,
         };
         let changed = graph.changes().map(|change| claimed(&change.address));
         let extended = graph.changes().filter(|change| gains(change)).filter_map(|change| change.part_of.clone()).filter(|whole| whole.kind() == Kind::Instance);
         let chosen = graph.iter().map(|change| claimed(&change.address)).filter(|address| address.kind() != Kind::Instance && !is_shared(address) && self.includes(address));
-        let is_unknown = |name: &&Name| !self.state.contents.hosts.contains_key(*name);
+        let is_unknown = |name: &&Name| !self.state.hosts.contains_key(*name);
         let unknown = graph.iter().filter_map(|change| if let [Segment::Machine(name), Segment::Runtime] = change.address.segments() { Some(name) } else { None }).filter(is_unknown);
-        let is_restated = self.state.key().is_none() || self.state.contents.declared.as_deref() != Some(&self.state.contents.declaration(&self.state.records, self.named));
+        let is_restated = self.state.key().is_none() || self.state.declared.as_deref() != Some(&self.state.declaration(self.named));
         let written = changed.chain(extended).chain(chosen).chain(unknown.map(|name| machine(name, None))).chain(is_restated.then(environment));
         let read = graph.iter().map(|change| change.address.clone()).chain([environment()]);
         if self.is_whole() { Scope::everything() } else { Scope::write(written).reading(read) }
@@ -300,7 +300,7 @@ impl<'plan> Planning<'plan> {
 
     fn workloads(&self) -> Result<Vec<Wanted>, DeploymentError> {
         let (resources, includes) = (&self.placement.resources, |address: &Address| self.includes(address));
-        let recorded = &self.state.contents.record;
+        let recorded = &self.state.services;
         let hosted = self.hosts().map(|name| {
             let here = resources.instances.iter().filter(|instance| instance.placed.machine().is_some_and(|on| on.name() == name)).collect::<Vec<_>>();
             let whole = machine(name, Some(Segment::Daemons));

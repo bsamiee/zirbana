@@ -61,15 +61,15 @@ Services, databases, queues, containers, daemons and processes have a record too
 
 Runs for chosen apps change what [placement](../placement/README.md#02-selections) includes. What those apps need and already have stays as it is. Undeclared apps, containers and open ports are left to a run for the whole environment. Runs for different apps claim different addresses and proceed at the same time, unless both change something they share.
 
-`existing` records an object without an owner, and no change or removal reaches it. `adopt` records the request that marked it. `Plan` lists the holdings of an account before the first of either. An override names a database or bucket on the server of the app.
+`existing` records an object without an owner, and no change or removal reaches it. `adopt` records the request that marked it. `Plan` lists the holdings of an account before the first of either. Adopting a database gives the login with its name a new password, and the plan says so. An override names a database or bucket on the server of the app.
 
-Rollback is an apply of the apps it moves. Removing what a definition no longer names claims those objects and the owners of their containers. `state settle` and `state adopt` claim their object, and `state repair` with a machine claims what runs there. Removing every workload or an app that an earlier release did not have needs the whole environment.
+Every other operation claims what it changes. Rollback is an apply of the apps it moves, and an app that release did not have is removed with them. Removal claims its objects and the owners of their containers. `state settle` and `state adopt` claim their object. `state repair` claims open requests and unfinished container replacements, and runs both as one graph that orders nothing. Backups claim the databases they capture, a preview its own environment, and `daemon restart` the daemon.
 
 Apps commit one by one, each after its own routes. Apps that did not finish get their previous routes and containers back, and their new copies stop. First versions keep the processes that started.
 
 Each supplier object has one record at its address, with its declared settings, native identity and open request. `app:<name>/release` records what an app runs, with its images, containers and loaded routes. Objects that stand as declared are left alone. An interrupted request continues under its own ID. An order with a lost reply goes out again where its supplier recognizes the name or token of the first one, and otherwise waits for `state repair`. Each zone with a tunnel route has its own tunnel and connector.
 
-When `ingress` names another machine, one apply moves it. The new proxy starts with the certificates of the old one, takes the routes and then the public host names. The old proxy and the containers behind it keep serving until the lifetime of the replaced DNS records has passed, and then go.
+When `ingress` names another machine, one apply moves it. The new proxy starts with the certificates of the old one, takes the routes and then the public host names. The old proxy and the containers behind it keep serving until the lifetime of the replaced DNS records has passed. Each app waits for its own records, also when another part of the move fails. The old proxy then goes with its certificates.
 
 Repeating `apply` continues with what is missing. Release tasks interrupted under an earlier definition finish before their new version runs. Undeclared apps, unused pools and open ports are removed by a run that observed every machine and placed every app. Containers that Docker reports healthy are not probed again.
 

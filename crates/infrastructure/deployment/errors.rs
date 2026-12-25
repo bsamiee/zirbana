@@ -20,6 +20,7 @@ use zirbana::reference::{Address, Kind, Segment, reserved};
 use zirbana_accounts::ProviderError;
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, EcosystemError, SourceError};
+use zirbana_code_hosts::GitHubError;
 use zirbana_configuration::ProjectError;
 use zirbana_dns::DnsError;
 use zirbana_docker::DockerError;
@@ -44,9 +45,7 @@ use self::class::FailureClass;
 use crate::accounts::AccountError;
 use crate::continuity::Database;
 use crate::definition::DefinitionError;
-use crate::delivery::errors::DeliveryError;
-use crate::delivery::github::GitHubError;
-use crate::delivery::preview::PreviewError;
+use crate::delivery::ReconcileError;
 use crate::development::checkouts::CheckoutError;
 use crate::network::connectivity::PathError;
 use crate::report::Plan;
@@ -361,9 +360,8 @@ converted! {
         Failure::Effect(error) => error.into(),
     },
     EcosystemError => |value| BuildError::from(value).into(),
-    GitHubError => |value| DeliveryError::from(value).into(),
+    GitHubError => |value| ReconcileError::from(value).into(),
     InvalidValue => |value| Self::from(Refusal::from(value)),
-    PreviewError => |value| DeliveryError::from(value).into(),
     Refusal => |value| Self::Refused { refusals: NEVec::new(value), environment: None },
     (Name, ProjectError) => |value| Self::from(value.1).at(Segment::App(value.0)),
     ProviderError => |value| AccountError::from(value).into(),
@@ -379,7 +377,7 @@ foreign! {
     zirbana_telemetry::export::DeliveryError => |_| FailureClass::Unavailable,
     BuildError => class::build,
     CheckoutError => CheckoutError::class,
-    DeliveryError => class::delivery,
+    ReconcileError => class::delivery,
     DockerError => class::docker,
     LimaError => |_| FailureClass::Unavailable,
     MachineError => class::machine,

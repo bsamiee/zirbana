@@ -499,6 +499,23 @@ fn by_database(failures: impl IntoIterator<Item = (String, PostgresError)>) -> B
 // --- [EXECUTION]
 
 impl Server<'_> {
+    pub async fn other_databases(&self, known: &BTreeSet<&str>) -> Result<BTreeSet<String>, PostgresError> {
+        const OTHERS: &str = "
+            SELECT datname::text FROM pg_catalog.pg_database JOIN pg_catalog.pg_roles owner ON owner.oid = datdba JOIN pg_catalog.pg_roles administrator ON administrator.rolname = current_user
+            WHERE datname NOT IN ('template0', 'template1', current_database()) AND datname::text <> ALL($1) AND (administrator.rolsuper OR NOT owner.rolsuper)
+            UNION ALL
+            SELECT current_database()::text WHERE EXISTS (
+                SELECT FROM pg_catalog.pg_class held JOIN pg_catalog.pg_namespace space ON space.oid = held.relnamespace
+                WHERE held.relkind IN ('r', 'p', 'm', 'f') AND held.relpersistence <> 't'
+                  AND NOT starts_with(space.nspname, 'pg_') AND space.nspname <> 'information_schema' AND space.nspname::text <> ALL($2)
+                  AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend WHERE classid = 'pg_catalog.pg_class'::regclass AND objid = held.oid AND deptype = 'e'))";
+        let listing = self.endpoints.with_session(self.endpoints.database, async |connection| {
+            let others = sqlx::query_scalar(OTHERS).bind(known.iter().copied().collect::<Vec<_>>()).bind(self.reserved_schemas);
+            Ok(others.fetch_all(connection).await?.into_iter().collect())
+        });
+        listing.await
+    }
+
     pub async fn drop_database(&self, database: &str, roles: &RoleNames) -> Result<(), PostgresError> {
         let dropping = self.endpoints.with_session(self.endpoints.database, async |connection| {
             execute_formatted(connection, sqlx::query_scalar("SELECT format('DROP DATABASE IF EXISTS %I WITH (FORCE)', $1::text)").bind(database)).await?;
