@@ -120,7 +120,7 @@ pub(crate) fn nature(address: &Address, work: &Value) -> Nature {
         [Segment::Daemon(_)] | [Segment::Machine(_), Segment::Daemon(_)] | [Segment::App(_) | Segment::Machine(_), Segment::Release] =>
             Nature { evidence: Evidence::Record, changed: retaining(Interruption::Service), .. },
         [Segment::App(_), Segment::Process(_)] => Nature { evidence: Evidence::Containers, changed: stopping(states("published") || states("gpus")), .. },
-        [Segment::App(_) | Segment::Container(_), Segment::Ingress] => Nature { evidence: Evidence::Record, changed: reconnecting, .. },
+        [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Machine(_), Segment::Ingress, Segment::Release] => Nature { evidence: Evidence::Record, changed: reconnecting, .. },
         [.., Segment::Database(_)] => {
             let may_drop = work.pointer("/structure/allow").and_then(Value::as_array).is_some_and(|allowed| !allowed.is_empty());
             Nature { evidence: Evidence::Record, changed: (Interruption::Unknown, if may_drop { DataEffect::Unknown } else { DataEffect::Retained }), .. }

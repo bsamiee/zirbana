@@ -23,6 +23,9 @@ use zirbana_postgres::schema::changes::{HazardKind, Lock, Work};
 use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, Endpoints, PostgresError, Server};
 use zirbana_provisioning::graph::{DataEffect, Interruption};
+use zirbana_placement::postgres::{EngineRole, engine_role, image, parameters};
+use zirbana_postgres::server::PORT;
+use zirbana_postgres::{DatabaseSpec, Endpoints, PostgresError, Server, pgbouncer};
 use zirbana_registry::PinnedImage;
 
 use self::queues::{QueueRequest, SCHEMA};
@@ -141,7 +144,7 @@ pub(crate) fn invalid(instance: &Name) -> impl Fn(InvalidSettings) -> Deployment
 pub(crate) const fn server(endpoints: Endpoints<'_>, concurrency: NonZero<usize>) -> Server<'_> { Server { endpoints, owner: OWNER, reserved_schemas: RESERVED_SCHEMAS, concurrency, .. } }
 
 pub(crate) fn endpoints(stored: InstanceRecord<'_>) -> Result<Endpoints<'_>, RecordError> {
-    Ok(Endpoints { server: stored.port(PORT)?, pooler: Some(stored.port(POOLER_PORT)?), password: stored.secret(Generated::Password)?, .. })
+    Ok(Endpoints { server: stored.port(PORT)?, pooler: Some(stored.port(pgbouncer::PORT)?), password: stored.secret(Generated::Password)?, .. })
 }
 
 pub(crate) fn recorded_roles(desired: &[DatabaseRequest<'_>], record: &Instance) -> BTreeMap<String, RoleNames> {

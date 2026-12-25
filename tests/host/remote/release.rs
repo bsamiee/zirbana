@@ -43,7 +43,8 @@ use zirbana_deployment::state::{ClaimStore, DeploymentIdentity, Snapshot};
 use zirbana_docker::{Docker, Host, Label, Project};
 use zirbana_docker_tests::Object;
 use zirbana_placement::catalog::{Generated, ServiceEngine};
-use zirbana_placement::postgres::{POOLER, POOLER_PORT, PORT};
+use zirbana_postgres::pgbouncer;
+use zirbana_postgres::server::PORT;
 use zirbana_registry::{AuthConfig, Client};
 use zirbana_state::Files;
 use zirbana_state::records::Fingerprint;
@@ -57,7 +58,7 @@ use crate::support::{home, own, unique};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const MACHINE: &str = "FROM public.ecr.aws/docker/library/debian:13.8-slim
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends iproute2 openssh-server && mkdir -p /run/sshd
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends iproute2 openssh-server && mkdir -p /run/sshd /var/lib/docker
 ";
 const ENTRY: [&str; 3] = ["sh", "-c", "echo serving; exec sleep infinity"];
 const WITHIN: Duration = Duration::from_mins(2);
@@ -251,7 +252,7 @@ impl Trial {
         Ok(match role {
             Role::Replica(number) => self.project.container_name(format_args!("app.web.serve.{number}")),
             Role::Postgres => self.project.container_name(database),
-            Role::Pooler => unit(&self.project, database, Some(POOLER))?,
+            Role::Pooler => unit(&self.project, database, Some(pgbouncer::NAME))?,
         })
     }
 
@@ -299,7 +300,7 @@ impl Trial {
     }
 
     async fn pooled_rows(&self) -> Result<Vec<(i64, String)>, Box<dyn Error>> {
-        Ok(sqlx::query_as("SELECT system_identifier, project FROM pg_control_system() CROSS JOIN sentinel").fetch_all(&mut self.database(POOLER_PORT).await?).await?)
+        Ok(sqlx::query_as("SELECT system_identifier, project FROM pg_control_system() CROSS JOIN sentinel").fetch_all(&mut self.database(pgbouncer::PORT).await?).await?)
     }
 
     async fn completed(&mut self) -> Result<Deployment, Box<dyn Error>> {
@@ -1089,7 +1090,11 @@ async fn a_route_moves_with_each_release_and_survives_an_interrupted_and_a_faile
         stated(&failing, &third)?;
         [(zone, ""), (routes, ""), (r#""port":8080,"#, ""), (r#","port":8080"#, "")].into_iter().try_for_each(|(from, to)| stated(from, to))?;
         let withdrawn = applied(trial).await?;
-        assert_eq!((withdrawn.failures, served(trial).await), (Vec::new(), None), "an app without routes leaves the proxy");
+        let proxies = trial.workloads().await?.into_keys().filter(|name| name.contains(".ingress.")).collect::<Vec<_>>();
+        let certificates = trial.docker.volume(&format!("{proxy}.state")).await?.map(|volume| volume.name);
+        assert_eq!((withdrawn.failures, proxies, certificates), (Vec::new(), Vec::new(), None), "the proxy and its certificates go with the last route");
+        let plan = succeeded(timeout(WITHIN, trial.command(&trial.author, &["plan", &environment]).output()).await??)?;
+        assert!(String::from_utf8_lossy(&plan).contains("nothing to change"), "{}", String::from_utf8_lossy(&plan));
         Ok(())
     }))
     .await
