@@ -23,8 +23,7 @@ State a server that already exists by its native ID, as [`existing` or `adopt`](
 
 - Private keys come from `ZIRBANA_MACHINE_WEB_KEY` for `machine:web`, in upper case and with `_` for `-`. New servers get the public half
 - `connection.identity` selects an SSH agent or adds a user certificate, and `connection.jump` names another machine to connect through
-- `connection.host` pins the host key. Otherwise the first key a server presents is recorded, after a look in `known_hosts` for a server you own
-- An `@cert-authority` line in `known_hosts` does not protect the first connection. State the authority in `connection.host`
+- `connection.host` pins the host key. For a server you own, a key or an `@cert-authority` line in `known_hosts` decides the first connection. Otherwise the first key a server presents is recorded
 - Servers that later present another key are refused until `connection.host` states the new one
 
 ## [02]-[ORDER]

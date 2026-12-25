@@ -163,10 +163,15 @@ fn a_host_is_trusted_with_the_keys_openssh_finds_for_it(
 #[case::of_a_revoked_authority(Issue { by: AUTHORITY, .. }, &[AUTHORITY], false)]
 #[case::beside_another_revoked_key(Issue { by: AUTHORITY, .. }, &[0], true)]
 #[tokio::test]
-async fn a_certificate_is_an_identity_only_as_its_authority_issued_it(#[case] issue: Issue, #[case] revoked: &[u8], #[case] accepted: bool) -> Result<(), Box<dyn Error>> {
+async fn a_certificate_is_an_identity_only_as_its_authority_issued_it(
+    #[case] issue: Issue,
+    #[case] revoked: &[u8],
+    #[case] accepted: bool,
+    #[values(false, true)] accepts_new: bool,
+) -> Result<(), Box<dyn Error>> {
     let port = presenting(vec![(key(PRESENTED), Some(issue.certificate()?))]).await?;
     let public = |seed: u8| key(seed).public_key().clone();
-    let policy = HostKeyPolicy { authorities: vec![public(0), public(AUTHORITY)], revoked: revoked.iter().copied().map(public).collect(), ..HostKeyPolicy::default() };
+    let policy = HostKeyPolicy { authorities: vec![public(0), public(AUTHORITY)], revoked: revoked.iter().copied().map(public).collect(), accepts_new, ..HostKeyPolicy::default() };
     match Client::open(options(port, policy)).await {
         Ok(client) => assert_eq!((accepted, client.host_key().key_data()), (true, public(PRESENTED).key_data())),
         Err(refused) => {

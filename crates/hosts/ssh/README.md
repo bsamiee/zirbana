@@ -38,7 +38,7 @@ Programs that use it need nightly Rust and a Tokio runtime with I/O and time ena
 |  [01]   | `keys`        | Accepts these keys                                                            |
 |  [02]   | `authorities` | Accepts a valid host certificate for this host name that one of them issued   |
 |  [03]   | `revoked`     | Refuses these keys, and certificates they issued, whatever else accepts them  |
-|  [04]   | `accepts_new` | Accepts any key while `keys` is empty, also from a host without a certificate |
+|  [04]   | `accepts_new` | Accepts any key that is not revoked while `keys` and `authorities` are empty  |
 
 Hosts are refused before the login. With `keys`, `SshError::HostKey` holds the fingerprint the host presented and those expected. Compare the first with the host over another way, then list the new key. Nothing accepts it for you. Without `keys`, or for a revoked key, the error is `SshError::HostIdentity`.
 

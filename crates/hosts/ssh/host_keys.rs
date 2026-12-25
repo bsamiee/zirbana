@@ -46,8 +46,10 @@ impl HostKeyPolicy {
         reading.await.map_err(io::Error::from)?
     }
 
+    const fn accepts_any(&self) -> bool { self.accepts_new && self.keys.is_empty() && self.authorities.is_empty() }
+
     pub(crate) fn learned(self, key: &PublicKey) -> Self {
-        let first = (self.accepts_new && self.keys.is_empty()).then(|| key.clone());
+        let first = self.accepts_any().then(|| key.clone());
         Self { keys: iter::chain(first, self.keys).collect(), ..self }
     }
 
@@ -76,11 +78,11 @@ impl HostKeyPolicy {
         let is_revoked = iter::chain([key], certificate.map(Certificate::signature_key)).any(|stated| among(&self.revoked, stated));
         (!is_revoked).ok_or_else(|| refused(None))?;
         let known = match self.keys.as_slice() {
-            [] if self.accepts_new => seen.get().map_or_default(slice::from_ref),
+            [] if self.accepts_any() => seen.get().map_or_default(slice::from_ref),
             keys => keys,
         };
         let certified = certificate.map(|certificate| self.certified(host, certificate));
-        let is_trusted = matches!(certified, Some(Ok(()))) || among(known, key) || self.accepts_new && known.is_empty();
+        let is_trusted = matches!(certified, Some(Ok(()))) || among(known, key) || self.accepts_any() && known.is_empty();
         is_trusted.ok_or_else(|| match known {
             [] => refused(certified.and_then(Result::err)),
             stated =>
