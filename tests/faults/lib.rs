@@ -1,3 +1,4 @@
+use core::error::Error;
 use core::fmt::Debug;
 use core::future::{pending, poll_fn};
 use core::pin::{Pin, pin};
@@ -8,6 +9,8 @@ use std::sync::Arc;
 use futures::FutureExt;
 use futures::future::{LocalBoxFuture, join_all, maybe_done};
 use proptest::sample::Index;
+use proptest::test_runner::TestCaseError;
+use tokio::runtime::Builder;
 use tokio::task::yield_now;
 use tokio_util::sync::CancellationToken;
 
@@ -51,6 +54,9 @@ impl Line {
     #[must_use]
     pub fn intact() -> Self { Self::new(Fault::Unsent, usize::MAX) }
 
+    #[must_use]
+    pub fn met(&self) -> usize { self.calls.load(Ordering::Relaxed) }
+
     pub async fn call<T, E>(&self, effect: impl Future<Output = Result<T, E>>, lost: impl FnOnce() -> E) -> Result<T, E> {
         yield_now().await;
         let call = self.calls.fetch_add(1, Ordering::Relaxed);
@@ -80,7 +86,7 @@ pub async fn sweep<E>(fault: Fault, width: usize, run: impl AsyncFn(&Arc<Line>) 
     let cut = async |at| {
         let line = Arc::new(Line::new(fault, at));
         run(&line).await.map_err(|source| Broken { line: Arc::clone(&line), source })?;
-        Ok(line.calls.load(Ordering::Relaxed) > at)
+        Ok(line.met() > at)
     };
     let mut met = 0;
     loop {
@@ -92,6 +98,11 @@ pub async fn sweep<E>(fault: Fault, width: usize, run: impl AsyncFn(&Arc<Line>) 
             return Ok(met);
         }
     }
+}
+
+pub fn ran<T>(work: impl Future<Output = Result<T, Box<dyn Error + Send + Sync>>>) -> Result<T, TestCaseError> {
+    let ran = Builder::new_current_thread().enable_all().build().map_err(Into::into).and_then(|runtime| runtime.block_on(work));
+    ran.map_err(|failure| TestCaseError::fail(failure.to_string()))
 }
 
 pub async fn abandoned<T>(polls: usize, work: impl Future<Output = T>) -> Option<T> {
