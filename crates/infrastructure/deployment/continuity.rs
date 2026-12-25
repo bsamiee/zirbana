@@ -237,7 +237,7 @@ async fn saved(
     let archiving = servers.map(async |server| stream::iter(server).then(async |database| save_one(database).await).try_collect::<Vec<_>>().await);
     let outcomes = run.unlimited().bounded(async || archiving.buffered(run.parallel.get()).try_collect::<Vec<_>>().await).await?;
     let (archives, failures) = outcomes.into_iter().flatten().unzip::<_, _, Vec<_>, Vec<_>>();
-    Ok(Backups { archives: archives.into_iter().flatten().collect(), failures: failures.into_iter().flatten().collect(), excluded })
+    Ok(Backups { archives: archives.into_iter().flatten().collect(), failures: failures.into_iter().flatten().collect(), excluded, ..Backups::default() })
 }
 
 async fn expire(storage: &Repository, archive: &Archive, keep: NonZero<usize>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
