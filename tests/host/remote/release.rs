@@ -68,7 +68,7 @@ const WITHIN: Duration = Duration::from_mins(2);
 
 struct Machine {
     writes: UnboundedReceiver<String>,
-    holding: watch::Sender<bool>,
+    holding: watch::Sender<fn(&str) -> bool>,
     port: u16,
 }
 
@@ -87,7 +87,7 @@ impl Machine {
         let relay_socket = format!("--volume={}:/var/run/docker.sock", socket.display());
         native(&["run", "--detach", "--init", "--network=host", "--name", container, &keys, &relay_socket, container, "sleep", "infinity"], "").await?;
         let (seen, writes) = unbounded_channel();
-        let (holding, held) = watch::channel(false);
+        let (holding, held) = watch::channel::<fn(&str) -> bool>(|_| false);
         let (port, container, endpoint) = (ssh.local_addr()?.port(), container.to_owned(), docker_host()?);
         let serve = async move {
             let mut sessions = JoinSet::new();
@@ -111,7 +111,7 @@ impl Machine {
 
 fn creates_application(request: &str) -> bool { request.starts_with("POST ") && request.contains("/containers/create?") && request.contains(".app.") }
 
-async fn relay(client: UnixStream, engine: PathBuf, holding: watch::Receiver<bool>, seen: UnboundedSender<String>) -> io::Result<()> {
+async fn relay(client: UnixStream, engine: PathBuf, holding: watch::Receiver<fn(&str) -> bool>, seen: UnboundedSender<String>) -> io::Result<()> {
     let mut client = BufReader::new(client);
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
@@ -123,7 +123,7 @@ async fn relay(client: UnixStream, engine: PathBuf, holding: watch::Receiver<boo
     let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
     let request = String::from_utf8_lossy(head.split(|&byte| byte == b'\r').next().unwrap_or_default()).into_owned();
     let observes = request.starts_with("GET ") || request.starts_with("HEAD ") || request.contains("/exec");
-    let withheld = *holding.borrow() && creates_application(&request);
+    let withheld = holding.borrow()(&request);
     let is_stream = text.contains("\r\nupgrade:") || request == "PRI * HTTP/2.0";
     if !observes {
         seen.send(request).map_err(io::Error::other)?;
@@ -587,7 +587,7 @@ async fn logs_read_every_replica_and_a_saved_removal_applies_from_another_checko
 #[tokio::test]
 async fn an_interrupted_release_resumes_from_another_checkout_on_the_database_it_created() -> Result<(), Box<dyn Error>> {
     staged("release-resume", async |trial| {
-        trial.machine.holding.send_replace(true);
+        trial.machine.holding.send_replace(creates_application);
         let mut controller = trial.applying(&trial.author).spawn()?;
         tokio::select! {
             created = timeout(WITHIN, trial.machine.application_create()) => created??,
@@ -595,7 +595,7 @@ async fn an_interrupted_release_resumes_from_another_checkout_on_the_database_it
         }
         let cluster = trial.insert().await?;
         controller.kill().await?;
-        trial.machine.holding.send_replace(false);
+        trial.machine.holding.send_replace(|_| false);
         let state = trial.state().await?;
         let pending = state.pending().ok_or("the interrupted release is not pending")?;
         let database = assigned(&state)?;
@@ -1037,3 +1037,5 @@ async fn a_route_moves_with_each_release_and_survives_an_interrupted_and_a_faile
     }))
     .await
 }
+
+mod removal;
