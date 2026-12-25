@@ -1,3 +1,4 @@
+use core::fmt;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::error::Report;
@@ -55,6 +56,26 @@ pub struct Host {
     pub load: Fact<[f32; 3]>,
     pub pressure: BTreeMap<PressureResource, Fact<Pressure>>,
     pub activity: Activity,
+}
+
+impl fmt::Display for Host {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.cpus.0 {
+            Ok(count) => write!(out, "{count} CPUs"),
+            Err(error) => write!(out, "CPUs unknown ({})", Report::new(error)),
+        }?;
+        match &self.memory.0 {
+            Ok(memory) => write!(out, " · {} memory", bytesize::ByteSize(memory.total.get())),
+            Err(error) => write!(out, " · memory unknown ({})", Report::new(error)),
+        }?;
+        match &self.activity.filesystems.0 {
+            Ok(held) => {
+                let used = |filesystem: &&FilesystemUsage| filesystem.used_bytes.saturating_mul(100) / filesystem.capacity_bytes.max(1);
+                held.iter().max_by_key(used).map_or(Ok(()), |fullest| write!(out, " · {} {}% full", fullest.mount.display(), used(&fullest)))
+            }
+            Err(error) => write!(out, " · filesystems unknown ({})", Report::new(error)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]

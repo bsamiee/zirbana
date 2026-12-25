@@ -359,7 +359,7 @@ fn local_daemon_planning_requires_an_executable_on_the_search_path(#[case] verb:
         let effect = |change: &str| serde_json::json!({ change: [format!("daemon zirbana.{checkout}.sync")] });
         let actions = work("machine:local/daemons");
         assert!(
-            actions == Some(&effect("load")) || cfg!(target_os = "linux") && actions == Some(&effect("write")),
+            actions == Some(&effect("start")) || cfg!(target_os = "linux") && actions == Some(&effect("install")),
             "the only daemon action loads its job or writes the unit for an offline systemd manager: {actions:?}"
         );
         assert_eq!(work("daemon:sync").and_then(|work| work.pointer("/command/1")), Some(&Value::from("two words")), "the declared daemon is a change of its own: {changes:?}");

@@ -1,6 +1,5 @@
 use core::net::SocketAddr;
 use core::num::NonZero;
-use core::{fmt, iter};
 use std::collections::BTreeMap;
 
 use bollard::models::{ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, HealthStatusEnum, PortBinding};
@@ -11,76 +10,107 @@ use zirbana::project::Document;
 use zirbana_docker::Label;
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Observation;
-use zirbana_docker::projects::plan::{self, Change, Run};
+use zirbana_docker::projects::plan::{Change, Run};
 use zirbana_placement::{PlanError, resources};
+use zirbana_provisioning::graph::{self, Interruption, Reason};
+use zirbana_service_manager::plan as supervisor;
 
 use super::ObservedContainer;
 use crate::development::guest::Needed;
+use crate::host::paths::LIMA_INSTANCE;
 use crate::machines::bootstrap::Installation;
 use crate::ownership::{WorkloadLabel, labelled};
 
-// --- [MODELS] --------------------------------------------------------------------------
+// --- [VALUES] --------------------------------------------------------------------------
 
-#[derive(Debug, Clone, derive_more::Display)]
-#[display("{kind} {name}")]
+pub(super) const BLOCKED: &str = "blocked by supervisor overrides";
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Effect {
-    pub kind: Resource,
-    pub name: String,
-    pub change: Action,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-#[display(rename_all = "lowercase")]
-pub enum Resource {
-    Program,
-    Guest,
-    Engine,
-    Timer,
-    Container,
-    Service,
-    Daemon,
-    Network,
-    Volume,
-    Image,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
-#[display(rename_all = "lowercase")]
-pub enum Action {
-    Create,
-    Recreate,
-    Replace,
-    Start,
-    Restart,
-    Update,
-    Probe,
-    Remove,
-    Unchanged,
-    Pull,
-    Install,
-    Load,
-    Reload,
-    Write,
-    #[display("edit and start")]
-    EditAndStart,
-    #[display("blocked by supervisor overrides")]
-    Blocked,
-    #[display("settle an unfinished replacement")]
-    Settle,
-    #[display("planned once its programs are installed")]
-    Deferred,
+    pub action: &'static str,
+    pub subject: String,
+    pub reason: Reason = Reason::Requested,
+    pub interruption: Interruption = Interruption::None,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn runs(document: &Document) -> Result<Vec<resources::Run<()>>, PlanError> {
-    document.apps.iter().flat_map(|app| app.processes().map(move |(name, process)| resources::Run::local(app, name, process))).collect()
+// --- [EFFECTS]
+
+impl Effect {
+    #[must_use]
+    pub fn of(change: &Change) -> Option<Self> {
+        let subject = change.resources().first().to_string();
+        let (action, interruption) = match change {
+            Change::Pull(image) => return Some(Self { action: "pull", subject: format!("image {image}"), .. }),
+            Change::CreateNetwork(_) | Change::CreateVolume(_) => ("create", Interruption::None),
+            Change::Install(members) if members.iter().all(|member| member.predecessor.is_none()) => ("create", Interruption::None),
+            Change::Install(members) if members.len() > NonZero::<usize>::MIN => ("replace", Interruption::Service),
+            Change::Install(_) => ("recreate", Interruption::Service),
+            Change::Keep { run: Some(Run::Start), .. } => ("start", Interruption::None),
+            Change::Keep { update: Some(_), .. } => ("update", Interruption::None),
+            Change::Keep { run: Some(Run::Probe), .. } => ("probe", Interruption::None),
+            Change::Keep { update: None, run: None, .. } => return None,
+            Change::Settle { .. } => ("settle", Interruption::Unknown),
+            Change::Remove { .. } => ("remove", Interruption::Service),
+        };
+        Some(Self { action, subject, interruption, .. })
+    }
+
+    fn supervised(kind: &str, change: &supervisor::Change) -> Option<Self> {
+        let (action, interruption) = match change.action {
+            supervisor::Action::Start(_) => ("start", Interruption::None),
+            supervisor::Action::Restart(_) => ("restart", Interruption::Service),
+            supervisor::Action::Install(_) => ("install", Interruption::None),
+            supervisor::Action::Remove(_) => ("remove", Interruption::Service),
+            supervisor::Action::Overridden(_) => (BLOCKED, Interruption::None),
+            supervisor::Action::Unchanged => return None,
+        };
+        Some(Self { action, subject: format!("{kind} {}", change.service.name), interruption, .. })
+    }
+}
+
+pub fn supervised<'plan>(kind: &str, plan: &'plan supervisor::Plan) -> impl Iterator<Item = (&'plan str, Effect)> {
+    plan.stages().flatten().filter_map(move |change| Some((change.service.name.as_str(), Effect::supervised(kind, change)?)))
 }
 
 #[must_use]
-pub fn work<'effect>(effects: impl IntoIterator<Item = &'effect Effect>) -> Value {
-    let changing = effects.into_iter().filter(|effect| effect.is_changing()).map(|effect| (effect.change.to_string(), [effect.to_string()]));
-    grouped::<_, _, Vec<_>>(changing).into_iter().collect()
+pub fn installed(Installation { version, scope, differs, timer }: &Installation) -> Vec<Effect> {
+    let copy = differs.then(|| Effect { action: "install", subject: format!("engine {version} {scope}"), .. });
+    copy.into_iter().chain(supervised("timer", timer).map(|(_, effect)| effect)).collect()
+}
+
+#[must_use]
+pub fn guest(Needed { needs_tools, change }: &Needed, restarted: &[String]) -> Vec<Effect> {
+    let subject = || format!("guest {LIMA_INSTANCE}");
+    let declared = |settings: &serde_json::Map<String, Value>| Reason::Declared(settings.keys().cloned().collect());
+    let tools = needs_tools.then(|| Effect { action: "install", subject: "program Lima".to_owned(), reason: Reason::Missing, .. });
+    let guest = match change {
+        Some(zirbana_lima::Change::Create) => Some(Effect { action: "create", subject: subject(), reason: Reason::Missing, .. }),
+        Some(zirbana_lima::Change::Start) => Some(Effect { action: "start", subject: subject(), reason: Reason::Stopped, .. }),
+        Some(zirbana_lima::Change::Edit { running: false, settings }) => Some(Effect { action: "edit and start", subject: subject(), reason: declared(settings), .. }),
+        Some(zirbana_lima::Change::Edit { running: true, settings }) => Some(Effect { action: "restart", subject: subject(), reason: declared(settings), interruption: Interruption::Service }),
+        None if *needs_tools => Some(Effect { action: "planned once its programs are installed", subject: subject(), .. }),
+        Some(zirbana_lima::Change::Unchanged) | None => None,
+    };
+    let containers = restarted.iter().map(|container| Effect { action: "restart", subject: format!("container `{container}`"), interruption: Interruption::Service, .. });
+    guest.into_iter().chain(tools).chain(containers).collect()
+}
+
+#[must_use]
+pub fn stated<Address>(change: graph::Change<Address, Value>, effects: &[Effect]) -> graph::Change<Address, Value> {
+    let Some(first) = effects.first() else { return change };
+    let work = grouped::<_, _, Vec<_>>(effects.iter().map(|effect| (effect.action.to_owned(), [effect.subject.clone()]))).into_iter().collect();
+    let interruption = [Interruption::Service, Interruption::Unknown].into_iter().find(|held| effects.iter().any(|effect| effect.interruption == *held));
+    graph::Change { action: graph::Action::Update, reason: first.reason.clone(), work, interruption: interruption.unwrap_or(Interruption::None), ..change }
+}
+
+// --- [OBSERVATION]
+
+pub(crate) fn runs(document: &Document) -> Result<Vec<resources::Run<()>>, PlanError> {
+    document.apps.iter().flat_map(|app| app.processes().map(move |(name, process)| resources::Run::local(app, name, process))).collect()
 }
 
 pub(super) fn observed(seen: &Observation) -> BTreeMap<String, ObservedContainer> {
@@ -111,83 +141,6 @@ impl From<&ContainerInspectResponse> for ObservedContainer {
             health: state.and_then(|state| state.health.as_ref()?.status).filter(|health| *health != HealthStatusEnum::EMPTY),
             exit_code: state.filter(ended).and_then(|state| state.exit_code),
             ports: ports.filter(|(_, addresses)| !addresses.is_empty()).collect(),
-        }
-    }
-}
-
-pub(crate) fn guest(name: &str, Needed { needs_tools, change }: &Needed, restarted: &[String]) -> Vec<Effect> {
-    let tools = needs_tools.then(|| Effect::new(Resource::Program, "Lima", Action::Install));
-    let change = change.as_ref().map(Action::from).or_else(|| needs_tools.then_some(Action::Deferred)).map(|change| Effect::new(Resource::Guest, name, change));
-    tools.into_iter().chain(change).chain(restarted.iter().map(|container| Effect::new(Resource::Container, container, Action::Restart))).collect()
-}
-
-#[must_use]
-pub fn installed(Installation { version, scope, differs, timer }: &Installation) -> Vec<Effect> {
-    let copy = Effect::new(Resource::Engine, format_args!("{version} {scope}"), if *differs { Action::Write } else { Action::Unchanged });
-    iter::once(copy).chain(supervised(Resource::Timer, timer)).collect()
-}
-
-#[must_use]
-pub fn supervised(kind: Resource, plan: &zirbana_service_manager::plan::Plan) -> Vec<Effect> {
-    plan.stages().flatten().map(|change| Effect::new(kind, &change.service.name, (&change.action).into())).collect()
-}
-
-impl Effect {
-    pub(crate) fn is_changing(&self) -> bool { self.change != Action::Unchanged }
-
-    fn new(kind: Resource, name: impl fmt::Display, change: Action) -> Self { Self { kind, name: name.to_string(), change } }
-}
-
-impl From<&Change> for Effect {
-    fn from(change: &Change) -> Self {
-        let (kind, name, act): (_, &dyn fmt::Display, _) = match change {
-            Change::Pull(image) => (Resource::Image, image, Action::Pull),
-            Change::CreateNetwork(network) => (Resource::Network, &network.name, Action::Create),
-            Change::CreateVolume(volume) => (Resource::Volume, &volume.name.as_deref().unwrap_or_default(), Action::Create),
-            Change::Install(members) => {
-                let is_set = members.len() > NonZero::<usize>::MIN;
-                let replaced = if is_set { Action::Replace } else { Action::Recreate };
-                let act = if members.iter().any(|member| member.predecessor.is_some()) { replaced } else { Action::Create };
-                (if is_set { Resource::Service } else { Resource::Container }, &members.first().spec.name, act)
-            }
-            Change::Keep { spec, update, run, .. } => {
-                let act = match (run, update) {
-                    (Some(Run::Start), _) => Action::Start,
-                    (_, Some(_)) => Action::Update,
-                    (Some(Run::Probe), None) => Action::Probe,
-                    (None, None) => Action::Unchanged,
-                };
-                (Resource::Container, &spec.name, act)
-            }
-            Change::Settle { name, .. } => (Resource::Container, name, Action::Settle),
-            Change::Remove { resource: plan::Resource::Network(name), .. } => (Resource::Network, name, Action::Remove),
-            Change::Remove { resource: plan::Resource::Container(name) | plan::Resource::Image(name) | plan::Resource::Replacement(name) | plan::Resource::Volume(name), .. } =>
-                (Resource::Container, name, Action::Remove),
-        };
-        Self::new(kind, name, act)
-    }
-}
-
-impl From<&zirbana_lima::Change> for Action {
-    fn from(change: &zirbana_lima::Change) -> Self {
-        match change {
-            zirbana_lima::Change::Edit { running: true, .. } => Self::Restart,
-            zirbana_lima::Change::Edit { running: false, .. } => Self::EditAndStart,
-            zirbana_lima::Change::Create | zirbana_lima::Change::Start => Self::Start,
-            zirbana_lima::Change::Unchanged => Self::Unchanged,
-        }
-    }
-}
-
-impl From<&zirbana_service_manager::plan::Action> for Action {
-    fn from(action: &zirbana_service_manager::plan::Action) -> Self {
-        match action {
-            zirbana_service_manager::plan::Action::Start(_) => Self::Load,
-            zirbana_service_manager::plan::Action::Restart(_) => Self::Reload,
-            zirbana_service_manager::plan::Action::Install(_) => Self::Write,
-            zirbana_service_manager::plan::Action::Unchanged => Self::Unchanged,
-            zirbana_service_manager::plan::Action::Remove(_) => Self::Remove,
-            zirbana_service_manager::plan::Action::Overridden(_) => Self::Blocked,
         }
     }
 }

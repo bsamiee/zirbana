@@ -1,4 +1,4 @@
-use core::fmt::Debug;
+use core::fmt::{self, Debug};
 use core::ops::Range;
 
 use async_trait::async_trait;
@@ -46,6 +46,55 @@ pub struct Statement {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_billing: Option<ProjectBilling> = None,
     pub warnings: Vec<String>,
+}
+
+impl fmt::Display for Statement {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{}", self.provider)?;
+        self.billing_account_id.iter().try_for_each(|account| write!(out, " account {account}"))?;
+        self.project_billing.iter().try_for_each(|billing| {
+            let status = if billing.billing_enabled { "billing enabled" } else { "billing disabled" };
+            write!(out, " · project {} · {status}", billing.project_id)
+        })?;
+        writeln!(out)?;
+        self.balances.iter().try_for_each(|balance| {
+            write!(out, "    balance · {} {}", balance.name, balance.amount)?;
+            balance.reported.iter().try_for_each(|at| write!(out, " · reported {at}"))?;
+            writeln!(out)
+        })?;
+        #[cfg(feature = "hostinger")]
+        self.subscriptions.iter().try_for_each(|subscription| {
+            write!(out, "    subscription · {}", subscription.id)?;
+            [subscription.name.as_deref(), subscription.status.as_deref()].into_iter().flatten().filter(|part| !part.is_empty()).try_for_each(|part| write!(out, " · {part}"))?;
+            [("total", subscription.total_price), ("renewal", subscription.renewal_price)].into_iter().filter_map(|(kind, amount)| Some((kind, amount?))).try_for_each(|(kind, amount)| {
+                write!(out, " · {kind} {amount}")?;
+                subscription.currency_code.iter().try_for_each(|currency| write!(out, " {currency}"))
+            })?;
+            subscription.next_billing_at.iter().try_for_each(|at| write!(out, " · next charge {at}"))?;
+            subscription.expires_at.iter().try_for_each(|at| write!(out, " · ends {at}"))?;
+            subscription.is_auto_renewed.iter().try_for_each(|renews| write!(out, " · {}", if *renews { "auto-renew" } else { "no auto-renew" }))?;
+            writeln!(out)
+        })?;
+        self.charges.iter().try_for_each(|charge| {
+            write!(out, "    {} · {} {}", charge.period_start, charge.billed_cost, charge.billing_currency)?;
+            [
+                charge.region_id.as_deref(),
+                charge.service_name.as_deref(),
+                charge.sku_id.as_deref(),
+                charge.resource_id.as_deref(),
+                charge.resource_group.as_deref(),
+                charge.sub_account_id.as_deref(),
+                charge.description.as_deref(),
+                charge.owner.as_ref().map(ToString::to_string).as_deref(),
+                charge.estimated.then_some("estimated"),
+            ]
+            .into_iter()
+            .flatten()
+            .try_for_each(|part| write!(out, " · {part}"))?;
+            writeln!(out)
+        })?;
+        self.warnings.iter().try_for_each(|warning| writeln!(out, "    Unknown · {warning}"))
+    }
 }
 
 impl Statement {

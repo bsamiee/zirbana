@@ -21,8 +21,8 @@ use serde_json::{Value, json};
 use zirbana::project::Document;
 use zirbana::quantities::Duration;
 use zirbana_deployment::host::{Host, Run};
-use zirbana_deployment::requests::{self, Connect, Effect, Exec, FailureClass, Logs, Reply, Request, Visitor, defined};
-use zirbana_deployment::{Cancel, DeploymentError};
+use zirbana_deployment::requests::{self, Command, Effect, Reply, Request, Streams, Visitor, defined};
+use zirbana_deployment::{Cancel, DeploymentError, FailureClass};
 use zirbana_terminal::capture::{Capture, Contents};
 use zirbana_terminal::process::ExitStatus;
 
@@ -78,16 +78,6 @@ impl Reply for Values {
 }
 
 #[derive(Serialize, JsonSchema)]
-struct Streams {
-    stdout: Output,
-    stderr: Output,
-}
-
-impl Streams {
-    fn captured((stdout, stderr): (Capture, Capture)) -> Self { Self { stdout: Output::text(stdout, None), stderr: Output::text(stderr, None) } }
-}
-
-#[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct Output {
     value: Value,
@@ -135,17 +125,11 @@ impl From<Cancel> for Interruption {
 }
 
 impl Execution {
-    fn captured(output: Result<zirbana_terminal::process::Output<Cancel>, DeploymentError>, streams: (Capture, Capture)) -> Result<Answer, DeploymentError> {
-        let output = match output {
-            Ok(output) => output,
-            Err(error) => {
-                let streams = Streams::captured(streams);
-                let written = [&streams.stdout, &streams.stderr].into_iter().any(|stream| stream.value.as_str().is_none_or(|text| !text.is_empty()));
-                let partial = written.then(|| serde_json::to_value(streams)).transpose()?;
-                return Ok(Answer::failed(&error, partial));
-            }
+    fn captured(output: Result<zirbana_terminal::process::Output<Cancel>, DeploymentError>, stdout: Capture, stderr: Capture) -> Result<Answer, DeploymentError> {
+        let (output, failure) = match output {
+            Ok(output) => (output, None),
+            Err(error) => (zirbana_terminal::process::Output::new(None, None), Some(error)),
         };
-        let (stdout, stderr) = streams;
         let error = |source: io::Error| source.to_string();
         let (exit_code, signal) = match output.status {
             Some(ExitStatus::Exited(code)) => (Some(code), None),
@@ -161,11 +145,15 @@ impl Execution {
             wait_error: output.wait_error.map(error),
             interruption: output.interruption.map(Into::into),
         };
+        let is_written = [&execution.stdout, &execution.stderr].into_iter().any(|stream| stream.value.as_str().is_none_or(|text| !text.is_empty()));
         let failed = [&execution.input_error, &execution.wait_error, &execution.stdout.error, &execution.stderr.error].into_iter().any(Option::is_some);
-        let complete = execution.exit_code == Some(0) && execution.interruption.is_none() && !failed;
+        let is_complete = execution.exit_code == Some(0) && execution.interruption.is_none() && !failed;
         let value = serde_json::to_value(&execution)?;
-        let result = if complete { CallToolResult::structured(value) } else { CallToolResult::structured_error(value) };
-        Ok(Answer::Complete(result))
+        Ok(match failure {
+            Some(ended) => Answer::failed(&ended, is_written.then_some(value)),
+            None if is_complete => Answer::Complete(CallToolResult::structured(value)),
+            None => Answer::Complete(CallToolResult::structured_error(value)),
+        })
     }
 }
 
@@ -264,13 +252,8 @@ impl Answer {
 // --- [ROUTES]
 
 pub(crate) fn router() -> ToolRouter<Session> {
-    let mut registered = Registered(
-        ToolRouter::new()
-            .with_route(route(plain::<EmptyObject>("config", "Evaluate the definition and return its document", Effect::Read).with_output_schema::<Document>(), "config", config))
-            .with_route(route(tool::<Logs>(Logs::NAME, Logs::ABOUT, Effect::Read).with_output_schema::<Streams>(), Logs::NAME, logs))
-            .with_route(command::<Exec>(Exec::NAME, Exec::ABOUT, async |exec, run, host, streams| exec.capture(run, host, streams).await))
-            .with_route(command::<Connect>(Connect::NAME, Connect::ABOUT, async |connect, run, host, streams| connect.capture(run, host, streams).await)),
-    );
+    let config = route(plain::<EmptyObject>("config", "Evaluate the definition and return its document", Effect::Read).with_output_schema::<Document>(), "config", config);
+    let mut registered = Registered(ToolRouter::new().with_route(config));
     requests::each(&mut registered);
     registered.0
 }
@@ -278,26 +261,23 @@ pub(crate) fn router() -> ToolRouter<Session> {
 struct Registered(ToolRouter<Session>);
 
 impl Visitor for Registered {
-    fn visit<R: Request>(&mut self) { self.0.add_route(route(tool::<R>(R::NAME, R::ABOUT, R::EFFECT), R::NAME, answer::<R>)); }
+    fn request<R: Request>(&mut self) { self.0.add_route(route(tool::<R>(R::NAME, R::ABOUT, R::EFFECT), R::NAME, answer::<R>)); }
+
+    fn command<C: Command>(&mut self) { self.0.add_route(route(tool::<C>(C::NAME, C::ABOUT, C::EFFECT).with_output_schema::<Execution>(), C::NAME, capture::<C>)); }
 }
 
 async fn answer<R: Request>(request: R, run: &Run, host: &Host) -> Result<Answer, DeploymentError> {
     let mut values = Values::default();
-    let answered = requests::answer(request, run, host, &mut values).await;
+    let answered = request.answer(run, host, &mut values).await;
     let Values(mut sent) = values;
     let value = if R::REPEATS { (answered.is_ok() || !sent.is_empty()).then(|| json!({ "results": sent })) } else { sent.pop() };
     Ok(Answer::of(value, answered))
 }
 
-fn command<R: DeserializeOwned + JsonSchema + clap::Args + 'static>(
-    name: &'static str,
-    about: &'static str,
-    capture: impl AsyncFnOnce(R, &Run, &Host, (&mut Capture, &mut Capture)) -> Result<zirbana_terminal::process::Output<Cancel>, DeploymentError> + Clone + 'static,
-) -> ToolRoute<Session> {
-    route(tool::<R>(name, about, Effect::Run).with_output_schema::<Execution>(), name, async move |request: R, run: &Run, host: &Host| {
-        let mut streams = (captured(), captured());
-        Execution::captured(capture(request, run, host, (&mut streams.0, &mut streams.1)).await, streams)
-    })
+async fn capture<C: Command>(command: C, run: &Run, host: &Host) -> Result<Answer, DeploymentError> {
+    let (mut stdout, mut stderr) = (captured(), captured());
+    let output = command.capture(run, host, Streams { stdout: &mut stdout, stderr: &mut stderr }).await;
+    Execution::captured(output, stdout, stderr)
 }
 
 fn route<R: DeserializeOwned + 'static>(tool: Tool, command: &'static str, work: impl AsyncFnOnce(R, &Run, &Host) -> Result<Answer, DeploymentError> + Clone + 'static) -> ToolRoute<Session> {
@@ -351,11 +331,3 @@ const fn captured() -> Capture {
 }
 
 async fn config(_: EmptyObject, run: &Run, host: &Host) -> Result<Answer, DeploymentError> { defined(run, host, async |_, definition| Ok(Answer::of(Some(definition.value()?), Ok(())))).await }
-
-async fn logs(request: Logs, run: &Run, host: &Host) -> Result<Answer, DeploymentError> {
-    const LINES: usize = 100;
-    let (mut stdout, mut stderr) = (captured(), captured());
-    let read = Logs { tail: request.tail.or(Some(LINES)), ..request }.read(run, host, (&mut stdout, &mut stderr)).await;
-    let streams = Streams::captured((stdout, stderr));
-    Ok(Answer::of(Some(serde_json::to_value(streams)?), read))
-}

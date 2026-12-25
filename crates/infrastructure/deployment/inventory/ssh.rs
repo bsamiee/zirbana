@@ -27,7 +27,7 @@ use zirbana_placement::scheduling::Limits;
 use crate::DeploymentError;
 use crate::application::container::process_name;
 use crate::ownership::{WorkloadLabel, labelled};
-use crate::report::outcomes::Outcome;
+use crate::report::Outcome;
 
 // --- [MODELS] --------------------------------------------------------------------------
 
