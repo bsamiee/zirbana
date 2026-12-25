@@ -2,6 +2,8 @@ use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
+use itertools::Itertools;
+
 use crate::connection::ADMINISTRATOR;
 use crate::databases::{DatabaseSpec, ServerSpec};
 use crate::pgbouncer::{PoolerLimits, UserLimits};
@@ -15,100 +17,103 @@ const PROBES: u64 = 1;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug)]
 pub(crate) struct ConnectionLimits<'spec> {
     pub(crate) roles: BTreeMap<&'spec str, i32>,
     pub(crate) pooler: PoolerLimits,
     pub(crate) temp_files: BTreeMap<&'spec str, i32>,
     pub(crate) pooled: Vec<(&'spec str, u64)>,
+    pub(crate) unserved: BTreeMap<&'spec str, u64>,
     pub(crate) available: i32,
+}
+
+struct Share<'spec> {
+    role: &'spec str,
+    direct: u64,
+    pooled: UserLimits,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl<'spec> DatabaseSpec<'spec> {
+    fn copies(&self) -> u64 { u32::try_from(self.replicas).unwrap_or(u32::MAX).into() }
+
+    fn granted(&self, sessions: u64) -> (Share<'spec>, [(&'spec str, u64); 2]) {
+        let (surge, spare) = (self.surge as u64, sessions.saturating_sub(self.copies() + 1));
+        let writer_surge = surge.min(spare);
+        let reader_surge = surge.min(spare - writer_surge);
+        let direct = self.copies().min(sessions) + writer_surge;
+        let pool_size = sessions - direct - reader_surge;
+        let pooled = UserLimits { pool_size, connections: pool_size, clients: pool_size + self.copies() + 1 };
+        (Share { role: &self.roles.writer, direct: direct + u64::from(self.reserved_connections), pooled }, [(&self.roles.writer, writer_surge), (&self.roles.reader, reader_surge)])
+    }
+}
+
 impl<'spec> ConnectionLimits<'spec> {
     pub(crate) fn divide(spec: &ServerSpec<'spec>, observed: &LiveState, concurrency: NonZero<usize>) -> Self {
-        let databases = spec.databases;
-        let &LiveState { open_files, free_bytes, .. } = observed;
         let administrator = observed.administrator.as_deref().unwrap_or(ADMINISTRATOR);
-        let count = databases.len() as u64;
         let maximum = u64::from(observed.max_connections);
-        let backends = |connections: u64| i32::try_from(connections.min(maximum)).unwrap_or(i32::MAX);
-        let replicas = |database: &DatabaseSpec<'_>| (database.replicas as u64).min(maximum);
-        let reserve = |database: &DatabaseSpec<'_>| u64::from(database.reserved_connections).min(maximum);
-        let weight = |database: &DatabaseSpec<'_>| replicas(database) + 1;
-        let weights = || databases.iter().map(weight);
-        let total = weights().sum::<u64>();
-        let sockets = open_files.unwrap_or(u64::MAX).min(u64::from(i32::MAX.cast_unsigned())).saturating_sub(POOLER_DESCRIPTORS + PROBES);
-        let administrators = concurrency.get().min(databases.len().max(observed.databases.len()).max(1)) as u64;
-        let own = databases.iter().flat_map(|database| {
-            let reader = (database.roles.reader.as_str(), replicas(database) + reserve(database));
-            iter::once(reader).chain(database.schema.map(|_| (database.roles.owner.as_str(), 1)))
+        let poolers = u64::from(observed.open_files.is_some());
+        let sockets = observed.open_files.unwrap_or(u64::MAX).min(u64::from(i32::MAX.cast_unsigned())).saturating_sub(POOLER_DESCRIPTORS + PROBES);
+
+        let own = spec.databases.iter().flat_map(|database| {
+            let login = |role, direct| Share { role, direct, pooled: UserLimits { pool_size: 1, connections: poolers, clients: poolers } };
+            iter::once(login(&database.roles.reader, database.copies() + u64::from(database.reserved_connections))).chain(database.schema.map(|_| login(&database.roles.owner, 1)))
         });
         let logins = spec.logins.iter().map(|login| {
-            let demand = login.pooled_clients.values().copied().filter(|&clients| clients > 0);
-            let unserved = demand.clone().map(|clients| clients.min(sockets).saturating_sub(1)).sum::<u64>();
-            (login.role, (demand.count() as u64, login.direct_connections.min(maximum), unserved))
+            let clients = login.pooled_clients.values().filter(|&&clients| clients > 0).map(|&clients| clients.min(sockets));
+            let connections = (clients.clone().count() as u64).max(poolers);
+            Share { role: login.role, direct: login.direct_connections.min(maximum), pooled: UserLimits { pool_size: 1, connections, clients: clients.sum() } }
         });
-        let pooled_each = u64::from(open_files.is_some());
-        let fixed = own.map(|(role, direct)| (role, (pooled_each, direct, 0))).chain(logins).filter(|(role, _)| *role != administrator).collect::<BTreeMap<_, _>>();
-        let fixed_connections = administrators + pooled_each + fixed.values().map(|(pooled, direct, _)| pooled + direct).chain(databases.iter().map(reserve)).sum::<u64>();
-        let occupied = u64::from(observed.reserved_connections) + fixed_connections;
-        let fixed_pooled = pooled_each + fixed.values().map(|(pooled, ..)| pooled).sum::<u64>();
-        let waiting_demand = fixed.values().map(|(.., waiting)| waiting).sum::<u64>();
-        let reserved_clients = sockets.saturating_sub(2 * (fixed_pooled + count)).min(waiting_demand);
-        let serving = ((sockets - reserved_clients) / 2).saturating_sub(fixed_pooled);
-        let rest = maximum.saturating_sub(occupied).min((total - count).saturating_add(serving));
-        let writers = databases
-            .iter()
-            .zip(portions(rest, total, weights()))
-            .map(|(database, connections)| {
-                let direct = replicas(database).min(connections);
-                (database, connections - direct, direct + reserve(database))
-            })
-            .collect::<Vec<_>>();
-        let sessions = |(database, pooled, direct): &(&DatabaseSpec<'_>, u64, u64)| pooled + direct + replicas(database) + reserve(database) + 1;
-        let every_session = writers.iter().map(sessions).sum::<u64>();
-        let temp_file_limit = |bytes: u64, writer: &(&DatabaseSpec<'_>, u64, u64)| {
-            let (percent, sharing) = writer.0.temp_file_percent.map_or((50, every_session), |percent| (percent.get().min(100).into(), sessions(writer)));
-            let kibibytes = bytes.saturating_mul(percent).saturating_sub(1) / (100 * 1024);
-            kibibytes.checked_div(sharing).and_then(u64::checked_ilog2).map_or(0, |power| 1 << power.min(30))
+        let fixed = own.chain(logins).filter(|share| share.role != administrator).sorted_by_key(|share| share.role).collect::<Vec<_>>();
+        let fixed_pooled = poolers + fixed.iter().map(|share| share.pooled.connections).sum::<u64>();
+        let waiting = |share: &Share<'_>| share.pooled.clients.saturating_sub(share.pooled.connections);
+        let fixed_waiting = fixed.iter().map(waiting).sum::<u64>();
+
+        let administrators = concurrency.get().min(spec.databases.iter().map(|database| database.name).unique().count().max(observed.databases.len()).max(1)) as u64;
+        let reserved = spec.databases.iter().map(|database| u64::from(database.reserved_connections)).sum::<u64>() + u64::from(observed.reserved_connections);
+        let unallocated = maximum.saturating_sub(administrators + reserved + fixed_pooled + fixed.iter().map(|share| share.direct).sum::<u64>());
+        let free_sockets = sockets.saturating_sub(2 * fixed_pooled);
+        let poolable = (free_sockets - free_sockets.saturating_sub(2 * spec.databases.len() as u64).min(fixed_waiting)) / 2;
+        let available = unallocated.min(spec.databases.iter().map(DatabaseSpec::copies).sum::<u64>() + poolable);
+        let portioned = iter::zip(spec.databases, portions(available, spec.databases.iter().map(|database| database.copies() + 1)));
+        let (writers, surges): (Vec<_>, Vec<_>) = portioned.clone().map(|(database, sessions)| database.granted(sessions)).unzip();
+        let unserved = iter::zip(spec.databases, &surges).flat_map(|(database, granted)| granted.map(|(login, held)| (login, (database.surge as u64).saturating_sub(held))));
+
+        let pooled = fixed_pooled + writers.iter().map(|share| share.pooled.connections).sum::<u64>();
+        let queue = sockets.saturating_sub(2 * pooled);
+        let queues = portions(queue.min(fixed_waiting), fixed.iter().map(waiting)).chain(portions(queue.saturating_sub(fixed_waiting), writers.iter().map(waiting)));
+        let users = iter::zip(fixed.iter().chain(&writers), queues).map(|(share, queued)| (share.role, UserLimits { clients: share.pooled.connections + queued, ..share.pooled }));
+        let users = users.chain([(administrator, UserLimits { pool_size: 1, connections: 1, clients: 1 + PROBES })]);
+
+        let sharing = portioned.map(|(database, sessions)| (database, sessions + database.copies() + 1 + 2 * u64::from(database.reserved_connections)));
+        let every_session = sharing.clone().map(|(_, sessions)| sessions).sum::<u64>();
+        let temp_file_limit = |free: u64, (database, own_sessions): (&'spec DatabaseSpec<'spec>, u64)| {
+            let (percent, sessions) = database.temp_file_percent.map_or((50, every_session), |percent| (percent.get().min(100).into(), own_sessions));
+            let kibibytes = free.saturating_mul(percent).saturating_sub(1) / (100 * 1024) / sessions;
+            (database.roles.writer.as_str(), i32::try_from(kibibytes).unwrap_or(i32::MAX).isolate_highest_one())
         };
-        let pooled_connections = fixed_pooled + writers.iter().map(|(_, pooled, _)| pooled).sum::<u64>();
-        let clients = sockets.saturating_sub(pooled_connections);
-        let waiting = clients.saturating_sub(pooled_connections);
-        let fixed_waiting = waiting.min(waiting_demand);
-        let fixed_sessions = fixed
-            .iter()
-            .zip(portions(fixed_waiting, waiting_demand, fixed.values().map(|&(.., demand)| demand)))
-            .map(|((&role, &(pooled, direct, _)), share)| (role, direct, UserLimits { pool_size: u64::from(pooled > 0), connections: pooled, clients: pooled + share }));
-        let writer_sessions = writers
-            .iter()
-            .zip(portions(waiting - fixed_waiting, total, weights()))
-            .map(|(&(database, pooled, direct), share)| (database.roles.writer.as_str(), direct, UserLimits { pool_size: pooled, connections: pooled, clients: pooled + share }));
-        let held = fixed_sessions.chain(writer_sessions).collect::<Vec<_>>();
+
+        let backends = |sessions: u64| i32::try_from(sessions.min(maximum)).unwrap_or(i32::MAX);
+        let roles = fixed.iter().chain(&writers).map(|share| (share.role, share.direct + share.pooled.connections)).chain(surges.iter().map(|[_, reader]| *reader));
+        let roles = roles.filter(|(role, _)| *role != administrator).into_grouping_map().sum();
         Self {
-            roles: held.iter().filter(|(role, ..)| *role != administrator).map(|(role, direct, limits)| (*role, backends(limits.connections + direct))).collect(),
-            pooler: PoolerLimits {
-                clients: clients + pooled_each * PROBES,
-                users: held
-                    .into_iter()
-                    .map(|(role, _, limits)| (role.to_owned(), limits))
-                    .chain([(administrator.to_owned(), UserLimits { pool_size: pooled_each, connections: pooled_each, clients: pooled_each * (1 + PROBES) })])
-                    .collect(),
-            },
-            temp_files: free_bytes.into_iter().flat_map(|bytes| writers.iter().map(move |writer| (writer.0.name, temp_file_limit(bytes, writer)))).collect(),
-            pooled: writers.iter().map(|&(database, pooled, _)| (database.name, pooled)).collect(),
-            available: backends(rest),
+            roles: roles.into_iter().map(|(role, sessions)| (role, backends(sessions))).collect(),
+            pooler: PoolerLimits { clients: sockets.saturating_sub(pooled) + PROBES, users: users.map(|(role, limits)| (role.to_owned(), limits)).collect() },
+            temp_files: observed.free_bytes.map_or_default(|free| sharing.map(|share| temp_file_limit(free, share)).collect()),
+            pooled: writers.iter().map(|share| (share.role, share.pooled.connections)).collect(),
+            unserved: unserved.filter(|(_, copies)| *copies > 0).collect(),
+            available: backends(available),
         }
     }
 }
 
-fn portions(amount: u64, total: u64, weights: impl Iterator<Item = u64>) -> impl Iterator<Item = u64> {
-    weights.scan((0, 0), move |(units, previous), weight| {
-        *units += weight;
-        let apportioned = u64::try_from(u128::from(amount) * u128::from(*units) / u128::from(total.max(1))).unwrap_or(amount);
-        Some(apportioned - core::mem::replace(previous, apportioned))
+fn portions(amount: u64, weights: impl Iterator<Item = u64> + Clone) -> impl Iterator<Item = u64> + Clone {
+    let total = u128::from(weights.clone().sum::<u64>().max(1));
+    weights.scan((0, 0), move |(preceding, given), weight| {
+        *preceding += u128::from(weight);
+        let portion = u64::try_from(u128::from(amount) * *preceding / total).unwrap_or(amount) - *given;
+        *given += portion;
+        Some(portion)
     })
 }
 

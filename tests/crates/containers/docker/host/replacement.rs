@@ -211,6 +211,16 @@ async fn a_version_that_clients_use_outlives_the_next_replacement(#[case] used: 
     Ok(())
 }
 
+#[tokio::test]
+async fn a_change_of_the_first_member_replaces_the_kept_versions_of_the_whole_set() -> Outcome<()> {
+    let trial = Trial { retention: Retention::Keep, ..Trial::new(IN_TURN)? };
+    trial.kept().await?;
+    let changed = trial.specs("third")?.into_iter().take(1).chain(trial.specs("second")?.into_iter().skip(1)).map(|spec| ContainerSpec { retention: Retention::Remove, ..spec });
+    trial.apply(&trial.engine, &changed.collect::<Vec<_>>(), BTreeSet::new()).await.map_err(shown)?;
+    assert_eq!(trial.held().await?, [(Some("store"), "second".to_owned(), true), (Some("web"), "third".to_owned(), true)]);
+    Ok(())
+}
+
 #[rstest]
 #[case::until_they_close(ENDING * 20, true)]
 #[case::until_the_drain_ends(Duration::from_secs(1), false)]
