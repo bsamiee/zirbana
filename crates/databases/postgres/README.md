@@ -157,7 +157,7 @@ Each role and database gets a comment with `Server::owner`. `DatabaseSpec::acqui
 - Logins also lose the databases that `databases`, `logins` and `recorded` do not name for them, so state all of them in one call
 - Tables made after a `Read` need another one before the logins reach them. One database can be read by many requests, each with its own `roles`
 - `ServerSpec::recorded` lists databases you managed before, with their roles. Those missing from `databases` keep their data and lose their logins
-- `Server::drop_database` ends all sessions, deletes database and roles, and revokes what the roles hold in other databases. Repeat it after an interruption
+- `Server::drop_database` ends all sessions, deletes database and roles, and revokes what the roles hold elsewhere. Repeat it if interrupted
 - It refuses both without your mark, and roles that own objects in another database
 
 ### [04.2]-[SERVERS_OF_A_PROVIDER]
