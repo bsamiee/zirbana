@@ -43,7 +43,8 @@ use zirbana_deployment::state::{ClaimStore, DeploymentIdentity, Snapshot};
 use zirbana_docker::{Docker, Host, Label, Project};
 use zirbana_docker_tests::Object;
 use zirbana_placement::catalog::{Generated, ServiceEngine};
-use zirbana_placement::postgres::{POOLER, POOLER_PORT, PORT};
+use zirbana_postgres::pgbouncer;
+use zirbana_postgres::server::PORT;
 use zirbana_registry::{AuthConfig, Client};
 use zirbana_state::Files;
 use zirbana_state::records::Fingerprint;
@@ -251,7 +252,7 @@ impl Trial {
         Ok(match role {
             Role::Replica(number) => self.project.container_name(format_args!("app.web.serve.{number}")),
             Role::Postgres => self.project.container_name(database),
-            Role::Pooler => unit(&self.project, database, Some(POOLER))?,
+            Role::Pooler => unit(&self.project, database, Some(pgbouncer::NAME))?,
         })
     }
 
@@ -299,7 +300,7 @@ impl Trial {
     }
 
     async fn pooled_rows(&self) -> Result<Vec<(i64, String)>, Box<dyn Error>> {
-        Ok(sqlx::query_as("SELECT system_identifier, project FROM pg_control_system() CROSS JOIN sentinel").fetch_all(&mut self.database(POOLER_PORT).await?).await?)
+        Ok(sqlx::query_as("SELECT system_identifier, project FROM pg_control_system() CROSS JOIN sentinel").fetch_all(&mut self.database(pgbouncer::PORT).await?).await?)
     }
 
     async fn completed(&mut self) -> Result<Deployment, Box<dyn Error>> {

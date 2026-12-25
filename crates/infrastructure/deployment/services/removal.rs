@@ -8,7 +8,7 @@ use zirbana_docker::containers::ports::bindings;
 use zirbana_docker::{ContainerSpec, DockerError, Gateway};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{ServiceEngine, requirements};
-use zirbana_placement::postgres::PORT;
+use zirbana_postgres::server::PORT;
 
 use super::containers::{Definition, ServiceInstance, ServiceLifetime, specs};
 use super::postgres::{InstalledServer, invalid, role_names};

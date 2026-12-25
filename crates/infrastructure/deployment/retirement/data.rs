@@ -6,7 +6,7 @@ use zirbana::names::Name;
 use zirbana::reference::{Address, Segment};
 use zirbana_docker::containers::is_running;
 use zirbana_docker::{Docker, Project};
-use zirbana_placement::postgres::POOLER;
+use zirbana_postgres::pgbouncer;
 use zirbana_provisioning::execution::Outputs;
 
 use super::discovery::Inputs;
@@ -103,7 +103,7 @@ impl Server<'_> {
         (!(is_blocked && server.as_ref().is_some_and(is_running))).ok_or_else(in_use)?;
         let Some(volume) = volume else { return Ok(gone()) };
         self.stored.volume_conflict(&name, Some(&volume)).map_or(Ok(()), |reason| Err(RemovalError::refused(reason)))?;
-        docker.stop_and_remove(&unit(project, self.name, Some(POOLER))?).await?;
+        docker.stop_and_remove(&unit(project, self.name, Some(pgbouncer::NAME))?).await?;
         let is_last = self.shares().all(|(share, _)| named.contains(share));
         let cleared = if is_last && named.contains(&self.whole()) {
             None
