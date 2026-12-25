@@ -1,8 +1,10 @@
+#![feature(nonpoison_mutex, sync_nonpoison)]
+
 #![cfg(target_os = "linux")]
 
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, PoisonError};
+use std::sync::nonpoison::Mutex;
 
 use async_trait::async_trait;
 use futures::TryStreamExt;
@@ -113,8 +115,8 @@ impl Cloud for ControlPlane {
     async fn answer(&self, request: Request<Bytes>) -> Reply {
         let stated = http::parse::<BTreeMap<String, Value>>(request.body()).unwrap_or_default();
         let stated = |field: &str| stated.get(field).cloned().unwrap_or_default();
-        let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut grants = self.grants.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut keys = self.keys.lock();
+        let mut grants = self.grants.lock();
         let is_ended = *grants < 2 && request.headers().get("authorization").is_some_and(|held| held == "Bearer grant-1");
         let answered = match (request.method().as_str(), request.uri().path().trim_start_matches("/api/v2/")) {
             ("POST", "oauth/token") => {
@@ -133,11 +135,11 @@ impl Cloud for ControlPlane {
                 json!({})
             }
             ("POST", "device/n1/routes") => {
-                *self.routes.lock().unwrap_or_else(PoisonError::into_inner) = stated("routes");
+                *self.routes.lock() = stated("routes");
                 json!({})
             }
             ("GET", "device/n1") => {
-                let enabled = self.routes.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                let enabled = self.routes.lock().clone();
                 json!({ "nodeId": "n1", "hostname": "web", "addresses": [], "connectedToControl": true, "authorized": false, "enabledRoutes": enabled, "advertisedRoutes": enabled })
             }
             _ => return reply(StatusCode::NOT_FOUND, "{}"),
@@ -146,8 +148,8 @@ impl Cloud for ControlPlane {
     }
 
     async fn reset(&self) -> Outcome {
-        (*self.keys.lock().unwrap_or_else(PoisonError::into_inner), *self.grants.lock().unwrap_or_else(PoisonError::into_inner)) = (Vec::new(), 0);
-        *self.routes.lock().unwrap_or_else(PoisonError::into_inner) = json!(["0.0.0.0/0"]);
+        (*self.keys.lock(), *self.grants.lock()) = (Vec::new(), 0);
+        *self.routes.lock() = json!(["0.0.0.0/0"]);
         Ok(())
     }
 }

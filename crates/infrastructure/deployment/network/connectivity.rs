@@ -141,7 +141,7 @@ impl Connectivity {
         (document, placement, app): (&Document, &Placement, &App),
         (record, hosted): (&Record, &BTreeMap<&Name, &HostedEndpoint>),
         secrets: &BTreeMap<String, SecretString>,
-    ) -> Result<Vec<(VariableName, SecretString)>, DeploymentError> {
+    ) -> Result<(Vec<(VariableName, SecretString)>, BTreeMap<String, String>), DeploymentError> {
         let instances = &placement.resources.instances;
         let is_local = |instance: &&Instance<InstancePlacement>| instance.placed.machine() == Some(machine);
         let proxy = instances.iter().filter(is_local).find(|instance| instance.category == ServiceKind::ReverseProxy).map(Instance::name);
@@ -176,7 +176,7 @@ impl Connectivity {
         let bindings = resolver.connect(document, app, &stored, Access::Private { proxy, hosts: &hosts }, &names)?;
         let secret = app.settings.iter().filter(|(_, setting)| matches!(setting, Setting::Secret {}));
         let settings = secret.filter_map(|(key, _)| Some((VariableName::from(key), secrets.get(app_variable(&app.id, key).as_ref())?.clone())));
-        Ok(bindings.into_iter().chain(settings).collect())
+        Ok((bindings.into_iter().chain(settings).collect(), resolver.authorities(app, &stored)))
     }
 
     #[expect(clippy::type_complexity, reason = "One service maps its machine and each candidate address to the endpoints there")]

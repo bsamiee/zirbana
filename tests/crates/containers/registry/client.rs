@@ -3,7 +3,8 @@ use core::iter;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::nonpoison::Mutex;
+use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
@@ -39,7 +40,7 @@ async fn answer(State(peer): State<Arc<Peer>>, Path((_, digest)): Path<(String, 
     let Some(reader) = headers.get(AUTHORIZATION).and_then(|value| value.to_str().ok()?.strip_prefix("Bearer ")) else {
         return (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, format!("Bearer realm=\"http://{}/token\",service=\"apps\"", peer.host))]).into_response();
     };
-    peer.readers.lock().unwrap_or_else(PoisonError::into_inner).push(reader.to_owned());
+    peer.readers.lock().push(reader.to_owned());
     match (peer.refusal.filter(|_| reader == "anonymous"), peer.held.get(&PathBuf::from("blobs").join(digest.replace(':', "/")))) {
         (Some(refusal), _) => refusal.into_response(),
         (None, Some(bytes)) => ([(CONTENT_TYPE, MediaType::ImageManifest.to_string())], bytes.clone()).into_response(),
@@ -96,7 +97,7 @@ async fn a_read_is_signed_once_its_registry_refuses_or_limits_an_anonymous_one(#
     let credentials = AuthConfig { hosts: BTreeMap::from([(peer.host.parse()?, Credential::Password("ann".to_owned(), "sesame".into()))]), ..AuthConfig::default() };
     let reference = Reference::with_digest(peer.host.clone(), "apps".to_owned(), layout.digest().to_string());
     let found = Client::new(credentials).find(&reference).await?;
-    let readers = peer.readers.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    let readers = peer.readers.lock().clone();
     assert_eq!(found.map(|image| image.digest), Some(layout.digest().clone()));
     assert_eq!((readers.first().map(String::as_str), readers.last().map(String::as_str)), (Some("anonymous"), Some(answered)), "{readers:?}");
     Ok(())

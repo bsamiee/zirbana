@@ -22,7 +22,6 @@ use crate::containers::exec::Limits;
 use crate::containers::helpers::{HelperContainer, IMAGES};
 use crate::containers::{is_running, labels};
 use crate::errors::{DockerError, decode};
-use crate::networks::aliased;
 use crate::projects::{Label, Namespace, Project};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -116,20 +115,18 @@ impl Docker {
         Ok(connected.map(|peer| SocketAddr::new(peer.ip().to_canonical(), peer.port())).collect())
     }
 
-    pub(crate) async fn drain_and_stop(&self, project: &Project, container: &str) -> Result<BTreeMap<String, EndpointSettings>, DockerError> {
-        let leaving = self.container(container).await?.filter(is_running);
-        let aliases = leaving.iter().flat_map(aliased).collect();
-        if let Some(held) = &leaving {
-            if let Err(error) = self.withdraw_aliases(held, &aliases).await {
+    pub(crate) async fn drain_and_stop(&self, project: &Project, container: &str) -> Result<(), DockerError> {
+        if let Some(held) = self.container(container).await?.filter(is_running) {
+            if let Err(error) = self.withdraw_aliases(&held).await {
                 tracing::warn!(container, error = %Report::new(&error), "a leaving container could not give up its aliases");
             }
-            let stated = project.namespace.value(labels(held), Label::Drain).and_then(|stated| stated.parse().ok());
+            let stated = project.namespace.value(labels(&held), Label::Drain).and_then(|stated| stated.parse().ok());
             let within = stated.map_or(Duration::ZERO, Duration::from_millis);
             if let Err(error) = self.wait_idle(&project.namespace, container, within).await {
                 tracing::warn!(container, error = %Report::new(&error), "could not watch the connections of a leaving container");
             }
         }
-        self.stop(container).await.map(|()| aliases)
+        self.stop(container).await
     }
 
     async fn wait_idle(&self, namespace: &Namespace, container: &str, within: Duration) -> Result<(), DockerError> {

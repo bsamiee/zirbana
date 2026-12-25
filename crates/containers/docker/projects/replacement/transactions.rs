@@ -89,7 +89,7 @@ impl Record {
 
     pub(super) const fn is_candidate(&self) -> bool { matches!(self.stage, None | Some(Stage::Incoming)) }
 
-    pub(crate) fn was_running(&self) -> bool { self.stage == Some(Stage::Running) }
+    pub(crate) const fn was_running(&self) -> bool { matches!(self.stage, Some(Stage::Running | Stage::Removing | Stage::Archiving)) }
 }
 
 #[derive(Debug)]
@@ -113,13 +113,13 @@ impl Transaction {
     pub(super) fn address(&self, project: &Project, stage: Stage, position: usize, name: &str) -> String { format!("{}{}.{stage}.{position}.{name}", staged_prefix(project), self.id) }
 
     pub(crate) fn phase(&self) -> Phase {
-        let leaving = self.records.iter().find_map(|record| record.stage?.handover());
+        let left = self.predecessors().map(|record| record.stage?.handover()).collect::<Option<Vec<_>>>();
         let has_any = |stage| self.records.iter().any(|record| record.stage == stage);
-        match leaving {
-            Some(handover) => Phase::Leaving(handover),
-            None if !has_any(None) => Phase::Preparing,
-            None if self.keeps_predecessors() && !has_any(Some(Stage::Incoming)) => Phase::Kept,
-            None => Phase::Installed,
+        match left.as_deref() {
+            Some([handover, ..]) => Phase::Leaving(*handover),
+            _ if !has_any(None) => Phase::Preparing,
+            _ if self.keeps_predecessors() && !has_any(Some(Stage::Incoming)) => Phase::Kept,
+            _ => Phase::Installed,
         }
     }
 

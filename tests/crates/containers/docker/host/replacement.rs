@@ -96,7 +96,11 @@ impl Trial {
     async fn held(&self) -> Outcome<Held> {
         let observed = self.engine.observe_project(&self.project, BOUND).await.map_err(shown)?;
         let revision = |held: &ContainerInspectResponse| held.config.as_ref()?.env.as_ref()?.iter().find_map(|entry| entry.strip_prefix("REVISION=")).map(str::to_owned);
-        Ok(observed.containers.iter().map(|held| (name_of(held).unwrap_or_default().to_owned(), (revision(held).unwrap_or_default(), is_running(held)))).collect())
+        let serves = |held: &ContainerInspectResponse| {
+            let endpoint = held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref()?.get(&self.project.network().name));
+            is_running(held) && endpoint.and_then(|endpoint| endpoint.aliases.as_deref()).is_some_and(|aliases| self.names().iter().any(|name| aliases.iter().any(|alias| alias == name)))
+        };
+        Ok(observed.containers.iter().map(|held| (name_of(held).unwrap_or_default().to_owned(), (revision(held).unwrap_or_default(), serves(held)))).collect())
     }
 
     async fn id(&self, name: &str) -> Outcome<String> {

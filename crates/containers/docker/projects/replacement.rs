@@ -23,7 +23,8 @@ use crate::client::Docker;
 use crate::containers::comparison::Difference;
 use crate::containers::health::NotReady;
 use crate::containers::{ContainerSpec, auto_removes, id_of, is_active, is_running, labels, name_of};
-use crate::errors::{Conflict, ConflictOwner, DockerError, all};
+use crate::errors::{Conflict, ConflictOwner, DockerError, all, decode};
+use crate::networks::aliased;
 use crate::projects::plan::Resource;
 use crate::projects::{Label, Project};
 
@@ -126,7 +127,9 @@ impl Docker {
         let predecessor = self.predecessor(&spec, predecessor.as_deref(), retention).await?;
         let (mut body, declared) = self.container_body(&spec).await?;
         inherit_storage(&spec, &mut body, &declared, predecessor.as_ref().and_then(|held| held.mounts.as_deref()).unwrap_or_default())?;
-        body.labels.get_or_insert_default().insert(spec.project.namespace.key(Label::Replacement), receipt);
+        let names = predecessor.as_ref().map(aliased).filter(|names| !names.is_empty()).map(|names| serde_json::to_string(&names)).transpose()?;
+        let receipts = [(Label::Replacement, Some(receipt)), (Label::Predecessor, names)].into_iter().filter_map(|(label, value)| Some((label, value?)));
+        body.labels.get_or_insert_default().extend(spec.project.namespace.keyed(receipts));
         Ok(Candidate { spec, body, withheld: Withheld::default(), predecessor })
     }
 
@@ -223,7 +226,8 @@ impl Docker {
     async fn prove(&self, Candidate { spec, withheld: Withheld { aliases, restart_policy }, .. }: &Candidate, id: &str) -> Result<(), DockerError> {
         self.start(spec, id).await?;
         if !aliases.is_empty() {
-            self.attach_aliases(id, aliases).await?;
+            let started = self.container(id).await?.ok_or_else(|| DockerError::missing(&spec.name))?;
+            self.attach_aliases(&started, aliases).await?;
             self.wait_ready(spec, id).await?;
         }
         if restart_policy.is_some() {
@@ -340,22 +344,37 @@ impl Docker {
             self.rename(&record.id, &record.name).await?;
         }
         let Some(leaving) = Stage::leaving(handover) else { return Ok(()) };
-        for Record { id, position, name, .. } in transaction.predecessors().filter(|record| record.stage != Some(leaving)) {
+        let predecessors = transaction.predecessors().collect::<Vec<_>>();
+        let (_, marked) = predecessors.split_last().unzip();
+        for Record { id, position, name, .. } in marked.into_iter().flatten().filter(|record| record.stage != Some(leaving)) {
             self.rename(id, &transaction.address(project, leaving, *position, name)).await?;
         }
-        let successors = future::join_all(transaction.candidates().map(|record| self.container(&record.id))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        let carried = successors.into_iter().flatten().flat_map(|held| held.mounts.into_iter().flatten()).filter_map(|mount| mount.name).collect::<BTreeSet<_>>();
-        for Record { id, .. } in transaction.predecessors().rev() {
-            let aliases = self.drain_and_stop(project, id).await?;
+        let successors = self.successors(transaction).await?;
+        let carried = successors.values().flat_map(|held| held.mounts.iter().flatten()).filter_map(|mount| mount.name.clone()).collect::<BTreeSet<_>>();
+        for Record { id, position, .. } in predecessors.into_iter().rev() {
+            self.drain_and_stop(project, id).await?;
             match handover {
                 Handover::Archive => {
+                    self.name_again(project, id, successors.get(position)).await?;
                     self.retain(project, id).await?;
-                    self.attach_aliases(id, &aliases).await?;
                 }
                 _ => self.stop_and_retire(id, &carried).await?,
             }
         }
         Ok(())
+    }
+
+    async fn successors(&self, transaction: &Transaction) -> Result<BTreeMap<usize, ContainerInspectResponse>, DockerError> {
+        let reading = transaction.candidates().map(async |record| Ok(self.container(&record.id).await?.map(|held| (record.position, held))));
+        future::join_all(reading).await.into_iter().filter_map(Result::transpose).collect()
+    }
+
+    async fn name_again(&self, project: &Project, id: &str, successor: Option<&ContainerInspectResponse>) -> Result<(), DockerError> {
+        let recorded = successor.and_then(|held| project.namespace.value(labels(held), Label::Predecessor));
+        match (recorded, self.container(id).await?) {
+            (Some(recorded), Some(held)) => self.attach_aliases(&held, &decode("aliases of a former container", recorded.as_bytes())?).await,
+            _ => Ok(()),
+        }
     }
 
     async fn restore(&self, project: &Project, transaction: &Transaction) -> Result<(), NEVec<DockerError>> {
@@ -364,6 +383,10 @@ impl Docker {
         }
         let reading = transaction.predecessors().map(async |record| Ok::<_, DockerError>((record, self.container(&record.id).await?.ok_or_else(|| DockerError::missing(&record.name))?)));
         let previous = future::join_all(reading).await.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let successors = self.successors(transaction).await?;
+        for (record, _) in &previous {
+            self.name_again(project, &record.id, successors.get(&record.position)).await?;
+        }
         let overlaps = !previous.is_empty() && previous.iter().all(|(_, held)| is_running(held));
         if !overlaps {
             self.remove_candidates(project, transaction, false).await?;

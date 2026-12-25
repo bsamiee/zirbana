@@ -66,7 +66,7 @@ pub(super) struct ProcessContainer {
 impl Workload<'_> {
     pub(super) fn container(&self, AppHost { project, daemon, .. }: AppHost<'_>, replica: Option<NonZero<usize>>, copies: usize) -> Result<ProcessContainer, DeploymentError> {
         const FIRST: NonZero<usize> = NonZero::<usize>::MIN;
-        let Self { app, name: process, process: stated, mode, image, configuration: Configuration { variables, site } } = *self;
+        let Self { app, name: process, process: stated, mode, image, configuration: Configuration { variables, site, authorities } } = *self;
         let (reference, once) = (ProcessReference { app: app.id.clone(), process: process.clone() }, stated.run.is_task());
         let run = Run::local(app, process, stated)?;
         let entrypoint = run.command(&app.source)?.map(|words| words.iter().cloned().collect());
@@ -123,7 +123,8 @@ impl Workload<'_> {
         let mut spec = spec(project, &container, base, daemon.gateway, &image.reference, &nev![bridge.clone()])?;
         let endpoint = EndpointSettings { aliases: (!once && copies > 1).then(|| vec![address]), ..EndpointSettings::default() };
         spec.body.networking_config = Some(NetworkingConfig { endpoints_config: Some(HashMap::from([(bridge, endpoint)])) });
-        let uploads = site.iter().map(|bytes| Upload { path: SITE_FILE.to_owned(), mode: 0o644, bytes: bytes.clone().into(), exclusive: true, .. }).collect();
+        let trusted = authorities.iter().map(|(path, text)| Upload { path: path.clone(), mode: 0o644, bytes: text.clone().into_bytes().into(), .. });
+        let uploads = site.iter().map(|bytes| Upload { path: SITE_FILE.to_owned(), mode: 0o644, bytes: bytes.clone().into(), exclusive: true, .. }).chain(trusted).collect();
         let (retention, drain) = release.map_or((Retention::Remove, Duration::ZERO), |_| (Retention::Keep, spec.drain));
         let spec = Box::new(ContainerSpec { identity: name.clone(), name, started: !once, uploads, retention, drain, provenance, ..spec });
         Ok(ProcessContainer { reference, replica, spec, port })

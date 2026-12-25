@@ -1,13 +1,11 @@
 use core::net::Ipv6Addr;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use bollard::errors::Error;
 use bollard::models::{
     ContainerInspectResponse, ContainerSummary, EndpointIpamConfig, EndpointResource, EndpointSettings, Network, NetworkConnectRequest, NetworkCreateRequest, NetworkCreateResponse,
     NetworkDisconnectRequest, NetworkInspect,
 };
 use bollard::query_parameters::ListNetworksOptions;
-use futures::future::OptionFuture;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 
@@ -183,43 +181,45 @@ fn addresses(held: &ContainerInspectResponse) -> BTreeSet<[Option<String>; 3]> {
 }
 
 impl Docker {
-    pub(crate) async fn attach_aliases(&self, container: &str, networks: &BTreeMap<String, EndpointSettings>) -> Result<(), DockerError> {
-        let running = async || Ok::<_, DockerError>(self.container(container).await?.filter(is_running).as_ref().map(addresses));
-        let before = running().await?;
-        for (network, endpoint) in networks {
-            Box::pin(self.rejoin(container, network, endpoint.clone(), None)).await?;
-        }
-        match before.zip(running().await?) {
-            Some((before, after)) if before != after => self.api().restart_container(container, None).await.map_err(DockerError::operation("restart", container)),
-            _ => Ok(()),
-        }
-    }
-
-    pub(crate) async fn withdraw_aliases(&self, held: &ContainerInspectResponse, aliases: &BTreeMap<String, EndpointSettings>) -> Result<(), DockerError> {
+    pub(crate) async fn attach_aliases(&self, held: &ContainerInspectResponse, networks: &BTreeMap<String, EndpointSettings>) -> Result<(), DockerError> {
         let container = id_of(held)?;
         let current = endpoints(held).collect::<BTreeMap<_, _>>();
-        for (network, stated) in aliases {
-            let pinned = current.get(network).map(|endpoint| EndpointIpamConfig {
-                ipv4_address: endpoint.ip_address.clone(),
-                ipv6_address: endpoint.global_ipv6_address.clone(),
+        let names = |endpoint: &EndpointSettings| endpoint.aliases.iter().flatten().cloned().collect::<BTreeSet<_>>();
+        let missing = networks.iter().filter(|(network, stated)| current.get(network).is_none_or(|joined| names(joined) != names(stated))).collect::<Vec<_>>();
+        for (network, stated) in &missing {
+            let joined = current.get(network);
+            let in_use = joined.filter(|_| is_running(held)).and_then(|joined| joined.ipam_config.clone());
+            let endpoint = EndpointSettings { ipam_config: in_use.or_else(|| stated.ipam_config.clone()), ..(*stated).clone() };
+            Box::pin(self.rejoin(container, network, joined.is_some(), endpoint)).await?;
+        }
+        let moved = match missing.as_slice() {
+            [_, ..] if is_running(held) => self.container(container).await?.filter(is_running).is_some_and(|now| addresses(&now) != addresses(held)),
+            _ => false,
+        };
+        if moved { self.api().restart_container(container, None).await.map_err(DockerError::operation("restart", container)) } else { Ok(()) }
+    }
+
+    pub(crate) async fn withdraw_aliases(&self, held: &ContainerInspectResponse) -> Result<(), DockerError> {
+        let current = endpoints(held).collect::<BTreeMap<_, _>>();
+        for (network, stated) in aliased(held) {
+            let addresses = current.get(&network).map(|joined| EndpointIpamConfig {
+                ipv4_address: joined.ip_address.clone(),
+                ipv6_address: joined.global_ipv6_address.clone(),
                 ..stated.ipam_config.clone().unwrap_or_default()
             });
-            Box::pin(self.rejoin(container, network, EndpointSettings { aliases: None, ..stated.clone() }, pinned)).await?;
+            Box::pin(self.rejoin(id_of(held)?, &network, true, EndpointSettings { aliases: None, ipam_config: addresses, ..stated })).await?;
         }
         Ok(())
     }
 
-    async fn rejoin(&self, container: &str, network: &str, stated: EndpointSettings, pinned: Option<EndpointIpamConfig>) -> Result<(), DockerError> {
-        let id = stated.network_id.clone().filter(|id| !id.is_empty());
+    async fn rejoin(&self, container: &str, network: &str, leaves: bool, endpoint: EndpointSettings) -> Result<(), DockerError> {
+        let id = endpoint.network_id.clone().filter(|id| !id.is_empty());
         let network = id.as_deref().unwrap_or(network);
-        let leaving = NetworkDisconnectRequest { container: container.to_owned(), force: None };
-        self.api().disconnect_network(network, leaving).await.map_err(DockerError::operation("disconnect", container))?;
-        let connect = async |endpoint: EndpointSettings| self.api().connect_network(network, NetworkConnectRequest { container: container.to_owned(), endpoint_config: Some(endpoint) }).await;
-        let kept = pinned.map(|addresses| connect(EndpointSettings { ipam_config: Some(addresses), ..stated.clone() }));
-        let joined = match OptionFuture::from(kept).await {
-            None | Some(Err(Error::DockerResponseServerError { .. })) => connect(stated).await,
-            Some(joined) => joined,
-        };
-        joined.map_err(DockerError::operation("connect", container))
+        if leaves {
+            let leaving = NetworkDisconnectRequest { container: container.to_owned(), force: None };
+            self.api().disconnect_network(network, leaving).await.map_err(DockerError::operation("disconnect", container))?;
+        }
+        let joining = NetworkConnectRequest { container: container.to_owned(), endpoint_config: Some(endpoint) };
+        self.api().connect_network(network, joining).await.map_err(DockerError::operation("connect", container))
     }
 }
