@@ -303,7 +303,7 @@ fn a_field_reaches_the_record_under_any_name(#[case] language: zirbana_bindings:
         fs_err::write(path, text)
     })?;
     let output = Command::new(program.first().ok_or("a program has a runtime")?).args(program.iter().skip(1)).env("PYTHONPATH", "python").current_dir(project.path()).output()?;
-    let record = serde_json::from_slice::<Value>(&output.stdout).ok();
+    let record = zirbana::decoding::read::<Value>(&output.stdout).ok();
     assert_eq!(record, Some(json!({ "max-size": 5, "read-only": true, "window": { "from": "a", "max-age": 1 }, "rest": {} })), "{}", printed(&output));
     Ok(())
 }
