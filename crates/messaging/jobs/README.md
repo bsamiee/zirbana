@@ -226,8 +226,8 @@ async fn work(stopped: impl Future<Output = ()>) -> Result<(), ServeError> { ser
 - `slots` is 1 unless stated. A `group` with a `name` and a `from` position under `source` reads a stream
 - Answer a cancelled delivery too. Its slot is taken until then, for the length of the grace period
 - Closing the input or the output counts each open delivery as a failed attempt
-- An unreadable line that names a delivery is refused with `invalid-argument`. Its job fails for good, with the decode error as reason
-- An unreadable line that names none ends the exchange with the error
+- Unreadable lines that name a delivery are refused with `invalid-argument`. The job fails for good, with the decode error as reason
+- Unreadable lines that name none end the exchange with the error
 - `WorkerOptions`, `Request` and `Response` derive the JSON Schema of each line
 
 ## [06]-[FEATURES]
