@@ -45,7 +45,7 @@ mod survey;
 
 pub use errors::{Call, ProviderError, Refusal, present};
 pub use kind::{CONCURRENT_READS, Kind, Natives};
-pub use provider::{Company, Looks, Operation, Progress, Provider, Replay, Submission};
+pub use provider::{Company, Looks, Operation, Progress, Provider, Replay, Submission, Writes, uncontended};
 pub use reach::look_once;
 pub use resource::{Discovery, Identity, Location, Lookup, Observation, Owner, Recorded, is_same};
 pub use supplier::{Fixed, Resource, Scope, Standing, Supplier};

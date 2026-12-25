@@ -7,7 +7,7 @@ use uuid::Uuid;
 use zirbana_accounts::cloudflare::Client;
 use zirbana_accounts::{Owner, ProviderError};
 
-use crate::tunnels::hostname;
+use crate::hostnames::hostname;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -41,7 +41,7 @@ impl CacheRules {
         let rule = Rule::respecting_origin(host, owner, held.first().and_then(|held| held.rule.description.as_deref()));
         let request = match (&ruleset, held) {
             (_, [held, later @ ..]) if held.rule == rule && !later.iter().any(|later| rule.yields_to(&later.rule)) => None,
-            (Some(ruleset), [held, ..]) => Some((Method::PATCH, vec![ruleset.id.as_str(), "rules", &held.id], json!(Placed { rule, position: json!({ "after": "" }) }))),
+            (Some(ruleset), [held, ..]) => Some((Method::PATCH, vec![ruleset.id.as_str(), "rules", &held.id], json!(Rule { position: Some(json!({ "after": "" })), ..rule }))),
             (Some(ruleset), []) => Some((Method::POST, vec![ruleset.id.as_str(), "rules"], json!(rule))),
             (None, _) => Some((Method::POST, Vec::new(), json!({ "name": "Cache rules", "kind": "zone", "phase": PHASE, "rules": [rule] }))),
         };
@@ -95,6 +95,8 @@ struct Rule {
     #[serde(default)]
     action_parameters: Value,
     enabled: bool,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    position: Option<Value>,
 }
 
 impl Rule {
@@ -111,17 +113,11 @@ impl Rule {
                 "vary": { "default": { "action": "passthrough" } }
             }),
             enabled: true,
+            position: None,
         }
     }
 
     fn yields_to(&self, later: &Self) -> bool { later.enabled && later.action_parameters != self.action_parameters }
-}
-
-#[derive(Serialize)]
-struct Placed {
-    #[serde(flatten)]
-    rule: Rule,
-    position: Value,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

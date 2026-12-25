@@ -70,6 +70,7 @@ Each package lists the rights its kinds need. Connecting asks the provider nothi
 None of these calls waits for the provider. They return a `Submission`, which you can store as JSON. When it holds an operation, ask `status` until that is `Finished`. Then `read` until the object is `ready`, or until `failure` says why it never will be.
 
 - While the provider works on the object, `change` and `remove` can return without sending anything. Repeat them until `read` shows the result
+- Compute Engine refuses a change while the object is not ready or a peering is under way. The call then sends it again, for up to 4 minutes
 - `Progress::Awaiting` needs a person, as for an unpaid order
 - `Progress::Ending` needs nobody. The object goes by itself when its paid term ends
 - Failed objects stay, and can cost money until you remove them

@@ -8,7 +8,7 @@ use tokio::time::{sleep, timeout};
 use zirbana_faults::{Fault, Line};
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Resolver, Startup};
 use zirbana_reverse_proxy::traefik::{Host, Proxy, Routes};
-use zirbana_reverse_proxy::{Listener, Route, RouteError};
+use zirbana_reverse_proxy::{Route, RouteError};
 
 use crate::proxy::{ADMINISTRATION, Container, DIRECTORY, Failure, Outcome, WITHIN, beside, network, started};
 
@@ -34,7 +34,7 @@ async fn a_new_host_gets_its_certificate_once_its_name_leads_to_any_entry_point(
     let proxy = started(&network, &["--volumes-from", &authority], startup.arguments().chain([trusted])).await?;
 
     let backends = NEBTreeSet::new("192.0.2.12:8080".parse()?);
-    let route = Route { host: HOST, path: None, listener: Listener::Https { entry_point: "tls" }, backends: &backends, response_timeout: None };
+    let route = Route { host: HOST, path: None, entry_point: "tls", terminates_tls: true, backends: &backends, response_timeout: None };
     let hosts = BTreeSet::from([HOST.to_owned()]);
     let routes = Routes::new([route])?;
     proxy.install("shop", &routes, WITHIN).await?;
@@ -59,6 +59,6 @@ async fn a_new_host_gets_its_certificate_once_its_name_leads_to_any_entry_point(
     };
     timeout(WITHIN, covered).await??;
     let files = proxy.host.exec(&format!("ls {DIRECTORY}"), "").await?;
-    assert_eq!(files.lines().collect::<BTreeSet<_>>(), BTreeSet::from(["acme.json", "shop.toml"]), "no order leaves a file, whether it ended or was killed");
+    assert_eq!(files.lines().collect::<BTreeSet<_>>(), BTreeSet::from(["acme.json", "shop.yml"]), "no order leaves a file, whether it ended or was killed");
     Ok(())
 }

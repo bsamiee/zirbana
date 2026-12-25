@@ -17,15 +17,7 @@ use crate::errors::DnsError;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-#[cfg(any(feature = "azure", feature = "cloudflare", feature = "digitalocean"))]
-pub(crate) mod fields;
-#[cfg(any(feature = "aws", feature = "google"))]
-pub(crate) mod native;
 pub(crate) mod presentation;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const LATER_TYPES: [(&str, u16); 4] = [("IPSECKEY", 45), ("LOC", 29), ("SPF", 99), ("URI", 256)];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -41,14 +33,6 @@ impl Ttl {
         match self {
             Self::Automatic => Duration::from_mins(5),
             Self::Seconds(seconds) => Duration::from_secs(1).saturating_mul(seconds),
-        }
-    }
-
-    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-    pub(crate) fn seconds(self, key: &RecordKey) -> Result<u32, DnsError> {
-        match self {
-            Self::Seconds(seconds) => Ok(seconds),
-            Self::Automatic => Err(DnsError::unsupported(key)),
         }
     }
 }
@@ -149,6 +133,15 @@ impl RecordSet {
         Self { key, ttl: Ttl::Automatic, proxied: false, values }.with_ttl(ttl)
     }
 
+    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+    pub(crate) fn held(key: &RecordKey, ttl: Option<impl TryInto<u32>>, values: impl IntoIterator<Item = Result<RData, DnsError>>) -> Result<Self, DnsError> {
+        let ttl = ttl.and_then(|ttl| ttl.try_into().ok()).ok_or_else(|| DnsError::refused(key, "the provider states no TTL for it"))?;
+        Self::new(key.name.clone(), Ttl::Seconds(ttl), values.into_iter().collect::<Result<Vec<_>, _>>()?)
+    }
+
+    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+    pub(crate) fn seconds(&self) -> Result<u32, DnsError> { if let Ttl::Seconds(seconds) = self.ttl { Ok(seconds) } else { Err(DnsError::unsupported(&self.key)) } }
+
     pub fn proxied(self) -> Result<Self, DnsError> {
         match self.key.kind {
             RecordType::A | RecordType::AAAA | RecordType::CNAME => Ok(Self { ttl: Ttl::Automatic, proxied: true, ..self }),
@@ -185,6 +178,7 @@ impl RecordSet {
 pub(crate) fn absolute(name: &str) -> Result<Name, DnsError> { TextForm::ZONE.absolute(name) }
 
 fn record_type(text: &str) -> Result<RecordType, DnsError> {
+    const LATER_TYPES: [(&str, u16); 4] = [("IPSECKEY", 45), ("LOC", 29), ("SPF", 99), ("URI", 256)];
     let text = text.to_ascii_uppercase();
     let number = LATER_TYPES.iter().find(|(name, _)| *name == text).map(|(_, number)| *number).or_else(|| text.strip_prefix("TYPE")?.parse().ok());
     number.map_or_else(|| text.parse().map_err(DnsError::protocol("read the record type")), |number| Ok(RecordType::from(number)))

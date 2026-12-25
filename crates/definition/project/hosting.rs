@@ -13,7 +13,7 @@ use crate::decoding::{Either, OneOrMore};
 use crate::environment::Scope;
 use crate::errors::{Refusal, Site, grouped, listed, repeated};
 use crate::names::VariableName;
-use crate::network::canonical;
+use crate::network::host_bits;
 use crate::provider::{ObjectStorage, ProviderName, aws, azure, digitalocean, google};
 use crate::quantities::Size;
 use crate::reference::{Address, Id, Kind, Origin, ProcessReference, ResourceOptions, Segment};
@@ -153,7 +153,7 @@ impl HostedService {
         let stated = json!(self);
         let tag = stated.as_object().into_iter().flat_map(Map::keys).map(String::as_str).collect::<Vec<_>>();
         let refused = root.keys(&tag).rows("admits", self.terms().admits.into_iter().flatten()).filter_map(|(at, admission)| match admission {
-            Admission::Range(range @ IpNet::V4(_)) => canonical((at, range)),
+            Admission::Range(range @ IpNet::V4(_)) => Some(at.refuse(host_bits(range)?)),
             Admission::Range(range @ IpNet::V6(_)) => Some(at.refuse(format!("a hosted database admits IPv4 ranges alone, and `{range}` is IPv6"))),
             Admission::Runner => None,
         });

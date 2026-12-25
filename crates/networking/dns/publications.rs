@@ -1,10 +1,10 @@
 use core::time::Duration;
 use core::{fmt, iter, slice};
-use std::collections::BTreeSet;
 
 use futures::future::join_all;
 use hickory_resolver::TokioResolver;
 use hickory_resolver::proto::rr::RecordType;
+use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep, timeout};
@@ -43,10 +43,7 @@ impl Publication {
     pub fn next(self, desired: Vec<RecordSet>) -> Self { Self { previous: self.desired, desired, ..self } }
 
     #[must_use]
-    pub fn withdrawn(self) -> Self {
-        let standing = iter::chain(self.previous, self.desired).collect::<BTreeSet<_>>();
-        Self { previous: standing.into_iter().collect(), desired: Vec::new(), ..self }
-    }
+    pub fn withdrawn(self) -> Self { Self { previous: iter::chain(self.previous, self.desired).sorted_unstable().dedup().collect(), desired: Vec::new(), ..self } }
 
     #[must_use]
     pub fn settled(self, at: Timestamp) -> Self {
@@ -77,9 +74,10 @@ impl Publication {
         self.desired.iter().cloned().map(Expectation::Published).chain(withdrawn.cloned().map(Expectation::Withdrawn))
     }
 
-    fn unproven(&self, reason: impl fmt::Display) -> DnsError { self.unconfirmed(None, self.provable().map(|expected| Propagation { expected, objections: vec![reason.to_string()] }).collect()) }
-
-    fn unconfirmed(&self, after: Option<Duration>, unproven: Vec<Propagation>) -> DnsError { DnsError::Unconfirmed { zone: self.zone.observed.domain.clone(), after, unproven } }
+    fn unproven(&self, after: Option<Duration>, reason: impl fmt::Display) -> DnsError {
+        let unproven = self.provable().map(|expected| Propagation { expected, objections: vec![reason.to_string()] }).collect();
+        DnsError::Unconfirmed { zone: self.zone.observed.domain.clone(), after, unproven }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -87,19 +85,10 @@ impl Publication {
 impl ZoneClient {
     pub async fn publish(&self, publication: &Publication, resumed: bool) -> Result<Vec<Operation>, DnsError> { self.send(&self.plan(publication, resumed).await?).await }
 
-    pub async fn progress(&self, operations: &[Operation]) -> Result<Progress, DnsError> {
-        let standing = join_all(operations.iter().map(async |operation| self.managed()?.status(operation).await.map_err(|source| DnsError::from(source.unconfirmed())))).await;
-        let standing = standing.into_iter().collect::<Result<Vec<_>, _>>()?;
-        Ok(standing
-            .into_iter()
-            .filter(|progress| !matches!(progress, Progress::Finished | Progress::Expired | Progress::Ending { .. }))
-            .min_by_key(|progress| matches!(progress, Progress::Pending { .. }))
-            .unwrap_or(Progress::Finished))
-    }
-
     pub async fn confirm(&self, publication: &Publication, operations: &[Operation], within: Duration) -> Result<Publication, DnsError> {
         let resolver = resolver()?;
-        timeout(within, self.look(&resolver, publication, &mut operations.to_vec())).await.unwrap_or_else(|_| Err(publication.unproven(format_args!("the proof did not finish within {within:?}"))))
+        let proof = timeout(within, self.prove(&resolver, publication, &mut operations.to_vec())).await;
+        proof.unwrap_or_else(|_| Err(publication.unproven(None, format_args!("the proof did not finish within {within:?}"))))
     }
 
     pub async fn settle(&self, plan: &RecordPlan, within: Duration) -> Result<Publication, DnsError> {
@@ -109,11 +98,11 @@ impl ZoneClient {
         let (started, resolver) = (Instant::now(), resolver()?);
         let left = || within.saturating_sub(started.elapsed());
         let mut operations = self.send(plan).await?;
-        let mut last = publication.unproven(format_args!("the proof did not finish within {within:?}"));
+        let mut last = publication.unproven(None, format_args!("the proof did not finish within {within:?}"));
         let proof = async {
             let mut looks = Looks::default();
             loop {
-                last = match self.look(&resolver, publication, &mut operations).await {
+                last = match self.prove(&resolver, publication, &mut operations).await {
                     Err(error) if matches!(error, DnsError::Unconfirmed { .. }) || error.retry_after().is_some() => error,
                     outcome => return outcome,
                 };
@@ -124,17 +113,21 @@ impl ZoneClient {
         outcome.unwrap_or(Err(last))
     }
 
-    async fn look(&self, resolver: &TokioResolver, publication: &Publication, operations: &mut Vec<Operation>) -> Result<Publication, DnsError> {
-        match self.progress(operations).await? {
-            Progress::Finished | Progress::Expired | Progress::Ending { .. } => {
-                operations.clear();
-                let seen = propagation(resolver, &self.zone.observed, publication.provable().collect()).await?;
-                let unproven = seen.into_iter().filter(|seen| !seen.is_proven()).collect::<Vec<_>>();
-                unproven.is_empty().then(|| publication.clone().settled(Timestamp::now())).ok_or_else(|| publication.unconfirmed(None, unproven))
+    async fn prove(&self, resolver: &TokioResolver, publication: &Publication, operations: &mut Vec<Operation>) -> Result<Publication, DnsError> {
+        let followed = operations.iter().map(async |operation| {
+            let provider = self.managed()?;
+            match provider.status(operation).await.map_err(ProviderError::unconfirmed)? {
+                Progress::Finished | Progress::Expired | Progress::Ending { .. } => Ok(()),
+                Progress::Pending { after } => Err(publication.unproven(after, "the provider has not finished the change")),
+                Progress::Awaiting(reason) | Progress::Failed { reason } => Err(DnsError::from(ProviderError::sdk(provider.provider(), "finish the DNS change")(reason).unconfirmed())),
             }
-            Progress::Pending { after } => Err(publication.unconfirmed(after, Vec::new())),
-            Progress::Awaiting(reason) | Progress::Failed { reason } => Err(ProviderError::sdk(self.managed()?.provider(), "finish the DNS change")(reason).unconfirmed().into()),
-        }
+        });
+        let unfinished = join_all(followed).await.into_iter().filter_map(Result::err).min_by_key(|error| matches!(error, DnsError::Unconfirmed { .. }));
+        unfinished.map_or(Ok(()), Err)?;
+        operations.clear();
+        let mut unproven = propagation(resolver, &self.zone.observed, publication.provable().collect()).await?;
+        unproven.retain(|seen| !seen.is_proven());
+        unproven.is_empty().then(|| publication.clone().settled(Timestamp::now())).ok_or_else(|| DnsError::Unconfirmed { zone: self.zone.observed.domain.clone(), after: None, unproven })
     }
 }
 

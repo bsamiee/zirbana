@@ -6,15 +6,15 @@ use async_trait::async_trait;
 use aws_sdk_ec2::Client;
 use aws_sdk_ec2::primitives::DateTime;
 use aws_sdk_ec2::types::{self, Address, DomainType, Filter, NatGatewayState, ResourceType, TagSpecification};
+use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, write_error};
 use zirbana_accounts::ec2::{self, Native, filter, made, owner_tags, tag};
-use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Replay, Resource, Scope, Standing, Submission, Supplier, present};
+use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Replay, Resource, Scope, Standing, Submission, Supplier, Writes, present};
 
 use super::{PROVIDER, missing};
-use crate::networks::each;
 use crate::resources::{NatGateway, Placement, State, TimeoutSeconds, Translation};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -53,18 +53,20 @@ impl Supplier<NatGateway> for Account {
     async fn apply(&self, found: &Observation<NatGateway>, wanted: &Translation<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         match (found.observed.state, &found.revision, found.owning_request()) {
             (State::Stale, Some(reserved), Some(owner)) if wanted.addresses.is_empty() => translate(self, &found.location, wanted, vec![reserved.clone()], owner).await.map(|_| None),
-            (State::Stale, reserved, _) => release(self, &found.location, reserved.as_deref()).await.map(|()| None),
+            (State::Stale, reserved, _) => release(self, &found.location, reserved.clone()).await,
             _ => Err(PROVIDER.refuse(&found.identity.id, Refusal::Unsupported("the provider has neither sizes nor timeouts for a NAT gateway"))),
         }
     }
 
     async fn delete(&self, found: &Observation<NatGateway>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let (id, client) = (&found.identity.id, self.writer(&found.location));
-        let deletion = async { present(client.delete_nat_gateway().nat_gateway_id(id).send().await.map_err(write_error("delete the NAT gateway"))).map(drop) };
-        let is_begun = each(false, (found.observed.state != State::Stale).then_some(deletion)).await?;
-        let left = Supplier::<NatGateway>::find(self, Lookup::Id(id)).await.map_err(|error| if is_begun { error.unconfirmed() } else { error })?;
-        let reserved = left.filter(|left| left.observed.state == State::Stale).and_then(|left| left.revision);
-        each(is_begun, [release(self, &found.location, reserved.as_deref())]).await.map(|_| None)
+        let id = &found.identity.id;
+        let deletion = async { present(types::NatGateway::delete(self.writer(&found.location), id.clone()).await).map(|_| None) };
+        let released = async {
+            let left = Supplier::<NatGateway>::find(self, Lookup::Id(id)).await?;
+            release(self, &found.location, left.filter(|left| left.observed.state == State::Stale).and_then(|left| left.revision)).await
+        };
+        let sent = Writes::default().then((found.observed.state != State::Stale).then_some(deletion)).await?;
+        sent.then([released]).await.map(|sent| sent.operation)
     }
 }
 
@@ -121,8 +123,7 @@ async fn allocations(account: &Account, addresses: &BTreeSet<Ipv4Addr>) -> Resul
     Ok(held)
 }
 
-async fn release(account: &Account, location: &Location, reserved: Option<&str>) -> Result<(), ProviderError> {
-    let Some(reserved) = reserved else { return Ok(()) };
-    let releasing = account.writer(location).release_address().allocation_id(reserved);
-    present(releasing.send().await.map_err(write_error("release the Elastic IP of the NAT gateway"))).map(drop)
+async fn release(account: &Account, location: &Location, reserved: Option<String>) -> Result<Option<Operation>, ProviderError> {
+    let releasing = reserved.map(|reserved| Address::delete(account.writer(location), reserved));
+    present(OptionFuture::from(releasing).await.transpose()).map(|_| None)
 }

@@ -12,7 +12,7 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{self, Mutation, Native, Path, last, marks, resource_path, zone_of};
 use zirbana_accounts::google::Project;
-use zirbana_accounts::{Kind, Location, Lookup, Natives, Observation, Operation, Owner, ProviderError, Submission};
+use zirbana_accounts::{Kind, Location, Lookup, Natives, Observation, Operation, ProviderError, Submission};
 
 use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot, bytes, check_source};
 use crate::machines::google::PROVIDER;
@@ -88,7 +88,7 @@ impl Kind<Project> for Disk {
             .set_or_clear_provisioned_iops(iops)
             .set_or_clear_provisioned_throughput(throughput)
             .set_labels(marks(owner));
-        project.insert(Owner::name(<Self as Kind<Project>>::ENDPOINT, owner), disk).await
+        project.insert::<Self, _>(&request, owner, disk).await
     }
 
     async fn apply(project: &Project, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -155,7 +155,7 @@ impl Kind<Project> for Snapshot {
 
     async fn create(project: &Project, disk: &Observation<Disk>, owner: Uuid) -> Result<Submission, ProviderError> {
         let snapshot = model::Snapshot::new().set_source_disk(source(project, &disk.location, &disk.identity.id)?).set_labels(marks(owner));
-        project.insert(Owner::name(<Self as Kind<Project>>::ENDPOINT, owner), snapshot).await
+        project.insert::<Self, _>(&disk, owner, snapshot).await
     }
 
     async fn observe(_: &Project, native: model::Snapshot) -> Result<Observation<Self>, ProviderError> {

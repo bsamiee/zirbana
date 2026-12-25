@@ -76,8 +76,9 @@ impl Startup<'_> {
 
     fn internal(&self) -> impl Iterator<Item = String> + '_ {
         let ping = self.ping.filter(|entry| !entry.is_administration());
-        let name = ping.map_or(Administration::ENTRY_POINT, |entry| entry.name);
-        let answers = ["--ping=true".to_owned(), format!("--ping.entryPoint={name}")];
-        self.administration.arguments().into_iter().chain(ping.into_iter().flat_map(EntryPoint::arguments)).chain(answers)
+        let listens = format!("--entryPoints.{}.address={}", Administration::ENTRY_POINT, self.administration.address());
+        let answers = format!("--ping.entryPoint={}", ping.map_or(Administration::ENTRY_POINT, |entry| entry.name));
+        let stated = ["--api.insecure=true".to_owned(), "--api.dashboard=false".to_owned(), listens, "--ping=true".to_owned(), answers];
+        stated.into_iter().chain(ping.into_iter().flat_map(EntryPoint::arguments))
     }
 }

@@ -104,7 +104,7 @@ impl Kind<Subscription> for Server {
                 "network": network.map(|network| json!({ "delegatedSubnetResourceId": network.id, "privateDnsZoneArmResourceId": network.dns_zone })),
             }
         });
-        subscription.put::<Self>(name, owner, body).await
+        subscription.put::<Self>(&request, owner, body).await
     }
 
     async fn apply(subscription: &Subscription, found: &Observation<Self>, change: &Change<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
