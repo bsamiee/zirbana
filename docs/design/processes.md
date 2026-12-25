@@ -39,7 +39,7 @@ One copy runs unless `place` states `replicas`. `replicas: 'each'` runs one copy
 
 With a route, requests from outside come through the proxy alone. Without one, a process that states a `port` is reached at `127.0.0.1:<port>` on its machine, where its first copy answers.
 
-In a named environment, a path that the image declares as `VOLUME` is kept in a Docker volume for each copy. The next version of that copy finds the files again, also after a rename of its app through `aliases`, and so does a copy that was taken away and comes back to its machine. A process under another name starts with empty volumes, and the former ones stay. `plan` refuses to move a copy to another machine, as its files stay behind. To start empty there, `apply` once without that copy, then declare it on the new machine.
+In a named environment, a path that the image declares as `VOLUME` is kept in a Docker volume for each copy. The next version of that copy finds the files again, also after a rename of its app through `aliases`, and so does a copy that was taken away and comes back to its machine. A process under another name starts with empty volumes, and the former ones stay. Give no machine the name of a retired one that ran the same copy, or a renamed app can start with empty volumes there. `plan` refuses to move a copy to another machine, as its files stay behind. To start empty there, `apply` once without that copy, then declare it on the new machine.
 
 ## [02]-[READINESS]
 
