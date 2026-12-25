@@ -1,7 +1,6 @@
-use core::net::Ipv4Addr;
 use core::num::NonZero;
 
-use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig, Mount, MountType, PortBinding};
+use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig, Mount, MountType};
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};
@@ -88,14 +87,12 @@ impl ServerConfig<'_> {
     }
 
     #[must_use]
-    pub fn container(&self, project: &Project, name: &str, image: PinnedImage, published: NonZero<u16>) -> ContainerSpec {
-        let unit = project.container_name(name);
-        let binding = PortBinding { host_ip: Some(Ipv4Addr::LOCALHOST.to_string()), host_port: Some(published.to_string()) };
-        let volume = (self.storage == Storage::Durable).then(|| vec![Mount { target: Some(DATA.to_owned()), source: Some(unit.clone()), typ: Some(MountType::VOLUME), ..Mount::default() }]);
-        let host = HostConfig { init: Some(true), port_bindings: Some([(format!("{PORT}/tcp"), Some(vec![binding]))].into()), mounts: volume, ..HostConfig::default() };
+    pub fn container(&self, project: &Project, name: &str, image: PinnedImage, published: Option<NonZero<u16>>) -> ContainerSpec {
+        let volume = || Mount { target: Some(DATA.to_owned()), source: Some(project.container_name(name)), typ: Some(MountType::VOLUME), ..Mount::default() };
+        let host = HostConfig { init: Some(true), mounts: (self.storage == Storage::Durable).then(|| vec![volume()]), ..HostConfig::default() };
         let env = vec![format!("{}={}", Engine::PASSWORD_VARIABLE, self.administrator.expose_secret())];
         let body = ContainerCreateBody { cmd: Some(self.command().into()), env: Some(env), host_config: Some(host), ..ContainerCreateBody::default() };
         let probe = Probe { check: Some(Check::Command(self.engine.ready())), .. };
-        ContainerSpec { project: project.clone(), identity: name.to_owned(), name: unit, image, body, probe, uploads: vec![self.users()], .. }
+        ContainerSpec { probe, uploads: vec![self.users()], ..ContainerSpec::service(project, name, image, &[(PORT, published)], body) }
     }
 }

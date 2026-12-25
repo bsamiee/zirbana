@@ -25,8 +25,14 @@ pub const INSTALLER: Download<'static> = Download {
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Daemon {
+    Answering,
+    Running,
+    Stopped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Membership {
-    Root,
     Effective,
     NextLogin,
     Absent,
@@ -44,9 +50,8 @@ pub enum Change {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installation {
     pub release: Option<Version>,
-    pub reachable: bool,
     pub cli: bool,
-    pub service_active: bool,
+    pub daemon: Daemon,
     pub membership: Membership,
 }
 
@@ -59,26 +64,25 @@ impl Installation {
                 if test -d /run/systemd/system; then systemctl is-active docker.service docker.socket
                 else rc-service docker status >&2 && echo active; fi
             }
-            printf '%s\0' "$(id -u)" "$(id -nG)" "$(id -nG -- "$1")" \
-                "$(docker --version)" "$(docker version --format '{{.Server.Version}}')" "$(dockerd --version)" "$(service)""#;
+            client=$(docker --version) server=
+            case $client in 'Docker version '*) server=$(timeout 10 docker version --format '{{.Server.Version}}');; esac
+            printf '%s\0' "$(id -u)" "$(id -nG)" "$(id -nG -- "$1")" "$client" "$server" "${server:-$(dockerd --version)}" "$(service)""#;
         let reply = machine.exec(shell(FACTS, [machine.user().await?]), &[], Privilege::User).await?;
         let facts = machine.records(SUBJECT, &reply)?.pop().ok_or_else(|| machine.malformed(SUBJECT, None))?;
-        let [uid, held, granted, client, server, daemon, service] = facts.map(String::from_utf8_lossy);
+        let [uid, held, granted, client, server, release, service] = facts.map(String::from_utf8_lossy);
         let is_in = |names: &str| names.split_ascii_whitespace().any(|name| name == group);
         let cli = client.starts_with("Docker version ");
-        let answered = Some(server.trim_ascii()).filter(|server| cli && !server.is_empty());
-        let release = answered.or_else(|| daemon.split([' ', ',']).nth(2)).map(|stated| {
-            let release = stated.trim_start_matches('v').replace('~', "-").parse::<Version>();
-            release.map_err(|source| machine.malformed(format!("Docker release `{stated}`"), Some(source.into())))
-        });
+        let stated = release.trim_start_matches("Docker version ").split(',').next().filter(|stated| !stated.is_empty());
         Ok(Self {
-            release: release.transpose()?,
-            reachable: answered.is_some(),
+            release: stated.map(|stated| version(stated).map_err(|source| machine.malformed(format!("Docker release `{stated}`"), Some(source.into())))).transpose()?,
             cli,
-            service_active: matches!(service.lines().collect::<Vec<_>>().as_slice(), ["active", ..] | ["inactive", "active"]),
+            daemon: match service.lines().collect::<Vec<_>>().as_slice() {
+                _ if !server.is_empty() => Daemon::Answering,
+                ["active", ..] | ["inactive", "active"] => Daemon::Running,
+                _ => Daemon::Stopped,
+            },
             membership: match &*uid {
-                "0" => Membership::Root,
-                _ if is_in(&held) => Membership::Effective,
+                uid if uid == "0" || is_in(&held) => Membership::Effective,
                 _ if is_in(&granted) => Membership::NextLogin,
                 _ => Membership::Absent,
             },
@@ -88,10 +92,14 @@ impl Installation {
     #[must_use]
     pub fn changes(&self, minimum: &Version) -> Vec<Change> {
         let install = !self.cli || self.release.as_ref().is_none_or(|release| release.cmp_precedence(minimum).is_lt());
-        let start = install || (!self.reachable && !self.service_active);
-        let join = !self.reachable && self.membership == Membership::Absent;
-        let reconnect = !self.reachable && matches!(self.membership, Membership::Absent | Membership::NextLogin);
-        [install.then_some(Change::Install), start.then_some(Change::Start), join.then_some(Change::AddToGroup), reconnect.then_some(Change::Reconnect)].into_iter().flatten().collect()
+        let refused = self.daemon != Daemon::Answering;
+        let steps = [
+            (Change::Install, install),
+            (Change::Start, install || self.daemon == Daemon::Stopped),
+            (Change::AddToGroup, refused && self.membership == Membership::Absent),
+            (Change::Reconnect, refused && self.membership != Membership::Effective),
+        ];
+        steps.into_iter().filter(|&(_, needed)| needed).map(|(change, _)| change).collect()
     }
 }
 
@@ -130,6 +138,11 @@ pub async fn prepare(machine: &mut Machine, changes: &[Change], minimum: &Versio
         .map_err(|source| PreparationError { change, completed: changes.iter().copied().take(index).collect(), source: Box::new(source) })?;
     }
     Ok(())
+}
+
+fn version(stated: &str) -> Result<Version, semver::Error> {
+    let parts = stated.trim_start_matches('v').split('.').map(|part| part.strip_prefix('0').filter(|rest| rest.starts_with(|digit: char| digit.is_ascii_digit())).unwrap_or(part));
+    parts.format(".").to_string().replace('~', "-").parse()
 }
 
 pub fn with_group(group: &str, path: Option<&OsStr>, invocation: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<Command, shlex::QuoteError> {

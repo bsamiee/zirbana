@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Report;
 use std::path::PathBuf;
 
-use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HostConfig, HostConfigLogConfig, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum};
+use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HostConfig, HostConfigLogConfig, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum};
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
@@ -18,6 +18,7 @@ use zirbana::reference::Address;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::Check;
 use zirbana_docker::containers::name_of;
+use zirbana_docker::containers::ports::{ContainerPort, PublishedPort, publish};
 use zirbana_docker::expiry::{Deadline, ended_lifetime};
 use zirbana_docker::networks::HOST_ALIAS;
 use zirbana_docker::projects::Observation;
@@ -159,13 +160,8 @@ pub(crate) async fn planned(
             row.retention = Retention::KeepRunning;
         }
         if let (Some(address), Some(port)) = (routed.and_then(|scope| scope.origin), container.port) {
-            let port = format!("{port}/tcp");
-            let exposed = row.body.exposed_ports.get_or_insert_default();
-            if !exposed.contains(&port) {
-                exposed.push(port.clone());
-            }
-            let binding = PortBinding { host_ip: Some(address.to_string()), host_port: None };
-            row.body.host_config.get_or_insert_default().port_bindings.get_or_insert_default().entry(port).or_default().get_or_insert_default().push(binding);
+            row.body.exposed_ports = Some(vec![ContainerPort::tcp(port).to_string()]);
+            row.body.host_config.get_or_insert_default().port_bindings = Some(publish([PublishedPort::tcp(port, address, None)]));
         }
         if let (ServiceLifetime::Session { owner, .. }, Lifetime::Ephemeral) = (lifetime, container.lifetime) {
             row.project = row.project.owned_by(Clone::clone(*owner));
@@ -203,7 +199,7 @@ pub(crate) async fn resolve_images<'read>(
     Ok(images)
 }
 
-fn check(probe: &Probe<NonZero<u16>>) -> Check {
+pub(crate) fn check(probe: &Probe<NonZero<u16>>) -> Check {
     match probe {
         Probe::Tcp(port) => Check::Tcp(*port),
         Probe::Http(Http { port, path }) => Check::Http { port: *port, path: path.to_string() },
