@@ -9674,7 +9674,6 @@ dependencies = [
  "zirbana-backup",
  "zirbana-docker-tests",
  "zirbana-faults",
- "zirbana-object-storage",
 ]
 
 [[package]]
@@ -9706,7 +9705,6 @@ dependencies = [
  "bollard-buildkit-proto",
  "bytes",
  "cargo-lock",
- "cargo_metadata",
  "derive_more",
  "fs-err",
  "futures",
@@ -9894,7 +9892,6 @@ dependencies = [
  "futures",
  "google-cloud-billing-v1",
  "google-cloud-compute-v1",
- "google-cloud-gax",
  "google-cloud-monitoring-v3",
  "google-cloud-wkt",
  "ipnet",
@@ -9978,7 +9975,6 @@ dependencies = [
  "aws-types",
  "axum",
  "backon",
- "base64 0.23.1",
  "bollard",
  "bytesize",
  "clap",
@@ -10076,6 +10072,7 @@ dependencies = [
  "hickory-resolver",
  "itertools 0.16.0",
  "jiff 1.1.1",
+ "proptest",
  "reqwest",
  "rstest",
  "serde",
@@ -10156,9 +10153,11 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "futures",
+ "http",
  "itertools 0.16.0",
  "proptest",
  "reqwest",
+ "rstest",
  "secrecy",
  "serde",
  "serde_json",
@@ -10308,7 +10307,6 @@ dependencies = [
  "tokio",
  "zirbana-filesystem",
  "zirbana-machine",
- "zirbana-terminal",
 ]
 
 [[package]]
@@ -10480,7 +10478,6 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
- "serde_path_to_error",
  "tokio",
  "url",
  "uuid",
@@ -10528,7 +10525,6 @@ dependencies = [
  "serde_path_to_error",
  "thiserror 2.0.24",
  "url",
- "uuid",
  "zirbana",
  "zirbana-placement",
  "zirbana-project-tests",
@@ -10617,7 +10613,6 @@ dependencies = [
  "async-trait",
  "derive_more",
  "futures",
- "itertools 0.16.0",
  "jiff 1.1.1",
  "proptest",
  "rstest",
@@ -10753,7 +10748,6 @@ dependencies = [
  "zirbana-faults",
  "zirbana-filesystem",
  "zirbana-machine",
- "zirbana-ssh",
  "zirbana-ssh-tests",
  "zirbana-terminal",
 ]

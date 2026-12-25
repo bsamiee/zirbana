@@ -96,6 +96,7 @@ impl Docker {
     }
 
     pub async fn capture(&self, container: &str, config: ExecConfig, stdin: Option<&[u8]>, limits: Limits) -> Result<Output, DockerError> {
+        let stdin = stdin.filter(|bytes| !bytes.is_empty());
         let capturing = async {
             let Attached { id, output, mut input } = self.attach_exec(container, ExecConfig { attach_stdin: Some(stdin.is_some()), ..config }).await?;
             let writing = OptionFuture::from(stdin.map(async |bytes| {
