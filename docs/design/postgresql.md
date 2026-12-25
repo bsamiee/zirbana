@@ -56,7 +56,7 @@ Files at the top of the folder run in the order of their names, one statement af
 - Statements that write rows, or change grants or settings, are refused by file. On a server that does not exist yet, the first apply refuses them
 - Fill a new database with a [`seed` task](processes.md), and change the rows of a live one with a `release` task
 - `CREATE EXTENSION` is refused. State the extension under `extensions`
-- [Some kinds](../../crates/databases/postgres/README.md#05-declared_schemas), such as publications, are refused. Ones created by hand stay
+- [Some kinds](../../crates/databases/postgres/README.md#03-declared_schemas), such as publications, are refused. Ones created by hand stay
 
 ### [03.2]-[PLAN]
 

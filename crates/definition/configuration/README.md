@@ -65,7 +65,7 @@ Node and Python apps call `getDb()` and `get_db()`. Rust apps declare `mod resou
 
 ## [04]-[SQL_QUERIES]
 
-With the `postgres` feature, `Target::render_with_queries` adds a typed function for each SQL statement of a Node or Python app. A `Query` holds the key of the database, the statement and its [description](../../databases/postgres/README.md#06-statement_description), which a real PostgreSQL server supplies. The functions work with [Postgres.js and Psycopg](../../../docs/SHAPE.md#03-app_access).
+With the `postgres` feature, `Target::render_with_queries` adds a typed function for each SQL statement of a Node or Python app. A `Query` holds the key of the database, the statement and its [description](../../databases/postgres/README.md#051-statement_description), which a real PostgreSQL server supplies. The functions work with [Postgres.js and Psycopg](../../../docs/SHAPE.md#03-app_access).
 
 - Node reads `int8`, `numeric` and `money` as text, since a `number` cannot hold them all
 - Every argument accepts `null`, as PostgreSQL does not say which ones can be
