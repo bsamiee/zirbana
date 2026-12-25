@@ -31,7 +31,6 @@ use crate::host::digest;
 use crate::inventory::Inventory;
 use crate::network::Topology;
 use crate::plan::{Artifacts, Planner, platform};
-use crate::release::{Replica, Running};
 use crate::state::{Snapshot, sealed};
 use crate::worker::Duty;
 
@@ -122,35 +121,16 @@ fn installed(instance: &Instance<InstancePlacement>, state: &Snapshot) -> Result
 
 pub(crate) fn unusable(placement: &Placement, state: &Snapshot, topology: &Topology<'_>) -> Vec<DeploymentError> {
     let instances = &placement.resources.instances;
-    let moved = instances.iter().filter_map(|instance| {
-        let on = instance.placed.machine()?;
-        let prior = state.volumes.get(instance.name()).filter(|prior| *prior != on.name())?;
-        let reason = format!("{} holds data on {prior}. Moving it to {on} requires a volume transfer", instance.name());
-        Some((instance.address(), DeploymentError::Reported(reason)))
+    let copies = placement.processes.iter().filter(|run| !run.trigger.is_task()).map(|run| {
+        let placed = run.on.iter().flat_map(|(on, copies)| (1..=copies.get()).map(move |copy| (on.name(), NonZero::new(copy))));
+        (Address::from(&run.process), Address::from(&run.process.app).child(Segment::Release), placed.collect::<BTreeSet<_>>())
     });
-    let leaving = placement.processes.iter().filter(|run| !run.trigger.is_task()).filter_map(|run| {
-        let address = Address::from(&run.process.app).child(Segment::Release);
-        let Running { containers, volumes, .. } = Running::read(state.record(&address)?.requests().next()?).ok().flatten()?;
-        let copies = run.on.iter().flat_map(|(on, copies)| (1..=copies.get()).map(move |number| Replica { machine: on.name().clone(), process: run.process.clone(), number: NonZero::new(number) }));
-        let placed = copies.collect::<BTreeSet<_>>();
-        let to = placed.iter().find(|replica| !containers.contains_key(*replica))?;
-        let is_left = |replica: &Replica| replica.process == run.process && containers.contains_key(replica) && !placed.contains(replica);
-        let (point, volume) = volumes.iter().find(|(point, _)| is_left(&point.replica))?;
-        let reason = format!(
-            "a copy of {} keeps `{}` in volume {volume} on {}. Moving it to {} requires a volume transfer. Apply once without that copy to start empty there",
-            run.process, point.path, point.replica.machine, to.machine
-        );
-        Some((address, DeploymentError::Reported(reason)))
-    });
-    let carried = placement.resources.containers.iter().filter_map(|container| {
-        let address = Address::from(&container.id);
-        let held = state.kept.get(&address).filter(|held| held.machine != *container.on.name())?;
-        let reason = format!("{} keeps {held}. Moving it to {} requires a volume transfer. Declare it under another name to start empty there", container.id, container.on);
-        Some((address, DeploymentError::Reported(reason)))
-    });
+    let servers = instances.iter().filter_map(|instance| Some((instance.address(), instance.address(), BTreeSet::from([(instance.placed.machine()?.name(), None)]))));
+    let containers = placement.resources.containers.iter().map(|container| (Address::from(&container.id), Address::from(&container.id), BTreeSet::from([(container.on.name(), None)])));
+    let moved = copies.chain(servers).chain(containers).filter_map(|(owner, subject, placed)| Some((subject, DeploymentError::Reported(state.volumes.stranded(&owner, &placed)?))));
     let (_, misplaced) = state.services.clone().place(owned(placement));
     let invalid = instances.iter().filter_map(|instance| Some((instance.address(), installed(instance, state).err()?)));
-    let refused = moved.chain(leaving).chain(carried).chain(misplaced.into_iter().map(|(owner, error)| (owner, error.into()))).chain(invalid).chain(topology.unattachable());
+    let refused = moved.chain(misplaced.into_iter().map(|(owner, error)| (owner, error.into()))).chain(invalid).chain(topology.unattachable());
     refused.map(|(owner, error): (Address, DeploymentError)| error.at(owner)).collect()
 }
 

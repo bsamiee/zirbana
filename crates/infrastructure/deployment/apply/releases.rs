@@ -12,6 +12,7 @@ use oci_spec::image::Digest;
 use serde_json::Value;
 use tokio::sync::{Mutex, OnceCell};
 use tokio::time::sleep;
+use uuid::Uuid;
 use zirbana::app::App;
 use zirbana::app::source::Source;
 use zirbana::names::{Domain, Name};
@@ -31,13 +32,14 @@ use super::graph::Assignment;
 use super::hosts::{self, Host};
 use crate::DeploymentError;
 use crate::application::configuration::{self, Configuration};
-use crate::application::container::{Mode, Workload, process_name, volume_name};
+use crate::application::container::{Mode, Workload, process_name};
 use crate::application::image::{Engine, Runnable};
 use crate::application::process::Launch;
 use crate::application::task::{Purpose, Task, TaskRun, data_identity, data_shares};
 use crate::application::{AppHost, Runtime, launching};
 use crate::ingress::{self, Backend, Gateway, Ingress, Publication, Published, ROUTES, dns, origin, publications, routed};
-use crate::release::{Contents, MountPoint, Replica, Running, volumes};
+use crate::record::{MountPoint, stamp};
+use crate::release::{Contents, Replica, Running};
 use crate::state::{Claim, Snapshot};
 use crate::storage::refused;
 use crate::suppliers::Identities;
@@ -83,9 +85,7 @@ impl<'run> AppRelease<'run> {
             (Some(_), Some(_)) => Action::Update,
         };
         let standing = standing.unwrap_or_default();
-        let on = assignment.placement.processes.iter().filter(|run| run.process.app.name() == name).flat_map(|run| run.on.keys().into_iter().map(|on| on.name().clone())).collect::<BTreeSet<_>>();
-        let stored = standing.volumes.iter().filter(|(point, _)| on.contains(&point.replica.machine)).map(|(point, volume)| (point.clone(), volume.clone())).collect();
-        let running = Mutex::new(running.unwrap_or_else(|| Running { volumes: stored, ..standing.clone() }));
+        let running = Mutex::new(running.unwrap_or_else(|| standing.clone()));
         Ok(Self {
             app,
             address,
@@ -153,7 +153,6 @@ impl<'run> AppRelease<'run> {
             containers,
             routes: running.routes.clone().filter(|held| !held.is_empty()),
             last_runs: claim.state().runs_of(&self.name),
-            volumes: running.volumes.clone(),
         };
         let outputs = released.outputs()?;
         let settling = claim.record(&self.address, |held| {
@@ -257,14 +256,15 @@ impl<'run> Deploying<'run> {
         let (runtime, image, configuration) = (host.ready()?, held.runnable(on.name())?, self.configured(held, host).await?);
         let origin = if self.placement.is_routed(&reference.into()) { self.paths(|paths| origin(paths, on))? } else { None };
         let replicas = (1..=copies.get()).map(NonZero::new).collect::<Vec<_>>();
-        let recorded = volumes(&self.claim.state())?;
-        let mounted = iproduct!(&replicas, &image.volumes).map(|(&number, path)| {
-            let point = MountPoint { replica: Replica { machine: on.name().clone(), process: reference.clone(), number }, path: path.clone() };
-            volume_name(&self.operator.project, &point, &recorded).map(|volume| (point, volume))
+        let drawing = self.claim.update(|next| {
+            let drawn = iproduct!(&replicas, &image.volumes).map(|(&copy, path)| {
+                let point = MountPoint { owner: reference.into(), machine: Some(on.name().clone()), copy, path: path.clone() };
+                let volume = next.volumes.keep(point.clone(), || self.operator.project.container_name(Uuid::new_v4().simple())).volume.clone();
+                (point, volume)
+            });
+            Ok::<_, DeploymentError>(drawn.collect::<BTreeMap<_, _>>())
         });
-        let mounted = mounted.collect::<Result<BTreeMap<_, _>, _>>()?;
-        let own = recorded.into_iter().filter(|(point, _)| point.replica.process.app == app.id && point.replica.machine == *on.name()).chain(mounted.clone());
-        held.advance(self.claim, |next| next.volumes.extend(own)).await?;
+        let mounted = drawing.await?;
         let running = Runtime { machine: on.name(), published: *published, origin, devices: &runtime.devices, release: self.release.revision, volumes: &mounted };
         let mode = Mode::Release(&running);
         let (name, process) = app.processes().find(|(declared, _)| **declared == reference.process).ok_or_else(|| DeploymentError::Unplanned { name: reference.process.clone() })?;
@@ -281,6 +281,7 @@ impl<'run> Deploying<'run> {
         });
         held.launched.lock().await.extend(started.into_iter().map(|launch| (on.name().clone(), launch)));
         advancing.await?;
+        stamp(self.claim, &runtime.docker, Some(on.name())).await?;
         DeploymentError::all(failed)
     }
 

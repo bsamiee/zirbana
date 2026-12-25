@@ -27,7 +27,7 @@ use zirbana_placement::services::{BucketPolicy, ShareKind};
 use zirbana_provisioning::record::Request;
 
 use super::{Demand, Inventory, Machine, Provision, Reached, ssh, unread};
-use crate::DeploymentError;
+use crate::{DeploymentError, RecordError};
 use crate::accounts::compute::provider;
 use crate::application::launching;
 use crate::ingress::{Exposure, Gateway, dns, edge};
@@ -87,7 +87,7 @@ fn recorded<'run>(state: &Snapshot, serving: impl IntoIterator<Item = &'run Proc
     Evidence {
         running: placed.into_iter().chain(serving).collect(),
         present,
-        retained: state.volumes.iter().map(|(name, on)| (state.services.address(name), on.clone())).collect(),
+        retained: state.stored().map(|(name, on)| (state.services.address(name), on.clone())).collect(),
         messages: grouped(state.records.iter().flat_map(|(address, record)| record.live().filter_map(messages).map(|held| (address.clone(), held)))),
         servers: state.services.instances.iter().filter_map(|(name, held)| held.ownership.as_deref().map(|owned| (held.address(name), (owned.category, owned.engine)))).collect(),
         installed: state.services.instances.iter().filter_map(|(name, held)| Some((name.clone(), held.postgres.as_deref()?.clone()))).collect(),
@@ -223,7 +223,11 @@ impl Inventory {
         self.failures.extend(crate::ingress::unreachable(named, &placement).into_iter().chain(uncertified).map(|(subject, error)| error.at(subject)));
         self.failures.extend(state.into_iter().flat_map(|state| works::unusable(&placement, state, &operator.topology(named))));
         self.notes.extend(unrouted_buckets(&placement));
-        self.notes.extend(state.into_iter().flat_map(|state| left(&placement, state)));
+        let observed = reached.iter().filter_map(|(name, reached)| Some((name, &reached.engine.as_ref()?.2)));
+        let lost = state.into_iter().flat_map(|state| observed.clone().flat_map(|(name, observed)| state.volumes.lost(observed, move |point| point.machine.as_ref() == Some(name))));
+        let lost = lost.filter(|(point, ..)| placement.dependencies.declares(&point.owner)).map(|(point, _, reason)| DeploymentError::from(RecordError::Retained(NEVec::new(reason))).at(point.owner.clone()));
+        self.failures.extend(lost);
+        self.notes.extend(state.into_iter().flat_map(|state| state.volumes.undeclared(|owner| placement.dependencies.declares(owner))));
         self.enter(planner, &placement, state, reached);
         (!planner.is_whole()).then(|| self.narrow(|subject| works::concerns(&placement.selection, true, named, subject)));
         Some(placement)
@@ -271,11 +275,6 @@ impl Inventory {
             .unzip();
         (quotas, varying.into_iter().flatten().chain(unlisted).collect())
     }
-}
-
-fn left(placement: &Placement, state: &Snapshot) -> impl Iterator<Item = String> {
-    let undeclared = state.kept.iter().filter(|(owner, _)| placement.resources.containers.iter().all(|container| Address::from(&container.id) != **owner));
-    undeclared.map(|(owner, held)| format!("{owner} is not declared, and keeps {held}"))
 }
 
 fn unrouted_buckets(placement: &Placement) -> impl Iterator<Item = String> {

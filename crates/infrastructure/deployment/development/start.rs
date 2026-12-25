@@ -192,7 +192,7 @@ impl<'run> Starting<'run> {
         let created = OptionFuture::from(is_absent.then(|| docker.ensure_network(&project.namespace, network.clone()))).await.transpose()?;
         let joined = created.map(|id| Network { id: Some(id), name: Some(network.name), labels: network.labels, ..Network::default() });
         let observed = Observation { networks: observed.networks.into_iter().chain(joined).collect(), ..observed };
-        let forgetting = self.claim.update(|state| Ok::<_, DeploymentError>(state.services.forget_lost(project, &observed)));
+        let forgetting = self.claim.update(|state| Ok::<_, DeploymentError>(state.forget_gone(&observed, |point| point.machine.is_none())));
         forgetting.await?.into_iter().for_each(|volume| tracing::warn!(volume, "the volume is gone with its data, so its server starts empty"));
         let settled = launching(observed.clone(), BTreeSet::new());
         drop(self.engine.set(Engine { docker, daemon, observed, settled }));

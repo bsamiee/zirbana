@@ -104,11 +104,6 @@ impl Machine<'_> {
         let unit = self.project.container_name(target);
         let stored = self.state.services.stored(target).ok();
         let volume = self.observed.volumes.iter().find(|volume| volume.name == unit);
-        if let Some(record) = stored
-            && let Some(reason) = record.instance.volume_conflict(&unit, volume)
-        {
-            return Err(RecordError::Retained(NEVec::new(reason)).into());
-        }
         let created = volume.and_then(crate::record::created);
         let volume = volume.map(|held| held.name.clone());
         let running = self.running(&unit);

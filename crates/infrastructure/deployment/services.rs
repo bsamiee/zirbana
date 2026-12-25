@@ -36,7 +36,7 @@ use self::postgres::schemas::{SchemaInput, SchemaInputs};
 use self::postgres::{DatabaseRequest, InstalledServer, Reconciled};
 use crate::application::task::intend_seeds;
 use crate::containers::{ContainerHost, pinned, planned};
-use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
+use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, Volumes, draw_credentials, draw_secrets};
 use crate::state::Claim;
 use crate::worker::transfers;
 use crate::{DeploymentError, RecordError};
@@ -227,13 +227,13 @@ impl<'definition> Services<'definition> {
 
     // --- [CREDENTIALS]
 
-    pub(crate) fn credentials(&self, mut record: Record, observed: &Observation) -> (Record, Vec<(Address, DeploymentError)>) {
-        let (drawn, failures) = attributed(self.entries.iter().map(|plan| (plan.source.address(), self.drawn(plan, &record, observed))));
+    pub(crate) fn credentials(&self, mut record: Record, volumes: &Volumes, observed: &Observation) -> (Record, Vec<(Address, DeploymentError)>) {
+        let (drawn, failures) = attributed(self.entries.iter().map(|plan| (plan.source.address(), self.drawn(plan, &record, volumes, observed))));
         record.instances.extend(drawn.into_iter().flat_map(|own| own.instances));
         (record, failures)
     }
 
-    fn drawn(&self, plan: &ServicePlan<'_>, record: &Record, observed: &Observation) -> Result<Record, DeploymentError> {
+    fn drawn(&self, plan: &ServicePlan<'_>, record: &Record, volumes: &Volumes, observed: &Observation) -> Result<Record, DeploymentError> {
         let (instance, former) = (plan.source.name(), zirbana_placement::catalog::instance(plan.source.category));
         let (unit, displaced) = (self.project.container_name(instance), self.project.container_name(&former));
         let volume = interface(plan.source.category).keeps_data.then_some(unit.as_str());
@@ -241,8 +241,8 @@ impl<'definition> Services<'definition> {
         let (standing, known) = (volume.and_then(find), record.instances.get_key_value(instance));
         let is_displaced = volume.is_some() && former != *instance && !record.instances.contains_key(&former) && find(&displaced).is_some();
         let displaced = is_displaced.then(|| format!("existing state or volume `{displaced}` may hold data for `{instance}`. Move that data explicitly before creating a new instance"));
-        let replaced = known.zip(volume).and_then(|((_, held), name)| held.volume_conflict(name, standing));
-        RecordError::retained(displaced.into_iter().chain(replaced))?;
+        let owner = plan.source.address();
+        RecordError::retained(displaced.into_iter().chain(volumes.lost(observed, |point| point.owner == owner).map(|(.., reason)| reason)))?;
         let own = Record { instances: known.map(|(name, held)| (name.clone(), held.clone())).into_iter().collect() };
         let wanted = CredentialRequest { instance: instance.clone(), volume, secrets: plan.requirements.secrets };
         let mut drawn = draw_secrets(own, core::slice::from_ref(&wanted), &standing.map(|held| held.name.clone()).into_iter().collect(), UnwrapErr(SysRng))?;
@@ -313,10 +313,13 @@ impl<'definition> Services<'definition> {
         let owned = owned.flat_map(|(spec, owner)| [(spec.image.reference.clone(), owner.clone()), (spec.name.clone(), owner)]);
         let containers = host.declared.iter().map(|container| (self.project.container_name(container.id.name()), Address::from(&container.id)));
         let units = owned.chain(containers).collect();
-        let stateful = services.into_iter().filter(|(service, _)| interface(service.source.category).keeps_data);
+        let stateful = iter::zip(services, &parts).filter(|((service, _), _)| interface(service.source.category).keeps_data).map(|(service, set)| {
+            let mounts = set.iter().flat_map(|spec| spec.body.host_config.iter().flat_map(|host| host.mounts.iter().flatten()));
+            (service, mounts.filter(|mount| mount.typ == Some(MountType::VOLUME)).filter_map(|mount| Some((mount.target.clone()?, mount.source.clone()?))).collect())
+        });
         Ok(Operations {
             plan,
-            instances: stateful.map(|(service, postgres)| (service.source.address(), Installing { name: service.source.name().clone(), postgres })).collect(),
+            instances: stateful.map(|((service, postgres), volumes)| (service.source.address(), Installing { name: service.source.name().clone(), postgres, volumes })).collect(),
             units,
             unread: refused.into_iter().chain(undescribed).chain(unanswered).chain(unspecified).collect(),
         })

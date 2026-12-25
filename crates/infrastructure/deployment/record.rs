@@ -1,6 +1,6 @@
+use core::fmt;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 
 use bollard::models::Volume;
 use futures::future::join_all;
@@ -14,16 +14,17 @@ use serde_with::{DisplayFromStr, MapPreventDuplicates, TryFromInto, serde_as, sk
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
-use zirbana_docker::Project;
 use zirbana_docker::projects::Observation;
+use zirbana_docker::{Docker, DockerError};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, Routing, ServiceEngine, interface};
 use zirbana_placement::services::NativeNames;
 use zirbana_postgres::installation::Installation;
 use zirbana_provisioning::execution::Exposed;
 
-use crate::RecordError;
 use crate::services::postgres::role_names;
+use crate::state::Claim;
+use crate::{DeploymentError, RecordError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -61,15 +62,6 @@ impl Record {
         });
         let resources = owned.flat_map(|(_, held)| held.shares.iter().map(|(native, owner)| (owner.clone(), native.clone())));
         NativeNames { instances: instances.collect(), resources: resources.collect() }
-    }
-
-    pub(crate) fn forget_lost(&mut self, project: &Project, observed: &Observation) -> Vec<String> {
-        let stored = self.instances.iter_mut().filter(|(_, held)| held.has_volume()).map(|(name, held)| (project.container_name(name), held));
-        let lost = stored.filter(|(volume, _)| observed.lacks_volume(volume)).map(|(volume, held)| {
-            *held = Instance { ports: core::mem::take(&mut held.ports), ..Instance::default() };
-            volume
-        });
-        lost.collect()
     }
 
     pub(crate) fn stored<'record>(&'record self, name: &'record Name) -> Result<InstanceRecord<'record>, PlanError> {
@@ -136,7 +128,6 @@ pub struct Instance {
     pub shares: BTreeMap<String, ShareCredentials>,
     pub postgres: Option<Box<Installation>>,
     pub system_identifier: Option<u64>,
-    pub volume_created_at: Option<Timestamp>,
     pub ownership: Option<Box<Ownership>>,
 }
 
@@ -153,18 +144,6 @@ impl Instance {
         self.shares.retain(|login, _| login != share && roles.iter().all(|role| role != login));
     }
 
-    pub(crate) const fn has_volume(&self) -> bool { self.volume_created_at.is_some() || self.system_identifier.is_some() }
-
-    #[must_use]
-    pub fn volume_conflict(&self, volume: &str, observed: Option<&Volume>) -> Option<String> {
-        match (observed.map(created), self.volume_created_at) {
-            (None, _) => self.has_volume().then(|| format!("retained volume {volume} is missing")),
-            (Some(None), Some(expected)) => Some(format!("retained volume {volume} has no creation timestamp to match {expected}")),
-            (Some(Some(observed)), Some(expected)) if observed != expected => Some(format!("retained volume {volume} was created at {observed}, expected {expected}")),
-            (Some(_), _) => None,
-        }
-    }
-
     #[must_use]
     pub fn share_secret(&self, share: &str, field: Generated) -> Option<&SecretString> {
         match (self.shares.get(share)?, field) {
@@ -176,15 +155,99 @@ impl Instance {
     }
 }
 
+// --- [VOLUMES]
+
 #[serde_as]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[display("{} on {machine}", paths.iter().format_with(", ", |(path, volume), out| out(&format_args!("`{}` in volume {volume}", path.display()))))]
-pub struct Volumes {
-    #[serde_as(as = "TryFromInto<Id<{ Kind::Machine }>>")]
-    pub(crate) machine: Name,
-    #[serde_as(as = "MapPreventDuplicates<_, _>")]
-    pub(crate) paths: BTreeMap<PathBuf, String>,
+pub struct MountPoint {
+    pub owner: Address,
+    #[serde_as(as = "Option<TryFromInto<Id<{ Kind::Machine }>>>")]
+    pub machine: Option<Name>,
+    pub copy: Option<NonZero<usize>>,
+    pub path: String,
+}
+
+impl MountPoint {
+    fn kept<'held>(&'held self, held: &'held Retained) -> impl fmt::Display {
+        fmt::from_fn(move |out| {
+            write!(out, "`{}` in volume {}", self.path, held.volume)?;
+            self.machine.iter().try_for_each(|machine| write!(out, " on machine:{machine}"))
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Retained {
+    pub volume: String,
+    pub created: Option<Timestamp>,
+}
+
+impl Retained {
+    #[must_use]
+    pub fn loss(&self, standing: Option<&Volume>) -> Option<Loss> {
+        match (standing.map(created), self.created) {
+            (None, Some(_)) => Some(Loss::Gone),
+            (Some(made), Some(expected)) if made != Some(expected) => Some(Loss::Remade { made, expected }),
+            (None, None) | (Some(_), _) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Loss {
+    Gone,
+    Remade { made: Option<Timestamp>, expected: Timestamp },
+}
+
+#[serde_as]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Volumes(#[serde_as(as = "Vec<(_, _)>")] pub(crate) BTreeMap<MountPoint, Retained>);
+
+impl Volumes {
+    #[must_use]
+    pub fn is_empty(&self) -> bool { self.0.is_empty() }
+
+    pub(crate) fn of<'held>(&'held self, owner: &'held Address, machine: Option<&'held Name>) -> impl Iterator<Item = (&'held MountPoint, &'held Retained)> {
+        self.0.iter().filter(move |(point, _)| point.owner == *owner && point.machine.as_ref() == machine)
+    }
+
+    pub(crate) fn home(&self, owner: &Address) -> Option<&Name> { self.0.keys().find(|point| point.owner == *owner)?.machine.as_ref() }
+
+    pub(crate) fn owner(&self, machine: &Name, volume: &str) -> Option<&Address> {
+        self.0.iter().find(|(point, held)| point.machine.as_ref() == Some(machine) && held.volume == volume).map(|(point, _)| &point.owner)
+    }
+
+    pub(crate) fn keep(&mut self, point: MountPoint, name: impl FnOnce() -> String) -> &Retained { self.0.entry(point).or_insert_with(|| Retained { volume: name(), created: None }) }
+
+    pub(crate) fn undeclared(&self, is_declared: impl Fn(&Address) -> bool) -> impl Iterator<Item = String> {
+        let left = self.0.iter().filter(move |(point, _)| !is_declared(&point.owner));
+        left.map(|(point, held)| format!("{} is not declared, and keeps {}", point.owner, point.kept(held)))
+    }
+
+    pub(crate) fn stranded(&self, owner: &Address, placed: &BTreeSet<(&Name, Option<NonZero<usize>>)>) -> Option<String> {
+        let held = self.0.iter().filter(|(point, _)| point.owner == *owner).filter_map(|(point, held)| Some(((point.machine.as_ref()?, point.copy), point, held)));
+        let held = held.collect::<Vec<_>>();
+        let (to, _) = placed.iter().find(|place| held.iter().all(|(taken, ..)| taken != *place))?;
+        let (_, point, left) = held.iter().find(|(place, ..)| !placed.contains(place))?;
+        Some(format!("{owner} keeps {}. Moving it to machine:{to} requires a volume transfer", point.kept(left)))
+    }
+
+    pub(crate) fn lost<'held>(&'held self, observed: &'held Observation, is_asked: impl Fn(&MountPoint) -> bool) -> impl Iterator<Item = (&'held MountPoint, Loss, String)> {
+        let asked = self.0.iter().filter(move |(point, _)| is_asked(point));
+        asked.filter_map(|(point, held)| {
+            let loss = held.loss(observed.volumes.iter().find(|standing| standing.name == held.volume)).filter(|loss| observed.volumes_complete || *loss != Loss::Gone)?;
+            let reason = match loss {
+                Loss::Gone => format!("retained volume {} is missing, with what {} kept at {}", held.volume, point.owner, point.kept(held)),
+                Loss::Remade { made: Some(made), expected } =>
+                    format!("retained volume {} was created at {made}, expected {expected}, so it is another one than {} kept {}", held.volume, point.owner, point.kept(held)),
+                Loss::Remade { made: None, expected } => format!("retained volume {} has no creation timestamp to match {expected}, where {} kept {}", held.volume, point.owner, point.kept(held)),
+            };
+            Some((point, loss, reason))
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -234,6 +297,18 @@ pub struct CredentialRequest<'part> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn created(volume: &Volume) -> Option<Timestamp> { volume.created_at.as_deref()?.parse().ok() }
+
+pub(crate) async fn stamp(claim: &Claim, docker: &Docker, machine: Option<&Name>) -> Result<(), DeploymentError> {
+    let state = claim.state();
+    let unseen = state.volumes.0.iter().filter(|(point, held)| point.machine.as_ref() == machine && held.created.is_none() && claim.writes(&point.owner));
+    let read = join_all(unseen.map(async |(point, held)| Ok::<_, DockerError>((point, docker.volume(&held.volume).await?.as_ref().and_then(created))))).await;
+    let made = read.into_iter().filter_map_ok(|(point, made)| Some((point, made?))).collect::<Result<Vec<_>, _>>()?;
+    let stamping = claim.update(|next| {
+        made.into_iter().for_each(|(point, made)| next.volumes.0.get_mut(point).into_iter().for_each(|held| held.created = Some(made)));
+        Ok(())
+    });
+    stamping.await
+}
 
 pub(crate) fn draw<R>(secret: Generated, random: &mut R) -> SecretString
 where R: CryptoRng {

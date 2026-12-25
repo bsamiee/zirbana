@@ -199,7 +199,7 @@ fn unfinished(state: &Snapshot, named: &Environment, selected: Option<&Name>) ->
         }
         [Segment::App(_), Segment::Process(_)] => TaskRun::latest(record).and_then(|run| run.machine).is_some_and(|machine| machine.name() == name),
         [Segment::Route(_)] | [Segment::Zone(_), Segment::Tunnel] => published.is_empty() || published.iter().any(|(_, publication)| publication.gateway.name() == name),
-        [.., Segment::Backup] => address.parent().is_some_and(|owner| state.services.home(&owner).is_some_and(|(instance, _)| state.volumes.get(instance) == Some(name))),
+        [.., Segment::Backup] => address.parent().is_some_and(|owner| state.services.home(&owner).is_some_and(|(instance, _)| state.home(instance) == Some(name))),
         _ => located(address).is_some_and(|machine| machine.name() == name),
     };
     let open = state.records.iter().filter(|(address, record)| record.open().is_some() && selected.is_none_or(|name| is_on(name, address, record)));

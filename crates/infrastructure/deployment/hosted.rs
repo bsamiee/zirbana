@@ -459,7 +459,7 @@ pub(crate) async fn major<Machine>(instance: &Instance<InstancePlacement<Machine
     let Some(provider) = managed(instance) else {
         return prior.is_none().then_some(instance.placed.major).ok_or_else(|| unsupported_by(name, "moving the managed database to a machine requires a data transfer"));
     };
-    let retained = state.volumes.get(name).map(|machine| format!("the retained volume on {machine} requires a data transfer before switching to managed hosting"));
+    let retained = state.home(name).map(|machine| format!("the retained volume on {machine} requires a data transfer before switching to managed hosting"));
     retained.map_or(Ok(()), |reason| Err(unsupported_by(name, reason)))?;
     let stated = match (instance.placed.major, origin(named, instance).id()) {
         (None, Some(id)) => {

@@ -194,7 +194,6 @@ pub(crate) async fn needed(state: &Snapshot, builds: &Builds<'_>, engines: &BTre
         machines.chain(published.into_iter().map(Either::Right)).collect::<Vec<_>>()
     };
     let ran = |request: &Request<Address>| Ok::<_, DeploymentError>(Running::read(request)?.map(|running| (request.id, running)));
-    let live = state.releasing().map(ran).filter_map(Result::transpose).collect::<Result<Vec<_>, _>>()?;
     let released = state.released().map(|(_, request)| {
         let read = |(id, running): (Uuid, Running)| Ok::<_, DeploymentError>((places(&running, Contents::read(request)?.app.source), (id, running)));
         ran(request)?.map(read).transpose()
@@ -213,8 +212,7 @@ pub(crate) async fn needed(state: &Snapshot, builds: &Builds<'_>, engines: &BTre
     });
     let held = asking.buffer_unordered(bound.get()).filter_map(ready).collect::<HashSet<_>>().await;
     let imaged = released.iter().filter(|(images, _)| images.iter().any(|place| held.contains(place))).map(|(_, (id, _))| *id);
-    let mounted = released.iter().rev().map(|(_, run)| run).chain(&live).flat_map(|(id, running)| running.volumes.keys().map(move |point| (point, *id))).collect::<BTreeMap<_, _>>();
-    Ok(imaged.chain(mounted.into_values()).chain(state.releasing().map(|request| request.id)).collect())
+    Ok(imaged.chain(state.releasing().map(|request| request.id)).collect())
 }
 
 // --- [DEFINITION]
