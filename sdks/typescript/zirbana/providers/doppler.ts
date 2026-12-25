@@ -10,4 +10,4 @@ function project(...stated: unknown[]): unknown {
     return build({"builder":"doppler.project","kind":"HostedService","tag":"doppler.project"}, stated);
 }
 
-export const doppler: { readonly project: typeof project } = { project };
+export const doppler = { project };
