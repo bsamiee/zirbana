@@ -100,8 +100,10 @@ Apply refuses a change that loses data, or shows rows to more readers, until `al
 |  [05]   | `drop-type`         | Drop an enum, domain, range or composite type                    |
 |  [06]   | `alter-column-type` | Cast every value of a column to another type                     |
 |  [07]   | `restart-sequence`  | Restart a sequence when its position lies outside its new limits |
-|  [08]   | `expose-rows`       | Weaken row security, a policy or `security_invoker` of a view    |
+|  [08]   | `expose-rows`       | Show rows to more readers                                        |
 
+- Rows show to more readers when row security goes or is no longer forced, or a view loses `security_invoker`
+- They also do when a restrictive policy goes or changes, a permissive one that reads comes or changes, or a function they call changes
 - Allowed kinds cover every object of the database, at every apply, until you remove them from `allow`
 - Renamed tables and columns count as a drop and a new, empty object. Allowing the drop deletes the values
 - Casts cut values without an error: `varchar(10)` keeps 10 characters, and `date` loses the time

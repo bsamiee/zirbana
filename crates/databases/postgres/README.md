@@ -91,7 +91,7 @@ Archives hold rows, large objects, planner statistics, extensions, settings and 
 - It refuses a role that exists with another comment than at capture, as the data would go to somebody else's login
 - Missing roles are created without a password. `reconcile` with the same owner sets the passwords. Existing roles stay as they are
 - Subscriptions are left out. `VerifiedRestore::changed` lists them, extensions of another version and materialized views that could not be refreshed
-- Databases with `pg_cron` are built as `contrib_regression`, the one other name that extension accepts. The next `recover` drops what an interruption left
+- Databases with `pg_cron` are built as `contrib_regression`, the one other name it accepts. The next `recover` drops what an interruption left
 
 ### [02.2]-[SWITCH]
 
@@ -190,7 +190,7 @@ Archives, declared schemas and settings of the server need a container and are r
 |  [07]   | Refused by name | Event triggers, extensions, schemas in `Server::reserved_schemas`                                     |
 |  [08]   | Refused by file | Statements that write rows, move a sequence, or change grants or settings                             |
 
-Compared objects that the database holds and the files lack are dropped, also when somebody made them by hand. For schemas, tables, columns, sequences and types, `allowed_hazards` has to hold the kind of loss. Indexes, constraints, views, functions, triggers and permissive policies are dropped without it. `ExposeRows` has to be allowed before a table loses row security or `FORCE`, or a view loses `security_invoker`. Under row security, it also covers a restrictive policy that is dropped or changed, a permissive one that is added or changed, and a changed function that such a policy calls.
+Compared objects that the database holds and the files lack are dropped, also when somebody made them by hand. For schemas, tables, columns, sequences and types, `allowed_hazards` has to hold the kind of loss. Indexes, constraints, views, functions, triggers and permissive policies are dropped without it. `ExposeRows` has to be allowed before rows show to more readers: through row security that goes or is no longer forced, a changed policy or function that a policy calls, or a view that loses `security_invoker`.
 
 These objects stay in the database, whatever the files say:
 - Kinds that are refused in files, such as a publication made by hand
