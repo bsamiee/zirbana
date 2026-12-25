@@ -175,7 +175,7 @@ const exact = (_key: string, value: unknown): unknown => {
 };
 
 const recordable = (value: unknown): unknown =>
-    JSON.parse(JSON.stringify(value, exact) ?? 'null', (_key, held: unknown, { source = '' }) => (typeof held === 'number' ? JSON.rawJSON(source) : held));
+    (JSON.parse(JSON.stringify([value], exact), (_key, held: unknown, { source = '' }) => (typeof held === 'number' ? JSON.rawJSON(source) : held)) as unknown[])[0];
 
 const explained = (error: unknown): string => {
     const causes = new Set([error]);
@@ -296,8 +296,8 @@ const attempted = (queue: string, delivered: Delivered, handler: Handler, write:
 
     const handled = async (): Promise<Outcome | 'completed'> => {
         try {
-            const answer: unknown = await handler(job, over);
-            return isOutcome(answer) ? answer : await turns().then(() => (over.aborted ? { retry: {} } : 'completed'));
+            const returned: unknown = await handler(job, over);
+            return isOutcome(returned) ? returned : await turns().then(() => (over.aborted ? { retry: {} } : 'completed'));
         } finally {
             await Promise.allSettled([turns()]);
         }

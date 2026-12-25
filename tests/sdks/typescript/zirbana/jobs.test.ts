@@ -116,7 +116,7 @@ await Promise.all(rows.map(({ name, reasons = [], effects = [], results = [], fa
         else return outcomes[word.answers];
         return undefined;
     };
-    const { failure, answers } = await exchanged(context, exchange, async (job, over, { stop }) => {
+    const { failure, answers } = await exchanged(context, exchange, (job, over, { stop }) => {
         const words = (job.payload as readonly (readonly Word[])[])[job.attempt - 1] ?? [];
         return words.reduce<Promise<Outcome | undefined>>(async (earlier, word) => await earlier ?? follow(word, job, over, stop), Promise.resolve(undefined));
     });

@@ -6,8 +6,9 @@
     "exactOptionalPropertyTypes": true,
     "lib": ["esnext"],
     "noEmit": true,
+    "noUncheckedIndexedAccess": true,
     "module": "nodenext",
     "types": ["node"]
   },
-  "include": ["crates/definition", "host/fixtures", "sdks/typescript"]
+  "include": ["crates/definition", "host/fixtures", "sdks/engine.js", "sdks/typescript"]
 }
