@@ -7,7 +7,7 @@ use sqlx::postgres::PgArguments;
 use sqlx::query::QueryScalar;
 use sqlx::{Connection, PgConnection, Postgres};
 
-use super::changes::Catalog;
+use super::changes::{Catalog, HazardKind};
 use super::digest;
 use crate::connection::{LOCK_TIMEOUT, execute, execute_formatted, identifier, literal, milliseconds};
 use crate::errors::PostgresError;
@@ -147,8 +147,8 @@ impl SchemaObjects<'_> {
         let wanted = self.catalog(&mut scratch).await?;
         scratch.rollback().await?;
         let declared = wanted.names().map(str::to_owned).collect::<BTreeSet<_>>();
-        live.names().find(|name| !receipt.objects.contains(*name) && !declared.contains(*name)).map_or(Ok(()), |name| Err(Self::foreign(name)))?;
-        let changes = live.changes(&wanted, self.name, &BTreeSet::new()).map_err(|failure| match failure {
+        live.added([&receipt.objects, &declared]).map_or(Ok(()), |added| Err(Self::foreign(added)))?;
+        let changes = live.changes(&wanted, self.name, &BTreeSet::from([HazardKind::ExposeRows])).map_err(|failure| match failure {
             PostgresError::Hazards { hazards, .. } => Self::replaced(&hazards.first().path),
             other => other,
         })?;

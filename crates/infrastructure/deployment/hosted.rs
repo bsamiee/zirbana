@@ -202,7 +202,7 @@ pub(crate) async fn share(
     let state = claim.state();
     let stored = state.services.stored(name)?;
     let requests = instance.shares.iter().filter_map(|share| match &share.kind {
-        ShareKind::Database { extensions, settings, limits, .. } => Some(DatabaseRequest { is_selected: is_included(&share.owner), ..DatabaseRequest::new(share, (extensions, settings), *limits) }),
+        ShareKind::Database { extensions, settings, limits, .. } => Some(DatabaseRequest { is_selected: is_included(&share.owner), ..DatabaseRequest::new(share, (extensions, settings), *limits).beside(&state) }),
         _ => None,
     });
     let requests = requests.update(|desired| _ = desired.settings.entry(IDLE_IN_TRANSACTION.0.to_owned()).or_insert_with(|| IDLE_IN_TRANSACTION.1.to_owned())).collect::<Vec<_>>();
