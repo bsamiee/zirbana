@@ -39,6 +39,7 @@ fn reached(pool: &PgPool, port: u16) -> PgConnectOptions { PgConnectOptions::clo
 async fn charged(worker: Worker, observer: &PgPool, queue: &str) -> Result<(), Box<dyn Error>> {
     let finished = until(observer, format!("NOT EXISTS (SELECT FROM jobs.job WHERE queue = '{queue}' AND finished_at IS NULL)"));
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let misreported = core::cell::RefCell::new(Vec::new());
     let run = worker.run(const { NonZero::new(3).unwrap() }, async { drop(stopped.await) }, async |delivery| {
         let first = delivery.envelope().lease.attempt.get() == 1;
         let kind = delivery.envelope().decode::<&str>().unwrap_or_default();
@@ -54,7 +55,12 @@ async fn charged(worker: Worker, observer: &PgPool, queue: &str) -> Result<(), B
                 _ => Ok(()),
             }
         });
-        charging.await.map_or(Outcome::Retry { delay: None, reason: None }, |()| Outcome::Completed)
+        let Err(failure) = charging.await else { return Outcome::Completed };
+        let committed = sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT FROM charged WHERE receipt = $1)").bind(receipt).fetch_one(observer).await;
+        if !matches!(committed, Ok(false)) {
+            misreported.borrow_mut().push(failure.to_string());
+        }
+        Outcome::Retry { delay: None, reason: None }
     });
     let ending = async {
         let outcome = finished.await;
@@ -63,7 +69,9 @@ async fn charged(worker: Worker, observer: &PgPool, queue: &str) -> Result<(), B
     };
     let (ran, settled) = tokio::join!(run, ending);
     settled?;
-    Ok(ran?)
+    ran?;
+    assert!(misreported.borrow().is_empty(), "charges that were committed and reported as failed: {misreported:?}");
+    Ok(())
 }
 
 async fn ledger(pool: &PgPool, queue: &str) -> Result<Vec<(String, i64, i64)>, sqlx::Error> {

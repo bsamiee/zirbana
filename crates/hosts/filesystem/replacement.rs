@@ -1,7 +1,6 @@
 use core::hash::BuildHasher;
-use core::slice;
 use std::ffi::OsStr;
-use std::fs::{FileTimes, Metadata, Permissions};
+use std::fs::{Metadata, Permissions};
 use std::hash::RandomState;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -10,8 +9,7 @@ use std::path::{self, Path, PathBuf};
 use atomic_write_file::{AtomicWriteFile, unix};
 use fs_err::os::unix::fs::{chown, symlink};
 use rustix::fs::{Access, AtFlags, CWD, RenameFlags, accessat, renameat_with};
-use tempfile::TempDir;
-use walkdir::WalkDir;
+use tempfile::NamedTempFile;
 
 use crate::{directories, existing};
 
@@ -31,38 +29,25 @@ pub enum Content {
     Copy(PathBuf),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Taken {
-    Keep,
-    Exchange,
-}
-
-#[derive(Debug)]
-struct Staged {
-    beside: PathBuf,
-    path: PathBuf,
+pub(crate) struct Staged {
+    pub(crate) beside: PathBuf,
+    pub(crate) path: PathBuf,
 }
 
 impl Staged {
-    fn commit(&self, staged: Option<&Metadata>) -> io::Result<Option<&Path>> {
+    pub(crate) fn commit(&self, staged: Option<&Metadata>) -> io::Result<()> {
         let Self { beside, path } = self;
-        let held = existing(fs_err::symlink_metadata(path))?;
-        let changed = (staged.is_some() || held.is_some()).then(|| parent(path));
-        let in_turn = |refused: io::Error| match refused.kind() {
-            ErrorKind::CrossesDevices | ErrorKind::InvalidInput | ErrorKind::Unsupported => {
-                clear(path)?;
-                staged.map_or(Ok(()), |_| fs_err::rename(beside, path))
-            }
-            _ => Err(refused),
-        };
-        let committed = match (staged, held) {
+        let moved = match (staged, existing(fs_err::symlink_metadata(path))?) {
             (None, None) => Ok(()),
-            (None, Some(held)) if held.is_dir() => fs_err::rename(path, beside).or_else(in_turn),
+            (None, Some(held)) if held.is_dir() => fs_err::rename(path, beside),
             (None, Some(_)) => fs_err::remove_file(path),
-            (Some(staged), Some(held)) if staged.is_dir() || held.is_dir() => renameat_with(CWD, beside, CWD, path, RenameFlags::EXCHANGE).map_err(unreplaced(path)).or_else(in_turn),
+            (Some(staged), Some(held)) if staged.is_dir() || held.is_dir() => renameat_with(CWD, beside, CWD, path, RenameFlags::EXCHANGE).map_err(unreplaced(path)),
             (Some(_), _) => fs_err::rename(beside, path),
         };
-        committed.map(|()| changed)
+        moved.or_else(|refused| match refused.kind() {
+            ErrorKind::CrossesDevices | ErrorKind::InvalidInput | ErrorKind::Unsupported => clear(path).and_then(|()| staged.map_or(Ok(()), |_| fs_err::rename(beside, path))),
+            _ => Err(refused),
+        })
     }
 }
 
@@ -74,24 +59,35 @@ impl Drop for Staged {
 
 // --- [FILES]
 
-pub fn stage(file: &Path, mode: u32) -> io::Result<AtomicWriteFile> { open(file, mode, true) }
-
-pub fn replace(file: &Path, mode: u32, source: impl Read) -> io::Result<()> { write(file, mode, true, source) }
-
-pub fn create(file: &Path, mode: u32, source: impl Read) -> io::Result<()> { write(file, mode, false, source) }
-
-fn open(file: &Path, mode: u32, keeps_owner: bool) -> io::Result<AtomicWriteFile> {
-    let file = named(file)?;
-    directories::create(parent(&file))?;
-    let mut options = AtomicWriteFile::options();
-    let options = unix::OpenOptionsExt::try_preserve_owner(unix::OpenOptionsExt::preserve_mode(&mut options, false), keeps_owner).mode(mode);
-    options.open(&file).map_err(unreplaced(&file))
+pub fn replace(file: &Path, mode: u32, source: impl Read) -> io::Result<()> {
+    let staged = beside(file)?;
+    existing(fs_err::symlink_metadata(file))?.map_or(Ok(()), |former| give(staged.path(), &former))?;
+    write(staged, file, mode, source)
 }
 
-fn write(file: &Path, mode: u32, keeps_owner: bool, mut source: impl Read) -> io::Result<()> {
-    let mut staged = open(file, mode, keeps_owner)?;
-    let written = io::copy(&mut source, &mut staged).and_then(|_| staged.set_permissions(Permissions::from_mode(mode)));
-    written.and_then(|()| staged.commit()).map_err(unreplaced(file))
+pub fn create(file: &Path, mode: u32, source: impl Read) -> io::Result<()> { write(beside(file)?, file, mode, source) }
+
+pub fn stage(file: &Path, mode: u32) -> io::Result<AtomicWriteFile> {
+    let file = path::absolute(file)?;
+    directories::create(parent(&file))?;
+    unix::OpenOptionsExt::preserve_mode(&mut AtomicWriteFile::options(), false).mode(mode).open(&file)
+}
+
+pub(crate) fn beside(file: &Path) -> io::Result<NamedTempFile> {
+    let file = path::absolute(file)?;
+    directories::create(parent(&file))?;
+    NamedTempFile::new_in(parent(&file))
+}
+
+fn write(mut staged: NamedTempFile, file: &Path, mode: u32, mut source: impl Read) -> io::Result<()> {
+    io::copy(&mut source, &mut staged).map_err(unreplaced(file))?;
+    commit(staged, file, mode)
+}
+
+pub(crate) fn commit(staged: NamedTempFile, file: &Path, mode: u32) -> io::Result<()> {
+    let written = staged.as_file().set_permissions(Permissions::from_mode(mode)).and_then(|()| staged.as_file().sync_all());
+    written.and_then(|()| Ok(staged.persist(file)?)).map_err(unreplaced(file))?;
+    directories::sync(parent(&path::absolute(file)?))
 }
 
 // --- [ENTRIES]
@@ -99,43 +95,41 @@ fn write(file: &Path, mode: u32, keeps_owner: bool, mut source: impl Read) -> io
 pub fn place(placements: impl IntoIterator<Item = Placement>) -> io::Result<()> {
     let batch = format!(".{:016x}", RandomState::new().hash_one(()));
     let staged = placements.into_iter().enumerate().try_fold(Vec::<Staged>::new(), |mut staged, (index, Placement { path, content })| {
-        let path = named(&path)?;
-        let within = staged.iter().rev().find_map(|outer| path.strip_prefix(&outer.path).ok().map(|rest| outer.beside.iter().chain(rest).collect::<PathBuf>()));
+        path.file_name().ok_or(ErrorKind::InvalidInput).map_err(unreplaced(&path))?;
+        let path = path::absolute(path)?.components().collect::<PathBuf>();
+        let content = match content {
+            Content::Copy(source) if existing(fs_err::symlink_metadata(&source))?.is_none() => Content::Absent,
+            stated => stated,
+        };
+        let within = staged.iter().rev().find_map(|outer| path.strip_prefix(&outer.path).ok().map(|rest| (&outer.beside, outer.beside.iter().chain(rest).collect::<PathBuf>())));
+        let is_linked = |folder: &Path| fs_err::symlink_metadata(folder).is_ok_and(|held| held.is_symlink());
         match within {
-            Some(at) => {
+            Some((outer, at)) if parent(&at).ancestors().take_while(|folder| folder.starts_with(outer)).any(is_linked) =>
+                (content == Content::Absent).ok_or(ErrorKind::NotADirectory).map_err(unreplaced(&path))?,
+            Some((_, at)) => {
                 clear(&at)?;
                 fill(&at, content, &batch)?;
                 existing(directories::sync(parent(&at)))?;
             }
             None => {
-                let held = existing(fs_err::symlink_metadata(&path))?;
-                let loses_folder = held.as_ref().is_some_and(Metadata::is_dir) && matches!(content, Content::File { .. } | Content::Link(_));
-                (!loses_folder).ok_or(ErrorKind::IsADirectory).map_err(unreplaced(&path))?;
-                held.map(|_| accessat(CWD, parent(&path), Access::WRITE_OK | Access::EXEC_OK, AtFlags::EACCESS)).transpose().map_err(unreplaced(&path))?;
-                let entry = Staged { beside: path.with_file_name(format!("{batch}.{index}")), path };
-                fill(&entry.beside, content, &batch)?;
-                staged.push(entry);
+                match (existing(fs_err::symlink_metadata(&path))?, &content) {
+                    (Some(held), Content::File { .. } | Content::Link(_)) if held.is_dir() => Err(ErrorKind::IsADirectory.into()),
+                    (Some(_), Content::Absent) => accessat(CWD, parent(&path), Access::WRITE_OK | Access::EXEC_OK, AtFlags::EACCESS).map_err(io::Error::from),
+                    _ => Ok(()),
+                }
+                .map_err(unreplaced(&path))?;
+                staged.push(Staged { beside: path.with_file_name(format!("{batch}.{index}")), path });
+                staged.last().map_or(Ok(()), |entry| fill(&entry.beside, content, &batch))?;
             }
         }
         Ok::<_, io::Error>(staged)
     })?;
-    commit(&staged)
-}
-
-pub fn publish(staged: TempDir, path: &Path, taken: Taken) -> io::Result<()> {
-    let path = named(path)?;
-    WalkDir::new(staged.path()).contents_first(true).into_iter().try_for_each(|entry| match entry? {
-        held if held.file_type().is_dir() || held.file_type().is_file() => directories::sync(held.path()),
-        _ => Ok(()),
+    let found = staged.iter().map(|entry| existing(fs_err::symlink_metadata(&entry.beside)).map(|held| (entry, held))).collect::<io::Result<Vec<_>>>()?;
+    found.chunk_by(|(left, _), (right, _)| parent(&left.path) == parent(&right.path)).try_for_each(|folder| {
+        folder.iter().try_for_each(|(entry, held)| entry.commit(held.as_ref()))?;
+        folder.first().map_or(Ok(()), |(entry, _)| existing(directories::sync(parent(&entry.path))).map(drop))
     })?;
-    let entry = Staged { beside: staged.keep(), path };
-    match taken {
-        Taken::Exchange => commit(slice::from_ref(&entry)),
-        Taken::Keep => match fs_err::rename(&entry.beside, &entry.path) {
-            Err(held) if matches!(held.kind(), ErrorKind::DirectoryNotEmpty | ErrorKind::AlreadyExists) => Ok(()),
-            published => published.and_then(|()| directories::sync(parent(&entry.path))),
-        },
-    }
+    staged.iter().try_for_each(|entry| clear(&entry.beside))
 }
 
 fn fill(at: &Path, content: Content, batch: &str) -> io::Result<()> {
@@ -152,7 +146,7 @@ fn fill(at: &Path, content: Content, batch: &str) -> io::Result<()> {
             file.sync_all()
         }
         Content::Link(target) => folder().and_then(|()| symlink(target, at)),
-        Content::Copy(source) => existing(fs_err::symlink_metadata(&source))?.map_or(Ok(()), |held| folder().and_then(|()| duplicate(&source, &held, at, batch))),
+        Content::Copy(source) => folder().and_then(|()| duplicate(&source, &fs_err::symlink_metadata(&source)?, at, batch)),
     }
 }
 
@@ -167,28 +161,22 @@ fn duplicate(source: &Path, held: &Metadata, at: &Path, batch: &str) -> io::Resu
         }
         _ if fs_err::hard_link(source, at).is_ok() => return Ok(()),
         kind if kind.is_symlink() => return symlink(fs_err::read_link(source)?, at),
-        _ => fs_err::copy(source, at).map(drop)?,
+        kind if kind.is_file() => fs_err::copy(source, at).map(drop)?,
+        _ => return Err(ErrorKind::Unsupported).map_err(unreplaced(source)),
     }
+    give(at, held)?;
+    fs_err::set_permissions(at, held.permissions())?;
+    directories::sync(at)
+}
+
+fn give(at: &Path, held: &Metadata) -> io::Result<()> {
     match chown(at, Some(held.uid()), Some(held.gid())) {
         Err(refused) if refused.kind() == ErrorKind::PermissionDenied => Ok(()),
         owned => owned,
-    }?;
-    let copied = fs_err::File::open(at)?;
-    copied.set_permissions(held.permissions())?;
-    copied.set_times(FileTimes::new().set_accessed(held.accessed()?).set_modified(held.modified()?))?;
-    copied.sync_all()
+    }
 }
 
-fn commit(staged: &[Staged]) -> io::Result<()> {
-    let found = staged.iter().map(|entry| existing(fs_err::symlink_metadata(&entry.beside)).map(|held| (entry, held))).collect::<io::Result<Vec<_>>>()?;
-    found.chunk_by(|(left, _), (right, _)| left.path.parent() == right.path.parent()).try_for_each(|folder| {
-        let changed = folder.iter().try_fold(None, |changed, (entry, held)| entry.commit(held.as_ref()).map(|parent| parent.or(changed)))?;
-        changed.map_or(Ok(()), directories::sync)
-    })?;
-    staged.iter().try_for_each(|entry| clear(&entry.beside))
-}
-
-fn clear(path: &Path) -> io::Result<()> {
+pub(crate) fn clear(path: &Path) -> io::Result<()> {
     match existing(fs_err::symlink_metadata(path))? {
         None => Ok(()),
         Some(held) if held.is_dir() => fs_err::remove_dir_all(path),
@@ -198,12 +186,7 @@ fn clear(path: &Path) -> io::Result<()> {
 
 // --- [PATHS]
 
-fn named(path: &Path) -> io::Result<PathBuf> {
-    path.file_name().ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, format!("`{}` names no file or folder", path.display())))?;
-    Ok(path::absolute(path)?.components().collect())
-}
-
-fn parent(path: &Path) -> &Path { path.parent().unwrap_or(path) }
+pub(crate) fn parent(path: &Path) -> &Path { path.parent().unwrap_or(path) }
 
 fn unreplaced<E: Into<io::Error>>(path: &Path) -> impl FnOnce(E) -> io::Error {
     move |source| {

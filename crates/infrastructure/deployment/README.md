@@ -67,7 +67,7 @@ Linux and macOS are supported, with a nightly Rust toolchain.
 [Releases](../../../docs/design/releases.md) describes what these operations do to an environment, and [backups](../../../docs/design/backup-and-movement.md) what an archive covers. `continuity::recover` restores a fresh copy of a live database into a temporary server. No operation here puts an archive back into service.
 
 `Ok` does not mean that everything was done. `Err` means that an operation was refused before its first change. After that, `apply` returns `Applied`, and its `outcome` says how far it came:
-- `released` and `removed` name the apps that are finished
+- `released` names the apps whose release changed, and `removed` the apps that are gone
 - `failures` holds the errors, each with its address. A run that was stopped adds `DeploymentError::Ended`
 - `withheld` names each change that did not run and what it waited for. An empty set means that the run ended first
 
@@ -77,7 +77,7 @@ Linux and macOS are supported, with a nightly Rust toolchain.
 
 To review now and apply elsewhere, call `inspect` with `true` and serialize `Plan::executable`. This uploads the source of each app to the declared `registry`. There is no executable plan for `Target::Local`, nor while `Plan::partial` is true, which means that something could not be read or placed. The first one of an environment holds the key that hides secrets in plans, so store it like a secret. `Executable::apply` returns `DeploymentError::Stale` with the address once something changed that is not its own work. `Rollback` and `Retirement` serialize as well.
 
-Stop a run through its `Run`: with a signal, `within`, or the token of `with_cancellation`. It then [ends in order](../../../docs/design/releases.md#03-interruption). If you drop its future, it leaves what a killed process leaves.
+Stop a run through its `Run`: with a signal, `within`, or the token of `with_cancellation`. It then [ends in order](../../../docs/design/releases.md#03-interruption). A second signal ends the time that orders under way have for their reply. If you drop its future, it leaves what a killed process leaves.
 
 `Plan::changes` leaves out logins and variables, which `Plan::graph` holds for `apply`. Neither the graph nor `Plan::executable` is in the JSON.
 
@@ -99,7 +99,7 @@ Sessions run a `release` task again when one of these differs from its last succ
 
 Tasks that failed or were cut off run again in any case.
 
-On Linux, a local operation installs Docker if there is none and adds the user to the group `docker`. Your process is not in that group yet and gets `DeploymentError::Regroup` inside an `At`. Start your program again with `zirbana_machine::docker::with_group`, or after a new login.
+On Linux, a local operation installs Docker if there is none and adds the user to the group `docker`. Your process is not in that group yet, and `DeploymentError::needs_group` answers true for the error it gets. Start your program again with `zirbana_machine::docker::with_group`, or after a new login.
 
 ## [03]-[ORDER_AND_TIME]
 
@@ -147,6 +147,6 @@ Plans hold one [graph](../provisioning/README.md) with a change for each address
 |  [04]   | `Forbidden`   | Credential is missing or rejected, or a machine shows another host key             | Correct the access            |
 |  [05]   | `Defect`      | Fault of the engine                                                                | Report it                     |
 
-`recovery` returns the operation that helps, with the environment, and `Recovery::request` its command. For `Unlock`, `contested` names the address. End that claim only when its holder has stopped, as [another run holds an address](../../../cli/README.md#042-another_run_holds_an_address) explains. For `SettleRequest`, an order got no reply and somebody has to [look at the supplier](../../../cli/README.md#043-order_without_answer) before a second one is sent.
+`recovery` returns the operation that helps, with the environment, and `Recovery::request` its command. For an address that another run holds it is `InspectState`, which names the holder and ends nothing. Release that claim only when its holder has stopped, as [another run holds an address](../../../cli/README.md#042-another_run_holds_an_address) explains. For `SettleRequest`, an order got no reply and somebody has to [look at the supplier](../../../cli/README.md#043-order_without_answer) before a second one is sent.
 
 `At` and `During` wrap an error with its address or operation, and `Failed` holds more than one. Errors of other packages are in `Foreign`, where `downcast_ref` finds the original, such as `rollback::RestoreError`.
