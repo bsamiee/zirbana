@@ -1,0 +1,185 @@
+use core::assert_matches;
+use core::time::Duration;
+use std::env;
+use std::path::Path;
+use std::process::Stdio;
+
+use itertools::Itertools;
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use uuid::Uuid;
+use zirbana_accounts::Provider;
+use zirbana_accounts_tests::Outcome;
+use zirbana_dns::propagation::{Expectation, Propagation, propagation, resolver};
+use zirbana_dns::records::{RecordSet, Ttl};
+use zirbana_dns::zones::{Visibility, Zone};
+use zirbana_dns::{DnsError, Publication, ZoneClient};
+use zirbana_docker_tests::{docker, named};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const IMAGE: &str = "registry.k8s.io/coredns/coredns:v1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26";
+const HOME: &str = "NAME_SERVERS";
+const ENTER: &str = r#"mount --bind "$NAME_SERVERS/resolv.conf" /etc/resolv.conf && ip link set lo up && exec "$0" --exact "$1" --nocapture"#;
+const WITHIN: Duration = Duration::from_secs(30);
+
+const SERVERS: &str = "
+test {
+    bind 127.0.0.1 127.0.0.2
+    file parent
+}
+live.test {
+    bind 127.0.0.1 127.0.0.3
+    file live {
+        reload 3s
+    }
+}
+whole.test deaf.test split.test {
+    bind 127.0.0.3
+    file held
+}
+lame.test {
+    bind 127.0.0.3
+    header {
+        response clear aa
+    }
+    file lame
+}
+split.test {
+    bind 127.0.0.4
+    file empty
+}
+live.test deaf.test mute.test {
+    bind 127.0.0.4
+    acl {
+        drop
+    }
+}
+";
+
+const PARENT: &str = "
+ns       A  127.0.0.2
+held.ns  A  127.0.0.3
+other.ns A  127.0.0.4
+whole    NS held.ns
+deaf     NS ns.deaf
+ns.deaf  A  127.0.0.3
+ns.deaf  A  127.0.0.4
+split    NS held.ns
+split    NS other.ns
+lame     NS held.ns
+mute     NS other.ns
+lost     NS nowhere
+live     NS ns.live
+ns.live  A  127.0.0.3
+ns.live  A  127.0.0.4
+";
+
+const HELD: &str = "
+www          A     203.0.113.9
+late    3600 A     203.0.113.9
+alias   3600 CNAME www.example.net.
+edge         A     104.16.0.1
+*.any        A     203.0.113.7
+own.any      A     203.0.113.9
+";
+
+const ANSWERS: [(&str, &str, Option<u32>, &[&str], [bool; 2]); 13] = [
+    ("www", "A", Some(300), &["203.0.113.9"], [true, false]),
+    ("www", "A", Some(300), &["203.0.113.7"], [false, true]),
+    ("www", "A", Some(300), &["203.0.113.7", "203.0.113.9"], [false, false]),
+    ("www", "TXT", Some(300), &["\"proof\""], [false, true]),
+    ("none", "A", Some(300), &["203.0.113.9"], [false, true]),
+    ("old.any", "A", Some(300), &["203.0.113.7"], [true, true]),
+    ("own.any", "A", Some(300), &["203.0.113.9"], [true, false]),
+    ("late", "A", Some(300), &["203.0.113.9"], [false, false]),
+    ("alias", "CNAME", Some(300), &["www.example.net."], [false, false]),
+    ("edge", "CNAME", Some(60), &["origin.example.net."], [true, false]),
+    ("sub", "NS", Some(300), &["ns.example.net."], [true, false]),
+    ("edge", "A", None, &["203.0.113.7"], [true, false]),
+    ("www", "A", None, &["203.0.113.9"], [false, false]),
+];
+
+const DELEGATIONS: [(&str, bool, fn([bool; 2]) -> [bool; 2]); 7] = [
+    ("whole", true, |held| held),
+    ("deaf", true, |held| held),
+    ("split", true, |[_, is_withdrawn]| [false, is_withdrawn]),
+    ("lame", true, |_| [false, false]),
+    ("mute", false, |_| [false, false]),
+    ("lost", false, |_| [false, false]),
+    ("gone", false, |_| [false, true]),
+];
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn zone(server: &str, serial: u32, records: &str) -> String { format!("$TTL 300\n@ SOA {server} hostmaster {serial} 3600 600 86400 60\n@ NS {server}\n{records}\n") }
+
+async fn among_name_servers(case: &str, work: impl AsyncFnOnce(&Path) -> Outcome) -> Outcome {
+    if let Some(home) = env::var_os(HOME) {
+        let home = Path::new(&home);
+        let mut server = Command::new(home.join("coredns")).current_dir(home).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
+        let mut lines = BufReader::new(server.stdout.take().ok_or("the name servers opened no output")?).lines();
+        while !lines.next_line().await?.ok_or("the name servers ended before they served")?.starts_with("CoreDNS-") {}
+        return work(home).await;
+    }
+    let (home, name) = (TempDir::new()?, named("zirbana-name-servers")?);
+    docker(&["create", "--name", &name, IMAGE], "")?;
+    docker(&["cp", &format!("{name}:/coredns"), &home.path().display().to_string()], "")?;
+    let files = [
+        ("Corefile", SERVERS.to_owned()),
+        ("resolv.conf", "nameserver 127.0.0.1\noptions timeout:2\n".to_owned()),
+        ("parent", zone("ns.test.", 1, PARENT)),
+        ("held", zone("held.ns.test.", 1, &format!("{HELD}sub 3600 NS ns.example.net."))),
+        ("lame", zone("held.ns.test.", 1, HELD)),
+        ("empty", zone("other.ns.test.", 1, "")),
+        ("live", zone("held.ns.test.", 1, "www A 203.0.113.7")),
+    ];
+    files.iter().try_for_each(|(file, text)| fs_err::write(home.path().join(file), text))?;
+    let mut entered = Command::new("unshare");
+    entered.args(["--user", "--map-root-user", "--net", "--mount", "sh", "-c", ENTER]).arg(env::current_exe()?).arg(case).env(HOME, home.path());
+    entered.status().await?.success().ok_or_else(|| format!("{case} failed among its name servers").into())
+}
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_answers_of_the_delegated_servers_alone_prove_a_set_published_or_withdrawn() -> Outcome {
+    among_name_servers("propagation::the_answers_of_the_delegated_servers_alone_prove_a_set_published_or_withdrawn", async |_| {
+        for (label, is_delegated, proven) in DELEGATIONS {
+            let domain = format!("{label}.test");
+            let sets = ANSWERS.map(|(name, kind, ttl, values, _)| {
+                let set = RecordSet::parse(&format!("{name}.{domain}"), kind, ttl.map_or(Ttl::Automatic, Ttl::Seconds), values.iter().copied())?;
+                if ttl.is_some() { Ok(set) } else { set.proxied() }
+            });
+            let sets = sets.into_iter().collect::<Result<Vec<_>, DnsError>>()?;
+            let expected = sets.into_iter().flat_map(|set| [Expectation::Published(set.clone()), Expectation::Withdrawn(set)]).collect();
+            let listed = ["held.ns.test".to_owned()].into();
+            let zone = Zone { domain, provider: Some(Provider::Cloudflare), account: None, status: None, visibility: Some(Visibility::Public), name_servers: listed };
+            let seen = propagation(&resolver()?, &zone, expected).await?;
+            let verdicts = seen.iter().map(Propagation::is_proven).collect::<Vec<_>>();
+            let want = ANSWERS.map(|(.., held)| proven(held)).concat();
+            assert_eq!((verdicts, zone.is_delegated().await?), (want, is_delegated), "published, withdrawn and delegated for\n{}", seen.iter().format("\n"));
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_change_settles_once_the_address_that_answers_serves_it() -> Outcome {
+    among_name_servers("propagation::a_change_settles_once_the_address_that_answers_serves_it", async |home| {
+        let client = ZoneClient::external("live.test").await?;
+        let sets = |address: Option<&str>| address.iter().map(|address| RecordSet::parse("www.live.test", "A", Ttl::Seconds(300), [*address])).collect::<Result<Vec<_>, _>>();
+        for (serial, previous, desired) in [(2, Some("203.0.113.7"), Some("203.0.113.9")), (3, Some("203.0.113.9"), None)] {
+            let publication = Publication { previous: sets(previous)?, ..Publication::new(client.zone().clone(), Uuid::nil(), sets(desired)?) };
+            let early = client.confirm(&publication, &[], WITHIN).await;
+            assert_matches!(early, Err(DnsError::Unconfirmed { .. }), "{previous:?} is still served beside a silent address");
+            let records = desired.map(|address| format!("www A {address}")).unwrap_or_default();
+            fs_err::write(home.join("live"), zone("held.ns.test.", serial, &records))?;
+            client.settle(&client.plan(&publication, false).await?, WITHIN).await?;
+        }
+        Ok(())
+    })
+    .await
+}
