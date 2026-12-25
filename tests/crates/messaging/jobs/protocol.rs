@@ -1,11 +1,16 @@
 use core::error::Error;
 use core::future::pending;
+use core::net::Ipv4Addr;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rstest::rstest;
 use schemars::schema_for;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio::io::{AsyncWriteExt, duplex};
+use tokio::net::TcpListener;
+use tokio::time::{sleep, timeout};
 use zirbana_jobs::bindings::{Request, Response, WorkerOptions, protocol, serve};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -114,5 +119,17 @@ async fn a_client_of_another_version_is_told_of_both_before_the_worker_connects(
     let engine = std::env::current_exe()?.display().to_string();
     assert!([spoken, &protocol(), &engine].iter().all(|part| reason.contains(*part)), "{reason}");
     assert_eq!(written, Vec::<u8>::new(), "lines before the refusal");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_worker_told_to_stop_while_it_connects_ends_at_once_though_its_database_never_answers() -> Result<(), Box<dyn Error>> {
+    let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let opening = json!({ "protocol": protocol(), "source": { "url": format!("postgres://worker@{}/media", silent.local_addr()?), "name": "uploads" } });
+    let (mut client, input) = duplex(1_024);
+    client.write_all(format!("{opening}\n").as_bytes()).await?;
+    let mut written = Vec::new();
+    timeout(Duration::from_secs(1), serve(input, &mut written, sleep(Duration::from_millis(100)))).await??;
+    assert_eq!(String::from_utf8(written)?, "\"shutdown\"\n");
     Ok(())
 }

@@ -17,7 +17,7 @@ use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::ports::published;
 use zirbana_docker::{ContainerSpec, Project};
 use zirbana_valkey::container::{Engine, SNAPSHOT, ServerConfig, Storage};
-use zirbana_valkey::{Server, ValkeyError, copy_dataset};
+use zirbana_valkey::{Server, ValkeyError, copy_dataset, key_prefix};
 
 use crate::support::endpoint::local_docker;
 use crate::support::{own_project, shared, unique};
@@ -62,7 +62,7 @@ async fn counted(session: &MultiplexedConnection, work: impl Future<Output = Res
 
 fn neighbors(purpose: &str) -> (String, [String; 2]) {
     let base = unique(purpose);
-    let names = [format!(r"{base}[x]\*?"), format!(r"{base}[x]\other?")];
+    let names = [format!(r"{base}[x]\*?"), format!(r"{base}[x]\*?:other")];
     (base, names)
 }
 
@@ -112,10 +112,10 @@ async fn a_user_reaches_its_own_keys_and_channels_and_nothing_of_another(#[value
     let (base, [user, other]) = neighbors("scope");
     reconciled(&administrator, &[(&user, &[&password]), (&other, &[&password])]).await?;
     let (session, owner) = (login(server.port, &user, &password).await?, login(server.port, &other, &password).await?);
-    let (key, value) = (format!("{other}:key"), unique("value"));
+    let ([own, key], value) = ([&user, &other].map(|name| format!("{}key", key_prefix(name))), unique("value"));
     assert_eq!(answer::<String>(&owner, &format!("SET {key} {value}")).await?, "OK");
-    assert_eq!(answer::<String>(&session, &format!("SET {user}:key own")).await?, "OK");
-    assert_eq!(answer::<String>(&session, &format!("GET {user}:key")).await?, "own");
+    assert_eq!(answer::<String>(&session, &format!("SET {own} own")).await?, "OK");
+    assert_eq!(answer::<String>(&session, &format!("GET {own}")).await?, "own");
 
     let listed = answer::<Vec<String>>(&administrator, "COMMAND LIST").await?;
     let asked = listed.iter().flat_map(|command| lines(command, &key).map(move |line| (command.as_str(), line))).collect::<Vec<_>>();
@@ -156,19 +156,10 @@ async fn clearing_a_user_removes_every_key_of_its_own_and_no_other(#[values(Engi
     let server = shared::cache(engine).await?;
     let administrator = login(server.port, "default", &SecretString::from(shared::PASSWORD)).await?;
     let (base, [user, other]) = neighbors("cleared");
-    let seeded = cmd("EVAL").arg(("for at = 1, 2500 do redis.call('SET', ARGV[1] .. ':' .. at, at) end return 'seeded'", 0, &user)).query_async::<String>(&mut administrator.clone()).await?;
+    let [own, nested] = [&user, &other].map(|name| key_prefix(name));
+    let seeded = cmd("EVAL").arg(("for at = 1, 2500 do redis.call('SET', ARGV[1] .. at, at) end return 'seeded'", 0, &own)).query_async::<String>(&mut administrator.clone()).await?;
     assert_eq!(seeded, "seeded");
-    let beside = [
-        user.clone(),
-        format!("{user}x:key"),
-        format!("x{user}:key"),
-        format!("{other}:key"),
-        format!("{other}:{user}:key"),
-        format!("{base}x*z:key"),
-        format!(r"{base}[x]\*z:key"),
-        format!(r"{base}[x]\z?:key"),
-        format!(r"{base}x\*?:key"),
-    ];
+    let beside = [own.trim_end_matches(':').to_owned(), format!("x{own}key"), format!("{nested}key"), format!("{nested}{own}key"), format!("{user}:key"), format!("{base}x*z:key")];
     assert_eq!(answer::<String>(&administrator, &format!("MSET {}", beside.iter().map(|key| format!("{key} kept")).join(" "))).await?, "OK");
     Server::from(administrator.clone()).clear(&user).await?;
     assert_eq!(dataset(&administrator, &base).await?.into_keys().collect::<BTreeSet<_>>(), BTreeSet::from(beside), "keys beside those of {user}");

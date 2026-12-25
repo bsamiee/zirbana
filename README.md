@@ -100,9 +100,7 @@ ssh -f -N -L 8081:127.0.0.1:8080 root@203.0.113.7
 curl http://127.0.0.1:8081/
 ```
 
-If `apply` stops halfway, repeat it to continue with what is missing. Until then, an app that did not finish runs its previous version.
-
-`~/.zirbana` on your computer records what is deployed, and another computer cannot continue without that record. Move it to a [store](docs/design/definition.md) such as an S3 bucket before a second person or a CI job deploys. The [CLI guide](cli/README.md) covers this move, saved plans, rollback, backups and removal. `zirbana mcp` gives an agent the same operations.
+`~/.zirbana` on your computer records what is deployed, and another computer cannot continue without that record. Move it to a [store](docs/design/definition.md) such as an S3 bucket before a second person or a CI job deploys. The [CLI guide](cli/README.md) covers this move, interrupted runs, saved plans, rollback, backups and removal. `zirbana mcp` gives an agent the same operations.
 
 Queues, streams, scheduled backups, expiring containers and daemons with a readiness probe need the engine on the machine too. An engine built from this repository can go there only if it is static and was built on Linux for the same processor, with `cargo build --target x86_64-unknown-linux-musl` or its `aarch64` form. The guestbook needs none of these, so it deploys from a Mac as well.
 

@@ -39,9 +39,10 @@ impl Machine {
     pub async fn open(&self, command: impl IntoIterator<Item: AsRef<OsStr>>, privilege: Privilege) -> Result<Process<MachineError>, MachineError> {
         let words = command.into_iter().map(|word| word.as_ref().to_owned()).collect::<Vec<_>>();
         let invocation = self.elevation(privilege).iter().map(OsStr::new).chain(words.iter().map(AsRef::as_ref)).collect::<Vec<_>>();
+        let named = line(&words);
         match self {
             Self::Local => {
-                let (machine, operation) = (self.clone(), format!("run `{}`", line(&words)));
+                let (machine, operation) = (self.clone(), format!("run `{named}`"));
                 let failed = move |source: std::io::Error| match source.downcast::<CommandError>() {
                     Ok(source) => MachineError::Command { host: machine.host().into_owned(), source },
                     Err(source) => machine.failed(&*operation, Some(source.into())),
@@ -53,7 +54,10 @@ impl Machine {
                 Ok(Process::spawn(Command::new(program).args(arguments)).map_err(&failed)?.map_err(failed))
             }
             #[cfg(feature = "ssh")]
-            Self::Ssh(client) => Ok(client.process(invocation).await?.map_err(MachineError::from)),
+            Self::Ssh(client) => Ok(client.process(invocation).await?.map_err(move |failure| match failure.into() {
+                MachineError::Command { host, source } => MachineError::Command { host, source: CommandError { command: named.clone(), ..source } },
+                failure => failure,
+            })),
         }
     }
 

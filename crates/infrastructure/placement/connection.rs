@@ -13,6 +13,7 @@ use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::ProcessReference;
 use zirbana::resource::connection::{Property, properties};
+use zirbana_valkey::key_prefix;
 
 use crate::PlanError;
 use crate::catalog::ServiceEngine;
@@ -90,7 +91,7 @@ impl Account<'_> {
             Property::User => Some(self.login.to_owned()),
             Property::Password | Property::AccessKeyId | Property::SecretAccessKey => Some(self.secret(self.login, property)?.expose_secret().to_owned()),
             Property::Database | Property::Bucket => Some(self.object.to_owned()),
-            Property::Prefix => Some(format!("{}:", self.login)),
+            Property::Prefix => Some(key_prefix(self.login)),
             Property::Url => {
                 let database = (!matches!(self.category, ServiceKind::Cache | ServiceKind::KeyValue)).then_some(self.object);
                 Some(self.url((host, *port), self.login, database)?)
