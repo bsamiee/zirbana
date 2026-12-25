@@ -123,7 +123,7 @@ const ledger = override(orders, { resources: { db: { existing: 'ledger' } } });
 export default backend('studio', orders, environment('production', web, primary, ledger));
 ```
 
-`existing` gives the app a login of its own, which reads and writes the rows of every table. Tables made later need another `apply` before the app can use them. This login cannot create tables, and the declared `structure`, `extensions` and `settings` are not applied. Queues and streams need tables of their own and therefore `adopt`. An existing bucket keeps its policies, and the app gets a key for its objects.
+`existing` gives each app that uses the database a login of its own, which reads and writes the rows of every table. Tables made later need another `apply` before the app can use them. This login cannot create tables, and the declared `structure`, `extensions` and `settings` are not applied. Queues and streams need tables of their own and therefore `adopt`. An existing bucket keeps its policies, and the app gets a key for its objects.
 
 `adopt` takes the database with its tables. Its login of the same name gets a new password, all tables go to that login, and their former owners lose access. The plan warns of this, as programs that used the database before stop working until they have the new password. The declared schema, extensions and settings then apply as to any other database.
 

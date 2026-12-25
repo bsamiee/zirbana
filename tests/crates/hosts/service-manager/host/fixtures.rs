@@ -6,12 +6,14 @@ use std::path::PathBuf;
 use nonempty_collections::NEVec;
 use zirbana_machine::Machine;
 use zirbana_service_manager::plan::{Action, Plan};
-use zirbana_service_manager::supervision::{Restart, Scope, Stop};
-use zirbana_service_manager::{Folders, Service, ServiceError, ServiceId, ServiceManager};
+use zirbana_service_manager::supervision::{Period, Restart, Scope, Stop};
+use zirbana_service_manager::{Folders, Schedule, Service, ServiceError, ServiceId, ServiceManager, Timing};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(super) const PREFIX: &str = "example.";
+
+pub(super) const HOURLY: Schedule = Schedule { timing: Timing::Interval(Period::from_mins(60).unwrap()), within: Duration::from_mins(5) };
 
 pub(super) const PARALLEL: NonZero<usize> = NonZero::new(4).unwrap();
 

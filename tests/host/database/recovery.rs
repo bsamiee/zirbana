@@ -302,7 +302,7 @@ async fn a_database_with_pg_cron_waits_for_room_and_the_one_other_name_it_can_ta
     Box::pin(server.dump("shop", &mut archive)).await?;
     let recovering = || Box::pin(server.recover(Cursor::new(archive.clone()), "restored"));
     let (before, refused) = (databases(&mut administrator, "").await?, recovering().await);
-    assert!(["contrib_regression", "bytes free"].iter().all(|reason| is_refused(&refused, reason)), "{refused:?} on a full server that holds the other name");
+    assert!(["contrib_regression", "PiB free"].iter().all(|reason| is_refused(&refused, reason)), "{refused:?} on a full server that holds the other name");
     assert_eq!(databases(&mut administrator, "").await?, before, "names after the refusal");
     sqlx::raw_sql("DROP DATABASE contrib_regression").execute(&mut administrator).await?;
     server.reload(&own.configuration(&settings)).await?;
@@ -358,3 +358,9 @@ async fn a_timer_with_nothing_but_its_variable_keeps_the_latest_rows_and_the_com
     }
     Ok(())
 }
+
+#[rstest]
+#[case::a_connection_string("host=nowhere")]
+#[case::format_specifiers("5% %I")]
+#[tokio::test]
+async fn a_name_that_means_something_to_a_tool_comes_back_from_its_archive_whole(#[case] title: &str) -> Result<(), Box<dyn Error>> { comes_back_whole(title).await }
