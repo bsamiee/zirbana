@@ -91,7 +91,7 @@ async fn another_release_moves_the_route_of_an_interrupted_one_and_the_proxy_goe
 #[tokio::test]
 async fn a_release_stopped_while_one_copy_starts_returns_the_copies_that_already_moved() -> Result<(), Box<dyn Error>> {
     let (machine, line) = (Machine::start("stopped").await?, Arc::new(Line::new(Fault::Held, 0)));
-    let release = |word: &str| machine.define(&json!([app("web", &json!({}), &json!({ "serve": answering(word) }))]), &routed("app:web/process:serve"));
+    let release = |word: &str| machine.define(&json!([app("web", &json!({}), &json!({ "serve": answering(word) }))]), &machine.routed("app:web/process:serve"));
     release("first")?;
     machine.converge().await?;
     let before = machine.running().await?;
