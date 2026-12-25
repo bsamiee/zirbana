@@ -24,6 +24,7 @@ pub struct Queue {
     pub leased: u64,
     pub suspended: u64,
     pub paused: bool,
+    pub retired: bool,
     pub dead: u64,
     pub oldest_ready: Option<SignedDuration>,
 }
@@ -36,6 +37,8 @@ pub struct ConsumerGroup {
     pub lag: u64,
     pub dropped: u64,
     pub leased: u64,
+    pub paused: bool,
+    pub dead: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
