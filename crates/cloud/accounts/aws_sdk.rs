@@ -1,12 +1,19 @@
 use core::error;
+use std::sync::OnceLock;
 
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::error::CredentialsError;
 use aws_runtime::retries::classifiers::THROTTLING_ERRORS;
+use aws_smithy_http_client::proxy::ProxyConfig;
+use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
+use aws_smithy_http_client::{Builder, Connector, tls};
+use aws_smithy_runtime_api::client::http::{HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings, SharedHttpClient, SharedHttpConnector, http_client_fn};
 use aws_smithy_runtime_api::client::interceptors::context::InterceptorContext;
-use aws_smithy_runtime_api::client::orchestrator::{HttpResponse, OrchestratorError};
-use aws_smithy_runtime_api::client::result::SdkError;
+use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse, OrchestratorError};
+use aws_smithy_runtime_api::client::result::{ConnectorError, SdkError};
 use aws_smithy_runtime_api::client::retries::classifiers::{ClassifyRetry, RetryAction, RetryClassifierPriority, RetryReason};
+use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
+use aws_smithy_types::byte_stream::ByteStream;
 use aws_smithy_types::error::metadata::ProvideErrorMetadata;
 use aws_smithy_types::retry::ErrorKind;
 use reqwest::StatusCode;
@@ -49,7 +56,41 @@ impl ClassifyRetry for ThrottledAlone {
     fn priority(&self) -> RetryClassifierPriority { RetryClassifierPriority::run_after(RetryClassifierPriority::transient_error_classifier()) }
 }
 
+#[derive(Debug)]
+struct Unechoed(SharedHttpConnector);
+
+impl HttpConnector for Unechoed {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        let token = request.headers().get("x-amz-security-token").map(str::to_owned);
+        let answered = self.0.call(request);
+        HttpConnectorFuture::new(async move {
+            let mut answer = answered.await?;
+            if let Some(token) = token.filter(|_| !answer.status().is_success()) {
+                let body = ByteStream::new(answer.take_body()).collect().await.map_err(|broken| ConnectorError::io(broken.into()))?;
+                *answer.body_mut() = String::from_utf8_lossy(&body.into_bytes()).replace(&token, "…").into();
+                answer.headers_mut().remove("content-length");
+            }
+            Ok(answer)
+        })
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[must_use]
+pub fn http_client() -> SharedHttpClient {
+    static CLIENT: OnceLock<SharedHttpClient> = OnceLock::new();
+    let connector = |settings: Option<&HttpConnectorSettings>, components: Option<&RuntimeComponents>| {
+        let mut builder = Connector::builder().proxy_config(ProxyConfig::from_env()).tls_provider(tls::Provider::Rustls(CryptoMode::AwsLc));
+        builder.set_connector_settings(settings.cloned()).set_sleep_impl(components.and_then(RuntimeComponents::sleep_impl));
+        builder.build()
+    };
+    let shared = || {
+        let pooled = Builder::new().build_with_connector_fn(connector);
+        http_client_fn(move |settings, components| SharedHttpConnector::new(Unechoed(pooled.http_connector(settings, components))))
+    };
+    CLIENT.get_or_init(shared).clone()
+}
 
 #[must_use]
 pub fn status(code: &str) -> Option<StatusCode> {

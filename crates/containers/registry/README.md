@@ -52,7 +52,7 @@ Where a registry has no referrers API, a list under a tag replaces it. Writers t
 
 Reads ask without a credential first, and sign in when the registry refuses or limits requests. Writes sign in at once. Reading needs the right to pull, writing to push and pull.
 
-`AuthConfig` looks for a host in its `hosts`, then in `document`, then in `file`. `AuthConfig::user` fills the last two from `DOCKER_AUTH_CONFIG` and Docker's `config.json`, with credential helpers, which have 2 minutes to answer. Entries that cannot be read are an error, and the next source is not asked. A `Client` asks once for each host and again when the registry refuses the credential, so a renewed token is found without a new client.
+`AuthConfig` looks for a host in its `hosts`, then in `document`, then in `file`. `AuthConfig::user` fills the last two from `DOCKER_AUTH_CONFIG` and Docker's `config.json`, with credential helpers, which have 2 minutes to answer. Entries that cannot be read are an error, and the next source is not asked. In one source, a login of the registry itself comes before the general credential helper, also after it expired. A `Client` asks once for each host and again when the registry refuses the credential, so a renewed token is found without a new client.
 
 `RegistryError::Unauthorized` means that no credential was found. If one was refused, the `status` of the error is 401 or 403.
 

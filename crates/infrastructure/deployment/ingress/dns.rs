@@ -78,7 +78,7 @@ impl Names<'_> {
 
     pub(super) async fn publish(&self, desired: Vec<RecordSet>, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<(Published, Vec<RecordSet>), DeploymentError> {
         let Self { zone, owner, .. } = *self;
-        let address = &step.change.address.clone();
+        let address = &step.change.address;
         let (standing, sent) = (state.output::<Published>(address, PUBLISHED)?, step.receipt::<Published>()?);
         let elsewhere = standing.iter().chain(&sent).map(|held| &held.publication.zone).find(|held| !zone.is(held));
         let moved = |held: &Zone| format!("has records in {held}, where {} serves it now. Leave the route out, withdraw it with `destroy` and declare it again", zone.zone().observed);
@@ -177,7 +177,7 @@ pub(crate) async fn withdraw<'docker>(
     step: &mut Step<'_, Address, DeploymentError>,
     state: &Snapshot,
 ) -> Result<Outputs, DeploymentError> {
-    let address = &step.change.address.clone();
+    let address = &step.change.address;
     let Some(leaving) = withdrawal(address, state)? else { return Ok(Outputs::default()) };
     let Some(zone) = opened(accounts, &leaving.declared, leaving.account.as_deref()).await? else { return Ok(Outputs::default()) };
     let is_sent = step.receipt::<Published>()?.is_some();
@@ -237,18 +237,18 @@ pub(crate) fn followed<'named>(environment: &'named Environment, state: &Snapsho
 pub(crate) fn selected(origin: &Origin, serving: &Identity) -> Origin { if *origin == Origin::Create { Origin::Existing(serving.id.clone()) } else { origin.clone() } }
 
 pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
-    let address = &step.change.address.clone();
+    let address = &step.change.address;
     let declared = serde_path_to_error::deserialize::<_, DnsZone>(&step.request.work)?;
     let (origin, _) = declared.managed().ok_or_else(|| refused(address, "is served outside the selected providers"))?;
     let bound = accounts.zone_client(&declared).await?;
     let origin = &selected(origin, &bound.zone().identity);
     let created = async |_: &mut Step<'_, Address, DeploymentError>| Err(refused(address, "is found by its domain, and nothing adopts it"));
-    let (held, _) = obtain::<Zone>(bound.managed()?, address, origin, state.acquired(address, origin)?, step, created).await?;
+    let (held, _) = obtain::<Zone>(bound.managed()?, origin, state.acquired(address, origin)?, step, created).await?;
     object(step, &Recorded { account: bound.account().await?, ..held }, origin)
 }
 
 pub(crate) async fn release(accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
-    let address = &step.change.address.clone();
+    let address = &step.change.address;
     if let Some((bound, held)) = held(accounts, state, address).await? {
         step.remove::<Zone>(bound.managed()?, &held).await?;
     }

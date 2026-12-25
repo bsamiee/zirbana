@@ -28,7 +28,7 @@ Paths start at the folder of the definition, which has to hold the lockfile too.
 |  [03]   | `dotnet` | `packages.lock.json`, optional                                   | `global.json`                        |
 |  [04]   | `rust`   | `Cargo.lock`                                                     | `rust-toolchain.toml`                |
 
-Node and .NET SDK versions come from the [images pinned in the engine](../../crates/containers/build/images.toml), and a range that none of them satisfies is refused. State another range, or build elsewhere and use `image(...)`. The error advises to state `images`, for which a definition has no field yet. Without a range the newest one is taken, which can be a prerelease, so state `engines.node`. The engine installs the Python version and the Rust toolchain a project asks for. pnpm, Bun and Yarn need their exact version in `packageManager`. Yarn 1 is refused.
+Node and .NET SDK versions come from the [images pinned in the engine](../../crates/containers/build/images.toml), and a range that none of them satisfies is refused. State another range, or build elsewhere and use `image(...)`. Without a range the newest one is taken, which can be a prerelease, so state `engines.node`. The engine installs the Python version and the Rust toolchain a project asks for. pnpm, Bun from 1.4 and Yarn need their exact version in `packageManager`. Yarn 1 is refused, and Yarn's Plug'n'Play becomes a `node_modules` folder.
 
 By default, the build runs the `build` script of a Node project and of each workspace package it uses, `uv sync`, `dotnet publish` or `cargo install`. On top of a pinned base image, the app's image holds:
 
