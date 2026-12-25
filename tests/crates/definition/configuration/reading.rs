@@ -7,10 +7,10 @@ use itertools::{Either, Itertools};
 use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana::app::{App, Setting};
+use zirbana::app::App;
 use zirbana::names::{Key, VariableName};
+use zirbana::resource::Request;
 use zirbana::resource::connection::Encoding;
-use zirbana::resource::{Request, postgres};
 use zirbana_configuration::{Library, Target};
 
 use crate::{Failure, ROOT, dotnet, passed, write_csproj};
@@ -72,20 +72,19 @@ struct Variable {
     property: String,
     name: String,
     encoding: Encoding,
-    confidential: bool,
     text: Option<String>,
     is_refused: bool,
 }
 
 impl Variable {
     fn supplied(self, index: usize, largest: i64) -> Self {
-        let word = if self.confidential { "hush" } else { "open" };
+        let word = if self.encoding == Encoding::Secret { "hush" } else { "open" };
         let text = match self.encoding {
             Encoding::Port => (65_535 - index).to_string(),
             Encoding::Integer => [0, -1, largest, -largest].into_iter().cycle().nth(index / 3).unwrap_or_default().to_string(),
             Encoding::Flag => (index % 2 == 0).to_string(),
             _ if self.property.ends_with("URL") => format!("postgresql://owner:{word}@db{index}.example.com:5432/shop"),
-            Encoding::Text | Encoding::Store => format!("{word} {index} é \"$1\" 'x' {{}} \\n"),
+            Encoding::Text | Encoding::Secret => format!("{word} {index} é \"$1\" 'x' {{}} \\n"),
         };
         Self { text: Some(text), ..self }
     }
@@ -95,7 +94,7 @@ impl Variable {
             Encoding::Port => &["0", "65536", "+80", "080", "", "80 ", "8e1"],
             Encoding::Flag => &["True", "1", "", "yes"],
             Encoding::Integer => &["1.5", "", "+7", "07", "1e3", "-", "0x10", "9223372036854775808"],
-            Encoding::Text | Encoding::Store => &[],
+            Encoding::Text | Encoding::Secret => &[],
         };
         match malformed.iter().cycle().nth(draw) {
             Some(text) => Self { text: Some((*text).to_owned()), is_refused: true, ..self },
@@ -112,27 +111,12 @@ struct Service {
 
 impl Service {
     fn new(app: App) -> Self {
-        let empty = |entry: &Key, name: &VariableName, encoding| Variable {
-            entry: entry.to_string(),
-            property: String::new(),
-            name: name.to_string(),
-            encoding,
-            confidential: false,
-            text: None,
-            is_refused: false,
-        };
+        let empty = |entry: &Key, name: &VariableName, encoding| Variable { entry: entry.to_string(), property: String::new(), name: name.to_string(), encoding, text: None, is_refused: false };
         let connected = app.connections().flat_map(|(key, connection)| {
             let fields = connection.fields.into_iter();
-            fields.map(move |field| Variable { property: field.property.to_string(), confidential: field.confidential, ..empty(key, &field.variable, field.encoding) })
+            fields.map(move |field| Variable { property: field.property.to_string(), ..empty(key, &field.variable, field.encoding) })
         });
-        let settings = app.settings.iter().map(|(key, setting)| {
-            let encoding = match setting {
-                Setting::Plain(postgres::Setting::Integer(_)) => Encoding::Integer,
-                Setting::Plain(postgres::Setting::Boolean(_)) => Encoding::Flag,
-                Setting::Plain(postgres::Setting::Text(_)) | Setting::Secret {} => Encoding::Text,
-            };
-            Variable { confidential: matches!(setting, Setting::Secret {}), ..empty(key, &VariableName::from(key), encoding) }
-        });
+        let settings = app.settings.iter().map(|(key, setting)| empty(key, &VariableName::from(key), Encoding::from(setting)));
         let variables = connected.chain(settings).collect();
         Self { app, variables }
     }
@@ -186,9 +170,9 @@ fn row(app: &str, form: &str, entry: &str, property: &str, held: &str) -> String
 
 fn rust(services: &[Service], library: Library) -> String {
     let show = |service: &Service, form: &str, held: &str, variables: &mut dyn Iterator<Item = &Variable>| {
-        let mut shown = variables.map(|Variable { entry, property, confidential, .. }| {
+        let mut shown = variables.map(|Variable { entry, property, encoding, .. }| {
             let field = if property.is_empty() { String::new() } else { format!(".{}", AsSnakeCase(property)) };
-            format!(r#"show("{}", "{form}", "{entry}", "{property}", {}{held}{field});"#, service.name(), if *confidential { "&*" } else { "&" })
+            format!(r#"show("{}", "{form}", "{entry}", "{property}", {}{held}{field});"#, service.name(), if *encoding == Encoding::Secret { "&*" } else { "&" })
         });
         shown.join(" ")
     };

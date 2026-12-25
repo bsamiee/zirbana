@@ -19,7 +19,7 @@ const ROOT: &str = "ZIRBANA_";
 
 const fn reader(encoding: Encoding) -> (&'static str, &'static str) {
     match encoding {
-        Encoding::Text | Encoding::Store => ("string", "text"),
+        Encoding::Text | Encoding::Secret => ("string", "text"),
         Encoding::Port => ("number", "port"),
         Encoding::Flag => ("boolean", "flag"),
         Encoding::Integer => ("number", "integer"),
@@ -35,8 +35,7 @@ pub(crate) fn render(variables: &Variables<'_>, typed: bool, queries: Option<js:
     let values = &quote!(values$(of("Values"))$(if !browser { $[' ']= process.env }));
     let entries = entries.iter().map(|entry| {
         let (returned, form, suffix, hidden) = match &entry.typed {
-            Typed::Plain(encoding) => (reader(*encoding).0, quote!($(quoted(reader(*encoding).1))), "", false),
-            Typed::Secret => ("string", quote!("text"), "", true),
+            Typed::Plain(encoding) => (reader(*encoding).0, quote!($(quoted(reader(*encoding).1))), "", *encoding == Encoding::Secret),
             Typed::Connection { record, .. } => (record.as_str(), quote!($(fields(record))), "_", false),
         };
         (entry, returned, form, format!("{}{suffix}", entry.variable), hidden)
@@ -56,7 +55,7 @@ pub(crate) fn render(variables: &Variables<'_>, typed: bool, queries: Option<js:
             )
             const $(fields(record))$(of("Fields")) = {
                 $(for field in &need.fields =>
-                    $(AsLowerCamelCase(field.property.to_string()).to_string()): [$(quoted(field.property.to_string())), $(quoted(reader(field.encoding).1))$(if field.confidential { , true })],$['\r'])
+                    $(AsLowerCamelCase(field.property.to_string()).to_string()): [$(quoted(field.property.to_string())), $(quoted(reader(field.encoding).1))$(if field.encoding == Encoding::Secret { , true })],$['\r'])
                 $(if let Some(role) = need.request.queue_role() => role: $(quoted(role.to_string())),)
             };
             $['\n']

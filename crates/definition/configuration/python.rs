@@ -3,8 +3,8 @@ use genco::quote;
 use genco::tokens::quoted;
 use heck::AsSnakeCase;
 use serde_json::json;
-use zirbana::names::PYTHON_KEYWORDS;
-use zirbana::resource::connection::{Encoding, Field};
+use zirbana::names::python_identifier;
+use zirbana::resource::connection::Encoding;
 
 use crate::variables::{RESOURCES_HEADING, Typed, Variables, formatted};
 
@@ -13,38 +13,30 @@ pub(crate) mod queries;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const SECRET: &str = "Secret";
-
 const READER: &str = include_str!("python/reader.py");
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 const fn typed(encoding: Encoding) -> &'static str {
     match encoding {
-        Encoding::Text | Encoding::Store => "str",
+        Encoding::Text => "str",
+        Encoding::Secret => "Secret",
         Encoding::Port => "Port",
         Encoding::Integer => "int",
         Encoding::Flag => "bool",
     }
 }
 
-fn named(key: &str) -> String {
-    let name = AsSnakeCase(key).to_string();
-    if PYTHON_KEYWORDS.binary_search(&name.as_str()).is_ok() { format!("{name}_") } else { name }
-}
-
 pub(crate) fn render(Variables { app, browser, entries, records }: &Variables<'_>, queries: Option<python::Tokens>) -> String {
     let dataclass = &quote!(@dataclass(frozen=True, slots=True, kw_only=True, repr=False));
-    let form = |held: &Field| if held.confidential { SECRET } else { typed(held.encoding) };
     let input = &quote!(values: Mapping[str, str]$(if !browser { $[' ']| None = None }), /);
     let app = &quote!($(quoted(app.as_ref())));
     let entries = entries.iter().map(|entry| {
         let returned = match &entry.typed {
             Typed::Plain(encoding) => typed(*encoding),
-            Typed::Secret => SECRET,
             Typed::Connection { record, .. } => record.as_str(),
         };
-        (named(entry.key.as_ref()), entry, returned)
+        (python_identifier(entry.key.as_ref()), entry, returned)
     });
     let entries = entries.collect::<Vec<_>>();
     let fixtures = entries.iter().filter_map(|(name, entry, returned)| Some((name, *returned, json!(entry.fixture.as_ref()?).to_string()))).collect::<Vec<_>>();
@@ -52,7 +44,7 @@ pub(crate) fn render(Variables { app, browser, entries, records }: &Variables<'_
         $(for (record, need) in records =>
             $dataclass
             class $record(_Record):
-                $(for held in &need.fields => $(AsSnakeCase(held.property.to_string()).to_string()): $(form(held))$['\r'])
+                $(for held in &need.fields => $(AsSnakeCase(held.property.to_string()).to_string()): $(typed(held.encoding))$['\r'])
                 $(match need.request.queue_role().map(|role| role.to_string()) {
                     Some(role) => role: ClassVar[Literal[$(quoted(role.as_str()))]] = $(quoted(role.as_str())),
                     None if need.fields.is_empty() => pass,

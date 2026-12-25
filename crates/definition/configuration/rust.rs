@@ -40,7 +40,8 @@ fn record(name: &str, prefix: &str, fields: &[Field]) -> rust::Tokens {
 
 const fn typed(encoding: Encoding) -> &'static str {
     match encoding {
-        Encoding::Text | Encoding::Store => "String",
+        Encoding::Text => "String",
+        Encoding::Secret => "Secret",
         Encoding::Port => "core::num::NonZero<u16>",
         Encoding::Flag => "bool",
         Encoding::Integer => "i64",
@@ -78,7 +79,6 @@ pub(crate) fn render(variables: &Variables<'_>, library: Library) -> String {
         .map(|entry| {
             let typed = match &entry.typed {
                 Typed::Plain(encoding) => typed(*encoding).to_owned(),
-                Typed::Secret => "Secret".to_owned(),
                 Typed::Connection { record, public: false } => record.clone(),
                 Typed::Connection { record, public: true } => format!("Public{record}"),
             };

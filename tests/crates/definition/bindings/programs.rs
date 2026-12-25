@@ -1,10 +1,10 @@
 use std::collections::BTreeSet;
 
-use heck::{AsLowerCamelCase, AsSnakeCase};
+use heck::AsLowerCamelCase;
 use itertools::Itertools;
 use serde_json::Value;
 use zirbana::errors::{Pointer, Segment};
-use zirbana::names::PYTHON_KEYWORDS;
+use zirbana::names::python_identifier;
 use zirbana::schema::EXTENSION;
 use zirbana_project_tests::samples::{definition, forms};
 
@@ -18,11 +18,9 @@ pub(crate) enum Language {
 
 impl Language {
     fn spelled(self, name: &str) -> String {
-        let snake = AsSnakeCase(name).to_string();
         match self {
             Self::TypeScript => name.to_owned(),
-            Self::Python if PYTHON_KEYWORDS.contains(&snake.as_str()) => format!("{snake}_"),
-            Self::Python => snake,
+            Self::Python => python_identifier(name),
         }
     }
 

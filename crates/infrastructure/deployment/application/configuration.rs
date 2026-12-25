@@ -12,6 +12,7 @@ use zirbana::hosting::ServiceKind;
 use zirbana::names::{Key, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::{Address, ProcessReference, Segment};
+use zirbana::resource::connection::Encoding;
 use zirbana::resource::postgres;
 use zirbana_docker::Project;
 use zirbana_placement::connection::{Access, Bindings};
@@ -89,7 +90,8 @@ pub fn site_configuration(app: &App, environment: Option<&Environment>, values: 
     if let Some((key, _)) = app.settings.iter().find(|(_, setting)| matches!(setting, Setting::Secret {})) {
         return Err(Site::from(&app.id).key("settings").key(key).refuse("is a secret, which a file server would publish").into());
     }
-    let public = app.connections().flat_map(|(_, connection)| connection.fields.into_iter().filter_map(|field| (!field.confidential).then_some(field.variable))).collect::<BTreeSet<_>>();
+    let public =
+        app.connections().flat_map(|(_, connection)| connection.fields.into_iter().filter_map(|field| (field.encoding != Encoding::Secret).then_some(field.variable))).collect::<BTreeSet<_>>();
     let stated = plain(app, environment).map(|(key, value)| (VariableName::from(key).to_string(), value.to_string()));
     let published = values.into_iter().filter(|(variable, _)| public.contains(variable)).map(|(variable, value)| (variable.to_string(), value.expose_secret().to_owned()));
     Ok(serde_json::to_vec(&iter::chain(stated, published).collect::<BTreeMap<_, _>>())?)

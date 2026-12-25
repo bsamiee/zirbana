@@ -8,6 +8,7 @@ use zirbana::errors::Site;
 use zirbana::names::{Key, Name};
 use zirbana::project::Document;
 use zirbana::reference::Address;
+use zirbana::resource::connection::Encoding;
 use zirbana_project_tests::decode;
 use zirbana_project_tests::places::Places;
 
@@ -175,7 +176,11 @@ fn a_file_server_reads_no_credential_of_what_it_requests() -> Result<(), Failure
     ))?;
     let variables = |app: &str, confidential: bool| {
         let app = document.apps.iter().filter(move |held| held.id.name().as_ref() == app);
-        app.flat_map(App::connections).flat_map(|(_, connection)| connection.fields).filter(move |field| field.confidential == confidential).map(|field| field.variable.to_string()).sorted_unstable()
+        app.flat_map(App::connections)
+            .flat_map(|(_, connection)| connection.fields)
+            .filter(move |field| (field.encoding == Encoding::Secret) == confidential)
+            .map(|field| field.variable.to_string())
+            .sorted_unstable()
     };
     let credential = |name: &String| ["PASSWORD", "SECRET", "_URL"].iter().any(|word| name.contains(word));
     assert_eq!(variables("server", true).filter(|name| !credential(name)).collect_vec(), Vec::<String>::new());

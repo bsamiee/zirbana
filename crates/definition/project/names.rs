@@ -2,7 +2,7 @@ use core::iter;
 use core::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
 
-use heck::{AsShoutySnakeCase, AsUpperCamelCase};
+use heck::{AsShoutySnakeCase, AsSnakeCase, AsUpperCamelCase};
 use nutype::nutype;
 use strum::VariantArray;
 
@@ -17,11 +17,6 @@ use crate::resource::connection::Property;
 pub(crate) const NAME: &str = "[a-z](?:-?[a-z0-9])*";
 
 const KEY: &str = "[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*";
-
-pub const PYTHON_KEYWORDS: &[&str] = &[
-    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in",
-    "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
-];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -174,6 +169,16 @@ impl schemars::JsonSchema for Folder {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[must_use]
+pub fn python_identifier(word: &str) -> String {
+    const RESERVED: &[&str] = &[
+        "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda",
+        "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
+    ];
+    let name = AsSnakeCase(word).to_string();
+    if RESERVED.binary_search(&name.as_str()).is_ok() { format!("{name}_") } else { name }
+}
 
 #[expect(clippy::expect_used, reason = "Each pattern is a literal of the engine")]
 pub(crate) fn pattern(grammar: &str) -> regex::Regex { regex::Regex::new(&format!("^(?:{grammar})$")).expect("a regular expression") }
