@@ -128,6 +128,8 @@ Definitions come from the production branch, and the app files and schemas from 
 - Templates hold existing `ssh` machines and self-hosted services. Networks, disks, backups and daemons are refused
 - Template with a public route serves one pull request at a time. Another is refused with the number of the first
 - Preview ends when its pull request closes or moves to another branch, or `lifetime` after the pull request was opened
+- Killed runs can leave a preview with a half-published address, which closing cannot remove. Reopen the pull request, let it deliver and close it
+- After a merge, remove the containers and DNS records of such a preview by hand
 - Its database volumes stay on the machine, where a reopened pull request finds them. `docker volume ls --filter name=.pr-` lists them
 - Images built for it stay too, and fill the disk until you delete them. `docker image ls 'zirbana/*.pr-*/*'` lists them
 
