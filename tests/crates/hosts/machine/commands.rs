@@ -17,6 +17,7 @@ use tokio::net::unix::pipe;
 use tokio::time::timeout;
 use zirbana_machine::commands::{Privilege, shell};
 use zirbana_machine::{Machine, MachineError};
+use zirbana_terminal::process::ExitStatus;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -72,6 +73,18 @@ async fn a_finished_command_leaves_running_what_it_started() -> Result<(), Box<d
     let mut served = [0; 8];
     timeout(DEADLINE, answer.read_exact(&mut served)).await??;
     assert_eq!(&served, b"serving\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn commands_of_a_batch_run_at_once_and_keep_what_each_printed() -> Result<(), Box<dyn Error>> {
+    const WAITS_FOR_THE_LAST: &str = r#"read -r line <"$1"; echo "$line $2""#;
+    const FAILS: &str = "head -c 200000 /dev/zero; echo refused >&2; exit 3";
+    let folder = TempDir::new()?;
+    let (path, _receiver, _sender) = fifo(folder.path(), "met")?;
+    let running = Machine::Local.batch([WAITS_FOR_THE_LAST, FAILS, r#"echo met >"$1""#], [path, "here".into()]);
+    let printed = timeout(DEADLINE, running).await??.map(|output| (output.status, output.stdout, output.stderr));
+    assert_eq!(printed, [(ExitStatus::Exited(0), b"met here\n".to_vec(), Vec::new()), (ExitStatus::Exited(3), vec![0; 200_000], b"refused".to_vec()), (ExitStatus::Exited(0), Vec::new(), Vec::new())]);
     Ok(())
 }
 

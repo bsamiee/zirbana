@@ -11,11 +11,14 @@ use crate::machine::Machine;
 
 impl Machine {
     pub async fn ensure_program(&self, program: &str, package: &str, within: Duration) -> Result<(), MachineError> {
-        const FIND: &str = r#"command -v -- "$1" || :"#;
+        const FIND: &str = r#"
+            found=$(command -v -- "$1")
+            case "$1 $(readlink -f -- "$found")" in busybox\ *) ;; */busybox) exit;; esac
+            printf '%s' "$found""#;
         const INSTALL: &str = r#"
             manager=$(command -v apt-get || command -v dnf || command -v yum || command -v apk || command -v zypper || command -v pacman)
             case "${manager##*/}" in
-                apt-get) apt-get update -qq && exec apt-get install -y -qq -- "$1";;
+                apt-get) apt-get update -qq || :; exec apt-get install -y -qq -- "$1";;
                 dnf|yum) exec "$manager" --setopt=exit_on_lock=True install -y -q "$1";;
                 apk) exec apk add --no-cache -- "$1";;
                 zypper) exec zypper --non-interactive install -- "$1";;
