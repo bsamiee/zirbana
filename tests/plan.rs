@@ -215,7 +215,7 @@ fn a_local_plan_names_the_servers_and_databases_it_makes_while_docker_is_absent(
     command.args(["plan", "--json"]).current_dir(&root).env("HOME", home.path()).env("DOCKER_HOST", format!("unix://{}", home.path().join("docker.sock").display()));
     let output = command.env_remove("DOCKER_CONTEXT").stdin(Stdio::null()).output()?;
     let failure = String::from_utf8_lossy(&output.stderr);
-    let report = zirbana::decoding::read::<Value>(&output.stdout).map_err(|error| format!("{error}: {failure}"))?;
+    let report = read::<Value>(&output.stdout).map_err(|error| format!("{error}: {failure}"))?;
     let changes = report.get("changes").and_then(Value::as_array).into_iter().flatten().filter(|change| change.get("action") == Some(&json!("create")));
     let created = changes.filter_map(|change| change.get("address")?.as_str()).collect::<BTreeSet<_>>();
     let wanted = BTreeSet::from(["app:shop/database:db", "instance:main-app-shop-db/runtime"]);
