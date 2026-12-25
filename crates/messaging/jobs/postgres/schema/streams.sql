@@ -50,7 +50,7 @@ begin
 end $$;
 
 create or replace function jobs.feed_group(stream text, group_name text, wanted int, from_start boolean, at_position bigint) returns void
-    language plpgsql set enable_seqscan = off as $$
+    language plpgsql as $$
 #variable_conflict use_column
 declare
     held jobs.consumer_group;

@@ -116,7 +116,7 @@ impl<'pool> Job<'pool> {
     async fn send(pool: &'pool PgPool, options: &'pool Value, number: u32) -> Result<Self, Failed> {
         let payload = json!({ "n": number });
         let message = NewJob::new(&payload)?.with_header("tenant".to_owned(), "acme".to_owned());
-        Ok(Self { pool, options, id: Schema::default().send(pool, QUEUE, &message).await?, headers: message.headers, payload })
+        Ok(Self { pool, options, id: Schema::default().send(pool, QUEUE, &message).await?.to_string(), headers: message.headers, payload })
     }
 
     async fn state(&self) -> Result<(String, i32, Option<String>), sqlx::Error> {
@@ -208,8 +208,8 @@ async fn parent_loss_exhausts_the_job_and_the_queue_advances() -> Result<(), Fai
         assert_ne!(first.lease.delivery, second.lease.delivery, "each attempt needs a fresh delivery");
         assert_eq!(job.state().await?, ("attempts".to_owned(), 2, None), "second disconnect exhausts both attempts");
         let letters = Schema::default().dead_letters(job.pool, QUEUE, NonZero::<u16>::MAX).await?;
-        let observed = letters.iter().map(|letter| Ok((&letter.id, letter.attempt.get(), letter.cause, &letter.headers, decoded(letter.payload.get())?))).collect::<Result<Vec<_>, Failed>>()?;
-        assert_eq!(observed, [(&job.id, 2, DeadLetterCause::Attempts, &job.headers, job.payload.clone())], "only the exhausted job is dead");
+        let observed = letters.iter().map(|letter| Ok((letter.id.to_string(), letter.attempt.get(), letter.cause, &letter.headers, decoded(letter.payload.get())?))).collect::<Result<Vec<_>, Failed>>()?;
+        assert_eq!(observed, [(job.id.clone(), 2, DeadLetterCause::Attempts, &job.headers, job.payload.clone())], "only the exhausted job is dead");
         let done = Job::send(job.pool, job.options, 29).await?.finish(1).await?;
         assert_eq!(settlements(job.pool).await?, BTreeSet::from([second.lease.receipt("attempts"), done.receipt("done")]), "each job keeps the delivery that ended it");
         Ok(())

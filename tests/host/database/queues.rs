@@ -100,8 +100,8 @@ async fn what_a_queue_still_holds_keeps_its_purpose_and_a_retired_schedule_does_
         }
         Remains::Signal => _ = schema.signal(&pool, ORDERS, "paid", &1).await?,
         Remains::Schedule => {
-            let schedule = Some(Schedule::from("0 3 * * *".parse::<zirbana_jobs::Cron>()?));
-            let scheduled = Postgres::new(pool.clone(), Schema::default()).queue(ORDERS.to_owned(), WorkerConfig { schedule, ..WorkerConfig::default() });
+            let schedules = vec![Schedule::from("0 3 * * *".parse::<zirbana_jobs::Cron>()?)];
+            let scheduled = Postgres::new(pool.clone(), Schema::default()).queue(ORDERS.to_owned(), WorkerConfig { schedules, ..WorkerConfig::default() });
             scheduled.complete(work(&scheduled).await?.lease.completion(Outcome::Completed)).await?;
             sqlx::query("DELETE FROM jobs.job").execute(&pool).await?;
         }

@@ -143,7 +143,7 @@ begin
     return query
     with claimed as (
         update jobs.job j set attempt = j.attempt + 1, delivery = c.delivery, visible_at = observed + lease.lease, replayed = 0, lease_version = lease.version
-        from unnest(due, lease.deliveries) with ordinality c (id, delivery, turn) where j.id = c.id returning j.*, c.turn
+        from unnest(due, lease.deliveries) with ordinality c (id, delivery, turn) where j.id = c.id and j.id = any(due) returning j.*, c.turn
     )
     select c.id, c.delivery, c.attempt, c.enqueued_at, c.headers::jsonb, c.message, c.stream_position from claimed c order by c.stream_position, c.turn;
 end $$;
