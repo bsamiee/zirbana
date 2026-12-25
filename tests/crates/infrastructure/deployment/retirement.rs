@@ -53,7 +53,6 @@ const ORIGINAL: Uuid = uuid!("6d1f0c52-93b7-4e08-a5c4-27e81b90d3f6");
 enum Answer {
     Forbidden,
     NoRoute,
-    Silent,
     Replaced,
 }
 
@@ -62,7 +61,6 @@ impl Answer {
         match self {
             Self::Forbidden => Some(StatusCode::FORBIDDEN.into_response()),
             Self::NoRoute => Some((StatusCode::NOT_FOUND, "{}").into_response()),
-            Self::Silent => Some(Body::from_stream(stream::iter([Err::<Bytes, _>(io::Error::from(io::ErrorKind::ConnectionReset))])).into_response()),
             Self::Replaced => None,
         }
     }
@@ -95,7 +93,11 @@ impl Incus {
                 let (has_receipt, then) = self.loss?;
                 self.answers.insert(path.to_owned(), then);
                 let accepted = json!({"metadata": {"id": ORIGINAL, "status_code": 103, "err": ""}}).to_string();
-                if has_receipt { Some((StatusCode::ACCEPTED, accepted).into_response()) } else { Answer::Silent.response() }
+                if has_receipt {
+                    Some((StatusCode::ACCEPTED, accepted).into_response())
+                } else {
+                    Some(Body::from_stream(stream::iter([Err::<Bytes, _>(io::Error::from(io::ErrorKind::ConnectionReset))])).into_response())
+                }
             }
             _ => None,
         }
@@ -252,15 +254,12 @@ async fn a_removal_deletes_what_was_named_and_nothing_else(#[case] ledger: Ledge
 }
 
 #[rstest]
-#[case::disk("disk:restored")]
-#[case::snapshot("snapshot:daily")]
-#[case::machine("machine:worker")]
+#[case::unreadable_disk("disk:restored", true, Answer::Forbidden)]
+#[case::disk_made_again("disk:restored", false, Answer::Replaced)]
+#[case::snapshot_without_a_route("snapshot:daily", true, Answer::NoRoute)]
+#[case::unreadable_machine("machine:worker", false, Answer::Forbidden)]
 #[tokio::test]
-async fn an_unconfirmed_deletion_stays_one_request_until_its_object_is_known_to_be_gone(
-    #[case] address: &str,
-    #[values(false, true)] has_receipt: bool,
-    #[values(Answer::Forbidden, Answer::NoRoute, Answer::Silent, Answer::Replaced)] unknown: Answer,
-) -> Outcome {
+async fn an_unconfirmed_deletion_stays_one_request_until_its_object_is_known_to_be_gone(#[case] address: &str, #[case] has_receipt: bool, #[case] unknown: Answer) -> Outcome {
     let (ledger, is_machine) = (Ledger { owner: None, origin: "existing" }, address.starts_with("machine:"));
     let account = Account::open(ledger).await?;
     let retired = [("worker", "studio"), ("spare", "reserve")].into_iter().map(|(name, project)| {

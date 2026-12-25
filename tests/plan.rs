@@ -110,8 +110,8 @@ fn a_plan_names_each_change_with_its_cause_its_effects_and_who_else_is_affected(
         &["run app:shop/process:migrate", "app:shop", "unknown", "after: app:shop/database:db"],
         &["remove app:old/release", "service", "after: app:shop/process:migrate"],
         &["total", "30 USD"],
-        &["affected app:blog/database:db", "instance:main"],
-        &["affected app:blog", "app:blog/database:db"],
+        &["affected app:blog/database:db: ", "instance:main"],
+        &["affected app:blog: ", "app:blog/database:db"],
         &["app shop", "ZIRBANA_BANNER from environment", "ZIRBANA_TITLE from declaration", "ZIRBANA_PRIVATE from ZIRBANA_APP_SHOP__PRIVATE"],
         &["image ghcr.io/acme/search:2", "credential of ghcr.io"],
     ];
