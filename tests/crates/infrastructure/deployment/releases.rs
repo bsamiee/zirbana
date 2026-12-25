@@ -109,6 +109,18 @@ fn a_committed_release_names_the_request_each_app_runs(#[strategy = pasts()] pas
     }
 }
 
+#[property_test]
+fn a_repair_of_one_app_takes_the_place_of_its_release(#[strategy = pasts()] past: Past, #[strategy = any::<Index>()] app: Index) {
+    let mut state = past.recorded()?.after(&past.backend, &WHOLE)?.state;
+    let released = |held: &Snapshot| held.history().map(|committed| committed.release).collect::<Vec<_>>();
+    let (before, repaired) = (released(&state), Address::from(&app.get(&past.backend.document.apps).id));
+    let covered = BTreeSet::from([repaired.clone()]);
+    state.begin_release(before.first().ok_or(Failure::Missing("a committed release"))?, &covered)?;
+    replace(&mut state, &repaired.child(Segment::Release));
+    state.commit_release(&covered)?;
+    prop_assert_eq!(released(&state), before, "after a repair of {}", repaired);
+}
+
 #[property_test(config = ProptestConfig::with_cases(64))]
 fn a_rename_moves_records_open_requests_and_history_once(#[strategy = pasts()] past: Past) {
     let state = Past { backend: past.backend.clone(), steps: iter::once(WHOLE).chain(past.steps.iter().cloned()).collect() }.recorded()?.state;

@@ -132,14 +132,13 @@ pub(super) fn observed(seen: &Observation) -> BTreeMap<String, ObservedContainer
 impl From<&ContainerInspectResponse> for ObservedContainer {
     fn from(container: &ContainerInspectResponse) -> Self {
         let state = container.state.as_ref();
-        let reachable = served(container).filter(|_| state.and_then(|state| state.running) == Some(true));
-        let ports = reachable.filter_map(|port| Some((port.container.to_string(), [port.socket()?])));
+        let listening = served(container).filter(|_| state.and_then(|state| state.running) == Some(true));
         let ended = |held: &&ContainerState| matches!(held.status, Some(ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::DEAD | ContainerStateStatusEnum::STOPPED));
         Self {
             status: state.and_then(|state| state.status).filter(|status| *status != ContainerStateStatusEnum::EMPTY),
             health: state.and_then(|state| state.health.as_ref()?.status).filter(|health| *health != HealthStatusEnum::EMPTY),
             exit_code: state.filter(ended).and_then(|state| state.exit_code),
-            ports: grouped(ports),
+            ports: grouped(listening.filter_map(|published| Some((published.container.to_string(), [published.socket()?])))),
         }
     }
 }

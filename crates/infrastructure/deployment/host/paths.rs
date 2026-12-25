@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use hmac_sha256::Hash;
+use sha2::{Digest, Sha256};
 use zirbana::daemon::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -116,4 +116,4 @@ impl EngineHome<'_> {
 }
 
 #[must_use]
-pub fn path_digest(path: &Path) -> String { hex::encode(&Hash::hash(path.as_os_str().as_encoded_bytes())[..6]) }
+pub fn path_digest(path: &Path) -> String { hex::encode(&Sha256::digest(path.as_os_str().as_encoded_bytes()).0[..6]) }

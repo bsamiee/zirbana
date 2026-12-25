@@ -34,7 +34,7 @@ use crate::development::sessions;
 use crate::host::Host;
 use crate::host::paths::{Directory, EngineHome, Location, path_digest};
 use crate::ownership::NAMESPACE;
-use crate::services::postgres::schemas::SchemaInput;
+use crate::services::postgres::schemas::CapturedSchema;
 use crate::services::postgres::{self, InstalledServer, RESERVED_SCHEMAS, requested_extensions, written};
 use crate::{DeploymentError, Exchange};
 
@@ -58,15 +58,15 @@ pub(crate) async fn lease(docker: &Docker, home: &Path, owner: &Owner, asked: Le
 
 pub(crate) fn lock(home: EngineHome<'_>, engine: &str, session: &str) -> PathBuf { home.path(Location::FixtureLock { instance: &format!("{session}.{engine}") }) }
 
-async fn schema(root: impl Future<Output = Result<PathBuf, DeploymentError>>, postgres: &Postgres) -> Result<Option<SchemaInput>, DeploymentError> {
+async fn schema(root: impl Future<Output = Result<PathBuf, DeploymentError>>, postgres: &Postgres) -> Result<Option<CapturedSchema>, DeploymentError> {
     let reading = postgres.structure.as_ref().map(async |structure| {
         let files = read(&root.await?.join(&*structure.folder)).await?;
-        Ok::<_, DeploymentError>(SchemaInput::new(Arc::new(files), structure))
+        Ok::<_, DeploymentError>(CapturedSchema::new(Arc::new(files), structure))
     });
     OptionFuture::from(reading).await.transpose()
 }
 
-async fn database(docker: &Docker, home: EngineHome<'_>, owner: &Owner, postgres: &Postgres, schema: Option<&SchemaInput>, isolation: Isolation) -> Result<Fixture, DeploymentError> {
+async fn database(docker: &Docker, home: EngineHome<'_>, owner: &Owner, postgres: &Postgres, schema: Option<&CapturedSchema>, isolation: Isolation) -> Result<Fixture, DeploymentError> {
     let name = instance(ServiceKind::RelationalDatabase);
     let invalid = postgres::invalid(&name);
     let requested = installation([(DATABASE, &postgres.extensions)]).map_err(&invalid)?;
@@ -83,7 +83,7 @@ async fn database(docker: &Docker, home: EngineHome<'_>, owner: &Owner, postgres
         name: DATABASE,
         extensions: &extensions,
         settings: &settings,
-        schema: schema.map(SchemaInput::declared),
+        schema: schema.map(CapturedSchema::declared),
         reserved_schemas: RESERVED_SCHEMAS,
         reserved_connections: postgres.limits.reserved_connections,
         temp_file_percent: postgres.limits.temp_file_percent,

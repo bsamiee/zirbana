@@ -1,7 +1,7 @@
 use core::error::Error;
 use core::iter;
 use core::net::SocketAddr;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::OnceLock;
 use std::{env, io, thread};
@@ -186,11 +186,11 @@ fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case]
             project.record("production", recorded)?;
             project.record(LOCAL, recorded)?;
         }
-        let written = NamedTempFile::new()?;
-        let output = written.reopen()?;
+        let streams = [NamedTempFile::new()?, NamedTempFile::new()?];
         let mut command = project.engine(&name.split(' ').collect::<Vec<_>>());
-        command.args(form).args(PROBED.iter().filter(|_| ["telemetry probe", "telemetry slo"].contains(&name))).args(arguments).envs(supplied(peer)).stdout(output.try_clone()?).stderr(output);
-        Ok::<_, Box<dyn Error>>(((name, project, written), Command::from(command)))
+        command.args(form).args(PROBED.iter().filter(|_| ["telemetry probe", "telemetry slo"].contains(&name))).args(arguments).envs(supplied(peer));
+        command.stdout(streams[0].reopen()?).stderr(streams[1].reopen()?);
+        Ok::<_, Box<dyn Error>>(((name, form, project, streams), Command::from(command)))
     });
     let (asked, commands): (Vec<_>, Vec<_>) = asked.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
     let mut statuses = Vec::new();
@@ -201,26 +201,32 @@ fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case]
         Ok(())
     })?;
     let stated = marked(document.to_string().as_bytes());
-    let mut leaks = BTreeMap::new();
-    for ((name, project, written), ended) in iter::zip(asked, statuses) {
-        assert_ne!(ended.code(), Some(64), "`{name}` was asked as nobody can ask it: {}", fs_err::read_to_string(written.path())?);
-        let shown = match name {
+    let (mut leaks, mut unfinished) = (Vec::new(), Vec::new());
+    for ((name, form, project, streams), ended) in iter::zip(asked, statuses) {
+        let request = format!("{name} {}", form.unwrap_or_default());
+        let [stdout, stderr] = streams.each_ref().map(|stream| fs_err::read(stream.path()));
+        let (stdout, stderr) = (stdout?, stderr?);
+        let requested = match name {
             "config" => stated.clone(),
             "exec" => BTreeSet::from(["stripe".to_owned()]),
             _ => BTreeSet::new(),
         };
-        let printed = marked(&fs_err::read(written.path())?).symmetric_difference(&shown).cloned().collect::<BTreeSet<_>>();
+        let is_whole = if requested.is_empty() { ended.code().is_some_and(|code| code != 64) } else { ended.success() };
+        if !is_whole || !marked(&stdout).is_superset(&requested) {
+            unfinished.push((request.clone(), ended.to_string(), [&stdout, &stderr].map(|text| String::from_utf8_lossy(text.get(text.len().saturating_sub(400)..).unwrap_or_default()).into_owned())));
+        }
         let files = [&project.folder, &project.home].into_iter().flat_map(WalkDir::new).filter_ok(|entry| entry.file_type().is_file()).map(|entry| {
             let path = entry?.into_path();
             let is_private = fs_err::metadata(&path)?.permissions().mode() % 0o100 == 0;
             let is_kept = (is_private && path.starts_with(&project.home)) || ["backend.ts", "readers.txt"].iter().any(|file| path.ends_with(file));
-            Ok::<_, Box<dyn Error>>((path.clone(), if is_kept { BTreeSet::new() } else { marked(&fs_err::read(&path)?) }))
+            Ok::<_, Box<dyn Error>>((path.display().to_string(), if is_kept { BTreeSet::new() } else { marked(&fs_err::read(&path)?) }))
         });
-        let exposed = files.collect::<Result<BTreeMap<_, _>, _>>()?.into_values().flatten();
-        leaks.entry(name).or_insert_with(BTreeSet::new).extend(printed.into_iter().chain(exposed));
+        let printed = [("standard output".to_owned(), &marked(&stdout) - &requested), ("standard error".to_owned(), marked(&stderr))];
+        let places = printed.into_iter().chain(files.collect::<Result<Vec<_>, _>>()?);
+        leaks.extend(places.flat_map(|(place, secrets)| secrets.into_iter().map(move |secret| (place.clone(), secret))).map(|(place, secret)| format!("`{request}` let `{secret}` out in {place}")));
     }
-    leaks.retain(|_, places| !places.is_empty());
-    assert_eq!(leaks, BTreeMap::new(), "each request with the places whose secret it printed or saved");
+    assert_eq!(leaks, Vec::<String>::new(), "secrets that left the engine");
+    assert_eq!(unfinished, [], "requests that did not end, or did not show the secret they are asked for, with their status and the end of both streams");
     Ok(())
 }
 

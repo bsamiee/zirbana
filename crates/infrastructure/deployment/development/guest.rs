@@ -7,12 +7,13 @@ use std::path::PathBuf;
 
 use backon::{ExponentialBuilder, Retryable};
 use bollard::query_parameters::ListContainersOptions;
-use hmac_sha256::Hash;
+use sha2::{Digest, Sha256};
 use zirbana::app::process::Ready;
 use zirbana::local::DockerStart;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
 use zirbana_docker::client::hosts::{SYSTEM_SOCKET, configured, desktop, rootless};
+use zirbana_docker::containers::names;
 use zirbana_docker::{ConnectionError, Daemon, Docker, DockerError, Host};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_lima::configuration::{DEBIAN_13, Provision, SocketForward};
@@ -173,7 +174,7 @@ pub fn provision(installer: String) -> Vec<Provision> {
 
 async fn provisioned(settings: &zirbana::local::Docker, held: Option<&Instance>) -> Result<Configuration, LimaError> {
     let steps = held.and_then(|held| held.template.get("provision")?.as_array()).into_iter().flatten();
-    let kept = steps.filter_map(|step| step.get("content")?.as_str()).find(|content| Hash::hash(content.as_bytes()) == INSTALLER.sha256);
+    let kept = steps.filter_map(|step| step.get("content")?.as_str()).find(|content| Sha256::digest(content.as_bytes()).0 == INSTALLER.sha256);
     let installer = match kept {
         Some(content) => content.to_owned(),
         None => String::from_utf8_lossy_owned(INSTALLER.read().await?),
@@ -234,7 +235,7 @@ pub(crate) async fn restarted(home: EngineHome<'_>, change: Option<&Change>) -> 
         Err(DockerError::Stopped { .. }) => Vec::new(),
         reached => reached?.with_request_timeout(Ready::within().into()).api().list_containers(None::<ListContainersOptions>).await?,
     };
-    Ok(listed.into_iter().flat_map(|held| held.names.unwrap_or_default()).map(|name| name.trim_start_matches('/').to_owned()).collect())
+    Ok(listed.iter().flat_map(names).map(str::to_owned).collect())
 }
 
 pub(crate) async fn agent(document: &Document, client: &crate::host::Host, needs: bool) -> Result<Plan, DeploymentError> {

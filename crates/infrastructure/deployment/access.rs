@@ -14,6 +14,7 @@ use zirbana::names::{Key, Name};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana::resource::Request;
+use zirbana_docker::containers::names;
 use zirbana_docker::{Docker, Label};
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::connection::{Binding, Bindings};
@@ -165,7 +166,7 @@ impl<'run> Lookup<'run> {
 
     fn found(&self, held: ContainerSummary, machine: &Name, docker: &Docker, services: &BTreeMap<Name, Service>, task: Option<&str>) -> Option<Container> {
         let (project, labels, id) = (&self.operator.project, held.labels.as_ref(), held.id?);
-        let (actual, stored) = (held.names.as_deref()?.first()?.trim_start_matches('/'), labelled(labels, Label::Name)?);
+        let (actual, stored) = (names(held).next()?, labelled(labels, Label::Name)?);
         let (address, service) = match labelled(labels, WorkloadLabel::Application) {
             Some(label) => {
                 let process = ProcessReference::from_hostname(label).ok()?;
