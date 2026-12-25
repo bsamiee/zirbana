@@ -33,7 +33,6 @@ export = [
     "dep:http",
     "dep:http-body-util",
     "dep:httpdate",
-    "dep:percent-encoding",
     "dep:reqwest",
     "dep:serde_with",
     "dep:tonic",
@@ -80,7 +79,7 @@ negotiator = { workspace = true, optional = true }
 opentelemetry = { workspace = true, features = ["trace"] }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs", "metrics", "trace", "with-serde"] }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"] }
-percent-encoding = { workspace = true, optional = true }
+percent-encoding.workspace = true
 prometheus-client = { workspace = true, optional = true }
 prometheus-scraper = { workspace = true, optional = true }
 prost.workspace = true

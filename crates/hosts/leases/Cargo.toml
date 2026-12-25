@@ -23,8 +23,7 @@ bytes.workspace = true
 derive_more = { workspace = true, features = ["as_ref", "display"] }
 fs-err.workspace = true
 futures = { workspace = true, features = ["alloc", "async-await"] }
-hex.workspace = true
-hmac-sha256.workspace = true
+jiff.workspace = true
 jsonrpsee-types.workspace = true
 rustix.workspace = true
 serde.workspace = true

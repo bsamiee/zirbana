@@ -39,7 +39,7 @@ impl Client {
         session.request("request the interactive process", NoExitStatus::Refused, starting).await?;
         let ended = console.interact(
             write.make_writer(),
-            async |output| session.relay(output).await.map_err(failed),
+            async |output| session.relay(output).await.map_err(failed)?.map_err(|reason| self.unended(label, reason, String::new())),
             async |window| {
                 let [cols, rows, width, height] = dimensions(window);
                 match write.window_change(cols, rows, width, height).await {
@@ -50,7 +50,7 @@ impl Client {
             },
             failed,
         );
-        ended.await?.map_err(|reason| self.unended(label, reason, String::new()))
+        ended.await
     }
 }
 

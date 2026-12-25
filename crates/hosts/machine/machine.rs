@@ -22,11 +22,10 @@ impl From<zirbana_ssh::Client> for Machine {
 
 impl Machine {
     #[cfg(feature = "ssh")]
-    #[must_use]
-    pub fn into_client(self) -> Option<zirbana_ssh::Client> {
+    pub fn into_client(self) -> Result<zirbana_ssh::Client, MachineError> {
         match self {
-            Self::Local => None,
-            Self::Ssh(client) => Some(client),
+            Self::Local => Err(self.failed("offer an SSH connection to itself", None)),
+            Self::Ssh(client) => Ok(client),
         }
     }
 

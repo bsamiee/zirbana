@@ -203,15 +203,13 @@ fn attach_owns_each_process_groups_hold_until_its_input_closes() -> io::Result<(
 #[test]
 fn attach_reports_the_native_session_start_failure() -> io::Result<()> {
     let home = TempDir::new_in("/tmp")?;
-    let lock = located(home.path(), |version| Location::SessionLock { version })?;
-    fs_err::create_dir_all(lock.parent().ok_or(ErrorKind::NotFound)?)?;
-    let guard = fs_err::File::create(&lock)?;
-    guard.try_lock()?;
+    let socket = located(home.path(), |version| Location::Socket { version })?;
+    fs_err::create_dir_all(socket.parent().ok_or(ErrorKind::NotFound)?)?;
+    fs_err::write(&socket, "a file of somebody else")?;
     let output = Process::captured(attach(home.path(), home.path()).stdin(Stdio::null()))?;
-    drop(guard);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::Unavailable), b"".as_slice()), "{stderr}");
-    assert!(stderr.contains("during start") && stderr.contains("another lease server holds") && stderr.contains(&lock.display().to_string()), "{stderr}");
+    assert!(stderr.contains("during start") && stderr.contains("not a socket") && stderr.contains(&socket.display().to_string()), "{stderr}");
     Ok(())
 }
 
