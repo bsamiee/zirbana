@@ -137,8 +137,8 @@ fn a_plan_is_saved_over_nothing_but_a_plan(#[case] tool: &str) -> io::Result<()>
 fn a_file_no_plan_can_be_saved_to_is_refused_before_the_definition_runs(#[case] tool: &str, #[case] environment: &str, #[case] out: &str) -> io::Result<()> {
     let project = Project::new(&[("backend.ts", r#"import { writeFileSync } from "node:fs"; writeFileSync("evaluated", "");"#)])?;
     let answer = Client::start(&project)?.call(tool, &json!({ "environment": environment, "out": out }))?;
-    let found = ["evaluated", "new.json"].map(|name| project.path(name).exists());
-    assert_eq!((failure(&answer).map(|(class, _)| class), found), (Some("refused"), [false; 2]), "{answer}");
+    let found = ["evaluated", "new.json"].into_iter().map(|name| fs_err::exists(project.path(name))).collect::<io::Result<Vec<_>>>()?;
+    assert_eq!((failure(&answer).map(|(class, _)| class), found), (Some("refused"), vec![false; 2]), "{answer}");
     Ok(())
 }
 
