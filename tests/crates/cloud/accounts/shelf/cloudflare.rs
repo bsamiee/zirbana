@@ -57,8 +57,11 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
         ("GET", [.., collection @ ("zones" | "cfd_tunnel" | "dns_records" | "accounts")]) => {
             let is_asked = |held: &&Value| held["deleted_at"].is_null() && call.asks("name").or(call.asks("name.exact")).is_none_or(|name| held["name"] == name);
             let listed = if *collection == "accounts" { vec![json!({ "id": "699d98642c564d2e855e9661899b7252", "name": "Example" })] } else { objects.within(&place).filter(is_asked).cloned().collect() };
-            let info = json!({ "page": 1, "per_page": 20, "count": listed.len(), "total_count": listed.len(), "total_pages": 1 });
-            answered(StatusCode::OK, &json!({ "success": true, "errors": [], "messages": [], "result": listed, "result_info": info }))
+            let default = if *collection == "dns_records" { 100 } else { 20 };
+            let [page, size] = [("page", 1), ("per_page", default)].map(|(field, stated)| call.asks(field).and_then(|count| count.parse().ok()).unwrap_or(stated));
+            let shown = listed.iter().skip((page - 1) * size).take(size).collect_vec();
+            let info = json!({ "page": page, "per_page": size, "count": shown.len(), "total_count": listed.len(), "total_pages": listed.len().div_ceil(size) });
+            answered(StatusCode::OK, &json!({ "success": true, "errors": [], "messages": [], "result": shown, "result_info": info }))
         }
         ("GET", _) => objects.held.get(&place).map_or_else(|| failed(StatusCode::NOT_FOUND, 1_003, "not found"), done),
         ("DELETE", [.., "cfd_tunnel", _]) => objects.edit(&place, &json!({ "deleted_at": "2026-12-24T00:00:00Z" })).as_ref().map_or_else(|| failed(StatusCode::NOT_FOUND, 1_003, "not found"), done),

@@ -9985,6 +9985,7 @@ dependencies = [
  "google-cloud-dns-v1",
  "hickory-resolver",
  "itertools 0.16.0",
+ "proptest",
  "reqwest",
  "rstest",
  "serde",
