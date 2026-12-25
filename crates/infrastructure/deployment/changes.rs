@@ -28,7 +28,7 @@ use zirbana_provisioning::record::Record;
 use crate::DeploymentError;
 use crate::ingress::edge::tunnels;
 use crate::record::Record as Services;
-use crate::state::{OBJECT, Snapshot};
+use crate::state::{OBJECT, Snapshot, is_released};
 use crate::worker::exchanges;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -338,7 +338,8 @@ impl Decisions<'_> {
 pub(crate) fn change(state: &Snapshot, address: Address, action: Action, work: Value) -> Change<Address, Value> {
     let record = state.record(&address);
     let open = record.and_then(Record::open);
-    let action = open.filter(|request| request.receipt.is_some()).map_or(action, |request| request.action);
+    let is_replaced = action == Action::Remove && is_released(&address);
+    let action = open.filter(|request| request.receipt.is_some() && !is_replaced).map_or(action, |request| request.action);
     let within = nature(&address, &work).within.and_then(|within| SignedDuration::try_from(within).ok());
     let reason = match (open, action) {
         (Some(_), _) => Reason::Unfinished,
