@@ -32,6 +32,7 @@ pub(super) fn shell(script: &str) -> Command {
 #[case::that_ends_at_once("sleep 60 & echo $$; wait")]
 #[case::of_a_deaf_leader("trap '' TERM; sleep 60 & echo $$; wait; sleep 60")]
 #[case::of_a_deaf_descendant("(trap '' TERM; echo $$; exec sleep 60) & wait")]
+#[case::that_forks_while_it_is_killed("trap '' TERM; echo $$; while :; do sleep 60.73 & done")]
 #[tokio::test]
 async fn an_interrupted_group_ends_with_every_process_it_started(#[case] script: &str) -> Result<(), Box<dyn Error>> {
     let (stdout, mut started) = duplex(64);

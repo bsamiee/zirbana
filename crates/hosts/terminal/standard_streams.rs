@@ -8,7 +8,7 @@ use rustix::fs::{FileType, Mode, OFlags, fcntl_getfl, fstat, open};
 use rustix::io::{Errno, read, retry_on_intr, write};
 use rustix::pipe::PIPE_BUF;
 use rustix::pty::ptsname;
-use rustix::termios::ttyname;
+use rustix::termios::isatty;
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::unix::pipe::{Receiver, Sender};
@@ -109,8 +109,12 @@ impl<Stream> Transport<Stream> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn reopen(terminal: BorrowedFd<'_>, access: OFlags) -> Option<OwnedFd> {
-    let path = ttyname(terminal, Vec::new()).ok().filter(|_| ptsname(terminal, Vec::new()).is_err())?;
-    open(path, access | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty()).ok()
+    let named = Some(terminal).filter(|fd| isatty(fd) && ptsname(fd, Vec::new()).is_err())?;
+    let path = cfg_select! {
+        target_os = "macos" => rustix::fs::getpath(named),
+        _ => rustix::termios::ttyname(named, Vec::new()),
+    };
+    open(path.ok()?, access | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty()).ok()
 }
 
 fn without_blocking(fd: impl AsFd, ready: PollFlags, act: impl FnOnce() -> rustix::io::Result<usize>) -> io::Result<usize> {

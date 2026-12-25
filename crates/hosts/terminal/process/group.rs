@@ -91,8 +91,11 @@ impl Group {
             Some(group) => {
                 let sent = kill_process_group(group, signal);
                 if cfg!(target_os = "macos") && signal == Signal::KILL {
-                    let missed_while_forking = (0..1_000).take_while(|_| kill_process_group(group, signal).is_ok());
-                    missed_while_forking.for_each(|_| sleep(Duration::from_millis(1)));
+                    let missed_while_forking = (0..1_000).take_while(|_| {
+                        sleep(Duration::from_millis(1));
+                        kill_process_group(group, signal).is_ok()
+                    });
+                    _ = missed_while_forking.count();
                 }
                 match sent {
                     Err(Errno::SRCH) => Ok(()),
