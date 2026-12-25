@@ -112,7 +112,7 @@ impl<'model> Program<'model> {
             for (resource, available) in Resource::VARIANTS.iter().filter_map(|&resource| Some((resource, model.available(machine, limits, resource)?))) {
                 capacity(problem, held.iter().map(|slot| (slot.count, slot.demand.compute.amount(resource))), available);
             }
-            let ports = grouped::<_, _, Vec<_>>(held.iter().filter_map(|slot| Some((slot.demand.port?, [(slot.present, 1.0)]))));
+            let ports = grouped::<_, _, Vec<_>>(held.iter().flat_map(|slot| slot.demand.ports.iter().map(|&port| (port, [(slot.present, 1.0)]))));
             ports.into_values().filter(|publishing| publishing.len() > 1).for_each(|publishing| _ = problem.add_constraint(publishing, ComparisonOp::Le, 1.0));
         }
         for quota in &evidence.quotas {

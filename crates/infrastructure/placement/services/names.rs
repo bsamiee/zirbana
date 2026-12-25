@@ -31,7 +31,7 @@ impl NativeNames {
 pub fn resource_name(owner: &Address, category: ServiceKind) -> String {
     let native_name = match owner.segments() {
         [Segment::App(app), request] => {
-            let separator = interface(category).dot;
+            let separator = interface(category).separator;
             format!("{app}{separator}{}", request.name().into_iter().format("").to_string().replace('_', &separator.to_string()).to_ascii_lowercase())
         }
         shared => shared.iter().filter_map(Segment::name).format("").to_string(),
@@ -41,6 +41,8 @@ pub fn resource_name(owner: &Address, category: ServiceKind) -> String {
         _ => native_name,
     }
 }
+
+pub(crate) fn sender_role(sender: &Address) -> String { resource_name(sender, ServiceKind::RelationalDatabase) }
 
 pub(super) fn site(declared: Option<&Id<{ Kind::Instance }>>, shares: &[Share], within: &Subject) -> Site {
     let owner = || shares.first().map(|share| Site::from(share.owner.clone()));

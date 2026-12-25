@@ -16,7 +16,7 @@ use zirbana::resource::bucket::Bucket;
 use zirbana::resource::postgres::Postgres;
 use zirbana::resource::queue::Receive;
 
-use super::{BucketPolicy, DeliveryMode, MessageBinding, NativeNames, Share, ShareKind, resource_name};
+use super::{BucketPolicy, DeliveryMode, MessageBinding, NativeNames, Share, ShareKind, sender_role};
 use crate::catalog::interface;
 use crate::postgres::MAX_IDENTIFIER_LENGTH;
 
@@ -143,8 +143,13 @@ pub(super) fn requested<'app>(
     let long = shares.iter().flat_map(|RequestedShare { kind: category, share: stated @ Share { owner, kind, native_name, .. }, .. }| {
         let share_reads = stated.is_read() && kind.messages().next().is_some();
         let refuse = |named: &Address, limit| Site::from(named.clone()).refuse(format!("its name at the server passes {limit} characters"));
-        let share = interface(category.server()).limit.filter(|&limit| native_name.len() > limit).map(|limit| refuse(owner, limit));
-        let senders = kind.received_queues().flat_map(|(_, senders)| senders.keys()).filter(|sender| resource_name(sender, ServiceKind::RelationalDatabase).len() > MAX_IDENTIFIER_LENGTH);
+        let lengths = interface(category.server()).lengths;
+        let share = match native_name.len() {
+            length if length > *lengths.end() => Some(refuse(owner, *lengths.end())),
+            length if length < *lengths.start() => Some(Site::from(owner.clone()).refuse(format!("its name at the server, `{native_name}`, is shorter than {} characters", lengths.start()))),
+            _ => None,
+        };
+        let senders = kind.received_queues().flat_map(|(_, senders)| senders.keys()).filter(|sender| sender_role(sender).len() > MAX_IDENTIFIER_LENGTH);
         let posted = share_reads.then(|| Site::from(owner.clone()).refuse("queues and streams need tables of their own, and `existing` never changes a database. `adopt` takes it over"));
         share.into_iter().chain(posted).chain(senders.map(|sender| refuse(sender, MAX_IDENTIFIER_LENGTH))).collect_vec()
     });

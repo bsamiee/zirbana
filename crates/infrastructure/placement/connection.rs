@@ -133,7 +133,7 @@ fn addressed<K>(
             (Connection::Bucket { .. }, Property::ForcePathStyle) => (!matches!(offering.provider(), Some(HostedService::AwsObjectStorage(_) | HostedService::DigitaloceanSpaces(_)))).to_string(),
             (Connection::Bucket { .. }, Property::RequestChecksumCalculation) =>
                 if matches!(offering.provider(), Some(HostedService::AwsObjectStorage(_))) { "WHEN_SUPPORTED" } else { "WHEN_REQUIRED" }.to_owned(),
-            (Connection::Queue { .. } | Connection::Stream { .. }, Property::Store) => engine.or(interface(category).instance.map(|(_, default)| default)).ok_or_else(|| absent(property))?.to_string(),
+            (Connection::Queue { .. } | Connection::Stream { .. }, Property::Store) => engine.or(interface(category).engine).ok_or_else(|| absent(property))?.to_string(),
             (Connection::Queue { name, .. }, Property::Name) => name.to_owned(),
             (Connection::Stream { app, .. }, Property::App) => app.to_string(),
             _ => return Err(absent(property)),

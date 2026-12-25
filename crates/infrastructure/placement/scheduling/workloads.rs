@@ -24,7 +24,7 @@ pub(crate) struct Demand {
     pub copies: usize,
     pub machines: BTreeMap<Id<{ Kind::Machine }>, RangeInclusive<usize>>,
     pub compute: Compute = Compute { .. },
-    pub port: Option<NonZero<u16>> = None,
+    pub ports: BTreeSet<NonZero<u16>> = BTreeSet::new(),
 }
 
 impl Demand {
@@ -86,7 +86,7 @@ impl Placement<Candidates, Candidates> {
         let entered = self.routes.iter().filter_map(|routed| target(routed).filter(|_| self.ingress.is_some())).collect::<BTreeSet<_>>();
         let processes = self.processes.iter().map(move |run| {
             let demand = spread((&run.process).into(), &run.on, Compute { cpus: run.cpus, memory: run.memory, gpus: run.gpus, .. });
-            Demand { port: run.published.filter(|_| !entered.contains(&demand.workload)), ..demand }
+            Demand { ports: run.published.filter(|_| !entered.contains(&demand.workload)).into_iter().collect(), ..demand }
         });
         let containers = self.resources.containers.iter().map(move |container| {
             let logs = container.logs.max_size.0.get().saturating_mul(container.logs.max_files.get().into());

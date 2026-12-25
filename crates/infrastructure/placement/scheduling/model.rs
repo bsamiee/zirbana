@@ -50,9 +50,7 @@ pub(super) struct Model<'model> {
 }
 
 impl<'model> Model<'model> {
-    pub(super) fn reachable(&self, source: &Id<{ Kind::Machine }>, target: &Id<{ Kind::Machine }>, private: bool) -> bool {
-        self.paths.reachable(source, target, private, self.evidence, self.provisional)
-    }
+    pub(super) fn reachable(&self, source: &Id<{ Kind::Machine }>, target: &Id<{ Kind::Machine }>, private: bool) -> bool { source == target || private && self.paths.reachable(source, target) }
 
     pub(super) fn neighbors(&self, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'model Demand, usize)> {
         self.workloads.held.values().filter_map(move |demand| Some((demand, *demand.machines.get(machine)?.end())))
@@ -75,7 +73,7 @@ impl<'model> Model<'model> {
                 short.then(|| PlacementConflict::Capacity { machine: machine.name().clone(), resource, required: needed, held: held(), observed: limits.capacity(resource) })
             });
             let publishing = demands.iter().map(|&(demand, _)| (demand, true)).chain(self.neighbors(machine).map(|(demand, _)| (demand, false)));
-            let ports = grouped::<_, _, Vec<_>>(publishing.filter_map(|(demand, added)| Some((demand.port?, [(&demand.workload, added)]))));
+            let ports = grouped::<_, _, Vec<_>>(publishing.flat_map(|(demand, added)| demand.ports.iter().map(move |&port| (port, [(&demand.workload, added)]))));
             let occupied = ports.into_iter().filter(|(_, claims)| claims.len() > 1 && claims.iter().any(|(_, added)| *added));
             let occupied = occupied.filter_map(|(port, claims)| {
                 Some(PlacementConflict::Port { machine: machine.name().clone(), port, workloads: claims.into_iter().map(|(workload, _)| workload.clone()).try_into_nonempty_iter()?.collect() })

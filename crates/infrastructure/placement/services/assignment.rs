@@ -98,8 +98,8 @@ fn grouped_shares<'definition>(
     let mut assigned = grouped::<_, _, Vec<_>>(assigned);
     let explicit = declarations.map(|(index, kind, instance)| (kind, Some(instance), assigned.remove(&index).unwrap_or_default()));
     let groups = derived.into_iter().chain(explicit).filter_map(|(kind, declaration, shares)| {
-        let selected = members.iter().copied().flat_map(engines).find(|(category, _)| *category == kind.server());
-        let (_, engine) = selected.or_else(|| interface(kind.server()).instance)?;
+        let selected = members.iter().copied().flat_map(engines).find(|(category, _)| *category == kind.server()).map(|(_, engine)| engine);
+        let engine = selected.or_else(|| interface(kind.server()).engine)?;
         Some(Group { kind, engine, declaration, shares })
     });
     let groups = groups.sorted_by_key(|group| (group.kind.server(), group.engine, group.declaration.map(|instance| &instance.id))).collect();

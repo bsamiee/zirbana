@@ -23,8 +23,8 @@ mod requests;
 mod shares;
 
 pub(crate) use assignment::{duplicate_self_hosted_services, instances, local_instances};
-pub(crate) use names::collisions;
 pub use names::{NativeNames, resource_name};
+pub(crate) use names::{collisions, sender_role};
 pub(crate) use requests::{connection_copies, owned};
 pub use shares::{BucketPolicy, DeliveryMode, MessageBinding, Share, ShareKind};
 

@@ -184,7 +184,7 @@ impl Placement<Candidates, Candidates> {
             extending.map(|share| Link::new(share.owner.clone(), Relation::Configures, instance.address()))
         });
         candidates.dependencies.links.extend(extending);
-        let paths = Routes::new(document, environment, &evidence);
+        let paths = Routes::new(document, environment, &evidence, true);
         Schedule { candidates, settings: environment.postgres.clone(), within: Subject::from(&environment.id), change, evidence, paths }
     }
 }
@@ -195,7 +195,7 @@ impl Placement {
     }
 
     pub fn admit(&self, document: &Document, environment: &Environment, evidence: &Evidence) -> (Routes, Result<(), PlanError>) {
-        let paths = Routes::new(document, environment, evidence);
+        let paths = Routes::new(document, environment, evidence, false);
         let requested = self.workloads.requested.iter().map(|(workload, demand)| (workload.clone(), demand.clone().observed(evidence)));
         let workloads = Workloads { requested: requested.collect(), ..self.workloads.clone() };
         let admission = Model { workloads: &workloads, evidence, paths: &paths, provisional: false }.admit();

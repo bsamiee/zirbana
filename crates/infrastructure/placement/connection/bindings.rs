@@ -5,7 +5,6 @@ use itertools::Itertools;
 use nonempty_collections::NEVec;
 use zirbana::app::App;
 use zirbana::errors::Subject;
-use zirbana::hosting::ServiceKind;
 use zirbana::names::Key;
 use zirbana::reference::{Address, ProcessReference};
 use zirbana::resource::Request;
@@ -14,7 +13,7 @@ use zirbana::resource::queue::Role;
 use super::{Connection, Credential};
 use crate::PlanError;
 use crate::postgres::{EngineRole, engine_role};
-use crate::services::{DeliveryMode, Instance, Share, owned, resource_name};
+use crate::services::{DeliveryMode, Instance, Share, owned, sender_role};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -114,7 +113,7 @@ impl<'definition, P> Bindings<'definition, P> {
                     .map_err(|refused| PlanError::Refused(NEVec::new(refused)))?
                     .flatten()
                     .and_then(|database| app.address(database));
-                let role = (role == Role::Sender && outbox.is_none()).then(|| resource_name(&owned(app, key, request), ServiceKind::RelationalDatabase));
+                let role = (role == Role::Sender && outbox.is_none()).then(|| sender_role(&owned(app, key, request)));
                 (outbox.unwrap_or_else(|| home.owner.clone()), Some(QueueBinding { name, role }))
             }
         };
