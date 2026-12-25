@@ -34,7 +34,7 @@ async fn list() -> Result<ExitStatus, TerminalError> {
 
 ## [03]-[PSEUDOTERMINALS]
 
-`pty::run` gives a command a pseudoterminal for each output that is a terminal here, sized like it, and hands on files and pipes as they are. It forwards `INT`, `TERM`, `HUP` and `QUIT` that reach this process alone. When a caller's future completes, or `run` is dropped, the command ends at once with every process below it. Processes of another user are reported and keep running, and one whose parent has already ended is no longer found. After a command that a signal ended, the terminal gets its settings back. `pty::Pty::open` returns the controller and peer for sessions driven by hand, and `Pty::relay` copies output until its future `exited` completes or every process has closed the terminal, following window changes.
+`pty::run` gives a command a pseudoterminal for each output that is a terminal here, sized like it, and hands on files and pipes as they are. It forwards `INT`, `TERM`, `HUP` and `QUIT` that reach this process alone. Under `nohup` a hang-up reaches neither of them. When a caller's future completes, or `run` is dropped, the command ends at once with every process below it. Processes of another user are reported and keep running, and one whose parent has already ended is no longer found. After a command that a signal ended, the terminal gets its settings back. `pty::Pty::open` returns the controller and peer for sessions driven by hand, and `Pty::relay` copies output until its future `exited` completes or every process has closed the terminal, following window changes.
 
 Queued bytes are drained at exit, even when a descendant holds the peer open. A child that starts its own process group arranges its own resize notification.
 

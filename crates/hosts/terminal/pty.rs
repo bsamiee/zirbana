@@ -138,7 +138,9 @@ pub async fn run<Stop>(mut command: Command, stopped: impl Future<Output = Stop>
         let opened = isatty(stream).then(|| Ok::<_, TerminalError>((Pty::open(Some(stream))?, Writer::from_fd(stream)?))).transpose()?;
         Ok::<_, TerminalError>(opened.map_or_else(|| (None, Stdio::inherit()), |((pty, peer), destination)| (Some((pty, destination)), Stdio::from(peer))))
     };
-    let mut signals = [Signal::TERM, Signal::HUP, Signal::INT, Signal::QUIT].into_iter().map(listening).collect::<Result<Vec<_>, _>>()?;
+    let outlives_hangup = Command::new("sh").args(["-c", "kill -HUP $$"]).status().await.is_ok_and(|ended| ended.success());
+    let caught = (!outlives_hangup).then_some(Signal::HUP).into_iter().chain([Signal::TERM, Signal::INT, Signal::QUIT]);
+    let mut signals = caught.map(listening).collect::<Result<Vec<_>, _>>()?;
     let (stdin, stdout, stderr) = (io::stdin(), io::stdout(), io::stderr());
     let is_shown = isatty(&stdout);
     let terminal = [stdout.as_fd(), stderr.as_fd(), stdin.as_fd()].into_iter().find_map(|fd| Terminal::open(fd, fd).transpose()).transpose()?;
