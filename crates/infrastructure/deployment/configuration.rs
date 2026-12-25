@@ -2,6 +2,7 @@ use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use itertools::{Either, Itertools};
 use zirbana::app::App;
 use zirbana::errors::Site;
 use zirbana::names::{Key, Name};
@@ -26,7 +27,11 @@ pub async fn write<'app>(backend: &Name, apps: impl IntoIterator<Item = &'app Ap
 
 pub(crate) async fn write_bounded<'app>(backend: &Name, apps: impl IntoIterator<Item = &'app App>, host: &Host, bound: NonZero<usize>) -> Result<Vec<PathBuf>, DeploymentError> {
     let tree = source_tree(host, &host.root, bound);
-    let located = tree.locate_all(apps).await?;
+    let (located, failed): (Vec<_>, Vec<_>) = tree.locate(apps).await?.into_iter().partition_map(|(app, file)| match file {
+        Ok(file) => Either::Left((app, file)),
+        Err(error) => Either::Right(DeploymentError::from((app.id.name().clone(), error))),
+    });
+    DeploymentError::all(failed)?;
     let generated = render(host, &host.root, located).await?;
     let files = tree.write(generated.into_iter().map(|(app, path, text)| (app.id.name(), path, text))).await?;
     if !files.is_empty() {

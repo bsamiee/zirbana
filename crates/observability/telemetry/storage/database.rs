@@ -69,8 +69,12 @@ impl Database {
         if !fs_err::tokio::try_exists(&file).await? {
             return Ok(None);
         }
-        match self.connect(10, SqliteConnectOptions::new().filename(file).read_only(true)).await {
-            Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some(READ_ONLY) => Ok(None),
+        let open = || self.connect(10, SqliteConnectOptions::new().filename(&file).read_only(true));
+        match open().await {
+            Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some(READ_ONLY) => {
+                self.writer.get_or_try_init(|| self.create()).await?;
+                open().await.map(Some)
+            }
             stored => stored.map(Some),
         }
     }

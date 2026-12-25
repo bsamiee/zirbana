@@ -27,6 +27,8 @@ pub struct Objects {
 }
 
 impl Objects {
+    fn unlockable(&self, key: &str) -> ProviderError { self.provider.refuse(key, Refusal::Unsupported("the store locks no single archive. Set a retention policy on its bucket")) }
+
     fn failed(&self, operation: &'static str) -> impl Fn(object_store::Error) -> ProviderError + use<> {
         let provider = self.provider;
         move |source| ProviderError::Sdk { provider, operation, status: status(&source), after: None, source: source.into() }
@@ -53,7 +55,7 @@ impl Store for Objects {
         const PARTS: u64 = 10_000;
         const PART: u64 = 16 * 1024 * 1024;
         if retain_until.is_some() {
-            return Err(self.provider.refuse(key, Refusal::Unsupported("the store locks no single archive. Set a retention policy on its bucket")));
+            return Err(self.unlockable(key));
         }
         if self.find(key).await?.is_some() {
             return Ok(());
@@ -75,6 +77,8 @@ impl Store for Objects {
         }
         Ok(())
     }
+
+    async fn retain_until(&self, object: &ObjectVersion, _: Timestamp) -> Result<(), ProviderError> { Err(self.unlockable(&object.key)) }
 
     async fn download(&self, key: &str, file: File) -> Result<Option<DownloadedObject>, ProviderError> {
         const DOWNLOAD: &str = "download the archive";

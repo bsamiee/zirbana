@@ -14,4 +14,4 @@ function tailnet(...stated: unknown[]): unknown {
     return build({"builder":"tailscale.tailnet","kind":"Mesh","tag":"tailscale.tailnet","arguments":["tailnet"]}, stated);
 }
 
-export const tailscale: { readonly tailnet: typeof tailnet } = { tailnet };
+export const tailscale = { tailnet };

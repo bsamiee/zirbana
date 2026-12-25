@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
-use url::Url;
-use zirbana_accounts::{Observation, Provider, Refusal, Resource, Standing};
+use url::{Host, Url};
+use zirbana_accounts::{Observation, Provider, ProviderError, Refusal, Resource, Standing};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -33,7 +33,7 @@ impl Resource for Tunnel {
     fn compare(found: &Observation<Self>, change: &Self::Change<'_>, _: Provider) -> Standing {
         match &found.observed.routes {
             None => Standing::Refused(Refusal::State("its routes are configured where its connector runs")),
-            Some(routes) if change.iter().all(|(host, origin)| routes.get(&hostname(host)) == origin.as_ref().map(service).as_ref()) => Standing::Settled,
+            Some(routes) if change.iter().all(|(host, origin)| hostname(host).is_ok_and(|host| routes.get(&host) == origin.as_ref().map(service).as_ref())) => Standing::Settled,
             Some(_) => Standing::Differs,
         }
     }
@@ -47,6 +47,12 @@ pub struct Connector {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn hostname(name: &str) -> String { name.trim_end_matches('.').to_ascii_lowercase() }
+pub(crate) fn hostname(name: &str) -> Result<String, ProviderError> {
+    let (wildcard, domain) = name.strip_prefix("*.").map_or(("", name), |domain| ("*.", domain));
+    match Host::parse(domain.strip_suffix('.').unwrap_or(domain)) {
+        Ok(Host::Domain(domain)) if !domain.contains('*') => Ok(format!("{wildcard}{domain}")),
+        _ => Err(Provider::Cloudflare.refuse(name, "a hostname is a domain name, with `*` as its first label alone")),
+    }
+}
 
 pub(crate) fn service(origin: &Url) -> String { origin.as_str().trim_end_matches('/').to_owned() }

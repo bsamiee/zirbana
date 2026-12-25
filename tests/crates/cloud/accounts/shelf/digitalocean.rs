@@ -37,13 +37,13 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             held.into_iter().for_each(|rules| if method == "POST" { rules.extend(changed.iter().cloned()) } else { withdraw(rules, &changed) });
             reply(StatusCode::NO_CONTENT, "")
         }
-        ("PUT" | "PATCH", _) => objects.edit(&place, &call.body).map_or_else(|| failed(StatusCode::NOT_FOUND, "not found"), |held| answered(StatusCode::OK, &json!({ "changed": held }))),
+        ("PUT" | "PATCH", _) => objects.edit(&place, &undotted(&call.body)).map_or_else(|| failed(StatusCode::NOT_FOUND, "not found"), |held| answered(StatusCode::OK, &json!({ "changed": held }))),
         ("POST", [.., collection]) => {
             let mut unique = UNIQUE.into_iter().filter(|(kind, _)| kind == collection);
             if unique.any(|(_, field)| objects.within(&place).any(|held| Some(&held[field]) == call.body.get(field))) {
                 return failed(StatusCode::UNPROCESSABLE_ENTITY, "it is already in use");
             }
-            let made = created(objects, &place, &call.body);
+            let made = created(objects, &place, &undotted(&call.body));
             answered(StatusCode::CREATED, &json!({ (singular(collection)): made }))
         }
         ("GET", [.., collection, _]) if path.len() % 2 == 0 => objects.held.get(&place).map_or_else(
@@ -79,6 +79,11 @@ fn withdraw(rules: &mut Vec<Value>, closed: &[Value]) {
         rule.pointer_mut("/sources/addresses").and_then(Value::as_array_mut).into_iter().for_each(|held| held.retain(|source| !sources.contains(source)));
     }
     rules.retain(|rule| *at(rule, "/sources/addresses") != json!([]));
+}
+
+fn undotted(stated: &Value) -> Value {
+    let target = at(stated, "/data").as_str().filter(|_| !matches!(at(stated, "/type").as_str(), Some("TXT")) && at(stated, "/tag") != "iodef");
+    target.map_or_else(|| stated.clone(), |target| merged(stated.clone(), &json!({ "data": target.trim_end_matches('.') })))
 }
 
 fn singular(collection: &str) -> &str { collection.strip_suffix('s').unwrap_or(collection) }
