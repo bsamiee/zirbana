@@ -207,7 +207,7 @@ async fn each_role_gets_its_share_and_samples_name_who_waits(own: &Own) -> Resul
     let reading = async { Ok::<_, Box<dyn Error>>(sqlx::raw_sql("TABLE stock").execute(blocked).await?) };
     let asking = async { Ok::<_, Box<dyn Error>>(sqlx::raw_sql("SELECT 1").execute(&mut late).await?) };
     let watching = async {
-        until(&administrator, "EXISTS (SELECT FROM pg_locks WHERE NOT granted)").await?;
+        until(&administrator, "EXISTS (SELECT FROM pg_locks WHERE clock_timestamp() - waitstart > current_setting('deadlock_timeout')::interval)").await?;
         let queued = loop {
             let observed = server.endpoints.with_pooler(async |console| PoolerSample::observe(console).await).await?;
             let pools = observed.ok_or("no pooler answered")?.pools.into_iter();

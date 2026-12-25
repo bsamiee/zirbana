@@ -195,6 +195,10 @@ impl Catalog {
         foreign.into_keys().find(|id| id.starts_with("routine ")).map_or(Ok(Self { objects: kept, ..Self::default() }), Err)
     }
 
+    pub(crate) fn added(&self, known: [&BTreeSet<String>; 2]) -> Option<&str> {
+        self.objects.iter().find(|(id, object)| object.shape.as_deref() != Some("") && known.iter().all(|names| !names.contains(*id))).map(|(id, _)| id.as_str())
+    }
+
     pub(crate) fn created(&self, database: &str) -> Result<Changes, PostgresError> {
         let created = Self { reserved: Vec::new(), unsupported: Vec::new(), ..self.clone() };
         Self::default().changes(&created, database, &BTreeSet::new())

@@ -32,6 +32,7 @@ use super::ServiceTarget;
 use crate::changes::{Live, Standing};
 use crate::containers::pinned;
 use crate::record::{Instance, InstanceRecord};
+use crate::state::Snapshot;
 use crate::{DeploymentError, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -57,6 +58,7 @@ pub(crate) struct DatabaseRequest<'request> {
     pub(crate) settings: BTreeMap<String, String>,
     pub(crate) limits: Limits,
     pub(crate) replicas: usize,
+    pub(crate) surge: usize,
     pub(crate) is_selected: bool,
     pub(crate) schema: Option<&'request SchemaInput>,
     pub(crate) queues: &'request QueueRequest,
@@ -80,14 +82,20 @@ impl<'request> DatabaseRequest<'request> {
             settings,
             limits,
             replicas: share.replicas,
+            surge: share.replicas,
             is_selected: true,
             schema: None,
             queues: NO_QUEUES,
         }
     }
 
+    pub(crate) fn beside(self, state: &Snapshot) -> Self {
+        let standing = state.record(self.owner).and_then(|record| record.standing.as_ref()?.work.get("replicas")?.as_u64());
+        Self { surge: self.surge.max(standing.and_then(|copies| copies.try_into().ok()).unwrap_or_default()), ..self }
+    }
+
     pub(crate) fn spec(&self) -> DatabaseSpec<'_> {
-        let Self { native_name, acquisition, roles, extensions, settings, limits: Limits { reserved_connections, temp_file_percent }, replicas, schema, .. } = self;
+        let Self { native_name, acquisition, roles, extensions, settings, limits: Limits { reserved_connections, temp_file_percent }, replicas, surge, schema, .. } = self;
         DatabaseSpec {
             name: native_name,
             acquisition: *acquisition,
@@ -96,7 +104,7 @@ impl<'request> DatabaseRequest<'request> {
             settings,
             schema: schema.map(SchemaInput::desired),
             replicas: *replicas,
-            surge: *replicas,
+            surge: *surge,
             reserved_connections: *reserved_connections,
             temp_file_percent: *temp_file_percent,
         }
@@ -223,7 +231,8 @@ async fn review(target: ServiceTarget<'_>, requests: &[DatabaseRequest<'_>]) -> 
     let (observed, unread) = server.observe(&spec, &passwords(stored.instance)).await?;
     let (plan, failed) = server.plan(&spec, &observed, unread).await;
     let read = requests.iter().filter(|request| !failed.contains_key(request.native_name));
-    let live = read.map(|request| (request.owner.clone(), request.live(&plan, &observed))).collect();
+    let unserved = spec.unserved_copies(&observed, server.concurrency);
+    let live = read.map(|request| (request.owner.clone(), request.live(&plan, &observed, &unserved))).collect();
     let failures = failed.into_iter().filter_map(|(database, failure)| {
         let owner = owner(requests, &database)?;
         Some((owner.clone(), refused(failure, stored.name, Some(owner))))
@@ -234,7 +243,7 @@ async fn review(target: ServiceTarget<'_>, requests: &[DatabaseRequest<'_>]) -> 
 impl DatabaseRequest<'_> {
     fn absent(&self) -> Live { Live { standing: Standing::Absent, effects: (Interruption::None, DataEffect::None), shown: self.schema.map_or(Value::Null, SchemaInput::first) } }
 
-    fn live(&self, plan: &ServerPlan, observed: &LiveState) -> Live {
+    fn live(&self, plan: &ServerPlan, observed: &LiveState, unserved: &BTreeMap<&str, u64>) -> Live {
         let concerns = |change: &DatabaseChange| match change {
             DatabaseChange::GrantAccess { roles, .. } => *roles == self.roles,
             _ => self.acquisition != Acquisition::Read,
@@ -283,16 +292,20 @@ impl DatabaseRequest<'_> {
                 (Some(SchemaState::Pending), Some(Ok(compared))) => compared.changes.hazards.is_empty(),
                 _ => false,
             };
-        Live {
-            standing: Standing::Differs(differs.map(str::to_owned).collect()),
-            effects: (if is_upgraded { Interruption::Unknown } else { interruption }, data),
-            shown: match compared {
-                None => Value::Null,
-                Some(Ok(compared)) if compared.changes.is_empty() => Value::Null,
-                Some(_) if is_first => self.schema.map_or(Value::Null, SchemaInput::first),
-                Some(_) => json!({ "schema": schema }),
-            },
-        }
+        let schema = match compared {
+            None => Value::Null,
+            Some(Ok(compared)) if compared.changes.is_empty() => Value::Null,
+            Some(_) if is_first => self.schema.map_or(Value::Null, SchemaInput::first),
+            Some(_) => json!({ "schema": schema }),
+        };
+        let crowded = self.roles.runtime().into_iter().filter_map(|login| Some(format!("{} new copies find no direct connection as `{login}`", unserved.get(login)?))).collect::<Vec<_>>();
+        let crowded = (!crowded.is_empty()).then(|| ("release".to_owned(), json!(crowded)));
+        let shown = match (schema, crowded) {
+            (schema, None) => schema,
+            (Value::Object(schema), crowded) => schema.into_iter().chain(crowded).collect(),
+            (_, crowded) => crowded.into_iter().collect(),
+        };
+        Live { standing: Standing::Differs(differs.map(str::to_owned).collect()), effects: (if is_upgraded { Interruption::Unknown } else { interruption }, data), shown }
     }
 }
 

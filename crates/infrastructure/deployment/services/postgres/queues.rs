@@ -108,7 +108,7 @@ pub(super) fn logins<'request>(requests: &'request [DatabaseRequest<'request>]) 
     let destinations = requests.iter().flat_map(|request| {
         producers(&request.queues.definitions).into_iter().map(move |role| {
             let replicas = request.queues.producers.get(role).copied().unwrap_or_default() as u64;
-            (role, (request.native_name, replicas.saturating_mul(u64::from(Postgres::CONNECTIONS))))
+            (role, (request.native_name, replicas.saturating_mul(2 * u64::from(Postgres::CONNECTIONS))))
         })
     });
     let senders = destinations.filter(|(role, _)| !databases.contains(role)).into_group_map();

@@ -380,8 +380,8 @@ async fn two_apps_read_one_database_with_a_login_each_and_one_leaves_the_other_a
     let apps @ [_, blog] = &["shop", "blog"].map(|app| RoleNames::derived(&format!("{}_{app}", declared.name)));
     let logins = || apps.iter().flat_map(RoleNames::runtime);
     let credentials = logins().map(|role| (role.to_owned(), &password)).collect::<BTreeMap<_, _>>();
-    let databases = apps.each_ref().map(|roles| DatabaseSpec { acquisition: Acquisition::Read, roles, ..declared.spec() });
-    let (both, (first, _)) = (databases.as_slice(), databases.split_at(1));
+    let reading = apps.each_ref().map(|roles| DatabaseSpec { acquisition: Acquisition::Read, roles, ..declared.spec() });
+    let (both, (first, _)) = (reading.as_slice(), reading.split_at(1));
     let spec = |databases| ServerSpec { databases, logins: &[], recorded: &[] };
     let changes = async || {
         let (observed, unread) = declared.server.observe(&spec(both), &credentials).await?;
@@ -389,7 +389,7 @@ async fn two_apps_read_one_database_with_a_login_each_and_one_leaves_the_other_a
     };
     declared.server.reconcile(&spec(first), &credentials).await?;
     let granting = changes().await?.into_iter().filter_map(|change| if let DatabaseChange::GrantAccess { roles, .. } = change { Some(roles) } else { None }).collect::<Vec<_>>();
-    assert_eq!(granting, [blog.clone()], "the second app alone lacks access");
+    assert_eq!(granting.iter().collect::<Vec<_>>(), [blog], "the second app alone lacks access");
 
     declared.server.reconcile(&spec(both), &credentials).await?;
     for login in logins() {

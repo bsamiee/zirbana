@@ -116,18 +116,20 @@ fn settles(wanted: &ServerSpec<'_>, plan: &ServerPlan, observed: &LiveState, (co
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::own_server(Some(1_000), 100, 1, 3, (87, 8, 80))]
-#[case::last_pooled_connection_stays(Some(1_000), 11, 1, 1, (3, 3, 1))]
-#[case::hosted_with_room_for_both(None, 25, 3, 1, (4, 3, 1))]
-#[case::hosted_with_room_for_the_writer(None, 22, 3, 1, (4, 2, 1))]
-fn a_release_takes_its_direct_sessions_from_the_pool(#[case] open_files: Option<u64>, #[case] max_connections: u32, #[case] apps: usize, #[case] replicas: usize, #[case] expected: (i32, i32, u64)) {
+#[case::own_server(Some(1_000), 100, 1, 3, (87, 8, 80), [0, 0])]
+#[case::last_pooled_connection_stays(Some(1_000), 11, 1, 1, (3, 3, 1), [1, 1])]
+#[case::hosted_with_room_for_both(None, 25, 3, 1, (4, 3, 1), [0, 0])]
+#[case::hosted_with_room_for_the_writer(None, 22, 3, 1, (4, 2, 1), [0, 1])]
+fn a_release_takes_its_direct_sessions_from_the_pool(#[case] open_files: Option<u64>, #[case] max_connections: u32, #[case] apps: usize, #[case] replicas: usize, #[case] expected: (i32, i32, u64), #[case] unserved: [u64; 2]) {
     let names = ["shop_db", "blog_db", "desk_db"].map(roles);
     let wanted = names.iter().take(apps).map(|names| DatabaseSpec { replicas, surge: replicas, ..requested(names) }).collect::<Vec<_>>();
     let observed = LiveState { open_files, ..server(max_connections) };
     let pooled = spec(&wanted).pooled_connections(&observed, NonZero::<usize>::MIN);
+    let left = spec(&wanted).unserved_copies(&observed, NonZero::<usize>::MIN);
     let (plan, refusals) = spec(&wanted).plan(&observed, NonZero::<usize>::MIN);
     let (seats, _) = limits(&plan);
     assert_eq!((refusals, seats.get("shop_db"), seats.get("shop_db_read"), pooled.get("shop_db")), (Vec::new(), Some(&expected.0), Some(&expected.1), Some(&expected.2)));
+    assert_eq!(["shop_db", "shop_db_read"].map(|login| left.get(login).copied().unwrap_or_default()), unserved, "copies of the writer and the reader without a connection");
 }
 
 #[property_test]
