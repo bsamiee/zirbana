@@ -218,7 +218,7 @@ fn native(state: &Snapshot, address: &str) -> Outcome<String> {
 }
 
 fn emptied(retire_machines: Vec<Retirement>) -> Outcome<Document> {
-    let production = Environment { retire_machines, ..Environment::new(Id::parse_name("production")?) };
+    let production = Environment { id: Id::parse_name("production")?, retire_machines, .. };
     Ok(Document { environments: vec![production], ..Document::new(literal!(Name, "tools")) })
 }
 
