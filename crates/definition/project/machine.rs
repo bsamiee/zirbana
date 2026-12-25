@@ -63,8 +63,10 @@ impl Machine {
         let doubled = (is_direct && (user.is_some() || port.is_some() || private.is_some()))
             .then(|| format!("`{id}` is reached over SSH. State its `user` and `port` in `ssh`, and drop `private`, which is for a provider's server"));
         let unnamed = created.and_then(|offering| offering.login.refused(user.as_ref())).map(|reason| format!("`{id}` {reason}"));
+        let is_closed = created.is_some_and(|offering| offering.login == Login::Root) && port.is_some_and(|port| port != Ssh::default_port());
+        let closed = is_closed.then(|| format!("`{id}` launches with SSH on port {} alone. Another port needs a post-install script in the order that sets it", Ssh::default_port()));
 
-        let faults: [(&[&str], _); 7] = [
+        let faults: [(&[&str], _); 8] = [
             (&["capacity"], issued),
             (&["capacity"], relaunched),
             (&["capacity"], lacking),
@@ -72,6 +74,7 @@ impl Machine {
             (&["capacity", "digitalocean.droplet", "launch", "subnet"], unpaired),
             (&["connection"], doubled),
             (&["connection", "user"], unnamed),
+            (&["connection", "port"], closed),
         ];
         let at = at.clone();
         faults.into_iter().filter_map(move |(field, reason)| Some(at.keys(field).refuse(reason?)))
@@ -117,7 +120,7 @@ pub struct Connection {
     #[schemars(description = "Login on a provider's server. Defaults to `root`. AWS needs it stated. Azure, DigitalOcean and Google need one other than `root`, \
                               which Hostinger creates only by a post-install script.")]
     pub user: Option<UserName> = None,
-    #[schemars(description = "SSH port on a provider's server. Defaults to 22.")]
+    #[schemars(description = "SSH port on a provider's server. Defaults to 22. New servers listen on it from their first boot, on Hostinger only by a post-install script.")]
     pub port: Option<NonZero<u16>> = None,
     #[schemars(description = "Use a private address reachable from the engine. Defaults to the kind a new server launches with. On a server that exists, a public address comes before a private one.")]
     pub private: Option<bool> = None,
@@ -274,7 +277,7 @@ pub(crate) struct Offering<'machine> {
     pub(crate) options: &'static [AssetOption] = &[],
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Login {
     Any,
     Root,

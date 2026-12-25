@@ -1,4 +1,5 @@
 use core::iter;
+use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
 
@@ -8,8 +9,8 @@ use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::Instant;
-use zirbana::machine::{Capacity, Machine, Reach, Retirement};
-use zirbana::names::Name;
+use zirbana::machine::{Capacity, Connection, Machine, Reach, Retirement, Ssh};
+use zirbana::names::{Name, UserName};
 use zirbana::reference::{Address, Origin, Segment};
 use zirbana_accounts::{Lookup, Observation, Recorded, Refusal, Supplier};
 use zirbana_compute::machines::{self, BootDisk, Change, Power, PowerState};
@@ -131,7 +132,7 @@ pub(crate) fn provider_scope(capacity: &Capacity) -> Result<Value, serde_json::E
 // --- [LIFECYCLE]
 
 pub(crate) fn work(machine: &Machine) -> Result<Value, serde_json::Error> {
-    let login = login(machine).ok().map(|login| (login.user, login.private));
+    let login = login(machine).ok().map(|login| (login.user, login.port, login.private));
     Ok(json!({ "capacity": serde_json::to_value(&machine.capacity)?, "origin": serde_json::to_value(&machine.origin)?, "login": serde_json::to_value(login)? }))
 }
 
@@ -143,17 +144,19 @@ pub(crate) async fn converge(
     state: &Snapshot,
 ) -> Result<Outputs, DeploymentError> {
     let ordered = step.request.work.get("capacity").map(serde_path_to_error::deserialize).transpose()?;
-    let machine = &Machine { capacity: ordered.unwrap_or_else(|| machine.capacity.clone()), ..machine.clone() };
+    let entered = step.request.work.get("login").map(serde_path_to_error::deserialize::<_, Option<(UserName, NonZero<u16>, Option<bool>)>>).transpose()?.flatten();
+    let connection = entered.map_or_else(|| machine.connection.clone(), |(user, port, private)| Connection { user: Some(user), port: Some(port), private, ..machine.connection.clone() });
+    let machine = &Machine { capacity: ordered.unwrap_or_else(|| machine.capacity.clone()), connection, ..machine.clone() };
     let held = allocated(machine, state)?;
     let account = connections.accounts.compute(&machine.capacity, machine.origin.id()).await?;
     let (machines, size) = (account.machines(), size(&machine.capacity).ok_or_else(|| unsupported(machine, "no provider supplies it"))?);
     let create = async |ordering: &mut Step<'_, Address, DeploymentError>| {
-        let attachment = topology.attachment(&machine.id, Identities::of(state, ordering))?;
-        let launch = launch(&machine.capacity, &login(machine)?);
+        let (attachment, login) = (topology.attachment(&machine.id, Identities::of(state, ordering))?, login(machine)?);
+        let launch = launch(&machine.capacity, &login);
         let launch = launch.ok_or_else(|| unsupported(machine, "state the image a new server launches from, or the ID of an existing one as `existing` or `adopt`"))?;
         let public = login_key(&connections.login(machine).await?).to_openssh().map_err(|error| unsupported(machine, error.to_string()))?;
         let label = format!("{}.{}", machine.id.name(), connections.project);
-        let request = machines::Request { name: &label, size: &size, boot: BootDisk::default(), network: attachment.as_ref(), public_key: &public, launch: &launch };
+        let request = machines::Request { name: &label, size: &size, boot: BootDisk::default(), network: attachment.as_ref(), public_key: &public, port: Some(login.port).filter(|port| *port != Ssh::default_port()), launch: &launch };
         Ok(ordering.create(machines, request).await?)
     };
     let (held, found) = obtain(machines, &machine.origin, held, step, create).await?;
@@ -181,10 +184,11 @@ pub(crate) async fn converge(
 pub(crate) async fn retire(accounts: &Accounts, request: &Retirement, held: &Recorded, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
     let account = accounts.compute(&request.capacity, None).await?;
     let machines = account.machines();
-    if standing(machines, held).await?.is_some() {
+    let Some(found) = standing(machines, held).await? else { return Ok(Outputs::default()) };
+    if !found.observed.is_removed_running {
         step.change(machines, held, Change::Power(Power::Off), Some(Change::Power(Power::Cut))).await?;
-        step.change(machines, held, Change::Retain(retention(request.storage)), None).await?;
     }
+    step.change(machines, held, Change::Retain(retention(request.storage)), None).await?;
     step.remove(machines, held).await?;
     Ok(Outputs::default())
 }

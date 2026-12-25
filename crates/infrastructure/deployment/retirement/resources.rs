@@ -11,17 +11,19 @@ use zirbana::environment::Environment;
 use zirbana::machine::{Retirement, StorageDisposition};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
-use zirbana_accounts::{Recorded, is_same};
+use zirbana_accounts::{Observation, Recorded, is_same};
+use zirbana_compute::disks::{Disk, check_exclusive};
+use zirbana_compute::machines::{Machine, MachineDisk, PowerState};
 use zirbana_provisioning::record::Record;
 
 use super::data::holds_data;
 use super::discovery::Inputs;
 use super::observation::Runtime;
-use super::report::{Effect, Outcome, ProviderImpact, Reason, Settlement, Target};
+use super::report::{Allocation, Effect, Outcome, ProviderImpact, Reason, Settlement, Target};
 use super::{RemovalError, in_use, protected};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
-use crate::accounts::compute::{AssetDetails, deletes_boot_disk, is_ordered, provider};
+use crate::accounts::compute::{AssetDetails, is_ordered, provider, retention};
 use crate::ingress::{dns, edge};
 use crate::machines::servers::{SCOPE, provider_scope, standing};
 use crate::network::Topology;
@@ -233,16 +235,23 @@ pub(super) async fn retirable(request: &Retirement, accounts: &Accounts, state: 
     let provider = provider(capacity).filter(|_| !is_ordered(capacity)).ok_or_else(|| RemovalError::refused("the provider does not expose retirement of this machine"))?;
     let volumes = state.volumes.iter().filter(|(_, on)| *on == machine.name()).map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
     let account = accounts.compute(capacity, None).await?;
-    let standing = standing(account.machines(), &target).await?;
-    if let Some(instance) = &standing {
+    let (found, disposition) = (standing(account.machines(), &target).await?, retention(*storage));
+    if let Some(server) = found.as_ref().filter(|found| found.observed.power != PowerState::Deleting) {
         (!serves(state, machine)? && !crate::ingress::occupied(state, machine)?).ok_or_else(in_use)?;
         match storage {
-            StorageDisposition::Retain if deletes_boot_disk(capacity) => Err(RemovalError::refused("the provider deletes the root disk when retiring this machine")),
+            StorageDisposition::Retain if server.observed.disks.iter().any(|disk| disk.id.is_none()) =>
+                Err(RemovalError::refused("its provider cannot keep the disk it boots from. State `delete` as its `storage` to lose that disk with the server")),
             StorageDisposition::Delete if !volumes.is_empty() => Err(RemovalError::refused(format!("retirement would erase durable storage for {}", volumes.iter().join(", ")))),
-            _ => account.machines().owns(instance, target.owner).ok_or_else(unmatched),
+            _ => Ok(()),
         }?;
+        check_exclusive(account.storage::<Disk>()?, server, Some(disposition)).await?;
     }
-    Ok(ProviderImpact { provider, id: target.identity.id, immutable_id: target.identity.immutable, storage: *storage, volumes, power: standing.map(|instance| instance.observed.power) })
+    let allocation = found.map(|Observation { observed: Machine { power, is_removed_running, disks, .. }, .. }| Allocation {
+        power,
+        is_removed_running,
+        disks: disks.into_iter().map(|disk| MachineDisk { retention: disposition.for_disk(&disk), ..disk }).collect(),
+    });
+    Ok(ProviderImpact { provider, id: target.identity.id, immutable_id: target.identity.immutable, storage: *storage, volumes, allocation })
 }
 
 pub(super) fn is_retired(request: &Retirement, state: &Snapshot) -> bool { state.record(&(&request.machine).into()).is_some_and(|record| record.removed().is_some()) }

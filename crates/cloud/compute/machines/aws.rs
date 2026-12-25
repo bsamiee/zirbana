@@ -5,17 +5,19 @@ use core::time::Duration;
 use async_trait::async_trait;
 use aws_sdk_ec2::Client;
 use aws_sdk_ec2::types::{
-    self, AttributeValue, BlockDeviceMapping, DeviceType, EbsBlockDevice, EbsInstanceBlockDeviceSpecification, HttpTokensState, InstanceBlockDeviceMappingSpecification,
-    InstanceMetadataOptionsRequest, InstanceNetworkInterfaceSpecification, InstanceStateName, Placement, ResourceType, TagSpecification, VolumeType,
+    self, AttributeValue, BlockDeviceMapping, DeviceType, EbsBlockDevice, EbsInstanceBlockDeviceSpecification, HttpTokensState, InstanceBlockDeviceMappingSpecification, InstanceLifecycleType,
+    InstanceMetadataOptionsRequest, InstanceNetworkInterfaceSpecification, InstanceStateName, Placement, ResourceType, SpotInstanceRequest, SpotInstanceState, SpotInstanceType, TagSpecification,
+    VolumeType,
 };
 use aws_smithy_types::base64;
+use futures::future::OptionFuture;
 use itertools::{Either, Itertools};
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, read_error, write_error};
-use zirbana_accounts::ec2::{Regional, made, owner_tags, tag};
-use zirbana_accounts::{Kind, Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission};
+use zirbana_accounts::ec2::{Regional, filter, made, owner_tags, tag};
+use zirbana_accounts::{Kind, Location, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
-use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request, user_data};
+use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request};
 use crate::disks::{DiskKind, check_exclusive};
 use crate::hardware::{Hardware, architecture};
 use crate::offers;
@@ -80,6 +82,7 @@ impl Kind<Account> for Machine {
         let vcpus = instance.cpu_options().and_then(|options| u32::try_from(options.core_count()?.checked_mul(options.threads_per_core()?)?).ok()).filter(|&cpus| cpus > 0);
         let architectures = instance.architecture().map_or(specification.architectures, |arch| vec![architecture(arch.as_str())]);
         let (public, private) = addresses(instance)?;
+        let is_removed_running = ephemeral.is_some() || instance.instance_lifecycle() == Some(&InstanceLifecycleType::Spot);
         let observed = Self {
             state: state.as_str().to_owned(),
             power,
@@ -89,6 +92,7 @@ impl Kind<Account> for Machine {
             interfaces: interfaces.collect(),
             public,
             private,
+            is_removed_running,
         };
         let found = native.observation(power.is_settled(), observed)?;
         Ok(Observation {
@@ -136,7 +140,7 @@ impl Kind<Account> for Machine {
             .tag_specifications(owner_tags(ResourceType::NetworkInterface, owner))
             .block_device_mappings(BlockDeviceMapping::builder().device_name(root).ebs(boot).build())
             .set_key_name(launch.ssh_key.clone())
-            .user_data(base64::encode(user_data(&launch.user, request.public_key)))
+            .user_data(base64::encode(request.user_data(&launch.user)))
             .send()
             .await
             .map_err(write_error("launch the EC2 instance"))?;
@@ -171,6 +175,23 @@ impl Kind<Account> for Machine {
     }
 
     async fn check_removal(account: &Account, found: &Observation<Self>) -> Result<(), ProviderError> { check_exclusive(account, found, None).await }
+
+    async fn delete(account: &Account, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        OptionFuture::from(found.observed.is_removed_running.then(|| cancel_spot_request(account, found))).await.transpose()?;
+        Natives::<<Self as Kind<Account>>::Native>::erase(account, <Self as Kind<Account>>::ENDPOINT, found, request).await
+    }
+}
+
+async fn cancel_spot_request(account: &Account, found: &Observation<Machine>) -> Result<(), ProviderError> {
+    let read = Client::new(&account.at(&found.location)).describe_spot_instance_requests().filters(filter("instance-id", &found.identity.id)).send();
+    let requests = read.await.map_err(read_error("read the Spot request of the instance"))?.spot_instance_requests.unwrap_or_default();
+    let is_renewing = |held: &SpotInstanceRequest| {
+        let is_open = matches!(held.state(), Some(SpotInstanceState::Open | SpotInstanceState::Active | SpotInstanceState::Disabled));
+        is_open && held.r#type() == Some(&SpotInstanceType::Persistent)
+    };
+    let renewing = requests.into_iter().filter(is_renewing).filter_map(|held| held.spot_instance_request_id).collect::<Vec<_>>();
+    let cancelled = (!renewing.is_empty()).then(|| account.writer(&found.location).cancel_spot_instance_requests().set_spot_instance_request_ids(Some(renewing)).send());
+    OptionFuture::from(cancelled).await.transpose().map(drop).map_err(write_error("cancel the Spot request, which launches another instance for a terminated one"))
 }
 
 pub(crate) fn zone(account: &Account) -> (Option<String>, Option<String>) {

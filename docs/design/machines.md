@@ -10,6 +10,8 @@ Builders such as `digitalocean.droplet` order a server once you state what it st
 
 State a server that already exists by its native ID, as [`existing` or `adopt`](definition.md#03-existing_objects). With `existing`, the engine never resizes, starts or deletes the server. It still installs Docker there and runs workloads.
 
+When you state another port than 22 in `connection.port`, a new server listens for SSH on that port alone from its first boot. In a network you made yourself, open the port too: the `default` network of Google Cloud lets in 22 alone. To change the port or the login after the order, change it on the server first. On Hostinger, any port but 22 and any login but `root` needs a `postInstallScript` that sets it.
+
 `connection.host` pins the host key. Without it, the first key a server presents is recorded and trusted from then on. For a server you own, a key or an `@cert-authority` line in `known_hosts` decides that first connection.
 
 ## [02]-[ORDER]
@@ -54,7 +56,8 @@ If somebody stops or suspends a server at its supplier, the next `apply` starts 
 
 Disks arrive in the server as raw block devices. Zirbana does not format or mount them, and no service stores its data there. After a disk grew, extend its partition and filesystem yourself.
 
-- Disks leave a server only while it is stopped. Stop it at its supplier first, as the engine does not take it down for you
+- Disks leave a server only while it is stopped. Stop it at its supplier first, and `apply` starts it after the disk has left
+- When servers exchange disks, move one disk with each `apply`
 - `machineImage` copies the boot disk of a stopped server. Stop it first, and `apply` starts it after the copy
 - On Azure, `machineImage` needs a server that you generalized, which never starts again, and refuses one with Trusted Launch
 - Azure chooses Trusted Launch for new servers where image and size allow it, and the definition has no option against it
@@ -101,7 +104,11 @@ export const production = environment('production', web, retireMachine(former, d
 
 Run `apply` first, which moves the apps. `destroy production` then shows the removal, and `destroy production --apply` runs it.
 
-- Boot disks stay unless you state `storage: 'delete'`. DigitalOcean and Incus cannot keep one, so they need it
+- Boot disks stay unless you state `storage: 'delete'`. DigitalOcean, Incus and servers with an ephemeral boot disk cannot keep one, so they need it
+- Other disks stay, except those local to the host. `destroy` names the disks it erases and the ones it leaves
+- EC2 servers on Spot or instance store, and Azure servers with an ephemeral boot disk, are deleted without a stop
+- Their supplier refuses that stop for most of them. It asks the guest to shut down before it deletes the server
+- End an EC2 fleet or Auto Scaling group before you retire a server of it. Otherwise it orders another one
 - Retirement is refused while an app, container, daemon or the proxy runs on the server, and with `delete` also while a service has data there
 - Hostinger servers cannot be retired. Turn off their renewal at Hostinger. They run until their term ends
 

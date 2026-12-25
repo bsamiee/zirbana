@@ -138,7 +138,7 @@ class MachineConnection(TypedDict):
     keepalive: NotRequired[zirbana.Duration]
     """Interval of inactivity before sending an SSH keepalive. Defaults to 15 seconds."""
     port: NotRequired[int]
-    """SSH port on a provider's server. Defaults to 22."""
+    """SSH port on a provider's server. Defaults to 22. New servers listen on it from their first boot, on Hostinger only by a post-install script."""
     private: NotRequired[bool]
     """Use a private address reachable from the engine. Defaults to the kind a new server launches with. On a server that exists, a public address comes before a private one."""
     sessions: NotRequired[int]
