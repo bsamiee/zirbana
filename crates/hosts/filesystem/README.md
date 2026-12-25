@@ -30,6 +30,7 @@ After a failed write, a kill or a power loss, the path of `replace` holds the ol
 
 - `replace` keeps the owner of the former file where the process may set it. `replacement::create` gives the file to the process
 - `replacement::stage` returns an open file to write in steps. On a Mac, a power loss shortly after `commit` can bring the old version back
+- Missing parent folders are created and survive a power loss too. `replacement::create_folder` creates one without a file
 - Links at the path are replaced themselves, and their target stays
 - ACLs and extended attributes are not copied
 

@@ -11,9 +11,11 @@ use futures::future::OptionFuture;
 use futures::stream::LocalBoxStream;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use jiff::Timestamp;
+use tokio::io::{self, AsyncWrite};
 use tokio::time::sleep;
 use zirbana::reference::Segment;
 use zirbana_docker::DockerError;
+use zirbana_terminal::console::OutputStreams;
 use zirbana_terminal::process::ExitStatus;
 
 use super::{Container, Lookup, terminal, unavailable};
@@ -34,18 +36,8 @@ struct Reading<'read> {
 
 #[async_trait(?Send)]
 impl Command for Logs {
-    async fn attach(self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
-        self.read(lifetime, host, Streams { stdout: &mut tokio::io::stdout(), stderr: &mut tokio::io::stderr() }).await.map(|()| ExitStatus::Exited(0))
-    }
-
-    async fn capture(self, lifetime: &Run, host: &Host, streams: Streams<'_>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
-        self.read(lifetime, host, streams).await.map(|()| Ok(ExitStatus::Exited(0)))
-    }
-}
-
-impl Logs {
-    async fn read(&self, lifetime: &Run, host: &Host, streams: Streams<'_>) -> Result<(), DeploymentError> {
-        let Self { name, environment, follow, tail, timestamps, since, until } = self;
+    async fn execute(self, lifetime: &Run, host: &Host, streams: Option<Streams<'_>>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
+        let Self { name, environment, follow, tail, timestamps, since, until } = &self;
         (!matches!(name.segments(), [Segment::Machine(_)])).ok_or_else(|| unavailable(name, "choose a workload on the machine"))?;
         let seconds = |time: &Option<Moment>| time.map_or(Ok(0), |Moment(at)| i32::try_from(at.as_second()).map_err(|_| unavailable(name, format!("{at} is outside Docker's log timestamp range"))));
         let options = LogsOptions {
@@ -56,6 +48,11 @@ impl Logs {
             since: seconds(since)?,
             until: seconds(until)?,
             tail: tail.map_or_else(|| LogsOptions::default().tail, |lines| lines.to_string()),
+        };
+        let mut own = (io::stdout(), io::stderr());
+        let mut output: OutputStreams<&mut (dyn AsyncWrite + Unpin), &mut (dyn AsyncWrite + Unpin)> = match streams {
+            Some(Streams { stdout, stderr }) => OutputStreams::new(stdout, stderr),
+            None => OutputStreams::new(&mut own.0, &mut own.1),
         };
         defined(lifetime, host, async |run, definition| {
             let (found, unread) = run.bounded(async || Lookup::open(run, name, definition.document(), environment, host).await?.containers(run).await).await?;
@@ -71,12 +68,13 @@ impl Logs {
                     });
                     ready(heard.ok().map(Ok))
                 });
-                terminal::print(heard, streams).await?;
+                terminal::relay(heard, &mut output, false).await.map(drop)?;
                 DeploymentError::all(failures)
             };
             if *follow { run.held(read).await } else { run.bounded(read).await }
         })
         .await
+        .map(|()| Ok(ExitStatus::Exited(0)))
     }
 }
 

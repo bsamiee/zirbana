@@ -287,6 +287,7 @@ russh = "0.67.1"
 
 # --- [SYSTEM]
 
+libc         = { version = "0.2.192", default-features = false }
 nix          = { version = "0.32.0", default-features = false }
 procfs-core  = { version = "0.18.0", default-features = false }
 rlimit       = { version = "0.12.0", default-features = false }

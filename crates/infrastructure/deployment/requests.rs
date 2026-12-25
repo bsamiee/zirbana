@@ -54,9 +54,7 @@ pub trait Request: Operation {
 
 #[async_trait(?Send)]
 pub trait Command: Operation {
-    async fn attach(self, run: &Run, host: &Host) -> Result<ExitStatus, DeploymentError>;
-
-    async fn capture(self, run: &Run, host: &Host, streams: Streams<'_>) -> Result<Result<ExitStatus, Cancel>, DeploymentError>;
+    async fn execute(self, run: &Run, host: &Host, streams: Option<Streams<'_>>) -> Result<Result<ExitStatus, Cancel>, DeploymentError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]

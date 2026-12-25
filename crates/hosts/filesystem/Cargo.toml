@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Durable directories, atomic replacement, advisory locks, verified downloads and caches kept by need"
+description = "Durable folders, atomic replacement, advisory locks, verified downloads and caches kept by need"
 keywords = ["filesystem", "atomic", "lock", "download", "cache"]
 categories = ["filesystem", "os::unix-apis"]
 
@@ -22,12 +22,13 @@ required-features = ["cache", "downloads"]
 [features]
 async-locks = ["dep:backon", "dep:tokio", "tokio/time"]
 cache = ["async-locks", "digests", "dep:hex", "dep:itertools"]
-digests = ["dep:sha2"]
+digests = ["dep:digest-io", "dep:sha2"]
 downloads = ["async-locks", "digests", "dep:flate2", "dep:hex", "dep:reqwest", "dep:tar", "dep:thiserror", "dep:walkdir", "tokio/fs", "tokio/io-util"]
 
 [dependencies]
 atomic-write-file.workspace = true
 backon = { workspace = true, optional = true }
+digest-io = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 fs-err.workspace = true
 hex = { workspace = true, optional = true }

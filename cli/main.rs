@@ -1,7 +1,6 @@
 mod arguments;
 mod commands;
 mod errors;
-mod output;
 
 use std::process::ExitCode;
 

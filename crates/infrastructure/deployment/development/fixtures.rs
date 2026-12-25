@@ -27,8 +27,7 @@ use zirbana_postgres::schema::{Declaration, read};
 use zirbana_postgres::statements::Description;
 use zirbana_state::records::Fingerprint;
 
-use crate::development::checkouts::registered;
-use crate::development::cleanup::entries;
+use crate::development::checkouts::{records, registered};
 use crate::development::sessions;
 use crate::host::Host;
 use crate::host::paths::{Directory, EngineHome, Location, path_digest};
@@ -43,11 +42,11 @@ const DATABASE: &str = "fixture";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) async fn lease(docker: &Docker, home: &Path, owner: &Owner, asked: LeaseRequest<Request>) -> Result<(Fixture, BTreeMap<String, String>), DeploymentError> {
+pub(crate) async fn lease(docker: &Docker, home: EngineHome<'_>, owner: &Owner, asked: LeaseRequest<Request>) -> Result<(Fixture, BTreeMap<String, String>), DeploymentError> {
     match &asked.request {
         Request::Postgres(postgres) => {
             let schema = schema(source_root(home), postgres).await?;
-            let fixture = database(docker, EngineHome::User(home), owner, postgres, schema.as_ref(), asked.instance).await?;
+            let fixture = database(docker, home, owner, postgres, schema.as_ref(), asked.instance).await?;
             let values = values(&fixture)?;
             Ok((fixture, values))
         }
@@ -99,10 +98,10 @@ fn values(fixture: &Fixture) -> Result<BTreeMap<String, String>, DeploymentError
     Ok(supplied.into_iter().map(|(property, value)| (property.to_string(), value.expose_secret().to_owned())).collect())
 }
 
-async fn source_root(home: &Path) -> Result<PathBuf, DeploymentError> {
+async fn source_root(home: EngineHome<'_>) -> Result<PathBuf, DeploymentError> {
     let working = fs_err::tokio::canonicalize(".").await?;
-    let listed = entries(EngineHome::User(home).path(Location::Directory(Directory::Checkouts))).await?;
-    let projects = listed.iter().filter_map(|(path, _)| path.file_name()?.to_str());
+    let listed = records(home).await?;
+    let projects = listed.iter().filter_map(|records| records.file_name()?.to_str());
     let candidates = working.ancestors().flat_map(|ancestor| {
         let digest = path_digest(ancestor);
         projects.clone().filter(move |project| project.ends_with(&digest)).map(move |project| (ancestor, project))

@@ -16,7 +16,8 @@ use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::resources::{Resources, runs};
 use zirbana_provisioning::graph::{Action, Graph};
 
-use super::{Lifetime, LocalEnvironment, guest};
+use super::guest::{self, Guest};
+use super::{Lifetime, LocalEnvironment};
 use crate::DeploymentError;
 use crate::changes::{self, Decisions, Goal, Live, Order, Wanted, machine};
 use crate::containers::pinned;
@@ -107,9 +108,10 @@ impl LocalEnvironment<'_> {
     pub(super) async fn planned(&self, state: &Snapshot, withholds: bool) -> Result<Plan, DeploymentError> {
         let Self { document, host, project, resources, bound, .. } = self;
         let observing = async {
-            let (runtime, engine) = tokio::join!(self.runtime(), guest::observe(EngineHome::User(&host.home)));
-            let (runtime, engine) = both(runtime, engine)?;
-            let (engine, missing) = engine.either(|reached| (Some(reached), Vec::new()), |missing| (None, missing));
+            let guest = self.guest().await?;
+            let effects = OptionFuture::from(guest.as_ref().map(Guest::effects));
+            let (runtime, engine) = tokio::join!(effects, guest::observe(EngineHome::User(&host.home)));
+            let (runtime, (engine, missing)) = both(runtime.unwrap_or_else(|| Ok(Vec::new())), engine)?;
             let foreign = engine.as_ref().zip(state.checkout.as_ref()).and_then(|((_, daemon), checkout)| checkout.require(daemon.info.id.as_deref()).err());
             let engine = match foreign {
                 None => Ok(engine),
@@ -128,20 +130,21 @@ impl LocalEnvironment<'_> {
         let installed = install.iter().flat_map(local::installed).map(|effect| (here(None), effect));
         let runtime = runtime.into_iter().chain(local::engine(&missing).filter(|_| self.needs_docker()));
         let prepared = installed.chain(runtime.map(|effect| (here(Some(Segment::Runtime)), effect)));
-        let (contained, unplanned, (databases, unanswered)) = match engine.as_ref().filter(|_| is_docker_used) {
-            None => (Vec::new(), Vec::new(), self.databases(state, &inputs.0, None).await),
-            Some(((docker, daemon), observed)) => {
-                let (mut record, disposable) = (state.services.clone(), self.disposable(docker, observed.clone(), state).await?);
-                record.forget_lost(project, observed);
-                let (_, _, operations) = self.operations(&services, docker, daemon, disposable, record, &services.reserved_ports()).await?;
-                let read = self.databases(state, &inputs.0, Some((docker, observed, &operations))).await;
-                let effects = operations.plan.steps.iter().flat_map(|step| {
-                    let owner = operations.units.get(step.change.resources().first().name()).map_or_else(|| here(Some(Segment::Services)), part);
-                    Effect::of(&step.change).into_iter().map(move |effect| (owner.clone(), effect))
-                });
-                (effects.collect(), operations.unread, read)
-            }
-        };
+        let operating = engine.as_ref().filter(|_| is_docker_used).map(async |((docker, daemon), observed)| {
+            let mut found = state.clone();
+            found.services.forget_lost(project, observed);
+            let (_, _, operations) = self.operations(&services, (docker, daemon), observed.clone(), &found, &services.reserved_ports()).await?;
+            Ok::<_, DeploymentError>((docker, observed, operations))
+        });
+        let operating = OptionFuture::from(operating).await.transpose()?;
+        let (databases, unanswered) = self.databases(state, &inputs.0, operating.as_ref()).await;
+        let (contained, unplanned) = operating.map_or_default(|(.., Operations { plan, units, unread, .. })| {
+            let effects = plan.steps.iter().flat_map(|step| {
+                let owner = units.get(step.change.resources().first().name()).map_or_else(|| here(Some(Segment::Services)), part);
+                Effect::of(&step.change).into_iter().map(move |effect| (owner.clone(), effect))
+            });
+            (effects.collect::<Vec<_>>(), unread)
+        });
         let overridden = overridden.into_iter().map(|failure| match failure {
             DeploymentError::At { subject: Subject::Declared(daemon), source } => (daemon, *source),
             failure => (here(Some(Segment::Daemons)), failure),
@@ -162,19 +165,7 @@ impl LocalEnvironment<'_> {
         Ok(Plan::local(document, resources, graph, engine.as_ref().map(|(_, observed)| observed)).unresolved(failures))
     }
 
-    async fn runtime(&self) -> Result<Vec<Effect>, DeploymentError> {
-        let Self { document, host, .. } = self;
-        let guest = async {
-            let needed = guest::needed(document, host, self.needs_docker()).await?;
-            let restarted = guest::restarted(EngineHome::User(&host.home), needed.change.as_ref()).await?;
-            Ok::<_, DeploymentError>(local::guest(&needed, &restarted))
-        };
-        let (guest, agent) = tokio::join!(guest, guest::agent(document, host, self.needs_docker()));
-        let (guest, agent) = both(guest, agent)?;
-        Ok(guest.into_iter().chain(local::supervised("daemon", &agent)).collect())
-    }
-
-    async fn databases(&self, state: &Snapshot, inputs: &SchemaInputs, reached: Option<(&Docker, &Observation, &Operations)>) -> (BTreeMap<Address, Live>, Vec<(Address, DeploymentError)>) {
+    async fn databases(&self, state: &Snapshot, inputs: &SchemaInputs, reached: Option<&(&Docker, &Observation, Operations)>) -> (BTreeMap<Address, Live>, Vec<(Address, DeploymentError)>) {
         let Self { resources, project, bound, .. } = self;
         let read = resources.instances.iter().filter(|instance| instance.placed == ServiceEngine::Postgres).map(async |instance| {
             let (stored, unit) = (state.services.stored(instance.name()).ok(), project.container_name(instance.name()));

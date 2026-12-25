@@ -201,7 +201,8 @@ impl Run {
 
     pub(crate) fn advanced(&self, step: impl Display) { self.progress.as_ref().map(|progress| progress.send(step.to_string())); }
 
-    pub(crate) const fn ended(&self, cancel: Cancel) -> DeploymentError { DeploymentError::Ended { command: self.command, cancel } }
+    #[must_use]
+    pub const fn ended(&self, cancel: Cancel) -> DeploymentError { DeploymentError::Ended { command: self.command, cancel } }
 
     pub(crate) async fn signalled(&self) {
         match self.signals.peek().map(|_| wait_for_signal(STOPPING)) {
