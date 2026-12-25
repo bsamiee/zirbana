@@ -13,8 +13,6 @@ use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::sync::OnceCell;
 use zirbana::app::process::Ready;
-use zirbana::literal;
-use zirbana::reference::LOCAL;
 use zirbana::resource::Request;
 use zirbana_docker::Docker;
 use zirbana_docker::projects::removal::Scope;
@@ -24,12 +22,12 @@ use zirbana_leases::{Client, LeaseError, LeaseKey, LeaseRequest};
 use zirbana_postgres::docker::Fixture;
 
 use crate::application::task::settle_interrupted;
+use crate::development::checkouts::reclaimed;
 use crate::development::fixtures::{connection, lease as lease_fixture, source_root};
 use crate::development::{cleanup, guest};
 use crate::host::paths::{Directory, EngineHome, Location, SESSION_NAME};
 use crate::host::{Engine, claimant, processors, released};
 use crate::ownership::{NAMESPACE, home_identity, session};
-use crate::state::ClaimStore;
 use crate::{DeploymentError, Exchange};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -127,10 +125,7 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
 }
 
 async fn settled(home: &Path, docker: &Docker, checkout: &str) -> Result<(), DeploymentError> {
-    if !fs_err::tokio::try_exists(EngineHome::User(home).path(Location::Checkout { project: checkout })).await? {
-        return Ok(());
-    }
-    let claim = ClaimStore::checkout(home, checkout).open(&literal!(Name, LOCAL), zirbana_state::Scope::everything(), &claimant("end a session", Timestamp::now())).await?;
+    let Some((_holding, claim)) = reclaimed(home, checkout, &claimant("end a session", Timestamp::now())).await? else { return Ok(()) };
     let settling = settle_interrupted(docker, &claim, None, true).await;
     released(claim, settling).await
 }

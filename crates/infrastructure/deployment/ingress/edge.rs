@@ -64,7 +64,8 @@ pub(crate) async fn create(named: &Environment, accounts: &Accounts, step: &mut 
 }
 
 pub(super) async fn connected(
-    (gateway, observed): (&Gateway<'_>, &projects::Observation),
+    gateway: &Gateway<'_>,
+    observed: &projects::Observation,
     declared: &[(&Domain, &DnsZone, &Edge)],
     accounts: &Accounts,
     held: &Recorded,
@@ -103,9 +104,7 @@ pub(crate) async fn remove<'docker>(
     let held = state.held(address)?.ok_or_else(|| refused(address, "has no recorded native identity"))?;
     let connector = connector_name(&proxy_name(project), &held.identity.id);
     for docker in dockers {
-        if docker.container(&connector).await?.is_some() {
-            docker.stop_and_remove(&connector).await?;
-        }
+        docker.stop_and_remove(&connector).await?;
     }
     step.remove(&*client(named, accounts, address).await?, &held).await?;
     Ok(Outputs::default())

@@ -74,7 +74,7 @@ pub(crate) async fn observe(connections: &Connections<'_>, machine: &Machine, st
         }
         (_, Origin::Create, Some(held)) => {
             let instance = compute(accounts, machine).await?.machines().require(&held).await?;
-            let is_initialized = state.contents.hosts.contains_key(machine.id.name());
+            let is_initialized = state.hosts.contains_key(machine.id.name());
             let connection = if is_initialized { connections.open_instance(machine, &instance, state).await.map(Some) } else { Ok(None) };
             Ok(Access { instance: Some(instance), connection, provision: (!is_initialized).then_some(Provision::Initialize) })
         }
@@ -174,7 +174,7 @@ pub(crate) async fn standing(machines: &dyn Supplier<machines::Machine>, held: &
 pub(crate) async fn record_host(claim: &Claim, name: &Name, host_key: String) -> Result<(), StateFailure> {
     claim
         .update(|state| {
-            state.contents.hosts.insert(name.clone(), host_key);
+            state.hosts.insert(name.clone(), host_key);
             Ok(())
         })
         .await
@@ -211,7 +211,7 @@ pub(crate) async fn first_login(connections: &Connections<'_>, machine: &Machine
 }
 
 pub(crate) async fn initialized(machine: &Machine, connection: zirbana_ssh::Client, state: &Snapshot, within: Duration) -> Result<zirbana_ssh::Client, DeploymentError> {
-    if !machine.capacity.launches() || state.contents.hosts.contains_key(machine.id.name()) {
+    if !machine.capacity.launches() || state.hosts.contains_key(machine.id.name()) {
         return Ok(connection);
     }
     let mut host = zirbana_machine::Machine::from(connection);

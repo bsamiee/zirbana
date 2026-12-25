@@ -22,7 +22,7 @@ use zirbana::reference::{Address, Id, Kind};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
-use zirbana_deployment::retirement::report::{self, Outcome, Retained};
+use zirbana_deployment::retirement::report::{Outcome, Settlement, Target};
 use zirbana_deployment::retirement::{self, Applied, Selection};
 use zirbana_deployment::state::{ClaimStore, Snapshot};
 use zirbana_provisioning::execution::Outputs;
@@ -147,7 +147,7 @@ impl Fleet {
                         ended: None,
                     };
                     state.records.insert(machine.into(), Record { standing: Some(created), latest: None });
-                    state.contents.hosts.insert(machine.name().clone(), format!("host key of {machine}"));
+                    state.hosts.insert(machine.name().clone(), format!("host key of {machine}"));
                     Ok::<_, Box<dyn Error>>(id)
                 };
                 record(&spare, uuid!("91c3e6da-08f5-4b72-8a1d-5b0e47f2c96a"))?;
@@ -182,16 +182,14 @@ impl Fleet {
 }
 
 #[track_caller]
-fn assert_report(outcomes: &[Outcome], completed: Option<&report::Target>, unavailable: &[&str]) {
-    let (blocked, settled): (BTreeSet<&str>, Vec<_>) = outcomes
-        .iter()
-        .filter(|outcome| !matches!(outcome, Outcome::Retained { machine, resource: Retained::Machine } if unavailable.contains(&machine.as_ref())))
-        .partition_map(|outcome| match outcome {
-            Outcome::Unavailable { location: report::Location::Machine(machine), .. } => Either::Left(machine.as_ref()),
-            Outcome::Removed(target) | Outcome::Absent(target) => Either::Right(Some(target)),
-            _ => Either::Right(None),
-        });
-    assert_eq!((settled, blocked), (completed.map(Some).into_iter().collect(), unavailable.iter().copied().collect()), "{outcomes:?}");
+fn assert_report(outcomes: &[Outcome], completed: Option<&Target>, unavailable: &[&str]) {
+    let (blocked, settled): (BTreeSet<String>, Vec<_>) = outcomes.iter().partition_map(|Outcome { target, settlement }| match settlement {
+        Settlement::Unavailable(_) => Either::Left(target.to_string()),
+        Settlement::Removed | Settlement::Absent => Either::Right(Some(target)),
+        Settlement::Kept(_) => Either::Right(None),
+    });
+    let expected = unavailable.iter().map(|machine| format!("machine:{machine}")).collect();
+    assert_eq!((settled, blocked), (completed.map(Some).into_iter().collect(), expected), "{outcomes:?}");
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -204,19 +202,19 @@ fn assert_report(outcomes: &[Outcome], completed: Option<&report::Target>, unava
 async fn only_confirmed_instance_absence_completes_the_original_delete(#[case] receipt: Option<Uuid>, #[case] unknown: Instance) -> Result<(), Box<dyn Error>> {
     let fleet = Fleet::start(receipt).await?;
     let worker = Id::<{ Kind::Machine }>::parse_name("worker")?;
-    let mut owned = fleet.state().await?.contents;
+    let mut owned = fleet.state().await?;
     let first = fleet.checkout("first")?;
     assert_report(&fleet.apply(&fleet.plan(&first).await?, &first).await?.outcomes, None, &["worker", "spare"]);
     assert_eq!(fleet.peer().polled, receipt, "the issued operation expired while the instance was unreadable");
     let pending = fleet.state().await?;
-    let (address, target) = (Address::from(&worker), report::Target::Resource((&worker).into()));
+    let (address, target) = (Address::from(&worker), Target::Resource((&worker).into()));
     let request = pending.record(&address).and_then(Record::open).ok_or("missing pending retirement")?;
 
     let second = fleet.checkout("second")?;
     fleet.peer().instance = unknown;
     let unresolved = fleet.plan(&second).await?;
     assert_report(&fleet.apply(&unresolved, &second).await?.outcomes, None, &["worker", "spare"]);
-    assert_report(unresolved.outcomes(), None, &["worker", "spare"]);
+    assert_report(&unresolved.outcomes, None, &["worker", "spare"]);
 
     fleet.peer().instance = Instance::Missing;
     let reviewed = fleet.plan(&second).await?;
@@ -231,8 +229,8 @@ async fn only_confirmed_instance_absence_completes_the_original_delete(#[case] r
     let settled = removal.latest.as_ref().map(|latest| (latest.id, latest.action, matches!(latest.outcome, Some(Ok(_)))));
     assert_eq!((removal.standing.is_none(), settled), (true, Some((request.id, Action::Remove, true))), "the original request gains its removal");
     owned.hosts.remove(worker.name());
-    assert_eq!(serde_json::to_value(&after.contents)?, serde_json::to_value(&owned)?, "only the worker loses its server and host key");
-    assert_report(fleet.plan(&second).await?.outcomes(), None, &["spare"]);
+    assert_eq!(after.hosts, owned.hosts, "only the worker loses its server and host key");
+    assert_report(&fleet.plan(&second).await?.outcomes, None, &["spare"]);
     assert_eq!(fleet.peer().changes, [(Method::DELETE, Uri::from_static(INSTANCE))], "one delete reaches the selected project");
     Ok(())
 }
