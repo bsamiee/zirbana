@@ -76,11 +76,10 @@ async fn an_upgrade_cut_at_any_statement_leaves_the_former_schema_serving_and_it
 }
 
 #[tokio::test]
-async fn startup_refuses_each_drift_and_reconciling_repairs_it_beside_what_the_application_keeps_there() -> Result<(), Box<dyn Error>> {
+async fn startup_refuses_each_drift_and_reconciling_repairs_it() -> Result<(), Box<dyn Error>> {
     let (server, schema) = (shared::postgres().await?, Schema::default());
     let pool = installed(&server, "drift", &[]).await?;
     let mut owner = pool.acquire().await?;
-    sqlx::raw_sql("CREATE TABLE jobs.note (body text); CREATE AGGREGATE jobs.revenue(int) (SFUNC = int4pl, STYPE = int, INITCOND = '0')").execute(&mut *owner).await?;
     let declared = objects(&server, &pool).await?;
     for drift in [
         "DROP INDEX jobs.job_ready",

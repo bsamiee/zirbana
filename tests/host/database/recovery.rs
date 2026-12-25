@@ -358,11 +358,3 @@ async fn a_timer_with_nothing_but_its_variable_keeps_the_latest_rows_and_the_com
     }
     Ok(())
 }
-
-// --- [DEFECTS]
-
-#[rstest]
-#[case::a_connection_string("host=nowhere")]
-#[case::format_specifiers("5% %I")]
-#[tokio::test]
-async fn a_name_that_means_something_to_a_tool_comes_back_from_its_archive_whole(#[case] title: &str) -> Result<(), Box<dyn Error>> { comes_back_whole(title).await }

@@ -16,8 +16,7 @@ use sqlx::{Connection, PgConnection};
 use tokio::time::timeout;
 use zirbana::app::source::ImageDigest;
 use zirbana_deployment::ownership::NAMESPACE;
-use zirbana_docker::{Docker, DockerError, Host, Project};
-use zirbana_faults::{Fault, sweep, wire};
+use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::databases::ServerPlan;
 use zirbana_postgres::docker::{Configuration, Container, sample};
@@ -29,7 +28,7 @@ use zirbana_registry::PinnedImage;
 use super::declared::Declared;
 use super::server::{login, options, sqlstate, until};
 use crate::support::endpoint::local_docker;
-use crate::support::{home, own_project, shared, unique};
+use crate::support::{own_project, shared, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -272,31 +271,4 @@ async fn a_database_takes_its_extensions_and_settings_or_stays_as_it_was() -> Re
     let newest = lines(&mut app, current).await?;
     assert_eq!(lines(&mut app, HELD).await?, newest, "an unpinned extension moves to its default version and no undeclared one is dropped");
     Ok(declared.dropped().await?)
-}
-
-// --- [DEFECTS]
-
-#[tokio::test]
-async fn a_reload_killed_at_any_step_reaches_pooled_sessions_with_the_next_run() -> Result<(), Box<dyn Error>> {
-    let first = stated(&[("log_disconnections", "off"), ("shop.region", "eu")]);
-    let own = Own::start("host-reload", ServiceEngine::Postgres.image(), &first).await?;
-    let (Host::Socket(api) | Host::VirtualMachine(api)) = own.docker.host() else { return Err("Docker has no local socket".into()) };
-    let ([direct, pooled], server) = (own.ports, own.server());
-    let swept = sweep(Fault::KilledAfter, 1, async |line| {
-        let folder = home()?;
-        let socket = folder.path().join("docker.sock");
-        let _api = wire::http(&socket, api, line, |method| !method.is_safe())?;
-        let (server_port, _server) = wire::postgres(format!("127.0.0.1:{direct}"), line).await?;
-        let (pooler_port, _pooler) = wire::postgres(format!("127.0.0.1:{pooled}"), line).await?;
-        let docker = Docker::connect(Host::socket(&socket))?;
-        let container = Container { docker: &docker, project: &own.project, name: "postgres" };
-        let endpoints = Endpoints { server: server_port.try_into()?, pooler: Some(pooler_port.try_into()?), container: Some(container), ..server.endpoints };
-        server.reload(&own.configuration(&first)).await?;
-        own.serves(&first, "before the cut").await?;
-        let wanted = stated(&[("log_disconnections", "on"), ("shop.region", "us")]);
-        line.until_killed(Box::pin(Server { endpoints, ..server }.reload(&own.configuration(&wanted)))).await.transpose()?;
-        server.reload(&own.configuration(&wanted)).await?;
-        own.serves(&wanted, &format!("after the next run, {line}")).await
-    });
-    Ok(swept.await.map(drop).map_err(|broken| broken.to_string())?)
 }

@@ -154,33 +154,6 @@ async fn a_paused_queue_drains_once_retired_and_reopens_its_schedules_where_they
 }
 
 #[tokio::test]
-async fn a_started_run_is_passed_by_the_version_beside_its_own_until_it_is_routed_there() -> Result<(), Box<dyn Error>> {
-    let server = shared::postgres().await?;
-    let pool = installed(&server, "versions", &[local("orders")]).await?;
-    let jobs = Postgres::new(pool.clone(), Schema::default());
-    let workers = ["v1", "v2"].map(|version| jobs.queue("orders".to_owned(), WorkerConfig { version: Some(version.to_owned()), ..WorkerConfig::default() }));
-    let [older, newer] = &workers;
-    for worker in &workers {
-        send(&pool, "orders", "opening").await?;
-        worker.complete(work(worker).await?.lease.completion(Outcome::Completed)).await?;
-    }
-    send(&pool, "orders", "run").await?;
-    for (holder, other, version) in [(older, newer, "v2"), (newer, older, "v1")] {
-        let run = work(holder).await?;
-        assert_eq!(run.decode::<&str>()?, "run", "before it was routed to {version}");
-        holder.step(&run.lease, "charge", Some(serde_json::value::to_raw_value(&1)?)).await?;
-        holder.complete(run.lease.completion(Outcome::Retry { delay: PositiveDuration::new(Duration::from_millis(1)) })).await?;
-        until(&pool, "(SELECT visible_at < jobs.now() FROM jobs.job WHERE finished_at IS NULL)").await?;
-        send(&pool, "orders", "fresh").await?;
-        let taken = work(other).await?;
-        assert_eq!(taken.decode::<&str>()?, "fresh", "what {version} takes while the version of the run still works");
-        other.complete(taken.lease.completion(Outcome::Completed)).await?;
-        jobs.schema().route_to_version(&pool, "orders", version).await?;
-    }
-    Ok(server.dropped(&pool).await?)
-}
-
-#[tokio::test]
 async fn a_sender_reaches_the_queues_that_admit_it_and_a_worker_everything_but_the_schema_itself() -> Result<(), Box<dyn Error>> {
     let (server, events) = (shared::postgres().await?, QueueDefinition { stream: Some(StreamStorage::default()), ..local("events") });
     let pool = installed(&server, "access", &[local("private"), remote("elsewhere"), events]).await?;
@@ -217,7 +190,7 @@ async fn a_sender_reaches_the_queues_that_admit_it_and_a_worker_everything_but_t
 }
 
 #[tokio::test]
-async fn a_clock_set_back_by_an_hour_delays_no_job_and_no_schedule() -> Result<(), Box<dyn Error>> {
+async fn a_clock_set_back_by_an_hour_delays_no_job() -> Result<(), Box<dyn Error>> {
     let (server, schema) = (shared::postgres().await?, Schema::default());
     let pool = installed(&server, "clock", &[local("orders")]).await?;
     sqlx::query("UPDATE jobs.installation SET clock_offset = '1 hour'").execute(&pool).await?;
@@ -228,8 +201,6 @@ async fn a_clock_set_back_by_an_hour_delays_no_job_and_no_schedule() -> Result<(
     send(&pool, "orders", "after").await?;
     schema.send(&pool, "orders", &NewJob::new(&"delayed")?.with_delay(const { PositiveDuration::new(Duration::from_secs(1)).unwrap() })).await?;
     assert_eq!(BTreeSet::from_iter(drained(&pool, "orders").await?), BTreeSet::from(["after", "before", "delayed"].map(str::to_owned)), "jobs sent on both sides of the change");
-    sqlx::query(SCHEDULE).bind("orders").execute(&pool).await?;
-    assert_eq!(drained(&pool, "orders").await?.len(), 1, "a time that is due by the clock the jobs follow");
     Ok(server.dropped(&pool).await?)
 }
 

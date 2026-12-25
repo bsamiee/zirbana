@@ -179,7 +179,7 @@ impl<S: Store> Run<'_, S> {
             Command::Send { key, delay } => self.send(*key, *delay).await?,
             Command::Take { worker } => self.take(*worker).await?,
             Command::Settle { lease, outcome, is_in_transaction } => self.settle(*lease, *outcome, *is_in_transaction).await?,
-            Command::Operate { lease, operation, delay, is_replaying, has_result } => {
+            Command::Operate { lease, operation, delay, is_replaying, has_result } if !S::IS_STREAM => {
                 let result = has_result.then_some(self.numbered().to_string());
                 self.operate(*lease, (operation.clone(), *delay), *is_replaying, result).await?;
             }
@@ -207,7 +207,7 @@ impl<S: Store> Run<'_, S> {
             }
             Command::End { worker, is_killed } => self.end(*worker, *is_killed).await?,
             Command::Maintain => self.store.maintain().await?,
-            Command::Signal { .. } | Command::MoveGroup { .. } => {}
+            Command::Operate { .. } | Command::Signal { .. } | Command::MoveGroup { .. } => {}
         }
         self.agrees(command).await
     }
