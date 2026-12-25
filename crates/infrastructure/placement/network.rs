@@ -7,6 +7,7 @@ use ipnet::IpNet;
 use itertools::Itertools;
 use serde::Serialize;
 use zirbana::environment::Environment;
+use zirbana::errors::grouped;
 use zirbana::machine::Machine;
 use zirbana::names::Name;
 use zirbana::network::{Provider, Subnet, Vpc};
