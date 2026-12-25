@@ -4,6 +4,7 @@ use std::io::Read;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
+use futures::FutureExt;
 use rstest::rstest;
 use rustix::fs::{OFlags, fcntl_getfl};
 use tokio::io::AsyncWriteExt;
@@ -40,5 +41,14 @@ async fn a_descriptor_blocks_its_other_holders_again_once_the_last_stream_over_i
     let mut written = [0; 10];
     File::from(near).read_exact(&mut written)?;
     assert_eq!((meanwhile, is_blocking()?, &written), (!changes, true, b"first last"));
+    Ok(())
+}
+
+#[test]
+fn what_was_written_to_a_file_stands_there_when_the_process_ends_unflushed() -> Result<(), Box<dyn Error>> {
+    let file = tempfile::NamedTempFile::new()?;
+    let mut stream = Writer::from_fd(file.as_file().as_fd())?;
+    let written = stream.write(b"last frame").now_or_never().ok_or("a write to a file waits for nobody")??;
+    assert_eq!((written, fs_err::read(file.path())?.as_slice()), (10, b"last frame".as_slice()));
     Ok(())
 }

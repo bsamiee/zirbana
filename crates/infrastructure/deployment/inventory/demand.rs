@@ -125,7 +125,7 @@ impl Machine {
                     cpus: known().find_map(|held| held.vcpus),
                     memory_bytes: known().find_map(|held| held.memory_bytes),
                     gpus: self.provision.and_then(|_| known().find_map(|held| held.gpus)),
-                    disk_bytes: disk.flatten(),
+                    disk_bytes: disk.flatten().or_else(|| self.host.as_ref()?.limits().disk_bytes),
                     ..Limits::default()
                 }
             },
@@ -178,7 +178,9 @@ impl Inventory {
         let addresses = private.filter(|(_, held)| !held.is_empty()).chain(observed.addresses).collect();
         let is_starting = |machine: &Machine| machine.host.is_none() && matches!(machine.provision, Some(Provision::Allocate | Provision::Initialize));
         let pending_network = self.machines.iter().filter(|(_, machine)| is_starting(machine)).map(|(name, _)| name.clone()).collect();
-        let mut evidence = Evidence { machines, addresses, pending_network, quotas, allocating, compute: compute(reached), ..observed };
+        let unseen = self.machines.iter().filter(|(_, machine)| machine.host.is_none()).map(|(name, _)| name.clone());
+        let pending_disk = unseen.chain(observed.pending_disk).collect();
+        let mut evidence = Evidence { machines, addresses, pending_disk, pending_network, quotas, allocating, compute: compute(reached), ..observed };
         state.iter().for_each(|state| recorded(&mut evidence, state));
         let schedule = requested.schedule(operator.document, named, planner.selecting(), evidence);
         let solving = tokio::task::spawn_blocking(move || {

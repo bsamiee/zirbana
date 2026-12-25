@@ -22,6 +22,7 @@ test = false
 
 [dependencies]
 fs-err.workspace = true
+jiff = { workspace = true, features = ["std"] }
 tempfile.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 zirbana-backup.workspace = true
@@ -32,14 +33,13 @@ async-trait.workspace = true
 aws-sdk-s3.workspace = true
 aws-smithy-http-client.workspace = true
 futures = { workspace = true, features = ["alloc"] }
-jiff = { workspace = true, features = ["std"] }
 object_store.workspace = true
 proptest.workspace = true
 rstest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 zirbana-accounts.workspace = true
 zirbana-docker-tests.workspace = true
-zirbana-object-storage.workspace = true
+zirbana-object-storage = { workspace = true, features = ["transfers"] }
 
 [lints]
 workspace = true

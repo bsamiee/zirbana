@@ -94,7 +94,7 @@ impl Source {
 #[schemars(description = "Source project built with its language toolchain and package manager.")]
 #[strum(serialize_all = "lowercase")]
 pub enum Base {
-    #[schemars(description = "A package folder of a pnpm workspace. A process without an `entry` runs `npm start`.", transform = builder(&["path"]))]
+    #[schemars(description = "A package folder of a Node project locked by pnpm, npm, Yarn or Bun. A process without an `entry` runs `npm start`.", transform = builder(&["path"]))]
     Node(Package),
     #[schemars(description = "A project folder of a uv workspace. Each process states its `entry`.", transform = builder(&["path"]))]
     Python(Package),

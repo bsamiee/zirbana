@@ -8,7 +8,7 @@ use rustix::termios::Winsize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::errors::{Operation, TerminalError};
-use crate::raw_mode::Terminal;
+use crate::raw_mode::{RawGuard, Terminal, unrestored};
 use crate::standard_streams::{Reader, Writer};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -58,12 +58,13 @@ impl<Stdin: AsyncRead, Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> C
                 resize(raw.resized().await.map_err(&failed)?).await?;
             }
         };
-        tokio::select! {
+        let ended = tokio::select! {
             biased;
             result = receive(&mut output) => result,
             result = sending => result,
             result = resizing => result,
-        }
+        };
+        ended.inspect(|_| raw.map_or(Ok(()), RawGuard::restore).unwrap_or_else(unrestored))
     }
 }
 
@@ -87,30 +88,31 @@ impl<Stdout, Stderr> OutputStreams<Stdout, Stderr> {
 impl<Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> OutputStreams<Stdout, Stderr> {
     pub fn close_stdout(&mut self) { self.stdout = None; }
 
-    pub async fn stdout(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { deliver(&mut self.stdout, bytes).await.map_err(|source| Operation::WriteOutput.failure(source)) }
+    pub async fn stdout(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { deliver(&mut self.stdout, Operation::WriteOutput, bytes).await }
 
-    pub async fn stderr(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { deliver(&mut self.stderr, bytes).await.map_err(|source| Operation::WriteError.failure(source)) }
+    pub async fn stderr(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { deliver(&mut self.stderr, Operation::WriteError, bytes).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn send_input(source: impl AsyncRead, destination: impl AsyncWrite) -> Result<(), TerminalError> {
-    let (mut source, mut destination) = (pin!(source), pin!(destination));
+async fn send_input(input: impl AsyncRead, destination: impl AsyncWrite) -> Result<(), TerminalError> {
+    let (mut input, mut destination) = (pin!(input), pin!(destination));
     let mut buffer = Vec::with_capacity(page_size());
     loop {
-        match source.read_buf(&mut buffer).await {
-            Ok(0) => return destination.shutdown().await.map_err(|error| Operation::SendInput.failure(error)),
-            Ok(_) => write(&mut destination, &buffer).await.map_err(|error| Operation::SendInput.failure(error))?,
-            Err(error) if error.kind() == ErrorKind::Interrupted => (),
-            Err(error) => return Err(Operation::ReadInput.failure(error)),
+        match input.read_buf(&mut buffer).await {
+            Ok(0) => return destination.shutdown().await.map_err(|source| Operation::SendInput.failure(source)),
+            Ok(_) => write(&mut destination, &buffer).await.map_err(|source| Operation::SendInput.failure(source))?,
+            Err(source) if source.kind() == ErrorKind::Interrupted => (),
+            Err(source) => return Err(Operation::ReadInput.failure(source)),
         }
         buffer.clear();
     }
 }
 
-async fn deliver(destination: &mut Option<impl AsyncWrite + Unpin>, bytes: &[u8]) -> io::Result<()> {
+async fn deliver(destination: &mut Option<impl AsyncWrite + Unpin>, writing: Operation, bytes: &[u8]) -> Result<(), TerminalError> {
     let Some(writer) = destination else { return Ok(()) };
-    write(writer, bytes).await.inspect_err(|_| *destination = None).or_else(|error| (error.kind() == ErrorKind::BrokenPipe).ok_or(error))
+    let written = write(writer, bytes).await.inspect_err(|_| *destination = None);
+    written.or_else(|source| (source.kind() == ErrorKind::BrokenPipe).ok_or_else(|| writing.failure(source)))
 }
 
 pub(crate) async fn write(output: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {

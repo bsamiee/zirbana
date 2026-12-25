@@ -179,6 +179,10 @@ impl<const KIND: Kind> TryFrom<Name> for Id<KIND> {
     }
 }
 
+impl<const KIND: Kind> From<Id<KIND>> for Name {
+    fn from(id: Id<KIND>) -> Self { id.name }
+}
+
 impl<const KIND: Kind> FromStr for Id<KIND> {
     type Err = InvalidValue;
 

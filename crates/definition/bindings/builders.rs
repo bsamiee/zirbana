@@ -116,7 +116,7 @@ impl<'description> Builder<'description> {
         self.parameters.iter().find_map(|parameter| if let ParameterKind::Name { kind, .. } = parameter.kind { Some((parameter.key, kind)) } else { None })
     }
 
-    fn shared(&self) -> Option<(&'description str, &'description str)> {
+    pub(crate) fn shared(&self) -> Option<(&'description str, &'description str)> {
         self.parameters.iter().find_map(|parameter| if let Some(Annotation::Named(kind)) = parameter.node.role { Some((parameter.key, kind)) } else { None })
     }
 }
@@ -141,7 +141,7 @@ pub(crate) struct Child<'description> {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
-enum Conversion<'description> {
+pub(crate) enum Conversion<'description> {
     Children(Child<'description>),
     Linked { tag: &'description str, shape: &'description str, child: Child<'description> },
     Sole(Child<'description>),
@@ -203,6 +203,17 @@ impl<'description> Bindings<'description> {
     }
 
     pub(crate) fn modules(&self) -> BTreeSet<Option<&'description str>> { self.shapes.keys().map(|name| homed(name).0).chain(self.builders.iter().map(|built| built.module)).collect() }
+
+    pub(crate) fn builders(&self) -> impl Iterator<Item = &Builder<'description>> { self.builders.iter() }
+
+    pub(crate) fn maker(&self, node: &SchemaNode<'_>) -> Option<&Builder<'description>> {
+        let (home, name) = match (&node.shape, &node.name) {
+            (SchemaType::Named(shape), _) => Some((*shape, *shape)),
+            (SchemaType::Record(_), Some((home, name))) => Some((*home, name.as_str())),
+            _ => None,
+        }?;
+        self.builders.iter().find(|built| built.shape == home && built.member.as_ref().map_or(built.shape == name, |member| variant(built.shape, member) == name))
+    }
 
     pub(crate) fn shape(&self, name: &str) -> Option<&SchemaNode<'description>> { self.shapes.get(name) }
 
@@ -276,7 +287,7 @@ impl<'description> Bindings<'description> {
         }
     }
 
-    fn conversion(&self, node: &SchemaNode<'description>) -> Option<Conversion<'description>> {
+    pub(crate) fn conversion(&self, node: &SchemaNode<'description>) -> Option<Conversion<'description>> {
         let referred = |target: &SchemaNode<'description>| match &target.role {
             Some(Annotation::Reference(kinds)) if !matches!(target.shape, SchemaType::List { .. }) => kinds.iter().find_map(|kind| self.child(kind)),
             _ => None,

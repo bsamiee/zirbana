@@ -311,9 +311,9 @@ where Ready<P>: fmt::Display
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { start, restart, attempts, ready, stop: Stop { signal, within } } = self;
-        let limit = if let Attempts::Count(count) = attempts { Some(format!("{count} times")) } else { None };
+        let limit = if let Attempts::Count(count) = attempts { Some(format!("{count} starts")) } else { None };
         let ready = ready.as_ref().map_or(Either::Left("ready when started"), Either::Right);
-        write!(f, "start {start}, restart {restart}{}, {ready}{}, stop within {within}", led(" at most ", limit), led(", stop with ", *signal))
+        write!(f, "start {start}, restart {restart}{}, {ready}{}, stop within {within}", led(" with at most ", limit), led(", stop with ", *signal))
     }
 }
 

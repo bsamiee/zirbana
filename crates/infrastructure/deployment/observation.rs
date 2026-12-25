@@ -3,9 +3,7 @@ use std::env;
 use std::path::PathBuf;
 
 use jiff::Timestamp;
-use opentelemetry_semantic_conventions::attribute::{DEPLOYMENT_ENVIRONMENT_NAME, DEPLOYMENT_ID, SERVICE_INSTANCE_ID, SERVICE_NAMESPACE, SERVICE_VERSION};
-use percent_encoding::{CONTROLS, utf8_percent_encode};
-use uuid::Uuid;
+use opentelemetry::KeyValue;
 use zirbana::app::source::{Base, Source};
 use zirbana::names::Name;
 use zirbana::network::Endpoint;
@@ -13,8 +11,9 @@ use zirbana::project::Document;
 use zirbana::quantities::Size;
 use zirbana::telemetry::{OtlpProtocol, Telemetry};
 use zirbana_telemetry::export::{DeliveryError, Destination, Destinations};
+use zirbana_telemetry::signals::resource_attributes;
 use zirbana_telemetry::storage::{Export, ExportFailure};
-use zirbana_telemetry::{OtlpExporter, Protocol, Signal, TelemetryStore};
+use zirbana_telemetry::{OtlpExporter, Protocol, ServiceIdentity, Signal, TelemetryStore};
 
 use crate::DeploymentError;
 use crate::host::paths::{Directory, EngineHome, Location};
@@ -32,19 +31,7 @@ pub mod release;
 pub const HISTORY: &str = "ZIRBANA_OBSERVATIONS";
 pub(crate) const APPLICATION: &str = "zirbana.application";
 pub(crate) const EXPORT_PREFIX: &str = "OTEL_EXPORTER_OTLP_";
-pub const RESOURCE_ATTRIBUTES: &str = "OTEL_RESOURCE_ATTRIBUTES";
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug)]
-pub struct Instrumentation<'service> {
-    pub namespace: &'service str,
-    pub environment: &'service str,
-    pub service: &'service str,
-    pub instance: &'service str,
-    pub process: Option<&'service str>,
-    pub settings: Option<&'service Telemetry>,
-}
+pub(crate) const RESOURCE_ATTRIBUTES: &str = "OTEL_RESOURCE_ATTRIBUTES";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -124,32 +111,14 @@ fn destinations(settings: Option<&Telemetry>) -> Destinations {
     }
 }
 
-// --- [INSTRUMENTATION]
-
-impl Instrumentation<'_> {
-    #[must_use]
-    pub fn variables(&self, source: &Source) -> Vec<(&'static str, String)> {
-        let escaped = const { &CONTROLS.add(b' ').add(b'"').add(b',').add(b';').add(b'=').add(b'%').add(b'\\') };
-        let attributes = [(SERVICE_NAMESPACE, self.namespace), (DEPLOYMENT_ENVIRONMENT_NAME, self.environment), (SERVICE_INSTANCE_ID, self.instance)]
-            .into_iter()
-            .chain(self.process.map(|process| (APPLICATION, process)))
-            .map(|(key, value)| format!("{key}={}", utf8_percent_encode(value, escaped)))
-            .collect::<Vec<_>>()
-            .join(",");
-        let runtime = match source {
-            Source::Base(Base::Node(_)) => Some(("OTEL_NODE_RESOURCE_DETECTORS", "env,host,os,process".to_owned())),
-            Source::Base(Base::Python(_)) => Some(("OTEL_PYTHON_LOG_CORRELATION", "true".to_owned())),
-            Source::Base(Base::Rust(_) | Base::Dotnet(_)) | Source::Files(_) | Source::Image(_) => None,
-        };
-        [("OTEL_SERVICE_NAME", self.service.to_owned()), (RESOURCE_ATTRIBUTES, attributes)].into_iter().chain(runtime).chain(destinations(self.settings).variables()).collect()
-    }
-}
-
 #[must_use]
-pub fn release_attributes(attributes: &str, revision: Uuid) -> String {
-    let release = format!("{SERVICE_VERSION}={revision},{DEPLOYMENT_ID}={revision}");
-    match attributes {
-        "" => release,
-        attributes => format!("{attributes},{release}"),
-    }
+pub fn instrumentation(service: &ServiceIdentity, process: Option<&str>, settings: Option<&Telemetry>, source: &Source) -> Vec<(&'static str, String)> {
+    let runtime = match source {
+        Source::Base(Base::Node(_)) => Some(("OTEL_NODE_RESOURCE_DETECTORS", "host,os,process,env".to_owned())),
+        Source::Base(Base::Python(_)) => Some(("OTEL_PYTHON_LOG_CORRELATION", "true".to_owned())),
+        Source::Base(Base::Rust(_) | Base::Dotnet(_)) | Source::Files(_) | Source::Image(_) => None,
+    };
+    let name = service.name.clone().map(|name| ("OTEL_SERVICE_NAME", name));
+    let attributes = resource_attributes(service.attributes().chain(process.map(|process| KeyValue::new(APPLICATION, process.to_owned()))));
+    name.into_iter().chain([(RESOURCE_ATTRIBUTES, attributes)]).chain(runtime).chain(destinations(settings).variables()).collect()
 }

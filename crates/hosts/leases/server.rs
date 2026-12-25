@@ -1,5 +1,8 @@
 use core::error::Error;
+use core::future::ready;
 use core::num::NonZero;
+use core::pin::pin;
+use core::task::Poll;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::error::Report;
@@ -7,14 +10,14 @@ use std::io::{self, ErrorKind, Write};
 use std::sync::nonpoison::Mutex;
 
 use futures::future::OptionFuture;
-use futures::stream::FuturesUnordered;
-use futures::{FutureExt, Stream, StreamExt};
+use futures::{Stream, StreamExt, TryStreamExt, stream};
 use jsonrpsee_types::Id;
-use serde::{Deserialize, Serialize};
+use serde::de::IgnoredAny;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Notify;
-use tokio::time::{sleep, sleep_until, timeout};
+use tokio::time::{sleep_until, timeout};
 use tokio_util::codec::FramedRead;
+use tokio_util::sync::CancellationToken;
 
 mod connections;
 mod exclusive;
@@ -26,12 +29,6 @@ use crate::protocol::{self, Frame};
 use crate::{LeaseError, LeaseKey, LeaseState};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-enum Startup {
-    Listening,
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Policy {
@@ -67,14 +64,13 @@ pub struct Outcome<C> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn report_ready(mut output: impl Write, started: Result<(), &dyn Error>) -> Result<(), LeaseError> {
-    let answer = started.map_err(|error| protocol::internal(Report::new(error))).and_then(|()| protocol::success(&Id::Null, &Startup::Listening, protocol::FRAME_LIMIT));
+    let answer = started.map_err(|error| protocol::internal(Report::new(error))).and_then(|()| protocol::success(&Id::Null, &"listening", protocol::FRAME_LIMIT));
     writeln!(output, "{}", protocol::response(&Id::Null, answer, protocol::FRAME_LIMIT)?)?;
     Ok(output.flush()?)
 }
 
 pub async fn wait_ready(input: impl AsyncRead + Unpin) -> Result<(), LeaseError> {
-    let Startup::Listening = protocol::answer_to(&Id::Null, &mut FramedRead::new(input, Frame::new(protocol::FRAME_LIMIT))).await?;
-    Ok(())
+    protocol::answer_to::<IgnoredAny>(&Id::Null, &mut FramedRead::new(input, Frame::new(protocol::FRAME_LIMIT))).await.map(drop)
 }
 
 pub async fn serve<S: AsyncRead + AsyncWrite, C: Error>(
@@ -84,40 +80,60 @@ pub async fn serve<S: AsyncRead + AsyncWrite, C: Error>(
     idle: impl AsyncFn() -> Result<(), LeaseError>,
     shutdown: impl Future<Output = ()>,
 ) -> Outcome<C> {
-    let (leases, changed) = (Mutex::new(SharedLeases::new(policy)), Notify::new());
-    let mut failed_cleanups = BTreeMap::new();
+    let (leases, changed, freed) = (&Mutex::new(SharedLeases::new(policy)), &Notify::new(), &Notify::new());
+    let draining = CancellationToken::new();
     let clean = async |key: LeaseKey| {
         let limit = policy.cleanup_timeout.unwrap_or(Duration::MAX);
-        let (reason, error) = match timeout(limit, clean(&key)).await {
-            Ok(Ok(())) => (None, None),
-            Ok(Err(error)) => (Some(Report::new(&error).to_string()), Some(error)),
-            Err(_) => (Some(format!("cleanup timed out after {limit:?}")), None),
+        let cleaned = timeout(limit, clean(&key)).await;
+        let failure = match &cleaned {
+            Ok(Ok(())) => None,
+            Ok(Err(error)) => Some(Report::new(error).to_string()),
+            Err(_) => Some(LeaseError::Timeout { operation: "the cleanup", limit }.to_string()),
         };
-        reason.iter().for_each(|reason| tracing::warn!(%key, %reason, "lease cleanup failed"));
-        leases.lock().cleaned(&key, reason);
-        error.map(|error| (key, error))
+        failure.iter().for_each(|reason| tracing::warn!(%key, %reason, "lease cleanup failed"));
+        leases.lock().cleaned(&key, failure);
+        freed.notify_waiters();
+        cleaned.ok().and_then(Result::err).map(|error| (key, error))
     };
-    let mut cleanups = FuturesUnordered::new();
-    let start = |running: &mut FuturesUnordered<_>| running.extend(leases.lock().schedule(policy.cleanup_concurrency.get() - running.len()).into_iter().map(&clean));
-    let mut stop = {
-        let mut connections = FuturesUnordered::new();
-        let mut accepting = true;
-        let incoming = incoming.filter_map(async |accepted| match accepted {
-            Err(error) if is_transient(&error) => {
-                tracing::warn!(%error, "could not accept a lease connection");
-                sleep(Duration::from_millis(250)).await;
-                None
-            }
-            accepted => Some(accepted),
-        });
-        let incoming = incoming.enumerate();
-        tokio::pin!(incoming, shutdown);
+    let queued = stream::poll_fn(|_| {
+        let next = leases.lock().schedule(1).pop();
+        match next {
+            None if !draining.is_cancelled() => Poll::Pending,
+            next => Poll::Ready(next),
+        }
+    });
+    let mut cleanups = pin!(queued.map(&clean).buffer_unordered(policy.cleanup_concurrency.get()));
+    let mut failed_cleanups = BTreeMap::new();
+    let stop = {
+        let connections = incoming
+            .filter_map(async |accepted| match accepted {
+                Err(error) if let Some(pause) = retry_after(&error, policy.retry_delay) => {
+                    tracing::warn!(%error, "could not accept a lease connection");
+                    timeout(pause, freed.notified()).await.unwrap_or_default();
+                    None
+                }
+                accepted => Some(accepted),
+            })
+            .enumerate()
+            .map(|(connection, accepted)| {
+                accepted.map_err(LeaseError::from).map(|stream| {
+                    leases.lock().connect();
+                    changed.notify_one();
+                    async move {
+                        let served = connections::serve(connection, stream, leases, changed, policy).await;
+                        served.unwrap_or_else(|error| tracing::warn!(connection, error = %Report::new(error), "lease connection failed"));
+                        leases.lock().disconnect(connection);
+                        freed.notify_waiters();
+                        Ok::<_, LeaseError>(())
+                    }
+                })
+            })
+            .try_buffer_unordered(policy.max_connections.map_or(usize::MAX, NonZero::get))
+            .fuse();
+        let mut connections = pin!(connections);
+        let mut shutdown = pin!(shutdown);
         loop {
             let Due { wake, idle: idle_at, drained } = leases.lock().expire();
-            start(&mut cleanups);
-            if !accepting && drained {
-                break Ok(Stop::Closed);
-            }
             let stopping = async |at| {
                 sleep_until(at).await;
                 idle().await
@@ -125,47 +141,43 @@ pub async fn serve<S: AsyncRead + AsyncWrite, C: Error>(
             tokio::select! {
                 biased;
                 () = &mut shutdown => break Ok(Stop::Shutdown),
-                Some((connection, result)) = connections.next() => {
-                    if let Err(error) = result {
-                        tracing::warn!(connection, error = %Report::new(&error), "lease connection failed");
-                    }
-                    leases.lock().disconnect(connection);
-                }
-                () = changed.notified() => (),
-                Some(failed) = cleanups.next() => failed_cleanups.extend(failed),
-                accepted = incoming.next(), if accepting && policy.max_connections.is_none_or(|limit| connections.len() < limit.get()) => match accepted {
-                    Some((connection, Ok(stream))) => {
-                        leases.lock().connect();
-                        connections.push(connections::serve(connection, stream, &leases, &changed, policy).map(move |ended| (connection, ended)));
-                    }
-                    Some((_, Err(error))) => break Err(error.into()),
-                    None => accepting = false,
+                () = ready(()), if drained && connections.is_done() => break Ok(Stop::Closed),
+                failed = cleanups.next() => failed_cleanups.extend(failed.flatten()),
+                ended = connections.try_next(), if !connections.is_done() => match ended {
+                    Ok(_) => (),
+                    Err(error) => break Err(error),
                 },
+                () = changed.notified() => (),
                 Some(()) = OptionFuture::from(wake.map(sleep_until)) => (),
                 Some(ended) = OptionFuture::from(idle_at.map(stopping)) => break ended.map(|()| Stop::Idle),
             }
         }
     };
     leases.lock().drain();
+    draining.cancel();
     let limit = policy.shutdown_drain.unwrap_or(Duration::MAX);
-    let drain = async {
-        start(&mut cleanups);
-        while let Some(failed) = cleanups.next().await {
-            failed_cleanups.extend(failed);
-            start(&mut cleanups);
-        }
-    };
-    if timeout(limit, drain).await.is_err() {
-        stop = stop.and(Err(LeaseError::Timeout { operation: "cleanup before shutdown", limit }));
-    }
+    let remaining_cleanups = cleanups.for_each(|failed| {
+        failed_cleanups.extend(failed);
+        ready(())
+    });
+    let drained = timeout(limit, remaining_cleanups).await.map_err(|_| LeaseError::Timeout { operation: "cleanup before shutdown", limit });
     let remaining = leases.lock().snapshot();
-    Outcome { stop, failed_cleanups, remaining }
+    Outcome { stop: stop.and_then(|stop| drained.map(|()| stop)), failed_cleanups, remaining }
 }
 
-fn is_transient(error: &io::Error) -> bool {
-    matches!(error.kind(), ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::OutOfMemory | ErrorKind::TooManyOpenFiles)
-        || cfg_select! {
-            unix => rustix::io::Errno::from_io_error(error) == Some(rustix::io::Errno::NOBUFS),
-            _ => false,
-        }
+fn retry_after(error: &io::Error, exhausted: Duration) -> Option<Duration> {
+    match error.kind() {
+        ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionReset
+        | ErrorKind::HostUnreachable
+        | ErrorKind::NetworkDown
+        | ErrorKind::NetworkUnreachable
+        | ErrorKind::Interrupted
+        | ErrorKind::WouldBlock => Some(Duration::ZERO),
+        ErrorKind::OutOfMemory | ErrorKind::TooManyOpenFiles => Some(exhausted),
+        _ => cfg_select! {
+            unix => (rustix::io::Errno::from_io_error(error) == Some(rustix::io::Errno::NOBUFS)).then_some(exhausted),
+            _ => None,
+        },
+    }
 }
