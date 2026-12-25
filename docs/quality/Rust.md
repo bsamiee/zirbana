@@ -24,7 +24,7 @@ cargo check --workspace --config 'resolver.feature-unification="package"'
 - Use the smallest scope that includes the readers of an item. Keep fields private when a write must preserve a relationship between them
 - Use distinct types for incompatible identities. `Id<const KIND: Kind>` separates app and machine IDs, and shares parsing and representation
 - Use `#[non_exhaustive]` for a public enum that can grow, such as `Provider`
-- Keep an unknown wire value when a provider can add cases, as `Engine::Other(String)` of `managed-databases` does
+- Keep an unknown wire value when a provider can add cases, as `Software::Other(String)` of `managed-databases` does
 - Use `default_field_values` for defaults in Rust initializers, and keep them equal to the defaults in the document schema
 - Use `type_changing_struct_update` when a change of one field changes the type, as in `Observation::map`
 

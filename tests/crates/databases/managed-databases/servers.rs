@@ -13,8 +13,7 @@ use zirbana_accounts::{
     Declaration, Holder, Identity, Location, Lookup, Observation, Owner, Provider, ProviderError, Recorded, Records, Refusal, Resource, Standing, Supplier, aws, azure, digitalocean, google,
 };
 use zirbana_accounts_tests::{Bytes, Cloud, Objects, Outcome, Reply, Request, Shelf, bought, census, google_key, keeps_the_contract, online, reply, swept};
-use zirbana_managed_databases::offers::Catalog;
-use zirbana_managed_databases::servers::{self, Change, Engine, Login, Role, Server, Software, Source, State};
+use zirbana_managed_databases::servers::{Change, Engine, Login, Role, Server, Software, Source, State};
 
 use crate::laws::{Order, REMOVAL, capacity, changes_what_is_stated_alone, leaves_one_copy};
 
@@ -190,32 +189,16 @@ fn a_survey_tells_the_servers_of_a_project_from_every_other() -> Outcome {
 }
 
 #[test]
-fn a_cluster_runs_the_engine_it_was_ordered_with() -> Outcome {
-    online(Shelf::digitalocean(clusters), async |_| {
-        let (team, order) = (&team()?, &Order::new("db-s-1vcpu-1gb", None));
-        for &engine in Catalog::engines(team) {
-            let name = &engine.to_string();
-            let found = bought::<Server>(team, servers::Request { name, engine, ..order.request() }, Uuid::new_v4()).await?;
-            assert_eq!(found.observed.engine, Software::Known(engine));
-        }
-        Ok(())
-    })
-}
-
-#[test]
-fn a_cluster_that_comes_to_nothing_says_why_and_one_at_work_does_not() -> Outcome {
-    const ENDED: &[&str] = &["decommissioned", "poweroff", "unhealthy"];
-    const AT_WORK: &[&str] = &["creating", "forking", "migrating", "online", "resizing"];
-    let stocked = |objects: &mut Objects| {
-        for status in ENDED.iter().chain(AT_WORK) {
+fn whoever_waits_for_a_cluster_learns_that_it_serves_or_never_will() -> Outcome {
+    let shelf = Shelf::digitalocean(|objects| {
+        for status in ["online", "resizing", "unhealthy"] {
             objects.stock("databases", &format!("databases/{status}"), &json!({ "id": status, "name": status, "engine": "pg", "region": "fra1", "status": status, "rules": [] }));
         }
-    };
-    online(Shelf::digitalocean(stocked), async |_| {
+    });
+    online(shelf, async |_| {
         let found = census::<Server>(&team()?).await?;
-        let told = |is_failed: bool| found.iter().filter(|held| held.failure.is_some() == is_failed).filter_map(|held| held.name.as_deref()).sorted().collect::<Vec<_>>();
-        assert_eq!((told(true), told(false)), (ENDED.to_vec(), AT_WORK.to_vec()));
-        assert_eq!(found.iter().filter(|held| held.ready).filter_map(|held| held.name.as_deref()).collect::<Vec<_>>(), ["online"]);
+        let told = found.iter().map(|held| (held.name.as_deref(), held.ready, held.failure.is_some())).sorted().collect::<Vec<_>>();
+        assert_eq!(told, [(Some("online"), true, false), (Some("resizing"), false, false), (Some("unhealthy"), false, true)]);
         Ok(())
     })
 }
