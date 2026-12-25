@@ -1,9 +1,7 @@
 use core::cell::OnceCell;
 use core::error::Error;
-use core::net::Ipv4Addr;
 use std::io;
 
-use axum::Router;
 use jiff::{SignedDuration, Timestamp};
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
@@ -18,8 +16,7 @@ use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
 use opentelemetry_proto::tonic::trace::v1::{Span, Status};
 use opentelemetry_proto::transform::common::tonic::Attributes;
 use tempfile::TempDir;
-use tokio::net::TcpListener;
-use tokio::task::JoinSet;
+use zirbana_faults::unflushed;
 use zirbana_telemetry::metrics::{Instrument, Series, number};
 use zirbana_telemetry::signals::{resource_logs, resource_metrics, resource_spans};
 use zirbana_telemetry::{Batch, TelemetryStore};
@@ -33,7 +30,7 @@ pub(crate) const SECOND: u64 = 1_000_000_000;
 pub(crate) const INSTRUMENTS: [Instrument; 5] = [Instrument::Counter, Instrument::UpDownCounter, Instrument::Gauge, Instrument::Delta, Instrument::UpDownDelta];
 
 pub(crate) fn history() -> io::Result<(TempDir, TelemetryStore)> {
-    let folder = TempDir::new()?;
+    let folder = unflushed()?;
     let store = TelemetryStore::new(&folder.path().join("history.sqlite"));
     Ok((folder, store))
 }
@@ -82,10 +79,4 @@ pub(crate) fn request(id: u64, route: &str, millis: u64, is_failed: bool) -> Spa
 pub(crate) fn gauge(described: &[(&'static str, &str)]) -> Batch {
     let series = Series { time: at(1), start: None, name: "jobs", unit: "{job}", instrument: Instrument::Gauge };
     metrics(described, zirbana_telemetry::metrics::metrics([series.point(number(3), [])]))
-}
-
-pub(crate) async fn served(router: Router) -> io::Result<(String, JoinSet<io::Result<()>>)> {
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let endpoint = format!("http://{}", listener.local_addr()?);
-    Ok((endpoint, JoinSet::from_iter([axum::serve(listener, router).into_future()])))
 }

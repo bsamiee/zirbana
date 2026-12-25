@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::types::{Json, Text};
 use sqlx::{AssertSqlSafe, ConnectOptions, FromRow, Row, Transaction};
-use sqlx_sqlite::{Sqlite, SqliteConnectOptions, SqliteConnection, SqliteExecutor, SqlitePool, SqliteRow};
+use sqlx_sqlite::{Sqlite, SqliteConnectOptions, SqliteConnection, SqliteExecutor, SqliteRow};
 use tokio::task::spawn_blocking;
 use uuid::Uuid;
 
@@ -223,12 +223,15 @@ impl TelemetryStore {
         }
     }
 
-    async fn reader(&self) -> Result<SqlitePool, StoreError> {
+    async fn snapshot(&self) -> Result<Transaction<'static, Sqlite>, StoreError> {
         let reader = self.database.reader().await?;
-        if unindexed(&reader).await?.is_some() {
+        loop {
+            let mut snapshot = reader.begin().await?;
+            if unindexed(&mut *snapshot).await?.is_none() {
+                break Ok(snapshot);
+            }
             self.indexed().await?.rollback().await?;
         }
-        Ok(reader)
     }
 }
 
@@ -275,10 +278,10 @@ impl TelemetryStore {
              ) AS sources
              FROM period CROSS JOIN telemetry_batch USING (sequence) WHERE sources <> '[]' ORDER BY sequence DESC"
         );
-        let (reader, mut left) = (self.reader().await?, limit);
+        let (mut snapshot, mut left) = (self.snapshot().await?, limit);
         let words = query.contains.is_some().then(|| SqliteConnectOptions::new().in_memory(true));
         let mut words = OptionFuture::from(words.as_ref().map(ConnectOptions::connect)).await.transpose()?;
-        let mut rows = sqlx::query(AssertSqlSafe(sql)).bind(Json(stated)).bind(UnixNanos::from(now)).fetch(&reader);
+        let mut rows = sqlx::query(AssertSqlSafe(sql)).bind(Json(stated)).bind(UnixNanos::from(now)).fetch(&mut *snapshot);
         while left > 0
             && let Some(row) = rows.try_next().await?
         {
@@ -300,7 +303,7 @@ impl TelemetryStore {
                      AND (?1 ->> 'contains' IS NULL OR latest.id IN (SELECT rowid FROM telemetry_text WHERE telemetry_text MATCH ?1 ->> 'contains'))
              ), {answer} LIMIT ?1 ->> 'limit'"
         );
-        let rows = sqlx::query(AssertSqlSafe(sql)).bind(Json(stated)).bind(UnixNanos::from(now)).fetch_all(&self.reader().await?).await?;
+        let rows = sqlx::query(AssertSqlSafe(sql)).bind(Json(stated)).bind(UnixNanos::from(now)).fetch_all(&mut *self.snapshot().await?).await?;
         let total = rows.first().map_or(Ok(0), |row| row.try_get::<u64, _>("total"))?;
         let records = rows.iter().map(Answer::from_row).collect::<Result<Vec<_>, _>>()?;
         Ok(Page { since, until, before: None, omitted: NonZero::new(total - records.len() as u64), records })

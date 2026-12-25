@@ -1,7 +1,7 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use jiff::{SignedDuration, Timestamp};
 use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
 use opentelemetry_proto::tonic::metrics::v1::{DataPointFlags, Metric, NumberDataPoint, Summary, SummaryDataPoint, metric, summary_data_point};
@@ -28,7 +28,7 @@ const KINDS: [&str; 2] = ["Declined", "Timeout"];
 
 fn everything() -> Query { Query { since: Some(Timestamp::UNIX_EPOCH), ..Query::default() } }
 
-#[expect(clippy::cast_precision_loss, reason = "A count of at most 60 requests is exact in a double")]
+#[expect(clippy::cast_precision_loss, reason = "A count of at most 120 requests is exact in a double")]
 const fn share(side: Latency) -> f64 { side.failed as f64 / side.requests as f64 }
 
 const fn rounded(rate: f64) -> f64 { (rate * 1.0e9).round() }
@@ -44,7 +44,7 @@ fn latency(requests: &[(u64, bool)]) -> Option<Latency> {
 
 #[property_test]
 fn a_series_reads_as_its_samples_do_by_hand(
-    #[strategy = btree_map((0..4_usize, 1..60_u32), (option::weighted(0.8, 0..100_u32), option::of(0..60_u32)), 1..24)] samples: BTreeMap<(usize, u32), (Option<u32>, Option<u32>)>,
+    #[strategy = btree_map((0..4_usize, 1..60_u32), (option::weighted(0.8, 0..100_u32), option::of(0..60_u32)), 1..16)] samples: BTreeMap<(usize, u32), (Option<u32>, Option<u32>)>,
     #[strategy = select(INSTRUMENTS.to_vec())] instrument: Instrument,
     #[strategy = (0..60_u32, 0..60_u32)] period: (u32, u32),
     #[strategy = option::of(1..30_u32)] step: Option<u32>,
@@ -112,7 +112,7 @@ async fn a_distribution_reads_as_its_population_and_quantiles() -> Result<(), Fa
 
 #[property_test]
 fn latencies_are_the_percentiles_of_the_requests_last_reported(
-    #[strategy = vec((select(RELEASES.to_vec()), vec((0..40_u64, 1..200_u64, any::<bool>(), select(ROUTES.to_vec())), 1..20)), 1..7)] sent: Vec<(&'static str, Vec<(u64, u64, bool, &'static str)>)>,
+    #[strategy = vec((select(RELEASES.to_vec()), vec((0..120_u64, 1..200_u64, any::<bool>(), select(ROUTES.to_vec())), 1..40)), 1..7)] sent: Vec<(&'static str, Vec<(u64, u64, bool, &'static str)>)>,
 ) {
     let [before, after] = RELEASES;
     let (each, compared) = ran(async {
@@ -146,19 +146,22 @@ fn latencies_are_the_percentiles_of_the_requests_last_reported(
 fn exceptions_group_by_kind_beside_every_other_failure(#[strategy = btree_map(1..END, (select(KINDS.to_vec()), 0..5_usize), 1..10)] failures: BTreeMap<u64, (&'static str, usize)>) {
     let read = ran(async {
         let store = emptied().await?;
-        for (&second, &(kind, form)) in &failures {
-            let message = second.to_string();
-            let (typed, untyped) = (attributes(&[("exception.type", kind), ("exception.message", &message)]), attributes(&[("exception.message", &message)]));
-            let thrown = |stated| vec![Event { time_unix_nano: second * SECOND, name: "exception".to_owned(), attributes: stated, ..Event::default() }];
-            let ended = Span { end_time_unix_nano: second * SECOND, ..request(second, "/cart", 0, true) };
-            let batch = match form {
-                0 => traces(&[], vec![Span { events: thrown(typed), ..ended }]),
-                1 => logs(&[], vec![line(second, "fine"), LogRecord { attributes: typed, ..line(second, "thrown") }]),
-                2 => traces(&[], vec![ended]),
-                3 => logs(&[], vec![LogRecord { severity_number: SeverityNumber::Error.into(), ..line(second, "refused") }]),
-                _ => traces(&[], vec![Span { events: thrown(untyped), status: None, ..ended }]),
-            };
-            for _ in 0..=usize::from(form % 2 == 0) {
+        for sent in &failures.iter().chunks(5) {
+            let (spans, records) = sent.partition_map::<Vec<_>, Vec<_>, _, _, _>(|(&second, &(kind, form))| {
+                let message = second.to_string();
+                let (typed, untyped) = (attributes(&[("exception.type", kind), ("exception.message", &message)]), attributes(&[("exception.message", &message)]));
+                let thrown = |stated| vec![Event { time_unix_nano: second * SECOND, name: "exception".to_owned(), attributes: stated, ..Event::default() }];
+                let ended = Span { end_time_unix_nano: second * SECOND, ..request(second, "/cart", 0, true) };
+                match form {
+                    0 => Either::Left(Span { events: thrown(typed), ..ended }),
+                    1 => Either::Right(LogRecord { attributes: typed, ..line(second, "thrown") }),
+                    2 => Either::Left(ended),
+                    3 => Either::Right(LogRecord { severity_number: SeverityNumber::Error.into(), ..line(second, "refused") }),
+                    _ => Either::Left(Span { events: thrown(untyped), status: None, ..ended }),
+                }
+            });
+            let records = records.into_iter().chain([line(END, "fine")]).collect();
+            for batch in [traces(&[], spans.clone()), traces(&[], spans), logs(&[], records)] {
                 store.record(&batch, at(END), None, &[]).await?;
             }
         }

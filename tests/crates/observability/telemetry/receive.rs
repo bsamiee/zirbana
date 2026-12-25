@@ -35,6 +35,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use zirbana_faults::ran;
+use zirbana_faults::wire::served;
 use zirbana_telemetry::export::{Delivery, Destination, Destinations, Disposition};
 use zirbana_telemetry::metrics::{Instrument, Series, number};
 use zirbana_telemetry::prometheus::scrape;
@@ -43,7 +44,7 @@ use zirbana_telemetry::signals::text;
 use zirbana_telemetry::storage::Query;
 use zirbana_telemetry::{Batch, OtlpExporter, OtlpReceiver, Protocol, Signal, TelemetryStore};
 
-use crate::fixtures::{Failure, at, attributes, emptied, gauge, history, line, logs, metrics, request, served, traces};
+use crate::fixtures::{Failure, at, attributes, emptied, gauge, history, line, logs, metrics, request, traces};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 

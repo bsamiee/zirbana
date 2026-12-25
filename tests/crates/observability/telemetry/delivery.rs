@@ -40,13 +40,14 @@ use tonic::codec::{CompressionEncoding, EncodeBody, SingleMessageCompressionOver
 use tonic::{Code, Status};
 use tonic_prost::ProstEncoder;
 use tonic_types::{ErrorDetails, StatusExt};
+use zirbana_faults::wire::served;
 use zirbana_faults::{Fault, sweep};
 use zirbana_telemetry::export::{Delivery, DeliveryError, Destination, Destinations};
 use zirbana_telemetry::receive::Limits;
 use zirbana_telemetry::storage::Query;
 use zirbana_telemetry::{Batch, OtlpExporter, OtlpReceiver, Protocol, Signal};
 
-use crate::fixtures::{Failure, at, gauge, history, line, logs, served};
+use crate::fixtures::{Failure, at, gauge, history, line, logs};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
