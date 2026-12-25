@@ -1,4 +1,6 @@
 use core::fmt;
+use core::net::IpAddr;
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
@@ -34,6 +36,13 @@ impl InternetAccess {
     }
 
     pub(crate) fn admits_operators(&self) -> bool { self.operators.iter().all(|rule| self.ready && self.observed.admits(rule)) }
+
+    #[must_use]
+    pub fn shuts_out(&self, caller: IpAddr, port: NonZero<u16>) -> bool {
+        let login = IngressRule { protocol: Protocol::Tcp(port.get().into()), source: caller.into() };
+        let admits = |rules: &BTreeSet<IngressRule>| rules.iter().any(|rule| rule.covers(&login));
+        admits(&self.observed.ingress) && !admits(&self.desired) && !admits(&self.observed.unmanaged)
+    }
 
     fn strangers(&self) -> BTreeSet<IpNet> {
         let reaches = |rule: &&IngressRule| self.operators.iter().any(|operator| rule.protocol.covers(operator.protocol));

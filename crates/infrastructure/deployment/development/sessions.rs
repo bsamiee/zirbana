@@ -13,17 +13,18 @@ use tokio::net::UnixStream;
 use tokio::process::Command;
 use zirbana::app::process::Ready;
 use zirbana::resource::Request;
-use zirbana_docker::Docker;
 use zirbana_docker::projects::Owner;
 use zirbana_docker::projects::removal::Scope;
+use zirbana_docker::{Docker, Project};
 use zirbana_filesystem::existing;
+use zirbana_filesystem::locks::Lock;
 use zirbana_leases::endpoint::Endpoint;
 use zirbana_leases::server::{Exclusive, Policy, report_ready};
 use zirbana_leases::{Client, LeaseError, LeaseKey, LeaseRequest};
 use zirbana_postgres::docker::Fixture;
 
 use crate::application::task::settle_interrupted;
-use crate::development::checkouts::reclaimed;
+use crate::development::checkouts::{discard_images, reclaimed};
 use crate::development::{cleanup, fixtures, guest};
 use crate::host::paths::{Directory, EngineHome, Location, SESSION_NAME};
 use crate::host::{Engine, claimant, processors, released};
@@ -88,8 +89,15 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
     let (listener, docker, identity) = listening?;
     reported.map_err(failed)?;
     let clean = async |key: &LeaseKey| {
-        settled(folder, &docker, key.as_ref()).await.unwrap_or_else(|failure| tracing::warn!(%key, error = %Report::new(failure), "could not record what the session's tasks did"));
+        let holding = settled(folder, &docker, key.as_ref()).await.unwrap_or_else(|failure| {
+            tracing::warn!(%key, error = %Report::new(failure), "could not record what the session's tasks did");
+            None
+        });
         docker.remove_scope(removable(&identity, engine, Some(key.as_ref())), bound).await?;
+        if let Some(holding) = holding {
+            let discarded = discard_images(&docker, &Project::new(NAMESPACE, key.as_ref()), &holding, bound).await.map_err(DeploymentError::from);
+            discarded.unwrap_or_else(|failure| tracing::warn!(%key, error = %Report::new(failure), "could not remove the session's images, which stay until `prune`"));
+        }
         existing(fs_err::tokio::remove_file(fixtures::lock(home, &engine.version, key.as_ref())).await)?;
         tracing::info!(%key, "removed its objects");
         Ok::<_, DeploymentError>(())
@@ -115,10 +123,16 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
     DeploymentError::all(outcome.stop.err().map(failed).into_iter().chain(ended.err()))
 }
 
-async fn settled(home: &Path, docker: &Docker, checkout: &str) -> Result<(), DeploymentError> {
-    let Some((_holding, claim)) = reclaimed(home, checkout, &claimant("end a session", Timestamp::now())).await? else { return Ok(()) };
-    let settling = settle_interrupted(docker, &claim, None, true).await;
-    released(claim, settling).await
+async fn settled(home: &Path, docker: &Docker, checkout: &str) -> Result<Option<Lock>, DeploymentError> {
+    let Some((holding, claim)) = reclaimed(home, checkout, &claimant("end a session", Timestamp::now())).await? else { return Ok(None) };
+    let settling = async {
+        if let Some(held) = &claim.state().checkout {
+            held.require(docker.api().info().await?.id.as_deref())?;
+        }
+        settle_interrupted(docker, &claim, None, true).await
+    };
+    let settling = settling.await;
+    released(claim, settling).await.map(|()| Some(holding))
 }
 
 fn removable<'scope>(home: &'scope str, engine: &'scope Engine, session: Option<&'scope str>) -> Scope<'scope> {

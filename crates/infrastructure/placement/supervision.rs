@@ -2,7 +2,7 @@ use core::num::NonZero;
 
 use nonempty_collections::NEVec;
 use validated::Validated;
-use zirbana::app::process::{Ready, Supervision};
+use zirbana::app::process::{Ready, Lifecycle, Supervision};
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;
 use zirbana::errors::{Refusal, Site};
@@ -12,11 +12,7 @@ use crate::resources::Os;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn addressed(keep: Supervision<Start, Restart>, port: Option<NonZero<u16>>) -> Supervision<Start, Restart, NonZero<u16>> {
-    Supervision { ready: keep.ready.and_then(|ready| ready.at(port)), ..keep }
-}
-
-pub(crate) fn container(stated: &Container) -> Container<Supervision<Start, Restart, NonZero<u16>>> { Container { keep: addressed(stated.supervision(), stated.port), ..stated.clone() } }
+pub(crate) fn container(stated: &Container) -> Container<Lifecycle<NonZero<u16>>> { Container { keep: stated.keep.clone().at(stated.port), ..stated.clone() } }
 
 pub(crate) fn daemon(stated: &Daemon, os: Os, default: Scope) -> Validated<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>, Refusal> {
     let Daemon { after, logs, limits: Limits { memory, cpus, files }, .. } = stated;
@@ -36,7 +32,7 @@ pub(crate) fn daemon(stated: &Daemon, os: Os, default: Scope) -> Validated<Daemo
         (Field::After, !after.is_empty(), &["after"]),
         (Field::Logs, logs.is_some(), &["logs"]),
     ];
-    let keep = addressed(keep, None);
+    let keep = Supervision { ready: keep.ready.and_then(|ready| ready.at(None)), ..keep };
     let unanswered = (keep.ready.is_none() && stated.keep.ready.is_some())
         .then(|| at.keys(&["keep", "ready"]).refuse("a daemon states no port. State the one that answers before the path, such as `:8080/health`"));
     let unsupported = settings.into_iter().filter(|&(field, is_stated, _)| is_stated && !manager.honors(scope, field)).map(|(_, _, path)| at.keys(path).refuse(format!("{manager} cannot honor this value")));

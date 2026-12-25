@@ -9,24 +9,26 @@ use futures::{StreamExt, TryStreamExt, stream};
 use itertools::{Either, Itertools};
 use nonempty_collections::NEBTreeSet;
 use tokio::sync::{Mutex, OnceCell};
-use zirbana::app::process::Supervision;
+use zirbana::app::process::Lifecycle;
 use zirbana::container::Container;
 use zirbana::environment::Environment;
 use zirbana::errors::{Subject, grouped};
+use zirbana::hosting::ResourceKind;
 use zirbana::names::{Domain, Name};
 use zirbana::provider::DnsZone;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
-use zirbana::route::{Edge, Target, Visibility};
+use zirbana::route::{Edge, Visibility};
 use zirbana_accounts::Recorded;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Project};
+use zirbana_placement::catalog::instance;
 use zirbana_placement::placement::{Addressed, Intent, Placement};
 use zirbana_placement::resources::Run;
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_reverse_proxy::traefik::Routes;
 use zirbana_reverse_proxy::traefik::runtime::LoadedConfiguration;
 use zirbana_reverse_proxy::{Listener, Route};
-use zirbana_service_manager::supervision::{Restart, Start, Stop};
+use zirbana_service_manager::supervision::Stop;
 
 use self::gateway::{Entry, RESOLVER, running_proxy, serving};
 use self::publication::handed_over;
@@ -41,9 +43,11 @@ pub(crate) mod dns;
 pub(crate) mod edge;
 mod gateway;
 mod publication;
+mod exposure;
 
 pub(crate) use gateway::{Gateway, ProxyContainer, account, close};
 pub(crate) use publication::{Publication, Published, ROUTES, detach, file, live_backends, occupied, publications, retained_backends};
+pub use exposure::Exposure;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -60,7 +64,7 @@ pub(crate) struct Backend {
 
 #[derive(Clone, Copy)]
 enum Served<'placement> {
-    Container(&'placement Container<Supervision<Start, Restart, NonZero<u16>>, Id<{ Kind::Machine }>>),
+    Container(&'placement Container<Lifecycle<NonZero<u16>>, Id<{ Kind::Machine }>>),
     Process(&'placement Run),
 }
 
@@ -101,6 +105,7 @@ struct Destination<'deployment> {
 pub(crate) struct Opened<'deployment> {
     container: String,
     loaded: LoadedConfiguration,
+    exposure: Exposure,
     destinations: BTreeMap<&'deployment Domain, Destination<'deployment>>,
     is_certified: bool,
 }
@@ -126,17 +131,10 @@ pub(crate) fn declares(intent: &Intent, address: &Address) -> bool {
     }
 }
 
-const fn target(route: &Addressed) -> Option<&Address> {
-    match &route.route.target {
-        Target::Declared(address) => Some(address),
-        Target::Identity => None,
-    }
-}
-
-pub(crate) fn routed(placement: &Placement) -> BTreeMap<Address, Vec<&Addressed>> { grouped(placement.routes.iter().filter_map(|route| Some((claimed(target(route)?), [route])))) }
+pub(crate) fn routed(placement: &Placement) -> BTreeMap<Address, Vec<&Addressed>> { grouped(placement.routes.iter().filter_map(|route| Some((claimed(route.route.target.declared()?), [route])))) }
 
 fn destinations<'deployment>(environment: &'deployment Environment, placement: &'deployment Placement) -> BTreeMap<&'deployment Domain, Result<Destination<'deployment>, DeploymentError>> {
-    let public = placement.routes.iter().filter(|stated| stated.route.visibility == Visibility::Public);
+    let public = placement.routes.iter().filter(|stated| stated.route.visibility == Visibility::Public && stated.route.target.declared().is_some());
     let named = public.map(|Addressed { address, route }| (&address.fqdn, [Destination { zone: &address.zone, edge: route.edge.as_ref() }]));
     let hosts = grouped::<_, _, Vec<_>>(named).into_iter().map(|(host, stated)| {
         let agreed = stated.into_iter().all_equal_value().ok();
@@ -146,17 +144,15 @@ fn destinations<'deployment>(environment: &'deployment Environment, placement: &
 }
 
 pub(crate) fn unreachable(environment: &Environment, placement: &Placement) -> Vec<(Subject, DeploymentError)> {
-    let gateway = placement.ingress.as_ref().filter(|gateway| environment.machines.iter().any(|machine| machine.id == **gateway));
-    let is_reachable = |machine: &Id<{ Kind::Machine }>| gateway.is_some_and(|gateway| machine == gateway || placement.path(gateway, machine).is_some());
+    let Some(gateway) = &placement.ingress else { return Vec::new() };
+    let is_reachable = |machine: &Id<{ Kind::Machine }>| machine == gateway || placement.path(gateway, machine).is_some();
     let unplaced = placement.routes.iter().filter_map(|route| {
-        let Some(address) = target(route) else {
-            return Some((Subject::from(&environment.id), refused(environment.id.name(), "identity service routes require a deployed directory")));
+        let Some(address) = route.route.target.declared() else {
+            let reason = format!("no identity provider runs to answer at {}. Leave its route out, or lead it to an app that signs users in", route.address.fqdn);
+            return Some((Segment::Instance(instance(ResourceKind::Identity.into())).into(), refused(environment.id.name(), reason)));
         };
         let is_placed = Served::at(placement, address).is_some_and(|served| served.machines().all(is_reachable));
-        let refusal = || match gateway {
-            None => refused(environment.id.name(), "no ingress gateway has been assigned"),
-            Some(gateway) => refused(gateway.name(), format!("no durable private network from the ingress machine to all backends of {}", route.address.fqdn)),
-        };
+        let refusal = || refused(gateway.name(), format!("no durable private network from the ingress machine to all backends of {}", route.address.fqdn));
         (!is_placed).then(|| (claimed(address).into(), refusal()))
     });
     let disputed = destinations(environment, placement).into_iter().filter_map(|(host, agreed)| Some((Segment::Route(host.clone()).into(), agreed.err()?)));
@@ -164,14 +160,13 @@ pub(crate) fn unreachable(environment: &Environment, placement: &Placement) -> V
 }
 
 pub(crate) fn origin(paths: &Paths<'_>, machine: &Id<{ Kind::Machine }>) -> Result<Option<IpAddr>, DeploymentError> {
-    let mut served = paths.placement.routes.iter().filter_map(|route| Served::at(paths.placement, target(route)?));
+    let mut served = paths.placement.routes.iter().filter_map(|route| Served::at(paths.placement, route.route.target.declared()?));
     let gateway = paths.placement.ingress.as_ref().filter(|gateway| *gateway != machine && served.any(|workload| workload.machines().any(|on| on == machine)));
     Ok(gateway.map(|gateway| paths.between(gateway, machine)).transpose()?.map(|addresses| *addresses.first()))
 }
 
-pub(crate) fn owner(environment: &Environment, placement: &Placement, state: &Snapshot) -> Result<Option<Id<{ Kind::Machine }>>, DeploymentError> {
+pub(crate) fn owner(placement: &Placement, state: &Snapshot) -> Result<Option<Id<{ Kind::Machine }>>, DeploymentError> {
     match &placement.ingress {
-        None if !placement.routes.is_empty() => Err(refused(environment.id.name(), "no ingress gateway has been assigned")),
         None => Ok(publications(state)?.into_iter().find(|(_, held)| !held.is_empty()).map(|(_, held)| held.gateway)),
         assigned => Ok(assigned.clone()),
     }
@@ -180,27 +175,12 @@ pub(crate) fn owner(environment: &Environment, placement: &Placement, state: &Sn
 // --- [ENTRANCE]
 
 impl<'deployment> Ingress<'deployment> {
-    fn addresses(&self, connected: &str) -> Result<Vec<IpAddr>, DeploymentError> {
-        match self.environment.ingress.as_ref().map(|ingress| ingress.addresses.as_slice()) {
-            Some(addresses @ [_, ..]) => Ok(addresses.to_vec()),
-            Some([]) | None => Ok(vec![connected.parse().map_err(|_| refused(self.gateway.owner.name(), "public routes need a declared ingress address when SSH uses a name"))?]),
-        }
-    }
-
-    pub(crate) fn private(&self, paths: &Paths<'_>) -> Result<BTreeSet<IpAddr>, DeploymentError> {
-        let subnets = self.environment.subnets_for(self.gateway.owner).map(|(_, subnet)| subnet.cidr).collect::<Vec<_>>();
-        let active = (!subnets.is_empty()).then(|| paths.active(self.gateway.owner)).transpose()?;
-        Ok(active.into_iter().flatten().filter(|address| subnets.iter().any(|subnet| subnet.contains(address))).collect())
-    }
-
-    pub(crate) async fn open(&self, private: &BTreeSet<IpAddr>, connected: &str, account: Option<&[u8]>) -> Result<(), DeploymentError> {
+    pub(crate) async fn open(&self, exposure: Exposure, account: Option<&[u8]>) -> Result<(), DeploymentError> {
         let opening = self.proxy.get_or_try_init(async || {
             let agreed = destinations(self.environment, self.placement).into_iter().filter_map(|(host, agreed)| Some((host, agreed.ok()?))).collect::<BTreeMap<_, _>>();
-            let is_direct = agreed.values().any(|destination| destination.edge.is_none());
-            let public = is_direct.then(|| self.addresses(connected)).transpose()?.unwrap_or_default();
-            let certificates = self.environment.ingress.as_ref().filter(|_| is_direct).and_then(|ingress| ingress.certificates.as_ref());
-            let (container, loaded) = self.gateway.listening(self.observed, (&public, private), certificates, account).await?;
-            Ok::<_, DeploymentError>(Opened { container, loaded, destinations: agreed, is_certified: certificates.is_some() })
+            let public = self.environment.public_ingress(&self.placement.routes);
+            let (container, loaded) = self.gateway.listening(self.observed, &exposure, public, account).await?;
+            Ok::<_, DeploymentError>(Opened { container, loaded, exposure, destinations: agreed, is_certified: public.is_some_and(|public| public.certificates.is_some()) })
         });
         opening.await.map(drop)
     }
@@ -225,8 +205,9 @@ impl<'deployment> Ingress<'deployment> {
         Published { standing, open }: Published,
         record: impl AsyncFnOnce(&Publication) -> Result<(), DeploymentError>,
     ) -> Result<Publication, DeploymentError> {
-        let (Opened { container, loaded, is_certified, .. }, owner) = (self.opened()?, self.gateway.owner);
-        let targets = routes.iter().filter_map(|route| target(route)).collect::<BTreeSet<_>>();
+        let (Opened { container, loaded, exposure, is_certified, .. }, owner) = (self.opened()?, self.gateway.owner);
+        routes.iter().find_map(|route| exposure.refusal(route)).map_or(Ok(()), Err)?;
+        let targets = routes.iter().filter_map(|route| route.route.target.declared()).collect::<BTreeSet<_>>();
         let reading = stream::iter(targets).map(async |address| Ok::<_, DeploymentError>((address, self.upstream(address, &engines, backends).await?)));
         let upstreams = reading.buffer_unordered(self.bound.get()).try_collect::<BTreeMap<_, _>>().await?;
         let configured = configured(routes, &upstreams, *is_certified)?;
@@ -272,9 +253,9 @@ impl<'deployment> Ingress<'deployment> {
 
     // --- [NAMES]
 
-    pub(crate) async fn announce(&self, host: &Domain, connected: &str, accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
+    pub(crate) async fn announce(&self, host: &Domain, accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
         let Gateway { project, owner, .. } = self.gateway;
-        let Opened { container, destinations, is_certified, .. } = self.opened()?;
+        let Opened { container, exposure, destinations, is_certified, .. } = self.opened()?;
         let &Destination { zone, edge } = destinations.get(host).ok_or_else(|| refused(owner.name(), format!("no public route leads {host} here")))?;
         let bound = accounts.zone_client(zone).await?;
         let names = dns::Names { accounts, host, declared: zone, zone: &bound, gateway: owner, owner: ownership::owner(project) };
@@ -284,7 +265,7 @@ impl<'deployment> Ingress<'deployment> {
             return Ok(names.publish(vec![entrance.record(host)?], step, state).await?.0.outputs()?);
         }
         let ttl = self.environment.ingress.as_ref().and_then(|entry| entry.ttl);
-        let (published, replaced) = names.publish(names.addresses(&self.addresses(connected)?, ttl, state)?, step, state).await?;
+        let (published, replaced) = names.publish(dns::addresses(host, &exposure.public, ttl)?, step, state).await?;
         if *is_certified {
             let certified = serving(self.gateway.docker, container).certify(RESOLVER, &BTreeSet::from([host.to_string()]), step.remaining()? / 2).await;
             if let Err(error) = certified {
@@ -300,7 +281,7 @@ impl<'deployment> Ingress<'deployment> {
 
 fn configured(routes: &[&Addressed], upstreams: &BTreeMap<&Address, Upstream>, is_certified: bool) -> Result<Routes, DeploymentError> {
     let routes = routes.iter().filter_map(|stated| {
-        let (Addressed { route, address }, upstream) = (stated, upstreams.get(target(stated)?)?);
+        let (Addressed { route, address }, upstream) = (stated, upstreams.get(stated.route.target.declared()?)?);
         let listener = match (route.visibility, &route.edge, is_certified) {
             (Visibility::Private, ..) => Listener::Http { entry_point: Entry::Private.into() },
             (Visibility::Public, Some(_), _) => Listener::Http { entry_point: Entry::Edge.into() },

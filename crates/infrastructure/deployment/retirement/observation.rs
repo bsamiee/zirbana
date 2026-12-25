@@ -13,7 +13,7 @@ use zirbana_docker::{Docker, Label, Project};
 use zirbana_postgres::pgbouncer;
 
 use super::discovery::Inputs;
-use super::report::{Effect, Outcome, Reason, Settlement, Stage, Target};
+use super::report::{Effect, Outcome, Reason, Stage, Target};
 use crate::ownership::{WorkloadLabel, labelled, unit_name};
 use crate::state::Snapshot;
 
@@ -56,16 +56,11 @@ struct Identified<'held> {
     is_declared: bool,
 }
 
-struct Leaving {
-    owner: Option<Address>,
-    stage: Stage,
-}
-
 struct Judged<'held> {
     id: &'held str,
     name: &'held str,
     container: &'held ContainerInspectResponse,
-    verdict: Result<Leaving, Reason>,
+    verdict: Result<(Option<Address>, Stage), Reason>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -81,7 +76,7 @@ impl<'run> Observing<'run> {
             let name = name_of(container).unwrap_or(id);
             Some(Judged { id, name, container, verdict: self.judged(container, (id, name), replacing.contains(name)) })
         });
-        let judged = judged.sorted_by_key(|held| held.verdict.as_ref().ok().map(|leaving| leaving.stage)).collect::<Vec<_>>();
+        let judged = judged.sorted_by_key(|held| held.verdict.as_ref().ok().map(|(_, stage)| *stage)).collect::<Vec<_>>();
         let (containers, kept) = self.containers(&judged);
         let (networks, attached) = self.networks(&judged);
         (containers.into_iter().chain(networks).collect(), kept.into_iter().chain(self.volumes(&judged)).chain(attached).collect())
@@ -91,25 +86,25 @@ impl<'run> Observing<'run> {
 
     fn containers(&self, judged: &[Judged<'_>]) -> (Vec<(Target, Effect)>, Vec<Outcome>) {
         let frontends = judged.iter().filter_map(|held| match &held.verdict {
-            Ok(Leaving { owner: Some(owner), stage: Stage::ServiceFrontend }) => Some((owner, [held.id.to_owned()])),
+            Ok((Some(owner), Stage::ServiceFrontend)) => Some((owner, [held.id.to_owned()])),
             _ => None,
         });
         let frontends = grouped::<_, _, BTreeSet<_>>(frontends);
         judged.iter().partition_map(|Judged { id, name, container, verdict }| {
             let target = Target::Container { machine: self.machine.clone(), name: (*name).to_owned(), id: (*id).to_owned() };
             match verdict {
-                Ok(Leaving { owner, stage }) => {
+                Ok((owner, stage)) => {
                     let before = owner.as_ref().filter(|_| *stage == Stage::Service).and_then(|owner| frontends.get(owner)).cloned().unwrap_or_default();
                     let status = container.state.as_ref().and_then(|state| state.status);
                     let volumes = self.runtime.view.storage(container).removed.into_iter().map(str::to_owned).collect();
                     Either::Left((target, Effect::Container { owner: owner.clone(), stage: *stage, status, before, volumes }))
                 }
-                Err(reason) => Either::Right(Outcome { target, settlement: Settlement::Kept(reason.clone()) }),
+                Err(reason) => Either::Right(Outcome::kept(target, reason.clone())),
             }
         })
     }
 
-    fn judged(&self, held: &ContainerInspectResponse, (id, name): (&str, &str), is_replacing: bool) -> Result<Leaving, Reason> {
+    fn judged(&self, held: &ContainerInspectResponse, (id, name): (&str, &str), is_replacing: bool) -> Result<(Option<Address>, Stage), Reason> {
         let Identified { owner, stage, settled, is_declared } = self.identified(held, name)?;
         let is_settled = settled == name;
         let is_transient = held.host_config.as_ref().is_none_or(|configuration| configuration.auto_remove == Some(true));
@@ -120,7 +115,7 @@ impl<'run> Observing<'run> {
             _ if self.is_routed(held, id) => Err(Reason::Ingress),
             (Some(_), _) if is_replacing || !is_settled => Err(Reason::Transition),
             _ if is_transient => Err(Reason::AutoRemove),
-            _ => Ok(Leaving { owner, stage }),
+            _ => Ok((owner, stage)),
         }
     }
 
@@ -180,7 +175,7 @@ impl<'run> Observing<'run> {
             let target = Target::Network { machine: self.machine.clone(), name: network.name.as_ref().unwrap_or(id).clone(), id: id.clone() };
             match self.attached(network, members, judged) {
                 Ok(()) => Either::Left((target, Effect::Network { before: members.clone() })),
-                Err(reason) => Either::Right(Outcome { target, settlement: Settlement::Kept(reason) }),
+                Err(reason) => Either::Right(Outcome::kept(target, reason)),
             }
         })
     }
@@ -204,9 +199,9 @@ impl<'run> Observing<'run> {
     fn volumes(&self, judged: &[Judged<'_>]) -> Vec<Outcome> {
         let claimed = self.runtime.view.volumes.iter().filter(|volume| self.project().owns(Some(&volume.labels))).map(|volume| (volume.name.as_str(), labelled(Some(&volume.labels), Label::Name)));
         let staying = judged.iter().filter(|held| held.verdict.is_err()).flat_map(|held| self.runtime.view.storage(held.container).removed.into_iter().map(|volume| (volume, Some(held.name))));
-        let kept = claimed.chain(staying).collect::<BTreeMap<_, _>>().into_iter().map(|(name, owner)| Outcome {
-            target: Target::Volume { machine: self.machine.clone(), name: name.to_owned() },
-            settlement: Settlement::Kept(self.stored(name).map_or_else(|| Reason::Unrecorded(owner.map(str::to_owned)), Reason::Data)),
+        let kept = claimed.chain(staying).collect::<BTreeMap<_, _>>().into_iter().map(|(name, owner)| {
+            let reason = self.stored(name).map_or_else(|| Reason::Unrecorded(owner.map(str::to_owned)), Reason::Data);
+            Outcome::kept(Target::Volume { machine: self.machine.clone(), name: name.to_owned() }, reason)
         });
         kept.collect()
     }

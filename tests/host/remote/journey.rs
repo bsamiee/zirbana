@@ -1,4 +1,5 @@
 use core::error::Error;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use hyper::Method;
@@ -7,7 +8,8 @@ use zirbana_deployment::machines::daemons::service_prefix;
 use zirbana_faults::Line;
 use zirbana_placement::catalog::ServiceEngine;
 
-use crate::support::machine::{Machine, app, routed, with};
+use crate::support::Report;
+use crate::support::machine::{Machine, app, with};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -31,7 +33,7 @@ async fn one_apply_brings_up_a_whole_backend_over_ssh_and_a_second_changes_nothi
         "migrate": { "entry": ["sh", "-c", MIGRATION], "run": "release" }
     });
     let web = json!({ "id": "app:web", "source": { "image": { "reference": ServiceEngine::Postgres.image().to_string() } }, "resources": { "db": { "postgres": {} } }, "processes": processes });
-    let environment = with(routed("app:web/process:serve"), &json!({ "daemons": [{ "id": "daemon:agent", "command": ["sleep", "infinity"] }] }));
+    let environment = with(machine.routed("app:web/process:serve"), &json!({ "daemons": [{ "id": "daemon:agent", "command": ["sleep", "infinity"] }] }));
     machine.define(
         &Value::from(vec![web, app("notes", &json!({}), &json!({ "serve": { "entry": ["httpd", "-f", "-p", "8080"], "keep": { "ready": { "tcp": 8080 }, "stop": { "signal": "KILL" } } } }))]),
         &environment,
@@ -52,5 +54,20 @@ async fn one_apply_brings_up_a_whole_backend_over_ssh_and_a_second_changes_nothi
     let ((), changed) = machine.changes(machine.converge()).await?;
     assert_eq!((machine.running().await?, daemon()?), (running, supervised), "a second apply leaves every container and the daemon alone");
     assert_eq!((changed, line.met()), (Vec::new(), 0), "it touches no container of the project, starts no helper and writes no image, network or volume");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_app_that_asks_for_sign_in_is_held_back_alone() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("sign-in").await?;
+    let serving = json!({ "serve": { "entry": ["httpd", "-f", "-p", "8080"], "port": 8080 } });
+    let routes = json!({ "routes": [{ "target": "app:notes/process:serve", "visibility": "private" }, { "target": "identity", "visibility": "private" }] });
+    let apps = vec![app("desk", &json!({ "login": { "identity": {} } }), &serving), app("notes", &json!({}), &serving)];
+    machine.define(&Value::from(apps), &with(routed("app:notes/process:serve"), &routes))?;
+    let Report { withheld, failures, .. } = machine.apply().await?;
+    let started = machine.running().await?.into_keys().filter(|name| name.starts_with("app.")).collect::<BTreeSet<_>>();
+    assert_eq!(started, BTreeSet::from(["app.notes.serve.1", "app.notes.serve.2"].map(str::to_owned)), "{failures:?} hold back {withheld:?}");
+    let is_held = |owner: &str| withheld.keys().any(|address| address.starts_with(owner));
+    assert_eq!((is_held("app:desk/process:serve"), is_held("app:notes")), (true, false), "{failures:?} hold back {withheld:?}");
     Ok(())
 }

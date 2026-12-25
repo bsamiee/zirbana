@@ -5,12 +5,14 @@ use std::path::PathBuf;
 use futures::future::OptionFuture;
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
+use zirbana::app::App;
 use zirbana::app::source::{Base, Source};
 use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::names::Endpoint;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
+use zirbana::reference::LOCAL;
 use zirbana::telemetry::{OtlpProtocol, Telemetry};
 use zirbana_telemetry::export::{Destination, Destinations};
 use zirbana_telemetry::signals::resource_attributes;
@@ -111,6 +113,10 @@ fn destinations(stated: Option<&Telemetry>) -> Destinations {
             ..defaults
         }
     })
+}
+
+pub(crate) fn identity(document: &Document, environment: Option<&Environment>, app: &App) -> ServiceIdentity {
+    ServiceIdentity::new(document.backend.as_ref(), environment.map_or(LOCAL, |named| named.id.name().as_ref()), app.id.name().as_ref())
 }
 
 #[must_use]

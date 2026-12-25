@@ -107,7 +107,8 @@ impl ContainerSpec {
             ..host
         };
         let body = ContainerCreateBody { networking_config: body.networking_config.or(joined), host_config: Some(host), ..body };
-        Self { project: project.clone(), name: project.container_name(alias), identity: alias.to_owned(), image, body, .. }
+        let probe = Probe { port: ports.first().map(|&(container, _)| container), .. };
+        Self { project: project.clone(), name: project.container_name(alias), identity: alias.to_owned(), image, body, probe, .. }
     }
 
     pub fn labels(&self) -> Result<HashMap<String, String>, DockerError> {
@@ -175,24 +176,23 @@ impl Docker {
     }
 
     pub(crate) async fn container_body(&self, spec: &ContainerSpec) -> Result<(ContainerCreateBody, Vec<String>), DockerError> {
-        let (image, probed) = future::join(self.acquire(&spec.image, None), self.acquire_probe(&spec.probe)).await;
-        let image = probed.and(image)?;
-        let (environment, volumes) = image.config.map_or_default(|config| (config.env, config.volumes.unwrap_or_default()));
-        let (id, request) = (image.id.to_string(), spec.request());
-        let inherited = (spec.project.namespace.key(Label::Inherited), fingerprint(&inherited(environment.as_deref(), request.env.as_deref()))?);
+        let image = self.acquire(&spec.image, None).await?;
+        let (id, config, request) = (image.id.to_string(), image.config.unwrap_or_default(), spec.request());
+        let check = spec.probe.asked([&request.healthcheck, &config.healthcheck].into_iter().flatten(), config.shell.as_deref());
+        self.acquire_probe(check.as_ref()).await?;
+        let inherited = (spec.project.namespace.key(Label::Inherited), fingerprint(&inherited(config.env.as_deref(), request.env.as_deref()))?);
         let labels = spec.labels()?.into_iter().chain([inherited]).collect();
         let recorded = |entry: String| match spec.provenance.variables.get_key_value(variable(&entry)) {
             Some((name, value)) => format!("{name}={value}"),
             None => entry,
         };
         let env = request.env.map(|env| env.into_iter().map(recorded).collect());
-        Ok((ContainerCreateBody { image: Some(id), labels: Some(labels), env, ..request }, volumes))
+        Ok((ContainerCreateBody { image: Some(id), labels: Some(labels), env, ..request }, config.volumes.unwrap_or_default()))
     }
 
     pub(crate) async fn create_named(&self, spec: &ContainerSpec, name: &str, body: ContainerCreateBody) -> Result<String, DockerError> {
         let checking = spec.volumes().map(async |volume| match self.volume(volume).await? {
-            Some(held) if spec.project.shares(Some(&held.labels)) => Ok(()),
-            Some(_) => Err(DockerError::from(Conflict { name: volume.to_owned(), owner: ConflictOwner::Volume })),
+            Some(held) => spec.project.conflict(Some(&held.labels), ConflictOwner::Volume).map_or(Ok(()), |owner| Err(DockerError::from(Conflict { name: volume.to_owned(), owner }))),
             None => Err(DockerError::InputChanged { resource: Resource::Volume(volume.to_owned()) }),
         });
         future::join_all(checking).await.into_iter().collect::<Result<(), _>>()?;

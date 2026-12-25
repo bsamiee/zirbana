@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use zirbana_faults::{Fault, Line};
 use zirbana_placement::catalog::ServiceEngine;
 
-use crate::support::machine::{Machine, answering, app, routed};
+use crate::support::machine::{Machine, answering, app};
 use crate::support::{Report, succeeded};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -70,7 +70,7 @@ async fn a_migration_that_failed_or_is_lost_is_not_run_again_and_the_released_ve
     let machine = Machine::start("refused").await?;
     let release = |word: &str, migration: &str, limit: &str| {
         let processes = json!({ "serve": answering(word), "migrate": { "entry": ["sh", "-c", migration], "run": "release", "timeout": limit } });
-        machine.define(&json!([app("web", &json!({}), &processes)]), &routed("app:web/process:serve"))
+        machine.define(&json!([app("web", &json!({}), &processes)]), &machine.routed("app:web/process:serve"))
     };
     release("released", "true", "5m")?;
     machine.converge().await?;

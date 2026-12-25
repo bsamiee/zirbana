@@ -55,7 +55,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-While it runs, a second copy stops at `claim` with `StateFailure::Held`, which names the address and the holder. If it is killed inside the script, `Deploying` stays. The next run finds it there and runs the script again, so the script must bear a second run. That is why you write what you are about to do before you do it.
+While it runs, a second copy stops at `claim` with `StateFailure::Held`, which names the holder and the address. `address` is `None` when both claim the whole environment. If it is killed inside the script, `Deploying` stays. The next run finds it there and runs the script again, so the script must bear a second run. That is why you write what you are about to do before you do it.
 
 Addresses can be any ordered type that prints and serializes, and values any type that serializes. An address contains those that continue it after a `/`, so a claim on `web` covers `web/port` and not `website`.
 

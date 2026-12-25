@@ -42,6 +42,7 @@ use zirbana_state::StateFailure;
 mod accounts;
 mod environments;
 mod incus;
+mod operators;
 mod ownership;
 mod peering;
 mod provisioning;

@@ -83,6 +83,9 @@ fn is_anonymous(statement: &Value) -> bool {
 impl ObjectStorage {
     pub(super) async fn policy(&self, bucket: &str) -> Result<Option<Value>, ProviderError> {
         const READ: &str = "read the bucket policy";
+        if self.provider == Provider::Cloudflare {
+            return Err(self.provider.refuse(bucket, Refusal::State("R2 states who reads a bucket in its own API, which `buckets::cloudflare::Buckets` calls")));
+        }
         let answer = present(self.s3.get_bucket_policy().bucket(bucket).send().await.map_err(self.read_error(READ)))?;
         answer.and_then(|answer| answer.policy).map(|text| parse(text.as_bytes())).transpose().map_err(ProviderError::sdk(self.provider, READ))
     }
