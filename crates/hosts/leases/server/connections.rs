@@ -58,7 +58,12 @@ impl Requests {
                 }
             }
         };
+        let withdrawn = stream::poll_fn(|_| {
+            self.running.lock().values().for_each(CancellationToken::cancel);
+            Poll::Ready(None)
+        });
         lines
+            .chain(withdrawn)
             .take_until(self.closed.cancelled())
             .filter_map(move |line| ready(line.map(&mut admit).transpose()))
             .map(async move |admitted| {
@@ -102,11 +107,7 @@ pub(super) fn disconnected(served: Result<(), LeaseError>) -> Result<(), LeaseEr
 pub(super) async fn serve(connection: usize, stream: impl AsyncRead + AsyncWrite, leases: &Mutex<SharedLeases>, changed: &Notify, policy: Policy) -> Result<(), LeaseError> {
     let (requests, asked) = (Requests::default(), CancellationToken::new());
     let (sink, lines) = framed(stream, policy.frame_limit, policy.write_timeout).split();
-    let ending = stream::poll_fn(|_| {
-        requests.closed.cancel();
-        Poll::Ready(None)
-    });
-    let answers = requests.answers(lines.chain(ending), (policy.frame_limit, policy.max_pending.get()), |method, params, id, cancelled| {
+    let answers = requests.answers(lines, (policy.frame_limit, policy.max_pending.get()), |method, params, id, cancelled| {
         let ((answer, answered), id) = (oneshot::channel(), id.clone());
         leases.lock().call(connection, method, params, answer)?;
         changed.notify_one();

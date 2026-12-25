@@ -28,7 +28,7 @@ async fn serve(folder: PathBuf) -> Result<Stop, LeaseError> {
 
 ## [02]-[EXCLUSIVE_LEASES]
 
-`server::Exclusive::serve` answers one connection, such as a test runner's standard streams. `Client::attach` reads the key the server announces, `acquire` sends requests together and returns a handle and values for each in their order, and `return_lease` gives one back. `concurrency` bounds acquisitions, and releases beside them. Requests past the bound wait. At the end of input the server finishes accepted requests, replies and releases what remains. Failed releases return with their resource.
+`server::Exclusive::serve` answers one connection, such as a test runner's standard streams. `Client::attach` reads the key the server announces, `acquire` sends requests together and returns a handle and values for each in their order, and `return_lease` gives one back. `concurrency` bounds acquisitions, and releases beside them. Requests past the bound wait. A request withdrawn by a cancellation, the end of input or a lost lease drops its acquisition, so `acquire` owns what it began until it returns. The server then replies and releases what remains. Failed releases return with their resource.
 
 ## [03]-[PROTOCOL]
 

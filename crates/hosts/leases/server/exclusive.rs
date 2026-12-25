@@ -42,7 +42,7 @@ impl Exclusive {
         key: &LeaseKey,
         lost: impl Future<Output = LeaseError>,
         decode: impl Fn(&[u8]) -> Result<LeaseRequest<R>, String>,
-        acquire: impl AsyncFn(LeaseRequest<R>, CancellationToken) -> Result<(L, V), E>,
+        acquire: impl AsyncFn(LeaseRequest<R>) -> Result<(L, V), E>,
         release: impl AsyncFn(&mut L) -> Result<(), E>,
     ) -> ExclusiveOutcome<L, E>
     where
@@ -54,11 +54,11 @@ impl Exclusive {
         let (acquiring, releasing, requests) = (Semaphore::new(concurrency.get()), Semaphore::new(concurrency.get()), Requests::default());
         let keep = async |id: Id<'static>, handle: Handle, request: LeaseRequest<R>, cancelled: CancellationToken, answer: oneshot::Sender<_>, returns: mpsc::UnboundedReceiver<oneshot::Sender<_>>| {
             let ttl = request.ttl_ms.map_or(Duration::MAX, |ttl| Duration::from_millis(ttl.get()));
-            let acquired = {
-                let _slot = cancelled.run_until_cancelled(acquiring.acquire()).await?;
-                acquire(request, cancelled.clone()).await
+            let acquired = async {
+                let _slot = acquiring.acquire().await;
+                acquire(request).await
             };
-            let (granted, resource) = match acquired {
+            let (granted, resource) = match cancelled.run_until_cancelled(acquired).await? {
                 Ok((resource, values)) => (protocol::success(&id, &Lease { handle, values }, limit), Some(resource)),
                 Err(error) => (Err(failure(handle, Method::Fixture, &error)), None),
             };

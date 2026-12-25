@@ -55,7 +55,7 @@ pub async fn attach(home: &Path, engine: &Engine, key: &LeaseKey, stream: impl A
     let docker = guest::connect(host).await?;
     let root = OnceCell::new();
     let (bound, owner) = (processors(), session(host, &engine.version, key.as_ref())?);
-    let acquire = async |asked: LeaseRequest<Request>, _| {
+    let acquire = async |asked: LeaseRequest<Request>| {
         let root = match &asked.request {
             Request::Postgres(postgres) if postgres.structure.is_some() => root.get_or_try_init(|| source_root(home)).await?.as_path(),
             _ => Path::new("."),
