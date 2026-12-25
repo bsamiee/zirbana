@@ -48,8 +48,8 @@ async fn a_migration_runs_once_for_its_release_and_a_seed_once_for_its_database_
         let line = until_awaited(&machine)?;
         let resumed = async {
             let mut applying = pin!(machine.converge());
-            let ended = line.until_killed(&mut applying).await;
-            assert!(ended.is_none(), "the apply of {next} waits for the migration of {killed}: {ended:?}");
+            let early = line.until_killed(&mut applying).await;
+            assert!(early.is_none(), "the apply of {next} waits for the migration of {killed}: {early:?}");
             sqlx::query("select pg_advisory_unlock(1)").execute(&mut gate).await?;
             applying.await
         };

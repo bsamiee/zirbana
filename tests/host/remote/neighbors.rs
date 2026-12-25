@@ -2,14 +2,14 @@ use core::error::Error;
 
 use serde_json::json;
 
-use crate::support::machine::{Machine, answering, app, routed, with};
+use crate::support::machine::{Machine, answering, app, routed, unrouted, with};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn an_app_whose_schema_is_refused_holds_back_nothing_of_its_neighbor_on_the_same_server() -> Result<(), Box<dyn Error>> {
     let machine = Machine::start("neighbor").await?;
-    let blog = app("blog", &json!({ "db": { "postgres": { "structure": "./sql" } } }), &json!({ "serve": answering("blog") }));
+    let blog = app("blog", &json!({ "db": { "postgres": { "structure": "./sql" } } }), &json!({ "serve": unrouted("blog") }));
     let web = app("web", &json!({ "db": { "postgres": {} } }), &json!({ "serve": answering("web") }));
     let shared = json!([{ "service": "postgres", "id": "instance:shared", "serves": ["app:web", "app:blog"] }]);
     machine.define(&json!([blog, web]), &with(routed("app:web/process:serve"), &json!({ "instances": shared })))?;

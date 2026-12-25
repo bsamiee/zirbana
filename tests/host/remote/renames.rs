@@ -22,7 +22,7 @@ async fn a_rename_keeps_the_data_the_containers_the_route_and_the_history_of_an_
     let serving = |instance: &str, name: &str| request.is_none().then(|| json!({ "service": "postgres", "id": instance, "serves": [name] })).into_iter().collect::<Vec<_>>();
     let renamed = |is_first: bool| {
         let from = |former: &str| if is_first { json!({ "aliases": [former] }) } else { Value::Null };
-        let database = json!({ key: { "postgres": with(json!({}), &request.map(from).unwrap_or_default()) } });
+        let database = json!({ key: { "postgres": with(json!({}), &request.map_or_default(from)) } });
         let shop = with(app("shop", &database, &json!({ "serve": answering("second") })), &from("app:web"));
         let servers = serving("instance:main", "app:shop").into_iter().map(|server| with(server, &from("instance:shared"))).collect::<Vec<_>>();
         let edge = json!({ "machines": [with(machine.named("machine:edge"), &from("machine:web"))], "ingress": { "machine": "machine:edge" }, "instances": servers });

@@ -2,7 +2,7 @@ use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
@@ -18,8 +18,10 @@ use russh::keys::{Algorithm, PrivateKey};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use tempfile::TempDir;
-use tokio::net::TcpStream;
+use tokio::io::copy_bidirectional;
+use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::process::Command;
+use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 use tokio_util::task::AbortOnDropHandle;
 use zirbana::literal;
@@ -96,19 +98,34 @@ impl Machine {
         let connection = json!({ "capacity": { "ssh": { "host": address, "port": SSH } }, "connection": { "host": { "hostKey": host.public_key().to_openssh()? } } });
         let [author, runner] = [TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?];
         let machine = Self { docker, project, container, author, runner, folder, backend, connection, key: login.to_openssh(LineEnding::LF)?.to_string(), relay: Mutex::default() };
-        machine.through(&Arc::new(Line::intact()), |_, _| false)?;
+        machine.reconnect()?;
         Ok(machine)
     }
 
-    pub(crate) fn through(&self, line: &Arc<Line>, is_effect: fn(&Method, &Uri) -> bool) -> Result<(), Box<dyn Error>> {
-        let Host::Socket(engine) = self.docker.host() else { return Err("the machine needs a local Docker socket".into()) };
-        let socket = self.folder.path().join("relay/docker.sock");
-        let mut relay = self.relay.lock();
-        if relay.take().is_some() {
+    fn relayed(&self, relay: impl FnOnce(&Path, &Path) -> io::Result<Relay>) -> io::Result<()> {
+        let Host::Socket(engine) = self.docker.host() else { return Err(io::Error::other("the machine needs a local Docker socket")) };
+        let mut held = self.relay.lock();
+        let socket = self.path("relay/docker.sock");
+        if held.take().is_some() {
             fs_err::remove_file(&socket)?;
         }
-        *relay = Some(wire::http(&socket, engine, line, is_effect)?);
+        *held = Some(relay(&socket, engine)?);
         Ok(())
+    }
+
+    pub(crate) fn through(&self, line: &Arc<Line>, is_effect: fn(&Method, &Uri) -> bool) -> io::Result<()> { self.relayed(|socket, engine| wire::http(socket, engine, line, is_effect)) }
+
+    pub(crate) fn reconnect(&self) -> io::Result<()> {
+        self.relayed(|socket, engine| {
+            let (listener, engine) = (UnixListener::bind(socket)?, engine.to_owned());
+            Ok(AbortOnDropHandle::new(tokio::spawn(async move {
+                let mut serving = JoinSet::new();
+                loop {
+                    let ((mut caller, _), engine) = (listener.accept().await?, engine.clone());
+                    serving.spawn(async move { copy_bidirectional(&mut caller, &mut UnixStream::connect(engine).await?).await });
+                }
+            })))
+        })
     }
 
     pub(crate) fn named(&self, id: &str) -> Value { with(self.connection.clone(), &json!({ "id": id })) }
@@ -193,9 +210,11 @@ pub(crate) fn app(name: &str, resources: &Value, processes: &Value) -> Value {
     json!({ "id": format!("app:{name}"), "source": { "image": { "reference": BUSYBOX } }, "resources": resources, "processes": processes })
 }
 
-pub(crate) fn answering(word: &str) -> Value {
-    json!({ "entry": ["sh", "-c", format!("mkdir /www && printf {word} > /www/index.html && exec httpd -f -p 8080 -h /www")], "port": 8080, "keep": { "ready": { "http": "/" } } })
+pub(crate) fn unrouted(word: &str) -> Value {
+    json!({ "entry": ["sh", "-c", format!("mkdir /www && printf {word} > /www/index.html && exec httpd -f -p 8080 -h /www")], "keep": { "ready": { "tcp": 8080 }, "stop": { "within": "1s" } } })
 }
+
+pub(crate) fn answering(word: &str) -> Value { with(unrouted(word), &json!({ "port": 8080 })) }
 
 pub(crate) fn routed(process: &str) -> Value {
     json!({

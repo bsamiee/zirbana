@@ -95,7 +95,7 @@ async fn a_rollback_serves_the_image_its_machine_kept_and_says_why_an_older_one_
     let refusing = async { Ok(machine.engine(&["rollback", "production", "--to", &oldest, "--apply", "--json"]).output().await?) };
     let (refused, changed) = machine.changes(refusing).await?;
     let Refused { failures } = read(&refused.stdout).map_err(|error| format!("{error}: {}", String::from_utf8_lossy(&refused.stderr)))?;
-    assert_matches!(&failures[..], [reason] if reason.contains("app:web") && reason.contains("`registry`"));
+    assert_matches!(&*failures, [reason] if reason.contains("app:web") && reason.contains("`registry`"));
     assert_eq!((refused.status.success(), changed, machine.served("example.org").await?), (false, Vec::new(), third));
 
     succeeded(machine.engine(&["rollback", "production", "--apply"]).output().await?)?;

@@ -41,7 +41,7 @@ async fn a_release_killed_after_any_change_keeps_answering_and_the_next_apply_fi
         let during = machine.served("example.org").await?;
         assert!([&former, &next].contains(&&during), "the route answers {during:?} after the kill");
 
-        machine.through(&Arc::new(Line::intact()), |_, _| false)?;
+        machine.reconnect()?;
         machine.converge().await?;
         let running = machine.running().await?;
         assert_eq!((machine.served("example.org").await?, running.keys().map(String::as_str).collect::<Vec<_>>()), (next.clone(), vec!["app.web.serve.1", "app.web.serve.2", "ingress.proxy"]));

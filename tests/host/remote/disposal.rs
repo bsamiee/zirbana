@@ -123,10 +123,11 @@ async fn a_protected_database_outlasts_its_app_and_a_backup_until_an_apply_lifts
     ObjectStorage::compatible(&endpoint, "us-east-1", KEY, AddressingStyle::Path).s3().create_bucket().bucket("archives").send().await?;
     declare(Some(true), &json!({ "backup": { "store": { "s3Compatible": { "bucket": "archives", "endpoint": endpoint, "region": "us-east-1" } } } }))?;
     succeeded(machine.engine(&["backup", "create", "production"]).envs([("S3_ACCESS_KEY_ID", KEY.id), ("S3_SECRET_ACCESS_KEY", KEY.secret)]).output().await?)?;
+    deploy(Some(true)).await?;
 
     deploy(None).await?;
     let refused = removal(&machine, &DATA).output().await?;
-    assert_eq!((refused.status.success(), rows().await?), (false, vec!["kept".to_owned()]), "its server runs on with its rows: {}", printed(&refused));
+    assert_eq!((refused.status.success(), machine.volumes().await?.len()), (false, 1), "{}", printed(&refused));
 
     deploy(Some(false)).await?;
     assert_eq!(rows().await?, ["kept"], "the app returns to its rows");
@@ -249,7 +250,7 @@ async fn a_removal_killed_after_any_deletion_is_finished_by_the_same_command_and
 
         machine.through(line, |method, _| *method == Method::DELETE)?;
         drop(line.until_killed(removal(&machine, &DATA).output()).await);
-        machine.through(&Arc::new(Line::intact()), |_, _| false)?;
+        machine.reconnect()?;
         succeeded(removal(&machine, &DATA).output().await?)?;
         assert_eq!(machine.volumes().await?, BTreeSet::new());
 

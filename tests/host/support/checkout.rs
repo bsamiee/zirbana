@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::io;
 use std::process::Stdio;
 
-use oci_spec::image::Digest;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -83,24 +82,23 @@ impl Checkout {
         let mut lines = BufReader::new(child.stdout.take().ok_or("up has no output")?).lines();
         let ready = async {
             while let Some(line) = lines.next_line().await? {
-                if let Some((address, image)) = line.split_once(" ready at ").and_then(|(_, served)| served.strip_suffix(')')?.split_once(" (")) {
-                    return Ok::<_, Box<dyn Error>>(Some((address.parse()?, image.parse()?)));
+                if let Some((address, _)) = line.split_once(" ready at ").and_then(|(_, served)| served.split_once(" (")) {
+                    return Ok::<_, Box<dyn Error>>(Some(address.parse()?));
                 }
             }
             Ok(None)
         };
-        let Some((address, image)) = timeout(Duration::from_mins(5), ready).await?? else {
+        let Some(address) = timeout(Duration::from_mins(5), ready).await?? else {
             let mut refusal = String::new();
             child.stderr.take().ok_or("up has no diagnostics")?.read_to_string(&mut refusal).await?;
             return Err(format!("up ends before its app is ready: {refusal}").into());
         };
-        Ok(Up { address, image, child, session })
+        Ok(Up { address, child, session })
     }
 }
 
 pub(crate) struct Up {
     pub(crate) address: SocketAddr,
-    pub(crate) image: Digest,
     child: Child,
     session: Child,
 }

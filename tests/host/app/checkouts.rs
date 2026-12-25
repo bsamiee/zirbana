@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::http::{StatusCode, Uri};
+use itertools::Itertools;
 use redis::aio::MultiplexedConnection;
 use redis::{AsyncTypedCommands, Client, ConnectionAddr, IntoConnectionInfo, RedisConnectionInfo};
 use secrecy::ExposeSecret;
@@ -14,11 +15,10 @@ use tempfile::TempDir;
 use tokio::net::UnixListener;
 use tokio::process::Command;
 use tokio_util::task::AbortOnDropHandle;
-use zirbana::hosting::ServiceKind;
 use zirbana_deployment::record::Instance;
 use zirbana_docker::Host;
 use zirbana_faults::{Fault, Line, wire};
-use zirbana_placement::catalog::{Generated, instance};
+use zirbana_placement::catalog::Generated;
 use zirbana_valkey::container::PORT;
 
 use crate::support::checkout::Checkout;
@@ -37,7 +37,7 @@ const WORD: &str = "indigo";
 fn sessions() -> Value { json!({ "apps": [{ "id": "app:notes", "source": { "image": { "reference": BUSYBOX } }, "resources": { "sessions": { "kv": {} } } }] }) }
 
 async fn stored(trial: &Checkout) -> Result<Instance, Box<dyn Error>> {
-    Ok(trial.state().await?.services.instances.remove(&instance(ServiceKind::KeyValue)).ok_or("the checkout records no session store")?)
+    Ok(trial.state().await?.services.instances.into_values().exactly_one().map_err(|held| format!("{} services recorded for one store", held.len()))?)
 }
 
 async fn connected(trial: &Checkout, original: &Instance) -> Result<MultiplexedConnection, Box<dyn Error>> {
