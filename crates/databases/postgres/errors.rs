@@ -54,6 +54,31 @@ pub enum PostgresError {
     Cleanup { source: Box<Self>, cleanup: Box<Self> },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Cause {
+    Unreachable,
+    Busy,
+    Forbidden,
+    Refused,
+}
+
+impl From<&sqlx::Error> for Cause {
+    fn from(failure: &sqlx::Error) -> Self {
+        match failure {
+            sqlx::Error::Database(answer) => match answer.code().as_deref().map(str::as_bytes) {
+                Some(b"3D000" | b"57P01" | b"57P02" | b"57P03" | [b'0' | b'5', b'8', ..]) => Self::Unreachable,
+                Some(b"25P03" | b"25P04" | [b'4', b'0', ..] | [b'5', b'3' | b'5' | b'7', ..]) => Self::Busy,
+                Some(b"42501" | [b'2', b'8', ..]) => Self::Forbidden,
+                Some(_) | None => Self::Refused,
+            },
+            sqlx::Error::PoolTimedOut => Self::Busy,
+            sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) | sqlx::Error::WorkerCrashed | sqlx::Error::BeginFailed => Self::Unreachable,
+            _ => Self::Refused,
+        }
+    }
+}
+
 impl PostgresError {
     pub(crate) fn refused(subject: impl Display, reason: impl Display) -> Self { Self::Refused { subject: subject.to_string(), reason: reason.to_string() } }
 
@@ -81,6 +106,9 @@ impl PostgresError {
             _ => None,
         }
     }
+
+    #[must_use]
+    pub fn cause(&self) -> Option<Cause> { self.query().map(Cause::from) }
 
     pub(crate) fn decode<'answer, T: Deserialize<'answer>>(tool: &'static str, answer: &'answer [u8]) -> Result<T, Self> {
         let mut json = serde_json::Deserializer::from_slice(answer);
