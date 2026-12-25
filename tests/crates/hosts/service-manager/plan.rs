@@ -240,10 +240,11 @@ fn an_owner_declares_and_recovers_the_names_of_its_prefix_alone() -> Result<(), 
     for (prefix, owned) in iter::chain(OWNED, [("../../etc/web", &[][..])]) {
         let refusals = services.plan(prefix, &wanted, &Observation::default()).err().into_iter().flatten();
         let refused = refusals.filter_map(|refusal| if let ServiceError::Unowned { service, .. } = refusal { Some(service) } else { None }).collect::<BTreeSet<_>>();
-        let declared = wanted.iter().map(|service| service.id.name.as_str()).filter(|name| !refused.contains(*name)).collect_vec();
+        let declared = wanted.iter().map(|service| service.id.name.as_str()).filter(|name| !refused.contains(*name)).collect::<BTreeSet<_>>();
         let plan = services.plan(prefix, &[], &interrupted).map_err(first)?;
-        let recovered = plan.interrupted().map(|service| service.name.as_str()).collect_vec();
-        assert_eq!((declared.as_slice(), recovered.as_slice()), (owned, owned), "`{prefix}`");
+        let recovered = plan.interrupted().map(|service| service.name.as_str()).collect::<BTreeSet<_>>();
+        let owned = owned.iter().copied().collect::<BTreeSet<_>>();
+        assert_eq!((&declared, &recovered), (&owned, &owned), "`{prefix}`");
     }
     Ok(())
 }

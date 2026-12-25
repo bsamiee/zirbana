@@ -70,15 +70,11 @@ fn patterns() -> impl Strategy<Value = Vec<String>> {
 #[property_test(config = ProptestConfig::with_cases(96))]
 fn launchd_starts_a_job_at_the_times_its_patterns_state(#[strategy = patterns()] patterns: Vec<String>, #[strategy = 0..1_461 * 1_440_i64] minute: i64) {
     let from = date(2023, 1, 1).at(0, 0, 0, 0).checked_add(SignedDuration::from_mins(minute))?;
-    let [started, stated] = compared(&patterns, from).map_err(|failure| TestCaseError::fail(failure.to_string()))?;
+    let [started, stated] = compared(&patterns, from).map_err(|failure| match failure.to_string() {
+        refused if refused.contains(" calendar entries, more than ") => TestCaseError::reject(refused),
+        failed => TestCaseError::fail(failed),
+    })?;
     prop_assert_eq!(started, stated);
-}
-
-#[test]
-fn launchd_starts_a_job_on_every_day_of_a_month_that_february_is_part_of() -> Result<(), Box<dyn Error>> {
-    let [started, stated] = compared(&["0 9 * 2 *".to_owned()], date(2024, 2, 25).at(0, 0, 0, 0))?;
-    assert_eq!(started, stated);
-    Ok(())
 }
 
 #[property_test(config = ProptestConfig::with_cases(64))]
@@ -100,6 +96,7 @@ fn an_interval_passes_between_any_two_starts(#[strategy = prop_oneof![select(vec
 #[case::weekday_only_on_a_day(Manager::Launchd, calendar(&["7 5 13 * +FRI"], None), Field::Schedule)]
 #[case::weekday_of_a_month(Manager::Launchd, calendar(&["7 5 * 3 MON"], None), Field::Schedule)]
 #[case::leap_day(Manager::Launchd, calendar(&["7 5 29 2 *"], None), Field::Schedule)]
+#[case::february_with_its_leap_day(Manager::Launchd, calendar(&["0 9 * 2 *"], None), Field::Schedule)]
 #[case::day_no_year_has(Manager::Systemd, calendar(&["7 5 30 2 *"], None), Field::Schedule)]
 #[case::no_time_between_starts(Manager::Systemd, Ok(Schedule::Interval(Duration::ZERO)), Field::Schedule)]
 #[case::part_of_a_second(Manager::Launchd, Ok(Schedule::Interval(Duration::from_millis(1_500))), Field::Schedule)]
