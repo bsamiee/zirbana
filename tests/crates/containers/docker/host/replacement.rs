@@ -266,6 +266,10 @@ async fn a_predecessor_serves_the_connections_it_accepted(#[case] drain: Duratio
     let mut renames = trial.engine.api().events(Some(EventsOptions { filters: Some(filters), ..EventsOptions::default() }));
     let using = async {
         while renames.try_next().await?.and_then(|event| event.actor?.attributes?.remove("name")).ok_or("Docker ended its events")? != web {}
+        let ended = async |client: &mut TcpStream| client.read(&mut [0]).await.unwrap_or_default();
+        if closes {
+            assert!(timeout(Duration::from_secs(1), ended(&mut client)).await.is_err(), "the predecessor left its client");
+        }
         echoed(&mut client).await?;
         Outcome::Ok((!closes).then_some(client))
     };

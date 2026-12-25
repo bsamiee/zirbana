@@ -6,6 +6,7 @@ use rstest::rstest;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
+use tokio::time::timeout;
 use zirbana_docker::{Docker, DockerError, Host};
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -28,7 +29,7 @@ async fn a_request_past_its_limit_is_named_and_the_next_one_is_answered() -> Res
         assert_matches!(refused, Err(DockerError::TimedOut { subject, .. }) if subject.ends_with("/containers/stalled/json"));
         docker.container("next").await
     };
-    let (served, answered) = tokio::join!(serving, calling);
+    let (served, answered) = timeout(Duration::from_secs(20), async { tokio::join!(serving, calling) }).await?;
     served?;
     assert_eq!(answered?.and_then(|held| held.id).as_deref(), Some("next"));
     Ok(())

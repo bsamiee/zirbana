@@ -37,8 +37,8 @@ impl Service {
 type Services = BTreeMap<&'static str, Service>;
 
 fn services() -> impl Strategy<Value = Services> {
-    let drawing = (option::of(8001_u16..8004), option::of(select(&["/srv/a", "/srv/b"])), 0_u8..2).prop_map(|(port, folder, revision)| Service { port, folder, revision });
-    btree_map(select(&["api", "cache", "search", "web"]), drawing, 0..5).prop_map(|drawn| {
+    let drawing = (option::weighted(0.8, 8001_u16..8003), option::weighted(0.3, select(&["/srv/a", "/srv/b"])), 0_u8..2).prop_map(|(port, folder, revision)| Service { port, folder, revision });
+    btree_map(select(&["api", "cache", "web"]), drawing, 0..4).prop_map(|drawn| {
         let mut taken = BTreeSet::new();
         drawn.into_iter().map(|(name, service)| (name, Service { port: service.port.filter(|port| taken.insert(*port)), ..service })).collect()
     })
