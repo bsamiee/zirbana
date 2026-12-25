@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use secrecy::zeroize::Zeroize;
 use secrecy::{SecretBox, SecretString};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;
@@ -56,8 +56,8 @@ pub trait Disclose {
     fn disclosed(self) -> Self;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Deref, derive_more::Display)]
-#[serde(transparent)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Deref, derive_more::Display)]
+#[serde(from = "T", bound(deserialize = "T: Disclose + Deserialize<'de>"))]
 pub struct Withheld<T>(T);
 
 impl<T> Printable for Withheld<T> {}

@@ -77,6 +77,12 @@ impl ShareKind {
         .flatten()
     }
 
+    pub(crate) fn retain_messages(&mut self, keeps: impl Fn(&MessageBinding) -> bool) {
+        if let Self::Database { queues, streams, .. } = self {
+            [queues, streams].into_iter().for_each(|held| held.retain(&keeps));
+        }
+    }
+
     pub fn received(&self) -> impl Iterator<Item = (&MessageBinding, &BTreeMap<Address, usize>)> {
         self.messages().filter_map(|message| match &message.delivery {
             DeliveryMode::Stored { senders, .. } => Some((message, senders)),

@@ -24,7 +24,7 @@ use zirbana_terminal::process::ExitStatus;
 
 use crate::accounts::requirements::Scope;
 use crate::application::container::process_name;
-use crate::application::task::Attempt;
+use crate::application::task::TaskRun;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
 use crate::ownership::{WorkloadLabel, labelled};
@@ -99,7 +99,7 @@ impl<'run> Lookup<'run> {
             (_, None) => self.services(&local_resources(document, &state.native())?.instances)?,
         };
         let connections = operator.environment.map(|named| operator.connections(named));
-        let tasks = state.records.values().filter_map(|record| Attempt::latest(record)?.container).collect::<BTreeSet<_>>();
+        let tasks = state.records.values().filter_map(|record| TaskRun::latest(record).map(|run| run.container)).collect::<BTreeSet<_>>();
         let listed = stream::iter(machines)
             .map(async |(name, machine)| {
                 let listing = async {

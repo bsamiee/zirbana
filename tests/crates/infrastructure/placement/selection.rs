@@ -260,6 +260,23 @@ fn an_app_joins_a_running_server_only_where_its_messages_can_be_delivered(#[case
 }
 
 #[rstest]
+#[case::none(Some(vec![]), None)]
+#[case::the_queue(Some(vec!["mail"]), Some("queue:mail"))]
+#[case::unread(None, Some("queue:mail"))]
+fn a_database_outside_the_change_keeps_the_messages_it_holds(#[case] held: Option<Vec<&str>>, #[case] forwards: Option<&str>) -> Result<(), Failure> {
+    let apps = [app("api", r#""db":{"postgres":{}}"#), app("blog", r#""mail":{"receive":{"queue":{"name":"mail"}}}"#), app("shop", r#""db":{"postgres":{}},"mail":{"queue":{"name":"mail"}}"#)];
+    let document = decode(&backend("", &["box"], &apps, r#","instances":[{"service":"postgres","id":"instance:primary","serves":["app:api","app:shop"]}]"#))?;
+    let machines = observed(document.environments.first().ok_or(Failure::Missing("environment"))?);
+    let owner = "app:shop/database:db".parse::<Address>()?;
+    let before = deployed(&choosing(&document, "app:shop", machines.clone())??, machines);
+    let messages = held.iter().map(|held| (owner.clone(), held.iter().map(ToString::to_string).collect())).collect();
+    let placement = choosing(&document, "app:api", Evidence { messages, ..before })??;
+    let shares = placement.resources.instances.iter().flat_map(|instance| &instance.shares).filter(|share| share.owner == owner);
+    assert_eq!(shares.flat_map(|share| share.kind.messages()).map(|message| message.name.to_string()).collect::<Vec<_>>(), Vec::from_iter(forwards), "{held:?}");
+    Ok(())
+}
+
+#[rstest]
 #[case::with_its_app("app:shop")]
 #[case::alone("route:example.com")]
 fn a_route_is_refused_to_a_running_process_that_the_ingress_cannot_reach(#[case] chosen: &str) -> Result<(), Failure> {

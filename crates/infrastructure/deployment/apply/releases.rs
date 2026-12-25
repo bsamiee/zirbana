@@ -32,7 +32,7 @@ use crate::application::configuration::{self, Configuration};
 use crate::application::container::{Mode, Workload, process_name, volume_name};
 use crate::application::image::{Engine, Runnable};
 use crate::application::process::Launch;
-use crate::application::task::{Attempt, Purpose, Task, data_identity, data_shares};
+use crate::application::task::{Purpose, Task, TaskRun, data_identity, data_shares};
 use crate::application::{AppHost, Runtime};
 use crate::ingress::{self, Backend, Gateway, Ingress, Publication, Published, ROUTES, origin, publications, routed};
 use crate::release::{Contents, MountPoint, Replica, Running, volumes};
@@ -279,12 +279,19 @@ impl<'run> Deploying<'run> {
         let (host, app) = (self.host(on.name())?, held.declared()?);
         let runtime = host.ready()?;
         let (name, process) = app.processes().find(|(declared, _)| *declared == name).ok_or_else(|| DeploymentError::Unplanned { name: name.clone() })?;
-        let sent = step.receipt::<Attempt>()?.filter(|sent| sent.container.is_some());
-        sent.is_none_or(|sent| sent.machine.as_ref() == Some(on)).ok_or_else(|| refused(&step.change.address, "was started on a different machine"))?;
+        let address = &step.change.address;
+        let engine = |run: &TaskRun| match &run.machine {
+            Some(earlier) if earlier != on => self
+                .host(earlier.name())
+                .and_then(Host::ready)
+                .map(|earlier| &earlier.docker)
+                .map_err(|_| refused(address, format!("was started on {earlier}, which this run did not reach. Bring that machine back, or look at what the task did and settle its request"))),
+            _ => Ok(&runtime.docker),
+        };
         let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
         let process = self.named.sized(&reference, process);
         let device = runtime.devices.get(&(reference, NonZero::<usize>::MIN)).cloned();
-        let task = Task { host: self.apps_on(runtime, &runtime.docker), app, name, process: &process, machine: Some(on.clone()), device, last: self.claim.state().last_runs.get(&step.change.address).cloned() };
+        let task = Task { host: self.apps_on(runtime, &runtime.docker), app, name, process: &process, machine: Some(on.clone()), device, last: self.claim.state().last_runs.get(address).cloned() };
         let prepare = async { Ok((held.runnable(on.name())?, self.configured(held, host).await?)) };
         let purpose = async {
             let (contents, state) = (held.identity.ok_or_else(|| DeploymentError::Unplanned { name: held.name.clone() })?, self.claim.state());
@@ -295,7 +302,7 @@ impl<'run> Deploying<'run> {
             });
             Ok(Purpose::Release { contents, data: data.await? })
         };
-        Box::pin(task.run(purpose, prepare, step)).await
+        Box::pin(task.run(engine, purpose, prepare, step)).await
     }
 
     pub(super) fn wanted(&self) -> impl Iterator<Item = (&'run ProcessReference, &'run Id<{ Kind::Machine }>, String)> {

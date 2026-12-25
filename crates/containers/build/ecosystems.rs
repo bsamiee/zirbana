@@ -4,8 +4,6 @@ mod node;
 mod python;
 pub(crate) mod rust;
 
-pub use self::node::PackageManager;
-
 use core::fmt;
 use core::str::FromStr;
 use std::borrow::Cow;
@@ -24,6 +22,7 @@ use zirbana_registry::PinnedImage;
 
 use self::dotnet::RollForward;
 use self::evaluation::Evaluation;
+pub use self::node::PackageManager;
 use crate::definition::{Steps, exec_form};
 
 // --- [VALUES] --------------------------------------------------------------------------
