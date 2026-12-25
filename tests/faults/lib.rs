@@ -1,3 +1,4 @@
+use core::error::Error;
 use core::fmt::Debug;
 use core::future::{pending, poll_fn};
 use core::pin::{Pin, pin};
@@ -8,6 +9,9 @@ use std::sync::Arc;
 use futures::FutureExt;
 use futures::future::{LocalBoxFuture, join_all, maybe_done};
 use proptest::sample::Index;
+use proptest::test_runner::TestCaseError;
+use tokio::runtime::Builder;
+use tokio::sync::RwLock;
 use tokio::task::yield_now;
 use tokio_util::sync::CancellationToken;
 
@@ -32,6 +36,7 @@ pub struct Line {
     fault: Fault,
     at: usize,
     calls: AtomicUsize,
+    sending: RwLock<()>,
     killed: CancellationToken,
 }
 
@@ -46,16 +51,22 @@ pub struct Broken<E> {
 
 impl Line {
     #[must_use]
-    pub fn new(fault: Fault, at: usize) -> Self { Self { fault, at, calls: AtomicUsize::new(0), killed: CancellationToken::new() } }
+    pub fn new(fault: Fault, at: usize) -> Self { Self { fault, at, calls: AtomicUsize::new(0), sending: RwLock::new(()), killed: CancellationToken::new() } }
 
     #[must_use]
     pub fn intact() -> Self { Self::new(Fault::Unsent, usize::MAX) }
 
+    #[must_use]
+    pub fn met(&self) -> usize { self.calls.load(Ordering::Relaxed) }
+
+    #[must_use]
+    pub const fn lives(&self) -> bool { !matches!(self.fault, Fault::KilledBefore | Fault::KilledAfter) }
+
     pub async fn call<T, E>(&self, effect: impl Future<Output = Result<T, E>>, lost: impl FnOnce() -> E) -> Result<T, E> {
         yield_now().await;
+        let sending = self.sending.read().await;
         let call = self.calls.fetch_add(1, Ordering::Relaxed);
-        let is_killing = matches!(self.fault, Fault::KilledBefore | Fault::KilledAfter);
-        if call < self.at || (call > self.at && !is_killing) || self.fault == Fault::Dropped {
+        if call < self.at || (call > self.at && self.lives()) || self.fault == Fault::Dropped {
             let answer = effect.await;
             if call == self.at {
                 self.killed.cancel();
@@ -66,11 +77,15 @@ impl Line {
         if call == self.at && matches!(self.fault, Fault::Unanswered | Fault::KilledAfter) {
             drop(effect.await);
         }
-        if is_killing {
-            self.killed.cancel();
-            pending::<()>().await;
+        drop(sending);
+        if self.lives() {
+            return Err(lost());
         }
-        Err(lost())
+        if call == self.at {
+            drop(self.sending.write().await);
+            self.killed.cancel();
+        }
+        pending().await
     }
 
     pub async fn until_killed<T>(&self, work: impl Future<Output = T>) -> Option<T> { self.killed.run_until_cancelled(work).await }
@@ -80,7 +95,7 @@ pub async fn sweep<E>(fault: Fault, width: usize, run: impl AsyncFn(&Arc<Line>) 
     let cut = async |at| {
         let line = Arc::new(Line::new(fault, at));
         run(&line).await.map_err(|source| Broken { line: Arc::clone(&line), source })?;
-        Ok(line.calls.load(Ordering::Relaxed) > at)
+        Ok(line.met() > at)
     };
     let mut met = 0;
     loop {
@@ -92,6 +107,11 @@ pub async fn sweep<E>(fault: Fault, width: usize, run: impl AsyncFn(&Arc<Line>) 
             return Ok(met);
         }
     }
+}
+
+pub fn ran<T>(work: impl Future<Output = Result<T, Box<dyn Error + Send + Sync>>>) -> Result<T, TestCaseError> {
+    let ran = Builder::new_current_thread().enable_all().build().map_err(Into::into).and_then(|runtime| runtime.block_on(work));
+    ran.map_err(|failure| TestCaseError::fail(failure.to_string()))
 }
 
 pub async fn abandoned<T>(polls: usize, work: impl Future<Output = T>) -> Option<T> {

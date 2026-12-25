@@ -206,7 +206,7 @@ pub(super) fn docker(error: &DockerError) -> FailureClass {
 pub(super) fn postgres(error: &PostgresError) -> FailureClass {
     match error {
         PostgresError::Independent(errors) => errors.iter().map(postgres).max().unwrap_or(FailureClass::Unavailable),
-        PostgresError::Cleanup { source, .. } | PostgresError::SchemaApply { source, .. } => postgres(source),
+        PostgresError::Cleanup { failure: source, .. } | PostgresError::SchemaApply { source, .. } => postgres(source),
         PostgresError::Docker(source) => docker(source),
         PostgresError::Io(source) => source.into(),
         PostgresError::Database(_)

@@ -38,6 +38,7 @@ pub(crate) struct AppHost<'run> {
 }
 
 pub(crate) struct Runtime<'deployment> {
+    pub machine: &'deployment Name,
     pub is_routed: bool,
     pub origin: Option<IpAddr>,
     pub devices: &'deployment BTreeMap<(ProcessReference, NonZero<usize>), DeviceRequest>,

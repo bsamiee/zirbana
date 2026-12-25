@@ -33,7 +33,6 @@ export = [
     "dep:http",
     "dep:http-body-util",
     "dep:httpdate",
-    "dep:percent-encoding",
     "dep:reqwest",
     "dep:serde_with",
     "dep:tonic",
@@ -80,7 +79,7 @@ negotiator = { workspace = true, optional = true }
 opentelemetry = { workspace = true, features = ["trace"] }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs", "metrics", "trace", "with-serde"] }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"] }
-percent-encoding = { workspace = true, optional = true }
+percent-encoding.workspace = true
 prometheus-client = { workspace = true, optional = true }
 prometheus-scraper = { workspace = true, optional = true }
 prost.workspace = true
@@ -104,14 +103,19 @@ tracing = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
-hex.workspace = true
+derive_more = { workspace = true, features = ["display", "error", "from"] }
+fs-err.workspace = true
+futures = { workspace = true, features = ["std"] }
+itertools = { workspace = true, features = ["use_std"] }
+proptest.workspace = true
+prost = { workspace = true, features = ["derive"] }
 rcgen.workspace = true
-tokio-rustls = { workspace = true, features = ["aws_lc_rs"] }
-opentelemetry-proto = { workspace = true, features = ["gen-tonic"] }
-reqwest = { workspace = true, features = ["json"] }
+reqwest = { workspace = true, features = ["json", "stream"] }
+rstest.workspace = true
 tempfile.workspace = true
-tiny_http.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs"] }
+zirbana-faults.workspace = true
 
 # --- [LINTS] ----------------------------------------------------------------------------
 

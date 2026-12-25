@@ -125,6 +125,9 @@ impl Trial {
         }
         let (docker, _wire) = cut(self.home.path(), line)?;
         drop(line.until_killed(Box::pin(self.converge(&docker, "second", identity))).await);
+        if line.lives() {
+            docker.finished().await;
+        }
         self.held().await
     }
 

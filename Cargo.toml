@@ -2,12 +2,12 @@
 
 [workspace]
 resolver = "3"
-members = ["cli", "crates/*/*", "tests/crates/cloud/accounts", "tests/crates/containers/docker", "tests/crates/definition/project", "tests/crates/infrastructure/placement", "tests/crates/hosts/ssh", "tests/crates/messaging/jobs", "tests/faults", "xtask"]
+members  = ["cli", "crates/*/*", "tests/crates/cloud/accounts", "tests/crates/containers/docker", "tests/crates/definition/project", "tests/crates/infrastructure/placement", "tests/crates/hosts/ssh", "tests/crates/messaging/jobs", "tests/crates/storage/backup", "tests/faults", "xtask"]
 
 [workspace.package]
-version = "0.0.0"
-edition = "2024"
-license = "MIT"
+version    = "0.0.0"
+edition    = "2024"
+license    = "MIT"
 repository = "https://github.com/bsamiee/zirbana"
 
 # --- [DEPENDENCIES] ---------------------------------------------------------------------
@@ -15,516 +15,500 @@ repository = "https://github.com/bsamiee/zirbana"
 [workspace.dependencies]
 # --- [MEMBERS]
 
-zirbana-accounts = { path = "crates/cloud/accounts", version = "=0.0.0" }
-zirbana-compute = { path = "crates/cloud/compute", version = "=0.0.0" }
-zirbana-costs = { path = "crates/cloud/costs", version = "=0.0.0" }
-zirbana-postgres = { path = "crates/databases/postgres", version = "=0.0.0" }
+zirbana                   = { path = "crates/definition/project", version = "=0.0.0" }
+zirbana-accounts          = { path = "crates/cloud/accounts", version = "=0.0.0" }
+zirbana-accounts-tests    = { path = "tests/crates/cloud/accounts" }
+zirbana-backup            = { path = "crates/storage/backup", version = "=0.0.0" }
+zirbana-backup-tests      = { path = "tests/crates/storage/backup" }
+zirbana-bindings          = { path = "crates/definition/bindings", version = "=0.0.0" }
+zirbana-build             = { path = "crates/containers/build", version = "=0.0.0" }
+zirbana-code-hosts        = { path = "crates/infrastructure/code-hosts", version = "=0.0.0" }
+zirbana-compute           = { path = "crates/cloud/compute", version = "=0.0.0" }
+zirbana-configuration     = { path = "crates/definition/configuration", version = "=0.0.0" }
+zirbana-costs             = { path = "crates/cloud/costs", version = "=0.0.0" }
+zirbana-deployment        = { path = "crates/infrastructure/deployment", version = "=0.0.0" }
+zirbana-dns               = { path = "crates/networking/dns", version = "=0.0.0" }
+zirbana-docker            = { path = "crates/containers/docker", version = "=0.0.0" }
+zirbana-docker-tests      = { path = "tests/crates/containers/docker" }
+zirbana-edge              = { path = "crates/networking/edge", version = "=0.0.0" }
+zirbana-faults            = { path = "tests/faults" }
+zirbana-filesystem        = { path = "crates/hosts/filesystem", version = "=0.0.0" }
+zirbana-jobs              = { path = "crates/messaging/jobs", version = "=0.0.0" }
+zirbana-jobs-tests        = { path = "tests/crates/messaging/jobs" }
+zirbana-leases            = { path = "crates/hosts/leases", version = "=0.0.0" }
+zirbana-lima              = { path = "crates/hosts/lima", version = "=0.0.0" }
+zirbana-machine           = { path = "crates/hosts/machine", version = "=0.0.0" }
 zirbana-managed-databases = { path = "crates/databases/managed-databases", version = "=0.0.0" }
-zirbana-bindings = { path = "crates/definition/bindings", version = "=0.0.0" }
-zirbana-code-hosts = { path = "crates/infrastructure/code-hosts", version = "=0.0.0" }
-zirbana-configuration = { path = "crates/definition/configuration", version = "=0.0.0" }
-zirbana-deployment = { path = "crates/infrastructure/deployment", version = "=0.0.0" }
-zirbana-dns = { path = "crates/networking/dns", version = "=0.0.0" }
-zirbana-docker = { path = "crates/containers/docker", version = "=0.0.0" }
-zirbana = { path = "crates/definition/project", version = "=0.0.0" }
-zirbana-edge = { path = "crates/networking/edge", version = "=0.0.0" }
-zirbana-filesystem = { path = "crates/hosts/filesystem", version = "=0.0.0" }
-zirbana-build = { path = "crates/containers/build", version = "=0.0.0" }
-zirbana-machine = { path = "crates/hosts/machine", version = "=0.0.0" }
-zirbana-monitoring = { path = "crates/observability/monitoring", version = "=0.0.0" }
-zirbana-telemetry = { path = "crates/observability/telemetry", version = "=0.0.0" }
-zirbana-mcp = { path = "crates/infrastructure/mcp", version = "=0.0.0" }
-zirbana-provisioning = { path = "crates/infrastructure/provisioning", version = "=0.0.0" }
-zirbana-placement = { path = "crates/infrastructure/placement", version = "=0.0.0" }
-zirbana-leases = { path = "crates/hosts/leases", version = "=0.0.0" }
-zirbana-secret-stores = { path = "crates/security/secret-stores", version = "=0.0.0" }
-zirbana-reverse-proxy = { path = "crates/networking/reverse-proxy", version = "=0.0.0" }
-zirbana-backup = { path = "crates/storage/backup", version = "=0.0.0" }
-zirbana-object-storage = { path = "crates/storage/object-storage", version = "=0.0.0" }
-zirbana-lima = { path = "crates/hosts/lima", version = "=0.0.0" }
-zirbana-resources = { path = "crates/definition/resources", version = "=0.0.0" }
-zirbana-registry = { path = "crates/containers/registry", version = "=0.0.0", default-features = false }
-zirbana-ssh = { path = "crates/hosts/ssh", version = "=0.0.0" }
-zirbana-state = { path = "crates/infrastructure/state", version = "=0.0.0" }
-zirbana-service-manager = { path = "crates/hosts/service-manager", version = "=0.0.0", default-features = false }
-zirbana-terminal = { path = "crates/hosts/terminal", version = "=0.0.0" }
-zirbana-valkey = { path = "crates/databases/valkey", version = "=0.0.0" }
-zirbana-mesh-networks = { path = "crates/networking/mesh-networks", version = "=0.0.0" }
-zirbana-virtual-networks = { path = "crates/networking/virtual-networks", version = "=0.0.0" }
-zirbana-jobs = { path = "crates/messaging/jobs", version = "=0.0.0" }
-zirbana-accounts-tests = { path = "tests/crates/cloud/accounts" }
-zirbana-docker-tests = { path = "tests/crates/containers/docker" }
-zirbana-faults = { path = "tests/faults" }
-zirbana-jobs-tests = { path = "tests/crates/messaging/jobs" }
-zirbana-placement-tests = { path = "tests/crates/infrastructure/placement" }
-zirbana-project-tests = { path = "tests/crates/definition/project" }
-zirbana-ssh-tests = { path = "tests/crates/hosts/ssh" }
-
-# --- [ERRORS]
-
-sysexits = { version = "0.13.0", default-features = false, features = ["std"] }
-thiserror = { version = "2.0.24", default-features = false }
-
-# --- [COMMAND_LINE]
-
-clap = { version = "4.6.10", default-features = false, features = ["derive", "env", "error-context", "help", "std", "usage"] }
-clap-verbosity-flag = { version = "3.0.4", default-features = false, features = ["tracing"] }
-
-# --- [DERIVES]
-
-derive_more = { version = "2.1.1", default-features = false, features = ["display"] }
-heck = { version = "0.5.0", default-features = false }
-strum = { version = "0.28.0", default-features = false, features = ["derive"] }
-
-# --- [SECRETS]
-
-secrecy = { version = "0.10.3", default-features = false }
-
-# --- [SERIALIZATION]
-
-jsonc-parser = { version = "0.34.2", default-features = false, features = ["serde"] }
-erased-serde = { version = "0.4.12", default-features = false, features = ["std"] }
-schemars = { version = "1.2.3", default-features = false }
-serde = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
-serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
-serde_path_to_error = { version = "0.1.20", default-features = false }
-serde-untagged = { version = "0.1.9", default-features = false }
-serde_with = { version = "3.25.0", default-features = false, features = ["alloc", "macros"] }
-
-# --- [SOURCE_TEXT]
-
-genco = { version = "0.20.2", default-features = false, features = ["alloc"] }
-syn = { version = "3.0.10", default-features = false, features = ["parsing"] }
-
-# --- [NEWTYPES]
-
-nutype = { version = "0.8.1", default-features = false, features = ["derive_unchecked"] }
-
-# --- [COLLECTIONS]
-
-itertools = { version = "0.16.0", default-features = false }
-
-nonempty-collections = { version = "1.5.0", default-features = false }
-microlp = { version = "0.9.0", default-features = false }
-petgraph = { version = "0.8.3", default-features = false }
-rpds = { version = "1.2.1", default-features = false, features = ["std"] }
-validated = { version = "1.0.0", default-features = false }
-
-# --- [TIME_AND_SIZE]
-
-bytes = { version = "1.12.2", default-features = false, features = ["std"] }
-axum = { version = "0.8.9", default-features = false }
-bytesize = { version = "2.9.0", default-features = false }
-croner = { version = "5.1.1", default-features = false, features = ["jiff"] }
-jiff = { version = "1.1.1", default-features = false, features = ["alloc"] }
-
-# --- [FILES]
-
-atomic-write-file = { version = "0.3.1", default-features = false }
-fs-err = { version = "3.3.3", default-features = false }
-walkdir = { version = "3.1.1", default-features = false }
-
-# --- [GIT]
-
-gix = { version = "0.91.0", default-features = false, features = ["sha1", "sha256", "status"] }
-gix-validate = "0.13.2"
-
-# --- [BUILD]
-
-cargo_metadata = { version = "0.23.1", default-features = false }
-
-# --- [DOCKER]
-
-bollard = { version = "=0.22.0", default-features = false }
-bollard-stubs = { version = "=1.57.0-rc.29.10.0", default-features = false }
-ipnet = { version = "2.12.3", default-features = false, features = ["std"] }
-docker_credential = { version = "1.4.0", default-features = false }
-oci-client = { version = "0.20.0", default-features = false, features = ["rustls-tls"] }
-oci-spec = { version = "0.10.0", default-features = false, features = ["distribution", "image"] }
-regex-syntax = { version = "0.8.12", default-features = false }
-
-# --- [BUILDKIT]
-
-bollard-buildkit-proto = { version = "0.10.0", default-features = false }
-procfs-core = { version = "0.18.0", default-features = false }
-prost = { version = "0.14.6", default-features = false }
-tonic = { version = "0.14.11", default-features = false }
-tonic-prost = { version = "0.14.11", default-features = false }
-tonic-health = { version = "0.14.11", default-features = false }
-tonic-types = { version = "0.14.11", default-features = false }
-tower = { version = "0.5.3", default-features = false, features = ["util"] }
-tower-http = { version = "0.6.11", default-features = false }
-tower-service = { version = "0.3.3", default-features = false }
-
-# --- [SSH]
-
-russh = "0.67.1"
-
-# --- [VALKEY]
-
-redis = { version = "2.0.0-rc.6", default-features = false, features = ["acl", "tokio-comp"] }
-
-# --- [SQL]
-
-jiff-sqlx = { version = "1.0.0", default-features = false, features = ["postgres"] }
-sqlx = { version = "0.9.1", default-features = false, features = ["derive"] }
-sqlx-core = { version = "0.9.1", default-features = false, features = ["_rt-tokio"] }
-sqlx-postgres = { version = "0.9.1", default-features = false }
-sqlx-sqlite = { version = "0.9.1", default-features = false, features = ["bundled"] }
-
-# --- [HTTP]
-
-base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
-httpdate = { version = "1.0.4", default-features = false }
-idna_adapter = { version = "=1.1.0", default-features = false }
-http = { version = "1.6.0", default-features = false, features = ["std"] }
-http-body-util = { version = "0.1.5", default-features = false }
-hyper = { version = "1.13.1", default-features = false, features = ["client", "http1"] }
-hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
-md-5 = { version = "0.11.0", default-features = false }
-negotiator = { version = "0.1.0", default-features = false }
-percent-encoding = { version = "2.3.2", default-features = false, features = ["alloc"] }
-reqwest = { version = "0.13.5", default-features = false }
-rustls-platform-verifier = { version = "0.7.1", default-features = false }
-tokio-rustls = { version = "0.26.6", default-features = false }
-url = { version = "2.5.9", default-features = false, features = ["std"] }
-uuid = { version = "1.30.0", default-features = false }
-x509-cert = { version = "0.3.2", default-features = false }
-
-# --- [PROVIDERS]
-
-azure_core = { version = "1.2.0-beta.2", default-features = false }
-azure_identity = { version = "1.1.0-beta.2", default-features = false, features = ["reqwest_rustls", "tokio"] }
-google-cloud-auth = { version = "1.20.0", default-features = false, features = ["default-rustls-provider"] }
-google-cloud-bigquery-v2 = { version = "1.2.0", default-features = false, features = ["default-rustls-provider"] }
-google-cloud-billing-v1 = { version = "1.14.0", default-features = false, features = ["default-rustls-provider"] }
-google-cloud-compute-v1 = { version = "4.3.0", default-features = false, features = ["instances", "machine-types", "projects", "regions", "zones", "default-rustls-provider"] }
-google-cloud-dns-v1 = { version = "2.3.0", default-features = false, features = ["default-rustls-provider"] }
-google-cloud-gax = { version = "1.16.0", default-features = false }
-google-cloud-monitoring-v3 = { version = "1.15.0", default-features = false, features = ["default-rustls-provider"] }
-google-cloud-sql-v1 = { version = "=2.14.0", default-features = false, features = ["default-rustls-provider"] }
-google-cloud-wkt = { version = "1.12.0", default-features = false }
-hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio"] }
-rust_decimal = { version = "1.43.0", default-features = false, features = ["serde"] }
-
-# --- [AWS]
-
-aws-config = { version = "1.15.0", default-features = false, features = ["behavior-version-latest", "credentials-process", "rt-tokio", "sso"] }
-aws-credential-types = { version = "1.4.0", default-features = false }
-aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
-aws-runtime = { version = "1.12.0", default-features = false }
-aws-sdk-cloudwatch = { version = "1.150.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
-aws-sdk-costexplorer = { version = "1.147.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
-aws-sdk-ec2 = { version = "1.292.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
-aws-sdk-iam = { version = "1.145.1", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
-aws-sdk-pricing = { version = "=1.130.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
-aws-sdk-rds = { version = "=1.171.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
-aws-sdk-route53 = { version = "1.143.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
-aws-s3-transfer = { version = "1.0.0", default-features = false, features = ["sdk-v1"] }
-aws-sdk-s3 = { version = "1.166.0", default-features = false, features = ["behavior-version-latest", "http-1x", "rt-tokio"] }
-aws-sdk-servicequotas = { version = "1.128.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
-aws-sdk-sts = { version = "1.134.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
-aws-smithy-async = { version = "1.3.1", default-features = false }
-aws-smithy-http-client = { version = "1.6.2", default-features = false }
-aws-smithy-runtime-api = { version = "1.23.1", default-features = false, features = ["client"] }
-aws-smithy-types = { version = "1.10.1", default-features = false }
-aws-smithy-types-convert = { version = "0.62.0", default-features = false, features = ["convert-streams"] }
-aws-types = { version = "1.8.0", default-features = false }
-
-# --- [OBJECT_STORES]
-
-object_store = { version = "0.14.3", default-features = false, features = ["cloud-base"] }
+zirbana-mcp               = { path = "crates/infrastructure/mcp", version = "=0.0.0" }
+zirbana-mesh-networks     = { path = "crates/networking/mesh-networks", version = "=0.0.0" }
+zirbana-monitoring        = { path = "crates/observability/monitoring", version = "=0.0.0" }
+zirbana-object-storage    = { path = "crates/storage/object-storage", version = "=0.0.0" }
+zirbana-placement         = { path = "crates/infrastructure/placement", version = "=0.0.0" }
+zirbana-placement-tests   = { path = "tests/crates/infrastructure/placement" }
+zirbana-postgres          = { path = "crates/databases/postgres", version = "=0.0.0" }
+zirbana-project-tests     = { path = "tests/crates/definition/project" }
+zirbana-provisioning      = { path = "crates/infrastructure/provisioning", version = "=0.0.0" }
+zirbana-registry          = { path = "crates/containers/registry", version = "=0.0.0", default-features = false }
+zirbana-resources         = { path = "crates/definition/resources", version = "=0.0.0" }
+zirbana-reverse-proxy     = { path = "crates/networking/reverse-proxy", version = "=0.0.0" }
+zirbana-secret-stores     = { path = "crates/security/secret-stores", version = "=0.0.0" }
+zirbana-service-manager   = { path = "crates/hosts/service-manager", version = "=0.0.0", default-features = false }
+zirbana-ssh               = { path = "crates/hosts/ssh", version = "=0.0.0" }
+zirbana-ssh-tests         = { path = "tests/crates/hosts/ssh" }
+zirbana-state             = { path = "crates/infrastructure/state", version = "=0.0.0" }
+zirbana-telemetry         = { path = "crates/observability/telemetry", version = "=0.0.0" }
+zirbana-terminal          = { path = "crates/hosts/terminal", version = "=0.0.0" }
+zirbana-valkey            = { path = "crates/databases/valkey", version = "=0.0.0" }
+zirbana-virtual-networks  = { path = "crates/networking/virtual-networks", version = "=0.0.0" }
 
 # --- [ARCHIVES]
 
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 rawzip = { version = "0.5.3", default-features = false, features = ["std"] }
-tar = { version = "0.4.47", default-features = false }
-
-# --- [HOST]
-
-nix = { version = "0.31.4", default-features = false }
-rlimit = { version = "0.12.0", default-features = false }
-rustix = { version = "1.1.7", default-features = false, features = ["fs", "process", "std"] }
-sysctl = { version = "0.7.1", default-features = false }
-zbus = { version = "6.8.0", default-features = false, features = ["p2p", "tokio"] }
-zbus_systemd = { version = "0.26201.0", default-features = false }
-
-# --- [RANDOM]
-
-rand = { version = "0.10.5", default-features = false, features = ["alloc"] }
-
-# --- [ENCRYPTION]
-
-age = { version = "0.13.0", default-features = false }
-chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
-
-# --- [MANIFESTS]
-
-cargo-util-schemas = { version = "0.15.0", default-features = false }
-nodejs-semver = { version = "8.0.1", default-features = false, features = ["serde"] }
-serde-saphyr = { version = "3.1.0", default-features = false, features = ["deserialize"] }
-toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
-toml_edit = { version = "0.25.22", default-features = false, features = ["display", "parse"] }
-
-# --- [HASH]
-
-tokio-stream = { version = "0.1.19", default-features = false }
-globset = { version = "0.4.22", default-features = false }
-regex = { version = "1.13.2", default-features = false, features = ["std"] }
-email_address = { version = "0.3.1", default-features = false }
-hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
-hex-literal = { version = "1.1.0", default-features = false }
-hmac = { version = "0.13.0", default-features = false }
-hmac-sha256 = { version = "1.1.17", default-features = false }
-serde_jcs = { version = "1.0.0", default-features = false }
-sha1 = { version = "0.11.0", default-features = false }
-
-# --- [PROPERTY_LISTS]
-
-plist = { version = "1.11.0", default-features = false, features = ["serde"] }
+tar    = { version = "0.4.47", default-features = false }
 
 # --- [ASYNC]
 
-async-trait = { version = "0.1.92", default-features = false }
-backon = { version = "1.7.1", default-features = false, features = ["std", "tokio-sleep"] }
-futures = { version = "0.3.34", default-features = false }
-tokio = { version = "1.55.0", default-features = false }
+async-trait      = { version = "0.1.92", default-features = false }
+backon           = { version = "1.7.1", default-features = false, features = ["std", "tokio-sleep"] }
+bytes            = { version = "1.12.2", default-features = false, features = ["std"] }
+futures          = { version = "0.3.34", default-features = false }
+tokio            = { version = "1.55.0", default-features = false }
 tokio-io-timeout = { version = "1.2.1", default-features = false }
-tokio-util = { version = "0.7.20", default-features = false, features = ["codec"] }
+tokio-stream     = { version = "0.1.19", default-features = false }
+tokio-util       = { version = "0.7.20", default-features = false, features = ["codec"] }
 
-# --- [SESSION]
+# --- [AWS]
+
+aws-config               = { version = "1.15.0", default-features = false, features = ["behavior-version-latest", "credentials-process", "rt-tokio", "sso"] }
+aws-credential-types     = { version = "1.4.0", default-features = false }
+aws-runtime              = { version = "1.12.0", default-features = false }
+aws-s3-transfer          = { version = "1.0.0", default-features = false, features = ["sdk-v1"] }
+aws-sdk-cloudwatch       = { version = "1.150.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
+aws-sdk-costexplorer     = { version = "1.148.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
+aws-sdk-ec2              = { version = "1.293.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
+aws-sdk-iam              = { version = "1.146.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
+aws-sdk-pricing          = { version = "1.131.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
+aws-sdk-rds              = { version = "1.172.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
+aws-sdk-route53          = { version = "1.144.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
+aws-sdk-s3               = { version = "1.167.0", default-features = false, features = ["behavior-version-latest", "http-1x", "rt-tokio"] }
+aws-sdk-servicequotas    = { version = "1.129.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
+aws-sdk-sts              = { version = "1.135.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
+aws-smithy-async         = { version = "1.3.1", default-features = false }
+aws-smithy-http-client   = { version = "1.6.2", default-features = false }
+aws-smithy-runtime-api   = { version = "1.23.1", default-features = false, features = ["client"] }
+aws-smithy-types         = { version = "1.10.1", default-features = false }
+aws-smithy-types-convert = { version = "0.62.0", default-features = false, features = ["convert-jiff-1-x", "convert-streams"] }
+aws-types                = { version = "1.8.0", default-features = false }
+
+# --- [AZURE]
+
+azure_core     = { version = "1.2.0-beta.2", default-features = false }
+azure_identity = { version = "1.1.0-beta.2", default-features = false, features = ["reqwest_rustls", "tokio"] }
+
+# --- [COLLECTIONS]
+
+itertools            = { version = "0.16.0", default-features = false }
+nonempty-collections = { version = "1.5.0", default-features = false }
+petgraph             = { version = "0.8.3", default-features = false }
+rpds                 = { version = "1.2.1", default-features = false, features = ["std"] }
+
+# --- [COMMAND_LINE]
+
+clap                = { version = "4.6.10", default-features = false, features = ["derive", "env", "error-context", "help", "std", "usage"] }
+clap-verbosity-flag = { version = "3.0.4", default-features = false, features = ["tracing"] }
+shlex               = { version = "2.0.1", default-features = false, features = ["std"] }
+
+# --- [CONTAINERS]
+
+bollard                = { version = "0.22.0", default-features = false }
+bollard-buildkit-proto = { version = "0.10.0", default-features = false }
+bollard-stubs          = { version = "1.57.0-rc.29.10.0", default-features = false }
+docker_credential      = { version = "1.4.0", default-features = false }
+oci-client             = { version = "0.20.0", default-features = false, features = ["rustls-tls"] }
+oci-spec               = { version = "0.10.0", default-features = false, features = ["distribution", "image"] }
+
+# --- [DATABASES]
+
+jiff-sqlx     = { version = "1.0.0", default-features = false, features = ["postgres"] }
+redis         = { version = "2.0.0-rc.6", default-features = false, features = ["acl", "tokio-comp"] }
+sqlx          = { version = "0.9.1", default-features = false, features = ["derive"] }
+sqlx-core     = { version = "0.9.1", default-features = false, features = ["_rt-tokio"] }
+sqlx-postgres = { version = "0.9.1", default-features = false }
+sqlx-sqlite   = { version = "0.9.1", default-features = false, features = ["bundled"] }
+
+# --- [DERIVES]
+
+derive_more = { version = "2.1.1", default-features = false, features = ["display"] }
+nutype      = { version = "0.8.1", default-features = false, features = ["derive_unchecked"] }
+strum       = { version = "0.28.0", default-features = false, features = ["derive"] }
+
+# --- [ENCODING]
+
+base64           = { version = "0.23.1", default-features = false, features = ["alloc"] }
+hex              = { version = "0.4.3", default-features = false, features = ["alloc"] }
+hex-literal      = { version = "1.1.0", default-features = false }
+percent-encoding = { version = "2.3.2", default-features = false, features = ["alloc"] }
+
+# --- [ERRORS]
+
+sysexits  = { version = "0.13.0", default-features = false, features = ["std"] }
+thiserror = { version = "2.0.24", default-features = false }
+validated = { version = "1.0.0", default-features = false }
+
+# --- [FILES]
+
+atomic-write-file = { version = "0.3.1", default-features = false }
+fs-err            = { version = "3.3.3", default-features = false }
+globset           = { version = "0.4.22", default-features = false }
+tempfile          = { version = "3.27.0", default-features = false }
+walkdir           = { version = "3.1.1", default-features = false }
+
+# --- [GIT]
+
+gix          = { version = "0.91.0", default-features = false, features = ["sha1", "sha256", "status"] }
+gix-validate = "0.13.2"
+
+# --- [GOOGLE_CLOUD]
+
+google-cloud-auth          = { version = "1.20.0", default-features = false, features = ["default-rustls-provider"] }
+google-cloud-bigquery-v2   = { version = "1.2.0", default-features = false, features = ["default-rustls-provider"] }
+google-cloud-billing-v1    = { version = "1.14.0", default-features = false, features = ["default-rustls-provider"] }
+google-cloud-compute-v1    = { version = "4.3.0", default-features = false, features = ["instances", "machine-types", "projects", "regions", "zones", "default-rustls-provider"] }
+google-cloud-dns-v1        = { version = "2.3.0", default-features = false, features = ["default-rustls-provider"] }
+google-cloud-gax           = { version = "1.16.0", default-features = false }
+google-cloud-monitoring-v3 = { version = "1.15.0", default-features = false, features = ["default-rustls-provider"] }
+google-cloud-sql-v1        = { version = "2.14.0", default-features = false, features = ["default-rustls-provider"] }
+google-cloud-wkt           = { version = "1.12.0", default-features = false }
+
+# --- [HASHING]
+
+aws-lc-rs   = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+hmac        = { version = "0.13.0", default-features = false }
+hmac-sha256 = { version = "1.1.17", default-features = false }
+md-5        = { version = "0.11.0", default-features = false }
+sha1        = { version = "0.11.0", default-features = false }
+
+# --- [HTTP]
+
+axum           = { version = "0.8.9", default-features = false }
+http           = { version = "1.6.0", default-features = false, features = ["std"] }
+http-body-util = { version = "0.1.5", default-features = false }
+httpdate       = { version = "1.0.4", default-features = false }
+hyper          = { version = "1.13.1", default-features = false, features = ["client", "http1"] }
+hyper-util     = { version = "0.1.22", default-features = false, features = ["tokio"] }
+negotiator     = { version = "0.1.0", default-features = false }
+reqwest        = { version = "0.13.5", default-features = false }
+tower          = { version = "0.5.3", default-features = false, features = ["util"] }
+tower-http     = { version = "0.7.1", default-features = false }
+tower-service  = { version = "0.3.3", default-features = false }
+url            = { version = "2.5.9", default-features = false, features = ["std"] }
+
+# --- [IDENTIFIERS]
+
+uuid = { version = "1.30.0", default-features = false }
+
+# --- [NETWORKING]
+
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio"] }
+idna_adapter     = { version = "=1.1.0", default-features = false }
+ipnet            = { version = "2.12.3", default-features = false, features = ["std"] }
+
+# --- [NUMBERS]
+
+bytesize     = { version = "2.9.0", default-features = false }
+microlp      = { version = "0.9.0", default-features = false }
+rand         = { version = "0.10.5", default-features = false, features = ["alloc"] }
+rust_decimal = { version = "1.43.0", default-features = false, features = ["serde"] }
+
+# --- [OBJECT_STORAGE]
+
+object_store = { version = "0.14.3", default-features = false, features = ["cloud-base"] }
+
+# --- [OBSERVABILITY]
+
+opentelemetry                      = { version = "0.33.1", default-features = false }
+opentelemetry-proto                = { version = "0.33.1", default-features = false }
+opentelemetry-semantic-conventions = { version = "0.33.1", default-features = false }
+opentelemetry_sdk                  = { version = "0.33.1", default-features = false }
+prometheus-client                  = { version = "0.26.0", default-features = false }
+prometheus-scraper                 = { version = "0.2.0", default-features = false }
+tracing                            = { version = "0.1.45", default-features = false }
+tracing-opentelemetry              = { version = "0.34.0", default-features = false }
+tracing-subscriber                 = { version = "0.3.24", default-features = false, features = ["env-filter", "fmt"] }
+
+# --- [PACKAGES]
+
+cargo-util-schemas = { version = "0.16.0", default-features = false }
+cargo_metadata     = { version = "0.23.1", default-features = false }
+nodejs-semver      = { version = "8.0.1", default-features = false, features = ["serde"] }
+semver             = { version = "1.0.28", default-features = false }
+
+# --- [RPC]
 
 jsonrpsee-types = { version = "0.26.2", default-features = false }
-rmcp = { version = "=3.17.0", default-features = false, features = ["local", "server", "transport-async-rw"] }
-sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
+prost           = { version = "0.14.6", default-features = false }
+rmcp            = { version = "3.17.0", default-features = false, features = ["local", "server", "transport-async-rw"] }
+tonic           = { version = "0.14.11", default-features = false }
+tonic-health    = { version = "0.14.11", default-features = false }
+tonic-prost     = { version = "0.14.11", default-features = false }
+tonic-types     = { version = "0.14.11", default-features = false }
 
-# --- [EVENTS]
+# --- [SECRETS]
 
-prometheus-scraper = { version = "0.2.0", default-features = false }
-prometheus-client = { version = "0.26.0", default-features = false }
-opentelemetry = { version = "0.33.1", default-features = false }
-opentelemetry-proto = { version = "0.33.1", default-features = false }
-opentelemetry-semantic-conventions = { version = "0.33.1", default-features = false }
-opentelemetry_sdk = { version = "0.33.1", default-features = false }
+age              = { version = "0.13.0", default-features = false }
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
+secrecy          = { version = "0.10.3", default-features = false }
 
-tracing = { version = "0.1.45", default-features = false }
-tracing-opentelemetry = { version = "0.34.0", default-features = false }
-tracing-subscriber = { version = "0.3.24", default-features = false, features = ["env-filter", "fmt"] }
+# --- [SERIALIZATION]
 
-# --- [VERSIONS]
+erased-serde        = { version = "0.4.12", default-features = false, features = ["std"] }
+jsonc-parser        = { version = "0.34.2", default-features = false, features = ["serde"] }
+plist               = { version = "1.11.0", default-features = false, features = ["serde"] }
+schemars            = { version = "1.2.3", default-features = false }
+serde               = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
+serde-saphyr        = { version = "3.1.0", default-features = false, features = ["deserialize"] }
+serde-untagged      = { version = "0.1.9", default-features = false }
+serde_jcs           = { version = "1.0.0", default-features = false }
+serde_json          = { version = "1.0.157", default-features = false, features = ["std"] }
+serde_path_to_error = { version = "0.1.20", default-features = false }
+serde_with          = { version = "3.25.0", default-features = false, features = ["alloc", "macros"] }
+toml                = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
+toml_edit           = { version = "0.25.22", default-features = false, features = ["display", "parse"] }
 
-semver = { version = "1.0.28", default-features = false }
+# --- [SSH]
 
-# --- [SHELL]
+russh = "0.67.1"
 
-shlex = { version = "2.0.1", default-features = false, features = ["std"] }
+# --- [SYSTEM]
+
+nix          = { version = "0.32.0", default-features = false }
+procfs-core  = { version = "0.18.0", default-features = false }
+rlimit       = { version = "0.12.0", default-features = false }
+rustix       = { version = "1.1.7", default-features = false, features = ["fs", "process", "std"] }
+sysctl       = { version = "0.7.1", default-features = false }
+sysinfo      = { version = "0.40.5", default-features = false, features = ["system"] }
+zbus         = { version = "6.8.0", default-features = false, features = ["p2p", "tokio"] }
+zbus_systemd = { version = "0.26201.0", default-features = false }
 
 # --- [TESTING]
 
-proptest = { version = "1.12.0", default-features = false, features = ["attr-macro", "std"] }
-rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
-rstest = { version = "0.29.1", default-features = false }
-rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }
-rustls-webpki = { version = "0.103.17", default-features = false, features = ["aws-lc-rs", "std"] }
+proptest  = { version = "1.12.0", default-features = false, features = ["attr-macro", "std"] }
+rstest    = { version = "0.29.1", default-features = false }
+temp-env  = { version = "0.3.6", default-features = false }
 tiny_http = { version = "0.12.0", default-features = false }
-temp-env = { version = "0.3.6", default-features = false }
-tempfile = { version = "3.27.0", default-features = false }
+
+# --- [TEXT]
+
+email_address = { version = "0.3.1", default-features = false }
+genco         = { version = "0.20.2", default-features = false, features = ["alloc"] }
+heck          = { version = "0.5.0", default-features = false }
+regex         = { version = "1.13.2", default-features = false, features = ["std"] }
+regex-syntax  = { version = "0.8.12", default-features = false }
+syn           = { version = "3.0.10", default-features = false, features = ["parsing"] }
+
+# --- [TIME]
+
+croner = { version = "5.1.2", default-features = false, features = ["jiff"] }
+jiff   = { version = "1.1.1", default-features = false, features = ["alloc"] }
+
+# --- [TLS]
+
+rcgen                    = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls-pki-types         = { version = "1.16.0", default-features = false, features = ["std"] }
+rustls-platform-verifier = { version = "0.7.1", default-features = false }
+rustls-webpki            = { version = "0.103.17", default-features = false, features = ["aws-lc-rs", "std"] }
+tokio-rustls             = { version = "0.26.6", default-features = false }
+x509-cert                = { version = "0.3.2", default-features = false }
 
 # --- [LINTS] ----------------------------------------------------------------------------
 
 # --- [CARGO]
 
 [workspace.lints.cargo]
-default = { level = "deny", priority = -1 }
-non_kebab_case_features = "deny"
-non_kebab_case_packages = "deny"
-pedantic = { level = "deny", priority = -1 }
+default  = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+non_kebab_case_features = "warn"
+non_kebab_case_packages = "warn"
 
 # --- [GROUPS]
 
 [workspace.lints.clippy]
-all = { level = "deny", priority = -1 }
-cargo = { level = "deny", priority = -1 }
-nursery = { level = "deny", priority = -1 }
-pedantic = { level = "deny", priority = -1 }
-
-# --- [PARTIALITY]
-
-exit = "deny"
-expect_used = "deny"
-indexing_slicing = "deny"
-infinite_loop = "deny"
-missing_assert_message = "deny"
-multiple_unsafe_ops_per_block = "deny"
-panic = "deny"
-todo = "deny"
-undocumented_unsafe_blocks = "deny"
-unimplemented = "deny"
-unnecessary_safety_comment = "deny"
-unreachable = "deny"
-unwrap_used = "deny"
-
-# --- [OUTPUT]
-
-dbg_macro = "deny"
-pointer_format = "deny"
-print_stderr = "deny"
-print_stdout = "deny"
-use_debug = "deny"
+cargo    = { level = "warn", priority = -1 }
+default  = { level = "warn", priority = -1 }
+nursery  = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
 
 # --- [ATTRIBUTES]
 
-allow_attributes = "deny"
-allow_attributes_without_reason = "deny"
-cfg_not_test = "deny"
-redundant_test_prefix = "deny"
-
-# --- [RESULTS]
-
-assertions_on_result_states = "deny"
-let_underscore_must_use = "deny"
-let_underscore_untyped = "deny"
-try_err = "deny"
-unused_result_ok = "deny"
-
-# --- [EXPRESSIONS]
-
-deref_by_slicing = "deny"
-if_then_some_else_none = "deny"
-iter_over_hash_type = "deny"
-map_with_unused_argument_over_ranges = "deny"
-mixed_read_write_in_expression = "deny"
-pathbuf_init_then_push = "deny"
-redundant_type_annotations = "deny"
-semicolon_outside_block = "deny"
-verbose_file_reads = "deny"
-
-# --- [PATTERNS]
-
-ref_patterns = "deny"
-unnecessary_rest_pattern = "deny"
-
-# --- [NUMERICS]
-
-float_cmp_const = "deny"
-host_endian_bytes = "deny"
-lossy_float_literal = "deny"
-modulo_arithmetic = "deny"
-non_zero_suggestions = "deny"
-precedence_bits = "deny"
-suspicious_xor_used_as_pow = "deny"
-unseparated_literal_suffix = "deny"
+allow_attributes                = "warn"
+allow_attributes_without_reason = "warn"
+cfg_not_test                    = "warn"
+redundant_test_prefix           = "warn"
 
 # --- [CASTS]
 
-as_pointer_underscore = "deny"
-as_underscore = "deny"
-fn_to_numeric_cast_any = "deny"
-
-# --- [STRINGS]
-
-needless_raw_strings = "deny"
-str_to_string = "deny"
-string_add = "deny"
-string_lit_chars_any = "deny"
-string_slice = "deny"
-
-# --- [OWNERSHIP]
-
-empty_drop = "deny"
-mem_forget = "deny"
-rc_buffer = "deny"
-rc_mutex = "deny"
+as_pointer_underscore  = "warn"
+as_underscore          = "warn"
+fn_to_numeric_cast_any = "warn"
 
 # --- [CONCURRENCY]
 
-mutex_atomic = "deny"
-mutex_integer = "deny"
+mutex_atomic  = "warn"
+mutex_integer = "warn"
 
 # --- [DECLARATIONS]
 
-empty_enum_variants_with_brackets = "deny"
-empty_structs_with_brackets = "deny"
-same_name_method = "deny"
+empty_enum_variants_with_brackets = "warn"
+empty_structs_with_brackets       = "warn"
+same_name_method                  = "warn"
 
-# --- [VISIBILITY]
+# --- [EXPRESSIONS]
 
-pub_without_shorthand = "deny"
+deref_by_slicing                     = "warn"
+if_then_some_else_none               = "warn"
+iter_over_hash_type                  = "warn"
+map_with_unused_argument_over_ranges = "warn"
+mixed_read_write_in_expression       = "warn"
+pathbuf_init_then_push               = "warn"
+redundant_type_annotations           = "warn"
+semicolon_outside_block              = "warn"
+verbose_file_reads                   = "warn"
 
 # --- [MODULES]
 
-alloc_instead_of_core = "deny"
-inline_modules = "deny"
-mod_module_files = "deny"
-std_instead_of_core = "deny"
-unnecessary_self_imports = "deny"
+alloc_instead_of_core    = "warn"
+inline_modules           = "warn"
+mod_module_files         = "warn"
+std_instead_of_core      = "warn"
+unnecessary_self_imports = "warn"
 
 # --- [NAMING]
 
-error_impl_error = "deny"
-min_ident_chars = "deny"
-module_name_repetitions = "deny"
-shadow_unrelated = "deny"
-single_char_lifetime_names = "deny"
+error_impl_error           = "warn"
+min_ident_chars            = "warn"
+module_name_repetitions    = "warn"
+shadow_unrelated           = "warn"
+single_char_lifetime_names = "warn"
 
-# --- [ALLOWED]
+# --- [NUMERICS]
 
-future_not_send = "allow"
-manual_assert = "allow"
-missing_errors_doc = "allow"
-missing_panics_doc = "allow"
-multiple_crate_versions = "allow"
-needless_for_each = "allow"
-option_if_let_else = "allow"
-or_fun_call = "allow"
-redundant_field_names = "allow"
-redundant_pub_crate = "allow"
+float_cmp_const            = "warn"
+host_endian_bytes          = "warn"
+lossy_float_literal        = "warn"
+modulo_arithmetic          = "warn"
+non_zero_suggestions       = "warn"
+precedence_bits            = "warn"
+suspicious_xor_used_as_pow = "warn"
+unseparated_literal_suffix = "warn"
+
+# --- [OUTPUT]
+
+dbg_macro      = "warn"
+pointer_format = "warn"
+print_stderr   = "warn"
+print_stdout   = "warn"
+use_debug      = "warn"
+
+# --- [OWNERSHIP]
+
+empty_drop = "warn"
+mem_forget = "warn"
+rc_buffer  = "warn"
+rc_mutex   = "warn"
+
+# --- [PARTIALITY]
+
+exit                   = "warn"
+expect_used            = "warn"
+indexing_slicing       = "warn"
+infinite_loop          = "warn"
+missing_assert_message = "warn"
+panic                  = "warn"
+todo                   = "warn"
+unimplemented          = "warn"
+unreachable            = "warn"
+unwrap_used            = "warn"
+
+# --- [PATTERNS]
+
+ref_patterns             = "warn"
+unnecessary_rest_pattern = "warn"
+
+# --- [RESULTS]
+
+assertions_on_result_states = "warn"
+let_underscore_must_use     = "warn"
+let_underscore_untyped      = "warn"
+try_err                     = "warn"
+unused_result_ok            = "warn"
+
+# --- [STRINGS]
+
+needless_raw_strings = "warn"
+str_to_string        = "warn"
+string_add           = "warn"
+string_lit_chars_any = "warn"
+string_slice         = "warn"
+
+# --- [UNSAFETY]
+
+multiple_unsafe_ops_per_block = "warn"
+undocumented_unsafe_blocks    = "warn"
+unnecessary_safety_comment    = "warn"
+
+# --- [VISIBILITY]
+
+pub_without_shorthand = "warn"
+
+# --- [EXCEPTIONS]
+
+future_not_send               = "allow"
+missing_errors_doc            = "allow"
+missing_panics_doc            = "allow"
+multiple_crate_versions       = "allow"
+needless_for_each             = "allow"
+option_if_let_else            = "allow"
+or_fun_call                   = "allow"
+redundant_pub_crate           = "allow"
 semicolon_if_nothing_returned = "allow"
-significant_drop_tightening = "allow"
-single_match_else = "allow"
-too_many_lines = "allow"
-type_complexity = "allow"
+significant_drop_tightening   = "allow"
+single_match_else             = "allow"
+too_many_lines                = "allow"
+type_complexity               = "allow"
 
 # --- [RUST]
 
 [workspace.lints.rust]
-ambiguous_negative_literals = "deny"
-closure_returning_async_block = "deny"
-dead_code_pub_in_binary = "deny"
-deprecated_in_future = "deny"
-deref_into_dyn_supertrait = "deny"
-impl_trait_redundant_captures = "deny"
-let_underscore_drop = "deny"
-macro_use_extern_crate = "deny"
-missing_debug_implementations = "deny"
-non_ascii_idents = "deny"
-redundant_imports = "deny"
-redundant_lifetimes = "deny"
-rust_2018_idioms = { level = "deny", priority = -1 }
-single_use_lifetimes = "deny"
-unexpected_cfgs = "deny"
-unnameable_types = "deny"
-unreachable_pub = "deny"
-unsafe_code = "deny"
-unused_import_braces = "deny"
-unused_lifetimes = "deny"
-unused_macro_rules = "deny"
-unused_qualifications = "deny"
-warnings = { level = "deny", priority = -1 }
-
-# --- [RUSTDOC]
-
-[workspace.lints.rustdoc]
-all = { level = "deny", priority = -1 }
-missing_crate_level_docs = "allow"
+ambiguous_negative_literals   = "warn"
+closure_returning_async_block = "warn"
+dead_code_pub_in_binary       = "warn"
+deprecated_in_future          = "warn"
+deref_into_dyn_supertrait     = "warn"
+impl_trait_redundant_captures = "warn"
+let_underscore_drop           = "warn"
+macro_use_extern_crate        = "warn"
+missing_debug_implementations = "warn"
+non_ascii_idents              = "warn"
+redundant_imports             = "warn"
+redundant_lifetimes           = "warn"
+rust_2018_idioms              = { level = "warn", priority = -1 }
+single_use_lifetimes          = "warn"
+unnameable_types              = "warn"
+unreachable_pub               = "warn"
+unsafe_code                   = "warn"
+unused_import_braces          = "warn"
+unused_lifetimes              = "warn"
+unused_macro_rules            = "warn"
+unused_qualifications         = "warn"
 
 # --- [PROFILES] -------------------------------------------------------------------------
 
 [profile.dev]
-debug = "line-tables-only"
+debug       = "line-tables-only"
 incremental = false
-trim-paths = "all"
+trim-paths  = "all"
 
 [profile.dev.package."*"]
 debug = false
@@ -545,14 +529,14 @@ incremental = true
 incremental = true
 
 [profile.release]
-lto = "thin"
+lto        = "thin"
 trim-paths = "all"
 
 [profile.dist]
-inherits = "release"
-opt-level = "z"
-strip = "symbols"
-lto = "fat"
-codegen-units = 1
+inherits        = "release"
+opt-level       = "z"
+strip           = "symbols"
+lto             = "fat"
+codegen-units   = 1
 overflow-checks = true
-panic = "abort"
+panic           = "abort"

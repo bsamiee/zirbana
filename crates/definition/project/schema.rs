@@ -68,8 +68,8 @@ macro_rules! record {
     attr(Default $(, $derive:path)*) { $(#[$attr:meta])* $vis:vis struct $($shape:tt)* } => {
         $crate::schema::record! { @derive (Default $(, $derive)*) $(#[$attr])* #[serde(default)] $vis struct $($shape)* }
     };
-    attr($($derive:path),*) { $(#[$attr:meta])* $vis:vis struct $name:ident { $($(#[$rule:meta])* $seen:vis $field:ident: $type:ty $(= $default:expr)?),* $(,)? } } => {
-        $crate::schema::record! { @derive ($($derive),*) $(#[$attr])* $vis struct $name { $($(#[$rule])* $(#[serde(default)] ${ignore($default)})? $seen $field: $type $(= $default)?),* } }
+    attr($($derive:path),*) { $(#[$attr:meta])* $vis:vis struct $name:ident { $($(#[$rule:meta])* $seen:vis $field:ident: $type:ty $(= $default:expr $(=> $path:literal)?)?),* $(,)? } } => {
+        $crate::schema::record! { @derive ($($derive),*) $(#[$attr])* $vis struct $name { $($(#[$rule])* $(#[serde(default $(= $path)?)] ${ignore($default)})? $seen $field: $type $(= $default)?),* } }
     };
     attr($($derive:path),*) { $($shape:tt)* } => { $crate::schema::record! { @derive ($($derive),*) $($shape)* } };
     (@derive ($($derive:path),*) $($shape:tt)*) => {
