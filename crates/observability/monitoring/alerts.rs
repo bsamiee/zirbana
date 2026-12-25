@@ -4,9 +4,8 @@ use core::time::Duration;
 use std::collections::BTreeMap;
 
 use jiff::{Span, SpanRelativeTo, Timestamp};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "storage")]
-use zirbana_telemetry::storage::{Sample, StoredSeries};
 
 use crate::errors::InvalidSetting;
 use crate::objectives::{Availability, ObjectiveReport, ServiceLevelObjective, shown};
@@ -27,10 +26,11 @@ pub struct Alert<Evidence> {
     pub evidence: Evidence,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BurnRateRule {
     pub name: String,
-    pub budget: f64,
+    #[serde(with = "rust_decimal::serde::float")]
+    pub budget: Decimal,
     pub short: Duration,
     pub long: Duration,
 }
@@ -51,11 +51,13 @@ impl fmt::Display for BurnRateRule {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "{}={}:{}:{}", self.name, self.budget, shown(self.short), shown(self.long)) }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BurnRateState {
     pub rule: BurnRateRule,
-    pub limit: f64,
-    pub burn_rate: f64,
+    #[serde(with = "rust_decimal::serde::float")]
+    pub limit: Decimal,
+    #[serde(with = "rust_decimal::serde::float")]
+    pub burn_rate: Decimal,
     pub long: Availability,
     pub short: Availability,
     pub firing: Option<bool>,
@@ -71,8 +73,8 @@ pub struct ThresholdRule {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Bound {
-    Above(f64),
-    Below(f64),
+    Above { limit: f64, fresh_for: Duration },
+    Below { limit: f64, fresh_for: Duration },
     Absent,
 }
 
@@ -94,14 +96,15 @@ impl From<ProbeIdentity<'_>> for BTreeMap<String, String> {
 // --- [BURN_RATES]
 
 impl BurnRateRule {
-    pub(crate) fn evaluate(&self, objective: &ServiceLevelObjective, intervals: u32, recent: impl Fn(Duration) -> Availability) -> BurnRateState {
+    pub(crate) fn evaluate(&self, objective: &ServiceLevelObjective, recent: impl Fn(Duration) -> Availability) -> BurnRateState {
         let (long, short) = (recent(self.long), recent(self.short));
-        let limit = self.budget * (f64::from(intervals) / f64::from(long.expected));
-        let firing = match [long, short].map(|window| window.meets(limit.mul_add(-objective.error_budget(), 1.0))) {
-            [Some(false), Some(false)] => Some(true),
-            [Some(true), _] | [_, Some(true)] => Some(false),
+        let errors = objective.errors(self.budget);
+        let firing = match (long.within(errors), short.within(errors * Decimal::from(short.expected) / Decimal::from(long.expected))) {
+            (Some(false), Some(false)) => Some(true),
+            (Some(true), _) | (_, Some(true)) => Some(false),
             _ => None,
         };
+        let limit = errors / (Decimal::from(long.expected) * objective.error_budget());
         BurnRateState { rule: self.clone(), limit, burn_rate: objective.burn_rate(long).min(objective.burn_rate(short)), long, short, firing }
     }
 }
@@ -118,25 +121,23 @@ impl ObjectiveReport<'_> {
 
 impl ThresholdRule {
     pub fn evaluate(&self, subject: BTreeMap<String, String>, samples: impl IntoIterator<Item = (Timestamp, f64)>, through: Timestamp) -> Alert<ThresholdState> {
-        let mut samples = samples.into_iter().filter(|(at, _)| *at <= through).collect::<Vec<_>>();
-        samples.sort_unstable_by_key(|(at, _)| *at);
+        let mut samples = samples.into_iter().filter(|(at, value)| *at <= through && !value.is_nan()).collect::<Vec<_>>();
+        samples.sort_by_key(|(at, _)| *at);
         let latest = samples.last().copied();
-        let run = |breaches: &dyn Fn(f64) -> bool| samples.iter().rev().take_while(|(_, value)| breaches(*value)).last().copied();
-        let (began, otherwise) = match self.bound {
-            Bound::Above(limit) => (run(&|value| value > limit), latest.map(|_| false)),
-            Bound::Below(limit) => (run(&|value| value < limit), latest.map(|_| false)),
-            Bound::Absent => (latest, Some(true)),
+        let age = |at: Timestamp| through.duration_since(at).unsigned_abs();
+        let run = |fresh_for: Duration, breaches: &dyn Fn(f64) -> bool| {
+            let before = samples.iter().rposition(|(_, value)| !breaches(*value));
+            let began = samples.get(before.map_or(0, |last| last + 1)).copied();
+            let is_held = began.zip(latest).map(|((began, _), (latest, _))| latest.duration_since(began).unsigned_abs() >= self.held);
+            let firing = is_held.map_or(Some(false), |is_held| (is_held || before.is_some()).then_some(is_held));
+            (began, latest.filter(|(at, _)| age(*at) <= fresh_for).and(firing))
         };
-        let since = began.map(|(at, _)| at);
-        let firing = since.map_or(otherwise, |at| Some(through.duration_since(at).unsigned_abs() >= self.held));
-        Alert { identity: AlertIdentity { rule: self.name.clone(), subject }, firing, evidence: ThresholdState { rule: self.clone(), since, latest } }
-    }
-
-    #[cfg(feature = "storage")]
-    #[must_use]
-    pub fn evaluate_series(&self, series: &StoredSeries, read: impl Fn(&Sample) -> Option<f64>, through: Timestamp) -> Alert<ThresholdState> {
-        let labels = series.resource.iter().chain(&series.attributes).map(|(key, value)| (key.clone(), value.as_str().map_or_else(|| value.to_string(), str::to_owned)));
-        let subject = core::iter::once(("metric".to_owned(), series.name.clone())).chain(labels).collect();
-        self.evaluate(subject, series.samples.iter().filter_map(|sample| Some((sample.at, read(sample)?))), through)
+        let (began, firing) = match self.bound {
+            Bound::Above { limit, fresh_for } => run(fresh_for, &|value| value > limit),
+            Bound::Below { limit, fresh_for } => run(fresh_for, &|value| value < limit),
+            Bound::Absent => (latest, Some(latest.is_none_or(|(at, _)| age(at) >= self.held))),
+        };
+        let evidence = ThresholdState { rule: self.clone(), since: began.map(|(at, _)| at), latest };
+        Alert { identity: AlertIdentity { rule: self.name.clone(), subject }, firing, evidence }
     }
 }

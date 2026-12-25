@@ -3,8 +3,10 @@
 from collections.abc import Callable
 from dataclasses import fields, is_dataclass
 from importlib import import_module
+import json
 from pathlib import Path
 import sys
+from typing import Any
 
 rows = [line.split("\t") for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()]
 
@@ -34,7 +36,7 @@ for app in sys.argv[2:]:
     bindings = import_module(app)
     values = {name: value for owner, name, value in rows if owner == app}
 
-    def whole(found: object, app: str = app) -> None:
+    def whole(found: Any, app: str = app) -> None:
         """Print every entry of an app, then the forms a log would hold."""
         for item in fields(found):
             for name, held in cells(getattr(found, item.name)):
@@ -52,5 +54,6 @@ for app in sys.argv[2:]:
 
         report(app, "alone", entry, lambda name=name: getattr(bindings, name)(values), alone)
     if hasattr(bindings, "fixtures"):
-        for item in fields(bindings.fixtures):
-            show_cells(app, "fixture", item.name, "", getattr(bindings.fixtures, item.name).request)
+        for name, held in vars(bindings.fixtures).items():
+            if isinstance(held, bindings.Fixture):
+                show_cells(app, "fixture", name, "", json.dumps(held.request))

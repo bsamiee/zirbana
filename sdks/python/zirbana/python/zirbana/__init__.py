@@ -19,7 +19,7 @@ class AccountBucket(TypedDict):
 
 class Acme(TypedDict):
     directory: NotRequired[str]
-    """The ACME directory URL. Omit it to use the ingress provider's default."""
+    """The ACME directory URL over HTTPS. Omit it to use the ingress provider's default."""
     email: str
     """Contact address for the ACME account."""
 
@@ -393,7 +393,7 @@ class Environment(TypedDict):
     volumes: NotRequired[Sequence[Volume]]
     """Docker volumes that outlive the containers using them."""
     zone: NotRequired[Zone]
-    """Default DNS zone for routes that omit their own zone."""
+    """Default DNS zone for routes that omit their own zone. The only process that listens in this environment answers at the zone itself until a route names it."""
 
 type Extension = str | ExtensionNameVersion
 """An extension name from the server catalog, optionally pinned to a PostgreSQL extension version."""
@@ -661,7 +661,7 @@ MeshNetbirdNetwork = TypedDict("MeshNetbirdNetwork", {"netbird.network": _MeshNe
 class MeshNetbirdNetworkFields(TypedDict):
     credential: NotRequired[str]
     endpoint: str
-    """Management API root, including its API path. Hosted and self-managed endpoints use the same contract."""
+    """Management API root over HTTPS, including its API path. Hosted and self-managed endpoints use the same contract."""
 
 class Nat(TypedDict):
     address: NotRequired[str]
@@ -1463,7 +1463,7 @@ def environment(name: str, /, *declarations: ReservedAddress | Backups | Contain
         scheduling: Scheduling mode. The current engine supports `machine`, which runs workloads on Docker Engine.
         secret_config: Secrets configuration name. Defaults to the environment name.
         self_hosted: Overrides for default self-hosted service implementations.
-        zone: Default DNS zone for routes that omit their own zone.
+        zone: Default DNS zone for routes that omit their own zone. The only process that listens in this environment answers at the zone itself until a route names it.
     """
     return cast(Environment, zirbana._values.build({"builder":"environment","kind":"environment","arguments":["id"],"identity":["id","environment"],"declarations":{"backups":"backup","container":["containers"],"daemon":["daemons"],"disk":["disks"],"diskSnapshot":["snapshots"],"ingress":"ingress","instance":["instances"],"machine":["machines"],"machineImage":["images"],"override":["overrides"],"place":["place"],"reservedAddress":["addresses"],"retireMachine":["retireMachines"],"route":["routes"],"scrape":["prometheus"],"telemetry":"telemetry","volume":["volumes"],"vpc":["networks"]}}, {"id": name, "apps": apps, "hosted": hosted, "label": label, "postgres": postgres, "registry": registry, "scheduling": scheduling, "secretConfig": secret_config, "selfHosted": self_hosted, "zone": zone}, declarations))
 

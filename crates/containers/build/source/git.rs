@@ -22,6 +22,8 @@ use gix::worktree::stack::state::attributes::Source;
 use gix::{ObjectId, Repository};
 use oci_spec::image::Sha256Digest;
 use tempfile::TempDir;
+use zirbana_filesystem::replacement::{self, Taken};
+use zirbana_filesystem::{directories, replace};
 
 use crate::source::{Captured, Refusal, SourceError, bare, submodules};
 
@@ -44,17 +46,14 @@ pub(super) fn discover(folder: &Path, kept: &Path) -> Result<Repository, SourceE
 fn open_kept(folder: &Path, kept: &Path) -> Result<Repository, SourceError> {
     if !fs_err::exists(kept)? {
         let parent = kept.parent().unwrap_or(kept);
-        fs_err::create_dir_all(parent)?;
+        directories::create(parent)?;
         let staged = tempfile::tempdir_in(parent)?;
         let file = gix::init_bare(&staged)?.common_dir().join("config");
         let mut config = gix::config::File::from_path_no_includes(file.clone(), gix::config::Source::Local)?;
         config.set_raw_value(Core::BARE, "false")?;
         config.set_raw_value(Core::WORKTREE, folder.as_os_str().as_bytes().as_bstr())?;
-        zirbana_filesystem::replace(&file, fs_err::metadata(&file)?.permissions().mode(), config.to_bstring().as_slice())?;
-        match fs_err::rename(&staged, kept) {
-            Err(error) if matches!(error.kind(), ErrorKind::DirectoryNotEmpty | ErrorKind::AlreadyExists) => (),
-            renamed => renamed?,
-        }
+        replace(&file, fs_err::metadata(&file)?.permissions().mode(), config.to_bstring().as_slice())?;
+        replacement::publish(staged, kept, Taken::Keep)?;
     }
     Ok(gix::open(kept)?)
 }
@@ -90,16 +89,13 @@ fn write_tree(repository: &Repository, patterns: Vec<BString>, head: ObjectId) -
     let mut attributes = repository.attributes_only(&index, Source::WorktreeThenIdMapping)?;
     let filter_cache = (*attributes).clone();
     let mut filter = attributes.selected_attribute_matches(["filter"]);
-    let mut is_lfs = |path: &BStr| {
-        let lfs = |matched: gix::attrs::search::Match<'_>| matched.assignment.state == gix::attrs::StateRef::Value("lfs".into());
-        Ok::<_, gix::Error>(attributes.at_entry(path, None)?.matching_attributes(&mut filter) && filter.iter_selected().any(lfs))
-    };
+    let mut holds_lfs = |path: &BStr| Ok::<_, gix::Error>(attributes.at_entry(path, None)?.matching_attributes(&mut filter) && filter.iter_selected().any(|matched| is_lfs(&matched)));
     let (mut refused, mut changed) = (Vec::new(), BTreeMap::new());
     for entry in index.entries() {
         let path = entry.path(&index);
         match (pathspec.is_included(path, Some(entry.mode.is_submodule())), entry.stage()) {
             (true, Stage::Base | Stage::Ours | Stage::Theirs) => refused.push((path.to_owned(), Refusal::Unmerged)),
-            (true, Stage::Unconflicted) if matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE) && is_lfs(path)? => {
+            (true, Stage::Unconflicted) if matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE) && holds_lfs(path)? => {
                 changed.insert(path.to_owned(), (Some(entry.mode), entry.flags.contains(Flags::SKIP_WORKTREE).then_some(entry.id)));
             }
             _ => (),
@@ -162,7 +158,7 @@ fn write_tree(repository: &Repository, patterns: Vec<BString>, head: ObjectId) -
         changed.insert(path, (entry, None));
     }
     for (path, (entry, sparse)) in changed {
-        let large = if is_lfs(path.as_bstr())? { repository.workdir_path(&path) } else { None };
+        let large = if holds_lfs(path.as_bstr())? { repository.workdir_path(&path) } else { None };
         let object = match large.map(|file| (fs_err::symlink_metadata(&file), file)) {
             Some((Ok(metadata), file)) if metadata.is_file() => {
                 let bytes = fs_err::read(file)?;
@@ -186,6 +182,23 @@ fn write_tree(repository: &Repository, patterns: Vec<BString>, head: ObjectId) -
     }
     Ok((editor.write()?.detach(), refused))
 }
+
+pub(super) fn lfs_pointers(repository: &Repository, tree: ObjectId) -> Result<Vec<(BString, Refusal)>, SourceError> {
+    let index = repository.index_from_tree(&tree)?;
+    let mut attributes = repository.attributes_only(&index, Source::IdMapping)?;
+    let mut filter = attributes.selected_attribute_matches(["filter"]);
+    let mut pointers = Vec::new();
+    for entry in index.entries().iter().filter(|entry| matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE)) {
+        let path = entry.path(&index);
+        let is_lfs = attributes.at_entry(path, None)?.matching_attributes(&mut filter) && filter.iter_selected().any(|matched| is_lfs(&matched));
+        if is_lfs && lfs_pointer(&repository.find_blob(entry.id)?.data) {
+            pointers.push((path.to_owned(), Refusal::LfsPointer));
+        }
+    }
+    Ok(pointers)
+}
+
+fn is_lfs(matched: &gix::attrs::search::Match<'_>) -> bool { matched.assignment.state == gix::attrs::StateRef::Value("lfs".into()) }
 
 fn lfs_pointer(bytes: &[u8]) -> bool {
     const POINTER_LIMIT: usize = 1024;

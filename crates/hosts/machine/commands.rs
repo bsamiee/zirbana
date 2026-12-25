@@ -5,12 +5,13 @@ use std::io::{ErrorKind, IsTerminal};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
+use futures::future::join_all;
 use futures::stream::BoxStream;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use zirbana_terminal::process::{CommandOutput, ExitStatus, Process};
+use zirbana_terminal::process::{CommandOutput, Process};
 
 use crate::errors::MachineError;
 use crate::machine::Machine;
@@ -27,7 +28,7 @@ pub enum Privilege {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn shell(script: &str, arguments: impl IntoIterator<Item: AsRef<OsStr>>) -> Vec<OsString> {
-    let words = ["sh", "-c", &format!("export LC_ALL=C PATH=\"/usr/sbin:/sbin${{PATH:+:$PATH}}\"\n{script}"), "sh"].map(OsString::from);
+    let words = ["sh", "-c", &format!("export LC_ALL=C PATH=\"${{PATH:+$PATH:}}/usr/sbin:/sbin\"\n{script}"), "sh"].map(OsString::from);
     words.into_iter().chain(arguments.into_iter().map(|argument| argument.as_ref().to_owned())).collect()
 }
 
@@ -65,7 +66,7 @@ impl Machine {
 
     pub async fn lines(&self, command: impl IntoIterator<Item: AsRef<OsStr>>, privilege: Privilege) -> Result<BoxStream<'static, Result<Vec<u8>, MachineError>>, MachineError> {
         let mut process = self.open(command, privilege).await?.fail_on_exit_status();
-        process.shutdown().await?;
+        drop(process.shutdown().await);
         Ok(stream::try_unfold(BufReader::new(process).split(b'\n'), async |mut lines| Ok(lines.next_segment().await?.map(|line| (line, lines)))).boxed())
     }
 
@@ -100,40 +101,29 @@ impl Machine {
 impl Machine {
     pub async fn find_programs(&self, folders: &OsStr, programs: impl IntoIterator<Item: AsRef<str>>, privilege: Privilege) -> Result<BTreeMap<String, PathBuf>, MachineError> {
         const SEARCH: &str = r#"
-            by=$1 folders=$2; shift 2
-            runs() {
-                case $by in
-                    root) test -n "$(find "$1" -prune \( -perm -100 -o -perm -010 -o -perm -001 \) 2>/dev/null)";;
-                    *) test -x "$1";;
-                esac
-            }
+            by=$1 folders=$2:
+            shift 2
+            runs() { test -x "$1" || { test "$by" = root && test -n "$(find -L "$1" -prune \( -perm -100 -o -perm -010 -o -perm -001 \) 2>/dev/null)"; }; }
             for program do
-                remaining=$folders
-                while :; do
+                remaining=$folders found=
+                while test -n "$remaining" && test -z "$found"; do
                     folder=${remaining%%:*}
-                    candidate=${folder:-.}/$program
-                    if test -f "$candidate" && runs "$candidate"; then
-                        case $candidate in /*) ;; *) candidate=$PWD/$candidate;; esac
-                        printf '%s\0%s\0' "$program" "$candidate"
-                        break
-                    fi
-                    case $remaining in *:*) remaining=${remaining#*:};; *) break;; esac
+                    remaining=${remaining#*:}
+                    case $folder in /*) ;; *) folder=$PWD/$folder;; esac
+                    found=$folder/$program
+                    test -f "$found" && runs "$found" || found=
                 done
+                printf '%s\0' "$found"
             done"#;
-        let names = programs.into_iter().map(|name| OsString::from(name.as_ref())).collect::<Vec<_>>();
-        if names.is_empty() {
-            return Ok(BTreeMap::new());
-        }
+        let names = programs.into_iter().map(|name| name.as_ref().to_owned()).collect::<Vec<_>>();
         let (by, privilege) = match (self, privilege) {
             (Self::Local, Privilege::Root) => ("root", Privilege::User),
             _ => ("login", privilege),
         };
-        let answer = self.exec(shell(SEARCH, [by.into(), folders.to_owned()].into_iter().chain(names)), &[], privilege).await?;
-        let found = self.records("program search", &answer)?.into_iter().map(|[name, path]| match str::from_utf8(name) {
-            Ok(name) => Ok((name.to_owned(), PathBuf::from(OsStr::from_bytes(path)))),
-            Err(source) => Err(self.malformed("program search", Some(source.into()))),
-        });
-        found.collect()
+        let words = iter::chain([OsStr::new(by), folders], names.iter().map(OsStr::new));
+        let answer = self.exec(shell(SEARCH, words), &[], privilege).await?;
+        let found = iter::zip(names, self.records::<1>("program search", &answer)?).filter(|(_, [path])| !path.is_empty());
+        Ok(found.map(|(name, [path])| (name, PathBuf::from(OsStr::from_bytes(path)))).collect())
     }
 }
 
@@ -141,34 +131,10 @@ impl Machine {
 
 impl Machine {
     pub async fn batch<const N: usize>(&self, commands: [&str; N], arguments: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<[CommandOutput; N], MachineError> {
-        const BATCH: &str = r#"
-            exec 3>&1
-            count=$1 index=0
-            shift
-            probe() {
-                errors=$(
-                    {
-                        output=$(sh -c -- "$@" 3>&-; status=$?; printf .; exit "$status")
-                        status=$?
-                        printf '%s\0%s\0' "$status" "${output%.}" >&3
-                    } 2>&1
-                    printf .
-                )
-                printf '%s\0' "${errors%.}"
-            }
-            while test "$index" -lt "$count"; do
-                index=$((index + 1))
-                eval "command=\${$index}"
-                (shift "$count"; probe "$command" sh "$@")
-            done"#;
-        let words = iter::chain([N.to_string().into()], commands.map(OsString::from)).chain(arguments.into_iter().map(|argument| argument.as_ref().to_owned()));
-        let reply = self.exec(shell(BATCH, words), &[], Privilege::User).await?;
-        let malformed = || self.malformed("command batch", None);
-        let outputs = self.records("command batch", &reply)?.into_iter().map(|[status, stdout, stderr]| {
-            let status = str::from_utf8(status).ok().and_then(|text| text.parse().ok()).ok_or_else(malformed)?;
-            Ok(CommandOutput { status: ExitStatus::Exited(status), stdout: stdout.to_vec(), stderr: stderr.to_vec() })
-        });
-        outputs.collect::<Result<Vec<_>, MachineError>>()?.try_into().map_err(|_| malformed())
+        let arguments = arguments.into_iter().collect::<Vec<_>>();
+        let running = commands.map(|command| self.run(shell(command, &arguments), &[], Privilege::User));
+        let outputs = join_all(running).await.into_iter().collect::<Result<Vec<_>, _>>()?;
+        outputs.try_into().map_err(|_| self.malformed("command batch", None))
     }
 
     pub fn decode<T: serde::de::DeserializeOwned>(&self, subject: &str, bytes: &[u8]) -> Result<T, MachineError> {

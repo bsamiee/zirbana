@@ -1,3 +1,5 @@
+mod guest;
+
 use core::error::Error;
 use core::net::Ipv4Addr;
 use std::collections::BTreeMap;

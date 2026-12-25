@@ -44,6 +44,25 @@
                 { "target": "container:search", "subdomain": { "refused": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } }
             ]
         },
+        {
+            "id": "environment:several",
+            "zone": { "refused": { "externalZone": { "id": "zone:example.app" } } }
+        },
+        {
+            "id": "environment:internal",
+            "zone": { "externalZone": { "id": "zone:example.app" } },
+            "routes": [{ "target": "app:shop/process:web", "subdomain": "shop" }]
+        },
+        {
+            "id": "environment:derived",
+            "apps": ["app:shop"],
+            "zone": { "related": { "externalZone": { "id": "zone:example.info" } } }
+        },
+        {
+            "id": "environment:doubled",
+            "apps": ["app:shop"],
+            "zone": { "refused": { "externalZone": { "id": "zone:example.info" } } }
+        },
         { "id": "environment:bare", "routes": [{ "refused": { "target": "app:shop/process:web" } }] }
     ]
 }

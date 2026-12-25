@@ -49,7 +49,8 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 - `azure::Client::connect` takes an authority host or reads `AZURE_AUTHORITY_HOST` and uses its Resource Manager endpoint and token scope
 - `google::Client::open` builds a Google Cloud SDK client once and shares it, and `cached` shares any other value
 - `cloudflare::Client` and `hostinger::Client` take an API token
-- `http::Client` sends JSON requests to any other API with the same retries and errors. `http::pages` follows its pages and refuses a repeated one
+- `http::Client` sends JSON requests to any other API with the same retries and errors. `ask` posts a query and repeats it like a read
+- `http::pages` follows the pages of a listing and refuses a repeated one
 
 ## [03]-[RESOURCES]
 
@@ -79,7 +80,7 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 - `ec2::Kind` covers AWS accounts and `compute_engine::Kind` Google Cloud projects
 - `rest::Kind<Account>` covers DigitalOcean, Azure, Hostinger, Incus and any account that implements `rest::Rest`
 - `rest::Kind::delete` erases the object at `ENDPOINT`. Implement `Supplier` directly for a resource that is a part of another object
-- `aws::Account::writer` builds an EC2 client that repeats a throttled write and no other. Send every change that is not idempotent through it
+- `aws::Account::writer` builds an EC2 client that repeats a write only when it was throttled or never connected. Send every change through it
 - `Subscription` accepts a name in place of an ID within its resource group
 - `Project` accepts the path of a Compute Engine resource, and its zone selects the region it names
 - Marks are stored as the tag, label or key `owning-request`. A team's own `owner` tag stays as it is
@@ -87,6 +88,10 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 ## [04]-[OUTCOMES]
 
 - `ProviderError::rejected` is true when the provider refused a change or never received it. Otherwise read the resource before sending it again
+- A provider refused when it answers 4xx, a conflict included, or lacks capacity. Without a connection or a credential nothing was sent
+- After a 408, any other 5xx or a lost answer the outcome is open
+- `present` turns the answer that a resource does not exist into `None`, for reads and for a deletion that somebody else finished
+- `ProviderError::retry_after` holds the pause a provider asked for. `Looks` spaces the reads of an operation, by that pause or its own
 - `ProviderError::refusal` separates an absent resource, a replaced one, another owner, a state to change first and an unsupported request
 - `Submission` holds the resource ID and the operation to follow. Without an operation, read the resource until it has the requested state
 - Store an operation as JSON and follow it from any process

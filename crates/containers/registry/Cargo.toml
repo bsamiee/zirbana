@@ -18,6 +18,11 @@ bench = false
 name = "registry"
 path = "../../../tests/crates/containers/registry/main.rs"
 
+[[test]]
+name = "host"
+path = "../../../tests/crates/containers/registry/host/main.rs"
+test = false
+
 [features]
 default = ["layout", "server"]
 layout = ["dep:flate2", "dep:tar", "dep:tempfile", "dep:tokio-util", "tokio/fs", "tokio/io-util"]
@@ -50,9 +55,14 @@ tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["io"], optional = true }
 
 [dev-dependencies]
+hyper.workspace = true
 rstest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros"] }
+tokio-util = { workspace = true, features = ["rt"] }
+uuid = { workspace = true, features = ["v4"] }
+zirbana-docker-tests.workspace = true
+zirbana-faults.workspace = true
 
 [lints]
 workspace = true

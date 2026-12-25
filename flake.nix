@@ -60,13 +60,16 @@
             default = sdk // {
               inherit rust;
               python = { };
-              packages = sdk.packages ++ [
-                pkgs.local.cargo-nextest
-                pkgs.local.ruff
-                pkgs.local.ty
-                pkgs.shellcheck
-              ]
-              ++ lib.optional isLinux pkgs.gitMinimal;
+              packages =
+                sdk.packages
+                ++ [
+                  pkgs.local.cargo-nextest
+                  pkgs.local.ruff
+                  pkgs.jujutsu
+                  pkgs.local.ty
+                  pkgs.shellcheck
+                ]
+                ++ lib.optional isLinux pkgs.gitMinimal;
               variables = {
                 DOPPLER_CONFIG = "dev";
                 DOPPLER_PROJECT = "zirbana";
@@ -97,10 +100,7 @@
             ];
             definition = {
               project.name = "zirbana";
-              sandbox = {
-                machine = "large";
-                environment = "rasm";
-              };
+              sandbox.environment = "rasm";
               build.output_dirs = [
                 ".cache/.build"
                 "target"
@@ -151,6 +151,7 @@
                     {
                         printf '%s\n' $IMAGE_ROOTS | grep "^$HOME/" | sed "s|^$HOME||; s|\$|/|"
                         printf '/%s/.cache/.build/**/incremental/\n' "''${PWD#"$HOME"/}"
+                        printf '%s\n' /.local/cache/sccache/
                     } > "$HOME/.boatignore"
                     printf '%s\n' $IMAGE_ROOTS | grep -v "^$HOME/" | while read -r root; do
                         sudo install -d -o "$(id -u)" -g "$(id -g)" "$root"

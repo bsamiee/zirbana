@@ -1,4 +1,4 @@
-#![feature(adt_const_params, default_field_values, macro_attr, macro_metavar_expr)]
+#![feature(adt_const_params, default_field_values, macro_attr, macro_metavar_expr, type_changing_struct_update)]
 
 pub mod app;
 pub mod container;
@@ -8,6 +8,7 @@ pub mod diagnostics;
 pub mod environment;
 pub mod errors;
 pub mod hosting;
+pub mod local;
 pub mod machine;
 pub mod names;
 pub mod network;

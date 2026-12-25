@@ -37,8 +37,6 @@ impl Subscription {
         if id.contains('/') { identified_url(&self.id, id, kind.namespace, kind.name, kind.version) } else { self.named_url(kind, id) }
     }
 
-    pub fn region(&self) -> Result<&str, ProviderError> { self.location.region.as_deref().ok_or_else(|| PROVIDER.refuse("an Azure resource", "creating it needs a region")) }
-
     #[must_use]
     pub fn zones(&self) -> Option<[&str; 1]> { self.location.zone.as_deref().map(|zone| [zone]) }
 

@@ -56,15 +56,15 @@ aws-sdk-iam.workspace = true
 aws-sdk-s3.workspace = true
 aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
 aws-types.workspace = true
-axum = { workspace = true, features = ["http1", "tokio"] }
+axum = { workspace = true, features = ["http1", "json", "tokio"] }
 base64.workspace = true
 bollard.workspace = true
-bollard-stubs.workspace = true
 cargo_metadata.workspace = true
+flate2.workspace = true
 hex.workspace = true
 http.workspace = true
+insta.workspace = true
 jsonrpsee-types.workspace = true
-microlp.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
 object_store = { workspace = true, features = ["aws", "azure", "gcp"] }
 oci-client.workspace = true
@@ -84,6 +84,7 @@ semver.workspace = true
 serde_path_to_error.workspace = true
 shlex.workspace = true
 sqlx = { workspace = true, features = ["postgres"] }
+tar.workspace = true
 tempfile.workspace = true
 tiny_http.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "test-util", "time"] }
@@ -98,7 +99,9 @@ zirbana-bindings.workspace = true
 zirbana-build.workspace = true
 zirbana-configuration.workspace = true
 zirbana-docker.workspace = true
+zirbana-backup-tests.workspace = true
 zirbana-docker-tests.workspace = true
+zirbana-faults.workspace = true
 zirbana-filesystem = { workspace = true, features = ["cache"] }
 zirbana-jobs-tests.workspace = true
 zirbana-lima.workspace = true

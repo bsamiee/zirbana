@@ -1,196 +1,127 @@
+use core::iter;
 use core::num::NonZero;
 
-use nonempty_collections::NEVec;
+use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
-use serde_json::{Value, json};
-use zirbana::app::process::{Attempts, Ready, Restart, Start, Stop, Supervision};
+use zirbana::app::process::{Http, HttpPath, Probe, Ready, Restart, Start, Supervision};
 use zirbana::daemon::Scope;
-use zirbana::errors::{InvalidValue, Refusal};
-use zirbana::names::Name;
-use zirbana::project::{Document, DocumentError};
-use zirbana::quantities::Duration;
-use zirbana::reference::Id;
-use zirbana_placement::placement::{Candidates, Placement, placed};
-use zirbana_placement::resources::{Os, Resources, resolved};
+use zirbana::errors::Refusal;
+use zirbana_placement::PlanError;
+use zirbana_placement::resources::{Os, Resources, Run, resolved};
 use zirbana_placement::services::NativeNames;
-use zirbana_project_tests::{assert_refused, decode};
+use zirbana_project_tests::{assert_refused, checked, decode};
 
-// --- [TYPES] ---------------------------------------------------------------------------
+use crate::{Failure, production, realized};
 
-#[derive(Debug, thiserror::Error)]
-enum Failure {
-    #[error(transparent)]
-    Document(#[from] DocumentError),
-    #[error(transparent)]
-    Value(#[from] InvalidValue),
-    #[error("a case meant to resolve is refused, first {}", .0.first())]
-    Resolved(NEVec<Refusal>),
-    #[error("a case states no environment, or more than one")]
-    Environments,
-    #[error(transparent)]
-    Shape(#[from] serde_path_to_error::Error<serde_json::Error>),
-    #[error(transparent)]
-    Json(#[from] serde_json::Error),
-}
+// --- [VALUES] --------------------------------------------------------------------------
+
+const NODE: &str = r#"{"node":{"path":"shop"}}"#;
+
+const FILES: &str = r#"{"files":{"folder":"shop"}}"#;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn search(fields: &str) -> Result<Document, DocumentError> {
-    decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"containers":[{{"id":"container:search","image":"busybox:1.37.0"{fields}}}]}}}}"#))
+fn program(name: &str, source: &str, processes: &str) -> String { format!(r#"{{"id":"app:{name}","source":{source},"processes":{processes}}}"#) }
+
+fn computer(stated: &str, system: Os) -> Result<Result<Resources, NEVec<Refusal>>, Failure> {
+    let document = checked(&format!(r#"{{"schema":"<version>","backend":"studio",{stated}}}"#))?;
+    Ok(document.and_then(|document| resolved(&document, system, &NativeNames::default())))
 }
 
-fn sync(fields: &str) -> Result<Document, DocumentError> {
-    decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"daemons":[{{"id":"daemon:sync","command":["sync"]{fields}}},{{"id":"daemon:net","command":["net"]}}]}}}}"#))
+fn kept(start: Start, restart: Restart, probe: Option<Probe<NonZero<u16>>>) -> Supervision<Start, Restart, NonZero<u16>> {
+    Supervision { start, restart, ready: probe.map(|probe| Ready::Probe { probe, within: Ready::within() }), .. }
 }
 
-fn machine(fields: &str) -> Result<Document, DocumentError> {
-    decode(&format!(
-        r#"{{"schema":"<version>","backend":"studio","hosted":[{{"cloudflare.objectStorage":{{}}}},{{"doppler.project":{{}}}}],"environments":[{{"id":"environment:production",
-        "machines":[{{"id":"machine:web","capacity":{{"ssh":{{"host":"203.0.113.7"}}}}}}]{fields}}}]}}"#
-    ))
-}
-
-fn placed_alone(document: &Document) -> Result<Result<Placement<Candidates, Candidates>, NEVec<Refusal>>, Failure> {
-    match document.environments.as_slice() {
-        [environment] => Ok(placed(document, environment, &NativeNames::default())),
-        _ => Err(Failure::Environments),
-    }
-}
-
-fn fields<'field>(id: &'field str, fields: &[&'field str]) -> Vec<String> { fields.iter().map(|field| format!("`{id}` {field}")).collect() }
-
-#[track_caller]
-fn assert_fields<T>(outcome: Result<T, NEVec<Refusal>>, want: &[String], context: &str) { assert_refused(outcome, &want.iter().map(String::as_str).collect::<Vec<_>>(), context); }
-
-const fn kept(start: Start, restart: Restart) -> Supervision<Start, Restart, NonZero<u16>> {
-    Supervision { start, restart, attempts: Attempts::Unlimited, ready: None, stop: Stop { signal: None, within: Duration::from_secs(const { NonZero::new(10).unwrap() }) } }
-}
+const fn health(port: NonZero<u16>) -> Probe<NonZero<u16>> { Probe::Http(Http { port, path: HttpPath::from_static("/health") }) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [CONTAINERS]
-
 #[rstest]
-#[case::login(r#","keep":{"start":"login"}"#, &["keep.start"])]
-#[case::never_beside_the_default_boot(r#","keep":{"restart":"never"}"#, &["keep.start"])]
-#[case::count_beside_the_default_always(r#","keep":{"attempts":3}"#, &["keep.attempts"])]
-#[case::notify(r#","keep":{"ready":"notify"}"#, &["keep.ready"])]
-#[case::request_naming_no_port_of_a_container_stating_none(r#","keep":{"ready":{"http":"/health"}}"#, &["keep.ready"])]
-#[case::independent_fields(r#","keep":{"start":"login","attempts":3,"ready":"notify"}"#, &["keep.start", "keep.attempts", "keep.ready"])]
-fn docker_refuses_of_a_container_on_either_host_what_it_cannot_honor(#[case] fields: &str, #[case] faults: &[&str], #[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
-    assert_fields(resolved(&search(fields)?, system, &NativeNames::default()), &self::fields("container:search", faults), &format!("container fields {fields} on {system:?}"));
-    Ok(())
-}
-
-#[rstest]
-#[case::stable_by_default("", "boot", "always", None, Value::Null, None)]
-#[case::expiring(r#","lifetime":{"expiring":{"time":"2d"}}"#, "boot", "always", None, Value::Null, None)]
-#[case::ephemeral(r#","lifetime":"ephemeral""#, "manual", "never", None, Value::Null, None)]
-#[case::counted_restart_and_stop_signal(r#","keep":{"start":"manual","restart":"on-failure","attempts":3,"stop":{"signal":"INT"}}"#, "manual", "on-failure", Some(3), Value::Null, Some("INT"))]
-#[case::short_tcp(r#","keep":{"ready":{"tcp":7700,"within":"500ms"}}"#, "boot", "always", None, json!({"tcp":7700,"within":"500ms"}), None)]
-#[case::long_exec(r#","keep":{"ready":{"exec":["test","-e","/run/a b"],"within":"105d"}}"#, "boot", "always", None, json!({"exec":["test","-e","/run/a b"],"within":"2520h"}), None)]
-#[case::stable_with_a_stated_start_and_implicit_probe_port(
-    r#","port":8743,"keep":{"start":"manual","ready":{"http":"/health?full=1","within":"PT3S"}}"#,
-    "manual", "always", None, json!({"http":":8743/health?full=1","within":"3s"}), None
-)]
-#[case::explicit_probe_port_wins(
-    r#","port":8743,"keep":{"start":"manual","ready":{"http":":8744/health?full=0","within":"PT3S"}}"#,
-    "manual", "always", None, json!({"http":":8744/health?full=0","within":"3s"}), None
-)]
-fn container_policy_keeps_start_restart_and_the_resolved_probe(
-    #[case] fields: &str,
-    #[case] start: &str,
-    #[case] restart: &str,
-    #[case] attempts: Option<u32>,
-    #[case] ready: Value,
-    #[case] signal: Option<&str>,
-) -> Result<(), Failure> {
-    let Resources { containers, daemons: _, instances: _ } = resolved(&search(fields)?, Os::Linux, &NativeNames::default()).map_err(Failure::Resolved)?;
-    let mut expected = json!({"start":start,"restart":restart,"attempts":attempts.map_or_else(|| json!("unlimited"), |count| json!(count)),"stop":{"within":"10s"}});
-    expected.as_object_mut().into_iter().for_each(|keep| keep.extend((!ready.is_null()).then(|| ("ready".to_owned(), ready.clone()))));
-    expected.pointer_mut("/stop").and_then(Value::as_object_mut).into_iter().for_each(|stop| stop.extend(signal.map(|signal| ("signal".to_owned(), json!(signal)))));
-    let got = containers.iter().map(|container| serde_json::to_value(&container.keep)).collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(got, [expected], "container fields {fields}");
-    Ok(())
-}
-
-// --- [DAEMONS]
-
-#[rstest]
-#[case::user_scope_by_default("", Scope::User, Start::Login)]
-#[case::system_scope_stated(r#","scope":"system""#, Scope::System, Start::Boot)]
-#[case::manual_start_stated(r#","keep":{"start":"manual"}"#, Scope::User, Start::Manual)]
-fn daemon_of_this_computer_runs_as_its_user_from_login_and_restarts_on_failure(#[case] fields: &str, #[case] scope: Scope, #[case] start: Start) -> Result<(), Failure> {
-    let Resources { containers: _, daemons, instances: _ } = resolved(&sync(fields)?, Os::Linux, &NativeNames::default()).map_err(Failure::Resolved)?;
-    let id = Id::try_from(Name::try_new("sync")?)?;
-    let got = daemons.into_iter().find(|daemon| daemon.id == id).map(|daemon| (daemon.scope, daemon.keep));
-    assert_eq!(got, Some((scope, kept(start, Restart::OnFailure))), "daemon fields {fields}");
-    Ok(())
-}
-
-#[rstest]
-#[case::system_scope_by_default("", Scope::System, Start::Boot)]
-#[case::user_scope_stated(r#","scope":"user""#, Scope::User, Start::Login)]
-fn daemon_of_a_machine_runs_under_system_scope_from_boot_unless_it_states_its_users(#[case] fields: &str, #[case] scope: Scope, #[case] start: Start) -> Result<(), Failure> {
-    let document = machine(&format!(r#","daemons":[{{"id":"daemon:sync","command":["sync"]{fields}}}]"#))?;
-    let Placement { resources: Resources { daemons, .. }, .. } = placed_alone(&document)?.map_err(Failure::Resolved)?;
-    let got = daemons
-        .iter()
-        .map(|daemon| (daemon.id.name().as_ref(), daemon.scope, &daemon.keep, daemon.on.machines.iter().map(|machine| machine.name().as_ref()).collect::<Vec<_>>(), daemon.on.count()))
-        .collect::<Vec<_>>();
-    assert_eq!(got, [("sync", scope, &kept(start, Restart::OnFailure), vec!["web"], 1)], "daemon fields {fields}");
-    Ok(())
-}
-
-#[rstest]
-#[case::boot_under_the_default_user_scope(r#","keep":{"start":"boot"}"#, &["keep.start"], &["keep.start"])]
-#[case::login_under_system_scope(r#","scope":"system","keep":{"start":"login"}"#, &["keep.start"], &["keep.start"])]
-#[case::user_under_user_scope(r#","user":"backup""#, &["user"], &["user"])]
-#[case::user_under_system_scope(r#","scope":"system","user":"backup""#, &[], &[])]
-#[case::request_naming_no_port(r#","keep":{"ready":{"http":"/metrics"}}"#, &["keep.ready"], &["keep.ready"])]
-#[case::request_naming_a_port(r#","keep":{"ready":{"http":":9100/metrics"}}"#, &[], &[])]
-#[case::notify(r#","keep":{"ready":"notify"}"#, &["keep.ready"], &[])]
-#[case::count(r#","keep":{"attempts":3}"#, &["keep.attempts"], &[])]
-#[case::signal_other_than_term(r#","keep":{"stop":{"signal":"INT"}}"#, &["keep.stop.signal"], &[])]
-#[case::term(r#","keep":{"stop":{"signal":"TERM"}}"#, &[], &[])]
-#[case::command_probe_within_under_a_millisecond(r#","keep":{"ready":{"exec":["sync","--check"],"within":"999us"}}"#, &[], &[])]
-#[case::memory(r#","limits":{"memory":"1GiB"}"#, &["limits.memory"], &[])]
-#[case::processors(r#","limits":{"cpus":2}"#, &["limits.cpus"], &[])]
-#[case::open_files_under_system_scope(r#","scope":"system","limits":{"files":4096}"#, &["limits.files"], &[])]
-#[case::open_files_under_user_scope(r#","limits":{"files":4096}"#, &[], &[])]
-#[case::after(r#","after":["daemon:net"]"#, &["after"], &[])]
-#[case::dependency_from_a_different_scope(r#","scope":"system","after":["daemon:net"]"#, &["after"], &["after"])]
-#[case::log_files(r#","logs":{"maxFiles":1}"#, &[], &["logs"])]
-#[case::every_field_launchd_refuses_at_once(
+#[case::boot_and_a_user_in_user_scope(r#","user":"backup","keep":{"start":"boot"}"#, &["`daemon:sync` keep.start", "`daemon:sync` user"], &["`daemon:sync` keep.start", "`daemon:sync` user"])]
+#[case::what_a_users_daemon_can_state(r#","limits":{"files":4096},"keep":{"start":"manual","stop":{"signal":"TERM"}}"#, &[], &[])]
+#[case::login_for_the_system(r#","scope":"system","keep":{"start":"login"}"#, &["`daemon:sync` keep.start"], &["`daemon:sync` keep.start"])]
+#[case::what_a_daemon_of_the_system_can_state(r#","scope":"system","user":"backup","keep":{"ready":{"http":":9100/metrics"}}"#, &[], &[])]
+#[case::a_request_to_no_port(r#","keep":{"ready":{"http":"/metrics"}}"#, &["`daemon:sync` keep.ready"], &["`daemon:sync` keep.ready"])]
+#[case::what_systemd_alone_enforces(
     r#","scope":"system","limits":{"memory":"1GiB","cpus":2,"files":4096},"keep":{"attempts":3,"ready":"notify","stop":{"signal":"HUP"}}"#,
-    &["keep.attempts", "keep.ready", "keep.stop.signal", "limits.memory", "limits.cpus", "limits.files"],
+    &["`daemon:sync` keep.attempts", "`daemon:sync` keep.ready", "`daemon:sync` keep.stop.signal", "`daemon:sync` limits.memory", "`daemon:sync` limits.cpus", "`daemon:sync` limits.files"],
     &[]
 )]
-fn each_supervisor_refuses_of_a_daemon_what_it_cannot_honor(#[case] fields: &str, #[case] launchd: &[&str], #[case] systemd: &[&str]) -> Result<(), Failure> {
-    let document = sync(fields)?;
-    assert_fields(resolved(&document, Os::Macos, &NativeNames::default()), &self::fields("daemon:sync", launchd), &format!("daemon fields {fields} under launchd"));
-    assert_fields(resolved(&document, Os::Linux, &NativeNames::default()), &self::fields("daemon:sync", systemd), &format!("daemon fields {fields} under systemd"));
-    Ok(())
-}
-
-#[test]
-fn machine_refuses_a_container_by_docker_and_a_daemon_by_systemd() -> Result<(), Failure> {
-    let things = concat!(
-        r#","containers":[{"id":"container:search","image":"busybox:1.37.0","keep":{"start":"login"}}],"#,
-        r#""daemons":[{"id":"daemon:sync","command":["sync"],"limits":{"memory":"1GiB"},"keep":{"start":"login"}}]"#
-    );
-    let want = ["`container:search` keep.start", "`daemon:sync` keep.start"];
-    assert_refused(placed_alone(&machine(things)?)?, &want, "a container starting at login and a system daemon at login, its memory limit honored");
+#[case::log_files(r#","logs":{"maxFiles":1}"#, &[], &["`daemon:sync` logs"])]
+#[case::order_within_a_scope(r#","after":["daemon:net"]"#, &["`daemon:sync` after"], &[])]
+#[case::order_across_scopes(r#","scope":"system","after":["daemon:net"]"#, &["`daemon:sync` after"], &["`daemon:sync` after"])]
+fn a_supervisor_refuses_what_it_cannot_keep(#[case] fields: &str, #[case] launchd: &[&str], #[case] systemd: &[&str]) -> Result<(), Failure> {
+    let stated = format!(r#""local":{{"daemons":[{{"id":"daemon:sync","command":["sync"]{fields}}},{{"id":"daemon:net","command":["net"]}}]}}"#);
+    for (system, want) in [(Os::Macos, launchd), (Os::Linux, systemd)] {
+        assert_refused(computer(&stated, system)?, want, &format!("{fields} on {system:?}"));
+    }
     Ok(())
 }
 
 #[rstest]
-#[case::notify("\"notify\"", "\"notify\"")]
-#[case::tcp_within_a_stated_time(r#"{"tcp":9100,"within":"30s"}"#, r#"{"tcp":9100,"within":"30s"}"#)]
-#[case::http_within_its_default_minute(r#"{"http":":8765/health"}"#, r#"{"http":":8765/health","within":"1m"}"#)]
-#[case::exec_within_a_microsecond_past_a_second(r#"{"exec":["test","-e","/run/a b"],"within":"1s 1us"}"#, r#"{"exec":["test","-e","/run/a b"],"within":"1s 1µs"}"#)]
-fn readiness_wire_preserves_its_kind_endpoint_and_deadline(#[case] stated: &str, #[case] want: &str) -> Result<(), Failure> {
-    let ready = stated.parse::<Ready>()?;
-    assert_eq!(serde_json::to_value(&ready)?, zirbana::decoding::read::<serde_json::Value>(want.as_bytes())?, "ready {stated}");
+#[case::unstated("", [(Scope::User, Start::Login), (Scope::System, Start::Boot)])]
+#[case::stated_user(r#","scope":"user""#, [(Scope::User, Start::Login); 2])]
+#[case::stated_system(r#","scope":"system""#, [(Scope::System, Start::Boot); 2])]
+fn a_daemon_is_its_users_on_this_computer_and_the_systems_on_a_machine(#[case] fields: &str, #[case] want: [(Scope, Start); 2]) -> Result<(), Failure> {
+    let daemons = format!(r#""daemons":[{{"id":"daemon:sync","command":["sync"]{fields}}}]"#);
+    let here = computer(&format!(r#""local":{{{daemons}}}"#), Os::Linux)?.map_err(PlanError::Refused)?.daemons;
+    let there = realized(&production(&[], &format!(",{daemons}")))?.resources.daemons;
+    let got = iter::chain(here.into_iter().map(|daemon| (daemon.scope, daemon.keep)), there.into_iter().map(|daemon| (daemon.scope, daemon.keep)));
+    assert_eq!(got.collect::<Vec<_>>(), want.map(|(scope, start)| (scope, kept(start, Restart::OnFailure, None))), "{fields}");
+    Ok(())
+}
+
+#[rstest]
+#[case::stable("", kept(Start::Boot, Restart::Always, None))]
+#[case::ephemeral(r#","lifetime":"ephemeral""#, kept(Start::Manual, Restart::Never, None))]
+#[case::stated_policy(r#","port":8743,"keep":{"start":"manual","restart":"on-failure","ready":{"http":"/health"}}"#, kept(Start::Manual, Restart::OnFailure, NonZero::new(8743).map(health)))]
+#[case::expiring_and_a_stated_probe_port(
+    r#","lifetime":{"expiring":{"time":"2d"}},"port":8743,"keep":{"ready":{"http":":8744/health"}}"#,
+    kept(Start::Boot, Restart::Always, NonZero::new(8744).map(health))
+)]
+fn a_container_is_kept_by_its_lifetime_and_port_where_it_states_nothing(#[case] fields: &str, #[case] want: Supervision<Start, Restart, NonZero<u16>>) -> Result<(), Failure> {
+    let containers = realized(&production(&[], &format!(r#","containers":[{{"id":"container:search","image":"busybox:1.37.0"{fields}}}]"#)))?.resources.containers;
+    assert_eq!(containers.into_iter().map(|container| container.keep).collect::<Vec<_>>(), [want], "{fields}");
+    Ok(())
+}
+
+#[rstest]
+#[case::task(NODE, r#"{"migrate":{"run":"release"}}"#, None, kept(Start::Manual, Restart::Never, None))]
+#[case::continuous(NODE, r#"{"web":{"port":3000,"keep":{"ready":{"http":"/health"}}}}"#, NonZero::new(3000), kept(Start::Boot, Restart::Always, NonZero::new(3000).map(health)))]
+#[case::file_server(FILES, "{}", None, kept(Start::Boot, Restart::Always, NonZero::new(8787).map(Probe::Tcp)))]
+#[case::file_server_at_a_stated_port(FILES, r#"{"web":{"port":9000}}"#, NonZero::new(9000), kept(Start::Boot, Restart::Always, NonZero::new(9000).map(Probe::Tcp)))]
+fn a_process_publishes_the_port_it_states_and_restarts_unless_it_is_a_task(
+    #[case] source: &str,
+    #[case] processes: &str,
+    #[case] published: Option<NonZero<u16>>,
+    #[case] want: Supervision<Start, Restart, NonZero<u16>>,
+) -> Result<(), Failure> {
+    let runs = realized(&production(&[program("shop", source, processes)], ""))?.processes;
+    assert_eq!(runs.into_iter().map(|run| (run.published, run.keep)).collect::<Vec<_>>(), [(published, want)], "{source} {processes}");
+    Ok(())
+}
+
+#[rstest]
+#[case::within_an_app("{}", r#"{"api":{"port":3000},"web":{"port":3000}}"#, &["`app:shop/process:web` port <- `app:shop/process:api` port"])]
+#[case::across_apps(r#"{"web":{"port":3000}}"#, r#"{"web":{"port":3000}}"#, &["`app:shop/process:web` port <- `app:desk/process:web` port"])]
+#[case::stated_by_none("{}", "{}", &[])]
+fn a_port_of_this_computer_belongs_to_one_process(#[case] desk: &str, #[case] shop: &str, #[case] want: &[&str]) -> Result<(), Failure> {
+    let apps = [program("desk", FILES, desk), program("shop", FILES, shop)].join(",");
+    assert_refused(computer(&format!(r#""apps":[{apps}]"#), Os::Linux)?, want, &apps);
+    Ok(())
+}
+
+#[rstest]
+#[case::stated(NODE, r#"{"web":{"entry":["node","serve.js"]}}"#, Ok(Some(nev!["node".to_owned(), "serve.js".to_owned()])))]
+#[case::default_of_its_source(NODE, "{}", Ok(Some(nev!["npm".to_owned(), "start".to_owned()])))]
+#[case::left_to_the_file_server(FILES, "{}", Ok(None))]
+#[case::source_without_a_default(r#"{"python":{"path":"shop"}}"#, "{}", Err("`app:shop/process:web`".to_owned()))]
+fn a_process_runs_its_entry_or_the_default_of_its_source(#[case] source: &str, #[case] processes: &str, #[case] want: Result<Option<NEVec<String>>, String>) -> Result<(), Failure> {
+    let document = decode(&production(&[program("shop", source, processes)], ""))?;
+    let app = document.apps.first().ok_or(Failure::Missing("app"))?;
+    let (name, process) = app.processes().next().ok_or(Failure::Missing("process"))?;
+    let command = Run::local(app, name, process)?.command(&app.source);
+    let got = command.map_err(|error| if let PlanError::Unconnected { subject, .. } = error { subject.to_string() } else { error.to_string() });
+    assert_eq!(got, want, "{source} {processes}");
     Ok(())
 }

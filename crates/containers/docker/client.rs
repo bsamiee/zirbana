@@ -82,6 +82,8 @@ impl Docker {
         Ok(Daemon { platform, gateway, info })
     }
 
+    pub(crate) async fn identity(&self) -> Result<Option<String>, DockerError> { Ok(self.api.info().await?.id) }
+
     pub(crate) async fn platform(&self) -> Result<Platform, DockerError> {
         let version = self.api.version().await?;
         let stated = |value: Option<String>| value.filter(|text| !text.is_empty());

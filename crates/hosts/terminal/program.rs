@@ -1,4 +1,3 @@
-use core::fmt;
 use core::time::Duration;
 use std::error::Report;
 use std::io::{self, ErrorKind, Write};
@@ -10,12 +9,18 @@ use tokio::runtime::Builder;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::{LevelFilter, ParseError};
 
+use crate::errors::{Operation, TerminalError};
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub trait Failure: core::error::Error {
     fn exit_code(&self) -> ExitCode;
 
     fn next_command(&self) -> Option<String> { None }
+}
+
+impl Failure for TerminalError {
+    fn exit_code(&self) -> ExitCode { self.source.kind().into() }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -26,17 +31,13 @@ pub enum Runtime {
 
 impl Runtime {
     pub fn block_on<T>(self, work: impl Future<Output = T>) -> io::Result<T> {
-        let runtime = match self {
-            Self::Current => Builder::new_current_thread(),
-            Self::Pool { .. } => Builder::new_multi_thread(),
-        }
-        .enable_all()
-        .build()?;
+        let (mut builder, shutdown) = match self {
+            Self::Current => (Builder::new_current_thread(), Duration::ZERO),
+            Self::Pool { shutdown } => (Builder::new_multi_thread(), shutdown),
+        };
+        let runtime = builder.enable_all().build()?;
         let ended = runtime.block_on(work);
-        match self {
-            Self::Current => runtime.shutdown_background(),
-            Self::Pool { shutdown } => runtime.shutdown_timeout(shutdown),
-        }
+        runtime.shutdown_timeout(shutdown);
         Ok(ended)
     }
 }
@@ -44,20 +45,25 @@ impl Runtime {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn run<Arguments: Parser, Success: Termination, Error: Failure>(operation: impl FnOnce(Arguments) -> Result<Success, Error>) -> process::ExitCode {
-    match Arguments::try_parse().map(operation) {
-        Ok(Ok(success)) => success.report(),
-        Ok(Err(error)) => {
-            let next = fmt::from_fn(|out| error.next_command().map_or(Ok(()), |command| write!(out, "\nnext: {command}")));
-            writeln!(io::stderr(), "error: {}{next}", Report::new(&error)).map_or_else(ExitCode::from, |()| error.exit_code()).report()
+    match Arguments::try_parse() {
+        Ok(arguments) => operation(arguments).map_or_else(|error| report(&error), Termination::report),
+        Err(usage) if usage.use_stderr() => {
+            drop(usage.print());
+            ExitCode::Usage.report()
         }
-        Err(usage) if usage.use_stderr() => usage.print().map_or_else(ExitCode::from, |()| ExitCode::Usage).report(),
-        Err(help) => ignore_broken_pipe(help.print()).map_or_else(ExitCode::from, |()| ExitCode::Ok).report(),
+        Err(help) => ignore_broken_pipe(help.print()).map_or_else(|source| report(&Operation::WriteOutput.failure(source)), |()| process::ExitCode::SUCCESS),
     }
+}
+
+fn report(failure: &impl Failure) -> process::ExitCode {
+    let next = failure.next_command().map_or_else(String::new, |command| format!("next: {command}\n"));
+    drop(io::stderr().write_all(format!("error: {}\n{next}", Report::new(failure)).as_bytes()));
+    failure.exit_code().report()
 }
 
 pub fn log(level: LevelFilter, directives: Option<&str>) -> Result<(), ParseError> {
     let filter = EnvFilter::builder().with_default_directive(level.into()).parse(directives.unwrap_or_default())?;
-    tracing_subscriber::fmt().with_env_filter(filter).with_writer(io::stderr).with_ansi(false).init();
+    tracing_subscriber::fmt().with_env_filter(filter).with_writer(io::stderr).with_ansi(false).log_internal_errors(false).init();
     Ok(())
 }
 

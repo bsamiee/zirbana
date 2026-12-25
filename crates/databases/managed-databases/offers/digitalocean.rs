@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use futures::future::join;
 use jiff::Timestamp;
 use serde::Deserialize;
-use zirbana_accounts::ProviderError;
+use zirbana_accounts::{ProviderError, Scope};
 use zirbana_accounts::digitalocean::Team;
 use zirbana_costs::prices::Product;
 use zirbana_costs::prices::digitalocean::skus;

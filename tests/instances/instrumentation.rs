@@ -1,33 +1,70 @@
 use std::collections::BTreeMap;
 
+use itertools::Itertools;
 use rstest::rstest;
-use serde_json::{Value, json};
-use zirbana::app::source::Source;
-use zirbana::telemetry::Telemetry;
-use zirbana_deployment::observation::Instrumentation;
+use zirbana_deployment::observation::instrumentation;
+use zirbana_project_tests::decode;
+use zirbana_telemetry::ServiceIdentity;
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::separators_are_percent_encoded(
-    "review, blue=25%",
-    Value::Null,
-    ("OTEL_RESOURCE_ATTRIBUTES", "service.namespace=studio,deployment.environment.name=review%2C%20blue%3D25%25,service.instance.id=portfolio.4242")
-)]
-#[case::a_signal_keeps_its_own_endpoint(
-    "production",
-    json!({ "endpoint": "https://collector.example.net/otlp", "metrics": { "endpoint": "https://prometheus.example.net/api/v1/otlp/v1/metrics" } }),
-    ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "https://prometheus.example.net/api/v1/otlp/v1/metrics")
-)]
-#[case::a_local_run_has_no_revision(
-    "local",
-    Value::Null,
-    ("OTEL_RESOURCE_ATTRIBUTES", "service.namespace=studio,deployment.environment.name=local,service.instance.id=portfolio.4242")
-)]
-fn an_app_describes_itself_to_its_collector(#[case] environment: &str, #[case] telemetry: Value, #[case] (name, value): (&str, &str)) -> Result<(), serde_path_to_error::Error<serde_json::Error>> {
-    let source = serde_path_to_error::deserialize::<_, Source>(json!({ "rust": { "path": "./apps/portfolio" } }))?;
-    let settings = serde_path_to_error::deserialize::<_, Option<Telemetry>>(telemetry)?;
-    let variables = Instrumentation { namespace: "studio", environment, service: "portfolio", instance: "portfolio.4242", process: None, settings: settings.as_ref() }.variables(&source);
-    assert_eq!(variables.into_iter().collect::<BTreeMap<_, _>>().get(name).map(String::as_str), Some(value), "{name}");
+#[case::node(r#"{"node":{"path":"./apps/portfolio"}}"#, Some(("OTEL_NODE_RESOURCE_DETECTORS", "host,os,process,env")))]
+#[case::python(r#"{"python":{"path":"./apps/portfolio"}}"#, Some(("OTEL_PYTHON_LOG_CORRELATION", "true")))]
+#[case::rust(r#"{"rust":{"path":"./apps/portfolio"}}"#, None)]
+fn telemetry_preserves_runtime_configuration_and_release_identity(#[case] source: &str, #[case] runtime: Option<(&str, &str)>) -> Result<(), Box<dyn core::error::Error>> {
+    let document = decode(&format!(
+        r#"{{"schema":"<version>","backend":"studio","telemetry":{{
+            "endpoint":"https://collector.example.net/otlp","protocol":"grpc",
+            "metrics":{{"endpoint":"https://prometheus.example.net/api/v1/otlp/v1/metrics","protocol":"http/protobuf"}},
+            "logs":{{"endpoint":"https://logs.example.net:4317"}}
+        }},"apps":[{{"id":"app:portfolio","source":{source}}}]}}"#
+    ))?;
+    let app = document.apps.first().ok_or("the fixture requires an app")?;
+    let stated = |text: &str| Some(text.to_owned());
+    let service = ServiceIdentity { instance: stated("portfolio.4242"), ..ServiceIdentity::new("studio", "local", "portfolio") };
+    let local = instrumentation(&service, None, None, &app.source).into_iter().collect::<BTreeMap<_, _>>();
+    let expected = [
+        ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"),
+        ("OTEL_SERVICE_NAME", "portfolio"),
+        ("OTEL_RESOURCE_ATTRIBUTES", "service.namespace=studio,service.name=portfolio,deployment.environment.name=local,service.instance.id=portfolio.4242"),
+    ]
+    .into_iter()
+    .chain(runtime)
+    .map(|(key, value)| (key, value.to_owned()))
+    .collect::<BTreeMap<_, _>>();
+    assert_eq!(local, expected);
+
+    let revision = "a6497525-b98e-4637-9ef6-b6b5c6882ddd";
+    let deployed = ServiceIdentity { environment: stated("review, blue=25%"), version: stated(revision), deployment: stated(revision), host: stated("worker-1"), ..service };
+    let described = instrumentation(&deployed, Some("portfolio.web"), document.telemetry.as_ref(), &app.source);
+    let (attributes, variables): (Vec<_>, Vec<_>) = described.into_iter().partition(|(name, _)| *name == "OTEL_RESOURCE_ATTRIBUTES");
+    let expected_variables = [
+        ("OTEL_SERVICE_NAME", "portfolio"),
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector.example.net/otlp"),
+        ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc"),
+        ("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "https://prometheus.example.net/api/v1/otlp/v1/metrics"),
+        ("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "http/protobuf"),
+        ("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "https://logs.example.net:4317/"),
+    ]
+    .into_iter()
+    .chain(runtime)
+    .counts();
+    assert_eq!(variables.iter().map(|(name, value)| (*name, value.as_str())).counts(), expected_variables);
+    assert_eq!(
+        attributes.iter().flat_map(|(_, value)| value.split(',')).counts(),
+        [
+            "service.namespace=studio",
+            "service.name=portfolio",
+            "host.name=worker-1",
+            "deployment.environment.name=review%2C%20blue%3D25%25",
+            "service.instance.id=portfolio.4242",
+            "zirbana.application=portfolio.web",
+            &format!("service.version={revision}"),
+            &format!("deployment.id={revision}"),
+        ]
+        .into_iter()
+        .counts()
+    );
     Ok(())
 }

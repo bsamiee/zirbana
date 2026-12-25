@@ -7,7 +7,7 @@ use sysctl::{Ctl, Sysctl};
 use sysinfo::{Disks, LoadAvg, MemoryRefreshKind, Networks, RefreshKind, System};
 use uuid::Uuid;
 
-use super::{Activity, DiskActivity, Distribution, Fact, FilesystemUsage, Host, InterfaceActivity, Memory, platform};
+use super::{Activity, DiskActivity, Distribution, Fact, FilesystemUsage, Host, InterfaceActivity, Memory, Swap, platform};
 use crate::machine::Machine;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -39,15 +39,16 @@ pub(super) fn observe(machine: &Machine) -> Host {
         boot_id: read(machine, "boot identity", Ctl::new("kern.bootsessionuuid").and_then(|control| control.value_string()))
             .and_then(|text| Uuid::parse_str(text.trim_ascii()).map_err(|source| machine.malformed("boot identity", Some(source.into())))),
         cpus: read(machine, "online CPU count", thread::available_parallelism().and_then(|count| NonZero::try_from(count).map_err(io::Error::other))),
-        memory: read(machine, "memory", System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()))).and_then(|system| {
+        memory: read(machine, "memory", System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()))).and_then(|system| {
             let total = NonZero::new(system.total_memory()).ok_or_else(|| machine.malformed("memory", None))?;
-            Ok(Memory { total, available: Some(system.available_memory()).filter(|&available| available > 0) })
+            let swap = NonZero::new(system.total_swap()).map(|total| Swap { total, free: system.free_swap() });
+            Ok(Memory { total, available: Some(system.available_memory()).filter(|&available| available > 0), swap })
         }),
         load: read(machine, "load average", System::load_average().map(|LoadAvg { one, five, fifteen }| [one, five, fifteen].map(|load| load as f32))),
         pressure: BTreeMap::new(),
         activity: Activity {
             uptime_seconds: read(machine, "uptime", System::uptime().map(|seconds| Duration::from_secs(seconds).as_secs_f64())),
-            cpu_seconds: Err(machine.malformed("processor time", None)).into(),
+            cpu_seconds: Fact(Ok(BTreeMap::new())),
             disks: disks.and_then(|disks| {
                 let activity = disks.iter().map(|disk| {
                     let usage = disk.usage();
@@ -62,6 +63,7 @@ pub(super) fn observe(machine: &Machine) -> Host {
                     device: disk.name().display().to_string(),
                     kind: disk.file_system().display().to_string(),
                     mount: disk.mount_point().to_owned(),
+                    read_only: disk.is_read_only(),
                     capacity_bytes: disk.total_space(),
                     used_bytes: disk.total_space().saturating_sub(disk.available_space()),
                     available_bytes: disk.available_space(),

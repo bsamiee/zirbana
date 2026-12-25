@@ -13,11 +13,11 @@ use zirbana::resource::Request;
 use zirbana::resource::connection::Encoding;
 use zirbana_configuration::{Library, Target};
 
-use crate::{Failure, ROOT, dotnet, passed, write_csproj};
+use crate::{Failure, ROOT, SHARED_CSHARP, dotnet, passed, write_csproj};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const KEYS: [&str; 45] = [
+const KEYS: [&str; 46] = [
     "async",
     "base",
     "bool",
@@ -31,6 +31,7 @@ const KEYS: [&str; 45] = [
     "field",
     "fixtures",
     "from",
+    "gen",
     "import",
     "int",
     "lambda",
@@ -186,7 +187,7 @@ fn rust(services: &[Service], library: Library) -> String {
         let whole = service.entries().map(|(entry, mut variables)| {
             let field = match AsSnakeCase(entry).to_string().as_str() {
                 snake @ ("self" | "super" | "crate") => format!("{snake}_"),
-                snake @ ("async" | "match" | "static" | "type") => format!("r#{snake}"),
+                snake @ ("async" | "gen" | "match" | "static" | "type") => format!("r#{snake}"),
                 snake => snake.to_owned(),
             };
             show(service, "whole", &format!("found.{field}"), &mut variables)
@@ -263,12 +264,11 @@ fn built(folder: &Path, target: &Target, services: &[Service]) -> Result<Command
         Target::CSharp { library, .. } => {
             generated("cs")?;
             place("Reader.cs")?;
-            let shared = Path::new(ROOT).join("crates/definition/configuration/csharp/Connections.cs");
             let reference = if *library == Library::Embedded {
                 ""
             } else {
                 fs_err::create_dir(folder.join("library"))?;
-                write_csproj(&folder.join("library/Zirbana.csproj"), "Library", &format!(r#"<ItemGroup><Compile Include="{}" /></ItemGroup>"#, shared.display()))?;
+                write_csproj(&folder.join("library/Zirbana.csproj"), "Library", SHARED_CSHARP)?;
                 r#"<ItemGroup><Compile Remove="library/**" /><ProjectReference Include="library/Zirbana.csproj" /></ItemGroup>"#
             };
             write_csproj(&folder.join("Reader.csproj"), "Exe", reference)?;
