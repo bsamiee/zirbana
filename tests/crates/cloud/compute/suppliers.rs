@@ -5,10 +5,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use reqwest::{Method, Url};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::{Declaration, Location, Lookup, Progress, Provider, Recorded, Records, Resource, Standing, Supplier, azure, digitalocean, google, hostinger, incus};
-use zirbana_accounts_tests::{Bytes, Cloud, Internet, Outcome, Reply, Request, Shelf, bought, google_key, keeps_the_contract, online};
+use zirbana_accounts_tests::{Answers, Bytes, Cloud, Internet, Outcome, Reply, Request, Shelf, bought, google_key, keeps_the_contract, online};
 use zirbana_compute::addresses::{self, Address, AddressFamily};
 use zirbana_compute::disks::{self, Disk, Snapshot};
 use zirbana_compute::images::Image;
@@ -84,7 +84,7 @@ fn digitalocean_keeps_the_contract() -> Outcome {
     });
     online(shelf, async |internet| {
         let team = digitalocean::Team::new(digitalocean::Client::connect("token")?, Some("fra1".to_owned()));
-        let launch = machines::digitalocean::Launch { image: "debian-13-x64".to_owned(), vpc: None, subnet: None, ipv6: false };
+        let launch = machines::digitalocean::Launch { image: "debian-13-x64".to_owned(), vpc: None, subnet: None, ipv6: false, user: "deploy".to_owned() };
         keep_the_contract(internet, &team, &Server::new("s-1vcpu-1gb", launch)).await
     })
 }
@@ -219,6 +219,24 @@ fn an_address_is_assigned_though_another_writer_changes_the_interface_meanwhile(
         let interface = subscription.client.find::<azure::Resource<azure::NetworkInterface>>(&subscription.url(azure::NETWORK_INTERFACES, "web")?).await?.ok_or("the interface is gone")?;
         let assigned = interface.properties.as_ref().and_then(|card| card.ip_configurations.first()?.properties.as_ref()?.public_ip_address.as_ref()?.id.as_deref());
         assert_eq!((assigned.map(str::to_ascii_lowercase), interface.tag("team")), (Some(format!("/{ADDRESS}")), Some("billing")), "the address and what the other writer stated");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_droplet_boots_with_the_login_its_launch_states() -> Outcome {
+    const BOOTED: Answers = Answers(|request| {
+        let order = str::from_utf8(request.body()).ok()?.parse::<Value>().ok()?;
+        let (_, settings) = order.get("user_data")?.as_str()?.split_once('\n')?;
+        let settings = settings.parse::<Value>().ok()?;
+        let boots = (settings.pointer("/users/0/name")?.as_str()?, settings.get("disable_root")?.as_bool()?);
+        (boots == ("deploy", true)).then(|| json!({ "droplet": { "id": 7 } }))
+    });
+    online(BOOTED, async |_| {
+        let team = &digitalocean::Team::new(digitalocean::Client::connect("token")?, Some("fra1".to_owned()));
+        let server = Server::new("s-1vcpu-1gb", machines::digitalocean::Launch { image: "debian-13-x64".to_owned(), vpc: None, subnet: None, ipv6: false, user: "deploy".to_owned() });
+        let machines: &dyn Supplier<Machine> = team;
+        assert_eq!(machines.create(server.request(), Uuid::new_v4()).await?.id.as_deref(), Some("7"));
         Ok(())
     })
 }
