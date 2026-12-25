@@ -16,7 +16,7 @@ use zirbana::names::{ContainerVariable, Domain, Endpoint, Folder, Host, HttpsEnd
 use zirbana::provider::github::{Branch, Repository};
 use zirbana::provider::incus::SocketPath;
 use zirbana::provider::{DatabaseUrl, ProviderName};
-use zirbana::quantities::{Days, Duration, Size};
+use zirbana::quantities::{Days, Duration, Interval, Size};
 use zirbana::reference::{Address, Id, Kind, ProcessReference, ZoneId};
 use zirbana::resource::identity::RedirectUri;
 use zirbana::resource::postgres::{ExtensionName, ExtensionVersion};
@@ -107,6 +107,7 @@ fn found<T: FromStr<Err = InvalidValue>>(text: &str) -> Option<String> { text.pa
 #[case::address(kept::<Address>, &["app:shop/runtime"], &["app", "shop", "release:x", "/app:shop", "app:shop/web", "app:shop/databse:db", "app:shop/24", "bucket:a-b_c"])]
 #[case::duration(kept::<Duration>, &["1h 30m", "175307616h"], &["0s", "-5s", "1mo", "1s 1ns", "175307616h 1s"])]
 #[case::days(kept::<Days>, &["7d", "65535d"], &["0d", "36h", "1d 1ms", "3000000000d"])]
+#[case::interval(kept::<Interval>, &["1m", "45m", "7h", "84h", "168h"], &["36h", "48h", "7m", "61m", "90s", "14d", "1h 1ms"])]
 #[case::size(kept::<Size>, &["9223372036854775807"], &["0", "8 EiB"])]
 fn a_text_its_grammar_admits_is_kept_as_written_and_any_other_is_refused(#[case] read: fn(&str) -> Option<String>, #[case] admitted: &[&str], #[case] refused: &[&str]) {
     assert_eq!(admitted.iter().map(|text| read(text)).collect::<Vec<_>>(), admitted.iter().map(|text| Some((*text).to_owned())).collect::<Vec<_>>());

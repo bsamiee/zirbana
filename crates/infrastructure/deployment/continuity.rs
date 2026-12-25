@@ -17,6 +17,7 @@ use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::Store;
+use zirbana::quantities::Duration;
 use zirbana::reference::{Address, Segment};
 use zirbana_backup::{Archive, ArchiveFormat, Capture, Repository, RepositoryError, Subject, Unread};
 use zirbana_docker::{Docker, DockerError};
@@ -210,9 +211,9 @@ async fn saved(
     for database in databases {
         let failures = match DeploymentError::contained(save(&database).await)? {
             Ok(saved) => {
-                let swept = OptionFuture::from(schedule.map(async |BackupSchedule { every, keep }| {
+                let swept = OptionFuture::from(schedule.map(async |BackupSchedule { every, keep, .. }| {
                     let retained = storage.retain(&saved.subject, keep, bound).await;
-                    let abandoned = Timestamp::now().saturating_sub(*every.as_ref()).unwrap_or(Timestamp::MIN);
+                    let abandoned = Timestamp::now().saturating_sub(*Duration::from(every).as_ref()).unwrap_or(Timestamp::MIN);
                     [retained.err(), storage.discard_unfinished(&saved.subject, |_, received| received < abandoned, bound).await.err()]
                 }));
                 let left = swept.await.into_iter().flatten().flatten().map(DeploymentError::from).collect::<Vec<_>>();
