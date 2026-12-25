@@ -175,7 +175,7 @@ async fn a_change_settles_once_the_address_that_answers_serves_it() -> Outcome {
             let publication = Publication { previous: sets(previous)?, ..Publication::new(client.zone().clone(), Uuid::nil(), sets(desired)?) };
             let early = client.confirm(&publication, &[], WITHIN).await;
             assert_matches!(early, Err(DnsError::Unconfirmed { .. }), "{previous:?} is still served beside a silent address");
-            let records = desired.map(|address| format!("www A {address}")).unwrap_or_default();
+            let records = desired.map_or_default(|address| format!("www A {address}"));
             fs_err::write(home.join("live"), zone("held.ns.test.", serial, &records))?;
             client.settle(&client.plan(&publication, false).await?, WITHIN).await?;
         }
