@@ -108,7 +108,7 @@ async fn a_resource_goes_back_in_its_time_beside_a_slow_acquisition_and_a_peer_t
         assert_eq!(call(5, "release", json!({"handle": handle})).await?, json!({"jsonrpc": "2.0", "id": 5, "result": null}));
         let behind = [6, 7].map(|id| json!({"jsonrpc": "2.0", "id": id, "method": "fixture", "params": {"request": "behind"}}));
         let cancellations = [7, 6, 4].map(|id| json!({"jsonrpc": "2.0", "method": "$/cancel", "params": {"id": id}}));
-        writer.write_all(behind.iter().chain(&cancellations).map(|call| format!("{call}\n")).collect::<Vec<_>>().concat().as_bytes()).await?;
+        writer.write_all(behind.iter().chain(&cancellations).map(|line| format!("{line}\n")).collect::<Vec<_>>().concat().as_bytes()).await?;
         for id in [7, 6, 4] {
             let cancelled = lines.next_line().await?.ok_or("the server closed the connection")?.parse::<Value>()?;
             assert_eq!((cancelled.get("id"), cancelled.pointer("/error/code"), started.elapsed()), (Some(&json!(id)), Some(&json!(-32800)), Duration::ZERO));

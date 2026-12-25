@@ -21,7 +21,8 @@ use zirbana_ssh::{Client, ClientConfig};
 async fn offered(kex: Cow<'static, [kex::Name]>) -> Result<Vec<String>, Box<dyn Error>> {
     let (near, far) = duplex(1 << 16);
     let login = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?;
-    let stated = ClientConfig::new("box.example".into(), const { NonZero::new(22).unwrap() }, "fixture".into(), Auth::Key(Arc::new(login)), HostKeyPolicy { accepts_new: true, ..HostKeyPolicy::default() });
+    let stated =
+        ClientConfig::new("box.example".into(), const { NonZero::new(22).unwrap() }, "fixture".into(), Auth::Key(Arc::new(login)), HostKeyPolicy { accepts_new: true, ..HostKeyPolicy::default() });
     let options = ClientConfig { preferred: Preferred { kex, ..Preferred::DEFAULT }, ..stated };
     let offer = async {
         let mut far = BufReader::new(far);

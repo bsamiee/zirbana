@@ -1,7 +1,7 @@
 use core::num::NonZero;
 use std::os::unix::process::parent_id;
 
-use nix::unistd::getpgrp;
+use rustix::process::getpgrp;
 use sysinfo::{Pid, Process, ProcessRefreshKind, ProcessesToUpdate, System};
 
 use crate::{LeaseError, LeaseKey};
@@ -14,7 +14,7 @@ impl LeaseKey {
     pub fn of_caller() -> Result<Self, LeaseError> {
         let above = || read(Pid::from_u32(parent_id()), |parent| parent.parent().or(Some(parent.pid())));
         let caller = above()?;
-        let key = Self::try_new(format!("{}-{}", identity(caller)?, getpgrp()))?;
+        let key = Self::try_new(format!("{}-{}", identity(caller)?, getpgrp().as_raw_nonzero()))?;
         (above()? == caller).then_some(key).ok_or_else(|| unread(caller, None))
     }
 }

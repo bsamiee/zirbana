@@ -1,10 +1,9 @@
-use core::assert_matches;
 use core::cell::RefCell;
 use core::error::Error;
 use core::future::pending;
-use core::iter;
 use core::num::NonZero;
 use core::time::Duration;
+use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 
@@ -317,17 +316,12 @@ fn a_key_stands_while_somebody_holds_it_and_is_cleaned_once_when_nobody_does(
 #[tokio::test(start_paused = true)]
 async fn a_client_a_cleanup_and_a_shutdown_that_hang_keep_others_only_up_to_their_limits() -> Result<(), Box<dyn Error>> {
     let (key, [silence, limit, drain]) = (LeaseKey::try_new("catalog")?, [1, 60, 5].map(Duration::from_secs));
-    let policy = Policy {
-        grace: Duration::ZERO,
-        max_connections: Some(NonZero::<usize>::MIN),
-        connection_timeout: Some(silence),
-        shutdown_drain: Some(drain),
-        clean_on_shutdown: true,
-        ..
-    };
+    let policy = Policy { grace: Duration::ZERO, max_connections: Some(NonZero::<usize>::MIN), connection_timeout: Some(silence), shutdown_drain: Some(drain), clean_on_shutdown: true, .. };
     let ((silent, first), (holding, second)) = (duplex(4096), duplex(4096));
     let (mut silent, mut holding, mut called, started) = (Client::new(silent), Client::new(holding), None, Instant::now());
-    let shutdown = async { called = Some((silent.ping().await, holding.hold(&key, None).await, started.elapsed(), timeout(limit, holding.release(&key, ReleaseMode::Immediate)).await.is_err(), started.elapsed())) };
+    let shutdown = async {
+        called = Some((silent.ping().await, holding.hold(&key, None).await, started.elapsed(), timeout(limit, holding.release(&key, ReleaseMode::Immediate)).await.is_err(), started.elapsed()))
+    };
     let incoming = stream::iter([Ok(first), Ok(second)]).chain(stream::pending());
     let serving = serve(incoming, policy, async |_: &LeaseKey| pending::<io::Result<()>>().await, async || Ok(()), shutdown);
     let outcome = timeout(Duration::from_hours(1), serving).await?;

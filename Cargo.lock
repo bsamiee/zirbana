@@ -10309,7 +10309,6 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "zirbana-filesystem",
- "zirbana-machine",
  "zirbana-terminal",
 ]
 
