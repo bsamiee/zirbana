@@ -31,15 +31,16 @@ pub struct Executable {
     engine: String,
     definition: Fingerprint,
     basis: BTreeMap<Address, Fingerprint>,
-    #[serde_as(serialize_as = "Exposed")]
-    pub(super) key: SecretString,
+    #[serde_as(serialize_as = "Option<Exposed>")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) key: Option<SecretString>,
     graph: Graph<Address, Value>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Executable {
-    pub(super) async fn capture(assignment: &Assignment<'_>, graph: &Graph<Address, Value>, basis: &BTreeMap<Address, Fingerprint>, key: &SecretString) -> Result<Self, DeploymentError> {
+    pub(super) async fn capture(assignment: &Assignment<'_>, graph: &Graph<Address, Value>, basis: &BTreeMap<Address, Fingerprint>, key: Option<SecretString>) -> Result<Self, DeploymentError> {
         let (document, host) = (assignment.operator.document, assignment.operator.host);
         Ok(Self {
             backend: document.backend.clone(),
@@ -48,7 +49,7 @@ impl Executable {
             engine: engine(host).await?,
             definition: Fingerprint::of(document)?,
             basis: basis.clone(),
-            key: key.clone(),
+            key,
             graph: graph.clone(),
         })
     }

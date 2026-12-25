@@ -364,7 +364,7 @@ impl<'project> Planner<'project> {
     ) -> Result<Proposal<'project>, DeploymentError> {
         let evidence = plan.inventory().ok_or_else(|| DeploymentError::Unplaced { environment: self.named.id.name().clone() })?;
         let reviewed = if let Review::Execute(saved) = review { Some(saved) } else { None };
-        let key = state.key().or_else(|| reviewed.map(|saved| saved.key.clone())).unwrap_or_else(Snapshot::fresh_key);
+        let key = state.key().or_else(|| reviewed?.key.clone()).unwrap_or_else(Snapshot::fresh_key);
         let works = works::read(&self, &placement, evidence, &artifacts, state, &key).await?;
         let (contents, selection) = (self.contents(&placement, &artifacts, state, &key)?, placement.selection.clone());
         let assignment = Assignment { planner: self, placement, machines, works, contents };
@@ -373,7 +373,7 @@ impl<'project> Planner<'project> {
         let basis = state.parts(&scope)?;
         reviewed.map_or(Ok(()), |saved| saved.compare(&graph, &basis, state))?;
         if review.is_kept() && !plan.partial() {
-            plan.executable = Some(Box::new(Executable::capture(&assignment, &graph, &basis, &key).await?));
+            plan.executable = Some(Box::new(Executable::capture(&assignment, &graph, &basis, state.key().is_none().then(|| key.clone())).await?));
         }
         plan.propose(selection, graph);
         Ok(Proposal { plan, deployment: Some(Deployment { assignment, artifacts, scope, basis, key, refusals }), opening: None, restored: None })
