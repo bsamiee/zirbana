@@ -14,7 +14,7 @@ use zirbana_terminal::pty::Pty;
 
 const GRACE: Duration = Duration::from_millis(200);
 
-fn shell(script: &str) -> Command {
+pub(super) fn shell(script: &str) -> Command {
     let mut command = Command::new("sh");
     command.args(["-c", script]);
     command
