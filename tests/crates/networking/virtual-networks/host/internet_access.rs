@@ -56,6 +56,12 @@ async fn a_created_network_admits_the_stated_rules_and_keeps_those_of_another_ow
     assert_eq!(admitted(&observed)?, (&first, &BTreeSet::new()), "every stated rule is admitted");
     assert_eq!(wanted.changes(NETWORK, &observed)?, [], "a settled network needs no change");
 
+    let within = BTreeSet::from([rule(22, "203.0.113.7/32")?, rule(443, "198.51.100.0/24")?]);
+    let narrowed = topology(&networks, owner, &within)?;
+    let observed = narrowed.reconcile(Some(&wanted), request, SETTLES).await?;
+    assert_eq!(admitted(&observed)?, (&within, &BTreeSet::new()), "a narrower rule opens before the one that contained it closes");
+    wanted.reconcile(Some(&narrowed), request, SETTLES).await?;
+
     let by_hand = rule(5432, "198.51.100.0/24")?;
     let groups = client.describe_security_groups().send().await?;
     let network = observed.get(&ResourceKey { part: Part::Network, network: NETWORK.to_owned() }).ok_or("the network is missing")?;

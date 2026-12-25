@@ -8,7 +8,9 @@ use crate::internet::{Reply, reply};
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
-    let (method, path) = call.route();
+    let (method, stated) = call.route();
+    let path = identified(objects, &stated);
+    let path = path.iter().map(String::as_str).collect_vec();
     let place = path.iter().join("/");
     let done = |name: &str| answered(StatusCode::OK, &json!({ "name": format!("operation-{name}"), "status": "DONE" }));
     if call.asks("requestId").is_some_and(|request| objects.requests.contains(request)) {
@@ -17,6 +19,15 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
     let answer = performed(objects, call, (method, &path, &place), done);
     objects.requests.extend(call.asks("requestId").filter(|_| answer.status().is_success()).map(str::to_owned));
     answer
+}
+
+fn identified(objects: &Objects, path: &[&str]) -> Vec<String> {
+    let named = |(at, part): (usize, &&str)| {
+        let zones = path.get(..at).filter(|before| before.ends_with(&["managedZones"])).map(|before| before.iter().join("/"));
+        let zone = zones.and_then(|zones| objects.within(&zones).find(|zone| zone["id"] == *part)?["name"].as_str().map(str::to_owned));
+        zone.unwrap_or_else(|| (*part).to_owned())
+    };
+    path.iter().enumerate().map(named).collect()
 }
 
 fn performed(objects: &mut Objects, call: &Call, (method, path, place): (&str, &[&str], &str), done: impl Fn(&str) -> Reply) -> Reply {

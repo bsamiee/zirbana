@@ -79,7 +79,7 @@ fn serving(target: ServiceTarget<'_>) -> Proxy<ProxyContainer<'_>> {
 pub(super) async fn tighten_buckets<'route>(target: ServiceTarget<'_>, desired: &'route [(Name, String)]) -> Result<BTreeSet<&'route (Name, String)>, DeploymentError> {
     let proxy = serving(target);
     let (held, active) = (proxy.installed(BUCKETS).await?, proxy.loaded().await?);
-    let recorded = held.filter(|held| active.has(held, |id, _| id.contains(BUCKET))).unwrap_or_default();
+    let recorded = held.filter(|held| active.has(held)).unwrap_or_default();
     let is_retained = |entry: &&(Name, String)| {
         let (name, route) = bucket_route(entry);
         recorded.routers.get(&name) == Some(&route)
@@ -91,5 +91,5 @@ pub(super) async fn tighten_buckets<'route>(target: ServiceTarget<'_>, desired: 
 
 pub(super) async fn load_buckets(target: ServiceTarget<'_>, buckets: impl IntoIterator<Item = &(Name, String)>) -> Result<(), DeploymentError> {
     let wanted = Routes { routers: buckets.into_iter().map(bucket_route).collect(), ..Routes::default() };
-    serving(target).install(BUCKETS, &wanted, |id, _| id.contains(BUCKET), Ready::within().into()).await
+    serving(target).install(BUCKETS, &wanted, Ready::within().into()).await
 }

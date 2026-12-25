@@ -1,6 +1,6 @@
-use core::fmt;
 use core::net::IpAddr;
 use core::num::NonZero;
+use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use email_address::{EmailAddress, Options};
@@ -11,10 +11,10 @@ use strum::VariantArray;
 
 use crate::app::App;
 use crate::app::process::{HttpPath, optional_route_path};
-use crate::environment::Environment;
+use crate::environment::{AddressedRoute, Environment};
 use crate::errors::{Refusal, Site, led, repeated};
 use crate::names::Domain;
-use crate::network::Endpoint;
+use crate::network::HttpsEndpoint;
 use crate::provider::{DnsZone, cloudflare};
 use crate::quantities::Duration;
 use crate::reference::{Address, Id, Kind, ProcessReference, ResourceOptions, Segment, ZoneId};
@@ -94,6 +94,8 @@ pub struct Ingress {
 impl Ingress {
     pub const HTTP_PORT: u16 = 80;
     pub const HTTPS_PORT: u16 = 443;
+
+    pub fn ports(&self) -> impl Iterator<Item = u16> + Clone + use<> { iter::chain([Self::HTTP_PORT], self.certificates.as_ref().map(|_| Self::HTTPS_PORT)) }
 }
 
 impl fmt::Display for Ingress {
@@ -111,15 +113,16 @@ pub struct Acme {
     #[serde(deserialize_with = "contact_address", serialize_with = "serde_with::As::<serde_with::DisplayFromStr>::serialize")]
     #[schemars(with = "String")]
     pub email: EmailAddress,
-    #[schemars(description = "The ACME directory URL. Omit it to use the ingress provider's default.")]
-    pub directory: Option<Endpoint> = None,
+    #[schemars(description = "The ACME directory URL over HTTPS. Omit it to use the ingress provider's default.")]
+    pub directory: Option<HttpsEndpoint> = None,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn hosts(root: &Site, environment: &Environment) -> impl Iterator<Item = ((Visibility, Domain), Site)> + use<> {
-    let answered = root.rows("routes", &environment.routes).filter_map(|(at, route)| Some(((route.visibility, environment.route_address(route).ok()??.fqdn), at)));
-    answered.collect_vec().into_iter().rev().collect::<BTreeMap<_, _>>().into_iter()
+pub(crate) fn hosts(environments: &[Environment], apps: &[App]) -> Vec<Refusal> {
+    let (answered, refused): (Vec<_>, Vec<_>) = environments.iter().map(|environment| environment.addressed_routes(apps)).unzip();
+    let first = answered.into_iter().flat_map(|routes| routes.into_iter().rev().map(|(at, AddressedRoute { address, route })| ((route.visibility, address.fqdn), at)).collect::<BTreeMap<_, _>>());
+    repeated(first, |(_, host)| format!("`{host}` answers in more than one environment")).into_iter().chain(refused.into_iter().flatten()).collect()
 }
 
 pub(crate) fn check(root: &Site, environment: &Environment, declared: &BTreeMap<&Id<{ Kind::App }>, Option<&App>>) -> Vec<Refusal> {
@@ -143,9 +146,8 @@ pub(crate) fn check(root: &Site, environment: &Environment, declared: &BTreeMap<
     let refused = rows.iter().flat_map(|(at, route, address)| {
         let public = route.visibility == Visibility::Public && matches!(environment.route_zone(route), Some(DnsZone::Cloudflare(_)));
         let named = match address {
-            Ok(Some(_)) => None,
+            Ok(Some(_)) | Err(_) => None,
             Ok(None) => Some(at.key("zone").refuse(format!("`{}` states no `zone` to answer under", environment.id))),
-            Err(invalid) => Some(at.key("subdomain").refuse(invalid.to_string())),
         };
         let edge = (route.edge.is_some() && !public).then(|| at.key("edge").refuse("a tunnel needs a public route in a Cloudflare zone"));
         let zone = route.zone.as_ref().and_then(|zone| zone.check(&at.key("zone")));

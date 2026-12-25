@@ -194,8 +194,8 @@ impl Docker {
         Ok(self.api().tag_image(held, Some(target)).await?)
     }
 
-    pub async fn prune_images(&self, named: Option<&str>, keep: impl Fn(&Image, &str) -> bool, bound: NonZero<usize>) -> Result<Vec<String>, NEVec<DockerError>> {
-        let chosen = ListImagesOptions { filters: named.map(|name| filters("reference", vec![name.to_owned()])), ..ListImagesOptions::default() };
+    pub async fn prune_images(&self, pattern: Option<&str>, keep: impl Fn(&Image, &str) -> bool, bound: NonZero<usize>) -> Result<Vec<String>, NEVec<DockerError>> {
+        let chosen = ListImagesOptions { filters: pattern.map(|pattern| filters("reference", vec![pattern.to_owned()])), ..ListImagesOptions::default() };
         let summaries = self.api().list_images(Some(chosen)).await.map_err(DockerError::from)?;
         let removing = stream::iter(summaries.into_iter().filter(|summary| summary.containers == 0).map(|summary| summary.id).unique()).map(async |listed| {
             let Some(held) = self.image(&listed, None).await? else { return Ok(Vec::new()) };

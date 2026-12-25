@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use futures::future::try_join_all;
 use futures::{StreamExt, TryStreamExt, stream};
+use itertools::{Either, Itertools};
 use zirbana::app::App;
 use zirbana::errors::Site;
 use zirbana::names::{Key, Name};
@@ -28,7 +29,11 @@ pub async fn write<'app>(backend: &Name, apps: impl IntoIterator<Item = &'app Ap
 
 pub(crate) async fn write_bounded<'app>(backend: &Name, apps: impl IntoIterator<Item = &'app App>, host: &Host, bound: NonZero<usize>) -> Result<Vec<PathBuf>, DeploymentError> {
     let tree = source_tree(host, &host.root, bound);
-    let located = tree.locate_all(apps).await?;
+    let (located, failed): (Vec<_>, Vec<_>) = tree.locate(apps).await?.into_iter().partition_map(|(app, file)| match file {
+        Ok(file) => Either::Left((app, file)),
+        Err(error) => Either::Right(DeploymentError::from((app.id.name().clone(), error))),
+    });
+    DeploymentError::all(failed)?;
     let rendering = stream::iter(&located).map(async |(app, file)| Ok::<_, DeploymentError>((app.id.name(), &file.path, render(host, &host.root, app, file).await?)));
     let files = tree.write(rendering.buffered(bound.get()).try_collect::<Vec<_>>().await?).await?;
     if !files.is_empty() {

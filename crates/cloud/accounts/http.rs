@@ -9,7 +9,8 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::{FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt, stream};
 use jiff::Timestamp;
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use jiff::fmt::rfc2822::DateTimeParser;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, LOCATION};
 use reqwest::redirect::Policy;
 use reqwest::{ClientBuilder, Method, Request, RequestBuilder, StatusCode, Url};
 use serde::de::DeserializeOwned;
@@ -17,8 +18,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_path_to_error::Track;
 
-use crate::errors::{Call, ProviderError};
+use crate::errors::{Answer, Call, ProviderError, present};
 use crate::provider::Provider;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const REFUSAL_BYTES: usize = 4096;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -68,6 +73,11 @@ impl Client {
         present(self.get(path, &[]).await)
     }
 
+    pub async fn ask<'path, T>(&self, path: impl IntoIterator<Item = &'path str>, body: &impl Serialize) -> Result<T, ProviderError>
+    where T: DeserializeOwned {
+        self.query(self.request(Method::POST, path)?.json(body)).await?.decode()
+    }
+
     pub async fn write<'path, T>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: &impl Serialize) -> Result<T, ProviderError>
     where T: DeserializeOwned {
         read(self.provider, self.request(method, path)?.json(body)).await.map_err(ProviderError::mutation)
@@ -105,7 +115,18 @@ impl Response {
         parse(&body).map_err(|source| ProviderError::Undecoded { call, source })
     }
 
-    pub(crate) fn refused(self) -> ProviderError { ProviderError::Answered { after: self.retry_after(), call: self.call, status: self.status, body: String::from_utf8_lossy(&self.body).into_owned() } }
+    pub(crate) fn refused(self) -> ProviderError {
+        let body = String::from_utf8_lossy(self.body.get(..REFUSAL_BYTES).unwrap_or(&self.body)).into_owned();
+        ProviderError::Answered { after: self.retry_after(), call: self.call, status: self.status, body }
+    }
+
+    fn redirection(&self) -> Result<Option<Url>, ProviderError> {
+        let link = match self.status {
+            StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => self.headers.get(LOCATION).and_then(|link| link.to_str().ok()),
+            _ => None,
+        };
+        continuation(self.call.provider, &self.call.endpoint, link.unwrap_or_default(), |_, _| true)
+    }
 
     pub(crate) fn retry_after(&self) -> Option<Duration> { retry_after(|name| self.headers.get(name)?.to_str().ok()) }
 }
@@ -140,13 +161,6 @@ where T: DeserializeOwned {
     send(provider, request, false).await?.decode()
 }
 
-pub(crate) fn present<T>(answer: Result<T, ProviderError>) -> Result<Option<T>, ProviderError> {
-    match answer {
-        Err(error) if error.status() == Some(StatusCode::NOT_FOUND) => Ok(None),
-        found => found.map(Some),
-    }
-}
-
 pub fn parse<'body, T>(body: &'body [u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
 where T: Deserialize<'body> {
     let mut json = serde_json::Deserializer::from_slice(body);
@@ -169,19 +183,26 @@ fn send(provider: Provider, unsent: RequestBuilder, is_query: bool) -> BoxFuture
 async fn exchanged(provider: Provider, unsent: RequestBuilder, is_query: bool) -> Result<Response, ProviderError> {
     let (client, built) = unsent.build_split();
     let request = built.map_err(ProviderError::sdk(provider, "build the request"))?;
-    let call = Call { provider, endpoint: Box::new(request.url().clone()) };
-    let is_read = is_query || matches!(*request.method(), Method::GET | Method::HEAD) && request.body().is_none();
+    let is_followed = matches!(*request.method(), Method::GET | Method::HEAD) && request.body().is_none();
+    let is_read = is_query || is_followed;
+    let hop = async |address: Url| {
+        let mut copy = request.try_clone().ok_or_else(|| provider.refuse(&address, "a streamed body cannot be sent again"))?;
+        copy.url_mut().clone_from(&address);
+        let call = Call { provider, endpoint: Box::new(address) };
+        let response = exchange(&client, copy, &call).await.map_err(|source| ProviderError::Exchange { call, source })?;
+        let next = if is_followed { response.redirection() } else { Ok(None) };
+        Ok((response, next))
+    };
     let attempt = async || {
-        let copy = request.try_clone().ok_or_else(|| Err(provider.refuse(&call.endpoint, "a streamed body cannot be sent again")))?;
-        match exchange(&client, copy, &call).await {
-            Ok(response) if repeats(response.status, is_read) => Err(Ok(response)),
-            Ok(response) => Ok(response),
-            Err(source) => Err(Err(ProviderError::Exchange { call: call.clone(), source })),
+        let answered = pages(provider, request.url().clone(), hop).try_fold(None, async |_, response| Ok(Some(response))).await.map_err(Err)?;
+        match answered.ok_or_else(|| Err(ProviderError::incomplete(provider, request.url())))? {
+            response if repeats(response.status, is_read) => Err(Ok(response)),
+            response => Ok(response),
         }
     };
     let is_due = |left: &Result<Response, ProviderError>| match left {
         Ok(_) => true,
-        Err(ProviderError::Exchange { source, .. }) => is_read && (source.is_connect() || source.is_timeout() || source.is_body()),
+        Err(ProviderError::Exchange { source, .. }) => !source.is_builder() && (is_read || Answer::of(source).is_unsent),
         Err(_) => false,
     };
     let wait = |left: &Result<Response, ProviderError>, planned: Option<Duration>| match left.as_ref().ok().and_then(Response::retry_after) {
@@ -202,10 +223,10 @@ async fn exchange(client: &reqwest::Client, request: Request, call: &Call) -> Re
 }
 
 pub(crate) fn retry_after<'header>(text: impl Fn(&'static str) -> Option<&'header str>) -> Option<Duration> {
-    let date = |value: &str| Some(Timestamp::try_from(httpdate::parse_http_date(value).ok()?).ok()?.duration_since(Timestamp::now()).try_into().unwrap_or_default());
-    let milliseconds = ["x-ms-retry-after-ms", "retry-after-ms"].into_iter().find_map(|name| text(name)?.parse().ok()).map(Duration::from_millis);
+    let milliseconds = || ["x-amz-retry-after", "x-ms-retry-after-ms", "retry-after-ms"].into_iter().find_map(|name| text(name)?.parse().ok()).map(Duration::from_millis);
     let seconds = || ["retry-after", "x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after"].into_iter().find_map(|name| text(name)?.parse().ok()).map(Duration::from_secs);
-    milliseconds.or_else(seconds).or_else(|| date(text("retry-after")?))
+    let date = || DateTimeParser::new().parse_timestamp(text("retry-after")?).ok()?.duration_since(Timestamp::now()).try_into().ok();
+    milliseconds().or_else(seconds).or_else(date).filter(|asked| !asked.is_zero())
 }
 
 // --- [PAGES]
@@ -252,7 +273,7 @@ pub async fn gather<T>(rows: impl Stream<Item = Result<T, ProviderError>>) -> (V
 }
 
 pub fn continuation(provider: Provider, current: &Url, link: &str, same_path: impl FnOnce(&str, &str) -> bool) -> Result<Option<Url>, ProviderError> {
-    let refused = ProviderError::sdk(provider, "follow a pagination link");
+    let refused = ProviderError::sdk(provider, "follow a link");
     match link.trim() {
         "" => Ok(None),
         link => {
