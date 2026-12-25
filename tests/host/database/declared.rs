@@ -291,7 +291,7 @@ async fn a_comparison_states_its_statements_and_what_waits_for_their_locks() -> 
 #[case::a_policy_for_a_role_of_the_database(Change {
     first: "CREATE TABLE note (body text); ALTER TABLE note ENABLE ROW LEVEL SECURITY; CREATE POLICY own ON note TO WRITER USING (body > 'a');",
     edits: &[("'a'", "'b'")],
-    losses: &[],
+    losses: &[(HazardKind::ExposeRows, "public.note.own")],
     impossible: &[],
     rows: "INSERT INTO note VALUES ('kept')",
     kept: ("SELECT string_agg(body, ' ') FROM note", "kept"),
