@@ -18,8 +18,8 @@ async fn preview(host: &Host, environment: &Target) -> Result<String, Deployment
 `Host` identifies the project directory, user home, engine executable and program search path. `Run` holds the cancellation, time limit and concurrency limit of one request. Clone it to share them between operations. Choose `Target::Local` for this computer or `Target::Named` for an environment in the definition.
 
 - `inspect` returns a report. Use `Plan::partial()` to distinguish incomplete observations and `Plan::changes` to read what `apply` would do
-- `Plan::graph` holds those changes with their logins and variables. Like `Plan::executable`, it stays out of the JSON
-- Requests answer with `Printable` values. For a type that can hold a secret, `Withheld` removes it and `Kept` keeps it out of reports
+- `Plan::graph` holds those changes with logins and variables. The JSON leaves it out
+- Requests answer with `Printable` values. `Withheld` removes the secret of a value, and `Kept` keeps the value out of a report
 - Name apps in `Apps` to plan and apply those alone. An empty set covers the environment
 - `rollout::apply` plans and applies a change from the document
 - `plan::Proposal::prepare` keeps a named deployment in memory. Read `report()` and consume the proposal with `apply` in the same process
