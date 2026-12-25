@@ -15,7 +15,7 @@ use zirbana_machine::Machine;
 use zirbana_state::{Holder, Scope};
 
 use super::cleanup::entries;
-use crate::application::image::built_app;
+use crate::application::image::{built, built_app};
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, released};
 use crate::machines::daemons::{manager, service_prefix};
@@ -141,7 +141,7 @@ async fn remove(docker: Option<&Docker>, folder: &Path, project: &Project, recor
         let removing = async {
             let observed = docker.observe_project(project, bound).await?;
             docker.apply_plan(project, Plan::new(project, &[], &[], &observed)?, bound).await?;
-            docker.prune_images(|_, image| built_app(project, image).is_none(), bound).await?;
+            docker.prune_images(Some(&built(project)), |_, image| built_app(project, image).is_none(), bound).await?;
             Ok::<_, DeploymentError>(observed)
         };
         let observed = removing.await.map_err(incomplete)?;

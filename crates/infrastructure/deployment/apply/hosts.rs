@@ -386,7 +386,7 @@ impl<'run> Deploying<'run> {
         let current = self.apps.values().filter_map(|app| app.images().remove(name)).collect::<Vec<Digest>>();
         let is_candidate = |held: &Image, image: &str| self.is_whole() && built_app(project, image).is_some() || is_one_of(held, &known);
         let is_needed = |held: &Image, image: &str| !is_candidate(held, image) || is_one_of(held, &needed) || is_one_of(held, &current);
-        let pruned = docker.prune_images(is_needed, self.bound).await?;
+        let pruned = docker.prune_images(None, is_needed, self.bound).await?;
         tracing::info!(machine = %name, images = pruned.len(), "removed what no release needs");
         Ok(())
     }

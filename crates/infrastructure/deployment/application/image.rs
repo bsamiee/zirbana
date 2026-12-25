@@ -95,7 +95,7 @@ impl Sources {
         failed.map_or(Ok(()), |error| Err(DeploymentError::from((name.clone(), error))))?;
         let rendering = self.located.get(name).map(|(file, generated)| {
             generated.get_or_try_init(async || {
-                let text = Box::pin(crate::configuration::render(&self.host, self.view.path(), vec![(app, file.clone())])).await?.into_iter().map(|(.., text)| text).collect();
+                let text = Box::pin(crate::configuration::render(&self.host, self.view.path(), app, file)).await?;
                 let path = file.path.to_str().ok_or_else(|| io::Error::new(ErrorKind::InvalidFilename, file.path.display().to_string()))?;
                 Ok::<_, DeploymentError>((path.to_owned(), text))
             })
@@ -336,6 +336,8 @@ pub(crate) async fn image((docker, daemon): (&Docker, &Daemon), host: &Host, (pr
     };
     Ok(docker.acquire(&image, Some(platform)).await?.into())
 }
+
+pub(crate) fn built(project: &Project) -> String { format!("{NAMESPACE}/{}/*", project.name) }
 
 fn local(project: &Project, app: &Name) -> Reference { Reference::with_tag("docker.io".to_owned(), format!("{NAMESPACE}/{}/{app}", project.name), String::new()) }
 

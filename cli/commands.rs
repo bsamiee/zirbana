@@ -68,7 +68,7 @@ pub(crate) fn execute(Arguments { command, project, verbosity, log: directives }
 fn stage_on_disk() {
     const DISK: &str = "/var/tmp";
     let is_memory = cfg!(target_os = "linux") && env::var_os("TMPDIR").is_none();
-    Some(Path::new(DISK)).filter(|disk| is_memory && disk.is_dir()).into_iter().for_each(|disk| drop(tempfile::env::override_temp_dir(disk)));
+    Some(Path::new(DISK)).filter(|disk| is_memory && fs_err::metadata(disk).is_ok_and(|held| held.is_dir())).into_iter().for_each(|disk| drop(tempfile::env::override_temp_dir(disk)));
 }
 
 fn dispatch(command: Command, project: Project) -> Result<ExitCode, CliError> {

@@ -28,6 +28,7 @@ use crate::client::Docker;
 #[cfg(feature = "ssh")]
 use crate::client::Host;
 use crate::errors::{DockerError, all, found};
+use crate::projects::filters;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -185,8 +186,8 @@ impl Docker {
         Ok(self.api().tag_image(held, Some(target)).await?)
     }
 
-    pub async fn prune_images(&self, keep: impl Fn(&Image, &str) -> bool, bound: NonZero<usize>) -> Result<Vec<String>, NEVec<DockerError>> {
-        let summaries = self.api().list_images(None::<ListImagesOptions>).await.map_err(DockerError::from)?;
+    pub async fn prune_images(&self, named: Option<&str>, keep: impl Fn(&Image, &str) -> bool, bound: NonZero<usize>) -> Result<Vec<String>, NEVec<DockerError>> {
+        let summaries = self.api().list_images(Some(ListImagesOptions { filters: named.map(|name| filters("reference", vec![name.to_owned()])), ..ListImagesOptions::default() })).await.map_err(DockerError::from)?;
         let removing = stream::iter(summaries.into_iter().filter(|summary| summary.containers == 0).map(|summary| summary.id).unique()).map(async |listed| {
             let Some(held) = self.image(&listed, None).await? else { return Ok(Vec::new()) };
             let names = if held.names.is_empty() { vec![held.id.to_string()] } else { held.names.clone() };

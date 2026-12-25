@@ -27,7 +27,7 @@ use zirbana_state::records::Fingerprint;
 use super::{Lifetime, LocalEnvironment, Session, cleanup, guest};
 use crate::application::configuration::{self, Configuration, inherited};
 use crate::application::container::{Mode, Workload, gpu_request, process_name};
-use crate::application::image::{Runnable, Sources, built_app, image};
+use crate::application::image::{Runnable, Sources, built, built_app, image};
 use crate::application::process::Launch;
 use crate::application::seeds::{Contents, database_identity};
 use crate::application::task::{Task, settle_interrupted};
@@ -318,7 +318,7 @@ impl<'run> Starting<'run> {
         let is_needed = |held: &Image, image: &str| {
             built_app(&self.project, image).is_none_or(|app| self.images.get(&app).is_some_and(|(_, current)| current.get().is_none_or(|current| held.has_digest(&current.reference.digest))))
         };
-        DeploymentError::cleaned(retired, host.docker.prune_images(is_needed, host.bound).await.map(drop).map_err(DeploymentError::from))
+        DeploymentError::cleaned(retired, host.docker.prune_images(Some(&built(&self.project)), is_needed, host.bound).await.map(drop).map_err(DeploymentError::from))
     }
 }
 
