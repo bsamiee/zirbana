@@ -22,7 +22,7 @@ Set the copies of a continuous process with `place(process, { replicas: 2 })` in
 
 Remaining work covers scheduled app tasks, process volume mounts and separate traffic drain budgets. Record output and exit status with the workload identity.
 
-Docker Engine repeats a command probe, or the image's own check, for as long as the container runs. A process with one copy on a machine is reached by its container name, which moves to the new container within milliseconds. Its predecessor keeps accepted connections for up to `keep.stop.within` before the stop signal.
+Docker Engine repeats a command probe, or the image's own check, for as long as the container runs. HTTP and TCP probes run while a container starts, and a later apply asks no more once the app's release completed. Containers outside apps and local runs are asked at every run. State a command, or monitoring, to notice an app that hangs after days. A process with one copy on a machine is reached by its container name, which moves to the new container within milliseconds. Its predecessor keeps accepted connections for up to `keep.stop.within` before the stop signal.
 
 ## [02]-[COMPUTE]
 

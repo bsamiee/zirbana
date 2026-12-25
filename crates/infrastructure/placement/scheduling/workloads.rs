@@ -50,6 +50,7 @@ pub(crate) struct Prerequisite {
     pub workload: Address,
     pub target: Address,
     pub private: bool,
+    pub is_new: bool = false,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -144,7 +145,7 @@ impl Placement<Candidates, Candidates> {
         processes.chain(containers).chain(daemons).chain(instances)
     }
 
-    pub(super) fn prerequisites(&self, kept: impl Fn(&Address) -> bool) -> BTreeSet<Prerequisite> {
+    pub(super) fn prerequisites(&self, present: &BTreeSet<&Address>, kept: impl Fn(&Address) -> bool) -> BTreeSet<Prerequisite> {
         let links = self.dependencies.links().iter().filter(|link| matches!(link.relation, Relation::Needs | Relation::Uses));
         let homes = links.clone().filter(|link| link.relation == Relation::Needs && link.from.kind() != Kind::App).map(|link| (&link.from, &link.to)).collect::<BTreeMap<_, _>>();
         let host = |address| iter::successors(Some(address), |address| homes.get(address).copied()).last().unwrap_or(address);
@@ -154,12 +155,12 @@ impl Placement<Candidates, Candidates> {
             match link.from.kind() {
                 Kind::App => Either::Left(runs.get(&link.from).into_iter().flatten().map(move |run| {
                     let seeds = matches!(&run.trigger, Trigger::Seed(database) if link.to == link.from.child(Segment::Database(database.clone())));
-                    Prerequisite { workload: (&run.process).into(), target: target.clone(), private: target.kind() == Kind::Instance && !seeds }
+                    Prerequisite { workload: (&run.process).into(), target: target.clone(), private: target.kind() == Kind::Instance && !seeds, .. }
                 })),
-                _ => Either::Right(iter::once(Prerequisite { workload: host(&link.from).clone(), target: target.clone(), private: false })),
+                _ => Either::Right(iter::once(Prerequisite { workload: host(&link.from).clone(), target: target.clone(), private: false, is_new: !present.contains(&link.from) })),
             }
         });
-        let entries = self.routes.iter().filter_map(|routed| Some(Prerequisite { workload: target(routed)?, target: self.ingress.as_ref()?.into(), private: true }));
+        let entries = self.routes.iter().filter_map(|routed| Some(Prerequisite { workload: target(routed)?, target: self.ingress.as_ref()?.into(), private: true, .. }));
         let provided = self.resources.instances.iter().filter(|instance| instance.placed.machine().is_none()).map(Instance::address).collect::<BTreeSet<_>>();
         edges.chain(entries).filter(|edge| edge.workload != edge.target && !provided.contains(&edge.target)).collect()
     }

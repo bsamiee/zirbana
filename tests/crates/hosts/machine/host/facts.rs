@@ -31,8 +31,9 @@ async fn a_host_reports_what_its_kernel_states_and_counts_at_that_moment() -> Re
                 "at=/activity/disks/${disk##*/}" "$disk/stat"
         done"#;
     const ROUNDING: f64 = 0.006;
-    let (_container, client) = Container::start().await?;
-    let machine = Machine::from(client);
+    let (container, _) = Container::start().await?;
+    container.configure("MaxSessions 3", "")?;
+    let machine = Machine::from(container.connect().await?);
     machine.exec(shell("cat /proc/meminfo >/srv/meminfo && mount --bind /srv/meminfo /proc/meminfo", [""; 0]), &[], Privilege::Root).await?;
     let stated = async || Ok::<_, Box<dyn Error>>(String::from_utf8(machine.exec(shell(STATED, [""; 0]), &[], Privilege::User).await?)?);
     let (before, host, after) = (stated().await?, Host::observe(&machine).await?, stated().await?);
@@ -72,10 +73,10 @@ async fn a_closed_source_loses_its_own_facts_alone_and_a_full_mount_takes_no_byt
         let every = report.to_string().matches(r#""error":"#).count();
         assert_eq!([lost, every], [facts.len(); 2], "without `{source}`: {report:#}");
     }
-    for (options, is_writable) in [("size=64k", true), ("size=64k,ro", false), ("size=64k,nr_inodes=1", false), ("size=64k", true)] {
+    for (options, is_writable) in [("size=64k", true), ("size=64k,ro", false), ("size=64k,nr_inodes=1", false), ("size=64k", true), ("remount,bind,ro", false)] {
         machine.exec(["mount", "-t", "tmpfs", "-o", options, "small", "/mnt"], &[], Privilege::Root).await?;
         let filesystem = Filesystem::observe(&machine, Path::new("/mnt")).await?;
-        assert_eq!(filesystem.writable_bytes().map(|bytes| bytes > 0), Some(is_writable), "{options}: {filesystem:?}");
+        assert_eq!(filesystem.writable_bytes() > 0, is_writable, "{options}: {filesystem:?}");
     }
     Ok(())
 }

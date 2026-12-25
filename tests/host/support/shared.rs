@@ -94,10 +94,14 @@ impl Shared {
 
     pub(crate) async fn pool(&self, purpose: &str) -> Result<PgPool, sqlx::Error> { self.created(purpose).await.map(|name| self.connected(&name)) }
 
+    pub(crate) async fn output(&self, database: &str, command: &[&str]) -> Result<String, Box<dyn Error>> {
+        let environment = [("PGUSER", "postgres"), ("PGPASSWORD", PASSWORD), ("PGDATABASE", database)].map(|(name, value)| format!("{name}={value}"));
+        let program = ExecConfig { cmd: Some(command.iter().map(|&word| word.to_owned()).collect()), env: Some(environment.into()), ..ExecConfig::default() };
+        Ok(String::from_utf8(self.docker.output(&self.project.container_name("postgres"), program).await?)?)
+    }
+
     pub(crate) async fn dump(&self, database: &str, schema: &str) -> Result<String, Box<dyn Error>> {
-        let command = ["pg_dump", "--username=postgres", "--schema-only", "--restrict-key=tests", "--schema", schema, database].map(str::to_owned);
-        let dump = ExecConfig { cmd: Some(command.into()), env: Some(vec![format!("PGPASSWORD={PASSWORD}")]), ..ExecConfig::default() };
-        Ok(String::from_utf8(self.docker.output(&self.project.container_name("postgres"), dump).await?)?)
+        self.output(database, &["pg_dump", "--schema-only", "--restrict-key=tests", "--schema", schema]).await
     }
 
     pub(crate) async fn dropped(&self, pool: &PgPool) -> Result<(), sqlx::Error> {

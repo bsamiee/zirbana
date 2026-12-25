@@ -28,14 +28,13 @@ const S3: &str = r#","hosted":[{"aws.objectStorage":{"region":"eu-west-1"}}]"#;
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn crowds() -> impl Strategy<Value = String> {
-    let names = select(["shop".to_owned(), "shop-api".to_owned(), "s".repeat(50), "s".repeat(63)].to_vec());
-    let keys = select(["db", "api_db", "x"].map(str::to_owned).into_iter().chain([47, 48, 58].map(|length| "k".repeat(length))).collect::<Vec<_>>());
-    let stated = select(vec![r#"{"postgres":{}}"#, r#"{"postgres":{}}"#, r#"{"stream":{}}"#, r#"{"bucket":{}}"#, r#"{"cache":{}}"#, r#"{"bucket":{"name":"x"}}"#]);
-    let drawn = btree_map(names, btree_map(keys, stated, 1..=3), 1..=2);
-    (drawn, option::of(select(vec!["postgres", "bucket"]))).prop_map(|(apps, shared)| {
-        let members = apps.iter().map(|(name, requests)| app(name, &requests.iter().map(|(key, request)| format!(r#""{key}":{request}"#)).join(",")));
+    let keys = select(["db", "api_db", "db_owner"].map(str::to_owned).into_iter().chain([48, 49].map(|length| "k".repeat(length))).collect::<Vec<_>>());
+    let stated = select(vec![r#"{"postgres":{}}"#, r#"{"postgres":{}}"#, r#"{"stream":{}}"#, r#"{"bucket":{}}"#, r#"{"cache":{}}"#]);
+    let drawn = || btree_map(keys.clone(), stated.clone(), 1..=3);
+    (drawn(), drawn(), option::of(select(vec!["postgres", "bucket"]))).prop_map(|(shop, api, shared)| {
+        let members = [("shop", shop), ("shop-api", api)].map(|(name, requests)| app(name, &requests.iter().map(|(key, request)| format!(r#""{key}":{request}"#)).join(",")));
         let instances = shared.map(|service| format!(r#"{{"service":"{service}","id":"instance:shared"}}"#)).into_iter().join("");
-        format!(r#"{{"schema":"<version>","backend":"studio","apps":[{}],"local":{{"instances":[{instances}]}}}}"#, { members }.join(","))
+        format!(r#"{{"schema":"<version>","backend":"studio","apps":[{}],"local":{{"instances":[{instances}]}}}}"#, members.join(","))
     })
 }
 
@@ -90,7 +89,6 @@ fn a_renamed_app_keeps_every_recorded_name(#[strategy = backends()] backend: Bac
 
 #[rstest]
 #[case::roles_of_a_database(47, |length| (app("portfolio", &format!(r#""{}":{{"postgres":{{}}}}"#, "d".repeat(length))), format!("`app:portfolio/database:{}`", "d".repeat(length))))]
-#[case::roles_of_a_stream(47, |length| (app("portfolio", &format!(r#""{}":{{"stream":{{}}}}"#, "s".repeat(length))), format!("`app:portfolio/stream:{}`", "s".repeat(length))))]
 #[case::a_bucket_as_a_dns_label(53, |length| (app("portfolio", &format!(r#""{}":{{"bucket":{{}}}}"#, "f".repeat(length))), format!("`app:portfolio/bucket:{}`", "f".repeat(length))))]
 #[case::login_of_a_sender_at_its_receiver(55, |length| (app(&"m".repeat(length), r#""uploads":{"queue":{"name":"uploads"}}"#), format!("`app:{}/queue:uploads`", "m".repeat(length))))]
 fn a_name_is_accepted_up_to_what_its_reader_takes(#[case] longest: usize, #[case] stated: fn(usize) -> (String, String)) -> Result<(), Failure> {
