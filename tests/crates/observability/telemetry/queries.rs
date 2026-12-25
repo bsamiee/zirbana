@@ -157,7 +157,7 @@ fn latencies_are_the_percentiles_of_the_requests_last_reported(
     let last = spans.iter().map(|span| (span.0, span)).collect::<BTreeMap<_, _>>();
     let held = |route: &str, release: &str| latency(&last.values().filter(|span| (span.3, span.4) == (route, release)).map(|span| (span.1, span.2)).collect::<Vec<_>>());
     let every = ROUTES.into_iter().cartesian_product([after, before]).filter_map(|(route, release)| Some((Some(route.to_owned()), Some(release.to_owned()), Some(held(route, release)?))));
-    prop_assert_eq!(each.into_iter().map(|row| (row.route, row.deployment, row.latency)).collect::<Vec<_>>(), every.collect::<Vec<_>>());
+    prop_assert_eq!(each.into_iter().map(|row| (row.route, row.service.deployment, row.latency)).collect::<Vec<_>>(), every.collect::<Vec<_>>());
 
     let change = |now: Latency, then: Latency| {
         let [p50_ns, p95_ns, p99_ns] = [(now.p50_ns, then.p50_ns), (now.p95_ns, then.p95_ns), (now.p99_ns, then.p99_ns)].map(|(now, then)| now.cast_signed() - then.cast_signed());
