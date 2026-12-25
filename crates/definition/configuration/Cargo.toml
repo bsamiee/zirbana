@@ -42,6 +42,7 @@ zirbana.workspace = true
 zirbana-filesystem.workspace = true
 zirbana-postgres = { workspace = true, optional = true }
 zirbana-resources.workspace = true
+zirbana-terminal.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true
