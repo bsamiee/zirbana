@@ -2,7 +2,7 @@
 
 `zirbana-accounts` opens authenticated clients of cloud and hosting providers, and states one contract for every resource they hold. A capability package supplies the native calls of a machine, a disk or a database server. A caller then discovers, reads, adopts, changes and removes each of them in the same way.
 
-Each provider is a feature: `aws`, `azure`, `cloudflare`, `digitalocean`, `google`, `hostinger` and `incus`. `aws-pricing` reads the AWS price list, `aws-compute` supplies EC2 resources in every enabled region of an AWS account, `google-compute` supplies Compute Engine resources and follows their operations, and `google-sql` follows Cloud SQL operations. No feature is on by default.
+Each provider is a feature: `aws`, `azure`, `cloudflare`, `digitalocean`, `google`, `hostinger` and `incus`. `aws-pricing` reads the AWS price list, `aws-compute` supplies EC2 resources in every enabled region of an AWS account, `aws-dns` and `google-dns` follow DNS changes, `google-compute` supplies Compute Engine resources and follows their operations, and `google-sql` follows Cloud SQL operations. No feature is on by default.
 
 ## [01]-[USE]
 
@@ -78,10 +78,9 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 - `Resource::MANAGED` names the observed fields a change can write. `Surveyed::conflicts` lists the declared fields that are refused
 - `Survey::absent` lists declared IDs the account does not hold. `Survey::failures` lists failed reads beside the resources that were read
 - `Supplier::list` is the one method a resource needs. Creation, marks, changes and removal are refused until a provider supplies them
-- Implement `Kind` for a type to supply it from every account of a provider. It states the calls and fields that differ
-- `ec2::Kind` covers AWS accounts and `compute_engine::Kind` Google Cloud projects
-- `rest::Kind<Account>` covers DigitalOcean, Azure, Hostinger, Incus and any account that implements `rest::Rest`
-- `rest::Kind::delete` erases the object at `ENDPOINT`. Implement `Supplier` directly for a resource that is a part of another object
+- Implement `Kind<Account>` for a type to supply it from every account of a provider. It states the calls and fields that differ
+- `Kind::Native` is the provider's own object. `Natives<Native>` states how an account lists, reads, marks and deletes it
+- `Kind::check_removal` refuses a deletion that would take more than the resource. Implement `Supplier` directly for a part of another object
 - `aws::Account::writer` builds an EC2 client that repeats a write only when it was throttled or never connected. Send every change through it
 - `Subscription` accepts a name in place of an ID within its resource group
 - `Project` accepts the path of a Compute Engine resource, and its zone selects the region it names
@@ -96,4 +95,4 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 - `ProviderError::retry_after` holds the pause a provider asked for. `Looks` spaces the reads of an operation, by that pause or its own
 - `ProviderError::refusal` separates an absent resource, a replaced one, another owner, a state to change first and an unsupported request
 - `Submission` holds the resource ID and the operation to follow. Without an operation, read the resource until it has the requested state
-- Store an operation as JSON and follow it from any process
+- Store an operation as JSON and follow it from any process with `Scope::status`. The account that made it knows every kind it can hold

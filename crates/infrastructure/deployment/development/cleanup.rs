@@ -15,7 +15,6 @@ use nonempty_collections::NEVec;
 use semver::Version;
 use tokio::task;
 use validated::Validated;
-use zirbana_build::WorkingTree;
 use zirbana_docker::expiry::Sweep;
 use zirbana_docker::images::Image;
 use zirbana_docker::projects::removal::Scope;
@@ -80,11 +79,9 @@ pub async fn collect(home: EngineHome<'_>) -> Result<(), DeploymentError> {
     };
     let services = Machine::Local.while_locked(&installation, scope_of(home.scope()).into(), pruning, |failed| NEVec::new(ServiceError::from(failed)));
     let caches = async {
-        let snapshots = async { WorkingTree::prune(home.path(Location::Directory(Directory::Snapshots)), now - CLEANUP_INTERVAL).await };
-        let (snapshots, readings) = tokio::join!(snapshots, Cache::prune(home.path(Location::Directory(Directory::Readings))));
-        let (snapshots, unread) = snapshots.unwrap_or_else(|failure| (0, vec![failure.into()]));
-        tracing::info!(snapshots, readings = readings.as_ref().copied().unwrap_or_default(), "removed build inputs nothing needs");
-        DeploymentError::all(unread.into_iter().map(DeploymentError::from).chain(readings.err().map(DeploymentError::from)))
+        let readings = Cache::prune(home.path(Location::Directory(Directory::Readings))).await?;
+        tracing::info!(readings, "removed build inputs nothing needs");
+        Ok(())
     };
     let objects = async {
         let (docker, unreachable) = match guest::connect(home).await {
