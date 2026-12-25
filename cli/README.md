@@ -67,6 +67,7 @@ zirbana apply --plan release.json
 |  [06]   | `daemon restart daemon:sync production`   | Restarts the installed daemon, and does not update it             |
 
 - `connect <address> production -- <command>` runs one command there. It gets no database login
+- After Ctrl+C such a command can keep running in its container, as Docker cannot end it. Give it its own limit, as in `-- timeout 60 <command>`
 - Databases and buckets at a provider are out of reach of `connect`
 
 ### [01.4]-[STATE]

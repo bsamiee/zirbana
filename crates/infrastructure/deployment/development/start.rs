@@ -13,7 +13,6 @@ use tokio::sync::OnceCell;
 use zirbana::app::App;
 use zirbana::app::process::{Process, Trigger};
 use zirbana::app::source::Source;
-use zirbana::container;
 use zirbana::names::Name;
 use zirbana::reference::{Address, ProcessReference, Segment};
 use zirbana_docker::images::Image;
@@ -156,7 +155,7 @@ impl<'run> Starting<'run> {
 
     fn host(&self) -> Result<AppHost<'_>, DeploymentError> {
         let Engine { docker, daemon, settled, .. } = self.engine()?;
-        Ok(AppHost { docker, daemon, project: &self.project, observed: settled, bound: self.environment.bound })
+        Ok(AppHost { docker, daemon, project: &self.project, observed: settled, document: self.environment.document, environment: None, bound: self.environment.bound })
     }
 
     // --- [ENGINE]
@@ -187,7 +186,7 @@ impl<'run> Starting<'run> {
         } else {
             observed
         };
-        let ends_together = resources.containers.iter().all(|container| matches!(container.lifetime, container::Lifetime::Ephemeral)) && durable(&observed).next().is_none();
+        let ends_together = resources.containers.is_empty() && durable(&observed).next().is_none();
         let network = if ends_together { &self.project } else { project }.network();
         let is_absent = runs_apps && observed.networks.iter().all(|held| held.name.as_ref() != Some(&network.name));
         let created = OptionFuture::from(is_absent.then(|| docker.ensure_network(&project.namespace, network.clone()))).await.transpose()?;

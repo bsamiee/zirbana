@@ -12,7 +12,7 @@ Named environments change by these rules, also when a change stops halfway. The 
 - Recorded state of an address that the plan touches
 - Live databases, daemons and containers, as planning saw them
 
-Saved deployments and removals that stopped halfway can be applied again, as they accept their own progress. Saved rollbacks do not.
+Saved deployments, rollbacks and removals that stopped halfway can be applied again, as they accept their own progress. Applying a finished deployment or rollback again changes nothing. It is refused with the address once somebody changed a live object or a record since.
 
 | [INDEX] | [NOT_KNOWN]                                                   | [PLAN_SHOWS]                           |
 | :-----: | :------------------------------------------------------------ | :------------------------------------- |

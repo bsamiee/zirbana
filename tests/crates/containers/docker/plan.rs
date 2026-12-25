@@ -3,7 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 
-use bollard::models::{ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, EndpointSettings, HostConfig, NetworkingConfig, PortBinding};
+use bollard::models::{ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, EndpointSettings, Health, HealthStatusEnum, HostConfig, NetworkingConfig, PortBinding};
 use nonempty_collections::NEVec;
 use proptest::collection::{btree_map, vec};
 use proptest::prelude::{Strategy, prop_assert_eq};
@@ -14,8 +14,9 @@ use serde_json::json;
 use tokio::runtime::Builder;
 use tokio::task::yield_now;
 use zirbana_docker::containers::comparison::Difference;
+use zirbana_docker::containers::health::Probe;
 use zirbana_docker::projects::Observation;
-use zirbana_docker::projects::plan::{Change, Plan, Resource};
+use zirbana_docker::projects::plan::{Change, Plan, Resource, Run};
 use zirbana_docker::{ContainerSpec, Label, Namespace, Project};
 use zirbana_registry::PinnedImage;
 
@@ -134,5 +135,29 @@ fn a_container_that_no_update_can_repair_is_replaced(#[case] edit: fn(&mut Conta
     let changes = Plan::new(&project(), &wanted, &[], &held)?.steps.into_iter().map(|step| step.change);
     let reasons = changes.filter_map(|change| if let Change::Install(members) = change { Some(members.first().reasons.clone()) } else { None }).collect::<Vec<_>>();
     assert_eq!(reasons, [[reason]]);
+    Ok(())
+}
+
+#[rstest]
+#[case::nobody_saw_it_ready(None, false, Some(Run::Probe))]
+#[case::its_caller_saw_it_ready(None, true, None)]
+#[case::its_own_check_passes(Some(HealthStatusEnum::HEALTHY), false, None)]
+#[case::its_own_check_fails(Some(HealthStatusEnum::UNHEALTHY), true, Some(Run::Probe))]
+fn a_running_container_that_states_a_port_is_asked_unless_it_is_known_to_be_ready(
+    #[case] status: Option<HealthStatusEnum>,
+    #[case] is_recorded: bool,
+    #[case] want: Option<Run>,
+) -> Result<(), Box<dyn core::error::Error>> {
+    let service = Service { port: None, revision: 0 };
+    let wanted = ContainerSpec { probe: Probe { port: NonZero::new(80), .. }, ..spec("web", service)? };
+    let mut held = observed(&Services::from([("web", service)]))?;
+    for container in held.containers.iter_mut().filter(|held| held.id.as_deref() == Some("web")) {
+        container.config.get_or_insert_default().labels = Some(wanted.labels()?);
+        container.state.get_or_insert_default().health = Some(Health { status, ..Health::default() });
+    }
+    held.ready.extend(is_recorded.then(|| "web".to_owned()));
+    let changes = Plan::new(&project(), &[wanted], &[], &held)?.steps.into_iter().map(|step| step.change);
+    let runs = changes.filter_map(|change| if let Change::Keep { run, .. } = change { Some(run) } else { None }).collect::<Vec<_>>();
+    assert_eq!(runs, [want]);
     Ok(())
 }

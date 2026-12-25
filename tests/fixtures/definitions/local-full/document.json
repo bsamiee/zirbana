@@ -10,13 +10,7 @@
                 "env": { "LOG": "warn" },
                 "lifetime": { "expiring": { "time": "2d", "renew": true } },
                 "logs": { "maxSize": "100 MB" },
-                "keep": {
-                    "start": "boot",
-                    "restart": "always",
-                    "attempts": "unlimited",
-                    "ready": { "tcp": 7700, "within": "30s" },
-                    "stop": { "signal": "INT", "within": "1m" }
-                }
+                "keep": { "ready": { "tcp": 7700, "within": "30s" }, "stop": { "signal": "INT", "within": "1m" } }
             }
         ],
         "daemons": [

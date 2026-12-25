@@ -1,33 +1,54 @@
 use core::error::Error;
+use core::iter;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::ffi::OsString;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
+use axum::{Json, Router};
 use bollard::models::VolumeCreateRequest;
 use jiff::Timestamp;
 use nonempty_collections::nebts;
+use proptest::prelude::{ProptestConfig, prop_assert_eq};
+use proptest::property_test;
+use proptest::sample::Index;
+use proptest::test_runner::TestCaseError;
 use rstest::rstest;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
-use zirbana::literal;
-use zirbana::reference::Address;
+use tokio::net::UnixListener;
+use tokio::runtime::Builder;
 use tokio::time::Instant;
+use tokio_util::task::AbortOnDropHandle;
+use zirbana::decoding::read;
+use zirbana::literal;
+use zirbana::machine::{Capacity, Identity};
+use zirbana::project::Document;
+use zirbana::reference::{Address, Kind, Segment};
 use zirbana_accounts_tests::{Answers, Bytes, Cloud, Outcome, Request, Unplugged, online};
 use zirbana_deployment::development::guest::Needed;
+use zirbana_deployment::disclosure::Kept;
+use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::inventory::Inventory;
-use zirbana_deployment::plan::{Apps, Target, inspect};
+use zirbana_deployment::plan::{Apps, Proposal, Target, inspect};
 use zirbana_deployment::report::local::{Effect, guest, stated};
 use zirbana_deployment::report::{self, Plan};
+use zirbana_deployment::state::ClaimStore;
 use zirbana_deployment::DeploymentError;
 use zirbana_docker::projects::plan;
 use zirbana_docker::projects::replacement::Handover;
-use zirbana_placement::selection;
-use zirbana_placement_tests::{changed, deployed, observed};
+use zirbana_placement::PlanError;
+use zirbana_placement::errors::PlacementConflict;
+use zirbana_placement::selection::{self, Role, Selection};
+use zirbana_placement_tests::{Backend, backends, changed, deployed, observed};
 use zirbana_project_tests::decode;
+use zirbana_provisioning::execution::Outputs;
 use zirbana_provisioning::graph::{Action, Change, Charge, DataEffect, Graph, Interruption, Reason};
 use zirbana_registry::{Credential, PinnedImage};
+use zirbana_state::{Files, Holder, Scope, StateFailure};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -72,6 +93,27 @@ fn reviewed(inventory: Inventory) -> Result<Plan, Box<dyn Error>> {
         selection.clone_from(&placement.selection);
     }
     Ok(plan)
+}
+
+async fn placed(home: &Path, document: &Document, apps: &Apps) -> Result<Option<(Graph<Address, Value>, Selection)>, DeploymentError> {
+    let host = Host {
+        root: home.join("backend"),
+        home: home.to_owned(),
+        path: OsString::new(),
+        engine: Engine::read(home.join("engine"))?,
+        auth_config: None,
+        doppler_token: None,
+        started: Timestamp::now(),
+    };
+    let proposal = Proposal::prepare(&Run::new("plan", host.started), document, &literal!(Name, "production"), apps, &host).await?;
+    let is_apart = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Unreachable { .. } | PlacementConflict::Count { .. });
+    let is_separated = |unplaced: &PlanError| matches!(unplaced, PlanError::Conflicts(conflicts) if conflicts.iter().all(is_apart));
+    match proposal.report() {
+        Plan { graph: Some(Kept(changes)), scope: report::Scope::Named { selection, .. }, .. } => Ok(Some((changes.clone(), selection.clone()))),
+        Plan { scope: report::Scope::Named { inventory, .. }, .. } if matches!(&inventory.unscheduled, Some(DeploymentError::Foreign(unplaced)) if unplaced.downcast_ref().is_some_and(is_separated)) =>
+            Ok(None),
+        unplanned => Err(DeploymentError::Reported(unplanned.to_string())),
+    }
 }
 
 fn change(address: &str, action: Action, reason: Reason, work: Value, (interruption, data): (Interruption, DataEffect)) -> Result<Change<Address, Value>, Box<dyn Error>> {
@@ -264,20 +306,82 @@ fn a_change_interrupts_as_much_as_the_worst_of_its_effects(#[case] effects: Vec<
     assert_eq!((planned.action, planned.reason, planned.interruption), (Action::Update, reason, interruption), "{effects:?}");
 }
 
-#[test]
-fn a_local_plan_names_the_servers_and_databases_it_makes_while_docker_is_absent() -> Result<(), Box<dyn Error>> {
+#[rstest]
+#[case::alone(json!([]), 0, &[])]
+#[case::beside_an_app_that_asks_for_sign_in(json!([{ "id": "app:desk", "source": { "node": { "path": "apps/desk" } }, "resources": { "login": { "identity": {} } } }]), 69, &["app:desk"])]
+fn a_local_plan_names_the_servers_and_databases_it_makes_while_docker_is_absent(#[case] beside: Value, #[case] status: i32, #[case] unresolved: &[&str]) -> Result<(), Box<dyn Error>> {
     let (root, home) = (TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, TempDir::new_in("/tmp")?);
     let shop = json!({ "id": "app:shop", "source": { "node": { "path": "apps/shop" } }, "resources": { "db": { "postgres": {} } } });
-    let definition = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": "studio", "apps": [shop] });
+    let apps = iter::once(shop).chain(beside.as_array().cloned().unwrap_or_default()).collect::<Vec<_>>();
+    let definition = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": "studio", "apps": apps });
     fs_err::write(root.path().join("backend.ts"), format!("export default {definition};\n"))?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_zirbana"));
     command.args(["plan", "--json"]).current_dir(&root).env("HOME", home.path()).env("DOCKER_HOST", format!("unix://{}", home.path().join("docker.sock").display()));
     let output = command.env_remove("DOCKER_CONTEXT").stdin(Stdio::null()).output()?;
     let failure = String::from_utf8_lossy(&output.stderr);
-    let report = zirbana::decoding::read::<Value>(&output.stdout).map_err(|error| format!("{error}: {failure}"))?;
+    let report = read::<Value>(&output.stdout).map_err(|error| format!("{error}: {failure}"))?;
     let changes = report.get("changes").and_then(Value::as_array).into_iter().flatten().filter(|change| change.get("action") == Some(&json!("create")));
     let created = changes.filter_map(|change| change.get("address")?.as_str()).collect::<BTreeSet<_>>();
     let wanted = BTreeSet::from(["app:shop/database:db", "instance:main-app-shop-db/runtime"]);
-    assert_eq!((output.status.code(), report.get("observed"), created), (Some(0), Some(&Value::Null), wanted), "{failure}");
+    assert!(wanted.is_subset(&created) && unresolved.iter().all(|address| report.to_string().contains(address)), "{report}");
+    assert_eq!((output.status.code(), report.get("observed")), (Some(status), Some(&Value::Null)), "{failure}");
     Ok(())
+}
+
+// --- [SELECTION]
+
+#[property_test(config = ProptestConfig::with_cases(8))]
+fn a_plan_for_one_app_changes_all_it_includes_and_no_other_record(#[strategy = backends()] backend: Backend, standing: [bool; 4], chosen: Index) {
+    let mut document = backend.document;
+    let apps = document.apps.iter().map(|app| app.id.clone()).collect::<Vec<_>>();
+    let (chosen, standing) = (chosen.get(&apps), apps.iter().zip(standing).filter(|(_, stands)| *stands).map(|(app, _)| app.clone()).collect::<Apps>());
+    let planning = async {
+        let home = TempDir::new_in("/tmp")?;
+        fs_err::write(home.path().join("engine"), "engine")?;
+        let socket = home.path().join("incus.sock");
+        let supply = json!({ "cpu": { "architecture": "x86_64", "total": 16 }, "memory": { "total": 64_u64 << 30, "used": 0 }, "resources": {} });
+        let answering = Router::new().fallback(Json(json!({ "type": "sync", "metadata": supply })));
+        let _peer = AbortOnDropHandle::new(tokio::spawn(axum::serve(UnixListener::bind(&socket)?, answering).into_future()));
+        let unallocated = json!({ "incus.machine": { "endpoint": { "unix": socket }, "project": "studio", "cpus": 16, "memory": "64GiB", "launch": { "image": "debian/13" } } });
+        let unallocated = read::<Capacity>(unallocated.to_string().as_bytes())?;
+        document.hosted.clear();
+        for environment in &mut document.environments {
+            (environment.zone, environment.ingress) = (None, None);
+            environment.routes.clear();
+            environment.containers.clear();
+            environment.daemons.clear();
+            for machine in &mut environment.machines {
+                machine.capacity = unallocated.clone();
+                machine.connection.identity = Some(Identity::Agent { key: None, socket: None });
+            }
+        }
+        if !standing.is_empty()
+            && let Some((before, _)) = placed(home.path(), &document, &standing).await?
+        {
+            let store = ClaimStore::new(Files::new(EngineHome::User(home.path()).path(Location::Directory(Directory::Store))), &document.backend, None);
+            let [user, host, program, command] = ["1000", "laptop", "zirbana", "apply"].map(str::to_owned);
+            let claim = store.open(&literal!(Name, "production"), Scope::everything(), &Holder { user, host, program, command, started: Timestamp::now() }).await?;
+            let recording = claim.update(|state| {
+                for change in before.changes().filter(|change| change.recorded) {
+                    let record = state.records.entry(change.address.clone()).or_default();
+                    record.intend(change.action, change.work.clone(), Value::Null);
+                    record.complete(Outputs::default());
+                }
+                Ok::<_, StateFailure>(())
+            });
+            recording.await?;
+            claim.release().await?;
+        }
+        placed(home.path(), &document, &[chosen.clone()].into()).await
+    };
+    let planned = Builder::new_current_thread().enable_all().build()?.block_on(planning)?;
+    let (changes, selection) = planned.ok_or_else(|| TestCaseError::reject("apps that call each other stand on separate machines"))?;
+
+    let is_included = |address: &Address| iter::successors(Some(address.clone()), Address::parent).any(|above| selection.role(&above) == Some(Role::Included));
+    let is_owned = |address: &Address| !matches!(address.segments().first(), Some(Segment::Machine(_)));
+    let outside = changes.changes().map(|change| &change.address).filter(|address| is_owned(address) && !is_included(address)).collect::<Vec<_>>();
+    let is_planned = |wanted: &Address| changes.iter().any(|change| wanted.contains(&change.address));
+    let included = selection.0.iter().filter(|(address, member)| member.role == Role::Included && address.kind() != Kind::Daemon).map(|(address, _)| address);
+    let left_out = included.filter(|address| !is_planned(address)).collect::<Vec<_>>();
+    prop_assert_eq!((outside, left_out), (Vec::new(), Vec::new()), "changed beside {} and left out of its plan, where {:?} stand", chosen, standing);
 }

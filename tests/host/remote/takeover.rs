@@ -9,14 +9,14 @@ use rstest::rstest;
 use serde_json::json;
 use zirbana_faults::{Fault, Line};
 
-use crate::support::machine::{Machine, app, routed};
+use crate::support::machine::{Machine, app};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn release(machine: &Machine, word: &str) -> io::Result<()> {
     let serving = format!("mkdir /www && printf {word} > /www/index.html && exec httpd -f -p 8080 -h /www");
     let serve = json!({ "entry": ["sh", "-c", serving], "port": 8080, "keep": { "ready": { "http": "/" }, "stop": { "signal": "KILL" } } });
-    machine.define(&json!([app("web", &json!({}), &json!({ "serve": serve, "migrate": { "entry": ["true"], "run": "release" } }))]), &routed("app:web/process:serve"))
+    machine.define(&json!([app("web", &json!({}), &json!({ "serve": serve, "migrate": { "entry": ["true"], "run": "release" } }))]), &machine.routed("app:web/process:serve"))
 }
 
 async fn succeeds(machine: &Machine, arguments: &[&str]) -> Result<(), Box<dyn Error>> {

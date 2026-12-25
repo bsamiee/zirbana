@@ -81,11 +81,11 @@ export const production = environment(
 );
 ```
 
-App containers use this address, and so does the computer where you run a command with `--otlp`. Both must reach it. Changing it replaces the containers of every app with the next `apply`.
+App containers use this address, and so does the computer where you run a command with `--otlp`. Both must reach it. Changing it replaces the containers of every app except `files` with the next `apply`, and runs no task again.
 
 ### [03.1]-[APP_SIGNALS]
 
-Processes of a named environment receive endpoint and protocol in the standard `OTEL_EXPORTER_OTLP_*` variables, the app name in `OTEL_SERVICE_NAME` and these attributes in `OTEL_RESOURCE_ATTRIBUTES`. An OpenTelemetry SDK in the app has to read them, since Zirbana adds none.
+Processes and tasks receive endpoint and protocol in the standard `OTEL_EXPORTER_OTLP_*` variables, the app name in `OTEL_SERVICE_NAME` and these attributes in `OTEL_RESOURCE_ATTRIBUTES`. An OpenTelemetry SDK in the app has to read them, since Zirbana adds none. The file server of `files` sends no signals and gets none of these variables.
 
 | [INDEX] | [ATTRIBUTE]                   | [VALUE]                                          |
 | :-----: | :---------------------------- | :----------------------------------------------- |
@@ -100,7 +100,7 @@ Processes of a named environment receive endpoint and protocol in the standard `
 
 `metrics` gives the samples of an app container the first six and adds `container.id`, so both join in your collector. Releases that leave a container unchanged also leave its `service.version`.
 
-- Tasks and the processes of `zirbana up` receive none of these variables
+- `zirbana up` states `local` as environment, and neither machine nor release. Tasks state no machine and no release anywhere
 - Without a declared collector, processes receive no `OTEL_EXPORTER_OTLP_*` variable
 - Start the exporter of an SDK only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set
 - App settings arrive as `ZIRBANA_<KEY>`, so they cannot replace an `OTEL_*` variable or add one

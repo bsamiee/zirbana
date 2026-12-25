@@ -3,7 +3,6 @@ use std::error::Report;
 
 use futures::future::{OptionFuture, join_all};
 use serde_json::{Value, json};
-use zirbana::app::process::Start;
 use zirbana::daemon::OUTBOX_RELAY;
 use zirbana::errors::{Subject, grouped};
 use zirbana::literal;
@@ -75,7 +74,7 @@ impl LocalEnvironment<'_> {
         let apps = if self.lifetime == Lifetime::Session && is_docker_used { self.apps()? } else { Vec::new() };
         let wanted = supervised.into_iter().chain(kept).chain(served).chain(runtime).chain(relay).chain(apps);
         let standing = state.standing().filter(|address| !effects.contains_key(*address)).cloned().collect();
-        let decisions = Decisions { state, standing, works: &works, live: &live, protected: changes::protected(self.document, None), refusals };
+        let decisions = Decisions { state, standing, works: &works, live: &live, protected: changes::protected(self.document, None), refusals, .. };
         let graph = decisions.graph(name, wanted, order, |_| false, |_| None)?;
         let wholes = graph.iter().filter_map(|change| Some((change.address.clone(), change.part_of.clone()?))).collect::<BTreeMap<_, _>>();
         let effects = grouped::<_, _, Vec<_>>(effects.into_iter().map(|(address, held)| (wholes.get(&address).cloned().unwrap_or(address), held)));
@@ -98,7 +97,7 @@ impl LocalEnvironment<'_> {
     }
 
     fn apps(&self) -> Result<Vec<Wanted>, DeploymentError> {
-        let wanted = changes::apps(&self.resources.dependencies(self.document), &self.document.apps, &runs(&self.document.apps, Start::Manual).collect::<Vec<_>>(), |_| true)?;
+        let wanted = changes::apps(&self.resources.dependencies(self.document), &self.document.apps, &runs(&self.document.apps).collect::<Vec<_>>(), |_| true)?;
         let released = self.document.apps.iter().map(|app| Address::from(&app.id).child(Segment::Release)).chain([here(Some(Segment::Release))]);
         Ok(wanted.into_iter().chain(released.map(|address| Wanted::step(address, Action::Remove))).collect())
     }

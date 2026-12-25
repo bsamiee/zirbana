@@ -274,12 +274,11 @@ impl<'plan> Index<'plan> {
     }
 
     fn run(&self, spec: &ContainerSpec, held: &ContainerInspectResponse) -> Result<Option<Run>, DockerError> {
-        let stated = spec.request().healthcheck;
-        let recorded = held.config.as_ref().and_then(|config| config.healthcheck.as_ref());
-        let test = [stated.as_ref(), recorded].into_iter().flatten().find_map(|health| health.test.as_deref());
-        let is_repeated = test.and_then(<[String]>::first).is_some_and(|word| word != "NONE");
-        let is_healthy = held.state.as_ref().and_then(|state| state.health.as_ref()?.status) == Some(HealthStatusEnum::HEALTHY);
-        let is_unproven = if is_repeated { !is_healthy } else { spec.probe.check.is_some() && !self.is_known_ready(spec, held)? };
+        let is_unproven = match held.state.as_ref().and_then(|state| state.health.as_ref()?.status) {
+            Some(HealthStatusEnum::HEALTHY) => false,
+            Some(HealthStatusEnum::STARTING | HealthStatusEnum::UNHEALTHY) => true,
+            _ => (spec.probe.check.is_some() || spec.probe.port.is_some()) && !self.is_known_ready(spec, held)?,
+        };
         Ok(match status(held) {
             _ if !spec.started => None,
             Some(ContainerStateStatusEnum::CREATED | ContainerStateStatusEnum::STOPPED | ContainerStateStatusEnum::EXITED) => Some(Run::Start),

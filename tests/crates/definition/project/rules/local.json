@@ -37,19 +37,13 @@
             { "id": "instance:events", "service": "stream", "serves": ["app:shop", { "refused": "queue:mail" }] },
             { "related": { "id": "instance:rest", "service": "cache" } },
             { "refused": { "id": "instance:more", "service": "cache" } },
-            { "id": "instance:kept", "service": "kv", "volume": { "refused": "volume:ghost" } },
+            { "id": "instance:kept", "service": "kv" },
             { "id": "instance:cloud", "service": "postgres", "hosted": { "refused": { "aws.rds": { "region": "eu-west-1", "class": "db.t4g.medium" } } } }
         ],
-        "volumes": [{ "id": "volume:own" }, { "id": "volume:lost", "on": { "refused": "machine:web" } }],
         "containers": [
-            { "id": "container:task", "image": "busybox:1.37.0", "lifetime": "ephemeral", "keep": { "restart": { "refused": "on-failure" } } },
-            { "id": "container:once", "image": "busybox:1.37.0", "lifetime": "ephemeral", "keep": { "restart": "never" } },
-            { "id": "container:session", "image": "busybox:1.37.0", "lifetime": "ephemeral" },
-            { "id": "container:started", "image": "busybox:1.37.0", "lifetime": "ephemeral", "keep": { "start": { "refused": "boot" } } },
-            { "id": "container:search", "image": "busybox:1.37.0", "keep": { "restart": "always" } },
-            { "id": "container:login", "image": "busybox:1.37.0", "keep": { "start": { "refused": "login" }, "attempts": { "refused": 3 }, "ready": { "refused": "notify" } } },
-            { "id": "container:stopped", "image": "busybox:1.37.0", "keep": { "restart": { "refused": "never" }, "ready": { "refused": { "http": "/health" } } } },
-            { "id": "container:counted", "image": "busybox:1.37.0", "keep": { "start": "manual", "restart": "on-failure", "attempts": 3, "ready": { "http": ":9100/health" } } },
+            { "id": "container:told", "image": "busybox:1.37.0", "keep": { "ready": { "refused": "notify" } } },
+            { "id": "container:silent", "image": "busybox:1.37.0", "keep": { "ready": { "refused": { "http": "/health" } } } },
+            { "id": "container:apart", "image": "busybox:1.37.0", "keep": { "ready": { "http": ":9100/health" } } },
             { "id": "container:probed", "image": "busybox:1.37.0", "port": 7700, "keep": { "ready": { "http": "/health" } } }
         ],
         "daemons": [
