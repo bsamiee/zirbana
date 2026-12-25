@@ -36,7 +36,7 @@ zirbana-terminal.workspace = true
 async-trait.workspace = true
 fs-err.workspace = true
 http.workspace = true
-percent-encoding.workspace = true
+percent-encoding = { workspace = true, features = ["alloc"] }
 rstest.workspace = true
 serde_json.workspace = true
 temp-env.workspace = true

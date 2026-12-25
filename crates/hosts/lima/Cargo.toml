@@ -19,7 +19,7 @@ name = "lima"
 path = "../../../tests/crates/hosts/lima/main.rs"
 
 [dependencies]
-base64 = { workspace = true, features = ["std"] }
+base64.workspace = true
 fs-err = { workspace = true, features = ["tokio"] }
 serde.workspace = true
 serde-saphyr.workspace = true

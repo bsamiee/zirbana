@@ -39,13 +39,13 @@ hex-literal.workspace = true
 ipnet = { workspace = true, features = ["serde"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, optional = true }
-oci-spec.workspace = true
+oci-spec = { workspace = true, features = ["image"] }
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
 procfs-core = { workspace = true, features = ["serde1"] }
-rustix = { workspace = true, features = ["system"] }
-semver = { workspace = true, features = ["std"] }
+rustix = { workspace = true, features = ["process", "system"] }
+semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
@@ -54,7 +54,7 @@ shlex.workspace = true
 strum.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "time"] }
-uuid = { workspace = true, features = ["serde"] }
+uuid = { workspace = true, features = ["serde", "std"] }
 zirbana-filesystem = { workspace = true, features = ["async-locks", "downloads"] }
 zirbana-ssh = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, optional = true }
