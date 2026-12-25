@@ -22,7 +22,7 @@ pub(crate) const PROVIDER: Provider = Provider::Google;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     pub image: String,
     pub network: Option<String>,

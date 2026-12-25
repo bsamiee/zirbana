@@ -163,7 +163,7 @@ impl Retirement {
         let removing = Removing {
             plan: self,
             inputs,
-            suppliers: Suppliers { topology: inputs.topology(), connections: &connections, project, ingress: None, claim, dockers: &ids },
+            suppliers: Suppliers { backend: &self.backend, connections: &connections, claim, dockers: &ids, .. },
             machines: &machines,
             found,
             is_blocked: outcomes.iter().any(|outcome| outcome.blocks_provider(&inputs.retiring())),

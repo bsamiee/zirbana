@@ -36,7 +36,7 @@ pub(crate) const TOKEN: Replay = Replay::Token { valid: Duration::from_hours(24)
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     pub image: String,
     pub subnet: Option<String>,

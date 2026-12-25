@@ -255,14 +255,7 @@ impl Deploying<'_> {
             _ => None,
         };
         let login = OptionFuture::from(gateway.map(|host| self.login(host))).await.transpose()?;
-        let suppliers = Suppliers {
-            topology: self.topology,
-            connections: &self.connections,
-            project: &self.operator.project,
-            ingress: self.named.public_ingress(&self.placement.routes),
-            claim: self.claim,
-            dockers: &BTreeMap::new(),
-        };
+        let suppliers = Suppliers { backend: self.topology.backend, connections: &self.connections, claim: self.claim, ingress: self.named.public_ingress(&self.placement.routes), .. };
         Box::pin(suppliers.perform(step, login)).await
     }
 
