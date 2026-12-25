@@ -15,7 +15,7 @@ const mail = app('mail', node('./mail'), { resources: { receipts: receive(receip
 export default backend('orders', shop, mail);
 ```
 
-Install `zirbana` in both Node apps and `postgres` in the shop. Pass the shop transaction to `send`. It writes to that connection by queue name. The order and outbox entry commit together. The returned ID identifies acceptance in the shop. Delivery can assign another ID.
+Install `zirbana` in both Node apps, and a PostgreSQL client in the shop. Pass the shop transaction to `send`. It writes to that connection by queue name. The order and outbox entry commit together. The returned ID identifies acceptance in the shop. Delivery can assign another ID.
 
 ```ts
 import postgres from 'postgres';
@@ -30,6 +30,8 @@ const submit = (id: string) => sql.begin(async transaction => {
 });
 ```
 
+`send` takes a transaction of Postgres.js, node-postgres or PGlite as it is, and [other clients](../../sdks/typescript/zirbana/README.md#02-app_access) in one line. Its statement stays unnamed, so it works through a transaction pooler.
+
 Give the mail process a receiver. Its handler finishes after the effect succeeds.
 
 ```ts
@@ -42,6 +44,18 @@ await work(getReceipts(), async (job, signal) => {
 ```
 
 Here `deliverReceipt` is the app's delivery function. Use a business identifier such as the order ID to make an external effect safe to repeat after a lost reply. An exception requests a retry. If the engine cancels an attempt, stop the effect and release its resources before returning.
+
+Handlers with more than one effect record each as a step, and can suspend between them. `signal` answers a wait from an app's transaction.
+
+```ts
+await work(getReceipts(), async job => {
+    const charge = await job.step('charge', () => chargeOrder(job.payload));
+    const approval = await job.wait(`approved ${charge.id}`, { timeout: '2d' });
+    if (approval === 'timeout') return { failed: { reason: 'Nobody approved the charge' } };
+    await job.sleep('1h');
+    await job.step('mail', () => mailReceipt(charge));
+});
+```
 
 For a Python shop, install the [Python SDK with the `postgres` extra](../../sdks/python/zirbana/README.md) and pass `send` a Psycopg connection. On an `AsyncConnection` it returns an awaitable. For [named queries](postgresql.md) in that transaction, open a `RawCursor` on the same connection. An exception rolls back both writes.
 
@@ -99,13 +113,13 @@ Drivers report effective payload, delay, retention, visibility, ordering and con
 
 ## [03]-[WORKFLOWS_AND_SCHEDULES]
 
-Rust workflows record steps, results and signals. Replay returns completed results and reports divergent steps. Transactional steps commit app writes with results. Signals sent before a wait stay available to it. Sleep or signal waits record how to resume and release the worker slot. Planned child workflows take stable identities from the parent call. A run stays with the worker version that recorded its first step while a worker of that version is present, then goes to the newest version present. Retain compatible workers for unfinished runs or explicitly move them to a version compatible with recorded steps.
+Rust and TypeScript workflows record steps, results and signals. Replay returns completed results and reports divergent steps. Transactional steps commit app writes with results. Signals sent before a wait stay available to it. Sleep or signal waits record how to resume and release the worker slot. Planned child workflows take stable identities from the parent call. A run stays with the worker version that recorded its first step while a worker of that version is present, then goes to the newest version present. Retain compatible workers for unfinished runs or explicitly move them to a version compatible with recorded steps.
 
-Queue workers enqueue jobs by schedule and due time, on the clock of the database. Replicas share a cursor by queue and schedule name. Scheduled app tasks remain planned. Five-field cron expressions use UTC unless they name an IANA time zone. State daylight-saving, overlap and missed-run policy. Missed jobs default to the newest occurrence, with options to skip or send every missed occurrence.
+Queue workers enqueue jobs by schedule and due time, on the clock of the database. In TypeScript, `work` takes `schedules: [{ name: 'digest', cron: '0 4 * * * [Europe/Vienna]' }]`. Replicas share a cursor by queue and schedule name. Scheduled app tasks remain planned. Five-field cron expressions use UTC unless they name an IANA time zone. State daylight-saving, overlap and missed-run policy. Missed jobs default to the newest occurrence, with options to skip or send every missed occurrence.
 
 ## [04]-[STREAMS]
 
-PostgreSQL streams retain records for independent consumer groups. Workers append sent records in commit order as they read. The Rust jobs library provides delivery, durable positions and seeking. The Python and TypeScript `work` functions currently consume queues. Extending the clients to stream subscriptions requires lossless positions, a stable group identity and an explicit starting position.
+PostgreSQL streams retain records for independent consumer groups. Workers append sent records in commit order as they read. The Rust jobs library provides delivery, durable positions and seeking. In TypeScript, `subscribe(getEvents(), 'thumbnails', handler, { from: 'end' })` reads a stream under a name of the app, from its start unless stated. The Python `work` function currently consumes queues. Extending it to stream subscriptions requires lossless positions, a stable group identity and an explicit starting position.
 
 Planned broker clients cover NATS JetStream, Kafka, Kinesis and Event Hubs. Keep the native cursor, source generation and partition. Preserve same-key order across replicas and hold back the affected ordering scope through retries.
 
