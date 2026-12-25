@@ -88,7 +88,8 @@ Apply refuses a change that loses data, or shows rows to more readers, until `al
 - Renamed tables and columns count as a drop and a new, empty object. Allowing the drop deletes the values
 - `alter-column-type` casts every value of a column. Casts cut values without an error: `varchar(10)` keeps 10 characters, and `date` loses the time
 - `restart-sequence` restarts a sequence when its position lies outside its new limits
-- `expose-rows` disables or no longer forces row security, or drops a restrictive policy
+- `expose-rows` disables or no longer forces row security, or removes `security_invoker` from a view
+- `expose-rows` also covers a restrictive policy that goes or changes, and a permissive one that reads and comes or changes on an existing table
 - Indexes, constraints, views, functions, triggers and permissive policies that the folder lacks are dropped without `allow`, those made by hand too
 - Some changes stay refused whatever `allow` says, such as removing an enum value while a column uses the type
 

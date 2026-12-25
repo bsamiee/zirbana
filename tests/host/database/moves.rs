@@ -288,6 +288,28 @@ async fn an_app_whose_queue_is_withdrawn_keeps_its_access_until_the_last_job_is_
 }
 
 #[tokio::test]
+async fn a_home_on_another_server_keeps_room_for_the_relay_of_a_sender_that_was_withdrawn() -> Result<(), Box<dyn Error>> {
+    let case = LocalServices::new("host-servers").await?;
+    let apps = |sends: bool| {
+        let api = once(("db", postgres())).chain(sends.then(|| (UPLOADS, json!({"queue": uploads()}))));
+        json!({"api": Value::from_iter(api), "media": {"db": postgres(), "inbox": {"receive": {"queue": uploads(), "database": "db"}}}})
+    };
+    case.apply(apps(true), json!({})).await?;
+    let held = case.recorded().await?;
+    let on = |name: &str| Database::open(held.values().find(|server| server.shares.contains_key(name)).ok_or("a server without a record")?, name);
+    let (api, media) = (on("api_db")?, on("media_db")?);
+    assert_eq!(held.len(), 2, "one server for each database");
+    let room = async || sqlx::query_scalar::<_, i32>("SELECT rolconnlimit FROM pg_roles WHERE rolname = 'media_db_mover'").fetch_one(&media.admin).await;
+    let serving = room().await?;
+    api.send(UPLOADS, 1).await?;
+    case.apply(apps(false), json!({})).await?;
+    assert_eq!(room().await?, serving, "sessions at media_db while api_db still holds an upload");
+    api.relay(&media, UPLOADS).await?;
+    assert_eq!(handled(&media.worker(UPLOADS), 1).await?, [1], "the upload sent before the withdrawal");
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_upgrade_refused_at_a_grant_leaves_the_former_definition_serving_and_the_next_deployment_finishes_it() -> Result<(), Box<dyn Error>> {
     const INBOX: &str = "media_inbox";
     const PRODUCER: &str = "notify_uploads";

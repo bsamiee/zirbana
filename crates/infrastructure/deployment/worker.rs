@@ -198,17 +198,19 @@ pub(crate) async fn transfers<'run>(
         let absent = declared.filter(|&(database, queue)| known.get(database).is_none_or(|work| !work.queues.contains_key(queue))).map(|(_, queue)| queue);
         changed.chain(absent).map(str::to_owned).collect::<BTreeSet<_>>()
     };
-    let partners = |observed: &BTreeMap<Database, RelayWork>| {
+    let receiving = known.iter().filter(|(_, work)| work.queues.values().any(|held| held.destination.is_none())).map(|(home, _)| home.clone()).collect::<Vec<_>>();
+    let partners = |observed: &BTreeMap<Database, RelayWork>, unread: &BTreeMap<Database, DeploymentError>| {
         let stated = wanted.iter().flat_map(|(source, queues)| queues.iter().filter_map(move |queue| Some([source.clone(), homes.get(queue)?.clone()])));
         let carried = observed.iter().flat_map(|(source, work)| {
             let sent = work.queues.values().filter(|held| held.retained || !held.retired);
             sent.filter_map(move |held| Some([source.clone(), home(held.destination.as_ref()?)?]))
         });
-        let pairs = stated.chain(carried).filter(|[source, home]| source != home).collect::<BTreeSet<_>>();
+        let uncertain = unread.keys().flat_map(|source| receiving.iter().map(move |home| [source.clone(), home.clone()]));
+        let pairs = stated.chain(carried).chain(uncertain).filter(|[source, home]| source != home).collect::<BTreeSet<_>>();
         pairs.into_iter().flatten().filter(|database| own.contains(&database.instance)).map(|database| database.name).counts()
     };
-    if moving.is_empty() {
-        return Ok(Transfers { partners: partners(&known), ..Transfers::default() });
+    if moving.is_empty() && receiving.is_empty() {
+        return Ok(Transfers { partners: partners(&known, &silent), ..Transfers::default() });
     }
 
     let named = instances.iter().map(Instance::name).collect::<BTreeSet<_>>();
@@ -220,6 +222,10 @@ pub(crate) async fn transfers<'run>(
     let (others, unread) = observed(runtime, beside.into_iter().chain(left), bound).await;
     let observed = &known.into_iter().chain(others).collect::<BTreeMap<_, _>>();
     let unread = silent.into_iter().chain(unread).collect::<BTreeMap<_, _>>();
+    let partners = partners(observed, &unread);
+    if moving.is_empty() {
+        return Ok(Transfers { partners, ..Transfers::default() });
+    }
 
     let moved = homes.iter().filter(|(queue, _)| moving.contains(**queue)).map(|(&queue, declared)| {
         let held = observed.get(declared).and_then(|work| work.queues.get(queue));
@@ -245,7 +251,7 @@ pub(crate) async fn transfers<'run>(
             let draining = publishing.filter_map(|(queue, held)| receiver(observed, queue, held.destination.as_ref()?));
             let uncertain = observed.iter().filter(|(_, work)| !unread.is_empty() && work.queues.values().any(|held| held.destination.is_none())).map(|(home, _)| home);
             let draining = draining.chain(uncertain).filter(|home| own.contains(&home.instance)).map(|home| home.name.clone()).collect();
-            Ok(Transfers { draining, partners: partners(observed) })
+            Ok(Transfers { draining, partners })
         }
         Some((_, first)) => Err(DeploymentError::Unsupported {
             target: first.instance.clone(),
