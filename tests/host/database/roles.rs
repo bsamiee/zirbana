@@ -267,7 +267,7 @@ async fn a_retired_app_loses_its_sessions_and_keeps_its_rows_while_its_neighbor_
         case.apply(resources, services::shared(ResourceKind::Postgres, &[])).await
     };
     applied(&["portfolio", "shop"]).await?;
-    let record = case.stored(ServiceKind::RelationalDatabase).await?;
+    let record = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
     let address = services::endpoints(&record)?;
     let (direct, pooled) = (address.server, address.pooler.ok_or("no pooler port")?);
     let enter = async |name: &str, port| login(port, name, services::credential(&record, name, Generated::Password)?, name).await;

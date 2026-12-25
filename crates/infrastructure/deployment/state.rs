@@ -11,6 +11,7 @@ use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::machine::assets::Asset;
 use zirbana::names::Name;
+use zirbana::network::{INTERNET, Subnet, Vpc};
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::route::Route;
 use zirbana_accounts::Recorded;
@@ -153,7 +154,7 @@ impl Snapshot {
     }
 
     pub(crate) fn declaration(&self, current: &Environment) -> Environment {
-        let unrecorded = Environment::new(current.id.clone());
+        let unrecorded = Environment { id: current.id.clone(), .. };
         let prior = self.declared.as_deref().unwrap_or(&unrecorded);
         let live = |address: &Address| self.record(address).is_some_and(|record| !record.is_vacant());
         let sources = prior.assets().filter(|asset| live(&asset.address())).filter_map(Asset::dependency).collect::<BTreeSet<_>>();
@@ -164,10 +165,23 @@ impl Snapshot {
         };
         let hosts = prior.assets().filter(|asset| held(*asset)).filter_map(Asset::machine).collect::<BTreeSet<_>>();
         let is_needed = |id: &Id<{ Kind::Machine }>| live(&id.into()) || self.hosts.contains_key(id.name()) || hosts.contains(id);
+        let continued = current.networks.iter().map(|network| {
+            let segment = |cidr| Address::from(&network.id).child(Segment::Subnet(cidr));
+            let earlier = prior.networks.iter().filter(|before| before.id == network.id).flat_map(|before| &before.subnets).collect::<Vec<_>>();
+            let kept = network.subnets.iter().map(|subnet| {
+                let is_free = subnet.routes.iter().all(|route| !INTERNET.contains(&route.to)) && live(&segment(subnet.cidr).child(Segment::Gateway));
+                let gateway = earlier.iter().find(|before| is_free && before.cidr == subnet.cidr).and_then(|before| before.nat.clone());
+                Subnet { nat: subnet.nat.clone().or(gateway), ..subnet.clone() }
+            });
+            let left = earlier.iter().filter(|before| live(&segment(before.cidr)) && network.subnets.iter().all(|subnet| subnet.cidr != before.cidr));
+            let left = left.map(|before| Subnet { machines: Vec::new(), routes: Vec::new(), ..Subnet::clone(before) });
+            Vpc { subnets: kept.chain(left).collect(), ..network.clone() }
+        });
+        let networks = continued.collect::<Vec<_>>();
         let is_published = self.records.iter().any(|(address, record)| !record.is_vacant() && matches!(address.segments(), [Segment::Route(_)] | [Segment::Zone(_), Segment::Tunnel]));
         let routes = current.routes.iter().map(|route| Route { zone: route.zone.clone().or_else(|| current.zone.clone()), ..route.clone() }).collect::<Vec<_>>();
         Environment {
-            networks: with_kept(&current.networks, &prior.networks, |network| live(&(&network.id).into()) && current.networks.iter().all(|stated| stated.id != network.id)),
+            networks: with_kept(&networks, &prior.networks, |network| live(&(&network.id).into()) && networks.iter().all(|stated| stated.id != network.id)),
             machines: with_kept(&current.machines, &prior.machines, |machine| is_needed(&machine.id) && current.machines.iter().all(|stated| stated.id != machine.id)),
             disks: with_kept(&current.disks, &prior.disks, |disk| held(Asset::Disk(disk))),
             snapshots: with_kept(&current.snapshots, &prior.snapshots, |snapshot| held(Asset::Snapshot(snapshot))),
@@ -176,7 +190,8 @@ impl Snapshot {
             routes: with_kept(&routes, &prior.routes, |route| is_published && routes.iter().all(|stated| (&stated.zone, &stated.edge) != (&route.zone, &route.edge))),
             zone: current.zone.clone().or_else(|| prior.zone.clone().filter(|zone| live(&zone.id().into()))),
             retire_machines: current.retire_machines.clone(),
-            ..Environment::new(current.id.clone())
+            id: current.id.clone(),
+            ..
         }
     }
 
@@ -196,7 +211,7 @@ impl Snapshot {
 
     pub(crate) fn proxies(&self, is_kept: impl Fn(&Address) -> bool) -> BTreeSet<Name> {
         let fronted = self.services.proxied().filter(|name| is_kept(&self.services.address(name)));
-        fronted.filter_map(|name| Some(reverse_proxy(self.volumes.get(name), |engine| engine).ok()?.name().clone())).collect()
+        fronted.map(|name| reverse_proxy(self.volumes.get(name), |engine| engine).name).collect()
     }
 
     pub(crate) fn kept_units(&self, project: &Project, is_declared: impl Fn(&Address) -> bool) -> BTreeSet<String> {

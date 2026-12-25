@@ -22,7 +22,7 @@ use crate::network::Topology;
 use crate::network::internet_access::rules;
 use crate::state::{Claim, OBJECT, Snapshot, earlier};
 use crate::storage::{AssetWork, refused};
-use crate::{DeploymentError, hosted};
+use crate::{DeploymentError, continuity, hosted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -154,6 +154,10 @@ impl Suppliers<'_> {
                 let machine = attempt.ok_or_else(|| refused(address, "has not started. Run `apply` to continue it"))?.machine;
                 let docker = machine.and_then(|machine| self.dockers.get(&machine)).ok_or_else(|| refused(address, "ran on a machine that is unavailable"))?;
                 Box::pin(task::observe(docker, step)).await
+            }
+            ([.., Segment::Backup], _) => {
+                let settled = Box::pin(continuity::settle((self.backend, environment.id.name()), accounts, self.claim, address, &step.request)).await?;
+                settled.ok_or_else(|| refused(address, "stored no archive, so its request is closed. Run `backup create` to capture the database again"))
             }
             ([.., Segment::Queue(_) | Segment::Stream(_)], _) => Ok(Outputs::default()),
             _ => Err(refused(address, "names nothing a supplier holds")),

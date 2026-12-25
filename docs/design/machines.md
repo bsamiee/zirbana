@@ -6,7 +6,7 @@ Machines are Linux servers that the engine reaches over SSH. You name a server y
 
 Name a server you own with `machine('web', ssh({ host: '203.0.113.7', user: 'deploy' }))`. Its login needs `sudo` without a password.
 
-Builders such as `digitalocean.droplet` order a server once you state its image, as `ami` at AWS, `order` at Hostinger and `image` elsewhere. Without that option, `plan` prints the price of the size and `apply` creates nothing. New servers accept the key you supply for the [machine](../../cli/README.md#02-options). Their boot disk has the size of the image or plan, and the definition has no option for it.
+Builders such as `digitalocean.droplet` order a server once you state what it starts with, as in `launch: { image: 'debian-13-x64' }`. AWS takes `launch.ami`, and Hostinger `order`. Without that option, `plan` prints the price of the size and `apply` creates nothing. New servers accept the key you supply for the [machine](../../cli/README.md#02-options). Their boot disk has the size of the image or plan, and the definition has no option for it.
 
 State a server that already exists by its native ID, as [`existing` or `adopt`](definition.md#03-existing_objects). With `existing`, the engine never resizes, starts or deletes the server. It still installs Docker there and runs workloads.
 
@@ -40,7 +40,7 @@ No command removes Docker or the engine from a host. Once no daemon, relay or ba
 
 ## [04]-[CHANGES]
 
-Another size, or other `cpus` and `memoryBytes` on Incus, stops the server, changes it and starts it again. Everything on the machine is down meanwhile. Guests get about 7 minutes to shut down and are then switched off. If the supplier refuses the new size, for lack of capacity for example, the server starts again at the old one. Disks keep their size and data, but local SSDs of AWS and Google Cloud are erased by every stop. One `apply` can stop all machines it resizes at the same time, so change one after another.
+Another size, or other `cpus` and `memory` on Incus, stops the server, changes it and starts it again. Everything on the machine is down meanwhile. Guests get about 7 minutes to shut down and are then switched off. If the supplier refuses the new size, for lack of capacity for example, the server starts again at the old one. Disks keep their size and data, but local SSDs of AWS and Google Cloud are erased by every stop. One `apply` can stop all machines it resizes at the same time, so change one after another.
 
 Nothing else about an ordered server can change, such as its image, network, account or region, or the plan at Hostinger. Declare a new machine beside it, move the workloads with [`place`](../SHAPE.md#012-environments) and [retire](#08-retirement) the old one. Databases, buckets and key-value stores [cannot move](backup-and-movement.md#06-moves), as their data is in a Docker volume on the boot disk.
 
@@ -69,7 +69,7 @@ Disks arrive in the server as raw block devices. Zirbana does not format or moun
 4. Copies spread over zones or regions, then over machines
 5. Cheapest machines win. Unknown prices or mixed currencies turn this rule off
 
-Processes and daemons reserve the memory they state, and each service a fixed amount. PostgreSQL servers [share what is left](postgresql.md#041-memory). What states no memory reserves none, and containers never do. Old and new copies of a process run side by side in a release and count once, so leave memory free for the second set.
+Processes and daemons reserve the memory and processors they state, and each service a fixed amount of memory. `place(api, { memory: '2GiB', cpus: 1.5 })` gives a process another size in one environment. PostgreSQL servers [share what is left](postgresql.md#041-memory). What states no memory reserves none, and containers never do. Old and new copies of a process run side by side in a release and count once, so leave memory free for the second set.
 
 ## [07]-[LOSS]
 
@@ -92,7 +92,7 @@ import { digitalocean } from 'zirbana/digitalocean';
 
 const size = { region: 'fra1', size: 's-1vcpu-1gb' };
 const former = machine('web', digitalocean.droplet(size));
-const web = machine('web-2', digitalocean.droplet({ ...size, image: 'debian-13-x64' }), { connection: { user: 'deploy' } });
+const web = machine('web-2', digitalocean.droplet({ ...size, launch: { image: 'debian-13-x64' } }), { connection: { user: 'deploy' } });
 
 export const production = environment('production', web, retireMachine(former, digitalocean.droplet(size), '481516234', { storage: 'delete' }));
 ```
