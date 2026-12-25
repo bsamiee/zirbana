@@ -6,6 +6,7 @@ mod fixture;
 mod image;
 mod installation;
 mod jobs_sdk;
+mod managed;
 mod moves;
 mod queries;
 mod queue;

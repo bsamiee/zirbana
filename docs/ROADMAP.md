@@ -19,7 +19,6 @@ Each company stands at the phase that closes its last gap, and phases without on
 Entries of a phase proceed in parallel unless one names another under `Needs`. `Within reach` lists library operations that already do a part of the work, and that no definition, command or tool uses for it. They need a caller and no new mechanism, so they can precede the rest of their phase. Paths start at `crates/` unless they name a repository root, and `deployment/` means `infrastructure/deployment/`. Decisions that bind this work stand in the [designs](design/).
 
 Existing operations still lack these points, which precede phase 1:
-- Apps keep the volumes of their image under a new name
 - No command, plan or log prints a secret
 
 ## [01]-[ONE_MACHINE]
@@ -85,7 +84,7 @@ Media pipeline needs `ffmpeg`, AI product needs native libraries, and companies 
 
 Works: Node with four package managers, Python with uv, .NET, Rust, static files and images by digest (`containers/build/ecosystems`), from the exact working tree and with one digest for equal inputs.
 
-Within reach: `Application.secrets` mounts a secret into install and build steps and keeps it out of image, definition and provenance. `Application.images` replaces the base images. Neither has a field in the definition, although errors advise to state `images`. `Builder::solve` accepts any Dockerfile.
+Within reach: `Application.secrets` mounts a secret into install and build steps and keeps it out of image, definition and provenance. `Application.images` replaces the base images. Neither has a field in the definition. `Builder::solve` accepts any Dockerfile.
 
 Missing:
 - Build secrets, taken from the [secret sources](#013-secret_sources)
@@ -186,14 +185,14 @@ Done when a laptop closes during an `apply` and the release completes, and when 
 
 Ledger and tenant SaaS have to show that production is what was reviewed. Every team wants to know who changed the DNS record.
 
-Works: `plan` shows databases and daemons field by field. It shows nothing for DNS records, loaded routes or a container changed in place, and `apply` repairs them without a word. `delivery drift` succeeds when it finds a difference, and fails after any `apply` from a laptop (`deployment/delivery.rs`).
+Works: `plan` shows databases and daemons field by field. It shows nothing for DNS records, loaded routes or a container changed in place, and `apply` repairs them without a word. `delivery drift` prints the plan and fails when it finds a difference (`deployment/delivery.rs`).
 
 Within reach: `ZoneClient::plan` in `networking/dns`, `Bucket::changes` in `storage/object-storage`, `Proxy::loaded` in `networking/reverse-proxy` and the container comparison in `containers/docker` each name what differs.
 
 Missing:
 - Differences by field for every kind, with the declared, recorded and observed value
 - Objects in an account that nothing declares
-- Results that a person receives, and an exit status that says so
+- Results that a person receives
 
 Done when a DNS record and a container limit are changed by hand, and the next scheduled look reports both with their old and new values.
 
@@ -243,7 +242,7 @@ Missing:
 - Objectives, rules and receivers in the definition, evaluated on the team's machines
 - Rules that hold unless changed: unreachable route, late backup, ending certificate, full disk, dead job, stuck relay, process in a restart loop
 - Probes of public routes from another machine
-- PagerDuty, Slack and mail beside the webhook, by severity. Separate commands for one probe end each other's alerts
+- PagerDuty, Slack and mail beside the webhook, by severity
 - Silence, acknowledgement, a list of what fires and fired, and a heartbeat to an outside receiver
 - Rehearsed restores on a schedule, with an alert when the last good one is too old
 

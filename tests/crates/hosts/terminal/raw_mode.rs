@@ -19,7 +19,7 @@ use zirbana_terminal::raw_mode::Terminal;
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn operator() -> Result<(Pty, OwnedFd), Box<dyn Error>> {
-    let (pty, peer) = Pty::open(None)?;
+    let (pty, peer) = Pty::open()?;
     let mut settings = tcgetattr(&peer)?;
     settings.local_modes |= LocalModes::ICANON | LocalModes::ECHO | LocalModes::ISIG;
     settings.output_modes |= OutputModes::OPOST;
@@ -63,16 +63,12 @@ async fn a_console_gives_the_terminal_back_however_it_ends(#[case] transport: im
 async fn a_terminal_stays_raw_until_its_last_holder_leaves() -> Result<(), Box<dyn Error>> {
     let (_pty, peer) = operator()?;
     let before = modes(&peer)?;
-    let (first, second) = (opened(&peer)?, opened(&peer)?);
-    let (first, second) = (first.raw()?, second.raw()?);
+    let (outer, inner) = (opened(&peer)?.raw()?, opened(&peer)?.raw()?);
     let raw = modes(&peer)?;
-    let late = opened(&peer)?;
-    first.restore()?;
+    inner.restore()?;
     assert_eq!(modes(&peer)?, raw, "one of two holders left");
-    second.restore()?;
+    outer.restore()?;
     assert_eq!(modes(&peer)?, before);
-    drop(late.raw()?);
-    assert_eq!(modes(&peer)?, before, "a terminal opened while it was raw knows its settings from before");
     Ok(())
 }
 

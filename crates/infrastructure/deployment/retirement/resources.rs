@@ -10,7 +10,7 @@ use serde_json::Value;
 use zirbana::environment::Environment;
 use zirbana::machine::{Retirement, StorageDisposition};
 use zirbana::names::Name;
-use zirbana::reference::{Address, Id, Kind, Origin, Segment};
+use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_accounts::{Recorded, is_same};
 use zirbana_provisioning::record::Record;
 
@@ -24,9 +24,9 @@ use crate::accounts::Accounts;
 use crate::accounts::compute::{AssetDetails, deletes_boot_disk, is_ordered, provider};
 use crate::ingress::{dns, edge};
 use crate::machines::servers::{SCOPE, provider_scope, standing};
-use crate::network::{ADOPTED, Topology};
+use crate::network::Topology;
 use crate::release::Running;
-use crate::state::{ORIGIN, Snapshot};
+use crate::state::{DEFAULT, Snapshot};
 use crate::storage::AssetWork;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -43,9 +43,10 @@ pub(crate) fn undeclared(state: &Snapshot, named: &Environment, declares: impl F
         [Segment::Network(name), Segment::Subnet(cidr), Segment::Gateway] => subnet(name, *cidr).is_some_and(|held| held.nat.is_some()),
         [Segment::Network(left), Segment::Peering(right)] => network(left).zip(network(right)).is_some_and(|(first, second)| first.peers.contains(&second.id) || second.peers.contains(&first.id)),
         [Segment::Disk(_) | Segment::Snapshot(_) | Segment::Address(_) | Segment::Image(_)] => named.assets().any(|asset| asset.address() == *address),
-        [Segment::Zone(_)] => dns::adopted(named).any(|(zone, ..)| zone == *address),
+        [Segment::Zone(_)] => dns::declared(named).any(|(zone, ..)| zone == *address),
         [Segment::Zone(_), Segment::Tunnel] => edge::tunnels(named).contains_key(address),
         [Segment::Machine(_), ..] | [Segment::App(_), Segment::Process(_)] => true,
+        [Segment::Route(_)] => declares(address),
         [owner, Segment::Runtime | Segment::Release | Segment::Ingress] => !stays(address) || declares(&owner.clone().into()),
         _ => !stays(address) || declares(address),
     };
@@ -62,10 +63,14 @@ impl Inputs<'_> {
         data: &BTreeSet<String>,
         bound: NonZero<usize>,
     ) -> Result<(Vec<(Target, Effect)>, Vec<Outcome>), DeploymentError> {
-        let servers = state.volumes.keys().map(|name| state.services.address(name)).filter(|address| !self.declares(address)).map(|address| address.child(Segment::Runtime));
-        let undeclared = undeclared(state, self.named, |address| self.declares(address)).into_iter().filter(|address| !state.is_borrowed(address));
-        let undeclared = undeclared.chain(servers.filter(|whole| data.contains(&whole.to_string()))).collect::<BTreeSet<_>>();
-        let defaults = undeclared.iter().map(|address| Ok(self.is_default_subnet(state, address)?.then(|| address.clone()))).filter_map(Result::transpose);
+        let undeclared = undeclared(state, self.named, |address| self.declares(address)).into_iter().filter(|address| address.kind() != Kind::Route && !state.is_borrowed(address));
+        let placed = state.volumes.iter().flat_map(|(name, on)| {
+            let (address, held, has_left) = (state.services.address(name), state.services.instances.get(name), self.has_left(on));
+            let shares = held.filter(|_| has_left).and_then(|held| held.ownership.as_deref()).into_iter().flat_map(|held| held.shares.values().cloned());
+            shares.chain((has_left || !self.declares(&address)).then(|| address.child(Segment::Runtime)))
+        });
+        let undeclared = undeclared.chain(placed.filter(|named| data.contains(&named.to_string()))).collect::<BTreeSet<_>>();
+        let defaults = undeclared.iter().map(|address| Ok(state.output::<bool>(address, DEFAULT)?.unwrap_or_default().then(|| address.clone()))).filter_map(Result::transpose);
         let defaults = defaults.collect::<Result<BTreeSet<_>, DeploymentError>>()?;
         let judged = (&undeclared - &defaults).into_iter().map(|target| {
             Ok(match self.refusal(state, &target, data.contains(&target.to_string()))? {
@@ -111,6 +116,7 @@ impl Inputs<'_> {
         let leaving = targets.iter().chain(beside).cloned().chain(self.retiring()).collect::<BTreeSet<_>>();
         let (free, needed): (BTreeSet<_>, Vec<_>) = targets.into_iter().partition_map(|target| match consumer(state, &target, &leaving) {
             None => Either::Left(target),
+            Some(_) if self.is_abandoned(state, &target) => Either::Left(target),
             Some(consumer) => Either::Right(kept(target, needed_by(&consumer))),
         });
         match needed.as_slice() {
@@ -127,7 +133,7 @@ impl Inputs<'_> {
         Ok(match self.protection(state, target) {
             Some(held) => Some(Reason::Protected(held.clone())),
             None if !is_confirmed => Some(Reason::Stated("the provider has not confirmed its creation or adoption".to_owned())),
-            None if target.kind() != Kind::Disk && !is_named && is_adopted(state, target)? => Some(Reason::Stated(format!("this environment adopted it. Name `{target}` to delete it"))),
+            None if target.kind() != Kind::Disk && !is_named && state.is_adopted(target)? => Some(Reason::Stated(format!("this environment adopted it. Name `{target}` to delete it"))),
             None => None,
         })
     }
@@ -139,7 +145,7 @@ impl Inputs<'_> {
         let looking = async {
             match &server {
                 Some(server) => Ok(Ok(server.describe(target, data, machines)?)),
-                None => Box::pin(self.look(state, target)).await,
+                None => Box::pin(self.look(state, target)).await.map(|found| found.map(Effect::Object)),
             }
         };
         let (unnamed, found) = tokio::join!(OptionFuture::from(asking), looking);
@@ -150,8 +156,9 @@ impl Inputs<'_> {
         match unnamed {
             Some(reason) => Ok(Err(Reason::Unnamed(reason))),
             None => Ok(match found? {
-                Ok(Some(object)) if is_data && !is_named => Err(Reason::Stated(format!("it holds data ({object}). Name `{target}` to delete it"))),
-                found => found.map(Effect::Object),
+                Ok(Effect::Object(Some(object))) if is_data && !is_named => Err(Reason::Stated(format!("it holds data ({object}). Name `{target}` to delete it"))),
+                Ok(Effect::Abandoned(machine)) if !is_named => Err(Reason::Stated(format!("its data was on {machine}, which left the definition. Name `{target}` to forget it"))),
+                found => found,
             }),
         }
     }
@@ -200,12 +207,6 @@ impl Inputs<'_> {
         };
         Ok((!others.is_empty()).then(|| format!("it also holds {}, which nobody named", others.iter().join(", "))))
     }
-
-    fn is_default_subnet(&self, state: &Snapshot, target: &Address) -> Result<bool, DeploymentError> {
-        let [Segment::Network(network), Segment::Subnet(subnet)] = target.segments() else { return Ok(false) };
-        let declared = self.recorded.networks.iter().filter(|held| held.id.name() == network).flat_map(|held| &held.subnets);
-        Ok(!declared.into_iter().any(|held| held.cidr == *subnet && held.origin.id().is_some()) && is_adopted(state, target)?)
-    }
 }
 
 const fn kept(target: Address, reason: Reason) -> Outcome { Outcome { target: Target::Resource(target), settlement: Settlement::Kept(reason) } }
@@ -222,10 +223,6 @@ fn consumer(state: &Snapshot, removed: &Address, leaving: &BTreeSet<Address>) ->
 }
 
 fn needed_by(consumer: &Address) -> Reason { Reason::Stated(format!("{consumer} needs it")) }
-
-fn is_adopted(state: &Snapshot, target: &Address) -> Result<bool, DeploymentError> {
-    Ok(matches!(state.output(target, ORIGIN)?, Some(Origin::Adopt(_))) || state.output(target, ADOPTED)?.unwrap_or_default())
-}
 
 // --- [MACHINES]
 

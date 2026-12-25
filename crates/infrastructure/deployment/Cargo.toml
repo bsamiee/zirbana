@@ -96,7 +96,7 @@ zirbana-state = { workspace = true, features = ["postgres"] }
 zirbana-valkey = { workspace = true, features = ["docker", "opentelemetry"] }
 zirbana-service-manager = { workspace = true, features = ["manager"] }
 zirbana-terminal.workspace = true
-zirbana-accounts = { workspace = true, features = ["aws", "aws-pricing", "azure", "cloudflare", "digitalocean", "google", "google-compute", "hostinger", "incus"] }
+zirbana-accounts = { workspace = true, features = ["aws", "aws-pricing", "azure", "cloudflare", "digitalocean", "google", "google-compute", "hostinger", "incus", "object-store"] }
 zirbana-mesh-networks = { workspace = true, features = ["netbird", "tailscale"] }
 zirbana-virtual-networks = { workspace = true, features = ["aws", "azure", "digitalocean", "google"] }
 zirbana-compute = { workspace = true, features = ["aws", "azure", "digitalocean", "google", "hostinger", "incus"] }
@@ -107,6 +107,7 @@ futures = { workspace = true, features = ["executor"] }
 proptest.workspace = true
 rand = { workspace = true, features = ["std_rng"] }
 rstest.workspace = true
+temp-env.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 zirbana-accounts-tests.workspace = true
 zirbana-placement-tests.workspace = true

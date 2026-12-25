@@ -117,10 +117,10 @@ impl Client {
 
     pub async fn get<T: DeserializeOwned>(&self, url: &Url) -> Result<T, ProviderError> { self.read(url.as_str()).await?.decode() }
 
-    pub async fn find<T: DeserializeOwned>(&self, url: &Url) -> Result<Option<T>, ProviderError> { present(self.get(url).await) }
+    pub async fn find<T: DeserializeOwned>(&self, url: &Url) -> Result<Option<T>, ProviderError> { visible(self.get(url).await) }
 
     pub async fn resource<P: DeserializeOwned>(&self, url: &Url) -> Result<Option<Resource<P>>, ProviderError> {
-        let Some(response) = present(self.read(url.as_str()).await)? else { return Ok(None) };
+        let Some(response) = visible(self.read(url.as_str()).await)? else { return Ok(None) };
         let header = response.headers.get(ETAG).and_then(|etag| etag.to_str().ok()).map(str::to_owned);
         response.decode::<Resource<P>>().map(|found| Some(Resource { etag: found.etag.or(header), ..found }))
     }
@@ -154,7 +154,7 @@ impl Client {
             .retry(waits)
             .when(|error| matches!(error, ProviderError::Answered { body: answer, .. } if ["AnotherOperationInProgress", "ServerIsBusy"].iter().any(|code| answer.contains(code))))
             .await;
-        let answer = if method == Method::Delete { present(answer) } else { answer.map(Some) };
+        let answer = if method == Method::Delete { visible(answer) } else { answer.map(Some) };
         answer.map_err(ProviderError::mutation)?.map_or(Ok(None), |response| operations::started(method, &response).map_err(ProviderError::unconfirmed))
     }
 
@@ -178,6 +178,14 @@ impl TokenCredential for IssuedToken {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn visible<T>(answer: Result<T, ProviderError>) -> Result<Option<T>, ProviderError> {
+    let is_unseen = |error: &ProviderError| matches!(error, ProviderError::Answered { body, .. } if body.contains("SubscriptionNotFound"));
+    match answer {
+        Err(error) if is_unseen(&error) => Err(error),
+        answer => present(answer),
+    }
+}
 
 fn environment(client_options: ClientOptions) -> Result<Arc<dyn TokenCredential>, ProviderError> {
     let stated = |name: &str| env::var(name).ok().filter(|value| !value.is_empty());

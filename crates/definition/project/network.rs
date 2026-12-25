@@ -68,10 +68,6 @@ impl Vpc {
         let overriding = near.routes.iter().filter(|route| route.to.contains(&destination) && route.to.prefix_len() >= local.prefix_len());
         overriding.max_by_key(|route| route.to.prefix_len()).map(|route| &route.via)
     }
-
-    pub fn ingress_ports(&self, ingress: Option<&Ingress>) -> impl Iterator<Item = u16> + Clone + use<> {
-        ingress.filter(|gateway| self.contains(&gateway.machine)).map(Ingress::ports).into_iter().flatten()
-    }
 }
 
 #[record]
@@ -290,7 +286,7 @@ pub fn check_operators(root: &Site, environment: &Environment, ingress: Option<&
             (false, [_, ..], _) => refuse("the engine opens SSH only on a network it creates at a provider. Omit the ranges, and open SSH where the network is managed".to_owned()),
             (true, [], [(machine, _), ..]) => refuse(format!("`{}` takes SSH at a public address. State the source ranges that reach it, such as `203.0.113.0/24`", machine.id)),
             (true, [_, ..], _) if IpNet::aggregate(&network.operators) != INTERNET => {
-                let clashing = exposed.iter().filter(|(_, port)| network.ingress_ports(ingress).contains(&port.get()));
+                let clashing = exposed.iter().filter(|(_, port)| environment.ingress_ports(network, ingress).contains(&port.get()));
                 let refused = clashing.map(|(machine, port)| {
                     let reason = format!("public routes open TCP port {port} on `{}` to every IPv4 and IPv6 address, and its `operators` name fewer. Use another port for SSH", network.id);
                     Site::from(&machine.id).keys(&["connection", "port"]).refuse(reason)

@@ -255,6 +255,9 @@ impl Capacity {
     pub fn credential_scope(&self) -> Option<&VariableName> { self.provider_scope()?.credential }
 
     #[must_use]
+    pub fn security_groups(&self) -> &[ProviderName] { if let Self::Aws(aws::Ec2 { launch: Some(launch), .. }) = self { &launch.security_groups } else { &[] } }
+
+    #[must_use]
     pub fn provider_scope(&self) -> Option<ProviderScope<'_>> { self.offering().map(|offering| offering.scope) }
 }
 

@@ -1,118 +1,78 @@
-use core::future::poll_fn;
 use core::mem::DropGuard;
-use core::num::NonZero;
-use core::pin::{Pin, pin};
-use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
-use std::sync::nonpoison::Mutex;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
+use futures::FutureExt;
 use nix::sys::signal::Signal;
 use russh::client::{Config, Msg};
-use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Sig};
+use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Sig};
 use tokio::io::{AsyncRead, AsyncWrite, duplex, sink};
 use tokio::runtime::Handle;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::timeout;
-use tokio_util::task::TaskTracker;
 use zirbana_terminal::TerminalError;
 use zirbana_terminal::capture::Capture;
 use zirbana_terminal::console::OutputStreams;
 use zirbana_terminal::process::{CommandOutput, ExitStatus, Process, line};
 
-use crate::client::{CancellableStream, Client, Inner, SessionState};
+use crate::client::{CancellableStream, Client};
 use crate::errors::{NoExitStatus, SshError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-pub(crate) struct Sessions {
-    limit: Option<Arc<Semaphore>>,
-    spare: Mutex<Option<Pin<Box<dyn Future<Output = Result<DropGuard<Session, fn(Session)>, russh::Error>> + Send>>>>,
-    closing: TaskTracker,
-}
-
-impl Sessions {
-    pub(crate) fn new(limit: Option<NonZero<usize>>) -> Self {
-        let limit = limit.map(|limit| Arc::new(Semaphore::new(limit.get().min(Semaphore::MAX_PERMITS))));
-        Self { limit, spare: Mutex::default(), closing: TaskTracker::new() }
-    }
-
-    pub(crate) async fn closed(&self) {
-        self.closing.close();
-        self.closing.wait().await;
-    }
-}
 
 pub(crate) struct Session {
     read: ChannelReadHalf,
     pub(crate) write: Arc<ChannelWriteHalf<Msg>>,
     refusals: VecDeque<NoExitStatus>,
     is_running: bool,
-    permit: Option<OwnedSemaphorePermit>,
-    state: Arc<SessionState>,
-    connection: Weak<Inner>,
-    closing: TaskTracker,
+    connection: Client,
     runtime: Handle,
+    _place: OwnedSemaphorePermit,
 }
 
 impl Session {
     pub(crate) async fn request(&mut self, operation: &'static str, refusal: NoExitStatus, sending: impl Future<Output = Result<(), russh::Error>>) -> Result<(), SshError> {
-        sending.await.map_err(|source| self.state.context(operation, source))?;
+        sending.await.map_err(|source| self.connection.failure(operation, source))?;
         self.is_running = refusal == NoExitStatus::Refused;
         self.refusals.push_back(refusal);
         Ok(())
     }
 
     pub(crate) async fn relay(&mut self, output: &mut OutputStreams<impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>) -> Result<Result<ExitStatus, NoExitStatus>, TerminalError> {
-        let (mut completion, mut is_drained) = (Err(NoExitStatus::Missing), false);
+        let mut completion = Err(NoExitStatus::Missing);
         loop {
             match self.read.wait().await {
                 Some(ChannelMsg::Data { data }) => output.stdout(&data).await?,
                 Some(ChannelMsg::ExtendedData { data, ext: 1 }) => output.stderr(&data).await?,
-                Some(ChannelMsg::Eof) => {
-                    is_drained = true;
-                    output.close_stdout();
-                }
+                Some(ChannelMsg::Eof) => output.close_stdout(),
                 Some(ChannelMsg::Success) => drop(self.refusals.pop_front()),
                 Some(ChannelMsg::Failure) => {
                     let refusal = self.refusals.pop_front().unwrap_or(NoExitStatus::Refused);
                     self.is_running &= refusal != NoExitStatus::Refused;
                     return Ok(Err(refusal));
                 }
-                Some(ChannelMsg::ExitStatus { exit_status }) => {
-                    self.is_running = false;
-                    completion = completion.or(Ok(ExitStatus::Exited(exit_status)));
-                }
+                Some(ChannelMsg::ExitStatus { exit_status }) => completion = completion.or(Ok(ExitStatus::Exited(exit_status))),
                 Some(ChannelMsg::ExitSignal { signal_name, error_message, .. }) => {
-                    self.is_running = false;
                     completion = completion.or_else(|_| signalled(signal_name));
                     output.stderr(error_message.as_bytes()).await?;
                 }
-                None if !is_drained => return Ok(Err(NoExitStatus::Missing)),
-                Some(ChannelMsg::Close) | None => {
-                    self.is_running = false;
-                    return Ok(completion);
-                }
+                None if !output.any_closed() => return Ok(Err(NoExitStatus::Missing)),
+                Some(ChannelMsg::Close) | None => return Ok(completion),
                 Some(_) => (),
             }
         }
     }
 
     pub(crate) fn unended(&self, command: String, reason: NoExitStatus, stderr: &[u8]) -> SshError {
-        let source = self.state.failure.get().filter(|_| reason == NoExitStatus::Missing).cloned();
-        SshError::NoExitStatus { host: self.state.host.to_string(), command, reason, stderr: String::from_utf8_lossy(stderr.trim_ascii_end()).into_owned(), source }
-    }
-
-    fn is_closed(&mut self) -> bool {
-        let waiting = pin!(self.read.wait()).poll(&mut Context::from_waker(Waker::noop()));
-        matches!(waiting, Poll::Ready(Some(ChannelMsg::Close) | None))
+        let source = self.connection.0.state.failure.get().filter(|_| reason == NoExitStatus::Missing).cloned();
+        SshError::NoExitStatus { host: self.connection.host().to_owned(), command, reason, stderr: String::from_utf8_lossy(stderr.trim_ascii_end()).into_owned(), source }
     }
 
     fn abandon(self) {
-        let (closing, runtime) = (self.closing.clone(), self.runtime.clone());
-        drop(closing.spawn_on(self.end(), &runtime));
+        let (connection, runtime) = (self.connection.clone(), self.runtime.clone());
+        drop(connection.0.closing.spawn_on(self.end(), &runtime));
     }
 
     async fn end(mut self) {
@@ -123,11 +83,7 @@ impl Session {
             drop(timeout(GRACE, self.relay(&mut OutputStreams::new(sink(), sink()))).await);
         }
         drop(self.write.close().await);
-        if self.permit.is_some()
-            && let Some(connection) = self.connection.upgrade()
-        {
-            drop(Client(connection).ping().await);
-        }
+        drop(self.connection.ping().await);
     }
 }
 
@@ -148,9 +104,9 @@ impl Client {
     pub async fn hold(&self, command: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<Process<SshError>, SshError> {
         const HELD_AND_FREE: u32 = 2;
         let line = quoted(command)?;
-        let session = match self.0.sessions.limit.clone().map(|limit| limit.try_acquire_many_owned(HELD_AND_FREE)).transpose() {
-            Ok(places) => self.opening(places.and_then(|mut places| places.split(1))).await.map_err(|source| self.failure("open a session", source))?,
-            Err(_) => self.reconnect().await?.session().await?,
+        let session = match self.0.places.clone().try_acquire_many_owned(HELD_AND_FREE).ok().and_then(|mut places| places.split(1)) {
+            Some(place) => self.occupied(place).await?,
+            None => self.reconnect().await?.session().await?,
         };
         started(session, line).await
     }
@@ -170,18 +126,18 @@ async fn started(mut session: DropGuard<Session, fn(Session)>, line: Vec<u8>) ->
 }
 
 fn process(mut session: DropGuard<Session, fn(Session)>, command: String) -> Process<SshError> {
-    let input = CancellableStream::new(session.write.make_writer(), session.state.ended.clone());
+    let input = CancellableStream::new(session.write.make_writer(), session.connection.0.state.clone());
     let (output, sink) = duplex(Config::default().maximum_packet_size as usize);
-    let (host, name) = (session.state.host.clone(), command.clone());
+    let (host, name) = (session.connection.host().to_owned(), command.clone());
     let ending = async move {
         let mut stderr = Capture::default();
         let relayed = session.relay(&mut OutputStreams::new(sink, &mut stderr)).await;
-        match relayed.map_err(|source| SshError::ShellIo { host: session.state.host.to_string(), source })? {
+        match relayed.map_err(|source| SshError::ShellIo { host: session.connection.host().to_owned(), source })? {
             Ok(status) => Ok((status, stderr)),
             Err(reason) => Err(session.unended(name, reason, &Vec::<u8>::from(stderr.finish()))),
         }
     };
-    Process::new(command, input, output, ending, move |source| SshError::Command { host: host.to_string(), source })
+    Process::new(command, input, output, ending, move |source| SshError::Command { host: host.clone(), source })
 }
 
 pub(crate) fn quoted(arguments: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<Vec<u8>, SshError> {
@@ -203,61 +159,38 @@ fn signalled(signal: Sig) -> Result<ExitStatus, NoExitStatus> {
 
 impl Client {
     pub(crate) async fn session(&self) -> Result<DropGuard<Session, fn(Session)>, SshError> {
-        let failed = |source| self.failure("open a session", source);
-        let Sessions { limit, spare, .. } = &self.0.sessions;
-        let session = loop {
-            let mut acquiring = pin!(async {
-                match limit {
-                    Some(limit) => limit.clone().acquire_owned().await.map(Some),
-                    None => Ok(None),
-                }
-            });
-            let reserving = poll_fn(|cx| {
-                let mut waiting = spare.lock();
-                match waiting.take() {
-                    Some(opening) => Poll::Ready(Ok((opening, true))),
-                    None => acquiring.as_mut().poll(cx).map_ok(|permit| (self.opening(permit), false)),
-                }
-            });
-            let reserved = self.0.state.ended.run_until_cancelled(reserving).await;
-            let (opening, is_spare) = reserved.and_then(Result::ok).ok_or_else(|| failed(russh::Error::Disconnect))?;
-            match opening.await {
-                Ok(mut session) =>
-                    if !is_spare || !session.is_closed() {
-                        break session;
-                    },
-                Err(russh::Error::ChannelOpenFailure(_)) if is_spare || spare.lock().is_some() => (),
-                Err(source) => return Err(failed(source)),
-            }
-        };
-        let mut next = spare.lock();
-        if next.is_none()
-            && let Ok(permit) = limit.clone().map(Semaphore::try_acquire_owned).transpose()
-        {
-            *next = Some(self.opening(permit));
-        }
-        Ok(session)
+        let waiting = self.0.places.clone().acquire_owned();
+        let place = self.0.state.ended.run_until_cancelled(waiting).await.and_then(Result::ok).ok_or_else(|| self.failure("open a session", russh::Error::Disconnect))?;
+        self.occupied(place).await
     }
 
-    fn opening(&self, permit: Option<OwnedSemaphorePermit>) -> Pin<Box<dyn Future<Output = Result<DropGuard<Session, fn(Session)>, russh::Error>> + Send>> {
-        let Self(connection) = self.clone();
+    async fn occupied(&self, place: OwnedSemaphorePermit) -> Result<DropGuard<Session, fn(Session)>, SshError> {
+        let connection = self.clone();
         let opening = tokio::spawn(async move {
-            connection.handle.channel_open_session().await.map(|channel| {
-                let (read, write) = channel.split();
-                let session = Session {
-                    read,
-                    write: Arc::new(write),
-                    refusals: VecDeque::new(),
-                    is_running: false,
-                    permit,
-                    state: connection.state.clone(),
-                    connection: Arc::downgrade(&connection),
-                    closing: connection.sessions.closing.clone(),
-                    runtime: Handle::current(),
-                };
-                DropGuard::new(session, Session::abandon as fn(Session))
-            })
+            let (read, write) = connection.opened().await?.split();
+            if connection.0.places.available_permits() > 0 {
+                let ahead = connection.clone();
+                connection.0.spare.lock().await.get_or_insert_with(|| tokio::spawn(async move { ahead.0.handle.channel_open_session().await }));
+            }
+            let session = Session { read, write: Arc::new(write), refusals: VecDeque::new(), is_running: false, connection, runtime: Handle::current(), _place: place };
+            Ok(DropGuard::new(session, Session::abandon as fn(Session)))
         });
-        Box::pin(async move { opening.await.unwrap_or(Err(russh::Error::Disconnect)) })
+        opening.await.unwrap_or(Err(russh::Error::Disconnect)).map_err(|source| self.failure("open a session", source))
+    }
+
+    async fn opened(&self) -> Result<Channel<Msg>, russh::Error> {
+        match self.opened_ahead().await {
+            Some(channel) => Ok(channel),
+            None => match self.0.handle.channel_open_session().await {
+                Err(refused) => self.opened_ahead().await.ok_or(refused),
+                opened => opened,
+            },
+        }
+    }
+
+    async fn opened_ahead(&self) -> Option<Channel<Msg>> {
+        let opening = self.0.spare.lock().await.take()?;
+        let mut channel = opening.await.ok()?.ok()?;
+        channel.wait().now_or_never().is_none().then_some(channel)
     }
 }

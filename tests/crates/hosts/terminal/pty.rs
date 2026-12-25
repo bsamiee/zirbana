@@ -1,6 +1,8 @@
 use core::error::Error;
 use core::future::pending;
 use core::time::Duration;
+use std::fs::File;
+use std::io::Read;
 use std::process::Stdio;
 use std::{env, thread};
 
@@ -10,9 +12,10 @@ use rustix::termios::Winsize;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, duplex};
 use tokio::net::unix::pipe;
 use tokio::process::Command;
+use tokio::task::spawn_blocking;
 use tokio::time::timeout;
-use zirbana_terminal::process::ExitStatus;
-use zirbana_terminal::pty::{Pty, run};
+use zirbana_terminal::process::{ExitStatus, run};
+use zirbana_terminal::pty::Pty;
 
 use super::process::shell;
 
@@ -46,14 +49,14 @@ async fn until(lines: &mut (impl AsyncBufReadExt + Unpin), wanted: &str) -> Resu
 #[case::interrupt(Signal::INT, "INT")]
 #[case::quit(Signal::QUIT, "QUIT")]
 #[tokio::test]
-async fn a_command_gets_a_terminal_of_the_callers_size_and_its_signals(#[case] signal: Signal, #[case] name: &str) -> Result<(), Box<dyn Error>> {
+async fn a_command_gets_the_terminal_of_its_caller_and_its_signals(#[case] signal: Signal, #[case] name: &str) -> Result<(), Box<dyn Error>> {
     if let Ok(script) = env::var(SCRIPT) {
         assert_eq!(run(shell(&script), pending::<()>()).await?, Ok(ExitStatus::Exited(3)));
         return Ok(());
     }
-    let (pty, peer) = Pty::open(None)?;
+    let (pty, peer) = Pty::open()?;
     pty.resize(Winsize { ws_row: 31, ws_col: 97, ws_xpixel: 0, ws_ypixel: 0 })?;
-    let script = r#"for name in TERM HUP INT QUIT; do trap "kill \$!; echo $name; exit 3" $name; done; sleep 60 & stty size <&1; wait"#;
+    let script = r#"for name in TERM HUP INT QUIT; do trap "echo $name; exit 3" $name; done; stty size <&1; while :; do sleep 0.01; done"#;
     let mut child = caller(script)?.stdout(peer).spawn()?;
     let (output, shown) = duplex(4096);
     let relaying = pty.relay(output, pending());
@@ -78,12 +81,15 @@ async fn a_stopped_command_ends_with_every_process_it_started() -> Result<(), Bo
     }
     let folder = tempfile::TempDir::new()?;
     Command::new("mkfifo").arg("started").arg("held").current_dir(&folder).status().await?.exit_ok()?;
-    let started = pipe::OpenOptions::new().read_write(true).open_receiver(folder.path().join("started"))?;
-    let mut held = pipe::OpenOptions::new().open_receiver(folder.path().join("held"))?;
+    let started = folder.path().join("started");
+    let ends = (pipe::OpenOptions::new().open_receiver(&started)?, pipe::OpenOptions::new().open_sender(&started)?);
+    let held = pipe::OpenOptions::new().open_receiver(folder.path().join("held"))?;
     let script = "exec 9>held; sleep 60 & echo >started; wait";
     let status = timeout(DEADLINE, caller(script)?.stdout(Stdio::null()).current_dir(&folder).status()).await??;
-    drop(started);
+    drop(ends);
     status.exit_ok()?;
-    assert_eq!(timeout(DEADLINE, held.read_to_end(&mut Vec::new())).await??, 0, "a process still holds what it opened");
+    let mut held = File::from(held.into_blocking_fd()?);
+    let ended = timeout(DEADLINE, spawn_blocking(move || held.read(&mut [0]))).await???;
+    assert_eq!(ended, 0, "a process still holds what it opened");
     Ok(())
 }

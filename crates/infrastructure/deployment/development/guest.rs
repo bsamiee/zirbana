@@ -3,10 +3,14 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use backon::{ExponentialBuilder, Retryable};
 use bollard::query_parameters::ListContainersOptions;
+use futures::future::OptionFuture;
+use itertools::Either;
+use semver::Version;
 use sha2::{Digest, Sha256};
 use zirbana::app::process::Ready;
 use zirbana::local::DockerStart;
@@ -21,7 +25,7 @@ use zirbana_lima::configuration::{DEBIAN_13, Provision, SocketForward};
 use zirbana_lima::{Change, Configuration, Instance, Lima, LimaError};
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
-use zirbana_machine::docker::{GROUP, INSTALLER, Installation, Membership, RELEASE, prepare};
+use zirbana_machine::docker::{self, GROUP, INSTALLER, Installation, Membership, RELEASE, prepare};
 use zirbana_placement::resources::Os;
 use zirbana_service_manager::plan::Plan;
 use zirbana_service_manager::supervision::{Restart, Scope, Stop};
@@ -67,10 +71,26 @@ pub fn host(home: EngineHome<'_>) -> Result<Host, DockerError> {
 
 pub async fn connect(home: EngineHome<'_>) -> Result<Docker, DockerError> { host(home)?.answer().await }
 
-pub(crate) async fn observe(home: EngineHome<'_>) -> Result<Option<(Docker, Daemon)>, DockerError> {
-    match connect(home).await {
-        Err(failure) if failure.is_stopped() => Ok(None),
-        reached => observed(reached?).await.map(Some),
+pub(crate) async fn observe(home: EngineHome<'_>) -> Result<Either<(Docker, Daemon), Vec<docker::Change>>, DeploymentError> {
+    match reached(home).await? {
+        Ok(docker) => Ok(Either::Left(observed(docker).await?)),
+        Err((refused, installation)) if refused.is_stopped() || installation.as_ref().is_some_and(|held| held.membership == Membership::Absent) =>
+            Ok(Either::Right(installation.map_or_default(|held| steps(&held).1))),
+        Err((refused, _)) => Err(refused.into()),
+    }
+}
+
+pub(crate) async fn reached(home: EngineHome<'_>) -> Result<Result<Docker, (DockerError, Option<Installation>)>, DeploymentError> {
+    let is_denied = |failure: &DockerError| matches!(failure, DockerError::Unreachable(ConnectionError::Socket { source, .. }) if source.kind() == ErrorKind::PermissionDenied);
+    let refused = match connect(home).await {
+        Err(refused) if refused.is_stopped() || is_denied(&refused) => refused,
+        answered => return Ok(Ok(answered?)),
+    };
+    let is_system = SYSTEM == Os::Linux && endpoint(home)?.is_none();
+    let installation = OptionFuture::from(is_system.then(|| Installation::observe(&Machine::Local, GROUP))).await.transpose()?;
+    match &installation {
+        Some(Installation { membership: Membership::NextLogin, .. }) if is_denied(&refused) => Err(DeploymentError::Regroup),
+        _ => Ok(Err((refused, installation))),
     }
 }
 
@@ -91,26 +111,26 @@ pub(crate) async fn docker(home: EngineHome<'_>) -> Result<(Docker, Daemon), Dep
 
 async fn installed(home: EngineHome<'_>) -> Result<Docker, DeploymentError> {
     let installing = async {
-        let installation = Installation::observe(&Machine::Local, GROUP).await?;
-        let release = installation.release.clone().unwrap_or(RELEASE);
-        prepare(&mut Machine::Local, &installation.changes(&release), &release, GROUP, Duration::from_mins(2)).await?;
-        match (installation.membership, connect(home).await) {
-            (Membership::Absent | Membership::NextLogin, Err(refused)) if is_denied(&refused) => Err(DeploymentError::Regroup),
-            (_, reached) => Ok(reached?),
-        }
+        let (refused, installation) = match reached(home).await? {
+            Ok(docker) => return Ok(docker),
+            Err(missing) => missing,
+        };
+        let installation = installation.ok_or(refused)?;
+        let (release, changes) = steps(&installation);
+        prepare(&mut Machine::Local, &changes, &release, GROUP, Duration::from_mins(2)).await?;
+        reached(home).await?.map_err(|(refused, _)| refused.into())
     };
-    let lock = EngineHome::System.path(Location::InstallLock);
-    connected(home, Box::pin(Machine::Local.while_locked(&lock, Privilege::Root, connected(home, installing), DeploymentError::from))).await
-}
-
-async fn connected(home: EngineHome<'_>, otherwise: impl Future<Output = Result<Docker, DeploymentError>>) -> Result<Docker, DeploymentError> {
-    match connect(home).await {
-        Err(refused) if refused.is_stopped() || is_denied(&refused) => otherwise.await,
-        reached => Ok(reached?),
+    match reached(home).await? {
+        Ok(docker) => Ok(docker),
+        Err(_) => Box::pin(Machine::Local.while_locked(&EngineHome::System.path(Location::InstallLock), Privilege::Root, installing, DeploymentError::from)).await,
     }
 }
 
-fn is_denied(failure: &DockerError) -> bool { matches!(failure, DockerError::Unreachable(ConnectionError::Socket { source, .. }) if source.kind() == std::io::ErrorKind::PermissionDenied) }
+fn steps(installation: &Installation) -> (Version, Vec<docker::Change>) {
+    let release = installation.release.clone().unwrap_or(RELEASE);
+    let changes = installation.changes(&release);
+    (release, changes)
+}
 
 fn waits() -> ExponentialBuilder {
     ExponentialBuilder::default().with_min_delay(Duration::from_millis(100)).with_max_delay(Duration::from_secs(1)).without_max_times().with_total_delay(Some(Ready::within().into()))

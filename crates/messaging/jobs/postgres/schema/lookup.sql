@@ -61,11 +61,16 @@ create or replace function jobs.notify_relay(remote_queue text) returns void lan
     select pg_notify(jobs.channel(null), notify_relay.remote_queue)
 $$;
 
+create or replace function jobs.takes_new(queue text, version text) returns boolean language sql stable as $$
+    select not exists (select from jobs.worker_version own join jobs.worker_version other on other.queue = own.queue and other.first_leased_at > own.first_leased_at and other.present_until > jobs.now()
+                       where own.queue = takes_new.queue and own.version = takes_new.version)
+$$;
+
 create or replace function jobs.is_ready_for(waiting jobs.job, version text) returns boolean language sql stable as $$
     select (waiting.ordering_key is null or not exists (
                 select from jobs.job e where e.queue = waiting.queue and e.stream_group = waiting.stream_group and e.ordering_key = waiting.ordering_key
                     and e.finished_at is null and e.stream_position < waiting.stream_position))
-       and (waiting.run_version is null or is_ready_for.version is null or waiting.run_version = is_ready_for.version or not exists (
+       and (is_ready_for.version is null or waiting.run_version = is_ready_for.version or not exists (
                 select from jobs.worker_version other left join jobs.worker_version own on own.queue = other.queue and own.version = is_ready_for.version
                 where other.queue = waiting.queue and other.version <> is_ready_for.version and other.present_until > jobs.now()
                     and (other.version = waiting.run_version or other.first_leased_at > own.first_leased_at)))
@@ -109,10 +114,7 @@ begin
     if (held.stream, coalesce(held.remote_database, to_jsonb(held.remote_app))) is distinct from (define_queue.stream, coalesce(define_queue.remote_database, to_jsonb(define_queue.remote_app)))
        and held.name is not null then
         perform from jobs.queue q where q.name = held.name for update;
-        if (case when held.stream = define_queue.stream and held.remote_app is not null and define_queue.remote_app is not null
-                 then held.pruned_through > held.receipts_pruned_through
-                      or exists (select from jobs.outbox o where o.queue = held.name and (o.acknowledged_at is not null or o.accepted_position is not null))
-                 else jobs.holds_records(held) end) then
+        if (held.stream, held.remote_app, define_queue.remote_app is null) is distinct from (define_queue.stream, '', false) and jobs.holds_records(held) then
             raise exception 'queue or stream % cannot change kind or destination while it holds records', held.name using errcode = 'JB005';
         end if;
         delete from jobs.schedule s where s.queue = held.name;
@@ -133,5 +135,5 @@ begin
     end if;
     delete from jobs.outbox o where o.queue = forget_destination.name and o.acknowledged_at is not null;
     update jobs.outbox o set accepted_position = null where o.queue = forget_destination.name and o.accepted_position is not null;
-    update jobs.queue q set receipts_pruned_through = q.pruned_through where q.name = forget_destination.name;
+    update jobs.queue q set remote_app = '', remote_database = null, receipts_pruned_through = q.pruned_through where q.name = forget_destination.name;
 end $$;

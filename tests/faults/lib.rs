@@ -14,6 +14,7 @@ use proptest::collection::vec;
 use proptest::prelude::{Strategy, any, prop_oneof};
 use proptest::sample::Index;
 use proptest::test_runner::TestCaseError;
+use tempfile::TempDir;
 use tokio::runtime::Builder;
 use tokio::sync::RwLock;
 use tokio::task::yield_now;
@@ -32,6 +33,7 @@ pub enum Fault {
     KilledBefore,
     KilledAfter,
     Dropped,
+    Held,
 }
 
 #[derive(Debug, derive_more::Display)]
@@ -42,6 +44,7 @@ pub struct Line {
     calls: AtomicUsize,
     sending: RwLock<()>,
     killed: CancellationToken,
+    released: CancellationToken,
 }
 
 #[derive(Debug, derive_more::Display, derive_more::Error)]
@@ -55,7 +58,7 @@ pub struct Broken<E> {
 
 impl Line {
     #[must_use]
-    pub fn new(fault: Fault, at: usize) -> Self { Self { fault, at, calls: AtomicUsize::new(0), sending: RwLock::new(()), killed: CancellationToken::new() } }
+    pub fn new(fault: Fault, at: usize) -> Self { Self { fault, at, calls: AtomicUsize::new(0), sending: RwLock::new(()), killed: CancellationToken::new(), released: CancellationToken::new() } }
 
     #[must_use]
     pub fn intact() -> Self { Self::new(Fault::Unsent, usize::MAX) }
@@ -70,7 +73,11 @@ impl Line {
         yield_now().await;
         let sending = self.sending.read().await;
         let call = self.calls.fetch_add(1, Ordering::Relaxed);
-        if call < self.at || (call > self.at && self.lives()) || self.fault == Fault::Dropped {
+        if call == self.at && self.fault == Fault::Held {
+            self.killed.cancel();
+            self.released.cancelled().await;
+        }
+        if call < self.at || (call > self.at && self.lives()) || matches!(self.fault, Fault::Dropped | Fault::Held) {
             let answer = effect.await;
             if call == self.at {
                 self.killed.cancel();
@@ -91,6 +98,8 @@ impl Line {
         }
         pending().await
     }
+
+    pub fn release(&self) { self.released.cancel(); }
 
     pub async fn until_killed<T>(&self, work: impl Future<Output = T>) -> Option<T> { self.killed.run_until_cancelled(work).await }
 
@@ -120,6 +129,13 @@ pub async fn sweep<E>(fault: Fault, width: usize, run: impl AsyncFn(&Arc<Line>) 
             return Ok(met);
         }
     }
+}
+
+pub fn unflushed() -> io::Result<TempDir> {
+    TempDir::new_in(cfg_select! {
+        target_os = "linux" => "/dev/shm",
+        _ => std::env::temp_dir(),
+    })
 }
 
 pub fn ran<T>(work: impl Future<Output = Result<T, Box<dyn Error + Send + Sync>>>) -> Result<T, TestCaseError> {

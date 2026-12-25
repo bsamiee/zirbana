@@ -211,7 +211,7 @@ fn supplied(address: &Address, record: &Record<Address>) -> Result<(), Deploymen
         [Segment::App(_), Segment::Release] => {
             let read = |request: Option<&Request<Address>>| Ok::<_, DeploymentError>(request.map(Running::read).transpose()?.flatten().unwrap_or_default());
             let [standing, open] = [record.standing.as_ref(), record.open()].try_map(read)?;
-            let started = open.containers.values().filter(|replica| standing.containers.values().all(|held| held.id != replica.id)).count();
+            let started = open.containers.values().filter(|id| standing.containers.values().all(|held| held != *id)).count();
             let switched = open.routes.filter(|routes| standing.routes.as_ref() != Some(routes));
             let routes = switched.map_or_else(|| "unchanged".to_owned(), |routes| format!("sent to {}", routes.gateway));
             let between = format!("is between two releases (new containers: {started}, routes: {routes})");
@@ -232,6 +232,7 @@ async fn settle(
     engines: &BTreeMap<Id<{ Kind::Machine }>, Engine>,
 ) -> Result<BTreeMap<Address, Result<(), DeploymentError>>, DeploymentError> {
     let state = claim.state();
+    let dockers = engines.iter().map(|(machine, engine)| (machine.clone(), claim.fenced(engine.docker.clone()))).collect::<BTreeMap<_, _>>();
     let declared = state.declared.as_deref().unwrap_or(named);
     let adopting = named.machines.iter().filter(|machine| declared.machines.iter().all(|held| held.id != machine.id));
     let recorded = Environment { machines: declared.machines.iter().chain(adopting).cloned().collect(), ..declared.clone() };
@@ -246,12 +247,12 @@ async fn settle(
     let connections = operator.connections(&recorded);
     let suppliers = Suppliers {
         ingress: named.public_ingress(named.addressed_routes(&operator.document.apps).0.iter().map(|(_, route)| route)),
-        dockers: &engines.iter().map(|(machine, engine)| (machine.clone(), engine.docker.clone())).collect(),
+        dockers: &dockers,
         ..operator.suppliers(&connections, claim, &state)
     };
     let settling = execute(run, graph, BTreeMap::new(), claim, true, pending(), async |step| match step.change.address.segments() {
-        [Segment::Machine(name), Segment::Runtime] if let Some(engine) = engines.get(name) => {
-            engine.docker.recover_replacements(&operator.project, |unit| engine.interrupted.contains_key(unit)).await?;
+        [Segment::Machine(name), Segment::Runtime] if let Some((engine, docker)) = engines.get(name).zip(dockers.get(name)) => {
+            docker.recover_replacements(&operator.project, |unit| engine.interrupted.contains_key(unit)).await?;
             Ok(Outputs::default())
         }
         _ => Box::pin(suppliers.perform(step, None)).await,

@@ -61,15 +61,15 @@ impl Catalog for Team {
             let count = |unit: &str| size.split('-').find_map(|part| part.strip_suffix(unit)).unwrap_or_default();
             let class = if size.starts_with("db-") { "Shared" } else { "Dedicated" };
             let shape = [("cpu_type", class), ("vcpu", count("vcpu")), ("memory_gb", count("gb"))];
-            let (prices, warnings) = listing.quote(size, |product| shape.iter().all(|(name, value)| product.has(name, value)));
+            let (prices, unpriced) = listing.quote(size, |product| shape.iter().all(|(name, value)| product.has(name, value)));
             Some(Offer {
                 engine: terms.engine.clone(),
-                versions: &offered.versions - &ended.map(|release| release.version.clone()).collect::<BTreeSet<_>>(),
+                versions: Some(&offered.versions - &ended.map(|release| release.version.clone()).collect::<BTreeSet<_>>()),
                 high_availability: Some(nodes > 1),
                 memory_bytes: count("gb").parse::<u64>().ok().map(|memory| memory * GIB),
                 vcpus: count("vcpu").parse().ok(),
                 prices: prices.into_iter().unique_by(|price| (price.amount, price.unit_rate())).collect(),
-                warnings,
+                notes: unpriced,
                 ..
             })
         }))

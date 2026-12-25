@@ -110,18 +110,20 @@ impl LocalEnvironment<'_> {
         let Self { document, host, project, resources, bound, .. } = self;
         let observing = async {
             let (runtime, engine) = tokio::join!(self.runtime(), guest::observe(EngineHome::User(&host.home)));
-            let (runtime, engine) = both(runtime, engine.map_err(DeploymentError::from))?;
+            let (runtime, engine) = both(runtime, engine)?;
+            let (engine, missing) = engine.either(|reached| (Some(reached), Vec::new()), |missing| (None, missing));
             let observed = OptionFuture::from(engine.as_ref().map(|(docker, _)| docker.observe_project(project, *bound))).await.transpose()?;
-            Ok::<_, DeploymentError>((runtime, engine.zip(observed)))
+            Ok::<_, DeploymentError>((runtime, engine.zip(observed), missing))
         };
         let (planned, reached, inputs) = tokio::join!(self.supervision(state), Box::pin(observing), self.schemas());
-        let ((install, Supervised { live: daemons, leaving, failures: overridden }), (runtime, engine)) = both(planned, reached)?;
+        let ((install, Supervised { live: daemons, leaving, failures: overridden }), (runtime, engine, missing)) = both(planned, reached)?;
         let is_docker_used = self.needs_docker() || !runtime.is_empty() || engine.as_ref().is_some_and(|(_, observed)| self.owns_objects(observed));
         let is_unseen = withholds && engine.is_none() && runtime.is_empty() && self.has_started(state);
         let unseen = is_unseen.then(|| (here(Some(Segment::Runtime)), DeploymentError::Unresolved("Docker containers")));
         let (services, unresolved) = self.resolved(&inputs.0);
         let installed = install.iter().flat_map(local::installed).map(|effect| (here(None), effect));
-        let prepared = installed.chain(runtime.into_iter().map(|effect| (here(Some(Segment::Runtime)), effect)));
+        let runtime = runtime.into_iter().chain(local::engine(&missing).filter(|_| self.needs_docker()));
+        let prepared = installed.chain(runtime.map(|effect| (here(Some(Segment::Runtime)), effect)));
         let (contained, unplanned, (databases, unanswered)) = match engine.as_ref().filter(|_| is_docker_used) {
             None => (Vec::new(), Vec::new(), self.databases(state, &inputs.0, None).await),
             Some(((docker, daemon), observed)) => {

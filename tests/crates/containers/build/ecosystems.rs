@@ -8,6 +8,7 @@ use nodejs_semver::Version;
 use oci_spec::distribution::Reference;
 use rstest::rstest;
 use tempfile::TempDir;
+use zirbana_build::ecosystems::PackageManager;
 use zirbana_build::ecosystems::evaluation::Evaluation;
 use zirbana_build::{Application, BuildError, BuildInputs, Ecosystem, EcosystemError, VariableName, WorkingTree};
 
@@ -236,25 +237,30 @@ async fn a_crate_is_built_from_what_cargo_links_and_its_files_load_alone_with_ev
     &[],
     |refused: &EcosystemError| matches!(refused, EcosystemError::Unlocked { folder, .. } if folder == Path::new("apps/portfolio"))
 )]
+#[case::lockfiles_of_two_package_managers(
+    "web/apps/portfolio",
+    &[("yarn.lock", "")],
+    |refused: &EcosystemError| matches!(refused, EcosystemError::Contested { folder, lockfiles } if folder == Path::new("web") && *lockfiles == ["pnpm-lock.yaml", "yarn.lock"])
+)]
 #[case::node_range_no_pin_admits(
     "web/apps/portfolio",
     &[("apps/portfolio/package.json", r#"{ "engines": { "node": ">=1000" } }"#)],
-    |refused: &EcosystemError| matches!(refused, EcosystemError::Unsatisfied { path, tool: "Node", .. } if path == Path::new("web/apps/portfolio/package.json"))
+    |refused: &EcosystemError| matches!(refused, EcosystemError::Unsatisfied { path, offered, .. } if path == Path::new("web/apps/portfolio/package.json") && !offered.is_empty())
 )]
 #[case::package_manager_with_no_exact_version(
     "web/apps/portfolio",
     &[("package.json", r#"{ "packageManager": "pnpm@^12" }"#)],
-    |refused: &EcosystemError| matches!(refused, EcosystemError::Unmanaged { path, field: "packageManager" } if path == Path::new("web/package.json"))
+    |refused: &EcosystemError| matches!(refused, EcosystemError::Unmanaged { path, manager: "pnpm", field: "packageManager" } if path == Path::new("web/package.json"))
 )]
 #[case::dev_engines_name_another_manager(
     "web/apps/portfolio",
     &[("package.json", r#"{ "packageManager": "pnpm@12.23.0", "devEngines": { "packageManager": { "name": "npm", "version": "^11" } } }"#)],
-    |refused: &EcosystemError| matches!(refused, EcosystemError::Unmanaged { path, field: "devEngines.packageManager" } if path == Path::new("web/package.json"))
+    |refused: &EcosystemError| matches!(refused, EcosystemError::Unmanaged { path, manager: "pnpm", field: "devEngines.packageManager" } if path == Path::new("web/package.json"))
 )]
 #[case::dev_engines_range_the_lockfile_records_no_version_of(
     "web/apps/portfolio",
     &[("package.json", r#"{ "devEngines": { "packageManager": { "name": "pnpm", "version": "^13" } } }"#)],
-    |refused: &EcosystemError| matches!(refused, EcosystemError::Unsatisfied { path, tool: "pnpm", .. } if path == Path::new("web/package.json"))
+    |refused: &EcosystemError| matches!(refused, EcosystemError::Unmanaged { path, manager: "pnpm", field: "devEngines.packageManager" } if path == Path::new("web/package.json"))
 )]
 #[tokio::test]
 async fn a_node_app_no_build_can_install_is_refused_naming_its_cause(#[case] app: &str, #[case] changed: &[(&str, &str)], #[case] is_cause: fn(&EcosystemError) -> bool) {
@@ -318,6 +324,19 @@ async fn dotnet_sdk_is_the_pinned_band_global_json_rolls_forward_to(#[case] sdk:
 #[case::nothing("")]
 #[case::digit_first("1A")]
 #[case::another_instruction("A\nRUN")]
-fn a_build_argument_or_secret_no_shell_reads_is_refused(#[case] name: &str) {
+#[case::platform_buildkit_sets("TARGETARCH")]
+fn a_name_no_variable_of_a_build_can_have_is_refused(#[case] name: &str) {
     assert_matches!(name.parse::<VariableName>(), Err(EcosystemError::Variable { name: refused }) if refused == name);
+}
+
+#[rstest]
+#[case::none(&["package.json"], Ok(None))]
+#[case::one(&["package.json", "bun.lock"], Ok(Some(PackageManager::Bun)))]
+#[case::two(&["package-lock.json", "pnpm-lock.yaml"], Err(["pnpm-lock.yaml", "package-lock.json"]))]
+fn a_folder_names_one_package_manager_or_every_lockfile_in_the_way(#[case] files: &[&str], #[case] want: Result<Option<PackageManager>, [&str; 2]>) -> io::Result<()> {
+    let folder = TempDir::new()?;
+    files.iter().try_for_each(|file| fs_err::write(folder.path().join(file), ""))?;
+    let found = PackageManager::of(folder.path()).map_err(|refused| if let EcosystemError::Contested { lockfiles, .. } = refused { lockfiles } else { Vec::new() });
+    assert_eq!(found, want.map_err(Vec::from));
+    Ok(())
 }
