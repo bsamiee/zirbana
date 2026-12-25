@@ -43,6 +43,7 @@ use crate::inventory::{Inventory, Observed, Reached, Stays, unread};
 use crate::operator::Operator;
 use crate::release::{Contents, Running};
 use crate::report::Plan;
+use crate::rollout::{Applied, Promotion};
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::state::Snapshot;
 use crate::{DeploymentError, hosted};
@@ -115,15 +116,19 @@ impl<'project> Proposal<'project> {
 
     pub(crate) fn into_report(self) -> Plan { self.plan }
 
-    pub async fn apply(self, run: &Run, promotion: Option<crate::rollout::Promotion>) -> Result<crate::rollout::Applied, DeploymentError> {
-        let (Self { plan, deployment, .. }, promotion) = match self.opening {
+    pub(crate) async fn admitted(self, run: &Run, promotion: Option<Promotion>) -> Result<(Self, Option<Promotion>), DeploymentError> {
+        match self.opening {
             Some(opening) => {
                 let promotion = crate::apply::admit_operators(run, &self.plan, &opening, promotion).await?;
                 let Planner { operator: Operator { document, host, .. }, named, apps, restored, .. } = opening.planner;
-                (run.observing(async || Box::pin(observe(run, document, named, (&apps, restored), host, Review::Direct)).await).await?, promotion)
+                Ok((run.observing(async || Box::pin(observe(run, document, named, (&apps, restored), host, Review::Direct)).await).await?, promotion))
             }
-            None => (self, promotion),
-        };
+            None => Ok((self, promotion)),
+        }
+    }
+
+    pub async fn apply(self, run: &Run, promotion: Option<Promotion>) -> Result<Applied, DeploymentError> {
+        let (Self { plan, deployment, .. }, promotion) = self.admitted(run, promotion).await?;
         match deployment {
             Some(deployment) => Box::pin(crate::apply::apply(run, plan, deployment, promotion)).await,
             None => Err(DeploymentError::PartialPlan(Box::new(plan))),
