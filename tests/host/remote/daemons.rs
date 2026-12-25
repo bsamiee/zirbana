@@ -56,7 +56,7 @@ async fn a_review_reads_the_unit_and_program_of_each_daemon_on_its_host() -> Res
     let services = manager(machine.clone(), &machine.home().await?);
     let prefix = service_prefix(&project(&backend, &environment));
     let installed = daemons(SYSTEM, backend.as_ref(), &json!([daemon("agent", "600"), daemon("former", "600")]))?;
-    let installed = installed.iter().map(|daemon| Service { program: "/usr/bin/sleep".to_owned(), ..service(&prefix, daemon, &services.home, Path::new("/")) });
+    let installed = installed.iter().map(|stated| Service { program: "/usr/bin/sleep".to_owned(), ..service(&prefix, stated, &services.home, Path::new("/")) });
     services.reconcile(&prefix, &installed.collect::<Vec<_>>(), NonZero::<usize>::MIN).await.map_err(|failures| failures.first().to_string())?;
 
     let held = planned(&[daemon("agent", "600")]).await?;
@@ -66,9 +66,9 @@ async fn a_review_reads_the_unit_and_program_of_each_daemon_on_its_host() -> Res
     assert!(former.contains("interruption: service"), "{former}");
 
     let changed = planned(&[daemon("agent", "700"), daemon("former", "600")]).await?;
-    let agent = listed(&changed, "update daemon:agent, as nothing records it here").ok_or_else(|| changed.clone())?;
+    let edited = listed(&changed, "update daemon:agent, as nothing records it here").ok_or_else(|| changed.clone())?;
     let digest = container.exec(&["sha256sum", "/usr/bin/sleep"])?;
     let program = format!("  installed: {}\n", digest.split_whitespace().next().unwrap_or_default());
-    assert!(["  differs:\n    ExecStart\n", "  process: running\n", "  interruption: service", &program].iter().all(|line| agent.contains(line)), "{agent}");
+    assert!(["  differs:\n    ExecStart\n", "  process: running\n", "  interruption: service", &program].iter().all(|line| edited.contains(line)), "{edited}");
     Ok(())
 }

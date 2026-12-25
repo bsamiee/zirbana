@@ -92,8 +92,8 @@ async fn a_comparison_states_its_statements_and_what_waits_for_their_locks() -> 
         ("CREATE TABLE line (id bigint REFERENCES orders);", orders(false, Work::Definition)),
         ("CREATE FUNCTION twice(int) RETURNS int LANGUAGE sql RETURN $1 * 2;", Vec::new()),
     ];
-    let found = stream::iter(&edits).map(async |(edit, _)| compared(&format!("{SHOP}{edit}")).await).buffered(4).try_collect::<Vec<_>>().await?;
-    for ((edit, expected), found) in edits.into_iter().zip(found) {
+    let answers = stream::iter(&edits).map(async |(edit, _)| compared(&format!("{SHOP}{edit}")).await).buffered(4).try_collect::<Vec<_>>().await?;
+    for ((edit, expected), found) in edits.into_iter().zip(answers) {
         let found = found.ok_or("the edit changes the schema")?;
         assert_eq!(found.locks, Ok(expected), "{edit} as {}", found.changes);
     }
