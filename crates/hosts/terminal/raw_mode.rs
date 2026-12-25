@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 use std::error::Report;
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::panic::update_hook;
 use std::sync::nonpoison::Mutex;
 use std::sync::{Arc, Once};
 
@@ -18,7 +17,7 @@ use tokio::signal::unix::SignalKind;
 
 use crate::errors::{Operation, TerminalError};
 use crate::process::listen;
-use crate::standard_streams::{descriptor_error, duplicate};
+use crate::standard_streams::{descriptor_error, duplicate, restore_before_abort};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -64,7 +63,8 @@ impl Terminal {
     }
 
     pub fn raw(&self) -> Result<RawGuard<'_>, TerminalError> {
-        recover_before_abort();
+        static INSTALLED: Once = Once::new();
+        restore_before_abort(&INSTALLED, || drop(HELD.try_lock().map(|held| held.values().for_each(|(device, _)| drop(device.recover())))));
         self.hold()?;
         let guard = RawGuard { held: DropGuard::new(self, |terminal| terminal.release(Device::recover).unwrap_or_else(unrestored)), size: None };
         self.make_raw()?;
@@ -170,17 +170,6 @@ impl Device {
 
 fn original(fd: impl AsFd, identity: Identity, held: &BTreeMap<Identity, (Device, usize)>) -> Result<Termios, TerminalError> {
     held.get(&identity).map_or_else(|| attributes(fd), |(device, _)| Ok(device.settings.clone()))
-}
-
-fn recover_before_abort() {
-    static INSTALLED: Once = Once::new();
-    let install = || {
-        update_hook(|print, panic| {
-            drop(HELD.try_lock().map(|held| held.values().for_each(|(device, _)| drop(device.recover()))));
-            print(panic);
-        });
-    };
-    cfg!(panic = "abort").then(|| INSTALLED.call_once(install));
 }
 
 fn end_modes(fd: impl AsFd) {

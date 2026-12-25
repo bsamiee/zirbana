@@ -7,6 +7,7 @@ use std::os::unix::net::UnixStream;
 use futures::FutureExt;
 use rstest::rstest;
 use rustix::fs::{OFlags, fcntl_getfl};
+use rustix::io::ioctl_fionbio;
 use tokio::io::AsyncWriteExt;
 use zirbana_terminal::pty::Pty;
 use zirbana_terminal::standard_streams::Writer;
@@ -19,12 +20,19 @@ fn pipe() -> Result<[OwnedFd; 2], Box<dyn Error>> { Ok(std::io::pipe().map(|(nea
 
 fn terminal() -> Result<[OwnedFd; 2], Box<dyn Error>> { Ok(Pty::open(None).map(|(pty, peer)| pty.as_fd().try_clone_to_owned().map(|near| [near, peer]))??) }
 
+fn controller() -> Result<[OwnedFd; 2], Box<dyn Error>> {
+    let [controller, peer] = terminal()?;
+    ioctl_fionbio(&controller, false)?;
+    Ok([peer, controller])
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::socket(socket, true)]
+#[case::socket(socket, cfg!(target_os = "macos"))]
 #[case::pipe(pipe, cfg!(target_os = "macos"))]
 #[case::terminal(terminal, false)]
+#[case::controller(controller, true)]
 #[tokio::test]
 async fn a_descriptor_blocks_its_other_holders_again_once_the_last_stream_over_it_is_gone(
     #[case] ends: fn() -> Result<[OwnedFd; 2], Box<dyn Error>>,

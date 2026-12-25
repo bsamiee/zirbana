@@ -10204,7 +10204,7 @@ dependencies = [
  "futures",
  "jiff 1.1.1",
  "jsonrpsee-types",
- "nix",
+ "nix 0.32.0",
  "rstest",
  "serde",
  "serde_json",
@@ -10237,7 +10237,6 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "zirbana-filesystem",
- "zirbana-machine",
  "zirbana-terminal",
 ]
 

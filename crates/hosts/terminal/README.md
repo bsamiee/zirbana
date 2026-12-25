@@ -22,7 +22,7 @@ async fn list() -> Result<ExitStatus, TerminalError> {
 
 ## [01]-[STREAMS]
 
-`standard_streams::Reader` and `standard_streams::Writer` wrap standard streams or borrowed file descriptors. Pipes, sockets and terminals use Tokio readiness, so a read or write can be cancelled. Regular files, unpollable devices and named pipes on macOS read on the blocking pool, where a started read finishes after cancellation, and files take a write directly. Adapters reopen terminals, and pipes on Linux, so other processes keep their blocking status. Other shared descriptors return to it when the last adapter of the same file drops, or when a panic aborts the process. `SIGKILL` can leave them changed.
+`standard_streams::Reader` and `standard_streams::Writer` wrap standard streams or borrowed file descriptors. Pipes, sockets and terminals use Tokio readiness, so a read or write can be cancelled. Regular files, unpollable devices and named pipes on macOS read on the blocking pool, where a started read finishes after cancellation, and files take a write directly. Other processes that share a socket, a terminal or, on Linux, a pipe keep their blocking status. Other shared descriptors, and sockets written on macOS, return to it when the last adapter of the same file drops, or when a panic aborts the process. `SIGKILL` can leave them changed.
 
 `capture::Capture` is a writer that keeps the first and the last 512 KiB of long output, or another limit for each end.
 

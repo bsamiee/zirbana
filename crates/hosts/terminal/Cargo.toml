@@ -26,7 +26,7 @@ program = ["dep:clap", "dep:sysexits", "dep:tracing-subscriber", "tokio/rt-multi
 clap = { workspace = true, optional = true }
 derive_more = { workspace = true, features = ["debug", "display"] }
 rlimit.workspace = true
-rustix = { workspace = true, features = ["event", "param", "pty", "termios"] }
+rustix = { workspace = true, features = ["event", "net", "param", "pty", "termios"] }
 serde = { workspace = true, optional = true }
 shlex.workspace = true
 sysexits = { workspace = true, optional = true }

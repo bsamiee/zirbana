@@ -230,7 +230,7 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
             timer: change("zirbana.prune.system", system, zirbana_service_manager::plan::Action::Start(BTreeMap::new())),
         },
     ];
-    let edit = zirbana_lima::Change::Edit { running: true, settings: serde_json::Map::from_iter([("param".to_owned(), json!({"release": "29.10.1"}))]) };
+    let edit = zirbana_lima::Change::Restart(serde_json::Map::from_iter([("param".to_owned(), json!({"release": "29.10.1"}))]));
     let prepared = guest(&Needed { needs_tools: false, change: Some(edit) }, &["zirbana.tools.local.cache", "builder"].map(str::to_owned));
     let here = |part: Option<Segment>| part.into_iter().fold(Segment::Machine(literal!(Name, "local")).into(), |machine: Address, part| machine.child(part));
     let [engine_here, runtime, containers_here, daemons_here] = [None, Some(Segment::Runtime), Some(Segment::Services), Some(Segment::Daemons)].map(here);
@@ -300,13 +300,13 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
 fn starting_a_stopped_guest_interrupts_nothing_and_says_that_it_is_stopped() {
     let runtime =
         || zirbana_provisioning::graph::Change { address: "machine:local/runtime".to_owned(), action: zirbana_provisioning::graph::Action::Check, reason: Reason::Standing, work: Value::Null, .. };
-    let edit = |running| zirbana_lima::Change::Edit { running, settings: serde_json::Map::from_iter([("cpus".to_owned(), json!(4))]) };
+    let settings = serde_json::Map::from_iter([("cpus".to_owned(), json!(4))]);
     let declared = Reason::Declared(BTreeSet::from(["cpus".to_owned()]));
     let cases = [
         (zirbana_lima::Change::Create, Reason::Missing, Interruption::None),
         (zirbana_lima::Change::Start, Reason::Stopped, Interruption::None),
-        (edit(false), declared.clone(), Interruption::None),
-        (edit(true), declared, Interruption::Service),
+        (zirbana_lima::Change::Edit(settings.clone()), declared.clone(), Interruption::None),
+        (zirbana_lima::Change::Restart(settings), declared, Interruption::Service),
     ];
     for (change, reason, interruption) in cases {
         let effects = guest(&Needed { needs_tools: false, change: Some(change) }, &[]);

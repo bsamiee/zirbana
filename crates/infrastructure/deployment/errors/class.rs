@@ -118,8 +118,7 @@ pub(super) fn service(error: &ServiceError) -> FailureClass {
 pub(super) fn lima(error: &LimaError) -> FailureClass {
     match error {
         LimaError::Io(source) => source.into(),
-        LimaError::Machine(source) => machine(source),
-        LimaError::Restart { failure, .. } => lima(failure),
+        LimaError::Busy { .. } => FailureClass::Retry,
         LimaError::UnsupportedPlatform => FailureClass::Refused,
         _ => FailureClass::Unavailable,
     }
