@@ -1,12 +1,10 @@
-use std::collections::BTreeMap;
-
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana::App;
 use zirbana::errors::Site;
 use zirbana::machine::{Reach, ServerConnection};
-use zirbana::names::{Key, Name};
+use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::Address;
 use zirbana::resource::connection::Encoding;
@@ -51,8 +49,8 @@ fn a_route_answers_at_its_subdomain_under_the_label_of_its_environment(#[case] l
 fn a_zone_is_served_when_the_engine_adopts_it_or_a_route_in_it_is_public(#[case] origin: &str, #[case] routes: &str, #[case] want: bool) -> Result<(), Failure> {
     let document = production(&format!(r#""zone":{{"cloudflare.zone":{{"id":"zone:example.com"{origin}}}}},{ENTRANCE},"routes":[{routes}]"#))?;
     let environment = document.environments.first().ok_or("the environment")?;
-    let (routes, _) = environment.addressed_routes(&document.apps);
-    let served = environment.served_zones(routes.iter().map(|(_, held)| held));
+    let (addressed, _) = environment.addressed_routes(&document.apps);
+    let served = environment.served_zones(addressed.iter().map(|(_, held)| held));
     assert_eq!(served.iter().any(|held| held.id().to_string() == "zone:example.com"), want);
     Ok(())
 }
@@ -171,9 +169,8 @@ fn a_message_is_published_from_the_database_it_names_or_the_only_one() -> Result
             "got":{"receive":{"queue":{"name":"jobs"},"database":"other"}},"sent":{"queue":{"name":"jobs","database":"db"}},"log":{"stream":{}},"kept":{"stream":{"database":"other"}}}},
         {"id":"app:none","source":{"files":{"folder":"none"}},"resources":{"sent":{"queue":{"name":"jobs"}},"log":{"stream":{}}}}]"#,
     )?;
-    let databases = document.apps.iter().flat_map(|app| app.resources.keys().map(|key| Ok((format!("{}.{key}", app.id.name()), app.publishing_database(key)?.map(Key::as_ref)))));
-    let named = databases.collect::<Result<BTreeMap<_, _>, zirbana::errors::Refusal>>()?.into_iter().filter_map(|(key, database)| Some(format!("{key} <- {}", database?))).collect_vec();
-    assert_eq!(named, ["one.log <- db", "one.sent <- db", "two.got <- other", "two.kept <- other", "two.sent <- db"]);
+    let databases = document.apps.iter().flat_map(|app| app.resources.keys().filter_map(|key| Some(format!("{}.{key} <- {}", app.id.name(), app.publishing_database(key)?))));
+    assert_eq!(databases.sorted().collect_vec(), ["one.log <- db", "one.sent <- db", "two.got <- other", "two.kept <- other", "two.sent <- db"]);
     Ok(())
 }
 

@@ -10473,6 +10473,7 @@ dependencies = [
 name = "zirbana-placement-tests"
 version = "0.0.0"
 dependencies = [
+ "http",
  "itertools 0.16.0",
  "microlp",
  "nonempty-collections",

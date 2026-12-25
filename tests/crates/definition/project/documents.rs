@@ -82,6 +82,6 @@ fn a_text_with_two_answers_or_another_schema_is_no_document(#[case] text: &str, 
 #[case::text_with_nul(r#""registry":"hush\u0000""#, "registry: the text holds a NUL character")]
 fn a_malformed_value_is_refused_by_its_place_and_what_to_write(#[case] stated: &str, #[case] want: &str) {
     let text = format!(r#"{{"schema":"{}","backend":"tools",{stated}}}"#, Version::VERSION);
-    let refusal = Document::decode(text.as_bytes()).err().map(|error| error.to_string()).unwrap_or_default();
+    let refusal = Document::decode(text.as_bytes()).map_or_else(|error| error.to_string(), |_| String::new());
     assert!(refusal.starts_with(want) && !refusal.contains("hush"), "{refusal}");
 }

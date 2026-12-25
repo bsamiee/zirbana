@@ -3,7 +3,8 @@ use core::num::NonZero;
 
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
-use zirbana::app::process::{Http, HttpPath, Probe, Ready, Restart, Start, Supervision};
+use http::uri::PathAndQuery;
+use zirbana::app::process::{Http, Probe, Ready, Restart, Start, Supervision};
 use zirbana::daemon::Scope;
 use zirbana::errors::Refusal;
 use zirbana_placement::PlanError;
@@ -32,7 +33,7 @@ fn kept(start: Start, restart: Restart, probe: Option<Probe<NonZero<u16>>>) -> S
     Supervision { start, restart, ready: probe.map(|probe| Ready::Probe { probe, within: Ready::within() }), .. }
 }
 
-const fn health(port: NonZero<u16>) -> Probe<NonZero<u16>> { Probe::Http(Http { port, path: HttpPath::from_static("/health") }) }
+const fn health(port: NonZero<u16>) -> Probe<NonZero<u16>> { Probe::Http(Http { port, path: PathAndQuery::from_static("/health") }) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

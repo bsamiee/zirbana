@@ -6,6 +6,7 @@ use std::io;
 
 use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
 use nonempty_collections::NonEmptyArrayExt;
+use zirbana::errors::InvalidValue;
 use zirbana::resource::postgres::{Extension, Setting};
 use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::containers::health::{Check, Probe};
@@ -28,7 +29,8 @@ async fn psql(docker: &Docker, container: &str, database: &str, statements: &[&s
 #[tokio::test]
 async fn the_spatial_image_installs_the_offered_extensions_and_runs_native_queries() -> Result<(), Box<dyn Error>> {
     let docker = local_docker().await?;
-    let extensions = BTreeSet::from(["postgis", "pg_stat_statements", "pgactive", "pg_textsearch", "pg_cron", "pgaudit", "pg_net", "pg_tle", "pg_ivm", "vchord"].map(Extension::from));
+    let extensions = ["postgis", "pg_stat_statements", "pgactive", "pg_textsearch", "pg_cron", "pgaudit", "pg_net", "pg_tle", "pg_ivm", "vchord"].map(|name| Ok(Extension::Name(name.parse()?)));
+    let extensions = extensions.into_iter().collect::<Result<BTreeSet<_>, InvalidValue>>()?;
     let requested = installation([("extensions", &extensions)]).map_err(io::Error::other)?;
     let image = image(&requested);
     let image = PinnedImage::new(&image.reference, image.digest.clone(), None);
