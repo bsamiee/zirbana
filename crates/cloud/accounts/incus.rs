@@ -152,12 +152,13 @@ impl Scope for Project {
 
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
         let id = operation.receipt::<String>(PROVIDER)?;
-        Ok(match self.client.find::<Background>(&["operations", &id], &[]).await? {
-            None => Progress::Expired,
-            Some(Background { status_code: 100..=111 | 113..=199, .. }) => Progress::Pending { after: None },
-            Some(Background { status_code: 200, .. }) => Progress::Finished,
-            Some(Background { status_code, err, .. }) => Progress::Failed { reason: format!("{id} returned {status_code}: {err}") },
-        })
+        match self.client.find::<Background>(&["operations", &id], &[]).await? {
+            None => Ok(Progress::Expired),
+            Some(found) if found.id != id => Err(ProviderError::sdk(PROVIDER, "identify the operation")(format!("requested {id}, received {}", found.id))),
+            Some(Background { status_code: 100..=111 | 113..=199, .. }) => Ok(Progress::Pending { after: None }),
+            Some(Background { status_code: 200, .. }) => Ok(Progress::Finished),
+            Some(Background { status_code, err, .. }) => Ok(Progress::Failed { reason: format!("{id} returned {status_code}: {err}") }),
+        }
     }
 }
 
