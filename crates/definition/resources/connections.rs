@@ -1,4 +1,4 @@
-// Written by `cargo xtask generate` from `crates/definition/project/resource/connection.rs`.
+// Written by `cargo xtask generate` from `crates/definition/project/resource/connection.rs`. Change that file in place of this one.
 
 use core::num::NonZero;
 

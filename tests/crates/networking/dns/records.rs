@@ -1,5 +1,5 @@
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use core::{assert_matches, slice};
+use core::assert_matches;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::{Discovery, Observation, Operation, Provider, ProviderError, Refusal, Scope, Supplier};
-use zirbana_dns::DnsError;
+use zirbana_dns::{DnsError, Publication};
 use zirbana_dns::changes::{Capabilities, Record, RecordChange, RecordPlan};
 use zirbana_dns::records::{RecordKey, RecordSet, Ttl};
 use zirbana_dns::zones::{Zone, ZoneClient, ZoneProvider};
@@ -192,9 +192,9 @@ fn a_saved_plan_preserves_keys_observations_changes_and_provider_data(#[case] ow
         let native = json!({"name": "k1_a.bücher.example.", "CNAME": "raw.bücher.example."});
         let identity = json!({"id": "row-4", "immutable": "row-4"});
         let zone = json!({"domain": "xn--bcher-kva.example", "nameServers": [], "visibility": "public", "provider": null, "account": "acct", "status": null});
+        let zone = json!({"identity": {"id": "zone-4", "immutable": "zone-4"}, "location": {}, "ready": true, "observed": zone});
         json!({
-            "zone": {"identity": {"id": "zone-4", "immutable": "zone-4"}, "location": {}, "ready": true, "observed": zone},
-            "owner": SHOP, "conditional": true, "keys": [key],
+            "publication": {"zone": zone, "owner": SHOP, "previous": [previous], "desired": [desired], "cached": []},
             "expected": [{"identity": identity, "location": {}, "owner": SHOP, "ready": true, "observed": {"key": key, "value": previous, "native": native}}],
             "changes": [{"Update": {"previous": previous, "desired": desired}}]
         })
@@ -226,7 +226,8 @@ async fn a_change_interrupted_between_two_ttls_goes_on_over_its_own_addresses(#[
     let (previous, desired) = (addresses(300, &["192.0.2.1", "198.51.100.7"])?, addresses(600, &["192.0.2.1", "198.51.100.7"])?);
     let held = Authority(vec![addresses(600, &[moved])?, addresses(300, &["198.51.100.7"])?]);
     let zone = ZoneClient::open(Arc::new(held), "example.com", None).await?;
-    let planned = zone.plan(SHOP, &[previous], slice::from_ref(&desired), resumed).await;
+    let publication = Publication { previous: vec![previous], ..Publication::new(zone.zone().clone(), SHOP, vec![desired.clone()]) };
+    let planned = zone.plan(&publication, resumed).await;
     let remaining = planned.map(|plan| plan.changes().iter().map(|change| change.desired().cloned()).collect::<Vec<_>>()).map_err(|error| error.to_string());
     let foreign = || format!("{OWNER} A is refused: another owner holds it or changed it");
     assert_eq!(remaining, goes_on.then(|| vec![Some(desired)]).ok_or_else(foreign), "{moved}");

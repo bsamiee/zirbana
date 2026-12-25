@@ -1,24 +1,22 @@
-use genco::lang::js;
+use genco::lang::{JavaScript, js};
 use genco::quote;
 use genco::tokens::{quoted, static_literal};
 use heck::{AsLowerCamelCase, AsUpperCamelCase};
-use serde_json::{Value, json};
+use serde_json::Value;
 use zirbana::resource::connection::Encoding;
 
-use crate::variables::{Record, Typed, Variables, formatted};
+use crate::variables::{FIXTURES, Record, Typed, Variables, WHOLE, formatted, literal};
 
 #[cfg(feature = "postgres")]
 pub(crate) mod queries;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const fn scalar(encoding: Encoding) -> (&'static str, &'static str) {
+const fn scalar(encoding: Encoding) -> &'static str {
     match encoding {
-        Encoding::Text => ("text", "string"),
-        Encoding::Secret => ("secret", "string"),
-        Encoding::Port => ("port", "number"),
-        Encoding::Flag => ("flag", "boolean"),
-        Encoding::Integer => ("integer", "number"),
+        Encoding::Text | Encoding::Secret => "string",
+        Encoding::Port | Encoding::Integer => "number",
+        Encoding::Flag => "boolean",
     }
 }
 
@@ -31,57 +29,47 @@ fn property(name: &str) -> String {
     }
 }
 
-fn literal(value: &Value) -> js::Tokens {
-    match value {
-        Value::Object(fields) if !fields.is_empty() => quote! {
-            {
-                $(for (name, held) in fields => $(property(name)): $(literal(held)),$['\r'])
-            }
-        },
-        Value::Array(items) => quote!([$(for item in items join (, ) => $(literal(item)))]),
-        _ => quote!($(value.to_string())),
-    }
-}
-
 pub(crate) fn render(variables: &Variables<'_>, typed: bool, queries: Option<js::Tokens>) -> String {
     let Variables { app, browser, entries, records } = variables;
     let (open, close) = if typed { ("", " as const") } else { ("/** @type {const} */ (", ")") };
     let of = |annotation: &str| typed.then(|| quote!(: $annotation));
     let returns = |held: &str| (!typed).then(|| format!("/** @returns {{{held}}} */"));
-    let described = |description: &str, name: &str, table: &str| {
-        if typed { format!("/** {description} */") } else { format!("/**\n * {description}\n *\n * @typedef {{Parsed<typeof {table}>}} {name}\n */") }
-    };
+    let documented = |text: &str, tag: &str| if typed { format!("/** {text} */") } else { format!("/**\n * {text}\n *\n * {tag}\n */") };
+    let scalar_form = |encoding: Encoding| quoted(camel(&encoding));
+    let table = |record: Record| format!("{}Fields", camel(&record.interface));
     let values = &quote!(values$(of("Values"))$(if !browser { $[' ']= process.env }));
     let entries = entries.iter().map(|entry| {
-        let (form, held, suffix): (js::Tokens, _, _) = match entry.typed {
-            Typed::Value(encoding) => (quote!($(quoted(scalar(encoding).0))), scalar(encoding).1.to_owned(), ""),
-            Typed::Record(Record { interface, .. }) => (quote!($(camel(&interface))Fields), interface.to_string(), "_"),
+        let (form, suffix): (js::Tokens, _) = match entry.typed {
+            Typed::Value(encoding) => (quote!($(scalar_form(encoding))), ""),
+            Typed::Record(record) => (quote!($(table(record))), "_"),
         };
-        (entry, form, held, format!("{}{suffix}", entry.variable))
+        (entry, form, entry.typed.name(scalar), format!("{}{suffix}", entry.variable))
     });
     let entries = &entries.collect::<Vec<_>>();
-    let fixtures = entries.iter().filter_map(|(entry, form, held, _)| Some((entry.key, form, held, literal(&json!(entry.fixture.as_ref()?))))).collect::<Vec<_>>();
+    let fixtures = entries.iter().filter_map(|(entry, form, held, _)| Some((entry.key, form, held, literal::<JavaScript>(entry.fixture.as_ref()?, property, Value::to_string))));
+    let fixtures = &fixtures.collect::<Vec<_>>();
     let tokens: js::Tokens = quote! {
         $(format!("// {}", variables.heading()))
+        $(static_literal("/* eslint-disable */"))
         $(if !typed => $(static_literal("// @ts-nocheck")))
         $['\n']
         $(if typed && queries.is_some() => import type postgres from "postgres";$['\n'])
         $(for record in records =>
             $(let name = &record.interface.to_string())
-            $(let table = &format!("{}Fields", camel(name)))
-            $(described(record.interface.description(), name, table))
+            $(let table = &table(*record))
+            $(documented(record.interface.description(), &format!("@typedef {{Parsed<typeof {table}>}} {name}")))
             $(if typed => export type $name = Parsed<typeof $table>;$['\n'])
             const $table = $open{
                 $(for field in record.fields() =>
                     $(field.doc.map(|doc| format!("/** {doc} */")))
-                    $(camel(&field.property)): [$(quoted(field.property.to_string())), $(quoted(scalar(field.encoding).0))],
+                    $(camel(&field.property)): [$(quoted(field.property.to_string())), $(scalar_form(field.encoding))],
                     $['\r']
                 )
                 $(if let Some(role) = record.interface.role() => role: $(quoted(role)),)
             }$close;
             $['\n']
         )
-        $(described(&format!("Resources and settings of app `{app}`."), "Resources", "entries"))
+        $(documented(&variables.description(), "@typedef {Parsed<typeof entries>} Resources"))
         $(if typed =>
             export type Resources = {
                 $(for (entry, _, held, _) in entries => readonly $(entry.key.as_ref()): $held;$['\r'])
@@ -92,7 +80,7 @@ pub(crate) fn render(variables: &Variables<'_>, typed: bool, queries: Option<js:
             $(for (entry, form, _, variable) in entries => $(entry.key.as_ref()): [$(quoted(variable)), $form],$['\r'])
         }$close;
         $['\n']
-        $(returns("Resources"))
+        $(documented(WHOLE, "@returns {Resources}"))
         export const resources = ($values)$(of("Resources")) => reader.read(values, ["", entries]);
         $['\n']
         $(if *browser =>
@@ -120,8 +108,9 @@ pub(crate) fn render(variables: &Variables<'_>, typed: bool, queries: Option<js:
             $['\n']
         )
         $(if !fixtures.is_empty() =>
+            $(format!("/** {FIXTURES} */"))
             export const fixtures = $open{
-                $(for (key, form, held, request) in &fixtures =>
+                $(for (key, form, held, request) in fixtures =>
                     $(key.as_ref()): {
                         request: $request,
                         $(returns(held))
@@ -136,7 +125,6 @@ pub(crate) fn render(variables: &Variables<'_>, typed: bool, queries: Option<js:
         $['\n']
         $(static_literal(if typed { include_str!("typescript/types.ts") } else { include_str!("typescript/types.js") }.trim_end()))
         $['\n']
-        $(if typed && !browser => declare const process: { readonly env: Values };$['\n'])
         const app = $(quoted(app.as_ref()));
         $['\n']
         const reader$(of("Reader")) = $(static_literal(include_str!("typescript/reading.js").trim_end().trim_start_matches("export default ")))
