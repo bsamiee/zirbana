@@ -14,11 +14,7 @@ const api = app('api', node('./api'), {
     processes: { web: { entry: ['node', 'server.ts'], port: 8080, keep: { ready: { http: '/' } } } },
 });
 
-const web = machine('web', ssh({
-    host: process.env.GUESTBOOK_HOST ?? '127.0.0.1',
-    port: Number(process.env.GUESTBOOK_PORT ?? 22),
-    user: process.env.GUESTBOOK_USER ?? 'root',
-}));
+const web = machine('web', ssh({ host: '203.0.113.7' }));
 
 // --- [COMPOSITION] ---------------------------------------------------------------------
 

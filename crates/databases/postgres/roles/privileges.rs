@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 
+use itertools::Itertools;
 use serde::Serialize;
 use sqlx::types::Json;
-use sqlx::{AssertSqlSafe, Connection, PgConnection};
+use sqlx::{Connection, PgConnection};
 
 use super::RoleNames;
-use crate::connection::execute_formatted;
+use crate::connection::execute;
 use crate::databases::SchemaState;
 use crate::errors::PostgresError;
 use crate::ownership::{Mark, role_mark};
@@ -20,9 +21,10 @@ pub struct SchemaGrant<'schema> {
     pub routines: Option<&'schema [&'schema str]>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Reach<'previous> {
-    Managed(&'previous [&'previous str]),
+#[derive(Debug, Clone, Copy, derive_more::Display)]
+#[display(rename_all = "lowercase")]
+pub(crate) enum Reach {
+    Managed,
     Adopted,
     Access,
 }
@@ -30,63 +32,59 @@ pub(crate) enum Reach<'previous> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn grant_schema(connection: &mut PgConnection, schema: &str, owner: &str, (granted, kept): (&BTreeMap<&str, SchemaGrant<'_>>, &[&str])) -> Result<(), sqlx::Error> {
-    let statement = sqlx::query_scalar(include_str!("schema_privileges.sql")).bind(schema).bind(role_mark(owner)).bind(Json(granted)).bind(kept);
-    execute_formatted(connection, statement).await
+    let query = concat!(include_str!("schema_privileges.sql"), include_str!("privilege_changes.sql"));
+    let pending = sqlx::query_scalar::<_, String>(query).bind(schema).bind(role_mark(owner)).bind(Json(granted)).bind(kept).fetch_all(&mut *connection).await?;
+    match pending.as_slice() {
+        [] => Ok(()),
+        statements => execute(connection, statements.join("; ")).await,
+    }
 }
 
 impl Server<'_> {
-    pub(crate) async fn pending_privileges(&self, connection: &mut PgConnection, roles: &RoleNames, reach: Reach<'_>) -> Result<Vec<String>, sqlx::Error> {
+    pub(crate) async fn pending_privileges(&self, connection: &mut PgConnection, roles: &RoleNames, reach: Reach) -> Result<Vec<String>, sqlx::Error> {
         let managed = core::iter::once(&roles.owner).chain(&roles.additional).collect::<Vec<_>>();
-        sqlx::query_scalar(include_str!("privileges.sql"))
+        sqlx::query_scalar(concat!(include_str!("privileges.sql"), include_str!("privilege_changes.sql")))
             .bind(&roles.writer)
             .bind(&roles.reader)
             .bind(managed)
             .bind(role_mark(self.owner))
-            .bind(match reach {
-                Reach::Managed(previous) => Some(previous),
-                Reach::Access => Some(&[][..]),
-                Reach::Adopted => None,
-            })
             .bind(self.reserved_schemas)
-            .bind(reach == Reach::Access)
+            .bind(reach.to_string())
             .fetch_all(connection)
             .await
     }
 
-    pub(crate) async fn reconcile_privileges(&self, connection: &mut PgConnection, roles: &RoleNames, reach: Reach<'_>) -> Result<(), sqlx::Error> {
+    pub(crate) async fn reconcile_privileges(&self, connection: &mut PgConnection, roles: &RoleNames, reach: Reach) -> Result<(), PostgresError> {
         let mut applied = Vec::new();
         loop {
-            let pending = self.pending_privileges(connection, roles, reach).await?;
-            if pending.is_empty() {
-                break Ok(());
+            let pending = self.pending_privileges(&mut *connection, roles, reach).await?;
+            match pending.iter().find(|statements| applied.contains(*statements)) {
+                Some(repeated) => break Err(PostgresError::refused(format_args!("role `{}`", self.endpoints.administrator), format_args!("ran `{repeated}` without effect"))),
+                None if pending.is_empty() => break Ok(()),
+                None => execute(connection, format!("SET synchronous_commit = off; BEGIN; {}; COMMIT; RESET synchronous_commit", pending.iter().format("; COMMIT; BEGIN; "))).await?,
             }
-            (pending != applied).ok_or_else(|| sqlx::Error::protocol(format!("PostgreSQL accepted `{}` without effect", pending.join("; "))))?;
-            sqlx::raw_sql(AssertSqlSafe(pending.join("; "))).execute(&mut *connection).await?;
             applied = pending;
         }
     }
 
-    pub(crate) async fn grant_privileges(&self, connection: &mut PgConnection, database: &str, roles: &RoleNames, (declared_schema, adopts): (bool, bool)) -> Result<(), sqlx::Error> {
-        let mut transaction = connection.begin().await?;
-        super::assume(&mut transaction, &roles.iter().collect::<Vec<_>>()).await?;
-        self.reconcile_privileges(&mut transaction, roles, if adopts { Reach::Adopted } else { Reach::Managed(&[]) }).await?;
-        let mark = Mark::read(&mut transaction, database, self.owner).await?;
-        let schema = mark.as_ref().and_then(|held| held.schema.clone()).or_else(|| declared_schema.then_some(SchemaState::Pending));
-        let updated = Mark { schema, ..mark.clone().unwrap_or_else(|| Mark::new(self.owner)) };
-        if mark.as_ref() != Some(&updated) {
-            updated.write(&mut transaction, database).await?;
-        }
-        transaction.commit().await
+    pub(crate) async fn grant_privileges(&self, connection: &mut PgConnection, database: &str, roles: &RoleNames, (declared_schema, adopts): (bool, bool)) -> Result<(), PostgresError> {
+        let claimed = async |session: &mut PgConnection| {
+            let pending = declared_schema.then_some(SchemaState::Pending);
+            Mark::update(session, (database, self.owner), |mark| Mark { schema: mark.schema.or(pending), ..mark }).await
+        };
+        let mut rehearsal = connection.begin().await?;
+        claimed(&mut *rehearsal).await?;
+        rehearsal.rollback().await?;
+        super::assume(connection, &roles.iter().collect::<Vec<_>>()).await?;
+        self.reconcile_privileges(connection, roles, if adopts { Reach::Adopted } else { Reach::Managed }).await?;
+        claimed(connection).await
     }
 
-    pub(crate) async fn record_schema_digest(&self, database: &str, roles: &RoleNames, digest: &str) -> Result<(), PostgresError> {
+    pub(crate) async fn record_schema(&self, database: &str, roles: &RoleNames, (digest, basis): (&str, String)) -> Result<(), PostgresError> {
         self.endpoints
             .with_session(database, async |connection| {
-                let mut transaction = connection.begin().await?;
-                self.reconcile_privileges(&mut transaction, roles, Reach::Managed(&[])).await?;
-                let mark = Mark::read(&mut transaction, database, self.owner).await?.unwrap_or_else(|| Mark::new(self.owner));
-                Mark { schema: Some(SchemaState::Applied(digest.to_owned())), ..mark }.write(&mut transaction, database).await?;
-                Ok(transaction.commit().await?)
+                Mark::update(connection, (database, self.owner), |mark| Mark { schema: Some(SchemaState::Applied(digest.to_owned())), schema_basis: Some(basis), ..mark }).await?;
+                self.reconcile_privileges(connection, roles, Reach::Managed).await
             })
             .await
     }

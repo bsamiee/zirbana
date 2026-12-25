@@ -9,6 +9,7 @@ from zirbana._values import Declaration, build
 __all__ = ["Tailnet", "tailnet"]
 
 
+
 class Tailnet(Declaration):
     """Declaration that `tailscale.tailnet()` makes."""
 

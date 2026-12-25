@@ -1,3 +1,5 @@
+#![feature(nonpoison_mutex, sync_nonpoison)]
+
 use core::error::Error;
 
 mod alerts;
