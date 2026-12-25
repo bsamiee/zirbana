@@ -1,6 +1,5 @@
 use core::error::Error;
 use core::iter;
-use core::net::{Ipv4Addr, Ipv6Addr};
 use core::str::FromStr;
 
 use base64::Engine;
@@ -12,86 +11,142 @@ use hickory_resolver::proto::rr::{Label, Name, RData, RecordType};
 use hickory_resolver::proto::serialize::binary::{BinDecoder, Restrict};
 use itertools::Itertools;
 
-use super::{RecordKey, is_supported};
+use super::RecordKey;
 use crate::errors::DnsError;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const LATER_KEYS: [(u16, &str); 2] = [(7, "dohpath"), (8, "ohttp")];
+const LATER_KEYS: [(SvcParamKey, &str); 2] = [(SvcParamKey::Unknown(7), "dohpath"), (SvcParamKey::Unknown(8), "ohttp")];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TextForm {
     radix: u32,
-    is_bare: bool,
 }
 
 impl TextForm {
-    pub(crate) const ZONE: Self = Self { radix: 10, is_bare: false };
+    pub(crate) const ZONE: Self = Self { radix: 10 };
     #[cfg(feature = "aws")]
-    pub(crate) const OCTAL: Self = Self { radix: 8, is_bare: false };
-    #[cfg(any(feature = "azure", feature = "cloudflare", feature = "digitalocean"))]
-    pub(crate) const BARE: Self = Self { radix: 10, is_bare: true };
+    pub(crate) const OCTAL: Self = Self { radix: 8 };
 
     // --- [READING]
 
-    fn octets(self, text: &[u8]) -> Result<Vec<Octet>, DnsError> {
-        let invalid = || DnsError::protocol("decode DNS record data")(format!("\"{}\" holds an incomplete or unknown escape", text.escape_ascii()));
-        let numbered = |digits: [u8; 3]| str::from_utf8(&digits).ok().and_then(|digits| u8::from_str_radix(digits, self.radix).ok());
-        text.iter()
-            .copied()
-            .batching(|bytes| match bytes.next()? {
-                b'\\' => Some(match bytes.next() {
-                    Some(first @ b'0'..=b'9') => iter::once(first).chain(bytes.take(2)).collect_array().and_then(numbered).map(Octet::Escaped).ok_or_else(invalid),
-                    escaped => escaped.map(Octet::Escaped).ok_or_else(invalid),
-                }),
-                byte => Some(Ok(Octet::Plain(byte))),
-            })
-            .collect()
-    }
-
-    pub(crate) fn parse_name(self, text: &str) -> Result<Name, DnsError> {
-        let octets = self.octets(text.as_bytes())?;
-        self.read_name(&octets).map_err(|source| DnsError::protocol(format!("read the DNS name {text:?}"))(source))
-    }
-
-    fn read_name(self, field: &[Octet]) -> Result<Name, ProtoError> {
-        const SEPARATOR: Octet = Octet::Plain(b'.');
-        let (labels, is_absolute) = field.strip_suffix(&[SEPARATOR]).map_or((field, false), |labels| (labels, true));
-        let mut name = match labels {
-            [] if is_absolute => Name::root(),
-            labels => labels.split(|octet| *octet == SEPARATOR).try_fold(Name::new(), |name, label| name.append_label(self.read_label(label)?))?,
-        };
-        name.set_fqdn(is_absolute);
-        Ok(name)
-    }
-
-    fn read_label(self, octets: &[Octet]) -> Result<Label, ProtoError> {
-        let has_plain = |is_sought: fn(u8) -> bool| octets.iter().any(|octet| matches!(octet, Octet::Plain(byte) if is_sought(*byte)));
-        let label = bytes(octets);
-        match str::from_utf8(&label) {
-            _ if !self.is_bare && has_plain(is_reserved) => Err("a character with a meaning in zone files needs an escape".into()),
-            Ok(text) if has_plain(|byte| !byte.is_ascii()) => Label::from_utf8(text),
-            Ok(_) | Err(_) => Label::from_raw_bytes(&label),
+    pub(crate) fn parse(self, key: &RecordKey, value: &str) -> Result<RData, DnsError> {
+        let name = |field: &str| self.absolute(field);
+        match (key.kind, fields(value).as_slice()) {
+            (RecordType::A, [address]) => parsed(address).map(RData::A),
+            (RecordType::AAAA, [address]) => parsed(address).map(RData::AAAA),
+            (RecordType::CNAME, [target]) => Ok(RData::CNAME(CNAME(name(target)?))),
+            (RecordType::NS, [target]) => Ok(RData::NS(NS(name(target)?))),
+            (RecordType::PTR, [target]) => Ok(RData::PTR(PTR(name(target)?))),
+            (RecordType::MX, [preference, exchange]) => Ok(RData::MX(MX::new(parsed(preference)?, name(exchange)?))),
+            (RecordType::SRV, [priority, weight, port, target]) => Ok(RData::SRV(SRV::new(parsed(priority)?, parsed(weight)?, parsed(port)?, name(target)?))),
+            (RecordType::CAA, [flags, tag, value]) => {
+                let tag = self.string(tag)?;
+                let size = u8::try_from(tag.len()).map_err(DnsError::protocol("encode the CAA tag"))?;
+                from_wire(RecordType::CAA, &[[parsed(flags)?, size].as_slice(), &tag, &self.string(value)?].concat())
+            }
+            (RecordType::HTTPS | RecordType::SVCB, [priority, target, parameters @ ..]) => {
+                let parameters = parameters.iter().map(|field| self.parameter(field)).collect::<Result<_, _>>()?;
+                let binding = SVCB::new(parsed(priority)?, name(target)?, parameters);
+                Ok(if key.kind == RecordType::HTTPS { RData::HTTPS(HTTPS(binding)) } else { RData::SVCB(binding) })
+            }
+            (RecordType::TXT, strings @ [_, ..]) => {
+                let strings = strings.iter().map(|field| self.string(field)).collect::<Result<Vec<_>, _>>()?;
+                TXT::try_new(strings.into_iter()).map(RData::TXT).map_err(DnsError::protocol("read a TXT record"))
+            }
+            _ => Err(DnsError::refused(key, "its value has other fields than its type, or the type is not supported")),
         }
     }
 
-    fn read_binding(self, priority: &[Octet], target: &[Octet], parameters: &[&[Octet]]) -> Result<SVCB, DnsError> {
-        let target = self.read_name(target).map_err(DnsError::protocol("read the target of a service binding"))?;
-        let parameters = parameters.iter().map(|field| parameter(field)).collect::<Result<Vec<_>, _>>()?;
-        Ok(SVCB::new(typed(priority)?, target, parameters))
+    pub(crate) fn absolute(self, text: &str) -> Result<Name, DnsError> {
+        let has_reserved = text.contains(bare(|character| !matches!(character, '.' | '\\') && u8::try_from(character).is_ok_and(is_reserved)));
+        (!has_reserved).ok_or_else(|| DnsError::refused(text, "a character with a meaning in zone files needs an escape in a DNS name"))?;
+        self.parse_name(text, &Name::root())
+    }
+
+    pub(crate) fn parse_name(self, text: &str, origin: &Name) -> Result<Name, DnsError> {
+        let labels = text.split(bare(|character| character == '.')).collect::<Vec<_>>();
+        let (labels, origin) = match labels.as_slice() {
+            ["", ""] => (&[][..], &Name::root()),
+            [labels @ .., ""] if !labels.is_empty() => (labels, &Name::root()),
+            labels => (labels, origin),
+        };
+        let read = |label: &str| {
+            let octets = self.unescaped(label)?;
+            if label.is_ascii() { Label::from_raw_bytes(&octets) } else { Label::from_utf8(&String::from_utf8_lossy(&octets)) }
+        };
+        let name = labels.iter().try_fold(Name::new(), |held, label| held.append_label(read(label)?)).and_then(|relative| relative.append_domain(origin));
+        name.map(|absolute| absolute.to_lowercase()).map_err(DnsError::protocol(format_args!("read the DNS name {text:?}")))
+    }
+
+    fn string(self, field: &str) -> Result<Vec<u8>, DnsError> {
+        let text = field.strip_circumfix('"', '"').unwrap_or(field);
+        (!text.contains(bare(|character| character == '"'))).ok_or_else(|| DnsError::protocol(format_args!("read {field}"))("a quotation mark in it has no escape"))?;
+        self.unescaped(text).map_err(DnsError::protocol("read a character string"))
+    }
+
+    fn parameter(self, field: &str) -> Result<(SvcParamKey, SvcParamValue), DnsError> {
+        let (name, value) = field.split_once('=').unwrap_or((field, ""));
+        let (key, octets) = (service_key(name)?, self.string(value)?);
+        let text = str::from_utf8(&octets).map_err(DnsError::protocol("read a service parameter as text"));
+        let parameter = match key {
+            SvcParamKey::Key(_) | SvcParamKey::Key65535 | SvcParamKey::NoDefaultAlpn | SvcParamKey::Unknown(_) => SvcParamValue::Unknown(Unknown(octets)),
+            _ if octets.is_empty() => return Err(DnsError::refused(field, "the service parameter needs a value")),
+            SvcParamKey::Mandatory => SvcParamValue::Mandatory(Mandatory(text?.split(',').map(service_key).collect::<Result<_, _>>()?)),
+            SvcParamKey::Alpn => SvcParamValue::Alpn(Alpn(self.identifiers(text?)?)),
+            SvcParamKey::Port => SvcParamValue::Port(parsed(text?)?),
+            SvcParamKey::Ipv4Hint => SvcParamValue::Ipv4Hint(IpHint(text?.split(',').map(parsed).collect::<Result<_, _>>()?)),
+            SvcParamKey::Ipv6Hint => SvcParamValue::Ipv6Hint(IpHint(text?.split(',').map(parsed).collect::<Result<_, _>>()?)),
+            SvcParamKey::EchConfigList => SvcParamValue::EchConfigList(EchConfigList(STANDARD.decode(&octets).map_err(DnsError::protocol("read the ECH configurations"))?)),
+        };
+        Ok((key, parameter))
+    }
+
+    fn identifiers(self, text: &str) -> Result<Vec<String>, DnsError> {
+        let read = |identifier| match self.unescaped(identifier).map(String::from_utf8) {
+            Ok(Ok(read)) if !read.is_empty() => Ok(read),
+            _ => Err(DnsError::refused(text, "an ALPN identifier in it is empty or no text")),
+        };
+        text.split(bare(|character| character == ',')).map(read).collect()
+    }
+
+    fn unescaped(self, text: &str) -> Result<Vec<u8>, ProtoError> {
+        let numbered = |digits: [u8; 3]| u8::from_str_radix(str::from_utf8(&digits).ok()?, self.radix).ok();
+        let octets = text.bytes().batching(|bytes| match bytes.next()? {
+            b'\\' => Some(match bytes.next() {
+                Some(first @ b'0'..=b'9') => iter::once(first).chain(bytes.take(2)).collect_array().and_then(numbered),
+                escaped => escaped,
+            }),
+            plain => Some(Some(plain)),
+        });
+        octets.collect::<Option<_>>().ok_or_else(|| format!("{text:?} holds an incomplete or unknown escape").into())
     }
 
     // --- [WRITING]
 
-    pub(crate) fn name(self, name: &Name) -> String {
-        let character = |&byte: &u8| if is_reserved(byte) || !byte.is_ascii() { self.escaped(byte) } else { char::from(byte).to_string() };
-        let labels = name.iter().map(|label| label.iter().map(character).collect::<String>()).join(".");
-        if name.is_fqdn() { format!("{labels}.") } else { labels }
+    pub(crate) fn write(self, value: &RData) -> String {
+        match value {
+            RData::TXT(text) => text.txt_data.iter().map(|part| self.quoted(part)).join(" "),
+            RData::CAA(issuer) => format!("{} {} {}", issuer.flags(), issuer.tag, self.quoted(&issuer.value)),
+            RData::CNAME(CNAME(target)) | RData::NS(NS(target)) | RData::PTR(PTR(target)) => self.name(target),
+            RData::MX(mail) => format!("{} {}", mail.preference, self.name(&mail.exchange)),
+            RData::SRV(service) => format!("{} {} {} {}", service.priority, service.weight, service.port, self.name(&service.target)),
+            RData::SVCB(binding) | RData::HTTPS(HTTPS(binding)) => {
+                let parameters = binding.svc_params.iter().map(|(key, parameter)| self.written(*key, parameter));
+                [binding.svc_priority.to_string(), self.name(&binding.target_name)].into_iter().chain(parameters).join(" ")
+            }
+            _ => value.to_string(),
+        }
     }
 
-    fn quoted(self, bytes: &[u8]) -> String {
+    pub(crate) fn name(self, name: &Name) -> String {
+        let character = |&byte: &u8| if is_reserved(byte) || !byte.is_ascii() { self.escaped(byte) } else { char::from(byte).to_string() };
+        format!("{}.", name.iter().map(|label| label.iter().map(character).collect::<String>()).join("."))
+    }
+
+    pub(crate) fn quoted(self, bytes: &[u8]) -> String {
         let character = |&byte: &u8| match byte {
             b'"' | b'\\' => format!("\\{}", char::from(byte)),
             b' '..=b'~' => char::from(byte).to_string(),
@@ -100,170 +155,55 @@ impl TextForm {
         format!("\"{}\"", bytes.iter().map(character).collect::<String>())
     }
 
-    fn escaped(self, byte: u8) -> String {
-        let (number, radix) = (u32::from(byte), self.radix);
-        format!("\\{}{}{}", number / radix / radix, number / radix % radix, number % radix)
+    fn written(self, key: SvcParamKey, value: &SvcParamValue) -> String {
+        let octets = match value {
+            SvcParamValue::Unknown(Unknown(octets)) => octets.clone(),
+            SvcParamValue::Mandatory(Mandatory(keys)) => keys.iter().copied().map(key_name).join(",").into_bytes(),
+            SvcParamValue::Alpn(Alpn(identifiers)) => identifiers.iter().map(|identifier| identifier.replace('\\', r"\\").replace(',', r"\,")).join(",").into_bytes(),
+            other => other.to_string().trim_matches([',', '"']).as_bytes().to_vec(),
+        };
+        match octets.as_slice() {
+            [] => key_name(key),
+            plain if plain.iter().all(u8::is_ascii_alphanumeric) => format!("{}={}", key_name(key), plain.escape_ascii()),
+            quoted => format!("{}={}", key_name(key), self.quoted(quoted)),
+        }
     }
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Octet {
-    Plain(u8),
-    Escaped(u8),
+    fn escaped(self, byte: u8) -> String { if self.radix == 8 { format!("\\{byte:03o}") } else { format!("\\{byte:03}") } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [DECODING]
-
-pub(crate) fn parse_value(key: &RecordKey, value: &str, form: TextForm) -> Result<RData, DnsError> {
-    match key.kind {
-        RecordType::TXT if form.is_bare && !value.starts_with('"') => split_text(value).map(RData::TXT),
-        _ => parse_fields(key, &fields(&form.octets(value.as_bytes())?), form),
-    }
-}
-
-fn parse_fields(key: &RecordKey, fields: &[&[Octet]], form: TextForm) -> Result<RData, DnsError> {
-    let name = |field: &[Octet]| form.read_name(field).map_err(DnsError::protocol("read the target of a DNS record"));
-    match (key.kind, fields) {
-        (RecordType::A, [address]) => typed::<Ipv4Addr>(address).map(RData::from),
-        (RecordType::AAAA, [address]) => typed::<Ipv6Addr>(address).map(RData::from),
-        (RecordType::CNAME, [target]) => Ok(RData::CNAME(CNAME(name(target)?))),
-        (RecordType::NS, [target]) => Ok(RData::NS(NS(name(target)?))),
-        (RecordType::PTR, [target]) => Ok(RData::PTR(PTR(name(target)?))),
-        (RecordType::MX, [preference, exchange]) => Ok(RData::MX(MX::new(typed(preference)?, name(exchange)?))),
-        (RecordType::SRV, [priority, weight, port, target]) => Ok(RData::SRV(SRV::new(typed(priority)?, typed(weight)?, typed(port)?, name(target)?))),
-        (RecordType::CAA, [flags, tag, value]) => caa(typed(flags)?, &typed::<String>(tag)?, &string(value)?),
-        (RecordType::SVCB, [priority, target, parameters @ ..]) => form.read_binding(priority, target, parameters).map(RData::SVCB),
-        (RecordType::HTTPS, [priority, target, parameters @ ..]) => form.read_binding(priority, target, parameters).map(|binding| RData::HTTPS(HTTPS(binding))),
-        (RecordType::TXT, [_, ..]) => {
-            let strings = fields.iter().map(|field| string(field)).collect::<Result<Vec<_>, _>>()?;
-            TXT::try_new(strings.into_iter()).map(RData::TXT).map_err(DnsError::protocol("decode a TXT record"))
-        }
-        (kind, _) if is_supported(kind) => Err(DnsError::refused(key, "its value has other fields than its type")),
-        _ => Err(DnsError::unsupported(key)),
-    }
-}
-
-fn parameter(field: &[Octet]) -> Result<(SvcParamKey, SvcParamValue), DnsError> {
-    let mut parts = field.splitn(2, |octet| *octet == Octet::Plain(b'='));
-    let (name, value) = (string(parts.next().unwrap_or_default())?, string(parts.next().unwrap_or_default())?);
-    let items = value.split(|byte| *byte == b',');
-    let key = service_key(&name)?;
-    let parameter = match key {
-        SvcParamKey::Mandatory => SvcParamValue::Mandatory(Mandatory(items.map(service_key).collect::<Result<_, _>>()?)),
-        SvcParamKey::Alpn => SvcParamValue::Alpn(Alpn(protocols(&value)?)),
-        SvcParamKey::Port => SvcParamValue::Port(parsed(&value)?),
-        SvcParamKey::Ipv4Hint => SvcParamValue::Ipv4Hint(IpHint(items.map(parsed).collect::<Result<_, _>>()?)),
-        SvcParamKey::EchConfigList => SvcParamValue::EchConfigList(EchConfigList(STANDARD.decode(&value).map_err(DnsError::protocol("decode the ECH configurations"))?)),
-        SvcParamKey::Ipv6Hint => SvcParamValue::Ipv6Hint(IpHint(items.map(parsed).collect::<Result<_, _>>()?)),
-        SvcParamKey::NoDefaultAlpn | SvcParamKey::Key(_) | SvcParamKey::Key65535 | SvcParamKey::Unknown(_) => SvcParamValue::Unknown(Unknown(value)),
-    };
-    Ok((key, parameter))
-}
-
-fn protocols(listed: &[u8]) -> Result<Vec<String>, DnsError> {
-    let octets = TextForm::ZONE.octets(listed)?;
-    let protocols = octets.split(|octet| *octet == Octet::Plain(b',')).map(|protocol| String::from_utf8(bytes(protocol)));
-    protocols.collect::<Result<_, _>>().map_err(DnsError::protocol("read an ALPN identifier as text"))
-}
-
-fn service_key(name: &[u8]) -> Result<SvcParamKey, DnsError> {
-    let later = LATER_KEYS.iter().find(|(_, later)| later.as_bytes() == name).map(|(number, _)| SvcParamKey::Key(*number));
-    later.map_or_else(|| parsed(name), Ok)
-}
-
-pub(crate) fn caa(flags: u8, tag: &str, value: &[u8]) -> Result<RData, DnsError> {
-    let size = u8::try_from(tag.len()).map_err(DnsError::protocol("encode the CAA tag"))?;
-    from_wire(RecordType::CAA, &[[flags, size].as_slice(), tag.as_bytes(), value].concat())
-}
 
 pub(super) fn from_wire(kind: RecordType, data: &[u8]) -> Result<RData, DnsError> {
     let length = u16::try_from(data.len()).map_err(DnsError::protocol("represent the length of the DNS record"))?;
     RData::read(&mut BinDecoder::new(data), kind, Restrict::new(length)).map_err(DnsError::protocol("decode the DNS record"))
 }
 
-fn split_text(text: &str) -> Result<TXT, DnsError> {
-    let strings = text.as_bytes().chunks(usize::from(u8::MAX)).pad_using(1, |_| &[]);
-    TXT::try_new(strings).map_err(DnsError::protocol("decode a TXT record"))
-}
-
-// --- [FIELDS]
-
-fn fields(octets: &[Octet]) -> Vec<&[Octet]> {
-    let mut is_quoted = false;
-    let is_separator = |octet: &Octet| {
-        is_quoted ^= *octet == Octet::Plain(b'"');
-        !is_quoted && matches!(octet, Octet::Plain(byte) if byte.is_ascii_whitespace())
-    };
-    octets.split(is_separator).filter(|field| !field.is_empty()).collect()
-}
-
-fn string(field: &[Octet]) -> Result<Vec<u8>, DnsError> {
-    let text = match field {
-        [Octet::Plain(b'"'), text @ .., Octet::Plain(b'"')] => text,
-        _ => field,
-    };
-    let is_whole = !text.contains(&Octet::Plain(b'"'));
-    is_whole.then(|| bytes(text)).ok_or_else(|| DnsError::protocol("decode a character string")("it holds a quotation mark without an escape"))
-}
-
-fn typed<T: FromStr<Err: Into<Box<dyn Error + Send + Sync>>>>(field: &[Octet]) -> Result<T, DnsError> { parsed(&string(field)?) }
-
-fn parsed<T: FromStr<Err: Into<Box<dyn Error + Send + Sync>>>>(text: &[u8]) -> Result<T, DnsError> {
-    let text = str::from_utf8(text).map_err(DnsError::protocol("read a field of the DNS record as text"))?;
-    text.parse().map_err(DnsError::protocol("decode a field of the DNS record"))
-}
-
-fn bytes(octets: &[Octet]) -> Vec<u8> {
-    let byte = |octet: &Octet| match octet {
-        Octet::Plain(byte) | Octet::Escaped(byte) => *byte,
-    };
-    octets.iter().map(byte).collect()
-}
+fn parsed<T: FromStr<Err: Into<Box<dyn Error + Send + Sync>>>>(field: &str) -> Result<T, DnsError> { field.parse().map_err(DnsError::protocol(format_args!("read {field:?} in a DNS record"))) }
 
 const fn is_reserved(byte: u8) -> bool { matches!(byte, 0..=b' ' | b'"' | b'$' | b'(' | b')' | b'.' | b';' | b'@' | b'\\' | 0x7F) }
 
-// --- [ENCODING]
-
-pub(crate) fn presentation(value: &RData, form: TextForm) -> String {
-    match value {
-        RData::TXT(text) if form.is_bare && let Some(plain) = joined_text(text) => plain,
-        RData::TXT(text) => text.txt_data.iter().map(|part| form.quoted(part)).join(" "),
-        RData::CAA(value) => format!("{} {} {}", value.flags(), value.tag, form.quoted(&value.value)),
-        RData::CNAME(CNAME(target)) | RData::NS(NS(target)) | RData::PTR(PTR(target)) => form.name(target),
-        RData::MX(mail) => format!("{} {}", mail.preference, form.name(&mail.exchange)),
-        RData::SRV(service) => format!("{} {} {} {}", service.priority, service.weight, service.port, form.name(&service.target)),
-        RData::SVCB(binding) | RData::HTTPS(HTTPS(binding)) => [binding.svc_priority.to_string(), form.name(&binding.target_name)].into_iter().chain(parameters(binding, form)).join(" "),
-        _ => value.to_string(),
-    }
-}
-
-pub(crate) fn parameters(binding: &SVCB, form: TextForm) -> impl Iterator<Item = String> {
-    binding.svc_params.iter().map(move |(key, value)| {
-        let octets = match value {
-            SvcParamValue::Unknown(Unknown(octets)) => octets.clone(),
-            SvcParamValue::Mandatory(Mandatory(keys)) => keys.iter().copied().map(key_name).join(",").into_bytes(),
-            SvcParamValue::Alpn(Alpn(protocols)) => protocols.iter().map(|protocol| protocol.replace('\\', r"\\").replace(',', r"\,")).join(",").into_bytes(),
-            value => value.to_string().trim_matches([',', '"']).as_bytes().to_vec(),
-        };
-        match octets.as_slice() {
-            [] => key_name(*key),
-            octets if octets.iter().all(u8::is_ascii_alphanumeric) => format!("{}={}", key_name(*key), octets.escape_ascii()),
-            octets => format!("{}={}", key_name(*key), form.quoted(octets)),
-        }
-    })
-}
+fn service_key(name: &str) -> Result<SvcParamKey, DnsError> { LATER_KEYS.iter().find(|(_, later)| *later == name).map_or_else(|| parsed(name), |(key, _)| Ok(*key)) }
 
 fn key_name(key: SvcParamKey) -> String {
-    match LATER_KEYS.iter().find(|(number, _)| *number == u16::from(key)) {
-        Some((_, name)) => (*name).to_owned(),
-        None if let SvcParamKey::Unknown(number) = key => format!("key{number}"),
-        None => key.to_string(),
-    }
+    let later = LATER_KEYS.iter().find(|(held, _)| *held == key).map(|(_, name)| (*name).to_owned());
+    later.unwrap_or_else(|| if let SvcParamKey::Unknown(number) = key { format!("key{number}") } else { key.to_string() })
 }
 
-fn joined_text(text: &TXT) -> Option<String> {
-    let is_read_back = |joined: &String| !joined.starts_with('"') && split_text(joined).is_ok_and(|read| read == *text);
-    String::from_utf8(text.txt_data.concat()).ok().filter(is_read_back)
+fn fields(value: &str) -> Vec<&str> {
+    let (mut is_quoted, mut quotes, mut parts) = (false, bare(|character| character == '"'), bare(|character| character.is_ascii_whitespace()));
+    let separates = |character| {
+        is_quoted ^= quotes(character);
+        parts(character) && !is_quoted
+    };
+    value.split(separates).filter(|field| !field.is_empty()).collect()
+}
+
+fn bare(is_sought: impl Fn(char) -> bool) -> impl FnMut(char) -> bool {
+    let mut is_escaped = false;
+    move |character| {
+        let stands_alone = !is_escaped;
+        is_escaped = stands_alone && character == '\\';
+        stands_alone && is_sought(character)
+    }
 }
