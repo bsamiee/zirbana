@@ -29,7 +29,7 @@ use zirbana_ssh::forwarding::Forward;
 
 use super::Deploying;
 use super::graph::{Assignment, Planning};
-use crate::application::image::is_built_for;
+use crate::application::image::built_app;
 use crate::application::{application, launching};
 use crate::changes::{self, within};
 use crate::containers::{ContainerHost, Routed};
@@ -379,9 +379,10 @@ impl<'run> Deploying<'run> {
         let digests = |held: &[Running]| held.iter().filter_map(|running| running.images.get(name)).cloned().collect::<Vec<Digest>>();
         let (known, needed) = (digests(&earlier), digests(&kept));
         let is_one_of = |held: &Image, among: &[Digest]| among.iter().any(|digest| held.has_digest(digest));
-        let is_candidate = |held: &Image| self.is_whole() && is_built_for(self.operator.document.backend.as_ref(), held) || is_one_of(held, &known);
-        let is_needed = |held: &Image| !is_candidate(held) || is_one_of(held, &needed) || held.tagged.is_some_and(|tagged| tagged >= self.host.started);
-        let pruned = docker.prune_images(is_needed, self.bound).await?;
+        let current = self.apps.values().filter_map(|app| app.images().remove(name)).collect::<Vec<Digest>>();
+        let is_candidate = |held: &Image, image: &str| self.is_whole() && built_app(project, image).is_some() || is_one_of(held, &known);
+        let is_needed = |held: &Image, image: &str| !is_candidate(held, image) || is_one_of(held, &needed) || is_one_of(held, &current);
+        let pruned = docker.prune_images(None, is_needed, self.bound).await?;
         tracing::info!(machine = %name, images = pruned.len(), "removed what no release needs");
         Ok(())
     }

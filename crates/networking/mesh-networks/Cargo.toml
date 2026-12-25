@@ -20,7 +20,7 @@ path = "../../../tests/crates/networking/mesh-networks/suppliers.rs"
 required-features = ["netbird", "tailscale"]
 
 [features]
-netbird = ["dep:serde_with"]
+netbird = []
 tailscale = ["dep:serde_with"]
 
 [dependencies]

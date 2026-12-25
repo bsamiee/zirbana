@@ -1,9 +1,13 @@
+use core::str::FromStr;
+
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_with::DeserializeFromStr;
+use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, LOCAL};
 
-use super::{ArchiveId, Reply, declared};
+use super::{Reply, declared};
 use crate::DeploymentError;
 use crate::continuity::{self, Database};
 use crate::host::{Host, Run};
@@ -45,6 +49,29 @@ pub struct BackupTest {
     pub live: Option<Address>,
     #[arg(long, help = "Use the Docker engine of this machine, such as machine:web-1, instead of the local engine")]
     pub machine: Option<Id<{ Kind::Machine }>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, DeserializeFromStr, JsonSchema)]
+#[schemars(with = "String", description = "An archive UUID, or latest for the newest retained archive of the database")]
+pub enum ArchiveId {
+    Exact(Uuid),
+    #[default]
+    Latest,
+}
+
+impl ArchiveId {
+    pub(crate) const LATEST: &'static str = "latest";
+}
+
+impl FromStr for ArchiveId {
+    type Err = uuid::Error;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            Self::LATEST => Ok(Self::Latest),
+            _ => text.parse().map(Self::Exact),
+        }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

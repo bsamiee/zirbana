@@ -1,0 +1,74 @@
+use core::fmt;
+use std::borrow::Cow;
+use std::path::PathBuf;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use zirbana::project::Document;
+
+use super::{Reply, declared, defined};
+use crate::DeploymentError;
+use crate::development::Session;
+use crate::host::{Host, Run};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[expect(clippy::empty_structs_with_brackets, reason = "Tool arguments decode from a JSON object, which a unit struct refuses")]
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+pub struct Up {}
+
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+pub struct Config {
+    #[arg(long, help = "Print the engine's definition schema")]
+    #[serde(skip)]
+    pub schema: bool,
+}
+
+#[expect(clippy::empty_structs_with_brackets, reason = "Tool arguments decode from a JSON object, which a unit struct refuses")]
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+pub struct Generate {}
+
+#[derive(Debug, Serialize, derive_more::Display)]
+#[serde(transparent)]
+#[display("{text}")]
+struct Evaluated<'text> {
+    #[serde(skip)]
+    text: Cow<'text, str>,
+    value: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct GeneratedFiles {
+    files: Vec<PathBuf>,
+}
+
+impl fmt::Display for GeneratedFiles {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.files.iter().try_for_each(|path| writeln!(out, "{}", path.display())) }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) async fn up(_: Up, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    declared(lifetime, host, None, async |run, document| {
+        let session = Box::pin(Session::start(run, document, host)).await?;
+        match reply.send(&session) {
+            Ok(()) => session.hold(run).await,
+            unsent => session.finish(unsent).await,
+        }
+    })
+    .await
+}
+
+pub(super) async fn config(Config { schema }: Config, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    if schema {
+        let value = Document::schema().to_value();
+        return reply.send(&Evaluated { text: format!("{value}\n").into(), value });
+    }
+    defined(lifetime, host, async |_, definition| reply.send(&Evaluated { text: String::from_utf8_lossy(definition.bytes()), value: definition.value()? })).await
+}
+
+pub(super) async fn generate(_: Generate, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    declared(lifetime, host, None, async |run, document| reply.send(&GeneratedFiles { files: run.bounded(async || crate::configuration::write(&document.backend, &document.apps, host).await).await? }))
+        .await
+}

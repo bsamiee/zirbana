@@ -19,7 +19,7 @@ use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::{Instance, ServicePlacement, Share};
 use zirbana_terminal::TerminalError;
 use zirbana_terminal::console::{Console, OutputStreams};
-use zirbana_terminal::process::{ExitStatus, Output};
+use zirbana_terminal::process::ExitStatus;
 
 use crate::accounts::requirements::Scope;
 use crate::application::container::process_name;
@@ -30,7 +30,7 @@ use crate::ownership::{WorkloadLabel, labelled};
 use crate::plan::{Target, local_resources, placement};
 use crate::record::Record;
 use crate::requests::access::{Connect, Logs};
-use crate::requests::{Command, Effect, Moment, Streams, defined};
+use crate::requests::{Command, Moment, Streams, defined};
 use crate::{Cancel, DeploymentError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -206,19 +206,17 @@ impl Connect {
 
 #[async_trait(?Send)]
 impl Command for Connect {
-    const NAME: &'static str = "connect";
-    const ABOUT: &'static str = "Open a machine shell, a service client, or a command inside a deployed container";
-
     async fn attach(self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
-        defined(lifetime, host, async |run, definition| self.open((run, lifetime), definition.document(), host, Console::stdio).await).await
+        let open = lifetime.unlimited();
+        defined(lifetime, host, async |run, definition| self.open((run, &open), definition.document(), host, Console::stdio).await).await
     }
 
-    async fn capture(self, lifetime: &Run, host: &Host, Streams { stdout, stderr }: Streams<'_>) -> Result<Output<Cancel>, DeploymentError> {
+    async fn capture(self, lifetime: &Run, host: &Host, Streams { stdout, stderr }: Streams<'_>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
         let input = self.stdin.as_deref().unwrap_or_default().as_bytes();
         let console = || Ok(Console::new(input, stdout, stderr, None));
         match defined(lifetime, host, async |run, definition| self.open((run, run), definition.document(), host, console).await).await {
-            Ok(status) => Ok(Output::new(Some(status), None)),
-            Err(DeploymentError::Ended { cancel, .. }) => Ok(Output::new(None, Some(cancel))),
+            Ok(status) => Ok(Ok(status)),
+            Err(DeploymentError::Ended { cancel, .. }) => Ok(Err(cancel)),
             Err(error) => Err(error),
         }
     }
@@ -226,17 +224,13 @@ impl Command for Connect {
 
 #[async_trait(?Send)]
 impl Command for Logs {
-    const NAME: &'static str = "logs";
-    const ABOUT: &'static str = "Read the standard output and errors of every container of an app, process or service";
-    const EFFECT: Effect = Effect::Read;
-
     async fn attach(self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
         self.read(lifetime, host, Streams { stdout: &mut tokio::io::stdout(), stderr: &mut tokio::io::stderr() }).await.map(|()| ExitStatus::Exited(0))
     }
 
-    async fn capture(self, lifetime: &Run, host: &Host, streams: Streams<'_>) -> Result<Output<Cancel>, DeploymentError> {
+    async fn capture(self, lifetime: &Run, host: &Host, streams: Streams<'_>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
         const LINES: usize = 100;
-        Self { tail: self.tail.or(Some(LINES)), ..self }.read(lifetime, host, streams).await.map(|()| Output::new(Some(ExitStatus::Exited(0)), None))
+        Self { tail: self.tail.or(Some(LINES)), ..self }.read(lifetime, host, streams).await.map(|()| Ok(ExitStatus::Exited(0)))
     }
 }
 
