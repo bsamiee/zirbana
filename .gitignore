@@ -1,24 +1,27 @@
-.cache/
-.claude/settings.local.json
-.claude/worktrees/
-.pytest_cache/
-.ruff_cache/
-.venv
-*.tsbuildinfo
-__pycache__/
-dist/
-node_modules/
-/.archive/
-/.artifacts/
-/.direnv/
-/.env
-/.local/
-/.tmp/
+# --- [NIX] ------------------------------------------------------------------------------
+
 /boatparty.toml
 /result
 /result-*
-/sdks/dotnet/**/bin/
-/sdks/dotnet/**/obj/
+
+# --- [CACHE] ----------------------------------------------------------------------------
+
+.cache/
+
+# --- [CARGO] ----------------------------------------------------------------------------
+
 /target/
-/tests/**/dotnet/**/bin/
-/tests/**/dotnet/**/obj/
+
+# --- [DOTNET] ---------------------------------------------------------------------------
+
+**/dotnet/**/bin/
+**/dotnet/**/obj/
+
+# --- [NODE] -----------------------------------------------------------------------------
+
+node_modules/
+
+# --- [PYTHON] ---------------------------------------------------------------------------
+
+.venv/
+__pycache__/

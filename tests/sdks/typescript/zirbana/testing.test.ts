@@ -1,139 +1,121 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { inspect } from 'node:util';
 import { postgres } from 'zirbana';
 import { Engine } from 'zirbana/engine';
-import { FixtureError, fixture, type RelationalDatabase } from 'zirbana/testing';
+import { fixture } from 'zirbana/testing';
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const peer = `#!/usr/bin/env node
-import { appendFileSync } from 'node:fs';
-import { createInterface } from 'node:readline';
-
-const send = (id, result, error) => console.log(JSON.stringify({ jsonrpc: '2.0', id, result, error }));
-const record = (...event) => appendFileSync('requests', JSON.stringify(event) + '\\n');
-const values = (database, port, tls) => ({
-    HOST: 'localhost', PORT: port, USER: 'owner', PASSWORD: 'value', DATABASE: database,
-    URL: 'direct/' + database, POOL_URL: 'pool/' + database, READ_URL: 'read/' + database, TLS: tls,
+const limit = { timeout: 30_000 };
+const refusal = { code: -32_603, message: 'lease busy', data: 'server' };
+const reply = (id: number, answer: object) => `echo '${JSON.stringify({ jsonrpc: '2.0', id, ...answer })}'`;
+const released = { result: null };
+const held = reply(0, { result: 'workbench' });
+const lease = (handle: number, database: string, port = '5432') => ({
+    result: { handle, values: { HOST: '127.0.0.1', PORT: port, USER: 'owner', PASSWORD: 'hush', DATABASE: database, URL: 'hush', POOL_URL: 'hush', READ_URL: 'hush', TLS: 'false' } },
 });
-const allocations = {
-    first: { handle: 19, values: values('market', '15321', 'true') },
-    sibling: { handle: 43, values: values('ledger', '25322', 'false') },
-    generated: { handle: 41, values: values('projects', '25321', 'false') },
-    refused: { handle: 37, values: values('broken', '0', 'false') },
-    malformed: { handle: 47, values: { PORT: 5432 } },
-    separate: { handle: 19, values: values('warehouse', '35323', 'false') },
-};
-let delayed, busy = true;
-setTimeout(() => process.exit(70), 8_000).unref();
-record('attached', ...process.argv.slice(2));
-send(0, 'held');
-for await (const line of createInterface({ input: process.stdin })) {
-    const { id, method, params } = JSON.parse(line);
-    if (method === 'release') {
-        record(method, params.handle);
-        if (busy && params.handle === 19 && delayed !== undefined) {
-            busy = false;
-            send(id, undefined, { code: -32603, message: 'lease busy', data: { handle: 19 } });
-        } else send(id, null);
-        continue;
-    }
-    const { structure } = params.request.postgres;
-    record(method, structure, params.instance);
-    if (structure === 'ending') process.exit(75);
-    if (structure === 'first') delayed = id;
-    else send(id, allocations[structure]);
-    if (structure === 'sibling') send(delayed, allocations.first);
-}
-`;
 
-const requests = async (project: string): Promise<unknown[]> =>
-    (await readFile(join(project, 'requests'), 'utf8')).trimEnd().split('\n').map((line): unknown => JSON.parse(line));
+const script = (turns: readonly string[]) => [
+    '#!/bin/sh',
+    turns.join(`\nread -r line && printf '%s\\n' "$line" >>requests\n`),
+    'cat >>requests',
+    `echo '{"params":"closed"}' >>requests`,
+].join('\n');
 
-const read = (values: Readonly<Record<string, string>>) => Object.freeze(Object.defineProperty(
-    { name: values['DATABASE'], password: values['PASSWORD'] }, 'toJSON', { value: () => ({ name: values['DATABASE'] }) },
-));
-
-const connection = (database: RelationalDatabase) => [
-    database.database, database.host, database.port, database.user, database.tls, database.url, database.poolUrl, database.readUrl,
-];
-
-const projects = async (context: TestContext, ...names: readonly string[]) => {
+const scripted = async (context: TestContext, ...turns: readonly string[]) => {
     const { path, remove } = await mkdtempDisposable(join(tmpdir(), 'fixtures-'));
-    context.after(remove);
-    const executable = join(path, 'peer.mjs');
-    await writeFile(executable, peer, { mode: 0o700 });
-    return Promise.all(names.map(async (name) => {
-        const directory = join(path, name);
-        await mkdir(directory);
-        return { directory, engine: new Engine({ directory, executable }) };
-    }));
+    const executable = join(path, 'engine');
+    await writeFile(executable, script(turns), { mode: 0o700 });
+    const engine = new Engine({ directory: path, executable });
+    const start = context.mock.method(engine, 'start');
+    const ended = async () => {
+        const child = start.mock.calls.at(-1)?.result;
+        assert.ok(child);
+        child.ref();
+        child.stdin?.destroy();
+        if (child.exitCode === null) await once(child, 'exit');
+    };
+    context.after(async () => {
+        if (start.mock.callCount() > 0) await ended();
+        await remove();
+    });
+    const requests = async () => {
+        await ended();
+        return (await readFile(join(path, 'requests'), 'utf8')).trimEnd().split('\n').map((line) => (JSON.parse(line) as { readonly params: unknown }).params);
+    };
+    return { engine, executable, requests, start };
 };
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-await test('a frozen generated reader keeps its fields and refused values release their database', { timeout: 10_000 }, async (context) => {
-    const [{ directory, engine }] = await projects(context, 'primary');
-    await using db = await fixture({ request: postgres({ structure: 'generated' }), read }, { engine });
-    assert.deepEqual([db.name, db.password, JSON.stringify(db), Object.isFrozen(db)], ['projects', 'value', '{"name":"projects"}', true]);
-    const refused = new RangeError('invalid port');
-    await assert.rejects(fixture({ request: postgres({ structure: 'refused' }), read: () => { throw refused; } }, { engine }), refused);
-    await assert.rejects(fixture(postgres({ structure: 'refused' }), { engine }), /PORT holds "0", not a port/u);
-    await assert.rejects(fixture(postgres({ structure: 'malformed' }), { engine }), /invalid fixture values/u);
-    await db[Symbol.asyncDispose]();
-    assert.deepEqual(await requests(directory), [
-        ['attached', 'internal', 'hold'],
-        ['fixture', 'generated', null],
-        ['fixture', 'refused', null],
-        ['release', 37],
-        ['fixture', 'refused', null],
-        ['release', 37],
-        ['fixture', 'malformed', null],
-        ['release', 47],
-        ['release', 41],
-    ]);
+await test('siblings share one engine, and crossed replies reach their own requests', limit, async (context) => {
+    const crossed = `${reply(2, lease(41, 'second'))}; ${reply(1, lease(19, 'first'))}`;
+    const { engine, requests } = await scripted(context, held, '', crossed, reply(3, released), reply(4, released));
+    const [first, second] = await Promise.all([fixture(postgres(), { engine }), fixture(postgres(), { engine, instance: 'own' })]);
+    assert.deepEqual([first.database, second.database], ['first', 'second']);
+    await first[Symbol.asyncDispose]();
+    await second[Symbol.asyncDispose]();
+    assert.deepEqual(await requests(), [{ request: { postgres: {} } }, { request: { postgres: {} }, instance: 'own' }, { handle: 19 }, { handle: 41 }, 'closed']);
 });
 
-await test('fixtures of one engine share its process, and each release reaches its own database', { timeout: 10_000 }, async (context) => {
-    const [primary, secondary] = await projects(context, 'primary', 'secondary');
-    const { engine } = primary;
-    const [first, sibling, separate] = await Promise.all([
-        fixture(postgres({ structure: 'first' }), { engine, instance: 'shared' }),
-        fixture(postgres({ structure: 'sibling' }), { engine }),
-        fixture(postgres({ structure: 'separate' }), { engine: secondary.engine, instance: 'own' }),
-    ]);
-    assert.deepEqual([first, sibling, separate].map((database) => connection(database)), [
-        ['market', 'localhost', 15_321, 'owner', true, 'direct/market', 'pool/market', 'read/market'],
-        ['ledger', 'localhost', 25_322, 'owner', false, 'direct/ledger', 'pool/ledger', 'read/ledger'],
-        ['warehouse', 'localhost', 35_323, 'owner', false, 'direct/warehouse', 'pool/warehouse', 'read/warehouse'],
-    ]);
-    assert.doesNotMatch(`${JSON.stringify(first)}${inspect(first)}`, /value|direct|pool\/|read\//u);
-    await assert.rejects(Promise.resolve(first[Symbol.asyncDispose]()), (error: unknown) => {
-        assert.ok(error instanceof FixtureError);
-        assert.deepEqual([error.message, error.code, error.data], ['lease busy', -32_603, { handle: 19 }]);
-        return true;
+await test('fixtures one after another ask one engine', limit, async (context) => {
+    const { engine, start } = await scripted(context, held, reply(1, lease(19, 'first')), reply(2, released), reply(3, lease(41, 'second')), reply(4, released));
+    const names = await Array.fromAsync([1, 2], async () => {
+        await using database = await fixture(postgres(), { engine });
+        return database.database;
     });
-    await Promise.all([first[Symbol.asyncDispose](), first[Symbol.asyncDispose]()]);
-    await Promise.all([sibling[Symbol.asyncDispose](), separate[Symbol.asyncDispose]()]);
-    assert.deepEqual(await requests(primary.directory), [
-        ['attached', 'internal', 'hold'],
-        ['fixture', 'first', 'shared'],
-        ['fixture', 'sibling', null],
-        ['release', 19],
-        ['release', 19],
-        ['release', 43],
-    ]);
-    assert.deepEqual(await requests(secondary.directory), [['attached', 'internal', 'hold'], ['fixture', 'separate', 'own'], ['release', 19]]);
+    assert.deepEqual([names, start.mock.callCount()], [['first', 'second'], 1]);
 });
 
-await test('a fixture asked of an ended engine names its exit, and the next one starts another', { timeout: 10_000 }, async (context) => {
-    const [{ directory, engine }] = await projects(context, 'primary');
-    await assert.rejects(fixture(postgres({ structure: 'ending' }), { engine }), /status 75/u);
-    await using db = await fixture(postgres({ structure: 'generated' }), { engine });
-    assert.equal(db.database, 'projects');
-    await assert.rejects(fixture(postgres(), { engine: new Engine({ executable: join(directory, 'absent') }) }), { code: 'ENOENT' });
+await test('a program ends with a fixture it never released, and its engine with it', limit, async (context) => {
+    const { engine, executable } = await scripted(context, held, reply(1, lease(19, 'studio')));
+    const program = `
+        import { postgres } from 'zirbana';
+        import { Engine } from 'zirbana/engine';
+        import { fixture } from 'zirbana/testing';
+        const [directory, executable] = process.argv.slice(1);
+        await fixture(postgres(), { engine: new Engine({ directory, executable }) });
+    `;
+    const { status } = spawnSync(process.execPath, ['--input-type=module', '--eval', program, String(engine.directory), executable], { cwd: import.meta.dirname, stdio: 'inherit', timeout: 20_000 });
+    assert.equal(status, 0);
+});
+
+await test('a refused release can be repeated, and releases once however often it is asked', limit, async (context) => {
+    const { engine, requests } = await scripted(context, held, reply(1, lease(19, 'studio')), reply(2, { error: refusal }), reply(3, released));
+    const database = await fixture(postgres(), { engine });
+    await assert.rejects(async () => { await database[Symbol.asyncDispose](); }, { name: 'FixtureError', ...refusal });
+    await Promise.all([database[Symbol.asyncDispose](), database[Symbol.asyncDispose]()]);
+    assert.deepEqual((await requests()).slice(1), [{ handle: 19 }, { handle: 19 }, 'closed']);
+});
+
+await test('a leased database prints without its password', limit, async (context) => {
+    const { engine } = await scripted(context, held, reply(1, lease(19, 'studio')), reply(2, released));
+    await using database = await fixture(postgres(), { engine });
+    assert.equal(database.password, 'hush');
+    assert.doesNotMatch(`${JSON.stringify(database)}${inspect(database)}`, /hush/u);
+});
+
+await Promise.all([
+    { failed: 'refused', turns: [reply(1, { error: refusal })], cause: /lease busy/u, asked: [] },
+    { failed: 'unreadable', turns: [reply(1, lease(19, 'studio', '0')), reply(2, released)], cause: /PORT holds "0"/u, asked: [{ handle: 19 }] },
+    { failed: 'unreadable and unreleased', turns: [reply(1, lease(19, 'studio', '0')), reply(2, { error: refusal })], cause: /PORT holds "0".*lease busy/su, asked: [{ handle: 19 }] },
+].map(({ failed, turns, cause, asked }) => test(`a fixture that is ${failed} reports its cause and keeps no database`, limit, async (context) => {
+    const { engine, requests } = await scripted(context, held, ...turns);
+    await assert.rejects(fixture(postgres(), { engine }), (error) => cause.test(inspect(error)));
+    assert.deepEqual((await requests()).slice(1), [...asked, 'closed']);
+})));
+
+await test('an engine that ends fails every waiting fixture by its status, and the next fixture starts another', limit, async (context) => {
+    const { engine, executable } = await scripted(context, held, '', 'exit 75');
+    await Promise.all([1, 2].map(async () => { await assert.rejects(fixture(postgres(), { engine }), /status 75/u); }));
+    await writeFile(executable, script([held, reply(1, lease(19, 'studio')), reply(2, released)]));
+    await using database = await fixture(postgres(), { engine });
+    assert.equal(database.database, 'studio');
+    await assert.rejects(fixture(postgres(), { engine: new Engine({ executable: `${executable}-absent` }) }), { code: 'ENOENT' });
 });

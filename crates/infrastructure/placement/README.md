@@ -15,9 +15,10 @@ use zirbana_placement::PlanError;
 use zirbana_placement::placement::{Placement, placed};
 use zirbana_placement::scheduling::Evidence;
 use zirbana_placement::selection::Change;
+use zirbana_placement::services::NativeNames;
 
 fn deploy(document: &Document, environment: &Environment, app: &Id<{ Kind::App }>, evidence: Evidence) -> Result<Placement, PlanError> {
-    let candidates = placed(document, environment).map_err(PlanError::Refused)?;
+    let candidates = placed(document, environment, &NativeNames::default()).map_err(PlanError::Refused)?;
     let change = Change { chosen: Some(nebts![Address::from(app)]), removed: false };
     let placement = candidates.schedule(document, environment, change, evidence).solve(SolveOptions::default())?;
     println!("{}", placement.selection);
@@ -44,7 +45,7 @@ Everything outside `Change::chosen` stays as it is, so the addresses you name de
 | [INDEX] | [CHOSEN]                         | [CHANGE]                                                             |
 | :-----: | :------------------------------- | :------------------------------------------------------------------- |
 |  [01]   | App                              | Processes, tasks, routes, and resources and instances it alone holds |
-|  [02]   | Process                          | Resize, restart or roll back, with tasks and resources left alone    |
+|  [02]   | Process                          | Resize, restart or roll back that process. An absent app comes whole |
 |  [03]   | Container, daemon, instance      | That workload                                                        |
 |  [04]   | `None`                           | Whole environment                                                    |
 |  [05]   | App with `removed`               | Processes, tasks, routes and caches. Stored data stays               |
@@ -64,11 +65,11 @@ Whatever a change needs and `Evidence` does not list is created with it, under `
 - Absent named queues bring the receiver's database, and leave the receiver out
 - Absent producers bring their whole app, because a process needs its tasks and resources first
 - Stopped producers refuse the change while their app runs, because deploying that app would replace its version
-- Outbox relays and storage proxies are included with any share or instance they serve, because they hold its configuration
+- Storage proxies and each machine's outbox relay come with any share or instance they serve, and a removal keeps them while another one uses them
 - Running PostgreSQL instances are included when an extension needs a library that `Evidence::installed` lacks. The restart affects their other apps
 - Machines are included while `Evidence::allocating` names them, and required once they exist
 
-Removal is refused with `PlacementConflict::Stranded` while anything outside the change uses a removed address, senders to a removed app's queue included. `resources::resolved` computes what one computer runs, and its `dependencies` answer the same questions through `Dependencies::select`.
+Declared servers stay when an app is removed. Removal is refused with `PlacementConflict::Stranded` while anything outside the change uses a removed address, senders to a removed app's queue included. `resources::resolved` computes what one computer runs, and its `dependencies` answer the same questions through `Dependencies::select`.
 
 ## [03]-[ASSIGNMENT]
 
@@ -77,18 +78,25 @@ Workloads outside the change keep the machines `Evidence` finds them on. They ho
 - `Evidence::running` counts copies per machine, and `Evidence::present` lists what has no machine (databases, hosted instances)
 - `Evidence::retained` names the machine that stores an instance's data
 - Resources of an app with a running process count as present
-- `Placement::refused` holds each chosen address that has no place, with its conflicts. `solve` places the others, and fails when none fits
+- `Placement::refused` holds each chosen address without a place and its conflicts, or the limit of `SolveOptions` that ended the search
+- `solve` places the others, and fails when none fits
+- `PlacementConflict::Joint` names workloads that fit alone and not together. The shortages of the assignment that breaks the fewest limits follow it
+- `Placement::choices` states where each workload runs, and what ruled every other machine out or made it worse
+- Running copies are kept first. Copies then spread over failure domains and machines, and the cheapest machines win
+- Prices decide nothing while one is unknown or in another currency
 - `Schedule::eligibility` states for each machine how many copies of a workload fit, or what it lacks
 - `Placement::termination` is set where the solver stopped before it proved the best assignment
+- `Placement::service_memory` states the memory to configure a service with. PostgreSQL servers share what is free, with none reserved yet
 - `Placement::admit` compares a placement with newer evidence and returns its private paths
 - `Placement::dependencies` orders app starts with `waves`
 - `Placement::connections` lists the instances that each machine reaches on another machine
 - `Limits::disk_bytes` is the space left to write, which excludes what neighbors store
-- Solver units are at most a millionth of a machine's capacity. An assignment within one unit per workload of a full machine can be refused
+- Processes, containers and services reserve what their rotated logs can take
+- Ports that `Ingress` opens stay taken on its machine
 
 ## [04]-[SERVICES]
 
-Instances with `serves` select requests from listed apps and stand-alone named queues. One instance without `serves` receives all remaining requests in its category. Other requests get their own instance. Apps that share a bucket use one instance for it.
+Instances with `serves` select requests from listed apps and stand-alone named queues. One instance without `serves` receives all remaining requests in its category. Other requests get their own instance. A `place` row that names an instance comes before one that names its category. Apps that share a bucket use one instance for it.
 
 - Self-hosted instances use the pinned major version of their engine from `images.toml`
 - Hosted placement passes an explicit `major` to the provider

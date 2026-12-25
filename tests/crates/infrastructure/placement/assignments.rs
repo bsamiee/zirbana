@@ -47,6 +47,7 @@ impl Host {
             cpus: cpus.and_then(|count| count.try_into().ok()),
             memory_bytes: gibibytes.map(|count| count << 30),
             gpus: gpus.and_then(|count| count.try_into().ok()),
+            disk_bytes: Some(1 << 40),
             failure_domain: self.domain.map(|location| FailureDomain { provider: "aws".to_owned(), location: location.to_owned() }),
             cost: self.price.map(|(currency, rate)| Price { currency: currency.to_owned(), per_second: Decimal::from(rate) }),
             ..Limits::default()
@@ -147,7 +148,7 @@ impl Fleet {
         let new = || self.standing(placed).filter(|(.., is_new)| *is_new).map(|(work, copies, _)| (work, copies));
         let used = |copies: &Copies| copies.iter().enumerate().filter(|(_, count)| **count > 0).map(|(host, _)| host).collect::<Vec<_>>();
         let kept = new().flat_map(|(work, copies)| iter::zip(&work.running, copies)).map(|(before, after)| before.min(after)).sum();
-        let domains = new().map(|(_, copies)| used(copies).into_iter().filter_map(|host| self.hosts.get(host)?.domain).unique().count()).sum();
+        let domains = new().filter(|(_, copies)| copies.iter().sum::<usize>() > 1).map(|(_, copies)| used(copies).into_iter().filter_map(|host| self.hosts.get(host)?.domain).unique().count()).sum();
         let occupied = self.standing(placed).filter(|(.., is_new)| !is_new).flat_map(|(_, copies, _)| used(copies)).collect::<BTreeSet<_>>();
         let vacant = self.hosts.iter().enumerate().filter(|(host, held)| held.is_available && !occupied.contains(host)).map(|(host, held)| (host, held.price));
         let is_comparable = vacant.clone().all(|(_, price)| price.is_some()) && vacant.clone().filter_map(|(_, price)| price).map(|(currency, _)| currency).all_equal();
@@ -192,7 +193,7 @@ fn fleets() -> impl Strategy<Value = (Fleet, Vec<Host>)> {
 #[property_test]
 fn an_answer_keeps_every_limit_and_no_better_one_exists(#[strategy = fleets()] (fleet, later): (Fleet, Vec<Host>)) {
     let document = fleet.document()?;
-    let environment = document.environments.first().ok_or(Failure::Environment)?;
+    let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
     let schedule = placed(&document, environment, &NativeNames::default()).map_err(PlanError::Refused)?.schedule(&document, environment, Change::default(), fleet.evidence()?);
     let best = |chosen: &BTreeSet<usize>| fleet.answers(chosen).iter().map(|placed| fleet.merit(placed)).max();
 
@@ -245,7 +246,7 @@ fn a_price_that_cannot_be_compared_decides_nothing(#[case] prices: [Option<(&'st
         let hosts = stated.map(|price| Host { is_available: true, capacity: [Some(1); 3], domain: None, price });
         let fleet = Fleet { hosts: hosts.to_vec(), work: vec![Work { demand: [1, 0, 0], port: None, copies: Some(1), on: vec![0, 1], calls: Vec::new(), running: vec![0, 0] }] };
         let document = fleet.document()?;
-        let placement = solved(&document, document.environments.first().ok_or(Failure::Environment)?, fleet.evidence()?)?;
+        let placement = solved(&document, document.environments.first().ok_or(Failure::Missing("environment"))?, fleet.evidence()?)?;
         Ok::<_, Failure>(placement.processes.iter().flat_map(|run| run.on.keys().into_iter().map(ToString::to_string)).collect::<Vec<_>>())
     };
     let [first, second] = prices;

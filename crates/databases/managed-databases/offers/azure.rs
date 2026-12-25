@@ -1,12 +1,13 @@
+use std::collections::BTreeSet;
+
 use async_trait::async_trait;
+use azure_core::http::Url;
 use bytesize::MIB;
+use futures::TryStreamExt;
 use futures::future::join;
-use futures::{Stream, TryStreamExt};
 use itertools::Itertools;
-use serde::de::{DeserializeOwned, Error};
-use serde::{Deserialize, Deserializer};
-use serde_json::Value;
-use zirbana_accounts::azure::{Subscription, resource_url};
+use serde::Deserialize;
+use zirbana_accounts::azure::{ResourceType, Subscription, resource_url};
 use zirbana_accounts::http::gather;
 use zirbana_accounts::{Provider, ProviderError, Refusal, Scope};
 use zirbana_costs::prices::azure::hourly;
@@ -15,19 +16,77 @@ use super::{Catalog, Offer, Terms};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const API_VERSION: &str = "2026-10-01";
+pub(crate) const SERVERS: ResourceType = ResourceType { namespace: "Microsoft.DBforPostgreSQL", name: "flexibleServers", version: "2026-10-01" };
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Capability<T> {
+    name: String,
+    status: Option<String>,
+    #[serde(flatten)]
+    detail: T,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Location {
+    reason: Option<String>,
+    supported_features: Vec<Capability<()>>,
+    supported_server_editions: Vec<Capability<Edition>>,
+    supported_server_versions: Vec<Capability<()>>,
+}
+
+impl Location {
+    fn restriction(&self, region: &str) -> Option<String> {
+        let features = self.supported_features.iter().filter(|feature| matches!(feature.name.as_str(), "Restricted" | "OfferRestricted"));
+        let statuses = features.map(|feature| feature.status.as_deref()).collect::<BTreeSet<_>>();
+        match () {
+            () if statuses.contains(&Some("Enabled")) => Some(self.reason.clone().unwrap_or_else(|| format!("Subscription restricted in {region}"))),
+            () if statuses.iter().eq(&[Some("Disabled")]) => None,
+            () => Some(format!("No confirmed subscription restriction status for {region}")),
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Edition {
+    #[serde(rename = "supportedServerSkus")]
+    sizes: Vec<Capability<Sku>>,
+    #[serde(rename = "supportedStorageEditions")]
+    storage: Vec<Capability<()>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct Sku {
+    v_cores: Option<u32>,
+    supported_memory_per_vcore_mb: Option<u64>,
+    supported_zones: Vec<String>,
+    supported_ha_mode: Option<Vec<String>>,
+}
+
+impl Sku {
+    pub(crate) fn standby(&self) -> Option<&'static str> { ["ZoneRedundant", "SameZone"].into_iter().find(|mode| self.supported_ha_mode.iter().flatten().any(|held| held == mode)) }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
 impl Catalog for Subscription {
     async fn list(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> {
         let (region, size) = (self.region()?, terms.size);
-        let ((locations, incomplete), listing) = join(gather(capabilities(self)?), hourly("Azure Database for PostgreSQL", region, Some(size), terms.at)).await;
-        let editions =
-            locations.iter().filter(|location| is_available(location.status.as_deref())).flat_map(|location| location.supported_server_editions.iter().map(move |edition| (location, edition)));
+        let capabilities = self.client.list::<Capability<Location>>(regional_capabilities(self)?);
+        let ((locations, incomplete), listing) = join(gather(capabilities), hourly("Azure Database for PostgreSQL", region, Some(size), terms.at)).await;
+        let editions = available(&locations).flat_map(|location| available(&location.detail.supported_server_editions).map(move |edition| (&location.detail, edition)));
         let offered = editions.filter(|(_, edition)| terms.tier.is_none_or(|tier| edition.name.eq_ignore_ascii_case(tier)));
-        let rows = offered.filter_map(|(location, edition)| Some((location, edition, edition.sku(size)?))).collect::<Vec<_>>();
+        let rows = offered.filter_map(|(location, Capability { detail: edition, .. })| {
+            let sku = available(&edition.sizes).find(|sku| sku.name.eq_ignore_ascii_case(size))?;
+            Some((location, edition, &sku.detail))
+        });
+        let rows = rows.collect::<Vec<_>>();
         if rows.is_empty() {
             return incomplete.map_or(Ok(None), Err);
         }
@@ -38,10 +97,10 @@ impl Catalog for Subscription {
         let restrictions = rows.iter().filter_map(|(location, ..)| location.restriction(region)).unique();
         Ok(Some(Offer {
             engine: terms.engine.clone(),
-            versions: rows.iter().flat_map(|(location, ..)| &location.supported_server_versions).map(|version| version.name.clone()).collect(),
+            versions: rows.iter().flat_map(|(location, ..)| available(&location.supported_server_versions)).map(|version| version.name.clone()).collect(),
             zones: rows.iter().flat_map(|(_, _, sku)| sku.supported_zones.iter().cloned()).collect(),
-            storage: rows.iter().flat_map(|(_, edition, _)| &edition.supported_storage_editions).map(|storage| storage.name.clone()).collect(),
-            high_availability: rows.iter().map(|(_, _, sku)| sku.supported_ha_mode.as_ref().map(|modes| !modes.is_empty())).all_equal_value().ok().flatten(),
+            storage: rows.iter().flat_map(|(_, edition, _)| available(&edition.storage)).map(|storage| storage.name.clone()).collect(),
+            high_availability: rows.iter().map(|(_, _, sku)| sku.supported_ha_mode.as_ref().map(|_| sku.standby().is_some())).all_equal_value().ok().flatten(),
             memory_bytes,
             vcpus,
             prices,
@@ -51,79 +110,17 @@ impl Catalog for Subscription {
     }
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct Location {
-    status: Option<String>,
-    reason: Option<String>,
-    restricted: Option<String>,
-    supported_features: Vec<Capability>,
-    #[serde(deserialize_with = "available")]
-    supported_server_editions: Vec<Edition>,
-    #[serde(deserialize_with = "available")]
-    supported_server_versions: Vec<Capability>,
+fn available<T>(listed: &[Capability<T>]) -> impl Iterator<Item = &Capability<T>> { listed.iter().filter(|capability| matches!(capability.status.as_deref(), None | Some("Available" | "Default"))) }
+
+pub(crate) fn regional_capabilities(subscription: &Subscription) -> Result<Url, ProviderError> {
+    resource_url(&subscription.id, &["providers", SERVERS.namespace, "locations", subscription.region()?, "capabilities"], SERVERS.version)
 }
 
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Capability {
-    name: String,
-    status: Option<String>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct Edition {
-    name: String,
-    #[serde(deserialize_with = "available")]
-    supported_server_skus: Vec<Sku>,
-    #[serde(deserialize_with = "available")]
-    supported_storage_editions: Vec<Capability>,
-}
-
-impl Edition {
-    fn sku(&self, size: &str) -> Option<&Sku> { self.supported_server_skus.iter().find(|sku| sku.name.eq_ignore_ascii_case(size)) }
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct Sku {
-    name: String,
-    v_cores: Option<u32>,
-    #[serde(rename = "supportedMemoryPerVcoreMb")]
-    supported_memory_per_vcore_mb: Option<u64>,
-    supported_zones: Vec<String>,
-    supported_ha_mode: Option<Vec<String>>,
-}
-
-impl Location {
-    fn restriction(&self, region: &str) -> Option<String> {
-        let features = self.supported_features.iter().filter(|feature| matches!(feature.name.as_str(), "Restricted" | "OfferRestricted"));
-        let statuses = features.map(|feature| feature.status.as_deref()).chain(self.restricted.as_deref().map(Some)).collect::<Vec<_>>();
-        match statuses.as_slice() {
-            stated if stated.contains(&Some("Enabled")) => Some(self.reason.clone().unwrap_or_else(|| format!("Subscription restricted in {region}"))),
-            [_, ..] if statuses.iter().all(|status| *status == Some("Disabled")) => None,
-            _ => Some(format!("No confirmed subscription restriction status for {region}")),
-        }
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn is_available(status: Option<&str>) -> bool { matches!(status, None | Some("Available" | "Default")) }
-
-fn available<'wire, D: Deserializer<'wire>, T: DeserializeOwned>(listed: D) -> Result<Vec<T>, D::Error> {
-    let offered = Vec::<Value>::deserialize(listed)?.into_iter().filter(|row| is_available(row.get("status").and_then(Value::as_str)));
-    offered.map(|row| T::deserialize(row).map_err(Error::custom)).collect()
-}
-
-fn capabilities(subscription: &Subscription) -> Result<impl Stream<Item = Result<Location, ProviderError>> + Send, ProviderError> {
-    let url = resource_url(&subscription.id, &["providers", "Microsoft.DBforPostgreSQL", "locations", subscription.region()?, "capabilities"], API_VERSION)?;
-    Ok(subscription.client.list(url))
-}
-
-pub(crate) async fn tier_of(subscription: &Subscription, size: &str) -> Result<String, ProviderError> {
-    let locations = capabilities(subscription)?.try_collect::<Vec<_>>().await?;
-    let mut editions = locations.iter().flat_map(|location| &location.supported_server_editions);
-    editions.find(|edition| edition.sku(size).is_some()).map(|edition| edition.name.clone()).ok_or_else(|| Provider::Azure.refuse(size, Refusal::Unsupported("the region lists no such server size")))
+pub(crate) async fn compute(subscription: &Subscription, capabilities: Url, size: &str) -> Result<(String, Sku), ProviderError> {
+    let locations = subscription.client.list::<Capability<Location>>(capabilities).try_collect::<Vec<_>>().await?;
+    let found = locations.into_iter().flat_map(|location| location.detail.supported_server_editions).find_map(|Capability { name, detail, .. }| {
+        let sku = detail.sizes.into_iter().find(|sku| sku.name.eq_ignore_ascii_case(size))?;
+        Some((name, sku.detail))
+    });
+    found.ok_or_else(|| Provider::Azure.refuse(size, Refusal::Unsupported("Azure lists no such server size there")))
 }

@@ -39,10 +39,10 @@ Local development uses app requests by default. To group local databases, pass `
 - Sources include Node projects locked by pnpm, Python projects locked by uv, .NET project files, Rust crates, files and existing images
 - Pass a single-process app to `place(api, { on: host })` or `route(api)`. Evaluation lists the choices when an app has more
 - Give another app `resources: { catalog: api }` to call `api` through `getCatalog().url` on the same host
-- Select one process by name with `route(api.processes.web)` in TypeScript or `route(api["processes"]["web"])` in Python
+- Select one process by name with `route(api.processes.web)` in TypeScript or `route(api.processes["web"])` in Python
 - Use `hosted` to select a supplier and `selfHosted: ['redis']` or Python's `self_hosted=("redis",)` to select a service implementation on a machine
 - Rename a declaration with `aliases`, and keep recorded data after its declaration is gone with `protect`
-- State a native ID as `existing` to read an object, or as `adopt` to manage it. `override` states one for an app request
+- State a native ID as `existing` to read an object, or as `adopt` to manage it. `override` states one for an app request, by the key the app gave it
 - Keep state in `state: cloudflare.r2('studio-state')` and archives in `backups(aws.s3('archives'))`, or [another store](design/definition.md)
 - Standalone containers and daemons can run without an app. A daemon remains installed when a development session ends
 - Pass strings for plain settings and `secret()` for runtime secrets. Build variables refer to plain settings by key

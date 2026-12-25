@@ -1,44 +1,30 @@
-# --- [DECLARATIONS] ---------------------------------------------------------------------
+"""Builders of a definition, and the types they accept.
 
-from collections.abc import MutableSequence
-from typing import NotRequired, TypedDict, cast
+`zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
+where the schema declares it, and the form of this file in the generator's `python.rs`.
+"""
+
+from zirbana._values import Declaration, ListOf, build
 import zirbana
-import zirbana._values
 
-__all__ = ["Tunnel", "Zone", "object_storage", "r2", "tunnel", "zone"]
+__all__ = ["ObjectStorage", "R2", "Tunnel", "Zone", "object_storage", "r2", "tunnel", "zone"]
 
-class Tunnel(TypedDict):
+
+class Tunnel(Declaration):
     """Publish the route through a Cloudflare tunnel."""
 
-    adopt: NotRequired[str]
-    """Native ID of an existing object to take over. The engine then manages it as one it created."""
-    aliases: NotRequired[MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...]]
-    """Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data."""
-    cache: NotRequired[bool]
-    """Enable Cloudflare caching where the origin's response permits it."""
-    credential: NotRequired[str]
-    """Credential prefix for the account managing this tunnel."""
-    existing: NotRequired[str]
-    """Native ID of an object to read. The engine uses it and never changes or removes it."""
-    protect: NotRequired[bool]
-    """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
+    __slots__ = ()
 
-class Zone(TypedDict):
-    account: NotRequired[str]
-    """The Cloudflare account ID. Omit it when the credential can read exactly one zone with this domain."""
-    adopt: NotRequired[str]
-    """Native ID of an existing object to take over. The engine then manages it as one it created."""
-    aliases: NotRequired[MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...]]
-    """Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data."""
-    credential: NotRequired[str]
-    existing: NotRequired[str]
-    """Native ID of an object to read. The engine uses it and never changes or removes it."""
-    id: str
-    """Domain of the zone. The document writes it as `zone:<domain>`."""
-    protect: NotRequired[bool]
-    """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
 
-def tunnel(*, adopt: str | None = None, aliases: MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...] | None = None, cache: bool | None = None, credential: str | None = None, existing: str | None = None, protect: bool | None = None) -> zirbana.EdgeCloudflareTunnel:
+def tunnel(
+    *,
+    adopt: str | None = None,
+    aliases: ListOf[zirbana.Address] | None = None,
+    cache: bool | None = None,
+    credential: str | None = None,
+    existing: str | None = None,
+    protect: bool | None = None,
+) -> Tunnel:
     """Publish the route through a Cloudflare tunnel.
 
     Args:
@@ -47,24 +33,66 @@ def tunnel(*, adopt: str | None = None, aliases: MutableSequence[zirbana.Address
         cache: Enable Cloudflare caching where the origin's response permits it.
         credential: Credential prefix for the account managing this tunnel.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
-        protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
+        protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
-    return cast(zirbana.EdgeCloudflareTunnel, zirbana._values.build({"builder":"cloudflare.tunnel","kind":"Edge","tag":"cloudflare.tunnel"}, {"adopt": adopt, "aliases": aliases, "cache": cache, "credential": credential, "existing": existing, "protect": protect}))
+    return build(
+        Tunnel,
+        {
+            "adopt": adopt,
+            "aliases": aliases,
+            "cache": cache,
+            "credential": credential,
+            "existing": existing,
+            "protect": protect,
+        },
+        tag="cloudflare.tunnel",
+    )
 
-def object_storage() -> zirbana.HostedServiceCloudflareObjectStorage:
+
+class ObjectStorage(Declaration):
     """Cloudflare R2 for app object storage. Provisioning is unavailable."""
-    return cast(zirbana.HostedServiceCloudflareObjectStorage, zirbana._values.build({"builder":"cloudflare.objectStorage","kind":"HostedService","tag":"cloudflare.objectStorage"}, {}))
 
-def r2(bucket: str, /, *, credential: str | None = None) -> zirbana.StoreCloudflareR2:
+    __slots__ = ()
+
+
+def object_storage() -> ObjectStorage:
+    """Cloudflare R2 for app object storage. Provisioning is unavailable."""
+    return build(ObjectStorage, {}, tag="cloudflare.objectStorage")
+
+
+class R2(Declaration):
+    """Existing Cloudflare R2 bucket. Authenticate with R2 S3 credentials."""
+
+    __slots__ = ()
+
+
+def r2(bucket: str, /, *, credential: str | None = None) -> R2:
     """Existing Cloudflare R2 bucket. Authenticate with R2 S3 credentials.
 
     Args:
         bucket: Provider-assigned bucket name.
         credential: Credential variable prefix for the bucket's account.
     """
-    return cast(zirbana.StoreCloudflareR2, zirbana._values.build({"builder":"cloudflare.r2","kind":"Store","tag":"cloudflare.r2","arguments":["bucket"]}, {"bucket": bucket, "credential": credential}))
+    return build(R2, {"bucket": bucket, "credential": credential}, tag="cloudflare.r2")
 
-def zone(domain: str, /, *, account: str | None = None, adopt: str | None = None, aliases: MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...] | None = None, credential: str | None = None, existing: str | None = None, protect: bool | None = None) -> zirbana.ZoneCloudflareZone:
+
+class Zone(Declaration):
+    """Cloudflare zone located by exact domain and optional account."""
+
+    __slots__ = ()
+
+
+def zone(
+    domain: str,
+    /,
+    *,
+    account: str | None = None,
+    adopt: str | None = None,
+    aliases: ListOf[zirbana.Address] | None = None,
+    credential: str | None = None,
+    existing: str | None = None,
+    protect: bool | None = None,
+) -> Zone:
     """Cloudflare zone located by exact domain and optional account.
 
     Args:
@@ -73,6 +101,18 @@ def zone(domain: str, /, *, account: str | None = None, adopt: str | None = None
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
-        protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
+        protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
-    return cast(zirbana.ZoneCloudflareZone, zirbana._values.build({"builder":"cloudflare.zone","kind":"Zone","tag":"cloudflare.zone","arguments":["id"],"identity":["id","zone"]}, {"id": domain, "account": account, "adopt": adopt, "aliases": aliases, "credential": credential, "existing": existing, "protect": protect}))
+    return build(
+        Zone,
+        {
+            "id": f"zone:{domain}",
+            "account": account,
+            "adopt": adopt,
+            "aliases": aliases,
+            "credential": credential,
+            "existing": existing,
+            "protect": protect,
+        },
+        tag="cloudflare.zone",
+    )

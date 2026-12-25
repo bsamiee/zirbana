@@ -1,25 +1,25 @@
 use core::fmt;
 use core::future::ready;
+use core::net::IpAddr;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::TryStreamExt;
+use futures::future::{join, join_all};
+use hickory_resolver::TokioResolver;
 use hickory_resolver::proto::rr::rdata::NS;
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-#[cfg(any(feature = "aws", feature = "azure", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
-use zirbana_accounts::Refusal;
-#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-use zirbana_accounts::Submission;
-use zirbana_accounts::{Discovery, Fixed, Lookup, Observation, Operation, Provider, ProviderError, Resource, Standing, Supplier};
+use zirbana_accounts::{Discovery, Fixed, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Resource, Standing, Submission, Supplier};
 
 use crate::changes::{Capabilities, Record, RecordChange};
-use crate::delegation::{delegation, name_servers, resolver};
+use crate::delegation::{Delegation, delegation, name_servers, resolver};
 use crate::errors::DnsError;
-use crate::propagation::deadline;
+use crate::records::presentation::TextForm;
 use crate::records::{RecordKey, RecordSet, Ttl, absolute};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -73,11 +73,24 @@ impl Zone {
     }
 
     #[must_use]
-    pub fn serves(&self, domain: &str) -> bool { self.domain.eq_ignore_ascii_case(domain.trim_end_matches('.')) }
+    pub fn serves(&self, domain: &str) -> bool { absolute(domain).is_ok_and(|name| self.apex().is_ok_and(|apex| apex == name)) }
 
-    pub fn delegation(&self, ttl: Ttl) -> Result<RecordSet, DnsError> {
-        let servers = self.name_servers.iter().map(|server| absolute(server).map(|name| RData::NS(NS(name)))).collect::<Result<Vec<_>, _>>()?;
-        RecordSet::new(self.apex()?, ttl, servers)
+    pub fn delegation(&self, ttl: Ttl) -> Result<RecordSet, DnsError> { RecordSet::new(self.apex()?, ttl, self.servers()?.into_iter().map(|server| RData::NS(NS(server)))) }
+
+    pub async fn is_delegated(&self) -> Result<bool, DnsError> {
+        let resolver = resolver()?;
+        let delegation = delegation(&resolver, &self.apex()?).await.map_err(DnsError::exchange("read the delegation of the zone"))?;
+        let own = (!delegation.servers.is_empty()).then(|| self.servers()).transpose()?.unwrap_or_default();
+        let shares_address = async {
+            let (listed, delegated) = join(addresses(&resolver, &delegation, &own), addresses(&resolver, &delegation, &delegation.servers)).await;
+            Ok::<_, DnsError>(!listed?.is_disjoint(&delegated?))
+        };
+        Ok(!own.is_disjoint(&delegation.servers) || shares_address.await?)
+    }
+
+    fn servers(&self) -> Result<BTreeSet<Name>, DnsError> {
+        (!self.name_servers.is_empty()).ok_or_else(|| DnsError::refused(&self.domain, "its provider lists no name servers for it"))?;
+        self.name_servers.iter().map(|server| absolute(server)).collect()
     }
 
     pub(crate) fn apex(&self) -> Result<Name, DnsError> { absolute(&self.domain) }
@@ -127,17 +140,22 @@ pub struct ZoneClient {
 
 impl ZoneClient {
     pub async fn open(provider: Arc<dyn ZoneProvider>, domain: &str, id: Option<&str>) -> Result<Self, DnsError> {
-        let found = match id {
-            Some(id) => provider.find(Lookup::Id(id)).await?,
-            None => public(&*provider, domain).await?,
-        };
-        let zone = found.filter(|found| found.observed.serves(domain)).ok_or_else(|| DnsError::refused(domain, "the selected account has no zone for it"))?;
+        let zone = match id {
+            Some(id) => match provider.find(Lookup::Id(id)).await? {
+                Some(found) if found.observed.serves(domain) => Ok(found),
+                Some(found) => Err(DnsError::refused(format_args!("zone {id} of {}", found.observed.domain), "it does not serve the selected domain")),
+                None => Err(provider.provider().refuse(id, Refusal::Absent).into()),
+            },
+            None => public(&*provider, domain).await?.ok_or_else(|| DnsError::refused(domain, "the selected account has no public zone for it")),
+        }?;
         Ok(Self { zone, provider: Some(provider) })
     }
 
     pub async fn external(domain: &str) -> Result<Self, DnsError> {
-        let zone = Zone { visibility: None, ..Zone::new(domain, None, name_servers(&absolute(domain)?).await?) };
-        Ok(Self { zone: Observation::new(domain, domain, None, true, zone), provider: None })
+        let apex = absolute(domain)?;
+        let zone = Zone { visibility: None, ..Zone::new(&TextForm::Zone.name(&apex), None, name_servers(&apex).await?) };
+        let id = zone.domain.clone();
+        Ok(Self { zone: Observation::new(id.clone(), id, None, true, zone), provider: None })
     }
 
     #[must_use]
@@ -145,8 +163,8 @@ impl ZoneClient {
 
     #[must_use]
     pub fn is(&self, zone: &Observation<Zone>) -> bool {
-        let place = |held: &Observation<Zone>| (held.identity.clone(), held.observed.provider, held.observed.account.clone(), held.observed.visibility);
-        self.zone.observed.serves(&zone.observed.domain) && place(&self.zone) == place(zone)
+        let (own, other) = (&self.zone.observed, &zone.observed);
+        self.zone.identity == zone.identity && (own.provider, &own.account) == (other.provider, &other.account)
     }
 
     #[must_use]
@@ -159,9 +177,7 @@ impl ZoneClient {
     }
 
     pub async fn other_records(&self, known: &BTreeSet<RecordKey>) -> Result<BTreeSet<RecordKey>, DnsError> {
-        let apex = self.zone.observed.apex()?;
-        let is_own = |key: &RecordKey| key.name == apex && matches!(key.kind, RecordType::NS | RecordType::SOA);
-        Ok(self.records(None).await?.into_iter().map(|row| row.observed.key).filter(|key| !is_own(key) && !known.contains(key)).collect())
+        Ok(&contents(self.managed()?, &self.zone).await? - known)
     }
 
     pub fn managed(&self) -> Result<&dyn ZoneProvider, DnsError> {
@@ -171,34 +187,61 @@ impl ZoneClient {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn public(provider: &dyn ZoneProvider, domain: &str) -> Result<Option<Observation<Zone>>, ProviderError> {
-    let public = provider.serving(domain).try_filter(|found| ready(found.observed.serves(domain) && found.observed.visibility != Some(Visibility::Private)));
-    provider.provider().unique(domain, public.try_collect::<Vec<_>>().await?)
-}
-
-#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-async fn made(provider: &dyn ZoneProvider, domain: &str, owner: Uuid) -> Result<Option<Submission>, ProviderError> {
-    match public(provider, domain).await? {
-        Some(found) if !found.is_owned_by(owner) => Err(provider.provider().refuse(domain, Refusal::State("the account already has a zone for it"))),
-        found => Ok(found.map(|found| Submission::new(found.identity.id, None))),
+pub async fn made(provider: &dyn ZoneProvider, domain: &str, owner: Uuid) -> Result<Option<Submission>, ProviderError> {
+    let zones = public_zones(provider, domain).await?;
+    let made = zones.iter().find(|zone| zone.is_owned_by(owner)).map(|zone| Submission::new(&zone.identity.id, None));
+    match made {
+        None if !zones.is_empty() => Err(provider.provider().refuse(identified(domain, zones), Refusal::State("the account already has a zone for it"))),
+        made => Ok(made),
     }
 }
 
-#[cfg(any(feature = "aws", feature = "azure", feature = "cloudflare", feature = "digitalocean", feature = "google"))]
-async fn unused(provider: &dyn ZoneProvider, found: &Observation<Zone>) -> Result<(), ProviderError> {
-    let unread = |error| if let DnsError::Provider(source) = error { source } else { ProviderError::sdk(provider.provider(), "read what uses the zone")(error) };
-    let (zone, apex) = (&found.observed, found.observed.apex().map_err(unread)?);
-    let is_delegated = zone.visibility != Some(Visibility::Private) && {
-        let resolver = resolver().map_err(unread)?;
-        let limit = resolver.options().timeout.saturating_mul(resolver.options().attempts.try_into().unwrap_or(u32::MAX));
-        let (delegated, _) = delegation(resolver, &apex, deadline(limit).map_err(unread)?).await.map_err(ProviderError::sdk(provider.provider(), "read the delegation of the zone"))?;
-        delegated.iter().any(|server| zone.name_servers.contains(server.to_ascii().trim_end_matches('.')))
+pub async fn unused(provider: &dyn ZoneProvider, found: &Observation<Zone>) -> Result<(), ProviderError> {
+    let zone = &found.observed;
+    let refuse = |subject: &dyn fmt::Display, reason| DnsError::from(provider.provider().refuse(subject, Refusal::State(reason)));
+    let undelegated = async {
+        let is_delegated = zone.visibility != Some(Visibility::Private) && zone.is_delegated().await?;
+        (!is_delegated).ok_or_else(|| refuse(&zone.domain, "its parent zone still delegates to it"))
     };
+    let emptied = async {
+        let left = contents(provider, found).await?.pop_first();
+        left.map_or(Ok(()), |record| Err(refuse(&format_args!("{} with {record}", zone.domain), "it still holds records")))
+    };
+    let (undelegated, emptied) = join(undelegated, emptied).await;
+    undelegated.and(emptied).map_err(|error| error.at(provider.provider()))
+}
+
+async fn public(provider: &dyn ZoneProvider, domain: &str) -> Result<Option<Observation<Zone>>, ProviderError> {
+    let zones = public_zones(provider, domain).await?.into_iter().at_most_one();
+    zones.map_err(|zones| ProviderError::ambiguous(provider.provider(), identified(domain, zones)))
+}
+
+async fn public_zones(provider: &dyn ZoneProvider, domain: &str) -> Result<Vec<Observation<Zone>>, ProviderError> {
+    let name = TextForm::Zone.name(&absolute(domain).map_err(|error| error.at(provider.provider()))?);
+    let zones = provider.serving(name.trim_end_matches('.')).try_filter(|found| ready(found.observed.visibility != Some(Visibility::Private) && found.observed.serves(&name)));
+    zones.try_collect().await
+}
+
+fn identified(domain: &str, zones: impl IntoIterator<Item = Observation<Zone>>) -> String { format!("{domain} ({})", zones.into_iter().map(|zone| zone.identity.id).format(", ")) }
+
+async fn contents(provider: &dyn ZoneProvider, zone: &Observation<Zone>) -> Result<BTreeSet<RecordKey>, DnsError> {
+    let apex = zone.observed.apex()?;
     let is_own = |key: &RecordKey| key.name == apex && matches!(key.kind, RecordType::NS | RecordType::SOA);
-    match provider.records(found, None).await.map_err(unread)? {
-        _ if is_delegated => Err("its parent zone still delegates to it"),
-        records if !records.iter().all(|record| is_own(&record.observed.key)) => Err("it still holds records"),
-        _ => Ok(()),
+    Ok(provider.records(zone, None).await?.into_iter().map(|row| row.observed.key).filter(|key| !is_own(key)).collect())
+}
+
+async fn addresses(resolver: &TokioResolver, delegation: &Delegation, servers: &BTreeSet<Name>) -> Result<BTreeSet<IpAddr>, DnsError> {
+    let found = join_all(servers.iter().map(|server| delegation.addresses(resolver, server))).await;
+    Ok(found.into_iter().collect::<Result<Vec<_>, _>>().map_err(DnsError::exchange("resolve the name servers of the zone"))?.into_iter().flatten().collect())
+}
+
+impl DnsError {
+    fn at(self, provider: Provider) -> ProviderError {
+        match self {
+            Self::Provider(source) => source,
+            Self::Protocol { operation: Cow::Borrowed(operation), source } | Self::Exchange { operation: Cow::Borrowed(operation), source } => ProviderError::sdk(provider, operation)(source),
+            Self::Refused { subject, reason } => provider.refuse(subject, reason),
+            error => ProviderError::sdk(provider, "use the zone")(error),
+        }
     }
-    .map_err(|reason| provider.provider().refuse(&zone.domain, Refusal::State(reason)))
 }
