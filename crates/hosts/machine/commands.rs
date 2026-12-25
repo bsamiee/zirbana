@@ -12,7 +12,7 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use zirbana_terminal::process::{CommandOutput, ExitStatus, Process};
+use zirbana_terminal::process::{CommandError, CommandOutput, ExitStatus, Process, line};
 
 use crate::errors::MachineError;
 use crate::machine::Machine;
@@ -39,21 +39,25 @@ impl Machine {
     pub async fn open(&self, command: impl IntoIterator<Item: AsRef<OsStr>>, privilege: Privilege) -> Result<Process<MachineError>, MachineError> {
         let words = command.into_iter().map(|word| word.as_ref().to_owned()).collect::<Vec<_>>();
         let invocation = self.elevation(privilege).iter().map(OsStr::new).chain(words.iter().map(AsRef::as_ref)).collect::<Vec<_>>();
+        let named = line(&words);
         match self {
             Self::Local => {
-                let (line, host) = (words.iter().map(|word| word.display()).join(" "), self.host().into_owned());
+                let host = self.host().into_owned();
                 let failed = {
-                    let (machine, operation) = (self.clone(), format!("run `{line}`"));
+                    let (machine, operation) = (self.clone(), format!("run `{named}`"));
                     move |source: std::io::Error| machine.failed(&*operation, Some(source.into()))
                 };
                 if !self.is_own(privilege) && std::io::stdin().is_terminal() {
                     let _authenticated = Command::new("sudo").arg("-v").status().await.map_err(&failed)?;
                 }
                 let (program, arguments) = invocation.split_first().ok_or_else(|| failed(ErrorKind::InvalidInput.into()))?;
-                Process::spawn(Command::new(program).args(arguments), line, failed, move |source| MachineError::Command { host: host.clone(), source })
+                Process::spawn(Command::new(program).args(arguments), named, failed, move |source| MachineError::Command { host: host.clone(), source })
             }
             #[cfg(feature = "ssh")]
-            Self::Ssh(client) => Ok(client.process(invocation).await?.map_err(MachineError::from)),
+            Self::Ssh(client) => Ok(client.process(invocation).await?.map_err(move |failure| match failure.into() {
+                MachineError::Command { host, source } => MachineError::Command { host, source: CommandError { command: named.clone(), ..source } },
+                failure => failure,
+            })),
         }
     }
 

@@ -31,9 +31,9 @@ async fn prepare(machine: &Machine) -> Result<Host, MachineError> {
 
 Dropping a `Process`, or the future of `run` or `exec`, ends the command with every process it started. Over SSH they receive `TERM`. A `sudo` that hands its command to the service manager, as `run0` does, leaves it running.
 
-Over SSH any number of files is read or compared in one round trip, and on this computer without starting a program. A path the login may not read goes through `sudo` when root asks for it.
+Files are read or compared by one command, here and over SSH, where up to about 128 kB of paths fit in one. A path the login may not read goes through `sudo` when root asks for it.
 
-`place` applies files, links, copies and removals together. It stages all of them beside their destinations and then renames them, so a failure before the first rename leaves every path as it was. A signal during the renames lets them finish. A copy puts back what another path holds, or removes its target when that path is empty, and shares the content through hard links where it can. A process killed in between can leave hidden folders of the batch beside a destination. Each written file is synced to disk. A Mac has no command that syncs one file, so over SSH and `sudo` its disk is flushed once before the renames and once after them.
+`place` applies files, links, copies and removals together. It stages all of them beside their destinations and then renames them, so a failure before the first rename leaves every path as it was. A rename that fails leaves the earlier paths placed. Nothing is written or removed through a link the batch places. A signal during the renames lets them finish. A copy puts back what another path holds, or removes its target when that path is empty, and shares the content through hard links where it can. A process killed in between can leave hidden folders of the batch beside a destination. Each written file is synced to disk. A Mac has no command that syncs one file, so over SSH and `sudo` its disk is flushed once before the renames and once after them.
 
 `install` places a program from a URL and leaves it alone when its digest matches and its mode is 755. `upload` sends a local file, and `link` points a name at a target.
 

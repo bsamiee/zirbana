@@ -1,12 +1,11 @@
 use core::error::Error;
 use core::hash::BuildHasher;
 use core::iter;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::hash::RandomState;
 use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use itertools::Itertools;
@@ -14,9 +13,8 @@ use tokio::io::AsyncRead;
 use tokio::task::spawn_blocking;
 use zirbana_filesystem::downloads::Artifact;
 pub use zirbana_filesystem::replacement::{Content, Placement};
-use zirbana_filesystem::{Download, DownloadError, digest, existing, replacement};
-#[cfg(feature = "ssh")]
-use zirbana_terminal::process::{CommandOutput, ExitStatus};
+use zirbana_filesystem::{Download, DownloadError, replacement};
+use zirbana_terminal::process::ExitStatus;
 
 use crate::commands::{Privilege, decoded, shell};
 use crate::errors::MachineError;
@@ -31,8 +29,7 @@ const PATHS: &str = r#"
         case $1 in /*) above=$1;; *) above=$PWD/$1;; esac
         while above=${above%/*}; ! test -d "${above:-/}"; do :; done
         test -x "${above:-/}" || denied "$1"
-    }
-    is_program() { test -n "$(find "$1" -prune -type f -perm 755)"; }"#;
+    }"#;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -53,18 +50,19 @@ impl Machine {
 
     pub async fn read_all(&self, paths: impl IntoIterator<Item = &Path>, privilege: Privilege) -> Result<BTreeMap<PathBuf, Vec<u8>>, MachineError> {
         const FILES: &str = r#"for path do emit "$path" base64; done"#;
-        let read = |path: PathBuf| existing(fs_err::read(&path)).map(|held| held.map(|bytes| (path, bytes)));
-        self.look(FILES, "", paths, read, |[_, encoded]| Ok(Some(decoded(encoded)?)), privilege).await
+        self.look(FILES, paths, |_, encoded| Ok(decoded(encoded)?), privilege).await
     }
 
-    pub async fn read_folders(&self, folders: impl IntoIterator<Item = &Path>, prefix: &str, privilege: Privilege) -> Result<BTreeMap<PathBuf, Entry>, MachineError> {
+    pub async fn read_folders<'path>(&self, folders: impl IntoIterator<Item = &'path Path>, prefix: &'path str, privilege: Privilege) -> Result<BTreeMap<PathBuf, Entry>, MachineError> {
         const FOLDERS: &str = r#"
+            prefix=$1
+            shift
             for folder do
                 absent "$folder/." && continue
                 test -r "$folder" || denied "$folder"
                 for path in "$folder"/* "$folder"/.*; do
                     case ${path##*/} in
-                        "$option"*)
+                        "$prefix"*)
                             if test -L "$path"; then
                                 printf '%s\0link\0' "$path"
                                 readlink -- "$path" | base64
@@ -75,95 +73,56 @@ impl Machine {
                     esac
                 done
             done"#;
-        let start = prefix.to_owned();
-        let list = move |folder: PathBuf| {
-            let entries = existing(fs_err::read_dir(folder.join(".")))?.into_iter().flatten().map(|entry| {
-                let entry = entry?;
-                let path = folder.join(entry.file_name());
-                let held = match entry.file_type()? {
-                    _ if !entry.file_name().as_bytes().starts_with(start.as_bytes()) => None,
-                    kind if kind.is_symlink() => existing(fs_err::read_link(&path))?.map(Entry::Link),
-                    kind if kind.is_file() => existing(fs_err::read(&path))?.map(Entry::File),
-                    _ => None,
-                };
-                Ok(held.map(|held| (path, held)))
-            });
-            entries.filter_map(Result::transpose).collect::<io::Result<Vec<_>>>()
-        };
-        let decode = |[kind, encoded]: [&[u8]; 2]| {
+        let decode = |kind: &[u8], encoded: &[u8]| {
             let bytes = decoded(encoded)?;
-            Ok(if kind == b"link" { bytes.strip_suffix(b"\n").map(|target| Entry::Link(OsStr::from_bytes(target).into())) } else { Some(Entry::File(bytes)) })
+            Ok(if kind == b"link" { Entry::Link(OsStr::from_bytes(bytes.strip_suffix(b"\n").unwrap_or(&bytes)).into()) } else { Entry::File(bytes) })
         };
-        self.look(FOLDERS, prefix, folders, list, decode, privilege).await
+        self.look(FOLDERS, iter::chain([Path::new(prefix)], folders), decode, privilege).await
     }
 
     pub async fn digests(&self, paths: impl IntoIterator<Item = &Path>, executable: bool, privilege: Privilege) -> Result<BTreeMap<PathBuf, [u8; 32]>, MachineError> {
-        const DIGESTS: &str = r#"
-            for path do
-                if absent "$path" || { "$option" && ! is_program "$path"; }; then continue; fi
-                emit "$path" sha256sum
-            done"#;
-        let read = move |path: PathBuf| {
-            let held = existing(fs_err::symlink_metadata(&path))?;
-            let wanted = held.filter(|held| !executable || (held.is_file() && held.permissions().mode() & 0o7777 == 0o755));
-            Ok(wanted.map(|_| digest(fs_err::File::open(&path)?)).transpose()?.map(|digest| (path, digest)))
-        };
-        let decode = |[_, printed]: [&[u8]; 2]| {
+        const FILES: &str = r#"for path do emit "$path" sha256sum; done"#;
+        const PROGRAMS: &str = r#"for path do absent "$path" || case $(ls -ld -- "$path") in -rwxr-xr-x*) emit "$path" sha256sum;; esac; done"#;
+        let decode = |_: &[u8], printed: &[u8]| {
             let mut digest = [0; 32];
             hex::decode_to_slice(printed.get(..64).unwrap_or(printed), &mut digest)?;
-            Ok(Some(digest))
+            Ok(digest)
         };
-        self.look(DIGESTS, if executable { "true" } else { "false" }, paths, read, decode, privilege).await
+        self.look(if executable { PROGRAMS } else { FILES }, paths, decode, privilege).await
     }
 
-    async fn look<Held: Send + 'static, Found: IntoIterator<Item = (PathBuf, Held)>>(
+    async fn look<Held>(
         &self,
         script: &str,
-        option: &str,
-        paths: impl IntoIterator<Item = &Path>,
-        read: impl Fn(PathBuf) -> io::Result<Found> + Send + 'static,
-        decode: fn([&[u8]; 2]) -> Result<Option<Held>, Box<dyn Error + Send + Sync>>,
+        words: impl IntoIterator<Item = &Path>,
+        decode: fn(&[u8], &[u8]) -> Result<Held, Box<dyn Error + Send + Sync>>,
         privilege: Privilege,
     ) -> Result<BTreeMap<PathBuf, Held>, MachineError> {
+        const DENIED: ExitStatus = ExitStatus::Exited(77);
         const EMIT: &str = r#"
             set -e
-            option=$1
-            shift
             emit() {
                 test -r "$1" || { absent "$1" || denied "$1"; return 0; }
-                printf '%s\0%s\0' "$1" "$2"
+                printf '%s\0file\0' "$1"
                 "$2" < "$1"
                 printf '\0'
             }"#;
-        let paths = paths.into_iter().map(Path::to_owned).collect::<Vec<_>>();
-        if paths.is_empty() {
-            return Ok(BTreeMap::new());
+        let command = shell(&format!("{PATHS}\n{EMIT}\n{script}"), words);
+        let mut output = self.run(&command, &[], Privilege::User).await?;
+        if output.status == DENIED && privilege == Privilege::Root {
+            output = self.run(&command, &[], privilege).await?;
         }
-        let command = shell(&format!("{PATHS}\n{EMIT}\n{script}"), iter::chain([OsStr::new(option)], paths.iter().map(|path| path.as_os_str())));
-        let listed = |reply: Vec<u8>| -> Result<BTreeMap<_, _>, MachineError> {
-            let held = self.records("file listing", &reply)?.into_iter().map(|[path, kind, content]| {
-                let path = Path::new(OsStr::from_bytes(path));
-                let held = decode([kind, content]).map_err(|source| self.malformed(format!("contents of `{}`", path.display()), Some(source)))?;
-                Ok(held.map(|held| (path.to_owned(), held)))
-            });
-            held.filter_map(Result::transpose).collect()
-        };
-        let looked = match self {
-            Self::Local => here(move || paths.into_iter().map(read).flatten_ok().collect()).await,
-            #[cfg(feature = "ssh")]
-            Self::Ssh(_) => match self.run(&command, &[], Privilege::User).await? {
-                CommandOutput { status: ExitStatus::Exited(77), stderr, .. } => {
-                    let refused = format!("`{}` refused {}", self.host(), String::from_utf8_lossy(stderr.trim_ascii()));
-                    Err(io::Error::new(ErrorKind::PermissionDenied, refused).into())
-                }
-                output => self.require_success(output, || "read files".to_owned()).and_then(listed),
-            },
-        };
-        match looked {
-            Err(MachineError::Io(denied)) if denied.kind() == ErrorKind::PermissionDenied && privilege == Privilege::Root && !self.is_own(privilege) =>
-                self.exec(&command, &[], privilege).await.and_then(listed),
-            looked => looked,
+        if output.status == DENIED {
+            let refused = format!("`{}` refused {}", self.host(), String::from_utf8_lossy(output.stderr.trim_ascii()));
+            return Err(io::Error::new(ErrorKind::PermissionDenied, refused).into());
         }
+        let reply = self.require_success(output, || "read files".to_owned())?;
+        let held = self.records("file listing", &reply)?.into_iter().map(|[path, kind, content]| {
+            let path = Path::new(OsStr::from_bytes(path));
+            let held = decode(kind, content).map_err(|source| self.malformed(format!("contents of `{}`", path.display()), Some(source)))?;
+            Ok((path.to_owned(), held))
+        });
+        held.collect()
     }
 }
 
@@ -187,14 +146,13 @@ impl Machine {
 
     pub async fn install(&self, download: &Download<'_>, path: &Path, privilege: Privilege) -> Result<(), MachineError> {
         if self.is_own(privilege) {
-            download.install(Artifact::Executable(path)).await.map_err(|failure| match failure {
+            return download.install(Artifact::Executable(path)).await.map_err(|failure| match failure {
                 DownloadError::Io(source) => source.into(),
                 failure => self.failed(format!("install `{}`", path.display()), Some(failure.into())),
-            })
-        } else {
-            let source = format!("{} {}", hex::encode(download.sha256), download.url);
-            self.put([(path.to_owned(), "fetch", 0o755, source.into())], tokio::io::empty(), privilege).await
+            });
         }
+        let source = format!("{} {}", hex::encode(download.sha256), download.url);
+        self.put([(path.to_owned(), "fetch", 0o755, source.into())], tokio::io::empty(), privilege).await
     }
 
     pub async fn link(&self, target: &Path, path: &Path, privilege: Privilege) -> Result<(), MachineError> {
@@ -207,13 +165,13 @@ impl Machine {
         if self.is_own(privilege) {
             here(move || replacement::place(placements)).await
         } else {
-            let contents = placements.iter().filter_map(|placement| if let Content::File { bytes, .. } = &placement.content { Some(bytes.as_slice()) } else { None });
-            let input = contents.collect::<Vec<_>>().concat();
+            let contents = placements.iter().filter_map(|placement| if let Content::File { bytes, .. } = &placement.content { Some([bytes, b"\n".as_slice()]) } else { None });
+            let input = contents.flatten().collect::<Vec<_>>().concat();
             let placed = placements.into_iter().map(|Placement { path, content }| match content {
                 Content::Absent => (path, "absent", 0, OsString::new()),
                 Content::File { bytes, mode } => (path, "bytes", mode, bytes.len().to_string().into()),
                 Content::Link(target) => (path, "link", 0, target.into()),
-                Content::Copy(source) => (path, "copy", 0, source.into()),
+                Content::Copy(source) => (path, "copy", 0, dotted(&source).into()),
             });
             self.put(placed, input.as_slice(), privilege).await
         }
@@ -223,97 +181,116 @@ impl Machine {
         const PUT: &str = r#"
             batch=$1
             shift
-            case $(uname -s) in
-                Linux) persist() { find "$@" \( -type f -o -type d \) -exec sync {} +; }; flush() { :; };;
-                *) persist() { :; }; flush() { sync; };;
-            esac
+            system=$(uname -s)
+            persist() { cat >/dev/null; sync; }
+            if test "$system" = Linux; then persist() { sort -zu | xargs -0r sh -c 'exec find "$@" '"$1"' \( -type f -o -type d \) -exec sync {} +' sh; }; fi
+            refuse() { printf '%s: %s\n' "$1" "$2" >&2; exit 1; }
             present() { test -e "$1" || test -L "$1"; }
             is_folder() { test -d "$1" && test ! -L "$1"; }
-            create() { test -d "${1:-/}" || { create "${1%/*}"; mkdir -p -- "$1"; persist "${1%/*}/" -prune; }; }
-            download() { curl --fail --silent --show-error --location --connect-timeout 15 --speed-limit 1 --speed-time 30 --retry 3 --output "$staged" -- "${detail#* }"; }
+            create() { test -d "${1:-/}" || { create "${1%/*}"; mkdir -p -- "$1"; test "$system" != Linux || sync "${1%/*}/"; }; }
+            reserve() { test -d "$1" || mkdir -m 700 -- "$1"; }
             each() {
                 step=$1
                 shift
                 while test $# -gt 0; do
-                    kind=$1 target=$2 staged=$3 mode=$4 detail=$5
+                    kind=$1 path=$2 outer=$3 mode=$4 detail=$5
                     shift 5
-                    parent=${target%/*} folder=${staged%/*}
-                    former=$folder.former
-                    "$step"
+                    parent=${outer:-$path}
+                    parent=${parent%/*}
+                    staged=$parent/$batch.new/${path#"$parent/"} former=$parent/$batch.old
+                    $step
                 done
             }
             stage() {
                 if test "$kind" = copy && ! present "$detail"; then absent "$detail"; kind=absent; fi
-                case ${target:+outer}$kind in
-                    outerabsent) if present "$target"; then test -w "${parent:-/}" || denied "$target"; else absent "$target"; fi;;
-                    outercopy) ;;
-                    outer*) ! is_folder "$target" || { printf '%s: Is a directory\n' "$target" >&2; exit 1; };;
-                    *) rm -rf -- "$staged";;
-                esac
+                if test -n "$outer"; then
+                    within=${staged%/*}
+                    while test "${within##*/}" != "$batch.new"; do
+                        if test -L "$within"; then test "$kind" != absent || return 0; refuse "$path" 'Not a directory'; fi
+                        within=${within%/*}
+                    done
+                    ! present "$staged" || rm -rf -- "$staged"
+                elif present "$path"; then
+                    test -w "$parent/" || denied "$path"
+                    case $kind in absent|copy) ;; *) ! is_folder "$path" || refuse "$path" 'Is a directory';; esac
+                else
+                    absent "$path"
+                fi
                 test "$kind" != absent || return 0
-                if test "$kind" = fetch && present "$target" && is_program "$target"; then
-                    case $(sha256sum < "$target") in "${detail%% *}"*) return;; esac
-                fi
-                if test -n "$target"; then create "$parent"; (umask 077; mkdir -- "$folder"); else create "$folder"; fi
+                create "$parent"
+                reserve "$parent/$batch.new"
+                create "${staged%/*}"
                 case $kind in
-                    link) ln -s -- "$detail" "$staged";;
+                    link) ln -s -- "$detail" "$staged"; return;;
                     copy)
-                        cp -al -- "$detail" "$staged" 2>/dev/null || { rm -rf -- "$staged"; cp -a -- "$detail" "$staged"; }
-                        find "$staged" -name "$batch.*" -prune -exec rm -rf -- {} +;;
+                        made=$staged
+                        case $staged in "$detail"/*) reserve "${detail%/*}/$batch.old"; made=${detail%/*}/$batch.old/${path##*/};; esac
+                        { test ! -L "$detail" && cp -al -- "$detail" "$made" 2>/dev/null; } || { rm -rf -- "$made"; cp -a -- "$detail" "$made"; }
+                        test "$made" = "$staged" || mv -- "$made" "$staged"
+                        ! is_folder "$staged" || find "$staged" -name "$batch.*" -prune -exec rm -rf -- {} +
+                        return;;
                     fetch)
-                        download || case $? in 18|35|52|55|56|92) download;; *) exit 1;; esac
+                        case $(ls -ld -- "$path" 2>/dev/null) in -rwxr-xr-x*) case $(sha256sum < "$path") in "${detail%% *}"*) exit 0;; esac;; esac
+                        curl --fail --silent --show-error --location --connect-timeout 15 --speed-limit 1 --speed-time 30 --retry 3 --output "$staged" -- "${detail#* }"
                         found=$(sha256sum < "$staged")
-                        test "${found%% *}" = "${detail%% *}" || { printf '%s has SHA-256 %s, expected %s\n' "${detail#* }" "${found%% *}" "${detail%% *}" >&2; exit 1; }
-                        chmod "$mode" "$staged";;
-                    *)
-                        (umask 077; : > "$staged")
-                        if test "$kind" = stream; then cat; elif test "$detail" -gt 0; then dd bs="$detail" count=1 iflag=fullblock status=none; fi > "$staged"
+                        test "${found%% *}" = "${detail%% *}" || refuse "${detail#* }" "SHA-256 ${found%% *} in place of ${detail%% *}";;
+                    stream)
+                        cat > "$staged"
                         received=$(wc -c < "$staged")
-                        test "$received" -eq "$detail" || { printf '%s: received %s of %s bytes\n' "${target:-$staged}" "$received" "$detail" >&2; exit 1; }
-                        chmod "$mode" "$staged";;
+                        test "$received" -eq "$detail" || refuse "$path" "received $received of $detail bytes";;
+                    bytes)
+                        if test "$detail" -gt 0; then dd bs="$detail" count=1 iflag=fullblock status=none; fi > "$staged"
+                        read -r _ || refuse "$path" "received less than $detail bytes";;
                 esac
-                persist "$staged"
-                test -n "$target" || persist "$folder" -prune
+                chmod "$mode" "$staged"
             }
+            retire() { reserve "$1"; mv -- "$path" "$1/"; }
             commit() {
-                test -n "$target" || return 0
-                if present "$staged"; then
-                    if is_folder "$target" || { present "$target" && is_folder "$staged"; }; then mv -- "$target" "$former"; fi
+                if test -n "$outer"; then return; fi
+                if ! present "$staged"; then
+                    ! present "$path" || retire "$parent/$batch.gone"
+                elif test -L "$staged" || test -L "$path" || ! test "$staged" -ef "$path"; then
+                    if is_folder "$path" || { present "$path" && is_folder "$staged"; }; then retire "$former"; fi
                     mv -f -- "$staged" "$parent/"
-                elif test "$kind" != fetch; then
-                    rm -rf -- "$target"
                 fi
-                test ! -d "$parent/" || persist "$parent/" -prune
             }
-            discard() {
-                test -n "$target" || return 0
-                present "$target" || ! present "$former" || mv -- "$former" "$target"
-                rm -rf -- "$folder" "$former"
+            restore() { test -n "$outer" || present "$path" || ! present "$former/${path##*/}" || mv -- "$former/${path##*/}" "$parent/"; }
+            above() { test ! -d "$parent/" || printf '%s\0' "$parent/"; }
+            beside() {
+                for folder in "$parent/$batch.new" "$former" "$parent/$batch.gone" "${detail%/*}/$batch.old"; do
+                    test ! -d "$folder" || "$@" "$folder"
+                done
             }
             trap : HUP INT TERM
-            (set -e; each stage "$@"; flush; trap '' HUP INT TERM; each commit "$@"; flush)
+            (
+                set -e
+                each stage "$@"
+                each 'beside printf %s\0' "$@" | persist ''
+                trap '' HUP INT TERM
+                each commit "$@"
+                each above "$@" | persist -prune
+            )
             status=$?
-            each discard "$@" 2>/dev/null
-            exit "$status""#;
+            (set -e; each restore "$@"; each 'beside rm -rf --' "$@")
+            test "$?" -eq 0 && exit "$status""#;
         let batch = format!(".{:016x}", RandomState::new().hash_one(()));
-        let mut outer = Vec::<[PathBuf; 2]>::new();
+        let mut targets = BTreeSet::new();
         let words = placed.into_iter().map(|(path, kind, mode, detail)| {
-            let path = Path::new(".").join(path).components().collect::<PathBuf>();
-            let name = path.file_name().ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, format!("`{}` names no file or folder", path.display())))?;
-            let within = outer.iter().rev().find_map(|[target, staged]| path.strip_prefix(target).ok().map(|rest| staged.iter().chain(rest).collect()));
-            let [target, staged] = within.map_or_else(
-                || {
-                    let staged = path.with_file_name(format!("{batch}.{}", outer.len())).join(name);
-                    outer.push([path.clone(), staged.clone()]);
-                    [path.clone(), staged]
-                },
-                |staged| [PathBuf::new(), staged],
-            );
-            Ok::<_, io::Error>([kind.into(), target.into(), staged.into(), format!("{:o}", mode & 0o7777).into(), detail])
+            let path = dotted(&path);
+            path.file_name().ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, format!("`{}` names no file or folder", path.display())))?;
+            let outer = path.ancestors().filter(|held| targets.contains(*held)).last().unwrap_or(Path::new("")).to_owned();
+            targets.insert(path.clone());
+            Ok::<_, io::Error>([kind.into(), path.into(), outer.into(), format!("{:o}", mode & 0o7777).into(), detail])
         });
         match words.flatten_ok().collect::<Result<Vec<_>, _>>()?.as_slice() {
             [] => Ok(()),
-            words => self.open(shell(&format!("{PATHS}\n{PUT}"), iter::chain([OsStr::new(&batch)], words.iter().map(AsRef::as_ref))), privilege).await?.success(input).await.map(drop),
+            words => {
+                let command = shell(&format!("{PATHS}\n{PUT}"), iter::chain([OsStr::new(&batch)], words.iter().map(AsRef::as_ref)));
+                let output = self.open(command, privilege).await?.output(input).await?;
+                self.require_success(output, || "place files".to_owned()).map(drop)
+            }
         }
     }
 }
+
+fn dotted(path: &Path) -> PathBuf { Path::new(".").join(path).components().collect() }

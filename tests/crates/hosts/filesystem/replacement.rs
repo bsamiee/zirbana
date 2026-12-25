@@ -14,7 +14,7 @@ use proptest::strategy::{Just, Strategy};
 use proptest::test_runner::Config;
 use proptest::{prop_assert_eq, prop_oneof, property_test};
 use tempfile::TempDir;
-use zirbana_filesystem::replacement::{self, Content, Placement, Taken, place, publish, replace};
+use zirbana_filesystem::replacement::{self, Content, Placement, place, replace};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -63,7 +63,7 @@ pub(super) fn watched<T: Send>(work: impl FnOnce() -> T + Send, read: impl Fn() 
 
 fn leaf() -> impl Strategy<Value = Content> {
     let file = (select(vec![0o400, 0o600, 0o666, 0o755]), vec(any::<u8>(), 0..4)).prop_map(|(mode, bytes)| Content::File { bytes, mode });
-    prop_oneof![4 => file, 1 => Just(Content::Link("nowhere".into()))]
+    prop_oneof![4 => file, 1 => Just(Content::Link("../linked".into()))]
 }
 
 fn folder(entry: impl Strategy<Value = Tree>) -> impl Strategy<Value = (u32, BTreeMap<String, Tree>)> {
@@ -112,8 +112,10 @@ fn a_batch_reads_what_was_there_and_is_placed_in_order_or_not_at_all(
     #[strategy = vec(prop_oneof![Just(Content::Absent), leaf(), select(PATHS.to_vec()).prop_map(|path| Content::Copy(path.into()))], 1..5)] contents: Vec<Content>,
 ) {
     let home = TempDir::new()?;
-    let root = home.path().join("root");
+    let (root, linked) = (home.path().join("root"), BTreeMap::from([("one".to_owned(), Tree::Leaf(Content::File { bytes: vec![1], mode: 0o600 }))]));
     fs_err::create_dir(&root)?;
+    fs_err::create_dir(home.path().join("linked"))?;
+    plant(&home.path().join("linked"), &linked)?;
     let made = fs_err::metadata(&root)?.permissions().mode() & 0o7777;
     let before = beside.1.into_iter().chain([("box".to_owned(), Tree::Folder(nested.0, nested.1))]).collect::<BTreeMap<_, _>>();
     plant(&root, &before)?;
@@ -127,6 +129,7 @@ fn a_batch_reads_what_was_there_and_is_placed_in_order_or_not_at_all(
     }));
     let want = placed(&before, made, &batch);
     prop_assert_eq!((got.is_ok(), entries(&root)?), (want.is_some(), want.unwrap_or(before)), "{:?}", got);
+    prop_assert_eq!(entries(&home.path().join("linked"))?, linked, "a batch reaches nothing through a link");
 }
 
 #[test]
@@ -134,22 +137,16 @@ fn a_reader_finds_every_version_whole_with_its_mode_by_each_way_to_place_it() ->
     let folder = TempDir::new()?;
     let at = |name: &str| folder.path().join(name);
     let version = |turn: u8| (if turn.is_multiple_of(2) { 0o600 } else { 0o666 }, vec![turn; 1 + 64 * usize::from(turn)]);
-    let publishing = |turn: u8, taken| {
-        let ((mode, bytes), staged) = (version(turn), TempDir::new_in(folder.path())?);
-        replace(&staged.path().join("file"), mode, bytes.as_slice())?;
-        publish(staged, &at("published"), taken)
-    };
     let placing = |turn: u8| {
         let (mode, bytes) = version(turn);
         replace(&at("replaced"), mode, bytes.as_slice())?;
         let cut = bytes.as_slice().take(1).chain(fs_err::File::open(folder.path())?);
         assert_matches!(replace(&at("replaced"), mode, cut), Err(refused) if refused.kind() == ErrorKind::IsADirectory);
         replacement::create(&at("created"), mode, bytes.as_slice())?;
-        place([Placement { path: at("placed"), content: Content::File { bytes, mode } }])?;
-        publishing(turn, Taken::Exchange)
+        place([Placement { path: at("placed"), content: Content::File { bytes, mode } }])
     };
     let read = || {
-        ["replaced", "created", "placed", "published/file"].iter().try_for_each(|name| {
+        ["replaced", "created", "placed"].iter().try_for_each(|name| {
             let (mut file, mut bytes) = (fs_err::File::open(at(name))?, Vec::new());
             let mode = file.metadata()?.permissions().mode() & 0o7777;
             file.read_to_end(&mut bytes)?;
@@ -160,7 +157,6 @@ fn a_reader_finds_every_version_whole_with_its_mode_by_each_way_to_place_it() ->
     };
     placing(0)?;
     watched(|| (1..=200).try_for_each(placing), read)??;
-    publishing(1, Taken::Keep)?;
-    assert_eq!((fs_err::read(at("published/file"))?, entries(folder.path())?.len()), (version(200).1, 4), "a kept folder stays, and nothing staged does");
+    assert_eq!(entries(folder.path())?.len(), 3, "nothing staged stays");
     Ok(())
 }
