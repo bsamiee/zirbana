@@ -16,12 +16,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{
-    COMPUTE_API, DeleteOption, InterfaceAddress, InterfaceSettings, NETWORK_INTERFACES, NetworkInterface, NetworkProfile, Reference, Resource, ResourceId, ResourceType, Subscription, VIRTUAL_MACHINES,
+    COMPUTE_API, DeleteOption, InterfaceAddress, InterfaceSettings, NETWORK_INTERFACES, NetworkInterface, NetworkProfile, PUBLIC_ADDRESSES, Reference, Resource, ResourceId, ResourceType,
+    Subscription, VIRTUAL_MACHINES,
 };
 use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission, is_same};
 
 use super::{Change, DiskDisposition, DiskRetention, Machine, MachineDisk, NetworkAttachment, Power, PowerState, Request};
-use crate::addresses::azure::{PUBLIC_ADDRESSES, PublicIp};
+use crate::addresses::azure::PublicIp;
 use crate::disks::check_exclusive;
 use crate::hardware::Hardware;
 use crate::offers::azure::{ResourceSku, location_name, sku};

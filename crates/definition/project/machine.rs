@@ -261,6 +261,8 @@ impl Capacity {
     #[must_use]
     pub fn security_groups(&self) -> &[ProviderName] { if let Self::Aws(aws::Ec2 { launch: Some(launch), .. }) = self { &launch.security_groups } else { &[] } }
 
+    pub(crate) fn launch_subnet(&self) -> Option<&str> { self.offering()?.subnet }
+
     #[must_use]
     pub fn provider_scope(&self) -> Option<ProviderScope<'_>> { self.offering().map(|offering| offering.scope) }
 }
@@ -272,6 +274,7 @@ pub(crate) struct Offering<'machine> {
     pub(crate) lacks: Option<&'static str> = None,
     pub(crate) login: Login = Login::Any,
     pub(crate) unattached: bool = false,
+    pub(crate) subnet: Option<&'machine str> = None,
     pub(crate) private: bool = false,
     pub(crate) assets: &'static [Kind] = &[Kind::Disk, Kind::Snapshot, Kind::Address, Kind::Image],
     pub(crate) options: &'static [AssetOption] = &[],

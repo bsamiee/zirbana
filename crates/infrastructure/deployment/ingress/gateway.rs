@@ -18,7 +18,7 @@ use zirbana_docker::containers::{is_running, labels, name_of, ports};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::{Change, Plan};
 use zirbana_docker::projects::replacement::{Handover, Retention};
-use zirbana_docker::{ContainerSpec, Docker, DockerError, Label, Project};
+use zirbana_docker::{ContainerSpec, Docker, Label, Project};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_provisioning::graph::{DataEffect, Interruption};
 use zirbana_reverse_proxy::Listener;
@@ -164,10 +164,7 @@ impl<'deployment> Gateway<'deployment> {
             return Ok(());
         }
         let (uid, gid) = USER;
-        self.docker.stop(proxy).await?;
-        self.docker.upload(proxy, &[Upload { path: account_file(), uid, gid, bytes: account.to_vec().into(), .. }]).await?;
-        self.docker.api().start_container(proxy, None).await.map_err(DockerError::from)?;
-        Ok(())
+        Ok(self.docker.restart_with(proxy, vec![Upload { path: account_file(), uid, gid, bytes: account.to_vec().into(), .. }]).await?)
     }
 
     fn held<'observed>(&self, observed: &'observed Observation) -> Option<&'observed ContainerInspectResponse> { observed.containers.iter().find(|held| name_of(held) == Some(&self.name)) }

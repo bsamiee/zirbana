@@ -41,7 +41,7 @@ class Launch(TypedDict):
     sshKey: NotRequired[str]
     """Name of an existing EC2 key pair to admit beside the engine's own key."""
     subnet: NotRequired[str]
-    """An existing subnet ID. Omit when a declared subnet assigns this machine."""
+    """An existing subnet ID. Leave it out when a declared subnet lists this machine."""
 
 
 class Ec2(Declaration):

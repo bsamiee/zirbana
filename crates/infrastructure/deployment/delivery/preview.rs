@@ -164,7 +164,7 @@ async fn clear(run: &Run, document: &Document, host: &Host, declared: &Environme
         let open = state.records.iter().filter_map(|(address, record)| Some((address, record.open().filter(|order| order.action != Action::Remove)?)));
         let (routes, others): (Vec<_>, Vec<_>) = open.partition(|(address, _)| matches!(address.segments(), [Segment::Route(_)]));
         for (route, order) in routes {
-            dns::close(&operator.accounts, claim, route, order).await?;
+            dns::close(claim, route, order).await?;
         }
         let ordered = others.into_iter().filter(|(address, _)| is_tunnel(address)).map(|(tunnel, order)| order.resumed(tunnel.clone()));
         DeploymentError::all(performed(run, &suppliers, claim, ordered.collect()).await?.into_values().filter_map(Result::err))

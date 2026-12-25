@@ -1015,21 +1015,21 @@ Done when a faulty update stops at its first stage, and the rest of the fleet ne
 
 No company of the brief needs these capabilities. Each waits for the event that brings it in.
 
-| [INDEX] | [CAPABILITY]                                         | [EVENT]                                              |
-| :-----: | :--------------------------------------------------- | :--------------------------------------------------- |
-|  [01]   | Kubernetes, K3s and hosted compute                   | Team that must run in a cluster it does not own      |
-|  [02]   | OVHcloud, Scaleway, Vultr, Linode                    | Team that orders there, as `ssh` runs their servers  |
-|  [03]   | SQS, Pub/Sub, Service Bus, Cloudflare Queues         | Consumer that already reads from one                 |
-|  [04]   | GitLab and Forgejo                                   | Team whose code is there                             |
-|  [05]   | SMS and feature flags                                | Company that names them                              |
-|  [06]   | Signed images, scans and their policy                | Audit that asks for evidence beyond a digest         |
-|  [07]   | Relationship authorization, child workflows          | Rights or runs that an app cannot keep in its tables |
-|  [08]   | Google Cloud Storage and Azure Blob for app buckets  | App that needs one, as both serve state and backups  |
-|  [09]   | ElastiCache, Memorystore, Upstash, cluster mode      | Cache larger than one server                         |
-|  [10]   | RFC 2136, zone transfer, DNSSEC                      | Domain that stays on a company's own name servers    |
-|  [11]   | IPv6 inside networks, NetBird routes, peering owners | Network that a team cannot address otherwise         |
-|  [12]   | Provider load balancers, private endpoints, Envoy    | Traffic beyond what entrances take                   |
-|  [13]   | RustFS, Garage, Neon, Supabase                       | Guarantee that a supported supplier lacks            |
-|  [14]   | Public status page                                   | Customer that asks for one                           |
+| [INDEX] | [CAPABILITY]                                        | [EVENT]                                              |
+| :-----: | :-------------------------------------------------- | :--------------------------------------------------- |
+|  [01]   | Kubernetes, K3s and hosted compute                  | Team that must run in a cluster it does not own      |
+|  [02]   | OVHcloud, Scaleway, Vultr, Linode                   | Team that orders there, as `ssh` runs their servers  |
+|  [03]   | SQS, Pub/Sub, Service Bus, Cloudflare Queues        | Consumer that already reads from one                 |
+|  [04]   | GitLab and Forgejo                                  | Team whose code is there                             |
+|  [05]   | SMS and feature flags                               | Company that names them                              |
+|  [06]   | Signed images, scans and their policy               | Audit that asks for evidence beyond a digest         |
+|  [07]   | Relationship authorization, child workflows         | Rights or runs that an app cannot keep in its tables |
+|  [08]   | Google Cloud Storage and Azure Blob for app buckets | App that needs one, as both serve state and backups  |
+|  [09]   | ElastiCache, Memorystore, Upstash, cluster mode     | Cache larger than one server                         |
+|  [10]   | RFC 2136, zone transfer, DNSSEC                     | Domain that stays on a company's own name servers    |
+|  [11]   | IPv6 in new subnets outside AWS, peering owners     | Network that a team cannot address otherwise         |
+|  [12]   | Provider load balancers, private endpoints, Envoy   | Traffic beyond what entrances take                   |
+|  [13]   | RustFS, Garage, Neon, Supabase                      | Guarantee that a supported supplier lacks            |
+|  [14]   | Public status page                                  | Customer that asks for one                           |
 
 Clusters are a target in the scope of the brief, and the code has no trace of them.

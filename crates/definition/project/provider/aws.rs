@@ -27,6 +27,7 @@ impl Ec2 {
             launches: self.launch.is_some(),
             login: Login::Stated,
             unattached: self.launch.as_ref().is_some_and(|launch| launch.subnet.is_none()),
+            subnet: self.launch.as_ref().and_then(|launch| launch.subnet.as_deref()),
             private: self.launch.as_ref().is_some_and(|launch| launch.public_ip == Some(false)),
             options: &[AssetOption::Device, AssetOption::Interface],
             ..
@@ -39,7 +40,7 @@ impl Ec2 {
 pub struct Launch {
     #[schemars(description = "The Amazon Machine Image to launch.")]
     pub ami: ProviderName,
-    #[schemars(description = "An existing subnet ID. Omit when a declared subnet assigns this machine.")]
+    #[schemars(description = "An existing subnet ID. Leave it out when a declared subnet lists this machine.")]
     pub subnet: Option<ProviderName> = None,
     #[schemars(description = "IDs of existing security groups. Omit to use the default group of the network.")]
     pub security_groups: Vec<ProviderName> = Vec::new(),

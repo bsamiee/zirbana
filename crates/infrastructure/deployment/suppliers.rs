@@ -141,7 +141,7 @@ impl Suppliers<'_> {
             ([Segment::Zone(_)], _) => Box::pin(dns::acquire(accounts, step, state)).await,
             ([Segment::Zone(_), Segment::Tunnel], Action::Remove) => Box::pin(edge::remove((environment, project), accounts, self.dockers.values(), &leaving()?, step)).await,
             ([Segment::Zone(_), Segment::Tunnel], _) => Box::pin(edge::create(environment, accounts, step, state)).await,
-            ([Segment::Route(_)], Action::Remove) => Box::pin(dns::withdraw(project, accounts, |machine| self.dockers.get(machine), step, state)).await,
+            ([Segment::Route(_)], Action::Remove) => Box::pin(dns::withdraw(project, accounts, |machine| self.dockers.get(machine), self.claim, step, state)).await,
             ([Segment::Route(_)], _) => Box::pin(dns::confirm(accounts, step)).await,
             ([Segment::App(_), Segment::Process(_)], _) => {
                 let Some(Attempt::Started(run)) = step.receipt()? else { return Err(refused(address, "has not started. Run `apply` to continue it")) };

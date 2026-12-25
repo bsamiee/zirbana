@@ -11,16 +11,12 @@ use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{DeleteOption, InterfaceAddress, NETWORK_API, NETWORK_INTERFACES, NetworkInterface, Reference, Resource, ResourceId, ResourceType, Subscription};
+use zirbana_accounts::azure::{DeleteOption, InterfaceAddress, NETWORK_INTERFACES, NetworkInterface, PUBLIC_ADDRESSES, Reference, Resource, ResourceId, ResourceType, Subscription};
 use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, ProviderError, Refusal, Submission, is_same};
 
 use super::{Address, AddressFamily, Change, Request, finished, selected};
 use crate::disks::{Attachment, Placement};
 use crate::machines::azure::{PROVIDER, cards, joined, public, read};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-pub(crate) const PUBLIC_ADDRESSES: ResourceType = ResourceType { namespace: "Microsoft.Network", name: "publicIPAddresses", version: NETWORK_API };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -76,9 +72,14 @@ impl Kind<Subscription> for Address {
     }
 
     async fn create(subscription: &Subscription, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let version = match request.family {
+            AddressFamily::Ipv4 => version(true),
+            AddressFamily::Ipv6(None) => version(false),
+            AddressFamily::Ipv6(Some(range)) => return Err(PROVIDER.refuse(range.subnet, Refusal::Unsupported("a public IPv6 address belongs to a region and no subnet"))),
+        };
         let body = json!({
             "sku": { "name": "Standard", "tier": "Regional" },
-            "properties": { "publicIPAllocationMethod": "Static", "publicIPAddressVersion": version(request.family == AddressFamily::Ipv4), "deleteOption": "Detach" }
+            "properties": { "publicIPAllocationMethod": "Static", "publicIPAddressVersion": version, "deleteOption": "Detach" }
         });
         subscription.put::<Self>(&Owner::name("resource", owner), owner, body).await
     }

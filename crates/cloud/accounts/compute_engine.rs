@@ -203,9 +203,10 @@ resources! {
     Instances instances Instance instance (Zone zone) [zone] (InstancesSetLabelsRequest on instance) {
         add_access_config AddAccessConfigRequest, attach_disk AttachDiskRequest, delete_access_config DeleteAccessConfigRequest, detach_disk DetachDiskRequest, resume ResumeRequest,
         set_disk_auto_delete SetDiskAutoDeleteRequest, set_labels SetLabelsRequest, set_machine_type SetMachineTypeRequest, set_tags SetTagsRequest, start StartRequest, stop StopRequest,
-        update UpdateRequest
+        update UpdateRequest, update_network_interface UpdateNetworkInterfaceRequest
     }
     Networks networks Network network (Global) [] () { add_peering AddPeeringRequest, remove_peering RemovePeeringRequest }
+    Routers routers Router router (Region region) [region] () { patch PatchRequest }
     Routes routes Route route (Global) [] () {}
     Snapshots snapshots Snapshot snapshot (Global) [] (GlobalSetLabelsRequest on resource) { set_labels SetLabelsRequest }
     Subnetworks subnetworks Subnetwork subnetwork (Region region) [region] () {}

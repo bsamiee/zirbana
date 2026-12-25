@@ -162,6 +162,16 @@ impl Docker {
         self.finishing(Box::pin(replacing)).await
     }
 
+    pub async fn restart_with(&self, container: &str, uploads: Vec<Upload>) -> Result<(), DockerError> {
+        let (docker, id) = (self.clone(), container.to_owned());
+        let restarting = async move {
+            docker.stop(&id).await?;
+            let uploaded = docker.upload(&id, &uploads).await;
+            DockerError::cleaned(uploaded, docker.unfenced().launch(&id).await.map(drop))
+        };
+        self.finishing(Box::pin(restarting)).await
+    }
+
     async fn run_as_root(&self, namespace: &Namespace, container: &str, command: &[&str], paths: &[&str]) -> Result<(), DockerError> {
         let ran = match self.run_within(namespace, container, command, paths, Limits { .. }).await {
             Err(stopped) if stopped.status() == Some(409) => {

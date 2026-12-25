@@ -22,7 +22,7 @@ class Launch(TypedDict):
     """An image slug or numeric ID in the region."""
     ipv6: NotRequired[bool]
     subnet: NotRequired[str]
-    """UUID of an existing subnet of `vpc`. Omit when a declared subnet assigns this machine."""
+    """UUID of an existing subnet of `vpc`. Leave it out when a declared subnet lists this machine."""
     vpc: NotRequired[str]
     """VPC UUID. Omit to use the regional default VPC."""
 

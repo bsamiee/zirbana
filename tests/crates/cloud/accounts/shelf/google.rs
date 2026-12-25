@@ -114,7 +114,8 @@ fn written(objects: &mut Objects, call: &Call, (method, path, place): (&str, &[&
             } else {
                 Value::Null
             };
-            let object = merged(objects.like(collection, &call.body), &json!({ "id": objects.number().to_string(), "disks": booted }));
+            let range = if text(&call.body, "/ipVersion") == "IPV6" { json!({ "address": "2600:1900:4000:7:0:1:0:0", "prefixLength": 96 }) } else { json!({}) };
+            let object = merged(merged(objects.like(collection, &call.body), &range), &json!({ "id": objects.number().to_string(), "disks": booted }));
             objects.hold(&held, object.clone());
             if *collection != "managedZones" {
                 return Ok(Value::Null);
@@ -129,6 +130,18 @@ fn written(objects: &mut Objects, call: &Call, (method, path, place): (&str, &[&
         ("PUT", _) => {
             drop(objects.edit(place, &json!({ "settings": null })));
             edited(objects, place, &call.body)
+        }
+        ("PATCH", [owner @ .., "updateNetworkInterface"]) => {
+            let owner = owner.join("/");
+            let mut interfaces = at(objects.held.get(&owner).ok_or(StatusCode::NOT_FOUND)?, "/networkInterfaces").clone();
+            let interface = interfaces.as_array_mut().into_iter().flatten().find(|held| call.asks("networkInterface") == held["name"].as_str()).ok_or(StatusCode::NOT_FOUND)?;
+            if interface["fingerprint"] != *at(&call.body, "/fingerprint") {
+                return Err(StatusCode::PRECONDITION_FAILED);
+            }
+            let left = if text(&call.body, "/stackType") == "IPV4_ONLY" { json!({ "ipv6AccessConfigs": [] }) } else { json!({}) };
+            let next = json!({ "fingerprint": format!("{:08}", objects.number()) });
+            *interface = merged(merged(merged(interface.take(), &call.body), &left), &next);
+            edited(objects, &owner, &json!({ "networkInterfaces": interfaces }))
         }
         ("PATCH", _) => edited(objects, place, &call.body),
         ("DELETE", ["v1", "projects", project, "instances", name]) if call.asks("enableFinalBackup") == Some("true") => {
@@ -157,5 +170,8 @@ fn whole(objects: &Objects, place: &str) -> Option<Value> {
         let is_returned = remote.into_iter().flatten().any(|back| place.ends_with(text(back, "/network")));
         merged(peering.clone(), &json!({ "state": if is_returned { "ACTIVE" } else { "INACTIVE" } }))
     });
+    let holds = |instance: &Value| at(instance, "/networkInterfaces").as_array().into_iter().flatten().any(|interface| at(interface, "/ipv6AccessConfigs/0/externalIpv6") == at(held, "/address"));
+    let users = objects.held.iter().filter(|(path, instance)| text(held, "/ipVersion") == "IPV6" && path.contains("/instances/") && holds(instance));
+    let scope = merged(scope, &json!({ "users": users.map(|(path, _)| format!("https://www.googleapis.com/{path}")).collect_vec() }));
     Some(merged(merged(held.clone(), &scope), &json!({ "selfLink": format!("https://www.googleapis.com/{place}"), "peerings": peerings.collect_vec() })))
 }

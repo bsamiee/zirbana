@@ -1,3 +1,5 @@
+use core::iter;
+
 use http::header::{IF_MATCH, IF_NONE_MATCH, LOCATION};
 use http::{HeaderValue, StatusCode};
 use itertools::Itertools;
@@ -20,6 +22,10 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
     let missing = || answered(StatusCode::NOT_FOUND, &json!({ "error": { "code": "ResourceNotFound", "message": format!("The Resource {place} was not found.") } }));
     let is_viewed = call.asks("statusOnly") == Some("true") || call.asks("$expand") == Some("instanceView");
     let view = if is_viewed { json!({ "properties": { "instanceView": objects.published("instanceView") } }) } else { json!({}) };
+    let holds = |holder: &Value| {
+        let addresses = at(holder, "/properties/publicIpAddresses").as_array().into_iter().flatten();
+        iter::once(at(holder, "/properties/natGateway")).chain(addresses).any(|held| placed(text(held, "/id")) == place)
+    };
     match (method, path.as_slice()) {
         ("GET", [.., "capabilities"]) => answered(StatusCode::OK, &json!({ "value": [objects.published("capabilities")] })),
         ("GET", [.., "all"]) => {
@@ -63,6 +69,7 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             objects.edit(&placed(&owner.join("/")), &tags).map_or_else(missing, |_| answered(StatusCode::OK, &call.body))
         }
         ("PATCH", _) => objects.edit(&place, &call.body).map_or_else(missing, |held| answered(StatusCode::OK, &held)),
+        ("DELETE", _) if objects.held.values().any(holds) => answered(StatusCode::BAD_REQUEST, &json!({ "error": { "code": "InUse", "message": format!("Resource {place} is in use.") } })),
         ("DELETE", _) => match objects.remove(&place) {
             None => reply(StatusCode::NO_CONTENT, ""),
             Some(_) if is_in_dns => reply(StatusCode::OK, ""),
@@ -97,7 +104,13 @@ fn whole(objects: &Objects, place: &str) -> Option<Value> {
     let properties = match place.split('/').nth_back(1)? {
         "virtualnetworks" => json!({ "subnets": list("subnets"), "virtualNetworkPeerings": list("virtualnetworkpeerings") }),
         "networksecuritygroups" => json!({ "subnets": users("networkSecurityGroup") }),
-        "routetables" => json!({ "subnets": users("routeTable") }),
+        "routetables" => {
+            let routes = at(held, "/properties/routes").as_array().into_iter().flatten().map(|route| {
+                let id = format!("{}/routes/{}", text(held, "/id"), text(route, "/name"));
+                merged(route.clone(), &json!({ "id": id, "properties": { "provisioningState": "Succeeded" } }))
+            });
+            json!({ "routes": routes.collect_vec(), "subnets": users("routeTable") })
+        }
         "virtualnetworkpeerings" => {
             let returning = format!("{}/virtualnetworkpeerings", placed(text(held, REMOTE)));
             let is_connected = objects.within(&returning).any(|back| place.starts_with(&format!("{}/virtualnetworkpeerings/", placed(text(back, REMOTE)))));

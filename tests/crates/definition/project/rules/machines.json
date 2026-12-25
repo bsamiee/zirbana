@@ -25,7 +25,7 @@
                 },
                 {
                     "id": "machine:joined",
-                    "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1", "launch": { "image": "ubuntu-26-04-x64", "subnet": "subnet-1" } } },
+                    "capacity": { "related": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1", "launch": { "image": "ubuntu-26-04-x64", "subnet": "subnet-1" } } } },
                     "connection": { "user": "deploy", "private": true }
                 },
                 { "id": "machine:own", "capacity": { "ssh": { "host": "own.internal" } } },
@@ -95,8 +95,8 @@
             ],
             "networks": [
                 { "id": "network:main", "provider": { "aws.vpc": { "region": "us-east-1" } }, "blocks": ["10.0.0.0/16"], "subnets": [{ "cidr": "10.0.0.0/24", "location": "us-east-1a", "machines": ["machine:member"] }] },
-                { "id": "network:hosted", "existing": "vpc-1", "provider": { "digitalocean.vpc": { "region": "fra1" } }, "blocks": ["10.2.0.0/16"], "subnets": [{ "cidr": "10.2.0.0/24", "existing": "subnet-1", "machines": ["machine:joined"] }] },
-                { "id": "network:own", "blocks": ["10.1.0.0/16"], "subnets": [{ "cidr": "10.1.0.0/24", "machines": ["machine:guest"] }] }
+                { "id": "network:hosted", "existing": "vpc-1", "provider": { "digitalocean.vpc": { "region": "fra1" } }, "blocks": ["10.2.0.0/16"], "subnets": [{ "cidr": "10.2.0.0/24", "existing": "subnet-1", "machines": [{ "refused": "machine:joined" }] }] },
+                { "id": "network:own", "blocks": ["10.1.0.0/16"], "subnets": [{ "cidr": "10.1.0.0/24", "machines": ["machine:guest", "machine:east"] }] }
             ],
             "disks": [
                 { "id": "disk:data", "on": "machine:east", "size": "10 GB", "slot": { "device": "/dev/sdf" } },
@@ -130,6 +130,7 @@
                 { "id": "address:incus", "on": { "refused": "machine:incus" } },
                 { "id": "address:group", "on": "machine:buy", "resourceGroup": { "refused": "studio" }, "interface": { "refused": "eni-1" } },
                 { "id": "address:six", "on": "machine:buy", "family": "ipv6" },
+                { "id": "address:sixth", "on": "machine:google", "family": "ipv6" },
                 { "id": "address:nosix", "on": "machine:east", "family": { "refused": "ipv6" } }
             ],
             "images": [{ "id": "image:base", "machine": "machine:buy" }, { "id": "image:ssh", "machine": { "refused": "machine:own" } }]

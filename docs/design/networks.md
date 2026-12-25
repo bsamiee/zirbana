@@ -50,21 +50,23 @@ New rules open before the engine prepares a machine. Old ones close at the end o
 
 Rules somebody else made are never closed. `plan` lists each one, and says when one opens SSH to more than `operators`. Rules that deny, or that it cannot read, are printed with `It can change who reaches SSH`. When a denial shuts out a stated rule as a whole, `plan` reports the network as refused and names that denial. Delete such rules at the supplier.
 
+At AWS, the network ACL of each subnet with a way to the internet gateway counts too. Its entry with the lowest number that matches decides, and the answer needs an outbound entry for ports 1024 to 65535. ACLs of private subnets are not read.
+
 Old rules stay open when closing them would shut out the address this run logs in from. The plan names the address. `apply` opens the new rules and releases the apps, removes nothing, and ends with a failure until `operators` admits the address or somebody applies from one that it does. A new network gives no login to compare. If you leave yourself out there, the first `apply` cannot log in. State the right range and run `apply` again, which first opens SSH through the supplier's API and then connects.
 
 EC2 machines with `securityGroups` are guarded by those groups alone. Zirbana neither changes nor reads them, and neither `operators` nor the ports of the proxy have an effect there. `plan` names each such machine with its groups. Networks under `existing` or `adopt` keep their firewall as it is, so open the ports for SSH and the proxy yourself.
 
 ## [03]-[PROVIDER_NETWORKS]
 
-Networks exist at AWS, Azure, DigitalOcean and Google Cloud. You state all ranges. Zirbana refuses overlaps inside a network and between `peers`, but knows nothing of your office or VPN. Only AWS and Azure can add a range to `blocks` later, and none can be removed.
+Networks exist at AWS, Azure, DigitalOcean and Google Cloud. You state all ranges, except that `ipv6: true` on a `vpc` at AWS takes a range AWS picks, and each subnet with `ipv6: true` a part of it. Zirbana refuses overlaps inside a network and between `peers`, but knows nothing of your office or VPN. Only AWS and Azure can add a range to `blocks` later, and none can be removed.
 
 Servers join their subnet when they are created. If you declare a running server in a subnet, it has to be there already, as the engine does not move it.
 
-`peers: [other]` on one network connects it with another of the same supplier. At AWS, Azure and Google Cloud they can be in different accounts.
+`peers: [other]` on one network connects it with another of the same supplier. At AWS, Azure and Google Cloud they can be in different accounts. When AWS reports a peering as failed, `apply` ends with its reason, and a removal takes that peering as gone.
 
 `staticRoute(to, via)` sends traffic of a subnet through a machine, and Zirbana turns on forwarding there. It adds no address translation, so a machine that leads others to the internet needs that rule from you.
 
-Machines without a public address need an exit to the internet, as the engine installs Docker and pulls images on them. `nat({ size, address })` creates one at DigitalOcean. At the other suppliers, the exit has to be your own.
+Machines without a public address need an exit to the internet, as the engine installs Docker and pulls images on them. `nat()` on a subnet creates a NAT gateway at each of the four suppliers, with `addresses` you reserved or one the supplier picks. AWS needs `uplink`, the range of a subnet with its own way out, where the gateway stands. DigitalOcean needs `size` and takes one address, Azure up to 16. Subnets behind a gateway at AWS get no IPv6 route to the internet.
 
 AWS networks get an internet gateway, and new machines in them a public IPv4 address unless `publicIp` is `false`. The route to that gateway stands in the main route table, so subnets that somebody else adds to the network reach the internet too.
 
@@ -81,14 +83,18 @@ Apps reach databases and other services on another machine, and the proxy reache
 
 ## [05]-[CHANGES_AND_REMOVAL]
 
-- Subnets with another range are new subnets. The former one stays with its machines
+- Subnets with another range are new subnets. The former one stays with its machines, unless the new range overlaps it
+- Former subnets under a new range go first, with their route table and NAT gateway, and `plan` names them
+- While somebody else stands in such a subnet, `plan` refuses. `apply` for chosen apps has to include its removal
+- DigitalOcean never removes the default subnet of a network, so its range cannot move
+- Machines keep forwarding while the route table of a subnet that left the definition leads to them
 - Dropped `peers` and `staticRoute` entries are removed by the next `apply` for the whole environment
 - Networks, subnets and NAT gateways that leave the definition stay, and cost money, until `zirbana destroy production --apply`
-- `destroy` keeps a subnet, its routes and its network while somebody else has something in it, and names that. At Google Cloud it sees machines alone
+- `destroy` keeps a subnet, its routes and its network while somebody else has something in it, and names that
+- That holds for the default subnet a supplier made too. At Google Cloud `destroy` sees machines and NAT gateways alone
 
 ## [06]-[NOT_BUILT]
 
-- Machines keep forwarding while a route table that left the definition leads to them. Today the next `apply` ends it, and what still stands in that subnet loses its way out
 - Firewall rules on a host go in Docker's `DOCKER-USER` chain. Rules elsewhere do not see traffic to published ports
 - With plain WireGuard, each machine makes its own key pair, and the engine receives the public key alone. State that leaks then opens no tunnel
 - Machines stay in the old mesh until every connection uses the new one, as the engine can otherwise lose its own way to them

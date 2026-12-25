@@ -7,19 +7,21 @@ use async_trait::async_trait;
 #[cfg(any(feature = "digitalocean", feature = "google"))]
 use backon::{ExponentialBuilder, Retryable};
 use futures::{StreamExt, TryStreamExt, stream};
+#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+use ipnet::IpNet;
 #[cfg(any(feature = "aws", feature = "digitalocean"))]
 use itertools::Itertools;
 #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
 use zirbana_accounts::Owner;
-#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-use zirbana_accounts::Provider;
-#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-use zirbana_accounts::Refusal;
 #[cfg(any(feature = "digitalocean", feature = "google"))]
 use zirbana_accounts::Standing;
 use zirbana_accounts::{Discovery, Observation, ProviderError, Supplier};
+#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+use zirbana_accounts::{Provider, Refusal};
 
 use crate::resources::{Firewall, IpForwarding, NatGateway, Network, Occupant, Peering, Resource, RouteTable, Subnet};
+#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+use crate::topology::NatSpec;
 use crate::topology::NetworkSpec;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -53,7 +55,11 @@ pub trait Networks: Supplier<Network> + Supplier<Subnet> + Supplier<Firewall> + 
 
     fn nat_gateways(&self) -> Option<&dyn Supplier<NatGateway>> { None }
 
+    fn routes_nat_gateways(&self) -> bool { true }
+
     fn routes_peerings(&self) -> bool { false }
+
+    fn assigns_ipv6(&self) -> bool { false }
 
     fn admits(&self) -> Reach { Reach::Peers }
 
@@ -82,6 +88,12 @@ impl dyn Networks + '_ {
         let is_returned = |found: &Observation<Resource>| found.observed.try_as_peering_ref().is_some_and(|peering| peers.contains(&peering.network));
         Ok(inside.into_iter().filter(|found| !is_returned(found)).collect())
     }
+
+    pub async fn default_occupants(&self, network: &str) -> Result<Vec<Occupant>, ProviderError> {
+        let defaults = Supplier::<Subnet>::list(self).try_filter(|found| ready(found.observed.default && found.observed.network == network));
+        let inside = defaults.and_then(async |found| self.occupants(network, &found.identity.id).await).try_concat().await?;
+        Ok(inside.into_iter().filter(|occupant| !matches!(occupant, Occupant::NatGateway(_))).collect())
+    }
 }
 
 fn listed<T: zirbana_accounts::Resource>(supplier: &dyn Supplier<T>) -> Discovery<'_, Resource>
@@ -99,6 +111,12 @@ fn looped(provider: Provider, spec: &NetworkSpec) -> Option<ProviderError> {
     let mut outward = spec.subnets.iter().flat_map(|(range, subnet)| subnet.routes.iter().map(move |route| (range, subnet, route)));
     let looped = outward.find(|(_, subnet, (destination, via))| destination.prefix_len() == 0 && via.as_ref().is_some_and(|machine| subnet.machines.contains(machine)));
     looped.map(|(range, ..)| provider.refuse(range, Refusal::Invalid("its default route leads to a machine inside it, whose own traffic would come back to it")))
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+fn untranslatable(provider: Provider, spec: &NetworkSpec, fault: impl Fn(IpNet, &NatSpec) -> Option<Refusal>) -> Option<ProviderError> {
+    let mut gateways = spec.subnets.iter().filter_map(|(range, subnet)| Some((*range, subnet.nat.as_ref()?)));
+    gateways.find_map(|(range, nat)| Some(provider.refuse(format_args!("the NAT gateway of {range}"), fault(range, nat)?)))
 }
 
 #[cfg(any(feature = "digitalocean", feature = "google"))]

@@ -27,8 +27,9 @@ impl Compute {
             launches: self.launch.is_some(),
             login: Login::Unprivileged,
             unattached: self.launch.as_ref().is_some_and(|launch| launch.network.is_none() && launch.subnetwork.is_none()),
+            subnet: self.launch.as_ref().and_then(|launch| launch.subnetwork.as_deref()),
             private: self.launch.as_ref().is_some_and(|launch| !launch.external_ip),
-            options: &[AssetOption::Device, AssetOption::Interface],
+            options: &[AssetOption::Device, AssetOption::Interface, AssetOption::Ipv6],
             ..
         }
     }
@@ -41,7 +42,7 @@ pub struct Launch {
     pub image: ProviderName,
     #[schemars(description = "An existing network resource path. Omit when a subnetwork identifies its network.")]
     pub network: Option<ProviderName> = None,
-    #[schemars(description = "An existing subnetwork resource path. Omit when a declared subnet assigns this machine.")]
+    #[schemars(description = "An existing subnetwork resource path. Leave it out when a declared subnet lists this machine.")]
     pub subnetwork: Option<ProviderName> = None,
     #[schemars(description = "Assign a public IPv4 address.")]
     pub external_ip: bool = false,

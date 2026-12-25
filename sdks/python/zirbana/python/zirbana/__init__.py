@@ -1146,39 +1146,42 @@ def machine_image(
 
 
 class Nat(Declaration):
-    """Gateway through which the machines of a DigitalOcean subnet reach the internet."""
+    """Gateway through which machines without a public address reach the internet."""
 
     __slots__ = ()
 
 
 def nat(
     *,
-    address: str | None = None,
+    addresses: ListOf[str] | None = None,
     adopt: str | None = None,
     aliases: ListOf[Address] | None = None,
     existing: str | None = None,
     protect: bool | None = None,
     size: int | None = None,
+    uplink: IpNet | None = None,
 ) -> Nat:
-    """Gateway through which the machines of a DigitalOcean subnet reach the internet.
+    """Gateway through which machines without a public address reach the internet.
 
     Args:
-        address: An allocated, unassigned public IPv4 address from the provider account.
+        addresses: Allocated, unassigned public IPv4 addresses of the provider account. DigitalOcean takes one, Azure up to 16. Omit to let the provider choose.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
-        size: DigitalOcean NAT gateway size. Required when creating a gateway.
+        size: Size of a DigitalOcean gateway, required for a new one. The other providers sell no sizes.
+        uplink: Range of the subnet that holds an AWS gateway, which has its own way to the internet. Required at AWS alone.
     """
     return build(
         Nat,
         {
-            "address": address,
+            "addresses": addresses,
             "adopt": adopt,
             "aliases": aliases,
             "existing": existing,
             "protect": protect,
             "size": size,
+            "uplink": uplink,
         },
     )
 
@@ -1747,6 +1750,7 @@ def subnet(
     adopt: str | None = None,
     aliases: ListOf[Address] | None = None,
     existing: str | None = None,
+    ipv6: bool | None = None,
     location: str | None = None,
     machines: ListOf[Machine] | None = None,
     protect: bool | None = None,
@@ -1758,6 +1762,7 @@ def subnet(
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
+        ipv6: Give the subnet a part of the IPv6 range that AWS picks for the network, beside its `cidr`.
         location: AWS Availability Zone or Google Cloud region of the subnet, required for a new one. Omit it at other providers.
         machines: Machines with an address in the subnet. A provider's machine joins one subnet.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
@@ -1769,6 +1774,7 @@ def subnet(
             "adopt": adopt,
             "aliases": aliases,
             "existing": existing,
+            "ipv6": ipv6,
             "location": location,
             "machines": machines,
             "protect": protect,
@@ -1835,6 +1841,7 @@ def vpc(
     adopt: str | None = None,
     aliases: ListOf[Address] | None = None,
     existing: str | None = None,
+    ipv6: bool | None = None,
     operators: ListOf[IpNet] | None = None,
     peers: ListOf[Vpc] | None = None,
     protect: bool | None = None,
@@ -1848,6 +1855,7 @@ def vpc(
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
+        ipv6: Have AWS pick an IPv6 range for the network, beside its `blocks`. Azure takes one you state in `blocks`.
         operators: Source CIDRs for public SSH on a virtual network this environment creates. Required when a machine in the network exposes SSH.
         peers: Other networks in this environment to peer with. Declare each peering once.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
@@ -1861,6 +1869,7 @@ def vpc(
             "adopt": adopt,
             "aliases": aliases,
             "existing": existing,
+            "ipv6": ipv6,
             "operators": operators,
             "peers": peers,
             "protect": protect,

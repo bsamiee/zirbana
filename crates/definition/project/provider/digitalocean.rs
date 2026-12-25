@@ -29,6 +29,7 @@ impl Droplet {
             launches: self.launch.is_some(),
             lacks: self.region.is_none().then_some("a DigitalOcean region"),
             login: Login::Unprivileged,
+            subnet: self.launch.as_ref().and_then(|launch| launch.subnet.as_deref()),
             options: &[AssetOption::Ipv6],
             ..
         }
@@ -42,7 +43,7 @@ pub struct Launch {
     pub image: ProviderName,
     #[schemars(description = "VPC UUID. Omit to use the regional default VPC.")]
     pub vpc: Option<ProviderName> = None,
-    #[schemars(description = "UUID of an existing subnet of `vpc`. Omit when a declared subnet assigns this machine.")]
+    #[schemars(description = "UUID of an existing subnet of `vpc`. Leave it out when a declared subnet lists this machine.")]
     pub subnet: Option<ProviderName> = None,
     pub ipv6: bool = false,
 }

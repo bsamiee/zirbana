@@ -25,7 +25,7 @@ class Launch(TypedDict):
     network: NotRequired[str]
     """An existing network resource path. Omit when a subnetwork identifies its network."""
     subnetwork: NotRequired[str]
-    """An existing subnetwork resource path. Omit when a declared subnet assigns this machine."""
+    """An existing subnetwork resource path. Leave it out when a declared subnet lists this machine."""
 
 
 class Compute(Declaration):

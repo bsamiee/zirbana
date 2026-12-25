@@ -2,7 +2,6 @@ use core::fmt;
 use core::future::ready;
 use core::hash::BuildHasher;
 use core::net::{IpAddr, SocketAddr};
-use core::time::Duration;
 use std::collections::{BTreeSet, HashMap};
 use std::hash::RandomState;
 
@@ -10,13 +9,14 @@ use futures::{StreamExt, stream};
 use hickory_resolver::TokioResolver;
 use hickory_resolver::config::ResolverOpts;
 use hickory_resolver::proto::op::{DnsResponse, Query, ResponseCode};
+use hickory_resolver::proto::rr::rdata::CNAME;
 use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
 use itertools::Itertools;
 use serde::Serialize;
 use zirbana_accounts::Provider;
 
 pub use crate::delegation::resolver;
-use crate::delegation::{delegation, exchange};
+use crate::delegation::{addresses, delegation, exchange};
 use crate::errors::DnsError;
 use crate::records::presentation::TextForm;
 use crate::records::{RecordKey, RecordSet, Ttl, canonical};
@@ -50,9 +50,10 @@ impl Expectation {
                 answer.serves(records) && (!states_ttl || [Ttl::Automatic, Ttl::Seconds(*ttl)].contains(&records.ttl()))
             }
             (Self::Included(records), Answer::Served { values, .. }) => records.values().is_subset(values),
-            (Self::Withdrawn(records), Answer::Served { values, .. }) => !records.is_proxied() && !stands_in(records, values) && values.is_disjoint(records.values()),
+            (Self::Published(records) | Self::Included(records), Answer::Flattened { .. }) => answer.serves(records),
+            (Self::Withdrawn(records), Answer::Served { values, .. }) => !records.is_proxied() && values.is_disjoint(records.values()),
             (Self::Withdrawn(_), Answer::Absent(_)) => true,
-            (_, Answer::Absent(_) | Answer::Unusable(_) | Answer::Silent(_)) => false,
+            (_, Answer::Flattened { .. } | Answer::Absent(_) | Answer::Unusable(_) | Answer::Silent(_)) => false,
         }
     }
 }
@@ -63,6 +64,11 @@ pub enum Answer {
     Served {
         ttl: u32,
         values: BTreeSet<RData>,
+    },
+    #[display("{}, and its target has {}", presented(values, None), if target.is_empty() { "no address".to_owned() } else { target.iter().join(", ") })]
+    Flattened {
+        values: BTreeSet<RData>,
+        target: BTreeSet<IpAddr>,
     },
     Absent(String),
     Unusable(String),
@@ -100,7 +106,14 @@ impl Answer {
     }
 
     #[must_use]
-    pub fn serves(&self, records: &RecordSet) -> bool { matches!(self, Self::Served { values, .. } if stands_in(records, values) || !records.is_proxied() && values == records.values()) }
+    pub fn serves(&self, records: &RecordSet) -> bool {
+        match self {
+            Self::Served { values, .. } if records.is_proxied() => values.iter().all(|value| value.ip_addr().is_some()) && values.is_disjoint(records.values()),
+            Self::Served { values, .. } => values == records.values(),
+            Self::Flattened { values, target } => values.iter().all(|value| value.ip_addr().is_some_and(|ip| target.contains(&ip))),
+            Self::Absent(_) | Self::Unusable(_) | Self::Silent(_) => false,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -128,9 +141,9 @@ impl fmt::Display for Propagation {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 struct Inquiry<'zone> {
+    resolver: &'zone TokioResolver,
     apex: &'zone Name,
     flattens: bool,
-    limit: Duration,
 }
 
 impl Inquiry<'_> {
@@ -145,7 +158,7 @@ impl Inquiry<'_> {
     async fn answer(&self, ip: IpAddr, expected: &Expectation) -> Answer {
         let (records, name) = (expected.records(), &expected.records().key().name);
         let found = self.found(ip, name, records).await;
-        let is_left = matches!((expected, &found), (Expectation::Withdrawn(_), Answer::Served { .. })) && !expected.holds(&found);
+        let is_left = matches!((expected, &found), (Expectation::Withdrawn(_), Answer::Served { .. } | Answer::Flattened { .. })) && !expected.holds(&found);
         let owner = if name.is_wildcard() { name.base_name() } else { name.clone() };
         let unused = format!("{:x}", RandomState::new().hash_one(name));
         match owner.base_name().prepend_label(unused.as_str()) {
@@ -156,16 +169,24 @@ impl Inquiry<'_> {
 
     async fn found(&self, ip: IpAddr, name: &Name, records: &RecordSet) -> Answer {
         let kind = records.key().kind;
-        let is_replaced = records.is_proxied() || self.flattens && kind == RecordType::CNAME;
-        match self.ask(ip, name, if is_replaced { RecordType::A } else { kind }).await {
+        let is_flattened = self.flattens && !records.is_proxied() && kind == RecordType::CNAME;
+        let is_replaced = records.is_proxied() || is_flattened;
+        let answer = match self.ask(ip, name, if is_replaced { RecordType::A } else { kind }).await {
             Answer::Absent(_) if is_replaced => self.ask(ip, name, RecordType::AAAA).await,
             answer => answer,
+        };
+        match (answer, records.values().first()) {
+            (Answer::Served { values, .. }, Some(RData::CNAME(CNAME(target)))) if is_flattened && values.iter().all(|value| value.ip_addr().is_some()) => {
+                let known = addresses(self.resolver, target).await;
+                known.map_or_else(|reason| Answer::Unusable(format!("an address, and those of its target {target} are unknown ({reason})")), |target| Answer::Flattened { values, target })
+            }
+            (answer, _) => answer,
         }
     }
 
     async fn ask(&self, ip: IpAddr, name: &Name, kind: RecordType) -> Answer {
         let query = Query::query(name.clone(), kind);
-        let reply = exchange(self.limit, SocketAddr::new(ip, 53), query.clone(), false).await;
+        let reply = exchange(self.resolver.options().timeout, SocketAddr::new(ip, 53), query.clone(), false).await;
         reply.map_or_else(|error| Answer::Silent(error.to_string()), |reply| Answer::from_zone(self.apex, &query, &reply))
     }
 }
@@ -175,8 +196,8 @@ pub async fn propagation(resolver: &TokioResolver, zone: &Zone, expected: Vec<Ex
     expected.iter().try_for_each(|each| zone.holding(each.records().key()).map(drop))?;
     zone.check_public()?;
     let servers = delegation(resolver, &apex).await;
-    let (limit, concurrent) = (resolver.options().timeout, resolver.options().max_active_requests);
-    let inquiry = Inquiry { apex: &apex, flattens: zone.provider == Some(Provider::Cloudflare), limit };
+    let concurrent = resolver.options().max_active_requests;
+    let inquiry = Inquiry { resolver, apex: &apex, flattens: zone.provider == Some(Provider::Cloudflare) };
     let ips = servers.iter().flatten().filter_map(|(_, addresses)| addresses.as_ref().ok()).flatten().copied().collect::<BTreeSet<_>>();
     let share = concurrent.div_ceil(ips.len().max(1));
     let answers = stream::iter(ips).map(async |ip| (ip, inquiry.answers(ip, &expected, share).await)).buffer_unordered(concurrent).collect::<HashMap<_, _>>().await;
@@ -216,11 +237,6 @@ impl ZoneClient {
         let reply = exchange(ResolverOpts::default().timeout, server, query.clone(), true).await.map_err(DnsError::protocol(format_args!("ask {server} for {key}")))?;
         Ok(Answer::of(&query, &reply))
     }
-}
-
-fn stands_in(records: &RecordSet, values: &BTreeSet<RData>) -> bool {
-    let is_replaced = records.is_proxied() || records.key().kind == RecordType::CNAME;
-    is_replaced && values.iter().all(|value| value.ip_addr().is_some()) && values.is_disjoint(records.values())
 }
 
 fn presented(values: &BTreeSet<RData>, ttl: Option<u32>) -> String {

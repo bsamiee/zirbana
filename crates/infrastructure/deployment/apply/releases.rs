@@ -334,7 +334,7 @@ impl<'run> Deploying<'run> {
 
     async fn entered<'seen>(&self, host: &'seen Host<'run>, observed: &'seen Observation, account: Option<&[u8]>) -> Result<Ingress<'seen>, DeploymentError> {
         let gateway = Gateway::new(&host.ready()?.docker, &self.operator.project, &host.machine.id);
-        let ingress = Ingress { gateway, observed, environment: self.named, placement: &self.placement, proxy: OnceCell::new(), tunnels: Mutex::default(), bound: self.bound };
+        let ingress = Ingress { gateway, claim: self.claim, observed, environment: self.named, placement: &self.placement, proxy: OnceCell::new(), tunnels: Mutex::default(), bound: self.bound };
         ingress.open(self.exposure(host).await?, account, &self.claim.state()).await?;
         Ok(ingress)
     }
@@ -352,6 +352,7 @@ impl<'run> Deploying<'run> {
 
     async fn leave_entrances(&self, host: &Host<'run>, former: &BTreeSet<&Domain>) -> Result<(), DeploymentError> {
         let (docker, project, before) = (&host.ready()?.docker, &self.operator.project, self.claim.state());
+        self.claim.admit().await?;
         let leaving = join_all(former.iter().map(async |named| Box::pin(dns::leave(project, &self.operator.accounts, &before, named)).await)).await;
         DeploymentError::all(leaving.into_iter().filter_map(Result::err))?;
         self.claim.update(|state| former.iter().try_for_each(|named| dns::settle(state, named))).await?;

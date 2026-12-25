@@ -137,6 +137,8 @@ pub async fn review(account: &dyn Compute, records: &Records, machine: &str, siz
 - Azure: images need a machine that you generalized in the guest, which never starts again, and launched with `Security::Standard`
 - Azure: machines on a `NetworkAttachment` get a public address unless `Launch::private` is true
 - AWS: without `Launch::public_ip`, the subnet decides about a public address. Removed images leave their snapshots, which are billed
+- Google Cloud: a reserved IPv6 address is a /96 range of one subnet, which needs external IPv6. State the subnet and who uses the range with `AddressFamily::Ipv6(Some(SubnetRange { .. }))`, or pass the machine it is for
+- Google Cloud: `Unassign` of an IPv6 range leaves the network interface with IPv4 alone. An interface with IPv6 alone keeps its range as long as the machine exists
 - Google Cloud: organizations that enforce OS Login refuse the order, as machines take their SSH key from metadata
 - DigitalOcean: name a `Launch::user` other than `root`, whose expired password refuses every command over SSH
 - DigitalOcean: reserved addresses record no owner, so store the IP that `create` returns

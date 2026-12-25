@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::{Declaration, Kind, Location, Lookup, Natives, Progress, Provider, Recorded, Records, Resource, Standing, Supplier, azure, digitalocean, google, hostinger, incus};
 use zirbana_accounts_tests::{Answers, Bytes, Cloud, Internet, Outcome, Reply, Request, Shelf, bought, google_key, keeps_the_contract, online};
-use zirbana_compute::addresses::{self, Address, AddressFamily};
+use zirbana_compute::addresses::{self, Address, AddressFamily, Endpoint, SubnetRange};
 use zirbana_compute::disks::{self, Disk, Snapshot};
 use zirbana_compute::images::Image;
 use zirbana_compute::inventory::{Compute, Stock};
@@ -155,7 +155,9 @@ fn google_keeps_the_contract() -> Outcome {
         let made = ordered(&project, &server).await?;
         let script = made.metadata.iter().flat_map(|metadata| &metadata.items).find(|item| item.key.as_deref() == Some("startup-script"));
         assert_listens(script.and_then(|script| script.value.as_deref()));
-        keep_the_contract(internet, &project, &server).await
+        keep_the_contract(internet, &project, &server).await?;
+        let range = SubnetRange { subnet: "projects/shop/regions/europe-west1/subnetworks/web", endpoint: Endpoint::LoadBalancer };
+        keeps_the_contract::<Address, _>(internet, &project, async || Ok(()), |()| addresses::Request { family: AddressFamily::Ipv6(Some(range)), machine: None }).await
     })
 }
 
@@ -262,6 +264,31 @@ fn an_address_is_assigned_though_another_writer_changes_the_interface_meanwhile(
         let interface = subscription.client.find::<azure::Resource<azure::NetworkInterface>>(&subscription.url(azure::NETWORK_INTERFACES, "web")?).await?.ok_or("the interface is gone")?;
         let assigned = interface.properties.as_ref().and_then(|card| card.ip_configurations.first()?.properties.as_ref()?.public_ip_address.as_ref()?.id.as_deref());
         assert_eq!((assigned.map(str::to_ascii_lowercase), interface.tag("team")), (Some(format!("/{ADDRESS}")), Some("billing")), "the address and what the other writer stated");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_google_machine_takes_a_reserved_ipv6_range_for_its_ephemeral_one_and_gives_it_back() -> Outcome {
+    let shelf = Shelf::google(|objects| {
+        let ephemeral = json!({ "name": "External IPv6", "type": "DIRECT_IPV6", "externalIpv6": "2600:1900:4000:7:0:9:0:0", "externalIpv6PrefixLength": 96 });
+        let subnet = "https://www.googleapis.com/compute/v1/projects/shop/regions/europe-west1/subnetworks/web";
+        let interface = json!({ "name": "nic0", "fingerprint": "AAAA", "stackType": "IPV4_IPV6", "ipv6AccessConfigs": [ephemeral], "subnetwork": subnet });
+        objects.stock("instances", "compute/v1/projects/shop/zones/europe-west1-b/instances/web", &json!({ "name": "web", "id": "7000", "networkInterfaces": [interface] }));
+    });
+    online(shelf, async |_| {
+        let client = google::Client::connect(google::Credential::ServiceAccount(&google_key("shop")?))?;
+        let project = &google::Project { client, id: "shop".to_owned(), location: Location { region: None, zone: Some("europe-west1-b".to_owned()) } };
+        let (machines, addresses, owner): (&dyn Supplier<Machine>, &dyn Supplier<Address>, _) = (project, project, Uuid::new_v4());
+        let machine = &machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
+        let range = bought(addresses, addresses::Request { family: AddressFamily::Ipv6(None), machine: Some(machine) }, owner).await?;
+        let recorded = Recorded { identity: range.identity, owner: Some(owner), account: None };
+        let place = disks::Placement { machine, interface: None };
+        for (change, want) in [(addresses::Change::Assign(place), vec![Some("nic0".to_owned())]), (addresses::Change::Unassign(place), Vec::new())] {
+            addresses.change(&recorded, &change, Uuid::new_v4()).await?;
+            let held = addresses.require(&recorded).await?.observed.assigned.into_iter().map(|held| held.interface).collect::<Vec<_>>();
+            assert_eq!(held, want, "{change:?}");
+        }
         Ok(())
     })
 }

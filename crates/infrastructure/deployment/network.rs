@@ -3,26 +3,26 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use futures::future::{OptionFuture, join_all};
+use futures::future::{OptionFuture, join, join_all};
 use futures::{StreamExt, stream};
 use ipnet::IpNet;
 use itertools::Itertools;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
 use zirbana::machine::Retirement;
 use zirbana::names::Name;
-use zirbana::network::{INTERNET, Subnet, Vpc};
+use zirbana::network::{INTERNET, Subnet, Vpc, overlap};
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::route::Ingress;
-use zirbana_accounts::{Lookup, Recorded, Supplier, is_same};
+use zirbana_accounts::{Lookup, Provider, Recorded, Supplier, is_same};
 use zirbana_compute::machines::NetworkAttachment;
 use zirbana_machine::sysctl::{self, forwarding_key};
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_provisioning::graph::Action;
-use zirbana_provisioning::record::Record;
+use zirbana_provisioning::record::{Record, Request};
 use zirbana_virtual_networks::Networks;
 use zirbana_virtual_networks::group::{Goal, Group, Members};
 use zirbana_virtual_networks::resources::{IngressRule, Machine, Occupant};
@@ -32,6 +32,7 @@ use self::internet_access::InternetAccess;
 use crate::accounts::Accounts;
 use crate::accounts::compute::provider;
 use crate::accounts::providers::Place;
+use crate::retirement::resources::consumer;
 use crate::state::{DEFAULT, Snapshot, object};
 use crate::storage::refused;
 use crate::suppliers::{Identities, unsupported_by};
@@ -100,21 +101,27 @@ impl<'deployment> Topology<'deployment> {
     ) -> Result<topology::Topology, DeploymentError> {
         let ids = clients.iter().map(|(declared, _)| &declared.id).collect::<BTreeSet<_>>();
         let source = |address: &Address, stated: &Origin| identities.map_or_else(|| Ok(stated.clone()), |identities| identities.state.origin(address, stated)).map(source_of);
-        let specs = clients.iter().map(|(declared, _)| {
+        let specs = clients.iter().map(|(declared, networks)| {
+            let is_unrouted = |destination: &IpNet, has_gateway: bool| has_gateway && *destination == INTERNET[0] && !networks.routes_nat_gateways();
             let subnets = declared.subnets.iter().map(|subnet| {
                 let routes = subnet.routes.iter().map(|route| (route.to, Some(route.via.name().to_string())));
                 let address = Address::from(&declared.id).child(Segment::Subnet(subnet.cidr));
-                let (stated, table) = (self.destinations(declared, subnet), address.child(Segment::RouteTable));
-                let requests = identities.and_then(|identities| identities.state.record(&table)).into_iter().flat_map(Record::requests);
-                let recorded = requests.map(|request| serde_path_to_error::deserialize::<_, BTreeSet<IpNet>>(&request.work)).collect::<Result<Vec<_>, _>>()?;
-                let withdrawn = recorded.into_iter().flatten().filter(|destination| !stated.contains(destination)).map(|destination| (destination, None));
+                let [table, gateway] = [Segment::RouteTable, Segment::Gateway].map(|part| address.child(part));
+                let stated = self.destinations(declared, subnet).into_iter().filter(|destination| !is_unrouted(destination, subnet.nat.is_some())).collect::<BTreeSet<_>>();
+                let recorded = identities.and_then(|identities| identities.state.record(&table)).into_iter().flat_map(Record::requests).map(|request| {
+                    let is_translated = request.dependencies.contains(&gateway);
+                    Ok::<_, DeploymentError>(destinations_of(request)?.into_iter().filter(move |destination| !is_unrouted(destination, is_translated)))
+                });
+                let recorded = recorded.flatten_ok().collect::<Result<BTreeSet<_>, _>>()?;
+                let withdrawn = (&recorded - &stated).into_iter().map(|destination| (destination, None));
                 let nat = subnet.nat.as_ref().map(|nat| {
-                    let source = source(&address.child(Segment::Gateway), &nat.origin)?;
-                    Ok::<_, DeploymentError>(NatSpec { source, size: nat.size, addresses: nat.address.into_iter().collect(), ..NatSpec::default() })
+                    let source = source(&gateway, &nat.origin)?;
+                    Ok::<_, DeploymentError>(NatSpec { source, uplink: nat.uplink, size: nat.size, addresses: nat.addresses.iter().copied().collect(), ..NatSpec::default() })
                 });
                 let spec = SubnetSpec {
                     source: source(&address, &subnet.origin)?,
                     location: subnet.location.as_ref().map(ToString::to_string),
+                    ipv6: subnet.ipv6,
                     machines: subnet.machines.iter().map(|machine| machine.name().to_string()).collect(),
                     routes: withdrawn.chain(routes).collect(),
                     nat: nat.transpose()?,
@@ -125,6 +132,7 @@ impl<'deployment> Topology<'deployment> {
                 owner: self.owner(declared.id.name()),
                 source: source(&(&declared.id).into(), &declared.origin)?,
                 prefixes: declared.blocks.iter().copied().collect(),
+                ipv6: declared.ipv6,
                 subnets: subnets.collect::<Result<_, DeploymentError>>()?,
                 peers: declared.peers.iter().filter(|peer| ids.contains(peer)).map(|peer| peer.name().to_string()).collect(),
                 ingress: (declared.origin == Origin::Create).then(|| rules(declared)),
@@ -159,19 +167,43 @@ impl<'deployment> Topology<'deployment> {
         });
         let names = opened.iter().map(|(declared, _)| *declared).collect::<Vec<_>>();
         let native = self.native(opened, state.map(Identities::from), |network| internet_access::rules(self.environment, network, ingress))?;
-        let observed = stream::iter(names).map(async |declared| (declared.id.name().clone(), self.observe_network(&native, declared).await)).buffer_unordered(bound.get());
+        let observed = stream::iter(names).map(async |declared| (declared.id.name().clone(), self.observe_network(&native, declared, state).await)).buffer_unordered(bound.get());
         Ok(observed.chain(stream::iter(unavailable)).collect().await)
     }
 
-    async fn observe_network(&self, native: &topology::Topology, declared: &Vpc) -> Result<Network, DeploymentError> {
+    async fn observe_network(&self, native: &topology::Topology, declared: &Vpc, state: Option<&Snapshot>) -> Result<Network, DeploymentError> {
+        let replaced = OptionFuture::from(state.map(|state| self.replaced(state, declared.id.name()))).await.transpose()?.unwrap_or_default();
         let name = declared.id.name().to_string();
         let keys = native.keys().into_iter().filter(|key| key.network == name);
         let observed = native.observe(keys).await?;
-        let changes = native.changes(&name, &observed)?;
+        let leaving = replaced.iter().flat_map(parts_of).map(|key| (key, Action::Remove));
+        let changes = native.changes(&name, &observed)?.into_iter().chain(leaving).collect::<Vec<_>>();
         let is_ready = changes.iter().all(|(key, _)| key.part != Part::Firewall);
         let firewall = observed.get(&ResourceKey { part: Part::Firewall, network: name.clone() });
         let internet_access = firewall.and_then(|found| InternetAccess::of(self.environment, declared, native.ingress(&name).unwrap_or_default(), is_ready, found));
         Ok(Network { observed, changes, internet_access })
+    }
+
+    async fn replaced(&self, state: &Snapshot, network: &Name) -> Result<BTreeSet<Address>, DeploymentError> {
+        let is_inside = |address: &Address| matches!(address.segments(), [Segment::Network(parent), Segment::Subnet(_), ..] if parent == network);
+        let leaving = self.obsolete(state).into_iter().filter(is_inside).collect::<BTreeSet<_>>();
+        let is_unfinished = |record: &Record<Address>| record.standing.is_none() || record.open().is_some_and(|open| open.action != Action::Remove);
+        for address in &leaving {
+            let reason = match address.segments() {
+                _ if let Some(held) = state.protection(address) => Some(format!("{held} is protected")),
+                _ if state.record(address).is_some_and(is_unfinished) => Some("a request for it is unfinished".to_owned()),
+                _ if state.is_borrowed(address) || state.is_adopted(address)? => Some("this environment did not create it".to_owned()),
+                _ if state.is_default(address)? => Some("the default subnet belongs to its network".to_owned()),
+                _ if let Some(consumer) = consumer(state, address, &leaving) => Some(format!("{consumer} needs it")),
+                [_, Segment::Subnet(_)] => {
+                    let staying = self.occupants(state, address, network, &[]).await?;
+                    (!staying.is_empty()).then(|| format!("it holds {}", staying.iter().join(", ")))
+                }
+                _ => None,
+            };
+            reason.map_or(Ok(()), |reason| Err(refused(address, format!("has to leave first, as a new subnet takes over its range, and {reason}"))))?;
+        }
+        Ok(leaving)
     }
 
     // --- [DECLARATIONS]
@@ -189,13 +221,13 @@ impl<'deployment> Topology<'deployment> {
         let peerings = self.peerings();
         let networks = self.provided().flat_map(|network| {
             let parent = Address::from(&network.id);
-            let whole = serde_json::to_value((&network.blocks, &network.provider, &network.origin)).map(|work| Declared { address: parent.clone(), origin: Some(&network.origin), work });
+            let whole = serde_json::to_value((&network.blocks, network.ipv6, &network.provider, &network.origin)).map(|work| Declared { address: parent.clone(), origin: Some(&network.origin), work });
             let firewall = (network.origin == Origin::Create).then(|| Ok(Declared { address: parent.child(Segment::Ingress), origin: None, work: Value::Null }));
             let subnets = network.subnets.iter().flat_map(move |subnet| {
                 let segment = parent.child(Segment::Subnet(subnet.cidr));
                 let table = serde_json::to_value(self.destinations(network, subnet)).map(|work| Declared { address: segment.child(Segment::RouteTable), origin: None, work });
                 let nat = subnet.nat.as_ref().map(|nat| serde_json::to_value(nat).map(|work| Declared { address: segment.child(Segment::Gateway), origin: Some(&nat.origin), work }));
-                let held = serde_json::to_value((&subnet.location, &subnet.origin)).map(|work| Declared { address: segment, origin: Some(&subnet.origin), work });
+                let held = serde_json::to_value((&subnet.location, subnet.ipv6, &subnet.origin)).map(|work| Declared { address: segment, origin: Some(&subnet.origin), work });
                 [held, table].into_iter().chain(nat)
             });
             iter::once(whole).chain(firewall).chain(subnets).collect::<Vec<_>>()
@@ -207,12 +239,23 @@ impl<'deployment> Topology<'deployment> {
 
     pub(crate) fn obsolete(&self, state: &Snapshot) -> Vec<Address> {
         let peerings = self.peerings();
-        let is_obsolete = |address: &Address| match address.segments() {
+        let is_obsolete = |address: &Address, record: &Record<Address>| match address.segments() {
             [Segment::Network(local), Segment::Peering(peer)] => !peerings.contains(&(local.clone(), peer.clone())) && [local, peer].into_iter().all(|name| self.declared(name).is_some()),
-            [Segment::Machine(machine), Segment::Forwarding] => self.gateways().all(|gateway| gateway != machine) && self.members().any(|(_, member)| member.name() == machine),
+            [Segment::Machine(machine), Segment::Forwarding] =>
+                self.gateways().all(|gateway| gateway != machine) && self.members().any(|(_, member)| member.name() == machine) && self.left_behind(state, address).next().is_none(),
+            [Segment::Network(network), Segment::Subnet(cidr), ..] => self.is_replaced(network, cidr) && record.live().any(|request| request.work != json!([])),
             _ => false,
         };
-        state.records.iter().filter(|(address, record)| !record.is_vacant() && is_obsolete(address)).map(|(address, _)| address.clone()).collect()
+        state.records.iter().filter(|(address, record)| !record.is_vacant() && is_obsolete(address, record)).map(|(address, _)| address.clone()).collect()
+    }
+
+    fn is_replaced(&self, network: &Name, prefix: &IpNet) -> bool {
+        self.subnet(network, prefix).is_none() && self.declared(network).is_some_and(|network| network.subnets.iter().any(|held| overlap(&held.cidr, prefix)))
+    }
+
+    fn left_behind<'state>(&self, state: &'state Snapshot, forwarding: &Address) -> impl Iterator<Item = &'state Request<Address>> {
+        let is_left = move |address: &Address| matches!(address.segments(), [Segment::Network(network), Segment::Subnet(cidr), Segment::RouteTable] if self.subnet(network, cidr).is_none());
+        state.records.iter().filter(move |(address, _)| is_left(address)).flat_map(|(_, record)| record.live()).filter(move |request| request.dependencies.contains(forwarding))
     }
 
     pub(crate) fn standing(&self, networks: &BTreeMap<Name, Network>, state: &Snapshot) -> Result<Vec<Address>, serde_json::Error> {
@@ -267,20 +310,18 @@ impl<'deployment> Topology<'deployment> {
         state: &Snapshot,
     ) -> Result<Outputs, DeploymentError> {
         let address = &step.change.address;
-        let is_gateway = self.gateways().any(|gateway| gateway == machine.name());
-        let forwarded = self.provided().find_map(|network| {
-            let routes = network.subnets.iter().flat_map(|subnet| &subnet.routes).filter(|route| route.via == *machine);
-            let settings = routes.map(|route| (forwarding_key(route.to), "1".to_owned())).collect::<BTreeMap<_, _>>();
-            (!settings.is_empty()).then(|| (self.owner(network.id.name()).simple().to_string(), settings))
-        });
-        if let Some((connection, (owner, settings))) = connection.zip(forwarded) {
+        let stated = |network: &'deployment Vpc| network.subnets.iter().flat_map(|subnet| &subnet.routes).filter(move |route| route.via == *machine).map(|route| route.to);
+        let led = self.provided().find(|network| stated(network).next().is_some());
+        if let Some((connection, network)) = connection.zip(led) {
+            let left = self.left_behind(state, address).map(destinations_of).flatten_ok().collect::<Result<Vec<_>, _>>()?;
+            let settings = stated(network).chain(left).map(|to| (forwarding_key(to), "1".to_owned())).collect();
             let host = zirbana_machine::Machine::from(connection.clone());
-            sysctl::reconcile(&host, &owner, &settings).await?;
+            sysctl::reconcile(&host, &self.owner(network.id.name()).simple().to_string(), &settings).await?;
         }
         let identities = Identities::of(state, step);
         let is_ours = identities.held(&machine.into())?.is_some_and(|held| held.owner.is_some()) && self.environment.machines.iter().any(|held| held.id == *machine && held.origin == Origin::Create);
         let native = self.open(identities, |_| BTreeSet::new()).await?;
-        if !is_gateway {
+        if led.is_none() {
             return self.remove(&native, step, state).await;
         }
         let group = self.group(&native, address, Goal::Stated)?;
@@ -340,15 +381,7 @@ impl<'deployment> Topology<'deployment> {
     pub(crate) async fn occupants(&self, state: &Snapshot, address: &Address, name: &Name, retiring: &[Retirement]) -> Result<BTreeSet<String>, DeploymentError> {
         let Some((outer, subnet)) = state.held(&Segment::Network(name.clone()).into())?.zip(state.held(address)?) else { return Ok(BTreeSet::new()) };
         let client = self.client(state, address, name).await?;
-        let recorded = |addresses: Vec<Address>| addresses.iter().filter_map(|held| state.held(held).transpose()).collect::<Result<Vec<_>, DeploymentError>>();
-        let machines = recorded(retiring.iter().filter(|request| provider(&request.capacity) == Some(client.provider())).map(|request| (&request.machine).into()).collect())?;
-        let gateways = recorded(state.standing().filter(|held| matches!(held.segments(), [Segment::Network(network), _, Segment::Gateway] if network == name)).cloned().collect())?;
-        let leaves = |occupant: &Occupant| match occupant {
-            Occupant::Machine(found) => machines.iter().any(|held| is_same(client.provider(), &held.identity.immutable, &found.immutable)),
-            Occupant::NatGateway(id) => gateways.iter().any(|held| held.identity.id == *id),
-            Occupant::Other(_) => false,
-        };
-        Ok(client.occupants(&outer.identity.id, &subnet.identity.id).await?.into_iter().filter(|occupant| !leaves(occupant)).map(|occupant| occupant.to_string()).collect())
+        strangers(client.occupants(&outer.identity.id, &subnet.identity.id).await?, client.provider(), state, name, retiring)
     }
 
     pub(crate) async fn others(&self, state: &Snapshot, address: &Address, name: &Name, retiring: &[Retirement]) -> Result<BTreeSet<String>, DeploymentError> {
@@ -358,19 +391,24 @@ impl<'deployment> Topology<'deployment> {
         let peerings = state.standing().filter(|held| held.kind() == Kind::Peering).flat_map(parts_of);
         let peerings = self.open(state.into(), |_| BTreeSet::new()).await?.observe(peerings).await?;
         let known = known.into_iter().chain(peerings.values().map(|found| Some(found.identity.id.clone()))).collect::<BTreeSet<_>>();
-        let inside = self.client(state, address, name).await?.contents(&network.identity.id).await?.into_iter().map(|found| found.identity.id);
-        let subnets = state.standing().filter(|held| matches!(held.segments(), [Segment::Network(parent), Segment::Subnet(_)] if parent == name));
-        let defaults = subnets.map(|subnet| Ok(state.is_default(subnet)?.then_some(subnet))).filter_map(Result::transpose).collect::<Result<Vec<_>, DeploymentError>>()?;
-        let occupants = join_all(defaults.into_iter().map(|subnet| self.occupants(state, subnet, name, retiring))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        Ok(inside.filter(|id| !known.contains(&Some(id.clone()))).chain(occupants.into_iter().flatten()).collect())
+        let (client, id) = (self.client(state, address, name).await?, &network.identity.id);
+        let (inside, occupants) = join(client.contents(id), client.default_occupants(id)).await;
+        let inside = inside?.into_iter().map(|found| found.identity.id).filter(|held| !known.contains(&Some(held.clone())));
+        Ok(inside.chain(strangers(occupants?, client.provider(), state, name, retiring)?).collect())
     }
 
     pub(crate) async fn retire(&self, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
-        self.remove(&self.open(Identities::of(state, step), |_| BTreeSet::new()).await?, step, state).await
+        let recorded = state.declaration(self.environment);
+        let networks = recorded.networks.into_iter().filter(|network| self.declared(network.id.name()).is_some()).collect();
+        let earlier = Topology { environment: &Environment { networks, ..recorded }, ..*self };
+        earlier.remove(&earlier.open(Identities::of(state, step), |_| BTreeSet::new()).await?, step, state).await
     }
 
     async fn remove(&self, native: &topology::Topology, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
         let address = &step.change.address;
+        if address.kind() == Kind::RouteTable && self.keys(native, address).is_empty() {
+            return Ok(Outputs::default());
+        }
         let group = self.group(native, address, Goal::Absent)?;
         step.remove(&group as &dyn Supplier<Members>, &group.recorded(state.removable(address)?, step.request.id)).await?;
         Ok(Outputs::default())
@@ -379,6 +417,8 @@ impl<'deployment> Topology<'deployment> {
     // --- [ADDRESSES]
 
     fn subnet(&self, network: &Name, prefix: &IpNet) -> Option<&'deployment Subnet> { self.declared(network)?.subnets.iter().find(|subnet| subnet.cidr == *prefix) }
+
+    pub(crate) fn uplink(&self, network: &Name, prefix: &IpNet) -> Option<IpNet> { self.subnet(network, prefix)?.nat.as_ref()?.uplink }
 
     pub(crate) fn is_member(&self, network: &Name, prefix: &IpNet, machine: &Name) -> bool {
         self.subnet(network, prefix).is_some_and(|subnet| subnet.machines.iter().any(|member| member.name() == machine))
@@ -405,7 +445,7 @@ impl<'deployment> Topology<'deployment> {
     fn destinations(&self, network: &Vpc, subnet: &Subnet) -> BTreeSet<IpNet> {
         let peers = self.provided().filter(|peer| peer.peers.contains(&network.id) || network.peers.contains(&peer.id)).flat_map(|peer| &peer.subnets);
         let peered = peers.filter(|far| !(far.machines.is_empty() || subnet.machines.is_empty())).map(|far| far.cidr);
-        subnet.routes.iter().map(|route| route.to).chain(peered).chain(subnet.nat.iter().flat_map(|_| INTERNET)).collect()
+        subnet.routes.iter().map(|route| route.to).chain(peered).chain(subnet.nat.iter().map(|_| INTERNET[0])).collect()
     }
 
     fn keys(&self, native: &topology::Topology, address: &Address) -> Vec<ResourceKey> {
@@ -431,6 +471,20 @@ fn parts_of(address: &Address) -> Vec<ResourceKey> {
         [Segment::Network(network), Segment::Peering(peer)] => vec![key(peer, Part::Peering(network.to_string())), key(network, Part::Peering(peer.to_string()))],
         _ => Vec::new(),
     }
+}
+
+fn destinations_of(table: &Request<Address>) -> Result<BTreeSet<IpNet>, DeploymentError> { Ok(serde_path_to_error::deserialize(&table.work)?) }
+
+fn strangers(occupants: Vec<Occupant>, supplier: Provider, state: &Snapshot, name: &Name, retiring: &[Retirement]) -> Result<BTreeSet<String>, DeploymentError> {
+    let recorded = |addresses: Vec<Address>| addresses.iter().filter_map(|held| state.held(held).transpose()).collect::<Result<Vec<_>, DeploymentError>>();
+    let machines = recorded(retiring.iter().filter(|request| provider(&request.capacity) == Some(supplier)).map(|request| (&request.machine).into()).collect())?;
+    let gateways = recorded(state.standing().filter(|held| matches!(held.segments(), [Segment::Network(parent), _, Segment::Gateway] if parent == name)).cloned().collect())?;
+    let leaves = |occupant: &Occupant| match occupant {
+        Occupant::Machine(found) => machines.iter().any(|held| is_same(supplier, &held.identity.immutable, &found.immutable)),
+        Occupant::NatGateway(id) => gateways.iter().any(|held| held.identity.id == *id),
+        Occupant::Other(_) => false,
+    };
+    Ok(occupants.into_iter().filter(|occupant| !leaves(occupant)).map(|occupant| occupant.to_string()).collect())
 }
 
 fn source_of(origin: Origin) -> Source {

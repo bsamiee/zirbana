@@ -173,7 +173,7 @@ impl<'definition> AssetWork<'definition> {
                 self.obtained::<Snapshot>(step, async |ordering| Ok(ordering.create(self.provider.storage()?, &self.provider.storage::<Disk>()?.require(source()?).await?).await?)).await?,
             Asset::Address(address) =>
                 self.obtained::<Address>(step, async |ordering| {
-                    let family = if address.family == AddressFamily::Ipv4 { addresses::AddressFamily::Ipv4 } else { addresses::AddressFamily::Ipv6 };
+                    let family = if address.family == AddressFamily::Ipv4 { addresses::AddressFamily::Ipv4 } else { addresses::AddressFamily::Ipv6(None) };
                     let machine = OptionFuture::from(self.holder.as_ref().map(|holder| self.machine(self.target_machine(), holder))).await.transpose()?;
                     Ok(ordering.create(self.provider.storage()?, addresses::Request { family, machine: machine.as_ref() }).await?)
                 })

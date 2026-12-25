@@ -21,7 +21,7 @@ export type Launch = {
     /** An image slug or numeric ID in the region. */
     readonly image: string;
     readonly ipv6?: boolean;
-    /** UUID of an existing subnet of `vpc`. Omit when a declared subnet assigns this machine. */
+    /** UUID of an existing subnet of `vpc`. Leave it out when a declared subnet lists this machine. */
     readonly subnet?: string;
     /** VPC UUID. Omit to use the regional default VPC. */
     readonly vpc?: string;
