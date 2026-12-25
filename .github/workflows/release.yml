@@ -37,11 +37,13 @@ jobs:
         runs-on: ubuntu-slim
         timeout-minutes: 5
         permissions:
+            actions: read # finds a run that built this commit
             contents: read
         outputs:
             version: ${{ steps.plan.outputs.version }}
             tag: ${{ steps.plan.outputs.tag }}
             engines: ${{ steps.plan.outputs.engines }}
+            built: ${{ steps.plan.outputs.built }}
         steps:
             - &checkout
               name: Check out repository
@@ -50,15 +52,21 @@ jobs:
               with:
                   persist-credentials: false
             - id: plan
-              name: Resolve the version and the engines
+              name: Resolve the version, the engines and an earlier build of this commit
+              env:
+                  GH_TOKEN: ${{ github.token }}
               run: |-
                   yq -p toml -o json ea '[.]' Cargo.toml rust-toolchain.toml | jq -r -L .github 'include "release"; plan' >>"$GITHUB_OUTPUT"
+                  gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=release&per_page=100" --jq '
+                    "built=\(first(.artifacts[] | select(.workflow_run.head_sha == env.GITHUB_SHA and (.expired | not)) | .workflow_run.id) // "")"
+                  ' >>"$GITHUB_OUTPUT"
 
     # --- [ENGINE]
 
     engine:
         name: Engine ${{ matrix.platform }}
         needs: plan
+        if: ${{ needs.plan.outputs.built == '' }}
         strategy:
             fail-fast: false
             matrix: ${{ fromJSON(needs.plan.outputs.engines) }}
@@ -170,13 +178,14 @@ jobs:
     publish:
         name: Publish
         needs: [plan, pack]
-        if: ${{ github.ref_type == 'tag' && !inputs.dry-run }}
+        if: ${{ github.ref_type == 'tag' && !inputs.dry-run && !failure() && !cancelled() }}
         runs-on: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].runner }}
         timeout-minutes: 30
         environment:
             name: release
             deployment: false
         permissions:
+            actions: read # downloads the release an earlier run built
             contents: write # publishes the GitHub release
             id-token: write # trusted publishing
         defaults:
@@ -194,6 +203,8 @@ jobs:
                     with:
                         name: release
                         path: release
+                        run-id: ${{ needs.plan.outputs.built || github.run_id }}
+                        github-token: ${{ github.token }}
             - id: login
               name: Exchange OIDC token for NuGet API key
               uses: NuGet/login@v1.2.0
