@@ -295,7 +295,7 @@ fn unreadable_remote_state_remains_unobserved_while_backup_intent_is_reported() 
         r#"export default {
         schema: "<version>", backend: "tools", hosted: [{ "doppler.project": {} }],
         state: { "cloudflare.r2": { bucket: "deployment-journal", credential: "STATE" } },
-        environments: [{id: "environment:production", backup: { store: { "cloudflare.r2": { bucket: "recovery-copies", credential: "RECOVERY" } } }}]
+        environments: [{id: "environment:production", backup: { store: { "cloudflare.r2": { bucket: "recovery-copies", credential: "RECOVERY" } }, schedule: { every: "1d", keep: 7 } }}]
     };"#,
     )?;
     let output = Process::captured(&mut project.command(&["plan", "production", "--json"]))?;
@@ -317,8 +317,8 @@ fn unreadable_remote_state_remains_unobserved_while_backup_intent_is_reported() 
         missing,
         [
             "`environment:production`: credential `RECOVERY_R2_ACCESS_KEY_ID` with `RECOVERY_R2_SECRET_ACCESS_KEY` with `RECOVERY_R2_ENDPOINT` could not be read",
+            "the backend: Doppler project tools, config production needs credential `DOPPLER_TOKEN`, which is not set",
             "the backend: credential `STATE_R2_ACCESS_KEY_ID` with `STATE_R2_SECRET_ACCESS_KEY` with `STATE_R2_ENDPOINT` could not be read",
-            "the backend: needs DOPPLER_TOKEN for Doppler project tools, config production",
             "the backend: secret `ZIRBANA_ROOT_KEY` could not be read",
         ],
         "deployment state and recovery storage retain separate owners and input names",
