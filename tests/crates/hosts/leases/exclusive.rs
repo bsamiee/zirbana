@@ -74,9 +74,9 @@ async fn each_request_gets_its_own_answer_and_each_resource_goes_back_once_and_i
         }
         Ok::<_, Box<dyn Error>>(())
     };
-    let ((served, unreleased), called) = timeout(Duration::from_hours(1), async { tokio::join!(serving, calling) }).await?;
+    let ((outcome, unreleased), called) = timeout(Duration::from_hours(1), async { tokio::join!(serving, calling) }).await?;
     called?;
-    assert_matches!(served, Err(LeaseError::LeaseLost(_)));
+    assert_matches!(outcome, Err(LeaseError::LeaseLost(_)));
     assert_eq!(unreleased.into_iter().map(|(resource, _)| resource).collect::<Vec<_>>(), [stuck]);
     let (mut taken, mut returned) = (acquired.into_inner(), released.into_inner().into_iter().map(|(resource, _)| resource).collect::<Vec<_>>());
     taken.sort_unstable();

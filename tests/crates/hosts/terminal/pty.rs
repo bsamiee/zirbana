@@ -89,7 +89,7 @@ async fn a_stopped_command_ends_with_every_process_it_started() -> Result<(), Bo
     drop(ends);
     status.exit_ok()?;
     let mut held = File::from(held.into_blocking_fd()?);
-    let ended = timeout(DEADLINE, spawn_blocking(move || held.read_to_end(&mut Vec::new()))).await???;
+    let ended = timeout(DEADLINE, spawn_blocking(move || held.read(&mut [0]))).await???;
     assert_eq!(ended, 0, "a process still holds what it opened");
     Ok(())
 }
