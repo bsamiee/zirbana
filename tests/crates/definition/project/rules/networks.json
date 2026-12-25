@@ -1,0 +1,80 @@
+{
+    "schema": "<version>",
+    "backend": "studio",
+    "environments": [
+        {
+            "id": "environment:production",
+            "machines": [
+                { "id": "machine:gateway", "existing": "i-1", "capacity": { "aws.ec2": { "region": "us-east-1", "instanceType": "t3.small" } }, "connection": { "private": true } },
+                { "id": "machine:worker", "capacity": { "aws.ec2": { "region": "us-east-1", "instanceType": "t3.small" } } },
+                { "id": "machine:west", "capacity": { "aws.ec2": { "region": "us-west-2", "instanceType": "t3.small" } } },
+                { "id": "machine:azure", "capacity": { "azure.virtualMachine": { "subscription": "ABC", "region": "WestUS2", "size": "B1s" } } },
+                { "id": "machine:google", "capacity": { "google.compute": { "project": "studio", "zone": "us-east1-b", "machineType": "e2-small" } } },
+                { "id": "machine:droplet", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1" } } }
+            ],
+            "networks": [
+                {
+                    "id": "network:main",
+                    "provider": { "aws.vpc": { "region": "us-east-1" } },
+                    "blocks": [{ "related": "10.0.0.0/16" }, "fd00::/48", { "refused": "10.0.128.0/17" }, { "refused": "10.1.0.7/16" }],
+                    "peers": [{ "related": "network:shared" }, { "refused": "network:main" }, { "refused": "network:ghost" }, { "refused": "network:hosted" }, { "refused": "network:copy" }],
+                    "subnets": [
+                        {
+                            "cidr": { "related": "10.0.1.0/24" },
+                            "machines": [{ "related": "machine:worker" }, { "refused": "machine:ghost" }, { "refused": "machine:west" }, { "refused": "machine:worker" }],
+                            "routes": [
+                                { "related": { "to": "192.168.0.0/16", "via": "machine:gateway" } },
+                                { "refused": { "to": { "refused": "192.168.3.0/16" }, "via": "machine:gateway" } },
+                                { "to": { "refused": "fd01::/48" }, "via": "machine:gateway" },
+                                { "to": { "refused": "10.0.1.0/25" }, "via": "machine:gateway" },
+                                { "to": "172.16.0.0/16", "via": { "refused": "machine:worker" } }
+                            ]
+                        },
+                        { "cidr": "10.0.2.0/24", "machines": ["machine:gateway"] },
+                        { "cidr": { "refused": "10.0.1.128/25" } },
+                        { "cidr": { "refused": "10.2.0.0/24" } },
+                        { "cidr": "fd00:0:0:1::/64", "nat": { "refused": { "refused": { "size": 1 } } } }
+                    ]
+                },
+                {
+                    "id": "network:shared",
+                    "provider": { "aws.vpc": { "region": "us-west-2" } },
+                    "blocks": ["10.3.0.0/16"],
+                    "peers": [{ "refused": "network:main" }]
+                },
+                { "id": "network:copy", "provider": { "aws.vpc": { "region": "us-east-1" } }, "blocks": ["10.0.64.0/20"] },
+                {
+                    "id": "network:hosted",
+                    "provider": { "digitalocean.vpc": { "region": "fra1" } },
+                    "blocks": ["10.4.0.0/16"],
+                    "subnets": [
+                        { "cidr": "10.4.0.0/24", "machines": ["machine:droplet"], "routes": [{ "to": "192.168.0.0/16", "via": "machine:droplet" }], "nat": { "size": 1 } },
+                        { "cidr": "10.4.1.0/24", "routes": [{ "to": "192.168.0.0/16", "via": { "refused": "machine:droplet" } }], "nat": { "refused": {} } },
+                        { "cidr": "10.4.2.0/24", "machines": ["machine:droplet"], "routes": [{ "to": "0.0.0.0/0", "via": "machine:droplet" }], "nat": { "refused": { "adopt": "nat-1" } } }
+                    ]
+                },
+                {
+                    "id": "network:azure",
+                    "provider": { "azure.virtualNetwork": { "subscription": "abc", "resourceGroup": "g", "region": "westus2" } },
+                    "blocks": ["10.6.0.0/16"],
+                    "subnets": [{ "cidr": "10.6.0.0/24", "machines": ["machine:azure", { "refused": "machine:google" }] }]
+                },
+                {
+                    "id": "network:google",
+                    "provider": { "google.vpc": { "project": "shop" } },
+                    "blocks": ["10.7.0.0/16"],
+                    "subnets": [{ "cidr": "10.7.0.0/24", "machines": [{ "refused": "machine:google" }] }]
+                },
+                { "id": "network:second", "provider": { "digitalocean.vpc": { "region": "fra1" } }, "blocks": ["10.8.0.0/16"], "peers": ["network:hosted", { "refused": "network:account" }] },
+                { "id": "network:account", "provider": { "digitalocean.vpc": { "region": "fra1", "credential": "OTHER" } }, "blocks": ["10.9.0.0/16"] },
+                {
+                    "id": "network:own",
+                    "blocks": ["10.10.0.0/16"],
+                    "peers": [{ "refused": "network:account" }],
+                    "subnets": [{ "cidr": "10.10.0.0/24", "machines": ["machine:west"] }]
+                },
+                { "refused": { "id": "network:found", "existing": "vpc-1", "blocks": ["10.5.0.0/16"] } }
+            ]
+        }
+    ]
+}

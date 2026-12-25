@@ -9592,6 +9592,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "zirbana",
+ "zirbana-project-tests",
 ]
 
 [[package]]
@@ -9807,7 +9808,6 @@ dependencies = [
  "itertools 0.16.0",
  "nonempty-collections",
  "rstest",
- "secrecy",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -9817,10 +9817,8 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
- "url",
  "zirbana",
  "zirbana-filesystem",
- "zirbana-placement",
  "zirbana-postgres",
  "zirbana-resources",
 ]
@@ -10374,6 +10372,7 @@ dependencies = [
  "itertools 0.16.0",
  "microlp",
  "nonempty-collections",
+ "proptest",
  "rstest",
  "rust_decimal",
  "secrecy",
@@ -10431,10 +10430,12 @@ dependencies = [
 name = "zirbana-project-tests"
 version = "0.0.0"
 dependencies = [
+ "fs-err",
  "itertools 0.16.0",
  "jiff 1.1.1",
  "nonempty-collections",
  "oci-spec",
+ "proptest",
  "rstest",
  "serde_json",
  "serde_path_to_error",

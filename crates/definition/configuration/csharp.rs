@@ -26,7 +26,8 @@ pub(crate) fn namespace(root: &str) -> String {
 
 const fn reader(encoding: Encoding) -> (&'static str, &'static str) {
     match encoding {
-        Encoding::Text | Encoding::Store => ("string", "Text"),
+        Encoding::Text => ("string", "Text"),
+        Encoding::Secret => ("Secret", "Secret"),
         Encoding::Port => ("int", "Port"),
         Encoding::Flag => ("bool", "Flag"),
         Encoding::Integer => ("long", "Integer"),
@@ -54,7 +55,6 @@ pub(crate) fn render(variables: &Variables<'_>, root: &str, library: Library) ->
             let (typed, reader) = reader(*encoding);
             (typed.to_owned(), format!("static (variables, name) => variables.{reader}(name)"))
         }
-        Typed::Secret => ("Secret".to_owned(), "static (variables, name) => variables.Secret(name)".to_owned()),
         Typed::Connection { record, public } => {
             let record = format!("{}{record}Connection", if *public { "Public" } else { "" });
             (record.clone(), format!("{record}.Read"))

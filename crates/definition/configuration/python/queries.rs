@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use genco::lang::python;
 use genco::quote;
 use genco::tokens::quoted;
-use heck::AsSnakeCase;
+use zirbana::names::python_identifier;
 use zirbana_postgres::statements::Type;
 
 use crate::queries::{Query, QueryError};
@@ -24,8 +24,8 @@ fn parameter(data_type: &Type) -> &'static str {
 pub(crate) fn render(queries: &[Query<'_>]) -> Result<python::Tokens, QueryError> {
     let mut databases = BTreeMap::<String, BTreeMap<String, python::Tokens>>::new();
     for Query { resource, statement, description } in queries {
-        let database = databases.entry(AsSnakeCase(resource).to_string()).or_default();
-        let name = AsSnakeCase(&description.name).to_string();
+        let database = databases.entry(python_identifier(resource)).or_default();
+        let name = python_identifier(&description.name);
         let arguments = description.parameters.iter().enumerate().map(|(index, kind)| (format!("p{}", index + 1), parameter(kind))).collect::<Vec<_>>();
         let function = quote! {
             @staticmethod

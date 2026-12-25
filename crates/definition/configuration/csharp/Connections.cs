@@ -46,7 +46,7 @@ public sealed class Variables(Func<string, string?> source)
         && port is > 0 and <= ushort.MaxValue && port.ToString(CultureInfo.InvariantCulture) == text);
 
     public long Integer(string name) => Parsed(name, "a whole number", static (string text, out long integer) =>
-        long.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out integer));
+        long.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out integer) && integer.ToString(CultureInfo.InvariantCulture) == text);
 
     public bool Flag(string name) => Parsed(name, "true or false", static (string text, out bool flag) => (flag = text is "true") || text is "false");
 
