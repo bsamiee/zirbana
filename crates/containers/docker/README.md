@@ -37,7 +37,7 @@ Candidates start beside their predecessor when their ports, storage, devices and
 
 Leaving predecessors first give up their aliases and keep their addresses. New connections through an alias reach the candidate, and accepted ones go on for up to `ContainerSpec::drain`. The predecessor then receives its stop signal. `Retention` keeps a predecessor instead, until `Docker::settle` completes, archives or rolls back the handover. Until then an alias resolves to both. An archived container has its aliases back for a later start.
 
-Container names record each step. A caller that stops waiting, as at a deadline, leaves the replacement to itself: it returns to the predecessors, or goes forward once the first of them leaves. `Docker::finished` returns when that has ended. After a killed process, the next plan or `recover_replacements` settles what was interrupted. It finishes when the candidates have their names and are still ready, and brings the predecessors back otherwise.
+Container names and labels record each step. A caller that stops waiting, as at a deadline, leaves the replacement to itself: it returns to the predecessors, or goes forward once the first of them leaves. `Docker::finished` returns when that has ended. After a killed process, the next plan or `recover_replacements` settles what was interrupted. It finishes when the candidates have their names and are still ready, and brings the predecessors back otherwise.
 
 Files in the volume of an image move to the new version when it declares the same path. When it declares another one, the volume stays and a warning names it.
 
@@ -66,7 +66,7 @@ Images live in the containerd store. `Docker::daemon` refuses an engine that sti
 - `usage` samples a container at an interval, with its state and limits. `statistics` takes one sample, at once if given the previous one
 - `UploadChange::Keep` lets a caller update file contents in place. The destination, mode and ownership still take effect through replacement
 - `remove_expired` ends containers past their deadline and helpers that no longer run
-- Homes without a record of a container that renews start their own count. Records of another engine stay until their time has passed
+- Homes without a record of a container that renews start their own count. A record stays until a sweep removes its container or its time has passed
 - Bounded commands, exec streams, files, logs and expiring containers have operations of their own
 - `remove_scope` removes the containers, networks and volumes labelled with one home, engine and session, except those still in use
 - `reaper` starts one container per scope. It holds the engine's socket and removes the scope once the engine closes its caller's connection

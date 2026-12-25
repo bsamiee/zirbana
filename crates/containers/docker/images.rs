@@ -26,9 +26,10 @@ use {
 };
 
 use crate::client::Docker;
-#[cfg(feature = "ssh")]
-use crate::client::Host;
+use crate::containers::instant;
 use crate::errors::{DockerError, all, found};
+#[cfg(feature = "ssh")]
+use crate::{client::Host, errors::ConnectionError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -59,7 +60,7 @@ impl Image {
                 (digest(pinned.rsplit('@').next().unwrap_or(pinned))?, Some(selected))
             }
         };
-        let tagged = held.metadata.and_then(|metadata| metadata.last_tag_time?.parse().ok()).filter(|at| *at > Timestamp::UNIX_EPOCH);
+        let tagged = instant(&format!("last tag time of image {name}"), held.metadata.and_then(|metadata| metadata.last_tag_time).as_deref())?;
         Ok(Self { id, manifest, config: held.config, names: held.repo_tags.unwrap_or_default(), digests, tagged })
     }
 
@@ -160,7 +161,7 @@ impl Docker {
             let naming = self.clone().give_names(digest.to_owned(), layout.names().to_vec(), served);
             self.finishing(Box::pin(naming)).await?;
         }
-        self.image(digest, Some(platform)).await?.ok_or_else(|| DockerError::ImageMissing { image: digest.to_owned() })
+        self.image(digest, Some(platform)).await?.ok_or_else(|| DockerError::missing(format!("image {digest}")))
     }
 
     async fn give_names(self, digest: String, names: Vec<String>, served: Option<String>) -> Result<(), DockerError> {
@@ -190,14 +191,12 @@ impl Docker {
     async fn pull_layout(&self, client: &zirbana_ssh::Client, layout: &Layout, platform: &Platform) -> Result<String, DockerError> {
         let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let listener = TcpListener::bind(loopback).await?;
-        let forward = client.forward_remote(loopback, Some(listener.local_addr()?)).await?;
+        let forward = client.forward_remote(loopback, Some(listener.local_addr()?)).await.map_err(ConnectionError::from)?;
         let served = format!("{}/{}@{}", forward.address(), layout.digest().digest(), layout.digest());
-        let serving = async { layout.serve(listener).await.and(Err(io::ErrorKind::ConnectionAborted.into())).map_err(DockerError::from) };
-        let pulled = tokio::select! {
-            stopped = serving => stopped,
-            pulled = self.pull(&served, Some(platform), None) => pulled,
-        };
-        pulled.map(|()| served)
+        tokio::select! {
+            Err(stopped) = layout.serve(listener) => Err(stopped.into()),
+            pulled = self.pull(&served, Some(platform), None) => pulled.map(|()| served),
+        }
     }
 }
 

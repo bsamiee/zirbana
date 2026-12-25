@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::sync::Arc;
 
-use bollard::models::{ContainerInspectResponse, EndpointSettings, HostConfig, Mount, MountType, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum};
+use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HostConfig, Mount, MountType, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum};
 use bollard::query_parameters::EventsOptions;
 use futures::{StreamExt, TryStreamExt, stream};
 use nonempty_collections::{NEVec, nev};
@@ -216,6 +216,19 @@ async fn a_kept_predecessor_stays_until_its_handover_ends_as_asked_though_it_is_
         Ok(())
     };
     swept(Fault::KilledAfter, async |line| Box::pin(trial(line)).await).await
+}
+
+#[tokio::test]
+async fn a_change_of_the_first_member_replaces_the_kept_versions_of_the_whole_set() -> Outcome<()> {
+    let trial = Trial::new(Shape::InTurn)?;
+    trial.converge(&trial.engine, "first", identity).await.map_err(shown)?;
+    trial.converge(&trial.engine, "second", keeping).await.map_err(shown)?;
+    let third = trial.spec("web", "third").body.env;
+    let changed = |spec: ContainerSpec| if spec.identity == "web" { ContainerSpec { body: ContainerCreateBody { env: third.clone(), ..spec.body }, ..spec } } else { spec };
+    trial.converge(&trial.engine, "second", changed).await.map_err(shown)?;
+    let serving = [("web", "third"), ("store", "second")].map(|(name, revision)| (trial.project.container_name(name), (revision.to_owned(), true)));
+    assert_eq!(trial.held().await?, serving.into());
+    Ok(())
 }
 
 #[tokio::test]

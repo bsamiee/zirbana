@@ -69,6 +69,14 @@ async fn a_command_returns_both_streams_and_its_status_whatever_it_reads(#[case]
 }
 
 #[tokio::test]
+async fn output_past_its_limit_ends_a_command_that_still_reads() -> Outcome<()> {
+    let (engine, _, id) = started(IMAGES.curl.clone()).await?;
+    let captured = timeout(ENDING, engine.capture(&id, command(&["cat"]), Some(&vec![0; 4 << 20]), Limits { bytes: 4, .. })).await?;
+    assert_matches!(captured, Err(DockerError::OutputLimit { limit: 4, .. }));
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_peers_of_a_container_are_the_other_ends_of_its_open_connections() -> Outcome<()> {
     let (engine, _, id) = started(IMAGES.curl.clone()).await?;
     assert!(engine.tcp_peers(&id).await?.is_empty(), "nobody is connected");

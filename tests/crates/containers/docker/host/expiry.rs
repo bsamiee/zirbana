@@ -58,7 +58,7 @@ async fn a_sweep_removes_what_is_past_its_deadline_and_reports_the_record_it_can
     let theirs = project.clone().owned_by(Owner { home: "theirs".to_owned(), session: "session".to_owned(), engine: "engine".to_owned() });
     engine.create(&expiring(&theirs, "theirs", false, before)?).await?;
     let refused = swept(&engine, &project, home.path(), now).await;
-    assert_matches!(refused.as_ref().map_err(Vec::as_slice), Err([DockerError::Decode { .. }]));
+    assert_matches!(refused.as_ref().map_err(Vec::as_slice), Err([DockerError::Malformed { .. }]));
     assert_eq!(names(&engine, &project).await?, ["ahead", "extended", "stable", "theirs", "unread"].map(str::to_owned).into());
     let ended = fs_err::read(ended_lifetime(&project, "ended", home.path()))?;
     let [same, renewing] = [false, true].map(|renews| Ok::<_, DockerError>(Lifetime::new(HOUR, renews)?.has_ended(&ended)));
@@ -67,7 +67,7 @@ async fn a_sweep_removes_what_is_past_its_deadline_and_reports_the_record_it_can
 }
 
 #[tokio::test]
-async fn a_sweep_keeps_the_records_of_another_engine() -> Outcome<()> {
+async fn a_sweep_keeps_the_record_of_a_container_it_cannot_see_until_its_time_is_over() -> Outcome<()> {
     let (engine, project, home) = (engine()?, project("expiry")?, TempDir::new()?);
     let now = Timestamp::now();
     let web = expiring(&project, "web", true, now + HOUR)?;
@@ -76,11 +76,12 @@ async fn a_sweep_keeps_the_records_of_another_engine() -> Outcome<()> {
     let file = home.path().join(&id);
     let held = fs_err::read_to_string(&file)?;
     let away = home.path().join("0".repeat(64));
-    let daemon = engine.api().info().await?.id.ok_or("Docker states no ID")?;
-    fs_err::write(&away, held.replace(&daemon, "another-engine"))?;
-    engine.remove(&id).await?;
-    swept(&engine, &project, home.path(), now).await.map_err(shown)?;
-    assert_eq!((fs_err::exists(&file)?, fs_err::exists(&away)?), (false, true));
+    fs_err::write(&away, held)?;
+    let left = async |at| {
+        swept(&engine, &project, home.path(), at).await.map_err(shown)?;
+        Outcome::Ok((fs_err::exists(&file)?, fs_err::exists(&away)?))
+    };
+    assert_eq!((left(now).await?, left(now + HOUR + HOUR).await?), ((true, true), (false, false)), "a record stays until its own time is over");
     Ok(())
 }
 

@@ -2,8 +2,8 @@ use core::net::Ipv6Addr;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{
-    ContainerInspectResponse, ContainerSummary, EndpointIpamConfig, EndpointResource, EndpointSettings, Network, NetworkConnectRequest, NetworkCreateRequest, NetworkCreateResponse,
-    NetworkDisconnectRequest, NetworkInspect,
+    ContainerInspectResponse, ContainerSummary, EndpointIpamConfig, EndpointSettings, Network, NetworkConnectRequest, NetworkCreateRequest, NetworkCreateResponse, NetworkDisconnectRequest,
+    NetworkInspect,
 };
 use bollard::query_parameters::ListNetworksOptions;
 use itertools::Itertools;
@@ -11,46 +11,13 @@ use nonempty_collections::NEVec;
 
 use crate::client::Docker;
 use crate::containers::comparison::agrees;
-use crate::containers::{ContainerSpec, id_of, is_running, names, summary_id};
+use crate::containers::{ContainerSpec, id_of, is_running};
 use crate::errors::{Conflict, ConflictOwner, DockerError, found, unclaimed};
 use crate::projects::{Namespace, Project, filters, warn};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const HOST_ALIAS: &str = "host.docker.internal";
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug)]
-pub(crate) struct Membership {
-    pub(crate) id: String,
-    name: String,
-    pub(crate) members: BTreeMap<String, Option<ContainerSummary>>,
-}
-
-impl Membership {
-    fn read(network: NetworkInspect, listed: &[ContainerSummary]) -> Result<Self, DockerError> {
-        let name = network.name.unwrap_or_default();
-        let id = network.id.ok_or_else(|| DockerError::missing(&name))?;
-        let is_named = |container: &ContainerSummary, endpoint: &EndpointResource| names(container).any(|held| Some(held) == endpoint.name.as_deref());
-        let holder = |key: &str, endpoint: &EndpointResource| {
-            let is_between = key.starts_with("ep-");
-            listed.iter().find(|container| if is_between { is_named(container, endpoint) } else { container.id.as_deref() == Some(key) })
-        };
-        let has_joined = |container: &&ContainerSummary| {
-            let mut joined = container.network_settings.iter().flat_map(|settings| settings.networks.iter().flat_map(HashMap::values));
-            joined.any(|endpoint| endpoint.network_id.as_ref() == Some(&id))
-        };
-        let member = |container: &ContainerSummary| summary_id(container).map(|member| (member.to_owned(), Some(container.clone())));
-        let attached = network.containers.into_iter().flatten().map(|(key, endpoint)| holder(&key, &endpoint).map_or(Ok((key, None)), member));
-        let members = attached.chain(listed.iter().filter(has_joined).map(member)).collect::<Result<_, DockerError>>()?;
-        Ok(Self { id, name, members })
-    }
-
-    pub(crate) fn owned_by(&self, project: &Project) -> impl Iterator<Item = &String> {
-        self.members.iter().filter(move |(_, held)| held.as_ref().is_some_and(|held| project.owns(held.labels.as_ref()))).map(|(id, _)| id)
-    }
-}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -94,12 +61,16 @@ pub(crate) fn connected<'id>(spec: &ContainerSpec, held: &ContainerInspectRespon
             && (joined_id.is_some() || !is_running(held))
             && [stated, current].map(|endpoint| endpoint.aliases.iter().flatten().collect::<BTreeSet<_>>()).iter().all_equal()
     };
-    let attached = held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref());
-    match (&spec.body.networking_config, attached) {
-        (None, _) => true,
-        (Some(_), None) => spec.networks().next().is_none() || !is_running(held),
-        (Some(_), Some(attached)) => spec.networks().count() == attached.len() && spec.networks().all(|(name, stated)| attached.get(name).is_some_and(|current| joins(name, stated, current))),
-    }
+    let attached = endpoints(held).collect::<HashMap<_, _>>();
+    spec.body.networking_config.is_none() || (spec.networks().count() == attached.len() && spec.networks().all(|(name, stated)| attached.get(name).is_some_and(|current| joins(name, stated, current))))
+}
+
+pub(crate) fn members(listed: &[ContainerSummary], id: &str, name: &str) -> impl Iterator<Item = String> {
+    let joins = move |held: &&ContainerSummary| {
+        let mut joined = held.network_settings.iter().flat_map(|settings| settings.networks.iter().flatten());
+        joined.any(|(stated, endpoint)| [id, name].contains(&endpoint.network_id.as_deref().filter(|known| !known.is_empty()).unwrap_or(stated)))
+    };
+    listed.iter().filter(joins).filter_map(|held| held.id.clone())
 }
 
 // --- [LIFECYCLE]
@@ -124,33 +95,11 @@ impl Docker {
         }
     }
 
-    pub(crate) async fn remove_network(&self, id: &str) -> Result<(), DockerError> {
-        let joined = self.memberships(async || Ok::<_, DockerError>(self.network(id).await?.into_iter().collect::<Vec<_>>())).await?;
-        let attached = joined.into_iter().flat_map(|Membership { name, members, .. }| {
-            let owners = members.into_keys().map(ConflictOwner::ForeignEndpoint);
-            owners.map(move |owner| Conflict { name: name.clone(), owner })
-        });
+    pub(crate) async fn remove_network(&self, name: &str, id: &str) -> Result<(), DockerError> {
+        let listed = self.containers(filters("network", [name, id].map(str::to_owned).into())).await?;
+        let attached = members(&listed, id, name).map(|member| Conflict { name: name.to_owned(), owner: ConflictOwner::ForeignEndpoint(member) });
         unclaimed(attached.collect())?;
         found(self.api().remove_network(id).await).map(drop)
-    }
-}
-
-// --- [MEMBERSHIP]
-
-impl Docker {
-    pub(crate) async fn memberships<E: From<DockerError>>(&self, inspect: impl AsyncFn() -> Result<Vec<NetworkInspect>, E>) -> Result<Vec<Membership>, E> {
-        let mut unlisted = BTreeSet::new();
-        loop {
-            let networks = inspect().await?;
-            let joining = networks.iter().flat_map(|network| [&network.name, &network.id]).flatten().cloned().collect::<Vec<_>>();
-            let listed = if joining.is_empty() { Vec::new() } else { self.containers(filters("network", joining)).await? };
-            let memberships = networks.into_iter().map(|network| Membership::read(network, &listed)).collect::<Result<Vec<_>, _>>()?;
-            let unknown = memberships.iter().flat_map(|membership| &membership.members).filter(|(_, held)| held.is_none()).map(|(endpoint, _)| endpoint.clone()).collect::<BTreeSet<_>>();
-            if unknown.is_subset(&unlisted) {
-                break Ok(memberships);
-            }
-            unlisted = unknown;
-        }
     }
 }
 
@@ -160,18 +109,9 @@ fn endpoints(held: &ContainerInspectResponse) -> impl Iterator<Item = (&String, 
 
 pub(crate) fn aliased(held: &ContainerInspectResponse) -> BTreeMap<String, EndpointSettings> {
     let named = endpoints(held).filter(|(_, endpoint)| endpoint.aliases.as_ref().is_some_and(|aliases| !aliases.is_empty()));
-    let stated = named.map(|(network, EndpointSettings { ipam_config, links, mac_address, aliases, driver_opts, gw_priority, network_id, .. })| {
-        let stated = EndpointSettings {
-            ipam_config: ipam_config.clone(),
-            links: links.clone(),
-            mac_address: mac_address.clone(),
-            aliases: aliases.clone(),
-            driver_opts: driver_opts.clone(),
-            gw_priority: *gw_priority,
-            network_id: network_id.clone(),
-            ..EndpointSettings::default()
-        };
-        (network.clone(), stated)
+    let stated = named.map(|(network, endpoint)| {
+        let EndpointSettings { ipam_config, links, mac_address, aliases, driver_opts, gw_priority, network_id, .. } = endpoint.clone();
+        (network.clone(), EndpointSettings { ipam_config, links, mac_address, aliases, driver_opts, gw_priority, network_id, ..EndpointSettings::default() })
     });
     stated.collect()
 }
@@ -192,10 +132,7 @@ impl Docker {
             let endpoint = EndpointSettings { ipam_config: in_use.or_else(|| stated.ipam_config.clone()), ..(*stated).clone() };
             Box::pin(self.rejoin(container, network, joined.is_some(), endpoint)).await?;
         }
-        let moved = match missing.as_slice() {
-            [_, ..] if is_running(held) => self.container(container).await?.filter(is_running).is_some_and(|now| addresses(&now) != addresses(held)),
-            _ => false,
-        };
+        let moved = !missing.is_empty() && is_running(held) && self.container(container).await?.filter(is_running).is_some_and(|now| addresses(&now) != addresses(held));
         if moved { self.api().restart_container(container, None).await.map_err(DockerError::operation("restart", container)) } else { Ok(()) }
     }
 

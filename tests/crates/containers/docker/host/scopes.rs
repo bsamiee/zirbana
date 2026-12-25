@@ -57,7 +57,7 @@ async fn a_scope_ends_with_what_its_sessions_hold_and_leaves_what_no_session_hol
     engine.api().create_volume(VolumeCreateRequest { name: Some(durable.clone()), labels: Some(labels), ..VolumeCreateRequest::default() }).await?;
     let (first, second) = (started(&engine, &one).await?, started(&engine, &other).await?);
     assert_eq!((first.len(), second.len()), (4, 4), "two containers, a network and a volume of each session");
-    let scope = Scope { namespace: &shop.namespace, home: "home", engine: "engine", session, project: None };
+    let scope = Scope { namespace: &shop.namespace, home: "home", engine: "engine", session };
     match remover {
         Remover::Caller => engine.remove_scope(scope, BOUND).await.map_err(shown)?,
         Remover::Reaper => {

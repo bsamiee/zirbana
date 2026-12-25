@@ -2,7 +2,9 @@ use core::assert_matches;
 use std::collections::HashMap;
 
 use bollard::models::{ContainerCreateBody, ContainerUpdateBody, EndpointSettings, HostConfig, NetworkConnectRequest, NetworkDisconnectRequest, NetworkingConfig};
+use bollard::query_parameters::CreateContainerOptions;
 use futures::{StreamExt, stream};
+use rstest::rstest;
 use serde_json::{Map, Value, json};
 use zirbana_docker::containers::Provenance;
 use zirbana_docker::containers::comparison::Difference;
@@ -61,6 +63,27 @@ async fn restated(engine: &Docker, field: &str, in_place: bool, values: &[Value]
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+#[rstest]
+#[case::as_it_was(None, &[])]
+#[case::with_a_host_folder(Some("/etc:/host:ro"), &["HostConfig.Binds"])]
+#[tokio::test]
+async fn a_container_remade_by_hand_with_our_labels_is_replaced_for_what_it_adds(#[case] folder: Option<&str>, #[case] named: &[&str]) -> Outcome<()> {
+    let (engine, spec) = (engine()?, ContainerSpec { started: false, ..echoing(&project("comparison")?, "web") });
+    let id = engine.converge(&spec).await.map_err(shown)?;
+    let held = engine.container(&id).await?.ok_or("the container is gone")?;
+    engine.remove(&id).await?;
+    let copied = serde_path_to_error::deserialize::<_, ContainerCreateBody>(serde_json::to_value(held.config)?)?;
+    let host = HostConfig { binds: folder.map(|folder| vec![folder.to_owned()]), ..held.host_config.unwrap_or_default() };
+    let options = CreateContainerOptions { name: Some(spec.name.clone()), ..CreateContainerOptions::default() };
+    engine.api().create_container(Some(options), ContainerCreateBody { host_config: Some(host), ..copied }).await?;
+    let reasons = match planned(&engine, &spec).await? {
+        Change::Install(members) => members.first().reasons.clone(),
+        _ => Vec::new(),
+    };
+    assert_eq!(reasons.iter().map(ToString::to_string).collect::<Vec<_>>(), named);
+    Ok(())
+}
 
 #[tokio::test]
 async fn each_stated_setting_is_changed_once_and_then_left_alone() -> Outcome<()> {

@@ -21,6 +21,8 @@ use crate::client::{Docker, Host};
 use crate::containers::exec::Limits;
 use crate::containers::helpers::{HelperContainer, IMAGES};
 use crate::containers::{is_running, labels};
+#[cfg(feature = "ssh")]
+use crate::errors::ConnectionError;
 use crate::errors::{DockerError, decode};
 use crate::projects::{Label, Namespace, Project};
 
@@ -68,35 +70,30 @@ pub(super) fn seconds(left: Duration) -> String { left.as_nanos().div_ceil(Durat
 
 // --- [TUNNELS]
 
-struct Tunnel {
-    port: NonZero<u16>,
-    closing: BoxFuture<'static, ()>,
-}
-
 impl Docker {
     pub async fn with_loopback<T, E: From<DockerError>>(&self, port: NonZero<u16>, run: impl AsyncFnOnce(NonZero<u16>) -> Result<T, E>) -> Result<T, E> {
-        let Tunnel { port, closing } = self.open_tunnel(port).await?;
+        let (port, closing) = self.open_tunnel(port).await?;
         let result = run(port).await;
         closing.await;
         result
     }
 
     #[cfg_attr(not(feature = "ssh"), expect(clippy::unused_async, reason = "The `ssh` feature opens a forwarded port here"))]
-    async fn open_tunnel(&self, port: NonZero<u16>) -> Result<Tunnel, DockerError> {
+    async fn open_tunnel(&self, port: NonZero<u16>) -> Result<(NonZero<u16>, BoxFuture<'static, ()>), DockerError> {
         Ok(match self.host() {
             #[cfg(feature = "ssh")]
             Host::Ssh(connection) => {
                 let loopback = |number| SocketAddr::from((Ipv4Addr::LOCALHOST, number));
-                let forward = connection.forward_local(loopback(0), loopback(port.get()).into()).await?;
+                let forward = connection.forward_local(loopback(0), loopback(port.get()).into()).await.map_err(ConnectionError::from)?;
                 let local = forward.port();
                 let closing = async move {
                     if let Err(error) = forward.close().await {
                         tracing::warn!(port = %local, error = %Report::new(&error), "a forwarded port ended in failure");
                     }
                 };
-                Tunnel { port: local, closing: closing.boxed() }
+                (local, closing.boxed())
             }
-            Host::Socket(_) | Host::VirtualMachine(_) => Tunnel { port, closing: ready(()).boxed() },
+            Host::Socket(_) | Host::VirtualMachine(_) => (port, ready(()).boxed()),
         })
     }
 }

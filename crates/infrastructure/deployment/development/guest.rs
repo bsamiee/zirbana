@@ -70,7 +70,7 @@ pub async fn connect(home: EngineHome<'_>) -> Result<Docker, DockerError> { host
 
 pub(crate) async fn observe(home: EngineHome<'_>) -> Result<Option<(Docker, Daemon)>, DockerError> {
     match connect(home).await {
-        Err(DockerError::Stopped { .. }) => Ok(None),
+        Err(failure) if failure.is_stopped() => Ok(None),
         reached => observed(reached?).await.map(Some),
     }
 }
@@ -101,8 +101,7 @@ pub(crate) async fn docker(home: EngineHome<'_>) -> Result<(Docker, Daemon), Dep
 
 async fn is_answered(home: EngineHome<'_>) -> Result<bool, DockerError> {
     match connect(home).await {
-        Err(DockerError::Stopped { .. }) => Ok(false),
-        Err(refused) if is_denied(&refused) => Ok(false),
+        Err(refused) if refused.is_stopped() || is_denied(&refused) => Ok(false),
         answered => answered.map(|_| true),
     }
 }

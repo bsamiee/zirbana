@@ -53,7 +53,7 @@ async fn data_in_the_volume_of_an_image_outlives_each_new_version() -> Outcome<(
     let next = engine.converge(&second).await.map_err(shown)?;
     assert_eq!((volumes(&engine, &next).await?, engine.read_file(&next, "/data/orders", Limits { .. }).await?.as_deref()), (stored.clone(), Some(ORDERS)), "a version that stores at the same path");
     let refused = engine.converge(&ContainerSpec { uploads: vec![orders], ..first }).await.map_err(Vec::from);
-    assert_matches!(refused.as_ref().map_err(Vec::as_slice), Err([DockerError::SharedUpload { path, .. }]) if path == "/data/orders");
+    assert_matches!(refused.as_ref().map_err(Vec::as_slice), Err([DockerError::Occupied { path, .. }]) if path == "/data/orders");
     let moved = engine.converge(&storing(&engine, &project, "/moved").await?).await.map_err(shown)?;
     assert_eq!(engine.container(&second.name).await?.and_then(|held| held.id), Some(moved), "a version that stores elsewhere takes over");
     for volume in &stored {
