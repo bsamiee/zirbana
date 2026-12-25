@@ -51,7 +51,7 @@ pub struct Apply {
     #[command(flatten)]
     #[serde(flatten)]
     pub selected: Selected,
-    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, help = "Apply or resume the plan that `plan`, `rollback` or `destroy` saved to this file")]
+    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, help = "Apply the plan that `plan`, `rollback` or `destroy` saved to this file. A stopped deployment or removal continues")]
     pub plan: Option<PathBuf>,
     #[arg(long, help = "Maximum concurrent operations of a deployment. Defaults to the controller's available processors")]
     pub parallel: Option<NonZero<usize>>,
