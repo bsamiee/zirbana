@@ -54,7 +54,7 @@ zirbana apply --plan release.json
 - Plans of chosen apps stay valid when other apps are released
 - After an interruption, the same file continues
 - `--out` replaces a plan saved before, and refuses to write over any other file
-- `rollback`, `repeat`, `destroy` and `backup remove` save such a file with `--out` too
+- `rollback`, `repeat`, `destroy`, `backup remove` and `backup restore` save such a file with `--out` too
 - After an interruption, plan a rollback again, and finish a `repeat` with `apply`
 
 ### [01.3]-[RUNNING_SYSTEM]
@@ -82,7 +82,8 @@ State records what the engine made, which releases an environment had and who ch
 
 ### [01.5]-[OTHER_COMMANDS]
 
-- `backup` archives the PostgreSQL databases on your machines, tests that an archive loads and removes one by its ID. [Backups](../docs/design/backup-and-movement.md)
+- `backup` archives the databases and key-value stores on your machines, tests that an archive loads and removes one by its ID. `backup restore` returns a hosted database to a backup of its supplier. [Backups](../docs/design/backup-and-movement.md)
+- `reindex` rebuilds the PostgreSQL indexes that an extension update left as they were. [Extensions](../docs/design/postgresql.md#05-extensions)
 - `cost`, `metrics` and `telemetry` read prices and bills, sample an environment and check endpoints. [Observability](../docs/design/observability.md)
 - `mcp` serves these commands to an [agent](../crates/infrastructure/mcp/README.md)
 ## [02]-[OPTIONS]

@@ -9,7 +9,6 @@ use jiff::{SignedDuration, Timestamp};
 use zirbana_docker::containers::ports::{PublishedPort, publish, served};
 use zirbana_docker::expiry::Lifetime;
 use zirbana_docker::{ContainerSpec, DockerError, Gateway, Project};
-use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{ServiceEngine, requirements};
 use zirbana_postgres::pgbouncer;
 
@@ -76,7 +75,7 @@ impl ServiceTarget<'_> {
     }
 
     pub(crate) async fn dispose(self, share: &str) -> Result<(), DeploymentError> {
-        match self.ownership()?.engine {
+        match self.stored.ownership()?.engine {
             ServiceEngine::Postgres => Ok(self.postgres()?.drop_database(share, &role_names(share)).await?),
             ServiceEngine::Seaweedfs => seaweedfs::dispose(self, share).await,
             ServiceEngine::Redis | ServiceEngine::Valkey => valkey::dispose(self, share).await,
@@ -88,8 +87,6 @@ impl ServiceTarget<'_> {
         self.vacate(occupants).await?;
         Ok(self.docker.remove_volume(&self.container()).await?)
     }
-
-    fn ownership(&self) -> Result<&Ownership, PlanError> { self.stored.instance.ownership.as_deref().ok_or_else(|| PlanError::unrecorded(self.stored.name)) }
 
     // --- [ISOLATION]
 
@@ -110,7 +107,7 @@ impl ServiceTarget<'_> {
 
     fn isolated(self, gateway: Gateway) -> Result<ContainerSpec, DeploymentError> {
         let Self { project, stored: InstanceRecord { name, instance }, .. } = self;
-        let Ownership { category, engine, .. } = *self.ownership()?;
+        let Ownership { category, engine, .. } = *self.stored.ownership()?;
         let unsupported = || DeploymentError::Unsupported { target: name.clone(), reason: format!("{engine} cannot run on a machine for {category}") };
         let requirements = requirements(category, engine).ok_or_else(unsupported)?;
         requirements.secrets.iter().try_for_each(|&secret| self.stored.secret(secret).map(drop))?;

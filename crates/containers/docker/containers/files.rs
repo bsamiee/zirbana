@@ -7,7 +7,8 @@ use bollard::query_parameters::{ContainerArchiveInfoOptions, DownloadFromContain
 use futures::{TryStreamExt, future};
 use secrecy::{ExposeSecret, SecretSlice};
 use tar::{Archive, Builder, Header};
-use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, copy_buf};
+use tokio::fs::File;
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, copy_buf, repeat};
 use tokio_util::io::{ReaderStream, StreamReader};
 use uuid::Uuid;
 use zirbana_terminal::process::{CommandError, ExitStatus, line};
@@ -69,6 +70,18 @@ impl Docker {
             archive.append_data(&mut header, path.trim_matches('/'), content)?;
         }
         self.upload_archive(container, "/", io::Cursor::new(archive.into_inner()?)).await
+    }
+
+    pub async fn upload_file(&self, container: &str, path: &str, file: File) -> Result<(), DockerError> {
+        const BLOCK: u64 = 512;
+        let bytes = file.metadata().await?.len();
+        let mut header = Header::new_gnu();
+        header.set_path(path.trim_matches('/'))?;
+        header.set_size(bytes);
+        header.set_mode(0o600);
+        header.set_cksum();
+        let ending = repeat(0).take(bytes.next_multiple_of(BLOCK) - bytes + 2 * BLOCK);
+        self.upload_archive(container, "/", io::Cursor::new(header.as_bytes().to_vec()).chain(file.take(bytes)).chain(ending)).await
     }
 
     pub async fn upload_archive(&self, container: &str, root: &str, archive: impl AsyncRead + Unpin + Send + 'static) -> Result<(), DockerError> {

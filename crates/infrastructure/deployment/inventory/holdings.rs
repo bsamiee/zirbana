@@ -10,12 +10,11 @@ use nonempty_collections::NEVec;
 use serde::Serialize;
 use uuid::Uuid;
 use zirbana::errors::grouped;
-use zirbana::hosting::Instance;
+use zirbana::hosting::{HostedService, Instance};
 use zirbana::machine::assets::Asset;
 use zirbana::machine::{Machine, ProviderScope};
 use zirbana::network::{self, Vpc};
 use zirbana::provider::DnsZone;
-use zirbana::provider::digitalocean::Postgres;
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana_accounts::{Declaration, Holder, Location, Observation, Provider, ProviderError, Records, Scope, Standing, Supplier, Survey, Surveyed};
 use zirbana_compute::disks::Attachment;
@@ -156,7 +155,7 @@ pub(crate) struct Surveying<'plan> {
     pub planner: &'plan Planner<'plan>,
     pub topology: Topology<'plan>,
     pub state: &'plan Snapshot,
-    pub databases: Vec<(Address, &'plan Postgres)>,
+    pub databases: Vec<(Address, &'plan HostedService)>,
 }
 
 type Reading = Result<(Holdings, Vec<Adoption>), DeploymentError>;
@@ -276,15 +275,12 @@ impl<'plan> Surveying<'plan> {
         Holdings::of(&*client, &claims, survey.map(|(networks, subnets)| Held::Networks { networks, subnets })).await
     }
 
-    async fn database(&self, records: &Records, claims: NEVec<Claim<'plan, (&'plan Instance, &'plan Postgres)>>) -> Reading {
+    async fn database(&self, records: &Records, claims: NEVec<Claim<'plan, (&'plan Instance, &'plan HostedService)>>) -> Reading {
         let (claim, accounts) = (claims.first(), &self.planner.operator.accounts);
         let (instance, provider) = claim.declared;
-        let team = accounts.database_account(instance.id.name(), provider)?;
-        let servers = match claim.adopted() {
-            Some(id) => hosted::survey(accounts, instance.id.name(), provider, id, records).await?,
-            None => (&team as &dyn Supplier<Server>).survey(records, &[]).await,
-        };
-        Holdings::of(&team, &claims, ready(Held::Databases(servers))).await
+        let account = accounts.database_account(instance.id.name(), provider).await?;
+        let servers = hosted::survey(&*account, provider, claim.adopted(), records).await;
+        Holdings::of(&*account, &claims, ready(Held::Databases(servers))).await
     }
 
     async fn zone(&self, records: &Records, claims: NEVec<Claim<'plan, &'plan DnsZone>>) -> Reading {

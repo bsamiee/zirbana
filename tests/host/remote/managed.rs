@@ -3,6 +3,7 @@ use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
+use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
 
 use async_trait::async_trait;
@@ -37,6 +38,7 @@ struct Digitalocean {
     authority: String,
     cluster: Mutex<Option<Value>>,
     pools: Mutex<BTreeMap<String, Value>>,
+    admitted: Arc<Mutex<Vec<Value>>>,
 }
 
 #[async_trait]
@@ -48,9 +50,15 @@ impl Cloud for Digitalocean {
             let reached = with(connection.clone(), &json!({ "database": body.get("db") }));
             with(body.clone(), &json!({ "name": name, "connection": reached }))
         };
-        let cluster = |ordered: &Value| with(ordered.clone(), &json!({ "id": CLUSTER, "engine": "pg", "version": "19", "num_nodes": 1, "status": "online", "rules": [], "connection": connection }));
+        let cluster = |ordered: &Value| with(with(json!({ "rules": [] }), ordered), &json!({ "id": CLUSTER, "engine": "pg", "version": "19", "num_nodes": 1, "status": "online", "connection": connection }));
         let path = request.uri().path().trim_start_matches("/v2/").split('/').collect::<Vec<_>>();
         let answer = match (request.method().as_str(), path.as_slice()) {
+            ("GET", ["", ""]) => Some("198.51.100.9\n".into()),
+            ("PUT", ["databases", CLUSTER, "firewall"]) => held.as_mut().map(|ordered| {
+                self.admitted.lock().extend(body.get("rules").cloned());
+                *ordered = with(ordered.clone(), &body);
+                json!({})
+            }),
             ("GET", ["account"]) => Some(json!({ "account": { "status": "active", "team": { "uuid": "team" } } })),
             ("GET", ["databases", "options"]) => {
                 let offered = json!({ "regions": ["nyc3"], "versions": ["19"], "layouts": [{ "num_nodes": 1, "sizes": [SIZE] }] });
@@ -74,7 +82,11 @@ impl Cloud for Digitalocean {
             ("DELETE", ["databases", CLUSTER, "pools", name]) => pools.remove(*name).map(|_| json!({})),
             _ => None,
         };
-        answer.map_or_else(|| reply(StatusCode::NOT_FOUND, "{}"), |found| reply(StatusCode::OK, found.to_string()))
+        match answer {
+            None => reply(StatusCode::NOT_FOUND, "{}"),
+            Some(Value::String(text)) => reply(StatusCode::OK, text),
+            Some(found) => reply(StatusCode::OK, found.to_string()),
+        }
     }
 
     fn is_near(&self) -> bool { false }
@@ -99,7 +111,7 @@ async fn served_over_tls(own: &Own, (host, reached): (&str, NonZero<u16>), clust
         sqlx::raw_sql(statement).execute(&mut administrator).await?;
     }
     let connection = json!({ "host": host, "port": reached, "user": "doadmin", "password": PASSWORD, "database": "defaultdb", "ssl": true });
-    Ok(Digitalocean { connection, authority: cert.pem(), cluster: Mutex::new(cluster), pools: Mutex::default() })
+    Ok(Digitalocean { connection, authority: cert.pem(), cluster: Mutex::new(cluster), pools: Mutex::default(), admitted: Arc::default() })
 }
 
 fn authorities() -> OsString { env::var_os("SSL_CERT_FILE").unwrap_or_else(|| "/etc/ssl/certs/ca-certificates.crt".into()) }
@@ -152,7 +164,7 @@ fn an_app_given_a_database_of_its_own_on_a_managed_cluster_leaves_the_one_it_rea
 }
 
 #[test]
-fn a_database_ordered_at_a_provider_is_filled_once_over_a_verified_connection() -> Outcome {
+fn a_database_ordered_at_a_provider_is_filled_once_and_admits_the_engine_while_it_works() -> Outcome {
     let image = json!({ "source": { "image": { "reference": ServiceEngine::Postgres.image().to_string() } } });
     let serve = json!({ "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } });
     let (runtime, trusted) = (Runtime::new()?, authorities());
@@ -167,17 +179,21 @@ fn a_database_ordered_at_a_provider_is_filled_once_over_a_verified_connection() 
         let cloud = served_over_tls(&own, (address.trim(), PORT), None).await?;
         Ok::<_, Box<dyn Error>>((own, machine, cloud))
     })?;
+    let admitted = Arc::clone(&cloud.admitted);
     online(cloud, async move |_| {
         let statement = r#"psql "$ZIRBANA_DB_URL" -X --set=ON_ERROR_STOP=1 --command='CREATE TABLE seeded AS SELECT 1 AS filled'"#;
         let processes = json!({ "serve": serve, "fill": { "entry": ["sh", "-c", statement], "run": { "seed": "db" } } });
         let web = with(app("web", &json!({ "db": { "postgres": {} } }), &processes), &image);
-        machine.define(&json!([web]), &json!({ "hosted": [{ "digitalocean.postgres": { "region": "nyc3", "size": SIZE } }] }))?;
+        machine.define(&json!([web]), &json!({ "hosted": [{ "digitalocean.postgres": { "region": "nyc3", "size": SIZE, "admits": ["203.0.113.0/24"] } }] }))?;
         for _ in 0..2 {
             applied(&machine, &trusted).await?;
         }
         let [port, _] = own.ports;
         let rows = sqlx::query_scalar::<_, i32>("SELECT filled FROM seeded").fetch_all(&mut own.login(port, "web_db").await?).await?;
         assert_eq!(rows, [1], "the first apply fills the new database, and a second seed would fail on the table that exists");
+        let [apps, engine] = ["203.0.113.0/24", "198.51.100.9"].map(|value| json!({ "type": "ip_addr", "value": value }));
+        let admitted = admitted.lock().clone();
+        assert_eq!((admitted.first(), admitted.last()), (Some(&json!([engine, apps])), Some(&json!([apps]))), "the engine closes behind itself: {admitted:?}");
         Ok(())
     })
 }

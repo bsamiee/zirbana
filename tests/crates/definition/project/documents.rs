@@ -91,8 +91,8 @@ fn a_text_with_two_answers_is_no_document(#[case] text: &str, #[case] place: &st
 #[case::number_as_text(r#""apps":[{"id":"app:web","processes":{"web":{"port":"8080"}}}]"#, "apps[0].processes.web.port: found text, expected a whole number from 1 to 65535")]
 #[case::number_out_of_range(r#""apps":[{"id":"app:web","processes":{"web":{"port":70000}}}]"#, "apps[0].processes.web.port: found integer `70000`, expected a whole number from 1 to 65535")]
 #[case::count_of_none(
-    r#""environments":[{"id":"environment:live","backup":{"store":{"aws.s3":{"bucket":"b"}},"schedule":{"every":"1d","keep":0}}}]"#,
-    "environments[0].backup.schedule.keep: found integer `0`, expected a whole number from 1 to 18446744073709551615"
+    r#""environments":[{"id":"environment:live","machines":[{"id":"machine:web","capacity":{"hostinger.vps":{"plan":"kvm-1","dataCenter":0}}}]}]"#,
+    "environments[0].machines[0].capacity.hostinger.vps.dataCenter: found integer `0`, expected a whole number from 1 to 18446744073709551615"
 )]
 #[case::empty_list(r#""apps":[{"id":"app:web","processes":{"web":{"entry":[]}}}]"#, "apps[0].processes.web.entry: the list is empty. State one item at least")]
 #[case::list_in_place_of_a_record(r#""local":[]"#, "local: found a list, expected an object")]

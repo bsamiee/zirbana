@@ -66,6 +66,10 @@ fn read(objects: &Objects, call: &Call, path: &[&str], place: &str) -> Option<Va
             let copies = objects.within(place).filter(|copy| call.asks("filter").is_some_and(|filter| filter == format!("instance={}", copy["instance"])));
             Some(json!({ "backups": copies.collect_vec() }))
         }
+        [server @ .., "getLatestRecoveryTime"] => {
+            let is_held = objects.held.contains_key(&server.join("/"));
+            is_held.then(|| json!({ "earliestRecoveryTime": "2026-12-20T00:00:00Z", "latestRecoveryTime": "2026-12-24T12:00:00Z" }))
+        }
         [.., collection] if objects.publishes(collection) => Some(json!({ "items": objects.rows(place).map(|(held, _)| whole(objects, held)).collect_vec() })),
         _ => whole(objects, place),
     }
@@ -103,6 +107,15 @@ fn written(objects: &mut Objects, call: &Call, (method, path, place): (&str, &[&
         }
         ("POST", [server @ .., "restoreBackup"]) => {
             objects.hold(server.join("/"), objects.like("instances", at(&call.body, "/restoreInstanceSettings")));
+            Ok(Value::Null)
+        }
+        ("POST", [servers @ .., source, "clone"]) => {
+            let (servers, name) = (servers.join("/"), text(&call.body, "/cloneContext/destinationInstanceName"));
+            let (held, source) = (format!("{servers}/{name}"), objects.held.get(&format!("{servers}/{source}")).cloned().ok_or(StatusCode::NOT_FOUND)?);
+            if objects.held.contains_key(&held) {
+                return Err(StatusCode::CONFLICT);
+            }
+            objects.hold(held, merged(source, &json!({ "name": name })));
             Ok(Value::Null)
         }
         ("POST", [.., collection]) => {

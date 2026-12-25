@@ -12,7 +12,6 @@ use jiff::Timestamp;
 use oci_spec::image::Arch;
 use rust_decimal::Decimal;
 use serde::Serialize;
-use serde_json::json;
 use serde_with::{DisplayFromStr, serde_as};
 use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Subject};
@@ -553,15 +552,12 @@ impl Inventory {
 
     pub(crate) async fn manage(&mut self, planner: &Planner<'_>, placement: &Placement, concerns: impl Fn(&Subject) -> bool, state: &Snapshot) {
         let managed = placement.resources.instances.iter().filter(|instance| hosted::managed(instance).is_some() && instance.placed.major.is_some() && concerns(&instance.address().into()));
-        let observed = each(managed, planner.bound, async |instance| (instance, hosted::Change::observe(planner, instance, state).await)).await;
+        let observed = each(managed, planner.bound, async |instance| (instance, hosted::Change::observe(planner, placement, instance, state).await)).await;
         for (instance, change) in observed {
             let Some(change) = self.settle(instance.address(), change) else { continue };
             let runtime = instance.address().child(Segment::Runtime);
-            match (change.openness(), &change.observed) {
-                (Some(openness), None) => drop(self.live.insert(runtime.clone(), Live::ordered(json!({ "accepts": openness })))),
-                (Some(openness), Some(_)) => self.notes.push(format!("{} accepts {openness}", instance.address())),
-                (None, _) => (),
-            }
+            self.live.extend(change.live().map(|live| (runtime.clone(), live)));
+            self.notes.extend(change.notes().map(|note| format!("{} {note}", instance.address())));
             self.standing.extend((change.action == Action::Keep).then_some(runtime));
             self.managed.insert(instance.name().clone(), change);
         }

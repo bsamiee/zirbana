@@ -108,7 +108,7 @@ def virtual_machine(
 
 
 class FlexibleServer(Declaration):
-    """Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable."""
+    """Azure Database for PostgreSQL Flexible Server. New servers require databases without extensions, schema files, queues or streams."""
 
     __slots__ = ()
 
@@ -116,22 +116,34 @@ class FlexibleServer(Declaration):
 def flexible_server(
     *,
     region: str,
+    resource_group: str,
     size: str,
     subscription: str,
     tier: str,
+    admits: ListOf[zirbana.Admission] | None = None,
     credential: str | None = None,
 ) -> FlexibleServer:
-    """Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable.
+    """Azure Database for PostgreSQL Flexible Server. New servers require databases without extensions, schema files, queues or streams.
 
     Args:
         region: The Azure location name.
+        resource_group: Resource group of the server.
         size: The Flexible Server SKU name.
         subscription: The Azure subscription ID.
         tier: The Flexible Server SKU tier.
+        admits: Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone.
     """
     return build(
         FlexibleServer,
-        {"region": region, "size": size, "subscription": subscription, "tier": tier, "credential": credential},
+        {
+            "region": region,
+            "resourceGroup": resource_group,
+            "size": size,
+            "subscription": subscription,
+            "tier": tier,
+            "admits": admits,
+            "credential": credential,
+        },
         tag="azure.flexibleServer",
     )
 

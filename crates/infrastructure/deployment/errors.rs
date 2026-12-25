@@ -172,7 +172,7 @@ pub enum DeploymentError {
     Queues { database: String, source: JobsError },
     #[error("no retained archive for {0}")]
     NoArchive(Database),
-    #[error("the report lists PostgreSQL backups that failed")]
+    #[error("the report lists backups that failed")]
     IncompleteBackup,
     #[error(transparent)]
     Terminal(#[from] TerminalError),

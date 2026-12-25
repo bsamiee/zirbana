@@ -2,13 +2,9 @@ use core::net::IpAddr;
 
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
-#[cfg(any(feature = "azure", feature = "google"))]
-use tokio::time::sleep;
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
 use zirbana_accounts::ProviderError;
 use zirbana_accounts::{Company, Observation, Provider, Refusal, Resource, Standing, is_same};
-#[cfg(any(feature = "azure", feature = "google"))]
-use zirbana_accounts::{Looks, Operation, Progress, Scope};
 
 use crate::disks::{Attachment, Placement, settling};
 use crate::machines::Machine;
@@ -118,16 +114,4 @@ fn interface<'input>(place: &Placement<'input>, provider: Provider) -> Result<Op
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
 fn selected<'input>(place: &Placement<'input>, provider: Provider) -> Result<&'input str, ProviderError> {
     interface(place, provider).and_then(|held| held.ok_or(Refusal::Unsupported("it has no network interface"))).map_err(|refusal| provider.refuse(&place.machine.identity.id, refusal))
-}
-
-#[cfg(any(feature = "azure", feature = "google"))]
-pub(crate) async fn finished(account: &dyn Scope, operation: &Operation, action: &'static str) -> Result<(), ProviderError> {
-    let mut looks = Looks::default();
-    loop {
-        match account.status(operation).await.map_err(ProviderError::unconfirmed)? {
-            Progress::Pending { after } => sleep(looks.after(after)).await,
-            Progress::Failed { reason } => break Err(ProviderError::sdk(account.provider(), action)(reason)),
-            Progress::Finished | Progress::Expired | Progress::Awaiting(_) | Progress::Ending { .. } => break Ok(()),
-        }
-    }
 }

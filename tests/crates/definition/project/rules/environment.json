@@ -62,7 +62,7 @@
                 { "id": "machine:near", "capacity": { "ssh": { "host": "near.internal" } }, "connection": { "jump": { "refused": "machine:far" } } },
                 { "id": "machine:far", "capacity": { "ssh": { "host": "far.internal" } }, "connection": { "jump": { "refused": "machine:near" } } }
             ],
-            "backup": { "store": { "aws.s3": { "bucket": "archives" } }, "schedule": { "every": "1d", "keep": 7, "within": { "refused": "25h" } } },
+            "backup": { "store": { "aws.s3": { "bucket": "archives" } }, "schedule": { "every": "1d", "keep": "7d", "within": { "refused": "25h" } } },
             "retireMachines": [
                 { "machine": { "refused": "machine:web" }, "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } }, "providerId": "1", "storage": "delete" },
                 { "machine": "machine:old", "capacity": { "refused": { "ssh": { "host": "old.internal" } } }, "providerId": "2" },
@@ -82,7 +82,7 @@
                     "id": "instance:ledger",
                     "service": "postgres",
                     "serves": ["app:mail"],
-                    "hosted": { "digitalocean.postgres": { "region": "fra1", "size": "db-s-1vcpu-1gb", "operators": ["203.0.113.0/24", { "refused": "203.0.113.7/24" }, { "refused": "2001:db8::/32" }] } }
+                    "hosted": { "digitalocean.postgres": { "region": "fra1", "size": "db-s-1vcpu-1gb", "admits": ["runner", "203.0.113.0/24", { "refused": "203.0.113.7/24" }, { "refused": "2001:db8::/32" }] } }
                 },
                 { "id": "instance:keys", "service": "bucket", "hosted": { "aws.objectStorage": { "region": "us-east-2" } } },
                 { "id": "instance:sessions", "service": "kv" },

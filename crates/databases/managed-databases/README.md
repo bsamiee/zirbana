@@ -61,15 +61,15 @@ Draw `owner` once for each order and store it before you call. The server is tag
 
 Each supplier is a feature, and none is on by default.
 
-| [INDEX] | [SUBJECT]           | [AWS]                    | [AZURE]                    | [GOOGLE]           | [DIGITALOCEAN]           |
-| :-----: | :------------------ | :----------------------- | :------------------------- | :----------------- | :----------------------- |
-|  [01]   | Service             | RDS                      | Flexible Server            | Cloud SQL          | Managed Databases        |
-|  [02]   | Account             | `aws::Account`           | `azure::Subscription`      | `google::Project`  | `digitalocean::Team`     |
-|  [03]   | Administrator       | Yours, or drawn by RDS   | Yours, required            | `postgres`         | Drawn by the supplier    |
-|  [04]   | `sources`           | Security groups          | IPv4 networks              | Networks           | Networks, Droplets, tags |
-|  [05]   | `sources` is `None` | Default group of the VPC | Closed                     | Closed             | Open to every address    |
-|  [06]   | Restore to a time   | While the source exists  | Until 5 days after removal | No                 | While the source exists  |
-|  [07]   | After removal       | Final snapshot stays     | Restorable for 5 days      | Final backup stays | Backups are deleted      |
+| [INDEX] | [SUBJECT]           | [AWS]                    | [AZURE]                    | [GOOGLE]                | [DIGITALOCEAN]           |
+| :-----: | :------------------ | :----------------------- | :------------------------- | :---------------------- | :----------------------- |
+|  [01]   | Service             | RDS                      | Flexible Server            | Cloud SQL               | Managed Databases        |
+|  [02]   | Account             | `aws::Account`           | `azure::Subscription`      | `google::Project`       | `digitalocean::Team`     |
+|  [03]   | Administrator       | Yours, or drawn by RDS   | Yours, required            | `postgres`              | Drawn by the supplier    |
+|  [04]   | `sources`           | Security groups          | IPv4 networks              | Networks                | Networks, Droplets, tags |
+|  [05]   | `sources` is `None` | Default group of the VPC | Closed                     | Closed                  | Open to every address    |
+|  [06]   | Restore to a time   | While the source exists  | Until 5 days after removal | While the source exists | While the source exists  |
+|  [07]   | After removal       | Final snapshot stays     | Restorable for 5 days      | Final backup stays      | Backups are deleted      |
 
 - Cloud SQL leaves `postgres` without a password when you state none. Set one before you connect
 - Azure takes no `sources` in the order. Send `Change::Admit` once the server is ready
@@ -91,6 +91,9 @@ Each supplier is a feature, and none is on by default.
 Restoring creates another server and leaves the source as it is. Order it with `Origin::Backup` and an ID from `Access::backups`, or with `Origin::Time`. The new server has the data, version and logins of its source, and the size you state.
 
 - Azure restores without a standby. Add it afterwards with `Change::Resize`
+- Cloud SQL returns to a time by cloning, so the new server starts with the engine, region, size and `sources` of its source. A request for others is refused. Change size and `sources` once it is ready
+- Cloud SQL also refuses a time its log does not reach, before anything is ordered
+- Clones copy the labels of their source. The mark that counts is therefore `owning-request-<hash of the server's name>`, and the source keeps the one of each clone. Reports of Google's costs read `owning-request`, which names the owner of the source on a clone
 - For a server you removed at Azure, pass the time of removal to `Origin::Time`
 
 `Supplier::remove` deletes the server with its data. Copy what you need out of a DigitalOcean server first, as nothing of it stays. RDS bills the snapshot `final-<request ID>` until you delete it. Replicas are removed without a copy. RDS can take no snapshot of some failed servers, and keeps their automated backups instead.

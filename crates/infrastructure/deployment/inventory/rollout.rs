@@ -27,6 +27,7 @@ use crate::changes::Live;
 use crate::containers::pinned;
 use crate::plan::Planner;
 use crate::services::ServiceTarget;
+use crate::services::postgres::indexes::OutdatedIndexes;
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::services::postgres::{self, DatabaseRequest, InstalledServer, Review, invalid};
 use crate::state::Snapshot;
@@ -47,6 +48,8 @@ pub struct Service {
     extensions: Option<BTreeMap<String, Vec<ExtensionChange>>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     outdated_collations: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    outdated_indexes: BTreeMap<String, OutdatedIndexes>,
 }
 
 impl fmt::Display for Service {
@@ -74,7 +77,8 @@ impl fmt::Display for Service {
                 write!(f, "\n    {database} {} {previous} → {}{dependency}", change.name, change.version)
             })
         })?;
-        self.outdated_collations.iter().try_for_each(|(database, version)| write!(f, "\n    {database} rebuild text indexes sorted by collation version {version}"))
+        self.outdated_collations.iter().try_for_each(|(database, version)| write!(f, "\n    {database} rebuild text indexes sorted by collation version {version}"))?;
+        self.outdated_indexes.iter().try_for_each(|(database, indexes)| write!(f, "\n    {database} `reindex` rebuilds {indexes}"))
     }
 }
 
@@ -154,11 +158,11 @@ impl Machine<'_> {
         );
         let pull = answer(cached, &mut failures).map(|cached| !cached);
         let parameters = answer(parameters.transpose(), &mut failures).flatten();
-        let Review { observed, live, failures: unread } = answer(reviewed, &mut failures).unwrap_or_default();
+        let Review { observed, live, outdated_indexes, failures: unread } = answer(reviewed, &mut failures).unwrap_or_default();
         failures.extend(unread.into_iter().map(|(owner, error)| error.at(owner)));
         let extensions = service.filter(|_| is_compatible).map(|_| observed.extension_changes);
         let outdated = observed.databases.into_iter().filter_map(|(name, held)| Some((name, held.outdated_collation?))).collect();
-        Ok((Service { image: image.reference, pull, running_image, volume, created, parameters, extensions, outdated_collations: outdated }, live, failures))
+        Ok((Service { image: image.reference, pull, running_image, volume, created, parameters, extensions, outdated_collations: outdated, outdated_indexes }, live, failures))
     }
 }
 

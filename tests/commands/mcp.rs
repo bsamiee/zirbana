@@ -98,7 +98,8 @@ fn a_tool_answers_what_the_command_prints(#[case] arguments: &[&str], #[case] to
 #[case::saves_another_run_of_a_task("repeat", [false, false])]
 #[case::saves_a_removal("destroy", [false, false])]
 #[case::saves_the_removal_of_an_archive("backup-remove", [false, false])]
-#[case::deletes_what_a_schedule_no_longer_keeps("backup-create", [false, true])]
+#[case::adds_an_archive("backup-create", [false, false])]
+#[case::ends_the_claim_of_another("state-unlock", [false, true])]
 fn a_tool_says_whether_it_writes_and_whether_it_destroys(#[case] tool: &str, #[case] hints: [bool; 2]) -> io::Result<()> {
     let listed = Client::start(&Project::declaring("")?)?.request("tools/list", &json!({}))?;
     let named = listed.pointer("/result/tools").and_then(Value::as_array).into_iter().flatten().find(|held| held.get("name").and_then(Value::as_str) == Some(tool));

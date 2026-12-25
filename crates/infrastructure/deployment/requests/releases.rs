@@ -19,6 +19,7 @@ use zirbana::reference::{Id, Kind, LOCAL, ProcessReference};
 use super::{Answer, Reply, declared};
 use crate::application::task::{Repetition, repetition};
 use crate::continuity::removal;
+use crate::continuity::restoration::Restoration;
 use crate::disclosure::Kept;
 use crate::host::{Host, Run};
 use crate::plan::{Executable, Target};
@@ -57,7 +58,7 @@ pub struct Apply {
     #[serde(flatten)]
     pub selected: Selected,
     #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]
-    #[arg(help = "Apply the plan that `plan`, `rollback`, `repeat`, `destroy` or `backup remove` saved to this file. A stopped deployment or removal continues")]
+    #[arg(help = "Apply the plan that `plan`, `rollback`, `repeat`, `destroy`, `backup remove` or `backup restore` saved to this file. A stopped deployment or removal continues")]
     pub plan: Option<PathBuf>,
     #[arg(long, help = "Maximum concurrent operations of a deployment. Defaults to the controller's available processors")]
     pub parallel: Option<NonZero<usize>>,
@@ -137,6 +138,7 @@ pub(super) enum Saved {
     Repetition(Repetition),
     Removal(Retirement),
     Archive(removal::Removal),
+    Restoration(Box<Restoration>),
     #[from(skip)]
     Sealed {
         environment: Name,
@@ -258,6 +260,10 @@ impl SavedFile {
     }
 }
 
+impl From<Restoration> for Saved {
+    fn from(plan: Restoration) -> Self { Self::Restoration(Box::new(plan)) }
+}
+
 impl From<rollback::Rollback> for Saved {
     fn from(mut returning: rollback::Rollback) -> Self { Self::Rollback { reviewed: returning.reviewed.0.take(), returning } }
 }
@@ -287,6 +293,7 @@ impl Saved {
             Self::Removal(plan) => reply.send_partial(plan.apply(run, document, host).await?, crate::retirement::Applied::unresolved),
             Self::Archive(plan) => reply.send(&plan.apply(run, document, host).await?),
             Self::Repetition(last) => deployed(Box::pin(last.apply(&run.with_parallel(parallel), document, host)).await, reply),
+            Self::Restoration(plan) => reply.send_partial(Box::pin(plan.apply(&run.with_parallel(parallel), document, host)).await?, |restored| restored.applied.outcome.failures),
             Self::Deployment(plan) => deployed(Box::pin(plan.apply(&run.with_parallel(parallel), document, host)).await, reply),
             Self::Rollback { mut returning, reviewed } => {
                 returning.reviewed = Kept(reviewed);
@@ -302,6 +309,7 @@ impl Saved {
             Self::Repetition(last) => &last.environment,
             Self::Removal(plan) => &plan.environment,
             Self::Archive(plan) => &plan.environment,
+            Self::Restoration(plan) => &plan.environment,
             Self::Sealed { environment, .. } => environment,
         }
     }

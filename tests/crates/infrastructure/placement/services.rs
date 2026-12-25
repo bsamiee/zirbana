@@ -126,7 +126,7 @@ fn each_machine_that_stores_buckets_runs_one_proxy_and_no_other_does(#[strategy 
 #[case::supplier_of_the_environment_over_the_backends(
     backend(r#","hosted":[{"digitalocean.postgres":{"region":"fra1","size":"db-s-1vcpu-1gb"}}]"#, &["web"], &[app("shop", DB)],
         r#","hosted":[{"aws.rds":{"region":"eu-west-1","class":"db.t4g.medium"}}]"#),
-    || Ok((Hosting::Provider(HostedService::AwsRds(aws::Rds { region: "eu-west-1".parse()?, class: "db.t4g.medium".parse()?, credential: None })), None))
+    || Ok((Hosting::Provider(HostedService::AwsRds(aws::Rds { region: "eu-west-1".parse()?, class: "db.t4g.medium".parse()?, .. })), None))
 )]
 #[case::supplier_and_major_version_of_the_instance_over_the_environments(
     production(&[app("shop", DB)], r#","hosted":[{"aws.rds":{"region":"eu-west-1","class":"db.t4g.medium"}}],

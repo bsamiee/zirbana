@@ -45,6 +45,7 @@ macro_rules! mutation {
 }
 
 mutation!(
+    clone SqlInstancesCloneRequest,
     delete SqlInstancesDeleteRequest,
     insert SqlInstancesInsertRequest,
     patch SqlInstancesPatchRequest,

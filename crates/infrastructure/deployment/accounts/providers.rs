@@ -19,7 +19,7 @@ use zirbana_dns::zones::Zone;
 use zirbana_dns::{ZoneClient, ZoneProvider};
 use zirbana_edge::cloudflare::{CacheRules, Tunnels};
 use zirbana_managed_databases::offers::{Catalog, Offer, Terms};
-use zirbana_managed_databases::servers::Engine;
+use zirbana_managed_databases::servers::{self, Engine};
 use zirbana_mesh_networks::peers::Peer;
 use zirbana_mesh_networks::{netbird, tailscale};
 use zirbana_virtual_networks::Networks;
@@ -32,7 +32,7 @@ use crate::DeploymentError;
 
 // --- [PLACES]
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Place<'declared> {
     Aws { region: &'declared str, zone: Option<&'declared str> },
     Azure { subscription: &'declared str, group: Option<&'declared str>, region: Option<&'declared str>, zone: Option<&'declared str> },
@@ -61,7 +61,7 @@ impl<'declared> Place<'declared> {
     pub(crate) fn of_service(offering: &'declared HostedService) -> Option<Self> {
         match offering {
             HostedService::AwsRds(provider::aws::Rds { region, .. }) | HostedService::AwsObjectStorage(ObjectStorage { region, .. }) => Some(Self::Aws { region, zone: None }),
-            HostedService::AzurePostgres(spec) => Some(Self::Azure { subscription: &spec.subscription, group: None, region: Some(&spec.region), zone: None }),
+            HostedService::AzurePostgres(spec) => Some(Self::Azure { subscription: &spec.subscription, group: Some(&spec.resource_group), region: Some(&spec.region), zone: None }),
             HostedService::GoogleCloudSql(spec) => Some(Self::Google { project: &spec.project, region: Some(&spec.region), zone: None }),
             HostedService::DigitaloceanPostgres(spec) => Some(Self::Digitalocean { region: Some(&spec.region) }),
             HostedService::DigitaloceanSpaces(_) | HostedService::CloudflareR2 {} | HostedService::DopplerProject {} => None,
@@ -112,9 +112,9 @@ impl<'declared> From<&'declared network::Provider> for Place<'declared> {
 
 // --- [ACCOUNTS]
 
-pub(crate) trait Cloud: Compute + Networks + ZoneProvider + Catalog {}
+pub(crate) trait Cloud: Compute + Networks + ZoneProvider + Catalog + servers::Access {}
 
-impl<Held: Compute + Networks + ZoneProvider + Catalog> Cloud for Held {}
+impl<Held: Compute + Networks + ZoneProvider + Catalog + servers::Access> Cloud for Held {}
 
 #[derive(Debug)]
 pub(crate) enum Account {
@@ -190,21 +190,21 @@ impl Accounts {
         self.at(place.within(placement.as_ref()), capacity).await
     }
 
-    pub(crate) fn database_account(&self, target: impl fmt::Display, spec: &provider::digitalocean::Postgres) -> Result<digitalocean::Team, AccountError> {
-        Ok(digitalocean::Team::new(self.scope(spec.credential.as_ref()).digitalocean(target)?, Some(spec.region.to_string())))
+    pub(crate) async fn database_account(&self, target: impl fmt::Display, offering: &HostedService) -> Result<Arc<dyn Cloud>, AccountError> {
+        let place = Place::of_service(offering).ok_or_else(|| AccountError::Unavailable { target: offering.to_string(), missing: "managed databases" })?;
+        self.scope(offering.credential_scope()).cloud(place, target).await
+    }
+
+    pub(crate) fn pooling_account(&self, target: impl fmt::Display, offering: &HostedService) -> Result<Option<digitalocean::Team>, AccountError> {
+        let HostedService::DigitaloceanPostgres(spec) = offering else { return Ok(None) };
+        Ok(Some(digitalocean::Team::new(self.scope(spec.credential.as_ref()).digitalocean(target)?, Some(spec.region.to_string()))))
     }
 
     pub(crate) async fn database_offer(&self, offering: &HostedService, major: Option<NonZero<u16>>, at: Timestamp) -> Result<Option<Offer>, AccountError> {
-        let sold = match offering {
-            HostedService::AwsRds(spec) => Some((Engine::Postgres, spec.class.as_ref(), None)),
-            HostedService::AzurePostgres(spec) => Some((Engine::Postgres, spec.size.as_ref(), Some(spec.tier.as_ref()))),
-            HostedService::GoogleCloudSql(spec) => Some((Engine::Postgres, spec.tier.as_ref(), None)),
-            HostedService::DigitaloceanPostgres(spec) => Some((Engine::Postgres, spec.size.as_ref(), None)),
-            HostedService::AwsObjectStorage(_) | HostedService::DigitaloceanSpaces(_) | HostedService::CloudflareR2 {} | HostedService::DopplerProject {} => None,
-        };
-        let Some(((engine, size, tier), place)) = sold.zip(Place::of_service(offering)) else { return Ok(None) };
-        let catalog: Arc<dyn Catalog> = self.scope(offering.credential_scope()).cloud(place, offering).await?;
-        Ok(Some(catalog.offer(&Terms { engine, size, tier, major, at }).await?))
+        let Some(size) = offering.size() else { return Ok(None) };
+        let tier = if let HostedService::AzurePostgres(spec) = offering { Some(spec.tier.as_ref()) } else { None };
+        let catalog: Arc<dyn Catalog> = self.database_account(offering, offering).await?;
+        Ok(Some(catalog.offer(&Terms { engine: Engine::Postgres, size, tier, major, at }).await?))
     }
 
     // --- [NETWORKS]

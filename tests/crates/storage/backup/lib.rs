@@ -1,5 +1,6 @@
 use core::assert_matches;
 use core::num::NonZero;
+use core::time::Duration;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -28,7 +29,7 @@ pub fn file(contents: &[u8]) -> io::Result<NamedTempFile> {
 
 #[must_use]
 pub const fn capture<'archive>(subject: &'archive Subject, id: Uuid, file: &'archive Path) -> Capture<'archive, str> {
-    Capture { subject, id, captured: Timestamp::UNIX_EPOCH, description: "primary", file, retain_until: None }
+    Capture { subject, id, captured: Timestamp::UNIX_EPOCH, is_scheduled: true, description: "primary", file, retain_until: None }
 }
 
 pub async fn opened(repository: &Repository, archive: &Archive) -> Result<Vec<u8>, RepositoryError> {
@@ -44,13 +45,14 @@ pub async fn a_cut_backup_keeps_what_it_reports(line: &Line, prefix: &str, whole
     let ([orders, mail], [first, second, third]) = (["orders", "mail"].map(subject), [1, 2, 3].map(Uuid::from_u128));
     let (small, large) = (contents(9), contents(1 << 16).repeat(17 * 16 + 1));
     let [earlier, latest] = [file(&small)?, file(&large)?];
-    for (subject, id) in [(&orders, first), (&orders, second), (&mail, first)] {
-        whole.save(capture(subject, id, earlier.path())).await?;
+    let days = |count: u64| Timestamp::UNIX_EPOCH + Duration::from_hours(24 * count);
+    for (subject, id, day) in [(&orders, first, 0), (&orders, second, 1), (&mail, first, 0)] {
+        whole.save(Capture { captured: days(day), ..capture(subject, id, earlier.path()) }).await?;
     }
     let run = async |repository: &Repository| {
         repository.discard_unfinished(&orders, |upload, _| upload == third, NonZero::<usize>::MIN).await?;
-        repository.save(capture(&orders, third, latest.path())).await?;
-        repository.retain(&orders, const { NonZero::new(2).unwrap() }, NonZero::<usize>::MIN).await
+        let saved = repository.save(Capture { captured: days(2), ..capture(&orders, third, latest.path()) }).await?;
+        repository.retain(&saved, Duration::from_hours(24), NonZero::<usize>::MIN).await
     };
     let ended = line.until_killed(run(&cut)).await;
     let (listed, _) = whole.list(Some(&orders), NonZero::<usize>::MIN).await?;
@@ -62,7 +64,7 @@ pub async fn a_cut_backup_keeps_what_it_reports(line: &Line, prefix: &str, whole
     for _ in 0..2 {
         run(&whole).await?;
         let (kept, unread) = whole.list(Some(&orders), NonZero::<usize>::MIN).await?;
-        assert_eq!((kept.iter().map(|archive| archive.id).collect::<Vec<_>>(), unread), (vec![third, second], Vec::new()), "the newest two stay after {ended:?}");
+        assert_eq!((kept.iter().map(|archive| archive.id).collect::<Vec<_>>(), unread.iter().map(|unread| unread.id).collect::<Vec<_>>()), (vec![third, second], Vec::new()), "what is no older than a day stays after {ended:?}");
         for (archive, original) in kept.iter().zip([&large, &small]) {
             assert!(opened(&whole, archive).await? == *original, "archive {} differs from its file", archive.id);
         }
@@ -81,7 +83,7 @@ pub async fn an_archive_keeps_its_first_contents(prefix: &str, store: Arc<dyn St
         let saved = repository.save(first()).await?;
         assert_eq!(repository.save(first()).await?, saved, "{length} bytes saved again");
         assert_eq!(repository.find(&orders, id).await?.as_ref(), Some(&saved), "{length} bytes read back");
-        let others = [Capture { file: longer.path(), ..first() }, Capture { description: "replica", ..first() }, Capture { captured: Timestamp::MAX, ..first() }];
+        let others = [Capture { file: longer.path(), ..first() }, Capture { description: "replica", ..first() }, Capture { captured: Timestamp::MAX, ..first() }, Capture { is_scheduled: false, ..first() }];
         for other in others.into_iter().chain(changed.as_ref().map(|changed| Capture { file: changed.path(), ..first() })) {
             let stated = format!("{other:?}");
             assert_matches!(repository.save(other).await, Err(RepositoryError::Conflict { id: refused, .. }) if refused == id, "{stated} over {length} bytes");

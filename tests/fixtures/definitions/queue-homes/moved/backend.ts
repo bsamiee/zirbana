@@ -5,7 +5,7 @@ import { cloudflare } from 'zirbana/cloudflare';
 import { accounts, host, letters, post, shared, store } from './parts.ts';
 
 const server = instance('postgres', 'accounts', {
-    hosted: azure.flexibleServer({ size: 'Standard_D2s_v3', tier: 'GeneralPurpose', region: 'westus2', subscription: 'data-team' }),
+    hosted: azure.flexibleServer({ size: 'Standard_D2s_v3', tier: 'GeneralPurpose', region: 'westus2', resourceGroup: 'accounts', subscription: 'data-team' }),
     serves: [accounts, letters],
 });
 

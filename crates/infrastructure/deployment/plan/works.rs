@@ -82,7 +82,7 @@ pub(super) async fn read(
     let duties = named.machines.iter().map(|machine| machine.id.name()).flat_map(|machine| {
         let here = resources.instances.iter().filter(|instance| instance.placed.machine().is_some_and(|on| on.name() == machine));
         let messaging = here.clone().flat_map(|instance| &instance.shares).filter(|share| share.kind.messages().next().is_some()).map(|share| &share.owner).collect::<Vec<_>>();
-        let archived = here.filter(|instance| instance.placed.engine() == Some(ServiceEngine::Postgres)).flat_map(|instance| &instance.shares).map(|share| &share.owner).collect::<Vec<_>>();
+        let archived = crate::continuity::databases(here).map(|(_, share)| &share.owner).collect::<Vec<_>>();
         let relayed = (!messaging.is_empty()).then(|| (OUTBOX_RELAY, json!(messaging)));
         let archiving = scheduled.filter(|_| !archived.is_empty());
         let archiving = archiving.map(|(store, schedule)| (BACKUP, json!({ "databases": archived, "every": schedule.every, "within": schedule.limit(), "keep": schedule.keep, "store": store })));

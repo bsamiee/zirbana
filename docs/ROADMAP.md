@@ -123,15 +123,15 @@ Done when a killed process, a restarted Docker and a rebooted machine each serve
 
 Archives that nobody can put into service protect no company. Ledger, marketplace and tenant SaaS answer for their data to others.
 
-Works: timers on the machine archive PostgreSQL without a client, and `backup test` rehearses a restore in an isolated server (`deployment/continuity.rs`). No command returns an archive to service. `backup remove` deletes a chosen one. After a volume is lost, its service starts again only once `destroy --delete` gave its data up.
+Works: timers on the machine archive PostgreSQL and `kv()` without a client, and `backup test` rehearses a restore in an isolated server (`deployment/continuity.rs`). No command returns an archive to service. `backup remove` deletes a chosen one. After a volume is lost, its service starts again only once `destroy --delete` gave its data up.
 
-Within reach: `Server::recover` restores an archive beside the live database, and `Server::switch` exchanges both names in one transaction (`databases/postgres/docker/backup.rs`). `copy_dataset` in `databases/valkey/snapshot.rs` copies a live `kv()` server, and a new server starts from the copy. `Capture::retain_until` in `storage/backup` locks an archive.
+Within reach: `Server::recover` restores an archive beside the live database, and `Server::switch` exchanges both names in one transaction (`databases/postgres/docker/backup.rs`). `Engine::recover` puts an archive back into a `kv()` server and keeps its former data (`databases/valkey/container.rs`). `Capture::retain_until` in `storage/backup` locks an archive.
 
 Missing:
-- `backup restore`, which shows what differs, pauses writers and relay, exchanges the databases and keeps the former one until a stated end
+- `backup restore` for databases and `kv()`, which shows what differs, pauses writers and relay, exchanges the data and keeps the former one until a stated end
 - Restores onto a new machine after the old one is gone
-- Archives of `kv()`, declared volumes and buckets, and a warning for durable data without any
-- Retention by age, manual archives counted apart, a lock, and a credential for deletion that writers do not hold
+- Archives of declared volumes and buckets, and a warning for durable data without any
+- Lock on archives, and a credential for deletion that writers do not hold
 - Receipts of relayed messages kept as long as the oldest archive. They last one day, and an older restore can repeat or lose messages
 - Volumes of an environment whose state is lost, opened without the passwords it held. `mark` takes back only the machines and disks under them
 
@@ -376,7 +376,7 @@ Done when a second checkout of the example serves beside the first in one browse
 
 Works: TypeScript, Python and .NET tests get an isolated PostgreSQL database with the declared schema, roles and extensions (`deployment/development/fixtures.rs`). It holds no queue, so a test cannot call `send`. Each test process starts its own server.
 
-Within reach: the lease protocol decodes every kind of request. `MemoryQueue` in `messaging/jobs` runs a handler without a database, and `Fixture` in `databases/postgres` serves Rust.
+Within reach: the lease protocol decodes every kind of request. `MemoryQueue` in `messaging/jobs` runs a handler without a database, and `Fixture` in `databases/postgres` serves Rust, also with a server that stops, crashes and starts again (`Isolation::Durable`).
 
 Missing:
 - Buckets, caches, `kv()`, queues and streams with the access of the deployed app
@@ -384,7 +384,7 @@ Missing:
 - One server for all processes of a test run
 - Docker or the Mac guest started on demand, as `up` does it
 - Rust fixtures from the generated resource
-- Fixtures that keep their data through a stop, for tests of a crash
+- Servers that keep their data through a stop or a crash, asked for in TypeScript, Python and .NET
 
 Done when the suite of an app with a queue, a bucket and a cache runs in parallel processes against one set of servers and leaves nothing behind.
 
@@ -468,7 +468,7 @@ Within reach: `Proxy::restore` returns the earlier routes. `observability/teleme
 
 Missing:
 - Observation after the switch, in which errors, latency or restarts return the app to its predecessor
-- Batches, for apps that cannot run twice at once because of memory, a GPU, a volume or database connections
+- Batches, for apps that cannot run twice at once because of memory, a GPU, a volume or database connections. Plans count the copies without a direct connection (`ServerSpec::unserved_copies`), and `deployment/apply/releases.rs` still starts all at once. It has to start as many as are served, and stop as many old ones before the next
 - Time to drain connections apart from the time to stop
 - Release of one environment as the input of another, with that environment's settings, routes and approval
 
@@ -482,7 +482,7 @@ Marketplace, tenant SaaS, shop and developer platform change tables that never r
 
 Works: `databases/postgres/schema` compares catalogs, shows each statement with the locks PostgreSQL took in a trial, builds indexes concurrently and validates constraints later. Renames count as a drop and a creation, and approving one loses the data. Approval covers a kind of change for the whole database. Any schema change ends the possibility to roll back.
 
-Within reach: `Server::repack` rewrites a table online, and `vacuum_priorities` lists what needs it. `extension_indexes` and `rebuild_indexes` find and rebuild what an extension update left behind (`databases/postgres/maintenance.rs`).
+Within reach: `Server::repack` rewrites a table online, and `vacuum_priorities` lists what needs it. Both are in `databases/postgres/maintenance.rs`.
 
 Missing:
 - Renames that keep the object, and approval for one object at a time
@@ -490,7 +490,7 @@ Missing:
 - Backfills in committed ranges that report progress and resume
 - Rollback across additions that the earlier release tolerates
 - Sizes, disk needs and a window for long work
-- Partitions that are made and retired, and indexes rebuilt after an extension update that asks for it
+- Partitions that are made and retired
 
 Done when a column of a large table is renamed and filled under load, no query waits longer than the stated lock time, and both releases work until the old one is gone.
 
@@ -715,16 +715,18 @@ Changing suppliers while the app keeps its request is a promise of the brief. No
 
 ### [06.1]-[HOSTED_POSTGRES]
 
-Works: `databases/managed-databases` orders, resizes, restores and removes servers at RDS, Cloud SQL, Azure and DigitalOcean. Definitions price all four and deploy DigitalOcean alone, without schema, queues, streams or extensions on a new server (`deployment/hosted.rs`). `operators` states the address ranges that reach it, and without them it is open to all.
+Works: `databases/managed-databases` orders, resizes, restores and removes servers at RDS, Cloud SQL, Azure and DigitalOcean. Definitions price and deploy all four, without schema, queues, streams or extensions on a new server (`deployment/hosted.rs`). Each server admits the machines of its apps, and `admits` adds ranges and the computer that applies. RDS admits by the security groups you state.
 
-Within reach: the same library admits a Droplet by its ID and takes a private network, standby nodes and disk size, lists backups and creates a server from one or from a moment. No deployment passes any of it.
+Within reach: the same library takes a private network, standby nodes and disk size. No deployment passes any of it.
 
 Missing:
-- Servers that admit the machines of their environment without a stated range, and nobody else
-- All four suppliers, with a pooler where the supplier has none and an administrator the engine draws and records
+- Pooler where the supplier has none, and a verified connection to Azure
+- Security groups for RDS that admit the machines of its apps
+- Password of the administrator for `existing` and `adopt` at Cloud SQL and Azure
 - Schema, queues and streams on a hosted server. Queues need PostgreSQL 19
-- Place where hosted schemas are compared: a server the engine starts elsewhere, or a scratch database on the same server. This is open
-- Restore of a hosted server, and its apps moved over
+- Comparison of a declared schema in a scratch database on the hosted server, as [decided](design/postgresql.md#08-not_built)
+- Former server of a `backup restore` (`deployment/continuity/restoration.rs`), removed with `destroy --delete`. State keeps its ID and nothing reads it. The plan also lacks the price of the new server and how far back its supplier's log reaches
+- Return of a server that is already deleted, from the final backup of Cloud SQL or RDS or within the five days of Azure
 - Databases that the team runs elsewhere, by address and secret
 - One trial of each operation on a real account
 
