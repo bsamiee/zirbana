@@ -59,9 +59,8 @@ impl Delivery<'_> {
     async fn begin(&self) -> Result<(&Postgres, Transaction<'static, sqlx::Postgres>), JobsError> {
         let postgres = self.worker.postgres.as_ref().ok_or(JobsError::UnsupportedOperation { operation: "join a transaction" })?;
         let Lease { id, delivery, .. } = self.envelope.lease;
-        let opening = postgres.schema().qualify(&format!(
-            "BEGIN; SET LOCAL idle_in_transaction_session_timeout = 0; SET LOCAL transaction_timeout = 0; SELECT jobs.open_operation('{id}', '{delivery}')"
-        ));
+        let opening =
+            postgres.schema().qualify(&format!("BEGIN; SET LOCAL idle_in_transaction_session_timeout = 0; SET LOCAL transaction_timeout = 0; SELECT jobs.open_operation('{id}', '{delivery}')"));
         Ok((postgres, bounded(postgres.pool().begin_with(AssertSqlSafe(opening))).await?))
     }
 }

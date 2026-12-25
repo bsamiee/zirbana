@@ -181,9 +181,8 @@ async fn exchange(
                         stop.cancel();
                         continue;
                     }
-                    Ok(request @ (Request::Complete(Completion { delivery, .. }) | Request::Step { delivery, .. } | Request::Sleep { delivery, .. } | Request::Wait { delivery, .. })) => {
-                        (delivery, Ok(request))
-                    }
+                    Ok(request @ (Request::Complete(Completion { delivery, .. }) | Request::Step { delivery, .. } | Request::Sleep { delivery, .. } | Request::Wait { delivery, .. })) =>
+                        (delivery, Ok(request)),
                     Err(malformed) => match decoded::<BTreeMap<String, Addressed>>(&line).ok().and_then(|stated| stated.into_values().next()) {
                         Some(Addressed { delivery }) => (delivery, Err(malformed)),
                         None => return Err(malformed.into()),

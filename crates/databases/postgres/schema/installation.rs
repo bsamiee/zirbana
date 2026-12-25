@@ -113,9 +113,7 @@ impl SchemaObjects<'_> {
 
     fn signature(&self, live: &Catalog) -> String { digest(core::iter::once(self.declaration.to_owned()).chain(live.stated())) }
 
-    async fn create(&self, connection: &mut PgConnection) -> Result<(), PostgresError> {
-        Ok(execute(connection, format!("CREATE SCHEMA {};\n{}", identifier(self.name), self.declaration)).await?)
-    }
+    async fn create(&self, connection: &mut PgConnection) -> Result<(), PostgresError> { Ok(execute(connection, format!("CREATE SCHEMA {};\n{}", identifier(self.name), self.declaration)).await?) }
 
     async fn define(&self, connection: &mut PgConnection) -> Result<(), PostgresError> {
         self.create(connection).await?;

@@ -314,9 +314,7 @@ impl State {
                 (Job { stage: Stage::Leased { delivery: lease.delivery, until }, ..job }, LeaseStatus::Applied)
             }
             DeliveryChange::Release => (Job { stage: Stage::Free { visible: now.at }, attempt: job.attempt - 1, ..job }, LeaseStatus::Applied),
-            DeliveryChange::Retry { delay, reason } => {
-                (Job { stage: Stage::Free { visible: now.at + *delay }, failure: reason.clone().or(job.failure), ..job }, LeaseStatus::Applied)
-            }
+            DeliveryChange::Retry { delay, reason } => (Job { stage: Stage::Free { visible: now.at + *delay }, failure: reason.clone().or(job.failure), ..job }, LeaseStatus::Applied),
             DeliveryChange::Dead { cause, reason } => (Job { stage: self.ended(*cause, now), failure: reason.clone(), ..job }, LeaseStatus::Applied),
         };
         self.place(lease.id, job);
@@ -343,9 +341,7 @@ impl State {
         let Entry::Vacant(signal) = self.signals.entry(name.clone()) else { return 0 };
         signal.insert((now, payload));
         self.signal_expiry.insert((now + self.retention, name.clone()));
-        let is_suspended = |id: &Uuid| {
-            self.jobs.get(id).is_some_and(|job| matches!(job.stage, Stage::Free { visible } if visible > now) && job.awaited().and_then(|step| step.deadline) >= Some(now))
-        };
+        let is_suspended = |id: &Uuid| self.jobs.get(id).is_some_and(|job| matches!(job.stage, Stage::Free { visible } if visible > now) && job.awaited().and_then(|step| step.deadline) >= Some(now));
         let woken = self.waiting.range((name.clone(), Uuid::nil())..=(name, Uuid::max())).map(|(_, id)| *id).filter(is_suspended).collect::<Vec<_>>();
         for &id in &woken {
             if let Some(job) = self.withdraw(id) {

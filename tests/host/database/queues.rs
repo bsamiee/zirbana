@@ -307,7 +307,8 @@ async fn a_batch_of_large_messages_stays_within_the_memory_of_one_operation() ->
     let large = NewJob::new(&"a".repeat(100_000))?;
     schema.send_batch(&pool, (0..200).map(|number| (if number % 2 == 0 { ORDERS } else { "mail" }, &large))).await?;
     let sizes = sqlx::query_as::<_, (i64, i64, i64)>(
-        r#"SELECT (SELECT sum(octet_length(message::text)) FROM jobs.lease('orders', ARRAY(SELECT uuidv7() FROM generate_series(1, 100)), 5, '1 min', NULL)), octet_length(jobs.read_outbox('{"queues":[{"name":"mail","stream":false}]}')::text)::bigint,
+        r#"SELECT (SELECT sum(octet_length(message::text)) FROM jobs.lease('orders', ARRAY(SELECT uuidv7() FROM generate_series(1, 100)), 5, '1 min', NULL)),
+                  octet_length(jobs.read_outbox('{"queues":[{"name":"mail","stream":false}]}')::text)::bigint,
                   pg_size_bytes(current_setting('work_mem'))"#,
     );
     let (leased, relayed, most) = sizes.fetch_one(&pool).await?;

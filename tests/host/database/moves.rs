@@ -203,7 +203,7 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
         until(&source.mover, "SELECT NOT EXISTS (SELECT FROM jobs.outbox WHERE acknowledged_at IS NULL)").await
     };
     let upkeep = OutboxRelay::new(log.options(), Schema::default());
-    let (recovered, _, _) = tokio::join!(Box::pin(recovery), shutdown.run_until_cancelled(delivery.run()), shutdown.run_until_cancelled(upkeep.run()));
+    let (recovered, ..) = tokio::join!(Box::pin(recovery), shutdown.run_until_cancelled(delivery.run()), shutdown.run_until_cancelled(upkeep.run()));
     recovered?;
     assert_eq!(sqlx::query("UPDATE jobs.outbox SET acknowledged_at = NULL, accepted_position = NULL WHERE id = $1").bind(committed).execute(&source.mover).await?.rows_affected(), 1);
     assert_eq!(relay(&source.mover, &home.mover).await?, ["duplicate"]);

@@ -208,7 +208,8 @@ async fn parent_loss_exhausts_the_job_and_the_queue_advances() -> Result<(), Fai
         assert_ne!(first.lease.delivery, second.lease.delivery, "each attempt needs a fresh delivery");
         assert_eq!(job.state().await?, ("attempts".to_owned(), 2, None), "second disconnect exhausts both attempts");
         let letters = Schema::default().dead_letters(job.pool, QUEUE, NonZero::<u16>::MAX).await?;
-        let observed = letters.iter().map(|letter| Ok((letter.id.to_string(), letter.attempt.get(), letter.cause, &letter.headers, decoded(letter.payload.get())?))).collect::<Result<Vec<_>, Failed>>()?;
+        let observed =
+            letters.iter().map(|letter| Ok((letter.id.to_string(), letter.attempt.get(), letter.cause, &letter.headers, decoded(letter.payload.get())?))).collect::<Result<Vec<_>, Failed>>()?;
         assert_eq!(observed, [(job.id.clone(), 2, DeadLetterCause::Attempts, &job.headers, job.payload.clone())], "only the exhausted job is dead");
         let done = Job::send(job.pool, job.options, 29).await?.finish(1).await?;
         assert_eq!(settlements(job.pool).await?, BTreeSet::from([second.lease.receipt("attempts"), done.receipt("done")]), "each job keeps the delivery that ended it");

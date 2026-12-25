@@ -103,7 +103,8 @@ pub(crate) fn roles(share: &Share) -> impl Iterator<Item = String> {
 
 pub(super) fn logins<'request>(requests: &'request [DatabaseRequest<'request>]) -> Vec<LoginSpec<'request>> {
     let databases = requests.iter().map(|request| request.native_name).collect::<BTreeSet<_>>();
-    let relays = requests.iter().filter(|request| !request.queues.definitions.is_empty()).filter_map(|request| relay_login(&request.roles, OutboxRelay::connections(request.queues.relay_targets.max(1))));
+    let relays =
+        requests.iter().filter(|request| !request.queues.definitions.is_empty()).filter_map(|request| relay_login(&request.roles, OutboxRelay::connections(request.queues.relay_targets.max(1))));
     let destinations = requests.iter().flat_map(|request| {
         producers(&request.queues.definitions).into_iter().map(move |role| {
             let replicas = request.queues.producers.get(role).copied().unwrap_or_default() as u64;

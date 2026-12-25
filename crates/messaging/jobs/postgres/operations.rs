@@ -102,9 +102,7 @@ impl Schema {
         Ok(letters.bind(name).bind(NonZero::<i32>::from(limit)).bind(cause).bind(after_at).bind(after_id).fetch_all(executor).await?)
     }
 
-    pub async fn replay(&self, executor: impl PgExecutor<'_>, id: Uuid) -> Result<Replay, JobsError> {
-        Ok(sqlx::query_scalar(self.sql("SELECT jobs.replay($1)")).bind(id).fetch_one(executor).await?)
-    }
+    pub async fn replay(&self, executor: impl PgExecutor<'_>, id: Uuid) -> Result<Replay, JobsError> { Ok(sqlx::query_scalar(self.sql("SELECT jobs.replay($1)")).bind(id).fetch_one(executor).await?) }
 
     pub async fn discard_dead(&self, executor: impl PgExecutor<'_>, queue: &str, id: Uuid) -> Result<bool, JobsError> {
         let discard = "WITH discarded AS (DELETE FROM jobs.job WHERE queue = $1 AND id = $2 AND outcome >= 'failed' RETURNING id)

@@ -486,9 +486,8 @@ impl WorkerState {
 
     fn refused(&mut self, delivery: Uuid, change: &DeliveryChange, failure: JobsError, retry: Instant) -> Vec<Command> {
         match self.held.get_mut(&delivery) {
-            Some(HeldJob { stage: Stage::Settling { reply: Some(_), .. }, .. }) if *change != DeliveryChange::Renew => {
-                self.held.remove(&delivery).map_or_else(Vec::new, |held| held.answers(Err(failure)))
-            }
+            Some(HeldJob { stage: Stage::Settling { reply: Some(_), .. }, .. }) if *change != DeliveryChange::Renew =>
+                self.held.remove(&delivery).map_or_else(Vec::new, |held| held.answers(Err(failure))),
             held => {
                 held.into_iter().for_each(|held| held.next_update = retry);
                 self.fail(failure);
