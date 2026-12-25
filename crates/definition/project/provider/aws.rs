@@ -45,7 +45,7 @@ pub struct Launch {
     pub security_groups: Vec<ProviderName> = Vec::new(),
     #[schemars(description = "Name of an existing EC2 key pair to admit beside the engine's own key.")]
     pub ssh_key: Option<ProviderName> = None,
-    #[schemars(description = "Assign a public IPv4 address. Omit to inherit the subnet setting.")]
+    #[schemars(description = "Assign a public IPv4 address. Defaults to `true`. With `private: true` on the machine, the subnet decides.")]
     pub public_ip: Option<bool> = None,
 }
 

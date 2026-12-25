@@ -16,7 +16,7 @@ use zirbana::resource::queue::Role;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::errors::PlacementConflict;
-use zirbana_placement::services::{DeliveryMode, Hosting, Instance};
+use zirbana_placement::services::{DeliveryMode, Hosting, Instance, ServicePlacement};
 use zirbana_placement_tests::{Backend, backends, deployed, observed, solved};
 use zirbana_project_tests::{assert_refused, decode};
 
@@ -148,15 +148,24 @@ fn the_nearest_statement_chooses_who_serves_a_request(#[case] text: String, #[ca
 
 #[rstest]
 #[case::a_major_version_the_catalog_lacks(production(&[], r#","instances":[{"service":"postgres","id":"instance:main","major":20}]"#), &["`instance:main` major"])]
-#[case::an_engine_no_machine_can_run(production(&[app("shop", FILES)], r#","selfHosted":["rustfs"]"#), &["`app:shop/bucket:files`"])]
 #[case::an_engine_whose_category_a_supplier_serves(backend(R2, &["web"], &[app("shop", FILES)], r#","selfHosted":["rustfs"]"#), &["`environment:production` selfHosted[0]"])]
 #[case::workloads_without_a_machine(backend("", &[], &[app("shop", DB)], ""), &["`environment:production` machines", "`environment:production` machines"])]
 #[case::every_fault_of_one_environment(
-    production(&[app("shop", FILES)], r#","selfHosted":["rustfs"],"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"maxFiles":1}}]"#),
-    &["`app:shop/bucket:files`", "`daemon:sync` logs"]
+    production(&[], r#","instances":[{"service":"postgres","id":"instance:main","major":20}],"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"maxFiles":1}}]"#),
+    &["`daemon:sync` logs", "`instance:main` major"]
 )]
 fn a_choice_nothing_can_honor_is_refused_where_it_is_stated(#[case] text: String, #[case] want: &[&str]) -> Result<(), Failure> {
     assert_refused(planned(&text)?, want, &text);
+    Ok(())
+}
+
+#[rstest]
+#[case::identity_provider(production(&[app("desk", r#""login":{"identity":{}}"#)], ""), ServiceEngine::Zitadel)]
+#[case::object_storage_that_was_selected(production(&[app("shop", FILES)], r#","selfHosted":["rustfs"]"#), ServiceEngine::Rustfs)]
+fn a_server_no_machine_can_run_gets_neither_a_machine_nor_a_proxy(#[case] text: String, #[case] engine: ServiceEngine) -> Result<(), Failure> {
+    let placement = realized(&text)?;
+    let servers = placement.resources.instances.iter().map(|instance| (instance.placed.engine(), instance.placed.machine())).collect::<Vec<_>>();
+    assert_eq!((servers, placement.processes.len()), (vec![(Some(engine), None)], 1), "{text}");
     Ok(())
 }
 

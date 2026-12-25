@@ -12,7 +12,7 @@ use tokio::process::Command;
 use zirbana::decoding::read;
 use zirbana_docker_tests::Object;
 
-use crate::support::machine::{Machine, routed, with};
+use crate::support::machine::{Machine, with};
 use crate::support::registry::started;
 use crate::support::{own, succeeded, unique};
 
@@ -28,7 +28,7 @@ struct Refused {
 fn define(machine: &Machine, registry: Option<&Reference>) -> io::Result<()> {
     let site = json!({ "id": "app:web", "source": { "files": { "folder": "public" } }, "processes": { "serve": {} } });
     let registry = registry.map(|repository| format!("{}/{}", repository.registry(), repository.repository()));
-    machine.define(&json!([site]), &with(routed("app:web/process:serve"), &json!({ "registry": registry })))
+    machine.define(&json!([site]), &with(machine.routed("app:web/process:serve"), &json!({ "registry": registry })))
 }
 
 async fn write(checkout: &TempDir, page: &str) -> Result<(), Box<dyn Error>> {

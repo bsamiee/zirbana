@@ -88,9 +88,17 @@ fn steps(application: &Application, workspace: &Workspace<'_>, unpackaged: bool)
     const STORE: &str = "/root/.cache/uv";
     let (project, output) = (workspace.quoted()?, in_repository(&workspace.folder));
     let path = format!("ENV PATH={VENV}/bin:$PATH");
-    let groups = if application.command.is_some() { "" } else { " --no-dev" };
     let compiled = |folder: &str| format!(" && {{ python -I -m compileall -qfj0 --invalidation-mode unchecked-hash {folder} || :; }}");
     let (compiling, copied) = if unpackaged { (compiled(&project), Some(packaged(&output))) } else { (String::new(), None) };
+    let sync = format!(
+        "UV_COMPILE_BYTECODE=0 uv sync --project {project} --locked --no-install-local --no-dev \
+         && uv export -q --project {project} --frozen --no-dev --no-hashes --no-editable --only-emit-local -o /tmp/local \
+         && mkdir /local && uv pip install --python {VENV} --no-deps --prefix /local -r /tmp/local{compiling}"
+    );
+    let (groups, build, package) = match application.custom() {
+        Some(build) => ("", build, Some(sync)),
+        None => (" --no-dev", sync, None),
+    };
     Ok(Steps {
         prelude: Some(format!(
             "{path} PYC_INVALIDATION_MODE=UNCHECKED_HASH UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_NO_INSTALLER_METADATA=1 UV_PROJECT_ENVIRONMENT={VENV} \
@@ -98,12 +106,8 @@ fn steps(application: &Application, workspace: &Workspace<'_>, unpackaged: bool)
         )),
         install: Some(format!("uv sync --project {project} --frozen --no-install-local{groups}{}", compiled(PYTHON))),
         stores: &[STORE],
-        build: application.custom(),
-        package: Some(format!(
-            "UV_COMPILE_BYTECODE=0 uv sync --project {project} --locked --no-install-local --no-dev \
-             && uv export -q --project {project} --frozen --no-dev --no-hashes --no-editable --only-emit-local -o /tmp/local \
-             && mkdir /local && uv pip install --python {VENV} --no-deps --prefix /local -r /tmp/local{compiling}"
-        )),
+        build,
+        package,
         output,
         runtime: [copy("build", PYTHON, PYTHON), copy("build", VENV, VENV), copy("build", "/local", VENV), path].into_iter().chain(copied).chain(application.trusted("/etc/ssl/cert.pem")).join("\n"),
         ..

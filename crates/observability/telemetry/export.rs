@@ -173,8 +173,8 @@ impl DeliveryError {
 impl OtlpExporter {
     pub fn new(destinations: &Destinations, variables: impl IntoIterator<Item = (OsString, OsString)>) -> Result<Self, DeliveryError> {
         let is_replaced = |name: &OsStr| destinations.base.is_some() && name.to_str().is_some_and(|text| text.ends_with("_ENDPOINT") || text.ends_with("_PROTOCOL"));
-        let stated = destinations.variables().map(|(name, value)| (name.into(), value.into()));
-        let variables = variables.into_iter().filter(|(name, value)| !value.is_empty() && !is_replaced(name)).chain(stated).collect::<HashMap<_, _>>();
+        let declared = destinations.variables().map(|(name, value)| (name.into(), value.into()));
+        let variables = variables.into_iter().filter(|(name, value)| !value.is_empty() && !is_replaced(name)).chain(declared).collect::<HashMap<_, _>>();
         let mut clients = HashMap::<_, Client>::new();
         let mut route = |signal| -> Result<Route, DeliveryError> {
             let settings = Settings { signal, variables: &variables };

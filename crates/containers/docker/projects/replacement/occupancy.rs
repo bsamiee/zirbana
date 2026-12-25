@@ -89,6 +89,12 @@ impl Occupancy<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+#[must_use]
+pub fn stops_first(held: &ContainerInspectResponse, change: impl FnOnce(HostConfig) -> HostConfig) -> bool {
+    let next = ContainerInspectResponse { host_config: held.host_config.clone().map(change), network_settings: None, ..held.clone() };
+    is_running(held) && !Occupancy::from(&next).can_run_beside(held)
+}
+
 fn addresses(networks: Option<&HashMap<String, EndpointSettings>>) -> BTreeSet<(&str, String)> {
     let normal = |address: &str| address.parse::<IpAddr>().map_or_else(|_| address.to_ascii_lowercase(), |address| address.to_canonical().to_string());
     let held = networks.into_iter().flatten().flat_map(|(network, endpoint)| {

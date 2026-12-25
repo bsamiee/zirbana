@@ -294,6 +294,8 @@ impl Account {
         let launch = request.launch::<Launch>(PROVIDER)?;
         let is_plain = request.network.is_none() && request.boot == BootDisk::default();
         is_plain.ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("the plan fixes a VPS's network and disk")))?;
+        (request.port.is_none() || launch.post_install_script.is_some())
+            .ok_or_else(|| PROVIDER.refuse(request.name, Refusal::Unsupported("Hostinger sets no SSH port. Name a post-install script that does, or leave the port out")))?;
         Ok(Setup {
             template_id: launch.template,
             data_center_id: self.region()?.parse().map_err(ProviderError::sdk(PROVIDER, "read the data center ID"))?,
@@ -390,6 +392,7 @@ impl Account {
             interfaces: Vec::new(),
             public: server.ipv4.into_iter().chain(server.ipv6).flatten().filter_map(|interface| interface.address).unique().collect(),
             private: Vec::new(),
+            is_removed_running: false,
         };
         let location = Location { region: server.data_center_id.map(|center| center.to_string()), zone: None };
         Ok(Observation { name: server.hostname, location, failure, ..Observation::new(id.clone(), id, owner, ready, observed) })

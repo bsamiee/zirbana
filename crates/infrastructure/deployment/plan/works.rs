@@ -57,7 +57,7 @@ pub(super) async fn read(
             (_, None, None) => json!({ "checkout": builds.sources.as_ref().map(|sources| sources.tree().to_string()) }),
         };
         let overrides = named.overrides.iter().find(|stated| stated.app == app.id);
-        let telemetry = named.telemetry.as_ref().or(operator.document.telemetry.as_ref());
+        let telemetry = crate::observation::settings(operator.document, Some(named));
         let settings = sealed(key, &json!({ "stated": app.settings, "secrets": held(app, &operator.held.names), "overrides": overrides, "telemetry": telemetry }))?;
         let runs = placement.processes.iter().filter(|run| run.process.app == app.id && !matches!(run.trigger, Trigger::Seed(_)));
         let configured = joined(source.clone(), json!({ "settings": settings }));

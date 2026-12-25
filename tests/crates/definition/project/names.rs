@@ -18,7 +18,6 @@ use zirbana::provider::incus::SocketPath;
 use zirbana::provider::{DatabaseUrl, ProviderName};
 use zirbana::quantities::{Days, Duration, Interval, Size};
 use zirbana::reference::{Address, Id, Kind, ProcessReference, ZoneId};
-use zirbana::resource::identity::RedirectUri;
 use zirbana::resource::postgres::{ExtensionName, ExtensionVersion};
 use zirbana::route::Email;
 use zirbana_project_tests::project;
@@ -86,11 +85,6 @@ fn found<T: FromStr<Err = InvalidValue>>(text: &str) -> Option<String> { text.pa
 #[case::probe(kept::<Http>, &["/", ":9100/ready?full=0"], &["health", "9100/a", ":+9100/a", "/a\u{a0}b", "/a#b"])]
 #[case::route(kept::<RoutePath>, &["/", "/api/v%201"], &["", "api", "*", "/api?page=1", "/api#top", "/a pi", "/api\u{a0}"])]
 #[case::email(kept::<Email>, &["ops@example.com"], &["", "ops", "Ops <ops@example.com>", "ops@"])]
-#[case::redirect(
-    kept::<RedirectUri>,
-    &["com.example.shop:/callback", "https://shop.example/a", "http://localhost:1/a", "http://127.9.0.1/a", "http://[::1]/a"],
-    &["/callback", "http://shop.example/a", "http://192.0.2.1/a", "http://[2001:db8::1]/a", "https://shop.example/a#b"]
-)]
 #[case::extension(kept::<ExtensionName>, &["pg_trgm", "uuid-ossp"], &["", "-ossp", "uuid-", "uuid--ossp", "../vector"])]
 #[case::extension_version(kept::<ExtensionVersion>, &["0.8.1", "1.0-beta"], &["", "1.0--1.1", "1/2"])]
 #[case::endpoint(kept::<Endpoint>, &["https://a.example/v1", "http://192.0.2.1:4318/"], &["ftp://a.example/"])]

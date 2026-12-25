@@ -55,6 +55,8 @@ The shortest of `within`, the limit of the server and the `timeout` of the defin
 
 Operations end with their client. When the agent cancels a call or closes the connection, or you stop the server, the server interrupts each operation as Ctrl+C does in the CLI and waits until it has recorded its state. Call `apply` again to continue. [Interruption](../../../docs/design/releases.md#03-interruption) says what stands until then.
 
+Servers cannot restart themselves in the group `docker`. When a local operation has added your user to it, or your login is older than the membership, the call fails with a message that names the group, and without a partial report. Log in again and start the client from there.
+
 `up` answers with the ports and addresses once the apps run, and the server holds the [session](../../../docs/design/development.md#01-sessions) from then on:
 - Call `up` again after a change to the code or the definition. `within` limits the start alone
 - Read `failures` and `withheld` in its answer. The call counts as a success as long as one app serves
@@ -71,7 +73,7 @@ Failures are results with `isError`, or failed tasks with the same fields under 
 - `partial` holds the report of what was done before the failure
 - `next` is a call that can help, with its arguments
 
-Agents tend to follow `next`. It names `state-unlock` also while another run is healthy, so [look at that run first](../../../cli/README.md#042-another_run_holds_an_address).
+Agents tend to follow `next`. For an address that another run holds it is `state-inspect`, which ends nothing. Before `state-unlock`, [look at that run](../../../cli/README.md#042-another_run_holds_an_address).
 
 `exec`, `connect` and `logs` return exit code or signal and both streams. Streams over 512 KiB keep their first and last 256 KiB, and `omittedBytes` counts the rest.
 

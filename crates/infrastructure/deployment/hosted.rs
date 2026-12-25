@@ -43,6 +43,7 @@ use crate::operator::Operator;
 use crate::plan::Planner;
 use crate::record::{CredentialKind, InstanceRecord, draw_credentials};
 use crate::services::postgres::{self, DatabaseRequest, Reconciled};
+use crate::services::unserved;
 use crate::state::{Claim, Snapshot, object};
 use crate::storage::refused;
 use crate::suppliers::{obtain, unsupported_by};
@@ -144,12 +145,12 @@ impl Change {
 pub(crate) fn unsupported<Machine>(instance: &Instance<InstancePlacement<Machine>>) -> Option<Refusal> {
     let refused = |reason: String| Some(Site::from(instance.address()).refuse(reason));
     match &instance.placed.hosting {
-        Hosting::Machine { .. } => None,
+        Hosting::Machine { engine, .. } => (!engine.is_runnable()).then(|| unserved(instance, *engine)),
         Hosting::Provider(HostedService::DigitaloceanPostgres(_)) => instance.shares.iter().find_map(|share| match &share.kind {
             ShareKind::Database { structure, queues, streams, .. } if structure.is_none() && queues.is_empty() && streams.is_empty() => None,
-            _ => refused(format!("cannot apply the schema, queues or streams declared for {} on managed PostgreSQL", share.owner)),
+            _ => refused(format!("cannot apply the schema, queues or streams declared for {} on managed PostgreSQL. Leave them out, or serve it from a machine", share.owner)),
         }),
-        Hosting::Provider(offering) => refused(format!("requires hosted provisioning for {offering}")),
+        Hosting::Provider(offering) => refused(format!("needs {offering}, which no deployment can order. Leave it out of `hosted`, and a machine serves {}", instance.category)),
     }
 }
 
