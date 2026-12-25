@@ -136,7 +136,7 @@ pub(super) fn specs(
         let direct = ports.get(&port).filter(|_| !is_proxy && !is_proxied).map(|&listen| (port, listen));
         let bound = direct.into_iter().chain(fronts.iter().filter(|_| is_proxy).map(|&(_, listen, _)| (listen, listen)));
         let bindings = publish(bound.map(|(inside, listen)| PublishedPort::tcp(inside, Ipv4Addr::LOCALHOST.into(), Some(listen))));
-        let mount = volume.map(|target| vec![Mount { target: Some(target.to_owned()), typ: Some(MountType::VOLUME), source: Some(unit), ..Mount::default() }]);
+        let mount = volume.map(|target| vec![Mount { target: Some(target.to_owned()), typ: Some(MountType::VOLUME), source: interface(category).keeps_data.then_some(unit), ..Mount::default() }]);
         let body = ContainerCreateBody {
             env: Some(env.iter().map(|(variable, value)| format!("{variable}={}", value.expose_secret())).collect()),
             exposed_ports: (!bindings.is_empty()).then(|| bindings.keys().cloned().sorted().collect()),

@@ -15,7 +15,7 @@ use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_docker::containers::ports;
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::{Generated, Routing, ServiceEngine, interface, requirements};
+use zirbana_placement::catalog::{Generated, Routing, ServiceEngine, interface};
 use zirbana_placement::services::NativeNames;
 use zirbana_postgres::installation::Installation;
 use zirbana_provisioning::execution::Exposed;
@@ -41,10 +41,12 @@ impl Record {
 
     pub(crate) fn home(&self, owner: &Address) -> Option<(&Name, &str)> {
         self.instances.iter().find_map(|(name, held)| {
-            let ownership = held.ownership.as_deref().filter(|held| is_durable(held.category, held.engine))?;
+            let ownership = held.ownership.as_deref()?;
             Some((name, ownership.shares.iter().find(|(_, share)| *share == owner)?.0.as_str()))
         })
     }
+
+    pub(crate) fn stored_in(&self, owner: &Address) -> Option<&Name> { self.home(owner).map(|(name, _)| name).filter(|name| self.instances.get(*name).is_some_and(Instance::keeps_data)) }
 
     pub(crate) fn proxied(&self) -> impl Iterator<Item = &Name> {
         self.instances.iter().filter(|(_, held)| held.ownership.as_ref().is_some_and(|held| interface(held.category).routing == Routing::Proxied)).map(|(name, _)| name)
@@ -66,7 +68,7 @@ impl Record {
 
     pub(crate) fn place<'part, P: 'part>(mut self, placed: impl IntoIterator<Item = (&'part zirbana_placement::services::Instance<P>, ServiceEngine)>) -> (Self, Vec<(Address, RecordError)>) {
         let placed = placed.into_iter().collect::<Vec<_>>();
-        let stored = self.instances.iter().filter_map(|(name, held)| Some((name, held.ownership.as_deref().filter(|held| is_durable(held.category, held.engine))?))).collect::<BTreeMap<_, _>>();
+        let stored = self.instances.iter().filter_map(|(name, held)| Some((name, held.ownership.as_deref().filter(|held| held.keeps_data())?))).collect::<BTreeMap<_, _>>();
         let holders = stored.iter().flat_map(|(&name, held)| held.shares.iter().map(move |(native, owner)| (owner, (name, native.as_str())))).collect::<BTreeMap<_, _>>();
         let refused = placed.iter().filter_map(|&(instance, requested)| {
             let (name, held) = (instance.name(), stored.get(instance.name()).copied());
@@ -87,7 +89,7 @@ impl Record {
         let accepted = placed.into_iter().filter(|(instance, _)| refused.iter().all(|(address, _)| *address != instance.address()));
         accepted.for_each(|(instance, engine)| {
             let held = &mut self.instances.entry(instance.name().clone()).or_default().ownership;
-            let earlier = held.take_if(|held| is_durable(held.category, held.engine));
+            let earlier = held.take_if(|held| held.keeps_data());
             let ownership = held.insert(earlier.unwrap_or_else(|| Box::new(Ownership { category: instance.category, engine, declared: instance.declared.clone(), shares: BTreeMap::new() })));
             ownership.shares.retain(|_, owner| !instance.shares.iter().any(|share| share.is_read() && share.owner == *owner));
             ownership.shares.extend(instance.shares.iter().filter(|share| !share.is_read()).map(|share| (share.native_name.clone(), share.owner.clone())));
@@ -105,6 +107,10 @@ pub struct Ownership {
     declared: Option<Id<{ Kind::Instance }>>,
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
     pub(crate) shares: BTreeMap<String, Address>,
+}
+
+impl Ownership {
+    fn keeps_data(&self) -> bool { interface(self.category).keeps_data }
 }
 
 #[serde_as]
@@ -126,6 +132,8 @@ pub struct Instance {
 
 impl Instance {
     pub(crate) fn address(&self, name: &Name) -> Address { self.ownership.as_ref().and_then(|held| held.declared.as_ref()).map_or_else(|| Segment::Instance(name.clone()).into(), Address::from) }
+
+    pub(crate) fn keeps_data(&self) -> bool { self.ownership.as_ref().is_some_and(|held| held.keeps_data()) }
 
     pub(crate) fn is_shared(&self) -> bool { self.ownership.as_ref().is_some_and(|held| !held.shares.is_empty()) }
 
@@ -199,8 +207,6 @@ pub struct CredentialRequest<'part> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn is_durable(category: ServiceKind, engine: ServiceEngine) -> bool { requirements(category, engine).is_some_and(|service| service.has_volume) }
 
 pub(crate) fn created(volume: &Volume) -> Option<Timestamp> { volume.created_at.as_deref()?.parse().ok() }
 

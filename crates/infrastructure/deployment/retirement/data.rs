@@ -47,7 +47,7 @@ pub(crate) fn holds_data(state: &Snapshot, address: &Address) -> bool {
     match address.segments() {
         [Segment::Disk(_) | Segment::Snapshot(_) | Segment::Image(_)] => true,
         [Segment::Instance(_), Segment::Runtime] if crate::hosted::is_managed(state, address) => true,
-        _ => state.services.home(address).is_some() || volume_of(state, address).is_some_and(is_emptied),
+        _ => state.services.stored_in(address).is_some() || volume_of(state, address).is_some_and(is_emptied),
     }
 }
 
@@ -55,7 +55,7 @@ fn volume_of<'state>(state: &'state Snapshot, address: &Address) -> Option<&'sta
 
 impl Inputs<'_> {
     pub(super) fn server<'held>(&'held self, state: &'held Snapshot, owner: &Address) -> Option<Server<'held>> {
-        let name = state.services.home(owner).map_or_else(|| volume_of(state, owner), |(name, _)| Some(name))?;
+        let name = state.services.stored_in(owner).or_else(|| volume_of(state, owner))?;
         let (address, machine) = (state.services.address(name), state.volumes.get(name));
         let is_leaving = machine.is_some() && !self.declares(&address) && self.protection(state, &address).is_none();
         Some(Server { address, name, machine, stored: state.services.instances.get(name)?, is_leaving, inputs: self, state })

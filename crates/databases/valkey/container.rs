@@ -88,8 +88,9 @@ impl ServerConfig<'_> {
 
     #[must_use]
     pub fn container(&self, project: &Project, name: &str, image: PinnedImage, published: Option<NonZero<u16>>) -> ContainerSpec {
-        let volume = || Mount { target: Some(DATA.to_owned()), source: Some(project.container_name(name)), typ: Some(MountType::VOLUME), ..Mount::default() };
-        let host = HostConfig { init: Some(true), mounts: (self.storage == Storage::Durable).then(|| vec![volume()]), ..HostConfig::default() };
+        let source = (self.storage == Storage::Durable).then(|| project.container_name(name));
+        let volume = Mount { target: Some(DATA.to_owned()), source, typ: Some(MountType::VOLUME), ..Mount::default() };
+        let host = HostConfig { init: Some(true), mounts: Some(vec![volume]), ..HostConfig::default() };
         let env = vec![format!("{}={}", Engine::PASSWORD_VARIABLE, self.administrator.expose_secret())];
         let body = ContainerCreateBody { cmd: Some(self.command().into()), env: Some(env), host_config: Some(host), ..ContainerCreateBody::default() };
         let probe = Probe { check: Some(Check::Command(self.engine.ready())), .. };

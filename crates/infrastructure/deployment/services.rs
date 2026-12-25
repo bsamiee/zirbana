@@ -196,7 +196,7 @@ impl<'definition> Services<'definition> {
             let requirements = requirements(source.category, source.placed).filter(|_| is_run).ok_or_else(|| unsupported(source));
             let plan = requirements.and_then(|requirements| {
                 let installation = source.postgres_installation().map_err(postgres::invalid(source.name()))?;
-                let volume = requirements.has_volume.then(|| project.container_name(source.name()));
+                let volume = interface(source.category).keeps_data.then(|| project.container_name(source.name()));
                 Ok(ServicePlan { source, requirements, volume, installation, memory: memory(source), requests })
             });
             (plan.map_err(|error| Box::new((source.address(), error))), refused)

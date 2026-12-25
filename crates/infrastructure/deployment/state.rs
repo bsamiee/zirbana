@@ -220,10 +220,15 @@ impl Snapshot {
     }
 
     pub(crate) fn forget(&mut self, is_declared: impl Fn(&Address) -> bool) {
+        let is_protected = |address: &Address| self.protection(address).is_some();
+        let proxies = self.proxies(is_protected);
+        let is_kept = |(name, held): &(&Name, &record::Instance)| held.keeps_data() || proxies.contains(*name) || [&is_declared as &dyn Fn(&Address) -> bool, &is_protected].iter().any(|keeps| keeps(&held.address(name)));
+        let kept = self.services.instances.iter().filter(is_kept).map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
+        self.services.instances.retain(|name, _| kept.contains(name));
         let is_workload =
             |address: &Address| matches!(address.segments(), [Segment::App(_) | Segment::Bucket(_) | Segment::Container(_) | Segment::Daemon(_) | Segment::Queue(_) | Segment::Stream(_), ..]);
         let services = &self.services;
-        self.records.retain(|address, record| record.open().is_some() || record.is_protected() || !is_workload(address) || is_declared(address) || services.home(address).is_some());
+        self.records.retain(|address, record| record.open().is_some() || record.is_protected() || !is_workload(address) || is_declared(address) || services.stored_in(address).is_some());
     }
 
     pub(crate) fn prune(&mut self, is_settled: impl Fn(&Address) -> bool) {

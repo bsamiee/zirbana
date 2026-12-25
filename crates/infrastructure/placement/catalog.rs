@@ -54,17 +54,17 @@ impl ServiceEngine {
             Self::Postgres => Offering {
                 serves: const { &[(ServiceKind::RelationalDatabase, Some(Size(NonZero::new(512 << 20).unwrap())))] },
                 ports: &[PORT, pgbouncer::PORT],
-                requirements: Some(Requirements { secrets: &[Generated::Password], has_volume: true }),
+                requirements: Some(Requirements { secrets: &[Generated::Password] }),
             },
             Self::Valkey | Self::Redis => Offering {
                 serves: const { &[(ServiceKind::Cache, Some(Size(NonZero::new(512 << 20).unwrap()))), (ServiceKind::KeyValue, Some(Size(NonZero::new(1024 << 20).unwrap())))] },
                 ports: &[zirbana_valkey::PORT],
-                requirements: Some(Requirements { secrets: &[Generated::Password], has_volume: true }),
+                requirements: Some(Requirements { secrets: &[Generated::Password] }),
             },
             Self::Seaweedfs => Offering {
                 serves: const { &[(ServiceKind::ObjectStorage, Some(Size(NonZero::new(256 << 20).unwrap())))] },
                 ports: const { &[NonZero::new(8333).unwrap()] },
-                requirements: Some(Requirements { secrets: &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey], has_volume: true }),
+                requirements: Some(Requirements { secrets: &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey] }),
             },
             Self::Traefik => Offering { serves: const { &[(ServiceKind::ReverseProxy, Some(Size(NonZero::new(64 << 20).unwrap())))] }, requirements: Some(Requirements { .. }), .. },
             Self::Rustfs => Offering { serves: &[(ServiceKind::ObjectStorage, None)], .. },
@@ -96,12 +96,12 @@ pub struct Interface {
     pub lengths: RangeInclusive<usize> = 1..=usize::MAX,
     pub separator: char = '_',
     pub routing: Routing = Routing::Direct,
+    pub keeps_data: bool = true,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct Requirements {
     pub secrets: &'static [Generated] = &[],
-    pub has_volume: bool = false,
 }
 
 struct Offering {
@@ -124,11 +124,12 @@ pub fn engines(selected: SelfHostedService) -> impl Iterator<Item = (ServiceKind
 pub fn interface(category: ServiceKind) -> Interface {
     match category {
         ServiceKind::RelationalDatabase | ServiceKind::Queue | ServiceKind::Stream => Interface { engine: Some(ServiceEngine::Postgres), lengths: 1..=longest_name(), .. },
-        ServiceKind::ObjectStorage => Interface { engine: Some(ServiceEngine::Seaweedfs), lengths: 3..=63, separator: '-', routing: Routing::Proxied },
-        ServiceKind::Cache | ServiceKind::KeyValue => Interface { engine: Some(ServiceEngine::Valkey), .. },
+        ServiceKind::ObjectStorage => Interface { engine: Some(ServiceEngine::Seaweedfs), lengths: 3..=63, separator: '-', routing: Routing::Proxied, .. },
+        ServiceKind::Cache => Interface { engine: Some(ServiceEngine::Valkey), keeps_data: false, .. },
+        ServiceKind::KeyValue => Interface { engine: Some(ServiceEngine::Valkey), .. },
         ServiceKind::Identity => Interface { engine: Some(ServiceEngine::Zitadel), .. },
-        ServiceKind::ReverseProxy => Interface { engine: Some(ServiceEngine::Traefik), .. },
-        ServiceKind::Process | ServiceKind::SecretStore => Interface { .. },
+        ServiceKind::ReverseProxy => Interface { engine: Some(ServiceEngine::Traefik), keeps_data: false, .. },
+        ServiceKind::Process | ServiceKind::SecretStore => Interface { keeps_data: false, .. },
     }
 }
 
