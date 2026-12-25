@@ -1,9 +1,8 @@
 use core::future::ready;
-use core::iter;
-use core::mem;
 use core::net::{IpAddr, Ipv4Addr};
 use core::num::NonZero;
 use core::time::Duration;
+use core::{iter, mem};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
@@ -111,7 +110,8 @@ impl Configuration {
     }
 
     async fn sources(&self, accounts: &Accounts, machine: &machine::Machine, identities: Identities<'_>) -> Result<Option<Vec<Source>>, DeploymentError> {
-        let unnamed = |reason: &str| refused(&Address::from(&machine.id), format!("{reason}, by which `{}` could admit it. State the address it connects from in `admits` of the server", self.instance));
+        let unnamed =
+            |reason: &str| refused(&Address::from(&machine.id), format!("{reason}, by which `{}` could admit it. State the address it connects from in `admits` of the server", self.instance));
         let reachable = |addresses: Vec<IpAddr>| {
             let public = addresses.iter().map(IpAddr::to_canonical).filter(|address| address.is_ipv4() && address.is_global()).map(|address| Source::Network(address.into())).collect::<Vec<_>>();
             let is_named = !public.is_empty() || self.provider.admits().iter().any(|admits| matches!(admits, hosting::Admission::Range(_)));
@@ -493,7 +493,13 @@ impl Opened {
         Ok(server.map(|server| Self { configuration, account, held, server }))
     }
 
-    async fn administer<T>(&self, address: &Address, state: &Snapshot, bound: NonZero<usize>, work: impl AsyncFnOnce(zirbana_postgres::Server<'_>) -> Result<T, PostgresError>) -> Result<T, DeploymentError> {
+    async fn administer<T>(
+        &self,
+        address: &Address,
+        state: &Snapshot,
+        bound: NonZero<usize>,
+        work: impl AsyncFnOnce(zirbana_postgres::Server<'_>) -> Result<T, PostgresError>,
+    ) -> Result<T, DeploymentError> {
         let access = self.account.connection(&self.server, false).await?;
         let password = state.services.instances.get(&self.configuration.instance).and_then(|held| held.secrets.get(&Generated::Password));
         let endpoints = administered(address, &access, password)?;

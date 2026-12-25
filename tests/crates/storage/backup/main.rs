@@ -219,7 +219,12 @@ async fn an_archive_nobody_can_read_is_named_and_no_older_one_passes_for_the_lat
         Err(RepositoryError::Unread(named)) => Ok::<_, Failure>(Err(defect(&named))),
         found => Ok(Ok(found?.map(|archive| archive.id))),
     };
-    let listed = async || reader.list(Some(&orders), NonZero::<usize>::MIN).await.map(|(archives, others)| (archives.into_iter().map(|archive| archive.id).collect::<Vec<_>>(), others.iter().map(defect).collect::<Vec<_>>()));
+    let listed = async || {
+        reader
+            .list(Some(&orders), NonZero::<usize>::MIN)
+            .await
+            .map(|(archives, others)| (archives.into_iter().map(|archive| archive.id).collect::<Vec<_>>(), others.iter().map(defect).collect::<Vec<_>>()))
+    };
 
     save(older).await?;
     save(unread).await?;

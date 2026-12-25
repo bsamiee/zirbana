@@ -64,7 +64,11 @@ pub async fn a_cut_backup_keeps_what_it_reports(line: &Line, prefix: &str, whole
     for _ in 0..2 {
         run(&whole).await?;
         let (kept, unread) = whole.list(Some(&orders), NonZero::<usize>::MIN).await?;
-        assert_eq!((kept.iter().map(|archive| archive.id).collect::<Vec<_>>(), unread.iter().map(|unread| unread.id).collect::<Vec<_>>()), (vec![third, second], Vec::new()), "what is no older than a day stays after {ended:?}");
+        assert_eq!(
+            (kept.iter().map(|archive| archive.id).collect::<Vec<_>>(), unread.iter().map(|unread| unread.id).collect::<Vec<_>>()),
+            (vec![third, second], Vec::new()),
+            "what is no older than a day stays after {ended:?}"
+        );
         for (archive, original) in kept.iter().zip([&large, &small]) {
             assert!(opened(&whole, archive).await? == *original, "archive {} differs from its file", archive.id);
         }
@@ -83,7 +87,8 @@ pub async fn an_archive_keeps_its_first_contents(prefix: &str, store: Arc<dyn St
         let saved = repository.save(first()).await?;
         assert_eq!(repository.save(first()).await?, saved, "{length} bytes saved again");
         assert_eq!(repository.find(&orders, id).await?.as_ref(), Some(&saved), "{length} bytes read back");
-        let others = [Capture { file: longer.path(), ..first() }, Capture { description: "replica", ..first() }, Capture { captured: Timestamp::MAX, ..first() }, Capture { is_scheduled: false, ..first() }];
+        let others =
+            [Capture { file: longer.path(), ..first() }, Capture { description: "replica", ..first() }, Capture { captured: Timestamp::MAX, ..first() }, Capture { is_scheduled: false, ..first() }];
         for other in others.into_iter().chain(changed.as_ref().map(|changed| Capture { file: changed.path(), ..first() })) {
             let stated = format!("{other:?}");
             assert_matches!(repository.save(other).await, Err(RepositoryError::Conflict { id: refused, .. }) if refused == id, "{stated} over {length} bytes");

@@ -163,7 +163,8 @@ pub struct Package {
     #[schemars(description = "Build environment. Every environment deploys the same build, so state values that differ between them as app settings.")]
     #[serde(deserialize_with = "variables")]
     pub env: BTreeMap<VariableName, String> = BTreeMap::new(),
-    #[schemars(description = "Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets.")]
+    #[schemars(description = "Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from \
+        where it reads app secrets.")]
     pub secrets: Vec<VariableName> = Vec::new(),
 }
 

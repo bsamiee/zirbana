@@ -61,7 +61,8 @@ pub struct Document {
     pub state: Option<Store> = None,
     #[schemars(description = "Repository that receives images built from this definition and the source of each, such as `ghcr.io/acme/shop`. An environment can name its own.")]
     pub registry: Option<ImageRepository> = None,
-    #[schemars(description = "Registries that need another connection than HTTPS with a publicly trusted certificate, by the host that images name. `apply` sets up the Docker of each machine for them.")]
+    #[schemars(description = "Registries that need another connection than HTTPS with a publicly trusted certificate, by the host that images name. `apply` sets up the Docker of each \
+        machine for them.")]
     pub registries: BTreeMap<RegistryHost, RegistryConnection> = BTreeMap::new(),
     #[schemars(description = "Default hosted services by resource category. Named environments can override individual categories.")]
     pub hosted: Vec<HostedService> = Vec::new(),

@@ -328,8 +328,11 @@ fn azure_keeps_the_contract() -> Outcome {
         keep_the_contract(internet, &subscription).await?;
         gateways_keep_the_contract(internet, &subscription, None, &BTreeSet::new()).await?;
         converge(internet, Arc::new(subscription.clone())).await?;
-        let left = subscription.resources::<Value>(azure::PUBLIC_ADDRESSES).map_ok(|native| native.id).try_collect::<Vec<_>>().await?;
-        assert_eq!(left, [], "a public IP address goes with the NAT gateway it was bought for");
+        let left = subscription.resources::<Value>(azure::PUBLIC_ADDRESSES).map_ok(|native| native.id).try_collect::<BTreeSet<_>>().await?;
+        let gateways = subscription.resources::<Value>(azure::ResourceType { name: "natGateways", ..azure::PUBLIC_ADDRESSES }).try_collect::<Vec<_>>().await?;
+        let used = gateways.iter().filter_map(|native| native.properties.as_ref()?.get("publicIpAddresses")?.as_array()).flatten();
+        let used = used.map(|held| Some(held.get("id")?.as_str()?.to_owned())).collect::<BTreeSet<_>>();
+        assert_eq!(left, used, "a public IP address goes with the NAT gateway it was bought for");
         Ok(())
     })
 }

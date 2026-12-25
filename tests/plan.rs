@@ -238,8 +238,7 @@ fn planned_after(applied: &[Value], production: &Value, peer: impl Cloud + 'stat
 }
 
 fn hosting(existing: Option<&str>, admits: &[&str]) -> Value {
-    let mut server =
-        json!({ "id": "instance:main", "service": "postgres", "major": 18, "hosted": { "digitalocean.postgres": { "region": "nyc3", "size": "db-s-2vcpu-4gb", "admits": admits } } });
+    let mut server = json!({ "id": "instance:main", "service": "postgres", "major": 18, "hosted": { "digitalocean.postgres": { "region": "nyc3", "size": "db-s-2vcpu-4gb", "admits": admits } } });
     server.as_object_mut().into_iter().for_each(|stated| stated.extend(existing.map(|id| ("existing".to_owned(), id.into()))));
     server
 }
