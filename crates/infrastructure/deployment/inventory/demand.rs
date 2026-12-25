@@ -19,7 +19,7 @@ use zirbana_placement::PlanError;
 use zirbana_placement::placement::{Candidates, Placement};
 use zirbana_placement::scheduling::{Allocation, Compute, Evidence, FailureDomain, Limits, Price, Quota};
 use zirbana_placement::selection::Role;
-use zirbana_placement::services::{BucketPolicy, ServicePlacement, ShareKind};
+use zirbana_placement::services::{BucketPolicy, ShareKind};
 
 use super::{Demand, Inventory, Machine, Provision, Reached, ssh, unread};
 use crate::DeploymentError;
@@ -241,11 +241,12 @@ impl Inventory {
             let planned = self.settle(ingress.clone(), planned);
             self.live.extend(planned.map(|planned| (ingress, planned)));
         }
-        let direct = placement.routes.iter().filter(|route| route.route.visibility == Visibility::Public && route.route.edge.is_none()).map(|route| &route.address.fqdn).unique();
-        for (host, state) in direct.filter(|_| !reach.public.is_empty()).filter_map(|host| Some((host, state?))) {
-            let address = Address::from(Segment::Route(host.clone()));
-            let drifted = self.settle(address.clone(), dns::drifted(state, host, &reach.public));
-            self.live.extend(drifted.map(|drifted| (address, drifted)));
+        let ttl = named.ingress.as_ref().and_then(|ingress| ingress.ttl);
+        let public = placement.routes.iter().filter(|route| route.route.visibility == Visibility::Public).map(|route| (&route.address.fqdn, route.route.edge.is_none())).unique();
+        for ((host, is_direct), state) in public.filter_map(|public| Some((public, state?))) {
+            let (address, origins) = (Address::from(Segment::Route(host.clone())), is_direct.then_some(&reach.public));
+            let drifted = self.settle(address.clone(), dns::drifted(state, host, origins, ttl));
+            self.live.extend(drifted.flatten().map(|drifted| (address, drifted)));
         }
         self.reach = Some(reach);
     }

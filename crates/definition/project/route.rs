@@ -181,6 +181,11 @@ impl Environment {
             }
             _ => (),
         }
+        let unentered = routes.first().filter(|_| self.ingress.is_none()).map(|(at, route)| at.clone().refuse(format!("`{}` answers here, and no `ingress` names the machine it enters at", route.address.fqdn)));
+        let is_timed = |route: &Route| route.visibility == Visibility::Private || matches!(self.route_zone(route), None | Some(DnsZone::Cloudflare(_) | DnsZone::External { .. }));
+        let untimed = routes.iter().filter(|(_, routed)| !is_timed(&routed.route)).filter(|_| self.ingress.as_ref().is_some_and(|ingress| ingress.ttl.is_none()));
+        let untimed = untimed.map(|(_, routed)| root.keys(&["ingress", "ttl"]).refuse(format!("the zone of `{}` needs a TTL for the records of the routes", routed.address.fqdn)));
+        unaddressed.extend(unentered.into_iter().chain(untimed.take(1)));
         (routes, unaddressed)
     }
 

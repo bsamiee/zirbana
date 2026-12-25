@@ -35,6 +35,7 @@ use crate::application::process::Launch;
 use crate::application::task::{Attempt, Purpose, Task, data, data_identity};
 use crate::application::{AppHost, Runtime};
 use crate::ingress::{self, Backend, Gateway, Ingress, Publication, Published, ROUTES, origin, publications, routed};
+use crate::machines::servers::unsupported;
 use crate::release::{Contents, Replica, Running, is_resumed, tasks};
 use crate::state::{Claim, Snapshot};
 use crate::storage::refused;
@@ -278,7 +279,7 @@ impl<'run> Deploying<'run> {
         let runtime = host.ready()?;
         let gateway = Gateway::new(&runtime.docker, &self.operator.project, &host.machine.id);
         let ingress = Ingress { gateway, observed: &runtime.settled, environment: self.named, placement: &self.placement, proxy: OnceCell::new(), tunnels: Mutex::default(), bound: self.bound };
-        let reach = self.reach(host).await?.ok_or_else(|| servers::unsupported(host.machine, "did not report the addresses its routes would answer on"))?;
+        let reach = self.reach(host).await?.ok_or_else(|| unsupported(host.machine, "did not report the addresses its routes would answer on"))?;
         let has_moved = publications(&self.claim.state())?.iter().all(|(_, held)| held.gateway != host.machine.id);
         let mut account = None;
         for left in self.leaving()?.iter().filter(|_| has_moved).filter_map(|earlier| self.host(earlier).ok()?.runtime.get()) {

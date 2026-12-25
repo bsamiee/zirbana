@@ -65,17 +65,6 @@ pub(super) struct Names<'route> {
 // --- [PUBLICATION]
 
 impl Names<'_> {
-    pub(super) fn addresses(&self, origins: &BTreeSet<IpAddr>, ttl: Option<NonZero<u32>>, state: &Snapshot) -> Result<Vec<RecordSet>, DeploymentError> {
-        let address = Segment::Route(self.host.clone()).into();
-        let previous = standing(state, &address)?.unwrap_or_default();
-        let sets = RecordSet::addresses(self.host.as_ref(), Ttl::Automatic, origins.iter().copied())?.into_iter().map(|set| {
-            let kept = || previous.iter().find(|held| held.key() == set.key()).map(RecordSet::ttl);
-            let lifetime = ttl.map(|value| Ttl::Seconds(value.get())).or_else(kept).or_else(|| self.zone.chooses_ttl().then_some(Ttl::Automatic));
-            Ok(set.clone().with_ttl(lifetime.ok_or_else(|| refused(&address, format!("needs a DNS TTL for its new records of {}", set.key())))?)?)
-        });
-        sets.collect()
-    }
-
     pub(super) async fn publish(&self, desired: Vec<RecordSet>, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<(Published, Vec<RecordSet>), DeploymentError> {
         let Self { zone, owner, .. } = *self;
         let address = &step.change.address.clone();
@@ -130,14 +119,17 @@ pub(super) fn standing(state: &Snapshot, address: &Address) -> Result<Option<Vec
     Ok(state.output::<Published>(address, PUBLISHED)?.map(|held| held.publication.desired))
 }
 
-pub(crate) fn drifted(state: &Snapshot, host: &Domain, origins: &BTreeSet<IpAddr>) -> Result<Live, DeploymentError> {
-    let wanted = RecordSet::addresses(host.as_ref(), Ttl::Automatic, origins.iter().copied())?;
-    let leads = |held: &[RecordSet]| held.len() == wanted.len() && iter::zip(held, &wanted).all(|(held, wanted)| (held.key(), held.values()) == (wanted.key(), wanted.values()));
-    let standing = match standing(state, &Segment::Route(host.clone()).into())? {
-        None => Standing::Absent,
-        Some(held) => Standing::Differs((!leads(&held)).then(|| "addresses".to_owned()).into_iter().collect()),
-    };
-    Ok(Live { standing, effects: (Interruption::None, DataEffect::None), shown: json!({ "addresses": origins }) })
+pub(super) fn addresses(host: &Domain, origins: &BTreeSet<IpAddr>, ttl: Option<NonZero<u32>>) -> Result<Vec<RecordSet>, DnsError> {
+    RecordSet::addresses(host.as_ref(), ttl.map_or(Ttl::Automatic, |seconds| Ttl::Seconds(seconds.get())), origins.iter().copied())
+}
+
+pub(crate) fn drifted(state: &Snapshot, host: &Domain, origins: Option<&BTreeSet<IpAddr>>, ttl: Option<NonZero<u32>>) -> Result<Option<Live>, DeploymentError> {
+    let Some(held) = standing(state, &Segment::Route(host.clone()).into())?.filter(|held| !held.is_empty()) else { return Ok(None) };
+    let changes_entrance = held.iter().any(RecordSet::is_proxied) == origins.is_some();
+    let wanted = origins.filter(|origins| !origins.is_empty()).map(|origins| addresses(host, origins, ttl)).transpose()?;
+    let differs = changes_entrance || wanted.is_some_and(|wanted| wanted != held);
+    let interruption = if changes_entrance { Interruption::Service } else { Interruption::None };
+    Ok(differs.then(|| Live { standing: Standing::Differs(BTreeSet::from(["records".to_owned()])), effects: (interruption, DataEffect::None), shown: json!({ "addresses": origins }) }))
 }
 
 pub(crate) fn expiry(state: &Snapshot, concerns: impl Fn(&Address) -> bool) -> Result<Option<Duration>, DeploymentError> {

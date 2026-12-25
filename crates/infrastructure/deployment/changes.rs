@@ -36,6 +36,8 @@ const PROTECT: &str = "protect";
 
 const BESIDE: [&str; 4] = ["id", "env", "aliases", PROTECT];
 
+const LIVE: [&str; 2] = ["cpus", "memory"];
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [DECLARATIONS]
@@ -100,7 +102,6 @@ pub(crate) fn nature(address: &Address, work: &Value) -> Nature {
     let states = |field: &str| work.get(field).is_some_and(|value| !value.is_null());
     let retaining = |interruption| (interruption, DataEffect::Retained);
     let [reconnecting, untouched] = [Interruption::Connections, Interruption::None].map(|interruption| (interruption, DataEffect::None));
-    let stopping = |is_stopped| retaining(if is_stopped { Interruption::Service } else { Interruption::Connections });
     match address.segments() {
         [Segment::Machine(_)] => Nature { within: minutes(15), changed: retaining(Interruption::Service), .. },
         [Segment::Machine(_), Segment::Runtime] => Nature { within: minutes(15), changed: retaining(Interruption::Unknown), .. },
@@ -114,11 +115,11 @@ pub(crate) fn nature(address: &Address, work: &Value) -> Nature {
         [Segment::Disk(_)] => Nature { within: minutes(10), is_unpriced: true, changed: untouched, .. },
         [Segment::Address(_)] => Nature { within: minutes(5), is_unpriced: true, changed: untouched, .. },
         [Segment::Snapshot(_) | Segment::Image(_)] => Nature { within: minutes(60), is_unpriced: true, made: DataEffect::Copied, changed: (Interruption::None, DataEffect::Copied), .. },
-        [Segment::Instance(_), Segment::Runtime] => Nature { within: minutes(45), evidence: Evidence::Containers, changed: stopping(!states("provider")), .. },
+        [Segment::Instance(_), Segment::Runtime] => Nature { within: minutes(45), evidence: Evidence::Containers, changed: retaining(if states("provider") { Interruption::Connections } else { Interruption::Service }), .. },
         [Segment::Instance(_)] => Nature { within: minutes(45), evidence: Evidence::Record, .. },
         [Segment::Daemon(_)] | [Segment::Machine(_), Segment::Daemon(_)] | [Segment::App(_) | Segment::Machine(_), Segment::Release] =>
             Nature { evidence: Evidence::Record, changed: retaining(Interruption::Service), .. },
-        [Segment::App(_), Segment::Process(_)] | [Segment::Container(_)] => Nature { evidence: Evidence::Containers, changed: stopping(states("published") || states("gpus")), .. },
+        [Segment::App(_), Segment::Process(_)] | [Segment::Container(_)] => Nature { evidence: Evidence::Containers, changed: retaining(Interruption::Connections), .. },
         [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Machine(_), Segment::Ingress, Segment::Release] => Nature { evidence: Evidence::Record, changed: reconnecting, .. },
         [.., Segment::Database(_)] => {
             let may_drop = work.pointer("/structure/allow").and_then(Value::as_array).is_some_and(|allowed| !allowed.is_empty());
@@ -159,6 +160,8 @@ fn effects(change: &Change<Address, Value>, (live, stops): (Option<&Live>, bool)
     match (change.action, &change.reason) {
         (Action::Keep | Action::Check | Action::Read, _) => (Interruption::None, DataEffect::None, Some(Vec::new())),
         (_, Reason::Declared(fields)) if fields.iter().eq([PROTECT]) => (Interruption::None, DataEffect::None, Some(Vec::new())),
+        (_, Reason::Declared(fields)) if change.address.kind() == Kind::Process && fields.iter().all(|field| LIVE.contains(&field.as_str()) && change.work.get(field).is_some_and(|limit| !limit.is_null())) =>
+            (Interruption::None, DataEffect::None, cost),
         (Action::Adopt, Reason::Adopted(_)) => {
             let (interruption, data) = live.map_or((Interruption::None, DataEffect::Retained), |seen| seen.effects);
             (interruption.max(Interruption::Connections), data, cost)

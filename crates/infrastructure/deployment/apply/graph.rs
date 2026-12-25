@@ -1,7 +1,9 @@
 use core::iter;
+use core::net::Ipv4Addr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use bollard::models::HostConfig;
 use itertools::Itertools;
 use serde_json::{Value, json};
 use zirbana::app::App;
@@ -12,8 +14,9 @@ use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Origin, ResourceOptions, Segment};
 use zirbana::route::{Addressed, Route, Visibility};
 use zirbana_docker::Label;
+use zirbana_docker::containers::ports::{PublishedPort, publish};
 use zirbana_docker::containers::{labels, name_of};
-use zirbana_docker::projects::replacement::runs_alone;
+use zirbana_docker::projects::replacement::stops_first;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::selection::Role;
@@ -88,7 +91,7 @@ impl<'plan> Planning<'plan> {
             works: &self.works,
             live: &self.inventory.live,
             protected: protected(self.operator.document, Some(self.named)),
-            stopping: self.stopping(&wanted),
+            stopping: self.stopping(),
             refusals: grouped::<_, _, Vec<_>>(unresolved).into_iter().map(|(subject, reasons)| (subject, reasons.join("\n"))).collect(),
         };
         let stays = |address: &Address| !(self.is_whole() || matches!(address.segments(), [Segment::Network(_) | Segment::Machine(_), Segment::Ingress]) || self.covers(address));
@@ -159,11 +162,18 @@ impl<'plan> Planning<'plan> {
         self.state.standing().filter(stands).chain(&self.inventory.standing).cloned().collect()
     }
 
-    fn stopping(&self, wanted: &[Wanted]) -> BTreeSet<Address> {
+    fn stopping(&self) -> BTreeSet<Address> {
         let observed = self.machines.values().filter_map(|reached| reached.engine.as_ref()).flat_map(|(_, _, observed)| &observed.containers);
-        let alone = observed.filter(|held| runs_alone(held)).filter_map(name_of).collect::<BTreeSet<_>>();
-        let is_replaced_alone = |address: &&Address| matches!(address.kind(), Kind::Process | Kind::Container) && self.units(address).iter().any(|unit| alone.contains(unit.as_str()));
-        wanted.iter().map(|wanted| &wanted.address).filter(is_replaced_alone).cloned().collect()
+        let running = observed.filter_map(|held| Some((name_of(held)?, held))).collect::<BTreeMap<_, _>>();
+        let held = |address: &Address| self.units(address).into_iter().filter_map(|unit| running.get(unit.as_str()).copied()).collect::<Vec<_>>();
+        let processes = self.placement.processes.iter().filter(|run| !run.trigger.is_task()).filter_map(|run| {
+            let address = Address::from(&run.process);
+            let ports = run.port.zip(run.published).map(|(port, published)| publish([PublishedPort::tcp(port, Ipv4Addr::LOCALHOST.into(), Some(published))]));
+            let next = |host: HostConfig| HostConfig { port_bindings: ports.clone(), device_requests: host.device_requests.filter(|_| run.gpus.is_some()), ..host };
+            held(&address).into_iter().any(|held| stops_first(held, next)).then_some(address)
+        });
+        let containers = self.placement.resources.containers.iter().map(|container| Address::from(&container.id));
+        processes.chain(containers.filter(|address| held(address).into_iter().any(|held| stops_first(held, |host| host)))).collect()
     }
 
     pub(crate) fn units(&self, address: &Address) -> BTreeSet<String> {

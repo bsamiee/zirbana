@@ -12,6 +12,7 @@ use jiff::Timestamp;
 use oci_spec::image::Arch;
 use serde::Serialize;
 use serde_with::{DisplayFromStr, serde_as};
+use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Subject};
 use zirbana::hosting::{HostedService, Replicas};
 use zirbana::names::Name;
@@ -441,6 +442,8 @@ impl Inventory {
         }
         let networks = inventory.settle(&named.id, networks).unwrap_or_default();
         inventory.connectivity = networks.into_iter().filter_map(|(name, result)| Some((name.clone(), inventory.settle(Segment::Network(name), result)?))).collect();
+        let shut_out = inventory.shut_out(named).filter(|_| planner.is_whole()).collect::<Vec<_>>();
+        inventory.fail(shut_out);
         inventory.standing.extend(inventory.machines.iter().filter(|(_, machine)| machine.stands()).map(|(name, _)| Address::from(Segment::Machine(name.clone()))));
         let Some((held, (majors, assets, tunnels, (holdings, conflicts)))) = state.as_ref().zip(recorded) else { return Ok((inventory, Observed { machines, state, majors: Vec::new() })) };
         let majors = iter::zip(instances, majors).map(|(instance, major)| {
@@ -512,6 +515,17 @@ impl Inventory {
             self.standing.extend((change.action == Action::Keep).then(|| instance.address().child(Segment::Runtime)));
             self.managed.insert(instance.name().clone(), change);
         }
+    }
+
+    fn shut_out(&self, named: &Environment) -> impl Iterator<Item = DeploymentError> {
+        let members = self.networks.iter().flat_map(|network| named.machines.iter().filter(|machine| network.contains(&machine.id)).map(move |machine| (network, machine)));
+        members.filter_map(|(network, machine)| {
+            let access = self.connectivity.get(network.id.name())?.internet_access.as_ref()?;
+            let (caller, port) = (self.machines.get(machine.id.name())?.host.as_ref()?.caller?, machine.server_connection()?.port);
+            let closing = Address::from(&network.id).child(Segment::Ingress).child(Segment::Release);
+            let reason = format!("closing its former rules would shut out {caller}, from where this run logs in to {}. Add it to `operators`, or run `apply` from an address in them", machine.id);
+            access.shuts_out(caller, port).then(|| unread(closing, reason))
+        })
     }
 
     pub(crate) fn excludes_operators(&self) -> bool {

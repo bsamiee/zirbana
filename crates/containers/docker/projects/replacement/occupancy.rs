@@ -126,7 +126,12 @@ impl Occupancy<'_> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
-pub fn runs_alone(held: &ContainerInspectResponse) -> bool { is_running(held) && !Occupancy { addresses: BTreeSet::new(), ..Occupancy::from(held) }.can_run_beside(held) }
+pub fn stops_first(held: &ContainerInspectResponse, next: impl FnOnce(HostConfig) -> HostConfig) -> bool {
+    let host = next(held.host_config.clone().unwrap_or_default());
+    let environment = held.config.as_ref().and_then(|config| config.env.as_deref());
+    let next = Occupancy { host: Some(&host), addresses: BTreeSet::new(), nodes: mapped(&host).collect(), devices: requested(&host, environment), ..Occupancy::from(held) };
+    is_running(held) && !next.can_run_beside(held)
+}
 
 fn addresses(networks: Option<&HashMap<String, EndpointSettings>>) -> BTreeSet<(&str, String)> {
     let normal = |address: &str| address.parse::<IpAddr>().map_or_else(|_| address.to_ascii_lowercase(), |address| address.to_canonical().to_string());

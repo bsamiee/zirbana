@@ -16,7 +16,7 @@ use zirbana::errors::{Subject, grouped};
 use zirbana::names::{Domain, Name};
 use zirbana::provider::DnsZone;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
-use zirbana::route::{Edge, Target, Visibility};
+use zirbana::route::{Acme, Edge, Target, Visibility};
 use zirbana_accounts::Recorded;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Project};
@@ -266,7 +266,7 @@ impl<'deployment> Ingress<'deployment> {
             return Ok(names.publish(vec![entrance.record(host)?], step, state).await?.0.outputs()?);
         }
         let ttl = self.environment.ingress.as_ref().and_then(|entry| entry.ttl);
-        let (published, replaced) = names.publish(names.addresses(origins, ttl, state)?, step, state).await?;
+        let (published, replaced) = names.publish(dns::addresses(host, origins, ttl)?, step, state).await?;
         if *is_certified {
             let certified = serving(self.gateway.docker, container).certify(RESOLVER, &BTreeSet::from([host.to_string()]), step.remaining()? / 2).await;
             if let Err(error) = certified {
