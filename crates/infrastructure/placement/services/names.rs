@@ -96,8 +96,7 @@ pub(crate) fn collisions<P: ServicePlacement>(instances: &[Instance<P>], within:
             Some(offering) if instance.category == ServiceKind::Resource(ResourceKind::Bucket) => offering.to_string(),
             Some(_) | None => format!("`{server}`"),
         };
-        let is_exclusive = !share.is_read() || matches!(share.kind, ShareKind::Database { .. });
-        let object = is_exclusive.then(|| (Claim::Object { within: scope, name: share.object() }, &share.owner));
+        let object = (!share.is_read()).then(|| (Claim::Object { within: scope, name: share.object() }, &share.owner));
         let logins = share.logins().map(move |(holder, login)| (Claim::Login { server, login }, holder));
         let messages = share.kind.received().map(|(message, _)| (Claim::Message(&message.native_name), &message.name));
         iter::chain(object, logins).chain(messages).map(|(claim, owner)| (claim, Site::from(owner.clone())))

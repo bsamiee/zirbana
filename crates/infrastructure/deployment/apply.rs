@@ -83,7 +83,7 @@ pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_
         let graph = Graph::new(changes, &state.records)?;
         let (admitted, ended) = execute(run, graph, BTreeMap::new(), claim, false, pending(), async |step| {
             let access = excluded.get(&step.change.address).ok_or_else(|| DeploymentError::Unplaced { environment: named.id.name().clone() })?;
-            Box::pin(topology.converge(|_| access.desired.clone(), step, &claim.state())).await
+            Box::pin(topology.converge(|_| access.desired.clone(), step, &state)).await
         })
         .await;
         ended.map_or_else(|| failed(admitted), Err)?;
@@ -136,7 +136,7 @@ async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Grap
         host: &host,
         release,
         claim,
-        connections: operator.connections(named),
+        connections: operator.connections(named).resuming(|name| Some(hosts.get(name)?.standing()?.connection.clone())),
         routed_containers: placement.routes.iter().filter_map(|route| if let Target::Declared(address) = &route.route.target { address.try_into().ok() } else { None }).collect(),
         units: workloads.values().flatten().cloned().collect(),
         hosts: &hosts,
@@ -210,12 +210,12 @@ impl Deploying<'_> {
             [container @ Segment::Container(_), Segment::Ingress] => return Box::pin(self.publish_container(&container.clone().into(), step)).await,
             [Segment::Machine(name), Segment::Ingress, Segment::Release] => return Box::pin(self.leave_gateway(name, step)).await,
             [Segment::Machine(name), Segment::Release] => return Box::pin(self.finish_containers(name, step)).await,
-            [Segment::Machine(name), Segment::Runtime] => step.bounded(Box::pin(self.prepare(name))).await?,
+            [Segment::Machine(name), Segment::Runtime] => step.bounded(Box::pin(self.prepare(name, step))).await?,
             [Segment::Machine(name), Segment::Services] => step.bounded(Box::pin(self.serve(name, step))).await?,
             [Segment::Machine(name), Segment::Daemons] => step.bounded(Box::pin(self.supervise(name))).await?,
             [Segment::Machine(name), Segment::Artifacts] => step.bounded(Box::pin(self.discard(name))).await?,
             [Segment::Machine(name), Segment::Ingress] => step.bounded(Box::pin(self.open_gateway(name))).await?,
-            [Segment::Zone(_), Segment::Tunnel, Segment::Runtime] => step.bounded(self.connect_tunnel(address, step.remaining()?)).await?,
+            [Segment::Zone(_), Segment::Tunnel, Segment::Runtime] => step.bounded(self.connect_tunnel(address, step)).await?,
             [Segment::Instance(_)] => step.bounded(self.database(address, step)).await?,
             [Segment::Instance(_), Segment::Release] => step.bounded(Box::pin(self.release_shares(address))).await?,
             [Segment::App(name), Segment::Artifacts] => step.bounded(self.acquire(name)).await?,
@@ -234,8 +234,8 @@ impl Deploying<'_> {
             [Segment::Machine(name), Segment::Forwarding] if self.topology.gateways().any(|gateway| gateway == name) => Some(self.host(name)?),
             _ => None,
         };
-        let login = OptionFuture::from(gateway.map(|host| self.login(host))).await.transpose()?;
-        let suppliers = Suppliers { backend: self.topology.backend, connections: &self.connections, claim: self.claim, ingress: self.named.public_ingress(&self.placement.routes), .. };
+        let login = OptionFuture::from(gateway.map(|host| self.login(host, step))).await.transpose()?;
+        let suppliers = Suppliers { ingress: self.named.public_ingress(&self.placement.routes), ..self.operator.suppliers(&self.connections, self.claim, self.state) };
         Box::pin(suppliers.perform(step, login)).await
     }
 

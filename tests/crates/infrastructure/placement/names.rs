@@ -111,7 +111,7 @@ fn a_name_is_accepted_up_to_what_its_reader_takes(#[case] longest: usize, #[case
 #[case::two_logins_for_one_existing_database(
     &[app("blog", DB), app("shop", DB)],
     r#","instances":[{"service":"postgres","id":"instance:shared"}],"overrides":[{"app":"app:blog","resources":{"db":{"existing":"ledger"}}},{"app":"app:shop","resources":{"db":{"existing":"ledger"}}}]"#,
-    &["`app:shop/database:db` <- `app:blog/database:db`"]
+    &[]
 )]
 #[case::a_schema_owner_and_a_database_of_one_server(
     &[app("shop", r#""db":{"postgres":{}},"db_owner":{"postgres":{}}"#)],
