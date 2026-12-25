@@ -12,7 +12,7 @@ use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 use zirbana_service_manager::plan::Action;
 use zirbana_service_manager::supervision::{Check, Logs, Restart, Scope, Start, Stop};
-use zirbana_service_manager::{Control, Folders, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager, ServiceStatus};
+use zirbana_service_manager::{Control, Folders, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager, ServiceStatus, Timing};
 use zirbana_terminal::process::ExitStatus;
 
 use super::fixtures::{PARALLEL, actions, first};
@@ -168,7 +168,8 @@ async fn a_start_enables_a_disabled_job() -> Result<(), Box<dyn Error>> {
 #[tokio::test]
 async fn a_schedule_waits_for_its_time_and_runs_on_request() -> Result<(), Box<dyn Error>> {
     let session = Session::new()?;
-    let job = Service { schedule: Some(Schedule::Calendar { patterns: nev!["7 5 3 2 *".parse()?], zone: None }), restart: Restart::OnFailure, ..session.script("echo ran") };
+    let schedule = Schedule { timing: Timing::Calendar { patterns: nev!["7 5 3 2 *".parse()?], zone: None }, within: Duration::from_mins(1) };
+    let job = Service { schedule: Some(schedule), restart: Restart::OnFailure, ..session.script("echo ran") };
     session.reconcile(from_ref(&job)).await?;
     session.ended(&job).await?;
     assert!(!fs_err::exists(session.services.log_path(&job.id))?, "it ran as it was loaded");
