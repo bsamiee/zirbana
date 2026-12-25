@@ -218,6 +218,12 @@ disallowed-types = [
 
     { path = "std::hash::DefaultHasher", reason = "Hash output can change across Rust releases. Hash canonical bytes with a fixed digest" },
 
+    # --- [LOCKS]
+
+    { path = "std::sync::Condvar", reason = "Use `std::sync::nonpoison::Condvar` to avoid lock poisoning" },
+    { path = "std::sync::Mutex", reason = "Use `std::sync::nonpoison::Mutex` to avoid poisoning or `tokio::sync::Mutex` for guards held across `.await`" },
+    { path = "std::sync::RwLock", reason = "Use `std::sync::nonpoison::RwLock` to avoid poisoning or `tokio::sync::RwLock` for guards held across `.await`" },
+
     # --- [TYPE_ALIASES]
 
     { path = "core::convert::Infallible", reason = "Write `!` and remove the obsolete import" },

@@ -39,6 +39,7 @@ use self::postgres::{DatabaseRequest, InstalledServer};
 use crate::application::task::intend_seeds;
 use crate::containers::{ContainerHost, pinned, planned};
 use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
+use crate::state::Claim;
 use crate::worker::{draining_receivers, exchanges};
 use crate::{DeploymentError, FailureClass, RecordError};
 
@@ -167,7 +168,7 @@ pub(crate) fn readiness(engine: ServiceEngine) -> BTreeMap<NonZero<u16>, Ready<N
         ServiceEngine::Postgres => ports(engine).iter().map(|&port| (port, Ready::Probe { probe: Probe::Exec(docker::readiness(port)), .. })).collect(),
         ServiceEngine::Redis => BTreeMap::from([valkey::ready(Engine::Redis)]),
         ServiceEngine::Valkey => BTreeMap::from([valkey::ready(Engine::Valkey)]),
-        ServiceEngine::Seaweedfs => BTreeMap::from([seaweedfs::READY]),
+        ServiceEngine::Seaweedfs => BTreeMap::from([seaweedfs::ready()]),
         ServiceEngine::Traefik => BTreeMap::from([traefik::READY]),
         ServiceEngine::Cloudflared | ServiceEngine::Rustfs | ServiceEngine::Zitadel => BTreeMap::new(),
     }

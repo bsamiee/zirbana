@@ -22,7 +22,7 @@ use zirbana::reference::{Address, Origin, Segment};
 use zirbana_accounts::digitalocean::Team;
 use zirbana_accounts::{Declaration, Lookup, Observation, Recorded, Records, Scope, Supplier, Survey};
 use zirbana_managed_databases::offers::Offer;
-use zirbana_managed_databases::pools::{self, Pool};
+use zirbana_managed_databases::pools::{self, Pool, Pooler};
 use zirbana_managed_databases::servers::{self, Access, Capacity, Connection, Endpoint, Engine, Server};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::connection::{HostedEndpoint, NamedPool, PostgresPool, Tls};
@@ -206,7 +206,7 @@ pub(crate) async fn share(
         _ => None,
     });
     let requests = requests.update(|desired| _ = desired.settings.entry(IDLE_IN_TRANSACTION.0.to_owned()).or_insert_with(|| IDLE_IN_TRANSACTION.1.to_owned())).collect::<Vec<_>>();
-    let open = pools.discover().try_filter(|pool| ready(pool.observed.server == cluster.identity.id)).try_collect::<Vec<_>>().await?;
+    let open = team.pools(&cluster.identity.id).await?;
     let (named, databases) = (Mutex::new(BTreeMap::new()), Mutex::new(Vec::new()));
     let pooled = async |database: &str, connections: Option<u64>| {
         let user = &requests.iter().find(|request| request.native_name == database).ok_or_else(|| unsupported_by(name, format!("declares no database {database}")))?.roles.writer;
@@ -227,8 +227,8 @@ pub(crate) async fn share(
     let created = async |made: &BTreeSet<&Address>| intend_seeds(document, made, claim).await;
     let settled = |database: &Address, result| databases.lock().push((database.clone(), result));
     let failures = postgres::reconcile(&postgres::server(endpoints, bound), stored, &requests, None, created, pooled, settled).await?;
-    let pool = Some(PostgresPool::Named(named.into_inner()));
-    Ok(Shared { endpoint: HostedEndpoint { host, port, pool, reader: None, region: cluster.location.region.clone(), tls: Tls::Require }, databases: databases.into_inner(), failures })
+    let (pool, tls) = (Some(PostgresPool::Named(named.into_inner())), access.authority.clone().map_or(Tls::Require, |authority| Tls::Verified { authority }));
+    Ok(Shared { endpoint: HostedEndpoint { host, port, pool, reader: None, region: cluster.location.region.clone(), tls }, databases: databases.into_inner(), failures })
 }
 
 pub(crate) fn unclaimed(instance: &Instance<InstancePlacement>, state: &Snapshot) -> BTreeSet<String> {
@@ -241,7 +241,7 @@ pub(crate) async fn release_pools(change: &Change, address: &Address, unclaimed:
     let (identity, owner) = (&held.identity, change.configuration.holder(&held));
     let team = change.configuration.account(accounts).await?;
     let pools: &dyn Supplier<Pool> = &team;
-    for pool in pools.discover().try_filter(|pool| ready(pool.observed.server == identity.id)).try_collect::<Vec<_>>().await? {
+    for pool in team.pools(&identity.id).await? {
         let holder = unclaimed.iter().map(|database| Uuid::new_v5(&owner, database.as_bytes())).find(|holder| pool.is_owned_by(*holder));
         if holder.is_some() {
             pools.remove(&Recorded { identity: pool.identity.clone(), owner: holder }, owner).await?;
