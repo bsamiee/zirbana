@@ -24,6 +24,10 @@ export const store = app('shop', node('./apps/shop', { env: { MODE: 'standard' }
     resources: { billing: accounts.processes.work, invoices: bills, db: main },
 });
 
+export const letters = queue('letters');
+
+export const post = app('mail', node('./apps/mail'), { resources: { letters: receive(letters) } });
+
 export const host = machine('primary', aws.ec2({ zone: 'us-east-1a', region: 'us-east-1', instanceType: 'c8g.large' }));
 
 export const shared = (...serves: [App, ...App[]]) => instance('postgres', 'development', { serves });

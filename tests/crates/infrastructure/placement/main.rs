@@ -1,11 +1,13 @@
 #![feature(closure_lifetime_binder, default_field_values)]
 
+mod assignments;
 mod connections;
 mod databases;
 mod local_services;
 mod names;
 mod routes;
 mod scheduling;
+mod selection;
 mod supervision;
 mod variables;
 
@@ -131,25 +133,6 @@ fn requests_only_share_a_server_when_the_environment_declares_one(#[case] stated
         .collect::<Result<Vec<_>, _>>()?;
     let expected_consumers = want.iter().flat_map(|&(id, owners)| owners.iter().map(move |&owner| Ok((owner.to_owned(), owner.to_owned(), id)))).counts();
     assert_eq!(bound.into_iter().counts(), expected_consumers, "database consumers: {stated}");
-    Ok(())
-}
-
-#[rstest]
-#[case::second_stating_no_serves(
-    r#"{"service":"postgres","id":"instance:main"},{"service":"postgres","id":"instance:spare"}"#,
-    &["`environment:production` instances[1].serves"]
-)]
-#[case::serving_a_named_queue(
-    r#"{"service":"postgres","id":"instance:jobs","serves":["queue:uploads"]}"#,
-    &["`environment:production` instances[0].serves"]
-)]
-#[case::two_serving_one_app(
-    r#"{"service":"postgres","id":"instance:one","serves":["app:portfolio"]},{"service":"postgres","id":"instance:two","serves":["app:portfolio"]}"#,
-    &["`app:portfolio/database:db` <- `environment:production` instances[0].serves <- `environment:production` instances[1].serves"]
-)]
-fn instance_whose_serves_places_no_share_alone_is_refused(#[case] stated: &str, #[case] want: &[&str]) -> Result<(), Failure> {
-    let resources = r#","resources":{"db":{"postgres":{}},"inbox":{"receive":{"queue":{"name":"uploads"}}}}"#;
-    assert_refused(planned(&document(&[app("portfolio", resources)], &format!(r#"{ONE},"instances":[{stated}]"#)))?, want, stated);
     Ok(())
 }
 

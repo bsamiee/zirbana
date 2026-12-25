@@ -114,13 +114,20 @@ impl Client {
 
     pub(crate) async fn channel<F>(&self, permit: Option<OwnedSemaphorePermit>, open: impl FnOnce(Self) -> F) -> Result<(Channel<Msg>, Option<OwnedSemaphorePermit>), russh::Error>
     where F: Future<Output = Result<Channel<Msg>, russh::Error>> + Send + 'static {
-        let opening = open(self.clone());
-        complete_or_release(async move { opening.await.map(|channel| (channel, permit)) }, async |opened| {
-            if let Ok((channel, _permit)) = opened {
+        let (opening, connection) = (open(self.clone()), self.clone());
+        complete_or_release(async move { opening.await.map(|channel| (channel, permit)) }, async move |opened| {
+            if let Ok((channel, held)) = opened {
                 drop(channel.close().await);
+                connection.settle(held).await;
             }
         })
         .await
+    }
+
+    pub(crate) async fn settle(&self, permit: Option<OwnedSemaphorePermit>) {
+        if permit.is_some() {
+            drop(self.ping().await);
+        }
     }
 
     async fn connect(mut options: ClientConfig, stream: impl AsyncRead + AsyncWrite + Send + 'static, caller_stream: bool) -> Result<Self, SshError> {
@@ -153,9 +160,7 @@ impl Client {
                 return Err(SshError::Login { host: options.host.to_string(), user: options.user.to_string(), remaining: remaining_methods, partial: partial_success });
             }
         }
-        if matches!(options.host_keys, HostKeyPolicy::AcceptNew) {
-            options.host_keys = HostKeyPolicy::Known(vec![key.clone()]);
-        }
+        options.host_keys = options.host_keys.learned(&key);
         let sessions = options.max_sessions.map(|limit| Arc::new(Semaphore::new(limit.get().min(Semaphore::MAX_PERMITS))));
         drop(initializing.disarm());
         Ok(Self(Arc::new(Inner { options, key, handle, state, sessions, caller_stream })))
