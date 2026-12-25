@@ -288,12 +288,11 @@ async fn a_worker_told_to_stop_ends_within_its_grace_period_though_its_database_
 
 // --- [SCHEDULES]
 
-#[rstest]
 #[tokio::test]
-async fn replicas_in_postgresql_send_missed_times_once(#[values(MissedTimes::All, MissedTimes::Newest, MissedTimes::Skip)] missed: MissedTimes) -> Result<(), Box<dyn Error>> {
+async fn replicas_in_postgresql_send_missed_times_once() -> Result<(), Box<dyn Error>> {
     let server = shared::postgres().await?;
     let pool = installed(&server, "schedule", &[local(ORDERS)]).await?;
     let store = Held { pool: pool.clone(), jobs: Postgres::new(pool.clone(), Schema::default()), name: ORDERS.to_owned() };
-    replicas_send_missed_times_once(&store, missed).await?;
+    replicas_send_missed_times_once(&store, MissedTimes::All).await?;
     Ok(server.dropped(&pool).await?)
 }

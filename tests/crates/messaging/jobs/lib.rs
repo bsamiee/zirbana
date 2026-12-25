@@ -82,6 +82,8 @@ pub enum Failed {
     Idle(#[from] Elapsed),
     #[error("a worker answered {0:?} in place of work")]
     Unworked(Box<WorkerEvent>),
+    #[error("{0}")]
+    Unlike(String),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

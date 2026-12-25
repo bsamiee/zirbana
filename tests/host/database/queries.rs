@@ -63,6 +63,8 @@ const WRAPS: &[(&str, bool)] = &[
     ("(WITH w AS MATERIALIZED (SELECT * FROM @ s) SELECT * FROM w)", true),
     ("(SELECT * FROM @ s UNION ALL SELECT * FROM sold)", false),
     ("(SELECT required, optional FROM @ s GROUP BY ROLLUP (required, optional))", false),
+    ("(SELECT required, optional FROM @ s GROUP BY CUBE (required, optional))", false),
+    ("(SELECT required, optional FROM @ s GROUP BY GROUPING SETS ((required), (optional)))", false),
 ];
 const CHANGES: &[(&str, bool)] = &[
     ("INSERT INTO ruled VALUES ('c') RETURNING required, optional", false),

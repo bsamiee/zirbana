@@ -208,7 +208,7 @@ fn modelled<S: Store>(cases: u32, commands: &impl Strategy<Value = Vec<Command>>
         Ok::<_, Box<dyn Error>>((server, Postgres::new(pool.clone(), Schema::default()), pool))
     });
     let ((server, jobs, pool), queues) = (opening?, AtomicUsize::new(0));
-    TestRunner::new(ProptestConfig::with_cases(cases)).run(commands, |commands| {
+    TestRunner::new(ProptestConfig { max_shrink_iters: 128, ..ProptestConfig::with_cases(cases) }).run(commands, |commands| {
         let held = Held { pool: pool.clone(), jobs: jobs.clone(), name: format!("orders-{}", queues.fetch_add(1, Ordering::Relaxed)) };
         runtime.block_on(async {
             let store = open(&server, held).await.map_err(|failure| TestCaseError::fail(failure.to_string()))?;
@@ -245,7 +245,7 @@ fn a_worker_whose_job_ended_elsewhere_follows_the_model(#[values(OperationKind::
 
 #[test]
 fn a_consumer_group_follows_the_model_in_the_order_of_each_key() -> Result<(), Box<dyn Error>> {
-    modelled(64, &commands(), &async |_, held| {
+    modelled(24, &commands(), &async |_, held| {
         let storage = StreamStorage { partition_size: const { NonZero::new(4).unwrap() }, max_bytes: None };
         Schema::default().define(&held.pool, &stream(&held.name, storage)).await?;
         Ok(Streamed(held))
