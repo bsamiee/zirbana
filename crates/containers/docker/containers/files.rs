@@ -97,6 +97,9 @@ impl Docker {
     }
 
     pub(crate) async fn copy_uploads(&self, from: &str, to: &str, uploads: &[Upload]) -> Result<(), DockerError> {
+        if uploads.is_empty() {
+            return Ok(());
+        }
         let mut copied = Builder::new(Vec::new());
         for Upload { path, .. } in uploads {
             let mut file = Vec::new();

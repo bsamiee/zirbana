@@ -6,13 +6,13 @@ use core::mem::DropGuard;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Report;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::nonpoison::Mutex;
 
 use bollard::container::StartContainerResult;
 use bollard::models::{
-    ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, ContainerUpdateBody, EndpointSettings, Mount, MountPoint, MountType, MountVolumeOptions, NetworkingConfig, RestartPolicy,
-    RestartPolicyNameEnum,
+    ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, ContainerUpdateBody, EndpointSettings, HostConfig, Mount, MountPoint, MountType, MountVolumeOptions, NetworkingConfig,
+    RestartPolicy, RestartPolicyNameEnum,
 };
 use futures::FutureExt;
 use futures::future::{self, OptionFuture};
@@ -164,14 +164,14 @@ fn inherit_storage(body: &mut ContainerCreateBody, declared: &[String], previous
     let volumes = previous.iter().filter(|held| held.typ.as_deref() == Some("volume")).filter_map(|held| Some((held.name.as_deref()?, held.destination.as_deref()?, held.rw)));
     let volumes = volumes.collect::<Vec<_>>();
     let host = body.host_config.get_or_insert_default();
-    let bound = host.binds.iter().flatten().filter_map(|bind| bind.split(':').nth(1)).chain(host.tmpfs.iter().flat_map(HashMap::keys).map(String::as_str)).map(str::to_owned).collect::<Vec<_>>();
+    let bound = host.binds.iter().flatten().filter_map(|bind| bind.split(':').nth(1)).chain(host.tmpfs.iter().flat_map(HashMap::keys).map(String::as_str)).map(PathBuf::from).collect::<Vec<_>>();
     let mounts = host.mounts.get_or_insert_default();
     let is_held = |mount: &Mount| mount.typ == Some(MountType::VOLUME) && volumes.iter().any(|(source, ..)| mount.source.as_deref() == Some(source));
     for mount in mounts.iter_mut().filter(|mount| is_held(mount)) {
         mount.volume_options.get_or_insert_default().no_copy = Some(true);
     }
-    let stated = mounts.iter().filter_map(|mount| mount.target.clone()).chain(bound).collect::<BTreeSet<_>>();
-    let inherited = volumes.iter().filter(|(_, target, _)| !stated.contains(*target) && declared.iter().any(|declared| declared == target));
+    let stated = mounts.iter().filter_map(|mount| mount.target.as_ref().map(PathBuf::from)).chain(bound).collect::<BTreeSet<_>>();
+    let inherited = volumes.iter().filter(|(_, target, _)| !stated.contains(Path::new(target)) && declared.iter().any(|declared| Path::new(declared) == Path::new(target)));
     mounts.extend(inherited.map(|&(source, target, writable)| Mount {
         typ: Some(MountType::VOLUME),
         source: Some(source.to_owned()),
@@ -256,14 +256,20 @@ impl Docker {
         let replacing = candidates.iter().enumerate().rev().filter_map(|(position, candidate)| Some((position, candidate, candidate.predecessor.as_ref()?)));
         for (position, Candidate { spec, withheld, .. }, held) in replacing {
             let (id, name) = (id_of(held)?, name_of(held).unwrap_or_default());
-            let aside = |stage, position| staged_address(project, transaction, stage, position, name);
+            let aside = staged_address(project, transaction, if is_active(held) { Stage::Running } else { Stage::Stopped }, position, name);
             if withheld.is_none() && ends_when_stopped(held) {
-                let position = candidates.len() + position;
-                let copy = self.copy(spec, held, &aside(Stage::Incoming, position)).await?;
+                match self.copy(spec, held, &staged_address(project, transaction, Stage::Incoming, candidates.len() + position, name)).await {
+                    Err(refused) if refused.status().is_some() => {
+                        tracing::warn!(name, error = %Report::new(&refused), "no copy of a container that removes itself, so nothing of it is left if its successor fails");
+                    }
+                    copied => self.rename(&copied?, &aside).await?,
+                }
                 self.stop_and_remove(id).await?;
-                self.rename(&copy, &aside(Stage::Running, position)).await?;
             } else {
-                self.rename(id, &aside(if is_active(held) { Stage::Running } else { Stage::Stopped }, position)).await?;
+                match self.rename(id, &aside).await {
+                    Err(ended) if ended.status() == Some(404) && ends_when_stopped(held) => (),
+                    renamed => renamed?,
+                }
                 if withheld.is_none() {
                     self.stop(id).await?;
                 }
@@ -273,19 +279,30 @@ impl Docker {
     }
 
     async fn copy(&self, spec: &ContainerSpec, held: &ContainerInspectResponse, name: &str) -> Result<String, DockerError> {
-        let (id, config) = (id_of(held)?, held.config.clone().unwrap_or_default());
-        let borrows_network = held.host_config.as_ref().and_then(|host| host.network_mode.as_deref()).is_some_and(|mode| mode.starts_with("container:"));
+        let (id, config, host) = (id_of(held)?, held.config.clone().unwrap_or_default(), held.host_config.clone().unwrap_or_default());
+        let borrows_network = host.network_mode.as_deref().is_some_and(|mode| mode.starts_with("container:"));
+        let has_own_name = !borrows_network && host.uts_mode.as_deref() != Some("host") && config.hostname.as_ref().is_some_and(|hostname| !id.starts_with(hostname));
+        let is_named = |mount: &Mount| mount.typ != Some(MountType::VOLUME) || mount.source.as_ref().is_some_and(|source| !source.is_empty());
         let mut body = ContainerCreateBody {
-            hostname: config.hostname.clone().filter(|hostname| !borrows_network && !id.starts_with(hostname)),
+            hostname: config.hostname.clone().filter(|_| has_own_name),
+            exposed_ports: config.exposed_ports.clone().filter(|_| !borrows_network),
+            entrypoint: Some(config.entrypoint.clone().unwrap_or_default()),
             image: held.image.clone(),
-            host_config: held.host_config.clone(),
+            host_config: Some(HostConfig {
+                binds: host.binds.map(|binds| binds.into_iter().filter(|bind| bind.contains(':')).collect()),
+                mounts: host.mounts.map(|mounts| mounts.into_iter().filter(is_named).collect()),
+                ..host
+            }),
             networking_config: Some(NetworkingConfig { endpoints_config: Some(joined(held).collect()) }),
             ..decode(name, &serde_json::to_vec(&config)?)?
         };
-        drop(inherit_storage(&mut body, config.volumes.as_deref().unwrap_or_default(), held.mounts.as_deref().unwrap_or_default()));
+        let previous = held.mounts.as_deref().unwrap_or_default();
+        drop(inherit_storage(&mut body, &previous.iter().filter_map(|mount| mount.destination.clone()).collect::<Vec<_>>(), previous));
         let copy = self.create_named(spec, name, body).await?;
-        self.copy_uploads(id, &copy, &spec.uploads).await?;
-        Ok(copy)
+        match self.copy_uploads(id, &copy, &spec.uploads).await {
+            Ok(()) => Ok(copy),
+            Err(failure) => DockerError::cleaned(Err(failure), self.stop_and_remove(&copy).await),
+        }
     }
 
     pub async fn start(&self, spec: &ContainerSpec, id: &str) -> Result<(), DockerError> {
@@ -430,7 +447,14 @@ impl Docker {
         let named = transaction.candidates().filter(|record| record.stage.is_none());
         let incoming = |record: &Record| staged_address(project, &transaction.id, Stage::Incoming, record.position, &record.name);
         self.rename_each(named.map(|record| (record.id.as_str(), incoming(record)))).await?;
-        let reading = transaction.predecessors().map(async |record| Ok::<_, DockerError>((record, self.container(&record.id).await?.ok_or_else(|| DockerError::missing(&record.name))?)));
+        let reading = transaction.predecessors().map(async |record| {
+            let (held, named) = future::join(self.container(&record.id), self.container(&record.name)).await;
+            let held = held?.ok_or_else(|| DockerError::missing(&record.name))?;
+            if let Some(original) = named?.filter(|other| other.id != held.id && labels(other) == labels(&held)) {
+                self.stop_and_remove(id_of(&original)?).await?;
+            }
+            Ok::<_, DockerError>((record, held))
+        });
         let previous = future::join_all(reading).await.into_iter().collect::<Result<Vec<_>, _>>()?;
         for (record, held) in &previous {
             if let Some(aliases) = transaction.aliases(&record.id) {
@@ -447,11 +471,15 @@ impl Docker {
                 Err(lost) if lost.status().is_none() => return Err(lost.into()),
                 launched => launched,
             };
-            self.rename(&record.id, &record.name).await?;
+            let renamed = self.rename(&record.id, &record.name).await;
             match launched {
-                Ok(None) => (),
-                Ok(Some(_)) => failures.extend(self.wait_ready_as_recorded(project, held).await.err()),
-                Err(refused) => failures.push(refused),
+                Ok(started) => {
+                    renamed?;
+                    if started.is_some() {
+                        failures.extend(self.wait_ready_as_recorded(project, held).await.err());
+                    }
+                }
+                Err(refused) => failures.extend(iter::once(refused).chain(renamed.err().filter(|gone| gone.status() != Some(404)))),
             }
         }
         if overlaps && failures.is_empty() {

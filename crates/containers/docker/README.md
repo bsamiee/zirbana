@@ -72,7 +72,7 @@ From the moment the new one is ready until the old one gives them up, aliases re
 
 - Files outside volumes go with the old container. Volumes your request names always stay
 - Volumes an image declares move to the new version if it declares the same path. Otherwise they stay, and a warning names them
-- Old containers with `AutoRemove` are deleted when they stop. If a new one fails that had to wait for that, a copy of the old one starts, with its volumes and those of its uploads that the new one has too
+- Old containers with `AutoRemove` are deleted when they stop, and the volumes of their image too. One that stops before the new version is ready is copied first, with its volumes, and with those of its uploads that the new version has. The copy starts if the new version fails
 - First versions that fail their probe are stopped and stay for their logs, or are removed if they have `uploads`
 
 What an interruption leaves:
@@ -80,7 +80,6 @@ What an interruption leaves:
 - Process killed before the name moved -> Next plan goes back. Nothing serves until then if the old one had to stop
 - Process killed after the name moved -> Next plan completes if the new one is still ready, or goes back
 - Process killed with an old one removed -> Next plan removes the others
-- Process killed while an old one with `AutoRemove` has to stop -> Neither may be left, and the next plan starts the new one
 
 A dropped replacement goes on in the runtime, so await `Docker::finished` before your process ends. Within the process, observing, applying and settling the project wait for it, through any `Docker`. A task you abort counts as dropped once you have joined it. `recover_replacements` does what the next plan would do.
 

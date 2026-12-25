@@ -25,13 +25,15 @@ use zirbana_docker::projects::replacement::{Handover, Retention};
 use zirbana_docker::{ConflictOwner, ContainerSpec, Docker, DockerError, Project};
 use zirbana_faults::{Fault, Line};
 
-use crate::{BOUND, ENDING, ORDERS, Outcome, PORT, STORED, at_each_write, changes, check, cut, echoed, echoing, engine, orders, port, project, refusal, shown, stated, until_killed};
+use crate::{BOUND, ENDING, ORDERS, Outcome, PORT, STORED, at_each_write, changes, check, cut, echoed, echoing, engine, orders, port, project, refusal, shell, shown, stated, until_killed};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const BESIDE: &[&str] = &["web"];
 const IN_TURN: &[&str] = &["web", "store"];
+const ALONE: &[&str] = &["store"];
 const REVISION: &str = "/settings/revision";
+const SCRATCH: &str = "/scratch/orders";
 
 type Held = Vec<(Option<&'static str>, String, bool)>;
 
@@ -51,11 +53,13 @@ impl Trial {
     fn specs(&self, revision: &str) -> Outcome<Vec<ContainerSpec>> {
         let (network, volume) = (self.project.network().name, self.project.container_name("data"));
         let spec = |name: &str| {
+            let stored = (name == "store").then(|| json!({ "Type": "volume", "Source": volume, "Target": "/data" }));
+            let mounts = stored.into_iter().chain(self.removes_itself.then(|| json!({ "Type": "volume", "Target": "/scratch/" }))).collect::<Vec<_>>();
             let body = json!({
                 "Env": [format!("REVISION={revision}")],
                 "NetworkingConfig": { "EndpointsConfig": { (network.as_str()): { "Aliases": [name] } } },
                 "HostConfig": {
-                    "Mounts": (name == "store").then(|| json!([{ "Type": "volume", "Source": volume, "Target": "/data" }])),
+                    "Mounts": mounts,
                     "PortBindings": { "80/tcp": [{ "HostIp": "127.0.0.1" }] },
                     "AutoRemove": self.removes_itself,
                     "RestartPolicy": { "Name": if self.removes_itself { "no" } else { "unless-stopped" } }
@@ -159,6 +163,50 @@ async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] name
     at_each_write(fault, trial).await
 }
 
+#[rstest]
+#[tokio::test]
+async fn a_container_that_removes_itself_never_goes_without_a_successor(
+    #[values(BESIDE, ALONE)] names: &'static [&'static str],
+    #[values(Fault::KilledAfter, Fault::Unanswered)] fault: Fault,
+) -> Outcome<()> {
+    let trial = async |line: &Arc<Line>| {
+        let trial = Trial { removes_itself: true, ..Trial::new(names)? };
+        let left = trial.interrupted(line).await?;
+        trial.recover().await?;
+        let recovered = trial.held().await?;
+        assert!(["first", "second"].map(|version| trial.serving(version, &[])).contains(&recovered), "recovery after {line} turned {left:?} into {recovered:?}");
+        trial.settles(line).await
+    };
+    at_each_write(fault, trial).await
+}
+
+#[tokio::test]
+async fn a_successor_stays_though_its_predecessor_ends_while_it_starts() -> Outcome<()> {
+    let trial = Trial { removes_itself: true, ..Trial::new(BESIDE)? };
+    trial.converge(&trial.engine, "first").await?;
+    let web = trial.project.container_name("web");
+    let mut specs = trial.specs("second")?;
+    for spec in &mut specs {
+        spec.probe.check = Some(check("test -e /tmp/ready"));
+    }
+    let mut starts = pin!(changes(&trial.engine, &trial.project, &["start"]));
+    let ending = async {
+        let successor = loop {
+            let (_, started) = starts.try_next().await?.ok_or("Docker ended its events")?;
+            if trial.engine.container(&started).await?.is_some_and(|held| revision(&held) == "second") {
+                break started;
+            }
+        };
+        trial.engine.stop(&web).await?;
+        Outcome::Ok(trial.engine.output(&successor, shell("touch /tmp/ready")).await?)
+    };
+    let (replaced, ended) = tokio::join!(trial.apply(&trial.engine, &specs, BTreeSet::new()), ending);
+    ended?;
+    replaced.map_err(shown)?;
+    assert_eq!(trial.held().await?, trial.serving("second", &[]));
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_run_waits_for_the_replacement_an_earlier_one_was_dropped_from() -> Outcome<()> {
     let trial = async |line: &Arc<Line>| {
@@ -206,7 +254,7 @@ async fn a_kept_predecessor_stays_until_its_handover_ends_as_asked_though_it_is_
 #[case::beside(BESIDE, false)]
 #[case::in_turn(IN_TURN, false)]
 #[case::beside_one_that_removes_itself(BESIDE, true)]
-#[case::after_one_that_removes_itself(&["store"], true)]
+#[case::after_one_that_removes_itself(ALONE, true)]
 #[tokio::test]
 async fn candidates_that_never_become_ready_leave_their_predecessors_serving(#[case] names: &'static [&'static str], #[case] removes_itself: bool) -> Outcome<()> {
     let trial = Trial { removes_itself, ..Trial::new(names)? };
@@ -215,11 +263,16 @@ async fn candidates_that_never_become_ready_leave_their_predecessors_serving(#[c
     let last = specs.last_mut().ok_or("a trial has a container")?;
     last.probe = Probe { check: Some(check("false")), within: Duration::from_secs(2) };
     let unready = last.name.clone();
+    if removes_itself {
+        trial.engine.upload(&unready, &[Upload { path: SCRATCH.to_owned(), ..orders() }]).await?;
+    }
     let refused = refusal(trial.apply(&trial.engine, &specs, BTreeSet::new()).await)?;
     assert_matches!(refused, DockerError::NotReady { name, .. } if name == unready);
     assert_eq!(trial.held().await?, trial.serving("first", &[]));
     if removes_itself {
-        assert_eq!(trial.engine.read_file(&unready, REVISION, Limits { .. }).await?.as_deref(), Some(b"first".as_slice()), "the uploads of the earlier version");
+        for (path, content) in [(REVISION, b"first".as_slice()), (SCRATCH, ORDERS)] {
+            assert_eq!(trial.engine.read_file(&unready, path, Limits { .. }).await?.as_deref(), Some(content), "{path} of the earlier version");
+        }
     }
     let (refusing, _wire) = cut(trial.home.path(), &Arc::new(Line::new(Fault::Unsent, 0)))?;
     trial.converge(&refusing, "first").await.map_err(|failure| format!("a run that has nothing to do writes: {failure}"))?;
