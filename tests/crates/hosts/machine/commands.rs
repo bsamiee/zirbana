@@ -1,5 +1,7 @@
 use core::error::Error;
 use core::time::Duration;
+use std::fs::File;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -7,6 +9,7 @@ use rstest::rstest;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::pipe;
+use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 use zirbana_machine::Machine;
 use zirbana_machine::commands::{Privilege, shell};
@@ -38,7 +41,9 @@ async fn a_dropped_command_ends_with_every_process_it_started(#[case] script: &s
         started = held.read_u8() => assert_eq!(started?, b'\n'),
     }
     drop(own);
-    assert_eq!(timeout(DEADLINE, held.read_to_end(&mut Vec::new())).await??, 0, "a process still holds what it opened");
+    let held = File::from(held.into_blocking_fd()?);
+    let ended = spawn_blocking(move || io::read_to_string(held));
+    assert_eq!(timeout(DEADLINE, ended).await???, "", "a process still holds what it opened");
     Ok(())
 }
 

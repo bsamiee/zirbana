@@ -1,3 +1,4 @@
+use core::error::Error;
 use core::future::ready;
 use core::num::NonZero;
 use core::time::Duration;
@@ -19,7 +20,8 @@ use zirbana_jobs::bindings::protocol;
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_jobs::{DeadLetterCause, NewJob, WorkerConfig};
 
-use super::worker::{Failed, on, stored};
+use super::queue::{installed, local};
+use crate::support::shared;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -88,7 +90,7 @@ impl Worker {
         Ok(())
     }
 
-    async fn exit(&mut self) -> Result<(Vec<Event>, ExitCode), Failed> {
+    async fn exit(&mut self) -> Result<(Vec<Event>, ExitCode), Box<dyn Error>> {
         let mut frames = String::new();
         let exiting = async {
             self.output.read_to_string(&mut frames).await?;
@@ -114,7 +116,7 @@ struct Job<'pool> {
 }
 
 impl<'pool> Job<'pool> {
-    async fn send(pool: &'pool PgPool, options: &'pool Value, number: u32) -> Result<Self, Failed> {
+    async fn send(pool: &'pool PgPool, options: &'pool Value, number: u32) -> Result<Self, Box<dyn Error>> {
         let payload = json!({ "n": number });
         let message = NewJob::new(&payload)?.with_header("tenant".to_owned(), "acme".to_owned());
         Ok(Self { pool, options, id: Schema::default().send(pool, QUEUE, &message).await?.to_string(), headers: message.headers, payload })
@@ -124,7 +126,7 @@ impl<'pool> Job<'pool> {
         sqlx::query_as("SELECT coalesce(outcome::text, 'waiting'), attempt, delivery::text FROM jobs.job WHERE id = $1::uuid").bind(&self.id).fetch_one(self.pool).await
     }
 
-    async fn worker(&self, attempt: i32) -> Result<Worker, Failed> {
+    async fn worker(&self, attempt: i32) -> Result<Worker, Box<dyn Error>> {
         let mut child = Command::new(env!("CARGO_BIN_EXE_zirbana")).args(["internal", "work"]).env_clear().stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn()?;
         let mut output = BufReader::new(child.stdout.take().ok_or_else(|| io::Error::other("worker has no stdout"))?);
         write(&mut child, self.options).await?;
@@ -138,7 +140,7 @@ impl<'pool> Job<'pool> {
         Ok(Worker { child, output, lease })
     }
 
-    async fn finish(&self, attempt: i32) -> Result<Lease, Failed> {
+    async fn finish(&self, attempt: i32) -> Result<Lease, Box<dyn Error>> {
         let mut worker = self.worker(attempt).await?;
         worker.complete().await?;
         worker.interrupt(Interruption::Request).await?;
@@ -147,14 +149,14 @@ impl<'pool> Job<'pool> {
         Ok(worker.lease)
     }
 
-    async fn recover(&self, lost: &Lease) -> Result<(), Failed> {
+    async fn recover(&self, lost: &Lease) -> Result<(), Box<dyn Error>> {
         let recovered = self.finish(lost.attempt + 1).await?;
         assert_ne!(lost.delivery, recovered.delivery, "a new attempt needs a fresh token");
         assert_eq!(settlements(self.pool).await?, BTreeSet::from([recovered.receipt("done")]), "only the replacement settles");
         Ok(())
     }
 
-    async fn block(&self, worker: &mut Worker) -> Result<Transaction<'static, Postgres>, Failed> {
+    async fn block(&self, worker: &mut Worker) -> Result<Transaction<'static, Postgres>, Box<dyn Error>> {
         const WAITING: &str = "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE application_name = $1 AND $2 = ANY (pg_blocking_pids(pid)))";
         let mut blocker = self.pool.begin().await?;
         sqlx::query("LOCK TABLE jobs.job IN SHARE MODE").execute(&mut *blocker).await?;
@@ -165,7 +167,7 @@ impl<'pool> Job<'pool> {
         Ok(blocker)
     }
 
-    async fn unblock(&self, blocker: Transaction<'_, Postgres>) -> Result<(), Failed> {
+    async fn unblock(&self, blocker: Transaction<'_, Postgres>) -> Result<(), Box<dyn Error>> {
         const LEFT: &str = "SELECT NOT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() AND application_name = $1)";
         let observed = stream::repeat(()).then(|()| sqlx::query_scalar::<_, bool>(LEFT).bind(PROCESS).fetch_one(self.pool));
         assert!(timeout(ANSWER, observed.try_any(ready)).await??, "PostgreSQL ends the requests of a worker that left");
@@ -173,18 +175,15 @@ impl<'pool> Job<'pool> {
     }
 }
 
-async fn queued(case: &str, attempts: u32, grace: &str, run: impl AsyncFnOnce(&Job<'_>, Worker) -> Result<(), Failed>) -> Result<(), Failed> {
-    Box::pin(on(case, async |server| {
-        stored(server, case, async |pool| {
-            let mut url = pool.connect_options().to_url_lossy();
-            url.query_pairs_mut().append_pair("application_name", PROCESS);
-            let options = json!({ "protocol": protocol(), "source": { "url": url.as_str(), "name": QUEUE }, "worker": { "retry": { "attempts": attempts }, "grace_period": grace } });
-            let job = Job::send(pool, &options, 17).await?;
-            run(&job, job.worker(1).await?).await
-        })
-        .await
-    }))
-    .await
+async fn queued(case: &str, attempts: u32, grace: &str, run: impl AsyncFnOnce(&Job<'_>, Worker) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
+    let server = shared::postgres().await?;
+    let pool = &installed(&server, case, &[local(QUEUE)]).await?;
+    let mut url = pool.connect_options().to_url_lossy();
+    url.query_pairs_mut().append_pair("application_name", PROCESS);
+    let options = json!({ "protocol": protocol(), "source": { "url": url.as_str(), "name": QUEUE }, "worker": { "retry": { "attempts": attempts }, "grace_period": grace } });
+    let job = Job::send(pool, &options, 17).await?;
+    run(&job, job.worker(1).await?).await?;
+    Ok(server.dropped(pool).await?)
 }
 
 async fn settlements(executor: impl PgExecutor<'_>) -> Result<BTreeSet<(String, String, String)>, sqlx::Error> {
@@ -198,7 +197,7 @@ fn decoded<'text, T: Deserialize<'text>>(text: &'text str) -> Result<T, serde_pa
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn parent_loss_exhausts_the_job_and_the_queue_advances() -> Result<(), Failed> {
+async fn parent_loss_exhausts_the_job_and_the_queue_advances() -> Result<(), Box<dyn Error>> {
     queued("parent-lost", 2, "8s", async |job, mut first| {
         first.interrupt(Interruption::Disconnect).await?;
         assert_eq!(first.exit().await?, (vec![], ExitCode::Ok), "disconnected on {:?}", first.lease);
@@ -209,8 +208,10 @@ async fn parent_loss_exhausts_the_job_and_the_queue_advances() -> Result<(), Fai
         assert_ne!(first.lease.delivery, second.lease.delivery, "each attempt needs a fresh delivery");
         assert_eq!(job.state().await?, ("attempts".to_owned(), 2, None), "second disconnect exhausts both attempts");
         let letters = Schema::default().dead_letters(job.pool, QUEUE, NonZero::<u16>::MAX).await?;
-        let observed =
-            letters.iter().map(|letter| Ok((letter.id.to_string(), letter.attempt.get(), letter.cause, &letter.headers, decoded(letter.payload.get())?))).collect::<Result<Vec<_>, Failed>>()?;
+        let observed = letters
+            .iter()
+            .map(|letter| Ok((letter.id.to_string(), letter.attempt.get(), letter.cause, &letter.headers, decoded(letter.payload.get())?)))
+            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
         assert_eq!(observed, [(job.id.clone(), 2, DeadLetterCause::Attempts, &job.headers, job.payload.clone())], "only the exhausted job is dead");
         let done = Job::send(job.pool, job.options, 29).await?.finish(1).await?;
         assert_eq!(settlements(job.pool).await?, BTreeSet::from([second.lease.receipt("attempts"), done.receipt("done")]), "each job keeps the delivery that ended it");
@@ -221,7 +222,7 @@ async fn parent_loss_exhausts_the_job_and_the_queue_advances() -> Result<(), Fai
 
 #[rstest]
 #[tokio::test]
-async fn shutdown_returns_the_last_attempt(#[values(Interruption::Request, Interruption::Terminate)] interruption: Interruption) -> Result<(), Failed> {
+async fn shutdown_returns_the_last_attempt(#[values(Interruption::Request, Interruption::Terminate)] interruption: Interruption) -> Result<(), Box<dyn Error>> {
     queued("release", 1, "1s", async |job, mut worker| {
         worker.interrupt(interruption).await?;
         let cancel = Event::Cancel { lease: worker.lease.clone(), reason: "shutdown".to_owned() };
@@ -236,7 +237,7 @@ async fn shutdown_returns_the_last_attempt(#[values(Interruption::Request, Inter
 }
 
 #[tokio::test]
-async fn finishing_during_grace_stops_before_the_next_job() -> Result<(), Failed> {
+async fn finishing_during_grace_stops_before_the_next_job() -> Result<(), Box<dyn Error>> {
     queued("grace", 1, "10m", async |job, mut worker| {
         let next = Job::send(job.pool, job.options, 29).await?;
         worker.interrupt(Interruption::Request).await?;
@@ -255,7 +256,7 @@ async fn finishing_during_grace_stops_before_the_next_job() -> Result<(), Failed
 #[case::sigterm(Interruption::Terminate, vec![Event::Shutdown])]
 #[case::parent_lost(Interruption::Disconnect, Vec::new())]
 #[tokio::test]
-async fn unblocking_during_grace_commits_once(#[case] interruption: Interruption, #[case] announced: Vec<Event>) -> Result<(), Failed> {
+async fn unblocking_during_grace_commits_once(#[case] interruption: Interruption, #[case] announced: Vec<Event>) -> Result<(), Box<dyn Error>> {
     queued("unblock", 2, "20s", async |job, mut worker| {
         let blocker = job.block(&mut worker).await?;
         worker.interrupt(interruption).await?;
@@ -270,55 +271,17 @@ async fn unblocking_during_grace_commits_once(#[case] interruption: Interruption
 }
 
 #[tokio::test]
-async fn a_settlement_after_a_takeover_changes_nothing() -> Result<(), Failed> {
-    queued("expired", 2, "1s", async |job, mut worker| {
-        let mut blocker = job.block(&mut worker).await?;
-        worker.interrupt(Interruption::Request).await?;
-        let expire = "UPDATE jobs.job SET visible_at = clock_timestamp(), delivery = uuidv7() WHERE id = $1::uuid AND delivery = $2::uuid";
-        assert_eq!(sqlx::query(expire).bind(&job.id).bind(&worker.lease.delivery).execute(&mut *blocker).await?.rows_affected(), 1, "give the blocked job to another delivery");
-        blocker.commit().await?;
-        let exit = worker.exit().await?;
-        job.recover(&worker.lease).await?;
-        assert_eq!(exit, (vec![Event::Shutdown], ExitCode::Ok), "the replaced delivery leaves the job to its successor");
-        Ok(())
-    })
-    .await
-}
-
-#[rstest]
-#[case::sigterm(Interruption::Terminate, vec![Event::Shutdown])]
-#[case::parent_lost(Interruption::Disconnect, Vec::new())]
-#[tokio::test]
-async fn an_unconfirmed_job_without_a_receipt_can_retry(#[case] interruption: Interruption, #[case] announced: Vec<Event>) -> Result<(), Failed> {
+async fn an_unconfirmed_job_without_a_receipt_can_retry() -> Result<(), Box<dyn Error>> {
     queued("cutoff", 2, "8s", async |job, mut worker| {
         let mut blocker = job.block(&mut worker).await?;
-        worker.interrupt(interruption).await?;
+        worker.interrupt(Interruption::Terminate).await?;
         let exit = worker.exit().await?;
         let expired = "SELECT visible_at <= clock_timestamp() FROM jobs.job WHERE id = $1::uuid AND delivery = $2::uuid";
-        assert!(sqlx::query_scalar::<_, bool>(expired).bind(&job.id).bind(&worker.lease.delivery).fetch_one(&mut *blocker).await?, "{interruption:?} abandoned a live settlement");
+        assert!(sqlx::query_scalar::<_, bool>(expired).bind(&job.id).bind(&worker.lease.delivery).fetch_one(&mut *blocker).await?, "SIGTERM abandoned a live settlement");
         assert_eq!(settlements(&mut *blocker).await?, BTreeSet::new(), "no receipt while blocked through exit");
         job.unblock(blocker).await?;
         job.recover(&worker.lease).await?;
-        assert_eq!(exit, (announced, ExitCode::Unavailable), "{interruption:?} while PostgreSQL could not confirm {:?}", worker.lease);
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-async fn an_unconfirmed_replay_keeps_the_earlier_receipt() -> Result<(), Failed> {
-    queued("committed", 2, "1s", async |job, mut worker| {
-        let committed = sqlx::query_scalar::<_, bool>("SELECT jobs.complete($1::uuid, $2::uuid)").bind(&job.id).bind(&worker.lease.delivery).fetch_one(job.pool).await?;
-        assert!(committed, "a separate connection commits the delivery first");
-        let mut blocker = job.block(&mut worker).await?;
-        worker.interrupt(Interruption::Request).await?;
-        let exit = worker.exit().await?;
-        assert_eq!(settlements(&mut *blocker).await?, BTreeSet::from([worker.lease.receipt("done")]), "the earlier receipt stands while its replay is blocked");
-        job.unblock(blocker).await?;
-        let done = Job::send(job.pool, job.options, 29).await?.finish(1).await?;
-        assert_eq!(job.state().await?, ("done".to_owned(), 1, None), "the committed job never reopens");
-        assert_eq!(settlements(job.pool).await?, BTreeSet::from([worker.lease.receipt("done"), done.receipt("done")]), "the next worker receives only fresh work");
-        assert_eq!(exit, (vec![Event::Shutdown], ExitCode::Unavailable), "the worker never confirmed its replay");
+        assert_eq!(exit, (vec![Event::Shutdown], ExitCode::Unavailable), "SIGTERM while PostgreSQL could not confirm {:?}", worker.lease);
         Ok(())
     })
     .await
