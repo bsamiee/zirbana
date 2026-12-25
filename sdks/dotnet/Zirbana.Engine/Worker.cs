@@ -54,6 +54,7 @@ public sealed record WorkerOptions
     public Action<Job, Exception> Failed { get; init; } = static (job, error) => Console.Error.WriteLine($"Job {job} failed: {error}");
 
     internal JsonNode Open(IJobReceiver queue) => Stated(
+        ("protocol", Protocol.Spoken),
         ("source", Stated(("url", (string)queue.Url), ("pool_url", (string)queue.PoolUrl), ("name", queue.Name))),
         ("slots", Slots),
         ("worker", Stated(
