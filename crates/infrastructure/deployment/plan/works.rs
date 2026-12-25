@@ -120,18 +120,26 @@ fn installed(instance: &Instance<InstancePlacement>, state: &Snapshot) -> Result
 }
 
 pub(crate) fn unusable(placement: &Placement, state: &Snapshot, topology: &Topology<'_>) -> Vec<DeploymentError> {
-    let instances = &placement.resources.instances;
-    let copies = placement.processes.iter().filter(|run| !run.trigger.is_task()).map(|run| {
-        let placed = run.on.iter().flat_map(|(on, copies)| (1..=copies.get()).map(move |copy| (on.name(), NonZero::new(copy))));
-        (Address::from(&run.process), Address::from(&run.process.app).child(Segment::Release), placed.collect::<BTreeSet<_>>())
+    let (instances, held) = (&placement.resources.instances, placed(placement));
+    let moved = state.volumes.stranded(&held).map(|(owner, reason)| {
+        let subject = match owner.segments() {
+            [app @ Segment::App(_), Segment::Process(_)] => Address::from(app.clone()).child(Segment::Release),
+            _ => owner.clone(),
+        };
+        (subject, DeploymentError::Reported(reason))
     });
-    let servers = instances.iter().filter_map(|instance| Some((instance.address(), instance.address(), BTreeSet::from([(instance.placed.machine()?.name(), None)]))));
-    let containers = placement.resources.containers.iter().map(|container| (Address::from(&container.id), Address::from(&container.id), BTreeSet::from([(container.on.name(), None)])));
-    let moved = copies.chain(servers).chain(containers).filter_map(|(owner, subject, placed)| Some((subject, DeploymentError::Reported(state.volumes.stranded(&owner, &placed)?))));
     let (_, misplaced) = state.services.clone().place(owned(placement));
     let invalid = instances.iter().filter_map(|instance| Some((instance.address(), installed(instance, state).err()?)));
     let refused = moved.chain(misplaced.into_iter().map(|(owner, error)| (owner, error.into()))).chain(invalid).chain(topology.unattachable());
     refused.map(|(owner, error): (Address, DeploymentError)| error.at(owner)).collect()
+}
+
+pub(crate) fn placed(placement: &Placement) -> BTreeSet<(Address, Name, Option<NonZero<usize>>)> {
+    let serving = placement.processes.iter().filter(|run| !run.trigger.is_task());
+    let copies = serving.flat_map(|run| run.on.iter().flat_map(move |(on, copies)| (1..=copies.get()).map(move |copy| (Address::from(&run.process), on.name().clone(), NonZero::new(copy)))));
+    let servers = placement.resources.instances.iter().filter_map(|instance| Some((instance.address(), instance.placed.machine()?.name().clone(), None)));
+    let containers = placement.resources.containers.iter().map(|container| (Address::from(&container.id), container.on.name().clone(), None));
+    copies.chain(servers).chain(containers).collect()
 }
 
 pub(crate) fn owned(placement: &Placement) -> impl Iterator<Item = (&Instance<InstancePlacement>, ServiceEngine)> {

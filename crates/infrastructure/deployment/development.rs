@@ -49,7 +49,7 @@ use crate::machines::bootstrap::{Installation, installations};
 use crate::machines::daemons::{located, manager, planned, refused, service, service_prefix};
 use crate::ownership::{WorkloadLabel, checkout, labelled, session};
 use crate::plan::local_resources;
-use crate::record::{Record, Volumes, assign_ports};
+use crate::record::{Record, assign_ports};
 use crate::report::Plan;
 use crate::requests::{Reply, defined};
 use crate::rollout::{Applied, Outcome, waiting};
@@ -405,11 +405,11 @@ impl<'run> LocalEnvironment<'run> {
             let resolved = images.get(reference).ok_or_else(|| DockerError::Missing { subject: ToString::to_string(reference) })?;
             Ok(resolved.clone()?)
         };
-        let kept = match self.lifetime {
+        let stored = match self.lifetime {
             Lifetime::Kept => containers::kept(claim, &state.volumes, (docker, &self.project, &observed), None, &resources.containers, &image).await?,
             Lifetime::Session | Lifetime::Command => BTreeMap::new(),
         };
-        let operations = services.changes(&ContainerHost { files: host, docker, daemon, declared: &resources.containers, ingress: None, private: None, kept, lifetime }, &record, unusable, observed, image).await?;
+        let operations = services.changes(&ContainerHost { files: host, docker, daemon, declared: &resources.containers, ingress: None, private: None, kept: stored, lifetime }, &record, unusable, observed, image).await?;
         let plan = if operations.unread.is_empty() { operations.plan } else { operations.plan.without_removals() };
         Ok((record, replaced, Operations { plan, ..operations }))
     }

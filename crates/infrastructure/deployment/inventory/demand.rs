@@ -226,9 +226,10 @@ impl Inventory {
         self.notes.extend(unrouted_buckets(&placement));
         let engines = reached.iter().filter_map(|(name, reached)| Some((name, &reached.engine.as_ref()?.2)));
         let lost = state.into_iter().flat_map(|state| engines.clone().flat_map(|(name, seen)| state.volumes.lost(seen, move |point| point.machine.as_ref() == Some(name))));
-        let lost = lost.filter(|(point, ..)| placement.dependencies.declares(&point.owner)).map(|(point, _, reason)| DeploymentError::from(RecordError::Retained(NEVec::new(reason))).at(point.owner.clone()));
+        let held = works::placed(&placement);
+        let lost = lost.filter(|(point, ..)| point.is_placed(&held)).map(|(point, _, reason)| DeploymentError::from(RecordError::Retained(NEVec::new(reason))).at(point.owner.clone()));
         self.failures.extend(lost);
-        self.notes.extend(state.into_iter().flat_map(|state| state.volumes.undeclared(|owner| placement.dependencies.declares(owner))));
+        self.notes.extend(state.into_iter().flat_map(|state| state.volumes.unplaced(&held)));
         self.enter(planner, &placement, state, reached);
         (!planner.is_whole()).then(|| self.narrow(|subject| works::concerns(&placement.selection, true, named, subject)));
         Some(placement)

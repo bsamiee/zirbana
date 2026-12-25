@@ -169,6 +169,10 @@ pub struct MountPoint {
 }
 
 impl MountPoint {
+    pub(crate) fn is_placed(&self, placed: &BTreeSet<(Address, Name, Option<NonZero<usize>>)>) -> bool {
+        self.machine.as_ref().is_some_and(|machine| placed.contains(&(self.owner.clone(), machine.clone(), self.copy)))
+    }
+
     pub(crate) fn refusal(&self, held: &Retained, loss: Loss) -> String {
         let (Retained { volume, .. }, owner, kept) = (held, &self.owner, self.kept(held));
         match loss {
@@ -225,17 +229,20 @@ impl Volumes {
 
     pub(crate) fn keep(&mut self, point: MountPoint, name: impl FnOnce() -> String) -> &Retained { self.0.entry(point).or_insert_with(|| Retained { volume: name(), created: None }) }
 
-    pub(crate) fn undeclared(&self, is_declared: impl Fn(&Address) -> bool) -> impl Iterator<Item = String> {
-        let left = self.0.iter().filter(move |(point, _)| !is_declared(&point.owner));
-        left.map(|(point, held)| format!("{} is not declared, and keeps {}", point.owner, point.kept(held)))
+    fn left<'held>(&'held self, placed: &'held BTreeSet<(Address, Name, Option<NonZero<usize>>)>) -> impl Iterator<Item = (&'held MountPoint, &'held Retained)> {
+        self.0.iter().filter(|(point, _)| point.machine.is_some() && !point.is_placed(placed))
     }
 
-    pub(crate) fn stranded(&self, owner: &Address, placed: &BTreeSet<(&Name, Option<NonZero<usize>>)>) -> Option<String> {
-        let held = self.0.iter().filter(|(point, _)| point.owner == *owner).filter_map(|(point, held)| Some(((point.machine.as_ref()?, point.copy), point, held)));
-        let held = held.collect::<Vec<_>>();
-        let (to, _) = placed.iter().find(|place| held.iter().all(|(taken, ..)| taken != *place))?;
-        let (_, point, left) = held.iter().find(|(place, ..)| !placed.contains(place))?;
-        Some(format!("{owner} keeps {}. Moving it to machine:{to} requires a volume transfer", point.kept(left)))
+    pub(crate) fn unplaced<'held>(&'held self, placed: &'held BTreeSet<(Address, Name, Option<NonZero<usize>>)>) -> impl Iterator<Item = String> {
+        self.left(placed).map(|(point, held)| format!("{} keeps {}, where the definition places it no longer", point.owner, point.kept(held)))
+    }
+
+    pub(crate) fn stranded<'held>(&'held self, placed: &'held BTreeSet<(Address, Name, Option<NonZero<usize>>)>) -> impl Iterator<Item = (&'held Address, String)> {
+        let is_empty = |(owner, machine, copy): &&(Address, Name, Option<NonZero<usize>>)| !self.0.keys().any(|kept| kept.owner == *owner && kept.machine.as_ref() == Some(machine) && kept.copy == *copy);
+        self.left(placed).unique_by(|(point, _)| &point.owner).filter_map(move |(point, held)| {
+            let (_, to, _) = placed.iter().filter(|(owner, ..)| *owner == point.owner).find(is_empty)?;
+            Some((&point.owner, format!("{} keeps {}. Moving it to machine:{to} requires a volume transfer", point.owner, point.kept(held))))
+        })
     }
 
     pub(crate) fn lost<'held>(&'held self, observed: &'held Observation, is_asked: impl Fn(&MountPoint) -> bool) -> impl Iterator<Item = (&'held MountPoint, Loss, String)> {

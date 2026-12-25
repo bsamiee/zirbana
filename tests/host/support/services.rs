@@ -17,7 +17,7 @@ use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::ownership::checkout;
 use zirbana_deployment::plan::Target;
 use zirbana_deployment::record::Instance;
-use zirbana_deployment::state::ClaimStore;
+use zirbana_deployment::state::{ClaimStore, Snapshot};
 use zirbana_deployment::{DeploymentError, rollout};
 use zirbana_docker::{Docker, Project};
 use zirbana_placement::catalog::{Generated, instance};
@@ -71,9 +71,11 @@ impl LocalServices {
         self.recorded().await?.remove(&name).ok_or_else(|| io::Error::other(format!("the store kept no record of {name}")))
     }
 
-    pub(crate) async fn recorded(&self) -> io::Result<BTreeMap<Name, Instance>> {
+    pub(crate) async fn recorded(&self) -> io::Result<BTreeMap<Name, Instance>> { Ok(self.state().await?.services.instances) }
+
+    pub(crate) async fn state(&self) -> io::Result<Snapshot> {
         let store = ClaimStore::new(Files::new(EngineHome::User(&self.host.home).path(Location::Checkout { project: &self.project.name })), &self.backend, None);
-        Ok(store.read(&literal!(Name, LOCAL)).await.map_err(io::Error::other)?.services.instances)
+        store.read(&literal!(Name, LOCAL)).await.map_err(io::Error::other)
     }
 
     pub(crate) fn container(&self, category: ServiceKind) -> String { self.project.container_name(instance(category)) }

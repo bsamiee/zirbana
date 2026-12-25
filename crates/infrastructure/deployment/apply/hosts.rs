@@ -43,6 +43,7 @@ use crate::machines::daemons::{located, manager, service, service_prefix, superv
 use crate::machines::{Target, allow_registries, registries, servers};
 use crate::network::connectivity::{Connectivity, Paths};
 use crate::ownership::units;
+use crate::plan::works;
 use crate::record::{MountPoint, assign_ports, stamp};
 use crate::release::{Running, kept};
 use crate::services::Services;
@@ -278,9 +279,10 @@ impl<'run> Deploying<'run> {
         let closed = join_all(reserved.into_iter().map(Forward::close)).await;
         DeploymentError::all(closed.into_iter().filter_map(Result::err).map(DeploymentError::from))?;
         let (declared, private) = (host.target.containers.as_slice(), connectivity.publications.get(id));
-        let is_left = |point: &MountPoint| point.machine.as_ref() == Some(id.name()) && self.claim.writes(&point.owner) && !self.placement.dependencies.declares(&point.owner);
+        let held = works::placed(&self.placement);
+        let is_left = |point: &MountPoint| point.machine.as_ref() == Some(id.name()) && self.claim.writes(&point.owner) && !point.is_placed(&held);
         let keeping = self.claim.update(|next| {
-            next.forget_gone(&observed, |point| is_left(point) && state.services.instances.iter().all(|(name, held)| held.address(name) != point.owner));
+            next.forget_gone(&observed, |point| is_left(point) && state.services.instances.iter().all(|(name, server)| server.address(name) != point.owner));
             next.services.instances.extend(services.names().filter(|part| is_drawn(part)).filter_map(|part| Some((part.clone(), record.instances.get(part)?.clone()))));
             Ok::<_, DeploymentError>(())
         });

@@ -214,10 +214,13 @@ async fn a_local_server_whose_volume_was_deleted_starts_empty_on_its_port() -> R
     let held = case.stored(ServiceKind::Resource(ResourceKind::Kv)).await?;
     let (port, admin, unit) = (recorded_port(&held, REDIS)?, secret(&held, Generated::Password)?, case.container(ServiceKind::Resource(ResourceKind::Kv)));
     assert_eq!(call::<String>(&login(port, "default", admin).await?, &["SET", "kept", "value"]).await?, "OK");
+    let made = async || Ok::<_, Box<dyn Error>>(case.state().await?.volumes.0.into_values().find(|kept| kept.volume == unit).and_then(|kept| kept.created));
+    let first = made().await?;
     case.docker.remove(&unit).await?;
     case.docker.remove_volume(&unit).await?;
     apply().await?;
     let again = case.stored(ServiceKind::Resource(ResourceKind::Kv)).await?;
+    assert_matches!((first, made().await?), (Some(lost), Some(next)) if lost != next, "the record names the volume made after the lost one");
     assert_eq!(recorded_port(&again, REDIS)?, port);
     assert_eq!(call::<Option<String>>(&login(port, "default", secret(&again, Generated::Password)?).await?, &["GET", "kept"]).await?, None);
     Ok(())
