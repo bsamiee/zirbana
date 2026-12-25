@@ -1,90 +1,114 @@
-# --- [RESOURCES] -----------------------------------------------------------------------
+"""Resources of app `fixture`, written by `zirbana generate`. Change the app's definition in place of this file."""
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, fields
 from json import dumps
-import os
+from os import environ
 from re import fullmatch
-from typing import Any, cast, ClassVar, Final, Literal, LiteralString, override
-
-type Port = int
-type Secret = str
-
-_FORMS: Final[Mapping[Any, tuple[str, Callable[[str], object]]]] = {
-    str: ("text", str),
-    Secret: ("text", str),
-    bool: ("true or false", {"true": True, "false": False}.get),
-    int: ("a whole number", lambda text: int(text) if fullmatch("0|-?[1-9][0-9]{0,18}", text) and -(2**63) <= int(text) < 2**63 else None),
-    Port: ("a port from 1 to 65535", lambda text: int(text) if fullmatch("[1-9][0-9]{0,4}", text) and int(text) < 65536 else None),
-}
+from typing import Any, Final, cast, override
 
 
-class _Record:
+class Secret(str):
+    """Text a driver reads as it is, and a printed value shows as `<hidden>`."""
+
     __slots__ = ()
 
     @override
     def __repr__(self) -> str:
-        shown = (f"{item.name}={getattr(self, item.name)!r}" for item in fields(cast(Any, self)) if item.type is not Secret)
-        return f"{type(self).__name__}({', '.join(shown)})"
+        return "<hidden>"
 
 
-def _read[R](app: str, kind: type[R], values: Mapping[str, str] | None, name: str, /) -> R:
-    source = os.environ if values is None else values
-    refused: list[str] = []
-
-    def decode(held: Any, variable: str, /) -> Any:
-        if is_dataclass(held):
-            prefix = variable and f"{variable}_"
-            return held(**{item.name: decode(item.type, f"{prefix}{item.name.removesuffix('_').upper()}") for item in fields(held)})
-        text = source.get(variable)
-        expected, parse = _FORMS[held]
-        found = None if text is None else parse(text)
-        if found is None:
-            refused.append(f"{variable} is not set" if text is None else f"{variable} holds {dumps(text, ensure_ascii=False)}, not {expected}")
-        return found
-
-    found = cast(R, decode(kind, name))
-    if refused:
-        raise LookupError(f"app {app} cannot read its resources: {', '.join(refused)}: start it with `zirbana exec app:{app} -- <command>`")
-    return found
+type Port = int
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class Fixture[R]:
-    app: str
-    request: str
-    record: type[R]
+class RelationalDatabase:
+    """PostgreSQL database."""
 
-    def read(self, values: Mapping[str, str], /) -> R:
-        return _read(self.app, self.record, values, "")
-
-
-@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
-class RelationalDatabase(_Record):
     host: str
     port: Port
     user: str
     password: Secret
     database: str
     url: Secret
+    """Direct connection, for session state, `LISTEN` and advisory locks."""
     pool_url: Secret
+    """Connection through the transaction pool, for request handlers and workers."""
     read_url: Secret
+    """Connection of a role that only reads, to the reader endpoint or the primary."""
     tls: bool
+    """Whether the server proves its name with a certificate."""
 
-@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
-class Resources(_Record):
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Resources:
+    """Resources and settings of this app."""
+
     database: RelationalDatabase
+
 
 def get_database(values: Mapping[str, str] | None = None, /) -> RelationalDatabase:
     return _read("fixture", RelationalDatabase, values, "ZIRBANA_DATABASE")
 
+
 def resources(values: Mapping[str, str] | None = None, /) -> Resources:
+    """Read every resource and setting, from the environment unless `values` holds them."""
     return _read("fixture", Resources, values, "ZIRBANA")
 
-@dataclass(frozen=True, slots=True, kw_only=True, repr=False)
-class Fixtures:
-    database: Fixture[RelationalDatabase]
 
-fixtures: Final = Fixtures(
-    database=Fixture(app="fixture", request="{\"postgres\":{}}", record=RelationalDatabase),
-)
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Fixture[Record]:
+    """Request for a database of its own, and the record that holds its connection."""
+
+    app: str
+    request: Mapping[str, object]
+    record: type[Record]
+
+    def read(self, values: Mapping[str, str], /) -> Record:
+        return _read(self.app, self.record, values, "")
+
+
+class fixtures:
+    """Databases a test starts with `fixture` from `zirbana.testing`."""
+
+    database = Fixture(
+        app="fixture",
+        request={
+            "postgres": {},
+        },
+        record=RelationalDatabase,
+    )
+
+
+def _whole(allowed: range, /) -> Callable[[str], int | None]:
+    return lambda text: int(text) if fullmatch(r"0|-?[1-9][0-9]{0,18}", text) and int(text) in allowed else None
+
+
+_FORMS: Final[Mapping[Any, tuple[str, Callable[[str], object]]]] = {
+    str: ("text", str),
+    Secret: ("text", Secret),
+    bool: ("true or false", {"true": True, "false": False}.get),
+    int: ("a whole number", _whole(range(-(2**63), 2**63))),
+    Port: ("a port from 1 to 65535", _whole(range(1, 65536))),
+}
+
+
+def _read[Found](app: str, form: type[Found], values: Mapping[str, str] | None, name: str, /) -> Found:
+    source = environ if values is None else values
+    refused: list[str] = []
+
+    def decode(form: Any, variable: str, /) -> Any:
+        if form not in _FORMS:
+            prefix = variable and f"{variable}_"
+            return form(**{item.name: decode(item.type, prefix + item.name.removesuffix("_").upper()) for item in fields(form)})
+        expected, parse = _FORMS[form]
+        text = source.get(variable)
+        found = None if text is None else parse(text)
+        if found is None:
+            refused.append(f"{variable} is not set" if text is None else f"{variable} holds {dumps(text, ensure_ascii=False)}, not {expected}")
+        return found
+
+    found = decode(form, name)
+    if refused:
+        raise LookupError(f"app {app} cannot read its resources: {', '.join(refused)}: start it with `zirbana exec app:{app} -- <command>`")
+    return cast("Found", found)

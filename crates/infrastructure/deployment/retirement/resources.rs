@@ -124,10 +124,10 @@ impl Inputs<'_> {
         let answered = answered.map(|outcome| outcome.target.to_string()).chain(leaving.iter().map(ToString::to_string)).collect::<BTreeSet<_>>();
         let unknown = data.difference(&answered).collect::<Vec<_>>();
         unknown.is_empty().ok_or_else(|| {
-            let (kept, retained): (Vec<_>, Vec<_>) = outcomes.iter().partition(|outcome| unknown.contains(&&outcome.target.to_string()));
-            let kept = kept.into_iter().format_with("", |outcome, out| out(&format_args!(". It {outcome}")));
-            let retained = retained.into_iter().map(|outcome| &outcome.target).format(", ");
-            DeploymentError::Destination { name: unknown.iter().join(", "), reason: format!("only retained data can be selected for deletion{kept}. Retained resources include {retained}") }
+            let (refused, others): (Vec<_>, Vec<_>) = outcomes.iter().partition(|outcome| unknown.contains(&&outcome.target.to_string()));
+            let refused = refused.into_iter().format_with("", |outcome, out| out(&format_args!(". It {outcome}")));
+            let others = others.into_iter().map(|outcome| &outcome.target).format(", ");
+            DeploymentError::Destination { name: unknown.iter().join(", "), reason: format!("only retained data can be selected for deletion{refused}. Retained resources include {others}") }
         })?;
         Ok((effects.into_iter().map(|(target, effect)| (Target::Resource(target), effect)).collect(), outcomes))
     }

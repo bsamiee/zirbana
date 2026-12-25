@@ -232,9 +232,9 @@ impl Claim {
 
 fn joined(beside: Snapshot, state: &zirbana_state::Snapshot<Address, Snapshot>, is_included: impl Fn(&Address) -> bool) -> Snapshot {
     let released = state.releases().flat_map(|release| &release.values).filter(|(address, _)| matches!(address.segments(), [Segment::App(_), Segment::Release]) && is_included(address));
-    let requests = released.filter_map(|(address, part)| Some((address.parent()?, [part.records.get(address)?.standing.clone()?])));
-    let released = beside.released.into_iter().chain(grouped(requests)).collect();
-    state.iter().filter(|(address, _)| is_included(address)).fold(Snapshot { released, ..beside }, |mut held, (_, part)| {
+    let requests = grouped(released.filter_map(|(address, part)| Some((address.parent()?, [part.records.get(address)?.standing.clone()?]))));
+    let beside = Snapshot { released: beside.released.into_iter().chain(requests).collect(), ..beside };
+    state.iter().filter(|(address, _)| is_included(address)).fold(beside, |mut held, (_, part)| {
         held.join(part.clone());
         held
     })
