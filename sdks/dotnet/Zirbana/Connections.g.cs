@@ -6,7 +6,7 @@
 namespace Zirbana;
 
 /// <summary>PostgreSQL database.</summary>
-/// <param name="Url">Direct connection, for session state, <c>LISTEN</c> and advisory locks.</param>
+/// <param name="Url">Direct connection, for session state, `LISTEN` and advisory locks.</param>
 /// <param name="PoolUrl">Connection through the transaction pool, for request handlers and workers.</param>
 /// <param name="ReadUrl">Connection of a role that only reads, to the reader endpoint or the primary.</param>
 /// <param name="Tls">Whether the server proves its name with a certificate.</param>
@@ -21,13 +21,10 @@ public sealed record RelationalDatabaseConnection(
     Secret ReadUrl,
     bool Tls)
 {
-    /// <summary><see cref="Url"/> as a connection string for Npgsql.</summary>
     public Secret ConnectionString => PostgresKeywords.Direct(Url, Tls);
 
-    /// <summary><see cref="PoolUrl"/> as a connection string for Npgsql.</summary>
     public Secret PoolConnectionString => PostgresKeywords.Pooled(PoolUrl, Tls);
 
-    /// <summary><see cref="ReadUrl"/> as a connection string for Npgsql.</summary>
     public Secret ReadConnectionString => PostgresKeywords.Direct(ReadUrl, Tls);
 
     public static RelationalDatabaseConnection Read(Variables variables, string name) => new(
@@ -44,8 +41,7 @@ public sealed record RelationalDatabaseConnection(
 
 /// <summary>Bucket behind the S3 API.</summary>
 /// <param name="Tls">Whether the server proves its name with a certificate.</param>
-/// <param name="ForcePathStyle">Whether the bucket is named in the path of a URL in place of its host.</param>
-/// <param name="RequestChecksumCalculation">When an S3 client sends a checksum, <c>WHEN_REQUIRED</c> or <c>WHEN_SUPPORTED</c>.</param>
+/// <param name="RequestChecksumCalculation">When an S3 client sends a checksum, `WHEN_REQUIRED` or `WHEN_SUPPORTED`.</param>
 public sealed record ObjectStorageConnection(
     string Endpoint,
     string Region,
@@ -112,8 +108,8 @@ public sealed record KeyValueConnection(
 }
 
 /// <summary>Queue of this app alone, which sends and receives.</summary>
-/// <param name="Store">Service that holds the messages, such as <c>postgres</c>.</param>
-/// <param name="Url">Direct connection, for session state, <c>LISTEN</c> and advisory locks.</param>
+/// <param name="Store">Service that holds the messages, such as `postgres`.</param>
+/// <param name="Url">Direct connection, for session state, `LISTEN` and advisory locks.</param>
 /// <param name="PoolUrl">Connection through the transaction pool, for request handlers and workers.</param>
 /// <param name="Tls">Whether the server proves its name with a certificate.</param>
 public sealed record QueueConnection(
@@ -123,10 +119,8 @@ public sealed record QueueConnection(
     string Name,
     bool Tls) : IJobSender, IJobReceiver
 {
-    /// <summary><see cref="Url"/> as a connection string for Npgsql.</summary>
     public Secret ConnectionString => PostgresKeywords.Direct(Url, Tls);
 
-    /// <summary><see cref="PoolUrl"/> as a connection string for Npgsql.</summary>
     public Secret PoolConnectionString => PostgresKeywords.Pooled(PoolUrl, Tls);
 
     public static QueueConnection Read(Variables variables, string name) => new(
@@ -138,8 +132,8 @@ public sealed record QueueConnection(
 }
 
 /// <summary>Queue this app sends to and another app receives from.</summary>
-/// <param name="Store">Service that holds the messages, such as <c>postgres</c>.</param>
-/// <param name="Url">Direct connection, for session state, <c>LISTEN</c> and advisory locks.</param>
+/// <param name="Store">Service that holds the messages, such as `postgres`.</param>
+/// <param name="Url">Direct connection, for session state, `LISTEN` and advisory locks.</param>
 /// <param name="PoolUrl">Connection through the transaction pool, for request handlers and workers.</param>
 /// <param name="Tls">Whether the server proves its name with a certificate.</param>
 public sealed record QueueSenderConnection(
@@ -149,10 +143,8 @@ public sealed record QueueSenderConnection(
     string Name,
     bool Tls) : IJobSender
 {
-    /// <summary><see cref="Url"/> as a connection string for Npgsql.</summary>
     public Secret ConnectionString => PostgresKeywords.Direct(Url, Tls);
 
-    /// <summary><see cref="PoolUrl"/> as a connection string for Npgsql.</summary>
     public Secret PoolConnectionString => PostgresKeywords.Pooled(PoolUrl, Tls);
 
     public static QueueSenderConnection Read(Variables variables, string name) => new(
@@ -164,8 +156,8 @@ public sealed record QueueSenderConnection(
 }
 
 /// <summary>Queue this app receives from.</summary>
-/// <param name="Store">Service that holds the messages, such as <c>postgres</c>.</param>
-/// <param name="Url">Direct connection, for session state, <c>LISTEN</c> and advisory locks.</param>
+/// <param name="Store">Service that holds the messages, such as `postgres`.</param>
+/// <param name="Url">Direct connection, for session state, `LISTEN` and advisory locks.</param>
 /// <param name="PoolUrl">Connection through the transaction pool, for request handlers and workers.</param>
 /// <param name="Tls">Whether the server proves its name with a certificate.</param>
 public sealed record QueueReceiverConnection(
@@ -175,10 +167,8 @@ public sealed record QueueReceiverConnection(
     string Name,
     bool Tls) : IJobReceiver
 {
-    /// <summary><see cref="Url"/> as a connection string for Npgsql.</summary>
     public Secret ConnectionString => PostgresKeywords.Direct(Url, Tls);
 
-    /// <summary><see cref="PoolUrl"/> as a connection string for Npgsql.</summary>
     public Secret PoolConnectionString => PostgresKeywords.Pooled(PoolUrl, Tls);
 
     public static QueueReceiverConnection Read(Variables variables, string name) => new(
@@ -190,8 +180,8 @@ public sealed record QueueReceiverConnection(
 }
 
 /// <summary>Event stream this app publishes and subscribes to.</summary>
-/// <param name="Store">Service that holds the messages, such as <c>postgres</c>.</param>
-/// <param name="Url">Direct connection, for session state, <c>LISTEN</c> and advisory locks.</param>
+/// <param name="Store">Service that holds the messages, such as `postgres`.</param>
+/// <param name="Url">Direct connection, for session state, `LISTEN` and advisory locks.</param>
 /// <param name="PoolUrl">Connection through the transaction pool, for request handlers and workers.</param>
 /// <param name="App">Name of this app, which starts the name of each of its subscriptions.</param>
 /// <param name="Tls">Whether the server proves its name with a certificate.</param>
@@ -203,10 +193,8 @@ public sealed record StreamConnection(
     string App,
     bool Tls) : IJobSender
 {
-    /// <summary><see cref="Url"/> as a connection string for Npgsql.</summary>
     public Secret ConnectionString => PostgresKeywords.Direct(Url, Tls);
 
-    /// <summary><see cref="PoolUrl"/> as a connection string for Npgsql.</summary>
     public Secret PoolConnectionString => PostgresKeywords.Pooled(PoolUrl, Tls);
 
     public static StreamConnection Read(Variables variables, string name) => new(
@@ -219,8 +207,7 @@ public sealed record StreamConnection(
 }
 
 /// <summary>Identity provider whose tokens this app verifies.</summary>
-/// <param name="JwksUrl">Address of the keys that sign tokens.</param>
-/// <param name="Audience">Value the <c>aud</c> claim of a token must hold.</param>
+/// <param name="Audience">Value the `aud` claim of a token must hold.</param>
 /// <param name="Tls">Whether the server proves its name with a certificate.</param>
 public sealed record IdentityConnection(
     string Issuer,
@@ -238,10 +225,8 @@ public sealed record IdentityConnection(
 }
 
 /// <summary>Identity provider that signs users in to this app, which holds no secret.</summary>
-/// <param name="JwksUrl">Address of the keys that sign tokens.</param>
-/// <param name="Audience">Value the <c>aud</c> claim of a token must hold.</param>
+/// <param name="Audience">Value the `aud` claim of a token must hold.</param>
 /// <param name="Tls">Whether the server proves its name with a certificate.</param>
-/// <param name="Callback">Address the provider returns a user to after sign-in.</param>
 public sealed record IdentityPublicClientConnection(
     string Issuer,
     string DiscoveryUrl,
@@ -262,10 +247,8 @@ public sealed record IdentityPublicClientConnection(
 }
 
 /// <summary>Identity provider that signs users in to this app.</summary>
-/// <param name="JwksUrl">Address of the keys that sign tokens.</param>
-/// <param name="Audience">Value the <c>aud</c> claim of a token must hold.</param>
+/// <param name="Audience">Value the `aud` claim of a token must hold.</param>
 /// <param name="Tls">Whether the server proves its name with a certificate.</param>
-/// <param name="Callback">Address the provider returns a user to after sign-in.</param>
 /// <param name="Scopes">Scopes to request, separated by spaces.</param>
 public sealed record IdentityConfidentialClientConnection(
     string Issuer,
