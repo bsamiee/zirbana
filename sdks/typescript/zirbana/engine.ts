@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
-import type { ChildProcess, SpawnOptions, StdioOptions, StdioPipe } from 'node:child_process';
-import { addAbortListener, errorMonitor, once } from 'node:events';
+import type { ChildProcessByStdio, SpawnOptions, StdioOptions, StdioPipe } from 'node:child_process';
+import { addAbortListener, once } from 'node:events';
+import { realpathSync } from 'node:fs';
 import type { Readable, Writable } from 'node:stream';
-import { text } from 'node:stream/consumers';
 import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import manifest from '#manifest' with { type: 'json' };
@@ -43,16 +43,10 @@ export interface Output {
     readonly stderr: string;
 }
 
-type Piped<Setting, Stream> = Setting extends StdioPipe ? Stream : null;
+type Piped<Stdio, Place extends 0 | 1 | 2, Stream> = (Stdio extends readonly unknown[] ? Stdio[Place] : Stdio) extends StdioPipe ? Stream : null;
 
-type Place<Stdio, Index extends number> = Stdio extends readonly unknown[] ? Stdio[Index] : Stdio;
-
-/** A started command. Each stream that is no pipe to this program is `null`. */
-export interface Child<Stdio extends StdioOptions = 'pipe'> extends ChildProcess {
-    stdin: Piped<Place<Stdio, 0>, Writable>;
-    stdout: Piped<Place<Stdio, 1>, Readable>;
-    stderr: Piped<Place<Stdio, 2>, Readable>;
-}
+/** A started command. A stream is `null` where `stdio` gives it no pipe. */
+export type Child<Stdio extends StdioOptions = 'pipe'> = ChildProcessByStdio<Piped<Stdio, 0, Writable>, Piped<Stdio, 1, Readable>, Piped<Stdio, 2, Readable>>;
 
 /** The engine, and the folder and environment its commands start in. */
 export class Engine {
@@ -62,7 +56,7 @@ export class Engine {
 
     constructor({ directory, environment, executable }: EngineOptions = {}) {
         this.directory = directory;
-        this.environment = { ZIRBANA_EVALUATOR: import.meta.resolve(`${manifest.name}/evaluation`), ...environment };
+        this.environment = { ZIRBANA_EVALUATOR: import.meta.resolve('#/evaluation'), ...environment };
         this.#executable = executable;
     }
 
@@ -73,45 +67,45 @@ export class Engine {
 
     /** Starts a command and returns its process, for logs and for commands that need a terminal. */
     start<const Stdio extends StdioOptions = 'pipe'>(args: readonly string[], options: StartOptions<Stdio> = {}): Child<Stdio> {
-        const { directory, environment, executable } = this;
-        const child = spawn(executable, args, { ...options, cwd: directory, env: { ...process.env, ...environment } });
-        child.once(errorMonitor, (error: Error) => {
-            error.message += child.pid === undefined && directory !== undefined ? ` in ${directory}` : '';
-        });
-        return child as Child<Stdio>;
+        const directory = this.directory === undefined ? undefined : realpathSync.native(this.directory);
+        return spawn(this.executable, args, { ...options, cwd: directory, env: { ...process.env, ...this.environment } }) as Child<Stdio>;
     }
 
-    /** Runs a command without input to its end and returns what it wrote, whatever its exit status. */
+    /** Runs a command without input until the engine ends, and returns what it wrote, whatever its exit status. */
     async run(args: readonly string[], { signal, timeout }: RunOptions = {}): Promise<Output> {
-        const deadline = timeout === undefined ? undefined : AbortSignal.timeout(timeout);
-        const stopped = AbortSignal.any([signal, deadline].filter((given) => given !== undefined));
         signal?.throwIfAborted();
-        const child = this.start(args, { stdio: ['ignore', 'pipe', 'pipe'] });
-        const written = Promise.all([text(child.stdout), text(child.stderr)]);
-        using _stopping = addAbortListener(stopped, () => { child.kill(); });
-        const [status, ended] = await once(child, 'exit');
-        await setImmediate().then(() => setImmediate());
-        using _closing = addAbortListener(stopped, () => { for (const output of [child.stdout, child.stderr]) output.push(null); });
-        const [stdout, stderr] = await written;
+        const child = this.start(args, { stdio: ['ignore', 'pipe', 'pipe'], timeout });
+        using _stopping = signal && addAbortListener(signal, () => { child.kill(); });
+        await once(child, 'spawn');
+        const [stdout, stderr] = [flowing(child.stdout), flowing(child.stderr)];
+        await once(child, 'exit');
+        await polled();
+        child.stdout.destroy();
+        child.stderr.destroy();
         signal?.throwIfAborted();
-        return { status, signal: ended, timedOut: deadline?.aborted ?? false, stdout, stderr };
+        return { status: child.exitCode, signal: child.signalCode, timedOut: child.killed, stdout: stdout.join(''), stderr: stderr.join('') };
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const installed = ({ name, optionalDependencies }: { readonly name: string; readonly optionalDependencies?: Readonly<Record<string, string>> }): string => {
-    const platform = `${process.platform}-${process.arch}`;
-    const engine = `@${name}/cli-${platform}`;
+const flowing = (stream: Readable): readonly string[] => {
+    const chunks: string[] = [];
+    stream.setEncoding('utf8').on('data', (chunk: string) => { chunks.push(chunk); });
+    return chunks;
+};
+
+const polled = async (): Promise<void> => {
+    await setImmediate();
+    await setImmediate();
+};
+
+const installed = ({ name, optionalDependencies }: { readonly name: string; readonly optionalDependencies?: object }): string => {
+    if (optionalDependencies === undefined) return name;
+    const engine = `@${name}/cli-${process.platform}-${process.arch}`;
     try {
         return fileURLToPath(import.meta.resolve(`${engine}/${name}`));
     } catch (cause) {
-        if (optionalDependencies === undefined) return name;
-        throw new Error(
-            engine in optionalDependencies
-                ? `The ${name} engine for ${platform} is not installed. Install ${name} on this platform with optional dependencies, which include ${engine}`
-                : `${name} has no engine for ${platform}. Its engines are ${Object.keys(optionalDependencies).join(', ')}`,
-            { cause },
-        );
+        throw new Error(`${engine} is not installed. The engines of ${name} are its optional dependencies: ${Object.keys(optionalDependencies).join(', ')}`, { cause });
     }
 };
