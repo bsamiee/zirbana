@@ -121,12 +121,12 @@ async fn a_comparison_states_its_statements_and_what_waits_for_their_locks() -> 
     let held = Declared::new(&shared, "tests", &password);
     let compared = async |sql: &str| {
         let folder = Folder::new(sql, &[HazardKind::AlterColumnType]);
-        let plan = held.plan(DatabaseSpec { schema: Some(folder.declaration(PATIENT)), ..held.spec() }).await?;
+        let plan = held.plan(DatabaseSpec { schema: Some(folder.declaration(PATIENT).into()), ..held.spec() }).await?;
         let compared = plan.changes.into_iter().find_map(|change| if let DatabaseChange::ApplySchema { compared, .. } = change { compared } else { None });
         Ok::<_, Box<dyn Error>>(compared.transpose()?)
     };
     let first = Folder::new(ORDERS, &[]);
-    held.reconcile(DatabaseSpec { schema: Some(first.declaration(PATIENT)), ..held.spec() }).await?;
+    held.reconcile(DatabaseSpec { schema: Some(first.declaration(PATIENT).into()), ..held.spec() }).await?;
     assert_eq!(compared(ORDERS).await?, None, "an applied folder changes nothing");
     let orders = |reads, work| vec![Lock { relation: "public.orders".to_owned(), reads, work }];
     let edits = [
