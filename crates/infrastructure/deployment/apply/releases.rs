@@ -397,8 +397,8 @@ impl<'run> Deploying<'run> {
             return self.restore_app(held, app, needs, within).await;
         }
         let launched = held.launched.lock().await;
-        self.finish_app(&app.names().cloned().collect(), &launched, within).await?;
-        held.complete(self.claim, launched.iter().filter_map(|(machine, launch)| replica(machine, launch)).collect()).await
+        let outputs = held.complete(self.claim, launched.iter().filter_map(|(machine, launch)| replica(machine, launch)).collect()).await?;
+        self.finish_app(&app.names().cloned().collect(), &launched, within).await.map(|()| outputs)
     }
 
     async fn finish_app(&self, names: &BTreeSet<Name>, launched: &[(Name, Launch)], within: Option<Duration>) -> Result<(), DeploymentError> {

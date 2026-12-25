@@ -192,7 +192,9 @@ impl<'run> Deploying<'run> {
         let (joined, placed) = tokio::join!(Box::pin(settling), Box::pin(installing));
         let (current, installed) = both(joined, placed.transpose().map(Option::flatten))?;
         let ready = kept(&state)?.iter().flat_map(|running| running.on(name)).map(str::to_owned).collect();
-        let settled = Observation { ready, ..launching(current.clone(), retained_backends(&state)?.remove(name).unwrap_or_default()) };
+        let released = state.releasing().filter(|request| request.outcome.is_some()).filter_map(|request| Running::read(request).transpose()).collect::<Result<Vec<_>, _>>()?;
+        let serving = released.iter().flat_map(|running| running.on(name)).map(str::to_owned).chain(retained_backends(&state)?.remove(name).unwrap_or_default()).collect();
+        let settled = Observation { ready, ..launching(current.clone(), serving) };
         let builds = Semaphore::new(daemon.info.ncpu.and_then(|count| usize::try_from(count).ok()).unwrap_or(1).max(1));
         drop(host.runtime.set(Runtime { connection, docker, daemon, devices, builds, settled, facts, installed, observed: current }));
         Ok(())
