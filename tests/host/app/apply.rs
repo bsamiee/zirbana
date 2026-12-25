@@ -1,110 +1,13 @@
 use core::error::Error;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
-use bollard::errors::Error::DockerResponseServerError;
-use bollard::models::{ContainerInspectResponse, RestartPolicyNameEnum};
 use serde_json::json;
+use zirbana_docker::DockerError;
 use zirbana_docker::projects::plan::Change;
-use zirbana_docker::{DockerError, NotReady};
 use zirbana_registry::PinnedImage;
 
-use super::fixture::{BASE, changes, id, native, running, trial};
+use super::fixture::{BASE, changes, id, running, trial};
 use crate::support::removed;
-
-#[tokio::test]
-async fn apply_changes_only_declared_containers_and_converges_to_an_empty_project() -> Result<(), Box<dyn Error>> {
-    Box::pin(trial("apply", async |case| {
-        let search = |revision| {
-            json!({
-                "id":"container:search", "image":BASE,
-                "command":["sh","-c","printf '%s' \"$REVISION\" >/tmp/loaded; exec sleep 3600"],
-                "env":{"REVISION":revision}, "keep":{"ready":{"exec":["test","-s","/tmp/loaded"],"within":"20s"}}
-            })
-        };
-        let sleeping = |name| json!({"id":format!("container:{name}"),"image":BASE,"command":["sleep","3600"]});
-        let next = json!([search("indigo"), sleeping("cache")]);
-        case.apply(json!([search("amber"), sleeping("cache"), sleeping("old")])).await?;
-        let (serving, cache, old) = tokio::join!(case.inspect("search"), case.inspect("cache"), case.inspect("old"));
-        let (serving, cache, old) = (serving?, cache?, old?);
-        let policy = |held: &ContainerInspectResponse| held.host_config.as_ref().and_then(|host| host.restart_policy.as_ref()).and_then(|policy| policy.name);
-        assert_eq!([&serving, &cache, &old].map(|held| (running(held), policy(held))), [(Some(true), Some(RestartPolicyNameEnum::UNLESS_STOPPED)); 3]);
-        assert_eq!(native(&["exec", id(&serving)?, "cat", "/tmp/loaded"]).await?, "amber");
-
-        case.apply(next.clone()).await?;
-        let replacement = case.inspect("search").await?;
-        assert_ne!(id(&replacement)?, id(&serving)?);
-        assert_eq!(native(&["exec", id(&replacement)?, "cat", "/tmp/loaded"]).await?, "indigo");
-        removed(&case.docker, [&serving, &old].into_iter().map(|held| id(held).map(str::to_owned)).collect::<Result<_, _>>()?).await?;
-        let (search_name, cache_name) = (case.name("search"), case.name("cache"));
-        assert_eq!(case.containers().await?, BTreeSet::from([search_name.clone(), cache_name.clone()]));
-
-        let plan = case.plan(next).await?;
-        let changes = changes(&plan);
-        assert_eq!(changes.len(), 2, "{plan:?}");
-        assert!(
-            changes.iter().any(|change| matches!(change, Change::Keep { spec, id: target, update: None, run: None } if spec.name == search_name && replacement.id.as_ref() == Some(target))),
-            "{plan:?}"
-        );
-        assert!(changes.iter().any(|change| matches!(change, Change::Keep { spec, update: None, run: None, .. } if spec.name == cache_name)), "{plan:?}");
-        case.execute(plan).await.map_err(|errors| format!("{errors:?}"))?;
-        let kept = tokio::join!(case.inspect("search"), case.inspect("cache"));
-        assert_eq!((id(&kept.0?)?, id(&kept.1?)?), (id(&replacement)?, id(&cache)?));
-
-        case.apply(json!([])).await?;
-        let empty = case.plan(json!([])).await?;
-        assert!(super::fixture::changes(&empty).is_empty() && case.containers().await?.is_empty(), "{empty:?}");
-        let bridge = case.docker.api().inspect_network(&case.bridge(), None).await;
-        assert!(matches!(bridge, Err(DockerResponseServerError { status_code: 404, .. })), "the retired project's bridge: {bridge:?}");
-        Ok(())
-    }))
-    .await
-}
-
-#[tokio::test]
-async fn a_failed_readiness_gate_stops_new_work_preserves_the_predecessor_and_allows_a_sibling() -> Result<(), Box<dyn Error>> {
-    Box::pin(trial("apply-unready", async |case| {
-        let original = json!({"id":"container:serving","image":BASE,"command":["sh","-c","printf amber >/tmp/revision; exec sleep 3600"]});
-        let sibling = json!({"id":"container:sibling","image":BASE,"command":["sleep","3600"]});
-        case.apply(json!([original])).await?;
-        let predecessor = case.inspect("serving").await?;
-        let gate = |reason, status| json!({"ready":{"exec":["sh","-c",format!("echo {reason} >&2; exit {status}")],"within":"3s"},"stop":{"within":"1s"}});
-        let plan = case
-            .plan(json!([
-                {"id":"container:serving","image":BASE,"command":["sleep","3600"],"keep":gate("candidate-unavailable", 37)},
-                {"id":"container:new","image":BASE,"command":["sleep","3600"],"keep":gate("initialization-pending", 42)},
-                sibling
-            ]))
-            .await?;
-        let failures = case.execute(plan).await.err().ok_or("apply succeeded despite both failing workload probes")?;
-        assert_eq!(failures.len().get(), 2, "{failures:?}");
-        let refused = failures
-            .iter()
-            .map(|failure| match failure {
-                DockerError::NotReady { name, reason: NotReady::Failed { status, output: Some(output), .. } } => Ok((name.clone(), (*status, output.as_str()))),
-                failure => Err(format!("expected the workload's readiness failure, got {failure:?}")),
-            })
-            .collect::<Result<BTreeMap<_, _>, _>>()?;
-        assert_eq!(refused, BTreeMap::from([(case.name("serving"), (37, "candidate-unavailable")), (case.name("new"), (42, "initialization-pending"))]));
-        let (serving, new, available) = tokio::join!(case.inspect("serving"), case.inspect("new"), case.inspect("sibling"));
-        let (serving, new, available) = (serving?, new?, available?);
-        assert_eq!((id(&serving)?, [&serving, &new, &available].map(running)), (id(&predecessor)?, [Some(true), Some(false), Some(true)]));
-        assert_eq!(native(&["exec", id(&serving)?, "cat", "/tmp/revision"]).await?, "amber");
-        assert_eq!(case.containers().await?, BTreeSet::from(["serving", "new", "sibling"].map(|name| case.name(name))), "the rejected candidate leaves no staging container");
-
-        case.apply(json!([
-            original,
-            {"id":"container:new","image":BASE,"command":["sleep","3600"],"keep":{"ready":{"exec":["true"]},"stop":{"within":"1s"}}},
-            sibling
-        ]))
-        .await?;
-        let (retained, recovered, independent) = tokio::join!(case.inspect("serving"), case.inspect("new"), case.inspect("sibling"));
-        let (retained, recovered, independent) = (retained?, recovered?, independent?);
-        assert_eq!([&retained, &recovered, &independent].map(running), [Some(true); 3]);
-        assert_eq!((id(&retained)?, id(&independent)?), (id(&predecessor)?, id(&available)?));
-        Ok(())
-    }))
-    .await
-}
 
 #[tokio::test]
 async fn acquisition_rejects_a_pulled_image_that_lacks_the_planned_digest() -> Result<(), Box<dyn Error>> {

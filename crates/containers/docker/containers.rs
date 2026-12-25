@@ -97,7 +97,6 @@ impl ContainerSpec {
         });
         let on_loopback = |&(container, port): &(NonZero<u16>, Option<NonZero<u16>>)| PublishedPort::tcp(container, Ipv4Addr::LOCALHOST.into(), port);
         let bindings = host.port_bindings.unwrap_or_else(|| publish(ports.iter().map(on_loopback)));
-        let exposed = bindings.keys().cloned().sorted().collect::<Vec<_>>();
         let restart = (host.auto_remove != Some(true)).then(|| RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), ..RestartPolicy::default() });
         let rotated = HostConfigLogConfig { typ: Some("local".to_owned()), config: None };
         let host = HostConfig {
@@ -107,12 +106,7 @@ impl ContainerSpec {
             log_config: host.log_config.or(Some(rotated)),
             ..host
         };
-        let body = ContainerCreateBody {
-            exposed_ports: body.exposed_ports.or_else(|| (!exposed.is_empty()).then_some(exposed)),
-            networking_config: body.networking_config.or(joined),
-            host_config: Some(host),
-            ..body
-        };
+        let body = ContainerCreateBody { networking_config: body.networking_config.or(joined), host_config: Some(host), ..body };
         let probe = Probe { port: ports.first().map(|&(container, _)| container), .. };
         Self { project: project.clone(), name: project.container_name(alias), identity: alias.to_owned(), image, body, probe, .. }
     }
@@ -189,42 +183,34 @@ impl Docker {
         future::join_all(checking).await.into_iter().collect::<Result<(), _>>()?;
         let stated = body.labels.clone().unwrap_or_default();
         let options = CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() };
-        match self.api().create_container(Some(options), body).await {
-            Ok(ContainerCreateResponse { id, warnings }) => {
-                warn(name, warnings);
-                Ok(id)
-            }
-            Err(refused) => {
-                let is_requested = |held: &ContainerInspectResponse| {
-                    let is_unstarted = held.state.as_ref().and_then(|state| state.status) == Some(ContainerStateStatusEnum::CREATED);
-                    is_unstarted && labels(held).is_some_and(|held| stated.iter().all(|(key, value)| held.get(key) == Some(value)))
-                };
-                let created = self.container(name).await.ok().flatten().filter(is_requested);
-                created.and_then(|held| held.id).ok_or_else(|| DockerError::operation("create container", name)(refused))
-            }
-        }
+        let created = self.api().create_container(Some(options), body).await;
+        let recovered = |held: &ContainerInspectResponse| {
+            let is_unstarted = held.state.as_ref().and_then(|state| state.status) == Some(ContainerStateStatusEnum::CREATED);
+            let is_requested = is_unstarted && labels(held).is_some_and(|held| stated.iter().all(|(key, value)| held.get(key) == Some(value)));
+            held.id.clone().filter(|_| is_requested).map(|id| ContainerCreateResponse { id, warnings: Vec::new() })
+        };
+        let ContainerCreateResponse { id, warnings } = self.recovering("create container", name, created, recovered).await?;
+        warn(name, warnings);
+        Ok(id)
     }
 
     pub async fn rename(&self, id: &str, name: &str) -> Result<(), DockerError> {
-        match self.api().rename_container(id, RenameContainerOptions { name: name.to_owned() }).await {
-            Ok(()) => Ok(()),
-            Err(refused) => {
-                let held = self.container(id).await.ok().flatten();
-                held.as_ref().is_some_and(|held| name_of(held) == Some(name)).ok_or_else(|| refused.into())
-            }
-        }
+        let renamed = self.api().rename_container(id, RenameContainerOptions { name: name.to_owned() }).await;
+        self.recovering("rename container", id, renamed, |held| (name_of(held) == Some(name)).then_some(())).await
     }
 
     pub async fn launch(&self, container: &str) -> Result<StartContainerResult, DockerError> {
-        match self.api().start_container(container, None).await {
-            Ok(started) => Ok(started),
+        let started = self.api().start_container(container, None).await;
+        self.recovering("start container", container, started, |held| is_running(held).then_some(StartContainerResult::Started)).await
+    }
+
+    async fn recovering<T>(&self, operation: &'static str, container: &str, answer: Result<T, Error>, recovered: impl FnOnce(&ContainerInspectResponse) -> Option<T>) -> Result<T, DockerError> {
+        match answer {
+            Ok(done) => Ok(done),
             Err(refused) => {
                 let held = self.container(container).await.ok().flatten();
-                let name = held.as_ref().and_then(name_of).unwrap_or(container);
-                match DockerError::operation("start container", name)(refused) {
-                    lost if lost.status().is_none() && held.as_ref().is_some_and(is_active) => Ok(StartContainerResult::Started),
-                    refused => Err(refused),
-                }
+                let subject = held.as_ref().and_then(name_of).unwrap_or(container);
+                held.as_ref().and_then(recovered).ok_or_else(|| DockerError::operation(operation, subject)(refused))
             }
         }
     }

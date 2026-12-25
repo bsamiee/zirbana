@@ -18,7 +18,7 @@ use crate::names::{Key, Name};
 use crate::network::{Subnet, Vpc};
 use crate::project::{Declaration, Document, cycles, index};
 use crate::provider::{DnsZone, Store};
-use crate::quantities::Duration;
+use crate::quantities::{Duration, Interval};
 use crate::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
 use crate::resource::queue::Role;
 use crate::resource::{Request, postgres};
@@ -241,9 +241,16 @@ pub struct Backups {
 #[schemars(description = "An explicit schedule and retention policy for database recovery copies in the selected bucket.")]
 pub struct BackupSchedule {
     #[schemars(description = "Time between scheduled backup attempts for one database.")]
-    pub every: Duration,
+    pub every: Interval,
+    #[schemars(description = "Longest time one run may take before it is ended, so that it holds no later one back. Defaults to `every`, which it cannot exceed.")]
+    pub within: Option<Duration> = None,
     #[schemars(description = "Number of completed recovery copies kept for each database.")]
     pub keep: NonZero<usize>,
+}
+
+impl BackupSchedule {
+    #[must_use]
+    pub fn limit(&self) -> Duration { self.within.unwrap_or(self.every.into()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -268,6 +275,7 @@ pub(crate) fn check(scopes: &[Scope<'_>], apps: &[App]) -> Vec<Refusal> {
             .chain(scope.unaddressed.iter().cloned())
             .chain(route::check(scope))
             .chain(check_scrapes(scope))
+            .chain(check_backups(scope))
     });
     iter::chain(route::hosts(scopes), within).collect()
 }
@@ -377,6 +385,12 @@ fn check_retirements(scope: &Scope<'_>) -> Vec<Refusal> {
 
 fn check_zones(Scope { environment, .. }: &Scope<'_>) -> Vec<Refusal> {
     divided(environment.zones().map(|(at, zone)| (zone.id(), zone, at)), |zone| format!("`{zone}` is one zone, and `{}` states it differently elsewhere", environment.id))
+}
+
+fn check_backups(Scope { environment, site, .. }: &Scope<'_>) -> Option<Refusal> {
+    let schedule @ BackupSchedule { every, .. } = environment.backup.as_ref()?.schedule?;
+    let is_overlong = schedule.limit() > every.into();
+    is_overlong.then(|| site.keys(&["backup", "schedule", "within"]).refuse(format!("is longer than the {every} between two runs")))
 }
 
 fn check_scrapes(Scope { environment, site, .. }: &Scope<'_>) -> Vec<Refusal> {

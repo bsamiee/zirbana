@@ -318,6 +318,8 @@ fn refused(at: &str, reason: String) -> DeclarationError { DeclarationError { at
 
 pub(crate) fn homed(name: &str) -> (Option<&str>, &str) { name.split_once('.').map_or((None, name), |(module, name)| (Some(module), name)) }
 
+pub(crate) fn is_identifier(key: &str) -> bool { key.starts_with(|first: char| first.is_ascii_lowercase()) && key.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') }
+
 pub(crate) fn function_name(source: &str) -> String { homed(source).1.to_lower_camel_case() }
 
 fn suffixed(name: &str, words: impl IntoIterator<Item: AsRef<str>>) -> String { iter::once(name.to_owned()).chain(words.into_iter().map(|word| word.as_ref().to_upper_camel_case())).collect() }

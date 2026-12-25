@@ -131,7 +131,7 @@ Removing a container for good also deletes its anonymous volumes, those its imag
 ## [05]-[FILES_AND_IMAGES]
 
 - `ContainerSpec::uploads` are written before the start. New content replaces the container, unless `UploadChange::Keep` leaves it to `replace_file`
-- Uploads into storage that the old version still uses are refused as `DockerError::SharedUpload`
+- Uploads into storage that the old version still uses are refused as `DockerError::Occupied`
 - `export_image` writes an image to the [temporary folder](../registry/README.md#05-limits), and `import_image` gives it to another engine with its names
 - Engines behind SSH pull the layers they lack, or get the whole image where the server forwards no port
 

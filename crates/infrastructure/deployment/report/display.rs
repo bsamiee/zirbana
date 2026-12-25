@@ -61,7 +61,7 @@ impl fmt::Display for Plan {
             backup.iter().try_for_each(|backups| writeln!(f, "PostgreSQL archive bucket {}", backups.store.name()))?;
             match (backup.as_ref().and_then(|backups| backups.schedule), backup_coverage) {
                 (Some(_), Some(coverage)) if coverage.databases.is_empty() => writeln!(f, "Scheduled backups require a host-managed PostgreSQL database")?,
-                (Some(policy), Some(_)) => writeln!(f, "Archive each covered database every {}, retain {} per database", policy.every, policy.keep)?,
+                (Some(policy), Some(_)) => writeln!(f, "Archive each covered database every {} within {}, retain {} per database", policy.every, policy.limit(), policy.keep)?,
                 (None, Some(coverage)) if coverage.databases.is_empty() => writeln!(f, "No host-managed PostgreSQL databases to archive")?,
                 (_, None) | (None, _) => {}
             }

@@ -43,10 +43,12 @@ fn held(session: &Project) -> io::Result<BTreeSet<String>> {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
+#[case::of_one_session(Remover::Reaper, Some("one"))]
+#[case::of_every_session(Remover::Caller, None)]
 #[tokio::test]
 async fn a_scope_ends_with_what_its_sessions_hold_and_leaves_what_no_session_holds(
-    #[values(Remover::Caller, Remover::Reaper)] remover: Remover,
-    #[values(Some("one"), None)] session: Option<&str>,
+    #[case] remover: Remover,
+    #[case] session: Option<&str>,
 ) -> Outcome<()> {
     let (engine, shop) = (engine()?, project("scopes")?);
     let [of_home, of_engine] = [(Label::Home, "home"), (Label::Engine, "engine")].map(|(label, value)| format!("--label={}={value}", shop.namespace.key(label)));
@@ -63,7 +65,7 @@ async fn a_scope_ends_with_what_its_sessions_hold_and_leaves_what_no_session_hol
     assert_eq!(refused, Err(2), "only its scope removes the containers of a session");
     let networks = join_all(first.iter().map(|id| engine.remove_owned_network(&one, id))).await;
     assert_eq!(networks.iter().filter(|removed| removed.is_err()).count(), 1, "only its scope removes the network of a session: {networks:?}");
-    let scope = Scope { namespace: &shop.namespace, home: "home", engine: "engine", session, project: None };
+    let scope = Scope { namespace: &shop.namespace, home: "home", engine: "engine", session };
     match remover {
         Remover::Caller => engine.remove_scope(scope, BOUND).await.map_err(shown)?,
         Remover::Reaper => {

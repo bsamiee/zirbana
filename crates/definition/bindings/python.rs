@@ -10,8 +10,8 @@ use itertools::{Either, Itertools};
 use zirbana::names::python_identifier;
 use zirbana::schema::Annotation;
 
-use crate::builders::{Bindings, Builder, Child, Conversion, Language, Parameter, ParameterKind, Site, formatted, homed};
-use crate::schema::{SchemaNode, SchemaType};
+use crate::builders::{Bindings, Builder, Child, Conversion, Language, Parameter, ParameterKind, Site, formatted, homed, is_identifier};
+use crate::schema::{Field, SchemaNode, SchemaType};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -176,15 +176,25 @@ fn definition(site: Site<'_, '_>, name: &str, node: &SchemaNode<'_>) -> (String,
     let local = homed(name).1;
     let text = |doc: Option<&str>| docstring(&prose(site.read, doc.unwrap_or_default()));
     let declared = if let Some(fields) = node.shape.record().filter(|_| node.name.as_deref() == Some(name)) {
-        let summary = text(node.doc);
-        quote! {
-            class $local($(python::import("typing", "TypedDict"))):
-                $(&summary)
-                $(if !summary.is_empty() { $['\n'] })
-                $(for (key, field) in fields join ($['\r']) =>
-                    $(*key): $(if field.required { $(annotated(site, &field.node)) } else { NotRequired[$(annotated(site, &field.node))] })
-                    $(text(field.node.doc))
-                )
+        let (summary, typed_dict) = (text(node.doc), python::import("typing", "TypedDict"));
+        let stated = |field: &Field<'_>| -> python::Tokens { quote!($(if field.required { $(annotated(site, &field.node)) } else { NotRequired[$(annotated(site, &field.node))] })) };
+        if !fields.is_empty() && fields.keys().all(|key| is_identifier(key) && !python_identifier(key).ends_with('_')) {
+            quote! {
+                class $local($typed_dict):
+                    $(&summary)
+                    $(if !summary.is_empty() { $['\n'] })
+                    $(for (key, field) in fields join ($['\r']) =>
+                        $(*key): $(stated(field))
+                        $(text(field.node.doc))
+                    )
+            }
+        } else {
+            quote! {
+                $local = $typed_dict($(quoted(local)), {
+                    $(for (key, field) in fields => $(quoted(*key)): $("\"\"\"")$(stated(field))$("\"\"\""),$['\r'])
+                })
+                $summary
+            }
         }
     } else {
         quote! {
