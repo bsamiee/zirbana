@@ -2,10 +2,10 @@ use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
+use zirbana::app::App;
 use zirbana::app::process::Trigger;
 use zirbana::app::source::Source;
-use zirbana::app::{App, check_sharing};
-use zirbana::errors::{Refusal, Site, Subject, grouped};
+use zirbana::errors::{Refusal, Site, grouped};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::{Key, Label};
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
@@ -89,13 +89,11 @@ pub(crate) fn owned(app: &App, key: &Key, request: &Request) -> Address {
 
 pub(super) fn requested<'app>(
     apps: impl IntoIterator<Item = &'app App>,
-    within: &Subject,
     native: &NativeNames,
     origins: &BTreeMap<Address, Origin>,
     weight: impl Fn(&App) -> usize,
 ) -> (Vec<RequestedShare<'app>>, Vec<Refusal>) {
-    let apps = apps.into_iter().collect_vec();
-    let needs = apps.iter().flat_map(|&app| {
+    let needs = apps.into_iter().flat_map(|app| {
         let replicas = if matches!(app.source, Source::Files(_)) { 0 } else { weight(app) };
         app.resources.iter().map(move |(key, request)| {
             let database = app.publishing_database(key)?.and_then(|database| app.address(database));
@@ -130,14 +128,11 @@ pub(super) fn requested<'app>(
         };
         let senders = share.kind.received_queues().flat_map(|(_, senders)| senders.keys()).map(|sender| (sender, sender_role(sender), 1..=MAX_IDENTIFIER_LENGTH));
         let named = iter::once((&share.owner, object.to_owned(), interface(kind.server()).lengths)).chain(senders);
-        let misnamed = named.filter(|(_, name, lengths)| !lengths.contains(&name.len())).map(|(owner, name, lengths)| {
+        named.filter(|(_, name, lengths)| !lengths.contains(&name.len())).map(|(owner, name, lengths)| {
             let reason = format!("its name at the server, `{name}`, has {} bytes, where {} to {} fit", name.len(), lengths.start(), lengths.end());
             Site::from(owner.clone()).refuse(reason)
-        });
-        let posted = share.kind.messages().next().filter(|_| share.is_read());
-        let posted = posted.map(|_| Site::from(share.owner.clone()).refuse("queues and streams need tables of their own, and `existing` never changes a database. `adopt` takes it over"));
-        misnamed.chain(posted)
+        })
     });
-    let refused = check_sharing(apps.iter().copied(), within).into_iter().chain(unpublished).chain(unfit).collect();
+    let refused = unpublished.into_iter().chain(unfit).collect();
     (shares, refused)
 }

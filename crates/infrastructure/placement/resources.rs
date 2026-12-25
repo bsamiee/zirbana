@@ -1,4 +1,3 @@
-use core::iter;
 use core::num::NonZero;
 
 use nonempty_collections::{NEBTreeMap, NEVec};
@@ -10,7 +9,6 @@ use zirbana::app::source::Source;
 use zirbana::container::Container;
 use zirbana::daemon::{Daemon, Scope};
 use zirbana::errors::{Refusal, Site, Subject, repeated};
-use zirbana::hosting::HostedService;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
@@ -19,8 +17,8 @@ use zirbana::reference::{Id, Kind, ProcessReference};
 use crate::PlanError;
 use crate::catalog::{Routing, ServiceEngine, interface};
 use crate::dependencies::Dependencies;
-use crate::services::{Instance, NativeNames, collisions, duplicate_self_hosted_services, local_instances, reverse_proxy};
-use crate::supervision::{container, daemon, kept_by_docker};
+use crate::services::{Instance, NativeNames, collisions, local_instances, reverse_proxy};
+use crate::supervision::{addressed, container, daemon};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -68,17 +66,16 @@ impl<Assignment> Run<Assignment> {
 }
 
 impl Run<()> {
-    pub fn local(app: &App, name: &Name, process: &Process) -> Result<Self, PlanError> { Self::of(app, name, process, Start::Manual).ok().map_err(PlanError::Refused) }
+    pub fn local(app: &App, name: &Name, process: &Process) -> Result<Self, PlanError> { Self::of(app, name, process, Start::Manual).map_err(|refused| PlanError::Refused(NEVec::new(refused))) }
 
-    pub(crate) fn of(app: &App, name: &Name, process: &Process, start: Start) -> Validated<Self, Refusal> {
+    pub(crate) fn of(app: &App, name: &Name, process: &Process, start: Start) -> Result<Self, Refusal> {
         let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
         let (at, port) = (Site::from(&reference), app.serving_port(process));
         let (start, restart) = if process.run.is_task() { (Start::Manual, Restart::Never) } else { (start, Restart::Always) };
         let listening = || Some(Ready::Probe { probe: Probe::Tcp(app.source.default_port().and(port)?), within: Ready::within() });
         let ready = process.keep.ready.clone().or_else(listening);
-        let keep = kept_by_docker(&at, Supervision { start, restart, ready, stop: process.keep.stop, .. }, port);
-        let entry = (matches!(app.source, Source::Files(_)) && process.entry.is_some()).then(|| at.key("entry").refuse("a file server runs its own program"));
-        entry.into_iter().map(Err).collect::<Validated<(), _>>().map2(keep, |(), keep| Self {
+        let keep = addressed(&at, Supervision { start, restart, ready, stop: process.keep.stop, .. }, port)?;
+        Ok(Self {
             process: reference,
             entry: process.entry.clone(),
             port,
@@ -96,7 +93,6 @@ impl Run<()> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn resolved(document: &Document, system: Os, native: &NativeNames) -> Result<Resources, NEVec<Refusal>> {
-    let local = Site::from(Subject::Local);
     let containers = document.local.containers.iter().map(container);
     let daemons = document.local.daemons.iter().map(|stated| daemon(stated, &document.local.daemons, system, Scope::User));
     let processes = document.apps.iter().flat_map(|app| app.processes().map(move |(name, process)| Run::of(app, name, process, Start::Manual)));
@@ -109,13 +105,7 @@ pub fn resolved(document: &Document, system: Os, native: &NativeNames) -> Result
     let fronted = instances.iter().any(|instance| interface(instance.category).routing == Routing::Proxied);
     let front = fronted.then(|| reverse_proxy(None, |engine| engine)).transpose();
     instances.extend(front.iter().flatten().cloned());
-    let duplicates = iter::chain(duplicate_hosted_services(&Site::from(Subject::Backend), &document.hosted), duplicate_self_hosted_services(&local, &document.local.self_hosted));
-    let refused = duplicates.chain(unavailable).chain(ports).chain(front.err()).chain(collisions(&instances, &Subject::Local));
+    let refused = unavailable.into_iter().chain(ports).chain(front.err()).chain(collisions(&instances, &Subject::Local));
     let refused = refused.map(Err).collect::<Validated<(), _>>();
     refused.map4(containers.collect(), daemons.collect(), processes.collect(), |(), containers, daemons, _: Vec<_>| Resources { containers, daemons, instances }).ok()
-}
-
-pub(crate) fn duplicate_hosted_services(within: &Site, offerings: &[HostedService]) -> Vec<Refusal> {
-    let list = within.key("hosted");
-    repeated(offerings.iter().enumerate().map(|(index, offering)| (offering.serves(), list.index(index))), |served| format!("more than one hosted service supplies {served}"))
 }
