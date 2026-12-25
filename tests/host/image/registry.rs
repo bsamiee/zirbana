@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::Reference;
+use oci_spec::image::MediaType;
+use reqwest::header::ACCEPT;
 use tempfile::TempDir;
 use zirbana_build::ecosystems::evaluation::Evaluation;
 use zirbana_build::{Application, Artifact, Build, BuildError, Builder, Capture, Content, Destination, Ecosystem, Image, WorkingTree};
@@ -60,7 +62,8 @@ async fn runners_that_publish_one_capture_together_end_with_one_image_for_every_
     let (_, built) = registry.resolve(&capture.definition().published_in(&repository)).await?;
     assert_eq!(built.iter().map(|platform| platforms::display(platform).to_string()).collect::<BTreeSet<_>>(), ["linux/amd64", "linux/arm64"].map(str::to_owned).into());
     let platform = &docker.daemon().await?.platform;
-    assert!(command(&["manifest", "inspect", "--insecure", &image.reference], "")?.contains("attestation-manifest"), "{image} states its provenance");
+    let index = reqwest::Client::new().get(format!("http://{}/v2/apps/manifests/{}", repository.registry(), image.digest)).header(ACCEPT, MediaType::ImageIndex.to_string());
+    assert!(index.send().await?.text().await?.contains("attestation-manifest"), "{image} states its provenance");
     assert_eq!(Capture::fetch(&registry, image).await?.as_ref().map(Capture::definition), Some(capture.definition()), "the capture {image} refers to");
     assert!(docker.acquire(image, Some(platform)).await?.has_digest(&image.digest));
     assert_eq!(run_image(&docker, &image.reference, &["--version"]).await?.1, 0, "{image} runs");
