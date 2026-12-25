@@ -63,6 +63,7 @@
               packages = sdk.packages ++ [
                 pkgs.local.cargo-nextest
                 pkgs.local.ruff
+                pkgs.jujutsu
                 pkgs.local.ty
                 pkgs.shellcheck
               ]

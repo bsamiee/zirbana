@@ -18,6 +18,13 @@ use zirbana_configuration::{ProjectError, Target};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
 const DOTNET_FRAMEWORK: &str = "net11.0";
+const SHARED_CSHARP: &str = concat!(
+    r#"<ItemGroup><Compile Include=""#,
+    env!("CARGO_MANIFEST_DIR"),
+    r#"/csharp/Reading.cs" /><Compile Include=""#,
+    env!("CARGO_MANIFEST_DIR"),
+    r#"/../../../sdks/dotnet/Zirbana/Connections.g.cs" /></ItemGroup>"#
+);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -153,9 +160,8 @@ Console.Write(JsonSerializer.Serialize(stated.Select(text =>
 })));
 "#;
     let folder = TempDir::new()?;
-    let source = Path::new(ROOT).join("crates/definition/configuration/csharp/Connections.cs");
     let project = folder.path().join("Strings.csproj");
-    write_csproj(&project, "Exe", &format!(r#"<ItemGroup><Compile Include="{}" /></ItemGroup>"#, source.display()))?;
+    write_csproj(&project, "Exe", SHARED_CSHARP)?;
     fs_err::write(folder.path().join("Program.cs"), PROGRAM)?;
     let printed = passed(&mut dotnet(&project)?)?;
     let want = json!([

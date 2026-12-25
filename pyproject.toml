@@ -18,6 +18,7 @@ target-version = "py315"
 no-lines-before = ["third-party", "first-party"]
 
 [tool.ruff.lint.extend-per-file-ignores]
+"crates/definition/configuration/python/reading.py" = ["subclass-builtin"]
 "sdks/python/zirbana/python/zirbana/_values.py" = ["subclass-builtin"]
 "sdks/python/zirbana/python/zirbana/evaluation.py" = ["catch-exception-or-base-exception", "exec"]
 
