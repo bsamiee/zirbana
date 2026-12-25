@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::sync::nonpoison::Mutex;
 
 use futures::{StreamExt, TryStreamExt, stream};
-use rstest::rstest;
 use secrecy::SecretString;
 use sqlx::{AssertSqlSafe, PgPool};
+use tokio::time::sleep;
 use zirbana_postgres::databases::ServerPlan;
 use zirbana_postgres::roles::RoleNames;
 use zirbana_postgres::schema::Declaration;
@@ -186,31 +186,118 @@ async fn a_change_to_every_kind_of_object_cut_at_any_statement_is_finished_by_it
 const TABLES: &str = "CREATE TABLE invoice (id bigint PRIMARY KEY); CREATE TABLE line (sku text NOT NULL);";
 const EDITS: &str = "ALTER TABLE invoice ADD COLUMN paid boolean NOT NULL DEFAULT false; CREATE INDEX line_sku ON line (sku);";
 
-#[rstest]
-#[case::a_reader("SELECT FROM invoice", "ADD COLUMN", None)]
-#[case::a_writer("INSERT INTO line VALUES ('washer')", "CREATE INDEX CONCURRENTLY", Some(false))]
+const INDEX: &str = "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('line_sku')";
+
 #[tokio::test]
-async fn a_change_that_waits_too_long_for_a_lock_keeps_what_it_finished_and_the_next_one_completes_it(
-    #[case] blocker: &'static str,
-    #[case] refused: &str,
-    #[case] left: Option<bool>,
-) -> Result<(), Box<dyn Error>> {
-    const INDEX: &str = "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('line_sku')";
+async fn a_change_that_blocks_the_app_gives_up_its_lock_in_time_and_the_next_one_completes_it() -> Result<(), Box<dyn Error>> {
     let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
     let declared = Declared::new(&shared, "tests", &password);
     let [first, second] = [TABLES.to_owned(), format!("{TABLES}{EDITS}")].map(|sql| Folder::new(&sql, &[]));
     let spec = |folder, timeout| DatabaseSpec { schema: Some(Folder::declaration(folder, timeout)), ..declared.spec() };
     declared.reconcile(spec(&first, PATIENT)).await?;
     let pool = shared.connected(&declared.name);
-    let mut holder = pool.begin().await?;
-    sqlx::raw_sql(blocker).execute(&mut *holder).await?;
+    let mut reader = pool.begin().await?;
+    sqlx::raw_sql("SELECT FROM invoice").execute(&mut *reader).await?;
     let failure = declared.reconcile(spec(&second, Duration::from_micros(1))).await;
-    assert!(matches!(&failure, Err(failed @ PostgresError::SchemaApply { statement, .. }) if failed.code() == Some("55P03") && statement.contains(refused)), "{failure:?} behind {blocker}");
-    assert_eq!(sqlx::query_scalar::<_, bool>(INDEX).fetch_optional(&pool).await?, left, "the index of the interrupted change");
-    holder.rollback().await?;
+    assert!(matches!(&failure, Err(failed @ PostgresError::SchemaApply { statement, .. }) if failed.code() == Some("55P03") && statement.contains("ADD COLUMN")), "{failure:?} behind a reader");
+    assert_eq!(sqlx::query_scalar::<_, bool>(INDEX).fetch_optional(&pool).await?, None, "the index of the interrupted change");
+    reader.rollback().await?;
     declared.reconcile(spec(&second, PATIENT)).await?;
     assert_eq!(sqlx::query_scalar::<_, bool>(INDEX).fetch_optional(&pool).await?, Some(true), "the index afterwards");
     assert_eq!(declared.plan(spec(&second, PATIENT)).await?.changes, [], "a second plan");
+    Ok(declared.dropped().await?)
+}
+
+#[tokio::test]
+async fn an_index_build_blocks_nobody_and_waits_for_an_open_writer_past_the_lock_timeout() -> Result<(), Box<dyn Error>> {
+    const WAITING: &str = "SELECT EXISTS (SELECT FROM pg_stat_progress_create_index WHERE datname = current_database() AND phase LIKE 'waiting%')";
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let declared = Declared::new(&shared, "tests", &password);
+    let [first, second] = [TABLES.to_owned(), format!("{TABLES}{EDITS}")].map(|sql| Folder::new(&sql, &[]));
+    let spec = |folder| DatabaseSpec { schema: Some(Folder::declaration(folder, Duration::from_micros(1))), ..declared.spec() };
+    declared.reconcile(spec(&first)).await?;
+    let pool = shared.connected(&declared.name);
+    let mut writer = pool.begin().await?;
+    sqlx::raw_sql("INSERT INTO line VALUES ('washer')").execute(&mut *writer).await?;
+    let writing = async {
+        while !sqlx::query_scalar::<_, bool>(WAITING).fetch_one(&pool).await? {
+            sleep(Duration::from_millis(50)).await;
+        }
+        sqlx::raw_sql("INSERT INTO line VALUES ('bolt')").execute(&pool).await?;
+        writer.commit().await
+    };
+    let (built, written) = tokio::join!(declared.reconcile(spec(&second)), writing);
+    written?;
+    built?;
+    assert_eq!(sqlx::query_scalar::<_, bool>(INDEX).fetch_optional(&pool).await?, Some(true), "the index behind the writer");
+    assert_eq!(numbers(&pool, "SELECT count(*) FROM line").await?, [2], "rows written during the build");
+    Ok(declared.dropped().await?)
+}
+
+#[tokio::test]
+async fn a_folder_that_opens_rows_to_more_readers_is_refused_and_one_that_hides_them_is_not() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let declared = Declared::new(&shared, "tests", &password);
+    let guarded = [
+        "CREATE TABLE note (body text);",
+        "ALTER TABLE note ENABLE ROW LEVEL SECURITY;",
+        "ALTER TABLE note FORCE ROW LEVEL SECURITY;",
+        "CREATE POLICY shown ON note USING (true);",
+        "CREATE POLICY hidden ON note AS RESTRICTIVE USING (body <> 'secret');",
+    ];
+    let first = Folder::new(&guarded.concat(), &[]);
+    declared.reconcile(DatabaseSpec { schema: Some(first.declaration(PATIENT)), ..declared.spec() }).await?;
+    let hazards = async |sql: String| {
+        let folder = Folder::new(&sql, &[]);
+        match declared.plan(DatabaseSpec { schema: Some(folder.declaration(PATIENT)), ..declared.spec() }).await {
+            Ok(_) => Ok(Vec::new()),
+            Err(PostgresError::Hazards { hazards, .. }) => Ok(hazards.iter().map(|hazard| hazard.kind).collect()),
+            Err(other) => Err(other),
+        }
+    };
+    let without = |line: usize| guarded.iter().enumerate().filter(|(at, _)| *at != line).map(|(_, sql)| *sql).collect::<String>();
+    let expected = [
+        (without(1), vec![HazardKind::ExposeRows]),
+        (without(2), vec![HazardKind::ExposeRows]),
+        (without(3), Vec::new()),
+        (without(4), vec![HazardKind::ExposeRows]),
+        (String::new(), vec![HazardKind::DropTable]),
+    ];
+    let answers = stream::iter(&expected).map(async |(sql, _)| Ok::<_, PostgresError>((sql.clone(), hazards(sql.clone()).await?))).buffered(5).try_collect::<Vec<_>>().await?;
+    assert_eq!(answers, expected, "hazards of each folder");
+    Ok(declared.dropped().await?)
+}
+
+#[tokio::test]
+async fn a_database_with_formats_of_its_own_matches_the_folder_it_took() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let declared = Declared::new(&shared, "tests", &password);
+    let settings = [("TimeZone", "Asia/Tehran"), ("DateStyle", "SQL, DMY"), ("IntervalStyle", "iso_8601"), ("bytea_output", "escape")].map(|(name, value)| (name.to_owned(), value.to_owned())).into();
+    let sql = r"CREATE TABLE event (at timestamptz NOT NULL DEFAULT '2026-02-03 00:00:00+00', day date DEFAULT '2026-02-03', span interval DEFAULT '1 day 2 hours', raw bytea DEFAULT '\xdead') PARTITION BY RANGE (at);
+        CREATE TABLE event_2026 PARTITION OF event FOR VALUES FROM ('2026-01-01 00:00:00+00') TO ('2027-01-01 00:00:00+00');";
+    let [first, reworded] = [sql.to_owned(), format!("{sql} -- the same tables")].map(|sql| Folder::new(&sql, &[]));
+    let spec = |folder| DatabaseSpec { schema: Some(Folder::declaration(folder, PATIENT)), settings: &settings, ..declared.spec() };
+    declared.reconcile(spec(&first)).await?;
+    let plan = declared.plan(spec(&reworded)).await?;
+    let compared = plan.changes.into_iter().find_map(|change| if let DatabaseChange::ApplySchema { compared, .. } = change { compared } else { None });
+    let differences = compared.ok_or("the reworded folder was not compared")??.changes;
+    assert!(differences.is_empty(), "{differences}");
+    Ok(declared.dropped().await?)
+}
+
+#[tokio::test]
+async fn an_unchanged_plan_is_empty_until_somebody_changes_the_database_by_hand() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let declared = Declared::new(&shared, "tests", &password);
+    let folder = Folder::new(TABLES, &[]);
+    let spec = || DatabaseSpec { schema: Some(folder.declaration(PATIENT)), ..declared.spec() };
+    declared.reconcile(spec()).await?;
+    assert_eq!(declared.plan(spec()).await?.changes, [], "a second plan");
+    let pool = shared.connected(&declared.name);
+    sqlx::raw_sql("CREATE SEQUENCE counted; DROP SEQUENCE counted; INSERT INTO invoice VALUES (1)").execute(&pool).await?;
+    assert_eq!(declared.plan(spec()).await?.changes, [], "a plan after new rows");
+    sqlx::raw_sql("ALTER TABLE invoice ADD COLUMN note text").execute(&pool).await?;
+    assert!(matches!(declared.plan(spec()).await, Err(PostgresError::Hazards { .. })), "a column added by hand");
     Ok(declared.dropped().await?)
 }
 

@@ -264,7 +264,7 @@ impl DatabaseRequest<'_> {
                 let Comparison { changes: planned, locks, .. } = compared.as_ref();
                 let interruption = locks.as_ref().map_or(Interruption::Unknown, |locks| locks.iter().map(waiting).max().unwrap_or(Interruption::None));
                 let is_rewritten = locks.iter().flatten().any(|lock| lock.work == Work::Rewrite);
-                let losses = planned.hazards.iter().map(|hazard| !matches!(hazard.kind, HazardKind::AlterColumnType | HazardKind::RestartSequence)).max();
+                let losses = planned.hazards.iter().filter(|hazard| hazard.kind != HazardKind::ExposeRows).map(|hazard| !matches!(hazard.kind, HazardKind::AlterColumnType | HazardKind::RestartSequence)).max();
                 let data = match losses {
                     Some(true) => DataEffect::Deleted,
                     Some(false) => DataEffect::Rewritten,

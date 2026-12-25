@@ -91,6 +91,7 @@ pub struct Database {
     pub settings_drifted: bool,
     pub outdated_collation: Option<String>,
     pub schema: SchemaState,
+    pub schema_basis: Option<String>,
     pub privileges_current: bool,
     pub temp_file_limits: Vec<Option<i32>>,
     pub extensions: BTreeMap<String, String>,
@@ -459,12 +460,13 @@ impl Server<'_> {
             let (claim, mark) = held.mark(self.owner);
             let is_pending = managed.is_some_and(|database| database.roles.owner == held.owner) && cluster.is_own(&held.owner, self.owner);
             let settings_drifted = is_drifted || mark.as_ref().is_some_and(|mark| mark.settings_pending);
-            let schema = mark.and_then(|mark| mark.schema).unwrap_or(match (has_objects, is_pending) {
+            let (recorded, schema_basis) = mark.map_or_default(|mark| (mark.schema, mark.schema_basis));
+            let schema = recorded.unwrap_or(match (has_objects, is_pending) {
                 (false, _) => SchemaState::Empty,
                 (true, true) => SchemaState::Pending,
                 (true, false) => SchemaState::Unmanaged,
             });
-            Ok((Database { owner: held.owner.clone(), claim, settings_drifted, outdated_collation, schema, privileges_current, temp_file_limits, extensions, extension_indexes }, refusal))
+            Ok((Database { owner: held.owner.clone(), claim, settings_drifted, outdated_collation, schema, schema_basis, privileges_current, temp_file_limits, extensions, extension_indexes }, refusal))
         });
         inspecting.await
     }

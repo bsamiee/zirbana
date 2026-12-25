@@ -128,6 +128,7 @@ pub enum SchemaRisk {
     DropType,
     AlterColumnType,
     RestartSequence,
+    ExposeRows,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

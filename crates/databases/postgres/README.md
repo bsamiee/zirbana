@@ -111,10 +111,13 @@ Writers read, change and maintain tables, so they can refresh a materialized vie
 - Changes that need no scan run in one transaction. Indexes build concurrently, and constraints on existing tables validate after it
 - After an interruption, the next plan reads the catalog and finishes the rest, including an invalid index
 - Dependent views, policies, triggers and functions are replaced with the object they need. Changes that would take data along are refused by name
-- `allowed_hazards` permits dropped tables, columns, sequences, types and schemas, changed column types and restarted sequences
+- `allowed_hazards` permits dropped tables, columns, sequences, types and schemas, changed column types, restarted sequences and rows that open to more readers
+- Rows open when row security is disabled or no longer forced, or when a restrictive policy goes while its table stays
 - Apply reads the catalog again and fails while any object still differs
 - Collations, operators, text search, casts, languages, foreign tables, publications, subscriptions and event triggers are refused by name
-- `Declaration::lock_timeout` bounds each lock wait, including during concurrent index builds. It defaults to 3 seconds
+- `Declaration::lock_timeout` bounds each wait for a lock that blocks the app, 3 seconds by default. Concurrent builds and validations block nobody and wait without a limit
+- An unchanged database is compared with the record of its last apply, without a temporary server
+- Pooled connections are replaced after a change, so prepared statements see new columns
 
 `Server::plan` returns the difference as `DatabaseChange::ApplySchema`. Its `compared` holds a `schema::Comparison`, the reason the comparison must wait for another change of the plan, or `None` for a new database.
 
