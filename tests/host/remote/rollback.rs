@@ -1,6 +1,10 @@
 use core::error::Error;
+use std::sync::Arc;
 
+use rstest::rstest;
 use serde_json::json;
+use zirbana_faults::{Fault, Line};
+use zirbana_provisioning::record::Record;
 
 use crate::support::machine::{Machine, answering, app, unrouted};
 use crate::support::succeeded;
@@ -19,6 +23,31 @@ async fn a_rollback_returns_the_changed_app_alone_and_the_next_one_returns_it_fo
     for word in ["first", "second"] {
         succeeded(machine.engine(&["rollback", "production", "--apply"]).output().await?)?;
         assert_eq!((machine.served("example.org").await?.as_str(), unchanged().await?), (word, beside.clone()));
+    }
+    Ok(())
+}
+
+#[rstest]
+#[case::a_rollback(&["rollback", "production", "--apply"], false, ["first", "second"])]
+#[case::a_rollback_of_one_app(&["rollback", "production", "--apply", "--to"], true, ["first", "second"])]
+#[case::an_apply(&["apply", "production"], false, ["second", "first"])]
+#[tokio::test]
+async fn a_rollback_goes_on_with_the_target_of_an_interrupted_one(#[case] interrupted: &[&str], #[case] is_chosen: bool, #[case] returned: [&str; 2]) -> Result<(), Box<dyn Error>> {
+    let (machine, line) = (Machine::start("resumed").await?, Arc::new(Line::new(Fault::KilledAfter, 0)));
+    let define = |word: &str| machine.define(&json!([app("web", &json!({}), &json!({ "serve": answering(word) }))]), &routed("app:web/process:serve"));
+    define("first")?;
+    machine.converge().await?;
+    let first = machine.state().await?.record(&"app:web/release".parse()?).and_then(Record::basis).ok_or("the first release is not recorded")?.to_string();
+    define("second")?;
+    machine.converge().await?;
+    define("third")?;
+    machine.through(&line, |_, uri| uri.path().ends_with("/containers/create"))?;
+    let ended = line.until_killed(machine.engine(interrupted).args(is_chosen.then_some(&first)).output()).await;
+    assert!(ended.is_none(), "the run ends with its first container: {ended:?}");
+    machine.reconnect()?;
+    for word in returned {
+        succeeded(machine.engine(&["rollback", "production", "--apply"]).output().await?)?;
+        assert_eq!(machine.served("example.org").await?, word);
     }
     Ok(())
 }

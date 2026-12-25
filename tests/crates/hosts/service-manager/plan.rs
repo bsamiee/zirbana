@@ -13,7 +13,7 @@ use proptest::test_runner::TestCaseError;
 use proptest::{option, prop_assert, prop_assert_eq, property_test};
 use rstest::rstest;
 use zirbana_machine::files::Entry;
-use zirbana_service_manager::plan::Action;
+use zirbana_service_manager::plan::{Action, Difference};
 use zirbana_service_manager::supervision::{Attempts, Check, Limits, Logs, Restart, Scope, Signal, Start, Stop};
 use zirbana_service_manager::{ActiveState, Field, FileKind, Manager, Observation, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager, ServiceStatus, Timing};
 use zirbana_terminal::process::ExitStatus;
@@ -180,7 +180,8 @@ fn a_plan_brings_each_service_of_its_owner_to_what_is_stated_and_touches_no_othe
             Action::Remove(_) | Action::Overridden(_) => (false, None),
         };
         prop_assert!(is_due && written.is_none_or(|written| *written == files), "{:?} for {:?} of {:?}", changes, status, former);
-        let compared = services.compare(service, &observed)?;
+        let mut compared = services.compare(service, &observed)?;
+        prop_assert_eq!(compared.differences.remove(&Difference::Interrupted), service.id.scope == Scope::User, "{:?} beside the journal of each user service", compared);
         prop_assert_eq!(compared.is_installed && compared.differences.is_empty(), is_settled, "{:?} beside {:?}", compared, changes);
 
         let is_restarted = !change.removed.is_empty() || matches!(change.action, Action::Restart(_));

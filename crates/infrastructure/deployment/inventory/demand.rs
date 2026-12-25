@@ -23,6 +23,7 @@ use zirbana_placement::placement::{Intent, Placement};
 use zirbana_placement::scheduling::{Allocation, Compute, Evidence, FailureDomain, Limits, Price, Quota};
 use zirbana_placement::selection::Role;
 use zirbana_placement::services::{BucketPolicy, ShareKind};
+use zirbana_provisioning::record::Request;
 
 use super::{Demand, Inventory, Machine, Provision, Reached, ssh, unread};
 use crate::DeploymentError;
@@ -86,9 +87,16 @@ fn recorded<'run>(state: &Snapshot, serving: impl IntoIterator<Item = &'run Proc
         running: placed.into_iter().chain(serving).collect(),
         present,
         retained: state.volumes.iter().map(|(name, on)| (state.services.address(name), on.clone())).collect(),
+        messages: grouped(state.records.iter().flat_map(|(address, record)| record.live().filter_map(messages).map(|held| (address.clone(), held)))),
+        servers: state.services.instances.iter().filter_map(|(name, held)| held.ownership.as_deref().map(|owned| (held.address(name), (owned.category, owned.engine)))).collect(),
         installed: state.services.instances.iter().filter_map(|(name, held)| Some((name.clone(), held.postgres.as_deref()?.clone()))).collect(),
         ..Evidence::default()
     }
+}
+
+fn messages(Request { work, .. }: &Request<Address>) -> Option<BTreeSet<String>> {
+    let held = work.get("queues").into_iter().chain(work.get("streams")).flat_map(|held| held.as_array().into_iter().flatten());
+    work.get("queues").map(|_| held.filter_map(|message| message.get("native")?.as_str().map(str::to_owned)).collect())
 }
 
 fn compute(reached: &BTreeMap<Name, Reached>) -> BTreeMap<Address, Compute> {

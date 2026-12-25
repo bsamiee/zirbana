@@ -110,6 +110,7 @@ impl Rollback {
         let chosen = self.apps.iter().filter_map(|(name, app)| Some((name.clone(), app.to?))).collect();
         let (document, contents) = declared(document, &self.environment, &state, (&chosen, &selected))?;
         let source = self.release.and_then(|revision| state.history().find(|committed| committed.release.revision == revision)?.release.source);
+        let restores = self.release.map(|release| release.id).or_else(|| self.apps.values().find(|app| app.from != app.to)?.to);
         let proposal = Proposal::restoring(run, &document, &self.environment, host, &contents, &selected).await?;
         if proposal.report().partial() {
             return Err(DeploymentError::PartialPlan(Box::new(proposal.into_report())));
@@ -117,7 +118,7 @@ impl Rollback {
         let mut basis = state.parts(&zirbana_state::Scope::write(self.basis.keys()))?;
         basis.extend(proposal.basis().cloned().into_iter().flatten());
         (basis == self.basis).ok_or_else(changed)?;
-        Box::pin(proposal.apply(run, Some(Promotion { source, expected: None }))).await
+        Box::pin(proposal.apply(run, Some(Promotion { source, restores, expected: None }))).await
     }
 }
 
@@ -138,7 +139,7 @@ async fn recorded(run: &Run, document: &Document, environment: &Name, host: &Hos
 
 fn chosen(state: &Snapshot, requested: Option<Uuid>) -> Result<(Option<Revision>, BTreeMap<Name, Uuid>), RestoreError> {
     let current = state.history().next().ok_or(RestoreError::Unapplied)?;
-    let committed = match requested {
+    let committed = match requested.or_else(|| state.pending()?.restores) {
         None if state.pending().is_some() => current,
         None => state.earlier().ok_or(RestoreError::NoHistory)?,
         Some(wanted) => match state.history().find(|committed| committed.release.revision.id == wanted) {

@@ -32,7 +32,7 @@ use zirbana_state::Scope;
 
 use crate::application::application;
 use crate::application::container::process_name;
-use crate::application::task::data_shares;
+use crate::application::task::{TaskRun, data_shares};
 use crate::changes::{Decisions, Evidence, Goal, Live, Order, Wanted, above, acquisition, apps, contents, daemons, machine, nature, protected, services, stated};
 use crate::hosted::unclaimed;
 use crate::ingress::{Publication, ROUTES, dns, edge, publications, routed};
@@ -118,7 +118,7 @@ impl<'plan> Planning<'plan> {
         let graph = decisions.graph(self.named.id.name(), wanted, |of, on| relations.order(of, on), stays, priced)?;
         let running = relations.running.iter().filter(|(name, _)| self.includes(&Segment::App((*name).clone()).into())).flat_map(|(_, on)| on);
         let placed = self.placement.processes.iter().filter(|run| self.includes(&(&run.process.app).into())).flat_map(|run| run.on.keys()).map(Id::name);
-        let serving = running.chain(placed).chain(&relations.restoring).collect::<BTreeSet<_>>();
+        let serving = running.chain(placed).chain(&relations.restoring).chain(relations.started.values()).collect::<BTreeSet<_>>();
         let (graph, _) = graph.select(|change| match change.address.segments() {
             _ if self.is_whole() => true,
             [Segment::Machine(name), Segment::Runtime | Segment::Artifacts] => serving.contains(name),
@@ -405,6 +405,7 @@ struct Relations<'plan> {
     running: &'plan BTreeMap<Name, BTreeSet<Name>>,
     callers: BTreeMap<&'plan Name, BTreeSet<&'plan Name>>,
     moving: BTreeSet<Address>,
+    started: BTreeMap<Address, Name>,
     restoring: BTreeSet<Name>,
     leaving: BTreeSet<Name>,
     unclaimed: BTreeMap<&'plan Name, BTreeMap<&'plan str, Storage<'plan>>>,
@@ -416,6 +417,7 @@ impl<'plan> Relations<'plan> {
         let is_complete = planning.is_complete();
         let withdrawn = planning.published.iter().filter(|(owner, held)| is_complete && !(held.is_empty() || routes.contains_key(owner) || planning.is_kept(owner)));
         let withdrawn = withdrawn.map(|(owner, _)| owner.clone()).collect();
+        let open = planning.state.records.iter().filter(|(address, record)| record.open().is_some() && address.kind() == Kind::Process && address.parent().is_some_and(|app| planning.includes(&app)));
         Ok(Self {
             planning,
             routes: routes.into_iter().filter(|(owner, _)| planning.includes(owner)).collect(),
@@ -428,6 +430,7 @@ impl<'plan> Relations<'plan> {
                     .chain(planning.hosts().cartesian_product(&planning.placement.ingress).map(|(host, entry)| (host, [entry.name()]))),
             ),
             moving: planning.moving(),
+            started: open.filter_map(|(task, record)| Some((task.clone(), TaskRun::latest(record)?.machine?.name().clone()))).collect(),
             restoring: planning.unfinished()?.into_iter().map(|(_, publication)| publication.gateway.name().clone()).collect(),
             leaving: planning.leaving()?,
             unclaimed: planning.hosts().map(|name| (name, planning.unclaimed(name))).filter(|(_, left)| !left.is_empty()).collect(),
@@ -513,7 +516,7 @@ impl<'plan> Relations<'plan> {
     }
 
     fn order(&self, of: &Wanted, on: &Wanted) -> Option<Order> {
-        let Self { planning, running, routes, callers, restoring, leaving, .. } = self;
+        let Self { planning, running, routes, callers, started, restoring, leaving, .. } = self;
         let (topology, gateway, named) = (&planning.topology, &planning.gateway, planning.named);
         let (needs, after) = (|holds: bool| holds.then_some(Order::Needs), |holds: bool| holds.then_some(Order::After));
         let (is_same, is_leaving) = (of.address.segments().first() == on.address.segments().first(), of.is_leaving());
@@ -551,6 +554,8 @@ impl<'plan> Relations<'plan> {
             ([Segment::Machine(host), Segment::Services], [Segment::Machine(caller), Segment::Runtime]) =>
                 after(!is_same && !self.planning.is_known(caller) && callers.get(host).is_some_and(|callers| callers.contains(caller))),
             ([Segment::App(app), Segment::Artifacts], [Segment::Machine(host), Segment::Runtime]) => needs(self.runs_on(app, None, host)),
+
+            ([Segment::App(_), Segment::Process(_)], [Segment::Machine(host), Segment::Runtime]) => after(started.get(&of.address) == Some(host)),
 
             ([asset, Segment::Attachment], [Segment::App(app), Segment::Process(process)]) =>
                 needs(self.planning.hosts().any(|host| self.moves_to(asset, host) && self.runs_on(app, Some(process), host))),

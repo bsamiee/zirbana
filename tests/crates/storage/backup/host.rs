@@ -98,16 +98,17 @@ async fn an_id_stands_for_its_first_contents_and_takes_a_later_lock() -> Result<
     repository.save(Capture { retain_until: Some(soon), ..capture(&orders, Uuid::new_v4(), source.path()) }).await?;
     let mut removed = Vec::new();
     while Timestamp::now() <= soon {
-        removed.extend(repository.retain(&orders, one, one).await?);
+        removed.extend(repository.retain(&orders, one, one).await?.0);
     }
-    removed.extend(repository.retain(&orders, one, one).await?);
+    removed.extend(repository.retain(&orders, one, one).await?.0);
     assert_eq!(removed.len(), 3, "both archives without a lock go, and the third once its lock has ended");
     let (kept, _) = repository.list(Some(&orders), one).await?;
     assert_eq!(kept.iter().map(|archive| archive.id).collect::<Vec<_>>(), [newest.id, id], "the locked archive outlives its turn");
-    let left = match repository.remove(&kept, one).await {
-        Err(RepositoryError::Unremoved { left, .. }) => left.into_iter().map(|(_, archive, refused)| (archive, matches!(refused.refusal(), Some(Refusal::State(_))))).collect(),
-        outcome => vec![(newest.id, outcome.is_ok())],
-    };
-    assert_eq!(left, [(id, true)], "a lock is named as what keeps an archive");
+    let mut left = Vec::new();
+    for archive in &kept {
+        let refused = repository.remove(&orders, archive.id, archive.version.as_deref()).await.err();
+        left.push(refused.map(|refused| matches!(refused.refusal(), Some(Refusal::State(_)))));
+    }
+    assert_eq!(left, [None, Some(true)], "a lock is named as what keeps an archive");
     Ok(())
 }
