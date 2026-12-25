@@ -2,7 +2,6 @@ use core::error::Error;
 use std::collections::BTreeMap;
 use std::env;
 use std::sync::nonpoison::Mutex;
-use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -11,6 +10,7 @@ use http::StatusCode;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
+use tokio::runtime::Runtime;
 use tokio::time::timeout;
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, online, reply};
 use zirbana_placement::catalog::ServiceEngine;
@@ -25,9 +25,10 @@ const CLUSTER: &str = "9cc10173-e9ea-4176-9dbc-a4cee4c4ff30";
 
 const PASSWORD: &str = "managed-trial";
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Digitalocean {
-    reached: Arc<OnceLock<(u16, String)>>,
+    port: u16,
+    authority: String,
     pools: Mutex<BTreeMap<String, Value>>,
 }
 
@@ -36,7 +37,7 @@ impl Cloud for Digitalocean {
     async fn answer(&self, request: Request<Bytes>) -> Reply {
         let stated = zirbana::decoding::read::<Value>(request.body()).unwrap_or_default();
         let field = |name: &str| stated.get(name).cloned().unwrap_or_default();
-        let (Some((port, authority)), mut pools) = (self.reached.get(), self.pools.lock()) else { return reply(StatusCode::SERVICE_UNAVAILABLE, "{}") };
+        let (Self { port, authority, .. }, mut pools) = (self, self.pools.lock());
         let connection = |database: &Value| json!({ "host": "127.0.0.1", "port": port, "user": "doadmin", "password": PASSWORD, "database": database, "ssl": true });
         let pooled = |name: &str| json!({ "name": name, "mode": "transaction", "db": field("db"), "user": field("user"), "size": field("size"), "connection": connection(&field("db")) });
         let cluster = json!({ "id": CLUSTER, "name": "ledgers", "engine": "pg", "version": "19", "size": "db-s-1vcpu-1gb", "num_nodes": 1, "region": "nyc3", "status": "online", "rules": [], "connection": connection(&json!("defaultdb")) });
@@ -88,18 +89,19 @@ async fn served_over_tls(own: &Own) -> Result<(u16, String), Box<dyn Error>> {
 
 #[test]
 fn an_app_given_a_database_of_its_own_on_a_managed_cluster_leaves_the_one_it_read() -> Outcome {
-    let cloud = Digitalocean::default();
-    let reached = Arc::clone(&cloud.reached);
-    online(cloud, async move |_| {
+    let runtime = Runtime::new()?;
+    let (own, machine, cloud) = runtime.block_on(async {
         let own = Own::start("host-managed", ServiceEngine::Postgres.image(), &BTreeMap::new()).await?;
-        reached.set(served_over_tls(&own).await?).map_err(|_| "the cluster is stated twice")?;
+        let (port, authority) = served_over_tls(&own).await?;
+        Ok::<_, Box<dyn Error>>((own, Machine::start("managed").await?, Digitalocean { port, authority, pools: Mutex::default() }))
+    })?;
+    online(cloud, async move |_| {
         let [port, _] = own.ports;
         for statement in ["SET ROLE doadmin; CREATE ROLE ledger LOGIN", "CREATE DATABASE ledger", "REVOKE CONNECT ON DATABASE ledger FROM PUBLIC"] {
             sqlx::raw_sql(statement).execute(&mut own.login(port, "postgres").await?).await?;
         }
         sqlx::raw_sql("ALTER DATABASE ledger OWNER TO doadmin").execute(&mut own.login(port, "postgres").await?).await?;
 
-        let machine = Machine::start("managed").await?;
         let applied = async |readers: &[&str]| -> Result<Vec<String>, Box<dyn Error>> {
             let apps = ["shop", "desk"].map(|name| app(name, &json!({ "db": { "postgres": {} } }), &json!({ "serve": { "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } } })));
             let overrides = readers.iter().map(|name| json!({ "app": format!("app:{name}"), "resources": { "db": { "existing": "ledger" } } })).collect::<Vec<_>>();
