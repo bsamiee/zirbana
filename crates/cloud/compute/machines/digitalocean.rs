@@ -116,7 +116,7 @@ impl Kind<Team> for Machine {
             "vpc_uuid": vpc,
             "subnet_uuid": subnet,
         });
-        team.post::<Self>(&["droplets"], body).await
+        team.post(&["droplets"], body).await
     }
 
     async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
