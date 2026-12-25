@@ -44,7 +44,7 @@ pub(crate) struct Transaction {
 }
 
 impl Transaction {
-    pub(super) fn identify(name: &str, retention: Retention) -> String { format!("{}-{}-{}", key(name), Uuid::new_v4().simple(), retention != Retention::Remove) }
+    pub(super) fn identify(name: &str, predecessors: usize, retention: Retention) -> String { format!("{}-{}-{predecessors}-{}", key(name), Uuid::new_v4().simple(), retention != Retention::Remove) }
 
     pub(crate) fn read<'held>(project: &Project, containers: impl IntoIterator<Item = (&'held str, Option<&'held str>, Option<&'held HashMap<String, String>>)>) -> Vec<Self> {
         let prefix = staged_prefix(project);
@@ -67,13 +67,17 @@ impl Transaction {
 
     pub(crate) fn concerns(&self, name: &str) -> bool { self.id.starts_with(&key(name)) || self.records.iter().any(|record| record.name == name) }
 
-    pub(super) fn is_installed(&self) -> bool { self.records.iter().any(|record| record.stage.is_none()) }
+    pub(crate) fn is_installed(&self) -> bool { self.records.iter().any(|record| record.stage.is_none()) }
+
+    pub(crate) fn has_lost_predecessors(&self) -> bool {
+        self.is_installed() && self.id.rsplit('-').nth(1).and_then(|stated| stated.parse().ok()).is_some_and(|stated: usize| self.predecessors().count() < stated)
+    }
 
     pub(super) fn keeps_predecessors(&self) -> bool { self.id.ends_with("true") }
 
     pub(crate) fn is_kept(&self) -> bool { self.keeps_predecessors() && self.is_installed() && !self.records.iter().any(|record| record.stage == Some(Stage::Incoming)) }
 
-    pub(super) fn candidates(&self) -> impl DoubleEndedIterator<Item = &Record> { self.records.iter().filter(|record| record.is_candidate()) }
+    pub(crate) fn candidates(&self) -> impl DoubleEndedIterator<Item = &Record> { self.records.iter().filter(|record| record.is_candidate()) }
 
     pub(super) fn predecessors(&self) -> impl DoubleEndedIterator<Item = &Record> { self.records.iter().filter(|record| !record.is_candidate()) }
 
