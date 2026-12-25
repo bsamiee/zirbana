@@ -104,7 +104,8 @@ Processes of a named environment receive endpoint and protocol in the standard `
 
 - Tasks and the processes of `zirbana up` receive none of these variables
 - `zirbana exec` passes the collector of the backend and the first four attributes
-- Without a declared collector, processes receive no `OTEL_EXPORTER_OTLP_*` variable. Start the exporter of an SDK only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set, as most would otherwise send to their own container, where nothing listens
+- Without a declared collector, processes receive no `OTEL_EXPORTER_OTLP_*` variable
+- Start the exporter of an SDK only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set. Most otherwise send to their own container, where nothing listens
 - App settings arrive as `ZIRBANA_<KEY>`, so they cannot replace an `OTEL_*` variable or add one
 - For a collector with a login, declare a `secret()` setting and pass it to the exporter in app code
 
@@ -144,6 +145,7 @@ Webhooks receive a JSON `POST` when an alert starts to fire and when it ends, wi
 - Undetermined evidence leaves an alert as it was
 - Leaving a rule out of the next `slo` of the same objective ends its alert. Changing its numbers or the webhook address continues it
 - Objectives with other names keep their alerts and receivers apart, such as `pages` and `tickets` for one probe
+- Before you rename or drop an objective, run its `slo` once with `--webhook` and without `--alert`. Its receiver otherwise never learns of the end
 - Without `--webhook`, `slo` prints the state of each rule and records nothing
 - Receivers that were away get their notifications from the next `slo`. Answers 400, 413 and 422 refuse a notification for good
 - `slo` exits with status 0 for a missed objective and a firing alert, and fails when it cannot deliver a notification

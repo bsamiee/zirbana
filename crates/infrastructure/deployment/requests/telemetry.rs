@@ -223,7 +223,7 @@ pub struct Objective {
     #[serde(flatten)]
     pub history: History,
     #[arg(help = "Name of the objective, such as pages. It tells its alerts from those of other objectives for the same probe")]
-    pub objective: String,
+    pub objective: Name,
     #[command(flatten)]
     pub identity: ProbeArguments,
     #[arg(long, help = "Target availability as a fraction between zero and one")]
@@ -239,7 +239,7 @@ pub struct Objective {
     #[serde_as(as = "Vec<DisplayFromStr>")]
     #[schemars(with = "Vec<String>")]
     pub alerts: Vec<BurnRateRule>,
-    #[arg(long, help = "POST firing and recovery transitions to this URL. An alert whose rule is no longer stated recovers")]
+    #[arg(long, help = "POST firing and recovery transitions to this URL. An alert of this objective whose rule is no longer stated recovers")]
     pub webhook: Option<Url>,
     #[arg(long, default_value_t = Objective::webhook_limit())]
     #[serde(default = "Objective::webhook_limit")]
@@ -360,7 +360,7 @@ pub(super) async fn probe(request: Probe, run: &Run, host: &Host, reply: &mut dy
 
 pub(super) async fn evaluate(request: Objective, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     let Objective { history, objective, identity, target, window, until, alerts, webhook, webhook_timeout } = request;
-    let objective = ServiceLevelObjective::new(objective, target, window.into(), identity.every.into(), alerts)?;
+    let objective = ServiceLevelObjective::new(objective.to_string(), target, window.into(), identity.every.into(), alerts)?;
     let receiver = webhook.map(|endpoint| Webhook::new(endpoint, webhook_timeout.into())).transpose()?;
     let store = MonitoringStore::new(&history.path(host));
     run.bounded(async || {

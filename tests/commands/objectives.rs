@@ -1,11 +1,16 @@
-use std::error::Error;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener};
+use core::error::Error;
+use core::time::Duration;
+use std::io;
 use std::sync::mpsc::{Receiver, channel};
-use std::thread;
-use std::time::Duration;
 
-use serde_json::Value;
+use axum::Router;
+use axum::body::Bytes;
+use axum::http::StatusCode;
+use tokio::process::Command;
+use tokio::task::JoinSet;
+use tokio::time::sleep;
+use zirbana_faults::wire::served;
+use zirbana_monitoring::storage::Notification;
 
 use super::{Answer, Project};
 
@@ -13,50 +18,45 @@ use super::{Answer, Project};
 
 const PROBED: [&str; 10] = ["--namespace", "tools", "--environment", "production", "--name", "cart", "--location", "office", "--every", "1s"];
 
-fn receiving() -> Result<(SocketAddr, Receiver<Value>), Box<dyn Error>> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    let (address, (sender, received)) = (listener.local_addr()?, channel());
-    thread::spawn(move || {
-        listener.incoming().flatten().try_for_each(|mut asked| {
-            let mut reader = BufReader::new(asked.try_clone()?);
-            let head = reader.by_ref().lines().map_while(Result::ok).take_while(|line| !line.is_empty()).collect::<Vec<_>>();
-            let length = head.iter().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length: ")?.parse().ok()).unwrap_or_default();
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body)?;
-            sender.send(serde_json::from_slice(&body)?)?;
-            write!(asked, "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n")?;
-            Ok::<_, Box<dyn Error>>(())
-        })
-        .ok()
-    });
-    Ok((address, received))
+async fn receiving() -> io::Result<(String, Receiver<Notification>, JoinSet<io::Result<()>>)> {
+    let (sender, received) = channel();
+    let kept = async move |body: Bytes| serde_json::from_slice(&body).ok().and_then(|sent| sender.send(sent).ok()).ok_or(StatusCode::BAD_REQUEST);
+    let (endpoint, serving) = served(Router::new().fallback(kept)).await?;
+    Ok((format!("{endpoint}/alerts"), received, serving))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[test]
-fn objectives_of_one_probe_keep_their_alerts_and_receivers_apart() -> Result<(), Box<dyn Error>> {
+#[tokio::test]
+async fn objectives_of_one_probe_keep_their_alerts_and_receivers_apart() -> Result<(), Box<dyn Error>> {
     let project = Project::new(&[])?;
-    let (pager, paged) = receiving()?;
-    let (desk, filed) = receiving()?;
-    let failed = Answer::of(project.engine(&["telemetry", "probe", "tcp://127.0.0.1:1"]).args(PROBED))?;
-    assert_eq!(failed.status, Some(69), "{}", failed.stderr);
-    thread::sleep(Duration::from_secs(1));
-
-    let judged = |objective: &str, rules: &[&str], receiver: SocketAddr| {
-        let mut command = project.engine(&["telemetry", "slo", objective, "--target", "0.9", "--window", "1m", "--webhook", &format!("http://{receiver}/alerts")]);
-        command.args(PROBED).args(rules.iter().flat_map(|rule| ["--alert", rule]));
-        Answer::of(&mut command).map(|answer| assert_eq!(answer.status, Some(0), "{}", answer.stderr))
+    let ((pager, paged, _paging), (desk, filed, _filing)) = (receiving().await?, receiving().await?);
+    let asked = async |arguments: &[&str]| {
+        let mut command = project.engine(arguments);
+        command.args(PROBED);
+        Command::from(command).output().await.map(Answer::from)
     };
+    let failed = asked(&["telemetry", "probe", "tcp://127.0.0.1:1"]).await?;
+    assert_eq!(failed.status, Some(69), "{}", failed.stderr);
+    sleep(Duration::from_secs(1)).await;
+
+    let judged = async |objective: &str, receiver: &str, rules: &[&str]| {
+        let stated = ["telemetry", "slo", objective, "--target", "0.9", "--window", "1m", "--webhook", receiver];
+        let answer = asked(&[&stated[..], rules].concat()).await?;
+        assert_eq!(answer.status, Some(0), "{objective}: {}", answer.stderr);
+        Ok::<_, io::Error>(())
+    };
+    let told = |received: &Receiver<Notification>| received.try_iter().map(|sent| (sent.alert.rule, sent.firing)).collect::<Vec<_>>();
+    let alert = |rule: &str, is_firing: bool| (rule.to_owned(), is_firing);
     for _ in 0..2 {
-        judged("pages", &["fast=0.1:1m:1m"], pager)?;
-        judged("tickets", &["fast=0.1:1m:1m", "slow=0.1:1m:1m"], desk)?;
+        judged("pages", &pager, &["--alert=fast=0.1:1m:1m"]).await?;
+        judged("tickets", &desk, &["--alert=fast=0.1:1m:1m", "--alert=slow=0.1:1m:1m"]).await?;
     }
-    let told = |received: &Receiver<Value>| received.try_iter().map(|sent| (sent.pointer("/alert/rule").and_then(Value::as_str).map(str::to_owned), sent.get("firing").and_then(Value::as_bool))).collect::<Vec<_>>();
-    let alert = |rule: &str, is_firing| (Some(rule.to_owned()), Some(is_firing));
     assert_eq!((told(&paged), told(&filed)), (vec![alert("fast", true)], vec![alert("fast", true), alert("slow", true)]));
 
-    judged("tickets", &["fast=0.1:1m:1m"], desk)?;
+    judged("tickets", &desk, &["--alert=fast=0.1:1m:1m"]).await?;
     assert_eq!((told(&paged), told(&filed)), (Vec::new(), vec![alert("slow", false)]), "a rule that is left out ends for its own objective alone");
+    judged("tickets", &desk, &[]).await?;
+    assert_eq!((told(&paged), told(&filed)), (Vec::new(), vec![alert("fast", false)]), "an objective without rules ends its alerts and no other");
     Ok(())
 }

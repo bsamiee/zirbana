@@ -43,12 +43,12 @@ fn exec_ends_as_its_command_ended_with_its_bytes_on_their_streams(#[case] end: &
 fn a_command_gets_the_settings_of_its_app_and_of_no_other() -> io::Result<()> {
     let project = Project::declaring(APPS)?;
     let value = OsString::from_vec(b"value-\xff-raw".to_vec());
-    let names = ["ZIRBANA_LOG_LEVEL", "ZIRBANA_STRIPE_KEY", "OTEL_SERVICE_NAME", "OTEL_EXPORTER_OTLP_ENDPOINT", SECRET, "ZIRBANA_APP_WORKER__TOKEN", "EDITOR"];
+    let names = ["ZIRBANA_LOG_LEVEL", "ZIRBANA_STRIPE_KEY", "OTEL_SERVICE_NAME", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_PROTOCOL", SECRET, "ZIRBANA_APP_WORKER__TOKEN", "EDITOR"];
     let script = names.map(|name| format!(r#"printf '%s\n' "${{{name}-unset}}""#)).join(";");
     let mut command = shell(&project, &script);
     command.env(SECRET, &value).env("ZIRBANA_APP_WORKER__TOKEN", "other").env("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.example").env("EDITOR", "vi");
     let output = command.output()?;
-    let want = [OsStr::new("info"), &value, OsStr::new("web"), OsStr::new("unset"), OsStr::new("unset"), OsStr::new("unset"), OsStr::new("vi"), OsStr::new("")];
+    let want = [OsStr::new("info"), &value, OsStr::new("web"), OsStr::new("unset"), OsStr::new("unset"), OsStr::new("unset"), OsStr::new("unset"), OsStr::new("vi"), OsStr::new("")];
     assert_eq!(output.stdout.split(|&byte| byte == b'\n').map(OsStr::from_bytes).collect::<Vec<_>>(), want);
     Ok(())
 }

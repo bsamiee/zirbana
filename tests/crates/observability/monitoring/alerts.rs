@@ -81,7 +81,7 @@ fn a_burn_rate_is_decided_once_no_missing_check_can_change_it(
     let share = budget * (1_000 - target) * u64::from(long * multiple);
     prop_assume!(share < u64::from(long) * 1_000_000, "the rule could never fire");
     let rule = BurnRateRule { name: "page".to_owned(), budget: Decimal::new(budget.cast_signed(), 3), short: MINUTE * short, long: MINUTE * long };
-    let objective = ServiceLevelObjective::new("pages".to_owned(), Decimal::new(target.cast_signed(), 3), MINUTE * (long * multiple), MINUTE, [rule]).map_err(|refused| TestCaseError::fail(refused.to_string()))?;
+    let objective = ServiceLevelObjective::new("pages".to_owned(), Decimal::new(target.cast_signed(), 3), MINUTE * (long * multiple), MINUTE, [rule])?;
     let through = Timestamp::UNIX_EPOCH + SignedDuration::from_secs(600_000);
     let report = objective.evaluate(PROBE, latest_checks(through, checks.iter().copied()), through);
 
