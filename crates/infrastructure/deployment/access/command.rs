@@ -14,7 +14,7 @@ use zirbana::reference::{Kind, LOCAL};
 use zirbana_placement::connection::{Access, Bindings};
 use zirbana_placement::resources::Resources;
 use zirbana_telemetry::ServiceIdentity;
-use zirbana_terminal::process::{ExitStatus, Group, Output};
+use zirbana_terminal::process::{ExitStatus, Group};
 use zirbana_terminal::pty;
 
 use crate::accounts::credentials::is_app_variable;
@@ -48,18 +48,22 @@ impl requests::Command for Exec {
         .await
     }
 
-    async fn capture(self, lifetime: &Run, host: &Host, Streams { stdout, stderr }: Streams<'_>) -> Result<Output<Cancel>, DeploymentError> {
+    async fn capture(self, lifetime: &Run, host: &Host, Streams { stdout, stderr }: Streams<'_>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
         Box::pin(defined(lifetime, host, async |run, definition| {
             let (mut command, mut session) = Box::pin(prepare(run, definition.document(), self.app.name(), &self.command, host)).await?;
+            let mut lost = None;
             let interrupted = async {
                 tokio::select! {
-                    failure = session.wait() => Err(failure),
-                    cancel = run.interrupted() => Ok(cancel),
+                    failure = session.wait() => {
+                        lost = Some(failure);
+                        Cancel::Requested
+                    }
+                    cancel = run.interrupted() => cancel,
                 }
             };
             let captured = Box::pin(Group::capture(&mut command, self.stdin.as_deref().map(str::as_bytes), (stdout, stderr), Stop::within().into(), interrupted)).await;
             let captured = captured.map_err(|source| DeploymentError::from(source).during("run the command"));
-            session.finish(captured.and_then(|output| Ok(Output { interruption: output.interruption.transpose()?, ..output }))).await
+            session.finish(DeploymentError::cleaned(captured, lost.map_or(Ok(()), Err))).await
         }))
         .await
     }

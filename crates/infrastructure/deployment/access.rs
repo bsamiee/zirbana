@@ -20,7 +20,7 @@ use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::{Instance, ServicePlacement};
 use zirbana_terminal::console::Console;
-use zirbana_terminal::process::{ExitStatus, Output};
+use zirbana_terminal::process::ExitStatus;
 
 use crate::accounts::requirements::Scope;
 use crate::application::container::process_name;
@@ -258,13 +258,13 @@ impl Command for Connect {
         .await
     }
 
-    async fn capture(self, lifetime: &Run, host: &Host, Streams { stdout, stderr }: Streams<'_>) -> Result<Output<Cancel>, DeploymentError> {
+    async fn capture(self, lifetime: &Run, host: &Host, Streams { stdout, stderr }: Streams<'_>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let destination = self.destination(run, definition.document(), host).await?;
             let console = Console::new(self.stdin.as_deref().unwrap_or_default().as_bytes(), stdout, stderr, None);
             match run.bounded(async || destination.attach(&self.command, console).await).await {
-                Err(DeploymentError::Ended { cancel, .. }) => Ok(Output::new(None, Some(cancel))),
-                ended => Ok(Output::new(Some(ended?), None)),
+                Err(DeploymentError::Ended { cancel, .. }) => Ok(Err(cancel)),
+                ended => ended.map(Ok),
             }
         })
         .await

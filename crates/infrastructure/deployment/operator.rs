@@ -23,6 +23,7 @@ use crate::machines::servers;
 use crate::network::Topology;
 use crate::ownership::{checkout, project};
 use crate::state::{Claim, ClaimStore, Snapshot};
+use crate::suppliers::Suppliers;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -74,6 +75,10 @@ impl<'project> Operator<'project> {
 
     pub(crate) fn connections<'opened>(&'opened self, named: &'opened Environment) -> Connections<'opened> { Connections::new(&self.host.home, &self.project, named, &self.accounts, &self.held.names) }
 
+    pub(crate) const fn suppliers<'opened>(&'opened self, connections: &'opened Connections<'opened>, claim: &'opened Claim, state: &'opened Snapshot) -> Suppliers<'opened> {
+        Suppliers { backend: &self.document.backend, connections, claim, state, .. }
+    }
+
     pub(crate) const fn topology<'opened>(&'opened self, named: &'opened Environment) -> Topology<'opened> {
         Topology { backend: &self.document.backend, environment: named, accounts: &self.accounts }
     }
@@ -97,7 +102,7 @@ impl<'project> Operator<'project> {
 impl Connections<'_> {
     pub(crate) async fn client(&self, machine: &Machine, state: &Snapshot) -> Result<zirbana_ssh::Client, DeploymentError> {
         machine.uses_ssh().ok_or_else(|| servers::unsupported(machine, format!("{} has no SSH transport", machine.capacity)))?;
-        self.open(machine, state).await
+        self.open(machine, state.into()).await
     }
 
     pub(crate) async fn docker(&self, machine: &Machine, state: &Snapshot) -> Result<Docker, DeploymentError> { Ok(Docker::connect(zirbana_docker::Host::from(&self.client(machine, state).await?))?) }

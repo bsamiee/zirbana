@@ -71,26 +71,28 @@ fn lines() -> impl Strategy<Value = Vec<Line>> {
 
 fn body(key: &str) -> Option<&str> { key.split_whitespace().find(|field| field.starts_with("AAAA")) }
 
-fn stated(policy: HostKeyPolicy) -> Result<BTreeSet<(&'static str, String)>, Box<dyn Error>> {
-    let (marker, keys, otherwise) = match policy {
-        HostKeyPolicy::AcceptNew => return Ok(BTreeSet::new()),
-        HostKeyPolicy::Known(keys) => ("", keys, BTreeSet::new()),
-        HostKeyPolicy::CertificateAuthority(keys) => ("@cert-authority", keys, BTreeSet::new()),
-        HostKeyPolicy::Revoked { keys, otherwise } => ("@revoked", keys, stated(*otherwise)?),
-    };
-    let own = keys.iter().map(|key| Ok((marker, body(&key.to_openssh()?).ok_or("a key without its body")?.to_owned())));
-    own.chain(otherwise.into_iter().map(Ok)).collect()
+fn stated(HostKeyPolicy { keys, authorities, revoked, .. }: &HostKeyPolicy) -> Result<BTreeSet<(&'static str, String)>, Box<dyn Error>> {
+    let marked = [("", keys), ("@cert-authority", authorities), ("@revoked", revoked)];
+    marked.into_iter().flat_map(|(marker, listed)| listed.iter().map(move |key| Ok((marker, body(&key.to_openssh()?).ok_or("a key without its body")?.to_owned())))).collect()
 }
 
-fn found(file: &Path, name: &str) -> Result<BTreeSet<(&'static str, String)>, Box<dyn Error>> {
+fn listed(file: &Path, name: &str) -> Result<BTreeSet<(&'static str, String)>, Box<dyn Error>> {
     let listed = String::from_utf8(Command::new("ssh-keygen").args(["-F", name, "-f"]).arg(file).output()?.stdout)?;
     let entries = listed.lines().filter(|line| !line.starts_with('#')).filter_map(|line| {
         let marker = ["@cert-authority", "@revoked"].into_iter().find(|marker| line.trim_start().starts_with(marker));
         Some((marker.unwrap_or_default(), body(line)?.to_owned()))
     });
-    let entries = entries.collect::<BTreeSet<_>>();
-    let is_known = entries.iter().any(|(marker, _)| marker.is_empty());
-    Ok(entries.into_iter().filter(|(marker, _)| !is_known || *marker != "@cert-authority").collect())
+    Ok(entries.collect())
+}
+
+fn found(file: &Path, host: &str, port: u16) -> Result<BTreeSet<(&'static str, String)>, Box<dyn Error>> {
+    if port == 22 {
+        return listed(file, host);
+    }
+    let (exact, plain) = (listed(file, &format!("[{host}]:{port}"))?, listed(file, host)?);
+    let has_authority = exact.iter().any(|(marker, _)| *marker == "@cert-authority");
+    let general = plain.into_iter().filter(|(marker, _)| *marker == "@revoked" || *marker == "@cert-authority" && !has_authority);
+    Ok(exact.iter().cloned().chain(general).collect())
 }
 
 async fn presenting(identities: Vec<(PrivateKey, Option<Certificate>)>) -> Result<NonZero<u16>, Box<dyn Error>> {
@@ -143,10 +145,9 @@ fn a_host_is_trusted_with_the_keys_openssh_finds_for_it(
         if hashed {
             Command::new("ssh-keygen").args(["-H", "-f"]).arg(&file).output()?.status.exit_ok()?;
         }
-        let dialled = host.to_ascii_lowercase();
-        let name = if port == 22 { dialled } else { format!("[{dialled}]:{port}") };
-        let policy = Runtime::new()?.block_on(HostKeyPolicy::known_hosts([folder.path().join("absent"), file.clone()], host.into(), NonZero::try_from(port)?, HostKeyPolicy::AcceptNew))?;
-        Ok((stated(policy)?, found(&file, &name)?))
+        let unknown = HostKeyPolicy { accepts_new: true, ..HostKeyPolicy::default() };
+        let policy = Runtime::new()?.block_on(unknown.with_known_hosts([folder.path().join("absent"), file.clone()], host.into(), NonZero::try_from(port)?))?;
+        Ok((stated(&policy)?, found(&file, &host.to_ascii_lowercase(), port)?))
     };
     let (stated, found) = read().map_err(|failure| TestCaseError::fail(failure.to_string()))?;
     prop_assert_eq!(stated, found);
@@ -165,7 +166,7 @@ fn a_host_is_trusted_with_the_keys_openssh_finds_for_it(
 async fn a_certificate_is_an_identity_only_as_its_authority_issued_it(#[case] issue: Issue, #[case] revoked: &[u8], #[case] accepted: bool) -> Result<(), Box<dyn Error>> {
     let port = presenting(vec![(key(PRESENTED), Some(issue.certificate()?))]).await?;
     let public = |seed: u8| key(seed).public_key().clone();
-    let policy = HostKeyPolicy::Revoked { keys: revoked.iter().copied().map(public).collect(), otherwise: Box::new(HostKeyPolicy::CertificateAuthority(vec![public(0), public(AUTHORITY)])) };
+    let policy = HostKeyPolicy { authorities: vec![public(0), public(AUTHORITY)], revoked: revoked.iter().copied().map(public).collect(), ..HostKeyPolicy::default() };
     match Client::open(options(port, policy)).await {
         Ok(client) => assert_eq!((accepted, client.host_key().key_data()), (true, public(PRESENTED).key_data())),
         Err(refused) => {
@@ -177,12 +178,12 @@ async fn a_certificate_is_an_identity_only_as_its_authority_issued_it(#[case] is
 }
 
 #[rstest]
-#[case::unknown(HostKeyPolicy::AcceptNew)]
-#[case::unknown_beside_a_revoked_key(HostKeyPolicy::Revoked { keys: vec![key(0).public_key().clone()], otherwise: Box::new(HostKeyPolicy::AcceptNew) })]
+#[case::unknown(HostKeyPolicy::default())]
+#[case::unknown_beside_a_revoked_key(HostKeyPolicy { revoked: vec![key(0).public_key().clone()], ..HostKeyPolicy::default() })]
 #[tokio::test]
 async fn a_host_seen_once_is_known_by_that_key_from_then_on(#[case] policy: HostKeyPolicy) -> Result<(), Box<dyn Error>> {
     let port = presenting([PRESENTED, PRESENTED, AUTHORITY].map(|seed| (key(seed), None)).into()).await?;
-    let first = Client::open(options(port, policy)).await?;
+    let first = Client::open(options(port, HostKeyPolicy { accepts_new: true, ..policy })).await?;
     let again = first.reconnect().await?;
     assert_matches!(again.reconnect().await, Err(SshError::HostKey { expected, .. }) if expected == [key(PRESENTED).fingerprint(HashAlg::Sha256)]);
     Ok(())

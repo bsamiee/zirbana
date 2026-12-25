@@ -294,14 +294,14 @@ impl Retirement {
     }
 
     async fn execute(&self, run: &Run, inputs: &Inputs<'_>, Discovery { machines, actions, mut outcomes }: Discovery, graph: Graph<Address, Value>, claim: &Claim) -> Result<Applied, DeploymentError> {
-        let connections = inputs.operator.connections(&inputs.recorded);
+        let (state, connections) = (claim.state(), inputs.operator.connections(&inputs.recorded));
         let ids = inputs.named.machines.iter().filter_map(|machine| Some((machine.id.clone(), machines.get(machine.id.name())?.docker.clone()))).collect();
         let (reviewed, retiring) = (self.actions.iter().map(|(target, _)| target).collect::<BTreeSet<_>>(), inputs.retiring());
         outcomes.extend(actions.iter().filter(|(target, _)| !reviewed.contains(target)).map(|(target, _)| unavailable(target.clone(), RemovalError::Drift)));
         let removing = Removing {
             plan: self,
             inputs,
-            suppliers: Suppliers { backend: &self.backend, connections: &connections, claim, dockers: &ids, .. },
+            suppliers: Suppliers { dockers: &ids, ..inputs.operator.suppliers(&connections, claim, &state) },
             machines: &machines,
             found: actions.iter().map(|(target, effect)| (target, effect)).collect(),
             is_blocked: outcomes.iter().any(|outcome| outcome.blocks_provider(&retiring)),
@@ -311,11 +311,11 @@ impl Retirement {
         let (execution, ended) = execute(run, graph, BTreeMap::new(), claim, false, pending(), async |step| removing.perform(step).await).await;
         let mut applied = removing.report(outcomes, execution, ended);
         let is_finished = self.is_whole() && !applied.partial();
-        let state = claim.state();
+        let left = claim.state();
         let concluding = claim.update(|draft| {
             if is_finished {
                 draft.abandon_release();
-                draft.records.retain(|address, _| !is_released(address) || inputs.protection(&state, address).is_some());
+                draft.records.retain(|address, _| !is_released(address) || inputs.protection(&left, address).is_some());
             }
             Ok::<_, StateFailure>(())
         });

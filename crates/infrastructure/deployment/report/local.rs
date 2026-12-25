@@ -91,8 +91,9 @@ pub fn guest(Needed { needs_tools, change }: &Needed, restarted: &[String]) -> V
     let guest = match change {
         Some(zirbana_lima::Change::Create) => Some(Effect { action: "create", subject: subject(), reason: Reason::Missing, .. }),
         Some(zirbana_lima::Change::Start) => Some(Effect { action: "start", subject: subject(), reason: Reason::Stopped, .. }),
-        Some(zirbana_lima::Change::Edit { running: false, settings }) => Some(Effect { action: "edit and start", subject: subject(), reason: declared(settings), .. }),
-        Some(zirbana_lima::Change::Edit { running: true, settings }) => Some(Effect { action: "restart", subject: subject(), reason: declared(settings), interruption: Interruption::Service }),
+        Some(zirbana_lima::Change::Restart(settings)) if settings.is_empty() => Some(Effect { action: "restart", subject: subject(), reason: Reason::Unfinished, interruption: Interruption::Service }),
+        Some(zirbana_lima::Change::Edit(settings)) => Some(Effect { action: "edit and start", subject: subject(), reason: declared(settings), .. }),
+        Some(zirbana_lima::Change::Restart(settings)) => Some(Effect { action: "restart", subject: subject(), reason: declared(settings), interruption: Interruption::Service }),
         None if *needs_tools => Some(Effect { action: "planned once its programs are installed", subject: subject(), .. }),
         Some(zirbana_lima::Change::Unchanged) | None => None,
     };

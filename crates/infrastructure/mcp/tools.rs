@@ -1,7 +1,6 @@
 use core::iter;
 use core::num::NonZero;
 use std::error::Report;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -9,7 +8,7 @@ use std::sync::Arc;
 use itertools::Itertools;
 use rmcp::ErrorData;
 use rmcp::handler::server::tool::{ToolCallContext, ToolRoute, ToolRouter};
-use rmcp::model::{CallToolResult, JsonObject, Tool, ToolAnnotations};
+use rmcp::model::{CallToolResult, ContentBlock, JsonObject, Tool, ToolAnnotations};
 use rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH;
 use schemars::generate::SchemaSettings;
 use schemars::transform::{RecursiveTransform, Transform};
@@ -64,14 +63,13 @@ impl Reply for Values {
 struct Output {
     value: Value,
     omitted_bytes: usize,
-    error: Option<String>,
 }
 
-impl Output {
-    fn text(capture: Capture, error: Option<String>) -> Self {
+impl From<Capture> for Output {
+    fn from(capture: Capture) -> Self {
         match capture.finish() {
-            Contents::Whole(bytes) => Self { value: Value::String(String::from_utf8_lossy(&bytes).into_owned()), omitted_bytes: 0, error },
-            Contents::Ends { first, last, omitted } => Self { value: json!({ "first": first, "last": last }), omitted_bytes: omitted, error },
+            Contents::Whole(bytes) => Self { value: Value::String(String::from_utf8_lossy(&bytes).into_owned()), omitted_bytes: 0 },
+            Contents::Ends { first, last, omitted } => Self { value: json!({ "first": first, "last": last }), omitted_bytes: omitted },
         }
     }
 }
@@ -83,8 +81,6 @@ struct Execution {
     signal: Option<i32>,
     stdout: Output,
     stderr: Output,
-    input_error: Option<String>,
-    wait_error: Option<String>,
     interruption: Option<Interruption>,
 }
 
@@ -107,33 +103,19 @@ impl From<Cancel> for Interruption {
 }
 
 impl Execution {
-    fn captured(output: Result<zirbana_terminal::process::Output<Cancel>, DeploymentError>, stdout: Capture, stderr: Capture) -> Answer {
-        let (output, failure) = match output {
-            Ok(output) => (output, None),
-            Err(error) => (zirbana_terminal::process::Output::new(None, None), Some(error)),
+    fn captured(ended: Result<Result<ExitStatus, Cancel>, DeploymentError>, stdout: Capture, stderr: Capture) -> Answer {
+        let (exit_code, signal, interruption, failure) = match ended {
+            Ok(Ok(ExitStatus::Exited(code))) => (Some(code), None, None, None),
+            Ok(Ok(ExitStatus::Signalled(signal))) => (None, Some(signal), None, None),
+            Ok(Err(cancel)) => (None, None, Some(cancel.into()), None),
+            Err(error) => (None, None, None, Some(error)),
         };
-        let told = |source: io::Error| source.to_string();
-        let (exit_code, signal) = match output.status {
-            Some(ExitStatus::Exited(code)) => (Some(code), None),
-            Some(ExitStatus::Signalled(signal)) => (None, Some(signal)),
-            None => (None, None),
-        };
-        let execution = Self {
-            exit_code,
-            signal,
-            stdout: Output::text(stdout, output.stdout_error.map(told)),
-            stderr: Output::text(stderr, output.stderr_error.map(told)),
-            input_error: output.input_error.map(told),
-            wait_error: output.wait_error.map(told),
-            interruption: output.interruption.map(Into::into),
-        };
+        let execution = Self { exit_code, signal, stdout: stdout.into(), stderr: stderr.into(), interruption };
         let is_written = [&execution.stdout, &execution.stderr].into_iter().any(|stream| stream.value.as_str().is_none_or(|text| !text.is_empty()));
-        let failed = [&execution.input_error, &execution.wait_error, &execution.stdout.error, &execution.stderr.error].into_iter().any(Option::is_some);
-        let is_complete = execution.exit_code == Some(0) && execution.interruption.is_none() && !failed;
         let value = json!(execution);
         match failure {
             Some(error) => Answer::Failed { error, partial: is_written.then_some(value) },
-            None if is_complete => Answer::Complete(CallToolResult::structured(value)),
+            None if exit_code == Some(0) => Answer::Complete(CallToolResult::structured(value)),
             None => Answer::Complete(CallToolResult::structured_error(value)),
         }
     }
@@ -263,20 +245,21 @@ fn route<Asked: DeserializeOwned + 'static>(tool: Tool, work: impl AsyncFnOnce(A
     ToolRoute::new_dyn(tool, move |context: ToolCallContext<'_, Session>| {
         let (work, known) = (work.clone(), known.clone());
         Box::pin(async move {
-            let mut supplied = context.arguments.unwrap_or_default();
-            if let Some(unknown) = supplied.keys().find(|name| !known.contains(name)) {
-                let taken = known.iter().format_with(", ", |name, out| out(&format_args!("`{name}`")));
-                return Err(ErrorData::invalid_params(format!("`{}` takes no `{unknown}`. It takes {taken}", context.name), None));
-            }
-            let shared = ["directory", "within"].into_iter().filter_map(|field| supplied.remove_entry(field)).collect();
-            let (scope, request) = (decoded(shared)?, decoded(supplied)?);
+            let (scope, request) = match read(&context.name, &known, context.arguments.unwrap_or_default()) {
+                Ok(asked) => asked,
+                Err(refused) => return Ok(CallToolResult::error(vec![ContentBlock::text(refused)]).into()),
+            };
             context.service.call(context.request_context, is_read, scope, Box::new(move |session, call| Box::pin(work(request, session, call)))).await
         })
     })
 }
 
-fn decoded<T: DeserializeOwned>(supplied: JsonObject) -> Result<T, ErrorData> {
-    serde_path_to_error::deserialize(Value::Object(supplied)).map_err(|refused| ErrorData::invalid_params(refused.to_string(), None))
+fn read<Asked: DeserializeOwned>(tool: &str, known: &[String], mut supplied: JsonObject) -> Result<(Scope, Asked), String> {
+    fn decoded<T: DeserializeOwned>(fields: JsonObject) -> Result<T, String> { serde_path_to_error::deserialize(Value::Object(fields)).map_err(|refused| refused.to_string()) }
+    let taken = known.iter().format_with(", ", |name, out| out(&format_args!("`{name}`")));
+    supplied.keys().find(|name| !known.contains(name)).map_or(Ok(()), |unknown| Err(format!("`{tool}` takes no `{unknown}`. It takes {taken}")))?;
+    let shared = ["directory", "within"].into_iter().filter_map(|field| supplied.remove_entry(field)).collect();
+    Ok((decoded(shared)?, decoded(supplied)?))
 }
 
 fn tool<O: Operation>() -> Tool {

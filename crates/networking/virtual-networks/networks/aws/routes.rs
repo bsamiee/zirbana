@@ -57,9 +57,8 @@ impl Kind<Account> for RouteTable {
 
     async fn create(account: &Account, wanted: Routing<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let tables = tables(account, wanted.network).await?;
-        let main = tables.iter().find(|table| is_main(table)).ok_or_else(|| missing(wanted.network))?;
-        let is_stated = |route: &types::Route| destination(route).is_some_and(|destination| wanted.routes.contains_key(&destination));
-        let is_kept = main.routes().iter().all(|route| route.origin() == Some(&RouteOrigin::CreateRouteTable) || is_internet(route) || is_stated(route));
+        let mut added = tables.iter().filter(|table| is_main(table)).flat_map(|table| table.routes()).filter(|route| route.origin() != Some(&RouteOrigin::CreateRouteTable) && !is_internet(route));
+        let is_kept = added.all(|route| destination(route).is_some_and(|destination| wanted.routes.contains_key(&destination)));
         is_kept.ok_or_else(|| PROVIDER.refuse(wanted.subnet, Refusal::State("a route table of its own would take routes of the main table from it")))?;
         let creation = account.writer(account.location()).create_route_table().vpc_id(wanted.network).tag_specifications(owner_tags(ResourceType::RouteTable, owner));
         made(creation.send().await.map_err(write_error("create the subnet's route table"))?.route_table.and_then(|table| table.route_table_id), owner)
@@ -72,7 +71,7 @@ impl Kind<Account> for RouteTable {
         let is_private = matches!(wanted.routes.get(&INTERNET[0]), Some(Some(_)));
         let held = native.routes().iter().filter(|route| route.origin() == Some(&RouteOrigin::CreateRoute) && (is_private || !is_internet(route)));
         let main = tables.iter().filter(|table| !is_private && is_main(table)).flat_map(|table| table.routes());
-        let carried = main.filter(|route| is_internet(route) && route.state() == Some(&RouteState::Active)).filter_map(|route| Some((destination(route)?, next_hop(route))));
+        let carried = main.filter(|route| is_exit(route)).filter_map(|route| Some((destination(route)?, next_hop(route))));
         let stated = wanted.routes.iter().filter(|(_, hop)| hop.is_some()).map(|(destination, hop)| (*destination, hop.clone()));
         let routes = held.filter_map(destination).map(|destination| (destination, None)).chain(carried).chain(stated).collect::<BTreeMap<_, _>>();
         let led = routes.iter().filter(|(destination, hop)| hop.is_some() && route_at(native, **destination).and_then(next_hop) != **hop);
@@ -120,6 +119,8 @@ pub(super) fn route_at(table: &types::RouteTable, at: IpNet) -> Option<&types::R
 pub(super) fn destination(route: &types::Route) -> Option<IpNet> { route.destination_cidr_block().or(route.destination_ipv6_cidr_block())?.parse().ok() }
 
 pub(super) fn is_internet(route: &types::Route) -> bool { matches!(next_hop(route), Some(NextHop::InternetGateway(_))) }
+
+pub(super) fn is_exit(route: &types::Route) -> bool { is_internet(route) && route.state() == Some(&RouteState::Active) }
 
 fn next_hop(route: &types::Route) -> Option<NextHop> {
     let hops: [(Option<&str>, fn(String) -> NextHop); _] = [
