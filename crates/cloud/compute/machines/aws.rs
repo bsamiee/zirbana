@@ -15,7 +15,7 @@ use zirbana_accounts::aws::{Account, read_error, write_error};
 use zirbana_accounts::ec2::{Regional, made, owner_tags, tag};
 use zirbana_accounts::{Kind, Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
-use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request, user_data};
+use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request};
 use crate::disks::{DiskKind, check_exclusive};
 use crate::hardware::{Hardware, architecture};
 use crate::offers;
@@ -136,7 +136,7 @@ impl Kind<Account> for Machine {
             .tag_specifications(owner_tags(ResourceType::NetworkInterface, owner))
             .block_device_mappings(BlockDeviceMapping::builder().device_name(root).ebs(boot).build())
             .set_key_name(launch.ssh_key.clone())
-            .user_data(base64::encode(user_data(&launch.user, request.public_key)))
+            .user_data(base64::encode(request.user_data(&launch.user)))
             .send()
             .await
             .map_err(write_error("launch the EC2 instance"))?;

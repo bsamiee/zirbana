@@ -14,7 +14,7 @@ use uuid::Uuid;
 use zirbana_accounts::incus::{Endpoint, Project, Row};
 use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission, Supplier};
 
-use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request, Size, user_data};
+use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request, Size};
 use crate::disks::check_exclusive;
 use crate::hardware::{Hardware, architecture};
 use crate::images::incus::launch_source;
@@ -186,7 +186,7 @@ impl Kind<Project> for Machine {
             let profiles = launch.profiles.clone().or(stated).unwrap_or_else(|| vec!["default".to_owned()]);
             let devices = profiles.iter().map(|name| held.get(name).cloned().ok_or_else(|| PROVIDER.refuse(name, "the project has no such profile")));
             let inherited = devices.flatten_ok().collect::<Result<Devices, _>>()?;
-            let identity = [(mark_key(), owner.to_string()), ("cloud-init.user-data".to_owned(), user_data(&launch.user, request.public_key))];
+            let identity = [(mark_key(), owner.to_string()), ("cloud-init.user-data".to_owned(), request.user_data(&launch.user))];
             Ok::<_, ProviderError>(json!({
                 "name": Owner::name("vm", owner),
                 "description": request.name,

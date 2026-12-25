@@ -3,6 +3,7 @@ use core::net::IpAddr;
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
+use azure_core::base64;
 use azure_core::http::poller::PollerStatus;
 use azure_core::http::{Method, Url};
 use futures::future::{OptionFuture, join, join_all, join3};
@@ -298,6 +299,7 @@ impl Kind<Subscription> for Machine {
                 "osProfile": {
                     "computerName": Owner::name("vm", owner),
                     "adminUsername": launch.user,
+                    "customData": request.listens().map(|script| base64::encode(format!("#!/bin/sh\n{script}\n"))),
                     "linuxConfiguration": {
                         "disablePasswordAuthentication": true,
                         "ssh": { "publicKeys": [{ "path": format!("/home/{}/.ssh/authorized_keys", launch.user), "keyData": request.public_key }] }

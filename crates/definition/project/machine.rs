@@ -55,14 +55,16 @@ impl Machine {
                 (*origin != Origin::Create).then(|| capacity.refuse("is reached over SSH, where no provider issues a native ID")),
                 (user.is_some() || port.is_some() || private.is_some()).then(|| connection.refuse("`ssh` states the login and port of a machine no provider supplies")),
                 None,
+                None,
             ],
-            (Some(Offering { launches: true, .. }), Origin::Existing(_) | Origin::Adopt(_)) => [Some(capacity.refuse("states launch options for a server that already exists")), None, None],
+            (Some(Offering { launches: true, .. }), Origin::Existing(_) | Origin::Adopt(_)) => [Some(capacity.refuse("states launch options for a server that already exists")), None, None, None],
             (Some(offering @ Offering { launches: true, .. }), Origin::Create) => [
                 offering.lacks.map(|lacks| capacity.clone().refuse(format!("needs {lacks}"))),
                 offering.login.refuses(user.as_ref()).map(|reason| connection.key("user").refuse(reason)),
+                port.filter(|port| offering.login == Login::Root && *port != Ssh::default_port()).map(|_| connection.key("port").refuse("needs a post-install script in the order that sets it")),
                 (offering.unattached && !attached()).then(|| capacity.refuse("needs a native subnet or a network this environment attaches it to")),
             ],
-            (Some(_), _) => [const { None }; 3],
+            (Some(_), _) => [const { None }; 4],
         };
         faults.into_iter().flatten()
     }
@@ -100,7 +102,7 @@ pub struct ServerConnection {
 pub struct Connection {
     #[schemars(description = "Login on a provider's server. Defaults to `root`. AWS needs it stated. Azure, DigitalOcean and Google need one other than `root`, which Hostinger creates only by a post-install script.")]
     pub user: Option<UserName> = None,
-    #[schemars(description = "SSH port on a provider's server. Defaults to 22.")]
+    #[schemars(description = "SSH port on a provider's server. Defaults to 22. New servers listen on it from their first boot, on Hostinger only by a post-install script.")]
     pub port: Option<NonZero<u16>> = None,
     #[schemars(description = "Use a private address reachable from the engine. Defaults to the kind of address the server has.")]
     pub private: Option<bool> = None,
@@ -231,7 +233,7 @@ pub(crate) struct Offering<'machine> {
     pub(crate) options: &'static [AssetOption] = &[],
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Login {
     Any,
     Root,

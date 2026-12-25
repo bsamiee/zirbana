@@ -25,6 +25,8 @@ State a server that already exists by its native ID, as [`existing` or `adopt`](
 
 - Private keys come from `ZIRBANA_MACHINE_WEB_KEY` for `machine:web`, in upper case and with `_` for `-`. New servers get the public half
 - `connection.identity` selects an SSH agent or adds a user certificate, and `connection.jump` names another machine to connect through
+- New servers listen for SSH on `connection.port` alone from their first boot. Hostinger needs a `postInstallScript` that sets it
+- To change the port of a server that exists, change it there first, and then in the definition
 - `connection.host` pins the host key. Otherwise the first key a server presents is recorded, after a look in `known_hosts` for a server you own
 - An `@cert-authority` line in `known_hosts` does not protect the first connection. State the authority in `connection.host`
 - Servers that later present another key are refused until `connection.host` states the new one

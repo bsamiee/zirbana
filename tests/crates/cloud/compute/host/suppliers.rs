@@ -45,7 +45,7 @@ async fn server(client: &Client, image: &str) -> Outcome<(Launch, Size)> {
 
 const fn ordered((launch, size): &(Launch, Size)) -> machines::Request<'_> {
     let boot = BootDisk { bytes: Some(const { GIBIBYTE.saturating_mul(NonZero::new(8).unwrap()) }), kind: None };
-    machines::Request { name: "web", size, boot, network: None, public_key: "ssh-ed25519 AAAA web", launch }
+    machines::Request { name: "web", size, boot, network: None, public_key: "ssh-ed25519 AAAA web", port: NonZero::new(2222), launch }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

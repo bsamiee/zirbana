@@ -24,6 +24,8 @@ use crate::offers;
 
 pub(crate) const PROVIDER: Provider = Provider::Google;
 
+const LISTENS: &str = "/etc/ssh/sshd_config.port";
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +63,8 @@ impl Kind<Project> for Machine {
             .set_or_clear_disk_type(kind)
             .set_or_clear_provisioned_iops(iops)
             .set_or_clear_provisioned_throughput(throughput);
-        let metadata = [("ssh-keys", format!("{}:{}", launch.user, request.public_key)), ("block-project-ssh-keys", "TRUE".to_owned()), ("enable-oslogin", "FALSE".to_owned())];
+        let login = [("ssh-keys", format!("{}:{}", launch.user, request.public_key)), ("block-project-ssh-keys", "TRUE".to_owned()), ("enable-oslogin", "FALSE".to_owned())];
+        let once = request.listens().map(|script| ("startup-script", format!("test -e {LISTENS} || {{\n{script}\ntouch {LISTENS}\n}}")));
         let is_pinned = offers::google::machine_type(project, zone, size).await?.is_some_and(|listed| stops_for_maintenance(&listed));
         let instance = model::Instance::new()
             .set_description(request.name)
@@ -69,7 +72,7 @@ impl Kind<Project> for Machine {
             .set_or_clear_scheduling(is_pinned.then(|| Scheduling::new().set_on_host_maintenance(OnHostMaintenance::Terminate)))
             .set_can_ip_forward(request.network.is_some_and(|held| held.ip_forwarding))
             .set_labels(marks(owner))
-            .set_metadata(Metadata::new().set_items(metadata.map(|(key, value)| metadata::Items::new().set_key(key).set_value(value))))
+            .set_metadata(Metadata::new().set_items(login.into_iter().chain(once).map(|(key, value)| metadata::Items::new().set_key(key).set_value(value))))
             .set_disks([AttachedDisk::new().set_boot(true).set_auto_delete(false).set_initialize_params(boot)])
             .set_network_interfaces([interface]);
         project.insert(Owner::name(<Self as Kind<Project>>::ENDPOINT, owner), instance).await

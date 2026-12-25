@@ -586,7 +586,7 @@ export type MachineConnection = {
     readonly jump?: Machine;
     /** Interval of inactivity before sending an SSH keepalive. Defaults to 15 seconds. */
     readonly keepalive?: Duration;
-    /** SSH port on a provider's server. Defaults to 22. */
+    /** SSH port on a provider's server. Defaults to 22. New servers listen on it from their first boot, on Hostinger only by a post-install script. */
     readonly port?: number;
     /** Use a private address reachable from the engine. Defaults to the kind of address the server has. */
     readonly private?: boolean;

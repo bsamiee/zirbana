@@ -41,12 +41,12 @@
                 {
                     "id": "machine:prepaid",
                     "capacity": { "hostinger.vps": { "plan": "kvm-1", "dataCenter": 1, "order": { "price": "kvm-1-usd-1y", "template": 1 } } },
-                    "connection": { "user": { "refused": "deploy" } }
+                    "connection": { "user": { "refused": "deploy" }, "port": { "refused": 2222 } }
                 },
                 {
                     "id": "machine:scripted",
                     "capacity": { "hostinger.vps": { "plan": "kvm-1", "dataCenter": 1, "order": { "price": "kvm-1-usd-1y", "template": 1, "postInstallScript": 1 } } },
-                    "connection": { "user": "deploy" }
+                    "connection": { "user": "deploy", "port": 2222 }
                 },
                 { "id": "machine:incus", "capacity": { "incus.machine": { "endpoint": { "unix": "/run/incus.socket" }, "project": "studio" } } },
                 { "id": "machine:member", "capacity": { "aws.ec2": { "region": "us-east-1", "instanceType": "t3.small", "ami": "ami-1", "publicIp": false } }, "connection": { "user": "ubuntu" } },

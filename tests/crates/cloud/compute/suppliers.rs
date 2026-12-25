@@ -4,10 +4,11 @@ use core::num::NonZero;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
+use azure_core::base64;
 use reqwest::{Method, Url};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::{Declaration, Location, Lookup, Progress, Provider, Recorded, Records, Resource, Standing, Supplier, azure, digitalocean, google, hostinger, incus};
+use zirbana_accounts::{Declaration, Kind, Location, Lookup, Natives, Progress, Provider, Recorded, Records, Resource, Standing, Supplier, azure, digitalocean, google, hostinger, incus};
 use zirbana_accounts_tests::{Answers, Bytes, Cloud, Internet, Outcome, Reply, Request, Shelf, bought, google_key, keeps_the_contract, online};
 use zirbana_compute::addresses::{self, Address, AddressFamily};
 use zirbana_compute::disks::{self, Disk, Snapshot};
@@ -28,7 +29,7 @@ impl Server {
     fn new(size: &str, launch: impl Into<Launch>) -> Self { Self { size: Size::Named(size.to_owned()), launch: launch.into(), network: None } }
 
     fn request(&self) -> machines::Request<'_> {
-        machines::Request { name: "web", size: &self.size, boot: BootDisk::default(), network: self.network.as_ref(), public_key: "ssh-ed25519 AAAA web", launch: &self.launch }
+        machines::Request { name: "web", size: &self.size, boot: BootDisk::default(), network: self.network.as_ref(), public_key: "ssh-ed25519 AAAA web", port: NonZero::new(2222), launch: &self.launch }
     }
 }
 
@@ -46,6 +47,18 @@ async fn keep_the_contract(internet: &Internet, compute: &dyn Compute, server: &
     };
     keeps_the_contract::<Address, _>(internet, addresses, async || Ok(()), |()| addresses::Request { family: AddressFamily::Ipv4, machine: None }).await
 }
+
+async fn ordered<Account>(account: &Account, server: &Server) -> Outcome<<Machine as Kind<Account>>::Native>
+where
+    Account: Natives<<Machine as Kind<Account>>::Native>,
+    Machine: Kind<Account>,
+{
+    let made = bought::<Machine>(account, server.request(), Uuid::new_v4()).await?;
+    Ok(<Machine as Kind<Account>>::fetch(account, &made.identity.id).await?.ok_or("the order left nothing")?)
+}
+
+#[track_caller]
+fn assert_listens(settings: Option<&str>) { assert!(settings.is_some_and(|settings| settings.contains("1i Port 2222")), "the first boot sets the port of the order: {settings:?}") }
 
 #[derive(Debug)]
 struct Contested {
@@ -85,7 +98,9 @@ fn digitalocean_keeps_the_contract() -> Outcome {
     online(shelf, async |internet| {
         let team = digitalocean::Team::new(digitalocean::Client::connect("token")?, Some("fra1".to_owned()));
         let launch = machines::digitalocean::Launch { image: "debian-13-x64".to_owned(), vpc: None, subnet: None, ipv6: false, user: "deploy".to_owned() };
-        keep_the_contract(internet, &team, &Server::new("s-1vcpu-1gb", launch)).await
+        let server = Server::new("s-1vcpu-1gb", launch);
+        assert_listens(ordered(&team, &server).await?.pointer("/user_data").and_then(Value::as_str));
+        keep_the_contract(internet, &team, &server).await
     })
 }
 
@@ -109,7 +124,10 @@ fn azure_keeps_the_contract_and_lists_a_disk_declared_in_another_case_once() -> 
         let image = machines::azure::Image::Marketplace { publisher: "Debian".to_owned(), offer: "debian-13".to_owned(), sku: "13-gen2".to_owned(), version: "latest".to_owned() };
         let launch = machines::azure::Launch { image, network_interface: None, private: false, security: None, user: "deploy".to_owned() };
         let network = NetworkAttachment { provider: Provider::Azure, network: "shop".to_owned(), subnet: "web".to_owned(), ip_forwarding: false };
-        keep_the_contract(internet, &subscription, &Server { network: Some(network), ..Server::new("Standard_DS3_v2", launch) }).await
+        let server = Server { network: Some(network), ..Server::new("Standard_DS3_v2", launch) };
+        let settings = ordered(&subscription, &server).await?.properties.and_then(|settings| Some(base64::decode(settings.pointer("/osProfile/customData")?.as_str()?))).transpose()?;
+        assert_listens(settings.as_deref().map(str::from_utf8).transpose()?);
+        keep_the_contract(internet, &subscription, &server).await
     })
 }
 
@@ -125,7 +143,11 @@ fn google_keeps_the_contract() -> Outcome {
         let project = google::Project { client, id: "shop".to_owned(), location: Location { region: None, zone: Some("europe-west1-b".to_owned()) } };
         let network = Some("global/networks/default".to_owned());
         let launch = machines::google::Launch { image: "projects/debian-cloud/global/images/family/debian-13".to_owned(), network, subnetwork: None, external_ip: true, user: "deploy".to_owned() };
-        keep_the_contract(internet, &project, &Server::new("e2-small", launch)).await
+        let server = Server::new("e2-small", launch);
+        let made = ordered(&project, &server).await?;
+        let script = made.metadata.iter().flat_map(|metadata| &metadata.items).find(|item| item.key.as_deref() == Some("startup-script"));
+        assert_listens(script.and_then(|script| script.value.as_deref()));
+        keep_the_contract(internet, &project, &server).await
     })
 }
 
@@ -137,8 +159,10 @@ fn hostinger_keeps_the_contract() -> Outcome {
     });
     online(shelf, async |internet| {
         let account = machines::hostinger::Account::new(hostinger::Client::connect("token")?, NonZero::new(521));
-        let launch = machines::hostinger::Launch { price: "hostingercom-vps-kvm2-usd-1m".to_owned(), template: const { NonZero::new(6523).unwrap() }, payment_method: None, post_install_script: None };
-        let server = &Server::new("hostingercom-vps-kvm2", launch);
+        let launch = machines::hostinger::Launch { price: "hostingercom-vps-kvm2-usd-1m".to_owned(), template: const { NonZero::new(6523).unwrap() }, payment_method: None, post_install_script: NonZero::new(1) };
+        let server = &Server::new("hostingercom-vps-kvm2", launch.clone());
+        let unset = Server::new("hostingercom-vps-kvm2", machines::hostinger::Launch { post_install_script: None, ..launch });
+        assert!((&account as &dyn Supplier<Machine>).create(unset.request(), Uuid::new_v4()).await.is_err_and(|refused| refused.rejected()), "no script sets the port");
         keeps_the_contract::<Machine, _>(internet, &account, async || Ok(server), |server| server.request()).await
     })
 }
@@ -155,6 +179,7 @@ fn incus_keeps_the_contract() -> Outcome {
         let project = incus::Project::new(client, Some("default".to_owned()));
         let launch = machines::incus::Launch { image: "debian".to_owned(), remote: None, network: None, profiles: None, user: "deploy".to_owned() };
         let server = Server { size: Size::Limits { cpus: NonZero::new(2), memory_bytes: None }, ..Server::new("", launch) };
+        assert_listens(ordered(&project, &server).await?.native.pointer("/config/cloud-init.user-data").and_then(Value::as_str));
         keep_the_contract(internet, &project, &server).await?;
         let machine = async || bought::<Machine>(&project, server.request(), Uuid::new_v4()).await;
         keeps_the_contract::<InstanceSnapshot, _>(internet, &project, machine, |machine| SnapshotRequest { machine, stateful: false, expires_at: None }).await
@@ -166,7 +191,7 @@ fn a_paid_machine_whose_setup_failed_waits_for_a_person_and_is_no_new_order() ->
     let shelf = Shelf::hostinger(|objects| objects.publish("virtual-machines", &json!({ "state": "error" })));
     online(shelf, async |_| {
         let account = &machines::hostinger::Account::new(hostinger::Client::connect("token")?, NonZero::new(521));
-        let launch = machines::hostinger::Launch { price: "hostingercom-vps-kvm2-usd-1m".to_owned(), template: const { NonZero::new(6523).unwrap() }, payment_method: None, post_install_script: None };
+        let launch = machines::hostinger::Launch { price: "hostingercom-vps-kvm2-usd-1m".to_owned(), template: const { NonZero::new(6523).unwrap() }, payment_method: None, post_install_script: NonZero::new(1) };
         let (server, owner) = (Server::new("hostingercom-vps-kvm2", launch), Uuid::new_v4());
         let machines: &dyn Supplier<Machine> = account;
         let operation = machines.create(server.request(), owner).await?.operation.ok_or("the purchase names no order")?;

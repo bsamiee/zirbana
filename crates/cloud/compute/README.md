@@ -28,7 +28,7 @@ pub async fn builder(token: &str, public_key: &str, owner: Uuid) -> Result<Optio
     let machines: &dyn Supplier<Machine> = &team;
     let size = Size::Named("s-1vcpu-1gb".to_owned());
     let launch = digitalocean::Launch { image: "debian-13-x64".to_owned(), vpc: None, subnet: None, ipv6: false, user: "deploy".to_owned() }.into();
-    let request = Request { name: "builder", size: &size, boot: BootDisk::default(), network: None, public_key, launch: &launch };
+    let request = Request { name: "builder", size: &size, boot: BootDisk::default(), network: None, public_key, port: None, launch: &launch };
     if let Err(error) = machines.create(request, owner).await
         && error.rejected()
     {
@@ -46,7 +46,7 @@ pub async fn builder(token: &str, public_key: &str, owner: Uuid) -> Result<Optio
 
 Save `owner` before the call, and use a new one for each server. The Droplet has the tag `owning-request:<owner>`, so after a crash `made` finds it. Do not order again while it finds nothing: DigitalOcean would sell a second server. After `None`, look for the tag in the console.
 
-Log in with `public_key` as the `user` of the launch settings, who has `sudo` without a password. On Hostinger the key is for `root`. SSH answers some time after the machine runs. When a machine will never start, `failure` states why.
+Log in with `public_key` as the `user` of the launch settings, who has `sudo` without a password. On Hostinger the key is for `root`. `port` moves SSH from the port of the image to another one at the first boot. Hostinger refuses it without a `Launch::post_install_script`, which has to set it. SSH answers some time after the machine runs. When a machine will never start, `failure` states why.
 
 ## [02]-[PROVIDERS]
 

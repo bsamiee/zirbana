@@ -5,6 +5,8 @@ use core::num::NonZero;
 use bytesize::ByteSize;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
+#[cfg(any(feature = "aws", feature = "digitalocean", feature = "incus"))]
+use zirbana_accounts::http::stated;
 use zirbana_accounts::{Observation, Provider, ProviderError, Refusal, Resource, Standing, is_same};
 
 use crate::disks::{DiskKind, is_busy};
@@ -138,6 +140,7 @@ pub struct Request<'input> {
     pub boot: BootDisk<'input>,
     pub network: Option<&'input NetworkAttachment>,
     pub public_key: &'input str,
+    pub port: Option<NonZero<u16>>,
     pub launch: &'input Launch,
 }
 
@@ -277,18 +280,33 @@ impl DiskDisposition {
     pub const fn for_disk(self, disk: &MachineDisk) -> DiskRetention { if disk.boot { self.boot } else { self.data } }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [FIRST_BOOT] ----------------------------------------------------------------------
 
-#[cfg(any(feature = "aws", feature = "digitalocean", feature = "incus"))]
-pub(crate) fn user_data(user: &str, public_key: &str) -> String {
-    let settings = serde_json::json!({
-        "disable_root": user != "root",
-        "users": [{
-            "name": user,
-            "lock_passwd": true,
-            "sudo": "ALL=(ALL) NOPASSWD:ALL",
-            "ssh_authorized_keys": [public_key]
-        }]
-    });
-    format!("#cloud-config\n{settings}\n")
+#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google", feature = "incus"))]
+impl Request<'_> {
+    #[cfg(any(feature = "aws", feature = "digitalocean", feature = "incus"))]
+    pub(crate) fn user_data(&self, user: &str) -> String {
+        let settings = stated(serde_json::json!({
+            "disable_root": user != "root",
+            "users": [{
+                "name": user,
+                "lock_passwd": true,
+                "sudo": "ALL=(ALL) NOPASSWD:ALL",
+                "ssh_authorized_keys": [self.public_key]
+            }],
+            "runcmd": self.listens().map(|script| [script]),
+        }));
+        format!("#cloud-config\n{settings}\n")
+    }
+
+    pub(crate) fn listens(&self) -> Option<String> {
+        let port = self.port?;
+        Some(format!(
+            "sed -i -e '1i Port {port}' -e '/^Port /d' /etc/ssh/sshd_config
+echo '(allow sshd_t port_type (tcp_socket (name_bind)))' > /run/sshd-port.cil
+semodule -i /run/sshd-port.cil
+systemctl daemon-reload
+systemctl try-restart 'ssh.s*' 'sshd.s*'"
+        ))
+    }
 }
