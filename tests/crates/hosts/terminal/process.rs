@@ -60,7 +60,7 @@ async fn a_failed_command_ends_its_stream_in_failure_only_for_a(#[case] is_check
     let mut output = Vec::new();
     let ended = process.read_to_end(&mut output).await;
     assert_eq!((output.as_slice(), ended.is_err()), (b"source\0\n".as_slice(), is_checked));
-    let want = CommandError { command: "compile".to_owned(), status: ExitStatus::Exited(37), stderr: "diagnostic\n".to_owned() };
+    let want = CommandError { command: "compile".to_owned(), status: ExitStatus::Exited(37), stderr: "diagnostic".to_owned() };
     match ended {
         Err(failure) => assert_eq!(failure.downcast::<io::Error>()?.downcast::<CommandError>()?, want),
         Ok(_) => assert_eq!(process.output(tokio::io::empty()).await?.status, want.status),

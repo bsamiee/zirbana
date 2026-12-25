@@ -1,33 +1,40 @@
+use core::future::poll_fn;
+use core::iter::successors;
 use core::pin::pin;
+use core::task::Poll;
 use std::error::Report;
-use std::io::{self, ErrorKind};
+use std::fs::File;
+use std::io::{self, ErrorKind, Read};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::process::Stdio;
 
-use rustix::buffer::spare_capacity;
 use rustix::fs::{Mode, OFlags, open};
-use rustix::io::{Errno, read, retry_on_intr};
+use rustix::io::{Errno, retry_on_intr};
 use rustix::param::page_size;
 use rustix::process::{Pid, Signal, getpgid, kill_current_process_group, kill_process};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
-use rustix::termios::{Action, Winsize, isatty, tcflow, tcgetpgrp, tcsetwinsize};
+use rustix::termios::{Winsize, isatty, tcgetpgrp, tcsetwinsize};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::io::AsyncWrite;
 use tokio::net::unix::pipe::Receiver;
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::signal::unix::SignalKind;
 use tokio_util::sync::CancellationToken;
 
 use crate::console::write;
 use crate::errors::{Operation, TerminalError};
-use crate::process::{ExitStatus, listen};
-use crate::raw_mode::{attributes, resized, set, size};
+use crate::process::{ExitStatus, listen, start};
+use crate::raw_mode::{Terminal, attributes, resized, set, size, unrestored};
 use crate::standard_streams::{Writer, duplicate};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+// --- [PSEUDOTERMINALS]
+
 #[derive(Debug)]
 pub struct Pty {
     controller: Receiver,
+    peer: OwnedFd,
     terminal: Option<OwnedFd>,
 }
 
@@ -38,7 +45,7 @@ impl Pty {
         let mut settings = attributes(&peer)?;
         settings.make_raw();
         set(&peer, &settings)?;
-        let pty = Self { controller: Receiver::from_owned_fd_unchecked(controller).map_err(opening)?, terminal };
+        let pty = Self { controller: Receiver::from_owned_fd_unchecked(controller).map_err(opening)?, peer: duplicate(peer.as_fd()).map_err(opening)?, terminal };
         pty.terminal.as_ref().map(|fd| pty.resize(size(fd)?)).transpose()?;
         Ok((pty, peer))
     }
@@ -49,27 +56,26 @@ impl Pty {
         retry_on_intr(|| tcsetwinsize(self, window)).map_err(|source| Operation::Control("resize the pseudoterminal").failure(source))
     }
 
-    pub async fn relay(self, mut destination: impl AsyncWrite + Unpin, exited: impl Future<Output = ()>) -> Result<(), TerminalError> {
+    pub async fn relay(self, destination: impl AsyncWrite + Unpin, exited: impl Future<Output = ()>) -> Result<(), TerminalError> {
         let mut exited = pin!(exited);
         let mut relaying = pin!(async {
-            let mut failure = None;
-            loop {
-                let (bytes, last) = tokio::select! {
-                    biased;
-                    () = &mut exited => (self.queued(), true),
-                    read = self.read() => {
-                        let bytes = read.map_err(draining)?;
-                        let last = bytes.is_empty();
-                        (bytes, last)
-                    }
-                };
-                if failure.is_none() {
-                    failure = write(&mut destination, &bytes).await.err();
+            let mut destination = Ok(destination);
+            let mut deliver = async |bytes: Vec<u8>| {
+                if let Ok(open) = &mut destination
+                    && let Err(error) = write(open, &bytes).await
+                {
+                    destination = Err(error);
                 }
-                if last {
-                    break failure.filter(|error| error.kind() != ErrorKind::BrokenPipe).map_or(Ok(()), |error| Err(draining(error)));
-                }
+            };
+            while let Some(read) = tokio::select! {
+                biased;
+                () = &mut exited => None,
+                read = self.read() => Some(read),
+            } {
+                deliver(read.map_err(draining)?).await;
             }
+            deliver(self.queued().map_err(draining)?).await;
+            destination.map(drop).or_else(|error| (error.kind() == ErrorKind::BrokenPipe).ok_or_else(|| draining(error)))
         });
         tokio::select! {
             relayed = &mut relaying => relayed,
@@ -81,42 +87,34 @@ impl Pty {
         let mut known = None;
         loop {
             let window = resized(terminal, &mut known, || Ok(())).await?;
-            let current = size(self).and_then(|current| {
-                if current == window {
-                    return Ok(());
-                }
+            if size(self)? != window {
                 self.resize(window)?;
-                kill_current_process_group(Signal::WINCH).map_err(|source| Operation::Control("report the new terminal size").failure(source))
-            });
-            current.or_else(|failure| hung_up(&failure.source).ok_or(failure))?;
+                kill_current_process_group(Signal::WINCH).map_err(|source| Operation::Control("report the new terminal size").failure(source))?;
+            }
         }
     }
 
     async fn read(&self) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::with_capacity(page_size());
         loop {
-            self.controller.readable().await?;
+            poll_fn(|cx| self.controller.poll_read_ready(cx)).await?;
             match self.controller.try_read_buf(&mut bytes) {
                 Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => (),
-                Err(error) if !hung_up(&error) => return Err(error),
-                Ok(_) | Err(_) => return Ok(bytes),
+                read => return read.map(|_| bytes),
             }
         }
     }
 
-    fn queued(&self) -> Vec<u8> {
-        let pause = || peer(self).and_then(|peer| tcflow(&peer, Action::OOff).map(|()| peer));
-        let paused = cfg!(target_os = "linux").then(|| retry_on_intr(pause)).transpose();
-        let mut bytes = Vec::new();
-        let mut more = || {
-            bytes.reserve(page_size());
-            matches!(retry_on_intr(|| read(self, spare_capacity(&mut bytes))), Ok(1..)) && (matches!(paused, Ok(Some(_))) || bytes.len() < page_size())
+    fn queued(&self) -> io::Result<Vec<u8>> {
+        let limit = cfg_select! {
+            target_os = "linux" => retry_on_intr(|| rustix::termios::tcflow(&self.peer, rustix::termios::Action::OOff)).map(|()| u64::MAX)?,
+            _ => u64::try_from(page_size()).map_err(io::Error::other)?,
         };
-        while more() {}
-        paused
-            .and_then(|peer| peer.map(|peer| retry_on_intr(|| tcflow(&peer, Action::OOn))).transpose())
-            .map_or_else(|error| tracing::debug!(%error, "could not hold pseudoterminal output while draining it"), drop);
-        bytes
+        let mut bytes = Vec::new();
+        match File::from(duplicate(self.as_fd())?).take(limit).read_to_end(&mut bytes) {
+            Err(error) if error.kind() != ErrorKind::WouldBlock => Err(error),
+            Ok(_) | Err(_) => Ok(bytes),
+        }
     }
 }
 
@@ -124,68 +122,144 @@ impl AsFd for Pty {
     fn as_fd(&self) -> BorrowedFd<'_> { self.controller.as_fd() }
 }
 
+// --- [COMMANDS]
+
+struct Running {
+    child: Child,
+    terminal: Option<Terminal>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.child.id().into_iter().for_each(|command| {
+            end(command);
+            self.recover();
+        });
+    }
+}
+
+impl Running {
+    fn recover(&self) { self.terminal.as_ref().map_or(Ok(()), Terminal::recover).unwrap_or_else(unrestored); }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [EXECUTION]
 
 pub async fn run<Stop>(mut command: Command, stopped: impl Future<Output = Stop>) -> Result<Result<ExitStatus, Stop>, TerminalError> {
     let failed = |source: io::Error| Operation::Control("run the command").failure(source);
-    let (mut interrupted, mut terminated) = (listen(SignalKind::interrupt())?, listen(SignalKind::terminate())?);
+    let listening = |signal: Signal| listen(SignalKind::from_raw(signal.as_raw())).map(|listener| (signal, listener));
+    let terminated = listening(Signal::TERM)?;
+    let (stdin, stdout, stderr) = (io::stdin(), io::stdout(), io::stderr());
+    let terminal = [stdout.as_fd(), stderr.as_fd(), stdin.as_fd()].into_iter().find_map(|fd| Terminal::open(fd, fd).transpose()).transpose()?;
     let (output, diagnostics) = (Writer::stdout()?, Writer::stderr()?);
-    let (out, out_terminal) = Pty::open(Some(io::stdout().as_fd()))?;
-    let (err, err_terminal) = Pty::open(Some(io::stderr().as_fd()))?;
-    let mut child = command.stdout(Stdio::from(out_terminal)).stderr(Stdio::from(err_terminal)).kill_on_drop(true).spawn().map_err(failed)?;
-    drop(command);
-    let pid = child.id().and_then(|id| Pid::from_raw(id.cast_signed()));
-    let exited = CancellationToken::new();
-    let wait = async {
-        let _exited = exited.drop_guard_ref();
-        let mut stopped = pin!(stopped);
-        loop {
-            let forwarded = tokio::select! {
+    let (out, out_peer) = Pty::open(Some(stdout.as_fd()))?;
+    let (err, err_peer) = Pty::open(Some(stderr.as_fd()))?;
+    let mut running = Running { child: start(command.stdout(Stdio::from(out_peer)).stderr(Stdio::from(err_peer))).map_err(failed)?, terminal };
+    let (ended, reason) = {
+        let mut signals = [terminated, listening(Signal::HUP)?, listening(Signal::INT)?, listening(Signal::QUIT)?];
+        let mut received = async || poll_fn(|cx| signals.iter_mut().find_map(|(signal, listener)| listener.poll_recv(cx).is_ready().then_some(*signal)).map_or(Poll::Pending, Poll::Ready)).await;
+        let (exited, stopping) = (CancellationToken::new(), CancellationToken::new());
+        let child = running.child.id();
+        let forwarding = async {
+            while let (signal, Some(process)) = (received().await, child.filter(|_| !exited.is_cancelled())) {
+                forward(signal, process).unwrap_or_else(|error| tracing::error!(error = %Report::new(error), "could not reach the command"));
+            }
+        };
+        let waiting = async {
+            let _exited = exited.drop_guard_ref();
+            tokio::select! {
                 biased;
-                ended = child.wait() => break ended.map(|status| Ok(status.into())).map_err(failed),
-                reason = &mut stopped => {
-                    child.kill().await.unwrap_or_else(|error| tracing::error!(%error, "could not stop the command"));
-                    break Ok(Err(reason));
+                ended = running.child.wait() => ended,
+                () = stopping.cancelled() => {
+                    child.into_iter().for_each(end);
+                    running.child.start_kill()?;
+                    running.child.wait().await
                 }
-                Some(()) = interrupted.recv() => forward_signal(pid, Signal::INT),
-                Some(()) = terminated.recv() => forward_signal(pid, Signal::TERM),
-            };
-            forwarded.unwrap_or_else(|error| tracing::error!(error = %Report::new(error), "could not reach the command"));
+            }
+        };
+        let relayed = async |pty: Pty, destination: Writer| {
+            tokio::select! {
+                biased;
+                relayed = pty.relay(destination, exited.cancelled()) => relayed.unwrap_or_else(|error| tracing::error!(error = %Report::new(error), "could not relay the command's output")),
+                () = async { exited.cancelled().await; stopping.cancelled().await } => (),
+            }
+        };
+        let mut ending = pin!(async { tokio::join!(biased; waiting, relayed(out, output), relayed(err, diagnostics)).0 });
+        tokio::select! {
+            biased;
+            ended = &mut ending => (ended, None),
+            reason = stopped => {
+                let interrupted = (!exited.is_cancelled()).then_some(reason);
+                stopping.cancel();
+                (ending.await, interrupted)
+            }
+            () = forwarding => {
+                stopping.cancel();
+                (ending.await, None)
+            }
         }
     };
-    let (outcome, relayed, ended) = tokio::join!(out.relay(output, exited.cancelled()), err.relay(diagnostics, exited.cancelled()), wait);
-    [outcome, relayed].into_iter().for_each(|written| written.unwrap_or_else(|error| tracing::error!(error = %Report::new(error), "could not relay the command's output")));
-    ended
+    let ended = match (ended.map_err(failed), reason) {
+        (ended, None) => Ok(ended?.into()),
+        (ended, Some(reason)) => {
+            ended.map_or_else(|error| tracing::error!(error = %Report::new(error), "could not stop the command"), drop);
+            Err(reason)
+        }
+    };
+    matches!(ended, Ok(ExitStatus::Signalled(_)) | Err(_)).then(|| running.recover());
+    Ok(ended)
 }
 
-fn forward_signal(child: Option<Pid>, signal: Signal) -> Result<(), TerminalError> {
+fn forward(signal: Signal, command: u32) -> Result<(), TerminalError> {
     let foreground = || retry_on_intr(|| open("/dev/tty", OFlags::RDONLY | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty())).and_then(tcgetpgrp);
-    let typed = |pid| matches!(signal, Signal::INT | Signal::QUIT | Signal::TSTP) && getpgid(Some(pid)).is_ok_and(|group| foreground() == Ok(group));
-    child.filter(|&pid| !typed(pid)).map_or(Ok(()), |pid| match kill_process(pid, signal) {
-        Ok(()) | Err(Errno::SRCH) => Ok(()),
-        Err(source) => Err(Operation::Control("forward a signal to the command").failure(source)),
-    })
+    let typed = matches!(signal, Signal::INT | Signal::QUIT) && getpgid(Pid::from_raw(command.cast_signed())).is_ok_and(|group| foreground() == Ok(group));
+    if typed { Ok(()) } else { send(command, signal).map_err(|source| Operation::Control("forward a signal to the command").failure(source)) }
+}
+
+fn end(command: u32) {
+    let suspend = |process: u32| _ = send(process, Signal::STOP);
+    suspend(command);
+    let mut tree = vec![command];
+    match System::new() {
+        Err(error) => tracing::error!(%error, "could not list the processes the command started"),
+        Ok(mut system) => loop {
+            system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing().without_tasks());
+            let listed = system.processes();
+            let lineage = |process| successors(Some(process), |below| Some(listed.get(&sysinfo::Pid::from_u32(*below))?.parent()?.as_u32())).take(listed.len());
+            let started = listed.keys().map(|process| process.as_u32()).filter(|process| !tree.contains(process) && lineage(*process).any(|above| tree.contains(&above))).collect::<Vec<_>>();
+            if started.is_empty() {
+                break;
+            }
+            started.iter().copied().for_each(suspend);
+            tree.extend(started);
+        },
+    }
+    tree.into_iter().for_each(|process| send(process, Signal::KILL).unwrap_or_else(|error| tracing::error!(%error, process, "could not stop a process of the command")));
+}
+
+fn send(process: u32, signal: Signal) -> rustix::io::Result<()> {
+    match Pid::from_raw(process.cast_signed()).map_or(Ok(()), |pid| kill_process(pid, signal)) {
+        Err(Errno::SRCH) => Ok(()),
+        sent => sent,
+    }
+}
+
+// --- [DEVICES]
+
+fn pair() -> rustix::io::Result<(OwnedFd, OwnedFd)> {
+    let access = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let controller = openpt(OpenptFlags::from_bits_retain((access | OFlags::NONBLOCK).bits()))?;
+    grantpt(&controller)?;
+    unlockpt(&controller)?;
+    let named = || open(ptsname(&controller, Vec::new())?, access, Mode::empty());
+    let peer = cfg_select! {
+        target_os = "linux" => rustix::pty::ioctl_tiocgptpeer(&controller, OpenptFlags::from_bits_retain(access.bits())).or_else(|_| named()),
+        _ => named(),
+    }?;
+    Ok((controller, peer))
 }
 
 fn draining(source: io::Error) -> TerminalError { Operation::Control("drain pseudoterminal output").failure(source) }
 
 fn opening(source: impl Into<io::Error>) -> TerminalError { Operation::Control("open a pseudoterminal").failure(source) }
-
-fn pair() -> rustix::io::Result<(OwnedFd, OwnedFd)> {
-    let controller = openpt(OpenptFlags::from_bits_retain((OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC | OFlags::NONBLOCK).bits()))?;
-    grantpt(&controller)?;
-    unlockpt(&controller)?;
-    let peer = peer(&controller)?;
-    Ok((controller, peer))
-}
-
-fn peer(controller: impl AsFd) -> rustix::io::Result<OwnedFd> {
-    let access = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
-    let named = || open(ptsname(&controller, Vec::new())?, access, Mode::empty());
-    cfg_select! {
-        target_os = "linux" => rustix::pty::ioctl_tiocgptpeer(&controller, OpenptFlags::from_bits_retain(access.bits())).or_else(|_| named()),
-        _ => named(),
-    }
-}
-
-fn hung_up(error: &io::Error) -> bool { Errno::from_io_error(error) == Some(Errno::IO) }
