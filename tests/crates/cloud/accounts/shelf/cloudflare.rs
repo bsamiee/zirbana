@@ -1,0 +1,74 @@
+use http::StatusCode;
+use itertools::Itertools;
+use serde_json::{Value, json};
+
+use super::{Call, Objects, at, json as answered, merged};
+use crate::internet::Reply;
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
+    let (method, path) = call.route();
+    let path = path.get(2..).unwrap_or_default();
+    let place = path.iter().join("/");
+    match (method, path) {
+        ("GET", [.., "configurations"]) => objects.held.get(&place).map_or_else(|| done(&objects.published("configurations")), done),
+        ("PUT", [.., "configurations"]) => {
+            let held = objects.held.get(&place).cloned().unwrap_or_else(|| objects.published("configurations"));
+            let written = json!({ "config": at(&call.body, "/config"), "source": "cloudflare", "version": at(&held, "/version").as_u64().map(|version| version + 1) });
+            objects.hold(place, written.clone());
+            done(&written)
+        }
+        ("GET", [.., "token"]) => done(&json!("eyJhIjoiNWFiNGU5Z")),
+        ("DELETE", [.., "connections"]) => done(&Value::Null),
+        ("GET", [zone @ .., "phases", _, "entrypoint"]) => objects.within(&zone.iter().join("/")).next().map_or_else(|| failed(StatusCode::NOT_FOUND, 10_003, "could not find entrypoint ruleset"), done),
+        ("POST" | "PATCH" | "DELETE", [zone @ .., ruleset, "rules"] | [zone @ .., ruleset, "rules", _]) => {
+            let named = path.last().filter(|part| **part != "rules");
+            let owner = zone.iter().chain([ruleset]).join("/");
+            let rules = objects.held.get(&owner).and_then(|held| held["rules"].as_array()).cloned().unwrap_or_default();
+            let id = named.map_or_else(|| objects.number().to_string(), |id| (*id).to_owned());
+            let kept = rules.into_iter().filter(|rule| rule["id"] != id.as_str());
+            let written = (method != "DELETE").then(|| merged(call.body.clone(), &json!({ "id": id })));
+            objects.edit(&owner, &json!({ "rules": kept.chain(written).collect_vec() })).as_ref().map_or_else(|| failed(StatusCode::NOT_FOUND, 10_003, "could not find ruleset"), done)
+        }
+        ("POST", ["zones", zone, "dns_records", "batch"]) => {
+            let records = format!("zones/{zone}/dns_records");
+            let named = |rows: &Value| rows.as_array().cloned().unwrap_or_default();
+            let deleted = named(at(&call.body, "/deletes")).iter().map(|row| format!("{records}/{}", row["id"].as_str().unwrap_or_default())).collect_vec();
+            if !deleted.iter().all(|row| objects.held.contains_key(row)) {
+                return failed(StatusCode::NOT_FOUND, 81_044, "Record does not exist.");
+            }
+            deleted.iter().for_each(|row| drop(objects.remove(row)));
+            for row in named(at(&call.body, "/posts")) {
+                let id = objects.number().to_string();
+                objects.stock("dns_records", &format!("{records}/{id}"), &merged(row, &json!({ "id": id })));
+            }
+            done(&json!({}))
+        }
+        ("POST", [.., collection]) => {
+            let is_taken = *collection != "rulesets" && objects.within(&place).any(|held| held["name"] == *at(&call.body, "/name") && held["deleted_at"].is_null());
+            if is_taken {
+                return failed(StatusCode::CONFLICT, 1_013, "You already have one with this name");
+            }
+            let object = merged(objects.like(collection, &call.body), &json!({ "id": objects.number().to_string() }));
+            objects.hold(format!("{place}/{}", at(&object, "/id").as_str().unwrap_or_default()), object.clone());
+            done(&object)
+        }
+        ("GET", [.., collection @ ("zones" | "cfd_tunnel" | "dns_records" | "accounts")]) => {
+            let is_asked = |held: &&Value| held["deleted_at"].is_null() && call.asks("name").or(call.asks("name.exact")).is_none_or(|name| held["name"] == name);
+            let listed = if *collection == "accounts" { vec![json!({ "id": "699d98642c564d2e855e9661899b7252", "name": "Example" })] } else { objects.within(&place).filter(is_asked).cloned().collect() };
+            let info = json!({ "page": 1, "per_page": 20, "count": listed.len(), "total_count": listed.len(), "total_pages": 1 });
+            answered(StatusCode::OK, &json!({ "success": true, "errors": [], "messages": [], "result": listed, "result_info": info }))
+        }
+        ("GET", _) => objects.held.get(&place).map_or_else(|| failed(StatusCode::NOT_FOUND, 1_003, "not found"), done),
+        ("DELETE", [.., "cfd_tunnel", _]) => objects.edit(&place, &json!({ "deleted_at": "2026-12-24T00:00:00Z" })).as_ref().map_or_else(|| failed(StatusCode::NOT_FOUND, 1_003, "not found"), done),
+        ("DELETE", _) => objects.remove(&place).as_ref().map_or_else(|| failed(StatusCode::NOT_FOUND, 1_003, "not found"), done),
+        _ => failed(StatusCode::NOT_FOUND, 7_003, "No route for that URI"),
+    }
+}
+
+fn done(result: &Value) -> Reply { answered(StatusCode::OK, &json!({ "success": true, "errors": [], "messages": [], "result": result })) }
+
+fn failed(status: StatusCode, code: u32, message: &str) -> Reply {
+    answered(status, &json!({ "success": false, "errors": [{ "code": code, "message": message }], "messages": [], "result": null }))
+}
