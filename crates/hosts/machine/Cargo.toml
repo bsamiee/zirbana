@@ -65,9 +65,12 @@ sysctl.workspace = true
 sysinfo = { workspace = true, features = ["disk", "network"] }
 
 [dev-dependencies]
+proptest.workspace = true
 rstest.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "sync"] }
+zirbana-faults.workspace = true
 zirbana-ssh-tests.workspace = true
 
 [lints]
