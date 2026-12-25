@@ -2,59 +2,63 @@ using System.Globalization;
 using System.Reflection;
 using System.Text.Json;
 
-string[][] rows = [.. File.ReadLines(args[0]).Select(line => line.Split('\t'))];
-foreach (string app in args[1..])
+foreach (string app in args)
 {
-    Type resources = Assembly.GetExecutingAssembly().GetTypes().Single(type => type.Name == "Resources" && string.Equals(type.Namespace, $"Studio.{app}", StringComparison.OrdinalIgnoreCase));
-    string? Source(string name) => rows.FirstOrDefault(row => row[0] == app && row[1] == name)?[2];
-    Report([app, "whole", ""], () => resources.GetMethod("Load")!.Invoke(null, [app == "server" ? null : (Func<string, string?>)Source])!, found =>
-    {
-        foreach (ParameterInfo entry in Parameters(found))
-        {
-            foreach ((string property, string held) in Cells(Held(found, entry))) Print(app, "whole", entry.Name!, property, held);
-        }
-
-        foreach (string form in (string[])[found.ToString()!, JsonSerializer.Serialize(found)]) Print(app, "printed", "", "", form);
-    });
+    Type resources = Assembly.GetExecutingAssembly().GetType($"_3d.my_api.event.{app}.Resources", throwOnError: true)!;
+    Func<string, string?>? source = app == "server" ? null : name => Environment.GetEnvironmentVariable($"{app}/{name}");
+    Report(app, "whole", "", () => resources.GetMethod("Load")!.Invoke(null, [source])!);
     foreach (FieldInfo entry in resources.GetFields())
     {
         object resource = entry.GetValue(null)!;
-        MethodInfo read = resource.GetType().GetMethod("Read", [typeof(Func<string, string?>)])!;
-        Report([app, "alone", entry.Name], () => read.Invoke(resource, [(Func<string, string?>)Source])!, found =>
-        {
-            foreach ((string property, string held) in Cells(found)) Print(app, "alone", entry.Name, property, held);
-        });
+        object[] taken = source is null ? [] : [source];
+        MethodInfo read = resource.GetType().GetMethod("Read", [.. taken.Select(value => value.GetType())])!;
+        Report(app, "alone", entry.Name, () => read.Invoke(resource, taken)!);
+        if (resource.GetType().GetProperty("Request")!.GetValue(resource) is string request) Print(app, "fixture", entry.Name, request);
     }
 }
 
-static ParameterInfo[] Parameters(object record) => record.GetType().GetConstructors().Single().GetParameters();
-
-static object Held(object record, ParameterInfo parameter) => record.GetType().GetProperty(parameter.Name!)!.GetValue(record)!;
-
-static IEnumerable<(string Property, string Held)> Cells(object value) =>
-    value.GetType().GetMethod("Read") is null ? [("", Text(value))] : Parameters(value).Select(parameter => (parameter.Name!, Text(Held(value, parameter))));
-
-static string Text(object value) => value switch
+static IEnumerable<(string Name, string Text)> Cells(string name, object held) => held switch
 {
-    string text => text,
-    bool flag => flag ? "true" : "false",
-    IFormattable number => number.ToString(null, CultureInfo.InvariantCulture),
-    _ => (string)value.GetType().GetMethods().Single(method => method.Name == "op_Implicit" && method.ReturnType == typeof(string)).Invoke(null, [value])!,
+    string text => [(name, text)],
+    bool flag => [(name, flag ? "true" : "false")],
+    IFormattable number => [(name, number.ToString(null, CultureInfo.InvariantCulture))],
+    ValueType secret => [(name, (string)secret.GetType().GetMethods().Single(method => method.Name == "op_Implicit" && method.ReturnType == typeof(string)).Invoke(null, [secret])!)],
+    _ => held.GetType().GetConstructors().Single().GetParameters().SelectMany(field => Cells(name + field.Name, held.GetType().GetProperty(field.Name!)!.GetValue(held)!)),
 };
 
-static void Report(string[] cells, Func<object> read, Action<object> show)
+static void Report(string app, string form, string entry, Func<object> read)
 {
-    object? found = null;
     try
     {
-        found = read();
+        object found = read();
+        foreach ((string name, string text) in Cells(entry, found)) Print(app, form, name, text);
+        foreach (string text in (string[])[found.ToString()!, JsonSerializer.Serialize(found)]) Print(app, "printed", entry, text);
     }
     catch (TargetInvocationException refusal) when (refusal.InnerException is InvalidOperationException error)
     {
-        Print([.. cells, "refused", error.Message]);
+        Print(app, $"{form} refused", entry, error.Message);
     }
-
-    if (found is not null) show(found);
 }
 
-static void Print(params string[] cells) => Console.WriteLine(string.Join('\t', cells));
+static void Print(params string[] cells) => Console.Write(string.Join('\x1F', cells) + '\x1E');
+
+namespace _3d.my_api.@event.server
+{
+    enum Connections;
+
+    enum Environment;
+
+    enum Fault;
+
+    enum Secret;
+
+    enum Uri;
+
+    enum Variables;
+
+    static class Typed
+    {
+        internal static (string, int, bool, long, Zirbana.Secret, IJobReceiver) Read(ResourceValues found) =>
+            (found.Db.Host, found.Db.Port, found.Db.Tls, found.Retries, found.Login.ClientSecret, found.Inbox);
+    }
+}

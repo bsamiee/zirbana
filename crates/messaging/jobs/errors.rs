@@ -1,13 +1,21 @@
 use std::sync::Arc;
 
+use serde::Serialize;
+#[cfg(feature = "postgres")]
+use sqlx::error::DatabaseError;
 use tokio::task::JoinError;
+use uuid::Uuid;
+#[cfg(feature = "postgres")]
+use zirbana_postgres::errors::Cause;
 
 use crate::job::Lease;
 use crate::workflow::Operation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
+#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
 #[display(rename_all = "kebab-case")]
 pub enum ErrorCode {
     LeaseExpired,
@@ -20,31 +28,51 @@ pub enum ErrorCode {
     Refused,
 }
 
+#[cfg(feature = "postgres")]
+impl From<&sqlx::Error> for ErrorCode {
+    fn from(source: &sqlx::Error) -> Self {
+        match source.as_database_error().and_then(DatabaseError::code).as_deref() {
+            Some("JB001") => Self::LeaseExpired,
+            Some("JB002") => Self::UnknownQueue,
+            Some("JB003") => Self::InvalidArgument,
+            Some("JB004") => Self::NonDeterministic,
+            Some("JB005") => Self::WrongQueueKind,
+            Some("JB006") => Self::QueueRetired,
+            _ => match Cause::from(source) {
+                Cause::Unreachable | Cause::Busy => Self::Unavailable,
+                _ => Self::Refused,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum JobsError {
     #[error("delivery {delivery} of {id} holds no lease of this worker")]
-    LeaseLost { id: String, delivery: String },
+    LeaseLost { id: Uuid, delivery: Uuid },
     #[error("job {id} met {met}, where its run recorded {recorded}")]
-    NonDeterministic { id: String, recorded: Operation, met: Operation },
+    NonDeterministic { id: Uuid, recorded: Operation, met: Operation },
+    #[error("job {id} completed before it read all of its recorded operations")]
+    UnreadSteps { id: Uuid },
+    #[error("step `{step}` of job {id} did not finish")]
+    UnfinishedStep { id: Uuid, step: String },
     #[error("the worker task ended before answering")]
     WorkerStopped { source: Option<Arc<JoinError>> },
     #[error("the worker stopped before the store confirmed all operations ({} outstanding deliveries)", leases.len())]
     IncompleteShutdown { leases: Vec<Lease> },
-    #[error("the store returned an unexpected reply")]
-    UnexpectedReply,
-    #[error("this worker's store cannot {operation}")]
+    #[error("this store cannot {operation}")]
     UnsupportedOperation { operation: &'static str },
     #[error("a payload is not the JSON it stands for")]
     Payload { source: Arc<serde_path_to_error::Error<serde_json::Error>> },
     #[cfg(feature = "postgres")]
-    #[error("PostgreSQL did not confirm the commit")]
-    CommitUnknown { source: Arc<sqlx::Error> },
+    #[error("PostgreSQL did not confirm the commit: {cause}")]
+    CommitUnknown { cause: Arc<sqlx::Error> },
     #[cfg(feature = "postgres")]
     #[error("more than one outbox destination is assigned to queue {queue}")]
     DuplicateDestination { queue: String },
     #[cfg(feature = "postgres")]
-    #[error("the store answered {code}")]
-    Store { code: ErrorCode, source: Arc<sqlx::Error> },
+    #[error("the store answered {code}: {cause}")]
+    Store { code: ErrorCode, cause: Arc<sqlx::Error> },
     #[cfg(feature = "postgres")]
     #[error("could not reconcile job schema {schema}")]
     Schema { schema: String, source: Arc<zirbana_postgres::PostgresError> },
@@ -52,21 +80,23 @@ pub enum JobsError {
 
 impl JobsError {
     #[must_use]
-    pub const fn code(&self) -> Option<ErrorCode> {
+    pub fn code(&self) -> Option<ErrorCode> {
         match self {
-            Self::NonDeterministic { .. } => Some(ErrorCode::NonDeterministic),
+            Self::NonDeterministic { .. } | Self::UnreadSteps { .. } => Some(ErrorCode::NonDeterministic),
             Self::LeaseLost { .. } => Some(ErrorCode::LeaseExpired),
-            Self::UnsupportedOperation { .. } => Some(ErrorCode::InvalidArgument),
+            Self::UnfinishedStep { .. } | Self::UnsupportedOperation { .. } | Self::Payload { .. } => Some(ErrorCode::InvalidArgument),
             #[cfg(feature = "postgres")]
             Self::DuplicateDestination { .. } => Some(ErrorCode::InvalidArgument),
             #[cfg(feature = "postgres")]
             Self::Store { code, .. } => Some(*code),
+            #[cfg(feature = "postgres")]
+            Self::Schema { source, .. } => Some(source.query().map_or(ErrorCode::Refused, ErrorCode::from)),
             _ => None,
         }
     }
 
     #[must_use]
-    pub const fn is_transient(&self) -> bool { matches!(self.code(), Some(ErrorCode::Unavailable)) }
+    pub fn is_transient(&self) -> bool { self.code() == Some(ErrorCode::Unavailable) }
 }
 
 impl From<serde_json::Error> for JobsError {

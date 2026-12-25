@@ -17,7 +17,7 @@ use zirbana_faults::ran;
 use zirbana_telemetry::metrics::{Instrument, Series, number};
 use zirbana_telemetry::storage::{Latency, LatencyChange, Query, Severity, StoreError};
 
-use crate::fixtures::{Failure, SECOND, at, attributes, history, line, logs, metrics, traces};
+use crate::fixtures::{Failure, SECOND, at, attributes, emptied, history, line, logs, metrics, traces};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -54,26 +54,26 @@ fn latency(requests: &[(u64, bool)]) -> Option<Latency> {
 
 // --- [SERIES] --------------------------------------------------------------------------
 
-#[property_test(config = ProptestConfig::with_cases(40))]
+#[property_test]
 fn a_series_reads_as_its_samples_do_by_hand(
     #[strategy = btree_map((0..2_usize, 1..END), option::weighted(0.8, 0..100_u32), 1..24)] samples: BTreeMap<(usize, u64), Option<u32>>,
-    #[strategy = select(vec![Instrument::Counter, Instrument::Delta, Instrument::Gauge, Instrument::UpDownCounter])] instrument: Instrument,
+    #[strategy = select(vec![Instrument::Counter, Instrument::Delta, Instrument::Gauge, Instrument::UpDownCounter, Instrument::UpDownDelta])] instrument: Instrument,
     #[strategy = (0..END, 0..END)] period: (u64, u64),
     #[strategy = option::of(1..30_u64)] step: Option<u64>,
-    #[strategy = 1..5_usize] size: usize,
+    #[strategy = 3..9_usize] size: usize,
 ) {
     let (since, until) = (period.0.min(period.1), period.0.max(period.1));
     let read = ran(async {
-        let (_folder, store) = history()?;
+        let store = emptied().await?;
         for held in samples.iter().collect::<Vec<_>>().chunks(size) {
             let points = held.iter().map(|((series, second), value)| {
-                let point =
-                    Series { time: at(*second), start: None, name: "jobs", unit: "" }.point(number(value.unwrap_or_default().into()), [opentelemetry::KeyValue::new("queue", series.to_string())]);
-                if value.is_none() { NumberDataPoint { value: None, flags: DataPointFlags::NoRecordedValueMask as u32, ..point } } else { point }
+                let (whole, point) = Series { time: at(*second), start: None, name: "jobs", unit: "", instrument }
+                    .point(number(value.unwrap_or_default().into()), [opentelemetry::KeyValue::new("queue", series.to_string())]);
+                (whole, if value.is_none() { NumberDataPoint { value: None, flags: DataPointFlags::NoRecordedValueMask as u32, ..point } } else { point })
             });
-            let metric = Series { time: at(END), start: None, name: "jobs", unit: "" }.metric(points.collect(), instrument).ok_or("a metric")?;
+            let sent = metrics(&[], zirbana_telemetry::metrics::metrics(points));
             for _ in 0..2 {
-                store.record(&metrics(&[], vec![metric.clone()]), at(END), None, &[]).await?;
+                store.record(&sent, at(END), None, &[]).await?;
             }
         }
         let step = step.map(|step| SignedDuration::from_secs(step.cast_signed()));
@@ -98,7 +98,7 @@ fn a_series_reads_as_its_samples_do_by_hand(
                     Instrument::Delta => value?,
                     Instrument::Counter if value? < before? => value?,
                     Instrument::Counter => value? - before?,
-                    Instrument::Gauge | Instrument::UpDownCounter => return None,
+                    Instrument::Gauge | Instrument::UpDownCounter | Instrument::UpDownDelta => return None,
                 };
                 Some((grown, second - began))
             });
@@ -134,28 +134,49 @@ async fn a_distribution_reads_as_its_population_and_quantiles() -> Result<(), Fa
     Ok(())
 }
 
+#[tokio::test]
+async fn a_counter_that_began_again_counts_from_its_start_even_where_it_ends_higher() -> Result<(), Failure> {
+    let (_folder, store) = history()?;
+    let counted = |second, start, value| Series { time: at(second), start: Some(at(start)), name: "jobs", unit: "", instrument: Instrument::Counter }.point(number(value), []);
+    store.record(&metrics(&[], zirbana_telemetry::metrics::metrics([counted(10, 1, 100), counted(20, 15, 150), counted(30, 15, 170)])), at(END), None, &[]).await?;
+    let read = store.series(&Query { step: Some(SignedDuration::from_secs(1)), ..everything() }, at(END)).await?.records;
+    assert_eq!(read.iter().flat_map(|series| &series.samples).map(|sample| sample.rate).collect::<Vec<_>>(), [None, Some(15.0), Some(2.0)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn series_beyond_the_limit_are_counted_once_each() -> Result<(), Failure> {
+    let (_folder, store) = history()?;
+    let sampled = |second| Series { time: at(second), start: None, name: "jobs", unit: "", instrument: Instrument::Gauge };
+    for second in 1..4 {
+        let points = ["e", "a", "d", "b", "c"].map(|queue| sampled(second).point(number(second), [opentelemetry::KeyValue::new("queue", queue)]));
+        store.record(&metrics(&[], zirbana_telemetry::metrics::metrics(points)), at(END), None, &[]).await?;
+    }
+    let page = store.series(&Query { limit: NonZero::new(2), step: Some(SignedDuration::from_secs(1)), ..everything() }, at(END)).await?;
+    let read = page.records.iter().map(|series| (series.to_string(), series.samples.len())).collect::<Vec<_>>();
+    assert_eq!((read, page.omitted.map(NonZero::get)), (vec![("jobs queue=\"a\"".to_owned(), 3), ("jobs queue=\"b\"".to_owned(), 3)], Some(3)));
+    Ok(())
+}
+
 // --- [REQUESTS] ------------------------------------------------------------------------
 
-#[property_test(config = ProptestConfig::with_cases(40))]
+#[property_test]
 fn latencies_are_the_percentiles_of_the_requests_last_reported(
-    #[strategy = vec((0..40_u64, 1..200_u64, any::<bool>(), select(ROUTES.to_vec()), select(RELEASES.to_vec())), 1..60)] spans: Vec<(u64, u64, bool, &'static str, &'static str)>,
-    #[strategy = 1..20_usize] size: usize,
+    #[strategy = vec((select(RELEASES.to_vec()), vec((0..40_u64, 1..200_u64, any::<bool>(), select(ROUTES.to_vec())), 1..20)), 1..7)] sent: Vec<(&'static str, Vec<(u64, u64, bool, &'static str)>)>,
 ) {
     let [before, after] = RELEASES;
     let (each, compared) = ran(async {
-        let (_folder, store) = history()?;
-        for sent in spans.chunks(size) {
-            for (release, requests) in &sent.iter().chunk_by(|span| span.4) {
-                let requests = requests.map(|&(id, millis, is_failed, route, _)| request(id, route, millis, is_failed)).collect();
-                store.record(&traces(&[("deployment.id", release)], requests), at(END), None, &[]).await?;
-            }
+        let store = emptied().await?;
+        for (release, spans) in &sent {
+            let requests = spans.iter().map(|&(id, millis, is_failed, route)| request(id, route, millis, is_failed)).collect();
+            store.record(&traces(&[("deployment.id", release)], requests), at(END), None, &[]).await?;
         }
         let asked = Query { deployment: Some(after.to_owned()), baseline: Some(before.to_owned()), ..everything() };
         Ok((store.latencies(&everything(), at(END)).await?.records, store.latencies(&asked, at(END)).await?.records))
     })?;
 
-    let last = spans.iter().map(|span| (span.0, span)).collect::<BTreeMap<_, _>>();
-    let held = |route: &str, release: &str| latency(&last.values().filter(|span| (span.3, span.4) == (route, release)).map(|span| (span.1, span.2)).collect::<Vec<_>>());
+    let last = sent.iter().flat_map(|(release, spans)| spans.iter().map(move |span| (span.0, (span, *release)))).collect::<BTreeMap<_, _>>();
+    let held = |route: &str, release: &str| latency(&last.values().filter(|(span, owner)| (span.3, *owner) == (route, release)).map(|(span, _)| (span.1, span.2)).collect::<Vec<_>>());
     let every = ROUTES.into_iter().cartesian_product([after, before]).filter_map(|(route, release)| Some((Some(route.to_owned()), Some(release.to_owned()), Some(held(route, release)?))));
     prop_assert_eq!(each.into_iter().map(|row| (row.route, row.service.deployment, row.latency)).collect::<Vec<_>>(), every.collect::<Vec<_>>());
 
@@ -186,10 +207,10 @@ async fn a_percentile_is_the_least_time_that_covers_its_share() -> Result<(), Fa
 
 // --- [ERRORS] --------------------------------------------------------------------------
 
-#[property_test(config = ProptestConfig::with_cases(40))]
-fn exceptions_group_by_kind_beside_every_other_failure(#[strategy = btree_map(1..END, (select(KINDS.to_vec()), 0..4_usize), 1..16)] failures: BTreeMap<u64, (&'static str, usize)>) {
+#[property_test]
+fn exceptions_group_by_kind_beside_every_other_failure(#[strategy = btree_map(1..END, (select(KINDS.to_vec()), 0..4_usize), 1..10)] failures: BTreeMap<u64, (&'static str, usize)>) {
     let read = ran(async {
-        let (_folder, store) = history()?;
+        let store = emptied().await?;
         for (&second, &(kind, form)) in &failures {
             let thrown = attributes(&[("exception.type", kind), ("exception.message", &second.to_string())]);
             let severity_number = SeverityNumber::Error.into();
@@ -239,7 +260,7 @@ fn lines() -> impl Strategy<Value = Vec<(&'static str, Vec<Line>)>> {
     vec((select(SERVICES.to_vec()), vec(line, 1..5)), 1..8)
 }
 
-#[property_test(config = ProptestConfig::with_cases(40))]
+#[property_test]
 fn pages_hold_every_record_a_filter_matches_once(
     #[strategy = lines()] sent: Vec<(&'static str, Vec<Line>)>,
     #[strategy = (option::of(select(SERVICES.to_vec())), option::of(select(vec![Severity::Info, Severity::Warn, Severity::Error])))] owned: (Option<&'static str>, Option<Severity>),
@@ -251,7 +272,7 @@ fn pages_hold_every_record_a_filter_matches_once(
     let (since, until) = (period.0.min(period.1), period.0.max(period.1));
     let identified = |batch: usize, index: usize| format!("{batch}.{index}");
     let read = ran(async {
-        let (_folder, store) = history()?;
+        let store = emptied().await?;
         for (batch, (service, held)) in sent.iter().enumerate() {
             let records = held.iter().enumerate().map(|(index, held)| LogRecord {
                 severity_number: held.severity as i32,
@@ -298,7 +319,7 @@ fn pages_hold_every_record_a_filter_matches_once(
 #[case::words_in_a_series(Query { contains: Some("card".to_owned()), ..everything() })]
 #[case::page_of_a_series(Query { before: Some(1), ..everything() })]
 #[case::end_before_start(Query { since: Some(at(9)), until: Some(at(8)), ..Query::default() })]
-#[case::more_samples_than_a_page_holds(Query { step: Some(SignedDuration::from_nanos(1)), ..everything() })]
+#[case::step_of_nothing(Query { step: Some(SignedDuration::ZERO), ..everything() })]
 #[tokio::test]
 async fn a_filter_a_report_cannot_apply_is_refused(#[case] query: Query) -> Result<(), Failure> {
     let (_folder, store) = history()?;

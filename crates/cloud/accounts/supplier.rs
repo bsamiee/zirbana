@@ -54,6 +54,8 @@ pub trait Scope: Debug + Send + Sync {
     fn region(&self) -> Result<&str, ProviderError> { self.location().region(self.provider()).ok_or_else(|| self.provider().refuse("the request", "it needs a region")) }
 
     async fn account(&self) -> Result<Option<String>, ProviderError>;
+
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { Err(self.provider().refuse(operation, "the provider names no operation. Read the resource until it settles")) }
 }
 
 #[async_trait]
@@ -75,8 +77,6 @@ pub trait Supplier<T: Resource>: Scope {
     async fn apply(&self, found: &Observation<T>, _: &T::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Err(self.provider().unchangeable(&found.identity.id)) }
 
     async fn delete(&self, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Err(self.provider().unchangeable(&found.identity.id)) }
-
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { Err(self.provider().refuse(operation, "the provider names no operation. Read the resource until it settles")) }
 }
 
 impl<T: Resource> dyn Supplier<T> + '_ {
@@ -110,10 +110,9 @@ impl<T: Resource> dyn Supplier<T> + '_ {
 
     pub async fn adopt(&self, held: &Recorded) -> Result<Submission, ProviderError> {
         let owner = self.owner(held)?;
-        let found = self.read(Lookup::Id(&held.identity.id)).await?.ok_or_else(|| self.provider().refuse(&held.identity.id, Refusal::Absent))?;
+        let found = self.require(&Recorded { identity: held.identity.clone(), owner: None }).await?;
         let records = Records { requests: [owner].into(), ..Records::default() };
-        let standing = if found.is(self.provider(), &held.identity) { self.holder(&found, &records).adoption() } else { Standing::Refused(Refusal::Replaced) };
-        self.submit(held, standing, self.mark(&found, owner)).await
+        self.submit(held, self.holder(&found, &records).adoption(), self.mark(&found, owner)).await
     }
 
     pub async fn change(&self, held: &Recorded, change: &T::Change<'_>, request: Uuid) -> Result<Submission, ProviderError> {

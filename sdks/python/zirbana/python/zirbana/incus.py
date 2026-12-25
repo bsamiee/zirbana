@@ -1,41 +1,77 @@
-# --- [DECLARATIONS] ---------------------------------------------------------------------
+"""Builders of a definition, and the types they accept.
 
-from collections.abc import MutableSequence
-from typing import NotRequired, TypedDict, cast
+`zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
+where the schema declares it, and the form of this file in the generator's `python.rs`.
+"""
+
+from typing import TypedDict
+from zirbana._values import Declaration, build
 import zirbana
-import zirbana._values
 
-__all__ = ["Endpoint", "EndpointHttps", "EndpointUnix", "Machine", "machine"]
+lazy from typing import NotRequired
+lazy from zirbana._lists import ListOf
+
+__all__ = ["Endpoint", "EndpointHttps", "EndpointUnix", "Launch", "Machine", "machine"]
+
+
 
 type Endpoint = EndpointUnix | EndpointHttps
 
-class EndpointUnix(TypedDict):
-    unix: str
 
 class EndpointHttps(TypedDict):
     https: str
 
-class Machine(TypedDict):
-    """Virtual machine in an Incus project. Without `image`, the plan reads its capacity and creates nothing."""
 
-    cpus: NotRequired[int]
-    credential: NotRequired[str]
-    endpoint: Endpoint
-    image: NotRequired[str]
+class EndpointUnix(TypedDict):
+    unix: str
+
+
+class Launch(TypedDict):
+    """Image and network of an Incus VM to create."""
+
+    image: str
     """The image fingerprint or alias."""
-    memoryBytes: NotRequired[int]
-    """VM memory limit in bytes."""
     network: NotRequired[str]
-    pool: NotRequired[str]
-    profiles: NotRequired[MutableSequence[str] | tuple[str, ...]]
-    project: str
+    """An existing Incus network. Omit to use the network of the profiles."""
+    profiles: NotRequired[ListOf[str]]
+    """Incus profiles. Omit to use those of the image, or `default`."""
     remote: NotRequired[str]
+    """Simple streams server that holds the image. Omit to use an image of the Incus server."""
 
-def machine(*, cpus: int | None = None, credential: str | None = None, endpoint: Endpoint, image: str | None = None, memory_bytes: int | None = None, network: str | None = None, pool: str | None = None, profiles: MutableSequence[str] | tuple[str, ...] | None = None, project: str, remote: str | None = None) -> zirbana.CapacityIncusMachine:
-    """Virtual machine in an Incus project. Without `image`, the plan reads its capacity and creates nothing.
+
+class Machine(Declaration):
+    """Virtual machine in an Incus project. Without `launch`, the plan reads its capacity and creates nothing."""
+
+    __slots__ = ()
+
+
+def machine(
+    *,
+    endpoint: Endpoint,
+    project: str,
+    cpus: int | None = None,
+    credential: str | None = None,
+    launch: Launch | None = None,
+    memory: zirbana.Size | None = None,
+    pool: str | None = None,
+) -> Machine:
+    """Virtual machine in an Incus project. Without `launch`, the plan reads its capacity and creates nothing.
 
     Args:
-        image: The image fingerprint or alias.
-        memory_bytes: VM memory limit in bytes.
+        launch: Image and network of the VM to create.
+        memory: Memory limit of the VM.
+        pool: Storage pool of the machine's independent disks.
     """
-    return cast(zirbana.CapacityIncusMachine, zirbana._values.build({"builder":"incus.machine","kind":"Capacity","tag":"incus.machine"}, {"cpus": cpus, "credential": credential, "endpoint": endpoint, "image": image, "memoryBytes": memory_bytes, "network": network, "pool": pool, "profiles": profiles, "project": project, "remote": remote}))
+    return build(
+        Machine,
+        {
+            "endpoint": endpoint,
+            "project": project,
+            "cpus": cpus,
+            "credential": credential,
+            "launch": launch,
+            "memory": memory,
+            "pool": pool,
+        },
+        tag="incus.machine",
+    )

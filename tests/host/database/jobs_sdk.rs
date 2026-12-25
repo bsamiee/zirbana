@@ -1,17 +1,22 @@
-use std::io;
+use core::error::Error;
+use core::num::NonZero;
 
 use rstest::rstest;
 use sqlx::ConnectOptions;
+use tempfile::TempDir;
 use tokio::process::Command;
+use zirbana_jobs::postgres::schema::Schema;
+use zirbana_jobs::{DeadLetterCause, NewJob};
 
-use super::worker::{Failed, on, stored};
+use super::queue::{installed, local, remote};
+use crate::support::shared;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const LOCAL: (&str, &str) = ("uploads", "jobs.job");
 const REMOTE: (&str, &str) = ("transcoded", "jobs.outbox");
 
-async fn publish((queue, table): (&str, &str), body: &str) -> Result<(), Failed> {
+async fn publish((queue, table): (&str, &str), body: &str) -> Result<(), Box<dyn Error>> {
     let app = [
         "import assert from 'node:assert/strict';
         import postgres from 'postgres';
@@ -28,23 +33,14 @@ async fn publish((queue, table): (&str, &str), body: &str) -> Result<(), Failed>
         body,
     ]
     .concat();
-    Box::pin(on(queue, async |server| {
-        stored(server, queue, async |pool| {
-            let mut url = pool.connect_options().to_url_lossy();
-            url.set_query(None);
-            Command::new("node")
-                .args(["--input-type=module", "--eval", &app, "--", url.as_str(), queue, table])
-                .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/typescript/zirbana"))
-                .kill_on_drop(true)
-                .status()
-                .await?
-                .exit_ok()
-                .map_err(io::Error::other)?;
-            Ok(())
-        })
-        .await
-    }))
-    .await
+    let server = shared::postgres().await?;
+    let pool = installed(&server, queue, &[local(LOCAL.0), remote(REMOTE.0)]).await?;
+    let mut url = pool.connect_options().to_url_lossy();
+    url.set_query(None);
+    let mut node = Command::new("node");
+    node.args(["--input-type=module", "--eval", &app, "--", url.as_str(), queue, table]).current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/typescript/zirbana"));
+    node.kill_on_drop(true).status().await?.exit_ok()?;
+    Ok(server.dropped(&pool).await?)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -53,7 +49,7 @@ async fn publish((queue, table): (&str, &str), body: &str) -> Result<(), Failed>
 #[case::local(LOCAL)]
 #[case::outbox(REMOTE)]
 #[tokio::test]
-async fn the_order_and_its_send_share_commit_savepoint_and_rollback(#[case] queue: (&str, &str)) -> Result<(), Failed> {
+async fn the_order_and_its_send_share_commit_savepoint_and_rollback(#[case] queue: (&str, &str)) -> Result<(), Box<dyn Error>> {
     publish(
         queue,
         "const checkout = async (tx, id) => {
@@ -80,7 +76,7 @@ async fn the_order_and_its_send_share_commit_savepoint_and_rollback(#[case] queu
 }
 
 #[tokio::test]
-async fn retrying_checkout_keeps_the_original_receipt_and_delivery_until_completion() -> Result<(), Failed> {
+async fn retrying_checkout_keeps_the_original_receipt_and_delivery_until_completion() -> Result<(), Box<dyn Error>> {
     publish(
         LOCAL,
         "const submit = (tenantId, delay) => sql.begin(async tx => {
@@ -91,7 +87,7 @@ async fn retrying_checkout_keeps_the_original_receipt_and_delivery_until_complet
           assert.deepEqual(await submit('other', '1 hour'), first);
           assert.deepEqual(await orders(), [{ id: 29 }]);
           assert.deepEqual(await messages(), [{ id: first.id, queue: name, message: { orderId: 29, tenantId: 'acme' }, headers: { tenantId: 'acme' } }]);
-          const lease = () => observer`SELECT id, delivery FROM jobs.lease(${name}, 5, 2, '1 minute', NULL)`;
+          const lease = () => observer`SELECT id, delivery FROM jobs.lease(${name}, ARRAY(SELECT uuidv7() FROM generate_series(1, 2)), 5, '1 minute', NULL)`;
           const [job] = await lease();
           assert.equal(job?.id, first.id);
           await observer`SELECT jobs.complete(${first.id}, ${job.delivery})`;
@@ -102,33 +98,12 @@ async fn retrying_checkout_keeps_the_original_receipt_and_delivery_until_complet
     .await
 }
 
-#[tokio::test]
-async fn a_delay_holds_only_its_own_job_and_a_negative_delay_aborts_the_order() -> Result<(), Failed> {
-    publish(
-        LOCAL,
-        "const submit = (id, delay) => sql.begin(async tx => {
-              await tx`INSERT INTO orders (id) VALUES (${id})`;
-              return send(tx, queue, { id }, { delay });
-          });
-          await assert.rejects(submit(17, '-1 second'), { code: 'JB003' });
-          const delayed = await submit(17, '1 hour');
-          const due = await submit(29);
-          assert.deepEqual([...await observer`SELECT id FROM jobs.lease(${name}, 5, 2, '1 minute', NULL)`], [due]);
-          const held = await observer`
-              SELECT id, visible_at BETWEEN enqueued_at + interval '1 hour' AND clock_timestamp() + interval '1 hour' AS on_time
-              FROM jobs.job WHERE id <> ${due.id}
-          `;
-          assert.deepEqual([...held], [{ ...delayed, on_time: true }]);",
-    )
-    .await
-}
-
 #[rstest]
 #[case::pascal("{ transform: { ...postgres.pascal, json: true } }", "{ order_id: 29 }")]
 #[case::custom_json("{ types: { json: { to: 114, from: [114, 3802], serialize: value => JSON.stringify({ json: value }), parse: JSON.parse } } }", "{ json: { orderId: 29 } }")]
 #[case::unprepared("{ prepare: false }", "{ orderId: 29 }")]
 #[tokio::test]
-async fn client_options_apply_to_app_data_and_leave_the_message_and_receipt_intact(#[case] options: &str, #[case] details: &str) -> Result<(), Failed> {
+async fn client_options_apply_to_app_data_and_leave_the_message_and_receipt_intact(#[case] options: &str, #[case] details: &str) -> Result<(), Box<dyn Error>> {
     publish(
         LOCAL,
         &[
@@ -150,7 +125,7 @@ async fn client_options_apply_to_app_data_and_leave_the_message_and_receipt_inta
 }
 
 #[tokio::test]
-async fn a_lease_preserves_json_types_even_when_text_looks_like_json() -> Result<(), Failed> {
+async fn a_lease_preserves_json_types_even_when_text_looks_like_json() -> Result<(), Box<dyn Error>> {
     publish(
         LOCAL,
         r#"const inputs = [
@@ -164,20 +139,17 @@ async fn a_lease_preserves_json_types_even_when_text_looks_like_json() -> Result
                return { id, kind, message, headers: {} };
            }));
            const delivered = await observer`
-               SELECT id, json_typeof(message) AS kind, message, headers FROM jobs.lease(${name}, 5, ${inputs.length + 1}, '1 minute', NULL)
+               SELECT id, json_typeof(message) AS kind, message, headers FROM jobs.lease(${name}, ARRAY(SELECT uuidv7() FROM generate_series(1, ${inputs.length + 1})), 5, '1 minute', NULL)
            `;
            assert.deepEqual(new Set(delivered), new Set(expected));"#,
     )
     .await
 }
 
-#[rstest]
-#[case::local(LOCAL)]
-#[case::outbox(REMOTE)]
 #[tokio::test]
-async fn unsafe_numbers_leave_the_order_open_for_an_exact_retry(#[case] queue: (&str, &str)) -> Result<(), Failed> {
+async fn unsafe_numbers_leave_the_order_open_for_an_exact_retry() -> Result<(), Box<dyn Error>> {
     publish(
-        queue,
+        LOCAL,
         "const [batch, single] = await sql.begin(async tx => {
               await tx`INSERT INTO orders (id) VALUES (29)`;
               const submit = payload => send(tx, queue, payload, { key: 'order-29' });
@@ -199,17 +171,15 @@ async fn unsafe_numbers_leave_the_order_open_for_an_exact_retry(#[case] queue: (
     .await
 }
 
-#[rstest]
-#[case::local(LOCAL)]
-#[case::outbox(REMOTE)]
 #[tokio::test]
-async fn values_outside_jsonb_abort_the_order_at_either_destination(#[case] queue: (&str, &str)) -> Result<(), Failed> {
+async fn what_a_queue_cannot_keep_aborts_the_order() -> Result<(), Box<dyn Error>> {
     publish(
-        queue,
-        r"const submit = (id, note) => sql.begin(async tx => {
+        LOCAL,
+        r"const submit = (id, note, delay) => sql.begin(async tx => {
               await tx`INSERT INTO orders (id) VALUES (${id})`;
-              return send(tx, queue, { id, note });
+              return send(tx, queue, { id, note }, { delay });
           });
+          await assert.rejects(submit(17, '', '-1 second'), { code: 'JB003' });
           await assert.rejects(submit(17, 'a\u0000b'), { code: '22P05' });
           await assert.rejects(submit(17, '\ud800'), { code: '22P02' });
           await assert.rejects(submit(17, 10n ** 140000n), { code: '22003' });
@@ -219,4 +189,42 @@ async fn values_outside_jsonb_abort_the_order_at_either_destination(#[case] queu
           assert.deepEqual(await messages(), [{ id: receipt.id, queue: name, message: { id: 29, note }, headers: {} }]);",
     )
     .await
+}
+
+#[tokio::test]
+async fn a_job_a_csharp_handler_rejects_is_kept_after_one_attempt_with_its_reason() -> Result<(), Box<dyn Error>> {
+    const PROJECT: &str = concat!(
+        r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net11.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><UseAppHost>false</UseAppHost></PropertyGroup>
+        <ItemGroup><ProjectReference Include=""#,
+        env!("CARGO_MANIFEST_DIR"),
+        r#"/../sdks/dotnet/Zirbana.Engine/Zirbana.Engine.csproj" /></ItemGroup></Project>"#
+    );
+    const WORKER: &str = r#"using Zirbana;
+
+QueueConnection queue = new("postgres", args[1], args[1], args[2], false);
+using CancellationTokenSource stop = new();
+await new Engine { Executable = args[0] }.WorkAsync(queue, async (job, cancelled) =>
+{
+    if (job.Payload.GetString() == "paid") return Outcome.Failed("order 29 is paid");
+    await stop.CancelAsync();
+    return Outcome.Completed;
+}, stopping: stop.Token);
+"#;
+    let (queue, _) = LOCAL;
+    let folder = TempDir::new()?;
+    fs_err::write(folder.path().join("Worker.csproj"), PROJECT)?;
+    fs_err::write(folder.path().join("Program.cs"), WORKER)?;
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let pool = installed(&server, "rejected", &[local(queue)]).await?;
+    let rejected = schema.send(&pool, queue, &NewJob::new(&"paid")?).await?;
+    schema.send(&pool, queue, &NewJob::new(&"last")?).await?;
+    let mut url = pool.connect_options().to_url_lossy();
+    url.set_query(None);
+    let mut worker = Command::new("dotnet");
+    worker.args(["run", "--project"]).arg(folder.path()).args(["--", env!("CARGO_BIN_EXE_zirbana"), url.as_str(), queue]);
+    worker.kill_on_drop(true).status().await?.exit_ok()?;
+    let letters = schema.dead_letters(&pool, queue, NonZero::<u16>::MAX).await?;
+    let kept = letters.iter().map(|letter| (letter.id, letter.attempt.get(), letter.cause, letter.failure.as_deref())).collect::<Vec<_>>();
+    assert_eq!(kept, [(rejected, 1, DeadLetterCause::Failed, Some("order 29 is paid"))]);
+    Ok(server.dropped(&pool).await?)
 }

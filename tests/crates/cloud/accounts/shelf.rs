@@ -1,5 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, PoisonError};
+use std::collections::BTreeMap;
+use std::sync::nonpoison::Mutex;
 
 use async_trait::async_trait;
 use http::{HeaderMap, Method, Request, StatusCode};
@@ -34,13 +34,18 @@ impl Call {
     fn asks(&self, field: &str) -> Option<&str> { self.every(field).next() }
 
     fn every(&self, field: &str) -> impl Iterator<Item = &str> { self.query.iter().filter(move |(name, _)| name == field).map(|(_, value)| value.as_str()) }
+
+    fn page<T>(&self, token: &str, size: usize, rows: impl IntoIterator<Item = T>) -> (Vec<T>, Option<usize>) {
+        let first = self.asks(token).and_then(|token| token.parse().ok()).unwrap_or(0_usize);
+        let mut rest = rows.into_iter().skip(first);
+        (rest.by_ref().take(size).collect(), rest.next().map(|_| first + size))
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct Objects {
     published: Map<String, Value>,
     held: BTreeMap<String, Value>,
-    requests: BTreeSet<String>,
     made: u64,
 }
 
@@ -80,13 +85,13 @@ impl Cloud for Shelf {
             headers: head.headers,
             body: str::from_utf8(&body).ok().and_then(|text| text.parse().ok()).unwrap_or_default(),
         };
-        (self.rules)(&mut self.objects.lock().unwrap_or_else(PoisonError::into_inner), &call)
+        (self.rules)(&mut self.objects.lock(), &call)
     }
 
     async fn reset(&self) -> Outcome {
         let mut objects = Objects { published: self.published.parse::<Value>()?.as_object().cloned().unwrap_or_default(), ..Objects::default() };
         (self.prepare)(&mut objects);
-        *self.objects.lock().unwrap_or_else(PoisonError::into_inner) = objects;
+        *self.objects.lock() = objects;
         Ok(())
     }
 }
@@ -101,6 +106,8 @@ impl Objects {
         self.published.insert(kind.to_owned(), object);
     }
 
+    fn publishes(&self, kind: &str) -> bool { self.published.keys().any(|name| name.eq_ignore_ascii_case(kind)) }
+
     fn like(&self, kind: &str, stated: &Value) -> Value { merged(self.published(kind), stated) }
 
     fn hold(&mut self, path: impl Into<String>, object: Value) { self.held.insert(path.into(), object); }
@@ -110,9 +117,9 @@ impl Objects {
         self.made
     }
 
-    fn within(&self, collection: &str) -> impl Iterator<Item = &Value> {
-        self.held.iter().filter(move |(path, _)| path.rsplit_once('/').is_some_and(|(parent, _)| parent == collection)).map(|(_, object)| object)
-    }
+    fn rows(&self, collection: &str) -> impl Iterator<Item = (&String, &Value)> { self.held.iter().filter(move |(path, _)| path.rsplit_once('/').is_some_and(|(parent, _)| parent == collection)) }
+
+    fn within(&self, collection: &str) -> impl Iterator<Item = &Value> { self.rows(collection).map(|(_, object)| object) }
 
     fn remove(&mut self, path: &str) -> Option<Value> {
         let held = self.held.remove(path)?;
@@ -127,7 +134,7 @@ impl Objects {
     }
 }
 
-fn percent(part: &str) -> Option<String> { url::form_urlencoded::parse(format!("part={}", part.replace('+', "%2B")).as_bytes()).next().map(|(_, text)| text.into_owned()) }
+fn percent(part: &str) -> Option<String> { url::form_urlencoded::parse(format!("part={}", part.replace('+', "%2B").replace('&', "%26")).as_bytes()).next().map(|(_, text)| text.into_owned()) }
 
 pub(crate) fn merged(held: Value, stated: &Value) -> Value {
     match (held, stated) {
@@ -144,5 +151,7 @@ pub(crate) fn merged(held: Value, stated: &Value) -> Value {
 }
 
 fn at<'value>(value: &'value Value, pointer: &str) -> &'value Value { value.pointer(pointer).unwrap_or(&Value::Null) }
+
+fn text<'value>(value: &'value Value, pointer: &str) -> &'value str { at(value, pointer).as_str().unwrap_or_default() }
 
 fn json(status: StatusCode, body: &Value) -> Reply { reply(status, body.to_string()) }

@@ -1,58 +1,53 @@
 # [OBJECT_STORAGE]
 
-`bucket({ public, expire, lock })` supplies an S3 endpoint, bucket name, region, addressing style and scoped app credentials. A deployable store includes an object interface, independent control of its bucket and an explicit retention policy.
+`bucket()` gives an app a bucket with the S3 API. SeaweedFS serves it on one of your machines and keeps one copy of each object in a Docker volume, so a lost disk loses the bucket. [Backups](backup-and-movement.md) leave buckets out. [Hosted buckets](../SHAPE.md#02-unsupported_choices) are unavailable.
 
-Read the generated bucket connection in the app and pass its fields to the S3 client the app already uses. The [object storage package](../../crates/storage/object-storage/README.md) provides S3 reads, transfers, bucket operations and SeaweedFS tenancy. Machines serve `bucket()` from SeaweedFS. Hosted buckets, public routes, immutable keys and live moves follow the target contract below.
+```ts
+import { app, bucket, node } from 'zirbana';
 
-## [01]-[REQUEST]
+export const shop = app('shop', node('./web'), { resources: { documents: bucket({ expire: '30d' }), media: bucket('media', { lock: true }) } });
+```
 
-| [INDEX] | [OPTION] | [DEFAULT] | [EFFECT]                                                                    |
-| :-----: | :------- | :-------- | :-------------------------------------------------------------------------- |
-|  [01]   | `public` | `false`   | Public object reads, scoped list and write access                           |
-|  [02]   | `expire` | Unset     | Makes objects eligible for lifecycle expiration at the declared age         |
-|  [03]   | `lock`   | `false`   | Deny app overwrites and deletes while the lock is active                    |
-|  [04]   | `cors`   | Planned   | Declare browser origins, methods and headers independently of object access |
+Apps that request the same bucket receive the same access key. Each of them can replace and delete what another one wrote, unless the bucket is locked.
 
-App environments choose a supplier independently of state and backups. A named bucket shared by apps has one agreed policy and separate credentials for each app. A binding named `documents` supplies variables under `ZIRBANA_DOCUMENTS_`, including `ENDPOINT`, `BUCKET`, `REGION`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `TLS`, `FORCE_PATH_STYLE` and `REQUEST_CHECKSUM_CALCULATION`. Rotation stages a successor, records its scoped access and retires the previous credential after consumers switch.
+Its endpoint speaks plain HTTP and answers inside the environment: to containers and programs of its machine, and to other machines over their private path. No [route](routes.md) can target a bucket, so a browser reaches neither a public object nor a presigned URL. Serve objects and accept uploads through a process of your app.
 
-## [02]-[OBJECT_OPERATIONS]
+No option limits the size of a bucket, which shares the disk of its machine with every other service there.
 
-- Read, write, inspect, list and delete by key. Large writes use multipart upload, with a tracked upload ID and an expiration policy for unused parts
-- Evaluate conditions atomically on final writes, including multipart completion
-- Resolve ambiguous write replies from observed versions and operation evidence before repeating
-- Use short-lived presigned PUTs or signed part requests for browser uploads. Clients send headers and checksums required by the signature
-- Expose native version IDs, tags, legal holds and form uploads where supported. Place required extensions only on compatible suppliers
-- Treat ETags as opaque conditional tokens and supply separate content-integrity evidence
+## [01]-[OPTIONS]
 
-See endpoint signing requirements for browser uploads. [S3 presigned URLs](https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html)
+Apps cannot change the settings of a bucket with their key.
 
-S3 and R2 document conditional writes on object put and multipart completion. A gateway maps conditions to the native target version or generation and must preserve atomicity at commit. Listing or reading immediately before a write cannot substitute for a conditional operation. [S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) · [R2 conditional operations](https://developers.cloudflare.com/r2/api/s3/conditional-operations/)
+`public` lets anyone who reaches the endpoint read an object by its key, and nobody list them.
 
-## [03]-[SUPPLIERS_AND_LOCKS]
+`expire` deletes each object that many whole days after it was written, objects that exist already included. Adding or shortening it therefore deletes older objects after the `apply`, although the plan calls the data retained. Uploads in parts that stay unfinished for seven days go as well.
 
-| [INDEX] | [SUPPLIER]                       | [CAPABILITY_BASIS]                                     |
-| :-----: | :------------------------------- | :----------------------------------------------------- |
-|  [01]   | SeaweedFS, RustFS, Garage        | S3 features of the pinned build and selected topology  |
-|  [02]   | Amazon S3, Cloudflare R2, Spaces | Native S3 subset, policy and account or region scope   |
-|  [03]   | Backblaze B2                     | S3 API, with Object Lock for retained versions         |
-|  [04]   | Google Cloud Storage             | S3 gateway over generation preconditions and retention |
-|  [05]   | Azure Blob Storage               | S3 gateway over native conditions and immutability     |
-|  [06]   | Other S3-compatible stores       | Declared endpoint and observed operation capabilities  |
+`lock` keeps an app from replacing an object (status 412) or deleting it (403), and from reading or writing object tags. Each object is held for `expire` from the time it was written, or for 36,500 days without `expire`. State `expire` beside `lock` if you ever want that disk space back.
 
-On SeaweedFS the app endpoint requires conditional writes for locked buckets. The app key cannot delete. The native governance rule protects each version from its write time for the declared lifetime, up to 36,500 days. Omitting `expire` uses that maximum. Enabling or extending the rule includes existing versions. Complete or abort outstanding multipart uploads before finishing that change. Unlocking leaves existing holds in force.
+- With both, an object leaves the listing at that age, and its key is free again. Its content leaves the disk after the same time again
+- Locking a bucket with objects gives them the same hold
+- Uploads in parts that began before the lock would escape it, so `apply` fails until the app has finished or aborted them
+- Raising `expire` extends present holds, and lowering it leaves them as they are
+- Unlocking lets the app replace and delete again. Holds stay until their end, and replaced content leaves the disk a day later
 
-Object Lock protects a version even when a newer version or delete marker changes the visible key. Apply native key policy or a gateway that owns all app writes to protect the visible key from replacement or deletion. R2 bucket locks prevent both types of key mutation while active. B2 offers version retention through Object Lock. Current remote state requires atomic conditional writes and refuses B2 on that basis. [S3 Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html) · [R2 bucket locks](https://developers.cloudflare.com/r2/buckets/bucket-locks/) · [B2 Object Lock](https://www.backblaze.com/docs/en/cloud-storage-enable-object-lock-with-the-s3-compatible-api)
+Locks protect against the app and not against an operator. Whoever has the administrator key of the server or root on its machine can delete the data, and so can `destroy --delete`.
 
-Plan retention from native mode, effective scope and expiration. A default changed today can affect only later writes. Record which existing versions must receive their own protection. A supplier that can express a fixed date alone cannot implement an indefinite hold. Expiration cannot remove a locked object early. A change to the lock or lifecycle policy states its effect on existing data, native expiry and removability. [Cloud Storage preconditions](https://docs.cloud.google.com/storage/docs/request-preconditions) · [Azure Blob immutability](https://learn.microsoft.com/en-us/azure/storage/blobs/immutable-storage-overview)
+## [02]-[REMOVAL]
 
-## [04]-[PUBLIC_AND_PRIVATE_ACCESS]
+Buckets outlast their declaration. The next `apply` stops a server that no declaration uses and keeps its volume. On an `instance` that other apps still use, it deletes the access key, ends public reads and removes the `expire` rule. Objects and holds stay.
 
-Object routes keep their declared public names through storage moves. The ingress or edge can use a private origin with a scoped read identity. A supplier's own custom domain is eligible when it preserves route semantics. Signed downloads and playback grants follow [route policies](routes.md). Shared stores keep bucket administration, app access, edge reads and retention bypass credentials in separate scopes.
+`zirbana destroy production --apply --delete app:shop/bucket:documents` deletes the data:
+- When nothing else is on the server, the whole volume goes, locked objects included
+- When the server holds other data, SeaweedFS refuses a bucket with objects in it. Empty it before you take it out of the definition
+- Locked buckets on such a server cannot be deleted before their last hold ends
 
-Self-hosted storage begins with an owned data identity and access configuration. Placement derives replication, volume growth and available disk from the selected implementation. Readiness covers the bucket interface used by the app. A degraded topology reports its actual read and write availability. Changing the disk or erasure layout can require a data move.
+## [03]-[NOT_BUILT]
 
-## [05]-[MOVEMENT_AND_REMOVAL]
-
-Discover the source versions, delete markers, legal holds, checksums, metadata, lifecycle and active uploads required by the request. Copy a consistent snapshot or inventory with a change feed, recording destination versions and per-object results. Preserve content headers and custom metadata, and map native version identities in the manifest where the destination issues new ones. A provider ETag or matching sizes alone cannot prove equal content. Enforce destination upload sizing and part limits before the final write pause.
-
-Follow writes and deletions until the source is fenced. Include active uploads and existing signed write grants in the fence. Bring the destination to the final source position, compare required state and switch app and route bindings. Refuse a required metadata or retention guarantee the destination cannot represent. Preserve the original under the [movement contract](backup-and-movement.md). Removing the request revokes the owned app keys and retains bucket data until a separate retirement.
+- `lock` means at every supplier that nobody replaces or deletes the visible object
+- Object Lock of S3 protects a version alone, as a newer version or delete marker can hide it. The app's policy also has to demand conditional writes
+- Backblaze B2 judges no conditional write, so it cannot serve a locked bucket. Bucket locks of Cloudflare R2 prevent both changes
+- `cors` is an option of its own. Who may read an object and which website may ask for it are separate decisions
+- Public objects are served through a route, and the proxy reads them with a key of its own. Their address then survives a change of supplier
+- Moves copy versions, delete markers, metadata and holds, and are refused where the target cannot represent one of them
+- Moves compare checksums. Equal ETags or sizes do not prove equal content
+- Before the switch, a move also ends open uploads and presigned URLs, which would still write to the old bucket

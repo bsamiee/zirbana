@@ -1,19 +1,18 @@
 use std::collections::BTreeMap;
 
-use azure_core::http::Url;
-use itertools::{EitherOrBoth, Itertools};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::ENDPOINT;
-use crate::errors::ProviderError;
-use crate::provider::Provider;
+use super::ResourceType;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const COMPUTE_API: &str = "2026-04-01";
 pub const DISK_API: &str = "2026-03-02";
 pub const NETWORK_API: &str = "2026-03-01";
+
+pub const VIRTUAL_MACHINES: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "virtualMachines", version: COMPUTE_API };
+pub const NETWORK_INTERFACES: ResourceType = ResourceType { namespace: "Microsoft.Network", name: "networkInterfaces", version: NETWORK_API };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -29,7 +28,7 @@ impl<'path> ResourceId<'path> {
     pub fn parse(path: &'path str) -> Option<Self> {
         let (collection, name) = path.rsplit_once('/')?;
         let (parent, kind) = collection.rsplit_once('/')?;
-        (parent.starts_with('/') && [kind, name].into_iter().all(|segment| !matches!(segment, "" | "." | ".."))).then_some(Self { parent, kind, name })
+        (parent.starts_with('/') && [kind, name].into_iter().all(is_name)).then_some(Self { parent, kind, name })
     }
 
     #[must_use]
@@ -61,9 +60,11 @@ impl<P> Resource<P> {
     pub fn tag(&self, tag: &str) -> Option<&str> { self.tags.as_ref()?.iter().find_map(|(key, value)| key.eq_ignore_ascii_case(tag).then_some(value.as_str())) }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Reference {
     pub id: Option<String>,
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -86,6 +87,26 @@ pub enum Revision<'revision> {
 }
 
 // --- [NETWORK_INTERFACES]
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NetworkProfile {
+    pub network_interfaces: Vec<Resource<InterfaceSettings>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InterfaceSettings {
+    pub primary: Option<bool>,
+    pub delete_option: Option<DeleteOption>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub enum DeleteOption {
+    Delete,
+    #[serde(other)]
+    Detach,
+}
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,26 +137,4 @@ pub struct InterfaceAddress {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn resource_url(subscription: &str, segments: &[&str], version: &str) -> Result<Url, ProviderError> {
-    let valid = |segment: &str| !matches!(segment, "" | "." | "..");
-    (valid(subscription) && !subscription.contains(['/', '\\', '?', '#']) && segments.iter().copied().all(valid))
-        .then_some(())
-        .ok_or_else(|| ProviderError::sdk(Provider::Azure, "form resource path")("invalid Azure resource path segment"))?;
-    let mut url = Url::parse(ENDPOINT).map_err(ProviderError::sdk(Provider::Azure, "address Azure Resource Manager"))?;
-    url.path_segments_mut()
-        .map_err(|()| ProviderError::sdk(Provider::Azure, "form resource path")("expected an Azure resource URL"))?
-        .pop_if_empty()
-        .extend(["subscriptions", subscription])
-        .extend(segments);
-    url.query_pairs_mut().append_pair("api-version", version);
-    Ok(url)
-}
-
-pub fn identified_url(subscription: &str, identifier: &str, namespace: &str, kind: &str, version: &str) -> Result<Url, ProviderError> {
-    let expected = [Some(""), Some("subscriptions"), Some(subscription), Some("resourceGroups"), None, Some("providers"), Some(namespace)];
-    let expected = expected.into_iter().chain(kind.split('/').flat_map(|kind| [Some(kind), None]));
-    let is_alike = identifier.split('/').zip_longest(expected).all(|pair| matches!(pair, EitherOrBoth::Both(part, name) if name.is_none_or(|name| part.eq_ignore_ascii_case(name))));
-    let invalid = || ProviderError::sdk(Provider::Azure, "resolve the ARM resource ID")(format!("{identifier} does not identify a {namespace}/{kind} resource in subscription {subscription}"));
-    is_alike.ok_or_else(invalid)?;
-    resource_url(subscription, &identifier.split('/').skip(3).collect::<Vec<_>>(), version)
-}
+pub(super) fn is_name(segment: &str) -> bool { !matches!(segment, "" | "." | "..") }

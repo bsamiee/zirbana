@@ -1,29 +1,20 @@
-# --- [DECLARATIONS] ---------------------------------------------------------------------
+"""Builders of a definition, and the types they accept.
 
-from typing import NotRequired, TypedDict, cast
+`zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
+where the schema declares it, and the form of this file in the generator's `python.rs`.
+"""
+
+from typing import TypedDict
+from zirbana._values import Declaration, build
 import zirbana
-import zirbana._values
 
 __all__ = ["Cron", "Delivery", "PreviewPolicy", "Repository", "delivery"]
 
+
+
 type Cron = str
-"""A five-field GitHub Actions cron expression."""
+"""Cron expression of GitHub Actions in UTC: minute, hour, day, month and weekday, such as `30 5 * * MON-FRI`."""
 
-class Delivery(TypedDict):
-    """GitHub delivery settings. By default, use the Git repository's origin and default branch."""
-
-    branch: NotRequired[str]
-    """Production branch, using the repository's default when omitted."""
-    drift: NotRequired[Cron]
-    """Cron schedule for GitHub Actions to inspect drift and expire previews."""
-    preview: NotRequired[PreviewPolicy]
-    """Preview deployments for open pull requests and their expiration policy."""
-    production: zirbana.Environment
-    """Environment deployed when a revision reaches the production branch."""
-    repository: NotRequired[Repository]
-    """Repository owned by the named GitHub user or organization."""
-    runner: NotRequired[str]
-    """GitHub Actions runner label for the workflow."""
 
 class PreviewPolicy(TypedDict):
     environment: zirbana.Environment
@@ -31,10 +22,27 @@ class PreviewPolicy(TypedDict):
     lifetime: zirbana.Duration
     """Maximum lifetime from pull request creation."""
 
+
 type Repository = str
 """GitHub repository as `<owner>/<name>`."""
 
-def delivery(production: zirbana.Environment, /, *, branch: str | None = None, drift: Cron | None = None, preview: PreviewPolicy | None = None, repository: Repository | None = None, runner: str | None = None) -> zirbana.DeliveryGithubDelivery:
+
+class Delivery(Declaration):
+    """GitHub delivery settings. By default, use the Git repository's origin and default branch."""
+
+    __slots__ = ()
+
+
+def delivery(
+    production: zirbana.Environment,
+    /,
+    *,
+    branch: str | None = None,
+    drift: Cron | None = None,
+    preview: PreviewPolicy | None = None,
+    repository: Repository | None = None,
+    runner: str | None = None,
+) -> Delivery:
     """GitHub delivery settings. By default, use the Git repository's origin and default branch.
 
     Args:
@@ -45,4 +53,15 @@ def delivery(production: zirbana.Environment, /, *, branch: str | None = None, d
         repository: Repository owned by the named GitHub user or organization.
         runner: GitHub Actions runner label for the workflow.
     """
-    return cast(zirbana.DeliveryGithubDelivery, zirbana._values.build({"builder":"github.delivery","kind":"Delivery","tag":"github.delivery","arguments":["production"]}, {"production": production, "branch": branch, "drift": drift, "preview": preview, "repository": repository, "runner": runner}))
+    return build(
+        Delivery,
+        {
+            "production": production,
+            "branch": branch,
+            "drift": drift,
+            "preview": preview,
+            "repository": repository,
+            "runner": runner,
+        },
+        tag="github.delivery",
+    )

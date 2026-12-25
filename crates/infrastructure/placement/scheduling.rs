@@ -8,7 +8,7 @@ use nonempty_collections::{IntoNonEmptyIterator, NEBTreeMap, NEBTreeSet, NEVec, 
 use zirbana::container::Container;
 use zirbana::daemon::{Daemon, OUTBOX_RELAY};
 use zirbana::environment::Environment;
-use zirbana::errors::Subject;
+use zirbana::errors::{Site, Subject};
 use zirbana::hosting::ServiceKind;
 use zirbana::literal;
 use zirbana::project::Document;
@@ -21,11 +21,11 @@ use self::model::{Eligible, Model};
 use self::solver::Search;
 use self::workloads::Demand;
 use crate::PlanError;
-use crate::catalog::{Routing, interface};
+use crate::catalog::{Routing, ServiceEngine, interface, service_memory};
 use crate::dependencies::{Link, Relation};
 use crate::errors::{PlacementConflict, none};
 use crate::network::Routes;
-use crate::placement::{Candidates, Placement, target};
+use crate::placement::{Candidates, Intent, Placement};
 use crate::postgres::parameters;
 use crate::resources::{Resources, Run};
 use crate::selection::{Change, Role};
@@ -55,7 +55,7 @@ pub struct Allocation<'placement> {
 
 #[derive(Debug)]
 pub struct Schedule {
-    candidates: Placement<Candidates, Candidates>,
+    candidates: Intent,
     gateway: Option<Demand>,
     settings: BTreeMap<String, Setting>,
     within: Subject,
@@ -127,11 +127,12 @@ impl Schedule {
         if refused.is_empty() || refused.len() == tried { Ok((assigned, refused)) } else { self.separately(refused.keys().cloned().collect(), assigned, refused, options) }
     }
 
-    const fn model<'model>(&'model self, workloads: &'model Workloads) -> Model<'model> { Model { workloads, evidence: &self.evidence, paths: &self.paths, provisional: true } }
+    const fn model<'model>(&'model self, workloads: &'model Workloads) -> Model<'model> { Model { workloads, evidence: &self.evidence, paths: &self.paths } }
 
     fn workloads(&self, change: &Change) -> Result<(Workloads, Vec<Instance<InstancePlacement<Candidates>>>), PlanError> {
         let (candidates, evidence) = (&self.candidates, &self.evidence);
         let (selection, present) = (candidates.dependencies.select(change, evidence)?, candidates.dependencies.present(evidence));
+        let brings = |address: &Address| !change.removed && selection.role(address) == Some(Role::Included);
         let kept = |address: &Address| match selection.role(address) {
             Some(Role::Included) => !change.removed,
             Some(Role::Required) => true,
@@ -147,16 +148,15 @@ impl Schedule {
 
         let demands = candidates.demands().map(|demand| (demand.workload.clone(), demand));
         let (covered, mut others): (BTreeMap<_, _>, BTreeMap<_, _>) = demands.partition(|(workload, _)| selection.role(workload) == Some(Role::Included));
-        let neighbors = evidence.hosts().into_iter().filter(|(workload, _)| !covered.contains_key(workload));
-        let held = neighbors.map(|(workload, hosts)| {
-            let demand = others.remove(&workload).unwrap_or_else(|| Demand { workload: workload.clone(), copies: 0, machines: BTreeMap::new(), .. });
-            let compute = evidence.compute.get(&workload).copied().unwrap_or(Compute { disk_bytes: 0, ..demand.compute });
-            (workload, Demand { compute, ..demand }.assigned(hosts))
+        let gateway = self.gateway.iter().filter(|gateway| gateway.machines.keys().any(|machine| evidence.machines.get(machine.name()).is_some_and(|limits| limits.available)));
+        let running = evidence.hosts();
+        let held = running.iter().filter(|(workload, _)| !covered.contains_key(*workload)).map(|(workload, hosts)| {
+            let demand = others.remove(workload).unwrap_or_else(|| Demand { workload: workload.clone(), .. }).observed(evidence);
+            (workload.clone(), Demand { compute: Compute { disk_bytes: 0, ..demand.compute }, ..demand }.assigned(hosts.clone()))
         });
-        let serves = |gateway: &&Demand| gateway.machines.keys().any(|machine| evidence.machines.get(machine.name()).is_some_and(|limits| limits.available));
-        let held = held.chain(self.gateway.iter().filter(serves).map(|gateway| (gateway.workload.clone(), gateway.clone()))).collect();
+        let held = held.chain(gateway.map(|gateway| (gateway.workload.clone(), gateway.clone()))).collect();
         let requested = covered.into_iter().filter(|_| !change.removed).map(|(workload, demand)| (workload, demand.observed(evidence))).collect();
-        Ok((Workloads { requested, held, prerequisites: candidates.prerequisites(kept) }, instances))
+        Ok((Workloads { requested, held, prerequisites: candidates.prerequisites(kept, brings) }.yielding(evidence, &running), instances))
     }
 
     fn faults(&self, instance: &Instance<InstancePlacement<Candidates>>) -> Vec<PlacementConflict> {
@@ -167,7 +167,10 @@ impl Schedule {
         };
         let requested = instance.postgres_installation();
         let set = requested.and_then(|requested| requested.map(|requested| settled(requested).and_then(|installation| parameters(&installation, &self.settings))).transpose());
-        let invalid = set.err().into_iter().flat_map(|invalid| invalid.0).map(|invalid| PlacementConflict::Invalid(instance.site(&self.within).refuse(invalid.to_string())));
+        let invalid = set.err().into_iter().flat_map(|invalid| invalid.0).map(|invalid| {
+            let site = if self.settings.contains_key(&invalid.name) { Site::from(self.within.clone()).keys(&["postgres", &invalid.name]) } else { instance.site(&self.within) };
+            PlacementConflict::Invalid(site.refuse(invalid.to_string()))
+        });
         let stored = instance.placed.provider().zip(self.evidence.retained.get(&instance.address())).map(|(offering, machine)| PlacementConflict::Unsuitable {
             workload: instance.address(),
             machine: machine.clone(),
@@ -181,8 +184,7 @@ impl Schedule {
         let (solved, termination) = self.model(&candidates).solve(search, options)?;
         let mut instances = instances.into_iter().filter_map(|instance| instance.assigned(|address| solved.machine(address))).collect_vec();
         let storing = instances.iter().filter(|instance| is_proxied(instance)).filter_map(|instance| instance.placed.machine()).collect::<BTreeSet<_>>();
-        let proxies = storing.into_iter().map(|on| reverse_proxy(Some(on.name()), |engine| InstancePlacement { hosting: Hosting::Machine { engine, on: on.clone() }, major: None }));
-        let proxies = proxies.collect::<Result<Vec<_>, _>>().map_err(|refused| PlanError::Refused(NEVec::new(refused)))?;
+        let proxies = storing.into_iter().map(|on| reverse_proxy(Some(on.name()), |engine| InstancePlacement { hosting: Hosting::Machine { engine, on: on.clone() }, major: None })).collect_vec();
         instances.extend(proxies);
         none(collisions(&instances, &self.within)).map_err(PlanError::Refused)?;
         Ok(Assignment { change, candidates, solved, instances, termination })
@@ -206,7 +208,7 @@ impl Schedule {
             Some(Run { on: NEBTreeMap::try_from_map(on)?, ..run.clone() })
         });
         let processes = processes.collect();
-        let routes = self.candidates.routes.iter().filter(|routed| target(routed).is_none_or(|workload| workloads.get(&workload).is_some())).cloned().collect();
+        let routes = self.candidates.routes.iter().filter(|routed| routed.route.target.declared().is_none_or(|workload| workloads.get(workload).is_some())).cloned().collect();
 
         let mut dependencies = self.candidates.dependencies.clone();
         let fronted = instances.iter().filter(|instance| is_proxied(instance)).cartesian_product(&proxies).filter(|(instance, (_, on))| instance.placed.machine() == Some(*on));
@@ -225,7 +227,7 @@ impl Schedule {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Placement<Candidates, Candidates> {
+impl Intent {
     #[must_use]
     pub fn schedule(&self, document: &Document, environment: &Environment, change: Change, evidence: Evidence) -> Schedule {
         let mut candidates = self.clone();
@@ -238,7 +240,8 @@ impl Placement<Candidates, Candidates> {
         let gateway = environment.ingress.as_ref().map(|ingress| {
             let public = environment.public_ingress(&self.routes).into_iter();
             let ports = public.flat_map(|public| [Some(Ingress::HTTP_PORT), public.certificates.as_ref().map(|_| Ingress::HTTPS_PORT)]).flatten().filter_map(NonZero::new);
-            Demand { ports: ports.collect(), ..Demand::pinned((&ingress.machine).into(), &ingress.machine) }
+            let compute = Compute { memory: service_memory(ServiceKind::ReverseProxy, ServiceEngine::Traefik), .. };
+            Demand { compute, ports: ports.collect(), elastic: true, ..Demand::pinned((&ingress.machine).into(), &ingress.machine) }
         });
         let paths = Routes::new(document, environment, &evidence, true);
         Schedule { candidates, gateway, settings: environment.postgres.clone(), within: Subject::from(&environment.id), change, evidence, paths }
@@ -254,7 +257,7 @@ impl Placement {
         let paths = Routes::new(document, environment, evidence, false);
         let requested = self.workloads.requested.iter().map(|(workload, demand)| (workload.clone(), demand.clone().observed(evidence)));
         let workloads = Workloads { requested: requested.collect(), held: self.workloads.held.clone(), prerequisites: self.workloads.prerequisites.clone() };
-        let admission = Model { workloads: &workloads, evidence, paths: &paths, provisional: false }.admit();
+        let admission = Model { workloads: &workloads, evidence, paths: &paths }.admit();
         (paths, admission)
     }
 }

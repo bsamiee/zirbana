@@ -7,11 +7,12 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use rustls_pki_types::DnsName;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
-use super::configuration::{Router, Tls, literal};
-use super::proxy::{Host, Proxy, decode};
-use super::{Administration, FILE_PROVIDER, Routes, host_name};
+use super::configuration::{Router, Tls, host_name, host_rule};
+use super::proxy::{Host, LogEntry, Proxy, decode, until};
+use super::{Administration, FILE_PROVIDER, Routes};
 use crate::routes::RouteError;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -32,20 +33,6 @@ pub struct Certificate {
     sans: Vec<String>,
     not_before: Timestamp,
     not_after: Timestamp,
-}
-
-enum Pending<E> {
-    Uncovered { rest: Duration },
-    Failed(E),
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LogEntry {
-    level: String,
-    router_name: String,
-    error: Option<String>,
-    message: String,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -102,24 +89,25 @@ impl<H: Host> Proxy<H> {
     async fn order(&self, resolver: &str, names: &BTreeSet<String>, within: Duration) -> Result<BTreeMap<String, String>, H::Error> {
         let started = Instant::now();
         let left = || within.saturating_sub(started.elapsed());
-        let file = format!("certificates-{}", hex::encode(hmac_sha256::Hash::hash(names.iter().join(",").as_bytes())));
+        let file = format!("certificates-{}", hex::encode(Sha256::digest(names.iter().join(",").as_bytes())));
         let orders = orders(&format!("{file}_{}", Timestamp::now().as_nanosecond()), resolver, names);
-        let attempt = async || -> Result<BTreeMap<String, String>, Pending<H::Error>> {
-            let loaded = self.install(&file, &orders, left()).await;
-            let withdrawn = self.install(&file, &Routes::default(), left()).await;
-            loaded.and(withdrawn).map_err(Pending::Failed)?;
-            let wait = (started.elapsed() * 4).clamp(SHORTEST_WAIT, LONGEST_WAIT).min(left());
-            let rest = left().saturating_sub(wait);
-            let covered = self.until(wait, async || self.certificates(names).await, |covered| Ok(covered.ok_or(()))).await;
-            covered.map_err(Pending::Failed)?.map_err(|()| Pending::Uncovered { rest })
+        let attempt = async || {
+            let placed = self.install(&file, &orders, left()).await;
+            let withdrawn = self.host.write(&self.path(&file), None).await;
+            placed.and(withdrawn).map_err(Some)?;
+            let next = (started.elapsed() * 4).clamp(SHORTEST_WAIT, LONGEST_WAIT);
+            let wait = Some(next).filter(|next| *next + SHORTEST_WAIT <= left()).unwrap_or_else(left);
+            until(wait, async || self.certificates(names).await, Option::is_some).await.map_err(Some)?.ok_or(None)
         };
         let rounds = ConstantBuilder::default().with_delay(Duration::ZERO).without_max_times();
-        match attempt.retry(rounds).when(|pending| matches!(pending, Pending::Uncovered { rest } if !rest.is_zero())).await {
+        match attempt.retry(rounds).when(|failure| failure.is_none() && !left().is_zero()).await {
             Ok(covered) => Ok(covered),
-            Err(Pending::Failed(error)) => Err(error),
-            Err(Pending::Uncovered { .. }) => {
-                let reasons = self.host.log().await.map_or_default(|log| refusals(&log, &orders));
-                Err(RouteError::Uncertified { names: names.clone(), reasons }.into())
+            Err(Some(failure)) => Err(failure),
+            Err(None) => {
+                let is_ours = |entry: &LogEntry| entry.router_name.strip_suffix(FILE_PROVIDER).is_some_and(|id| orders.routers.contains_key(id));
+                let ours = self.logged_errors().await.into_iter().filter(is_ours);
+                let latest = ours.map(|entry| (entry.router_name.clone(), entry.reason())).collect::<BTreeMap<_, _>>();
+                Err(RouteError::Uncertified { names: names.clone(), reasons: latest.into_values().collect() }.into())
             }
         }
     }
@@ -128,18 +116,11 @@ impl<H: Host> Proxy<H> {
 fn orders(id: &str, resolver: &str, names: &BTreeSet<String>) -> Routes {
     let router = |host: &String| Router {
         entry_points: BTreeSet::from([Administration::ENTRY_POINT.to_owned()]),
-        rule: format!("Host({})", literal(host_name(host).as_bytes())),
+        rule: host_rule(host),
         priority: 1,
         service: "noop@internal".to_owned(),
         tls: Some(Tls { cert_resolver: Some(resolver.to_owned()) }),
         ..Router::default()
     };
     Routes { routers: names.iter().map(|host| (format!("{id}_{host}"), router(host))).collect(), ..Routes::default() }
-}
-
-fn refusals(log: &[u8], orders: &Routes) -> Vec<String> {
-    let entries = log.split(|byte| *byte == b'\n').filter_map(|line| decode::<LogEntry>(line).ok()).filter(|entry| entry.level == "error");
-    let ours = entries.filter(|entry| entry.router_name.strip_suffix(FILE_PROVIDER).is_some_and(|id| orders.routers.contains_key(id)));
-    let latest = ours.map(|LogEntry { router_name, error, message, .. }| (router_name, error.unwrap_or(message))).collect::<BTreeMap<_, _>>();
-    latest.into_values().collect()
 }

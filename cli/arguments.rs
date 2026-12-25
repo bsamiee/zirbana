@@ -1,6 +1,5 @@
 use core::net::SocketAddr;
 use core::num::NonZero;
-use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -9,10 +8,11 @@ use clap::{ArgAction, ArgMatches, Args, FromArgMatches, Parser, Subcommand, Valu
 use clap_verbosity_flag::{Verbosity, WarnLevel};
 use jiff::{SignedDuration, Timestamp};
 use zirbana::app::process::Ready;
+use zirbana::decoding::read;
 use zirbana::quantities::{Duration, Size};
-use zirbana_deployment::host::STARTED;
-use zirbana_deployment::requests::{self, History, Request, Visitor, each};
-use zirbana_deployment::worker;
+use zirbana_deployment::requests::telemetry::History;
+use zirbana_deployment::requests::{self, Request, Visitor, each};
+use zirbana_deployment::{Language, worker};
 use zirbana_telemetry::receive::Limits;
 
 use crate::commands::serve;
@@ -38,47 +38,23 @@ pub(crate) struct Arguments {
 
 #[derive(Debug, Args)]
 pub(crate) struct Project {
-    #[arg(short = 'C', long, env = "ZIRBANA_DIR", global = true, value_hint = ValueHint::DirPath, help = "Project directory containing the backend definition")]
+    #[arg(short = 'C', long, env = "ZIRBANA_DIR", global = true, value_hint = ValueHint::DirPath)]
+    #[arg(help = format!("Folder of the project, which holds `{}` or `{}`. Defaults to the current one", Language::TypeScript.file(), Language::Python.file()))]
     pub(crate) directory: Option<PathBuf>,
     #[arg(long = "timeout", env = "ZIRBANA_TIMEOUT", global = true, help = "Maximum time for a project operation")]
     pub(crate) within: Option<Duration>,
-    #[arg(long, env = "HOME", global = true, hide = true)]
+    #[arg(long, global = true, hide = true)]
     pub(crate) home: Option<PathBuf>,
-    #[arg(long, env = "PATH", global = true, hide = true, default_value = "")]
-    pub(crate) path: OsString,
-    #[arg(long, env = STARTED, global = true, hide = true)]
-    pub(crate) started: Option<Timestamp>,
-}
-
-#[derive(Debug, Args)]
-pub(crate) struct Format {
-    #[arg(long, global = true, help = "Print each result as compact JSON")]
-    json: bool,
-}
-
-impl From<Format> for Output {
-    fn from(Format { json }: Format) -> Self { if json { Self::Json } else { Self::Text } }
+    #[arg(long, global = true, hide = true, default_value_t = Timestamp::now())]
+    pub(crate) started: Timestamp,
 }
 
 // --- [COMMANDS]
 
 #[derive(Subcommand)]
-#[command(about = "Each command of the engine", long_about = None)]
 pub(crate) enum Command {
-    #[command(about = "Run apps and their services locally until interrupted")]
-    Up,
     #[command(flatten)]
     Request(Requested),
-    #[command(about = "Print the evaluated definition as JSON")]
-    Config {
-        #[arg(long, help = "Print the engine's definition schema")]
-        schema: bool,
-    },
-    #[command(about = "Renew active lifetimes and remove expired resources and abandoned sessions")]
-    Prune {
-        #[arg(long, help = "Prune the engine's system folder instead of the user's")]
-        system: bool,
-    },
     #[command(about = "Serve the project's operations over the Model Context Protocol on standard input and output")]
     Mcp,
     #[command(subcommand, hide = true, about = "Commands a service or library starts")]
@@ -95,8 +71,9 @@ impl Subcommand for Requested {
             ("backup", "Archive PostgreSQL databases and test their recovery"),
             ("telemetry", "Collect, query and explore deployment telemetry"),
         ];
-        let groups = groups.map(|(name, about)| clap::Command::new(name).about(about).subcommand_required(true).arg_required_else_help(true));
-        Operation::all().into_iter().fold(command.subcommands(groups), |held, Operation { path, about, arguments, .. }| match path.split_once(' ') {
+        let operations = Operation::all();
+        let groups = groups.map(|(name, about)| clap::Command::new(name).about(about).display_order(operations.len()).subcommand_required(true).arg_required_else_help(true));
+        operations.into_iter().fold(command.subcommands(groups), |held, Operation { path, about, arguments, .. }| match path.split_once(' ') {
             Some((group, name)) => held.mut_subcommand(group, |group| group.subcommand(arguments(clap::Command::new(name).about(about)))),
             None => held.subcommand(arguments(clap::Command::new(path).about(about))),
         })
@@ -129,6 +106,8 @@ impl Operation {
         Self { path, about, arguments: A::augment_args, read: Box::new(read) }
     }
 
+    fn of<Stated: requests::Operation, A: Args + 'static>(run: fn(Project, A) -> Result<ExitCode, CliError>) -> Self { Self::new(Stated::NAME, Stated::ABOUT, run) }
+
     fn all() -> Vec<Self> {
         let mut listed = Listed(vec![Self::new("telemetry serve", "Serve the dashboard, Prometheus metrics and OpenTelemetry receiver", serve::telemetry)]);
         each(&mut listed);
@@ -139,9 +118,9 @@ impl Operation {
 struct Listed(Vec<Operation>);
 
 impl Visitor for Listed {
-    fn request<R: Request>(&mut self) { self.0.push(Operation::new(R::NAME, R::ABOUT, Project::answer::<R>)); }
+    fn request<R: Request>(&mut self) { self.0.push(Operation::of::<R, _>(Project::answer::<R>)); }
 
-    fn command<C: requests::Command>(&mut self) { self.0.push(Operation::new(C::NAME, C::ABOUT, Project::attach::<C>)); }
+    fn command<C: requests::Command>(&mut self) { self.0.push(Operation::of::<C, _>(Project::attach::<C>)); }
 }
 
 #[derive(Debug, Args)]
@@ -149,7 +128,7 @@ pub(crate) struct Report<R: Args> {
     #[command(flatten)]
     pub(crate) request: R,
     #[command(flatten)]
-    pub(crate) format: Format,
+    pub(crate) output: Output,
 }
 
 #[derive(Debug, Args)]
@@ -160,12 +139,12 @@ pub(crate) struct Serve {
     pub(crate) bind: SocketAddr,
     #[arg(long, default_value_t = Limits::default().body_bytes, value_parser = body_size, help = "Maximum encoded and decoded OTLP body size")]
     pub(crate) request_bytes: NonZero<u32>,
-    #[arg(long, default_value_t = Limits::default().requests, help = "Maximum concurrent ingestion and query requests")]
+    #[arg(long, default_value_t = Limits::default().requests, help = "Exports in work at once, and queries as many again. Others wait")]
     pub(crate) in_flight: NonZero<u16>,
-    #[arg(long, help = "Time to receive and store one request")]
+    #[arg(long, help = "Time one export or query may take, its wait included")]
     pub(crate) request_timeout: Option<Duration>,
     #[command(flatten)]
-    pub(crate) format: Format,
+    pub(crate) output: Output,
 }
 
 // --- [SERVICES]
@@ -189,17 +168,21 @@ pub(crate) enum Internal {
     Ready {
         #[arg(help = "The service's name in its manager")]
         name: String,
-        #[arg(help = "The daemon's `keep.ready` as JSON")]
+        #[arg(value_parser = answering, help = "The daemon's `keep.ready` as JSON")]
         ready: Ready<NonZero<u16>>,
     },
     #[command(about = "Relay committed outbox rows or archive the PostgreSQL databases of this machine")]
     Maintain {
-        #[arg(long, env = worker::VARIABLE)]
+        #[arg(long, env = worker::VARIABLE, hide_env_values = true)]
         encoded: String,
     },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn answering(text: &str) -> Result<Ready<NonZero<u16>>, Box<dyn core::error::Error + Send + Sync>> {
+    Ok(read::<Ready>(text.as_bytes())?.at(None).ok_or("its request names no port to ask")?)
+}
 
 fn body_size(text: &str) -> Result<NonZero<u32>, Box<dyn core::error::Error + Send + Sync>> {
     let Size(bytes) = text.parse()?;

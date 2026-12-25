@@ -36,9 +36,9 @@ pub enum PostgresError {
     Hazards { database: String, hazards: NEVec<Hazard> },
     #[error("could not change the schema of database {database} with `{statement}`")]
     SchemaApply { database: String, statement: String, source: Box<Self> },
-    #[error("PostgreSQL's session of `{role}` on database `{database}` failed: {error}")]
+    #[error("PostgreSQL's session of `{role}` on database `{database}` failed: {}", explained(error))]
     Session { role: String, database: String, error: Box<sqlx::Error> },
-    #[error("{_0}")]
+    #[error("{}", explained(_0))]
     Query(Box<sqlx::Error>),
     #[error("could not decode the answer of {tool}")]
     Decode { tool: &'static str, source: serde_path_to_error::Error<serde_json::Error> },
@@ -52,6 +52,32 @@ pub enum PostgresError {
     #[cfg(feature = "docker")]
     #[error("{}\ncleanup also failed: {}", Report::new(failure.as_ref()), Report::new(cleanup.as_ref()))]
     Cleanup { failure: Box<Self>, cleanup: Box<Self> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Cause {
+    Unreachable,
+    Busy,
+    Forbidden,
+    Refused,
+}
+
+impl From<&sqlx::Error> for Cause {
+    fn from(failure: &sqlx::Error) -> Self {
+        let code = answered(failure).map(|answer| match answer.routine() {
+            Some("simple_heap_update" | "simple_heap_delete") => b"40001".as_slice(),
+            _ => answer.code().as_bytes(),
+        });
+        match (code, failure) {
+            (Some(b"25P03" | b"25P04" | b"53000" | b"53200" | b"53300" | b"55006" | b"55P03" | b"57000" | b"57014" | b"57P05" | [b'4', b'0', ..]), _) | (None, sqlx::Error::PoolTimedOut) => Self::Busy,
+            (Some(b"25006" | b"3D000" | b"53100" | b"57P01" | b"57P02" | b"57P03" | b"57P04" | b"XX001" | b"XX002" | [b'0' | b'5', b'8', ..]), _)
+            | (None, sqlx::Error::Protocol(_) | sqlx::Error::WorkerCrashed | sqlx::Error::BeginFailed) => Self::Unreachable,
+            (None, sqlx::Error::Io(source)) if source.kind() != io::ErrorKind::InvalidData => Self::Unreachable,
+            (Some(b"42501" | [b'2', b'8', ..]), _) => Self::Forbidden,
+            _ => Self::Refused,
+        }
+    }
 }
 
 impl PostgresError {
@@ -78,7 +104,7 @@ impl PostgresError {
     pub fn query(&self) -> Option<&sqlx::Error> {
         match self {
             Self::Independent(failures) => failures.first().query(),
-            Self::Session { error, .. } | Self::Query(error) => Some(error),
+            Self::Session { error, .. } | Self::Query(error) | Self::Statement(DescribeError::Unavailable { error, .. } | DescribeError::Catalog { error }) => Some(error),
             Self::SchemaApply { source, .. } => source.query(),
             #[cfg(feature = "docker")]
             Self::Cleanup { failure, .. } => failure.query(),
@@ -88,13 +114,12 @@ impl PostgresError {
 
     pub(crate) fn decode<'answer, T: Deserialize<'answer>>(tool: &'static str, answer: &'answer [u8]) -> Result<T, Self> {
         let mut json = serde_json::Deserializer::from_slice(answer);
-        let mut track = serde_path_to_error::Track::new();
-        let value = T::deserialize(serde_path_to_error::Deserializer::new(&mut json, &mut track)).map_err(|source| serde_path_to_error::Error::new(track.path(), source));
-        let complete = value.and_then(|value| json.end().map(|()| value).map_err(|source| serde_path_to_error::Error::new(serde_path_to_error::Track::new().path(), source)));
-        complete.map_err(|source| Self::Decode { tool, source })
+        let value = serde_path_to_error::deserialize(&mut json)
+            .and_then(|value| json.end().map(|()| value).map_err(|source| serde_path_to_error::Error::new(serde_path_to_error::Track::new().path(), source)));
+        value.map_err(|source| Self::Decode { tool, source })
     }
 
-    pub(crate) fn answer(&self) -> Option<&PgDatabaseError> { self.query()?.as_database_error()?.try_downcast_ref() }
+    pub(crate) fn answer(&self) -> Option<&PgDatabaseError> { answered(self.query()?) }
 
     #[must_use]
     pub fn code(&self) -> Option<&str> { self.answer().map(PgDatabaseError::code) }
@@ -123,6 +148,12 @@ impl From<sqlx::Error> for PostgresError {
     fn from(source: sqlx::Error) -> Self { Self::Query(Box::new(source)) }
 }
 
-impl From<PostgresError> for NEVec<PostgresError> {
-    fn from(failure: PostgresError) -> Self { Self::new(failure) }
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn answered(failure: &sqlx::Error) -> Option<&PgDatabaseError> { failure.as_database_error()?.try_downcast_ref() }
+
+pub(crate) fn explained(failure: &sqlx::Error) -> String { answered(failure).map_or_else(|| failure.to_string(), stated) }
+
+pub(crate) fn stated(answer: &PgDatabaseError) -> String {
+    [Some(format!("{} (SQLSTATE {})", answer.message(), answer.code()).as_str()), answer.detail(), answer.hint()].into_iter().flatten().join("\n")
 }

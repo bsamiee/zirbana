@@ -43,7 +43,7 @@ impl Container {
         let login = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?;
         let host_key = PublicKey::from_openssh(&docker(&["exec", "--interactive", &name, "sh", "-c", ENROLL], &login.public_key().to_openssh()?)?)?;
         let port = docker(&["port", &name, "22/tcp"], "")?.rsplit(':').next().ok_or("docker published no port")?.parse()?;
-        let options = ClientConfig::new("127.0.0.1".into(), port, "trial".into(), Auth::Key(Arc::new(login)), HostKeyPolicy::Known(vec![host_key.clone()]));
+        let options = ClientConfig::new("127.0.0.1".into(), port, "trial".into(), Auth::Key(Arc::new(login)), HostKeyPolicy { keys: vec![host_key.clone()], ..HostKeyPolicy::default() });
         let container = Self { name, options: ClientConfig { timeout: Some(Duration::from_secs(10)), ..options }, host_key };
         let client = container.connect().await?;
         Ok((container, client))

@@ -6,16 +6,20 @@ use futures::{Stream, stream};
 use google_cloud_auth::credentials::{self, CacheableResource, Credentials, external_account, service_account};
 use google_cloud_gax::client_builder::ClientBuilder;
 use google_cloud_gax::client_builder::internal::ClientFactory;
-use google_cloud_gax::error::rpc::Code;
+use google_cloud_gax::error::rpc::{Code, StatusDetails};
 use google_cloud_gax::error::{CredentialsError, Error};
 use google_cloud_gax::paginator::ItemPaginator;
 use google_cloud_gax::paginator::internal::PageableResponse;
-use google_cloud_gax::retry_policy::{Aip194Strict, RetryPolicyExt};
+use google_cloud_gax::retry_policy::{Aip194Strict, RetryPolicy, RetryPolicyExt};
+use google_cloud_gax::retry_result::RetryResult;
+use google_cloud_gax::retry_state::RetryState;
 use reqwest::StatusCode;
 use reqwest::header::AUTHORIZATION;
 use serde::{Deserialize, Serialize};
 
 use crate::cache::Cache;
+#[cfg(feature = "google-dns")]
+use crate::cloud_dns;
 #[cfg(feature = "google-sql")]
 use crate::cloud_sql;
 #[cfg(feature = "google-compute")]
@@ -60,10 +64,7 @@ impl Client {
     pub async fn token(&self) -> Result<String, ProviderError> {
         const AUTHORIZE: &str = "issue an access token";
         let issued = self.credentials.headers(http::Extensions::new()).await.map_err(ProviderError::sdk(Provider::Google, AUTHORIZE))?;
-        let bearer = match &issued {
-            CacheableResource::New { data, .. } => data.get(AUTHORIZATION).and_then(|value| value.to_str().ok()?.strip_prefix("Bearer ")),
-            CacheableResource::NotModified => None,
-        };
+        let bearer = if let CacheableResource::New { data, .. } = &issued { data.get(AUTHORIZATION).and_then(|value| value.to_str().ok()?.strip_prefix("Bearer ")) } else { None };
         bearer.map(str::to_owned).ok_or_else(|| ProviderError::sdk(Provider::Google, AUTHORIZE)("the credential gave no bearer token"))
     }
 
@@ -72,28 +73,25 @@ impl Client {
         F: ClientFactory<Client = T, Credentials = Credentials>,
         T: Clone + Send + Sync + 'static,
     {
-        let retries = Aip194Strict.continue_on_too_many_requests().with_time_limit(Duration::from_mins(1));
+        let retries = Unthrottled.with_time_limit(Duration::from_mins(2));
         let open = async || builder.with_credentials(self.credentials.clone()).with_retry_policy(retries).build().await.map_err(ProviderError::sdk(Provider::Google, "open a Google Cloud client"));
         self.cached("", open).await
     }
 
     pub async fn cached<T>(&self, key: &str, load: impl AsyncFnOnce() -> Result<T, ProviderError>) -> Result<T, ProviderError>
     where T: Clone + Send + Sync + 'static {
-        self.cache.get(Provider::Google, key, load).await
+        self.cache.get(key, load).await
     }
+}
 
-    pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
-        let (project, service, name) = operation.receipt::<(String, Service, String)>(Provider::Google)?;
-        match service {
-            #[cfg(feature = "google-compute")]
-            Service::Compute(location) => compute_engine::progress(self, &project, location, &name).await,
-            #[cfg(feature = "google-sql")]
-            Service::Sql => cloud_sql::progress(self, &project, &name).await,
-            #[cfg(not(all(feature = "google-compute", feature = "google-sql")))]
-            Service::Other => {
-                let refused = Provider::Google.refuse(format!("{name} in {project}"), "following it needs the feature of its service");
-                core::future::ready(Err(refused)).await
-            }
+#[derive(Debug)]
+struct Unthrottled;
+
+impl RetryPolicy for Unthrottled {
+    fn on_error(&self, state: &RetryState, error: Error) -> RetryResult {
+        match status(&error) {
+            Some(StatusCode::TOO_MANY_REQUESTS) => RetryResult::Continue(error),
+            _ => Aip194Strict.on_error(state, error),
         }
     }
 }
@@ -103,11 +101,10 @@ impl Client {
 pub(crate) enum Service {
     #[cfg(feature = "google-compute")]
     Compute(compute_engine::Location),
+    #[cfg(feature = "google-dns")]
+    Dns { zone: String },
     #[cfg(feature = "google-sql")]
     Sql,
-    #[cfg(not(all(feature = "google-compute", feature = "google-sql")))]
-    #[serde(other)]
-    Other,
 }
 
 #[derive(Debug, Clone)]
@@ -124,6 +121,17 @@ impl Scope for Project {
     fn location(&self) -> &Location { &self.location }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.id.clone())) }
+
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
+        match operation.receipt::<(String, Service, String)>(Provider::Google)? {
+            #[cfg(feature = "google-compute")]
+            (project, Service::Compute(location), name) => compute_engine::progress(&self.client, &project, location, &name).await,
+            #[cfg(feature = "google-dns")]
+            (project, Service::Dns { zone }, name) => cloud_dns::progress(&self.client, &project, &zone, &name).await,
+            #[cfg(feature = "google-sql")]
+            (project, Service::Sql, name) => cloud_sql::progress(&self.client, &project, &name).await,
+        }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -137,7 +145,7 @@ where Page: PageableResponse {
 
 pub fn write_error(operation: &'static str) -> impl Fn(Error) -> ProviderError { move |source| ProviderError::sdk(Provider::Google, operation)(source).mutation() }
 
-#[cfg(any(feature = "google-compute", feature = "google-sql"))]
+#[cfg(any(feature = "google-compute", feature = "google-dns", feature = "google-sql"))]
 pub(crate) fn submitted(project: &str, service: &Service, name: Option<String>) -> Result<Operation, ProviderError> {
     let missing = || ProviderError::sdk(Provider::Google, "follow the operation")("the answer omitted its name").unconfirmed();
     name.filter(|name| !name.is_empty()).map(|name| Operation::new(Provider::Google, serde_json::json!((project, service, name)))).ok_or_else(missing)
@@ -154,7 +162,10 @@ pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
 }
 
 fn status(failure: &Error) -> Option<StatusCode> {
-    failure.http_status_code().and_then(|status| StatusCode::from_u16(status).ok()).or_else(|| match failure.status()?.code {
+    let is_limit = |reason: &str| matches!(reason, "rateLimitExceeded" | "userRateLimitExceeded" | "RATE_LIMIT_EXCEEDED" | "CONCURRENT_OPERATIONS_QUOTA_EXCEEDED");
+    let is_throttled = |detail: &StatusDetails| matches!(detail, StatusDetails::ErrorInfo(info) if is_limit(&info.reason));
+    let throttled = failure.status().filter(|status| status.details.iter().any(is_throttled)).map(|_| StatusCode::TOO_MANY_REQUESTS);
+    throttled.or_else(|| failure.http_status_code().and_then(|status| StatusCode::from_u16(status).ok())).or_else(|| match failure.status()?.code {
         Code::InvalidArgument | Code::OutOfRange => Some(StatusCode::BAD_REQUEST),
         Code::Unauthenticated => Some(StatusCode::UNAUTHORIZED),
         Code::PermissionDenied => Some(StatusCode::FORBIDDEN),

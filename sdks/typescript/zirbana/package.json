@@ -1,6 +1,5 @@
 {
   "name": "zirbana",
-  "version": "0.0.0",
   "description": "Declare and operate a backend from TypeScript",
   "keywords": [
     "infrastructure",
@@ -18,9 +17,12 @@
     "directory": "sdks/typescript/zirbana"
   },
   "type": "module",
-  "sideEffects": false,
+  "sideEffects": [
+    "./evaluation.ts",
+    "./launcher.ts"
+  ],
   "imports": {
-    "#/*": "./*.ts",
+    "#*": "./*.ts",
     "#manifest": "./package.json"
   },
   "engines": {
@@ -36,20 +38,21 @@
     "./package.json": "./package.json"
   },
   "peerDependencies": {
-    "@types/node": ">=26",
-    "postgres": "^4.3.0"
+    "@opentelemetry/api": "^1.9.0",
+    "@types/node": ">=26"
   },
   "peerDependenciesMeta": {
-    "@types/node": {
+    "@opentelemetry/api": {
       "optional": true
     },
-    "postgres": {
+    "@types/node": {
       "optional": true
     }
   },
   "devDependencies": {
-    "@types/node": "26.6.12",
-    "postgres": "4.3.0",
-    "typescript": "7.2.0-dev.20261217.1"
+    "@opentelemetry/api": "catalog:",
+    "@types/node": "catalog:",
+    "postgres": "catalog:",
+    "typescript": "catalog:"
   }
 }

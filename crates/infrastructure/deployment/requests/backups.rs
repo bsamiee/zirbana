@@ -1,9 +1,13 @@
+use core::str::FromStr;
+
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_with::DeserializeFromStr;
+use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, LOCAL};
 
-use super::{ArchiveId, Reply, declared};
+use super::{Reply, declared};
 use crate::DeploymentError;
 use crate::continuity::{self, Database};
 use crate::host::{Host, Run};
@@ -47,6 +51,25 @@ pub struct BackupTest {
     pub machine: Option<Id<{ Kind::Machine }>>,
 }
 
+#[derive(Debug, Clone, Copy, Default, DeserializeFromStr, JsonSchema)]
+#[schemars(with = "String", description = "An archive UUID, or latest for the newest retained archive of the database")]
+pub enum ArchiveId {
+    Exact(Uuid),
+    #[default]
+    Latest,
+}
+
+impl FromStr for ArchiveId {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "latest" => Ok(Self::Latest),
+            _ => text.parse().map(Self::Exact).map_err(|_| "expected the UUID of an archive, or latest"),
+        }
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn create(BackupCreate { environment, database }: BackupCreate, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
@@ -73,7 +96,7 @@ pub(super) async fn test(request: BackupTest, lifetime: &Run, host: &Host, reply
             .await,
         _ => Err(DeploymentError::Destination {
             name: "backup source".to_owned(),
-            reason: "select a live database request or name the deployed environment, PostgreSQL service and database for an archive".to_owned(),
+            reason: "state the address of a live database alone, or a named environment with the PostgreSQL service and database of an archive".to_owned(),
         }),
     }
 }

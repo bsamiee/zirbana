@@ -1,113 +1,175 @@
-# --- [DECLARATIONS] ---------------------------------------------------------------------
+"""Builders of a definition, and the types they accept.
 
-from collections.abc import MutableSequence
-from typing import NotRequired, TypedDict, cast
+`zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
+where the schema declares it, and the form of this file in the generator's `python.rs`.
+"""
+
+from typing import TypedDict
+from zirbana._values import Declaration, build
 import zirbana
-import zirbana._values
 
-__all__ = ["Ec2", "Rds", "S3", "Zone", "ec2", "object_storage", "rds", "route53", "s3", "vpc"]
+lazy from typing import NotRequired
+lazy from zirbana._lists import ListOf
 
-class Ec2(TypedDict):
-    """An EC2 instance in an AWS region. Without `ami`, the plan prices the offering and creates nothing."""
+__all__ = [
+    "Ec2",
+    "Launch",
+    "ObjectStorage",
+    "Rds",
+    "Route53",
+    "S3",
+    "Vpc",
+    "ec2",
+    "object_storage",
+    "rds",
+    "route53",
+    "s3",
+    "vpc",
+]
 
-    ami: NotRequired[str]
+
+
+class Launch(TypedDict):
+    """Image and network of an EC2 instance to create."""
+
+    ami: str
     """The Amazon Machine Image to launch."""
-    credential: NotRequired[str]
-    """Credential variable prefix for the AWS account."""
-    instanceType: str
-    """The EC2 instance type, such as `c8g.large`."""
     publicIp: NotRequired[bool]
     """Assign a public IPv4 address. Omit to inherit the subnet setting."""
-    region: str
-    """The AWS region."""
-    securityGroups: NotRequired[MutableSequence[str] | tuple[str, ...]]
+    securityGroups: NotRequired[ListOf[str]]
+    """IDs of existing security groups. Omit to use the default group of the network."""
     sshKey: NotRequired[str]
+    """Name of an existing EC2 key pair to admit beside the engine's own key."""
     subnet: NotRequired[str]
     """An existing subnet ID. Omit when a declared subnet assigns this machine."""
-    zone: NotRequired[str]
-    """An Availability Zone in that region. Omit it to discover all zone offerings."""
 
-type _RdsClass = str
-type _RdsCredential = str
-type _RdsRegion = str
-Rds = TypedDict("Rds", {"class": _RdsClass, "credential": NotRequired[_RdsCredential], "region": _RdsRegion})
-"""Amazon RDS for PostgreSQL in an AWS region. Provisioning is unavailable."""
 
-class S3(TypedDict):
-    bucket: str
-    credential: NotRequired[str]
-    """Prefix for this bucket's AWS credentials."""
-    region: NotRequired[str]
-    """AWS region. When omitted the AWS SDK resolves the region."""
+class Ec2(Declaration):
+    """An EC2 instance in an AWS region. Without `launch`, the plan prices the offering and creates nothing."""
 
-class Zone(TypedDict):
-    adopt: NotRequired[str]
-    """Native ID of an existing object to take over. The engine then manages it as one it created."""
-    aliases: NotRequired[MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...]]
-    """Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data."""
-    credential: NotRequired[str]
-    existing: NotRequired[str]
-    """Native ID of an object to read. The engine uses it and never changes or removes it."""
-    id: str
-    """Domain of the zone. The document writes it as `zone:<domain>`."""
-    protect: NotRequired[bool]
-    """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
-    region: NotRequired[str]
-    """The AWS region used to select the Route 53 endpoint. Omit it for the standard US East endpoint."""
+    __slots__ = ()
 
-def ec2(*, ami: str | None = None, credential: str | None = None, instance_type: str, public_ip: bool | None = None, region: str, security_groups: MutableSequence[str] | tuple[str, ...] | None = None, ssh_key: str | None = None, subnet: str | None = None, zone: str | None = None) -> zirbana.CapacityAwsEc2:
-    """An EC2 instance in an AWS region. Without `ami`, the plan prices the offering and creates nothing.
+
+def ec2(
+    *,
+    instance_type: str,
+    region: str,
+    credential: str | None = None,
+    launch: Launch | None = None,
+    zone: str | None = None,
+) -> Ec2:
+    """An EC2 instance in an AWS region. Without `launch`, the plan prices the offering and creates nothing.
 
     Args:
-        ami: The Amazon Machine Image to launch.
-        credential: Credential variable prefix for the AWS account.
         instance_type: The EC2 instance type, such as `c8g.large`.
-        public_ip: Assign a public IPv4 address. Omit to inherit the subnet setting.
         region: The AWS region.
-        subnet: An existing subnet ID. Omit when a declared subnet assigns this machine.
+        credential: Credential variable prefix for the AWS account.
+        launch: Image and network of the instance to create.
         zone: An Availability Zone in that region. Omit it to discover all zone offerings.
     """
-    return cast(zirbana.CapacityAwsEc2, zirbana._values.build({"builder":"aws.ec2","kind":"Capacity","tag":"aws.ec2"}, {"ami": ami, "credential": credential, "instanceType": instance_type, "publicIp": public_ip, "region": region, "securityGroups": security_groups, "sshKey": ssh_key, "subnet": subnet, "zone": zone}))
+    return build(
+        Ec2,
+        {"instanceType": instance_type, "region": region, "credential": credential, "launch": launch, "zone": zone},
+        tag="aws.ec2",
+    )
 
-def rds(*, class_: str, credential: str | None = None, region: str) -> zirbana.HostedServiceAwsRds:
+
+class Rds(Declaration):
+    """Amazon RDS for PostgreSQL in an AWS region. Provisioning is unavailable."""
+
+    __slots__ = ()
+
+
+def rds(*, class_: str, region: str, credential: str | None = None) -> Rds:
     """Amazon RDS for PostgreSQL in an AWS region. Provisioning is unavailable.
 
     Args:
         class_: The RDS database instance class.
         region: The AWS region.
     """
-    return cast(zirbana.HostedServiceAwsRds, zirbana._values.build({"builder":"aws.rds","kind":"HostedService","tag":"aws.rds"}, {"class": class_, "credential": credential, "region": region}))
+    return build(Rds, {"class": class_, "region": region, "credential": credential}, tag="aws.rds")
 
-def object_storage(*, credential: str | None = None, region: str) -> zirbana.HostedServiceAwsObjectStorage:
+
+class ObjectStorage(Declaration):
+    """Amazon S3 for app object storage. Provisioning is unavailable."""
+
+    __slots__ = ()
+
+
+def object_storage(*, region: str, credential: str | None = None) -> ObjectStorage:
     """Amazon S3 for app object storage. Provisioning is unavailable.
 
     Args:
-        credential: Credential variable prefix for the provider account.
         region: Provider region for the bucket.
+        credential: Credential variable prefix for the provider account.
     """
-    return cast(zirbana.HostedServiceAwsObjectStorage, zirbana._values.build({"builder":"aws.objectStorage","kind":"HostedService","tag":"aws.objectStorage"}, {"credential": credential, "region": region}))
+    return build(ObjectStorage, {"region": region, "credential": credential}, tag="aws.objectStorage")
 
-def vpc(region: str, /, *, credential: str | None = None) -> zirbana.NetworkProviderAwsVpc:
-    return cast(zirbana.NetworkProviderAwsVpc, zirbana._values.build({"builder":"aws.vpc","kind":"NetworkProvider","tag":"aws.vpc","arguments":["region"]}, {"region": region, "credential": credential}))
 
-def s3(bucket: str, /, *, credential: str | None = None, region: str | None = None) -> zirbana.StoreAwsS3:
+class Vpc(Declaration):
+    """Amazon VPC in one region."""
+
+    __slots__ = ()
+
+
+def vpc(region: str, /, *, credential: str | None = None) -> Vpc:
+    """Amazon VPC in one region."""
+    return build(Vpc, {"region": region, "credential": credential}, tag="aws.vpc")
+
+
+class S3(Declaration):
+    """An existing Amazon S3 bucket."""
+
+    __slots__ = ()
+
+
+def s3(bucket: str, /, *, credential: str | None = None, region: str | None = None) -> S3:
     """An existing Amazon S3 bucket.
 
     Args:
         credential: Prefix for this bucket's AWS credentials.
         region: AWS region. When omitted the AWS SDK resolves the region.
     """
-    return cast(zirbana.StoreAwsS3, zirbana._values.build({"builder":"aws.s3","kind":"Store","tag":"aws.s3","arguments":["bucket"]}, {"bucket": bucket, "credential": credential, "region": region}))
+    return build(S3, {"bucket": bucket, "credential": credential, "region": region}, tag="aws.s3")
 
-def route53(domain: str, /, *, adopt: str | None = None, aliases: MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...] | None = None, credential: str | None = None, existing: str | None = None, protect: bool | None = None, region: str | None = None) -> zirbana.ZoneAwsRoute53:
-    """Amazon Route 53 hosted zone. State its hosted zone ID as `existing` or `adopt`, as an account can hold several zones of one domain.
+
+class Route53(Declaration):
+    """Amazon Route 53 public hosted zone. State its hosted zone ID as `existing` or `adopt` when the account holds several zones of the domain."""
+
+    __slots__ = ()
+
+
+def route53(
+    domain: str,
+    /,
+    *,
+    adopt: str | None = None,
+    aliases: ListOf[zirbana.Address] | None = None,
+    credential: str | None = None,
+    existing: str | None = None,
+    protect: bool | None = None,
+    region: str | None = None,
+) -> Route53:
+    """Amazon Route 53 public hosted zone. State its hosted zone ID as `existing` or `adopt` when the account holds several zones of the domain.
 
     Args:
         domain: Domain of the zone. The document writes it as `zone:<domain>`.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
-        protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
+        protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
         region: The AWS region used to select the Route 53 endpoint. Omit it for the standard US East endpoint.
     """
-    return cast(zirbana.ZoneAwsRoute53, zirbana._values.build({"builder":"aws.route53","kind":"Zone","tag":"aws.route53","arguments":["id"],"identity":["id","zone"]}, {"id": domain, "adopt": adopt, "aliases": aliases, "credential": credential, "existing": existing, "protect": protect, "region": region}))
+    return build(
+        Route53,
+        {
+            "id": f"zone:{domain}",
+            "adopt": adopt,
+            "aliases": aliases,
+            "credential": credential,
+            "existing": existing,
+            "protect": protect,
+            "region": region,
+        },
+        tag="aws.route53",
+    )

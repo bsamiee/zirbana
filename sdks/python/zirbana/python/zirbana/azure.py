@@ -1,42 +1,47 @@
-# --- [DECLARATIONS] ---------------------------------------------------------------------
+"""Builders of a definition, and the types they accept.
 
-from collections.abc import MutableSequence
-from typing import NotRequired, TypedDict, cast
+`zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
+where the schema declares it, and the form of this file in the generator's `python.rs`.
+"""
+
+from typing import TypedDict
+from zirbana._values import Declaration, build
 import zirbana
-import zirbana._values
 
-__all__ = ["Blob", "FlexibleServer", "Image", "ImageId", "ImageMarketplace", "ImageMarketplaceMarketplace", "VirtualMachine", "Zone", "blob", "dns", "flexible_server", "virtual_machine", "virtual_network"]
+lazy from typing import NotRequired
+lazy from zirbana._lists import ListOf
 
-class Blob(TypedDict):
-    """Existing Azure Blob Storage container. A token stated in `AZURE_ACCESS_TOKEN` must be issued for `https://storage.azure.com`."""
+__all__ = [
+    "Blob",
+    "Dns",
+    "FlexibleServer",
+    "Image",
+    "ImageId",
+    "ImageMarketplace",
+    "ImageMarketplaceMarketplace",
+    "Launch",
+    "VirtualMachine",
+    "VirtualNetwork",
+    "blob",
+    "dns",
+    "flexible_server",
+    "virtual_machine",
+    "virtual_network",
+]
 
-    account: str
-    """Storage account name."""
-    container: str
-    credential: NotRequired[str]
-    """Credential variable prefix for Azure."""
 
-class FlexibleServer(TypedDict):
-    """Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable."""
-
-    credential: NotRequired[str]
-    region: str
-    """The Azure location name."""
-    size: str
-    """The Flexible Server SKU name."""
-    subscription: str
-    """The Azure subscription ID."""
-    tier: str
-    """The Flexible Server SKU tier."""
 
 type Image = ImageId | ImageMarketplace
 """An Azure image resource ID or a version of a platform image."""
 
+
 class ImageId(TypedDict):
     id: str
 
+
 class ImageMarketplace(TypedDict):
     marketplace: ImageMarketplaceMarketplace
+
 
 class ImageMarketplaceMarketplace(TypedDict):
     offer: str
@@ -44,55 +49,71 @@ class ImageMarketplaceMarketplace(TypedDict):
     sku: str
     version: str
 
-class VirtualMachine(TypedDict):
-    """An Azure virtual machine in a subscription and location. Without `image`, the plan prices the offering and creates nothing."""
 
-    credential: NotRequired[str]
-    """Credential variable prefix for Azure."""
-    image: NotRequired[Image]
+class Launch(TypedDict):
+    """Image and network of a virtual machine to create."""
+
+    image: Image
     networkInterface: NotRequired[str]
-    """The ARM resource ID of an existing network interface. Omit it to create one in the machine's network."""
-    region: str
-    """The Azure location name."""
-    resourceGroup: NotRequired[str]
-    """Resource group for the machine and the objects created with it. Required with `image`."""
-    size: str
-    """The virtual machine SKU name."""
-    subscription: str
-    """The Azure subscription ID."""
-    zone: NotRequired[str]
-    """A logical Availability Zone within the location. Omit it to discover the regional and zonal offerings."""
+    """The ARM resource ID of an existing network interface. Omit when a declared subnet assigns this machine."""
 
-class Zone(TypedDict):
-    adopt: NotRequired[str]
-    """Native ID of an existing object to take over. The engine then manages it as one it created."""
-    aliases: NotRequired[MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...]]
-    """Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data."""
-    credential: NotRequired[str]
-    existing: NotRequired[str]
-    """Native ID of an object to read. The engine uses it and never changes or removes it."""
-    id: str
-    """Domain of the zone. The document writes it as `zone:<domain>`."""
-    protect: NotRequired[bool]
-    """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
-    resourceGroup: str
-    subscription: str
 
-def virtual_machine(*, credential: str | None = None, image: Image | None = None, network_interface: str | None = None, region: str, resource_group: str | None = None, size: str, subscription: str, zone: str | None = None) -> zirbana.CapacityAzureVirtualMachine:
-    """An Azure virtual machine in a subscription and location. Without `image`, the plan prices the offering and creates nothing.
+class VirtualMachine(Declaration):
+    """An Azure virtual machine in a subscription and location. Without `launch`, the plan prices the offering and creates nothing."""
+
+    __slots__ = ()
+
+
+def virtual_machine(
+    *,
+    region: str,
+    size: str,
+    subscription: str,
+    credential: str | None = None,
+    launch: Launch | None = None,
+    resource_group: str | None = None,
+    zone: str | None = None,
+) -> VirtualMachine:
+    """An Azure virtual machine in a subscription and location. Without `launch`, the plan prices the offering and creates nothing.
 
     Args:
-        credential: Credential variable prefix for Azure.
-        network_interface: The ARM resource ID of an existing network interface. Omit it to create one in the machine's network.
         region: The Azure location name.
-        resource_group: Resource group for the machine and the objects created with it. Required with `image`.
         size: The virtual machine SKU name.
         subscription: The Azure subscription ID.
+        credential: Credential variable prefix for Azure.
+        launch: Image and network of the virtual machine to create.
+        resource_group: Resource group for the machine and the objects created with it. Required with `launch`.
         zone: A logical Availability Zone within the location. Omit it to discover the regional and zonal offerings.
     """
-    return cast(zirbana.CapacityAzureVirtualMachine, zirbana._values.build({"builder":"azure.virtualMachine","kind":"Capacity","tag":"azure.virtualMachine"}, {"credential": credential, "image": image, "networkInterface": network_interface, "region": region, "resourceGroup": resource_group, "size": size, "subscription": subscription, "zone": zone}))
+    return build(
+        VirtualMachine,
+        {
+            "region": region,
+            "size": size,
+            "subscription": subscription,
+            "credential": credential,
+            "launch": launch,
+            "resourceGroup": resource_group,
+            "zone": zone,
+        },
+        tag="azure.virtualMachine",
+    )
 
-def flexible_server(*, credential: str | None = None, region: str, size: str, subscription: str, tier: str) -> zirbana.HostedServiceAzureFlexibleServer:
+
+class FlexibleServer(Declaration):
+    """Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable."""
+
+    __slots__ = ()
+
+
+def flexible_server(
+    *,
+    region: str,
+    size: str,
+    subscription: str,
+    tier: str,
+    credential: str | None = None,
+) -> FlexibleServer:
     """Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable.
 
     Args:
@@ -101,21 +122,69 @@ def flexible_server(*, credential: str | None = None, region: str, size: str, su
         subscription: The Azure subscription ID.
         tier: The Flexible Server SKU tier.
     """
-    return cast(zirbana.HostedServiceAzureFlexibleServer, zirbana._values.build({"builder":"azure.flexibleServer","kind":"HostedService","tag":"azure.flexibleServer"}, {"credential": credential, "region": region, "size": size, "subscription": subscription, "tier": tier}))
+    return build(
+        FlexibleServer,
+        {"region": region, "size": size, "subscription": subscription, "tier": tier, "credential": credential},
+        tag="azure.flexibleServer",
+    )
 
-def virtual_network(subscription: str, resource_group: str, region: str, /, *, credential: str | None = None) -> zirbana.NetworkProviderAzureVirtualNetwork:
-    return cast(zirbana.NetworkProviderAzureVirtualNetwork, zirbana._values.build({"builder":"azure.virtualNetwork","kind":"NetworkProvider","tag":"azure.virtualNetwork","arguments":["subscription","resourceGroup","region"]}, {"subscription": subscription, "resourceGroup": resource_group, "region": region, "credential": credential}))
 
-def blob(account: str, container: str, /, *, credential: str | None = None) -> zirbana.StoreAzureBlob:
+class VirtualNetwork(Declaration):
+    """Azure virtual network in one region of a resource group."""
+
+    __slots__ = ()
+
+
+def virtual_network(
+    subscription: str,
+    resource_group: str,
+    region: str,
+    /,
+    *,
+    credential: str | None = None,
+) -> VirtualNetwork:
+    """Azure virtual network in one region of a resource group."""
+    return build(
+        VirtualNetwork,
+        {"subscription": subscription, "resourceGroup": resource_group, "region": region, "credential": credential},
+        tag="azure.virtualNetwork",
+    )
+
+
+class Blob(Declaration):
+    """Existing Azure Blob Storage container."""
+
+    __slots__ = ()
+
+
+def blob(account: str, container: str, /, *, credential: str | None = None) -> Blob:
     """Existing Azure Blob Storage container.
 
     Args:
         account: Storage account name.
         credential: Credential variable prefix for Azure.
     """
-    return cast(zirbana.StoreAzureBlob, zirbana._values.build({"builder":"azure.blob","kind":"Store","tag":"azure.blob","arguments":["account","container"]}, {"account": account, "container": container, "credential": credential}))
+    return build(Blob, {"account": account, "container": container, "credential": credential}, tag="azure.blob")
 
-def dns(domain: str, /, *, adopt: str | None = None, aliases: MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...] | None = None, credential: str | None = None, existing: str | None = None, protect: bool | None = None, resource_group: str, subscription: str) -> zirbana.ZoneAzureDns:
+
+class Dns(Declaration):
+    """A public Azure DNS zone in its subscription and resource group."""
+
+    __slots__ = ()
+
+
+def dns(
+    domain: str,
+    /,
+    *,
+    resource_group: str,
+    subscription: str,
+    adopt: str | None = None,
+    aliases: ListOf[zirbana.Address] | None = None,
+    credential: str | None = None,
+    existing: str | None = None,
+    protect: bool | None = None,
+) -> Dns:
     """A public Azure DNS zone in its subscription and resource group.
 
     Args:
@@ -123,6 +192,19 @@ def dns(domain: str, /, *, adopt: str | None = None, aliases: MutableSequence[zi
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
-        protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
+        protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
-    return cast(zirbana.ZoneAzureDns, zirbana._values.build({"builder":"azure.dns","kind":"Zone","tag":"azure.dns","arguments":["id"],"identity":["id","zone"]}, {"id": domain, "adopt": adopt, "aliases": aliases, "credential": credential, "existing": existing, "protect": protect, "resourceGroup": resource_group, "subscription": subscription}))
+    return build(
+        Dns,
+        {
+            "id": f"zone:{domain}",
+            "resourceGroup": resource_group,
+            "subscription": subscription,
+            "adopt": adopt,
+            "aliases": aliases,
+            "credential": credential,
+            "existing": existing,
+            "protect": protect,
+        },
+        tag="azure.dns",
+    )

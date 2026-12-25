@@ -9,7 +9,7 @@ bills = queue("invoices", database=main)
 accounts = app(
     "billing",
     node("./apps/billing"),
-    processes={"work": {"port": 4000, "entry": ["work.js"]}},
+    processes={"work": {"port": 4000, "entry": ("work.js",)}},
     resources={"imports": queue(database=archive), "invoices": receive(bills, database=books), "warehouse": archive, "ledger": books},
 )
 store = app(
@@ -17,7 +17,7 @@ store = app(
     node("./apps/shop", env={"MODE": "standard"}),
     processes={"fill": {"run": {"seed": main}}, "web": {"port": 3000}},
     settings={"beta": False, "retries": 3, "region": "eu"},
-    resources={"billing": accounts["processes"]["work"], "invoices": bills, "db": main},
+    resources={"billing": accounts.processes["work"], "invoices": bills, "db": main},
 )
 letters = queue("letters")
 post = app("mail", node("./apps/mail"), resources={"letters": receive(letters)})

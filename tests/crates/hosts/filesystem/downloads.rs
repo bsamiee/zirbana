@@ -1,74 +1,111 @@
-use core::assert_matches;
-use core::error::Error;
-use std::io;
-use std::os::unix::fs::PermissionsExt;
+use core::{assert_matches, slice};
+use std::io::{self, ErrorKind};
 use std::path::Path;
 
-use hmac_sha256::Hash;
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use rstest::rstest;
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::runtime::Builder;
+use tokio::time::{Duration, sleep};
+use zirbana_faults::abandoned;
 use zirbana_filesystem::downloads::Artifact;
+use zirbana_filesystem::replacement::{Content, Placement, place};
 use zirbana_filesystem::{Download, DownloadError};
+
+use crate::replacement::{entries, opened, watched};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-async fn served<T>(body: &[u8], answers: usize, caller: impl AsyncFnOnce(&str) -> T) -> io::Result<T> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("http://{}/release", listener.local_addr()?);
-    let serving = async {
-        for _ in 0..answers {
-            let (mut peer, _) = listener.accept().await?;
-            let mut request = [0; 1024];
-            let _read = peer.read(&mut request).await?;
-            peer.write_all(&[format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes(), body].concat()).await?;
-        }
-        Ok::<_, io::Error>(())
-    };
-    let (served, result) = tokio::join!(serving, caller(&url));
-    served.map(|()| result)
+fn packed(program: &str, content: Content) -> io::Result<Vec<u8>> {
+    if let ("tool", Content::File { bytes, .. }) = (program, &content) {
+        return Ok(bytes.clone());
+    }
+    let folder = TempDir::new()?;
+    place([Placement { path: folder.path().join("bin/tool"), content }])?;
+    let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    builder.follow_symlinks(false);
+    builder.append_dir_all("", folder.path())?;
+    builder.into_inner()?.finish()
 }
 
-fn archive(member: &str, mode: u32) -> io::Result<Vec<u8>> {
-    let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
-    let mut header = tar::Header::new_gnu();
-    header.set_size(5);
-    header.set_mode(mode);
-    builder.append_data(&mut header, member, b"tool\n".as_slice())?;
-    builder.into_inner()?.finish()
+fn file(text: &str, mode: u32) -> Content { Content::File { bytes: text.into(), mode } }
+
+fn answer(status: u16, body: &[u8]) -> Vec<u8> { [format!("HTTP/1.0 {status}\r\ncontent-length: {}\r\n\r\n", body.len()).as_bytes(), body].concat() }
+
+async fn fetch(folder: &Path, program: &str, body: &[u8], answers: &[Vec<u8>]) -> Result<(), DownloadError> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let url = format!("http://{}/release", listener.local_addr()?);
+    let root = folder.join("tool");
+    let artifact = if program == "tool" { Artifact::Executable(&root) } else { Artifact::Archive { root: &root, executable: Path::new("bin/tool") } };
+    let download = Download { url: &url, sha256: Sha256::digest(body).into() };
+    let serving = async {
+        for (turn, bytes) in answers.iter().cycle().enumerate() {
+            let (mut peer, _) = listener.accept().await?;
+            drop(peer.read(&mut [0; 1024]).await);
+            drop(peer.write_all(bytes).await);
+            if turn.is_multiple_of(2) {
+                drop(tokio::spawn(async move { peer.read_to_end(&mut Vec::new()).await }));
+            }
+        }
+        Err(io::Error::from(ErrorKind::UnexpectedEof).into())
+    };
+    tokio::select! {
+        ended = serving => ended,
+        installed = download.install(artifact) => installed,
+        () = sleep(Duration::from_hours(1)) => Err(io::Error::from(ErrorKind::TimedOut).into()),
+    }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn a_program_is_installed_once_and_a_wrong_digest_leaves_it_in_place() -> Result<(), Box<dyn Error>> {
+#[rstest]
+fn a_program_is_the_old_or_the_new_one_whole_whatever_ends_its_installation(#[values("tool", "tool/bin/tool")] program: &str) -> Result<(), DownloadError> {
     let folder = TempDir::new()?;
-    let program = folder.path().join("bin/tool");
-    served(b"tool\n", 2, async |url| {
-        let release = Download { url, sha256: Hash::hash(b"tool\n") };
-        release.install(Artifact::Executable(&program)).await?;
-        release.install(Artifact::Executable(&program)).await?;
-        let other = Download { url, sha256: [7; 32] }.install(Artifact::Executable(&program)).await;
-        assert_matches!(other, Err(DownloadError::Digest { expected, .. }) if expected == [7; 32]);
+    let root = folder.path();
+    let [old, new] = [packed(program, file("old", 0o755))?, packed(program, file("new", 0o755))?];
+    let [former, whole] = [&old, &new].map(|body| answer(200, body));
+    let runtime = Builder::new_current_thread().enable_all().start_paused(true).max_blocking_threads(1).build()?;
+    runtime.block_on(fetch(root, program, &old, slice::from_ref(&former)))?;
+    let before = entries(root)?;
+    let installing = async || {
+        let refused = async |sent| Ok::<_, io::Error>((fetch(root, program, &new, &[sent]).await.err(), entries(root)? == before));
+        for missing in (1..=whole.len()).step_by(5) {
+            let cut = whole.iter().rev().skip(missing).rev().copied().collect();
+            assert_matches!(refused(cut).await?, (Some(DownloadError::Request { .. }), true), "cut {missing} bytes before its end");
+        }
+        assert_matches!(refused(answer(200, b"other")).await?, (Some(DownloadError::Digest { .. }), true));
+        fetch(root, program, &new, &[answer(503, b""), answer(200, &new)]).await?;
+        for polls in 0.. {
+            let (left, stayed) = tokio::join!(abandoned(polls, fetch(root, program, &new, slice::from_ref(&whole))), fetch(root, program, &new, slice::from_ref(&whole)));
+            stayed?;
+            assert_eq!(opened(&root.join(program))?.1, "new", "one of two installers left after {polls} polls");
+            fetch(root, program, &old, slice::from_ref(&former)).await?;
+            assert_eq!(entries(root)?, before, "the old one again after {polls} polls");
+            if left.transpose()?.is_some() {
+                break;
+            }
+        }
         Ok::<_, DownloadError>(())
-    })
-    .await??;
-    assert_eq!((fs_err::read(&program)?.as_slice(), fs_err::metadata(&program)?.permissions().mode() & 0o777), (b"tool\n".as_slice(), 0o755));
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_archive_is_placed_only_with_the_program_it_promises() -> Result<(), Box<dyn Error>> {
-    let folder = TempDir::new()?;
-    let installed = async |member, mode| {
-        let body = archive(member, mode)?;
-        let root = folder.path().join("release");
-        let artifact = Artifact::Archive { root: &root, executable: Path::new("bin/tool") };
-        served(&body, 1, async |url| Download { url, sha256: Hash::hash(&body) }.install(artifact).await).await
     };
-    assert_matches!(installed("bin/tool", 0o644).await?, Err(DownloadError::MissingExecutable { .. }));
-    assert!(!fs_err::exists(folder.path().join("release/bin"))?);
-    installed("bin/tool", 0o755).await??;
-    assert_eq!(fs_err::read(folder.path().join("release/bin/tool"))?, b"tool\n");
-    Ok(())
+    let reading = || {
+        let (mode, text) = opened(&root.join(program))?;
+        assert!(mode == 0o755 && ["old", "new"].contains(&text.as_str()), "a reader finds `{text}` with mode {mode:o}");
+        Ok(())
+    };
+    watched(|| runtime.block_on(installing()), reading)??;
+    runtime.block_on(async {
+        fetch(root, program, &old, &[answer(404, b"asked for what stands there")]).await?;
+        for damaged in [Content::Absent, file("old", 0o644), Content::Link("/bin/sh".into())] {
+            place([Placement { path: root.join(program), content: damaged.clone() }])?;
+            fetch(root, program, &old, slice::from_ref(&former)).await?;
+            assert_eq!(entries(root)?, before, "after {damaged:?}");
+            let unfit = packed("tool/bin/tool", damaged)?;
+            assert_matches!(fetch(TempDir::new()?.path(), "tool/bin/tool", &unfit, &[answer(200, &unfit)]).await, Err(DownloadError::MissingExecutable { .. }));
+        }
+        Ok(())
+    })
 }

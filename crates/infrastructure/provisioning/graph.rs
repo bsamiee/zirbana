@@ -65,11 +65,12 @@ pub enum Reason {
     Standing,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "kebab-case")]
 #[display(rename_all = "kebab-case")]
 pub enum Interruption {
     None,
+    Queries,
     Connections,
     Service,
     Unknown,
@@ -155,12 +156,6 @@ pub struct Change<Address, Work = ()> {
 impl<Address: Ord, Work> Change<Address, Work> {
     #[must_use]
     pub fn needs(&self) -> BTreeSet<&Address> { self.dependencies.iter().chain(&self.part_of).chain(self.inputs.values().map(|input| &input.producer)).collect() }
-
-    pub fn require(&mut self, by: &impl Display, basis: Option<Uuid>) {
-        if self.action == Action::Check {
-            (self.action, self.reason, self.basis, self.recorded) = (Action::Update, Reason::Required(by.to_string()), basis, true);
-        }
-    }
 }
 
 // --- [GRAPHS]
@@ -193,16 +188,17 @@ pub enum Invalid<Address> {
 impl<Address: Clone + Debug + Display + Ord, Work> Graph<Address, Work> {
     pub fn new<'record>(changes: impl IntoIterator<Item = Change<Address, Work>>, records: impl IntoIterator<Item = (&'record Address, &'record Record<Address>)>) -> Result<Self, Invalid<Address>>
     where Address: 'record {
-        let mut known = changes.into_iter().try_fold(BTreeMap::new(), |mut known, change| match known.try_insert(change.address.clone(), change) {
+        let mut changes = changes.into_iter().map(|change| Change { basis: change.basis.filter(|_| change.recorded), ..change });
+        let mut known = changes.try_fold(BTreeMap::new(), |mut known, change| match known.try_insert(change.address.clone(), change) {
             Ok(_) => Ok(known),
             Err(repeated) => Err(Invalid::Repeated(repeated.value.address)),
         })?;
-        let standing = records.into_iter().filter_map(|(address, record)| Some((address, record.standing.as_ref()?))).collect::<BTreeMap<_, _>>();
-        let disposed = known.values().find(|change| matches!(change.action, Action::Replace | Action::Remove) && standing.get(&change.address).is_some_and(|held| held.protected));
+        let records = records.into_iter().collect::<BTreeMap<_, _>>();
+        let disposed = known.values().find(|change| matches!(change.action, Action::Replace | Action::Remove) && records.get(&change.address).is_some_and(|record| record.is_protected()));
         disposed.map_or(Ok(()), |change| Err(Invalid::Protected(change.address.clone())))?;
-        let consumers = standing.into_iter().flat_map(|(consumer, held)| held.dependencies.iter().map(move |needed| (needed, consumer)));
+        let consumers = records.into_iter().flat_map(|(consumer, record)| record.live().flat_map(|request| &request.dependencies).map(move |needed| (needed, consumer)));
         let released = consumers.filter(|&(needed, _)| known.get(needed).is_some_and(|change| change.action == Action::Remove)).map(|(removed, consumer)| match known.get(consumer) {
-            Some(change) if change.action == Action::Remove || !change.needs().contains(removed) => Ok((removed, consumer)),
+            Some(change) if change.action == Action::Remove || change.action != Action::Keep && !change.needs().contains(removed) => Ok((removed, consumer)),
             _ => Err(Invalid::Stranded { removed: removed.clone(), consumer: consumer.clone() }),
         });
         let released = released.collect::<Result<Vec<_>, _>>()?;
@@ -248,9 +244,10 @@ impl<Address: Clone + Debug + Display + Ord, Work> Graph<Address, Work> {
 impl<Address: Ord, Work> Graph<Address, Work> {
     #[must_use]
     pub fn waits(&self) -> BTreeMap<&Address, BTreeSet<&Address>> {
+        let known = self.iter().map(|change| (&change.address, change)).collect::<BTreeMap<_, _>>();
         self.iter().fold(BTreeMap::new(), |mut waits, change| {
-            let earlier = change.needs().into_iter().chain(&change.after).filter_map(|earlier| Some((earlier, self.iter().find(|held| held.address == *earlier)?)));
-            let nearest = earlier.flat_map(|(address, held)| if held.action.is_change() { BTreeSet::from([address]) } else { waits.get(address).cloned().unwrap_or_default() }).collect();
+            let earlier = change.needs().into_iter().chain(&change.after).filter_map(|earlier| known.get(earlier));
+            let nearest = earlier.flat_map(|held| if held.action.is_change() { BTreeSet::from([&held.address]) } else { waits.get(&held.address).cloned().unwrap_or_default() }).collect();
             waits.insert(&change.address, nearest);
             waits
         })
@@ -260,7 +257,7 @@ impl<Address: Ord, Work> Graph<Address, Work> {
 impl<Address: PartialEq, Work: Serialize> Graph<Address, Work> {
     #[must_use]
     pub fn carries(&self, address: &Address, record: &Record<Address>) -> bool {
-        self.iter().filter(|change| change.address == *address).any(|change| serde_json::to_value(&change.work).is_ok_and(|work| record.answer(change, &work, None).is_ok()))
+        self.iter().find(|change| change.address == *address).is_some_and(|change| serde_json::to_value(&change.work).is_ok_and(|work| record.answer(change, &work, None).is_ok()))
     }
 }
 
@@ -293,17 +290,18 @@ impl Display for Charge {
 
 impl<Address: Display, Work: Serialize> Display for Change<Address, Work> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { address, action, reason, work, inputs, scope, interruption, data, cost, .. } = self;
+        let Self { address, action, reason, work, inputs, observed, scope, interruption, data, cost, .. } = self;
         write!(out, "{action} {address}")?;
         scope.iter().try_for_each(|scope| write!(out, " in {scope}"))?;
         writeln!(out, ", as {reason}")?;
-        let is_stated = |value: &Value| !(value.is_null() || value.as_array().is_some_and(Vec::is_empty) || value.as_object().is_some_and(serde_json::Map::is_empty));
+        let seen = |name: &str| observed.as_ref().is_some_and(|observed| observed.get(name).is_some());
         match serde_json::to_value(work) {
             Ok(Value::Null) => Ok(()),
-            Ok(Value::Object(fields)) => fields.iter().filter(|(_, value)| is_stated(value)).try_for_each(|(name, value)| writeln!(out, "  {name}: {value}")),
+            Ok(Value::Object(fields)) => fields.iter().filter(|(name, value)| is_stated(value) && !seen(name)).try_for_each(|(name, value)| writeln!(out, "  {name}: {value}")),
             Ok(value) => writeln!(out, "  {value}"),
             Err(error) => writeln!(out, "  its work cannot be recorded: {error}"),
         }?;
+        observed.iter().try_for_each(|observed| nested(out, observed, 2))?;
         inputs.iter().try_for_each(|(name, input)| writeln!(out, "  {name}: {input}"))?;
         writeln!(out, "  interruption: {interruption}, data: {data}, cost: {}", priced(cost.as_deref()))
     }
@@ -321,6 +319,25 @@ impl<Address: Display + Ord, Work: Serialize> Display for Graph<Address, Work> {
             None => writeln!(out, "nothing to change"),
             Some(_) => writeln!(out, "total cost: {}", priced(self.cost().as_deref())),
         }
+    }
+}
+
+fn is_stated(value: &Value) -> bool { !(value.is_null() || value.as_array().is_some_and(Vec::is_empty) || value.as_object().is_some_and(serde_json::Map::is_empty)) }
+
+fn nested(out: &mut fmt::Formatter<'_>, value: &Value, depth: usize) -> fmt::Result {
+    let within = |text: &str| text.trim_end().replace('\n', &format!("\n{:1$}", "", depth + 2));
+    match value {
+        Value::Object(fields) => fields.iter().filter(|(_, held)| is_stated(held)).try_for_each(|(name, held)| match held {
+            Value::Object(_) | Value::Array(_) => {
+                writeln!(out, "{:depth$}{name}:", "")?;
+                nested(out, held, depth + 2)
+            }
+            Value::String(text) => writeln!(out, "{:depth$}{name}: {}", "", within(text)),
+            plain => writeln!(out, "{:depth$}{name}: {plain}", ""),
+        }),
+        Value::Array(items) => items.iter().try_for_each(|item| nested(out, item, depth)),
+        Value::String(text) => writeln!(out, "{:depth$}{}", "", within(text)),
+        plain => writeln!(out, "{:depth$}{plain}", ""),
     }
 }
 

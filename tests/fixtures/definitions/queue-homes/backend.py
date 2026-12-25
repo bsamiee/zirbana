@@ -1,6 +1,6 @@
 """Two apps whose queues are homed in different databases."""
 
-from zirbana import app, aws, azure, backend, cloudflare, environment, instance, local, machine, node, place, postgres, queue, receive, route
+from zirbana import app, aws, azure, backend, cloudflare, environment, ingress, instance, local, machine, node, place, postgres, queue, receive, route
 
 orders = postgres()
 invoices = queue("invoices", database=orders)
@@ -26,25 +26,14 @@ primary = machine("primary", aws.ec2(instance_type="c8g.large", region="us-east-
 production = environment(
     "production",
     primary,
-    instance(
-        "postgres",
-        "accounts",
-        serves=[billing, letters],
-        hosted=azure.flexible_server(subscription="data-team", region="westus2", tier="GeneralPurpose", size="Standard_D2s_v3"),
-    ),
+    instance("postgres", "accounts", serves=[billing, letters], hosted=azure.flexible_server(subscription="data-team", region="westus2", tier="GeneralPurpose", size="Standard_D2s_v3")),
     place(billing, on=primary),
-    route(shop["processes"]["web"]),
+    route(shop.processes["web"]),
+    ingress(primary),
     zone=cloudflare.zone("example.com"),
     apps=[billing, shop, mail],
 )
 
 project = backend(
-    "studio",
-    billing,
-    local(instance("postgres", "development", serves=[billing, shop])),
-    shop,
-    mail,
-    production,
-    state=cloudflare.r2("studio-state"),
-    hosted=[aws.object_storage(region="eu-west-1")],
+    "studio", billing, local(instance("postgres", "development", serves=[billing, shop])), shop, mail, production, state=cloudflare.r2("studio-state"), hosted=[aws.object_storage(region="eu-west-1")]
 )

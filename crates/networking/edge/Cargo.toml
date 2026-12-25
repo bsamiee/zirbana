@@ -20,12 +20,11 @@ path = "../../../tests/crates/networking/edge/suppliers.rs"
 required-features = ["cloudflare"]
 
 [features]
-cloudflare = ["dep:async-trait", "dep:backon", "dep:futures", "dep:itertools", "dep:reqwest", "dep:serde_json", "dep:tokio", "dep:uuid", "zirbana-accounts/cloudflare"]
+cloudflare = ["dep:async-trait", "dep:futures", "dep:itertools", "dep:reqwest", "dep:serde_json", "dep:tokio", "dep:uuid", "zirbana-accounts/cloudflare"]
 
 [dependencies]
 async-trait = { workspace = true, optional = true }
-backon = { workspace = true, optional = true }
-futures = { workspace = true, features = ["std"], optional = true }
+futures = { workspace = true, features = ["alloc"], optional = true }
 itertools = { workspace = true, features = ["use_std"], optional = true }
 reqwest = { workspace = true, features = ["json", "query"], optional = true }
 secrecy.workspace = true
@@ -38,8 +37,11 @@ uuid = { workspace = true, features = ["serde", "v5"], optional = true }
 zirbana-accounts.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 futures = { workspace = true, features = ["async-await", "std"] }
+http.workspace = true
 proptest.workspace = true
+rstest.workspace = true
 zirbana-accounts-tests.workspace = true
 
 [lints]

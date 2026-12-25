@@ -1,75 +1,148 @@
 use core::assert_matches;
+use core::cell::{Cell, RefCell};
+use core::error::Error;
 use core::future::pending;
-use core::pin::pin;
 use core::time::Duration;
-use std::io;
+use std::env;
+use std::io::{self, ErrorKind};
+use std::os::fd::OwnedFd;
 use std::path::Path;
+use std::process::{Stdio, id};
 
+use futures::FutureExt;
+use futures::future::join_all;
+use rustix::io::Errno;
+use rustix::process::{Pid, Signal, getpid, kill_process, test_kill_process};
 use tempfile::TempDir;
-use tokio::time::timeout;
+use tokio::net::{UnixDatagram, UnixListener};
+use tokio::process::{Child, Command};
+use tokio::time::{sleep, timeout};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_leases::endpoint::Endpoint;
-use zirbana_leases::server::{Policy, Stop};
+use zirbana_leases::server::{Policy, Stop, report_ready};
 use zirbana_leases::{LeaseError, LeaseKey};
-
-use super::fixtures::{DEADLINE, Failure};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const WAITING: Duration = Duration::from_millis(100);
+const DEADLINE: Duration = Duration::from_secs(30);
+const POLICY: Policy = Policy { grace: Duration::ZERO, idle: Some(Duration::from_millis(1)), connection_timeout: Some(DEADLINE), .. };
+const PROCESSES: &str = "endpoint::callers_share_one_server_that_cleans_up_after_a_killed_one_and_is_replaced_once_killed";
+const ROLE: &str = "LEASE_ROLE";
+const EVENTS: &str = "events";
 
-fn endpoint(folder: &Path) -> Endpoint { Endpoint { socket: folder.join("leases.sock"), socket_lock: folder.join("leases.sock.lock"), session_lock: folder.join("leases.lock") } }
+fn endpoint(folder: &Path) -> Endpoint {
+    let [socket, socket_lock, session_lock] = ["leases.sock", "leases.sock.lock", "leases.lock"].map(|name| folder.join(name));
+    Endpoint { socket, socket_lock, session_lock }
+}
+
+fn pid(child: &Child) -> Option<Pid> { child.id().and_then(|id| Pid::from_raw(id.cast_signed())) }
+
+fn acting(mut command: Command, role: &str, folder: &Path) -> Command {
+    command.args(["--exact", PROCESSES]).env(ROLE, role).current_dir(folder);
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    command
+}
+
+async fn act(role: &str) -> Result<(), Box<dyn Error>> {
+    let endpoint = endpoint(Path::new("."));
+    if role == "holder" {
+        let _held = endpoint.hold_or_start(&LeaseKey::of_caller()?, DEADLINE, async |_| Err(ErrorKind::AlreadyExists.into())).await?;
+        return Ok(kill_process(getpid(), Signal::KILL)?);
+    }
+    let listener = endpoint.claim()?.bind()?;
+    report_ready(io::stderr(), Ok(()))?;
+    let clean = async |key: &LeaseKey| UnixDatagram::unbound()?.send_to(key.as_ref().as_bytes(), EVENTS).await.map(drop);
+    let (outcome, locks) = listener.serve(POLICY, clean, pending()).await;
+    outcome.stop?;
+    drop(locks?);
+    Ok(())
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn an_idle_server_serves_the_client_that_holds_its_lock_and_stops_once_the_lock_is_free() -> Result<(), Failure> {
+async fn callers_share_one_server_that_cleans_up_after_a_killed_one_and_is_replaced_once_killed() -> Result<(), Box<dyn Error>> {
+    if let Ok(role) = env::var(ROLE) {
+        return act(&role).await;
+    }
+    let (folder, servers) = (TempDir::new()?, RefCell::new(Vec::new()));
+    let (endpoint, events) = (endpoint(folder.path()), UnixDatagram::bind(folder.path().join(EVENTS))?);
+    let hold = async |key: &str| {
+        let start = async |report: OwnedFd| {
+            let server = acting(Command::new(env::current_exe()?), "server", folder.path()).stderr(report).spawn()?;
+            servers.borrow_mut().extend(pid(&server));
+            Ok(server)
+        };
+        endpoint.hold_or_start(&LeaseKey::try_new(key)?, DEADLINE, start).await
+    };
+    let work = async {
+        let mut callers = join_all(["catalog", "ledger", "search"].map(&hold)).await.into_iter().collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(servers.borrow().len(), 1, "callers that start at once share one server");
+
+        let mut shell = Command::new("sh");
+        shell.args(["-c", r#""$@"; exit $?"#, "sh"]).arg(env::current_exe()?);
+        acting(shell, "holder", folder.path()).status().await?;
+        let mut cleaned = Vec::with_capacity(256);
+        events.recv_buf(&mut cleaned).await?;
+        let (cleaned, caller) = (String::from_utf8(cleaned)?, LeaseKey::of_this_process()?);
+        assert!(cleaned.starts_with(&format!("{caller}-")), "a command called by {caller} held {cleaned}");
+
+        kill_process(*servers.borrow().last().ok_or("a server was started")?, Signal::KILL)?;
+        assert_matches!(callers.last_mut().ok_or("a caller holds")?.closed().await, LeaseError::Closed);
+        drop(hold("jobs").await?);
+        assert_eq!(servers.borrow().len(), 2);
+        Ok::<_, Box<dyn Error>>(())
+    };
+    timeout(DEADLINE, work).await?
+}
+
+#[tokio::test]
+async fn a_server_that_is_not_the_one_started_is_refused_and_the_started_process_ends() -> Result<(), Box<dyn Error>> {
+    const LISTENING: &str = r#"echo '{"jsonrpc":"2.0","id":null,"result":"listening"}'; exec sleep 60"#;
     let folder = TempDir::new()?;
+    let (endpoint, mut started) = (endpoint(folder.path()), None);
+    let start = async |report: OwnedFd| {
+        let listener = UnixListener::bind(&endpoint.socket)?;
+        let server = Command::new("sh").args(["-c", LISTENING]).stdout(report).stderr(Stdio::null()).spawn()?;
+        started = pid(&server).map(|server| (server, listener));
+        Ok(server)
+    };
+    let refused = endpoint.hold_or_start(&LeaseKey::try_new("catalog")?, Duration::from_secs(4), start).await;
+    assert_matches!(refused, Err(LeaseError::Peer { actual, .. }) if actual == Some(id()));
+    let (server, _listener) = started.ok_or("the server was never started")?;
+    assert_eq!(test_kill_process(server), Err(Errno::SRCH), "the process that failed to serve still runs");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_server_stays_until_its_last_key_is_cleaned_and_the_next_waits_until_it_is_gone() -> Result<(), Box<dyn Error>> {
+    let (folder, key, cleaned) = (TempDir::new()?, LeaseKey::try_new("catalog")?, Cell::new(false));
     let endpoint = endpoint(folder.path());
     let listener = endpoint.claim()?.bind()?;
-    let starting = Lock::acquire(&endpoint.socket_lock, Access::Shared)?;
-    let policy = Policy { grace: Duration::ZERO, idle: Some(Duration::from_millis(1)), connection_timeout: Some(DEADLINE), .. };
-    let mut serving = pin!(listener.serve(policy, async |_: &LeaseKey| Ok::<_, io::Error>(()), pending()));
-    assert_matches!(timeout(WAITING, &mut serving).await, Err(_), "a client between its lock and its first hold keeps the server");
-    let late = async {
-        let mut client = endpoint.connect().await?.ok_or(LeaseError::Closed)?;
-        client.hold(&LeaseKey::try_new("catalog")?, None).await?;
-        drop(starting);
-        tokio::time::sleep(WAITING).await;
-        client.ping().await?;
-        Ok::<_, Failure>(())
+    let coming = Lock::acquire(&endpoint.socket_lock, Access::Shared)?;
+    let clean = async |_: &LeaseKey| {
+        cleaned.set(true);
+        Ok::<_, io::Error>(())
     };
-    let ((outcome, locks), held) = timeout(DEADLINE, async { tokio::join!(serving, late) }).await?;
-    held?;
-    assert_matches!(outcome.stop, Ok(Stop::Idle));
-    assert_matches!(endpoint.try_reclaim(), Ok(None), "the stopped server still owns its endpoint");
-    drop(locks?);
-    assert_matches!(endpoint.try_reclaim(), Ok(Some(_)));
-    assert!(!fs_err::exists(&endpoint.socket)?);
-    Ok(())
-}
+    let serving = listener.serve(Policy { grace: DEADLINE, ..POLICY }, clean, pending());
+    let calling = async {
+        sleep(DEADLINE).await;
+        let mut client = endpoint.connect().await?.ok_or("the server left before its client came")?;
+        client.hold(&key, None).await?;
+        drop(coming);
+        sleep(DEADLINE).await;
+        Ok::<_, Box<dyn Error>>(client.ping().await?)
+    };
+    let ((outcome, locks), called) = timeout(DEADLINE * 5, async { tokio::join!(serving, calling) }).await?;
+    called?;
+    assert_eq!((outcome.stop?, cleaned.get()), (Stop::Idle, true));
 
-#[tokio::test]
-async fn a_caller_that_meets_a_stopping_server_starts_the_next_one_once_it_is_gone() -> Result<(), Failure> {
-    let folder = TempDir::new()?;
-    let endpoint = endpoint(folder.path());
-    let stopping = endpoint.claim()?;
-    let key = LeaseKey::try_new("catalog")?;
-    let mut starting = pin!(endpoint.hold_or_start(&key, DEADLINE, async |_| Err(io::Error::other("the next server starts"))));
-    assert_matches!(timeout(WAITING, &mut starting).await, Err(_), "the stopping server still cleans up");
-    drop(stopping);
-    assert_matches!(starting.await, Err(LeaseError::Start(source)) if source.to_string() == "the next server starts");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_caller_waits_for_the_lock_of_another_start_until_its_own_deadline() -> Result<(), Failure> {
-    let folder = TempDir::new()?;
-    let endpoint = endpoint(folder.path());
-    let starting = Lock::acquire(&endpoint.socket_lock, Access::Exclusive)?;
-    let refused = endpoint.hold_or_start(&LeaseKey::try_new("catalog")?, WAITING, async |_| Err(io::Error::other("a second server was started"))).await;
-    assert_matches!(refused, Err(LeaseError::Timeout { limit, .. }) if limit == WAITING);
-    let (connected, ()) = timeout(DEADLINE, async { tokio::join!(endpoint.connect(), async { drop(starting) }) }).await?;
-    assert_matches!(connected, Ok(None), "the released lock wakes its waiter, and no server listens");
+    let [socket, stopping] = locks?;
+    drop(socket);
+    let start = async |_: OwnedFd| Err(io::Error::from(ErrorKind::QuotaExceeded));
+    assert_matches!(endpoint.hold_or_start(&key, DEADLINE, start).await, Err(LeaseError::Timeout { limit, .. }) if limit == DEADLINE);
+    let ending = sleep(DEADLINE / 2).map(|()| drop(stopping));
+    let (started, ()) = tokio::join!(endpoint.hold_or_start(&key, DEADLINE, start), ending);
+    assert_matches!(started, Err(LeaseError::Start(source)) if source.kind() == ErrorKind::QuotaExceeded);
     Ok(())
 }

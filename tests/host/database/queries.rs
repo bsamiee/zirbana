@@ -1,334 +1,239 @@
 use core::assert_matches;
 use core::error::Error;
+use core::fmt::Debug;
 use core::time::Duration;
-use std::io;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::collections::BTreeMap;
 
-use itertools::Itertools;
+use jiff::Timestamp;
+use proptest::collection::vec;
+use proptest::prelude::{ProptestConfig, Strategy, TestCaseError, any};
+use proptest::sample::select;
+use proptest::test_runner::TestRunner;
+use proptest::{prop_assert, prop_oneof};
 use rstest::rstest;
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use serde_json::json;
-use sqlx::{Connection, PgConnection};
+use sqlx::{AssertSqlSafe, ConnectOptions, PgConnection, Row, ValueRef};
 use sysexits::ExitCode;
 use tokio::process::Command;
+use tokio::runtime::Builder;
 use tokio::time::timeout;
-use zirbana::names::Name;
-use zirbana::project::Project;
+use zirbana::app::App;
+use zirbana_configuration::Target;
+use zirbana_configuration::queries::Query;
 use zirbana_deployment::development::sessions::held;
-use zirbana_deployment::host::Host;
+use zirbana_deployment::host::{Host, Run, processors};
+use zirbana_deployment::requests::defined;
 use zirbana_deployment::{DeploymentError, configuration};
 use zirbana_leases::LeaseKey;
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::PostgresError;
-use zirbana_postgres::statements::{DescribeError, Position};
+use zirbana_postgres::statements::{DescribeError, Position, describe};
 
-use crate::support::endpoint::docker_host;
+use super::server::options;
+use super::settings::Own;
 use crate::support::services::LocalServices;
-use crate::support::{home, own_home, session};
+use crate::support::{home, own_home, session, shared};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
-struct Client {
-    source: &'static str,
-    manifest: (&'static str, &'static str),
-    command: [&'static str; 2],
-}
-
-const TYPESCRIPT: Client = Client { source: "node", manifest: ("package.json", r#"{"type":"module"}"#), command: ["node", "shop/main.ts"] };
-const PYTHON: Client =
-    Client { source: "python", manifest: ("pyproject.toml", "[project]\nname = 'shop'\nversion = '0.1.0'\n"), command: [concat!(env!("CARGO_MANIFEST_DIR"), "/../.venv/bin/python"), "shop/main.py"] };
+const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
 const SDK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/typescript/zirbana");
-const DEADLINE: Duration = Duration::from_mins(3);
-const RECORDS: &str = "CREATE TABLE record (id integer PRIMARY KEY, label text NOT NULL, title text NOT NULL);";
+const TYPESCRIPT: &[&[&str]] = &[&[concat!(env!("CARGO_MANIFEST_DIR"), "/../node_modules/.bin/tsc"), "--project", "."], &["node", "carry.ts"]];
+const PYTHON: &[&[&str]] = &[&["ty", "check", "--project", ROOT, "--extra-search-path", ".", "resources.py"], &[concat!(env!("CARGO_MANIFEST_DIR"), "/../.venv/bin/python"), "carry.py"]];
 
-async fn hosted(run: impl AsyncFnOnce(&Host, &Name) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
-    let services = LocalServices::new("queries").await?;
-    let home = home()?;
-    let host = &Host { home: home.path().to_owned(), ..services.host.clone() };
-    own_home(&services.docker, &host.home)?;
-    let mut leases = session(&host.home).await?;
-    let holder = Box::pin(held(&host.home, &host.engine, &LeaseKey::of_this_process()?)).await?;
-    let outcome = Box::pin(run(host, &services.backend)).await;
-    drop(holder);
-    let ended = timeout(DEADLINE, leases.wait()).await;
-    outcome?;
-    Ok(ended??.exit_ok()?)
+const NULLS: &str = "
+CREATE TABLE sold (required text NOT NULL, optional text);
+CREATE TABLE unchecked (required text, optional text);
+CREATE TABLE parent (required text, optional text, CONSTRAINT own NOT NULL required NO INHERIT);
+CREATE TABLE child () INHERITS (parent);
+CREATE TABLE ruled (required text NOT NULL, optional text);
+CREATE RULE elsewhere AS ON INSERT TO ruled DO INSTEAD INSERT INTO sold VALUES ('r') RETURNING NULL::text, optional;
+CREATE EXTENSION postgres_fdw;
+DO $$ BEGIN EXECUTE format('CREATE SERVER here FOREIGN DATA WRAPPER postgres_fdw OPTIONS (host ''127.0.0.1'', dbname %L)', current_database()); END $$;
+CREATE USER MAPPING FOR CURRENT_USER SERVER here;
+CREATE FOREIGN TABLE remote (required text NOT NULL, optional text) SERVER here OPTIONS (table_name 'unchecked');
+CREATE VIEW shown AS SELECT sold.required, sold.optional FROM sold RIGHT JOIN (VALUES (1)) one ON false;
+INSERT INTO sold VALUES ('a');
+INSERT INTO unchecked VALUES (NULL);
+INSERT INTO child VALUES (NULL);
+ALTER TABLE unchecked ADD CONSTRAINT late NOT NULL required NOT VALID;
+";
+
+const TABLES: &[(&str, bool)] = &[("sold", true), ("unchecked", false), ("parent", false), ("remote", false), ("shown", false)];
+const JOINS: &[&str] = &["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"];
+const WRAPS: &[(&str, bool)] = &[
+    ("(SELECT * FROM @ s)", true),
+    ("(WITH w AS MATERIALIZED (SELECT * FROM @ s) SELECT * FROM w)", true),
+    ("(SELECT * FROM @ s UNION ALL SELECT * FROM sold)", false),
+    ("(SELECT required, optional FROM @ s GROUP BY ROLLUP (required, optional))", false),
+    ("(SELECT required, optional FROM @ s GROUP BY CUBE (required, optional))", false),
+    ("(SELECT required, optional FROM @ s GROUP BY GROUPING SETS ((required), (optional)))", false),
+];
+const CHANGES: &[(&str, bool)] = &[
+    ("INSERT INTO ruled VALUES ('c') RETURNING required, optional", false),
+    ("UPDATE sold SET optional = NULL RETURNING required, optional", true),
+    ("DELETE FROM sold RETURNING new.required, new.optional", false),
+    ("INSERT INTO sold VALUES ('b') RETURNING old.required, optional", false),
+    ("MERGE INTO sold USING sold s ON false WHEN NOT MATCHED BY SOURCE THEN DELETE RETURNING s.required, s.optional", false),
+];
+const REFUSED: &[(&str, &str)] = &[("absent", "42703"), ("absent()", "42883"), (")", "42601")];
+
+fn statements() -> impl Strategy<Value = (String, bool)> {
+    let relations = select(TABLES).prop_map(|(table, is_plain)| (table.to_owned(), is_plain)).prop_recursive(3, 8, 2, |inner| {
+        let joined = (inner.clone(), inner.clone(), select(JOINS), any::<bool>()).prop_map(|((left, is_left_plain), (right, is_right_plain), join, matches)| {
+            (format!("(SELECT l.required, r.optional FROM {left} l {join} {right} r ON {matches})"), join == "JOIN" && is_left_plain && is_right_plain)
+        });
+        prop_oneof![joined, (inner, select(WRAPS)).prop_map(|((from, is_plain), (wrap, keeps))| (wrap.replace('@', &from), is_plain && keeps))]
+    });
+    prop_oneof![
+        8 => relations.prop_map(|(from, is_plain)| (format!("SELECT * FROM {from} held"), is_plain)),
+        1 => select(CHANGES).prop_map(|(change, is_plain)| (change.to_owned(), is_plain)),
+    ]
 }
 
-fn write(host: &Host, app: &str, files: &[(&str, &str)]) -> io::Result<()> {
-    files.iter().try_for_each(|(file, text)| {
-        let path = host.root.join(app).join(file);
-        fs_err::create_dir_all(path.with_file_name(""))?;
-        fs_err::write(path, text)
-    })
-}
-
-async fn generated(host: &Host, backend: &Name, extensions: &[&str]) -> Result<Result<Vec<PathBuf>, DeploymentError>, Box<dyn Error>> {
-    let database = json!({"queries": "queries", "structure": {"folder": "sql"}, "extensions": extensions});
-    let app = json!({"id": "app:shop", "source": {"node": {"path": "./shop"}}, "resources": {"db": {"postgres": database}}});
-    let document = Project::from_json(json!({"schema": env!("CARGO_PKG_VERSION"), "backend": backend, "apps": [app]}).to_string().as_bytes())?.into_document();
-    Ok(Box::pin(configuration::write(&document.backend, &document.apps, host)).await)
-}
-
-fn declare(host: &Host, backend: &Name, Client { source, manifest, .. }: Client, apps: &[&str], extensions: &[&str]) -> io::Result<()> {
-    let packages = host.root.join("node_modules");
-    fs_err::create_dir(&packages)?;
-    fs_err::os::unix::fs::symlink(SDK, packages.join("zirbana"))?;
-    apps.iter().try_for_each(|app| write(host, app, &[manifest]))?;
-    let database = json!({"queries": "./queries", "structure": "./sql", "extensions": extensions});
-    let declarations = apps.iter().format_with(", ", |app, out| out(&format_args!("app('{app}', {source}('./{app}'), {{ resources: {{ db: postgres({database}) }} }})")));
-    fs_err::write(host.root.join("backend.ts"), format!("import {{ app, backend, {source}, postgres }} from 'zirbana';\nexport default backend('{backend}', {declarations});\n"))
-}
-
-fn engine(host: &Host) -> io::Result<Command> {
-    let mut command = Command::new(&host.engine.path);
-    command.current_dir(&host.root).env("HOME", &host.home).env("DOCKER_HOST", docker_host()?).env("PYTHONDONTWRITEBYTECODE", "1").stdin(Stdio::null()).kill_on_drop(true);
-    Ok(command)
-}
-
-async fn completed(command: &mut Command) -> Result<Vec<u8>, Box<dyn Error>> {
-    let output = timeout(DEADLINE, command.output()).await??;
-    let printed = || [&output.stdout, &output.stderr].map(|bytes| String::from_utf8_lossy(bytes)).join("\n");
-    output.status.exit_ok().map_err(|source| format!("{}: {source}\n{}", command.as_std().get_program().display(), printed()))?;
-    Ok(output.stdout)
-}
-
-async fn execute<T: DeserializeOwned>(host: &Host, client: Client, program: &str, seed: &str) -> Result<T, Box<dyn Error>> {
-    let [interpreter, file] = client.command;
-    fs_err::write(host.root.join(file), program)?;
-    fs_err::os::unix::fs::symlink(Path::new(SDK).join("node_modules/postgres"), host.root.join("node_modules/postgres"))?;
-    completed(engine(host)?.arg("generate")).await?;
-    completed(engine(host)?.arg("apply")).await?;
-    let printed = completed(engine(host)?.args(["exec", "app:shop", "--", interpreter, file, seed])).await?;
-    Ok(zirbana::decoding::read(&printed)?)
+fn on_postgresql<T: Debug + 'static>(cases: &impl Strategy<Value = T>, holds: &impl AsyncFn(&mut PgConnection, T) -> Result<(), TestCaseError>) -> Result<(), Box<dyn Error>> {
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+    let opening = runtime.block_on(async {
+        let server = shared::postgres().await?;
+        let pool = server.pool("statements").await?;
+        sqlx::raw_sql(NULLS).execute(&pool).await?;
+        Ok::<_, Box<dyn Error>>((server, pool))
+    });
+    let (server, pool) = opening?;
+    TestRunner::new(ProptestConfig::with_cases(256)).run(cases, |case| {
+        runtime.block_on(async {
+            let mut transaction = pool.begin().await?;
+            holds(&mut transaction, case).await?;
+            Ok(transaction.rollback().await?)
+        })
+    })?;
+    Ok(runtime.block_on(server.dropped(&pool))?)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [EXECUTION]
+// --- [DESCRIPTIONS]
 
-#[rstest]
-#[case::typescript(
-    TYPESCRIPT,
-    "import postgres from 'postgres';
-import { getDb, queries } from './zirbana/resources.ts';
-
-await using sql = postgres(getDb().poolUrl, { transform: postgres.camel });
-await sql.unsafe(process.argv[2]!);
-console.log(JSON.stringify(await queries.db.search(sql, 'Blue Note', 'kind of bleu', 2)));
-"
-)]
-#[case::python(
-    PYTHON,
-    "import json
-import sys
-
-import psycopg
-from psycopg.rows import dict_row
-from shop.app_resources import get_db, queries
-
-with psycopg.connect(get_db().url, cursor_factory=psycopg.RawCursor, row_factory=dict_row) as connection:
-    connection.execute(sys.argv[1])
-    print(json.dumps(connection.execute(*queries.db.search('Blue Note', 'kind of bleu', 2)).fetchall()))
-"
-)]
-#[tokio::test]
-async fn search_returns_the_closest_titles_within_the_requested_label(#[case] client: Client, #[case] program: &str) -> Result<(), Box<dyn Error>> {
-    #[derive(Debug, Deserialize, PartialEq)]
-    #[serde(deny_unknown_fields)]
-    struct Hit {
-        title: String,
-        catalog_note: String,
-    }
-
-    const SEARCH: &str = r#"SELECT title, '100% "live" \d ${label} 🎷' AS catalog_note
-FROM record
-WHERE label = $1 AND title % $2 AND title NOT LIKE '%\_draft'
-ORDER BY title <-> $2
-LIMIT $3"#;
-    const SEED: &str = "INSERT INTO record VALUES
-        (1, 'Blue Note', 'Kind of Blues'),
-        (2, 'Blue Note', 'Kind of Blue'),
-        (3, 'Blue Note', 'Kind of Bleu draft'),
-        (4, 'Blue Note', 'Kind of Bleu_draft'),
-        (5, 'Columbia', 'Kind of Bleu')";
-    hosted(async |host, backend| {
-        declare(host, backend, client, &["shop"], &["pg_trgm"])?;
-        write(host, "shop", &[("sql/records.sql", RECORDS), ("queries/search.sql", SEARCH)])?;
-        let found = execute::<Vec<Hit>>(host, client, program, SEED).await?;
-        let closest = ["Kind of Bleu draft", "Kind of Blue"].map(|title| Hit { title: title.to_owned(), catalog_note: r#"100% "live" \d ${label} 🎷"#.to_owned() });
-        assert_eq!(found, closest, "{} search for kind of bleu", client.source);
+#[test]
+fn a_column_is_called_required_only_where_no_row_holds_null() -> Result<(), Box<dyn Error>> {
+    on_postgresql(&statements(), &async |connection, (sql, is_plain)| {
+        let columns = describe(connection, "drawn", AssertSqlSafe(sql.as_str())).await?.columns;
+        let rows = sqlx::query(AssertSqlSafe(sql.as_str())).fetch_all(connection).await?;
+        let holds_null = |at: usize| rows.iter().any(|row| row.try_get_raw(at).is_ok_and(|value| value.is_null()));
+        let wrong = columns.iter().enumerate().filter(|(at, column)| !column.is_nullable && holds_null(*at)).map(|(_, column)| column.name.as_str()).collect::<Vec<_>>();
+        prop_assert!(wrong.is_empty(), "null in {wrong:?}, described as required, from {sql}");
+        prop_assert!(!is_plain || columns.first().is_some_and(|required| !required.is_nullable), "a NOT NULL column described as nullable, from {sql}");
         Ok(())
     })
-    .await
 }
 
-#[rstest]
-#[case::typescript(
-    TYPESCRIPT,
-    "import postgres from 'postgres';
-import { getDb, queries } from './zirbana/resources.ts';
-
-const { url, readUrl } = getDb();
-await using sql = postgres(url);
-await sql.unsafe(process.argv[2]!);
-const sell = async (client, buyer, record) => {
-    const receipts = await queries.db.recordSale(client, buyer, record).values();
-    const [closed] = await queries.db.closeMonth(client);
-    return [receipts, closed.sales];
-};
-const unsold = await queries.db.closeMonth(sql).catch(error => error.code);
-const declined = await sql.begin(async transaction => {
-    const sale = await sell(transaction, 'Miles', 1);
-    await transaction.rollback();
-    return sale;
-});
-console.log(JSON.stringify([readUrl, unsold, declined, await sell(sql, 'John', 2)]));
-"
-)]
-#[case::python(
-    PYTHON,
-    "import json
-import sys
-
-import psycopg
-from shop.app_resources import get_db, queries
-
-with psycopg.connect(get_db().url, autocommit=True, cursor_factory=psycopg.RawCursor) as connection:
-    connection.execute(sys.argv[1])
-
-    def sell(buyer, record):
-        receipts = connection.execute(*queries.db.record_sale(buyer, record)).fetchall()
-        [closed] = connection.execute(*queries.db.close_month()).fetchall()
-        return receipts, closed[0]
-
-    try:
-        unsold = connection.execute(*queries.db.close_month()).fetchone()
-    except psycopg.errors.RaiseException as refusal:
-        unsold = refusal.sqlstate
-    with connection.transaction(force_rollback=True):
-        declined = sell('Miles', 1)
-    print(json.dumps([get_db().read_url, unsold, declined, sell('John', 2)]))
-"
-)]
-#[tokio::test]
-async fn closing_a_month_counts_the_callers_own_transaction_and_no_rolled_back_sale(#[case] client: Client, #[case] program: &str) -> Result<(), Box<dyn Error>> {
-    type Sale = (Vec<(i32, String)>, i32);
-
-    const SALES: &str = "CREATE TABLE sale (record_id integer NOT NULL REFERENCES record (id), buyer text NOT NULL);
-        CREATE FUNCTION close_month() RETURNS integer LANGUAGE plpgsql AS $$
-        BEGIN
-            IF NOT EXISTS (SELECT FROM sale) THEN RAISE 'no sales to close'; END IF;
-            RETURN (SELECT count(*) FROM sale);
-        END $$;";
-    const RECORD_SALE: &str = "INSERT INTO sale (buyer, record_id) VALUES ($1, $2) RETURNING record_id, buyer";
-    const SEED: &str = "INSERT INTO record VALUES (1, 'Columbia', 'Kind of Blue'), (2, 'Blue Note', 'Blue Train')";
-    hosted(async |host, backend| {
-        declare(host, backend, client, &["shop"], &[])?;
-        write(host, "shop", &[("sql/records.sql", RECORDS), ("sql/sales.sql", SALES), ("queries/recordSale.sql", RECORD_SALE), ("queries/closeMonth.sql", "SELECT close_month() AS sales")])?;
-        let (url, unsold, declined, paid) = execute::<(String, String, Sale, Sale)>(host, client, program, SEED).await?;
-        let mut reader = PgConnection::connect(&url).await?;
-        let stored = sqlx::query_as::<_, (i32, String)>("SELECT record_id, buyer FROM sale").fetch_all(&mut reader).await?;
-        reader.close().await?;
-        let sale = |record, buyer: &str| vec![(record, buyer.to_owned())];
-        assert_eq!((unsold.as_str(), declined), ("P0001", (sale(1, "Miles"), 1)), "{} empty month, then the sale its open transaction sees", client.source);
-        assert_eq!((paid, stored), ((sale(2, "John"), 1), sale(2, "John")), "{} month end and a separate reader after the rollback", client.source);
+#[test]
+fn a_refused_statement_is_placed_at_the_character_postgresql_refuses() -> Result<(), Box<dyn Error>> {
+    let refused = (vec("[a-zé🎷\t ]{0,8}", 0..4), "[a-zé🎷 ]{0,8}", select(REFUSED));
+    on_postgresql(&refused, &async |connection, (comments, text, (term, state))| {
+        let before = format!("SELECT '{text}', ");
+        let at = Position { line: comments.len() + 1, column: before.chars().count() + 1 };
+        let sql = comments.iter().map(|comment| format!("-- {comment}\n")).chain([before, term.to_owned()]).collect::<String>();
+        let answer = describe(connection, "drawn", AssertSqlSafe(sql.as_str())).await;
+        let is_placed = matches!(&answer, Err(DescribeError::Rejected { position, error, .. }) if (*position, error.code()) == (Some(at), state));
+        prop_assert!(is_placed, "{answer:?} where {state} belongs at {at:?} of {sql}");
         Ok(())
     })
-    .await
+}
+
+// --- [CLIENTS]
+
+#[rstest]
+#[case::typescript(Target::TypeScript, "zirbana/resources.ts", TYPESCRIPT)]
+#[case::python(Target::Python, "resources.py", PYTHON)]
+#[tokio::test]
+async fn rows_carried_by_generated_queries_equal_the_rows_postgresql_holds(#[case] target: Target, #[case] module: &str, #[case] commands: &[&[&str]]) -> Result<(), Box<dyn Error>> {
+    const IMPORT: &str = include_str!("../fixtures/queries/import.sql");
+    let (own, folder) = (Own::start("host-queries", ServiceEngine::Postgres.image(), &BTreeMap::new()).await?, tempfile::tempdir()?);
+    let mut observer = own.login(own.ports[0], "postgres").await?;
+    sqlx::raw_sql(include_str!("../fixtures/queries/tables.sql")).execute(&mut observer).await?;
+    let mut queries = Vec::new();
+    for (name, statement) in [("import", IMPORT), ("writeSample", include_str!("../fixtures/queries/writeSample.sql"))] {
+        let description = describe(&mut observer, name, statement).await?;
+        queries.push(Query { resource: "db", statement: statement.to_owned(), description });
+    }
+    let app = serde_path_to_error::deserialize::<_, App>(json!({"id": "app:shop", "source": {"node": {"path": "./shop"}}, "resources": {"db": {"postgres": {}}}}))?;
+    let compiler = json!({"extends": format!("{ROOT}/tests/fixtures/tsconfig.json"), "compilerOptions": {"types": ["node"], "skipLibCheck": true}});
+    fs_err::create_dir(folder.path().join("zirbana"))?;
+    fs_err::os::unix::fs::symlink(format!("{SDK}/node_modules"), folder.path().join("node_modules"))?;
+    let files = [("tsconfig.json", compiler.to_string()), ("package.json", json!({"type": "module"}).to_string()), (module, target.render_with_queries(&app, &queries)?)];
+    files.into_iter().try_for_each(|(file, text)| fs_err::write(folder.path().join(file), text))?;
+    ["carry.ts", "carry.py"].into_iter().try_for_each(|file| fs_err::copy(format!("{ROOT}/tests/host/fixtures/queries/{file}"), folder.path().join(file)).map(drop))?;
+
+    let [direct, pooled] = own.ports.map(|port| {
+        let mut url = options(port, "postgres", own.server().endpoints.password, "postgres").to_url_lossy();
+        url.set_query(None);
+        url
+    });
+    for (program, arguments) in commands.iter().filter_map(|command| command.split_first()) {
+        let ran = Command::new(program).args(arguments).current_dir(&folder).env("DATABASE_URL", direct.as_str()).env("POOL_URL", pooled.as_str()).kill_on_drop(true).output().await?;
+        assert!(ran.status.success(), "{program}: {}\n{}\n{}", ran.status, String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+    }
+    let ordered = format!("SELECT (SELECT jsonb_agg(to_jsonb(c) ORDER BY id) FROM carried c)::text, (SELECT jsonb_agg(to_jsonb(s) ORDER BY id) FROM ({IMPORT}) s)::text");
+    let (written, read) = sqlx::query_as::<_, (String, String)>(AssertSqlSafe(ordered)).fetch_one(&mut observer).await?;
+    assert_eq!(written, read, "rows the program wrote, beside the rows it read");
+    Ok(())
 }
 
 // --- [GENERATION]
 
-#[rstest]
-#[case::renamed_column("CREATE TABLE record (name text);", &["pg_trgm"], "$1", "42703", Position { line: 1, column: 21 })]
-#[case::undeclared_extension(RECORDS, &[], "$1", "42883", Position { line: 3, column: 13 })]
-#[case::unexpected_parenthesis(RECORDS, &["pg_trgm"], ")", "42601", Position { line: 3, column: 15 })]
 #[tokio::test]
-async fn a_rejected_statement_identifies_its_query_and_sql_character(
-    #[case] schema: &str,
-    #[case] extensions: &[&str],
-    #[case] term: &str,
-    #[case] state: &str,
-    #[case] at: Position,
-) -> Result<(), Box<dyn Error>> {
-    let search = format!("SELECT '🎷' AS icon, title\nFROM record\nWHERE title % {term}");
-    hosted(async |host, backend| {
-        write(host, "shop", &[TYPESCRIPT.manifest, ("sql/records.sql", schema), ("queries/search.sql", &search)])?;
-        assert_matches!(
-            generated(host, backend, extensions).await?,
-            Err(DeploymentError::QueryFiles { app, resource, directory, source: deref!(DeploymentError::Postgres(PostgresError::Statement(DescribeError::Rejected { name, position, error }))) })
-                if (app.as_ref(), resource.as_ref(), &directory, name.as_str(), position, error.code()) == ("shop", "db", &host.root.join("shop/queries"), "search", Some(at), state),
-            "expected SQLSTATE {state} at {at:?} for {search:?} against {schema} with {extensions:?}"
-        );
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-async fn a_failed_generation_holds_back_every_app_and_separates_an_outage_from_refused_sql() -> Result<(), Box<dyn Error>> {
+async fn a_generation_that_fails_for_one_app_changes_the_file_of_none() -> Result<(), Box<dyn Error>> {
     const APPS: [&str; 2] = ["catalog", "shop"];
-    const SEARCH: (&str, &str) = ("queries/search.sql", "SELECT title FROM record WHERE label = $1");
-    hosted(async |host, backend| {
-        declare(host, backend, TYPESCRIPT, &APPS, &[])?;
-        APPS.into_iter().try_for_each(|app| write(host, app, &[("sql/records.sql", RECORDS), SEARCH]))?;
-        completed(engine(host)?.arg("generate")).await?;
-        let bindings = || APPS.map(|app| fs_err::read(host.root.join(app).join("zirbana/resources.ts"))).into_iter().collect::<io::Result<Vec<_>>>();
-        let published = bindings()?;
-        let changed = || Ok::<_, io::Error>(bindings()?.iter().zip(&published).zip(APPS).filter_map(|((now, before), app)| (now != before).then_some(app)).collect_vec());
-        let generate = async |docker: String| {
-            let status = timeout(DEADLINE, engine(host)?.arg("generate").env("DOCKER_HOST", docker).status()).await??;
-            Ok::<_, Box<dyn Error>>((ExitCode::try_from(status).ok(), changed()?))
-        };
-
-        write(host, "catalog", &[("queries/search.sql", "SELECT id, title FROM record WHERE label = $1")])?;
-        let absent = format!("unix://{}", host.root.join("absent.sock").display());
-        assert_eq!(generate(absent).await?, (Some(ExitCode::Unavailable), vec![]), "exit status and overwritten apps without Docker");
-        write(host, "shop", &[("queries/search.sql", "SELECT title FROM record WHERE label = )")])?;
-        assert_eq!(generate(docker_host()?).await?, (Some(ExitCode::DataErr), vec![]), "exit status and overwritten apps while shop's SQL is refused");
-        write(host, "shop", &[SEARCH])?;
-        assert_eq!(generate(docker_host()?).await?, (Some(ExitCode::Ok), vec!["catalog"]), "exit status and overwritten apps once shop is repaired");
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-async fn a_domain_accepts_and_returns_the_typescript_values_of_its_base_type() -> Result<(), Box<dyn Error>> {
-    const SCHEMA: &str = "CREATE DOMAIN amount AS integer CHECK (VALUE > 0);
-        CREATE DOMAIN cents AS amount;
-        CREATE DOMAIN price AS numeric(8, 2);
-        CREATE TABLE record (title text NOT NULL, cents cents NOT NULL, price price NOT NULL);";
-    const STOCK: &str = "import type { Sql } from 'postgres';
-import { queries } from './zirbana/resources.ts';
-
-declare const sql: Sql;
-const receipts = await queries.db.stock(sql, 'Kind of Blue', 1200, '12.50');
-export const cents: (number | null)[] = receipts.map(receipt => receipt.cents);
-export const price: (string | null)[] = receipts.map(receipt => receipt.price);
-// @ts-expect-error
-export const centsAsText: (string | null)[] = receipts.map(receipt => receipt.cents);
-// @ts-expect-error
-export const priceAsNumber: (number | null)[] = receipts.map(receipt => receipt.price);
-// @ts-expect-error
-await queries.db.stock(sql, 'Blue Train', '1200', '12.50');
-// @ts-expect-error
-await queries.db.stock(sql, 'Blue Train', 1200, true);
-";
-    hosted(async |host, backend| {
-        let config = json!({
-            "extends": concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/tsconfig.json"),
-            "compilerOptions": {"types": ["node"], "skipLibCheck": true}
+    const EXACT: &str = "SELECT name FROM title WHERE name = $1";
+    const SIMILAR: &str = "SELECT name\nFROM title\nWHERE name % $1";
+    let (services, short) = (LocalServices::new("generation").await?, home()?);
+    let host = &Host { home: short.path().to_owned(), ..services.host.clone() };
+    own_home(&services.docker, &host.home)?;
+    let mut leases = session(&host.home).await?;
+    let holder = Box::pin(held(&host.home, &host.engine, &LeaseKey::of_this_process()?)).await?;
+    fs_err::create_dir(host.root.join("node_modules"))?;
+    fs_err::os::unix::fs::symlink(SDK, host.root.join("node_modules/zirbana"))?;
+    fs_err::copy(format!("{ROOT}/tests/host/fixtures/generation.ts"), host.root.join("backend.ts"))?;
+    for folder in APPS.map(|app| host.root.join(app)) {
+        ["sql", "queries"].into_iter().try_for_each(|name| fs_err::create_dir_all(folder.join(name)))?;
+        fs_err::write(folder.join("package.json"), json!({"type": "module"}).to_string())?;
+        fs_err::write(folder.join("sql/title.sql"), "CREATE TABLE title (name text NOT NULL);")?;
+    }
+    let search = |app: &str, sql: &str| fs_err::write(host.root.join(app).join("queries/search.sql"), sql);
+    let files = || APPS.map(|app| fs_err::read_to_string(host.root.join(app).join("zirbana/resources.ts")).ok());
+    let generated = async || {
+        let run = Run::new("generate", Timestamp::now());
+        let writing = defined(&run, host, async |_, definition| {
+            let document = definition.document();
+            Box::pin(configuration::write(&document.backend, &document.apps, host, processors())).await
         });
-        fs_err::os::unix::fs::symlink(Path::new(SDK).join("node_modules"), host.root.join("node_modules"))?;
-        let query = "INSERT INTO record (title, cents, price) VALUES ($1, $2, $3) RETURNING cents, price";
-        write(host, "shop", &[TYPESCRIPT.manifest, ("tsconfig.json", &config.to_string()), ("sql/records.sql", SCHEMA), ("queries/stock.sql", query), ("stock.ts", STOCK)])?;
-        generated(host, backend, &[]).await??;
-        completed(Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../node_modules/.bin/tsc")).arg("-p").arg(host.root.join("shop")).kill_on_drop(true)).await?;
-        Ok(())
-    })
-    .await
+        Box::pin(writing).await
+    };
+
+    search("catalog", EXACT)?;
+    search("shop", EXACT)?;
+    generated().await?;
+    let before = files();
+    assert!(before.iter().all(Option::is_some), "{before:?} after the first generation");
+
+    search("catalog", SIMILAR)?;
+    search("shop", SIMILAR)?;
+    assert_matches!(
+        generated().await,
+        Err(DeploymentError::QueryFiles { app, source: deref!(DeploymentError::Postgres(PostgresError::Statement(DescribeError::Rejected { name, position, error }))), .. })
+            if (app.as_ref(), name.as_str(), position, error.code()) == ("shop", "search", Some(Position { line: 3, column: 12 }), "42883"),
+        "an operator of pg_trgm, which catalog declares and shop does not"
+    );
+    let mut engine = Command::new(&host.engine.path);
+    let offline = engine.arg("generate").current_dir(&host.root).env("HOME", &host.home).env("DOCKER_HOST", "unix:///absent.sock").kill_on_drop(true).output().await?;
+    assert_eq!(ExitCode::try_from(offline.status).ok(), Some(ExitCode::Unavailable), "without Docker: {}", String::from_utf8_lossy(&offline.stderr));
+    assert_eq!(files(), before, "files after a refused statement and without Docker");
+
+    search("shop", EXACT)?;
+    generated().await?;
+    let after = files();
+    assert_eq!(after.iter().zip(&before).map(|(now, former)| now != former).collect::<Vec<_>>(), [true, false], "apps whose file changed once shop is repaired");
+    drop(holder);
+    Ok(timeout(Duration::from_secs(90), leases.wait()).await??.exit_ok()?)
 }

@@ -1,4 +1,3 @@
-use core::cmp::Ordering;
 use core::future::ready;
 use std::collections::BTreeSet;
 
@@ -7,23 +6,24 @@ use futures::{StreamExt, TryStreamExt, stream};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use itertools::{EitherOrBoth, Itertools};
 use reqwest::Method;
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team};
-use zirbana_accounts::rest::{Kind, Rest};
-use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Provider, ProviderError, Replay, Submission, Supplier};
+use zirbana_accounts::{Discovery, Kind, Lookup, Observation, Operation, Provider, ProviderError, Replay, Submission, Supplier};
 
-use super::{Zone, ZoneProvider, unused};
-use crate::changes::{Capabilities, Record, RecordChange, at_names, row_changes, sequence};
+use super::{Zone, ZoneProvider, bare_name, unused};
+use crate::changes::{Capabilities, Record, RecordChange, concluded, row_changes};
 use crate::errors::DnsError;
-use crate::records::fields::Fields;
-use crate::records::presentation::{TextForm, presentation};
-use crate::records::{RecordKey, RecordSet, Ttl, absolute, relative};
+use crate::records::fields::{decode, encode};
+use crate::records::presentation::TextForm;
+use crate::records::{RecordKey, RecordSet, Ttl, relative};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Digitalocean;
+
+const CONCURRENT_NAMES: usize = 8;
 
 const UNSUPPORTED: [RecordType; 3] = [RecordType::HTTPS, RecordType::PTR, RecordType::SVCB];
 
@@ -40,47 +40,18 @@ struct NativeRecord {
     name: String,
     #[serde(rename = "type")]
     kind: String,
-    #[serde(flatten)]
-    fields: Fields,
     ttl: Option<u32>,
+    #[serde(flatten)]
+    fields: Map<String, Value>,
 }
 
 impl NativeRecord {
-    fn decode(self, domain: &str, key: &RecordKey) -> Result<RecordSet, DnsError> {
+    fn decode(mut self, domain: &str, key: &RecordKey) -> Result<RecordSet, DnsError> {
         let ttl = self.ttl.ok_or_else(|| ProviderError::incomplete(PROVIDER, key))?;
-        let data = self.fields.data.map(|data| match data.as_str() {
-            "@" if key.kind != RecordType::TXT => domain.to_owned(),
-            _ => data,
-        });
-        RecordSet::new(key.name.clone(), Ttl::Seconds(ttl), [Fields { data, ..self.fields }.decode(PROVIDER, key)?])
-    }
-}
-
-#[derive(Serialize)]
-struct Post {
-    name: String,
-    #[serde(rename = "type")]
-    kind: &'static str,
-    #[serde(flatten)]
-    fields: Fields,
-    ttl: u32,
-}
-
-impl Post {
-    fn new(apex: &Name, set: &RecordSet, value: &RData) -> Result<Self, DnsError> {
-        let key = set.key();
-        let ttl = set.ttl().seconds(key)?;
-        let fields = Fields::encode(value)?;
-        let data = match value {
-            RData::CAA(record) if record.tag != "iodef" => fields.data.map(|issuer| format!("{issuer}.")),
-            RData::TXT(_) => {
-                let text = presentation(value, TextForm::Bare);
-                (!text.contains('\\')).ok_or_else(|| DnsError::refused(key, "the provider holds no TXT value that needs a backslash"))?;
-                Some(text)
-            }
-            _ => fields.data,
-        };
-        Ok(Self { name: relative(&key.name, apex)?, kind: key.kind.into(), fields: Fields { data, ..fields }, ttl })
+        if key.kind != RecordType::TXT && self.fields.get("data").is_some_and(|data| data == "@") {
+            self.fields.insert("data".to_owned(), format!("{domain}.").into());
+        }
+        RecordSet::new(key.name.clone(), Ttl::Seconds(ttl), [decode(PROVIDER, key, names(key.kind), &self.fields)?])
     }
 }
 
@@ -88,6 +59,8 @@ impl Post {
 
 #[async_trait]
 impl Kind<Team> for Zone {
+    type Native = Value;
+
     const ENDPOINT: Endpoint = Endpoint { collection: |_| "domains", listings: &[("domains", &[])], tagged_as: None };
     const REPLAY: Replay = Replay::Never;
     const MARKS: bool = false;
@@ -100,15 +73,9 @@ impl Kind<Team> for Zone {
 
     async fn recover(_: &Team, _: &&str, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { Ok(None) }
 
-    async fn create(team: &Team, domain: &str, _: Uuid) -> Result<Submission, ProviderError> {
-        let name = TextForm::Bare.name(&absolute(domain).map_err(|error| error.at(PROVIDER))?);
-        team.post::<Self>(&["domains"], json!({ "name": name.trim_end_matches('.') })).await
-    }
+    async fn create(team: &Team, domain: &str, _: Uuid) -> Result<Submission, ProviderError> { team.post(&["domains"], json!({ "name": bare_name(PROVIDER, domain)? })).await }
 
-    async fn delete(team: &Team, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        unused(team, found).await?;
-        team.erase(<Self as Kind<Team>>::ENDPOINT, &found.identity.id, None, request).await
-    }
+    async fn check_removal(team: &Team, found: &Observation<Self>) -> Result<(), ProviderError> { unused(team, found).await }
 }
 
 #[async_trait]
@@ -118,43 +85,58 @@ impl ZoneProvider for Team {
     fn serving<'zones>(&'zones self, domain: &'zones str) -> Discovery<'zones, Zone> { stream::once(self.find(Lookup::Id(domain))).try_filter_map(|found| ready(Ok(found))).boxed() }
 
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
-        let (id, domain, apex) = (&zone.identity.id, &zone.observed.domain, zone.observed.apex()?);
-        let rows = at_names(keys, async |name| {
-            let name = name.map(|name| TextForm::Bare.name(name));
-            let filter = name.as_deref().map(|name| ("name", name.trim_end_matches('.')));
-            self.client.list::<NativeRecord>(["domains", id, "records"], filter).await
-        });
+        let (domain, apex) = (&zone.observed.domain, zone.observed.apex()?);
+        let name = keys.filter(|keys| keys.iter().map(|key| &key.name).all_equal()).and_then(BTreeSet::first).map(|key| TextForm::ZONE.name(&key.name));
+        let filter = name.as_deref().map(|name| ("name", name.trim_end_matches('.')));
         let observe = |row: NativeRecord| {
-            let (row_id, key) = (row.id.to_string(), RecordKey::within(&apex, &row.name, &row.kind, TextForm::Bare)?);
+            let (id, key) = (row.id.to_string(), RecordKey::within(&apex, &row.name, &row.kind, TextForm::ZONE)?);
             let value = row.decode(domain, &key);
-            Ok(Record::observe(key, Some(row_id), Some(value), Value::Null))
+            Ok(Record::observe(key, Some(id), Some(value), Value::Null))
         };
-        rows.await?.into_iter().map(observe).collect()
+        self.client.list(["domains", &zone.identity.id, "records"], filter).await?.into_iter().map(observe).collect()
     }
 
     async fn change(&self, zone: &Observation<Zone>, changes: &[RecordChange], held: &[Observation<Record>], _: Uuid) -> Result<Vec<Operation>, DnsError> {
-        let (client, id, apex) = (&self.client, &zone.identity.id, zone.observed.apex()?);
-        let desired = changes.iter().filter_map(RecordChange::desired).map(RecordSet::key).collect::<Vec<_>>();
-        let gives_way = |key: &RecordKey| desired.iter().any(|new| new.name == key.name && new.kind != key.kind && [new.kind, key.kind].contains(&RecordType::CNAME));
-        let turn = |(key, row): &(&RecordKey, EitherOrBoth<_, _>)| match row {
-            EitherOrBoth::Left(_) if gives_way(key) => Ordering::Less,
-            EitherOrBoth::Left(_) => Ordering::Greater,
-            EitherOrBoth::Right(_) | EitherOrBoth::Both(..) => Ordering::Equal,
+        let (records, apex) = (["domains", &zone.identity.id, "records"], zone.observed.apex()?);
+        let rows = row_changes(changes, held).into_iter().map(|change| match change {
+            EitherOrBoth::Left(row) => Ok((&row.observed.key.name, (Some(&row.identity.id), None))),
+            EitherOrBoth::Right((set, value)) => Ok((&set.key().name, (None, Some(body(&apex, set, value)?)))),
+            EitherOrBoth::Both(row, (set, value)) => Ok((&set.key().name, (Some(&row.identity.id), Some(body(&apex, set, value)?)))),
+        });
+        let send = async |(row, body): (Option<&String>, Option<Value>)| {
+            let path = records.into_iter().chain(row.map(String::as_str));
+            let method = row.map_or(Method::POST, |_| Method::PUT);
+            if body.is_some() { self.client.submit(method, path, body.as_ref()).await } else { self.client.delete(path).await }.map(|()| None).map_err(DnsError::from)
         };
-        let requests = row_changes(changes, held).into_iter().sorted_by_key(turn).map(|(_, row)| match row {
-            EitherOrBoth::Left(old) => Ok(EitherOrBoth::Left(&old.identity.id)),
-            EitherOrBoth::Right((set, value)) => Post::new(&apex, set, value).map(EitherOrBoth::Right),
-            EitherOrBoth::Both(old, (set, value)) => Post::new(&apex, set, value).map(|record| EitherOrBoth::Both(&old.identity.id, record)),
-        });
-        let sent = requests.collect::<Result<Vec<_>, DnsError>>()?.into_iter().map(async |request| {
-            let records = ["domains", id.as_str(), "records"];
-            match request {
-                EitherOrBoth::Left(row) => client.delete(records.into_iter().chain([row.as_str()])).await,
-                EitherOrBoth::Right(record) => client.submit(Method::POST, records, Some(&record)).await,
-                EitherOrBoth::Both(row, record) => client.submit(Method::PUT, records.into_iter().chain([row.as_str()]), Some(&record)).await,
-            }?;
-            Ok(None)
-        });
-        sequence(sent.collect()).await
+        let names = rows.collect::<Result<Vec<_>, DnsError>>()?.into_iter().into_group_map().into_iter().sorted_unstable_by_key(|(name, _)| *name);
+        let requests = names.map(async |(_, requests)| stream::iter(requests).then(send).collect::<Vec<_>>().await).collect_vec();
+        concluded(stream::iter(requests).buffered(CONCURRENT_NAMES).concat().await)
     }
+}
+
+const fn names(kind: RecordType) -> &'static [&'static str] {
+    match kind {
+        RecordType::CAA => &["flags", "tag", "data"],
+        RecordType::MX => &["priority", "data"],
+        RecordType::SRV => &["priority", "weight", "port", "data"],
+        _ => &["data"],
+    }
+}
+
+fn body(apex: &Name, set: &RecordSet, value: &RData) -> Result<Value, DnsError> {
+    let (key, names) = (set.key(), names(set.key().kind));
+    let mut fields = encode(value, names)?;
+    let data = match value {
+        RData::CAA(issuer) if issuer.tag != "iodef" => fields.get("data").and_then(Value::as_str).map(|domain| format!("{domain}.").into()),
+        RData::TXT(text) => {
+            let is_plain = |joined: &String| !joined.starts_with('"') && text.txt_data.iter().map(AsRef::as_ref).eq(joined.as_bytes().chunks(u8::MAX.into()));
+            String::from_utf8(text.txt_data.concat()).ok().filter(is_plain).map(Value::from)
+        }
+        _ => None,
+    };
+    fields.extend(data.map(|data| ("data".to_owned(), data)));
+    let has_escape = matches!(value, RData::TXT(_)) && fields.get("data").and_then(Value::as_str).is_some_and(|text| text.contains('\\'));
+    (!has_escape).ok_or_else(|| DnsError::refused(key, "the provider holds no TXT value that needs a backslash"))?;
+    fields.extend([("name", relative(&key.name, apex).into()), ("type", json!(key.kind)), ("ttl", set.ttl().seconds(key)?.into())].map(|(field, stated)| (field.to_owned(), stated)));
+    Ok(fields.into())
 }

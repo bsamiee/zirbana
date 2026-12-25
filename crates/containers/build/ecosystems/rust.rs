@@ -1,13 +1,13 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use cargo_util_schemas::core::PackageIdSpec;
-use cargo_util_schemas::lockfile::TomlLockfile;
+use cargo_lock::Lockfile;
+use url::Url;
 
 use crate::definition::{Steps, copy, exec_form, packaged};
 use crate::ecosystems::evaluation::Evaluation;
-use crate::ecosystems::{Application, BuildInputs, EcosystemError, Workspace, from_repository, in_repository, join, pinned, reachable_from};
+use crate::ecosystems::{Application, BuildInputs, EcosystemError, IMAGES, Workspace, from_repository, in_repository, join, reachable_from};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -29,61 +29,61 @@ pub(super) async fn read<E: From<EcosystemError>>(
     run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>,
 ) -> Result<BuildInputs, E> {
     const SCRIPT: &str = r#"export RUSTC_BOOTSTRAP=1
-for package in "$@"; do cargo pkgid --offline "$package"; done"#;
-    let images = application.images(|| Ok([pinned("rust"), pinned("debian")]))?;
+printf '%s\n' "$@" | xargs -n 1 -P "$(nproc)" sh -ec 'id=$(cargo pkgid --offline "$1"); echo "$1 $id"' sh"#;
+    let images = application.images(|| Ok([&IMAGES.rust, &IMAGES.debian]))?;
     let Workspace { root, folder, held, .. } = workspace;
-    let packages = toml::from_slice::<TomlLockfile>(workspace.lock(LOCK)?).map_err(EcosystemError::malformed(join(root, LOCK)))?.package.unwrap_or_default();
-    let local = packages.iter().enumerate().filter(|(_, package)| package.source.is_none()).collect::<Vec<_>>();
-    let toolchain = workspace.above(root, &TOOLCHAIN);
-    let files = workspace.present(&[MANIFEST, LOCK]).into_iter().chain(workspace.above(root, &CONFIGURATION)).collect::<BTreeSet<_>>();
-    let reads = |path: &Path| is_source(path) || path.ends_with(MANIFEST) || files.iter().any(|file| path == Path::new(file));
-    let printed = workspace.ask(run, &images.builder.reference, reads, SCRIPT, local.iter().map(|(_, package)| format!("{}@{}", package.name, package.version))).await?;
+    let stated = str::from_utf8(workspace.lock(&[LOCK])?.1).map_err(EcosystemError::malformed(join(root, LOCK)))?;
+    let tree = stated.parse::<Lockfile>().and_then(|lockfile| lockfile.dependency_tree()).map_err(EcosystemError::malformed(join(root, LOCK)))?;
+    let local = tree.nodes().iter().filter(|(package, _)| package.source.is_none()).map(|(package, &index)| (format!("{}@{}", package.name, package.version), index)).collect::<BTreeMap<_, _>>();
+    let files = workspace.above(root, &TOOLCHAIN).into_iter().collect::<BTreeSet<_>>();
+    let settings = workspace.present(&[MANIFEST, LOCK]).into_iter().chain(workspace.above(root, &CONFIGURATION)).collect::<BTreeSet<_>>();
+    let reads = |path: &Path| is_source(path) || path.ends_with(MANIFEST) || settings.iter().any(|file| path == Path::new(file));
+    let printed = run(workspace.evaluation(&images.builder, reads, SCRIPT, local.keys().cloned())).await?;
     let located = |line: &str| {
-        let id = PackageIdSpec::parse(line).map_err(EcosystemError::malformed("`cargo pkgid`"))?;
-        from_repository(&id.url().and_then(|url| url.to_file_path().ok()).unwrap_or_else(|| PathBuf::from(line)))
+        let read = line.split_once(" path+").and_then(|(package, id)| Some((Url::parse(id).ok()?.to_file_path().ok()?, *local.get(package)?)));
+        let (path, index) = read.ok_or_else(|| EcosystemError::malformed("`cargo pkgid`")(line.to_owned()))?;
+        Ok::<_, EcosystemError>((from_repository(&path)?, index))
     };
-    let printed = str::from_utf8(&printed).map_err(EcosystemError::malformed("`cargo pkgid`"))?;
-    let folders = iter::zip(printed.lines(), &local).map(|(line, (index, _))| Ok((located(line)?, *index))).collect::<Result<BTreeMap<_, _>, EcosystemError>>()?;
+    let folders = str::from_utf8(&printed).map_err(EcosystemError::malformed("`cargo pkgid`"))?.lines().map(located).collect::<Result<BTreeMap<_, _>, _>>()?;
     let app = *folders.get(folder).ok_or_else(|| workspace.unlisted())?;
-    let linked = reachable_from([app], |&index| {
-        let stated = packages.get(index).and_then(|package| package.dependencies.as_deref()).unwrap_or_default();
-        let found = stated.iter().filter_map(|id| {
-            packages.iter().position(|package| package.name == id.name && id.version.as_ref().is_none_or(|version| *version == package.version) && (id.source.is_none() || id.source == package.source))
-        });
-        Ok::<_, EcosystemError>(found.collect())
-    })?;
+    let linked = reachable_from([app], |&index| Ok::<_, EcosystemError>(tree.graph().neighbors(index).collect()))?;
     let owner = |path: &str| Path::new(path).ancestors().skip(1).find_map(|at| folders.get(at.to_str()?));
     let placeholders = held.keys().filter(|path| is_source(Path::new(path)) && owner(path).is_some_and(|index| !linked.contains(index))).cloned().collect();
     let sources = folders.iter().filter(|(_, index)| linked.contains(index)).map(|(at, _)| at.clone()).collect();
-    let steps = steps(application, workspace, binary, !toolchain.is_empty())?;
-    let manifests = folders.into_keys().filter(|at| at != root).map(|at| join(&at, MANIFEST)).collect();
-    Ok(BuildInputs { root: root.clone(), files: iter::chain(files, toolchain).collect(), manifests, sources, placeholders, images, steps, .. })
+    let manifests = folders.into_keys().map(|at| join(&at, MANIFEST)).chain(settings).collect();
+    let steps = steps(application, &in_repository(folder), binary, !files.is_empty());
+    Ok(BuildInputs { root: root.clone(), files, manifests, sources, placeholders, images, steps, .. })
 }
 
-fn steps(application: &Application, workspace: &Workspace<'_>, binary: Option<&str>, pinned: bool) -> Result<Steps, EcosystemError> {
+fn steps(application: &Application, folder: &str, binary: Option<&str>, pinned: bool) -> Steps {
     const OUT: &str = "/out";
     const TARGET: &str = "/target";
     const HOME: &str = "/cargo";
-    let selected = binary.map(shlex::try_quote).transpose().map_err(EcosystemError::from)?.map_or_default(|named| format!(" --bin {named}"));
-    let (package, output) = (workspace.quoted()?, in_repository(&workspace.folder));
-    let refreshed = format!("find {} -type f -exec touch -- {{}} +", in_repository(""));
-    let (build, runtime) = match &application.command {
-        Some(words) => {
-            let wrapped = format!(r#"{refreshed} && exec "$@""#);
-            (exec_form(["sh", "-c", &wrapped, "sh"].into_iter().chain(words.iter().map(String::as_str))), packaged(&output))
-        }
-        None =>
-            (format!("{refreshed} && cargo install --locked --no-track --path {package} --root {OUT} --target-dir {OUT}/target{selected}"), copy("build", &format!("{OUT}/bin/"), "/usr/local/bin/")),
+    const INCREMENTAL: &str = r#"built=$CARGO_BUILD_BUILD_DIR/sources
+touch "$built"
+find /repo -xdev -type f -exec sha256sum {} + > /tmp/files
+state=$({ find /repo -xdev ! -type d -exec stat -c '%a %N' {} +; grep -v '^[^\\].*\.rs$' /tmp/files; } | sort | sha256sum)
+sed "s/^/$state/" /tmp/files | sort > /tmp/sources
+comm -12 "$built" /tmp/sources > /tmp/unchanged
+cp /tmp/unchanged "$built"
+comm -13 /tmp/unchanged /tmp/sources | sed 's|^[^/]*||' | tr '\n' '\0' | xargs -0r touch -c
+find /repo -xdev -name '*.rs' -exec grep -l '^ *\(async \)*fn main' {} + | tr '\n' '\0' | xargs -0r touch -c
+"$@"
+cp /tmp/sources "$built""#;
+    let install = ["cargo", "install", "--locked", "--no-track", "--path", folder, "--root", OUT, "--target-dir", TARGET];
+    let (words, runtime) = match &application.command {
+        Some(words) => (words.iter().map(String::as_str).collect::<Vec<_>>(), packaged(folder)),
+        None => (install.into_iter().chain(binary.into_iter().flat_map(|named| ["--bin", named])).collect(), copy("build", &format!("{OUT}/bin/"), "/usr/local/bin/")),
     };
-    Ok(Steps {
+    Steps {
         lockfile_only: true,
         prelude: Some(format!("ENV CARGO_BUILD_BUILD_DIR={TARGET} CARGO_HOME={HOME} CARGO_INSTALL_ROOT=/usr/local/cargo")),
         install: pinned.then(|| "rustup toolchain install".to_owned()),
         stores: &[HOME],
         outputs: &[TARGET],
-        build: Some(build),
-        output,
-        runtime,
+        build: Some(exec_form(["sh", "-ec", INCREMENTAL, "sh"].into_iter().chain(words))),
+        output: folder.to_owned(),
+        runtime: format!("COPY --from=build [\"/etc/ss[l]/certs/ca-certificates.crt\",\"/etc/ssl/certs/\"]\n{runtime}"),
         ..
-    })
+    }
 }

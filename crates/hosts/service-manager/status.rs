@@ -3,7 +3,8 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use futures::future::OptionFuture;
+use futures::future::{OptionFuture, join_all};
+use itertools::Itertools;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use serde::Serialize;
@@ -87,21 +88,25 @@ impl ServiceManager {
 
     pub async fn observe(&self, prefix: &str, services: &[Service]) -> Result<Observation, NEVec<ServiceError>> {
         let observing = async |scope: Scope| {
-            let uploads = services.iter().filter(|service| service.id.scope == scope).filter_map(|service| self.upload(service));
-            let (copies, sources) = uploads.unzip::<_, _, Vec<_>, Vec<_>>();
+            let wanted = || services.iter().filter(|service| service.id.scope == scope);
+            let programs = wanted().filter_map(|service| Some(PathBuf::from(self.execution(service).ok()?.0))).filter(|program| program.is_absolute()).collect();
+            let sources = wanted().filter_map(|service| service.upload.clone()).collect();
+            let digested = async |machine: &Machine, privilege: Privilege, files: BTreeSet<PathBuf>| {
+                let digesting = files.iter().map(|file| machine.digests([file.as_path()], false, privilege));
+                join_all(digesting).await.into_iter().flatten_ok().collect::<Result<Vec<_>, _>>()
+            };
             let (files, supervisor, held, stated) = tokio::join!(
                 self.read_units(scope, prefix),
                 self.connect(scope, Privilege::User),
-                self.machine.digests(copies.iter().map(PathBuf::as_path), false, scope.into()),
-                Machine::Local.digests(sources.iter().map(PathBuf::as_path), false, Privilege::User),
+                digested(&self.machine, scope.into(), programs),
+                digested(&Machine::Local, Privilege::User, sources),
             );
             let (files, supervisor, digests) = (files?, supervisor?, iter::chain(held?, stated?).collect());
-            let units = files.keys().filter(|path| matches!(FileKind::of(path), Some(FileKind::Service | FileKind::Plist)));
-            let installed = units.filter_map(|path| path.file_stem()?.to_str().map(str::to_owned)).collect();
+            let installed = files.keys().filter_map(|path| self.identify(scope, path)).filter(|(_, kind)| matches!(kind, FileKind::Service | FileKind::Plist)).map(|(id, _)| id.name).collect();
             let (offline, loaded, open_file_limit) = match &supervisor {
                 None => (BTreeSet::from([scope]), BTreeMap::new(), None),
                 Some(supervisor) => {
-                    let limit = OptionFuture::from((scope == Scope::User).then(|| supervisor.open_file_limit()));
+                    let limit = OptionFuture::from((scope == Scope::User && wanted().any(|service| service.limits.files.is_some())).then(|| supervisor.open_file_limit()));
                     let (loaded, limit) = tokio::join!(supervisor.services(prefix, installed), limit);
                     (BTreeSet::new(), loaded?, limit.transpose()?.flatten())
                 }

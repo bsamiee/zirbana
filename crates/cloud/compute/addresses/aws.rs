@@ -1,52 +1,55 @@
 use async_trait::async_trait;
 use aws_sdk_ec2::Client;
-use aws_sdk_ec2::types::{self, DomainType, Filter, ResourceType};
-use futures::{StreamExt, TryFutureExt, stream};
+use aws_sdk_ec2::types::{self, AvailabilityZone, DomainType, ResourceType};
+use futures::future::OptionFuture;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, read_error, write_error};
-use zirbana_accounts::ec2::{Kind, observation, owner_tags};
-use zirbana_accounts::{Discovery, Observation, ProviderError, Refusal};
+use zirbana_accounts::ec2::{Regional, made, owner_tags};
+use zirbana_accounts::{Kind, Observation, Operation, ProviderError, Refusal, Replay, Scope, Submission};
 
 use super::{Address, AddressFamily, Change, Request, selected};
 use crate::disks::Attachment;
-use crate::machines::aws::PROVIDER;
+use crate::machines::aws::{PROVIDER, zone};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Kind for Address {
-    const FILTER: &'static str = "allocation-id";
+impl Kind<Account> for Address {
+    type Native = Regional<types::Address>;
 
-    fn list(_: &Account, client: Client, filters: Option<Vec<Filter>>) -> Discovery<'_, Self> {
-        let answer = client.describe_addresses().set_filters(filters).send().map_err(read_error("list the Elastic IPs"));
-        answer.map_ok(|answer| stream::iter(answer.addresses.into_iter().flatten().map(|address| describe(&address)))).try_flatten_stream().boxed()
+    const ENDPOINT: &'static str = "allocation-id";
+    const REPLAY: Replay = Replay::Mark;
+
+    async fn observe(_: &Account, native: Regional<types::Address>) -> Result<Observation<Self>, ProviderError> {
+        let ip = native.public_ip().or_else(|| native.carrier_ip()).map(str::parse).transpose().map_err(ProviderError::sdk(PROVIDER, "decode the Elastic IP"))?;
+        let interface = native.network_interface_id().filter(|interface| !interface.is_empty());
+        let assigned =
+            interface.map(|interface| Attachment { machine: native.instance_id().filter(|machine| !machine.is_empty()).unwrap_or(interface).to_owned(), interface: Some(interface.to_owned()) });
+        Ok(Observation { revision: native.association_id.clone(), ..native.observation(ip.is_some(), Self { ip, assigned: assigned.into_iter().collect() })? })
     }
 
-    async fn create(_: &Account, client: &Client, request: Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
+    async fn create(account: &Account, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         (request.family == AddressFamily::Ipv4).ok_or_else(|| PROVIDER.refuse("an Elastic IP", Refusal::Unsupported("it is an IPv4 address")))?;
-        let call = client.allocate_address().domain(DomainType::Vpc).tag_specifications(owner_tags(ResourceType::ElasticIp, owner));
-        call.send().await.map(|created| created.allocation_id).map_err(write_error("reserve the Elastic IP"))
+        let (name, id) = zone(account);
+        let placed = account.location().zone.is_some().then(|| {
+            let zones = Client::new(account.config()).describe_availability_zones();
+            zones.set_zone_names(name.map(|name| vec![name])).set_zone_ids(id.map(|id| vec![id])).send()
+        });
+        let zones = OptionFuture::from(placed).await.transpose().map_err(read_error("read the zone of the Elastic IP"))?;
+        let border = zones.as_ref().and_then(|zones| zones.availability_zones().first()).and_then(AvailabilityZone::network_border_group);
+        let call = account.writer(account.location()).allocate_address().domain(DomainType::Vpc).set_network_border_group(border.map(str::to_owned));
+        let call = call.tag_specifications(owner_tags(ResourceType::ElasticIp, owner));
+        made(call.send().await.map_err(write_error("reserve the Elastic IP"))?.allocation_id, owner)
     }
 
-    async fn apply(_: &Account, client: &Client, found: &Observation<Self>, change: &Change<'_>) -> Result<(), ProviderError> {
+    async fn apply(account: &Account, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let client = account.writer(&found.location);
         match change {
             Change::Assign(place) | Change::Move { to: place, .. } => {
                 let call = client.associate_address().allocation_id(&found.identity.id).network_interface_id(selected(place, PROVIDER)?);
-                call.allow_reassociation(matches!(change, Change::Move { .. })).send().await.map(drop).map_err(write_error("associate the Elastic IP"))
+                call.allow_reassociation(matches!(change, Change::Move { .. })).send().await.map(|_| None).map_err(write_error("associate the Elastic IP"))
             }
-            Change::Unassign(_) => client.disassociate_address().set_association_id(found.revision.clone()).send().await.map(drop).map_err(write_error("disassociate the Elastic IP")),
+            Change::Unassign(_) => client.disassociate_address().set_association_id(found.revision.clone()).send().await.map(|_| None).map_err(write_error("disassociate the Elastic IP")),
         }
     }
-
-    async fn delete(_: &Account, client: &Client, found: &Observation<Self>) -> Result<(), ProviderError> {
-        client.release_address().allocation_id(&found.identity.id).send().await.map(drop).map_err(write_error("release the Elastic IP"))
-    }
-}
-
-fn describe(native: &types::Address) -> Result<Observation<Address>, ProviderError> {
-    let ip = native.public_ip().map(str::parse).transpose().map_err(ProviderError::sdk(PROVIDER, "decode the Elastic IP"))?;
-    let interface = native.network_interface_id().filter(|interface| !interface.is_empty());
-    let assigned = interface.map(|interface| Attachment { machine: native.instance_id().filter(|machine| !machine.is_empty()).unwrap_or(interface).to_owned(), interface: Some(interface.to_owned()) });
-    let address = Address { ip, assigned: assigned.into_iter().collect() };
-    Ok(Observation { revision: native.association_id.clone(), ..observation(native.allocation_id(), native.tags(), ip.is_some(), address)? })
 }

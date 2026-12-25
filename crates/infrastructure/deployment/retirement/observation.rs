@@ -1,18 +1,20 @@
 use core::net::{IpAddr, SocketAddr};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
-use bollard::models::{ContainerInspectResponse, MountType, Network};
-use itertools::Itertools;
+use bollard::models::{ContainerInspectResponse, MountType, Network, NetworkSettings, PortSummaryTypeEnum};
+use itertools::{Either, Itertools};
+use zirbana::errors::grouped;
 use zirbana::names::Name;
-use zirbana::reference::{Address, Id, Kind, ProcessReference};
-use zirbana_docker::containers::{labels, ports};
+use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
+use zirbana_docker::containers::{labels, name_of, ports};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Label, Project};
-use zirbana_placement::postgres::POOLER;
+use zirbana_postgres::pgbouncer;
 
 use super::discovery::Inputs;
 use super::report::{Effect, Outcome, Reason, Settlement, Stage, Target};
-use crate::ownership::{WorkloadLabel, labelled, unit};
+use crate::ownership::{WorkloadLabel, labelled, unit_name};
 use crate::state::Snapshot;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -32,23 +34,38 @@ impl Runtime {
     }
 }
 
+pub(super) struct InUse<'run> {
+    pub(super) recovery: BTreeSet<&'run str>,
+    pub(super) upstreams: &'run BTreeSet<SocketAddr>,
+}
+
 pub(super) struct Observing<'run> {
     pub(super) inputs: &'run Inputs<'run>,
+    pub(super) state: &'run Snapshot,
     pub(super) machine: &'run Id<{ Kind::Machine }>,
     pub(super) runtime: &'run Runtime,
     pub(super) instances: &'run BTreeSet<Name>,
-    pub(super) state: &'run Snapshot,
-    pub(super) upstreams: &'run BTreeSet<SocketAddr>,
-    pub(super) needed: BTreeSet<&'run str>,
-    pub(super) backends: BTreeSet<String>,
-    pub(super) is_whole: bool,
+    pub(super) backends: Option<&'run BTreeSet<String>>,
+    pub(super) in_use: Option<InUse<'run>>,
 }
 
-struct Identified<'run> {
+struct Identified<'held> {
     owner: Option<Address>,
     stage: Stage,
-    instance: Option<&'run Name>,
-    is_replacement: bool,
+    settled: Cow<'held, str>,
+    is_declared: bool,
+}
+
+struct Leaving {
+    owner: Option<Address>,
+    stage: Stage,
+}
+
+struct Judged<'held> {
+    id: &'held str,
+    name: &'held str,
+    container: &'held ContainerInspectResponse,
+    verdict: Result<Leaving, Reason>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -57,111 +74,147 @@ impl<'run> Observing<'run> {
     const fn project(&self) -> &'run Project { &self.inputs.operator.project }
 
     pub(super) fn read(&self) -> (Vec<(Target, Effect)>, Vec<Outcome>) {
-        let view = &self.runtime.view;
-        let replacing = view.replacing(self.project());
-        let ours = view.containers.iter().filter(|held| self.project().owns(labels(held))).filter_map(|held| Some((held, held.id.clone()?))).collect::<Vec<_>>();
-        let (removed, kept): (Vec<_>, Vec<_>) = ours
-            .iter()
-            .map(|(held, id)| {
-                let name = held.name.as_deref().unwrap_or(id).trim_start_matches('/').to_owned();
-                let judged = self.identified(held, &name).and_then(|identified| self.judged(held, id, replacing.contains(&name), identified));
-                judged.map(|identified| (name.clone(), id.clone(), held, identified)).map_err(|reason| (name, id.clone(), reason))
-            })
-            .partition_result();
-        let departing = removed.iter().map(|(_, id, ..)| id.clone()).collect::<BTreeSet<_>>();
-        let protected = kept.iter().filter(|(.., reason)| *reason == Reason::Protected).map(|(_, id, _)| id.clone()).collect::<BTreeSet<_>>();
-        let frontends = removed.iter().filter(|(.., held)| held.stage == Stage::ServiceFrontend).filter_map(|(_, id, _, held)| Some((held.instance?, id.clone()))).into_group_map();
-        let containers = removed.into_iter().map(|(name, id, held, Identified { owner, stage, instance, .. })| {
-            let before = instance.filter(|_| stage == Stage::Service).and_then(|instance| frontends.get(instance)).into_iter().flatten().cloned().collect();
-            let status = held.state.as_ref().and_then(|state| state.status);
-            (Target::Container { machine: self.machine.clone(), name, id }, Effect::Container { owner, stage, status, before })
+        let replacing = self.runtime.view.replacing(self.project());
+        let ours = self.runtime.view.containers.iter().filter(|held| self.project().owns(labels(held)));
+        let judged = ours.filter_map(|container| {
+            let id = container.id.as_deref()?;
+            let name = name_of(container).unwrap_or(id);
+            Some(Judged { id, name, container, verdict: self.judged(container, (id, name), replacing.contains(name)) })
         });
-        let networks = view.networks.iter().filter(|network| self.project().owns(network.labels.as_ref())).filter_map(|network| {
-            let target = Target::Network { machine: self.machine.clone(), name: network.name.clone().or_else(|| network.id.clone())?, id: network.id.clone()? };
-            Some(match self.attached(network, &departing, &protected) {
-                Ok(before) => Ok((target, Effect::Network { before })),
-                Err(reason) => Err(Outcome { target, settlement: Settlement::Kept(reason) }),
-            })
-        });
-        let (networks, attached): (Vec<_>, Vec<_>) = networks.partition_result();
-        let claimed = view.volumes.iter().filter(|volume| self.project().owns(Some(&volume.labels))).map(|volume| volume.name.clone());
-        let mounts = ours.iter().flat_map(|(held, _)| held.mounts.iter().flatten()).filter(|mount| mount.typ.as_deref().and_then(|kind| kind.parse::<MountType>().ok()) == Some(MountType::VOLUME));
-        let volumes = claimed.chain(mounts.filter_map(|mount| mount.name.clone())).collect::<BTreeSet<_>>();
-        let volumes = volumes.into_iter().map(|name| (Target::Volume { machine: self.machine.clone(), name }, Reason::Data));
-        let kept = kept.into_iter().map(|(name, id, reason)| (Target::Container { machine: self.machine.clone(), name, id }, reason));
-        let left = kept.chain(volumes).map(|(target, reason)| Outcome { target, settlement: Settlement::Kept(reason) });
-        (containers.sorted_by_key(|(_, effect)| if let Effect::Container { stage, .. } = effect { Some(*stage) } else { None }).chain(networks).collect(), left.chain(attached).collect())
+        let judged = judged.sorted_by_key(|held| held.verdict.as_ref().ok().map(|leaving| leaving.stage)).collect::<Vec<_>>();
+        let (containers, kept) = self.containers(&judged);
+        let (networks, attached) = self.networks(&judged);
+        (containers.into_iter().chain(networks).collect(), kept.into_iter().chain(self.volumes(&judged)).chain(attached).collect())
     }
 
-    fn identified(&self, held: &ContainerInspectResponse, name: &str) -> Result<Identified<'run>, Reason> {
-        let (labels, is_partial) = (labels(held), !self.is_whole);
-        let workload = Identified { owner: None, stage: Stage::Workload, instance: None, is_replacement: false };
-        match (labelled(labels, WorkloadLabel::Application), labelled(labels, Label::Name)) {
-            _ if labelled(labels, Label::Session).is_some() => Err(Reason::Session),
-            _ if labelled(labels, WorkloadLabel::Ingress).is_some() => self.is_whole.then_some(workload).ok_or(Reason::IngressOwner),
-            (Some(process), Some(original)) => {
-                let process = ProcessReference::from_hostname(process).map_err(|_| Reason::Transition)?;
-                let is_declared = is_partial && self.inputs.placed.iter().flat_map(|placed| &placed.processes).any(|run| run.process == process);
-                let is_replacement = is_partial && original != name;
-                (is_replacement || !is_declared).then_some(Identified { owner: Some((&process).into()), is_replacement, ..workload }).ok_or(Reason::Declared)
+    // --- [CONTAINERS]
+
+    fn containers(&self, judged: &[Judged<'_>]) -> (Vec<(Target, Effect)>, Vec<Outcome>) {
+        let frontends = judged.iter().filter_map(|held| match &held.verdict {
+            Ok(Leaving { owner: Some(owner), stage: Stage::ServiceFrontend }) => Some((owner, [held.id.to_owned()])),
+            _ => None,
+        });
+        let frontends = grouped::<_, _, BTreeSet<_>>(frontends);
+        judged.iter().partition_map(|Judged { id, name, container, verdict }| {
+            let target = Target::Container { machine: self.machine.clone(), name: (*name).to_owned(), id: (*id).to_owned() };
+            match verdict {
+                Ok(Leaving { owner, stage }) => {
+                    let before = owner.as_ref().filter(|_| *stage == Stage::Service).and_then(|owner| frontends.get(owner)).cloned().unwrap_or_default();
+                    let status = container.state.as_ref().and_then(|state| state.status);
+                    Either::Left((target, Effect::Container { owner: owner.clone(), stage: *stage, status, before }))
+                }
+                Err(reason) => Either::Right(Outcome { target, settlement: Settlement::Kept(reason.clone()) }),
             }
-            (None, Some(original)) => {
-                let slot = original.parse::<Id<{ Kind::Container }>>().map_err(|_| Reason::Transition)?;
-                let canonical = self.project().container_name(slot.name());
-                let instances = self.state.services.instances.keys().chain(self.instances);
-                let named =
-                    instances.flat_map(|instance| [None, Some(POOLER)].map(|part| (instance, part))).find(|(instance, part)| unit(self.project(), instance, *part).is_ok_and(|unit| unit == canonical));
-                let is_service = labelled(labels, WorkloadLabel::ServiceEngine).is_some();
-                let (stage, instance) = match named {
-                    Some((instance, None)) if is_service => (Stage::Service, Some(instance)),
-                    Some((instance, Some(_))) => (Stage::ServiceFrontend, Some(instance)),
-                    _ => (if is_service { Stage::Service } else { Stage::Workload }, None),
-                };
-                let is_desired = instance.map_or_else(
-                    || stage == Stage::Workload && self.inputs.placed.iter().flat_map(|placed| &placed.resources.containers).any(|container| container.id == slot),
-                    |instance| self.instances.contains(instance),
-                );
-                let owner = instance.map_or_else(|| Address::from(&slot), |instance| self.state.services.address(instance));
-                let is_replacement = is_partial && canonical != name;
-                (!is_partial || is_replacement || !is_desired).then_some(Identified { owner: Some(owner), stage, instance, is_replacement }).ok_or(Reason::Declared)
-            }
-            (_, None) => Err(Reason::Transition),
+        })
+    }
+
+    fn judged(&self, held: &ContainerInspectResponse, (id, name): (&str, &str), is_replacing: bool) -> Result<Leaving, Reason> {
+        let Identified { owner, stage, settled, is_declared } = self.identified(held, name)?;
+        let is_settled = settled == name;
+        let is_transient = held.host_config.as_ref().is_none_or(|configuration| configuration.auto_remove == Some(true));
+        match (&self.in_use, &owner) {
+            (Some(_), _) if is_declared && is_settled => Err(Reason::Declared),
+            (_, Some(owner)) if let Some(protected) = self.inputs.protection(self.state, owner) => Err(Reason::Protected(protected.clone())),
+            (Some(in_use), _) if in_use.recovery.contains(id) => Err(Reason::Recovery),
+            _ if self.is_routed(held, id) => Err(Reason::Ingress),
+            (Some(_), _) if is_replacing || !is_settled => Err(Reason::Transition),
+            _ if is_transient => Err(Reason::AutoRemove),
+            _ => Ok(Leaving { owner, stage }),
         }
     }
 
-    fn judged(&self, held: &ContainerInspectResponse, id: &str, is_replacing: bool, identified: Identified<'run>) -> Result<Identified<'run>, Reason> {
-        let is_partial = !self.is_whole;
-        let has_status = held.state.as_ref().and_then(|state| state.status).is_some();
-        match &identified {
-            Identified { owner: Some(owner), .. } if self.state.protection(owner).is_some() => Err(Reason::Protected),
-            _ if is_partial && self.needed.contains(id) => Err(Reason::Recovery),
-            _ if self.is_routed(held, id) => Err(Reason::Ingress),
-            _ if !has_status || identified.is_replacement || is_partial && is_replacing => Err(Reason::Transition),
-            _ if held.host_config.as_ref().is_none_or(|configuration| configuration.auto_remove == Some(true)) => Err(Reason::AutoRemove),
-            _ => Ok(identified),
+    fn identified<'held>(&self, held: &'held ContainerInspectResponse, name: &'held str) -> Result<Identified<'held>, Reason> {
+        let labels = labels(held);
+        match (labelled(labels, WorkloadLabel::Application), labelled(labels, Label::Name)) {
+            _ if labelled(labels, Label::Session).is_some() => Err(Reason::Session),
+            _ if labelled(labels, WorkloadLabel::Ingress).is_some() => {
+                let proxy = Identified { owner: None, stage: Stage::Workload, settled: name.into(), is_declared: false };
+                self.in_use.is_none().then_some(proxy).ok_or(Reason::IngressOwner)
+            }
+            (Some(process), Some(original)) => {
+                let owner = Address::from(&ProcessReference::from_hostname(process).map_err(|_| Reason::Unidentified)?);
+                let is_declared = self.inputs.declares(&owner);
+                Ok(Identified { owner: Some(owner), stage: Stage::Workload, settled: original.into(), is_declared })
+            }
+            (None, Some(original)) => {
+                let slot = original.parse::<Id<{ Kind::Container }>>().map_err(|_| Reason::Unidentified)?;
+                let (owner, stage, is_declared) = self.unit(&slot, labelled(labels, WorkloadLabel::ServiceEngine).is_some());
+                Ok(Identified { owner: Some(owner), stage, settled: self.project().container_name(slot.name()).into(), is_declared })
+            }
+            (_, None) => Err(Reason::Unidentified),
+        }
+    }
+
+    fn unit(&self, slot: &Id<{ Kind::Container }>, is_service: bool) -> (Address, Stage, bool) {
+        let parts = |instance| [(None, Stage::Service), (Some(pgbouncer::NAME), Stage::ServiceFrontend)].map(|(part, stage)| (instance, part, stage));
+        let mut units = self.state.services.instances.keys().chain(self.instances).flat_map(parts).filter(|(.., stage)| is_service || *stage == Stage::ServiceFrontend);
+        match units.find(|(instance, part, _)| unit_name(instance, *part).is_ok_and(|unit| unit == *slot.name())) {
+            Some((instance, _, stage)) => (self.state.services.address(instance), stage, self.instances.contains(instance)),
+            None if is_service => (slot.into(), Stage::Service, false),
+            None => (slot.into(), Stage::Workload, self.inputs.declares(&slot.into())),
         }
     }
 
     fn is_routed(&self, held: &ContainerInspectResponse, id: &str) -> bool {
-        let is_reached = |network: &bollard::models::NetworkSettings| {
+        let is_reached = |network: &NetworkSettings, upstreams: &BTreeSet<SocketAddr>| {
             let endpoints = network.networks.iter().flat_map(HashMap::values).flat_map(|endpoint| endpoint.ip_address.iter().chain(&endpoint.global_ipv6_address));
-            let mut published = ports::bindings(network.ports.as_ref()).filter(|(key, ..)| key.ends_with("/tcp")).filter_map(|(_, address, port)| Some(SocketAddr::new(address?, port?.get())));
+            let mut published = ports::served(held).filter(|published| published.container.protocol == PortSummaryTypeEnum::TCP).filter_map(|published| published.socket());
             let mut addresses = endpoints.filter_map(|address| address.parse::<IpAddr>().ok()).map(|address| address.to_canonical());
-            addresses.any(|address| self.runtime.upstreams.iter().any(|socket| socket.ip() == address)) || published.any(|socket| self.upstreams.contains(&socket))
+            addresses.any(|address| self.runtime.upstreams.iter().any(|socket| socket.ip() == address)) || published.any(|socket| upstreams.contains(&socket))
         };
-        self.backends.contains(id) || held.network_settings.as_ref().is_some_and(is_reached)
+        let live = self.in_use.as_ref().zip(held.network_settings.as_ref());
+        self.backends.is_some_and(|backends| backends.contains(id)) || live.is_some_and(|(in_use, network)| is_reached(network, in_use.upstreams))
     }
 
-    fn attached(&self, network: &Network, departing: &BTreeSet<String>, protected: &BTreeSet<String>) -> Result<BTreeSet<String>, Reason> {
-        let members = network.id.as_ref().and_then(|id| self.runtime.view.network_members.get(id));
+    // --- [NETWORKS]
+
+    fn networks(&self, judged: &[Judged<'_>]) -> (Vec<(Target, Effect)>, Vec<Outcome>) {
+        let Observation { networks, network_members, .. } = &self.runtime.view;
+        let owned = networks.iter().filter(|network| self.project().owns(network.labels.as_ref()));
+        let observed = owned.filter_map(|network| {
+            let id = network.id.as_ref()?;
+            Some((network, id, network_members.get(id)?))
+        });
+        observed.partition_map(|(network, id, members)| {
+            let target = Target::Network { machine: self.machine.clone(), name: network.name.as_ref().unwrap_or(id).clone(), id: id.clone() };
+            match self.attached(network, members, judged) {
+                Ok(()) => Either::Left((target, Effect::Network { before: members.clone() })),
+                Err(reason) => Either::Right(Outcome { target, settlement: Settlement::Kept(reason) }),
+            }
+        })
+    }
+
+    fn attached(&self, network: &Network, members: &BTreeSet<String>, judged: &[Judged<'_>]) -> Result<(), Reason> {
         let is_declared = |name: &String| *name == self.project().network().name || self.instances.iter().any(|instance| *name == self.project().container_name(instance));
-        match members {
+        let members = members.iter().map(|id| (id, judged.iter().find(|held| held.id == id)));
+        let staying = members.filter(|(_, held)| held.is_none_or(|held| held.verdict.is_err())).collect::<Vec<_>>();
+        let protected = staying.iter().find_map(|(_, held)| if let Err(reason @ Reason::Protected(_)) = &held.as_ref()?.verdict { Some(reason.clone()) } else { None });
+        match protected {
             _ if labelled(network.labels.as_ref(), Label::Session).is_some() => Err(Reason::Session),
-            _ if !self.is_whole && network.name.as_ref().is_some_and(is_declared) => Err(Reason::Declared),
-            Some(members) if members.is_subset(departing) => Ok(members.clone()),
-            Some(members) if !members.is_disjoint(protected) => Err(Reason::Protected),
-            Some(_) => Err(Reason::Attached),
-            None => Err(Reason::Transition),
+            _ if self.in_use.is_some() && network.name.as_ref().is_some_and(is_declared) => Err(Reason::Declared),
+            Some(reason) => Err(reason),
+            None if staying.is_empty() => Ok(()),
+            None => Err(Reason::Attached(staying.into_iter().map(|(id, held)| held.map_or(id.as_str(), |held| held.name).to_owned()).collect())),
         }
+    }
+
+    // --- [VOLUMES]
+
+    fn volumes(&self, judged: &[Judged<'_>]) -> Vec<Outcome> {
+        let claimed = self.runtime.view.volumes.iter().filter(|volume| self.project().owns(Some(&volume.labels))).map(|volume| &volume.name);
+        let mounts = judged.iter().flat_map(|held| held.container.mounts.iter().flatten()).filter(|mount| mount.typ.as_deref().is_some_and(|kind| kind.parse() == Ok(MountType::VOLUME)));
+        let volumes = claimed.chain(mounts.filter_map(|mount| mount.name.as_ref())).collect::<BTreeSet<_>>();
+        let kept = volumes.into_iter().map(|name| Outcome {
+            target: Target::Volume { machine: self.machine.clone(), name: name.clone() },
+            settlement: Settlement::Kept(self.stored(name).map_or(Reason::Unrecorded, Reason::Data)),
+        });
+        kept.collect()
+    }
+
+    fn stored(&self, volume: &str) -> Option<BTreeSet<Address>> {
+        let (name, held) = self.state.services.instances.iter().find(|(name, _)| self.project().container_name(name) == volume)?;
+        let owners = held.ownership.iter().flat_map(|held| held.shares.values()).cloned().collect::<BTreeSet<_>>();
+        let whole = owners.is_empty().then(|| held.address(name).child(Segment::Runtime));
+        Some(whole.into_iter().chain(owners).collect())
     }
 }

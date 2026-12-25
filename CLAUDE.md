@@ -1,27 +1,33 @@
 # [ZIRBANA]
 
-Teams define their backend once in code. One Rust engine resolves that definition against each environment and operates the systems the team selects.
+Teams define their backend once in code. One Rust engine resolves that definition in each environment and operates the systems the team selects.
 
 ## [01]-[PRODUCT]
 
-- Start with the [brief and companies](docs/BRIEF.md). Follow the [consumer interface](docs/SHAPE.md) to the [owner](docs/ARCHITECTURE.md)
-- Use the [roadmap](docs/ROADMAP.md) and [designs](docs/design/). Distinguish an offer, a library operation and a deployable capability
-- Select compute, network, ingress, DNS, data, state, secrets, backup and observation independently. Explain required dependencies in the plan
-- Keep individual accounts, machines and projects out of defaults. Changing suppliers should preserve the app request
-- Account for sharing, partial failure, moves, recovery and removal. Identify unsupported operations before a purchase or data change
+- Purpose and scope: [brief](docs/BRIEF.md). What a team writes: [interface](docs/SHAPE.md). Behavior: [design](docs/design/) of your subject
+- Package that owns a decision: [architecture](docs/ARCHITECTURE.md). Missing work: [roadmap](docs/ROADMAP.md)
+- State how a user reaches a capability: definition, command or library. Definitions accept choices that no deployment can order
+- Keep individual accounts, machines and projects out of defaults, and an app's request the same when its supplier changes
+- Name in the plan what a selected service requires, and any unsupported operation before a purchase or data change
+- Account for sharing, partial failure, moves, recovery and removal in each capability
 
 ## [02]-[IMPLEMENTATION]
 
-- Keep capabilities usable with ordinary inputs. Resolve declarations in the engine. Place native options in the supplier’s module
-- Use the current maintained SDK or published protocol. Generate a client when the supplier publishes a specification without an SDK
-- Record ownership and request identity. After a lost reply, recover the original request. A failed observation leaves the outcome unknown
-- Name concepts in domain terms. Rename declarations, consumers, help and examples together. Remove the obsolete path
-- Give a failure a distinct type or variant when a caller can act on it. Preserve the source, partial result and resource involved
-- Put application-independent calculations in the library that owns their inputs. Keep entry points small and transport concerns at the boundary
-- Remove superseded code and guidance. Explain what the added code enables
+Read the guide of your subject before you write: [architecture](docs/quality/Architecture.md) · [API](docs/quality/API.md) · [file organization](docs/quality/FileOrganization.md) · [naming](docs/quality/Naming.md) · [functional programming](docs/quality/Functional.md) · [Rust](docs/quality/Rust.md) · [testing](docs/quality/Testing.md)
 
-## [03]-[GUIDES]
+- No package is published. Change names and formats without a compatibility path, and update every consumer in the same change
+- Remove the code and guidance your change replaces
+- Put a calculation in the library that owns its inputs. Keep entry points small and transport at the boundary
+- Run `cargo xtask generate` after a change to `crates/definition`, which writes the SDK builders and shared connection types
 
-[Architecture](docs/quality/Architecture.md) · [API](docs/quality/API.md) · [File organization](docs/quality/FileOrganization.md) · [Naming](docs/quality/Naming.md) · [Functional programming](docs/quality/Functional.md) · [Rust](docs/quality/Rust.md) · [Testing](docs/quality/Testing.md)
+## [03]-[DOCUMENTS]
 
-Keep the current contract in the subject's document. Update remaining work when the consumer can rely on the new behavior. Keep session reports, inventories and research notes outside the repository. Run the `writing:prose` script on edited Markdown and source with `uv run --frozen --script`.
+- State what the code does, in the one document that owns the subject, and change it with the code
+- Decisions about unbuilt work stand in the last section of a design, `[NOT_BUILT]`, with their reason
+- Keep session reports, inventories and research notes outside the repository
+
+Run the script of the `writing:prose` skill on edited Markdown and source.
+
+```sh
+uv run --no-config --locked --script <skill>/scripts/prose.py --fix <path>
+```

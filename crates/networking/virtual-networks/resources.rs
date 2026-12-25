@@ -1,14 +1,18 @@
 use core::fmt;
-use core::net::{IpAddr, Ipv4Addr};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
+use serde_with::serde_as;
 use zirbana_accounts::{Identity, Observation, Provider, Refusal, Standing};
 
 use crate::topology::NetworkSpec;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const INTERNET: [IpNet; 2] = [IpNet::new_assert(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0), IpNet::new_assert(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -18,32 +22,28 @@ pub enum Resource {
     Network(Network),
     Subnet(Subnet),
     Firewall(Firewall),
-    Ingress(IngressRule),
     NatGateway(NatGateway),
     Peering(Peering),
     IpForwarding(IpForwarding),
     RouteTable(RouteTable),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum State {
     Pending,
     Active,
+    Stale,
     Deleting,
-    Other(String),
 }
 
-impl State {
-    const fn standing(&self) -> Standing {
-        match self {
-            Self::Pending => Standing::Underway,
-            Self::Active => Standing::Settled,
-            Self::Deleting | Self::Other(_) => Standing::Refused(Refusal::State("it is being deleted or has failed")),
-        }
+const fn standing(refusal: Option<Refusal>, ready: bool, is_met: bool) -> Standing {
+    match (refusal, ready, is_met) {
+        (Some(refusal), ..) => Standing::Refused(refusal),
+        (None, false, _) => Standing::Underway,
+        (None, true, false) => Standing::Differs,
+        (None, true, true) => Standing::Settled,
     }
-
-    const fn removal(&self) -> Standing { if matches!(self, Self::Deleting) { Standing::Underway } else { Standing::Differs } }
 }
 
 // --- [NETWORKS]
@@ -53,22 +53,22 @@ pub struct Network {
     pub prefixes: BTreeSet<IpNet>,
     pub account: Option<String>,
     pub region: Option<String>,
+    #[serde(default)]
+    pub default: bool,
 }
 
 impl zirbana_accounts::Resource for Network {
     type Change<'input> = &'input NetworkSpec;
     type Request<'input> = &'input NetworkSpec;
 
-    fn compare(found: &Observation<Self>, wanted: &&NetworkSpec, _: Provider) -> Standing {
+    fn compare(found: &Observation<Self>, wanted: &&NetworkSpec, provider: Provider) -> Standing {
         let held = &found.observed.prefixes;
-        let is_within = held.iter().all(|range| wanted.prefixes.iter().any(|wanted| wanted.contains(range)));
-        match () {
-            () if !is_within => Standing::Refused(Refusal::Unsupported("its address ranges cannot change")),
-            () if !found.ready => Standing::Underway,
-            () if held.is_empty() || wanted.prefixes.is_subset(held) => Standing::Settled,
-            () => Standing::Differs,
-        }
+        let is_kept = held.iter().all(|range| wanted.prefixes.iter().any(|wanted| wanted.contains(range)));
+        let is_whole = held.is_empty() || provider == Provider::Digitalocean || wanted.prefixes.is_subset(held);
+        standing((!is_kept).then_some(Refusal::Unsupported("its address ranges can grow and not shrink")), found.ready, is_whole)
     }
+
+    fn removal(found: &Observation<Self>) -> Standing { standing(None, true, found.observed.default) }
 }
 
 impl From<&NetworkSpec> for &'static str {
@@ -99,14 +99,14 @@ impl zirbana_accounts::Resource for Subnet {
     type Request<'input> = Segment<'input>;
 
     fn compare(found: &Observation<Self>, wanted: &Segment<'_>, _: Provider) -> Standing {
-        match () {
-            () if !found.observed.prefixes.contains(&wanted.prefix) => Standing::Refused(Refusal::Unsupported("its address range cannot change")),
-            () if !found.ready => Standing::Underway,
-            () => Standing::Settled,
-        }
+        let held = [&found.location.region, &found.location.zone, &found.observed.location].into_iter().flatten().collect::<BTreeSet<_>>();
+        let is_placed = held.is_empty() || wanted.location.is_none_or(|place| held.iter().any(|held| *held == place));
+        let is_ranged = found.observed.prefixes.contains(&wanted.prefix);
+        let refusal = (!is_ranged).then_some("its address range cannot change").or((!is_placed).then_some("it is in another zone or region, which cannot change")).map(Refusal::Unsupported);
+        standing(refusal, found.ready, true)
     }
 
-    fn removal(found: &Observation<Self>) -> Standing { if found.observed.default { Standing::Settled } else { Standing::Differs } }
+    fn removal(found: &Observation<Self>) -> Standing { standing(None, true, found.observed.default) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,94 +129,171 @@ impl zirbana_accounts::Resource for Peering {
     type Request<'input> = Connection<'input>;
 
     fn compare(found: &Observation<Self>, wanted: &Connection<'_>, _: Provider) -> Standing {
-        match (&found.observed.state, wanted.accepts) {
-            (State::Pending, true) => Standing::Differs,
-            (State::Pending, false) => Standing::Settled,
-            (state, _) => state.standing(),
-        }
+        let state = found.observed.state;
+        standing(None, state != State::Deleting, state == State::Active || state == State::Pending && !wanted.accepts)
     }
 
-    fn removal(found: &Observation<Self>) -> Standing { found.observed.state.removal() }
+    fn removal(found: &Observation<Self>) -> Standing { standing(None, found.observed.state != State::Deleting, false) }
 }
 
-// --- [INTERNET_ACCESS]
+// --- [FIREWALLS]
 
+#[serde_as]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Firewall {
     pub subnets: Option<BTreeSet<IpNet>>,
     pub ingress: BTreeSet<IngressRule>,
+    #[serde_as(as = "Vec<(_, _)>")]
+    pub blocked: BTreeMap<IngressRule, String>,
     pub unmanaged: BTreeSet<IngressRule>,
     pub undecoded: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Perimeter<'input> {
     pub network: &'input str,
     pub subnets: BTreeMap<IpNet, &'input str>,
-    pub open: BTreeSet<IngressRule>,
-    pub close: BTreeSet<IngressRule>,
+    pub private: BTreeSet<IpNet>,
+    pub ingress: BTreeSet<IngressRule>,
+    pub closes: bool,
 }
 
 impl zirbana_accounts::Resource for Firewall {
     type Change<'input> = Perimeter<'input>;
     type Request<'input> = Perimeter<'input>;
 
-    fn compare(found: &Observation<Self>, wanted: &Perimeter<'_>, _: Provider) -> Standing {
+    fn compare(found: &Observation<Self>, wanted: &Perimeter<'_>, provider: Provider) -> Standing {
         let held = &found.observed;
-        let is_met = held.covers(&wanted.subnets) && wanted.open.iter().all(|rule| held.admits(rule)) && wanted.close.is_disjoint(&held.ingress);
-        match (is_met, found.ready) {
-            (false, _) => Standing::Differs,
-            (true, false) => Standing::Underway,
-            (true, true) => Standing::Settled,
-        }
+        let is_exposed = provider == Provider::Digitalocean && held.subnets.is_some();
+        standing(None, found.ready, !is_exposed && held.covers(wanted.subnets.keys()) && held.opens(wanted).is_empty() && held.closes(wanted).is_empty())
     }
 }
 
 impl Firewall {
     #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-    pub(crate) fn new(owner: Option<Uuid>, subnets: Option<BTreeSet<IpNet>>, rules: impl IntoIterator<Item = (Option<Uuid>, Result<IngressRule, String>)>) -> Self {
-        let mut firewall = Self { subnets, ..Self::default() };
-        for (mark, rule) in rules {
-            match rule {
-                Ok(rule) if mark.is_some() && mark == owner => firewall.ingress.insert(rule),
-                Ok(rule) => firewall.unmanaged.insert(rule),
-                Err(text) => firewall.undecoded.insert(text),
-            };
+    pub(crate) fn new(owner: Option<uuid::Uuid>, subnets: Option<BTreeSet<IpNet>>, natives: impl IntoIterator<Item = NativeRule>, planned: impl IntoIterator<Item = (IngressRule, i32)>) -> Self {
+        let (own, others): (Vec<_>, Vec<_>) = natives.into_iter().partition(|native| owner.is_some() && native.mark == owner);
+        let (denials, admissions): (Vec<_>, Vec<_>) = others.into_iter().partition(|native| native.denies);
+        let ahead = |place: i32| denials.iter().filter(move |denial| denial.precedence <= place);
+        let is_cut = |rule: &IngressRule, place: i32| ahead(place).any(|denial| denial.traffic.as_ref().is_none_or(|closed| closed.iter().any(|closed| closed.meets(rule))));
+        let (admitted, edited): (Vec<_>, Vec<_>) = own.into_iter().partition(|native| !native.denies && native.traffic.is_some());
+        let (open, unclear): (Vec<_>, Vec<_>) = admissions.into_iter().partition(|native| native.traffic.as_ref().is_some_and(|rules| !rules.iter().any(|rule| is_cut(rule, native.precedence))));
+        let held = admitted.into_iter().flat_map(|NativeRule { precedence, traffic, .. }| traffic.into_iter().flatten().map(move |rule| (rule, precedence)));
+        let held = held.collect::<BTreeMap<_, _>>();
+        Self {
+            subnets,
+            ingress: held.keys().copied().collect(),
+            blocked: planned.into_iter().chain(held).collect::<BTreeMap<_, _>>().into_iter().filter_map(|(rule, place)| Some((rule, rule.denial(ahead(place))?))).collect(),
+            unmanaged: open.into_iter().filter_map(|native| native.traffic).flatten().collect(),
+            undecoded: edited.into_iter().chain(unclear).chain(denials).map(|native| native.text).collect(),
         }
-        firewall
     }
 
     #[must_use]
-    pub fn admits(&self, rule: &IngressRule) -> bool { self.ingress.contains(rule) || self.unmanaged.iter().any(|held| held.covers(rule)) }
+    pub fn admits(&self, rule: &IngressRule) -> bool { self.is_open(rule) || self.ingress.contains(rule) && !self.blocked.contains_key(rule) }
 
-    pub(crate) fn covers(&self, subnets: &BTreeMap<IpNet, &str>) -> bool { self.subnets.as_ref().is_some_and(|held| subnets.keys().all(|range| held.contains(range))) }
+    fn is_open(&self, rule: &IngressRule) -> bool { self.unmanaged.iter().any(|held| held.covers(rule)) }
+
+    #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
+    pub(crate) fn obstacle(&self, wanted: &BTreeSet<IngressRule>) -> Option<String> {
+        wanted.iter().filter(|rule| !self.is_open(rule)).find_map(|rule| Some(format!("{rule} is closed by `{}`", self.blocked.get(rule)?)))
+    }
+
+    pub fn covers<'range>(&self, subnets: impl IntoIterator<Item = &'range IpNet>) -> bool { self.subnets.as_ref().is_none_or(|held| subnets.into_iter().all(|range| held.contains(range))) }
+
+    pub(crate) fn opens(&self, wanted: &Perimeter<'_>) -> BTreeSet<IngressRule> { wanted.ingress.iter().filter(|rule| !self.ingress.contains(rule) && !self.is_open(rule)).copied().collect() }
+
+    pub(crate) fn closes(&self, wanted: &Perimeter<'_>) -> BTreeSet<IngressRule> { if wanted.closes { &self.ingress - &wanted.ingress } else { BTreeSet::new() } }
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+pub(crate) struct NativeRule {
+    pub mark: Option<uuid::Uuid> = None,
+    pub precedence: i32 = 0,
+    pub denies: bool = false,
+    pub traffic: Option<BTreeSet<IngressRule>>,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
-#[display("{protocol}{ports} from {source}")]
+#[display("{protocol} from {source}")]
 pub struct IngressRule {
     pub protocol: Protocol,
-    pub ports: Ports,
     pub source: IpNet,
 }
 
 impl IngressRule {
-    pub(crate) fn canonical(self) -> Self { Self { source: self.source.trunc(), ..self } }
-
     #[must_use]
-    pub fn covers(&self, other: &Self) -> bool {
-        (self.protocol == Protocol::Any || self.protocol == other.protocol) && self.ports.first <= other.ports.first && self.ports.last >= other.ports.last && self.source.contains(&other.source)
+    pub fn covers(&self, other: &Self) -> bool { self.protocol.covers(other.protocol) && self.source.contains(&other.source) }
+
+    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+    fn denial<'native>(&self, ahead: impl Iterator<Item = &'native NativeRule>) -> Option<String> {
+        let met = ahead.filter(|denial| denial.traffic.iter().flatten().any(|closed| closed.meets(self))).collect::<Vec<_>>();
+        let is_closed = |part: Protocol| {
+            let closed = met.iter().flat_map(|denial| &denial.traffic).flatten().filter(|closed| closed.protocol.covers(part));
+            IpNet::aggregate(&closed.map(|closed| closed.source).collect()).iter().any(|source| source.contains(&self.source))
+        };
+        let parts = if self.protocol == Protocol::Any { vec![Protocol::Tcp(Ports::ALL), Protocol::Udp(Ports::ALL), Protocol::Icmp] } else { vec![self.protocol] };
+        parts.into_iter().all(is_closed).then(|| itertools::join(met.iter().map(|denial| &denial.text), " and "))
+    }
+
+    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+    fn meets(&self, other: &Self) -> bool {
+        let is_shared = match (self.protocol, other.protocol) {
+            (Protocol::Tcp(held), Protocol::Tcp(ports)) | (Protocol::Udp(held), Protocol::Udp(ports)) => held.first <= ports.last && ports.first <= held.last,
+            (held, protocol) => held.covers(protocol) || protocol.covers(held),
+        };
+        is_shared && (self.source.contains(&other.source) || other.source.contains(&self.source))
+    }
+
+    #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
+    pub(crate) fn read<'text>(protocol: &str, ports: impl IntoIterator<Item = &'text str>, sources: impl IntoIterator<Item = &'text str>) -> Option<BTreeSet<Self>> {
+        let ports = ports.into_iter().map(|ports| ports.parse::<Ports>().ok()).collect::<Option<Vec<_>>>()?;
+        let ports = if ports.is_empty() { vec![Ports::ALL] } else { ports };
+        let protocols = ports.into_iter().map(|ports| Protocol::read(protocol, ports)).collect::<Option<Vec<_>>>()?.concat();
+        let sources = sources.into_iter().map(|source| match source {
+            "*" | "Internet" => Some(INTERNET.to_vec()),
+            source => Some(vec![source.parse().or_else(|_| source.parse::<IpAddr>().map(IpNet::from)).ok()?.trunc()]),
+        });
+        let sources = sources.collect::<Option<Vec<_>>>()?.concat();
+        Some(itertools::iproduct!(protocols, sources).map(|(admitted, source)| Self { protocol: admitted, source }).collect())
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, derive_more::Display, derive_more::FromStr)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "lowercase")]
-#[display(rename_all = "lowercase")]
 pub enum Protocol {
-    Tcp,
-    Udp,
+    #[display("tcp {_0}")]
+    Tcp(Ports),
+    #[display("udp {_0}")]
+    Udp(Ports),
+    #[display("icmp")]
     Icmp,
+    #[display("any traffic")]
     Any,
+}
+
+impl Protocol {
+    #[must_use]
+    pub const fn covers(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Any, _) | (Self::Icmp, Self::Icmp) => true,
+            (Self::Tcp(held), Self::Tcp(ports)) | (Self::Udp(held), Self::Udp(ports)) => held.first <= ports.first && held.last >= ports.last,
+            _ => false,
+        }
+    }
+
+    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+    pub(crate) fn read(name: &str, ports: Ports) -> Option<Vec<Self>> {
+        match (name.to_ascii_lowercase().as_str(), ports) {
+            ("tcp" | "6", ports) => Some(vec![Self::Tcp(ports)]),
+            ("udp" | "17", ports) => Some(vec![Self::Udp(ports)]),
+            ("icmp" | "1" | "icmpv6" | "58", Ports::ALL) => Some(vec![Self::Icmp]),
+            ("*" | "all" | "-1", Ports::ALL) => Some(vec![Self::Any]),
+            ("*" | "all", ports) => Some(vec![Self::Tcp(ports), Self::Udp(ports)]),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -227,30 +304,34 @@ pub struct Ports {
 
 impl Ports {
     pub const ALL: Self = Self { first: 0, last: u16::MAX };
-
-    #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
-    pub(crate) fn read(text: &str) -> Option<Self> {
-        match text.split_once('-') {
-            None if matches!(text, "" | "0" | "all" | "*") => Some(Self::ALL),
-            None => text.parse::<u16>().ok().map(Self::from),
-            Some((first, last)) => Some(Self { first: first.parse().ok()?, last: last.parse().ok()? }),
-        }
-    }
 }
 
 impl From<u16> for Ports {
     fn from(port: u16) -> Self { Self { first: port, last: port } }
 }
 
-impl fmt::Display for Ports {
-    fn fmt(&self, line: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            &Self::ALL => Ok(()),
-            Self { first, last } if first == last => write!(line, " {first}"),
-            Self { first, last } => write!(line, " {first}-{last}"),
+impl core::str::FromStr for Ports {
+    type Err = core::num::ParseIntError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text.split_once('-') {
+            None if matches!(text, "" | "0" | "all" | "*") => Ok(Self::ALL),
+            None => text.parse::<u16>().map(Self::from),
+            Some((first, last)) => Ok(Self { first: first.parse()?, last: last.parse()? }),
         }
     }
 }
+
+impl fmt::Display for Ports {
+    fn fmt(&self, line: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self { first, last } if first == last => write!(line, "{first}"),
+            Self { first, last } => write!(line, "{first}-{last}"),
+        }
+    }
+}
+
+// --- [NAT_GATEWAYS]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -278,15 +359,13 @@ impl zirbana_accounts::Resource for NatGateway {
     fn compare(found: &Observation<Self>, wanted: &Translation<'_>, _: Provider) -> Standing {
         let held = &found.observed;
         let is_served = held.placements.iter().any(|place| place.network == wanted.network && place.subnet.as_deref().is_none_or(|subnet| subnet == wanted.subnet));
-        let is_alike = wanted.size.is_none_or(|size| held.size == Some(size)) && wanted.timeouts.or(held.timeouts) == held.timeouts;
-        match () {
-            () if !is_served || !wanted.addresses.is_subset(&held.addresses) => Standing::Refused(Refusal::State("the NAT gateway belongs to another subnet or fixed address")),
-            () if held.state == State::Active && !is_alike => Standing::Differs,
-            () => held.state.standing(),
-        }
+        let is_active = held.state == State::Active;
+        let is_other = !is_served || is_active && !wanted.addresses.is_subset(&held.addresses);
+        let refusal = is_other.then_some(Refusal::State("the NAT gateway belongs to another subnet or fixed address"));
+        standing(refusal, is_active, wanted.size.is_none_or(|size| held.size == Some(size)) && wanted.timeouts.or(held.timeouts) == held.timeouts)
     }
 
-    fn removal(found: &Observation<Self>) -> Standing { found.observed.state.removal() }
+    fn removal(found: &Observation<Self>) -> Standing { standing(None, found.observed.state != State::Deleting, false) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -346,14 +425,12 @@ impl zirbana_accounts::Resource for RouteTable {
 
     fn compare(found: &Observation<Self>, wanted: &Routing<'_>, _: Provider) -> Standing {
         let table = &found.observed;
-        let leads = |routes: &BTreeSet<Route>, destination: &IpNet, hop: &NextHop| routes.iter().any(|route| route.destination == *destination && route.ready && route.next_hop.as_ref() == Some(hop));
         let is_routed = |(destination, hop): (&IpNet, &Option<NextHop>)| match (table.at(*destination), hop) {
-            (Some(_), Some(hop)) => leads(&table.routes, destination, hop),
-            (None, Some(hop)) => leads(&table.inherited, destination, hop),
             (held, None) => held.is_none(),
+            (held, Some(_)) => held.map_or(&table.inherited, |_| &table.routes).iter().any(|route| route.destination == *destination && route.ready && route.next_hop == *hop),
         };
-        let is_met = table.subnets.contains(wanted.subnet) && wanted.routes.iter().all(is_routed) && table.routes.iter().all(|route| !route.owned || wanted.routes.contains_key(&route.destination));
-        if found.ready && is_met { Standing::Settled } else { Standing::Differs }
+        let is_kept = table.routes.iter().all(|route| !route.owned || wanted.routes.get(&route.destination) == Some(&route.next_hop));
+        standing(None, found.ready, table.subnets.contains(wanted.subnet) && is_kept && wanted.routes.iter().all(is_routed))
     }
 }
 
@@ -402,13 +479,7 @@ impl zirbana_accounts::Resource for IpForwarding {
     type Change<'input> = Forwarder<'input>;
     type Request<'input> = Forwarder<'input>;
 
-    fn compare(found: &Observation<Self>, _: &Forwarder<'_>, _: Provider) -> Standing {
-        match (found.observed.enabled, &found.owner) {
-            (true, _) => Standing::Settled,
-            (false, Some(_)) => Standing::Differs,
-            (false, None) => Standing::Refused(Refusal::Unsupported("the machine forwards traffic from its creation alone")),
-        }
-    }
+    fn compare(found: &Observation<Self>, _: &Forwarder<'_>, _: Provider) -> Standing { standing(None, found.ready, found.observed.enabled) }
 
-    fn removal(found: &Observation<Self>) -> Standing { if found.observed.enabled { Standing::Differs } else { Standing::Settled } }
+    fn removal(found: &Observation<Self>) -> Standing { standing(None, true, !found.observed.enabled) }
 }

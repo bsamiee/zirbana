@@ -1,50 +1,73 @@
-use core::fmt;
-use core::num::NonZero;
+use core::error::Error;
+use core::pin::pin;
 use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, ErrorKind};
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 
-use bollard::errors::Error;
-use bollard::query_parameters::WaitContainerOptions;
-use futures::{StreamExt, stream};
-use itertools::Itertools;
+use bollard::models::ContainerSummaryStateEnum::RUNNING;
+use bollard::models::EventMessageTypeEnum::CONTAINER;
+use bollard::models::{EventMessage, VolumeCreateRequest};
+use bollard::query_parameters::{EventsOptions, RemoveVolumeOptions, WaitContainerOptions};
+use futures::TryStreamExt;
+use futures::future::{join, join_all};
+use jiff::Timestamp;
 use rand::RngExt;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
-#[cfg(target_os = "macos")]
-use serde_json::{Value, json};
+use serde::Deserialize;
 use tempfile::TempDir;
 use tokio::process::{Child, Command};
 use tokio::time;
-#[cfg(target_os = "macos")]
-use zirbana::app::process::{Restart, Start, Supervision};
-#[cfg(target_os = "macos")]
-use zirbana::daemon::{Daemon, Scope};
-#[cfg(target_os = "macos")]
-use zirbana::project::{DocumentError, Project, Version};
 use zirbana_deployment::host::paths::EngineHome;
-use zirbana_deployment::ownership::{NAMESPACE, home_identity};
-use zirbana_docker::{Docker, DockerError, Host, Label};
+use zirbana_deployment::ownership::{NAMESPACE, home_identity, labelled};
+#[cfg(target_os = "linux")]
+use zirbana_deployment::state::DeploymentIdentity;
+use zirbana_docker::{Docker, DockerError, Host, Label, Project};
 use zirbana_docker_tests::Object;
-use zirbana_leases::LeaseError;
 use zirbana_leases::server::wait_ready;
-#[cfg(target_os = "macos")]
-use zirbana_placement::resources::Os;
-#[cfg(target_os = "macos")]
-use zirbana_placement::resources::resolved;
-#[cfg(target_os = "macos")]
-use zirbana_service_manager::{ProcessState, ServiceManager};
 
+pub(crate) mod checkout;
 pub(crate) mod container;
 pub(crate) mod endpoint;
+#[cfg(target_os = "linux")]
+pub(crate) mod machine;
+#[cfg(target_os = "linux")]
 pub(crate) mod registry;
 pub(crate) mod services;
 pub(crate) mod shared;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
+pub(crate) const BUSYBOX: &str = "public.ecr.aws/docker/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec";
+
 pub(crate) const ENGINE: &str = env!("CARGO_BIN_EXE_zirbana");
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct Report {
+    #[cfg(target_os = "linux")]
+    pub(crate) release: Option<DeploymentIdentity>,
+    #[cfg(target_os = "linux")]
+    #[serde(default)]
+    pub(crate) released: BTreeSet<String>,
+    #[serde(default)]
+    pub(crate) withheld: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) failures: Vec<String>,
+}
+
+impl Report {
+    pub(crate) fn read(Output { stdout, stderr, .. }: &Output) -> Result<Self, Box<dyn Error>> {
+        Ok(zirbana::decoding::read(stdout).map_err(|error| format!("{error}: {}{}", String::from_utf8_lossy(stderr), String::from_utf8_lossy(stdout)))?)
+    }
+
+    pub(crate) fn whole(self) -> Result<(), Box<dyn Error>> {
+        let Self { withheld, failures, .. } = self;
+        (failures.is_empty() && withheld.is_empty()).ok_or_else(|| format!("{failures:?} hold back {withheld:?}").into())
+    }
+}
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -53,15 +76,6 @@ pub(crate) fn home() -> io::Result<TempDir> { TempDir::new_in("/tmp") }
 pub(crate) fn unique(purpose: &str) -> String {
     let suffix = UnwrapErr(SysRng).random::<[u8; 6]>();
     format!("{purpose}-{}", hex::encode(suffix))
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn daemons(system: Os, backend: &str, rows: &Value) -> io::Result<Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>> {
-    let document = json!({ "schema": Version::VERSION, "backend": backend, "local": { "daemons": rows } });
-    let project = Project::from_json(&serde_json::to_vec(&document)?).map_err(io::Error::other)?;
-    resolved(project.document(), system, &zirbana_placement::services::NativeNames::default())
-        .map(|resources| resources.daemons)
-        .map_err(|refusals| io::Error::other(DocumentError::Rules { document: Box::new(project.into_document()), refusals }))
 }
 
 // --- [OWNERSHIP] -----------------------------------------------------------------------
@@ -85,42 +99,56 @@ pub(crate) fn own_home(docker: &Docker, home: &Path) -> io::Result<String> {
 
 // --- [OBSERVATION] ---------------------------------------------------------------------
 
-#[cfg(target_os = "macos")]
-pub(crate) async fn settled(services: &ServiceManager, scope: zirbana_service_manager::supervision::Scope, name: &str, holds: impl Fn(&ProcessState) -> bool) -> io::Result<ProcessState> {
-    let mut last = None;
-    let observing = async {
-        loop {
-            match services.status(scope, name).await.map_err(io::Error::other)?.unwrap_or_default().process {
-                observed if holds(&observed) => break Ok(observed),
-                observed => last = Some(observed),
-            }
-            time::sleep(Duration::from_millis(100)).await;
-        }
-    };
-    time::timeout(Duration::from_secs(10), observing).await.map_err(|_| io::Error::new(ErrorKind::TimedOut, format!("{name} under {scope:?} did not reach the requested status, last {last:?}")))?
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn awaited<T: fmt::Debug>(seconds: u16, mut read: impl FnMut() -> io::Result<T>, holds: impl Fn(&T) -> bool) -> io::Result<T> {
-    let deadline = time::Instant::now() + Duration::from_secs(u64::from(seconds));
-    loop {
-        let value = read()?;
-        match deadline.checked_duration_since(time::Instant::now()) {
-            Some(_) if holds(&value) => break Ok(value),
-            Some(remaining) => std::thread::sleep(remaining.min(Duration::from_millis(100))),
-            None => break Err(io::Error::new(ErrorKind::TimedOut, format!("observation exceeded {seconds}s, last {value:?}"))),
-        }
-    }
-}
-
 pub(crate) async fn removed(docker: &Docker, ids: Vec<String>) -> io::Result<()> {
-    let options = WaitContainerOptions { condition: "removed".to_owned() };
-    let deadline = time::Instant::now() + Duration::from_secs(30);
-    let wait = async |id: &str| match time::timeout_at(deadline, docker.wait_exit(id, Some(options.clone()))).await? {
-        Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 404, .. })) => Ok(()),
-        outcome => container::exit_code(outcome).map(drop),
+    let options = || Some(WaitContainerOptions { condition: "removed".to_owned() });
+    let leaving = ids.iter().map(async |id| match docker.wait_exit(id, options()).await {
+        Ok(_) | Err(DockerError::Engine(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. })) => Ok(()),
+        Err(error) => Err(io::Error::other(error)),
+    });
+    time::timeout(Duration::from_secs(30), join_all(leaving)).await.map_err(|_| io::Error::new(ErrorKind::TimedOut, format!("some of {ids:?} stay")))?.into_iter().collect()
+}
+
+pub(crate) fn succeeded(Output { status, stdout, stderr }: Output) -> Result<String, Box<dyn Error>> {
+    let printed = String::from_utf8(stdout)?;
+    if status.success() { Ok(printed) } else { Err(format!("{status}\n{printed}\n{}", String::from_utf8_lossy(&stderr)).into()) }
+}
+
+pub(crate) async fn running(docker: &Docker, project: &Project) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
+    let listed = docker.project_containers(project).await?.into_iter().filter(|held| held.state == Some(RUNNING));
+    let prefix = project.container_name("");
+    let named = listed.map(|held| Some((held.names?.into_iter().next()?.trim_start_matches('/').trim_start_matches(&prefix).to_owned(), held.id?)));
+    Ok(named.collect::<Option<_>>().ok_or("Docker omitted a container's name or ID")?)
+}
+
+pub(crate) async fn changes<T>(docker: &Docker, project: &Project, work: impl Future<Output = Result<T, Box<dyn Error>>>) -> Result<(T, Vec<String>), Box<dyn Error>> {
+    let filters = HashMap::from([("type".to_owned(), ["container", "volume"].map(str::to_owned).into())]);
+    let mut events = pin!(docker.api().events(Some(EventsOptions { since: Some(Timestamp::now().as_second().to_string()), until: None, filters: Some(filters) })));
+    let mut until = async |marker: &str| -> Result<Vec<EventMessage>, Box<dyn Error>> {
+        let mut read = Vec::new();
+        while let Some(event) = events.try_next().await? {
+            if event.actor.as_ref().and_then(|actor| actor.id.as_deref()) == Some(marker) {
+                return Ok(read);
+            }
+            read.push(event);
+        }
+        Err("Docker ended its events".into())
     };
-    completed(failures(&ids, |id| format!("wait for removal of container `{id}`"), wait).await)
+    let mark = async |marker: &str| -> Result<(), Box<dyn Error>> {
+        let volume = VolumeCreateRequest { name: Some(marker.to_owned()), labels: Some(project.labels()), ..VolumeCreateRequest::default() };
+        docker.api().create_volume(volume).await?;
+        Ok(docker.api().remove_volume(marker, None::<RemoveVolumeOptions>).await?)
+    };
+    let [opened, closed] = ["opened", "closed"].map(unique);
+    let (before, marked_open) = join(until(&opened), mark(&opened)).await;
+    before.and(marked_open)?;
+    let (read, (done, marked)) = join(until(&closed), async { (work.await, mark(&closed).await) }).await;
+    let (done, read) = marked.and(done).and_then(|done| Ok((done, read?)))?;
+    let ours = read.into_iter().filter(|event| event.typ == Some(CONTAINER)).filter_map(|event| {
+        let (action, actor) = (event.action?, event.actor?);
+        let is_change = !["exec_", "health_status"].iter().any(|looked| action.starts_with(looked));
+        (is_change && labelled(actor.attributes.as_ref(), Label::Project) == Some(&project.name)).then(|| Some(format!("{action} {} {}", actor.id?, actor.attributes?.get("name")?)))?
+    });
+    Ok((done, ours.collect()))
 }
 
 // --- [SESSION] -------------------------------------------------------------------------
@@ -133,81 +161,7 @@ pub(crate) fn leases(home: &Path) -> io::Result<Command> {
 
 pub(crate) async fn session(home: &Path) -> io::Result<Child> {
     let mut child = leases(home)?.args(["--grace", "2s", "--idle", "5s"]).env("HOME", home).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true).spawn()?;
-    let deadline = Duration::from_secs(10);
-    let listening = async {
-        let stdout = child.stdout.take().ok_or_else(|| io::Error::other("the session process opened no stdout"))?;
-        time::timeout(deadline, wait_ready(stdout)).await?.map_err(|source| {
-            let kind = match &source {
-                LeaseError::Closed => ErrorKind::UnexpectedEof,
-                LeaseError::Io(io) => io.kind(),
-                _ => ErrorKind::Other,
-            };
-            io::Error::new(kind, source)
-        })
-    }
-    .await;
-    match listening {
-        Ok(()) => Ok(child),
-        Err(start) => {
-            let reaped = match child.try_wait() {
-                Ok(Some(_)) => Ok(()),
-                Ok(None) => time::timeout(deadline, child.kill()).await.map_err(io::Error::from).flatten(),
-                Err(source) => Err(source),
-            };
-            paired(Err(start), reaped, || ["read session startup".to_owned(), "reap the session process".to_owned()]).map(|(started, ())| started)
-        }
-    }
-}
-
-// --- [OUTCOMES] ------------------------------------------------------------------------
-
-#[derive(Debug, thiserror::Error)]
-#[error("{subject}: {source}")]
-struct Failure {
-    subject: String,
-    source: io::Error,
-}
-
-#[derive(Debug)]
-struct Failures(Vec<Failure>);
-
-impl fmt::Display for Failures {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { write!(formatter, "{}", self.0.iter().format("\n")) }
-}
-
-impl core::error::Error for Failures {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> { self.0.first().map(|error| -> &(dyn core::error::Error + 'static) { &error.source }) }
-}
-
-fn completed(failures: impl IntoIterator<Item = Failure>) -> io::Result<()> {
-    let errors = failures.into_iter().sorted_unstable_by(|left, right| left.subject.cmp(&right.subject)).collect::<Vec<_>>();
-    match errors.first() {
-        Some(first) => Err(io::Error::new(first.source.kind(), Failures(errors))),
-        None => Ok(()),
-    }
-}
-
-async fn failures(names: &[String], subject: impl Fn(&str) -> String, operation: impl AsyncFn(&str) -> io::Result<()>) -> Vec<Failure> {
-    stream::iter(names.iter().map(String::as_str).unique())
-        .map(async |name| operation(name).await.err().map(|source| Failure { subject: subject(name), source }))
-        .buffer_unordered(std::thread::available_parallelism().map_or(1, NonZero::get))
-        .filter_map(core::future::ready)
-        .collect()
-        .await
-}
-
-fn paired<T, U>(primary: io::Result<T>, other: io::Result<U>, subjects: impl FnOnce() -> [String; 2]) -> io::Result<(T, U)> {
-    let failed = |subject, source: io::Error| io::Error::new(source.kind(), Failure { subject, source });
-    match (primary, other) {
-        (Ok(value), Ok(other)) => Ok((value, other)),
-        (Err(source), Ok(_)) => {
-            let [subject, _] = subjects();
-            Err(failed(subject, source))
-        }
-        (Ok(_), Err(source)) => {
-            let [_, subject] = subjects();
-            Err(failed(subject, source))
-        }
-        (Err(primary), Err(other)) => Err(io::Error::new(primary.kind(), Failures(subjects().into_iter().zip([primary, other]).map(|(subject, source)| Failure { subject, source }).collect()))),
-    }
+    let output = child.stdout.take().ok_or_else(|| io::Error::other("the lease server has no output"))?;
+    time::timeout(Duration::from_secs(20), wait_ready(output)).await?.map_err(io::Error::other)?;
+    Ok(child)
 }

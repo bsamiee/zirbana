@@ -25,7 +25,7 @@ test = false
 
 [features]
 default = ["layout", "server"]
-layout = ["dep:flate2", "dep:tar", "dep:tempfile", "dep:tokio-util", "tokio/fs", "tokio/io-util"]
+layout = ["dep:digest-io", "dep:flate2", "dep:tar", "dep:tempfile", "dep:tokio-util", "tokio/fs", "tokio/io-util"]
 server = ["layout", "dep:axum", "tokio/net"]
 
 [dependencies]
@@ -34,20 +34,24 @@ backon.workspace = true
 base64.workspace = true
 bytes.workspace = true
 docker_credential.workspace = true
+digest-io = { workspace = true, optional = true }
 derive_more = { workspace = true, features = ["debug", "display"] }
 flate2 = { workspace = true, optional = true }
-fs-err = { workspace = true, features = ["tokio"] }
+fs-err.workspace = true
 futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
-hmac-sha256.workspace = true
+http.workspace = true
+http-auth.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 oci-client.workspace = true
-oci-spec.workspace = true
+oci-spec = { workspace = true, features = ["distribution", "image"] }
+reqwest.workspace = true
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_jcs.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
+sha2.workspace = true
 tar = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true

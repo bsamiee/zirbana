@@ -1,69 +1,70 @@
-# --- [DECLARATIONS] ---------------------------------------------------------------------
+"""Builders of a definition, and the types they accept.
 
-from collections.abc import MutableSequence
-from typing import NotRequired, TypedDict, cast
+`zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
+where the schema declares it, and the form of this file in the generator's `python.rs`.
+"""
+
+from typing import TypedDict
+from zirbana._values import Declaration, build
 import zirbana
-import zirbana._values
 
-__all__ = ["CloudSql", "Compute", "Zone", "cloud_sql", "compute", "dns", "storage", "vpc"]
+lazy from typing import NotRequired
+lazy from zirbana._lists import ListOf
 
-class CloudSql(TypedDict):
-    """Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable."""
+__all__ = ["CloudSql", "Compute", "Dns", "Launch", "Storage", "Vpc", "cloud_sql", "compute", "dns", "storage", "vpc"]
 
-    credential: NotRequired[str]
-    project: str
-    """The Google Cloud project ID."""
-    region: str
-    """The Google Cloud region."""
-    tier: str
-    """The Cloud SQL instance tier."""
 
-class Compute(TypedDict):
-    """A Compute Engine instance in a Google Cloud project and zone. Without `image`, the plan prices the offering and creates nothing."""
 
-    credential: NotRequired[str]
-    """Credential variable prefix for Google Cloud."""
+class Launch(TypedDict):
+    """Image and network of a Compute Engine instance to create."""
+
     externalIp: NotRequired[bool]
-    image: NotRequired[str]
+    """Assign a public IPv4 address."""
+    image: str
     """The source image resource path for the boot disk."""
-    machineType: str
-    """The Compute Engine machine type name."""
     network: NotRequired[str]
     """An existing network resource path. Omit when a subnetwork identifies its network."""
-    project: str
-    """The Google Cloud project ID."""
     subnetwork: NotRequired[str]
-    zone: str
-    """The Compute Engine zone."""
+    """An existing subnetwork resource path. Omit when a declared subnet assigns this machine."""
 
-class Zone(TypedDict):
-    adopt: NotRequired[str]
-    """Native ID of an existing object to take over. The engine then manages it as one it created."""
-    aliases: NotRequired[MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...]]
-    """Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data."""
-    credential: NotRequired[str]
-    existing: NotRequired[str]
-    """Native ID of an object to read. The engine uses it and never changes or removes it."""
-    id: str
-    """Domain of the zone. The document writes it as `zone:<domain>`."""
-    project: str
-    protect: NotRequired[bool]
-    """Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it."""
 
-def compute(*, credential: str | None = None, external_ip: bool | None = None, image: str | None = None, machine_type: str, network: str | None = None, project: str, subnetwork: str | None = None, zone: str) -> zirbana.CapacityGoogleCompute:
-    """A Compute Engine instance in a Google Cloud project and zone. Without `image`, the plan prices the offering and creates nothing.
+class Compute(Declaration):
+    """A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing."""
+
+    __slots__ = ()
+
+
+def compute(
+    *,
+    machine_type: str,
+    project: str,
+    zone: str,
+    credential: str | None = None,
+    launch: Launch | None = None,
+) -> Compute:
+    """A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing.
 
     Args:
-        credential: Credential variable prefix for Google Cloud.
-        image: The source image resource path for the boot disk.
         machine_type: The Compute Engine machine type name.
-        network: An existing network resource path. Omit when a subnetwork identifies its network.
         project: The Google Cloud project ID.
         zone: The Compute Engine zone.
+        credential: Credential variable prefix for Google Cloud.
+        launch: Image and network of the instance to create.
     """
-    return cast(zirbana.CapacityGoogleCompute, zirbana._values.build({"builder":"google.compute","kind":"Capacity","tag":"google.compute"}, {"credential": credential, "externalIp": external_ip, "image": image, "machineType": machine_type, "network": network, "project": project, "subnetwork": subnetwork, "zone": zone}))
+    return build(
+        Compute,
+        {"machineType": machine_type, "project": project, "zone": zone, "credential": credential, "launch": launch},
+        tag="google.compute",
+    )
 
-def cloud_sql(*, credential: str | None = None, project: str, region: str, tier: str) -> zirbana.HostedServiceGoogleCloudSql:
+
+class CloudSql(Declaration):
+    """Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable."""
+
+    __slots__ = ()
+
+
+def cloud_sql(*, project: str, region: str, tier: str, credential: str | None = None) -> CloudSql:
     """Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable.
 
     Args:
@@ -71,28 +72,76 @@ def cloud_sql(*, credential: str | None = None, project: str, region: str, tier:
         region: The Google Cloud region.
         tier: The Cloud SQL instance tier.
     """
-    return cast(zirbana.HostedServiceGoogleCloudSql, zirbana._values.build({"builder":"google.cloudSql","kind":"HostedService","tag":"google.cloudSql"}, {"credential": credential, "project": project, "region": region, "tier": tier}))
+    return build(
+        CloudSql,
+        {"project": project, "region": region, "tier": tier, "credential": credential},
+        tag="google.cloudSql",
+    )
 
-def vpc(project: str, /, *, credential: str | None = None) -> zirbana.NetworkProviderGoogleVpc:
-    return cast(zirbana.NetworkProviderGoogleVpc, zirbana._values.build({"builder":"google.vpc","kind":"NetworkProvider","tag":"google.vpc","arguments":["project"]}, {"project": project, "credential": credential}))
 
-def storage(bucket: str, /, *, credential: str | None = None) -> zirbana.StoreGoogleStorage:
+class Vpc(Declaration):
+    """Google Cloud VPC network of a project. Each of its subnets states a region."""
+
+    __slots__ = ()
+
+
+def vpc(project: str, /, *, credential: str | None = None) -> Vpc:
+    """Google Cloud VPC network of a project. Each of its subnets states a region."""
+    return build(Vpc, {"project": project, "credential": credential}, tag="google.vpc")
+
+
+class Storage(Declaration):
+    """Existing Google Cloud Storage bucket."""
+
+    __slots__ = ()
+
+
+def storage(bucket: str, /, *, credential: str | None = None) -> Storage:
     """Existing Google Cloud Storage bucket.
 
     Args:
         bucket: Provider-assigned bucket name.
         credential: Credential variable prefix for the bucket's account.
     """
-    return cast(zirbana.StoreGoogleStorage, zirbana._values.build({"builder":"google.storage","kind":"Store","tag":"google.storage","arguments":["bucket"]}, {"bucket": bucket, "credential": credential}))
+    return build(Storage, {"bucket": bucket, "credential": credential}, tag="google.storage")
 
-def dns(domain: str, /, *, adopt: str | None = None, aliases: MutableSequence[zirbana.Address] | tuple[zirbana.Address, ...] | None = None, credential: str | None = None, existing: str | None = None, project: str, protect: bool | None = None) -> zirbana.ZoneGoogleDns:
-    """Cloud DNS managed zone in its Google Cloud project. State the managed zone name or ID as `existing` or `adopt`.
+
+class Dns(Declaration):
+    """Cloud DNS public managed zone in its Google Cloud project. State its name or ID as `existing` or `adopt` when the project holds several zones of the domain."""
+
+    __slots__ = ()
+
+
+def dns(
+    domain: str,
+    /,
+    *,
+    project: str,
+    adopt: str | None = None,
+    aliases: ListOf[zirbana.Address] | None = None,
+    credential: str | None = None,
+    existing: str | None = None,
+    protect: bool | None = None,
+) -> Dns:
+    """Cloud DNS public managed zone in its Google Cloud project. State its name or ID as `existing` or `adopt` when the project holds several zones of the domain.
 
     Args:
         domain: Domain of the zone. The document writes it as `zone:<domain>`.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
-        protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it.
+        protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
-    return cast(zirbana.ZoneGoogleDns, zirbana._values.build({"builder":"google.dns","kind":"Zone","tag":"google.dns","arguments":["id"],"identity":["id","zone"]}, {"id": domain, "adopt": adopt, "aliases": aliases, "credential": credential, "existing": existing, "project": project, "protect": protect}))
+    return build(
+        Dns,
+        {
+            "id": f"zone:{domain}",
+            "project": project,
+            "adopt": adopt,
+            "aliases": aliases,
+            "credential": credential,
+            "existing": existing,
+            "protect": protect,
+        },
+        tag="google.dns",
+    )

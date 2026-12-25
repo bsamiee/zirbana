@@ -1,144 +1,151 @@
 # [DEFINITION]
 
-One executable project produces a versioned document and source positions. Resolution binds its app requests to services in one environment. The generated app interface follows the requests.
-
-Write `backend.ts` or `backend.py`, or construct a document with the Rust library. The [product shape](../SHAPE.md) shows the current builders. [Zirbana.Engine](../../sdks/dotnet/Zirbana.Engine/) runs the engine from .NET. [Planned definition hosts](../ROADMAP.md) add a C# file-based app with caller attributes and a named Rust target with caller tracking alongside typed outputs.
+[SHAPE](../SHAPE.md) shows how to write a definition. These are the rules behind it, and what a changed definition can lose.
 
 ## [01]-[EVALUATION]
 
-| [INDEX] | [LANGUAGE] | [PROJECT_VALUE] | [SOURCE_POSITION]   |
-| :-----: | :--------- | :-------------- | :------------------ |
-|  [01]   | TypeScript | Default export  | V8 call site        |
-|  [02]   | Python     | `project` value | Python caller frame |
-
-Projects compose ordinary modules under one entry point. Discovery reports every candidate when the directory supplies competing entry points. Each host runs in the project directory with its toolchain and writes a document and source positions to the supplied output directory. Compiler errors and user logs stay separate from the document. Container-only and daemon-only definitions use the same entry point.
-
-Rust publishes one JSON Schema. Schema annotations describe builder names, positional arguments and variants. Builders leave out an omitted option and keep an empty collection. TypeScript evaluation refuses an undefined variable, an uncalled builder, an unawaited promise and any other value JSON cannot hold. It names the path that holds the value and the line of the declaration around it. An error a builder throws shows the frames of the project alone. Constant defaults belong to the model. Platform and supplier defaults belong to resolution. Definition identity excludes diagnostic positions and host-specific absolute paths.
+Commands that work on a project run its definition first, `backend.ts` with `node` or `backend.py` with `python3`, as `PATH` finds them. The engine refuses a definition that an SDK of another version wrote, so update both together.
 
 ## [02]-[IDENTITY]
 
-Declarations and recorded parts each have one address: `<kind>:<name>` parts from owner to part, joined by `/`. Plans, reports, records and references write the same text. Display names, supplier names and output hostnames can change independently.
+Each declaration and each recorded part has one address, written as `<kind>:<name>` parts from owner to part. Plans, reports, state and commands all use this text.
 
-| [INDEX] | [SUBJECT]            | [ADDRESS]                                                                 |
-| :-----: | :------------------- | :------------------------------------------------------------------------ |
-|  [01]   | App and its process  | `app:shop`, `app:shop/process:web`                                        |
-|  [02]   | App's own request    | `app:shop/database:db`, `app:shop/cache:sessions`, `app:shop/queue:email` |
-|  [03]   | Shared request       | `bucket:media`, `queue:orders`                                            |
-|  [04]   | Machine parts        | `machine:web`, `disk:data`, `snapshot:before`, `address:edge`             |
-|  [05]   | Network and its part | `network:main`, `network:main/subnet:10.0.1.0/24`                         |
-|  [06]   | Service and workload | `instance:primary`, `container:search`, `daemon:agent`                    |
-|  [07]   | Domain               | `zone:example.com`, `route:shop.example.com`                              |
-|  [08]   | Environment          | `environment:production`                                                  |
+| [INDEX] | [SUBJECT]                | [ADDRESS]                                         |
+| :-----: | :----------------------- | :------------------------------------------------ |
+|  [01]   | App and its process      | `app:shop`, `app:shop/process:web`                |
+|  [02]   | Request of one app       | `app:shop/database:db`, `app:shop/cache:sessions` |
+|  [03]   | Named bucket or queue    | `bucket:media`, `queue:orders`                    |
+|  [04]   | Machine and what it uses | `machine:web`, `disk:data`, `address:edge`        |
+|  [05]   | Network and its part     | `network:main`, `network:main/subnet:10.0.1.0/24` |
+|  [06]   | Service and workload     | `instance:primary`, `container:search`            |
+|  [07]   | Domain                   | `zone:example.com`, `route:shop.example.com`      |
 
-- Unnamed requests take their app and key. Named buckets and queues share one address across apps
-- Address parts sort and compare by kind. `Address::contains` holds for an address and everything below it
-- Resolution derives supplier names within the selected API's rules and detects collisions after normalization and truncation
+Changing an address declares something new. A database under a new name is a new, empty database, and the old one stays behind with its data. So does a bucket without a name once you name it. `aliases` ties the new name to the old one.
 
-Declarations that own a native object or data accept the same options:
+Backend and environment names have no alias, as they are part of every record and container name. Another name there starts a second deployment, and the first one keeps running without a definition.
 
-| [INDEX] | [OPTION]   | [VALUE]           | [EFFECT]                                                             |
-| :-----: | :--------- | :---------------- | :------------------------------------------------------------------- |
-|  [01]   | `aliases`  | Former addresses  | Moves recorded identity and everything below it to the new address   |
-|  [02]   | `protect`  | `true` or `false` | Refuses disposal after the declaration is gone, until set to `false` |
-|  [03]   | `existing` | Native ID         | Reads the object and leaves its management alone                     |
-|  [04]   | `adopt`    | Native ID         | Takes over management of the object as declared                      |
+### [02.1]-[ALIASES]
+
+`aliases` lists the former addresses of a declaration. Here the app `shop` becomes `orders`, and its database key `db` becomes `ledger`:
 
 ```ts
+import { app, backend, environment, machine, node, postgres, ssh } from 'zirbana';
+
 const orders = app('orders', node('./orders'), {
     aliases: ['app:shop'],
-    resources: { db: postgres({ aliases: ['app:shop/database:main'], protect: true }) },
+    resources: { ledger: postgres({ aliases: ['app:shop/database:db'], protect: true }) },
 });
 
-const production = environment(
-    'production',
-    machine('web', digitalocean.droplet({ region: 'fra1', size: 's-1vcpu-1gb' }), { adopt: '481516234' }),
-    override(orders, { resources: { db: { existing: 'orders' } } }),
-);
+export default backend('studio', orders, environment('production', machine('web', ssh({ host: '203.0.113.7' }))));
 ```
 
-In TypeScript, `override` knows its app. The editor completes the app's setting and resource keys, and the type checker refuses any other key or a setting of another type.
+`plan` lists each move. The first command that changes the environment then moves everything recorded at and below the former address, also when it names one app alone. While another run holds a part of the environment, that command is refused with status 75.
 
-Compilation refuses a former address claimed by more than one declaration, an alias of a live declaration and an alias of another kind. `override` selects the native object of an app request in one environment. An environment can state `existing` or `adopt` for a declaration, never both.
+Data, native IDs and names at the servers stay, so the database above is still `shop_db`. Containers and daemons carry the name of their declaration and start again under the new one. Secrets are looked up by name as well. After this rename, supply `ZIRBANA_APP_ORDERS__TOKEN` in place of `ZIRBANA_APP_SHOP__TOKEN`, and for a renamed machine its `ZIRBANA_MACHINE_<NAME>_KEY`.
 
-Aliases take effect in the first apply that reads them. One write moves what the former address holds, and everything below it. The object keeps its native ID, name and data. An app keeps serving and keeps its releases. The plan lists each move. A second apply changes nothing, and the alias can then go. A cache starts empty under its new name. `rollback` refuses a release from before the rename of a request.
+Every environment and every checkout has its own record. Remove an alias once all of them applied it. After a second rename, list both former addresses. To undo a rename, restore the former name and list the newer address as its alias.
 
-`protect` covers the declaration and everything below it. The plan refuses a replacement of a protected object. `apply` and `destroy` keep one whose declaration is gone and name it. Declare it again with `protect: false` and apply that before it can go.
+State the alias in the same change as the new name. If you applied the new name without it, both addresses hold something, and adding the alias is refused.
 
-Data outlasts the last app that uses it. Removing a database, key-value store or bucket from the definition leaves the data and its credentials. The plan lists them. `zirbana destroy production --delete app:shop/database:db` disposes of one. On a shared server that drops the database and its roles. A server of its own goes with its volume.
+### [02.2]-[PROTECTION]
 
-`existing` records which object a declaration names and never changes or removes it. The plan refuses one that differs from the declaration, such as a smaller disk or an address on another machine. Subnets and databases can be created inside an existing network or server. Once the declaration is gone, the next apply forgets the object. Declaring `existing` for an object the engine manages lets go of it.
+Removing a declaration deletes no data but that of a cache, with or without `protect`. [Removal](releases.md#07-removal) says what stops, what stays and how to delete data by name.
 
-`adopt` marks the object with its request where the supplier has a mark, then applies the declaration. An object another project marked is refused. `destroy` keeps an adopted object until `--delete` names it. A declaration that moves to another native ID is refused while the first object is recorded.
+`protect: true` counts from the next `apply` on, for the declaration and everything below its address:
+- After its declaration is gone, the object keeps running, and so does the server of a protected database
+- `destroy` keeps it, also when `--delete` names it, and `retireMachine` refuses a protected machine
+- Plans that would remove a part of a protected object are refused whole, such as the peering of a protected network
 
-Before a first `existing` or `adopt` in an account, the plan lists what that account holds in the location. Each object is printed with its owner, the fields an owner manages and each field of the declaration that would change or conflict. Machines, disks, snapshots, images, addresses, networks, subnets, DNS zones and managed servers are listed. A later plan reads the declared objects alone.
+Protected apps cover their own databases, but not a named bucket or queue they use. Protection also guards the object and not its content. SQL of the app, `allow` in a [declared schema](postgresql.md#03-declarative_schema) and `expire` on a bucket delete as before.
 
-In an `override`, the native ID is the name of a database or bucket on the server that serves the app. `existing` gives the app its own login with access to the tables that exist at each apply. Its schema, extensions and settings stay as they are, and queues need `adopt`. `adopt` takes over a database with its tables, applies the declared schema to it and gives the login of the same name a new password.
+To release an object, keep its declaration, set `protect` to `false` or leave it out, and apply. Removing the declaration together with its `protect` releases nothing. If the declaration is already gone, declare it again first.
 
-Names follow the shared model's DNS label grammar. App keys follow the environment variable rules of every generated language, and readers spell a key that a language reserves as `class_`, `r#type` or `self_`. Checks include keys that become the same variable or property. A key that every .NET or JavaScript object already holds, such as `toString`, is refused for that language, as are whole numbers past 9007199254740991 in a JavaScript app.
+## [03]-[EXISTING_OBJECTS]
 
-## [03]-[REFERENCES]
+`existing` and `adopt` take the native ID of an object that was made elsewhere. `existing` uses the object and leaves its management to whoever made it. `adopt` makes this environment its manager.
 
-Builders accept a declaration wherever another refers to it and write its address. An app passed where a process belongs selects its only process, and an app with more reports the choices. A request repeated under other keys of its app needs a key as text.
+| [INDEX] | [EVENT]                          | [EXISTING]                       | [ADOPT]                                          |
+| :-----: | :------------------------------- | :------------------------------- | :----------------------------------------------- |
+|  [01]   | Object differs from declaration  | Plan refuses it                  | Changed to match, such as a larger disk          |
+|  [02]   | Declaration removed              | Next complete `apply` forgets it | Stays recorded until `destroy --delete` names it |
+|  [03]   | Option removed, declaration kept | New object is created            | Object stays managed                             |
 
-Each `resources` entry holds a request or another app's process. `resources: { catalog: api }` supplies the URL of `api`. The [planned operation graph](releases.md) extends references to typed outputs. Consumers wait for producer results. Resolution orders references and reports cycles with source positions. Plans retain expressions and expected types for unresolved outputs. Interpolation preserves identity and sensitivity in each language.
+With `existing`, the engine still runs containers on an existing machine, creates subnets in an existing network and databases on an existing server, and writes records into an existing zone.
 
-- Resolve process addresses for the caller's host, remote machine or cluster
-- External outputs name the project, environment and recorded revision. Retaining the dependency prevents disposal while a consumer uses it
-- Use public outputs in builds. Resolve secret outputs at runtime, including text expressions that interpolate them
-- Grant only declared access. Queue senders, receivers and database readers receive distinct credentials
+Before the first `existing` or `adopt` in an account, `plan` lists what the account holds in that location, with the owner of each object. Where you stated an object, it also names the fields that would change or conflict. Read this list before you apply an `adopt`, as a machine of another size is stopped and resized.
 
-## [04]-[DIAGNOSTICS]
+Objects with the [mark](providers.md#03-ownership) of another project are refused. Hostinger and Cloudflare keep no mark, nor do Google Cloud for networks and DigitalOcean for networks, zones and reserved addresses. There nothing stops another project from adopting the same object.
 
-| [INDEX] | [STAGE]    | [REPORTS]                                               |
-| :-----: | :--------- | :------------------------------------------------------ |
-|  [01]   | Evaluation | Entry point and language error with source output       |
-|  [02]   | Decode     | First malformed value with its path and source position |
-|  [03]   | Compile    | Independent declaration faults with related positions   |
-|  [04]   | Resolve    | Missing references, unsupported options and collisions  |
-|  [05]   | Observe    | Supplier, account, operation and incomplete evidence    |
+Keep `adopt` in the definition. A machine is found by it, and without it `destroy` removes an undeclared address or tunnel without asking for its name.
 
-Supplier errors retain their request identity. Unknown observations block conclusions that depend on them. Text, JSON, automation clients and MCP report the same logical address and outcome. An operator request identifying more than one target reports the candidates.
+To let go of an adopted object, state its ID as `existing`. Its mark `owning-request` stays at the supplier. Delete it there before any environment adopts the object again.
+
+### [03.1]-[DATABASES_AND_BUCKETS]
+
+In an `override`, the native ID is the name of a database or bucket on the server that serves the app. Database names with `/`, `?`, `#` or a line break are refused, as clients read them in a URL in different ways.
+
+```ts
+import { app, backend, environment, instance, machine, node, override, postgres } from 'zirbana';
+import { digitalocean } from 'zirbana/digitalocean';
+
+const orders = app('orders', node('./orders'), { resources: { db: postgres() } });
+const web = machine('web', digitalocean.droplet({ region: 'fra1', size: 's-1vcpu-1gb' }), { adopt: '481516234' });
+const primary = instance('postgres', 'primary', { serves: [orders] });
+const ledger = override(orders, { resources: { db: { existing: 'ledger' } } });
+
+export default backend('studio', orders, environment('production', web, primary, ledger));
+```
+
+`existing` gives each app that uses the database a login of its own, which reads and writes the rows of every table. Tables made later need another `apply` before the app can use them. This login cannot create tables, and a request with `structure`, `extensions`, `settings` or `tempFilePercent` is refused at that field. Queues and streams need tables of their own and therefore `adopt`. An existing bucket keeps its policies, and the app gets a key for its objects.
+
+`adopt` takes the database with its tables. Its login of the same name gets a new password, all tables go to that login, and their former owners lose access. Programs that used the database before stop working until they have the new password. The declared schema, extensions and settings then apply as to any other database.
+
+Apps that already have a database of their own under that key cannot switch to another one. Use a new key, or remove the request and delete its data first.
+
+## [04]-[REFERENCES]
+
+Evaluation refuses apps that need each other in a circle. It also refuses an app with a `release` task that needs a process of its own, as this task runs before it.
+
+Environments that list their `apps` also have to list the receiver of each named queue they send to, and each app they call.
 
 ## [05]-[STORES]
 
-`state` on the backend and `backups(store)` in an environment take the same store builders. `registry` names the repository that receives [built images](builds.md#04-delivery), such as `ghcr.io/acme/shop`, and an environment can state its own. Sign in with `docker login`, or state its credential in `DOCKER_AUTH_CONFIG`. Credentials come from the environment, under a prefix the store's `credential` can change.
+`state` on the backend and `backups(store)` in an environment take the same builders: `aws.s3`, `cloudflare.r2`, `google.storage`, `azure.blob` and `s3Compatible`. `backblaze.b2` holds backups alone, as state needs conditional writes. A supplier behind `s3Compatible` needs them for state too. `postgresStore` holds state alone.
 
-- Amazon S3, Google Cloud and Azure fall back to the login of the computer when no credential variable is set
-- `AZURE_ACCESS_TOKEN` must be issued for `https://storage.azure.com`. The other Azure credentials request that token themselves
-- `postgresStore` takes its password from `PGPASSWORD` and creates the table `state_records` on first use
-- Without `region`, `aws.s3` takes the region of the AWS configuration, then of the bucket
+Create the bucket or database yourself, and use separate buckets for state and backups. Credentials are the [variables of the supplier](providers.md#01-accounts), and `PGPASSWORD` for `postgresStore`.
 
-| [INDEX] | [STORE]          | [STATE]                              | [BACKUPS]         |
-| :-----: | :--------------- | :----------------------------------- | :---------------- |
-|  [01]   | `aws.s3`         | Available                            | Available         |
-|  [02]   | `cloudflare.r2`  | Available                            | Available         |
-|  [03]   | `s3Compatible`   | With conditional writes              | Available         |
-|  [04]   | `backblaze.b2`   | Refused, it lacks conditional writes | Available         |
-|  [05]   | `google.storage` | Available                            | Available         |
-|  [06]   | `azure.blob`     | Available                            | Available         |
-|  [07]   | `postgresStore`  | Available                            | Refused, no files |
+- `state` also needs `ZIRBANA_ROOT_KEY`, which [encrypts it](security.md#03-state_keys)
+- Records stand under `<backend>/<environment>`, so only backends with different names can share a store
+- `AZURE_ACCESS_TOKEN` must be issued for `https://storage.azure.com`, which does not cover Azure machines. Use a `credential` prefix to hold both
+- `postgresStore` needs PostgreSQL 13 or later. Its login needs `CREATE` on the schema `public` for the table `state_records`
+
+Run [`state move`](../../cli/README.md#014-state) before you name another store. An empty store looks like an environment that was never applied, and `apply` would order its machines again.
 
 ## [06]-[APP_ACCESS]
 
-Read variables directly or import generated readers. A database under `resources.db` supplies `ZIRBANA_DB_POOL_URL` for pooled connections. App setting `profile` supplies `ZIRBANA_PROFILE`. In `node('./web', { env: { BUILD_PROFILE: 'profile' } })`, the build receives `BUILD_PROFILE` from that plain setting. In a Python package named `shop`, import a reader with `from shop.app_resources import get_db`.
+Resources and settings reach an app as environment variables. `db` under `resources` gives `ZIRBANA_DB_URL`, `ZIRBANA_DB_POOL_URL` and further fields, and a setting `profile` gives `ZIRBANA_PROFILE`. `zirbana generate` writes a typed reader for them into each app. `up`, `exec` and image builds write it anew from the current definition.
 
-| [INDEX] | [LANGUAGE] | [GENERATED_FILE]                               | [LOCATION]             |
-| :-----: | :--------- | :--------------------------------------------- | :--------------------- |
-|  [01]   | Node       | `zirbana/resources.ts` (`resources.js` for JS) | Compiler root          |
-|  [02]   | Python     | `app_resources/__init__.py`                    | Importable app package |
-|  [03]   | C#         | `zirbana/Zirbana.g.cs`                         | Compile items of app   |
-|  [04]   | Rust       | `resources/mod.rs`                             | Beside target source   |
+| [INDEX] | [SOURCE]              | [FILE]                      | [FOLDER]                                            |
+| :-----: | :-------------------- | :-------------------------- | :-------------------------------------------------- |
+|  [01]   | Node                  | `zirbana/resources.ts`      | Root that `tsconfig.json` compiles, else app folder |
+|  [02]   | Node, `jsconfig.json` | `zirbana/resources.js`      | Root that `jsconfig.json` compiles                  |
+|  [03]   | Static `files`        | `zirbana/resources.js`      | Folder of the files                                 |
+|  [04]   | Python                | `app_resources/__init__.py` | Package of the app, else the folder of its modules  |
+|  [05]   | C#                    | `zirbana/Zirbana.g.cs`      | Folder of the project file                          |
+|  [06]   | Rust                  | `resources/mod.rs`          | Beside the source file of the target                |
 
-Node projects with `jsconfig.json` alone and static `files(...)` apps emit `zirbana/resources.js`. Generation follows inherited projects and workspaces and leaves app-owned files alone. Reading a single resource reports the missing or malformed fields of that resource. Loading all resources collects every such fault.
+Beside the file stands a `.gitignore` that keeps it out of the repository. To check the file in, delete that `.gitignore`, and it stays deleted. Delete it too if you build a wheel of the app with Poetry, which leaves ignored files out.
 
-- TypeScript uses `getDb()` and Python uses `get_db()`. Both expose `resources()` to load the full set. `resources.js` gives an editor the same types
-- Rust uses `resources::DB.read()?` or `resources::RESOURCES.read()?`. Use `read_from` to supply another source
-- C# uses `Resources.Db.Read()` or `Resources.Load()`. Pass a lookup to read values from application configuration
+Readers such as `getDb()` check the variables of their own resource. `resources()` checks those of the whole app, so call it at the start of a program that must not run with a part of them.
 
-Rust and C# apps that depend on [zirbana-resources](../../crates/definition/resources/) or [Zirbana](../../sdks/dotnet/Zirbana/) use those shared types. Other apps receive a file that holds the types they use and the code that reads them. A printed record shows `<hidden>` for each credential, in the JSON and inspection output of Node, in the `repr` of Python, in `Debug` of Rust and in `ToString` of C#. Drivers receive the actual values. Custom serializers can expose them.
+Printed records show `<hidden>` for credentials. A field on its own prints its real value in Node, and with `print` in Python.
 
-A generated file sits beside a `.gitignore` that leaves it out of the repository. A team that checks the file in deletes the `.gitignore`, and generation leaves it deleted.
+`files` apps get public fields alone, through `await loadResources()` in the browser.
 
-Use text, numbers and booleans for plain app settings and `secret()` for runtime values from the selected secret store. Readers return a number or a boolean for a setting declared as one, and an environment overrides it with the same type. The text `"secret"` stays literal. Browser code in a file app calls `await loadResources()` to read public settings from the file server.
+## [07]-[NOT_BUILT]
 
-Builds receive the same generated interface as the checkout, without environment values. [Named PostgreSQL statements](postgresql.md) travel with the app that declared them. A binding that would publish credentials fails before publication.
+- References to outputs of another project name its project, environment and recorded revision
+- Producers keep such an object while a consumer refers to it, as they cannot see who still needs it
+- Builds take public outputs alone, as images show them
+- Plans show an output that does not exist yet as its expression and type, and the changes that need it wait for its value
+- Definitions in C# and Rust write the same document and source positions as the present ones, so that one decoder finds the faults

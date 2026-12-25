@@ -1,5 +1,4 @@
 use core::num::NonZero;
-use core::time::Duration;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::{env, io};
@@ -17,8 +16,8 @@ use zirbana_filesystem::Download;
 use zirbana_machine::commands::{Privilege, shell};
 use zirbana_machine::{Machine, MachineError};
 use zirbana_service_manager::plan::Plan;
-use zirbana_service_manager::supervision::Start;
-use zirbana_service_manager::{Manager, Schedule, Service, ServiceError, ServiceId, ServiceManager};
+use zirbana_service_manager::supervision::{Period, Start};
+use zirbana_service_manager::{Manager, Schedule, Service, ServiceError, ServiceId, ServiceManager, Timing};
 
 use super::daemons::{manager, scope_of, service_name};
 use crate::DeploymentError;
@@ -30,7 +29,7 @@ use crate::suppliers::unsupported_by;
 
 const CURRENT: &str = "current";
 
-pub(crate) const CLEANUP_INTERVAL: Duration = Duration::from_mins(15);
+pub(crate) const CLEANUP_INTERVAL: Period = Period::from_mins(15).unwrap();
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -110,7 +109,7 @@ pub fn timer(services: &ServiceManager, home: EngineHome<'_>) -> Result<Service,
     };
     let paths = owned.iter().map(PathBuf::as_path).chain([engine_path(home).as_path()]).map(text).collect::<Result<Vec<_>, _>>()?;
     let arguments = ["-c".to_owned(), script.to_owned(), id.name.clone()].into_iter().chain(paths).chain(["prune".to_owned()]).chain(selection).collect();
-    Ok(Service { id, program: "/bin/sh".to_owned(), arguments, schedule: Some(Schedule::Interval(CLEANUP_INTERVAL)), background: true, .. })
+    Ok(Service { id, program: "/bin/sh".to_owned(), arguments, schedule: Some(Schedule { timing: Timing::Interval(CLEANUP_INTERVAL), within: CLEANUP_INTERVAL.into() }), background: true, .. })
 }
 
 fn versioned(arch: &str, system: &str, abi: &str, digest: &[u8; 32]) -> String { format!("{}+{arch}-{system}-{abi}.{}", Version::VERSION, hex::encode(digest)) }
@@ -146,33 +145,28 @@ pub(crate) async fn install_local(host: &Host, scopes: &BTreeSet<Scope>) -> Resu
     Ok(())
 }
 
-pub(crate) async fn install_remote(
-    connection: &zirbana_ssh::Client,
-    target: &Name,
-    destination: &Destination,
-    engine: &Engine,
-    checksums: &OnceCell<Vec<u8>>,
-    scopes: &BTreeSet<Scope>,
-) -> Result<Option<String>, DeploymentError> {
-    if scopes.is_empty() {
-        return Ok(None);
-    }
-    let (local, cpu) = match &destination.architecture {
+pub(crate) struct Release {
+    pub(crate) version: String,
+    digest: [u8; 32],
+    asset: String,
+    is_portable: bool,
+}
+
+pub(crate) async fn released(machine: &Machine, target: &Name, architecture: &Arch, engine: &Engine, checksums: &OnceCell<Vec<u8>>) -> Result<Release, DeploymentError> {
+    let (local, cpu) = match architecture {
         Arch::Amd64 => ("x86_64", "x64"),
         Arch::ARM64 => ("aarch64", "arm64"),
         other => return Err(unsupported_by(target, format!("no engine release for {other}"))),
     };
-    let portable = cfg!(all(target_os = "linux", target_env = "musl", target_feature = "crt-static")) && local == env::consts::ARCH;
+    let is_portable = cfg!(all(target_os = "linux", target_env = "musl", target_feature = "crt-static")) && local == env::consts::ARCH;
     let source_build = Version::VERSION == "0.0.0" || engine.version != Version::VERSION;
-    (portable || !source_build).ok_or_else(|| {
+    (is_portable || !source_build).ok_or_else(|| {
         let reason = format!("an engine built from source runs on another host as a static build alone, built with `--target {local}-unknown-linux-musl`");
         unsupported_by(target, reason)
     })?;
-    let services = manager(Machine::from(connection.clone()), &destination.home);
-    let machine = &services.machine;
     let asset_name = format!("zirbana-linux-{cpu}");
     let release = format!("{}/releases/download/v{}", env!("CARGO_PKG_REPOSITORY"), Version::VERSION);
-    let expected = if portable {
+    let digest = if is_portable {
         *engine.digest().await?
     } else {
         let contents = checksums
@@ -194,18 +188,34 @@ pub(crate) async fn install_remote(
             .and_then(|value| <[u8; 32]>::from_hex(value).ok());
         digest.ok_or_else(|| unsupported_by(target, format!("release v{} lists no SHA-256 digest for {asset_name}", Version::VERSION)))?
     };
-    let installed = versioned(local, "linux", "musl", &expected);
+    Ok(Release { version: versioned(local, "linux", "musl", &digest), digest, asset: format!("{release}/{asset_name}"), is_portable })
+}
+
+pub(crate) async fn install_remote(
+    connection: &zirbana_ssh::Client,
+    target: &Name,
+    destination: &Destination,
+    engine: &Engine,
+    checksums: &OnceCell<Vec<u8>>,
+    scopes: &BTreeSet<Scope>,
+) -> Result<Option<String>, DeploymentError> {
+    if scopes.is_empty() {
+        return Ok(None);
+    }
+    let services = manager(Machine::from(connection.clone()), &destination.home);
+    let machine = &services.machine;
+    let Release { version, digest, asset, is_portable } = released(machine, target, &destination.architecture, engine, checksums).await?;
     for &scope in scopes {
         let acquire = async |copy: &Path, privilege| {
-            if portable {
+            if is_portable {
                 machine.upload(&engine.path, copy, 0o755, privilege).await
             } else {
-                machine.install(&Download { url: &format!("{release}/{asset_name}"), sha256: expected }, copy, privilege).await
+                machine.install(&Download { url: &asset, sha256: digest }, copy, privilege).await
             }
         };
-        Installation::install(&services, scope, &installed, &expected, acquire).await?;
+        Installation::install(&services, scope, &version, &digest, acquire).await?;
     }
-    Ok(Some(installed))
+    Ok(Some(version))
 }
 
 pub(crate) async fn destination(machine: &Machine, target: &Name) -> Result<Destination, DeploymentError> {

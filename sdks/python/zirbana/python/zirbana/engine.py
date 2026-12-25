@@ -1,26 +1,44 @@
 """Run the native engine from a Python program."""
 
-from asyncio.subprocess import create_subprocess_exec, Process
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from importlib.metadata import files, PackageNotFoundError
 import os
 from pathlib import Path
-from subprocess import CompletedProcess, DEVNULL, Popen, run
+from subprocess import CompletedProcess, DEVNULL, PIPE, Popen, TimeoutExpired
 import sys
-from sysconfig import get_path
-from typing import IO
+from typing import IO, TypedDict, Unpack
+lazy from asyncio.subprocess import create_subprocess_exec, Process
+lazy from importlib.metadata import distribution, PackageNotFoundError
 
 # --- [TYPES] ----------------------------------------------------------------------------
 
 
-def _executable() -> str | Path:
+class _Streams(TypedDict, total=False):
+    stdin: int | IO[bytes] | None
+    stdout: int | IO[bytes] | None
+    stderr: int | IO[bytes] | None
+
+
+def _executable() -> Path:
+    """Find the binary the wheel installed, through its record or in the `bin` folder of a `--target` install."""
     name = __name__.partition(".")[0]
     try:
-        recorded = files(name) or ()
-    except PackageNotFoundError:
-        return name
-    return next((Path(str(file.locate())) for file in recorded if file.name == name), Path(get_path("scripts"), name))
+        installed = distribution(name)
+        recorded = (Path(str(file.locate())) for file in installed.files or () if file.name == name)
+        return next(filter(Path.is_file, (*recorded, Path(str(installed.locate_file("bin")), name))))
+    except PackageNotFoundError, StopIteration:
+        raise FileNotFoundError(f"No engine is installed with the package `{name}`. Install its wheel, or name an engine with `Engine(executable=...)`") from None
+
+
+def _drained(child: Popen[bytes]) -> tuple[bytes, bytes]:
+    """Read both streams until the engine stops, whatever a process it started still holds open."""
+    while True:
+        stopped = child.poll() is not None
+        try:
+            return child.communicate(timeout=1)
+        except TimeoutExpired as pending:
+            if stopped:
+                return bytes(pending.output or b""), bytes(pending.stderr or b"")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -34,19 +52,28 @@ class Engine:
     @property
     def _inherited(self) -> dict[str, str]:
         inherited = {**os.environ, **self.environment}
-        return {**inherited, "PATH": os.pathsep.join(filter(None, (str(Path(sys.executable).parent), inherited.get("PATH"))))}
+        return {**inherited, "PATH": os.pathsep.join((str(Path(sys.executable).parent), inherited.get("PATH", os.defpath)))}
 
-    def start(self, *arguments: str, stdin: int | IO[bytes] | None = None, stdout: int | IO[bytes] | None = None, stderr: int | IO[bytes] | None = None) -> Popen[bytes]:
+    def start(self, *arguments: str, **streams: Unpack[_Streams]) -> Popen[bytes]:
         """Start a command on this program's own streams, or on the ones given."""
-        return Popen((self.executable, *arguments), cwd=self.directory, env=self._inherited, stdin=stdin, stdout=stdout, stderr=stderr)
+        return Popen((self.executable, *arguments), cwd=self.directory, env=self._inherited, **streams)
 
-    async def start_async(self, *arguments: str, stdin: int | IO[bytes] | None = None, stdout: int | IO[bytes] | None = None, stderr: int | IO[bytes] | None = None) -> Process:
-        """Start a command with streams that the event loop can drive."""
-        return await create_subprocess_exec(self.executable, *arguments, cwd=self.directory, env=self._inherited, stdin=stdin, stdout=stdout, stderr=stderr)
+    async def start_async(self, *arguments: str, limit: int = 2**16, **streams: Unpack[_Streams]) -> Process:
+        """Start a command with streams that the event loop can drive. `limit` is the longest line its readers accept."""
+        return await create_subprocess_exec(self.executable, *arguments, cwd=self.directory, env=self._inherited, limit=limit, **streams)
 
     def run(self, *arguments: str, timeout: float | None = None) -> CompletedProcess[bytes]:
-        """Run a command and return its exit status and both output streams as bytes."""
-        return run((self.executable, *arguments), cwd=self.directory, env=self._inherited, stdin=DEVNULL, capture_output=True, check=False, timeout=timeout)
+        """Run a command and return its exit status and both output streams as bytes. Past `timeout` seconds, ask it to stop and wait until it has."""
+        with self.start(*arguments, stdin=DEVNULL, stdout=PIPE, stderr=PIPE) as child:
+            try:
+                output, errors = child.communicate(timeout=timeout)
+            except BaseException as cause:
+                child.terminate()
+                ended = _drained(child)
+                if isinstance(cause, TimeoutExpired):
+                    cause.output, cause.stderr = ended
+                raise
+            return CompletedProcess(child.args, child.returncode, output, errors)
 
 
 # --- [EXPORTS] --------------------------------------------------------------------------

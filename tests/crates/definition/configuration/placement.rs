@@ -1,25 +1,40 @@
-use core::assert_matches;
+use core::{assert_matches, iter};
+use std::ffi::OsStr;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use futures::future::join_all;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana::app::App;
-use zirbana_configuration::{GeneratedFile, ProjectError, SourceTree, Toolchain};
+use zirbana_configuration::{GeneratedFile, Library, ProjectError, SourceTree, Target, Toolchain};
 
-use super::{DOTNET_FRAMEWORK, Failure, ROOT, dotnet, passed, write_csproj};
+use super::{Failure, ROOT};
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 const FOLDER: &str = "apps/portfolio";
-const PROJECT: &str = "apps/portfolio/tsconfig.json";
-const API: &str = "apps/api";
 
-fn project_tree(files: &[(&str, &str)]) -> Result<(TempDir, PathBuf), Failure> {
+macro_rules! csproj {
+    ($frameworks:literal, $more:literal) => {
+        concat!(r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFrameworks>"#, $frameworks, "</TargetFrameworks></PropertyGroup>", $more, "</Project>")
+    };
+}
+
+macro_rules! cargo {
+    ($more:literal) => {
+        concat!("[workspace]\n\n[package]\nname = \"portfolio\"\nversion = \"0.1.0\"\nedition = \"2024\"\n", $more)
+    };
+}
+
+fn tree(files: &[(&str, &str)]) -> io::Result<(TempDir, PathBuf)> {
     let temp = TempDir::new()?;
     let root = fs_err::canonicalize(temp.path())?;
+    let folder = root.join(FOLDER);
+    fs_err::create_dir_all(&folder)?;
     files.iter().try_for_each(|(path, text)| {
-        let file = root.join(path);
+        let file = folder.join(path);
         fs_err::create_dir_all(file.with_file_name(""))?;
         fs_err::write(file, text)
     })?;
@@ -28,278 +43,286 @@ fn project_tree(files: &[(&str, &str)]) -> Result<(TempDir, PathBuf), Failure> {
 
 fn source_tree(root: &Path) -> SourceTree<'_> { SourceTree { root, toolchain: Toolchain { compiler_root: Some(Path::new(ROOT)), .. }, .. } }
 
-async fn located(root: &Path, app: &App) -> Result<Option<GeneratedFile>, ProjectError> { source_tree(root).locate([app]).await?.pop().map(|(_, file)| file).transpose() }
+fn beside<'file>(project: (&'file str, &'file str), files: &[&'file str]) -> Vec<(&'file str, &'file str)> { iter::once(project).chain(files.iter().map(|file| (*file, ""))).collect() }
 
-async fn rendered(root: &Path, app: &App) -> Result<(PathBuf, String), Failure> {
-    let file = located(root, app).await?.ok_or_else(|| Failure::Unplaced { project: root.to_owned() })?;
-    let source = file.target.render(app);
-    Ok((file.path, source))
+fn app(name: &str, source: &Value) -> Result<App, Failure> { Ok(serde_path_to_error::deserialize(json!({ "id": format!("app:{name}"), "source": source }))?) }
+
+fn source(project: &str) -> Value {
+    match project {
+        "pyproject.toml" => json!({ "python": { "path": FOLDER } }),
+        "Cargo.toml" => json!({ "rust": { "path": FOLDER } }),
+        "Api.csproj" => json!({ "dotnet": { "path": format!("{FOLDER}/{project}") } }),
+        _ => json!({ "node": { "path": FOLDER } }),
+    }
 }
 
-fn app(source: &Value) -> Result<App, Failure> {
-    Ok(serde_path_to_error::deserialize(json!({ "id": "app:portfolio", "source": source, "resources": { "db": { "postgres": { "extensions": ["vector"] } } } }))?)
+async fn located(files: &[(&str, &str)], source: &Value) -> Result<GeneratedFile, Failure> {
+    let (_temp, root) = tree(files)?;
+    let app = app("portfolio", source)?;
+    let file = source_tree(&root).locate([&app]).await?.pop().map(|(_, file)| file).transpose()?;
+    file.ok_or(Failure::Unplaced { project: root })
 }
 
-fn node() -> Result<App, Failure> { app(&json!({ "node": { "path": FOLDER } })) }
+// --- [TESTS] ---------------------------------------------------------------------------
 
-async fn generated(root: &Path, source: Value) -> Result<(PathBuf, String), Failure> { rendered(root, &app(&source)?).await }
+// --- [LANGUAGES]
 
 #[rstest]
-#[case::no_config(&[("apps/portfolio/tsconfig.tsbuildinfo", "stale compiler state")], "", None)]
-#[case::inherited_config_dir(
-    &[(PROJECT, r#"{ "extends": "../../tsconfig.base.json" }"#), ("tsconfig.base.json", r#"{ "compilerOptions": { "rootDir": "${configDir}/src" } }"#)],
-    "src", Some("tsconfig.json")
+#[case::folder_an_inherited_config_includes_before_it_exists(
+    &[("tsconfig.json", r#"{ "extends": "../../tsconfig.base.json" }"#), ("../../tsconfig.base.json", r#"{ "include": ["${configDir}/src", "${configDir}/tests"] }"#)],
+    "src/zirbana/resources.ts"
 )]
-#[case::deepest_compiling_project(
-    &[(PROJECT, "{}"), ("apps/portfolio/tsconfig.build.json", r#"{ "compilerOptions": { "rootDir": "src", }, }"#)],
-    "src", Some("tsconfig.build.json")
+#[case::folder_a_stricter_build_shares(
+    &[("tsconfig.json", "{}"), ("tsconfig.build.json", r#"{ "compilerOptions": { "rootDir": "src" }, "include": ["src"] }"#)],
+    "src/zirbana/resources.ts"
+)]
+#[case::variant_for_the_app_beside_one_for_tooling(
+    &[
+        ("tsconfig.json", r#"{ "files": [] }"#),
+        ("tsconfig.app.json", r#"{ "include": ["src"] }"#),
+        ("tsconfig.node.json", r#"{ "include": ["config/*.ts"] }"#),
+        ("config/setup.ts", ""),
+    ],
+    "src/zirbana/resources.ts"
 )]
 #[case::referenced_leaf_project(
     &[
-        (PROJECT, r#"{ "files": [], "references": [{ "path": "./worker" }] }"#),
-        ("apps/portfolio/worker/tsconfig.json", r#"{ "compilerOptions": { "rootDir": "src", "composite": true }, "include": ["src"] }"#),
+        ("tsconfig.json", r#"{ "files": [], "references": [{ "path": "./worker" }] }"#),
+        ("worker/tsconfig.json", r#"{ "compilerOptions": { "composite": true }, "include": ["src"] }"#),
     ],
-    "worker/src", Some("worker/tsconfig.json")
+    "worker/src/zirbana/resources.ts"
 )]
-#[case::app_project_excludes_tooling(
-    &[
-        ("apps/portfolio/tsconfig.app.json", r#"{ "compilerOptions": { "rootDir": "src" }, "include": ["src"] }"#),
-        ("apps/portfolio/tsconfig.node.json", r#"{ "compilerOptions": { "rootDir": "config/deep" }, "include": ["config/deep/*.ts"] }"#),
-        ("apps/portfolio/config/deep/setup.ts", "export const setup = true;"),
-    ],
-    "src", Some("tsconfig.app.json")
-)]
-#[case::explicit_file_imports_generated_module(
-    &[
-        ("apps/portfolio/tsconfig.worker.json", r#"{ "compilerOptions": { "rootDir": "worker", "allowImportingTsExtensions": true }, "files": ["worker/main.ts"], "exclude": ["worker/zirbana"] }"#),
-        ("apps/portfolio/worker/main.ts", "import { fixtures } from './zirbana/resources.ts'; export const db = fixtures.db.request.postgres;"),
-    ],
-    "worker", Some("tsconfig.worker.json")
-)]
-#[case::extends_package_config(
-    &[(PROJECT, r#"{ "extends": "@acme/tsconfig" }"#), ("node_modules/@acme/tsconfig/tsconfig.json", r#"{ "compilerOptions": { "rootDir": "${configDir}/lib" } }"#)],
-    "lib", Some("tsconfig.json")
-)]
-#[case::first_of_the_included_folders(&[(PROJECT, r#"{ "include": ["src", "tests"] }"#)], "src", Some("tsconfig.json"))]
 #[case::app_before_the_package_it_references(
     &[
-        (PROJECT, r#"{ "compilerOptions": { "rootDir": "src" }, "include": ["src"], "references": [{ "path": "../../packages/ui" }] }"#),
-        ("packages/ui/tsconfig.json", r#"{ "compilerOptions": { "composite": true } }"#),
-        ("packages/ui/button.ts", "export const button = true;"),
+        ("tsconfig.json", r#"{ "compilerOptions": { "rootDir": "src" }, "references": [{ "path": "../../packages/ui" }] }"#),
+        ("../../packages/ui/tsconfig.json", r#"{ "compilerOptions": { "composite": true } }"#),
+        ("../../packages/ui/button.ts", ""),
     ],
-    "src", None
+    "src/zirbana/resources.ts"
 )]
-#[case::folder_a_workspace_project_includes(
-    &[("tsconfig.json", r#"{ "include": ["apps/*/src"] }"#), ("apps/portfolio/src/main.ts", "export {};")],
-    "src", Some("../../tsconfig.json")
-)]
-#[case::entry_file_that_cannot_import_it_yet(
-    &[(PROJECT, r#"{ "files": ["src/index.ts"] }"#), ("apps/portfolio/src/index.ts", "export {};")],
-    "src", None
-)]
+#[case::entry_file_that_cannot_import_it_yet(&[("tsconfig.worker.json", r#"{ "files": ["worker/main.ts"] }"#), ("worker/main.ts", "")], "worker/zirbana/resources.ts")]
+#[case::folder_a_workspace_project_includes(&[("../../tsconfig.json", r#"{ "include": ["apps/*/src"] }"#), ("src/main.ts", "")], "src/zirbana/resources.ts")]
+#[case::workspace_project_that_leaves_the_app_out(&[("../../tsconfig.json", r#"{ "include": ["packages/*/src"] }"#), ("main.ts", "")], "zirbana/resources.ts")]
+#[case::project_of_javascript_alone(&[("jsconfig.json", r#"{ "include": ["lib"] }"#)], "lib/zirbana/resources.js")]
 #[tokio::test]
-async fn typescript_selects_a_root_that_compiles_the_app_file(#[case] files: &[(&str, &str)], #[case] source_root: &str, #[case] project_file: Option<&str>) -> Result<(), Failure> {
-    let (_temp, root) = project_tree(files)?;
-    let folder = root.join(FOLDER);
-    let (path, source) = rendered(&root, &node()?).await?;
-    let expected = Path::new(FOLDER).join(source_root).join("zirbana/resources.ts");
-    assert_eq!(path, expected, "project files {files:?}");
-    let path = root.join(path);
-    project_file.map_or(Ok(()), |config| {
-        fs_err::create_dir_all(path.with_file_name(""))?;
-        fs_err::write(&path, &source)?;
-        let mut compiler = Command::new(Path::new(ROOT).join("node_modules/.bin/tsc"));
-        let printed = passed(compiler.current_dir(&folder).args(["--noEmit", "--target", "esnext", "--module", "nodenext", "--listFiles", "--pretty", "false", "-p", config]))?;
-        assert!(printed.lines().any(|file| Path::new(file) == path), "{config} omitted {} from its source files", path.display());
-        Ok(())
-    })
-}
-
-#[rstest]
-#[case::missing_comma(&[(PROJECT, r#"{ "compilerOptions": { "rootDir": "src" "strict": true } }"#)], "',' expected")]
-#[case::circular_base(&[(PROJECT, r#"{ "extends": "./a.json" }"#), ("apps/portfolio/a.json", r#"{ "extends": "./tsconfig.json" }"#)], "Circular")]
-#[tokio::test]
-async fn typescript_preserves_the_compiler_diagnostic_and_config(#[case] files: &[(&str, &str)], #[case] message: &str) -> Result<(), Failure> {
-    let (_temp, root) = project_tree(files)?;
-    let config = Path::new(PROJECT);
-    assert_matches!(
-        located(&root, &node()?).await,
-        Err(ProjectError::Refused { project, reason }) if project == config && reason.contains(message),
-        "compiler should attribute {message:?} to {}", config.display()
-    );
+async fn a_node_app_finds_its_file_where_its_project_compiles_it(#[case] files: &[(&str, &str)], #[case] want: &str) -> Result<(), Failure> {
+    assert_eq!(located(files, &source("tsconfig.json")).await?.path, Path::new(FOLDER).join(want), "{files:?}");
     Ok(())
 }
 
 #[rstest]
-#[case::root_outside_project_tree(&[(PROJECT, r#"{ "compilerOptions": { "rootDir": "../../outside" } }"#)], "outside")]
-#[case::inherited_root_relative_to_base(
-    &[(PROJECT, r#"{ "extends": "../../tsconfig.base.json" }"#), ("tsconfig.base.json", r#"{ "compilerOptions": { "rootDir": "src" } }"#)],
-    "src"
-)]
-#[tokio::test]
-async fn typescript_refuses_a_root_that_excludes_the_selected_app_file(#[case] files: &[(&str, &str)], #[case] stated_root: &str) -> Result<(), Failure> {
-    let (_temp, root) = project_tree(files)?;
-    let expected_config = Path::new(PROJECT);
-    let expected_target = Path::new(FOLDER).join("zirbana/resources.ts");
-    assert_matches!(
-        located(&root, &node()?).await,
-        Err(ProjectError::Refused { project, reason })
-            if project == expected_config && [Path::new(stated_root), &expected_target].iter().all(|path| reason.contains(&path.display().to_string())),
-        "{} cannot emit {}", expected_config.display(), expected_target.display()
-    );
-    Ok(())
-}
-
-#[rstest]
-#[case::uv_normalizes_distribution_name("[project]\nname = \"My.App--Name\"", &["src/my_app_name"], "src", "my_app_name")]
-#[case::uv_explicit_namespace(
+#[case::source_folder_before_a_flat_package("[project]\nname = \"My.App--Name\"", &["my_app_name/__init__.py", "src/my_app_name/__init__.py", "main.py"], "src/my_app_name")]
+#[case::installed_package_nobody_wrote_yet("[build-system]\nbuild-backend = \"hatchling.build\"\n\n[project]\nname = \"my-api\"", &[], "src/my_api")]
+#[case::uv_namespace(
     "[project]\nname = \"api\"\n\n[tool.uv.build-backend]\nmodule-root = \"lib\"\nmodule-name = \"company.service\"",
-    &["src/api", "lib/company/service"], "lib", "company.service"
+    &["src/api/__init__.py", "lib/company/service/__init__.py"], "lib/company/service"
 )]
-#[case::hatchling_prefers_flat_package(
-    "[build-system]\nbuild-backend = \"hatchling.build\"\n\n[project]\nname = \"my-api\"",
-    &["my_api", "src/my_api"], "", "my_api"
+#[case::hatchling_wheel_before_its_build_defaults(
+    "[project]\nname = \"api\"\n\n[tool.hatch.build]\npackages = [\"lib/core\"]\n\n[tool.hatch.build.targets.wheel]\npackages = [\"src/service\"]",
+    &["src/api/__init__.py", "lib/core/__init__.py", "src/service/__init__.py"], "src/service"
 )]
-#[case::hatchling_before_package_creation("[build-system]\nbuild-backend = \"hatchling.build\"\n\n[project]\nname = \"my-api\"", &[], "src", "my_api")]
-#[case::hatchling_wheel_target_overrides_build_defaults(
-    concat!(
-        "[build-system]\nbuild-backend = \"hatchling.build\"\n\n[project]\nname = \"api\"\n\n",
-        "[tool.hatch.build]\npackages = [\"lib/core\"]\n\n[tool.hatch.build.targets.wheel]\npackages = [\"src/service\"]",
-    ),
-    &["src/api", "lib/core", "src/service"], "src", "service"
+#[case::package_only_the_backend_knows(
+    "[build-system]\nbuild-backend = \"maturin\"\n\n[project]\nname = \"my-api\"\n\n[tool.maturin]\npython-source = \"python\"",
+    &["python/geo/__init__.py", "tests/__init__.py"], "python/geo"
 )]
-#[case::maturin_native_submodule(
-    "[build-system]\nbuild-backend = \"maturin\"\n\n[project]\nname = \"my-api\"\n\n[tool.maturin]\npython-source = \"python\"\nmodule-name = \"geo._native\"",
-    &["python/geo", "src/my_api"], "python", "geo"
+#[case::scripts_in_a_source_folder("[project]\nname = \"desk\"", &["src/main.py", "setup.py"], "src")]
+#[case::project_uv_leaves_uninstalled("[build-system]\n\n[project]\nname = \"desk\"\n\n[tool.uv]\npackage = false", &["main.py"], "")]
+#[tokio::test]
+async fn a_python_app_finds_its_package_beside_the_code_that_imports_it(#[case] project: &str, #[case] files: &[&str], #[case] want: &str) -> Result<(), Failure> {
+    let file = located(&beside(("pyproject.toml", project), files), &source("pyproject.toml")).await?;
+    assert_eq!(file.path, Path::new(FOLDER).join(want).join("app_resources/__init__.py"), "{project}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_python_folder_without_a_project_file_takes_the_resources_beside_its_scripts() -> Result<(), Failure> {
+    assert_eq!(located(&[("main.py", "")], &source("pyproject.toml")).await?.path, Path::new("apps/portfolio/app_resources/__init__.py"));
+    Ok(())
+}
+
+#[rstest]
+#[case::default_binary(cargo!("default-run = \"import\"\n"), &["src/main.rs", "src/bin/import.rs"], None, "src/bin")]
+#[case::library_before_binaries(cargo!("[lib]\npath = \"src/core/lib.rs\"\n"), &["src/main.rs", "src/core/lib.rs"], None, "src/core")]
+#[case::library_for_other_languages(cargo!("[lib]\ncrate-type = [\"cdylib\"]\n"), &["src/lib.rs"], None, "src")]
+#[case::binary_beside_a_library_it_cannot_link(cargo!("[lib]\ncrate-type = [\"cdylib\"]\n"), &["src/lib.rs", "src/bin/import.rs"], None, "src/bin")]
+#[case::named_binary_before_the_default(cargo!("default-run = \"portfolio\"\n"), &["src/main.rs", "src/lib.rs", "src/bin/import.rs"], Some("import"), "src/bin")]
+#[tokio::test]
+async fn a_rust_app_finds_its_module_beside_the_crate_it_runs(#[case] manifest: &str, #[case] files: &[&str], #[case] bin: Option<&str>, #[case] want: &str) -> Result<(), Failure> {
+    let file = located(&beside(("Cargo.toml", manifest), files), &json!({ "rust": { "path": FOLDER, "bin": bin } })).await?;
+    assert_eq!(file.path, Path::new(FOLDER).join(want).join("resources/mod.rs"), "{manifest}");
+    Ok(())
+}
+
+// --- [LIBRARIES]
+
+#[rstest]
+#[case::cargo_dependency("Cargo.toml", cargo!("[dependencies]\nzirbana-resources = \"1\""), Library::Referenced)]
+#[case::cargo_dependency_the_app_does_not_always_have(
+    "Cargo.toml",
+    cargo!("[dependencies]\nzirbana-resources = { version = \"1\", optional = true }\n[target.'cfg(windows)'.dependencies]\nzirbana-resources = \"1\"\n[dev-dependencies]\nzirbana-resources = \"1\""),
+    Library::Embedded
 )]
-#[case::scikit_build_searches_python("[build-system]\nbuild-backend = \"scikit_build_core.build\"\n\n[project]\nname = \"my-pkg\"", &["python/my_pkg"], "python", "my_pkg")]
-#[case::maturin_beside_a_crate_elsewhere(
-    "[build-system]\nbuild-backend = \"maturin\"\n\n[project]\nname = \"my-api\"\n\n[tool.maturin]\nmanifest-path = \"rust/Cargo.toml\"",
-    &["src/my_api"], "src", "my_api"
+#[case::cargo_dependency_under_another_name("Cargo.toml", cargo!("[dependencies]\nshared = { package = \"zirbana-resources\", version = \"1\" }"), Library::Embedded)]
+#[case::csharp_project_of_one_framework(
+    "Api.csproj",
+    csproj!("", r#"<PropertyGroup><TargetFramework>net11.0</TargetFramework></PropertyGroup><ItemGroup><ProjectReference Include="../Zirbana/Zirbana.csproj" /></ItemGroup>"#),
+    Library::Referenced
 )]
-#[case::poetry_include_of_files_below_a_package(
-    "[tool.poetry]\nname = \"desk\"\npackages = [{ include = \"shop/**/*.py\" }]\n\n[build-system]\nbuild-backend = \"poetry.core.masonry.api\"",
-    &["shop"], "", "shop"
+#[case::csharp_engine_which_brings_it(
+    "Api.csproj",
+    csproj!("net10.0;net11.0", r#"<ItemGroup><PackageReference Include="Zirbana.Engine" Version="1.0.0" /></ItemGroup>"#),
+    Library::Referenced
 )]
-#[case::setuptools_folder_of_a_package(
-    "[project]\nname = \"desk\"\n\n[tool.setuptools]\npackages = [\"desk\"]\npackage-dir = { desk = \"lib/desk\" }\n\n[build-system]\nbuild-backend = \"setuptools.build_meta\"",
-    &["lib/desk"], "lib", "desk"
-)]
-#[case::uv_modules_settled_by_the_published_one(
-    "[project]\nname = \"shop\"\nimport-names = [\"desk\", \"admin; private\"]\n\n[tool.uv.build-backend]\nmodule-name = [\"desk\", \"admin\"]",
-    &["src/desk", "src/admin"], "src", "desk"
-)]
-#[case::published_import_takes_precedence_over_private_helper(
-    "[project]\nname = \"desk\"\nimport-names = [\"support; private\", \"billing\"]",
-    &["src/support", "billing", "src/desk"], "", "billing"
+#[case::nuget_package_of_one_framework(
+    "Api.csproj",
+    csproj!("net10.0;net11.0", r#"<ItemGroup Condition="'$(TargetFramework)' == 'net11.0'"><PackageReference Include="Zirbana" Version="1.0.0" /></ItemGroup>"#),
+    Library::Embedded
 )]
 #[tokio::test]
-async fn python_places_resources_inside_the_backend_package(#[case] pyproject: &str, #[case] packages: &[&str], #[case] import_root: &str, #[case] package: &str) -> Result<(), Failure> {
-    let (_temp, root) = project_tree(&[("apps/api/pyproject.toml", pyproject)])?;
-    let folder = root.join(API);
-    packages.iter().try_for_each(|name| {
-        let dir = folder.join(name);
-        fs_err::create_dir_all(&dir)?;
-        fs_err::write(dir.join("__init__.py"), "")
-    })?;
-    let (path, source) = generated(&root, json!({"python": {"path": API}})).await?;
-    let imports = Path::new(API).join(import_root);
-    let expected = imports.join(package.replace('.', "/")).join("app_resources/__init__.py");
-    assert_eq!(path, expected, "{pyproject}");
-    let path = root.join(path);
-    fs_err::create_dir_all(path.with_file_name(""))?;
-    fs_err::write(path, source)?;
-    let read = format!("import sys; sys.path.insert(0, sys.argv[1]); from {package}.app_resources import fixtures; print(fixtures.db.request['postgres']['extensions'][0])");
-    assert_eq!(passed(Command::new("python3").args(["-I", "-B", "-c", &read]).arg(root.join(imports)))?, "vector\n", "{pyproject}");
+async fn an_app_shares_the_connection_types_it_can_always_import(#[case] project: &str, #[case] text: &str, #[case] want: Library) -> Result<(), Failure> {
+    let target = located(&[(project, text), ("src/main.rs", "")], &source(project)).await?.target;
+    assert_matches!(target, Target::Rust { library } | Target::CSharp { library, .. } if library == want, "{text}");
+    Ok(())
+}
+
+// --- [REFUSALS]
+
+#[rstest]
+#[case::circular_base(&[("tsconfig.json", r#"{ "extends": "./a.json" }"#), ("a.json", r#"{ "extends": "./tsconfig.json" }"#)], &["Circular"])]
+#[case::source_root_elsewhere(&[("tsconfig.json", r#"{ "compilerOptions": { "rootDir": "../../outside" } }"#)], &["`outside`", "`apps/portfolio/zirbana/resources.ts`"])]
+#[case::setting_of_another_type(&[("pyproject.toml", "[tool.uv.build-backend]\nmodule-root = 3")], &["`tool.uv.build-backend.module-root`", "string"])]
+#[case::installed_scripts_without_a_package(&[("pyproject.toml", "[build-system]\n\n[project]\nname = \"desk\""), ("main.py", "")], &["no package", "`tool.uv.package = false`"])]
+#[case::wheel_that_would_leave_the_file_out(
+    &[("pyproject.toml", "[build-system]\n\n[tool.setuptools]\npackages = [\"desk\"]"), ("desk/__init__.py", "")],
+    &["`desk.app_resources`", "`tool.setuptools.packages`"]
+)]
+#[case::several_binaries(&[("Cargo.toml", cargo!("")), ("src/main.rs", ""), ("src/bin/import.rs", "")], &["`bin`", "portfolio", "import"])]
+#[case::compile_item_one_framework_removes(
+    &[("Api.csproj", csproj!("net10.0;net11.0", r#"<ItemGroup Condition="'$(TargetFramework)' == 'net10.0'"><Compile Remove="zirbana/Zirbana.g.cs" /></ItemGroup>"#))],
+    &["apps/portfolio/zirbana/Zirbana.g.cs", "net10.0"]
+)]
+#[case::namespace_of_each_framework(
+    &[("Api.csproj", csproj!("net10.0;net11.0", "<PropertyGroup><RootNamespace>Studio.$(TargetFramework.Replace('.', '_'))</RootNamespace></PropertyGroup>"))],
+    &["Studio.net10_0", "Studio.net11_0"]
+)]
+#[tokio::test]
+async fn a_project_that_fits_no_app_file_is_refused_by_name_with_the_reason(#[case] files: &[(&str, &str)], #[case] words: &[&str]) {
+    let stated = files.first().map_or_default(|(project, _)| *project);
+    assert_matches!(
+        located(files, &source(stated)).await,
+        Err(Failure::Placed(ProjectError::Refused { project, reason })) if project == Path::new(FOLDER).join(stated) && words.iter().all(|word| reason.contains(word)),
+        "{files:?}"
+    );
+}
+
+#[rstest]
+#[case::node(json!({ "node": { "path": "apps/absent" } }), "apps/absent")]
+#[case::python(json!({ "python": { "path": "apps/absent" } }), "apps/absent")]
+#[case::rust(json!({ "rust": { "path": "apps/absent" } }), "apps/absent/Cargo.toml")]
+#[case::crate_without_a_manifest(json!({ "rust": { "path": FOLDER } }), "apps/portfolio/Cargo.toml")]
+#[case::dotnet(json!({ "dotnet": { "path": "apps/portfolio/Absent.csproj" } }), "apps/portfolio/Absent.csproj")]
+#[case::static_files(json!({ "files": { "folder": "apps/absent" } }), "apps/absent")]
+#[case::static_files_of_a_build(json!({ "files": { "folder": "dist", "from": { "node": { "path": "apps/absent" } } } }), "apps/absent")]
+#[tokio::test]
+async fn a_path_that_leads_nowhere_is_named(#[case] source: Value, #[case] want: &str) {
+    assert_matches!(located(&[], &source).await, Err(Failure::Placed(ProjectError::Inaccessible { path, source })) if path == Path::new(want) && source.kind() == io::ErrorKind::NotFound);
+}
+
+#[tokio::test]
+async fn a_folder_is_no_project_file_of_dotnet() {
+    let refused = located(&[], &json!({ "dotnet": { "path": FOLDER } })).await;
+    assert_matches!(refused, Err(Failure::Placed(ProjectError::Refused { project, reason })) if project == Path::new(FOLDER) && reason.contains("`.csproj`"));
+}
+
+#[tokio::test]
+async fn a_binary_the_crate_does_not_have_is_refused() {
+    let refused = located(&[("Cargo.toml", cargo!("")), ("src/main.rs", "")], &json!({ "rust": { "path": FOLDER, "bin": "tiles" } })).await;
+    assert_matches!(refused, Err(Failure::Placed(ProjectError::Refused { reason, .. })) if reason.contains("`tiles`"));
+}
+
+#[rstest]
+#[case::library(cargo!("[lib]\nname = \"resources\"\n"), "its library")]
+#[case::dependency(cargo!("[dependencies]\nresources = { package = \"tiles\", version = \"1\" }\n"), "its dependency `tiles`")]
+#[tokio::test]
+async fn a_rust_app_that_uses_the_name_of_the_module_is_told_who_holds_it(#[case] manifest: &str, #[case] want: &str) {
+    let refused = located(&beside(("Cargo.toml", manifest), &["src/main.rs", "src/lib.rs"]), &source("Cargo.toml")).await;
+    assert_matches!(refused, Err(Failure::Placed(ProjectError::Taken { holder, .. })) if holder == want, "{manifest}");
+}
+
+#[rstest]
+#[case::program_outside_the_search_path("Api.csproj", "<Project/>", Some("/absent"), "Install `dotnet`")]
+#[case::workspace_without_typescript("tsconfig.json", "{}", None, "7.1 or later")]
+#[tokio::test]
+async fn a_missing_tool_is_named_with_the_way_to_get_it(#[case] project: &str, #[case] text: &str, #[case] path: Option<&str>, #[case] advice: &str) -> Result<(), Failure> {
+    let (_temp, root) = tree(&[(project, text)])?;
+    let app = app("portfolio", &source(project))?;
+    let located = SourceTree { root: &root, toolchain: Toolchain { path: path.map(OsStr::new), .. }, .. }.locate([&app]).await?;
+    assert_matches!(located.as_slice(), [(_, Err(ProjectError::Unavailable { reason, .. }))] if reason.contains(advice));
     Ok(())
 }
 
 #[tokio::test]
 async fn one_app_that_cannot_be_placed_hides_no_other_file() -> Result<(), Failure> {
-    let (_temp, root) = project_tree(&[
+    let (_temp, root) = tree(&[
         ("broken/tsconfig.json", "{}"),
         ("broken/node_modules/typescript/package.json", r#"{ "name": "typescript", "exports": { "./sync": "./sync.js" } }"#),
         ("broken/node_modules/typescript/sync.js", "throw new Error('no compiler here');"),
         ("refused/tsconfig.json", "{"),
         ("whole/tsconfig.json", "{}"),
+        ("bins/Cargo.toml", cargo!("")),
+        ("bins/src/bin/first.rs", ""),
+        ("bins/src/bin/second.rs", ""),
     ])?;
-    let apps = ["broken", "refused", "whole", "alias"].map(|name| {
-        let path = if name == "alias" { "whole" } else { name };
-        serde_path_to_error::deserialize::<_, App>(json!({ "id": format!("app:{name}"), "source": { "node": { "path": path } } }))
-    });
-    let apps = apps.into_iter().collect::<Result<Vec<_>, _>>()?;
+    fs_err::os::unix::fs::symlink("whole", root.join(FOLDER).join("linked"))?;
+    let node = |name: &str, folder: &str| app(name, &json!({ "node": { "path": format!("{FOLDER}/{folder}") } }));
+    let rust = |bin: &str| app(bin, &json!({ "rust": { "path": format!("{FOLDER}/bins"), "bin": bin } }));
+    let apps = [node("broken", "broken")?, node("refused", "refused")?, node("whole", "whole")?, node("alias", "linked")?, rust("first")?, rust("second")?];
     let located = source_tree(&root).locate(&apps).await?;
-    let [(_, broken), (_, refused), (_, whole), (_, alias)] = located.as_slice() else { return Err(Failure::Unplaced { project: root }) };
+    let [(_, broken), (_, refused), (_, whole), (_, alias), (_, first), (_, second)] = located.as_slice() else { return Err(Failure::Unplaced { project: root }) };
     assert_matches!(broken, Err(ProjectError::Unavailable { reason, .. }) if reason.contains("no compiler here"));
-    assert_matches!(refused, Err(ProjectError::Refused { project, .. }) if project == Path::new("refused/tsconfig.json"));
-    assert_matches!(whole, Ok(GeneratedFile { path, .. }) if path == Path::new("whole/zirbana/resources.ts"));
+    assert_matches!(refused, Err(ProjectError::Refused { project, .. }) if project == Path::new("apps/portfolio/refused/tsconfig.json"));
+    assert_matches!(whole, Ok(GeneratedFile { path, .. }) if path == Path::new("apps/portfolio/whole/zirbana/resources.ts"));
     assert_matches!(alias, Err(ProjectError::Taken { holder, .. }) if holder == "app `whole`");
+    assert_matches!((first, second), (Ok(_), Err(ProjectError::Taken { holder, .. })) if holder == "app `first`");
     Ok(())
 }
+
+// --- [WRITING]
 
 #[rstest]
-#[case::missing_project("[build-system]\nbuild-backend = \"hatchling.build\"", &["neither a project name"])]
-#[case::unknown_backend("[project]\nname = \"api\"\n[build-system]\nbuild-backend = \"build.unknown\"", &["`build.unknown`"])]
-#[case::wrong_module_type("[project]\nname = \"api\"\n[tool.uv.build-backend]\nmodule-root = 3", &["`tool.uv.build-backend.module-root`", "string"])]
-#[case::owned_and_shared_import("[project]\nname = \"api\"\nimport-names = [\"company\", \"api\"]\nimport-namespaces = [\"company\", \"api\"]", &["api, company"])]
-#[case::pep_794("[project]\nname = \"desk\"\nimport-names = [\"desk.worker\", \"admin\", \"desk\"]", &["admin, desk"])]
-#[case::uv_module_array("[project]\nname = \"shop\"\n[tool.uv.build-backend]\nmodule-name = [\"desk.worker\", \"desk\", \"admin\"]", &["admin, desk"])]
+#[case::compiled_code_beside_it(&[("zirbana/__pycache__/resources.pyc", "")], true)]
+#[case::file_of_ours_beside_a_rule_the_team_edited(&[("zirbana/resources.ts", "// Resources of app `portfolio`, written by `zirbana generate`.\n"), ("zirbana/.gitignore", "*.log\n")], true)]
+#[case::file_of_the_team_that_quotes_our_heading(&[("zirbana/resources.ts", "import a from 'a';\n\n\nconst text = 'written by `zirbana generate`';\n")], false)]
 #[tokio::test]
-async fn python_project_refusals_name_the_file_and_wrong_value(#[case] pyproject: &str, #[case] words: &[&str]) -> Result<(), Failure> {
-    let (_temp, root) = project_tree(&[("apps/api/pyproject.toml", pyproject)])?;
-    let config = Path::new(API).join("pyproject.toml");
-    let source = app(&json!({"python": {"path": API}}))?;
-    assert_matches!(
-        located(&root, &source).await,
-        Err(ProjectError::Refused { project, reason }) if project == config && words.iter().all(|word| reason.contains(word)),
-        "{pyproject}"
-    );
+async fn a_file_is_replaced_when_the_engine_wrote_it(#[case] files: &[(&str, &str)], #[case] is_written: bool) -> Result<(), Failure> {
+    let (_temp, root) = tree(files)?;
+    let (root, app, path) = (root.join(FOLDER), app("portfolio", &source(""))?, "zirbana/resources.ts");
+    let written = source_tree(&root).write([(app.id.name(), path, "export {};\n".to_owned())]).await;
+    let refused = written.as_ref().is_err_and(|(name, error)| name == app.id.name() && matches!(error, ProjectError::Taken { .. }));
+    let is_new = fs_err::read_to_string(root.join(path)).is_ok_and(|text| text == "export {};\n");
+    assert_eq!((is_new, refused), (is_written, !is_written), "{files:?}: {written:?}");
     Ok(())
 }
 
 #[tokio::test]
-async fn csharp_namespaces_allow_an_app_to_reference_the_binding() -> Result<(), Failure> {
-    let cases = [
-        ("my-api.csproj", "", "my_api", "my_api.Resources"),
-        ("3d.Api.csproj", "", "_3d.Api", "_3d.Api.Resources"),
-        ("Api.csproj", "<PropertyGroup><RootNamespace>Studio.event</RootNamespace></PropertyGroup>", "Studio.@event", "Studio.event.Resources"),
-    ];
-    let (paths, bindings) = join_all(cases.map(async |(filename, configuration, ..)| {
-        let (_temp, root) = project_tree(&[])?;
-        write_csproj(&root.join(filename), "Exe", configuration)?;
-        generated(&root, json!({"dotnet": {"path": filename}})).await
-    }))
-    .await
-    .into_iter()
-    .collect::<Result<(Vec<_>, Vec<_>), _>>()?;
-    assert_eq!(paths, cases.map(|_| Path::new("zirbana/Zirbana.g.cs")));
-    let main = cases.map(|(_, _, qualified, _)| format!("System.Console.WriteLine(typeof({qualified}.Resources).FullName);")).join("\n");
-    let (_temp, root) = project_tree(&[("Program.cs", &main)])?;
-    core::iter::zip(cases, bindings).try_for_each(|((filename, ..), binding)| fs_err::write(root.join(filename).with_extension("cs"), binding))?;
-    let project = root.join("Namespaces.csproj");
-    write_csproj(&project, "Exe", "")?;
-    let names = passed(&mut dotnet(&project)?)?;
-    assert_eq!(names.lines().collect::<Vec<_>>(), cases.map(|(_, _, _, runtime)| runtime), "{cases:?}");
+async fn a_folder_above_a_linked_app_is_found_behind_the_link() -> Result<(), Failure> {
+    let (_temp, root) =
+        tree(&[("../../services/api/pyproject.toml", "[project]\nname = \"api\"\n\n[tool.uv.build-backend]\nmodule-root = \"../shared/src\""), ("../../services/shared/src/api/__init__.py", "")])?;
+    fs_err::os::unix::fs::symlink("../services/api", root.join("apps/api"))?;
+    let api = app("api", &json!({ "python": { "path": "apps/api" } }))?;
+    let files = source_tree(&root).locate([&api]).await?;
+    assert_matches!(files.as_slice(), [(_, Ok(GeneratedFile { path, .. }))] if path == Path::new("services/shared/src/api/app_resources/__init__.py"));
     Ok(())
 }
 
-#[rstest]
-#[case::default_items_disabled("<PropertyGroup><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup>")]
-#[case::generated_file_removed(r#"<ItemGroup><Compile Remove="zirbana/Zirbana.g.cs" /></ItemGroup>"#)]
 #[tokio::test]
-async fn csharp_refuses_to_place_a_binding_when_msbuild_excludes_it(#[case] configuration: &str) -> Result<(), Failure> {
-    let temp = TempDir::new()?;
-    let root = fs_err::canonicalize(temp.path())?;
-    let project = root.join("Api.csproj");
-    let target = root.join("zirbana/Zirbana.g.cs");
-    write_csproj(&project, "Library", configuration)?;
-    let source = app(&json!({"dotnet": {"path": "Api.csproj"}}))?;
-    assert_matches!(
-        located(&root, &source).await,
-        Err(ProjectError::Refused { project: refused, reason })
-            if refused == Path::new("Api.csproj") && reason.contains("zirbana/Zirbana.g.cs") && reason.contains(DOTNET_FRAMEWORK),
-        "{} excludes {} with {configuration}", project.display(), target.display(),
-    );
-    assert!(!fs_err::exists(&target)?, "placement must leave the excluded output absent");
+async fn runs_that_write_new_files_at_once_all_succeed_and_leave_each_whole() -> Result<(), Failure> {
+    let (_temp, root) = tree(&[])?;
+    let (app, text) = (app("portfolio", &source(""))?, "whole ".repeat(2_000));
+    let (tree, files) = (source_tree(&root), (0..256).map(|folder| format!("{folder}/resources.ts")).collect::<Vec<_>>());
+    let runs = (0..4).flat_map(|_| &files).map(|file| tree.write([(app.id.name(), file, text.clone())]));
+    let refused = join_all(runs).await.into_iter().filter_map(Result::err).map(|(_, error)| error.to_string()).collect::<Vec<_>>();
+    let torn = files.iter().filter(|file| fs_err::read_to_string(root.join(file)).ok().as_ref() != Some(&text)).collect::<Vec<_>>();
+    assert_eq!((refused, torn), (Vec::new(), Vec::new()));
     Ok(())
 }

@@ -1,146 +1,62 @@
 use core::assert_matches;
 use core::error::Error;
-use core::num::NonZero;
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use nonempty_collections::nev;
 use rstest::rstest;
-use zirbana_machine::files::Entry;
-use zirbana_service_manager::supervision::{Attempts, Check, Limits, Restart, Scope, Signal, Start, Stop};
-use zirbana_service_manager::{Field, Manager, Readiness, Service, ServiceError};
+use tempfile::TempDir;
+use zirbana_service_manager::supervision::Scope;
+use zirbana_service_manager::{Field, InstalledService, Manager, Observation, Schedule, Service, ServiceError, Timing};
 
-use super::fixtures::{home, sections, service, services, sync, unit};
+use super::fixtures::{HOURLY, PREFIX, first, home, service, services, sync, unit};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const PATH: &str = "PATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin\"\n";
+fn running(program: &str) -> Service { Service { program: program.to_owned(), ..sync() } }
 
-fn directive(service: &Service, home: &str, key: &str) -> Result<String, Box<dyn Error>> {
-    let services = services(Manager::Systemd, Path::new(home));
-    let text = unit(&services.files(service)?, &services.unit_path(&service.id, service.start))?;
-    Ok(text.lines().find(|line| line.split_once('=').is_some_and(|(name, _)| name == key)).ok_or("the unit lacks the directive")?.to_owned())
-}
+fn within(folder: &str) -> Service { Service { working_directory: Some(PathBuf::from(folder)), ..sync() } }
+
+fn with_variable(name: &str, value: &str) -> Service { Service { environment: [(name.to_owned(), value.to_owned())].into(), ..sync() } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::login_defaults(
-    sync(),
-    "/home/dev/.config/systemd/user/example.sync.service",
-    "/home/dev/.example",
-    PATH,
-    &["StartLimitIntervalSec=0"],
-    &[r#"ExecStart=:"/opt/sync/sync" "--watch""#, "Restart=on-failure", "RestartMaxDelaySec=32s", "RestartSec=1s", "RestartSteps=5", "TimeoutStopSec=10s", "Type=exec",
-        "WorkingDirectory=/home/dev/.example"],
-    &["WantedBy=default.target"],
-)]
-#[case::system_service_with_limits_and_order(
-    Service {
-        environment: BTreeMap::from([("LOG".to_owned(), "warn".to_owned())]),
-        working_directory: Some(PathBuf::from("/srv/sync")),
-        user: Some("backup".to_owned()),
-        limits: Limits { memory: NonZero::new(1 << 30), cpus: NonZero::new(2), files: NonZero::new(4096) },
-        after: BTreeSet::from(["example.net".to_owned()]),
-        restart: Restart::Always,
-        attempts: Attempts::Count(const { NonZero::new(5).unwrap() }),
-        readiness: Some(Readiness::Notify { within: Duration::from_mins(1) }),
-        stop: Stop { signal: Some(Signal::Hup), within: Duration::from_secs(45) },
-        ..service("sync", Scope::System, &["/opt/sync/sync", "--watch"])
-    },
-    "/etc/systemd/system/example.sync.service",
-    "/var/lib/example",
-    "LOG=\"warn\"\nPATH=\"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin\"\n",
-    &["After=example.net.service", "After=network-online.target", "StartLimitBurst=5", "StartLimitIntervalSec=infinity", "Wants=example.net.service", "Wants=network-online.target"],
-    &["CPUQuota=200%", r#"ExecStart=:"/opt/sync/sync" "--watch""#, "KillSignal=SIGHUP", "LimitNOFILE=4096", "MemoryMax=1073741824", "Restart=always", "RestartMaxDelaySec=32s",
-        "RestartSec=1s", "RestartSteps=5", "TimeoutStartSec=1m", "TimeoutStopSec=45s", "Type=notify", "User=backup", "WorkingDirectory=/srv/sync"],
-    &["WantedBy=multi-user.target"],
-)]
-#[case::manual_service(
-    Service { start: Start::Manual, restart: Restart::Never, stop: Stop { signal: None, within: Duration::new(1, 1_000) }, ..sync() },
-    "/home/dev/.config/systemd/user/example.sync.service",
-    "/home/dev/.example",
-    PATH,
-    &["StartLimitIntervalSec=0"],
-    &[r#"ExecStart=:"/opt/sync/sync" "--watch""#, "Restart=no", "TimeoutStopSec=1s 1µs", "Type=exec", "WorkingDirectory=/home/dev/.example"],
-    &[],
-)]
-fn systemd_reads_each_setting_in_its_own_section(
-    #[case] stated: Service,
-    #[case] path: &str,
-    #[case] state: &str,
-    #[case] variables: &str,
-    #[case] requirements: &[&str],
-    #[case] execution: &[&str],
-    #[case] enrollment: &[&str],
-) -> Result<(), Box<dyn Error>> {
-    let files = services(Manager::Systemd, Path::new(home(Manager::Systemd))).files(&stated)?;
-    let environment = Path::new(state).join("services/example.sync.env");
-    let link = files.iter().find_map(|(link, entry)| if let Entry::Link(target) = entry { Some((link.to_str()?, target.as_path())) } else { None });
-    let target = enrollment.first().and_then(|line| line.strip_prefix("WantedBy="));
-    let wanted = target.map(|target| path.replace("/example.sync.service", &format!("/{target}.wants/example.sync.service")));
-    assert_eq!(link, wanted.as_deref().map(|wants| (wants, Path::new(path))), "a started unit is enabled by its link");
-    assert_eq!(unit(&files, &environment)?.as_str(), variables);
-    let held = format!("EnvironmentFile={}", environment.display());
-    let mut execution = [held.as_str(), "StandardError=journal", "StandardOutput=journal"].into_iter().chain(execution.iter().copied()).collect::<Vec<_>>();
-    execution.sort_unstable();
-    let install = (!enrollment.is_empty()).then(|| ("Install", enrollment.to_vec()));
-    let written = unit(&files, Path::new(path))?;
-    assert_eq!(sections(&written)?, [("Unit", requirements.to_vec()), ("Service", execution)].into_iter().chain(install).collect(), "{written}");
+#[case::as_stated(Duration::from_hours(2), "TimeoutStartSec=2h\n")]
+#[case::finer_than_systemd_counts(Duration::from_secs(100) / 3, "TimeoutStartSec=33s 333ms 333µs\n")]
+#[case::zero_which_systemd_reads_as_no_limit(Duration::ZERO, "TimeoutStartSec=1µs\n")]
+fn a_run_on_a_schedule_ends_after_its_time(#[case] within: Duration, #[case] want: &str) -> Result<(), Box<dyn Error>> {
+    let stated = Service { schedule: Some(Schedule { timing: Timing::Interval(HOURLY), within }), ..sync() };
+    let run = unit(&services(Manager::Systemd, Path::new("/home/dev")).files(&stated)?, Path::new("/home/dev/.config/systemd/user/example.sync.service"))?;
+    assert!(run.contains(want), "{run}");
     Ok(())
 }
 
 #[rstest]
-#[case::arguments(
-    service("sync", Scope::User, &["/opt/sync/sync", "AZaz09_./:@+,=-", "two words", "say\"hi\"", "a\\b", "$HOME", "100%", "", ";", "first\nsecond\rthird", "a\\nb"]),
-    "/home/dev",
-    r#"ExecStart=:"/opt/sync/sync" "AZaz09_./:@+,=-" "two words" "say\"hi\"" "a\\b" "$HOME" "100%%" "" ";" "first\nsecond\rthird" "a\\nb""#
-)]
-#[case::program_of_a_space_a_dollar_and_a_percent(service("sync", Scope::User, &["/opt/my $dir/sync%1", "--watch"]), "/home/dev", r#"ExecStart=:"/opt/my $dir/sync%%1" "--watch""#)]
-#[case::folder_ending_in_an_escaped_backslash(Service { working_directory: Some(PathBuf::from(r"/srv/100% a\\")), ..sync() }, "/home/dev", r"WorkingDirectory=/srv/100%% a\\")]
-#[case::home_of_a_pattern(sync(), "/home/ops[1]*", r"EnvironmentFile=/home/ops\[1]\*/.example/services/example.sync.env")]
-#[case::stop_at_once(Service { stop: Stop { signal: None, within: Duration::ZERO }, ..sync() }, "/home/dev", "TimeoutStopSec=1µs")]
-#[case::stop_without_end(Service { stop: Stop { signal: None, within: Duration::MAX }, ..sync() }, "/home/dev", "TimeoutStopSec=2562047788h 54s 775ms 807µs")]
-#[case::home_of_a_percent(sync(), "/home/ops%1", "EnvironmentFile=/home/ops%%1/.example/services/example.sync.env")]
-fn each_value_is_written_as_systemd_reads_it(#[case] stated: Service, #[case] home: &str, #[case] want: &str) -> Result<(), Box<dyn Error>> {
-    let key = want.split_once('=').ok_or("a directive has a key")?.0;
-    assert_eq!(directive(&stated, home, key)?, want);
-    Ok(())
-}
-
-#[test]
-fn a_runner_performs_the_check_after_each_start_within_one_deadline() -> Result<(), Box<dyn Error>> {
-    let runner = ["/opt/example/current/example", "ready", r#"{"exec":["test","-e","/run/100% $up"]}"#].map(str::to_owned);
-    let check = Check::Command(nev!["test".to_owned(), "-e".to_owned(), "/run/100% $up".to_owned()]);
-    let stated = Service {
-        readiness: Some(Readiness::Check { check, within: Duration::from_millis(90_125), runner: runner.into() }),
-        stop: Stop { signal: None, within: Duration::from_secs(2) },
-        ..service("sync", Scope::System, &["/opt/sync/sync"])
-    };
-    let written = |key| directive(&stated, "/home/dev", key);
-    assert_eq!(written("ExecStartPost")?, r#"ExecStartPost=:"/opt/example/current/example" "ready" "{\"exec\":[\"test\",\"-e\",\"/run/100%% $up\"]}""#);
-    assert_eq!((written("Type")?, written("TimeoutStartSec")?), ("Type=exec".to_owned(), "TimeoutStartSec=1m 32s 125ms".to_owned()), "the check and the stop both fit the start deadline");
-    Ok(())
+#[case::program_with_a_nul(Manager::Launchd, running("/opt/sync\0/sync"), Field::Text, "/opt/sync\0/sync")]
+#[case::argument_with_a_nul(Manager::Launchd, service("sync", Scope::User, &["/opt/sync/sync", "a\0b"]), Field::Text, "a\0b")]
+#[case::argument_with_a_nul(Manager::Systemd, service("sync", Scope::User, &["/opt/sync/sync", "a\0b"]), Field::Text, "a\0b")]
+#[case::value_with_a_nul(Manager::Launchd, with_variable("LOG", "a\0b"), Field::Environment, "LOG")]
+#[case::variable_systemd_ignores(Manager::Systemd, with_variable("app.port", "80"), Field::Environment, "app.port")]
+#[case::folder_of_two_lines(Manager::Systemd, within("/srv/a\nExecStartPre=/bin/false"), Field::Text, "/srv/a\nExecStartPre=/bin/false")]
+#[case::folder_that_ends_in_a_blank(Manager::Systemd, within("/srv/my folder "), Field::Text, "/srv/my folder ")]
+#[case::program_below_no_root(Manager::Systemd, running("bin/sync"), Field::Text, "bin/sync")]
+#[case::program_of_a_quoted_name(Manager::Systemd, running("/opt/o'brien/sync"), Field::Text, "/opt/o'brien/sync")]
+fn what_a_process_would_not_receive_as_stated_is_refused(#[case] manager: Manager, #[case] stated: Service, #[case] want: Field, #[case] text: &str) {
+    let refused = services(manager, Path::new(home(manager))).plan(PREFIX, &[stated], &Observation::default()).map_err(first);
+    assert_matches!(refused, Err(ServiceError::Unsupported { field, found, .. }) if field == want && found.starts_with(text));
 }
 
 #[rstest]
-#[case::line_break("/srv/a\nExecStartPre=/bin/false")]
-#[case::carriage_return("/srv/a\rb")]
-#[case::trailing_backslash("/srv/a\\")]
-#[case::trailing_space("/srv/a ")]
-fn a_folder_no_unit_line_can_hold_is_refused(#[case] folder: &str) {
-    let stated = Service { working_directory: Some(PathBuf::from(folder)), ..sync() };
-    let refused = services(Manager::Systemd, Path::new("/home/dev")).files(&stated);
-    assert_matches!(refused, Err(ServiceError::Unsupported { field: Field::Text, manager: Manager::Systemd, found, .. }) if found == folder);
-}
-
-#[test]
-fn each_variable_is_a_line_of_its_environment_file_in_byte_order_of_names() -> Result<(), Box<dyn Error>> {
-    let variables = [("PATH", "/opt/my bin"), ("lower", ""), ("Zed", "AZaz09_./:@+,=-"), ("_under", "say \"hi\" a\\b $HOME 100%"), ("CR", "x\ny\rz")];
-    let stated = Service { environment: variables.map(|(name, value)| (name.to_owned(), value.to_owned())).into(), ..sync() };
-    let files = services(Manager::Systemd, Path::new("/home/dev")).files(&stated)?;
-    let want = concat!("CR=\"x\ny\rz\"\n", "PATH=\"/opt/my bin\"\n", "Zed=\"AZaz09_./:@+,=-\"\n", r#"_under="say \"hi\" a\\b $HOME 100%""#, "\n", "lower=\"\"\n");
-    assert_eq!(unit(&files, Path::new("/home/dev/.example/services/example.sync.env"))?, want);
+#[case::words_of_every_kind(&["/opt/my $dir/sync", "say \"hi\"", "a\\", "50%", "", "two\nlines"])]
+#[case::word_that_ends_in_a_quote_and_a_blank(&["/opt/sync/sync", "say \"hi\" "])]
+#[tokio::test]
+async fn the_words_of_an_installed_service_are_read_back(#[case] command: &[&str]) -> Result<(), Box<dyn Error>> {
+    let folder = TempDir::new()?;
+    let (services, stated) = (services(Manager::Systemd, folder.path()), service("sync", Scope::User, command));
+    let path = services.unit_path(&stated.id, stated.start);
+    fs_err::create_dir_all(path.parent().ok_or("a unit has a folder")?)?;
+    fs_err::write(&path, unit(&services.files(&stated)?, &path)?)?;
+    let words = command.iter().map(|word| (*word).to_owned()).collect();
+    assert_eq!(services.installed(PREFIX, Scope::User).await.map_err(first)?, [InstalledService { service: stated.id, path, command: Some(words) }]);
     Ok(())
 }

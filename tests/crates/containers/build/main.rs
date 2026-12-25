@@ -12,30 +12,12 @@ mod source;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-async fn wrote(folder: &Path, path: &str, bytes: &[u8]) -> io::Result<()> {
-    let file = folder.join(path);
-    fs_err::tokio::create_dir_all(file.parent().unwrap_or(folder)).await?;
-    fs_err::tokio::write(file, bytes).await
-}
-
-fn git_command(folder: &Path) -> Command {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(folder).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").stdin(Stdio::null()).kill_on_drop(true);
-    command
-}
-
-async fn git(folder: &Path, arguments: &[&str]) -> io::Result<String> { git_output(git_command(folder).args(arguments)).await }
-
-async fn git_output(command: &mut Command) -> io::Result<String> {
+async fn shell(folder: &Path, script: &str, arguments: &[&str]) -> io::Result<String> {
+    let mut command = Command::new("sh");
+    command.args(["-ec", script, "sh"]).args(arguments).current_dir(folder).stdin(Stdio::null()).kill_on_drop(true);
+    command.envs([("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_ALLOW_PROTOCOL", "file"), ("JJ_CONFIG", "/dev/null")]);
+    command.envs(["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"].map(|name| (name, "trial")));
     let output = command.output().await?;
-    output.status.success().ok_or_else(|| io::Error::other(format!("{:?} ended with {}: {}", command.as_std(), output.status, String::from_utf8_lossy(&output.stderr))))?;
-    Ok(String::from_utf8(output.stdout).map_err(io::Error::other)?.trim_end_matches('\n').to_owned())
-}
-
-async fn commit(folder: &Path) -> io::Result<()> {
-    git(folder, &["init", "--quiet", "--initial-branch=main"]).await?;
-    git(folder, &["config", "user.name", "Trial"]).await?;
-    git(folder, &["config", "user.email", "trial@example.com"]).await?;
-    git(folder, &["add", "--all"]).await?;
-    git(folder, &["commit", "--quiet", "--message", "fixture"]).await.map(drop)
+    output.status.success().ok_or_else(|| io::Error::other(format!("{script}\nended with {}: {}", output.status, String::from_utf8_lossy(&output.stderr))))?;
+    String::from_utf8(output.stdout).map_err(io::Error::other)
 }

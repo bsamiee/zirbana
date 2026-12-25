@@ -2,11 +2,12 @@ use core::fmt;
 use core::net::IpAddr;
 use core::num::NonZero;
 
+use bytesize::ByteSize;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use zirbana_accounts::{Observation, Provider, ProviderError, Refusal, Resource, Standing, is_same};
 
-use crate::disks::DiskKind;
+use crate::disks::{DiskKind, is_busy};
 use crate::hardware::Hardware;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -48,28 +49,32 @@ impl Resource for Machine {
     const MANAGED: &'static [&'static str] = <Change<'static> as strum::VariantNames>::VARIANTS;
 
     fn compare(found: &Observation<Self>, change: &Change<'_>, provider: Provider) -> Standing {
-        let (power, disks) = (found.observed.power, &found.observed.disks);
-        match (change, power) {
-            (Change::Retain(_), PowerState::Deleting | PowerState::Deleted) | (Change::Power(Power::On), PowerState::Running) | (Change::Power(Power::Off | Power::Cut), PowerState::Stopped) =>
-                Standing::Settled,
-            (Change::Retain(disposition), _) if disks.iter().all(|disk| disk.retention == disposition.for_disk(disk)) => Standing::Settled,
+        match (change, found.observed.power) {
+            (Change::Retain(_) | Change::Power(Power::Off | Power::Cut), PowerState::Deleting | PowerState::Deleted) => Standing::Settled,
+            (_, PowerState::Deleting | PowerState::Deleted) => Standing::Refused(Refusal::State("it is being deleted")),
+            (Change::Power(Power::Off | Power::Cut), PowerState::Unknown) if found.failure.is_some() => Standing::Settled,
+            (Change::Power(Power::Cut), PowerState::Starting | PowerState::Running | PowerState::Stopping | PowerState::Halted | PowerState::Suspended) => Standing::Differs,
+            (_, power) if power.is_settled() && is_busy(found) => Standing::Underway,
+            (Change::Retain(disposition), _) if found.observed.disks.iter().all(|disk| disk.retention == disposition.for_disk(disk)) => Standing::Settled,
             (Change::Resize(size), _) if size.matches(&found.observed, provider) => Standing::Settled,
-            (Change::Power(Power::On), PowerState::Starting) | (Change::Power(Power::Off), PowerState::Stopping) => Standing::Underway,
+            (Change::Power(Power::On), PowerState::Running) | (Change::Power(Power::Off | Power::Cut), PowerState::Stopped) => Standing::Settled,
+            (Change::Power(Power::On | Power::Off) | Change::Retain(_), PowerState::Starting | PowerState::Stopping) | (Change::Resize(_), PowerState::Stopping) => Standing::Underway,
             (Change::Retain(_), _)
             | (Change::Resize(_), PowerState::Stopped)
-            | (Change::Power(Power::On), PowerState::Stopped | PowerState::Halted)
-            | (Change::Power(Power::Off), PowerState::Running | PowerState::Halted)
-            | (Change::Power(Power::Cut), PowerState::Running | PowerState::Starting | PowerState::Stopping | PowerState::Halted) => Standing::Differs,
+            | (Change::Power(Power::On), PowerState::Stopped | PowerState::Halted | PowerState::Suspended)
+            | (Change::Power(Power::Off), PowerState::Running | PowerState::Halted | PowerState::Suspended) => Standing::Differs,
             (Change::Resize(_), _) => Standing::Refused(Refusal::State("it changes size while stopped")),
-            (Change::Power(_), _) => Standing::Refused(Refusal::State("it is changing state, suspended or being deleted")),
+            (Change::Power(_), PowerState::Unknown) => Standing::Refused(Refusal::State("its power state is unknown")),
         }
     }
 
     fn removal(found: &Observation<Self>) -> Standing {
         match found.observed.power {
             PowerState::Deleted => Standing::Settled,
-            PowerState::Deleting => Standing::Underway,
+            PowerState::Deleting | PowerState::Stopping => Standing::Underway,
+            PowerState::Stopped if is_busy(found) => Standing::Underway,
             PowerState::Stopped => Standing::Differs,
+            PowerState::Unknown if found.failure.is_some() => Standing::Differs,
             _ => Standing::Refused(Refusal::State("it must be stopped first")),
         }
     }
@@ -146,18 +151,15 @@ impl<'input> Request<'input> {
 
     #[cfg(any(feature = "aws", feature = "digitalocean", feature = "google", feature = "incus"))]
     pub(crate) fn joins(&self, provider: Provider, declared: Option<&'input str>, attached: fn(&NetworkAttachment) -> &str) -> Result<Option<&'input str>, ProviderError> {
-        let names = |path: &str, other: &str| {
-            let (start, end) = path.len().checked_sub(other.len()).and_then(|middle| path.split_at_checked(middle)).unwrap_or(("", ""));
-            end.eq_ignore_ascii_case(other) && (start.is_empty() || start.ends_with('/'))
-        };
+        let names = |one: &str, other: &str| one.rsplit('/').zip(other.rsplit('/')).all(|(left, right)| is_same(provider, left, right));
         match (declared, self.network.map(attached)) {
-            (Some(declared), Some(prepared)) if !names(declared, prepared) && !names(prepared, declared) => Err(provider.refuse(declared, "the declared network differs from the prepared one")),
+            (Some(declared), Some(prepared)) if !names(declared, prepared) => Err(provider.refuse(declared, "the declared network differs from the prepared one")),
             (declared, prepared) => Ok(prepared.or(declared)),
         }
     }
 }
 
-#[derive(Debug, Clone, derive_more::From, derive_more::TryInto)]
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::From, derive_more::TryInto)]
 #[try_into(ref)]
 #[non_exhaustive]
 pub enum Launch {
@@ -175,12 +177,10 @@ pub enum Launch {
     Incus(incus::Launch),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Size {
-    #[display("{_0}")]
     Named(String),
-    #[display("{} vCPUs, {} bytes", cpus.map_or(0, NonZero::get), memory_bytes.map_or(0, NonZero::get))]
     Limits { cpus: Option<NonZero<u32>>, memory_bytes: Option<NonZero<u64>> },
 }
 
@@ -198,6 +198,26 @@ impl Size {
         match self {
             Self::Named(name) => Ok(name),
             Self::Limits { .. } => Err(provider.refuse(self, Refusal::Unsupported("the provider sells machines by a named size"))),
+        }
+    }
+
+    pub fn limits(&self, provider: Provider) -> Result<(Option<NonZero<u32>>, Option<NonZero<u64>>), ProviderError> {
+        match self {
+            Self::Limits { cpus, memory_bytes } => Ok((*cpus, *memory_bytes)),
+            Self::Named(name) => Err(provider.refuse(name, Refusal::Unsupported("the provider sizes a machine by its limits"))),
+        }
+    }
+}
+
+impl fmt::Display for Size {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Named(name) => formatter.write_str(name),
+            Self::Limits { cpus: None, memory_bytes: None } => formatter.write_str("no limits"),
+            Self::Limits { cpus, memory_bytes } => {
+                let (cpus, memory) = (cpus.map(|count| format!("{count} vCPUs")), memory_bytes.map(|bytes| format!("{} memory", ByteSize::b(bytes.get()).display().iec())));
+                write!(formatter, "{}", cpus.into_iter().chain(memory).format(", "))
+            }
         }
     }
 }

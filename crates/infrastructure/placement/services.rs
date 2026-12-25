@@ -3,14 +3,13 @@ use core::num::NonZero;
 
 use serde::Serialize;
 use zirbana::environment::Environment;
-use zirbana::errors::{Refusal, Site, Subject};
+use zirbana::errors::{Site, Subject};
 use zirbana::hosting::{HostedService, ServiceKind};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_postgres::installation::{Installation, InvalidSettings};
 
-use self::names::site;
 use crate::catalog::{ServiceEngine, instance};
 use crate::placement::Candidates;
 use crate::postgres::installation;
@@ -22,7 +21,8 @@ mod names;
 mod requests;
 mod shares;
 
-pub(crate) use assignment::{duplicate_self_hosted_services, instances, local_instances};
+pub(crate) use assignment::{instances, local_instances};
+use names::derived;
 pub use names::{NativeNames, resource_name};
 pub(crate) use names::{collisions, sender_role};
 pub(crate) use requests::{connection_copies, owned};
@@ -47,7 +47,10 @@ impl<P> Instance<P> {
     #[must_use]
     pub fn address(&self) -> Address { self.declared.as_ref().map_or_else(|| Segment::Instance(self.name.clone()).into(), Address::from) }
 
-    pub(crate) fn site(&self, within: &Subject) -> Site { site(self.declared.as_ref(), &self.shares, within) }
+    pub(crate) fn site(&self, within: &Subject) -> Site {
+        let owner = self.declared.as_ref().map(Address::from).or_else(|| self.shares.first().map(|share| share.owner.clone()));
+        Site::from(owner.map_or_else(|| within.clone(), Subject::from))
+    }
 }
 
 impl Instance<InstancePlacement<Candidates>> {
@@ -88,13 +91,11 @@ impl<Machine> InstancePlacement<Machine> {
 pub trait ServicePlacement {
     fn engine(&self) -> Option<ServiceEngine>;
 
-    fn provider(&self) -> Option<&HostedService>;
+    fn provider(&self) -> Option<&HostedService> { None }
 }
 
 impl ServicePlacement for ServiceEngine {
     fn engine(&self) -> Option<ServiceEngine> { Some(*self) }
-
-    fn provider(&self) -> Option<&HostedService> { None }
 }
 
 impl<Machine> ServicePlacement for InstancePlacement<Machine> {
@@ -115,11 +116,7 @@ impl<Machine> ServicePlacement for InstancePlacement<Machine> {
 
 impl<P: ServicePlacement> Instance<P> {
     pub fn postgres_installation(&self) -> Result<Option<Installation>, InvalidSettings> {
-        let databases = self.shares.iter().filter_map(|share| match &share.kind {
-            ShareKind::Database { extensions, .. } => Some((share.object(), extensions)),
-            ShareKind::Bucket(_) | ShareKind::Prefix | ShareKind::Identity(_) => None,
-        });
-        (self.placed.engine() == Some(ServiceEngine::Postgres)).then(|| installation(databases)).transpose()
+        (self.placed.engine() == Some(ServiceEngine::Postgres)).then(|| installation(self.shares.iter().filter_map(Share::database))).transpose()
     }
 }
 
@@ -130,8 +127,8 @@ pub fn hosted_service<'scope>(document: &'scope Document, environment: &'scope E
     iter::chain(&environment.hosted, &document.hosted).find(|offering| offering.serves() == category)
 }
 
-pub fn reverse_proxy<P>(machine: Option<&Name>, placed: impl FnOnce(ServiceEngine) -> P) -> Result<Instance<P>, Refusal> {
-    let base = instance(ServiceKind::ReverseProxy);
-    let name = machine.map_or_else(|| Ok(base.clone()), |machine| Name::derived(&base, machine.as_ref(), None))?;
-    Ok(Instance { name, declared: None, category: ServiceKind::ReverseProxy, shares: Vec::new(), placed: placed(ServiceEngine::Traefik) })
+#[must_use]
+pub fn reverse_proxy<P>(machine: Option<&Name>, placed: impl FnOnce(ServiceEngine) -> P) -> Instance<P> {
+    let name = machine.map_or_else(|| instance(ServiceKind::ReverseProxy), |machine| derived(ServiceKind::ReverseProxy, machine.as_ref()));
+    Instance { name, declared: None, category: ServiceKind::ReverseProxy, shares: Vec::new(), placed: placed(ServiceEngine::Traefik) }
 }

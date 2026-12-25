@@ -1,19 +1,22 @@
 use core::iter;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Command;
 
-use futures::future::{OptionFuture, join_all};
+use futures::future::join_all;
 use itertools::Itertools;
 use serde::de::DeserializeOwned;
-use tokio::io::AsyncWriteExt;
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::io::empty;
+use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
 use zirbana::app::App;
 use zirbana::app::source::{Base, Files, Package, Source};
+use zirbana::decoding::read;
+use zirbana_filesystem::existing;
+use zirbana_terminal::process::{CommandOutput, ExitStatus, Process};
 
 use crate::errors::{ProjectError, refused, unread};
 use crate::variables::Variables;
@@ -41,25 +44,28 @@ impl SourceTree<'_> {
         let slots = Semaphore::new(self.bound.or_else(|| std::thread::available_parallelism().ok()).map_or(1, NonZero::get));
         let workspace = &Workspace { root, toolchain: self.toolchain, slots };
         let at = |package: &Package| workspace.root.join(&*package.path);
-        let folders = &apps.iter().filter_map(|app| if let Some(Base::Node(package)) = app.source.base() { Some(at(package)) } else { None }).collect::<BTreeSet<_>>();
-        let scripts = &OnceCell::new();
-        let located = join_all(apps.iter().map(|app| &app.source).map(async |source| {
-            let file = match (source.base(), source) {
-                (Some(Base::Node(package)), _) => scripts.get_or_init(|| typescript::locate(workspace, folders.clone())).await.get(&at(package)).cloned().unwrap_or(Ok(None)),
-                (Some(Base::Python(package)), _) => python::locate(&at(package)).await,
-                (Some(Base::Rust(krate)), _) => cargo::locate(workspace, &at(&krate.package), krate.bin.as_deref()).await,
-                (Some(Base::Dotnet(package)), _) => dotnet::locate(workspace, &at(package)).await,
-                (None, Source::Files(Files { folder, .. })) => Ok(Some(typescript::script(&workspace.root.join(&**folder), true))),
-                _ => Ok(None),
+        let located = join_all(apps.iter().map(async |app| {
+            let file = match &app.source {
+                Source::Image(_) => return Ok(None),
+                Source::Files(Files { folder, from: None }) => {
+                    let folder = workspace.root.join(&**folder);
+                    fs_err::tokio::read_dir(&folder).await.map_err(unread(&folder)).map(|_| typescript::script(&folder, true))
+                }
+                Source::Base(base) | Source::Files(Files { from: Some(base), .. }) => match base {
+                    Base::Node(package) => typescript::locate(workspace, &at(package)).await,
+                    Base::Python(package) => python::locate(at(package)).await,
+                    Base::Rust(krate) => cargo::locate(workspace, &at(&krate.package), krate.bin.as_ref().map(AsRef::as_ref)).await,
+                    Base::Dotnet(package) => dotnet::locate(workspace, &at(package)).await,
+                },
             }?;
-            OptionFuture::from(file.map(|file| workspace.inside(file))).await.transpose()
+            workspace.inside(file).await.map(Some)
         }))
         .await;
         let mut holders = BTreeMap::new();
         let files = iter::zip(apps, located).filter_map(|(app, located)| {
-            let file = located.transpose()?.and_then(|file| match *holders.entry(file.path.clone()).or_insert(app.id.name()) {
-                holder if holder == app.id.name() => Ok(file),
-                holder => Err(ProjectError::Taken { target: file.path, holder: format!("app `{holder}`") }),
+            let file = located.transpose()?.and_then(|file| match holders.insert(file.path.clone(), app.id.name()) {
+                Some(holder) => Err(ProjectError::Taken { target: file.path, holder: format!("app `{holder}`") }),
+                None => Ok(file),
             });
             Some((app, file.map_err(|error| error.within(&workspace.root))))
         });
@@ -75,29 +81,29 @@ struct Workspace<'root> {
 
 impl Workspace<'_> {
     async fn inside(&self, GeneratedFile { path, target }: GeneratedFile) -> Result<GeneratedFile, ProjectError> {
-        let folder = path.parent().unwrap_or(&path).to_owned();
-        let folder = spawn_blocking(move || real(&folder)).await.map_err(io::Error::from).flatten().map_err(unread(&path))?;
-        let inside = folder.strip_prefix(&self.root).map_err(|_| refused(&path, "is outside the source tree"))?;
-        Ok(GeneratedFile { path: inside.join(path.file_name().unwrap_or_default()), target })
+        let file = path.clone();
+        let resolved = spawn_blocking(move || {
+            let held = file.ancestors().skip(1).find(|folder| !matches!(existing(fs_err::symlink_metadata(folder)), Ok(None))).unwrap_or(&file);
+            fs_err::canonicalize(held).map(|real| real.join(file.strip_prefix(held).unwrap_or(&file)))
+        });
+        let real = resolved.await.map_err(io::Error::from).flatten().map_err(unread(&path))?;
+        let inside = real.strip_prefix(&self.root).map_err(|_| refused(&path, "is outside the source tree"))?;
+        Ok(GeneratedFile { path: inside.to_owned(), target })
     }
 
-    async fn evaluated<T: DeserializeOwned>(&self, command: Command, project: &Path, tool: &'static str, input: &[u8]) -> Result<T, ProjectError> {
+    async fn evaluated<T: DeserializeOwned>(&self, command: Command, project: &Path, tool: &'static str) -> Result<T, ProjectError> {
         let unavailable = |reason: String| ProjectError::Unavailable { tool, project: project.into(), reason };
         let _permit = self.slots.acquire().await.map_err(|error| unread(project)(io::Error::other(error)))?;
         let mut command = tokio::process::Command::from(command);
-        command.kill_on_drop(true).envs(self.toolchain.path.map(|path| ("PATH", path))).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|source| match source.kind() {
-            ErrorKind::NotFound => unavailable(source.to_string()),
+        command.envs(self.toolchain.path.map(|path| ("PATH", path)));
+        let process = Process::spawn(&mut command).map_err(|source| match source.kind() {
+            ErrorKind::NotFound => unavailable(format!("{source}. Install `{}`, or add its folder to the search path", command.as_std().get_program().display())),
             _ => unread(project)(source),
         })?;
-        let stdin = child.stdin.take();
-        let write = async move { OptionFuture::from(stdin.map(async |mut pipe| pipe.write_all(input).await)).await.transpose() };
-        let (output, written) = tokio::join!(child.wait_with_output(), write);
-        let Output { status, stdout, stderr } = output.map_err(unread(project))?;
+        let CommandOutput { status, stdout, stderr } = process.output(empty()).await.map_err(unread(project))?;
         let printed = || [&stdout, &stderr].map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned()).into_iter().filter(|text| !text.is_empty()).format("\n").to_string();
-        status.success().then_some(()).ok_or_else(|| refused(project, format_args!("is refused by {tool}, which exited with {status}: {}", printed())))?;
-        written.map_err(unread(project))?;
-        serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&stdout)).map_err(|source| unavailable(format!("its answer has another form: {source}")))
+        (status == ExitStatus::Exited(0)).ok_or_else(|| refused(project, format_args!("is refused by {tool}, which {status}: {}", printed())))?;
+        read(&stdout).map_err(|source| unavailable(format!("its answer has another form: {source}")))
     }
 }
 
@@ -140,20 +146,4 @@ impl Target {
 pub struct Toolchain<'root> {
     pub path: Option<&'root OsStr> = None,
     pub compiler_root: Option<&'root Path> = None,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn present<T>(found: io::Result<T>) -> io::Result<Option<T>> {
-    match found {
-        Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
-        found => found.map(Some),
-    }
-}
-
-fn real(path: &Path) -> io::Result<PathBuf> {
-    match (fs_err::canonicalize(path), path.parent(), path.file_name()) {
-        (Err(absent), Some(parent), Some(name)) if absent.kind() == ErrorKind::NotFound && fs_err::symlink_metadata(path).is_err() => Ok(real(parent)?.join(name)),
-        (found, ..) => found,
-    }
 }

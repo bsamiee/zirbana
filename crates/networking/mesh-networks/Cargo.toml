@@ -20,25 +20,25 @@ path = "../../../tests/crates/networking/mesh-networks/suppliers.rs"
 required-features = ["netbird", "tailscale"]
 
 [features]
-netbird = ["dep:serde_with"]
-tailscale = ["dep:tokio"]
+netbird = []
+tailscale = ["dep:serde_with"]
 
 [dependencies]
 async-trait.workspace = true
-futures = { workspace = true, features = ["std"] }
+futures = { workspace = true, features = ["alloc"] }
 ipnet = { workspace = true, features = ["serde"] }
 jiff = { workspace = true, features = ["serde", "std"] }
-reqwest = { workspace = true, features = ["form", "json", "query"] }
+reqwest = { workspace = true, features = ["form"] }
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_with = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["sync", "time"], optional = true }
 uuid.workspace = true
 zirbana-accounts.workspace = true
 
 [dev-dependencies]
 zirbana-accounts-tests.workspace = true
+zirbana-faults.workspace = true
 
 [lints]
 workspace = true

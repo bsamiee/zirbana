@@ -10,14 +10,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{ContainerInspectResponse, ContainerSummary, Network, NetworkCreateRequest, Volume};
 use bollard::query_parameters::ListNetworksOptions;
-use futures::{StreamExt, future, stream};
-use itertools::Itertools;
+use futures::{StreamExt, TryFutureExt, future, stream};
+use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use validated::Validated;
 
 use crate::client::Docker;
-use crate::containers::summary_id;
+use crate::containers::{names, summary_id};
 use crate::errors::DockerError;
+use crate::networks::members;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -41,11 +42,18 @@ impl Namespace {
         stated.into_iter().map(|(label, value)| (self.key(label), value.into()))
     }
 
+    fn owner<'held, S>(&self, labels: Option<&'held HashMap<String, String, S>>) -> [Option<&'held str>; 3]
+    where S: BuildHasher {
+        Owner::LABELS.map(|label| self.value(labels, label))
+    }
+
     pub(crate) fn accepts(&self, requested: Option<&HashMap<String, String>>, held: Option<&HashMap<String, String>>) -> bool {
-        let shared = Owner::LABELS.into_iter().all(|label| self.value(held, label).is_none());
-        let is_owner = |key: &String| Owner::LABELS.into_iter().any(|label| *key == self.key(label));
-        requested.into_iter().flatten().all(|(key, value)| held.and_then(|held| held.get(key)) == Some(value) || shared && is_owner(key))
-            && Owner::LABELS.into_iter().chain([Label::Project]).all(|label| self.value(held, label).is_none() || self.value(requested, label).is_some())
+        let is_unowned = self.owner(held) == [None; 3];
+        let owner = Owner::LABELS.map(|label| self.key(label));
+        let mut others = requested.into_iter().flatten().filter(|(key, _)| !owner.contains(key));
+        (is_unowned || self.owner(held) == self.owner(requested))
+            && self.value(held, Label::Project) == self.value(requested, Label::Project)
+            && others.all(|(key, value)| held.and_then(|held| held.get(key)) == Some(value))
     }
 }
 
@@ -60,9 +68,9 @@ pub enum Label {
     Uploads,
     Manager,
     Replacement,
+    Predecessor,
     Time,
     Renew,
-    Expiry,
     Deadline,
     Drain,
     Home,
@@ -81,11 +89,10 @@ pub struct Owner {
 impl Owner {
     const LABELS: [Label; 3] = [Label::Home, Label::Session, Label::Engine];
 
+    fn values(&self) -> [&str; 3] { [&self.home, &self.session, &self.engine] }
+
     #[must_use]
-    pub fn labels(&self, namespace: &Namespace) -> HashMap<String, String> {
-        let Self { home, session, engine } = self;
-        namespace.keyed(Self::LABELS.into_iter().zip([home, session, engine])).collect()
-    }
+    pub fn labels(&self, namespace: &Namespace) -> HashMap<String, String> { namespace.keyed(Self::LABELS.into_iter().zip(self.values())).collect() }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
@@ -138,8 +145,7 @@ impl Project {
 
     pub(crate) fn matches<S>(&self, labels: Option<&HashMap<String, String, S>>) -> bool
     where S: BuildHasher {
-        let own = self.labels();
-        self.owns(labels) && Owner::LABELS.into_iter().all(|label| self.namespace.value(labels, label) == self.namespace.value(Some(&own), label))
+        self.owns(labels) && self.namespace.owner(labels) == self.owner.as_ref().map_or([None; 3], |owner| owner.values().map(Some))
     }
 
     pub(crate) fn filter(&self) -> HashMap<String, Vec<String>> { filters("label", vec![format!("{}={self}", self.namespace.key(Label::Project))]) }
@@ -147,6 +153,7 @@ impl Project {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Observation {
+    pub time: Timestamp,
     pub containers: Vec<ContainerInspectResponse>,
     pub networks: Vec<Network>,
     pub network_members: BTreeMap<String, BTreeSet<String>>,
@@ -157,63 +164,42 @@ pub struct Observation {
     pub pending_restart: BTreeSet<String>,
     pub home: Option<String>,
     pub serving: BTreeSet<String>,
+    pub ready: BTreeSet<String>,
     pub retain_others: bool,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Docker {
-    pub async fn project_containers(&self, project: &Project) -> Result<Vec<ContainerSummary>, DockerError> {
-        let mut containers = self.containers(project.filter()).await?;
-        containers.retain(|held| project.owns(held.labels.as_ref()));
-        Ok(containers)
-    }
+    pub async fn project_containers(&self, project: &Project) -> Result<Vec<ContainerSummary>, DockerError> { self.containers(project.filter()).await }
 
     pub async fn observe_project(&self, project: &Project, bound: NonZero<usize>) -> Result<Observation, NEVec<DockerError>> {
-        let prefix = regex_syntax::escape(&project.container_name(""));
-        let inspections = async {
-            let owned = self.project_containers(project).await?;
-            let ids = owned.iter().map(|held| summary_id(held).map(str::to_owned)).collect::<Result<Vec<_>, _>>()?;
-            each(ids.iter().map(|id| self.container(id)).collect(), bound).await.map(|held| held.into_iter().flatten().collect::<Vec<_>>())
+        project.orphans_finished().await;
+        let (time, prefix) = (Timestamp::now(), project.container_name(""));
+        let inspecting = async {
+            let listed = self.containers(HashMap::new()).await?;
+            let owned = listed.iter().filter(|held| project.owns(held.labels.as_ref())).map(async |held| self.container(summary_id(held)?).await);
+            let containers = each(owned.collect(), bound).await?.into_iter().flatten().collect::<Vec<_>>();
+            Ok::<_, NEVec<DockerError>>((listed, containers))
         };
-        let listed = self.containers(filters("name", vec![format!("^/{prefix}")]));
-        let volumes = async {
-            let (by_name, by_label) = future::join(self.volume_inventory(filters("name", vec![format!("^{prefix}")])), self.volume_inventory(project.filter())).await;
-            Validated::from(by_name).map2(Validated::from(by_label), |(named, names_complete), (owned, labels_complete)| {
-                (named.into_iter().chain(owned).unique_by(|volume| volume.name.clone()).collect(), names_complete && labels_complete)
-            })
-        };
-        let networks = async {
-            let helping = Project::helper(project.namespace.clone());
-            let before = self.project_containers(&helping).await?;
-            let networks = self.api().list_networks(None::<ListNetworksOptions>).await.map_err(DockerError::from)?;
-            let members = self.network_members(&networks, project, bound).await?;
-            let helpers = before.into_iter().chain(self.project_containers(&helping).await?).filter_map(|held| held.id).collect();
-            let visible = networks.into_iter().filter(|network| !project.owns(network.labels.as_ref()) || network.id.as_ref().is_some_and(|id| members.contains_key(id)));
-            Ok::<_, NEVec<DockerError>>((visible.collect(), members, helpers))
-        };
-        let (inspections, listed, networks, volumes) = future::join4(inspections, listed, networks, volumes).await;
-        inspections
-            .map_or_else(Validated::Fail, Validated::Good)
-            .map4(Validated::from(listed), networks.map_or_else(Validated::Fail, Validated::Good), volumes, |containers, listed, (networks, network_members, helpers), (volumes, volumes_complete)| {
-                Observation { containers, networks, network_members, helpers, listed, volumes, volumes_complete, ..Observation::default() }
-            })
-            .ok()
+        let networks = self.api().list_networks(None::<ListNetworksOptions>).map_err(|refused| NEVec::new(DockerError::from(refused)));
+        let volumes = self.volume_inventory(HashMap::new()).map_err(NEVec::new);
+        let (inspected, networks, volumes) = future::join3(inspecting, networks, volumes).await;
+        let ((mut listed, containers), networks, (mut volumes, volumes_complete)) = (inspected?, networks?, volumes?);
+
+        listed.retain(|held| !project.owns(held.labels.as_ref()) || containers.iter().any(|container| container.id == held.id));
+        let owned = networks.iter().filter(|held| project.owns(held.labels.as_ref())).filter_map(|held| held.id.as_deref().zip(held.name.as_deref()));
+        let network_members = owned.map(|(id, name)| (id.to_owned(), members(&listed, id, name).collect())).collect();
+        let helper = Project::helper(project.namespace.clone());
+        let helpers = listed.iter().filter(|held| helper.owns(held.labels.as_ref())).filter_map(|held| held.id.clone()).collect();
+        listed.retain(|held| names(held).any(|name| name.starts_with(&prefix)));
+        volumes.retain(|held| held.name.starts_with(&prefix) || project.owns(Some(&held.labels)));
+        Ok(Observation { time, containers, networks, network_members, helpers, listed, volumes, volumes_complete, ..Observation::default() })
     }
 }
 
 pub(crate) async fn each<T>(attempts: Vec<impl Future<Output = Result<T, DockerError>>>, bound: NonZero<usize>) -> Result<Vec<T>, NEVec<DockerError>> {
     stream::iter(attempts).buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().collect::<Validated<Vec<_>, _>>().ok()
-}
-
-pub(crate) async fn ensured<T>(observe: impl AsyncFn() -> Result<Option<T>, DockerError>, create: impl AsyncFnOnce() -> Result<T, DockerError>) -> Result<T, DockerError> {
-    if let Some(held) = observe().await? {
-        return Ok(held);
-    }
-    match create().await {
-        Err(source) => observe().await.ok().flatten().ok_or(source),
-        created => created,
-    }
 }
 
 pub(crate) fn filters(key: &str, values: Vec<String>) -> HashMap<String, Vec<String>> { HashMap::from([(key.to_owned(), values)]) }

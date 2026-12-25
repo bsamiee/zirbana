@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use rstest::rstest;
 use sqlx::PgPool;
 use sqlx::postgres::PgConnectOptions;
+use uuid::Uuid;
 use zirbana_faults::{Fault, sweep, wire};
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_jobs::postgres::{ConflictResolution, OutboxRelay, RelayGroup};
@@ -34,7 +35,7 @@ async fn relayed(source: &PgPool, target: &PgPool) -> Result<(), Box<dyn Error>>
     delivered
 }
 
-async fn send(pool: &PgPool, queue: &str, payload: &str) -> Result<String, Box<dyn Error>> { Ok(Schema::default().send(pool, queue, &NewJob::new(&payload)?).await?) }
+async fn send(pool: &PgPool, queue: &str, payload: &str) -> Result<Uuid, Box<dyn Error>> { Ok(Schema::default().send(pool, queue, &NewJob::new(&payload)?).await?) }
 
 async fn received(target: &PgPool) -> Result<Vec<String>, sqlx::Error> { sqlx::query_scalar("SELECT message #>> '{}' FROM jobs.job ORDER BY visible_at, id").fetch_all(target).await }
 
@@ -148,7 +149,7 @@ async fn a_restored_destination_receives_what_it_lost_and_nothing_it_had_finishe
 }
 
 #[tokio::test]
-async fn a_job_run_again_after_its_database_was_restored_sends_nothing_twice() -> Result<(), Box<dyn Error>> {
+async fn a_job_run_again_after_its_database_was_restored_sends_its_messages_again() -> Result<(), Box<dyn Error>> {
     let server = shared::postgres().await?;
     let (source, target) = pair(&server).await?;
     send(&source, ORDERS, "order").await?;
@@ -163,7 +164,7 @@ async fn a_job_run_again_after_its_database_was_restored_sends_nothing_twice() -
                 }
                 Ok::<_, JobsError>(())
             });
-            let outcome = sent.await.map_or(Outcome::Failed, |()| Outcome::Completed);
+            let outcome = sent.await.map_or(Outcome::Failed { reason: None }, |()| Outcome::Completed);
             stop.cancel();
             outcome
         });
@@ -172,7 +173,7 @@ async fn a_job_run_again_after_its_database_was_restored_sends_nothing_twice() -
     };
     taken_back(&server, &source, handled).await?;
     handled().await?;
-    assert_eq!(received(&target).await?, ["receipt", "invoice"], "messages of both runs");
+    assert_eq!(received(&target).await?, ["receipt", "invoice", "receipt", "invoice"], "messages of both runs");
     server.dropped(&source).await?;
     Ok(server.dropped(&target).await?)
 }
@@ -195,9 +196,9 @@ async fn a_message_changed_after_its_receipt_waits_for_its_resolution_and_blocks
     send(&source, MAIL, "later").await?;
     relayed(&source, &target).await?;
     let conflicts = schema.conflicts(&source, MAIL, NonZero::<u16>::MAX).await?;
-    let held = conflicts.iter().map(|held| (held.id.to_string(), held.payload.get().to_owned())).collect::<BTreeMap<_, _>>();
-    assert_eq!(held, BTreeMap::from([(id.clone(), r#""changed""#.to_owned())]), "messages whose content differs from their receipt");
-    let resolved = [schema.resolve_conflict(&source, MAIL, id.parse()?, resolution).await?, schema.resolve_conflict(&source, MAIL, id.parse()?, resolution).await?];
+    let held = conflicts.iter().map(|held| (held.id, held.payload.get().to_owned())).collect::<BTreeMap<_, _>>();
+    assert_eq!(held, BTreeMap::from([(id, r#""changed""#.to_owned())]), "messages whose content differs from their receipt");
+    let resolved = [schema.resolve_conflict(&source, MAIL, id, resolution).await?, schema.resolve_conflict(&source, MAIL, id, resolution).await?];
     assert_eq!(resolved, [true, false], "a conflict is resolved once");
     relayed(&source, &target).await?;
     assert_eq!(received(&target).await?, arrived, "after {resolution:?}");

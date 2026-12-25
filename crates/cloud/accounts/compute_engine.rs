@@ -5,20 +5,19 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryFutureExt, TryStreamExt, stream};
 use google_cloud_compute_v1::model::operation::Status;
 use google_cloud_compute_v1::{client, model};
+use google_cloud_gax::options::RequestOptionsBuilder;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::errors::{ProviderError, Refusal};
+use crate::errors::{ProviderError, Refusal, present};
 use crate::google::{self, Client, Project, Service, items, optional, write_error};
-use crate::provider::{Operation, Progress, Provider, Replay, Submission};
-use crate::resource::{self, Discovery, Lookup, Observation, Owner};
-use crate::supplier::{Resource, Supplier};
+use crate::kind::Natives;
+use crate::provider::{Operation, Progress, Provider, Submission};
+use crate::resource::{self, Lookup, Observation, Owner};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Google;
-
-const CONCURRENT_READS: usize = 16;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -38,16 +37,12 @@ pub struct Path<'path> {
 
 #[async_trait]
 pub trait Mutation: Sized + Send {
-    #[must_use]
-    fn identified(self, _: Uuid) -> Self { self }
-
-    async fn submit(self, project: &Project, request: Uuid) -> Result<Operation, ProviderError>;
+    async fn submit(self, project: &Project) -> Result<Operation, ProviderError>;
 }
 
 #[async_trait]
-pub trait Native: Sized + Send {
+pub trait Native: Sized + Send + 'static {
     const COLLECTION: &'static str;
-    const MARKS: bool;
 
     fn place<'place>(_: &'place Project, _: &'place resource::Location) -> Result<&'place str, ProviderError> { Ok("") }
 
@@ -60,6 +55,8 @@ pub trait Native: Sized + Send {
             _ => Err(PROVIDER.refuse(id, "it is in another project or of another kind")),
         }
     }
+
+    fn at<'found, T>(project: &'found Project, found: &'found Observation<T>) -> Result<Path<'found>, ProviderError> { Self::path(project, &found.location, &found.identity.id) }
 
     fn observation<T>(&self, ready: bool, observed: T) -> Result<Observation<T>, ProviderError>;
 
@@ -75,84 +72,47 @@ pub trait Native: Sized + Send {
 }
 
 #[async_trait]
-pub trait Kind: Resource {
-    type Native: Native;
+impl<N: Native> Natives<N> for Project {
+    type Endpoint = &'static str;
 
-    const PREFIX: &'static str = "resource";
+    fn rows(&self, _: &'static str, _: Option<Lookup<'_>>) -> BoxStream<'_, Result<N, ProviderError>> { N::list(self, None) }
 
-    #[must_use]
-    fn location(project: &Project, _: &Self::Request<'_>) -> resource::Location { project.location.clone() }
-
-    async fn recover(project: &Project, request: &Self::Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
-        Project { location: Self::location(project, request), ..project.clone() }.find(Lookup::Id(&Owner::name(Self::PREFIX, owner))).await
-    }
-
-    async fn observe(project: &Project, native: Self::Native) -> Result<Observation<Self>, ProviderError>;
-
-    async fn body(project: &Project, place: &str, request: Self::Request<'_>, owner: Uuid) -> Result<Self::Native, ProviderError>;
-
-    async fn apply(_: &Project, _: Path<'_>, found: &Observation<Self>, _: &Self::Change<'_>, _: Uuid) -> Result<Operation, ProviderError> { Err(PROVIDER.unchangeable(&found.identity.id)) }
-
-    async fn delete(project: &Project, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        Self::Native::delete(Self::Native::path(project, &found.location, &found.identity.id)?).submit(project, request).await.map(Some)
-    }
-}
-
-#[async_trait]
-impl<T: Kind> Supplier<T> for Project {
-    fn list(&self) -> Discovery<'_, T> { observations(self, None) }
-
-    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<T>>, ProviderError> {
-        let Lookup::Id(name) = lookup else { return lookup.select(PROVIDER, self.list()).await };
-        match T::Native::path(self, &self.location, name) {
-            Ok(path) => match T::Native::read(self, path).await? {
-                Some(native) => T::observe(self, native).await.map(Some),
-                None => Ok(None),
-            },
-            Err(_) if !name.contains('/') => PROVIDER.unique(lookup, observations(self, Some(format!("name = {name:?}"))).try_collect::<Vec<_>>().await?),
+    async fn fetch(&self, _: &'static str, id: &str) -> Result<Option<N>, ProviderError> {
+        match N::path(self, &self.location, id) {
+            Ok(path) => N::read(self, path).await,
+            Err(_) if !id.contains('/') => PROVIDER.unique(id, N::list(self, Some(format!("name = {id:?}"))).try_collect::<Vec<_>>().await?),
             Err(error) => Err(error),
         }
     }
 
-    async fn recover(&self, request: &T::Request<'_>, owner: Uuid) -> Result<Option<Observation<T>>, ProviderError> { T::recover(self, request, owner).await }
+    fn id(&self, prefix: &'static str, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(Owner::name(prefix, owner))) }
 
-    fn replay(&self) -> Replay { Replay::Name }
-
-    async fn create(&self, request: T::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let (name, location) = (Owner::name(T::PREFIX, owner), T::location(self, &request));
-        let path = T::Native::path(self, &location, &name)?;
-        let operation = T::body(self, path.place, request, owner).await?.insert(path).submit(self, Uuid::new_v4()).await?;
-        Ok(Submission::new(name, operation))
+    async fn tag<T: Sync>(&self, _: &'static str, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let (path, native) = current::<N, _>(self, found).await?;
+        native.mark(path, owner)?.submit(self).await.map(Some)
     }
 
-    fn marks(&self) -> bool { T::Native::MARKS }
+    async fn erase<T: Sync>(&self, _: &'static str, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> { present(N::delete(N::at(self, found)?).submit(self).await) }
+}
 
-    async fn mark(&self, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let (path, native) = current::<T::Native, _>(self, found).await?;
-        native.mark(path, owner)?.submit(self, owner).await.map(Some)
+impl Project {
+    pub async fn insert<N: Native>(&self, id: String, body: N) -> Result<Submission, ProviderError> {
+        let operation = body.insert(N::path(self, &self.location, &id)?).submit(self).await?;
+        Ok(Submission::new(id, operation))
     }
-
-    async fn apply(&self, found: &Observation<T>, change: &T::Change<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        T::apply(self, T::Native::path(self, &found.location, &found.identity.id)?, found, change, request).await.map(Some)
-    }
-
-    async fn delete(&self, found: &Observation<T>, request: Uuid) -> Result<Option<Operation>, ProviderError> { T::delete(self, found, request).await }
-
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
 
 // --- [CALLS] ---------------------------------------------------------------------------
 
 macro_rules! mutation {
-    ($client:ident $module:ident ($place:ident $($field:ident)?) $call:ident $request:ident $($id:ident)?) => {
+    ($client:ident $module:ident ($place:ident $($field:ident)?) $call:ident $request:ident) => {
         #[async_trait]
         impl Mutation for model::$module::$request {
-            $(fn identified(self, $id: Uuid) -> Self { self.set_request_id($id.to_string()) })?
-
-            async fn submit(self, project: &Project, request: Uuid) -> Result<Operation, ProviderError> {
+            async fn submit(self, project: &Project) -> Result<Operation, ProviderError> {
                 let location = Location::$place$((self.$field.clone()))?;
-                let call = project.client.open(client::$client::builder()).await?.$call().with_request(self.identified(request).set_project(&project.id));
-                submitted(&project.id, &location, call.send().await.map_err(write_error(concat!("call compute.", stringify!($module), ".", stringify!($call))))?)
+                let call = project.client.open(client::$client::builder()).await?.$call().with_request(self.set_project(&project.id)).with_idempotency(false);
+                let started = call.send().await.map_err(write_error(concat!("call compute.", stringify!($module), ".", stringify!($call))))?;
+                google::submitted(&project.id, &Service::Compute(location), started.name)
             }
         }
     };
@@ -178,8 +138,6 @@ macro_rules! listing {
 
 macro_rules! owned {
     ($module:ident $name:ident [$($field:ident)?] $labels:ident on $labeled:ident) => {
-        const MARKS: bool = true;
-
         fn observation<T>(&self, ready: bool, observed: T) -> Result<Observation<T>, ProviderError> {
             let owner = Owner::among(self.labels.iter().map(|(key, value)| (key.as_str(), value.as_str())));
             observation(self.name.as_deref(), (self.name.as_deref(), self.id), location!(self $($field)?), owner, ready, observed)
@@ -191,8 +149,6 @@ macro_rules! owned {
         }
     };
     ($module:ident $name:ident [$($field:ident)?]) => {
-        const MARKS: bool = false;
-
         fn observation<T>(&self, ready: bool, observed: T) -> Result<Observation<T>, ProviderError> {
             observation(self.name.as_deref(), (self.self_link.as_deref().map(resource_path), self.id), location!(self $($field)?), described(self.description.as_deref()), ready, observed)
         }
@@ -206,11 +162,10 @@ macro_rules! location {
 }
 
 macro_rules! resources {
-    ($($client:ident $module:ident $native:ident $name:ident $place:tt [$($field:ident)?] ($($labels:ident on $labeled:ident $($labeling:ident)?)?) { $($call:ident $request:ident),* })+) => {$(
-        $(mutation!($client $module $place $call $request id);)*
-        mutation!($client $module $place insert InsertRequest id);
-        mutation!($client $module $place delete DeleteRequest id);
-        $(mutation!($client $module $place set_labels SetLabelsRequest $($labeling)?);)?
+    ($($client:ident $module:ident $native:ident $name:ident $place:tt [$($field:ident)?] ($($labels:ident on $labeled:ident)?) { $($call:ident $request:ident),* })+) => {$(
+        $(mutation!($client $module $place $call $request);)*
+        mutation!($client $module $place insert InsertRequest);
+        mutation!($client $module $place delete DeleteRequest);
 
         #[async_trait]
         impl Native for model::$native {
@@ -241,17 +196,18 @@ macro_rules! resources {
 }
 
 resources! {
-    Addresses addresses Address address (Region region) [region] (RegionSetLabelsRequest on resource id) {}
-    Disks disks Disk disk (Zone zone) [zone] (ZoneSetLabelsRequest on resource id) { resize ResizeRequest }
+    Addresses addresses Address address (Region region) [region] (RegionSetLabelsRequest on resource) { set_labels SetLabelsRequest }
+    Disks disks Disk disk (Zone zone) [zone] (ZoneSetLabelsRequest on resource) { resize ResizeRequest, set_labels SetLabelsRequest }
     Firewalls firewalls Firewall firewall (Global) [] () { update UpdateRequest }
-    Images images Image image (Global) [] (GlobalSetLabelsRequest on resource) {}
-    Instances instances Instance instance (Zone zone) [zone] (InstancesSetLabelsRequest on instance id) {
-        add_access_config AddAccessConfigRequest, attach_disk AttachDiskRequest, delete_access_config DeleteAccessConfigRequest, detach_disk DetachDiskRequest,
-        set_disk_auto_delete SetDiskAutoDeleteRequest, set_machine_type SetMachineTypeRequest, set_tags SetTagsRequest, start StartRequest, stop StopRequest
+    Images images Image image (Global) [] (GlobalSetLabelsRequest on resource) { set_labels SetLabelsRequest }
+    Instances instances Instance instance (Zone zone) [zone] (InstancesSetLabelsRequest on instance) {
+        add_access_config AddAccessConfigRequest, attach_disk AttachDiskRequest, delete_access_config DeleteAccessConfigRequest, detach_disk DetachDiskRequest, resume ResumeRequest,
+        set_disk_auto_delete SetDiskAutoDeleteRequest, set_labels SetLabelsRequest, set_machine_type SetMachineTypeRequest, set_tags SetTagsRequest, start StartRequest, stop StopRequest,
+        update UpdateRequest
     }
     Networks networks Network network (Global) [] () { add_peering AddPeeringRequest, remove_peering RemovePeeringRequest }
     Routes routes Route route (Global) [] () {}
-    Snapshots snapshots Snapshot snapshot (Global) [] (GlobalSetLabelsRequest on resource) {}
+    Snapshots snapshots Snapshot snapshot (Global) [] (GlobalSetLabelsRequest on resource) { set_labels SetLabelsRequest }
     Subnetworks subnetworks Subnetwork subnetwork (Region region) [region] () {}
 }
 
@@ -275,11 +231,6 @@ pub(crate) async fn progress(client: &Client, project: &str, location: Location,
     }
 }
 
-pub fn submitted(project: &str, location: &Location, answer: model::Operation) -> Result<Operation, ProviderError> {
-    let answer = answer.to_result().map_err(ProviderError::sdk(PROVIDER, "complete the Compute Engine operation"))?;
-    google::submitted(project, &Service::Compute(location.clone()), answer.name)
-}
-
 #[must_use]
 pub fn resource_path(link: &str) -> &str {
     ["https://compute.googleapis.com/compute/v1/", "https://www.googleapis.com/compute/v1/"].into_iter().find_map(|prefix| link.strip_prefix(prefix)).unwrap_or(link)
@@ -291,14 +242,10 @@ fn observation<T>(name: Option<&str>, identity: (Option<&str>, Option<u64>), loc
     Ok(Observation { name: Some(name.to_owned()), location, ..Observation::new(id, immutable.to_string(), owner, ready, observed) })
 }
 
-fn observations<T: Kind>(project: &Project, filter: Option<String>) -> Discovery<'_, T> {
-    T::Native::list(project, filter).map(async |native| T::observe(project, native?).await).buffered(CONCURRENT_READS).boxed()
-}
-
 pub async fn current<'found, T: Native, Held>(project: &'found Project, found: &'found Observation<Held>) -> Result<(Path<'found>, T), ProviderError>
 where Held: Sync {
     let id = &found.identity.id;
-    let path = T::path(project, &found.location, id)?;
+    let path = T::at(project, found)?;
     let native = T::read(project, path).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
     (native.observation(true, ())?.identity == found.identity).then_some((path, native)).ok_or_else(|| PROVIDER.refuse(id, Refusal::Replaced))
 }

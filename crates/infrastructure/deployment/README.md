@@ -1,101 +1,128 @@
 # [DEPLOYMENT]
 
-`zirbana-deployment` inspects a local or named environment and applies a backend definition. A caller can preview a change without starting a deployment.
+`zirbana-deployment` plans, applies, rolls back and removes the backend that a Zirbana definition describes, on servers or on this computer. The `zirbana` command line and its MCP server are built on it. Use it to run the same operations inside a program of your own.
 
 ```rust
-use zirbana_deployment::host::{Host, Run};
-use zirbana_deployment::plan::{Apps, Target, inspect};
-use zirbana_deployment::{Definition, DeploymentError};
+use std::env;
+use std::error::Error;
+use std::path::PathBuf;
 
-async fn preview(host: &Host, environment: &Target) -> Result<String, DeploymentError> {
-    let run = Run::new("plan", host.started).with_signals()?;
-    let definition = Definition::load(&run, host).await?;
-    let plan = inspect(&run.within(definition.document().timeout), definition.document(), environment, &Apps::new(), host, false).await?;
-    Ok(plan.to_string())
+use jiff::Timestamp;
+use zirbana::names::Name;
+use zirbana_deployment::DeploymentError;
+use zirbana_deployment::host::{Engine, Host, Run};
+use zirbana_deployment::plan::{Apps, Proposal};
+use zirbana_deployment::requests::defined;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let host = Host {
+        root: env::current_dir()?,
+        home: env::home_dir().ok_or("no home directory")?,
+        path: env::var_os("PATH").unwrap_or_default(),
+        engine: Engine::read(PathBuf::from("/usr/local/bin/zirbana"))?,
+        auth_config: None,
+        doppler_token: None,
+        started: Timestamp::now(),
+    };
+    let run = Run::new("release", host.started).with_signals()?;
+    let released = defined(&run, &host, async |run, definition| {
+        let proposal = Proposal::prepare(run, definition.document(), &Name::try_new("production")?, &Apps::new(), &host).await?;
+        println!("{}", proposal.report());
+        let outcome = proposal.apply(run, None).await?.outcome;
+        outcome.released.iter().for_each(|app| println!("app {app} released"));
+        outcome.withheld.keys().for_each(|address| println!("{address} did not run"));
+        DeploymentError::all(outcome.failures)
+    });
+    Ok(released.await?)
 }
 ```
 
-`Host` identifies the project directory, user home, engine executable and program search path. `Run` holds the cancellation, time limit and concurrency limit of one request. Clone it to share them between operations. Choose `Target::Local` for this computer or `Target::Named` for an environment in the definition.
+`defined` evaluates `backend.ts` or `backend.py` in `Host::root` and applies the `timeout` it declares. Errors about the definition name its file and line. Operations below take its `Document`, so a program can also decode one that `zirbana config` printed.
 
-- `inspect` returns a report. Use `Plan::partial()` to distinguish incomplete observations and `Plan::changes` to read the graph `apply` runs
-- Name apps in `Apps` to plan and apply those alone. An empty set covers the environment
-- `rollout::apply` plans and applies a change from the document
-- `plan::Proposal::prepare` keeps a named deployment in memory. Read `report()` and consume the proposal with `apply` in the same process
-- Save any complete plan from `Plan::executable`. Read as `plan::Executable` and call `apply` to start or resume
-- Pass `true` to `inspect` when saving, which publishes the captured source a second runner needs
-- `rollback` and `retirement` support saved plans. A rollback applies recorded releases of the apps
-- `continuity` archives and restores data separately
-- `requests` states each operation once, with its arguments and answer. The CLI and the MCP server read their commands and tools from `requests::each`
-- `requests::access::Connect` opens a shell or service client. `metrics` samples machines, containers and services
+- `Host::engine` has to be the `zirbana` executable of the same release, and not your program. Local sessions start it
+- `Host::started` dates the release, and `timeout` counts from it. In a program that keeps running, set it again for each operation
+- `Host::path` has to hold `node` or `python3`, whichever the definition needs
+- Credentials come from the [environment variables](../../../cli/README.md#02-options) of your process, or from Doppler
+- Images, dumps and clones are staged in the temporary folder of your process. Where `/tmp` is memory, as on Debian 13, set `TMPDIR` to a disk
+- `Run::with_signals` takes over `SIGINT` and `SIGTERM`, which from then on stop the run and not your program
 
-`Plan::applications` holds the digest of each app's captured source, and its image once the declared `registry` holds one. A build goes to that registry, or to the engine of each machine that runs the app.
+Linux and macOS are supported, with a nightly Rust toolchain.
 
-`DeploymentError` has a case where a caller can act. Any other failure is `Foreign`, which keeps the error of its package for `downcast_ref`. `class()` says whether to retry, correct or report it. After an interruption, inspect `recovery()`. A provider can accept a request before the engine receives its reply. When ownership remains uncertain, recover the recorded request before ordering another resource. Only release a claim once the previous writer has stopped.
+## [01]-[OPERATIONS]
 
-## [01]-[NAMED_APPLY]
+| [INDEX] | [CALL]                                       | [AFTER_AN_INTERRUPTION]                     |
+| :-----: | :------------------------------------------- | :------------------------------------------ |
+|  [01]   | `plan::inspect`                              | Repeat it                                   |
+|  [02]   | `plan::Proposal::prepare`, then `apply`      | Prepare and apply again                     |
+|  [03]   | `rollout::apply`                             | Repeat it                                   |
+|  [04]   | `plan::Executable::apply`                    | Apply the same plan again                   |
+|  [05]   | `rollback::plan`, then `Rollback::restore`   | Plan again with the ID of the same release  |
+|  [06]   | `retirement::plan`, then `Retirement::apply` | Apply the same plan again                   |
+|  [07]   | `development::Session::start`, then `hold`   | Start again                                 |
+|  [08]   | `continuity::backup`                         | Repeat it. An uploaded archive is completed |
+|  [09]   | `continuity::verify`, `continuity::recover`  | Repeat it                                   |
+|  [10]   | `inspection::repair`                         | Repeat it                                   |
 
-`plan` builds one [graph](../provisioning/README.md) of changes for a named environment, and `apply` runs it. Each change starts once the changes it needs are done, and independent machines, databases and apps proceed at the same time. At most `--parallel` changes run on one machine.
+[Releases](../../../docs/design/releases.md) describes what these operations do to an environment, and [backups](../../../docs/design/backup-and-movement.md) what an archive covers. `continuity::recover` restores a fresh copy of a live database into a temporary server. No operation here puts an archive back into service.
 
-| [INDEX] | [ADDRESS]                              | [STARTS_AFTER]                                                | [TIME]     |
-| :-----: | :------------------------------------- | :------------------------------------------------------------ | :--------- |
-|  [01]   | `network`, `subnet`, `peering`         | Networks they belong to                                       | 10 minutes |
-|  [02]   | `disk`, `attachment`                   | Source snapshot, then their machine                           | 10 minutes |
-|  [03]   | `address`, `route-table`, `tunnel`     | Attachment target, forwarding gateway, nothing                | 5 minutes  |
-|  [04]   | `image`, `snapshot`                    | Source machine or disk                                        | 1 hour     |
-|  [05]   | `machine`, `runtime`, NAT gateway      | Subnets, then its firewall rules, jump host and routes        | 15 minutes |
-|  [06]   | Managed `instance`                     | Nothing                                                       | 45 minutes |
-|  [07]   | `services`, databases and queues       | Runtime of their machine. Each service and database by itself | Own checks |
-|  [08]   | Tasks and processes of an app          | Image, own services and databases, called processes, tasks    | Own checks |
-|  [09]   | Routes of an app at the proxy          | Processes of that app, then drain for `keep.stop.within`      | Own checks |
-|  [10]   | Public host name and certificate       | Loaded routes, connected tunnel of its zone and moved address | 15 minutes |
-|  [11]   | Release of an app                      | Every part and route of that app                              | None       |
-|  [12]   | Unused pools, roles, containers, ports | Releases and routes that used them                            | None       |
+`Ok` does not mean that everything was done. `Err` means that an operation was refused before its first change. After that, `apply` returns `Applied`, and its `outcome` says how far it came:
+- `released` names the apps whose release changed, and `removed` the apps that are gone
+- `failures` holds the errors, each with its address. A run that was stopped adds `DeploymentError::Ended`
+- `withheld` names each change that did not run and what it waited for. An empty set means that the run ended first
 
-Time counts from the start of the change. `timeout` and `--timeout` alone limit the whole run. When a run is stopped, supplier requests under way get ten seconds to record their reply. The result lists what is pending.
+`unresolved` of `retirement::Applied` returns the errors of a removal. What stopped halfway is recorded, so a repetition as in the last column continues it.
 
-Services of a machine wait for another machine only when that machine calls them and is new in this run.
+`Apps` limits a plan to the apps you name. An empty set covers the environment, and only such a run removes what the definition no longer declares. `Target::Local` takes no apps.
 
-Failed changes withhold their dependents. Unreadable zones, prices, images and machines count as failures of what needs them. A refused schema, an unreadable database, a service that does not start or a route without a private path concerns its own app alone, also on a shared server.
+To review now and apply elsewhere, call `inspect` with `true` and serialize `Plan::executable`. This uploads the source of each app to the declared `registry`. There is no executable plan for `Target::Local`, nor while `Plan::partial` is true, which means that something could not be read or placed. The first one of an environment holds the key that hides secrets in plans, so store it like a secret. `Executable::apply` returns `DeploymentError::Stale` with the address once something changed that is not its own work. `Rollback` and `Retirement` serialize as well.
 
-Services, databases, queues, containers, daemons and processes have a record too, with their image or program digest, settings and containers. A change is planned when the declaration differs from the record, or when a recorded container is gone. Anything else is checked during the run and left out of the review. Release tasks run once for each release of their own app.
+Stop a run through its `Run`: with a signal, `within`, or the token of `with_cancellation`. It then [ends in order](../../../docs/design/releases.md#03-interruption). A second signal ends the time that orders under way have for their reply. If you drop its future, it leaves what a killed process leaves.
 
-Runs for chosen apps change what [placement](../placement/README.md#02-selections) includes. What those apps need and already have stays as it is. Undeclared apps, containers and open ports are left to a run for the whole environment. Runs for different apps claim different addresses and proceed at the same time, unless both change something they share.
+`Plan::changes` leaves out logins and variables, which `Plan::graph` holds for `apply`. Neither the graph nor `Plan::executable` is in the JSON.
 
-`existing` records an object without an owner, and no change or removal reaches it. `adopt` records the request that marked it. `Plan` lists the holdings of an account before the first of either. Adopting a database gives the login with its name a new password, and the plan says so. An override names a database or bucket on the server of the app.
-
-Every other operation claims what it changes. Rollback is an apply of the apps it moves, and an app that release did not have is removed with them. Removal claims its objects and the owners of their containers. `state settle` and `state adopt` claim their object. `state repair` claims open requests and unfinished container replacements, and runs both as one graph that orders nothing. Backups claim the databases they capture, a preview its own environment, and `daemon restart` the daemon.
-
-Apps commit one by one, each after its own routes. Apps that did not finish get their previous routes and containers back, and their new copies stop. First versions keep the processes that started.
-
-Each supplier object has one record at its address, with its declared settings, native identity and open request. `app:<name>/release` records what an app runs, with its images, containers and loaded routes. Objects that stand as declared are left alone. An interrupted request continues under its own ID. An order with a lost reply goes out again where its supplier recognizes the name or token of the first one, and otherwise waits for `state repair`. Each zone with a tunnel route has its own tunnel and connector.
-
-When `ingress` names another machine, one apply moves it. The new proxy starts with the certificates of the old one, takes the routes and then the public host names. The old proxy and the containers behind it keep serving until the lifetime of the replaced DNS records has passed. Each app waits for its own records, also when another part of the move fails. The old proxy then goes with its certificates.
-
-Repeating `apply` continues with what is missing. Release tasks interrupted under an earlier definition finish before their new version runs. Undeclared apps, unused pools and open ports are removed by a run that observed every machine and placed every app. Containers that Docker reports healthy are not probed again.
-
-`Outcome` holds the result of a run:
-- `released` and `removed` name apps
-- `withheld` names changes with what each waits for. An empty wait means that the run ended first
-- `failures` hold the address each error belongs to
+`requests` has these operations as commands with arguments, description and `Printable` answer. Put a value that can hold a secret into `Withheld`, which removes it, or `Kept`, which leaves the value out. The command line and the [MCP server](../mcp/README.md) read them from `requests::each`. Implement `Visitor` and `Reply` to offer them in another way. `up` answers once its apps run, and its future ends with the session. `tokio::spawn` cannot take the future of `Request::answer`, as it stays on its thread.
 
 ## [02]-[LOCAL_APPLY]
 
-`Session::start` and `rollout::apply` on `Target::Local` build the same changes for this computer, `machine:local`, with the same records. A session also starts the apps. Its containers, except those that a local apply made, end with its last holder.
+`Session::start` and `rollout::apply` with `Target::Local` run the backend on this computer. [Development](../../../docs/design/development.md) describes both for a user. A session starts the apps as well, and `rollout::apply` starts services, containers and daemons alone.
 
-| [INDEX] | [ADDRESS]                           | [STARTS_AFTER]                                       | [LEFT_OUT]                      |
-| :-----: | :---------------------------------- | :--------------------------------------------------- | :------------------------------ |
-|  [01]   | `machine:local`                     | Nothing. Installs the engine that daemons need       | Same engine and timer           |
-|  [02]   | `machine:local/daemons`             | Engine. Each daemon by itself                        | Units as declared               |
-|  [03]   | `machine:local/runtime`             | Nothing. Starts the Mac guest or Docker              | Nothing here uses Docker        |
-|  [04]   | `machine:local/services`            | Runtime. Each service and container by itself        | Nothing here uses Docker        |
-|  [05]   | `instance`, databases and queues    | Own service, and services it exchanges messages with | Never, as it reads live state   |
-|  [06]   | `machine:local/daemon:outbox-relay` | Databases that exchange messages                     | Local apply, no messages        |
-|  [07]   | Image of an app                     | Runtime                                              | Local apply                     |
-|  [08]   | Tasks and processes of an app       | Image, own databases, called processes, tasks        | Local apply, tasks already done |
-|  [09]   | Release of an app, `machine:local`  | Processes of that app, then every app                | Nothing obsolete                |
+- `Session::start` returns an error if something failed and no app serves. Otherwise `Session::outcome` holds what failed
+- Keep the `Session`. Its containers go 10 seconds after the last holder ended, and `hold` keeps it until the run is stopped
+- `hold` returns the failures of the start once the session ends, so print `Session::outcome` before
+- `inspect` reads databases on their server. If a server that has data is stopped, or Docker is, the plan is partial
 
-`plan` shows these changes. The work of `machine:local` and its parts names each native object they create, replace, start or remove, and programs to install such as Lima. Its interruption follows from those objects, so starting a stopped Mac guest interrupts nothing. It needs no running Docker.
+Sessions run a `release` task again when one of these differs from its last successful run:
+- Image of the app, or declaration of the task
+- Settings and secrets of the app
+- Identity of a database, bucket or key-value store the app requests, which changes when it is deleted and created again
 
-Tasks are recorded with the digest of their image, their declaration, their settings and the identity of each database they use. They run again when one of these differs, or when the last run failed or was interrupted. A seed runs once in each database that local apply or a session created. When `up` is killed, the lease process records finished tasks before it removes the containers of the session.
+Tasks that failed or were cut off run again in any case.
 
-`Session::outcome` holds `withheld` and `failures`. `Session::start` returns an error when nothing serves. `Session::hold` returns the failures once the session ends.
+On Linux, a local operation installs Docker if there is none and adds the user to the group `docker`. Your process is not in that group yet, and `DeploymentError::needs_group` answers true for the error it gets. Start your program again with `zirbana_machine::docker::with_group`, or after a new login.
+
+## [03]-[ORDER_AND_TIME]
+
+Plans hold one [graph](../provisioning/README.md) with a change for each address. A change starts as soon as those it needs are done, so machines, databases and apps proceed side by side. If one fails, only what needs it is withheld. `Plan::changes` prints the order of a real plan.
+
+- Each change has a time limit of its own, counted from its start. When it is over, the change fails, and the next run continues it
+- Builds have no limit, and tasks only the `timeout` they state
+- `timeout` and `Run::within` limit the whole run
+- `Run::with_parallel` limits the changes at work on `machine:` addresses, for each machine. Apps, databases and orders at a supplier are not counted
+- On this computer, daemons do not wait for services, and there are no routes
+
+## [04]-[ERRORS]
+
+`DeploymentError::class` says what a repetition would do. For more than one failure, it is the lowest row that applies.
+
+| [INDEX] | [CLASS]       | [CAUSE]                                                                            | [CALLER]                      |
+| :-----: | :------------ | :--------------------------------------------------------------------------------- | :---------------------------- |
+|  [01]   | `Unavailable` | Machine, supplier or service did not answer, or a plan is partial                  | Restore access, then repeat   |
+|  [02]   | `Retry`       | Another run holds an address, state changed since the plan, or the run was stopped | Repeat later, from a new plan |
+|  [03]   | `Refused`     | Definition, saved plan or recorded request does not allow it                       | Correct that first            |
+|  [04]   | `Forbidden`   | Credential is missing or rejected, or a machine shows another host key             | Correct the access            |
+|  [05]   | `Defect`      | Fault of the engine                                                                | Report it                     |
+
+`recovery` returns the operation that helps, with the environment, and `Recovery::request` its command. For an address that another run holds it is `InspectState`, which names the holder and ends nothing. Release that claim only when its holder has stopped, as [another run holds an address](../../../cli/README.md#042-another_run_holds_an_address) explains. For `SettleRequest`, an order got no reply and somebody has to [look at the supplier](../../../cli/README.md#043-order_without_answer) before a second one is sent.
+
+`At` and `During` wrap an error with its address or operation, and `Failed` holds more than one. Errors of other packages are in `Foreign`, where `downcast_ref` finds the original, such as `rollback::RestoreError`.

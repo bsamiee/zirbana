@@ -32,6 +32,12 @@ const ROUTED: &str = r#"{"id":"network:office","blocks":["10.30.0.0/16"],"subnet
 const ROUTED_BACK: &str = r#"{"id":"network:office","blocks":["10.30.0.0/16"],"subnets":[{"cidr":"10.30.1.0/24","machines":["machine:web"]},
     {"cidr":"10.30.2.0/24","machines":["machine:box","machine:hub"],"routes":[{"to":"10.30.1.0/24","via":"machine:hub"}]}]}"#;
 
+const WHOLE_BLOCK: &str = r#"{"id":"network:office","blocks":["10.30.0.0/16"],"subnets":[
+    {"cidr":"10.30.1.0/24","machines":["machine:web","machine:hub"],"routes":[{"to":"10.30.0.0/16","via":"machine:hub"}]},{"cidr":"10.30.2.0/24","machines":["machine:box"]}]}"#;
+
+const SUPPLIED_BLOCK: &str = r#"{"id":"network:office","blocks":["10.30.0.0/16"],"provider":{"digitalocean.vpc":{"region":"fra1"}},"subnets":[
+    {"cidr":"10.30.1.0/24","machines":["machine:web","machine:hub"],"routes":[{"to":"10.30.0.0/16","via":"machine:hub"}]},{"cidr":"10.30.2.0/24","machines":["machine:box"]}]}"#;
+
 const ONE_WAY_EACH: &str = r#"{"id":"network:office","blocks":["10.30.0.0/16"],"subnets":[{"cidr":"10.30.1.0/24","machines":["machine:web"]},
     {"cidr":"10.30.2.0/24","machines":["machine:box","machine:hub"],"routes":[{"to":"10.30.1.0/24","via":"machine:hub"}]}]},
     {"id":"network:lab","blocks":["10.40.0.0/16"],"subnets":[{"cidr":"10.40.2.0/24","machines":["machine:box"]},
@@ -61,7 +67,7 @@ impl Topology {
         evidence.addresses.extend(read::<BTreeMap<Name, BTreeSet<IpAddr>>>(self.addresses.as_bytes())?);
         evidence.addresses.retain(|name, _| !self.starting.contains(&name.as_ref()));
         evidence.overlay_addresses = read(self.overlay.as_bytes())?;
-        evidence.pending_network = self.starting.iter().map(|name| name.parse::<Name>()).collect::<Result<_, InvalidValue>>()?;
+        evidence.allocating = self.starting.iter().map(|name| name.parse::<Name>()).collect::<Result<_, InvalidValue>>()?;
         evidence.machines.iter_mut().filter(|(name, _)| self.unavailable.contains(&name.as_ref())).for_each(|(_, limits)| limits.available = false);
         Ok((document, environment, evidence))
     }
@@ -92,6 +98,7 @@ fn conflicts<T>(outcome: Result<T, PlanError>) -> Result<Vec<PlacementConflict>,
         "subnets":[{"cidr":"10.30.1.0/24","machines":["machine:web"]},{"cidr":"10.30.2.0/24","machines":["machine:box"]}]}"#,
         addresses: r#"{"web":["10.30.1.17"],"box":["10.30.2.18"]}"#, .. }, "10.30.2.18", "10.30.1.17", || Ok([None, None])
 )]
+#[case::two_addresses_in_the_subnet(Topology { networks: OFFICE, addresses: r#"{"box":["10.30.1.19","10.30.1.18"],"web":["10.30.1.17"]}"#, .. }, "10.30.1.18", "10.30.1.17", || Ok([None, None]))]
 #[case::unique_local_ipv6(
     Topology { networks: r#"{"id":"network:office","blocks":["fd00:30::/48"],"subnets":[{"cidr":"fd00:30:0:1::/64","machines":["machine:web","machine:box"]}]}"#,
         addresses: r#"{"web":["fd00:30:0:1::17"],"box":["fd00:30:0:1::18"]}"#, .. }, "fd00:30:0:1::18", "fd00:30:0:1::17", || Ok([None, None])
@@ -99,6 +106,13 @@ fn conflicts<T>(outcome: Result<T, PlanError>) -> Result<Vec<PlacementConflict>,
 #[case::gateway_both_ways(
     Topology { networks: ROUTED, addresses: r#"{"web":["10.30.1.17"],"box":["10.30.2.18"]}"#, .. }, "10.30.2.18", "10.30.1.17",
     || Ok([Some(PathKind::Gateway { machine: "machine:hub".parse()? }), Some(PathKind::Gateway { machine: "machine:hub".parse()? })])
+)]
+#[case::gateway_for_the_whole_block_of_an_own_network(
+    Topology { networks: WHOLE_BLOCK, addresses: r#"{"web":["10.30.1.17"],"box":["10.30.2.18"]}"#, .. }, "10.30.2.18", "10.30.1.17",
+    || Ok([Some(PathKind::Gateway { machine: "machine:hub".parse()? }), None])
+)]
+#[case::no_gateway_for_a_block_that_digitalocean_routes_itself(
+    Topology { networks: SUPPLIED_BLOCK, addresses: r#"{"web":["10.30.1.17"],"box":["10.30.2.18"]}"#, .. }, "10.30.2.18", "10.30.1.17", || Ok([None, None])
 )]
 #[case::gateway_on_the_way_back(
     Topology { networks: ROUTED_BACK, addresses: r#"{"web":["10.30.1.17"],"box":["10.30.2.18"]}"#, .. }, "10.30.2.18", "10.30.1.17",
@@ -111,8 +125,8 @@ fn conflicts<T>(outcome: Result<T, PlanError>) -> Result<Vec<PlacementConflict>,
         addresses: r#"{"web":["10.30.1.17"],"box":["10.40.1.18"]}"#, .. }, "10.40.1.18", "10.30.1.17",
     || Ok([Some(PathKind::Peering { destination_network: "lab".parse()? }), Some(PathKind::Peering { destination_network: "office".parse()? })])
 )]
-#[case::declared_tailnet(
-    Topology { mesh: TAILNET, overlay: PEERS, .. }, "100.100.0.18", "100.100.0.17", || Ok([Some(PathKind::Overlay), Some(PathKind::Overlay)])
+#[case::mesh_with_a_range_of_its_own(
+    Topology { mesh: TAILNET, overlay: r#"{"web":["10.100.0.17"],"box":["10.100.0.18"]}"#, .. }, "10.100.0.18", "10.100.0.17", || Ok([Some(PathKind::Overlay), Some(PathKind::Overlay)])
 )]
 fn a_server_on_another_machine_is_reached_over_a_path_that_also_leads_back(
     #[case] topology: Topology,
@@ -148,7 +162,6 @@ fn a_server_on_another_machine_is_reached_over_a_path_that_also_leads_back(
 #[case::server_outside_the_declared_tailnet(Topology { mesh: TAILNET, overlay: r#"{"web":["100.100.0.17"]}"#, .. })]
 #[case::server_address_outside_its_subnet(Topology { networks: OFFICE, addresses: r#"{"box":["10.30.9.18"]}"#, .. })]
 #[case::caller_address_outside_its_subnet(Topology { networks: OFFICE, addresses: r#"{"web":["10.30.9.17"]}"#, .. })]
-#[case::public_address_alone(Topology { networks: OFFICE, addresses: r#"{"box":["203.0.113.8"]}"#, .. })]
 #[case::no_address_on_a_machine_that_runs(Topology { networks: OFFICE, addresses: r#"{"box":[]}"#, .. })]
 fn a_server_without_a_private_path_is_refused_from_the_machine_that_needs_it(#[case] topology: Topology) -> Result<(), Failure> {
     let (document, environment, evidence) = topology.read()?;
@@ -157,8 +170,6 @@ fn a_server_without_a_private_path_is_refused_from_the_machine_that_needs_it(#[c
 }
 
 #[rstest]
-#[case::server(OFFICE, &["box"])]
-#[case::caller(OFFICE, &["web"])]
 #[case::both(OFFICE, &["box", "web"])]
 #[case::gateway(ROUTED, &["hub"])]
 fn a_machine_being_created_is_planned_for_and_admitted_once_its_address_is_seen(#[case] networks: &'static str, #[case] starting: &'static [&'static str]) -> Result<(), Failure> {

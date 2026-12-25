@@ -1,99 +1,196 @@
 use core::assert_matches;
-use core::time::Duration;
+use core::cell::{Cell, RefCell};
+use core::error::Error;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use object_store::memory::InMemory;
-use zirbana_state::{Environment, Scope, StateFailure};
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures::FutureExt;
+use object_store::path::Path;
+use object_store::{Result, UpdateVersion};
+use proptest::collection::{btree_map, vec};
+use proptest::prelude::{Just, ProptestConfig, Strategy, prop_assert, prop_assert_eq, prop_oneof};
+use proptest::property_test;
+use proptest::sample::{Index, select};
+use rstest::rstest;
+use tempfile::TempDir;
+use zirbana_faults::{Line, interleaved, order, paused};
+use zirbana_state::store::Stored;
+use zirbana_state::{Files, Scope, StateFailure, Store};
+use zirbana_state_tests::{Memory, Step, follows, holder, keeps, over};
 
-use crate::{Claim, Snapshot, environment, held, holder, over};
+use crate::Claim;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const EXACT: u64 = 1 << f64::MANTISSA_DIGITS;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, derive_more::Display)]
+#[display("a store without conditions")]
+struct Careless {
+    held: Memory,
+    ignores: fn(Option<&UpdateVersion>) -> bool,
+}
+
+#[async_trait]
+impl Store for Careless {
+    async fn read(&self, key: &Path) -> Result<Option<Stored>> { self.held.read(key).await }
+
+    async fn write(&self, key: &Path, at: Option<&UpdateVersion>, bytes: Bytes) -> Result<Option<UpdateVersion>> {
+        let current = self.held.read(key).await?.map(|found| found.version);
+        self.held.write(key, if (self.ignores)(at) { current.as_ref() } else { at }, bytes).await
+    }
+
+    async fn list(&self, prefix: &Path) -> Result<Vec<Path>> { self.held.list(prefix).await }
+
+    async fn remove(&self, key: &Path) -> Result<()> { self.held.remove(key).await }
+}
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn steps() -> impl Strategy<Value = Vec<Step>> {
+    let (by, at) = (0_usize..3, select(vec!["", "app", "app/web", "app/website", "db"]));
+    let changes = vec((at.clone(), proptest::option::weighted(0.8, 0_u8..3)), 1..3);
+    let step = prop_oneof![
+        4 => (by.clone(), at.clone(), proptest::option::of(at.clone())).prop_map(|(by, write, read)| Step::Claim { by, write, read }),
+        6 => (by.clone(), changes).prop_map(|(by, changes)| Step::Write { by, changes }),
+        2 => by.clone().prop_map(|by| Step::Release { by }),
+        1 => by.prop_map(|by| Step::Crash { by }),
+        1 => at.prop_map(|at| Step::TakeOver { at }),
+        1 => Just(Step::Wait),
+    ];
+    vec(step, 1..30)
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn unrelated_claims_write_and_release_together() -> Result<(), StateFailure> {
-    let environment = environment();
-    let web: Claim = environment.claim(Scope::write(["app/web"]), &holder("ann")).await?;
-    let api: Claim = environment.claim(Scope::write(["app/api"]), &holder("bob")).await?;
-    let (first, second) = tokio::join!(web.set("app/web/process".into(), Some("w1".into())), api.set("app/api/process".into(), Some("a1".into())));
-    first.and(second)?;
-    let during: Snapshot = environment.inspect().await?.state;
-    let released = tokio::join!(web.release(), api.release());
-    released.0.and(released.1)?;
-    let after = environment.inspect::<String, String>().await?;
-    let both = [("app/api/process", "a1"), ("app/web/process", "w1")];
-    assert_eq!((held(&during), held(&after.state), after.claims.len()), (both.to_vec(), both.to_vec(), 0));
-    Ok(())
+#[property_test]
+fn an_environment_answers_every_sequence_as_a_map_with_one_writer_per_address(#[strategy = steps()] steps: Vec<Step>) {
+    paused(async { tokio::spawn(async move { follows(&over(Memory::default()), steps).await }).await })???;
+}
+
+#[property_test(config = ProptestConfig::with_cases(32))]
+fn local_files_answer_alike_and_end_a_claim_with_its_process(#[strategy = steps()] steps: Vec<Step>) {
+    let folder = TempDir::new()?;
+    paused(follows(&over(Files::new(folder.path().to_owned())), steps))??;
+}
+
+#[property_test]
+fn programs_in_any_order_never_hold_one_address_together(#[strategy = order()] order: Vec<Index>, #[strategy = vec(select(vec!["app", "app/web", "app/api", "db"]), 2..4)] scopes: Vec<&'static str>) {
+    let (environment, holding) = (over(Memory::default()), RefCell::new(BTreeMap::new()));
+    let program = async |(id, address): (usize, &'static str)| {
+        let claim: Claim = match environment.claim(Scope::write([address]), &holder(address)).await {
+            Err(StateFailure::Held { .. }) => return Ok(None),
+            claimed => claimed?,
+        };
+        let beside = holding.borrow().values().copied().collect::<Vec<&str>>();
+        holding.borrow_mut().insert(id, address);
+        claim.set(address.to_owned(), Some("x".to_owned())).await?;
+        let rival = environment.claim::<String, String>(Scope::write([address]), &holder("eve")).await;
+        assert_matches!(rival, Err(StateFailure::Held { .. }), "{address} is held");
+        holding.borrow_mut().remove(&id);
+        claim.release().await?;
+        Ok::<_, StateFailure>(Some((address, beside)))
+    };
+    let ended = paused(async {
+        interleaved(&order, scopes.iter().copied().enumerate().map(|named| program(named).boxed_local())).await.into_iter().collect::<Result<Vec<_>, _>>()
+    })??;
+    prop_assert!(ended.iter().any(Option::is_some), "one of {:?} proceeds", scopes);
+    let met = |(address, beside): &(&str, Vec<&str>)| beside.iter().any(|held| held.starts_with(address) || address.starts_with(held));
+    prop_assert!(!ended.iter().flatten().any(met), "{:?}", ended);
+}
+
+#[property_test]
+fn a_takeover_at_any_moment_keeps_every_acknowledged_write_and_admits_no_later_one(#[strategy = order()] order: Vec<Index>) {
+    let (told, found, kept) = paused(async {
+        let (environment, told) = (over(Memory::default()), Cell::new(0));
+        let lost = environment.claim::<String, u8>(Scope::write(["web"]), &holder("ann")).await?;
+        let writing = async {
+            for step in 1..=3 {
+                match lost.set("web".to_owned(), Some(step)).await {
+                    Err(StateFailure::Ended { .. }) => break,
+                    written => written?,
+                }
+                told.set(step);
+            }
+            Ok(None)
+        };
+        let taking = async {
+            environment.take_over(&Scope::everything()).await?;
+            let next = environment.claim::<String, u8>(Scope::write(["web"]), &holder("bob")).await?;
+            Ok(next.state().get(&"web".to_owned()).copied())
+        };
+        let found = interleaved(&order, [writing.boxed_local(), taking.boxed_local()]).await.into_iter().collect::<Result<Vec<_>, StateFailure>>()?;
+        let kept = environment.inspect::<String, u8>().await?.state.get(&"web".to_owned()).copied();
+        Ok::<_, StateFailure>((told.get(), found.into_iter().flatten().next(), kept))
+    })??;
+    prop_assert_eq!(kept, found, "nothing lands after the next holder read");
+    prop_assert!((told..=told + 1).contains(&kept.unwrap_or(0)), "{} acknowledged, {:?} kept", told, kept);
+}
+
+#[property_test]
+fn a_plan_runs_while_its_addresses_hold_what_it_saw_or_what_it_wrote(
+    #[strategy = btree_map(select(vec!["app/api", "app/web", "db"]), EXACT..EXACT + 3, 0..4)] planned: BTreeMap<&'static str, u64>,
+    #[strategy = btree_map(select(vec!["app/api", "app/web", "db"]), EXACT..EXACT + 3, 0..4)] now: BTreeMap<&'static str, u64>,
+) {
+    let within = |state: &BTreeMap<&'static str, u64>| state.iter().filter(|(address, _)| address.starts_with("app/")).map(|(address, value)| (*address, *value)).collect::<BTreeMap<_, _>>();
+    let answer = paused(async {
+        let environment = over(Memory::default());
+        let setup = environment.claim::<String, u64>(Scope::everything(), &holder("ann")).await?;
+        for (address, value) in &planned {
+            setup.set((*address).to_owned(), Some(*value)).await?;
+        }
+        let basis = setup.state().within(&Scope::write(["app"])).basis()?;
+        for address in ["app/api", "app/web", "db"] {
+            setup.set(address.to_owned(), now.get(address).copied()).await?;
+        }
+        setup.release().await?;
+        let claim = environment.claim::<String, u64>(Scope::write(["app"]), &holder("bob")).await?;
+        Ok::<_, StateFailure>(claim.require_basis(&basis, |_, value| *value == EXACT + 2).await)
+    })??;
+    let (planned, now) = (within(&planned), within(&now));
+    let changed = planned.keys().chain(now.keys()).filter(|address| planned.get(*address) != now.get(*address) && now.get(*address) != Some(&(EXACT + 2))).copied().collect::<BTreeSet<_>>();
+    let named = match answer {
+        Err(StateFailure::Changed { address, .. }) => Some(address),
+        other => other.map(|()| None)?,
+    };
+    prop_assert_eq!(named.is_none(), changed.is_empty(), "changed {:?}", changed);
+    prop_assert!(named.is_none_or(|address| changed.contains(address.as_str())), "named beside {:?}", changed);
 }
 
 #[tokio::test]
-async fn an_overlapping_claim_names_the_holder() -> Result<(), StateFailure> {
-    let environment = environment();
-    let _web: Claim = environment.claim(Scope::write(["app/web"]).reading(["database"]), &holder("ann")).await?;
-    let refused = async |scope| environment.claim::<String, String>(scope, &holder("bob")).await;
-    assert_matches!(refused(Scope::write(["app/web/process"])).await, Err(StateFailure::Held { holder, address, .. }) if holder.user == "ann" && address == "app/web/process");
-    assert_matches!(refused(Scope::everything()).await, Err(StateFailure::Held { address, .. }) if address == "app/web");
-    assert_matches!(refused(Scope::write(["database"])).await, Err(StateFailure::Held { address, .. }) if address == "database");
-    assert_matches!(refused(Scope::write(["app/website"]).reading(["database"])).await, Ok(_), "a longer name is another address, and two claims can read the same one");
-    Ok(())
+async fn local_files_meet_what_an_environment_asks_of_a_store() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let folder = TempDir::new()?;
+    Ok(keeps(&over(Files::new(folder.path().to_owned()))).await?)
+}
+
+#[rstest]
+#[case::creation(|at: Option<&UpdateVersion>| at.is_none())]
+#[case::replacement(|at: Option<&UpdateVersion>| at.is_some())]
+#[tokio::test]
+async fn a_store_that_ignores_a_condition_holds_no_claim(#[case] ignores: fn(Option<&UpdateVersion>) -> bool) {
+    let refused = over(Careless { held: Memory::default(), ignores }).claim::<String, String>(Scope::everything(), &holder("ann")).await;
+    assert_matches!(refused, Err(StateFailure::Unconditional { .. }));
 }
 
 #[tokio::test]
-async fn a_write_outside_the_claim_is_refused() -> Result<(), StateFailure> {
-    let claim: Claim = environment().claim(Scope::write(["app/web"]).reading(["app/api"]), &holder("ann")).await?;
-    let refused = claim
-        .update(|draft| {
-            draft.set("app/web".into(), Some("w1".into()))?;
-            draft.set("app/api".into(), Some("a1".into()))
-        })
-        .await;
-    assert_matches!(refused, Err(StateFailure::Conflict { subject, .. }) if subject == "app/api");
-    assert!(claim.state().is_empty(), "a refused change leaves nothing behind");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_takeover_keeps_the_values_and_fences_the_holder() -> Result<(), StateFailure> {
-    let environment = environment();
-    let lost: Claim = environment.claim(Scope::write(["app/web"]), &holder("ann")).await?;
-    lost.set("app/web".into(), Some("ordered".into())).await?;
-    let ended = environment.take_over(&Scope::write(["app"])).await?;
-    let claim: Claim = environment.claim(Scope::write(["app/web"]), &holder("bob")).await?;
-    let late = [lost.set("app/web".into(), Some("ready".into())).await, lost.require_current().await, lost.release().await];
-    assert_eq!(ended.into_iter().map(|holder| holder.user).collect::<Vec<_>>(), ["ann"]);
-    assert_eq!(held(&claim.state()), [("app/web", "ordered")]);
-    assert_matches!(late, [Err(StateFailure::Ended { .. }), Err(StateFailure::Ended { .. }), Err(StateFailure::Ended { .. })]);
-    claim.release().await?;
-    assert_matches!(lost.set("app/web".into(), Some("ready".into())).await, Err(StateFailure::Ended { .. }), "the takeover outlives the claim that followed it");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_claim_nobody_renews_gives_way_by_the_clock_of_the_store() -> Result<(), StateFailure> {
-    let environment = Environment { lease: Duration::from_millis(300), ..over(Arc::new(InMemory::new())) };
-    let renewed: Claim = environment.claim(Scope::write(["app/web"]), &holder("ann")).await?;
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    let refused = environment.claim::<String, String>(Scope::write(["app/web"]), &holder("bob")).await;
-    assert_matches!(refused, Err(StateFailure::Held { .. }), "a running holder renews its claim");
-    drop(renewed);
-    tokio::time::sleep(Duration::from_millis(700)).await;
-    environment.claim::<String, String>(Scope::write(["app/web"]), &holder("bob")).await?.release().await
-}
-
-#[tokio::test]
-async fn a_plan_survives_unrelated_changes_and_resumes_its_own() -> Result<(), StateFailure> {
-    let environment = environment();
-    let setup: Claim = environment.claim(Scope::everything(), &holder("ann")).await?;
-    setup.set("app/web".into(), Some("w1".into())).await?;
-    setup.set("app/api".into(), Some("a1".into())).await?;
-    setup.release().await?;
-    let planned = environment.inspect::<String, String>().await?.state.within(&Scope::write(["app/web"])).basis()?;
-    let other: Claim = environment.claim(Scope::write(["app/api"]), &holder("bob")).await?;
-    other.set("app/api".into(), Some("a2".into())).await?;
-    other.release().await?;
-    let resumed: Claim = environment.claim(Scope::write(["app/web"]), &holder("ann")).await?;
-    resumed.require_basis(&planned, |_, _| false).await?;
-    resumed.set("app/web".into(), Some("w2".into())).await?;
-    resumed.require_basis(&planned, |_, value| value == "w2").await?;
-    assert_matches!(resumed.require_basis(&planned, |_, _| false).await, Err(StateFailure::Changed { address, .. }) if address == "app/web");
+async fn a_change_costs_its_own_size_and_one_read_whatever_stands() -> Result<(), StateFailure> {
+    let (memory, line) = (Memory::default(), Arc::new(Line::intact()));
+    let claim: Claim = over(memory.behind(&line)).claim(Scope::everything(), &holder("ann")).await?;
+    let mut calls = Vec::new();
+    for address in (0..64).chain([0]) {
+        let before = line.met();
+        claim.set(address.to_string(), Some("x".repeat(256))).await?;
+        calls.push(line.met() - before);
+    }
+    assert_eq!(calls, [[2; 64].as_slice(), &[1]].concat(), "one write and one read each, and an equal value writes nothing");
+    let mut largest = 0;
+    for entry in memory.list(&Path::from("shop/production/claims")).await? {
+        largest = largest.max(memory.read(&entry).await?.map_or(0, |stored| stored.bytes.len()));
+    }
+    assert!((256..512).contains(&largest), "the largest entry holds {largest} bytes");
     Ok(())
 }

@@ -1,37 +1,31 @@
 mod file_sync;
-mod progress;
 mod session;
 
+use core::future::ready;
 use core::pin::pin;
-use core::task::{Context, Poll};
 use std::collections::{BTreeMap, HashMap};
+use std::io;
 use std::sync::Arc;
 
 use bollard_buildkit_proto::moby::buildkit::v1::control_client::ControlClient;
-use bollard_buildkit_proto::moby::buildkit::v1::{CacheOptions, CacheOptionsEntry, Exporter, ListWorkersRequest, SolveRequest, SolveResponse, StatusRequest};
+use bollard_buildkit_proto::moby::buildkit::v1::{CacheOptions, CacheOptionsEntry, Exporter, ListWorkersRequest, SolveRequest, SolveResponse, StatusRequest, StatusResponse, Vertex, VertexLog};
 use bollard_buildkit_proto::pb::file_action::Action;
-use bollard_buildkit_proto::pb::{Definition, FileAction, FileActionMkFile, FileOp, Input, Op, OpMetadata, SourceOp, WorkerConstraints, op};
-use futures::{StreamExt, TryStreamExt, stream};
-use hyper::body::Incoming;
-use hyper::client::conn::http2;
-use hyper::http::uri::Scheme;
-use hyper::{Request, Response, Uri};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use bollard_buildkit_proto::pb::{Definition, FileAction, FileActionMkFile, FileOp, Input, Op, OpMetadata, SourceOp, op};
+use futures::future::{self, Either};
+use futures::{TryFutureExt, TryStreamExt};
+use hyper_util::rt::TokioIo;
 use itertools::Itertools;
 use oci_spec::image::{Arch, Digest, Os, Platform};
 use prost::Message;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_util::task::AbortOnDropHandle;
-use tonic::body::Body;
-use tower_service::Service;
+use tonic::transport::{Channel, Endpoint, Uri};
+use tonic::{Response, Status};
+use tower::service_fn;
 use uuid::Uuid;
 use zirbana_docker::Docker;
-use zirbana_docker::client::AUTHORITY;
-use zirbana_registry::{platforms, sha256};
+use zirbana_registry::{platforms, sha256, tagged};
 
 pub(crate) use self::file_sync::FileTree;
-pub use self::progress::Observer;
-use self::progress::Progress;
 use self::session::Session;
 use crate::capture::{Build, Destination};
 use crate::definition::{CONTEXT, ImageDefinition, part};
@@ -39,51 +33,66 @@ use crate::errors::BuildError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Clone, derive_more::Debug)]
+pub type Observer = Arc<dyn Fn(&str, &StatusResponse) + Send + Sync>;
+
+#[derive(Debug, Clone)]
 pub struct Builder {
     platforms: Vec<Platform>,
-    #[debug(skip)]
-    client: ControlClient<Connection>,
-    #[debug(skip)]
-    _connection: Arc<AbortOnDropHandle<()>>,
+    client: ControlClient<Channel>,
 }
 
-#[derive(Clone)]
-struct Connection(http2::SendRequest<Body>);
+struct Progress<'build> {
+    name: &'build str,
+    observer: Option<&'build Observer>,
+    failed: Vec<Vertex> = Vec::new(),
+    output: BTreeMap<String, Vec<u8>> = BTreeMap::new(),
+}
 
-impl Service<Request<Body>> for Connection {
-    type Response = Response<Incoming>;
-    type Error = hyper::Error;
-    type Future = impl Future<Output = Result<Response<Incoming>, hyper::Error>>;
+impl Progress<'_> {
+    fn record(&mut self, report: StatusResponse) {
+        self.observer.iter().for_each(|observer| observer(self.name, &report));
+        self.failed.extend(report.vertexes.into_iter().filter(|step| !step.error.is_empty()));
+        for VertexLog { vertex, stream, msg, .. } in report.logs {
+            tracing::info!(build = self.name, stream, "{}", String::from_utf8_lossy(&msg).trim_end());
+            self.output.entry(vertex).or_default().extend(msg);
+        }
+    }
 
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), hyper::Error>> { self.0.poll_ready(cx) }
-
-    fn call(&mut self, request: Request<Body>) -> Self::Future { self.0.send_request(request) }
+    fn finish(mut self, answer: Result<Response<SolveResponse>, Status>) -> Result<SolveResponse, BuildError> {
+        const SHOWN: usize = 64 * 1024;
+        match answer {
+            Ok(answer) => {
+                self.failed.iter().for_each(|step| tracing::warn!(build = self.name, step = %step.name, error = %step.error, "BuildKit finished the build without this step"));
+                Ok(answer.into_inner())
+            }
+            Err(status) => {
+                let step = self.failed.into_iter().rev().find(|step| status.message().contains(&step.error));
+                let output = step.as_ref().and_then(|step| self.output.remove(&step.digest)).unwrap_or_default();
+                let end = output.get(output.len().saturating_sub(SHOWN)..).unwrap_or_default();
+                Err(BuildError::Solve { name: self.name.to_owned(), step: step.map(|step| step.name), output: String::from_utf8_lossy(end).trim().into(), status: Box::new(status) })
+            }
+        }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Builder {
     pub async fn docker(docker: &Docker) -> Result<Self, BuildError> {
-        #[expect(clippy::expect_used, reason = "The scheme http, a host name and the path / form an absolute URI")]
-        let origin = Uri::builder().scheme(Scheme::HTTP).authority(AUTHORITY).path_and_query("/").build().expect("the origin of Docker's gRPC server");
-        docker.daemon().await?;
-        Self::connect(docker.open_stream().await?, origin).await
+        let (daemon, socket) = future::join(docker.daemon(), docker.open_stream()).await;
+        daemon?;
+        Self::connect(socket?).await
     }
 
-    pub async fn connect(socket: impl AsyncRead + AsyncWrite + Unpin + Send + 'static, origin: Uri) -> Result<Self, BuildError> {
-        const MESSAGE_LIMIT: usize = 16 * 1024 * 1024;
-        let (sender, driving) = http2::handshake(TokioExecutor::new(), TokioIo::new(socket)).await?;
-        let connection = tokio::spawn(async move {
-            if let Err(error) = driving.await {
-                tracing::warn!(%error, "the connection to BuildKit ended");
-            }
-        });
-        let mut client = ControlClient::with_origin(Connection(sender), origin).max_encoding_message_size(MESSAGE_LIMIT).max_decoding_message_size(MESSAGE_LIMIT);
-        let listed = client.list_workers(ListWorkersRequest::default()).await.map_err(|source| BuildError::Workers(Box::new(source)))?.into_inner();
-        let offered = listed.record.into_iter().flat_map(|worker| worker.platforms);
+    pub async fn connect(socket: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Result<Self, BuildError> {
+        const ERROR_LIMIT: u32 = 16 * 1024 * 1024;
+        let mut socket = Some(TokioIo::new(socket));
+        let connector = service_fn(move |_: Uri| ready(socket.take().ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))));
+        let mut client = ControlClient::new(Endpoint::from_static("http://localhost").http2_max_header_list_size(ERROR_LIMIT).connect_with_connector_lazy(connector));
+        let workers = client.list_workers(ListWorkersRequest::default()).await.map_err(|refused| BuildError::Connection(Box::new(refused)))?.into_inner().record;
+        let offered = workers.into_iter().flat_map(|worker| worker.platforms);
         let platforms = offered.map(|offered| platforms::new(Os::from(&*offered.os), Arch::from(&*offered.architecture), Some(offered.variant))).collect();
-        Ok(Self { platforms, client, _connection: Arc::new(AbortOnDropHandle::new(connection)) })
+        Ok(Self { platforms, client })
     }
 
     #[must_use]
@@ -91,84 +100,66 @@ impl Builder {
 
     pub async fn solve(&self, name: &str, request: SolveRequest, observer: Option<&Observer>) -> Result<SolveResponse, BuildError> {
         let request = if request.r#ref.is_empty() { SolveRequest { r#ref: identifier(), ..request } } else { request };
-        let (mut watching, mut client) = (self.client.clone(), self.client.clone());
         let status = StatusRequest { r#ref: request.r#ref.clone() };
-        let mut progress = Progress::new(name, observer);
-        let mut reports = pin!(stream::once(async move { watching.status(status).await.map(tonic::Response::into_inner) }).try_flatten());
-        let mut solving = pin!(client.solve(request));
-        let answer = loop {
-            tokio::select! {
-                answer = &mut solving => {
-                    if answer.is_err() {
-                        progress.drain(&mut reports).await;
-                    }
-                    break answer;
-                }
-                report = reports.next() => {
-                    if !progress.record(report) { break solving.await; }
-                }
+        let (mut watching, mut client, mut progress) = (self.client.clone(), self.client.clone(), Progress { name, observer, .. });
+        let answer = {
+            let reports = watching.status(status).map_ok(Response::into_inner).try_flatten_stream();
+            let recording = pin!(reports.try_for_each(|report| {
+                progress.record(report);
+                ready(Ok(()))
+            }));
+            match future::select(recording, pin!(client.solve(request))).await {
+                Either::Left((_, solving)) => solving.await,
+                Either::Right((answer, _)) => answer,
             }
         };
-        answer.map(tonic::Response::into_inner).map_err(|source| {
-            let (step, output) = progress.failure();
-            BuildError::Solve { name: name.to_owned(), step, output, source: Box::new(source) }
-        })
+        progress.finish(answer)
     }
 
-    pub(crate) async fn image(&self, name: &str, definition: &ImageDefinition, files: FileTree, build: &Build<'_>) -> Result<Digest, BuildError> {
+    pub(crate) async fn image(&self, name: &str, exported: &str, definition: &ImageDefinition, files: FileTree, build: &Build<'_>) -> Result<Digest, BuildError> {
         let missing = definition.secrets.iter().find(|&secret| !build.secrets.contains_key(secret));
         missing.map_or(Ok(()), |secret| Err(BuildError::Secret { name: secret.clone() }))?;
-        let (session, platform, tree) = (identifier(), definition.platforms.iter().map(platforms::display).join(","), definition.tree.to_string());
-        let pushed = matches!(build.destination, Destination::Registry(_));
-        let repository = [build.repository.registry(), build.repository.repository()].join("/");
-        let exporter = [
-            ("name", if pushed { &repository } else { name }),
-            ("oci-mediatypes", "true"),
-            ("rewrite-timestamp", "true"),
-            ("unpack", "false"),
-            ("push", flag(pushed)),
-            ("push-by-digest", flag(pushed)),
-            ("store", flag(!pushed)),
-        ];
-        let named = [("build-arg", &definition.arguments), ("label", &definition.labels)];
-        let named = named.into_iter().flat_map(|(kind, stated)| stated.iter().map(move |(key, value)| (format!("{kind}:{key}"), value.clone())));
-        let frontend = [(format!("context:{CONTEXT}"), format!("input:{CONTEXT}")), ("build-arg:SOURCE_DATE_EPOCH".to_owned(), "0".to_owned()), ("platform".to_owned(), platform.clone())];
-        let provenance = pushed.then(|| ("attest:provenance".to_owned(), "mode=max".to_owned()));
+        let (session, platform) = (identifier(), definition.platforms.iter().map(platforms::display).join(","));
+        let received = tagged(build.repository, sha256(definition.dockerfile.as_bytes()).digest()).whole();
+        let output =
+            |kind: &str, attributes: &[(&'static str, &str)]| Exporter { r#type: kind.to_owned(), attrs: pairs(attributes.iter().copied().chain([("name", exported), ("rewrite-timestamp", "true")])) };
+        let (exporting, provenance) = match build.destination {
+            Destination::Registry(_) => (output("image", &[("push", "true"), ("push-by-digest", "true"), ("store", "false")]), Some(("attest:provenance".to_owned(), String::new()))),
+            Destination::Engines(_) => (output("moby", &[("compression", "zstd")]), None),
+        };
         let cache = build.cache.map(|cache| part(cache, &platform).to_string());
-        let cache = cache.as_deref().map(|located| {
-            let entry = |options: &[(&'static str, &str)]| vec![CacheOptionsEntry { r#type: "registry".to_owned(), attrs: pairs(options.iter().copied().chain([("ref", located)])) }];
-            CacheOptions { exports: entry(&[("mode", "max"), ("image-manifest", "true"), ("oci-mediatypes", "true"), ("ignore-error", "true")]), imports: entry(&[]), ..CacheOptions::default() }
-        });
-        let dockerfile = FileActionMkFile { path: "/Dockerfile".to_owned(), mode: 0o644, data: definition.dockerfile.as_bytes().to_vec(), owner: None, timestamp: -1 };
+        let kept = |located: &String| CacheOptionsEntry { r#type: "registry".to_owned(), attrs: pairs([("ref", &**located), ("mode", "max"), ("ignore-error", "true")]) };
+        let arguments = definition.arguments.iter().map(|(argument, value)| (format!("build-arg:{argument}"), value.clone()));
+        let labels = definition.labels.iter().map(|(label, value)| (format!("label:{label}"), value.clone()));
+        let frontend = [(format!("context:{CONTEXT}"), format!("input:{CONTEXT}")), ("build-arg:SOURCE_DATE_EPOCH".to_owned(), "0".to_owned()), ("platform".to_owned(), platform)];
+        let dockerfile = FileActionMkFile { path: "/Dockerfile".to_owned(), mode: 0o644, data: definition.dockerfile.as_bytes().to_vec(), ..FileActionMkFile::default() };
         let dockerfile = op::Op::File(FileOp { actions: vec![FileAction { input: -1, secondary_input: -1, output: 0, action: Some(Action::Mkfile(dockerfile)) }] });
-        let context = op::Op::Source(SourceOp { identifier: format!("local://{CONTEXT}"), attrs: pairs([("local.session", &*session), ("local.sharedkeyhint", &*tree)]) });
+        let context = op::Op::Source(SourceOp { identifier: format!("local://{CONTEXT}"), attrs: pairs([("local.session", &*session), ("local.sharedkeyhint", &*received)]) });
         let request = SolveRequest {
             session: session.clone(),
             frontend: "dockerfile.v0".to_owned(),
-            frontend_attrs: frontend.into_iter().chain(provenance).chain(named).collect(),
+            cache: Some(CacheOptions { exports: cache.iter().map(kept).collect(), ..CacheOptions::default() }),
+            frontend_attrs: frontend.into_iter().chain(provenance).chain(cache.map(|located| ("cache-from".to_owned(), located))).chain(arguments).chain(labels).collect(),
             frontend_inputs: HashMap::from([("dockerfile".to_owned(), input(dockerfile)), (CONTEXT.to_owned(), input(context))]),
-            exporters: vec![Exporter { r#type: if pushed { "image" } else { "moby" }.to_owned(), attrs: pairs(exporter) }],
-            cache,
+            exporters: vec![exporting],
             ..SolveRequest::default()
         };
         let served = Session { credentials: build.registry.credentials().clone(), secrets: Arc::new(build.secrets.clone()) };
         let solve = self.solve(name, request, build.observer.as_ref());
-        let mut answer = Box::pin(session::serve(self.client.clone(), &session, files, served, solve)).await?;
-        let digest = answer.exporter_response.remove("containerimage.digest").unwrap_or_default();
-        digest.parse().map_err(|_| BuildError::NoDigest { name: name.to_owned() })
+        let answer = Box::pin(session::serve(self.client.clone(), &session, files, served, solve)).await?;
+        let digest = answer.exporter_response.get("containerimage.digest").and_then(|digest| digest.parse().ok());
+        digest.ok_or_else(|| BuildError::Solve { name: name.to_owned(), step: None, output: "".into(), status: Box::new(Status::internal("BuildKit reported no image digest")) })
     }
 }
 
 fn identifier() -> String { Uuid::new_v4().simple().to_string() }
-
-const fn flag(set: bool) -> &'static str { if set { "true" } else { "false" } }
 
 fn pairs<'value, C: FromIterator<(String, String)>>(stated: impl IntoIterator<Item = (&'static str, &'value str)>) -> C {
     stated.into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())).collect()
 }
 
 fn input(operation: op::Op) -> Definition {
-    let encoded = Op { constraints: Some(WorkerConstraints::default()), op: Some(operation), ..Op::default() }.encode_to_vec();
+    let encoded = Op { op: Some(operation), ..Op::default() }.encode_to_vec();
     let digest = sha256(&encoded).to_string();
     let result = Op { inputs: vec![Input { digest: digest.clone(), index: 0 }], ..Op::default() }.encode_to_vec();
     Definition { def: vec![encoded, result], metadata: BTreeMap::from([(digest, OpMetadata::default())]), source: None }

@@ -7,18 +7,20 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use validated::Validated;
-use zirbana::app::process::{Attempts, Http, Probe, Ready, Restart, Signal, Start, Supervision};
+use zirbana::app::process::{Attempts, Ready, Restart, Signal, Start, Supervision};
 use zirbana::daemon::{Binary, CommandLine, Daemon, Limits, Program, Scope};
 use zirbana::errors::{Refusal, Site, grouped};
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind, Segment};
 use zirbana_docker::Project;
 use zirbana_machine::Machine;
-use zirbana_service_manager::supervision::{self, Check};
-use zirbana_service_manager::{Folders, Readiness, Service, ServiceError, ServiceId, ServiceManager, readiness};
+use zirbana_service_manager::plan::Plan;
+use zirbana_service_manager::supervision;
+use zirbana_service_manager::{Folders, Observation, Readiness, Service, ServiceError, ServiceId, ServiceManager, readiness};
 
 use super::bootstrap::engine_path;
 use crate::DeploymentError;
+use crate::containers::check;
 use crate::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -92,14 +94,6 @@ pub fn service(prefix: &str, daemon: &Daemon<Supervision<Start, Restart, NonZero
         readiness,
         stop: supervision::Stop { signal: stop.signal.map(signal_of), within: stop.within.into() },
         ..
-    }
-}
-
-fn check(probe: &Probe<NonZero<u16>>) -> Check {
-    match probe {
-        Probe::Tcp(port) => Check::Tcp(*port),
-        Probe::Http(Http { port, path }) => Check::Http { port: *port, path: path.to_string() },
-        Probe::Exec(command) => Check::Command(command.clone()),
     }
 }
 
@@ -186,6 +180,12 @@ pub fn resolve_programs(
 
 // --- [MACHINES]
 
+pub(crate) async fn planned(manager: &ServiceManager, prefix: &str, services: &[Service]) -> Result<(Observation, Plan), NEVec<ServiceError>> {
+    let observed = manager.observe(prefix, services).await?;
+    let plan = manager.plan(prefix, services, &observed)?;
+    Ok((observed, plan))
+}
+
 pub(crate) async fn supervise(
     manager: &ServiceManager,
     root: &Path,
@@ -200,8 +200,7 @@ pub(crate) async fn supervise(
     let concerns = |service: &ServiceId| service.name.strip_prefix(&prefix).and_then(|name| Id::parse_name(name).ok()).is_some_and(|daemon| is_included(&daemon));
     let reconciled = async {
         manager.recover(&prefix, bound).await?;
-        let observed = manager.observe(&prefix, &services).await?;
-        manager.apply(&manager.plan(&prefix, &services, &observed)?.of(concerns), bound).await
+        manager.apply(&planned(manager, &prefix, &services).await?.1.of(concerns), bound).await
     };
     reconciled.await.map_err(|failures| refused(failures, &prefix, environment))
 }

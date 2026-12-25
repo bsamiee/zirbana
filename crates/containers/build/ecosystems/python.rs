@@ -1,96 +1,111 @@
-use std::collections::BTreeSet;
-use std::path::Path;
+use core::iter;
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
-use gix::bstr::ByteSlice;
 use itertools::Itertools;
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 
 use crate::definition::{Steps, copy, packaged};
-use crate::ecosystems::evaluation::Evaluation;
-use crate::ecosystems::{Application, BuildInputs, EcosystemError, Workspace, in_repository, join, join_within, listed, pinned};
+use crate::ecosystems::{Application, BuildInputs, EcosystemError, IMAGES, Workspace, in_repository, join, join_within, reachable_from};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const MANIFEST: &str = "pyproject.toml";
 pub(super) const LOCK: &str = "uv.lock";
-const VERSIONS: [&str; 2] = [".python-version", ".python-versions"];
-pub(super) const FILES: [&str; 5] = [MANIFEST, LOCK, VERSIONS[0], VERSIONS[1], "uv.toml"];
+const FILES: [&str; 5] = [MANIFEST, LOCK, ".python-version", ".python-versions", "uv.toml"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
-struct Pyproject {
-    project: Project,
+struct Lock {
+    package: Vec<Package>,
 }
 
 #[derive(Deserialize)]
-struct Project {
+#[serde(rename_all = "kebab-case")]
+struct Package {
+    name: String,
+    source: Source,
+    #[serde(default)]
+    dependencies: Vec<Dependency>,
+    #[serde(default)]
+    optional_dependencies: BTreeMap<String, Vec<Dependency>>,
+    #[serde(default)]
+    dev_dependencies: BTreeMap<String, Vec<Dependency>>,
+}
+
+#[derive(Deserialize)]
+struct Dependency {
     name: String,
 }
 
 #[derive(Deserialize)]
-struct Pylock {
-    #[serde(default)]
-    packages: Vec<Locked>,
-}
-
-#[derive(Deserialize)]
-struct Locked {
-    directory: Option<Located>,
-    archive: Option<Located>,
-    sdist: Option<Located>,
-    #[serde(default)]
-    wheels: Vec<Located>,
-}
-
-#[derive(Deserialize)]
-struct Located {
-    path: String,
+#[serde(rename_all = "lowercase")]
+enum Source {
+    #[serde(alias = "directory")]
+    Editable(PathBuf),
+    Virtual(PathBuf),
+    #[serde(alias = "registry")]
+    Path(PathBuf),
+    #[serde(untagged)]
+    Remote(IgnoredAny),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn read<E: From<EcosystemError>>(application: &Application, workspace: &Workspace<'_>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<BuildInputs, E> {
-    const SCRIPT: &str = r#"members=$(uv workspace list --paths)
-echo "$members"
-printf '\0'
-! echo "$members" | grep -Fxq -- "$1" || uv export --package "$2" --frozen --no-dev --no-hashes --only-emit-local --format pylock.toml"#;
-    let images = application.images(|| Ok([pinned("uv"), pinned("debian")]))?;
+pub(super) fn is_input(path: &Path) -> bool { path.file_name().and_then(OsStr::to_str).is_some_and(|name| FILES.contains(&name)) }
+
+pub(super) fn read(application: &Application, workspace: &Workspace<'_>) -> Result<BuildInputs, EcosystemError> {
+    let images = application.images(|| Ok([&IMAGES.uv, &IMAGES.debian]))?;
     let Workspace { root, folder, held, .. } = workspace;
-    workspace.lock(LOCK)?;
-    let manifest = join(folder, MANIFEST);
-    let stated = held.get(&manifest).ok_or_else(|| workspace.unlisted())?;
-    let Pyproject { project: Project { name } } = toml::from_slice(stated).map_err(EcosystemError::malformed(manifest))?;
-    let version = workspace.above(folder, &VERSIONS).into_iter().find(|path| path.starts_with(root));
-    let files = workspace.present(&FILES).into_iter().chain(version).collect::<BTreeSet<_>>();
-    let reads = |path: &Path| path.starts_with(root) && (path.ends_with(MANIFEST) || files.iter().any(|file| path == Path::new(file)));
-    let printed = workspace.ask(run, &images.builder.reference, reads, SCRIPT, [in_repository(folder), name.clone()]).await?;
-    let (members, exported) = printed.split_once_str("\0").unwrap_or_default();
-    let members = listed("`uv workspace list`", members)?;
-    members.contains(folder).ok_or_else(|| workspace.unlisted())?;
-    let Pylock { packages } = toml::from_slice(exported).map_err(EcosystemError::malformed(format!("`uv export --package {name}`")))?;
-    let local = packages.into_iter().flat_map(|Locked { directory, archive, sdist, wheels }| [directory, archive, sdist].into_iter().flatten().chain(wheels));
-    let mut sources = local.map(|Located { path }| join_within(root, &path)).collect::<Result<BTreeSet<_>, _>>()?;
-    let installed = !sources.insert(folder.clone());
-    let manifests = members.iter().filter(|member| *member != root).map(|member| join(member, MANIFEST)).collect();
-    Ok(BuildInputs { root: root.clone(), files, manifests, sources, installed, images, steps: steps(application, workspace, installed)?, .. })
+    let (_, lock) = workspace.lock(&[LOCK])?;
+    let Lock { package: packages } = toml::from_slice(lock).map_err(EcosystemError::malformed(join(root, LOCK)))?;
+    let located = packages.iter().filter_map(|package| match &package.source {
+        Source::Editable(at) | Source::Virtual(at) => Some((package, at, at.join(MANIFEST))),
+        Source::Path(at) if at.to_str().is_some_and(|text| !text.contains("://")) => Some((package, at, at.clone())),
+        Source::Path(_) | Source::Remote(_) => None,
+    });
+    let local = located.map(|(package, at, manifest)| Ok((package, join_within(root, at)?, join_within(root, manifest)?))).collect::<Result<Vec<_>, EcosystemError>>()?;
+    let (app, ..) = local.iter().find(|(_, at, _)| at == folder).ok_or_else(|| workspace.unlisted())?;
+    let linked = reachable_from([app.name.as_str()], |&name| {
+        let tables = packages.iter().filter(|package| package.name == name).flat_map(|package| {
+            let groups = package.dev_dependencies.iter().filter(|(group, _)| *group != "dev").map(|(_, table)| table);
+            iter::once(&package.dependencies).chain(package.optional_dependencies.values()).chain(groups)
+        });
+        Ok::<_, EcosystemError>(tables.flatten().map(|dependency| dependency.name.as_str()).collect())
+    })?;
+    let sources = local.iter().filter(|(package, ..)| linked.contains(package.name.as_str())).map(|(_, at, _)| at.clone()).collect();
+    let steps = steps(application, workspace, matches!(app.source, Source::Virtual(_)))?;
+    let manifests = local.into_iter().map(|(.., manifest)| manifest).filter(|path| held.contains_key(path) || !path.ends_with(MANIFEST)).collect();
+    Ok(BuildInputs { root: root.clone(), files: workspace.present(&FILES), manifests, sources, images, steps, .. })
 }
 
-fn steps(application: &Application, workspace: &Workspace<'_>, installed: bool) -> Result<Steps, EcosystemError> {
+fn steps(application: &Application, workspace: &Workspace<'_>, unpackaged: bool) -> Result<Steps, EcosystemError> {
     const PYTHON: &str = "/python";
+    const VENV: &str = "/venv";
+    const STORE: &str = "/root/.cache/uv";
     let (project, output) = (workspace.quoted()?, in_repository(&workspace.folder));
-    let venv = format!("{}/.venv", in_repository(&workspace.root));
-    let search = venv.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$");
-    let runtime = [copy("build", PYTHON, PYTHON), copy("build", &venv, &venv), format!("ENV PATH=\"{search}/bin:$PATH\"")];
-    let runtime = runtime.into_iter().chain((!installed).then(|| packaged(&output))).join("\n");
+    let path = format!("ENV PATH={VENV}/bin:$PATH");
+    let groups = if application.command.is_some() { "" } else { " --no-dev" };
+    let compiled = |folder: &str| format!(" && {{ python -I -m compileall -qfj0 --invalidation-mode unchecked-hash {folder} || :; }}");
+    let (compiling, copied) = if unpackaged { (compiled(&project), Some(packaged(&output))) } else { (String::new(), None) };
     Ok(Steps {
-        prelude: Some(format!("ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_INSTALL_DIR={PYTHON} UV_PYTHON_PREFERENCE=only-managed")),
-        install: Some(format!("uv sync --project {project} --frozen --no-install-local{}", if application.command.is_some() { "" } else { " --no-dev" })),
-        stores: &["/root/.cache/uv"],
+        prelude: Some(format!(
+            "{path} PYC_INVALIDATION_MODE=UNCHECKED_HASH UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_NO_INSTALLER_METADATA=1 UV_PROJECT_ENVIRONMENT={VENV} \
+             UV_PYTHON_CACHE_DIR={STORE}/python UV_PYTHON_INSTALL_DIR={PYTHON} UV_PYTHON_PREFERENCE=only-managed"
+        )),
+        install: Some(format!("uv sync --project {project} --frozen --no-install-local{groups}{}", compiled(PYTHON))),
+        stores: &[STORE],
         build: application.custom(),
-        package: Some(format!("uv sync --project {project} --locked --no-editable --no-dev")),
+        package: Some(format!(
+            "UV_COMPILE_BYTECODE=0 uv sync --project {project} --locked --no-install-local --no-dev \
+             && uv export -q --project {project} --frozen --no-dev --no-hashes --no-editable --only-emit-local -o /tmp/local \
+             && mkdir /local && uv pip install --python {VENV} --no-deps --prefix /local -r /tmp/local{compiling}"
+        )),
         output,
-        runtime,
+        runtime: [copy("build", PYTHON, PYTHON), copy("build", VENV, VENV), copy("build", "/local", VENV), path].into_iter().chain(copied).join("\n"),
         ..
     })
 }

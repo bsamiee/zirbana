@@ -20,11 +20,11 @@ pub enum ProjectError {
 impl ProjectError {
     pub(crate) fn within(self, root: &Path) -> Self {
         let path = |path: PathBuf| match path.strip_prefix(root) {
-            Ok(rest) if rest.as_os_str().is_empty() => ".".into(),
-            Ok(rest) => rest.into(),
+            Ok(inside) if inside.as_os_str().is_empty() => ".".into(),
+            Ok(inside) => inside.into(),
             Err(_) => path,
         };
-        let text = |text: String| text.replace(&format!("`{}`", root.display()), "`.`").replace(&format!("{}/", root.display()), "");
+        let text = |text: String| text.replace(&format!("{}/", root.display()), "");
         match self {
             Self::Refused { project, reason } => Self::Refused { project: path(project), reason: text(reason) },
             Self::Unavailable { tool, project, reason } => Self::Unavailable { tool, project: path(project), reason: text(reason) },

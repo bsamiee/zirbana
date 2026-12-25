@@ -1,18 +1,19 @@
 use core::fmt::Display;
-use core::future::pending;
+use core::future::{pending, ready};
 use core::num::NonZero;
 use std::error::Report;
 use std::ffi::OsString;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
 use std::{io, thread};
 
-use futures::future::OptionFuture;
+use futures::FutureExt;
+use futures::future::{BoxFuture, OptionFuture, Shared};
 use jiff::{SignedDuration, Timestamp};
 use secrecy::SecretString;
-use tokio::signal::unix::{self, SignalKind, signal};
-use tokio::sync::{Mutex, OnceCell};
+use tokio::signal::unix::SignalKind;
+use tokio::sync::OnceCell;
+use tokio::sync::mpsc::UnboundedSender;
 use tokio::task;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
@@ -22,6 +23,7 @@ use zirbana::quantities::Duration;
 use zirbana_placement::resources::Os;
 use zirbana_registry::AuthConfig;
 use zirbana_state::Holder;
+use zirbana_terminal::process::wait_for_signal;
 
 use crate::state::Claim;
 use crate::{Cancel, DeploymentError};
@@ -32,12 +34,12 @@ pub mod paths;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub const STARTED: &str = "ZIRBANA_STARTED";
-
 pub const SYSTEM: Os = cfg_select! {
     target_os = "macos" => Os::Macos,
     target_os = "linux" => Os::Linux,
 };
+
+const STOPPING: [SignalKind; 2] = [SignalKind::interrupt(), SignalKind::terminate()];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -58,14 +60,7 @@ impl Engine {
         Ok(Self { path, version, digest: OnceCell::new() })
     }
 
-    pub(crate) async fn digest(&self) -> io::Result<&[u8; 32]> {
-        self.digest
-            .get_or_try_init(async || {
-                let path = self.path.clone();
-                task::spawn_blocking(move || zirbana_filesystem::downloads::digest(&path)).await??.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, self.path.display().to_string()))
-            })
-            .await
-    }
+    pub(crate) async fn digest(&self) -> io::Result<&[u8; 32]> { self.digest.get_or_try_init(|| digest(self.path.clone())).await }
 }
 
 #[derive(Debug, Clone)]
@@ -89,36 +84,49 @@ impl Host {
 pub struct Run {
     pub parallel: NonZero<usize>,
     command: &'static str,
-    cancellation: CancellationToken,
-    signals: Option<Arc<Mutex<[unix::Signal; 2]>>>,
-    received: Arc<OnceLock<Signal>>,
     began: Instant,
-    before: core::time::Duration,
     timeout: Option<Duration>,
+    cancellation: CancellationToken,
+    signals: Shared<BoxFuture<'static, Signal>>,
+    progress: Option<UnboundedSender<String>>,
 }
 
 impl Run {
     #[must_use]
     pub fn new(command: &'static str, started: Timestamp) -> Self {
-        let before = Timestamp::now().duration_since(started).max(SignedDuration::ZERO).unsigned_abs();
-        Self { parallel: processors(), command, cancellation: CancellationToken::new(), signals: None, received: Arc::default(), began: Instant::now(), before, timeout: None }
+        let (now, elapsed) = (Instant::now(), Timestamp::now().duration_since(started).max(SignedDuration::ZERO).unsigned_abs());
+        Self {
+            parallel: processors(),
+            command,
+            began: now.checked_sub(elapsed).unwrap_or(now),
+            timeout: None,
+            cancellation: CancellationToken::new(),
+            signals: pending().boxed().shared(),
+            progress: None,
+        }
     }
 
     #[must_use]
     pub fn with_cancellation(self, cancellation: CancellationToken) -> Self { Self { cancellation, ..self } }
 
     #[must_use]
+    pub fn with_progress(self, progress: UnboundedSender<String>) -> Self { Self { progress: Some(progress), ..self } }
+
+    #[must_use]
     pub fn with_parallel(&self, limit: Option<NonZero<usize>>) -> Self { Self { parallel: limit.unwrap_or(self.parallel), ..self.clone() } }
 
     pub fn with_signals(self) -> Result<Self, DeploymentError> {
-        let signals = [SignalKind::interrupt(), SignalKind::terminate()].try_map(signal).map_err(|source| DeploymentError::from(source).during("listen for signals"))?;
-        Ok(Self { signals: Some(Arc::new(Mutex::new(signals))), ..self })
+        let received = wait_for_signal(STOPPING)?.map(|kind| match kind {
+            kind if kind == SignalKind::interrupt() => Signal::Int,
+            _ => Signal::Term,
+        });
+        Ok(Self { signals: received.boxed().shared(), ..self })
     }
 
     #[must_use]
     pub fn within(&self, timeout: Option<Duration>) -> Self { Self { timeout: self.timeout.into_iter().chain(timeout).min(), ..self.clone() } }
 
-    pub(crate) fn deadline(&self) -> Option<Instant> { self.budget().map(|(_, end)| end) }
+    pub(crate) fn deadline(&self) -> Option<Instant> { self.began.checked_add(self.timeout?.into()) }
 
     pub async fn bounded<T, E>(&self, work: impl AsyncFnOnce() -> Result<T, E>) -> Result<T, E>
     where E: From<DeploymentError> {
@@ -142,44 +150,34 @@ impl Run {
     pub(crate) async fn interrupted(&self) -> Cancel {
         tokio::select! {
             biased;
+            received = self.signals.clone() => Cancel::Signal(received),
             cancel = self.cancelled() => cancel,
-            received = self.signalled() => {
-                let received = *self.received.get_or_init(|| received);
-                self.cancellation.cancel();
-                Cancel::Signal(received)
-            }
         }
     }
 
     pub(crate) async fn cancelled(&self) -> Cancel {
-        let expired = OptionFuture::from(self.budget().map(async |(stated, end)| {
+        let expired = OptionFuture::from(self.timeout.zip(self.deadline()).map(async |(stated, end)| {
             sleep_until(end).await;
             stated
         }));
         tokio::select! {
             biased;
-            () = self.cancellation.cancelled() => self.received.get().map_or(Cancel::Requested, |&received| Cancel::Signal(received)),
+            Some(received) = ready(task::unconstrained(self.signals.clone()).now_or_never()) => Cancel::Signal(received),
+            () = self.cancellation.cancelled() => Cancel::Requested,
             Some(stated) = expired => Cancel::Timeout(stated),
         }
     }
 
+    pub(crate) fn advanced(&self, step: impl Display) { self.progress.as_ref().map(|progress| progress.send(step.to_string())); }
+
     pub(crate) const fn ended(&self, cancel: Cancel) -> DeploymentError { DeploymentError::Ended { command: self.command, cancel } }
 
-    async fn signalled(&self) -> Signal {
-        let Some(signals) = &self.signals else { return pending().await };
-        let mut signals = signals.lock().await;
-        let [interrupted, terminated] = &mut *signals;
-        tokio::select! {
-            Some(()) = interrupted.recv() => Signal::Int,
-            Some(()) = terminated.recv() => Signal::Term,
-            else => pending().await,
+    pub(crate) async fn signalled(&self) {
+        match self.signals.peek().map(|_| wait_for_signal(STOPPING)) {
+            None => drop(self.signals.clone().await),
+            Some(Ok(again)) => drop(again.await),
+            Some(Err(_)) => pending().await,
         }
-    }
-
-    fn budget(&self) -> Option<(Duration, Instant)> {
-        let stated = self.timeout?;
-        let allowance = core::time::Duration::from(stated).saturating_sub(self.before);
-        Some((stated, self.began.checked_add(allowance)?))
     }
 }
 
@@ -187,6 +185,8 @@ impl Run {
 
 #[must_use]
 pub fn processors() -> NonZero<usize> { thread::available_parallelism().unwrap_or(NonZero::<usize>::MIN) }
+
+pub(crate) async fn digest(file: PathBuf) -> io::Result<[u8; 32]> { task::spawn_blocking(move || zirbana_filesystem::digest(fs_err::File::open(file)?)).await? }
 
 pub(crate) fn claimant(command: impl Display, started: Timestamp) -> Holder {
     Holder {

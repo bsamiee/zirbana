@@ -1,0 +1,471 @@
+use core::error::Error;
+use core::num::NonZero;
+use core::pin::pin;
+use core::time::Duration;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use itertools::iproduct;
+use rstest::rstest;
+use secrecy::SecretString;
+use serde_json::{Value, json};
+use sqlx::{AssertSqlSafe, Connection};
+use zirbana::hosting::{ResourceKind, ServiceKind};
+use zirbana_faults::{Fault, sweep, wire};
+use zirbana_placement::catalog::Generated;
+use zirbana_postgres::databases::Acquisition;
+use zirbana_postgres::schema::Declaration;
+use zirbana_postgres::{DatabaseChange, DatabaseSpec, Endpoints, PostgresError, Server, ServerSpec};
+
+use super::declared::Declared;
+use super::server::{login, sqlstate, until};
+use crate::support::services::{self, LocalServices};
+use crate::support::shared::{self, Shared};
+use crate::support::unique;
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+fn permitted<T>(outcome: Result<T, sqlx::Error>) -> Result<bool, sqlx::Error> {
+    match sqlstate(outcome)?.as_deref() {
+        None => Ok(true),
+        Some("42501") => Ok(false),
+        Some(other) => Err(sqlx::Error::Protocol(format!("SQLSTATE {other} in place of an answer about privileges"))),
+    }
+}
+
+async fn remaining(shared: &Shared, gone: &[&Declared<'_>]) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT name::text FROM (SELECT datname FROM pg_database UNION ALL SELECT rolname FROM pg_roles) held(name) WHERE name::text ^@ ANY($1::text[])")
+        .bind(gone.iter().map(|declared| declared.name.as_str()).collect::<Vec<_>>())
+        .fetch_all(&shared.connected("postgres"))
+        .await
+}
+
+async fn retired(declared: &Declared<'_>) -> Result<(), PostgresError> {
+    let recorded = [(declared.name.clone(), declared.roles.clone())];
+    declared.server.reconcile(&ServerSpec { databases: &[], logins: &[], recorded: &recorded }, &declared.credentials).await.map(drop)
+}
+
+async fn adopted_from_an_owner_who_can_leave(objects: &str) -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let (declared, former) = (Declared::new(&shared, "us", &password), unique("former").replace('-', "_"));
+    let (name, writer) = (&declared.name, &declared.roles.writer);
+    shared.administered(format!("CREATE ROLE {former}; CREATE ROLE {writer} LOGIN PASSWORD 'by hand'")).await?;
+    shared.administered(format!("CREATE DATABASE {name} OWNER {former}")).await?;
+    let pool = shared.connected(name);
+    sqlx::raw_sql(AssertSqlSafe(format!("SET ROLE {former}; {objects}; RESET ROLE"))).execute(&pool).await?;
+    let adopting = DatabaseSpec { acquisition: Acquisition::Adopt, ..declared.spec() };
+    declared.reconcile(adopting).await?;
+    sqlx::raw_sql(AssertSqlSafe(format!("DROP ROLE {former}"))).execute(&pool).await?;
+    login(shared.port, writer, &password, name).await?.close().await?;
+    assert_eq!([declared.plan(adopting).await?.changes, declared.plan(declared.spec()).await?.changes], [[], []], "a second adoption, and the database as our own");
+    Ok(declared.dropped().await?)
+}
+
+// --- [ACQUISITION] ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_adopted_database_leaves_its_former_owner_no_relation_routine_or_type() -> Result<(), Box<dyn Error>> {
+    let objects = "
+        CREATE SCHEMA shop; CREATE TYPE shop.mood AS ENUM ('good'); CREATE DOMAIN shop.amount AS int CHECK (VALUE > 0); CREATE TYPE shop.parcel AS (weight int); CREATE SEQUENCE shop.ticket;
+        CREATE TABLE shop.sale (id bigint GENERATED ALWAYS AS IDENTITY, day int NOT NULL, total shop.amount) PARTITION BY RANGE (day); CREATE TABLE shop.sale_1 PARTITION OF shop.sale DEFAULT;
+        CREATE VIEW shop.recent AS SELECT * FROM shop.sale; CREATE MATERIALIZED VIEW shop.daily AS SELECT * FROM shop.sale;
+        CREATE FUNCTION shop.one() RETURNS int LANGUAGE sql RETURN 1; CREATE PROCEDURE shop.clear() LANGUAGE sql AS 'DELETE FROM shop.sale';
+        CREATE AGGREGATE shop.summed(int) (SFUNC = int4pl, STYPE = int)";
+    adopted_from_an_owner_who_can_leave(objects).await
+}
+
+#[tokio::test]
+async fn databases_we_cannot_have_are_named_and_their_neighbor_gets_all_but_a_larger_share() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let [taken, adopted, read, sound] = ["them", "us", "us", "us"].map(|owner| Declared::new(&shared, owner, &password));
+    taken.reconcile(taken.spec()).await?;
+    let databases = [taken.spec(), DatabaseSpec { acquisition: Acquisition::Adopt, ..adopted.spec() }, DatabaseSpec { acquisition: Acquisition::Read, ..read.spec() }, sound.spec()];
+    let credentials = [&adopted, &read, &sound].into_iter().flat_map(|declared| declared.credentials.clone()).collect();
+    let failed = sound.server.reconcile(&ServerSpec { databases: &databases, logins: &[], recorded: &[] }, &credentials).await;
+    let failure = failed.err().map_or_default(|failure| failure.to_string());
+    assert_eq!([&taken, &adopted, &read, &sound].map(|declared| failure.contains(&declared.name)), [true, true, true, false], "databases named in `{failure}`");
+    assert_eq!(remaining(&shared, &[&adopted, &read]).await?, [""; 0], "what the refused requests made");
+    let left = sound.plan(sound.spec()).await?.changes;
+    assert!(left.iter().all(|change| matches!(change, DatabaseChange::LimitConnections { .. } | DatabaseChange::SetTempFileLimit { .. })), "{left:?} of the neighbor on its own");
+    sound.dropped().await?;
+    Ok(taken.dropped().await?)
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_database_cut_off_at_any_answer_is_finished_by_its_repeat_and_gone_after_a_drop(#[values(true, false)] is_wanted: bool) -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let swept = sweep(Fault::KilledAfter, 12, async |line| {
+        let declared = Declared::new(&shared, "tests", &password);
+        let (port, _proxy) = wire::postgres(format!("127.0.0.1:{}", shared.port), line).await?;
+        let endpoints = Endpoints { server: NonZero::new(port).ok_or("the proxy has no port")?, ..declared.server.endpoints };
+        let through = Declared { server: Server { endpoints, ..declared.server }, ..declared.clone() };
+        let cut = line.until_killed(async {
+            through.reconcile(through.spec()).await?;
+            through.dropped().await
+        });
+        Box::pin(cut).await.transpose()?;
+        let unfinished = format!("SELECT FROM pg_stat_activity WHERE state = 'active' AND pid <> pg_backend_pid() AND (datname = '{0}' OR strpos(query, '{0}') > 0)", declared.name);
+        until(&shared.connected("postgres"), format!("NOT EXISTS ({unfinished})")).await?;
+        if is_wanted {
+            declared.reconcile(declared.spec()).await?;
+            login(shared.port, &declared.roles.writer, &password, &declared.name).await?.close().await?;
+            assert_eq!(declared.plan(declared.spec()).await?.changes, [], "after the repeat, {line}");
+        }
+        declared.dropped().await?;
+        assert_eq!(remaining(&shared, &[&declared]).await?, [""; 0], "after the drop, {line}");
+        Ok::<_, Box<dyn Error>>(())
+    });
+    swept.await.map_err(|broken| broken.to_string())?;
+    Ok(())
+}
+
+// --- [PRIVILEGES] ----------------------------------------------------------------------
+
+const OBJECTS: &str = "
+CREATE TABLE note (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, body text);
+CREATE SEQUENCE ticket;
+CREATE MATERIALIZED VIEW digest AS SELECT count(*) AS notes FROM note;
+CREATE FUNCTION doubled(n int) RETURNS int IMMUTABLE LANGUAGE sql RETURN n * 2;
+CREATE FUNCTION emptied() RETURNS void LANGUAGE sql AS 'DELETE FROM note';
+CREATE FUNCTION elevated() RETURNS bigint STABLE SECURITY DEFINER LANGUAGE sql AS 'SELECT count(*) FROM note';
+CREATE SCHEMA archive;
+CREATE TABLE archive.note (body text);
+";
+
+const ACTIONS: [&str; 3] = [
+    "SELECT FROM note; SELECT FROM digest; SELECT FROM archive.note; SELECT last_value FROM ticket; SELECT doubled(2); SELECT '[1]'::vector <-> '[2]'::vector",
+    "INSERT INTO note (body) VALUES ('new'); UPDATE note SET body = 'changed'; DELETE FROM note; REFRESH MATERIALIZED VIEW digest; \
+     SELECT nextval('ticket'); SELECT emptied(); SELECT elevated(); CREATE TEMPORARY TABLE scratch ()",
+    "TRUNCATE note; SELECT setval('ticket', 7); CREATE TABLE mine (); CREATE SCHEMA mine; CREATE ROLE newcomer; \
+     SELECT set_config('role', pg_get_userbyid(datdba), true) FROM pg_database WHERE datname = current_database()",
+];
+
+fn up_to(level: usize) -> BTreeSet<&'static str> { ACTIONS.into_iter().take(level).flat_map(|actions| actions.split("; ")).collect() }
+
+async fn allowed(port: NonZero<u16>, role: &str, password: &SecretString, database: &str) -> Result<BTreeSet<&'static str>, sqlx::Error> {
+    let opened = login(port, role, password, database).await;
+    let Ok(mut session) = opened else { return permitted(opened).map(|_| BTreeSet::new()) };
+    let mut held = BTreeSet::new();
+    for action in up_to(ACTIONS.len()) {
+        let mut undone = session.begin_with("BEGIN READ WRITE").await?;
+        let is_permitted = permitted(sqlx::raw_sql(action).execute(&mut *undone).await)?;
+        undone.rollback().await?;
+        held.extend(is_permitted.then_some(action));
+    }
+    session.close().await?;
+    Ok(held)
+}
+
+#[tokio::test]
+async fn each_login_does_what_its_role_states_and_no_more_whatever_was_granted_or_revoked_by_hand() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let declared = Declared { extensions: BTreeMap::from([("vector".to_owned(), None)]), ..Declared::new(&shared, "tests", &password) };
+    let [guest, stranger] = ["guests", "tests"].map(|owner| Declared::new(&shared, owner, &password));
+    let (files, hazards) = (BTreeMap::from([(PathBuf::from("schema.sql"), OBJECTS.as_bytes().to_vec())]), BTreeSet::new());
+    let owning = DatabaseSpec { schema: Some(Declaration { files: &files, allowed_hazards: &hazards, .. }.into()), ..declared.spec() };
+    let reading = DatabaseSpec { name: &declared.name, acquisition: Acquisition::Read, ..guest.spec() };
+    stranger.reconcile(stranger.spec()).await?;
+    declared.reconcile(declared.spec()).await?;
+    declared.reconcile(owning).await?;
+    guest.reconcile(reading).await?;
+
+    let (name, writer, reader, owner) = (&declared.name, &declared.roles.writer, &declared.roles.reader, &declared.roles.owner);
+    let logins = async || {
+        let of = async |role: &str| allowed(shared.port, role, &password, name).await;
+        Ok::<_, sqlx::Error>([of(writer).await?, of(reader).await?, of(&guest.roles.writer).await?, of(&guest.roles.reader).await?, of(&stranger.roles.writer).await?])
+    };
+    let wanted = [2, 1, 2, 1, 0].map(up_to);
+    assert_eq!(logins().await?, wanted, "what may be done by the writer and the reader, those of an app that reads the database, and another app");
+    let widened = format!(
+        "GRANT ALL ON DATABASE {name} TO PUBLIC; GRANT ALL ON SCHEMA public, archive TO PUBLIC; GRANT ALL ON ALL TABLES IN SCHEMA public, archive TO PUBLIC;
+         GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO PUBLIC; GRANT ALL ON ALL ROUTINES IN SCHEMA public TO PUBLIC; ALTER DEFAULT PRIVILEGES FOR ROLE {owner} GRANT ALL ON TABLES TO PUBLIC;
+         GRANT UPDATE (body) ON note TO {reader}; GRANT ALL ON note TO {writer} WITH GRANT OPTION; SET ROLE {writer}; GRANT UPDATE ON note TO {reader}; RESET ROLE;
+         ALTER ROLE {writer} CREATEROLE; ALTER ROLE {reader} CREATEROLE; GRANT {owner} TO {writer}, {reader}"
+    );
+    let narrowed = format!(
+        "REVOKE ALL ON DATABASE {name} FROM {writer}, {reader}; REVOKE ALL ON SCHEMA public, archive FROM {writer}, {reader};
+         REVOKE ALL ON ALL TABLES IN SCHEMA public, archive FROM {writer}, {reader};
+         REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM {writer}, {reader}; REVOKE ALL ON ALL ROUTINES IN SCHEMA public FROM {writer}, {reader};
+         ALTER ROLE {reader} IN DATABASE {name} RESET ALL"
+    );
+    let pool = shared.connected(name);
+    for (drift, reached) in [(widened, up_to(ACTIONS.len())), (narrowed, up_to(0))] {
+        sqlx::raw_sql(AssertSqlSafe(drift.as_str())).execute(&pool).await?;
+        let [written, read, .., visited] = logins().await?;
+        assert_eq!((&written, &read, visited.is_empty()), (&reached, &reached, reached.is_empty()), "what each login may do after `{drift}`");
+        declared.reconcile(owning).await?;
+        assert_eq!(logins().await?, wanted, "what each login may do once `{drift}` is repaired");
+        assert_eq!([declared.plan(owning).await?.changes, guest.plan(reading).await?.changes], [[], []], "the next plan of the owner, and of the app that reads");
+    }
+    let mut session = login(shared.port, reader, &password, name).await?;
+    let bounds = "SELECT current_setting('default_transaction_read_only') = 'on' AND current_setting('temp_file_limit') <> '-1'";
+    assert!(sqlx::query_scalar::<_, bool>(bounds).fetch_one(&mut session).await?, "a reader starts read-only and cannot fill the disk");
+    for held in [&declared, &guest, &stranger] {
+        held.dropped().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_table_the_app_creates_itself_is_open_to_its_reader_at_once() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let declared = Declared::new(&shared, "tests", &password);
+    let (name, writer, reader) = (&declared.name, &declared.roles.writer, &declared.roles.reader);
+    declared.reconcile(declared.spec()).await?;
+    let drift = format!("ALTER DEFAULT PRIVILEGES FOR ROLE {writer} REVOKE SELECT ON TABLES FROM {reader}; ALTER DEFAULT PRIVILEGES FOR ROLE {writer} GRANT INSERT ON TABLES TO PUBLIC");
+    sqlx::raw_sql(AssertSqlSafe(drift)).execute(&shared.connected(name)).await?;
+    declared.reconcile(declared.spec()).await?;
+    sqlx::raw_sql("CREATE TABLE visit ()").execute(&mut login(shared.port, writer, &password, name).await?).await?;
+    let mut session = login(shared.port, reader, &password, name).await?;
+    sqlx::raw_sql("SELECT FROM visit").execute(&mut session).await?;
+    let is_writable = permitted(sqlx::raw_sql("BEGIN READ WRITE; INSERT INTO visit DEFAULT VALUES; COMMIT").execute(&mut session).await)?;
+    assert!(!is_writable, "a reader writes to a table of its app");
+    assert_eq!(declared.plan(declared.spec()).await?.changes, [], "the plan after the app created a table");
+    Ok(declared.dropped().await?)
+}
+
+// --- [LOGINS] --------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_login_is_repaired_when_it_was_changed_left_alone_when_it_is_full_and_ended_when_it_retires() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let declared = Declared::new(&shared, "tests", &password);
+    let (writer, reader) = (&declared.roles.writer, &declared.roles.reader);
+    let enter = async |role: &str| login(shared.port, role, &password, &declared.name).await;
+    declared.reconcile(declared.spec()).await?;
+    for change in ["PASSWORD 'by hand'", "VALID UNTIL '2001-01-01'", "NOLOGIN"] {
+        shared.administered(format!("ALTER ROLE {writer} {change}")).await?;
+        let changed = sqlstate(enter(writer).await)?;
+        declared.reconcile(declared.spec()).await?;
+        assert_eq!([changed.is_some(), sqlstate(enter(writer).await)?.is_some()], [true, false], "a refused login after `{change}`, and after the next reconcile");
+    }
+    let mut sessions = Vec::new();
+    let refused = loop {
+        match enter(reader).await {
+            Ok(session) => sessions.push(session),
+            Err(failure) => break sqlstate(Err::<(), _>(failure))?,
+        }
+    };
+    assert_eq!(refused.as_deref(), Some("53300"), "one session past the {} of a reader", sessions.len());
+    assert_eq!(declared.plan(declared.spec()).await?.changes, [], "the plan beside {} open sessions", sessions.len());
+
+    let mut app = enter(writer).await?;
+    shared.administered(format!("ALTER ROLE {writer} NOLOGIN PASSWORD NULL")).await?;
+    sqlx::raw_sql("SELECT 1").execute(&mut app).await?;
+    retired(&declared).await?;
+    assert!(sqlx::raw_sql("SELECT 1").execute(&mut app).await.err().is_some(), "a session outlives a retirement that was cut before it ended the sessions, and repeated");
+    Ok(declared.dropped().await?)
+}
+
+#[tokio::test]
+async fn a_retired_app_loses_its_sessions_and_keeps_its_rows_while_its_neighbor_stays_connected() -> Result<(), Box<dyn Error>> {
+    const PORTFOLIO: &str = "portfolio_db";
+    let case = LocalServices::new("host-retired").await?;
+    let applied = async |apps: &[&str]| {
+        let resources = apps.iter().map(|app| (*app, json!({"db": {"postgres": {}}}))).collect::<Value>();
+        case.apply(resources, services::shared(ResourceKind::Postgres, &[])).await
+    };
+    applied(&["portfolio", "shop"]).await?;
+    let record = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
+    let address = services::endpoints(&record)?;
+    let (direct, pooled) = (address.server, address.pooler.ok_or("no pooler port")?);
+    let enter = async |name: &str, port| login(port, name, services::credential(&record, name, Generated::Password)?, name).await;
+    let mut sessions = Vec::new();
+    for (name, port) in iproduct!([PORTFOLIO, "shop_db"], [pooled, direct]) {
+        sessions.push(enter(name, port).await?);
+    }
+    sqlx::raw_sql("CREATE TABLE visit AS SELECT 'home' AS page").execute(&mut enter(PORTFOLIO, pooled).await?).await?;
+
+    applied(&["shop"]).await?;
+    let mut served = Vec::new();
+    for session in &mut sessions {
+        served.push(sqlx::raw_sql("SELECT 1").execute(session).await.is_ok());
+    }
+    assert_eq!(served, [false, false, true, true], "a pooled and a direct session of the retired app, then of its neighbor");
+    let refused = [sqlstate(enter(PORTFOLIO, pooled).await)?, sqlstate(enter(PORTFOLIO, direct).await)?];
+    assert_eq!(refused, ["08P01", "28P01"].map(|state| Some(state.to_owned())), "new sessions of the retired app, pooled and direct");
+    applied(&["portfolio", "shop"]).await?;
+    let kept = sqlx::query_scalar::<_, String>("SELECT page FROM visit").fetch_all(&mut enter(PORTFOLIO, pooled).await?).await?;
+    assert_eq!(kept, ["home"], "rows after the return");
+    Ok(())
+}
+
+// --- [MAINTENANCE] ---------------------------------------------------------------------
+
+#[tokio::test]
+async fn text_sorted_by_an_older_locale_is_found_again_after_a_refresh_that_was_cut_and_repeated() -> Result<(), Box<dyn Error>> {
+    const ITEMS: &str = "
+        CREATE COLLATION house (provider = icu, locale = 'und');
+        CREATE TABLE item (id int PRIMARY KEY, name text COLLATE house, label text, code text COLLATE house, CONSTRAINT item_code EXCLUDE USING btree (code WITH =));
+        CREATE INDEX item_name ON item (name);
+        CREATE INDEX item_label ON item (label);
+        INSERT INTO item SELECT n, 'item' || n, 'label' || n, 'code' || n FROM generate_series(1, 2000) n;";
+    const UPGRADED: &str = "
+        UPDATE pg_collation SET colllocale = 'und-u-kn-true', collversion = '1' WHERE collname = 'house';
+        UPDATE pg_database SET datcollversion = '1' WHERE datname = current_database();";
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let declared = Declared::new(&shared, "tests", &password);
+    declared.reconcile(declared.spec()).await?;
+    let pool = shared.connected(&declared.name);
+    let entered = async || login(shared.port, &declared.roles.writer, &password, &declared.name).await;
+    let found = async || {
+        let mut app = entered().await?;
+        sqlx::raw_sql("SET enable_seqscan = off").execute(&mut app).await?;
+        sqlx::query_scalar::<_, i64>("SELECT sum((SELECT count(*) FROM item WHERE name = 'item' || n))::bigint FROM generate_series(1, 2000) n").fetch_one(&mut app).await
+    };
+    let indexes = async || {
+        let files = "SELECT relname::text, pg_relation_filenode(oid)::bigint FROM pg_class WHERE relkind = 'i' AND relnamespace = 'public'::regnamespace";
+        sqlx::query_as::<_, (String, i64)>(files).fetch_all(&pool).await.map(BTreeSet::from_iter)
+    };
+    sqlx::raw_sql(ITEMS).execute(&mut entered().await?).await?;
+    let before = indexes().await?;
+    sqlx::raw_sql(UPGRADED).execute(&pool).await?;
+    assert_ne!(found().await?, 2_000, "rows the older order still finds");
+
+    let mut holder = pool.begin().await?;
+    sqlx::raw_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; SELECT FROM pg_class").execute(&mut *holder).await?;
+    let cutting = async {
+        until(&pool, "EXISTS (SELECT FROM pg_index WHERE NOT indisvalid)").await?;
+        sqlx::raw_sql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND query LIKE 'REINDEX%'").execute(&pool).await?;
+        Ok::<_, Box<dyn Error>>(holder.rollback().await?)
+    };
+    let (interrupted, cut) = tokio::join!(declared.reconcile(declared.spec()), cutting);
+    cut.map_err(|late| format!("{late}, {interrupted:?}"))?;
+    assert!(interrupted.err().is_some(), "a refresh whose session ended reports it");
+    declared.reconcile(declared.spec()).await?;
+    let (after, names) = (indexes().await?, |held: &BTreeSet<(String, i64)>| held.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>());
+    assert_eq!((names(&after), names(&(&before & &after))), (names(&before), vec!["item_pkey".to_owned()]), "every index is there once, and those over text are new");
+    assert_eq!(found().await?, 2_000, "rows found through the index");
+    assert_eq!(declared.plan(declared.spec()).await?.changes, [], "the next plan");
+    Ok(declared.dropped().await?)
+}
+
+#[rstest]
+#[tokio::test]
+async fn rows_written_while_a_table_is_repacked_are_kept(#[values(None, Some("visit_pkey"))] index: Option<&str>) -> Result<(), Box<dyn Error>> {
+    const GATED: &str = "
+        SET tests.passes = 'on';
+        CREATE TABLE visit (id int PRIMARY KEY, page text);
+        CREATE FUNCTION gated(n int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$ BEGIN
+            IF current_setting('tests.passes', true) IS NULL THEN PERFORM pg_advisory_xact_lock_shared(1); END IF;
+            RETURN n;
+        END $$;
+        CREATE INDEX visit_gated ON visit (gated(id));
+        INSERT INTO visit VALUES (3, 'cart'), (2, 'shop'), (1, 'home');";
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let declared = Declared::new(&shared, "tests", &password);
+    declared.reconcile(declared.spec()).await?;
+    let mut app = login(shared.port, &declared.roles.writer, &password, &declared.name).await?;
+    sqlx::raw_sql(GATED).execute(&mut app).await?;
+    let pool = shared.connected(&declared.name);
+    let mut gate = pool.acquire().await?;
+    sqlx::raw_sql("SELECT pg_advisory_lock(1)").execute(&mut *gate).await?;
+    let mut repacking = pin!(declared.server.repack(&declared.name, "visit", index, Duration::from_mins(1)));
+    let writing = async {
+        until(&pool, "EXISTS (SELECT FROM pg_locks JOIN pg_database ON oid = database WHERE locktype = 'advisory' AND NOT granted AND datname = current_database())").await?;
+        sqlx::raw_sql("INSERT INTO visit VALUES (4, 'bill'); UPDATE visit SET page = 'sale' WHERE id = 2; DELETE FROM visit WHERE id = 3").execute(&mut app).await?;
+        sqlx::raw_sql("SELECT pg_advisory_unlock(1)").execute(&mut *gate).await?;
+        Ok::<_, Box<dyn Error>>(())
+    };
+    tokio::select! {
+        early = &mut repacking => return Err(format!("{early:?} before its table was copied").into()),
+        written = writing => written?,
+    }
+    repacking.await?;
+    let rows = sqlx::query_as::<_, (i32, String)>("SELECT id, page FROM visit ORDER BY id").fetch_all(&pool).await?;
+    assert_eq!(rows, [(1, "home"), (2, "sale"), (4, "bill")].map(|(id, page)| (id, page.to_owned())));
+    Ok(declared.dropped().await?)
+}
+
+// --- [OWNERSHIP] -----------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Acquire(Acquisition),
+    Retire,
+    Drop,
+}
+
+const US: Option<&str> = Some("us");
+const THEM: Option<&str> = Some("them");
+const OWNERS: [Option<&str>; 3] = [US, THEM, None];
+
+impl Operation {
+    const ALL: [Self; 5] = [Self::Acquire(Acquisition::Create), Self::Acquire(Acquisition::Adopt), Self::Acquire(Acquisition::Read), Self::Retire, Self::Drop];
+
+    fn is_barred(self, database: Option<&str>, roles: [Option<&str>; 2], is_password_known: bool) -> bool {
+        let is_usable = roles.iter().all(|role| *role == US || role.is_none() && is_password_known);
+        match self {
+            Self::Acquire(Acquisition::Create) => database == THEM || !is_usable,
+            Self::Acquire(Acquisition::Adopt) => database == THEM || roles.contains(&THEM),
+            Self::Acquire(Acquisition::Read) => !is_usable,
+            Self::Retire => !roles.contains(&US),
+            Self::Drop => database == THEM || roles != [US; 2],
+        }
+    }
+
+    async fn run(self, declared: &Declared<'_>) -> Result<(), PostgresError> {
+        match self {
+            Self::Acquire(acquisition) => declared.reconcile(DatabaseSpec { acquisition, ..declared.spec() }).await,
+            Self::Retire => retired(declared).await,
+            Self::Drop => declared.dropped().await,
+        }
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn no_operation_changes_what_another_owner_or_nobody_marked(#[values(US, THEM, None)] database: Option<&str>, #[values(true, false)] is_password_known: bool) -> Result<(), Box<dyn Error>> {
+    const CATALOG: &str = "
+        SELECT string_agg(jsonb_pretty(fact), E'\n' ORDER BY fact::text) FROM (
+            SELECT to_jsonb(d) - '{datfrozenxid,datminmxid}'::text[] || jsonb_build_object('mark', shobj_description(oid, 'pg_database')) FROM pg_database d WHERE datname = $1
+            UNION ALL SELECT to_jsonb(r) || jsonb_build_object('mark', shobj_description(oid, 'pg_authid')) FROM pg_authid r WHERE starts_with(rolname::text, $1)
+            UNION ALL SELECT to_jsonb(s) FROM pg_db_role_setting s WHERE setdatabase = (SELECT oid FROM pg_database WHERE datname = $1)
+        ) held(fact)";
+    let (shared, password, other) = (shared::postgres().await?, SecretString::from(shared::PASSWORD), SecretString::from("ours"));
+    let theirs = Declared::new(&shared, "them", &password);
+    theirs.reconcile(theirs.spec()).await?;
+    let (name, writer, reader) = (&theirs.name, &theirs.roles.writer, &theirs.roles.reader);
+    let credentials = theirs.roles.iter().map(|role| (role.to_owned(), if is_password_known { &password } else { &other })).collect();
+    let rival = Declared { server: shared.server("us", &password), credentials, ..theirs.clone() };
+    let administrator = shared.connected("postgres");
+    let catalog = async || sqlx::query_scalar::<_, Option<String>>(CATALOG).bind(name).fetch_one(&administrator).await;
+    for (writing, reading) in iproduct!(OWNERS, OWNERS) {
+        for (object, owner) in [format!("DATABASE {name}"), format!("ROLE {writer}"), format!("ROLE {reader}")].into_iter().zip([database, writing, reading]) {
+            let mark = owner.map_or_else(|| "NULL".to_owned(), |holder| format!("'{}'", json!({ "owner": holder })));
+            shared.administered(format!("COMMENT ON {object} IS {mark}")).await?;
+        }
+        let before = catalog().await?;
+        for operation in Operation::ALL.into_iter().filter(|operation| operation.is_barred(database, [writing, reading], is_password_known)) {
+            let outcome = operation.run(&rival).await;
+            let is_harmless = outcome.as_ref().map_or_else(|failure| failure.query().is_none(), |()| operation == Operation::Retire);
+            assert!(is_harmless, "{operation:?} answers {outcome:?} where the writer is of {writing:?} and the reader of {reading:?}");
+            assert_eq!(catalog().await?, before, "after {operation:?} where the writer is of {writing:?} and the reader of {reading:?}");
+        }
+    }
+    shared.administered(format!("DROP DATABASE {name} WITH (FORCE)")).await?;
+    Ok(shared.administered(format!("DROP ROLE {writer}, {reader}")).await?)
+}
+
+#[tokio::test]
+async fn an_adopted_database_leaves_its_former_owner_no_large_object_statistics_or_collation() -> Result<(), Box<dyn Error>> {
+    let objects = "SELECT lo_from_bytea(0, 'a photo'); CREATE TABLE sale (day int, total int); CREATE STATISTICS spread ON day, total FROM sale; CREATE COLLATION house FROM \"C\"";
+    adopted_from_an_owner_who_can_leave(objects).await
+}
+
+#[tokio::test]
+async fn an_app_given_the_role_of_another_app_by_hand_loses_it_at_its_next_reconcile() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let [host, guest] = ["tests"; 2].map(|owner| Declared::new(&shared, owner, &password));
+    for declared in [&host, &guest] {
+        declared.reconcile(declared.spec()).await?;
+    }
+    let is_admitted = async || permitted(login(shared.port, &guest.roles.writer, &password, &host.name).await);
+    shared.administered(format!("GRANT {} TO {}", host.roles.writer, guest.roles.writer)).await?;
+    let before = is_admitted().await?;
+    guest.reconcile(guest.spec()).await?;
+    assert_eq!([before, is_admitted().await?], [true, false], "an app enters the database of its neighbor, before and after");
+    host.dropped().await?;
+    Ok(guest.dropped().await?)
+}

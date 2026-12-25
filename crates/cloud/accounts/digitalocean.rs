@@ -14,8 +14,8 @@ use uuid::Uuid;
 use crate::errors::ProviderError;
 use crate::http::{self, stated};
 use crate::provider::{Operation, Progress, Provider, Submission};
-use crate::resource::{Location, Owner};
-use crate::rest::{Kind, Rest};
+use crate::resource::{Location, Lookup, Observation, Owner};
+use crate::kind::{Kind, Natives};
 use crate::supplier::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -40,12 +40,14 @@ impl Client {
     where
         Item: DeserializeOwned + Send + 'static,
     {
-        let query = query.into_iter().chain([("per_page", "200")]).collect::<Vec<_>>();
-        let first = self.request(Method::GET, path).and_then(|request| request.query(&query).build().map_err(ProviderError::sdk(PROVIDER, "build the request")));
+        let first = self.url(path).map(|mut url| {
+            url.query_pairs_mut().extend_pairs(query).append_pair("per_page", "200");
+            url
+        });
         stream::iter([first])
-            .map_ok(|first| self.follow(first.url().clone(), |page: &mut Answer<Vec<Item>>| page.links.pages.take()?.next))
+            .map_ok(|first| self.follow(first, |page: &mut Answer<Option<Vec<Item>>>| page.links.pages.take()?.next))
             .try_flatten()
-            .map_ok(|page| stream::iter(page.item.into_iter().map(Ok)))
+            .map_ok(|page| stream::iter(page.item.into_iter().flatten().map(Ok)))
             .try_flatten()
             .boxed()
     }
@@ -65,19 +67,6 @@ impl Client {
         match ids.into_iter().map(|id| json!({ "resource_id": id, "resource_type": kind })).collect::<Vec<_>>().as_slice() {
             [] => Ok(()),
             resources => self.submit(Method::POST, ["tags", tag, "resources"], Some(&json!({ "resources": resources }))).await,
-        }
-    }
-
-    pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
-        let id = operation.receipt::<NonZero<u64>>(PROVIDER)?;
-        match self.find::<Answer<Action>>(["actions", &id.to_string()]).await?.map(|found| found.item) {
-            None => Ok(Progress::Expired),
-            Some(action) if action.id != id => Err(ProviderError::sdk(PROVIDER, "read the action")(format!("requested action {id}, received {}", action.id))),
-            Some(action) => match action.status.as_deref() {
-                Some("in-progress") => Ok(Progress::Pending { after: None }),
-                Some("completed") => Ok(Progress::Finished),
-                status => Ok(Progress::Failed { reason: format!("action {id} is {}", status.unwrap_or("without a status")) }),
-            },
         }
     }
 }
@@ -142,13 +131,17 @@ impl Team {
     #[must_use]
     pub const fn new(client: Client, region: Option<String>) -> Self { Self { client, location: Location { region, zone: None } } }
 
-    pub async fn post<T: Kind<Self>>(&self, path: &[&str], body: Value) -> Result<Submission, ProviderError> {
-        let Answer { links, item } = self.client.write(Method::POST, path.iter().copied(), &stated(body)).await?;
-        let made = T::observe(self, item).await.map_err(ProviderError::unconfirmed)?;
-        Ok(Submission::new(made.identity.id, links.actions.into_iter().next().map(Operation::from)))
+    pub async fn post(&self, path: &[&str], body: Value) -> Result<Submission, ProviderError> {
+        let Answer { links, item } = self.client.write::<Answer<Map<_, _>>>(Method::POST, path.iter().copied(), &stated(body)).await?;
+        let id = ["id", "ip", "name"].into_iter().find_map(|field| match item.get(field)? {
+            Value::String(id) => Some(id.clone()),
+            Value::Number(id) => Some(id.to_string()),
+            _ => None,
+        });
+        Ok(Submission { id, operation: links.actions.into_iter().next().map(Operation::from) })
     }
 
-    pub async fn act<T: Kind<Self>>(&self, id: &str, body: Value) -> Result<Operation, ProviderError> {
+    pub async fn act<T: Kind<Self, Native = Value>>(&self, id: &str, body: Value) -> Result<Operation, ProviderError> {
         self.client.write::<Answer<Action>>(Method::POST, T::ENDPOINT.at(id).into_iter().chain(["actions"]), &stated(body)).await.map(|started| started.item.into())
     }
 }
@@ -160,6 +153,18 @@ impl Scope for Team {
     fn location(&self) -> &Location { &self.location }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { self.client.account().await.map(|account| account.team().map(str::to_owned)) }
+
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
+        let id = operation.receipt::<NonZero<u64>>(PROVIDER)?;
+        let Some(found) = self.client.find::<Answer<Action>>(["actions", &id.to_string()]).await? else { return Ok(Progress::Expired) };
+        (found.item.id == id).ok_or_else(|| ProviderError::sdk(PROVIDER, "read the action")(format!("requested action {id}, received {}", found.item.id)))?;
+        match found.item.status.as_deref() {
+            Some("in-progress") => Ok(Progress::Pending { after: None }),
+            Some("completed") => Ok(Progress::Finished),
+            Some("errored") => Ok(Progress::Failed { reason: format!("action {id} ended with an error") }),
+            status => Err(ProviderError::sdk(PROVIDER, "read the action")(format!("the status of {id} is {status:?}"))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -175,25 +180,25 @@ impl Endpoint {
 }
 
 #[async_trait]
-impl Rest for Team {
+impl Natives<Value> for Team {
     type Endpoint = Endpoint;
-    type Native = Value;
 
-    fn rows(&self, endpoint: Endpoint) -> BoxStream<'_, Result<Value, ProviderError>> {
+    fn rows(&self, endpoint: Endpoint, _: Option<Lookup<'_>>) -> BoxStream<'_, Result<Value, ProviderError>> {
         let listed = endpoint.listings.iter().map(|(collection, query)| self.client.rows([*collection], query.iter().copied()));
         stream::iter(listed).flatten().boxed()
     }
 
     async fn fetch(&self, endpoint: Endpoint, id: &str) -> Result<Option<Value>, ProviderError> { Ok(self.client.find::<Answer<Value>>(endpoint.at(id)).await?.map(|answer| answer.item)) }
 
-    async fn tag(&self, endpoint: Endpoint, id: &str, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn tag<T: Sync>(&self, endpoint: Endpoint, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let id = found.identity.id.as_str();
         let kind = endpoint.tagged_as.ok_or_else(|| PROVIDER.unmarkable(id))?;
         self.client.tag(&owner_tag(owner), kind, [id]).await.map(|()| None)
     }
 
-    async fn erase(&self, endpoint: Endpoint, id: &str, _: Option<&str>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(endpoint.at(id)).await.map(|()| None) }
-
-    async fn progress(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
+    async fn erase<T: Sync>(&self, endpoint: Endpoint, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.client.delete(endpoint.at(&found.identity.id)).await.map(|()| None)
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

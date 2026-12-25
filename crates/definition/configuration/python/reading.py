@@ -1,11 +1,9 @@
-"""Read typed values from environment variables."""
-
 from collections.abc import Callable, Mapping
 from dataclasses import fields
 from json import dumps
 from os import environ
 from re import fullmatch
-from typing import Any, cast, Final, override
+from typing import Any, cast, override
 
 
 class Secret(str):
@@ -21,16 +19,12 @@ class Secret(str):
 type Port = int
 
 
-def _whole(allowed: range, /) -> Callable[[str], int | None]:
-    return lambda text: int(text) if fullmatch(r"0|-?[1-9][0-9]{0,18}", text) and int(text) in allowed else None
-
-
-_FORMS: Final[Mapping[Any, tuple[str, Callable[[str], object]]]] = {
+_FORMS: Mapping[Any, tuple[str, Callable[[str], object]]] = {
     str: ("text", str),
     Secret: ("text", Secret),
     bool: ("true or false", {"true": True, "false": False}.get),
-    int: ("a whole number", _whole(range(-(2**63), 2**63))),
-    Port: ("a port from 1 to 65535", _whole(range(1, 65536))),
+    int: ("a whole number", lambda text: int(text) if fullmatch(r"0|-?[1-9][0-9]{0,18}", text) and -(2**63) <= int(text) < 2**63 else None),
+    Port: ("a port from 1 to 65535", lambda text: int(text) if fullmatch(r"[1-9][0-9]{0,4}", text) and int(text) < 65536 else None),
 }
 
 
@@ -51,5 +45,6 @@ def _read[Found](app: str, form: type[Found], values: Mapping[str, str] | None, 
 
     found = decode(form, name)
     if refused:
-        raise LookupError(f"app {app} cannot read its resources: {', '.join(refused)}: start it with `zirbana exec app:{app} -- <command>`")
+        advice = f": start it with `zirbana exec app:{app} -- <command>`" if source is environ else ""
+        raise LookupError(f"app {app} cannot read its resources: {', '.join(refused)}{advice}")
     return cast("Found", found)

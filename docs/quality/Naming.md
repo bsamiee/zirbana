@@ -1,31 +1,24 @@
 # [NAMING]
 
-Use the vocabulary of the capability or protocol. Keep the concept consistent across the Rust model, the language SDKs, command help and documentation.
+Use the words of the capability or protocol, and one word for a concept in the Rust model, the language SDKs, command help and documentation.
 
 ## [01]-[SUBJECTS]
 
-- Name types and modules for the concept they model. Name operations for the result or effect the caller requests
-- Qualify an ambiguous name with the information the caller needs (`RecordSet`, `RecordKey`). Let the module path provide the rest
-- Name capabilities with specific nouns in place of `Manager`, `Helper` or `Info`. Use verbs for operations and `is` or `has` for predicates
-- Preserve distinctions that change behavior (`create`, `adopt`, `read`, `recover`). Use the same name for the same operation across implementations
-- Retain provider spellings at wire and SDK boundaries. Use the shared contract's terms in public operations across providers
-- Use field terms in package and directory names. Put the product name in its package identifier or executable name
-- Rename the declaration and every owned reference, including imports, exports, schemas and paths that resolve by name
+- Name a type or module for the concept it models, and an operation for the result or effect its caller requests
+- Qualify an ambiguous name with what the caller needs (`RecordSet`, `RecordKey`). The module path provides the rest
+- Name a capability with a specific noun in place of `Manager`, `Helper` or `Info`
+- Use verbs for operations, and `is` or `has` for predicates (`Zone::is_delegated`)
+- Use one name for an operation in all implementations, and other names where behavior differs (`create`, `adopt`, `read` and `recover` of `Supplier`)
+- Keep the spelling of a provider at the wire and SDK boundary. Public operations across providers use the terms of the shared contract
+- Use field terms for packages and directories. The product name belongs in the package identifier or executable name alone
+
+`PullRequest` of `code-hosts` shows the wire rule. GitHub sends `state`, and the field that callers read is `is_open`.
 
 ## [02]-[LANGUAGES]
 
-| [INDEX] | [LANGUAGE] | [TYPES]          | [FUNCTIONS]  | [CONSTANTS]        | [FILES]      |
-| :-----: | :--------- | :--------------- | :----------- | :----------------- | :----------- |
-|  [01]   | Rust       | `UpperCamelCase` | `snake_case` | `UPPER_SNAKE_CASE` | `snake_case` |
-|  [02]   | TypeScript | `PascalCase`     | `camelCase`  | `UPPER_SNAKE_CASE` | `kebab-case` |
-|  [03]   | Python     | `CapWords`       | `snake_case` | `UPPER_SNAKE_CASE` | `snake_case` |
-|  [04]   | C#         | `PascalCase`     | `PascalCase` | `PascalCase`       | `PascalCase` |
-|  [05]   | SQL        | `snake_case`     | `snake_case` |                    | `snake_case` |
-
-- Use kebab case for Cargo package and feature names and CLI subcommands. Cargo derives the default library name in snake case
-- In Rust, use `as_` for a cheap borrowed conversion, `to_` for a conversion that does work and `into_` for one that consumes the receiver
-- Treat acronyms as words in Rust (`DnsError`) and use an operation or subject to qualify error types
-- Use the TypeScript subject file as the entry point and name exported failures for their operation or subject
-- Prefix distribution-private Python modules with `_`
-
-[Rust naming](https://rust-lang.github.io/api-guidelines/naming.html) · [Python naming](https://peps.python.org/pep-0008/#naming-conventions) · [C# naming](https://learn.microsoft.com/en-us/dotnet/csharp/fundamentals/coding-style/identifier-names)
+Each language keeps its own convention for the case of a name. These rules decide where it has none or more than one:
+- Write constants in TypeScript as `UPPER_SNAKE_CASE`, its files in `kebab-case` and all names in SQL as `snake_case`
+- Use kebab case for Cargo packages, features and CLI subcommands
+- Name an error type for its operation or subject, and treat an acronym as a word (`DnsError`). TypeScript follows the first half (`FixtureError`)
+- Make the file of a TypeScript subject its entry point, as `testing.ts` is for `zirbana/testing`
+- Prefix a Python module that is private to the distribution with `_` (`_records.py`)

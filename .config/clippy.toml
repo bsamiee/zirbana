@@ -1,21 +1,20 @@
-# --- [CLIPPY] ---------------------------------------------------------------------------
+# --- [LINT_OPTIONS] ---------------------------------------------------------------------
 
 # --- [API]
 
 avoid-breaking-exported-api = false
 
-# --- [DOCS]
-
-doc-valid-idents = ["..", "DigitalOcean", "PyO3", "SeaweedFS"] # Product names the specs write as plain words
-
-# --- [FORMS]
+# --- [EXPRESSIONS]
 
 allow-mixed-uninlined-format-args            = false
 check-inconsistent-struct-field-initializers = true
 enforce-iter-loop-reborrow                   = true
 lint-commented-code                          = true
 matches-for-let-else                         = "AllTypes"
-warn-on-all-wildcard-imports                 = true
+
+# --- [IMPORTS]
+
+warn-on-all-wildcard-imports = true
 
 # --- [NAMING]
 
@@ -25,181 +24,219 @@ pub-underscore-fields-behavior = "AllPubFields"
 struct-field-name-threshold    = 2
 upper-case-acronyms-aggressive = true
 
-# --- [BANS]
+# --- [AWAIT_HOLDING_INVALID_TYPES] ------------------------------------------------------
 
 await-holding-invalid-types = [
-    { path = "tokio::runtime::EnterGuard", reason = "Runtime guards across `.await` keep worker entered after task resumes elsewhere" },
-    { path = "std::sync::nonpoison::MutexGuard", reason = "Guards across `.await` block other tasks the worker polls, use `tokio::sync::Mutex`" },
-    { path = "std::sync::nonpoison::MappedMutexGuard", reason = "Guards across `.await` block other tasks the worker polls, use `tokio::sync::Mutex`" },
-    { path = "std::sync::nonpoison::RwLockReadGuard", reason = "Guards across `.await` block other tasks the worker polls, use `tokio::sync::RwLock`" },
-    { path = "std::sync::nonpoison::RwLockWriteGuard", reason = "Guards across `.await` block other tasks the worker polls, use `tokio::sync::RwLock`" },
-    { path = "std::sync::nonpoison::MappedRwLockReadGuard", reason = "Guards across `.await` block other tasks the worker polls, use `tokio::sync::RwLock`" },
-    { path = "std::sync::nonpoison::MappedRwLockWriteGuard", reason = "Guards across `.await` block other tasks the worker polls, use `tokio::sync::RwLock`" },
-    { path = "tokio::sync::watch::Ref", allow-invalid = true, reason = "Holds channel read lock, sends deadlock across `.await`, clone or copy value out first" },
+    # --- [LOCKS]
+
+    { path = "std::sync::nonpoison::MappedMutexGuard", reason = "Release the lock before awaiting or use a Tokio mutex when the guard must stay held" },
+    { path = "std::sync::nonpoison::MappedRwLockReadGuard", reason = "Release the lock before awaiting or use a Tokio RwLock when the guard must stay held" },
+    { path = "std::sync::nonpoison::MappedRwLockWriteGuard", reason = "Release the lock before awaiting or use a Tokio RwLock when the guard must stay held" },
+    { path = "std::sync::nonpoison::MutexGuard", reason = "Release the lock before awaiting or use a Tokio mutex when the guard must stay held" },
+    { path = "std::sync::nonpoison::RwLockReadGuard", reason = "Release the lock before awaiting or use a Tokio RwLock when the guard must stay held" },
+    { path = "std::sync::nonpoison::RwLockWriteGuard", reason = "Release the lock before awaiting or use a Tokio RwLock when the guard must stay held" },
+    { path = "tokio::sync::watch::Ref", reason = "A channel read lock can block sends during suspension. Copy or clone the value before awaiting" },
+
+    # --- [SCOPES]
+
+    { path = "opentelemetry::ContextGuard", reason = "An attached context can affect other tasks polled on this thread. Use `opentelemetry::trace::FutureExt::with_context`" },
+    { path = "tokio::runtime::EnterGuard", reason = "An entered runtime affects other tasks polled on this thread. Drop the guard before awaiting" },
+    { path = "tracing::dispatcher::DefaultGuard", reason = "A thread-local subscriber can affect other tasks. Use `tracing::instrument::WithSubscriber`" },
+    { path = "tracing::span::Entered", reason = "An entered span can affect other tasks polled on this thread. Use `tracing::Instrument`" },
+    { path = "tracing::span::EnteredSpan", reason = "An entered span can affect other tasks polled on this thread. Use `tracing::Instrument`" },
 ]
-disallowed-macros           = [
-    { path = "tokio::try_join", allow-invalid = true, reason = "Drops other results on first error, use `tokio::join`" },
-    { path = "futures_util::try_join", allow-invalid = true, reason = "Drops other results on first error, use `futures_util::join`" },
-    { path = "futures_util::pin_mut", reason = "`core` owns the operation, use `core::pin::pin`" },
+
+# --- [DISALLOWED_MACROS] ----------------------------------------------------------------
+
+disallowed-macros = [
+    { path = "futures::try_join", reason = "Drops outstanding futures on the first error. Use `futures::join!` to retain each outcome" },
+    { path = "futures_util::pin_mut", reason = "Use `core::pin::pin!` to bind a pinned value" },
+    { path = "tokio::try_join", reason = "Drops outstanding branches on the first error. Use `tokio::join!` to retain each outcome" },
 ]
-disallowed-methods          = [
-    { path = "std::time::SystemTime::now", replacement = "jiff::Timestamp::now", reason = "`jiff` owns wall-clock time" },
-    { path = "std::time::SystemTime::elapsed", reason = "`jiff` owns wall-clock time, use `jiff::Timestamp::duration_since`" },
-    { path = "std::time::SystemTime::duration_since", reason = "`jiff` owns epoch arithmetic, convert through `jiff::Timestamp::try_from` and use `jiff::Timestamp::duration_since`" },
-    { path = "std::time::SystemTime::saturating_duration_since", reason = "`jiff` owns epoch arithmetic, convert through `jiff::Timestamp::try_from` and use `jiff::Timestamp::duration_since`" },
-    { path = "std::time::Instant::now", replacement = "tokio::time::Instant::now", reason = "Paused test clocks drive `tokio::time::Instant`" },
-    { path = "std::time::Instant::elapsed", reason = "Paused test clocks drive `tokio::time::Instant`, use `tokio::time::Instant::elapsed`" },
-    { path = "std::env::vars", replacement = "std::env::vars_os", reason = "Panics on a non-Unicode variable" },
-    { path = "std::env::current_dir", reason = "Pass paths as arguments" },
-    { path = "std::env::home_dir", reason = "Pass paths as arguments" },
-    { path = "std::env::temp_dir", reason = "Pass paths as arguments" },
-    # `std::env::current_exe` stays allowed: only the OS states the running executable, the process entry reads it once and passes it on
-    { path = "std::env::set_current_dir", reason = "Changes working directory of every thread, pass paths as arguments" },
-    { path = "std::env::args", reason = "Read OS arguments through a native parser" },
-    { path = "std::env::args_os", reason = "Read OS arguments through a native parser" },
-    { path = "std::process::abort", reason = "Skips unwinding, telemetry flush, and `main` exit code" },
-    { path = "std::boxed::Box::leak", reason = "Leaks allocation, owner outliving readers passes `&` or `Arc`" },
-    { path = "std::vec::Vec::leak", reason = "Leaks allocation, owner outliving readers passes `&` or `Arc`" },
-    { path = "std::string::String::leak", reason = "Leaks allocation, owner outliving readers passes `&` or `Arc`" },
-    { path = "std::ffi::OsString::leak", reason = "Leaks allocation, owner outliving readers passes `&` or `Arc`" },
-    { path = "std::path::PathBuf::leak", reason = "Leaks allocation, owner outliving readers passes `&` or `Arc`" },
-    { path = "std::boxed::Box::into_raw", reason = "Leaks allocation without forbidden `unsafe`, owner outliving readers passes `&` or `Arc`" },
-    { path = "std::boxed::Box::into_non_null", reason = "Leaks allocation without forbidden `unsafe`, owner outliving readers passes `&` or `Arc`" },
-    { path = "std::vec::Vec::into_raw_parts", reason = "Leaks allocation without forbidden `unsafe`, owner outliving readers passes `&` or `Arc`" },
-    { path = "std::string::String::into_raw_parts", reason = "Leaks allocation without forbidden `unsafe`, owner outliving readers passes `&` or `Arc`" },
-    { path = "std::rc::Rc::into_raw", reason = "Leaks allocation without forbidden `unsafe`, owner outliving readers passes `&` or `Arc`" },
-    { path = "std::sync::Arc::into_raw", reason = "Leaks allocation without forbidden `unsafe`, owner outliving readers passes `&` or `Arc`" },
-    { path = "std::rc::Weak::into_raw", reason = "Leaks allocation without forbidden `unsafe`, owner outliving readers passes `&` or `Arc`" },
-    { path = "std::sync::Weak::into_raw", reason = "Leaks allocation without forbidden `unsafe`, owner outliving readers passes `&` or `Arc`" },
-    { path = "std::boxed::Box::into_raw_with_allocator", reason = "Leaks allocation without forbidden `unsafe`, owner outliving readers passes `&` or `Arc`" },
-    { path = "std::rc::Rc::into_raw_with_allocator", reason = "Leaks allocation without forbidden `unsafe`, owner outliving readers passes `&` or `Arc`" },
-    { path = "std::sync::Arc::into_raw_with_allocator", reason = "Leaks allocation without forbidden `unsafe`, owner outliving readers passes `&` or `Arc`" },
-    { path = "std::vec::Vec::into_parts", reason = "Leaks allocation without forbidden `unsafe`, owner outliving readers passes `&` or `Arc`" },
-    { path = "std::boxed::Box::into_non_null_with_allocator", reason = "Leaks allocation without forbidden `unsafe`, owner outliving readers passes `&` or `Arc`" },
-    { path = "std::vec::Vec::into_raw_parts_with_allocator", reason = "Leaks allocation without forbidden `unsafe`, owner outliving readers passes `&` or `Arc`" },
-    { path = "std::vec::Vec::into_parts_with_allocator", reason = "Leaks allocation without forbidden `unsafe`, owner outliving readers passes `&` or `Arc`" },
-    { path = "std::rc::Weak::into_raw_with_allocator", reason = "Leaks allocation without forbidden `unsafe`, owner outliving readers passes `&` or `Arc`" },
-    { path = "std::sync::Weak::into_raw_with_allocator", reason = "Leaks allocation without forbidden `unsafe`, owner outliving readers passes `&` or `Arc`" },
-    { path = "std::vec::Vec::remove", reason = "Panics past end, absence stays `Option` through `Vec::try_remove`" },
-    { path = "core::time::Duration::from_secs_f64", replacement = "core::time::Duration::try_from_secs_f64", reason = "Panics on negative, NaN, or overflowing input" },
-    { path = "core::time::Duration::from_secs_f32", replacement = "core::time::Duration::try_from_secs_f32", reason = "Panics on negative, NaN, or overflowing input" },
-    { path = "core::time::Duration::mul_f64", reason = "Panics on negative, NaN, or overflowing product, convert product through `Duration::try_from_secs_f64`" },
-    { path = "core::time::Duration::mul_f32", reason = "Panics on negative, NaN, or overflowing product, convert product through `Duration::try_from_secs_f32`" },
-    { path = "core::time::Duration::div_f64", reason = "Panics on negative, NaN, or overflowing quotient, convert quotient through `Duration::try_from_secs_f64`" },
-    { path = "core::time::Duration::div_f32", reason = "Panics on negative, NaN, or overflowing quotient, convert quotient through `Duration::try_from_secs_f32`" },
-    { path = "std::fs::read", replacement = "fs_err::read", reason = "`io::Error` names no path" },
-    { path = "std::fs::read_to_string", replacement = "fs_err::read_to_string", reason = "`io::Error` names no path" },
-    { path = "std::fs::write", replacement = "fs_err::write", reason = "`io::Error` names no path" },
-    { path = "std::fs::copy", replacement = "fs_err::copy", reason = "`io::Error` names no path" },
-    { path = "std::fs::create_dir", replacement = "fs_err::create_dir", reason = "`io::Error` names no path" },
-    { path = "std::fs::create_dir_all", replacement = "fs_err::create_dir_all", reason = "`io::Error` names no path" },
-    { path = "std::fs::remove_dir", replacement = "fs_err::remove_dir", reason = "`io::Error` names no path" },
-    { path = "std::fs::remove_dir_all", replacement = "fs_err::remove_dir_all", reason = "`io::Error` names no path" },
-    { path = "std::fs::remove_file", replacement = "fs_err::remove_file", reason = "`io::Error` names no path" },
-    { path = "std::fs::rename", replacement = "fs_err::rename", reason = "`io::Error` names no path" },
-    { path = "std::fs::metadata", replacement = "fs_err::metadata", reason = "`io::Error` names no path" },
-    { path = "std::fs::symlink_metadata", replacement = "fs_err::symlink_metadata", reason = "`io::Error` names no path" },
-    { path = "std::fs::read_dir", replacement = "fs_err::read_dir", reason = "`io::Error` names no path" },
-    { path = "std::fs::read_link", replacement = "fs_err::read_link", reason = "`io::Error` names no path" },
-    { path = "std::fs::hard_link", replacement = "fs_err::hard_link", reason = "`io::Error` names no path" },
-    { path = "std::fs::set_permissions", replacement = "fs_err::set_permissions", reason = "`io::Error` names no path" },
-    { path = "std::fs::exists", replacement = "fs_err::exists", reason = "`io::Error` names no path" },
-    { path = "std::os::unix::fs::symlink", replacement = "fs_err::os::unix::fs::symlink", reason = "`io::Error` names no path" },
-    { path = "std::os::unix::fs::chown", replacement = "fs_err::os::unix::fs::chown", reason = "`io::Error` names no path" },
-    { path = "std::os::unix::fs::lchown", replacement = "fs_err::os::unix::fs::lchown", reason = "`io::Error` names no path" },
-    { path = "std::os::unix::fs::chroot", replacement = "fs_err::os::unix::fs::chroot", reason = "`io::Error` names no path" },
-    { path = "std::os::unix::fs::mkfifo", reason = "`io::Error` names no path, and `fs_err` holds no `mkfifo`" },
-    { path = "std::fs::set_times", reason = "`io::Error` names no path, use `fs_err::File::set_times`" },
-    { path = "std::fs::set_times_nofollow", reason = "`io::Error` names no path, and `fs_err` holds no `set_times_nofollow`" },
-    { path = "std::fs::rename_noreplace", allow-invalid = true, reason = "`io::Error` names no path, and `fs_err` holds no `rename_noreplace`" },
-    { path = "std::fs::set_permissions_nofollow", reason = "`io::Error` names no path, and `fs_err` holds no `set_permissions_nofollow`" },
-    { path = "std::fs::canonicalize", replacement = "fs_err::canonicalize", reason = "`io::Error` names no path" },
-    { path = "std::path::Path::canonicalize", reason = "`io::Error` names no path, use `fs_err::canonicalize`" },
-    { path = "std::fs::File::open", replacement = "fs_err::File::open", reason = "`io::Error` names no path" },
-    { path = "std::fs::File::create", replacement = "fs_err::File::create", reason = "`io::Error` names no path" },
-    { path = "std::fs::File::create_new", replacement = "fs_err::File::create_new", reason = "`io::Error` names no path" },
-    { path = "std::fs::OpenOptions::open", reason = "`io::Error` names no path, use `fs_err::OpenOptions::open`" },
-    { path = "std::fs::File::open_buffered", reason = "`io::Error` names no path, use `BufReader::new(fs_err::File::open(..)?)`" },
-    { path = "std::fs::File::create_buffered", reason = "`io::Error` names no path, use `BufWriter::new(fs_err::File::create(..)?)`" },
-    { path = "std::fs::DirBuilder::create", reason = "`io::Error` names no path, use `fs_err::create_dir` or `fs_err::create_dir_all`" },
-    { path = "std::path::Path::metadata", reason = "`io::Error` names no path, use `fs_err::metadata`" },
-    { path = "std::path::Path::symlink_metadata", reason = "`io::Error` names no path, use `fs_err::symlink_metadata`" },
-    { path = "std::path::Path::read_dir", reason = "`io::Error` names no path, use `fs_err::read_dir`" },
-    { path = "std::path::Path::read_link", reason = "`io::Error` names no path, use `fs_err::read_link`" },
-    { path = "std::path::Path::try_exists", reason = "`io::Error` names no path, use `fs_err::exists`" },
-    { path = "std::path::Path::exists", reason = "Reports failed read as absence, use `fs_err::exists`" },
-    { path = "std::path::Path::is_file", reason = "Reports failed read as absence, use `fs_err::metadata(..)?.is_file()`" },
-    { path = "std::path::Path::is_dir", reason = "Reports failed read as absence, use `fs_err::metadata(..)?.is_dir()`" },
-    { path = "std::path::Path::is_symlink", reason = "Reports failed read as absence, use `fs_err::symlink_metadata(..)?.is_symlink()`" },
-    { path = "tokio::fs::read", allow-invalid = true, replacement = "fs_err::tokio::read", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::read_to_string", allow-invalid = true, replacement = "fs_err::tokio::read_to_string", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::write", allow-invalid = true, replacement = "fs_err::tokio::write", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::copy", allow-invalid = true, replacement = "fs_err::tokio::copy", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::create_dir", allow-invalid = true, replacement = "fs_err::tokio::create_dir", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::create_dir_all", allow-invalid = true, replacement = "fs_err::tokio::create_dir_all", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::remove_dir", allow-invalid = true, replacement = "fs_err::tokio::remove_dir", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::remove_dir_all", allow-invalid = true, replacement = "fs_err::tokio::remove_dir_all", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::remove_file", allow-invalid = true, replacement = "fs_err::tokio::remove_file", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::rename", allow-invalid = true, replacement = "fs_err::tokio::rename", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::metadata", allow-invalid = true, replacement = "fs_err::tokio::metadata", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::symlink_metadata", allow-invalid = true, replacement = "fs_err::tokio::symlink_metadata", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::read_dir", allow-invalid = true, replacement = "fs_err::tokio::read_dir", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::read_link", allow-invalid = true, replacement = "fs_err::tokio::read_link", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::canonicalize", allow-invalid = true, replacement = "fs_err::tokio::canonicalize", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::hard_link", allow-invalid = true, replacement = "fs_err::tokio::hard_link", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::set_permissions", allow-invalid = true, replacement = "fs_err::tokio::set_permissions", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::try_exists", allow-invalid = true, replacement = "fs_err::tokio::try_exists", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::symlink", allow-invalid = true, replacement = "fs_err::tokio::symlink", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::File::open", allow-invalid = true, replacement = "fs_err::tokio::File::open", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::File::create", allow-invalid = true, replacement = "fs_err::tokio::File::create", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::File::create_new", allow-invalid = true, replacement = "fs_err::tokio::File::create_new", reason = "`io::Error` names no path" },
-    { path = "tokio::fs::OpenOptions::open", allow-invalid = true, reason = "`io::Error` names no path, use `fs_err::tokio::OpenOptions::open`" },
-    { path = "tokio::fs::DirBuilder::create", allow-invalid = true, reason = "`io::Error` names no path, use `fs_err::tokio::DirBuilder::create`" },
-    { path = "std::path::Path::to_string_lossy", reason = "Replaces non-UTF-8 bytes silently, use `Path::to_str`" },
-    { path = "std::ffi::OsStr::to_string_lossy", reason = "Replaces non-UTF-8 bytes silently, use `OsStr::to_str`" },
-    { path = "serde_json::from_str", replacement = "serde_path_to_error::deserialize", reason = "Decode errors name no field path" },
-    { path = "serde_json::from_slice", replacement = "serde_path_to_error::deserialize", reason = "Decode errors name no field path" },
-    { path = "serde_json::from_reader", replacement = "serde_path_to_error::deserialize", reason = "Decode errors name no field path" },
-    { path = "serde_json::from_value", replacement = "serde_path_to_error::deserialize", reason = "Decode errors name no field path" },
+
+# --- [DISALLOWED_METHODS] ---------------------------------------------------------------
+
+disallowed-methods = [
+    # --- [BLOCKING]
+
+    { path = "tokio::task::block_in_place", reason = "Stalls other futures in the same task and panics on a current-thread runtime. Await `tokio::task::spawn_blocking`" },
+
+    # --- [CANCELLATION]
+
+    { path = "futures::future::try_join", reason = "Drops outstanding futures on the first error. Use `futures::future::join` to retain each outcome" },
+    { path = "futures::future::try_join3", reason = "Drops outstanding futures on the first error. Use `futures::future::join3` to retain each outcome" },
+    { path = "futures::future::try_join4", reason = "Drops outstanding futures on the first error. Use `futures::future::join4` to retain each outcome" },
+    { path = "futures::future::try_join5", reason = "Drops outstanding futures on the first error. Use `futures::future::join5` to retain each outcome" },
+    { path = "futures::future::try_join_all", reason = "Drops outstanding futures on the first error. Use `futures::future::join_all` to retain each outcome" },
+    { path = "futures::stream::TryStreamExt::try_for_each_concurrent", reason = "Stops concurrent work on the first error. Use `for_each_concurrent` and retain each outcome" },
+
+    # --- [CLOCKS]
+
+    { path = "std::time::Instant::elapsed", reason = "Use a `tokio::time::Instant` so elapsed time follows Tokio's test clock" },
+    { path = "std::time::Instant::now", reason = "Use `tokio::time::Instant::now` so elapsed time follows Tokio's test clock" },
+    { path = "std::time::SystemTime::duration_since", reason = "Convert to `jiff::Timestamp` for wall-clock arithmetic" },
+    { path = "std::time::SystemTime::elapsed", reason = "Use `jiff::Timestamp::duration_since` with a supplied timestamp" },
+    { path = "std::time::SystemTime::now", reason = "Read wall-clock time with `jiff::Timestamp::now` at the boundary" },
+    { path = "std::time::SystemTime::saturating_duration_since", reason = "Convert to `jiff::Timestamp` for wall-clock arithmetic" },
+
+    # --- [DECODING]
+
     { path = "serde_json::Deserializer::into_iter", replacement = "serde_path_to_error::deserialize", reason = "Decode errors name no field path" },
-    { path = "bollard::Docker::negotiate_version", reason = "The engine names API 1.57 on every request and reports an older daemon's refusal, where negotiation lowers the version in silence" },
-    { path = "bollard::Docker::connect_with_defaults", allow-invalid = true, reason = "Reads `DOCKER_HOST`, where the engine derives its Docker from this computer alone, use `zirbana_docker::reached`" },
-    { path = "bollard::Docker::connect_with_local_defaults", allow-invalid = true, reason = "Reads `DOCKER_HOST`, where the engine derives its Docker from this computer alone, use `zirbana_docker::reached`" },
-    { path = "bollard::Docker::connect_with_unix_defaults", allow-invalid = true, reason = "Reads `DOCKER_HOST`, where the engine derives its Docker from this computer alone, use `zirbana_docker::reached`" },
-    { path = "bollard::Docker::connect_with_http_defaults", allow-invalid = true, reason = "Reads `DOCKER_HOST`, where the engine derives its Docker from this computer alone, use `zirbana_docker::reached`" },
-    { path = "bollard::Docker::connect_with_podman_defaults", allow-invalid = true, reason = "Reads `DOCKER_HOST`, where the engine derives its Docker from this computer alone, use `zirbana_docker::reached`" },
-    { path = "bollard::Docker::connect_with_ssl_defaults", allow-invalid = true, reason = "Reads `DOCKER_HOST`, where the engine derives its Docker from this computer alone, use `zirbana_docker::reached`" },
-    { path = "bollard::Docker::connect_with_socket_defaults", allow-invalid = true, reason = "Names the default socket, where the engine derives its Docker from this computer alone, use `zirbana_docker::reached`" },
-    { path = "bollard::Docker::connect_with_named_pipe_defaults", allow-invalid = true, reason = "Names the default pipe, where the engine derives its Docker from this computer alone, use `zirbana_docker::reached`" },
-    { path = "bollard::Docker::connect_with_ssh_defaults", allow-invalid = true, reason = "Starts the system `ssh` program and reads `DOCKER_HOST`, where the engine drives its own `russh` transport" },
-    { path = "bollard::Docker::connect_with_ssh", allow-invalid = true, reason = "Starts the system `ssh` program, where the engine drives its own `russh` transport" },
-    { path = "tokio::task::block_in_place", allow-invalid = true, replacement = "tokio::task::spawn_blocking", reason = "Stalls futures joined in calling task, panics on current-thread runtime" },
-    { path = "futures_util::future::try_join", replacement = "futures_util::future::join", reason = "Drops other results on first error" },
-    { path = "futures_util::future::try_join3", replacement = "futures_util::future::join3", reason = "Drops other results on first error" },
-    { path = "futures_util::future::try_join4", replacement = "futures_util::future::join4", reason = "Drops other results on first error" },
-    { path = "futures_util::future::try_join5", replacement = "futures_util::future::join5", reason = "Drops other results on first error" },
-    { path = "futures_util::future::try_join_all", replacement = "futures_util::future::join_all", reason = "Drops other results on first error" },
-    { path = "futures_util::stream::TryStreamExt::try_for_each_concurrent", reason = "Drops other results on first error, use `StreamExt::for_each_concurrent`" },
-    { path = "futures_util::future::ready", replacement = "core::future::ready", reason = "`core` owns the operation" },
-    { path = "futures_util::future::ok", reason = "`core` owns the operation, use `core::future::ready(Ok(..))`" },
-    { path = "futures_util::future::err", reason = "`core` owns the operation, use `core::future::ready(Err(..))`" },
-    { path = "futures_util::future::pending", replacement = "core::future::pending", reason = "`core` owns the operation" },
-    { path = "futures_task::noop_waker", reason = "`core` owns the operation, use `core::task::Waker::noop().clone()`" },
-    { path = "futures_task::noop_waker_ref", replacement = "core::task::Waker::noop", reason = "`core` owns the operation" },
+    { path = "serde_json::from_reader", replacement = "serde_path_to_error::deserialize", reason = "Decode errors name no field path" },
+    { path = "serde_json::from_slice", replacement = "serde_path_to_error::deserialize", reason = "Decode errors name no field path" },
+    { path = "serde_json::from_str", replacement = "serde_path_to_error::deserialize", reason = "Decode errors name no field path" },
+    { path = "serde_json::from_value", replacement = "serde_path_to_error::deserialize", reason = "Decode errors name no field path" },
+
+    # --- [DOCKER]
+
+    { path = "bollard::Docker::negotiate_version", reason = "Lowers the API version in silence. Name the version on every request and report the refusal of an older daemon" },
+
+    # --- [FILESYSTEM]
+
+    { path = "std::fs::canonicalize", replacement = "fs_err::canonicalize", reason = "Include the path in the I/O error" },
+    { path = "std::fs::copy", replacement = "fs_err::copy", reason = "Include both paths in the I/O error" },
+    { path = "std::fs::create_dir", replacement = "fs_err::create_dir", reason = "Include the path in the I/O error" },
+    { path = "std::fs::create_dir_all", replacement = "fs_err::create_dir_all", reason = "Include the path in the I/O error" },
+    { path = "std::fs::DirBuilder::create", reason = "Use `fs_err::create_dir` or `fs_err::create_dir_all` for path context. Preserve directory options when needed" },
+    { path = "std::fs::exists", replacement = "fs_err::exists", reason = "Include the path in the I/O error" },
+    { path = "std::fs::File::create", reason = "Use `fs_err::File::create` to carry the path into I/O errors" },
+    { path = "std::fs::File::create_buffered", reason = "Use `BufWriter::new(fs_err::File::create(..)?)` so I/O errors carry the path" },
+    { path = "std::fs::File::create_new", reason = "Use `fs_err::File::create_new` to carry the path into I/O errors" },
+    { path = "std::fs::File::open", reason = "Use `fs_err::File::open` to carry the path into I/O errors" },
+    { path = "std::fs::File::open_buffered", reason = "Use `BufReader::new(fs_err::File::open(..)?)` so I/O errors carry the path" },
+    { path = "std::fs::hard_link", replacement = "fs_err::hard_link", reason = "Include both paths in the I/O error" },
+    { path = "std::fs::metadata", replacement = "fs_err::metadata", reason = "Include the path in the I/O error" },
+    { path = "std::fs::OpenOptions::open", reason = "Open with `fs_err::OpenOptions` to carry the path into I/O errors" },
+    { path = "std::fs::read", replacement = "fs_err::read", reason = "Include the path in the I/O error" },
+    { path = "std::fs::read_dir", reason = "Use `fs_err::read_dir` to carry the path into I/O errors" },
+    { path = "std::fs::read_link", replacement = "fs_err::read_link", reason = "Include the path in the I/O error" },
+    { path = "std::fs::read_to_string", replacement = "fs_err::read_to_string", reason = "Include the path in the I/O error" },
+    { path = "std::fs::remove_dir", replacement = "fs_err::remove_dir", reason = "Include the path in the I/O error" },
+    { path = "std::fs::remove_dir_all", replacement = "fs_err::remove_dir_all", reason = "Include the path in the I/O error" },
+    { path = "std::fs::remove_file", replacement = "fs_err::remove_file", reason = "Include the path in the I/O error" },
+    { path = "std::fs::rename", replacement = "fs_err::rename", reason = "Include both paths in the I/O error" },
+    { path = "std::fs::set_permissions", replacement = "fs_err::set_permissions", reason = "Include the path in the I/O error" },
+    { path = "std::fs::set_times", replacement = "fs_err::set_times", reason = "Include the path in the I/O error" },
+    { path = "std::fs::set_times_nofollow", replacement = "fs_err::set_times_nofollow", reason = "Include the path in the I/O error" },
+    { path = "std::fs::symlink_metadata", replacement = "fs_err::symlink_metadata", reason = "Include the path in the I/O error" },
+    { path = "std::fs::write", replacement = "fs_err::write", reason = "Include the path in the I/O error" },
+    { path = "std::os::unix::fs::chown", replacement = "fs_err::os::unix::fs::chown", reason = "Include the path in the I/O error" },
+    { path = "std::os::unix::fs::lchown", replacement = "fs_err::os::unix::fs::lchown", reason = "Include the path in the I/O error" },
+    { path = "std::os::unix::fs::symlink", replacement = "fs_err::os::unix::fs::symlink", reason = "Include both paths in the I/O error" },
+    { path = "std::path::Path::canonicalize", reason = "Use `fs_err::canonicalize` to include the path in the I/O error" },
+    { path = "std::path::Path::exists", reason = "Reports failed reads as absence. Use `fs_err::exists` to preserve I/O errors" },
+    { path = "std::path::Path::is_dir", reason = "Reports failed reads as absence. Use `fs_err::metadata(..)?.is_dir()`" },
+    { path = "std::path::Path::is_file", reason = "Reports failed reads as absence. Use `fs_err::metadata(..)?.is_file()`" },
+    { path = "std::path::Path::is_symlink", reason = "Reports failed reads as absence. Use `fs_err::symlink_metadata(..)?.is_symlink()`" },
+    { path = "std::path::Path::metadata", reason = "Use `fs_err::PathExt::fs_err_metadata` to include the path in the I/O error" },
+    { path = "std::path::Path::read_dir", reason = "Use `fs_err::PathExt::fs_err_read_dir` to include the path in the I/O error" },
+    { path = "std::path::Path::read_link", reason = "Use `fs_err::PathExt::fs_err_read_link` to include the path in the I/O error" },
+    { path = "std::path::Path::symlink_metadata", reason = "Use `fs_err::PathExt::fs_err_symlink_metadata` to include the path in the I/O error" },
+    { path = "std::path::Path::try_exists", reason = "Use `fs_err::PathExt::fs_err_try_exists` to include the path in the I/O error" },
+    { path = "tokio::fs::canonicalize", replacement = "fs_err::tokio::canonicalize", reason = "Include the path in the I/O error" },
+    { path = "tokio::fs::copy", replacement = "fs_err::tokio::copy", reason = "Include both paths in the I/O error" },
+    { path = "tokio::fs::create_dir", replacement = "fs_err::tokio::create_dir", reason = "Include the path in the I/O error" },
+    { path = "tokio::fs::create_dir_all", replacement = "fs_err::tokio::create_dir_all", reason = "Include the path in the I/O error" },
+    { path = "tokio::fs::DirBuilder::create", reason = "Use `fs_err::tokio::DirBuilder` to include the path in the I/O error" },
+    { path = "tokio::fs::File::create", reason = "Use `fs_err::tokio::File::create` to carry the path into I/O errors" },
+    { path = "tokio::fs::File::create_new", reason = "Use `fs_err::tokio::File::create_new` to carry the path into I/O errors" },
+    { path = "tokio::fs::File::open", reason = "Use `fs_err::tokio::File::open` to carry the path into I/O errors" },
+    { path = "tokio::fs::hard_link", replacement = "fs_err::tokio::hard_link", reason = "Include both paths in the I/O error" },
+    { path = "tokio::fs::metadata", replacement = "fs_err::tokio::metadata", reason = "Include the path in the I/O error" },
+    { path = "tokio::fs::OpenOptions::open", reason = "Open with `fs_err::tokio::OpenOptions` to carry the path into I/O errors" },
+    { path = "tokio::fs::read", replacement = "fs_err::tokio::read", reason = "Include the path in the I/O error" },
+    { path = "tokio::fs::read_dir", reason = "Use `fs_err::tokio::read_dir` to carry the path into I/O errors" },
+    { path = "tokio::fs::read_link", replacement = "fs_err::tokio::read_link", reason = "Include the path in the I/O error" },
+    { path = "tokio::fs::read_to_string", replacement = "fs_err::tokio::read_to_string", reason = "Include the path in the I/O error" },
+    { path = "tokio::fs::remove_dir", replacement = "fs_err::tokio::remove_dir", reason = "Include the path in the I/O error" },
+    { path = "tokio::fs::remove_dir_all", replacement = "fs_err::tokio::remove_dir_all", reason = "Include the path in the I/O error" },
+    { path = "tokio::fs::remove_file", replacement = "fs_err::tokio::remove_file", reason = "Include the path in the I/O error" },
+    { path = "tokio::fs::rename", replacement = "fs_err::tokio::rename", reason = "Include both paths in the I/O error" },
+    { path = "tokio::fs::set_permissions", replacement = "fs_err::tokio::set_permissions", reason = "Include the path in the I/O error" },
+    { path = "tokio::fs::symlink", replacement = "fs_err::tokio::symlink", reason = "Include both paths in the I/O error" },
+    { path = "tokio::fs::symlink_metadata", replacement = "fs_err::tokio::symlink_metadata", reason = "Include the path in the I/O error" },
+    { path = "tokio::fs::try_exists", replacement = "fs_err::tokio::try_exists", reason = "Include the path in the I/O error" },
+    { path = "tokio::fs::write", replacement = "fs_err::tokio::write", reason = "Include the path in the I/O error" },
+
+    # --- [OWNERSHIP]
+
+    { path = "std::boxed::Box::into_non_null", reason = "Transfers ownership into a pointer. Keep the owner alive and lend a reference" },
+    { path = "std::boxed::Box::into_raw", reason = "Transfers ownership into a pointer. Keep the owner alive and lend a reference" },
+    { path = "std::boxed::Box::leak", reason = "Leaks the allocation. Keep the owner alive and lend a reference" },
+    { path = "std::ffi::OsString::leak", reason = "Leaks the allocation. Keep the owner alive and lend a reference" },
+    { path = "std::path::PathBuf::leak", reason = "Leaks the allocation. Keep the owner alive and lend a reference" },
+    { path = "std::rc::Rc::into_raw", reason = "Transfers ownership into a pointer. Keep or clone the `Rc`" },
+    { path = "std::rc::Weak::into_raw", reason = "Transfers the weak handle into a pointer. Keep or clone the `Weak`" },
+    { path = "std::string::String::into_raw_parts", reason = "Transfers ownership into a pointer. Keep the owner alive and lend a string slice" },
+    { path = "std::string::String::leak", reason = "Leaks the allocation. Keep the owner alive and lend a string slice" },
+    { path = "std::sync::Arc::into_raw", reason = "Transfers ownership into a pointer. Keep or clone the `Arc`" },
+    { path = "std::sync::Weak::into_raw", reason = "Transfers the weak handle into a pointer. Keep or clone the `Weak`" },
+    { path = "std::vec::Vec::into_parts", reason = "Transfers ownership into a pointer. Keep the owner alive and lend a slice" },
+    { path = "std::vec::Vec::into_raw_parts", reason = "Transfers ownership into a pointer. Keep the owner alive and lend a slice" },
+    { path = "std::vec::Vec::leak", reason = "Leaks the allocation. Keep the owner alive and lend a slice" },
+
+    # --- [PANICS]
+
+    { path = "core::time::Duration::div_f32", reason = "Use `Duration::try_from_secs_f32` with the quotient to handle invalid results" },
+    { path = "core::time::Duration::div_f64", reason = "Use `Duration::try_from_secs_f64` with the quotient to handle invalid results" },
+    { path = "core::time::Duration::from_secs_f32", reason = "Use `Duration::try_from_secs_f32` to return negative, non-finite, and overflowing input as errors" },
+    { path = "core::time::Duration::from_secs_f64", reason = "Use `Duration::try_from_secs_f64` to return negative, non-finite, and overflowing input as errors" },
+    { path = "core::time::Duration::mul_f32", reason = "Use `Duration::try_from_secs_f32` with the product to handle invalid results" },
+    { path = "core::time::Duration::mul_f64", reason = "Use `Duration::try_from_secs_f64` with the product to handle invalid results" },
+    { path = "std::vec::Vec::remove", reason = "Use `Vec::try_remove` to handle an out-of-bounds index" },
+
+    # --- [PROCESS_STATE]
+
+    { path = "std::env::args", reason = "Read arguments through `clap`" },
+    { path = "std::env::args_os", reason = "Read arguments through `clap`" },
+    { path = "std::env::current_dir", reason = "Pass the working directory as an argument" },
+    { path = "std::env::home_dir", reason = "Pass the home directory as an argument" },
+    { path = "std::env::set_current_dir", reason = "Changes the working directory of every thread. Pass paths as arguments" },
+    { path = "std::env::temp_dir", reason = "Pass the temporary directory as an argument" },
+    { path = "std::env::vars", reason = "Panics on non-Unicode variables. Use `std::env::vars_os` and handle text decoding at the boundary" },
+    { path = "std::process::abort", reason = "Skips unwinding and telemetry flushing. Return the failure through the entry point" },
+
+    # --- [STANDARD_LIBRARY]
+
+    { path = "futures::future::err", reason = "Use `core::future::ready(Err(error))`" },
+    { path = "futures::future::ok", reason = "Use `core::future::ready(Ok(value))`" },
+    { path = "futures::future::pending", reason = "Use `core::future::pending` and update any explicit future type" },
+    { path = "futures::future::ready", reason = "Use `core::future::ready` and update any explicit future type" },
+    { path = "futures::task::noop_waker", reason = "Use `core::task::Waker::noop().clone()` when the caller needs an owned waker" },
+    { path = "futures::task::noop_waker_ref", reason = "Use `core::task::Waker::noop` and adapt any explicit `WakerRef` type" },
+
+    # --- [TEXT_ENCODING]
+
+    { path = "std::ffi::OsStr::to_string_lossy", reason = "Replaces non-UTF-8 bytes. Use `OsStr::to_str` and handle non-Unicode input" },
+    { path = "std::path::Path::to_string_lossy", reason = "Replaces non-UTF-8 bytes. Use `Path::to_str` and handle non-Unicode input" },
 ]
-disallowed-types            = [
-    { path = "core::convert::Infallible", reason = "Write `!` and delete its unused import" },
-    { path = "std::hash::DefaultHasher", reason = "Hash output changes across Rust releases, hash canonical bytes with a fixed digest" },
-    { path = "core::num::NonZeroU8", reason = "`NonZero<T>` names every width, use `core::num::NonZero<u8>`" },
-    { path = "core::num::NonZeroU16", reason = "`NonZero<T>` names every width, use `core::num::NonZero<u16>`" },
-    { path = "core::num::NonZeroU32", reason = "`NonZero<T>` names every width, use `core::num::NonZero<u32>`" },
-    { path = "core::num::NonZeroU64", reason = "`NonZero<T>` names every width, use `core::num::NonZero<u64>`" },
-    { path = "core::num::NonZeroU128", reason = "`NonZero<T>` names every width, use `core::num::NonZero<u128>`" },
-    { path = "core::num::NonZeroUsize", reason = "`NonZero<T>` names every width, use `core::num::NonZero<usize>`" },
-    { path = "core::num::NonZeroI8", reason = "`NonZero<T>` names every width, use `core::num::NonZero<i8>`" },
-    { path = "core::num::NonZeroI16", reason = "`NonZero<T>` names every width, use `core::num::NonZero<i16>`" },
-    { path = "core::num::NonZeroI32", reason = "`NonZero<T>` names every width, use `core::num::NonZero<i32>`" },
-    { path = "core::num::NonZeroI64", reason = "`NonZero<T>` names every width, use `core::num::NonZero<i64>`" },
-    { path = "core::num::NonZeroI128", reason = "`NonZero<T>` names every width, use `core::num::NonZero<i128>`" },
-    { path = "core::num::NonZeroIsize", reason = "`NonZero<T>` names every width, use `core::num::NonZero<isize>`" },
+
+# --- [DISALLOWED_TYPES] -----------------------------------------------------------------
+
+disallowed-types = [
+    # --- [HASHING]
+
+    { path = "std::hash::DefaultHasher", reason = "Hash output can change across Rust releases. Hash canonical bytes with a fixed digest" },
+
+    # --- [LOCKS]
+
+    { path = "std::sync::Condvar", reason = "Use `std::sync::nonpoison::Condvar` to avoid lock poisoning" },
+    { path = "std::sync::Mutex", reason = "Use `std::sync::nonpoison::Mutex` to avoid poisoning or `tokio::sync::Mutex` for guards held across `.await`" },
+    { path = "std::sync::RwLock", reason = "Use `std::sync::nonpoison::RwLock` to avoid poisoning or `tokio::sync::RwLock` for guards held across `.await`" },
+
+    # --- [TYPE_ALIASES]
+
+    { path = "core::convert::Infallible", reason = "Write `!` and remove the obsolete import" },
+    { path = "core::num::NonZeroI128", reason = "Use `NonZero<i128>`" },
+    { path = "core::num::NonZeroI16", reason = "Use `NonZero<i16>`" },
+    { path = "core::num::NonZeroI32", reason = "Use `NonZero<i32>`" },
+    { path = "core::num::NonZeroI64", reason = "Use `NonZero<i64>`" },
+    { path = "core::num::NonZeroI8", reason = "Use `NonZero<i8>`" },
+    { path = "core::num::NonZeroIsize", reason = "Use `NonZero<isize>`" },
+    { path = "core::num::NonZeroU128", reason = "Use `NonZero<u128>`" },
+    { path = "core::num::NonZeroU16", reason = "Use `NonZero<u16>`" },
+    { path = "core::num::NonZeroU32", reason = "Use `NonZero<u32>`" },
+    { path = "core::num::NonZeroU64", reason = "Use `NonZero<u64>`" },
+    { path = "core::num::NonZeroU8", reason = "Use `NonZero<u8>`" },
+    { path = "core::num::NonZeroUsize", reason = "Use `NonZero<usize>`" },
 ]

@@ -1,66 +1,88 @@
-use core::convert::identity;
 use core::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::to_raw_value;
-use sqlx::error::DatabaseError;
-use sqlx::{PgConnection, Transaction};
-use tokio::time::timeout;
+use sqlx::{AssertSqlSafe, PgConnection, Transaction};
+use zirbana_postgres::errors::Cause;
 
-use super::schema::Schema;
-use super::{REQUEST_LIMIT, is_unanswered, timed_out};
+use super::{Postgres, REQUEST_LIMIT, ask, bounded, until_answered, within};
 use crate::errors::{ErrorCode, JobsError, StepError};
-use crate::job::Outcome;
+use crate::job::{Lease, Outcome};
 use crate::workflow::Delivery;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Delivery<'_> {
     pub async fn step_in_transaction<R: Serialize + DeserializeOwned, E>(&self, name: &str, effect: impl AsyncFnOnce(&mut PgConnection) -> Result<R, E>) -> Result<R, StepError<E>> {
+        let lease = &self.envelope.lease;
         self.once(name, async || {
-            let (schema, mut transaction) = self.begin().await?;
+            let (postgres, mut transaction) = self.begin().await?;
             let result = effect(&mut transaction).await.map_err(StepError::Handler)?;
             let text = to_raw_value(&result).map_err(JobsError::from)?;
-            schema.step(&mut *transaction, &self.envelope.lease, name, Some(&text)).await?;
-            commit(transaction).await?;
-            Ok((text, result))
+            bounded(postgres.schema().step(&mut *transaction, lease, name, Some(&text))).await?;
+            let committed = within(REQUEST_LIMIT, transaction.commit()).await;
+            let recorded = self.worker.step(lease, name, None).await;
+            confirmed(committed, recorded.map(|recorded| recorded.is_some()))?;
+            Ok(result)
         })
         .await
     }
 
     pub async fn complete_in_transaction<E>(&self, effect: impl AsyncFnOnce(&mut PgConnection) -> Result<(), E>) -> Result<(), StepError<E>> {
-        let _turn = self.turn.lock().await;
         let lease = &self.envelope.lease;
-        let (schema, mut transaction) = self.begin().await?;
+        let turn = self.turn.lock().await;
+        let _turn = match turn.clone() {
+            Some(step) => Err(JobsError::UnfinishedStep { id: lease.id, step }),
+            None => Ok(turn),
+        }?;
+        let (postgres, mut transaction) = self.begin().await?;
         effect(&mut transaction).await.map_err(StepError::Handler)?;
-        match schema.complete(&mut *transaction, lease).await {
-            Ok(true) => Ok(commit(transaction).await?),
-            Ok(false) => Ok(transaction.rollback().await.map_err(JobsError::from)?),
+        match bounded(postgres.schema().complete(&mut *transaction, lease)).await {
+            Ok(true) => {
+                let committed = within(REQUEST_LIMIT, transaction.commit()).await;
+                let completed = match committed {
+                    Ok(()) => Ok(true),
+                    Err(_) => postgres.has_completed(lease).await,
+                };
+                Ok(confirmed(committed, completed)?)
+            }
+            Ok(false) => Ok(()),
             Err(error) if error.code() == Some(ErrorCode::NonDeterministic) => {
-                transaction.rollback().await.map_err(JobsError::from)?;
                 self.released.store(true, Ordering::Relaxed);
                 self.worker.complete(lease.completion(Outcome::Diverged)).await?;
-                Err(error.into())
+                Err(JobsError::UnreadSteps { id: lease.id }.into())
             }
             Err(error) => Err(error.into()),
         }
     }
 
-    async fn begin(&self) -> Result<(&Schema, Transaction<'static, sqlx::Postgres>), JobsError> {
+    async fn begin(&self) -> Result<(&Postgres, Transaction<'static, sqlx::Postgres>), JobsError> {
         let postgres = self.worker.postgres.as_ref().ok_or(JobsError::UnsupportedOperation { operation: "join a transaction" })?;
-        let mut transaction = postgres.pool().begin_with("BEGIN; SET LOCAL idle_in_transaction_session_timeout = 0; SET LOCAL transaction_timeout = 0").await?;
-        postgres.schema().open_operation(&mut *transaction, &self.envelope.lease).await?;
-        Ok((postgres.schema(), transaction))
+        let Lease { id, delivery, .. } = self.envelope.lease;
+        let opening =
+            postgres.schema().qualify(&format!("BEGIN; SET LOCAL idle_in_transaction_session_timeout = 0; SET LOCAL transaction_timeout = 0; SELECT jobs.open_operation('{id}', '{delivery}')"));
+        Ok((postgres, bounded(postgres.pool().begin_with(AssertSqlSafe(opening))).await?))
     }
 }
 
-async fn commit(transaction: Transaction<'_, sqlx::Postgres>) -> Result<(), JobsError> {
-    timeout(REQUEST_LIMIT, transaction.commit()).await.map_err(timed_out).and_then(identity).map_err(|source| {
-        let is_unknown = match source.as_database_error().and_then(DatabaseError::code).as_deref().map(str::as_bytes) {
-            Some(code) => matches!(code, b"40003" | [b'0', b'8', ..] | [b'5', b'7' | b'8', ..]),
-            None => is_unanswered(&source),
+impl Postgres {
+    async fn has_completed(&self, lease: &Lease) -> Result<bool, JobsError> {
+        let settled = "SELECT coalesce(settled = $2 AND outcome = 'done', false) FROM jobs.job WHERE id = $1 FOR SHARE";
+        let asking = async || {
+            let settled = sqlx::query_scalar(self.schema().sql(settled)).bind(lease.id).bind(lease.delivery);
+            ask(self.leases(), REQUEST_LIMIT, async |connection| settled.fetch_one(connection).await).await
         };
-        if is_unknown { JobsError::CommitUnknown { source: source.into() } } else { source.into() }
-    })
+        until_answered(asking).await
+    }
+}
+
+fn confirmed(committed: Result<(), sqlx::Error>, is_stored: Result<bool, JobsError>) -> Result<(), JobsError> {
+    match (committed, is_stored) {
+        (Ok(()), is_stored) => is_stored.map(drop),
+        (Err(_), Ok(true)) => Ok(()),
+        (Err(cause), Err(_)) if Cause::from(&cause) == Cause::Unreachable => Err(JobsError::CommitUnknown { cause: Arc::new(cause) }),
+        (Err(cause), _) => Err(cause.into()),
+    }
 }

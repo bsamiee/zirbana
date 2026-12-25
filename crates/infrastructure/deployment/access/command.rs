@@ -1,11 +1,8 @@
-use core::pin::pin;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, ErrorKind};
 use std::{env, process};
 
 use async_trait::async_trait;
-use futures::future::{Either, select};
 use secrecy::ExposeSecret;
 use tokio::process::Command;
 use zirbana::app::process::Stop;
@@ -15,7 +12,7 @@ use zirbana::reference::{Kind, LOCAL};
 use zirbana_placement::connection::{Access, Bindings};
 use zirbana_placement::resources::Resources;
 use zirbana_telemetry::ServiceIdentity;
-use zirbana_terminal::process::{ExitStatus, Group, Output};
+use zirbana_terminal::process::{ExitStatus, Group};
 use zirbana_terminal::pty;
 
 use crate::accounts::credentials::is_app_variable;
@@ -32,16 +29,14 @@ use crate::{Cancel, DeploymentError};
 
 #[async_trait(?Send)]
 impl requests::Command for Exec {
-    const NAME: &'static str = "exec";
-    const ABOUT: &'static str = "Run a local command with the app's settings and service connections";
-
     async fn attach(self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let (command, mut session) = Box::pin(prepare(run, definition.document(), self.app.name(), &self.command, host)).await?;
+            let open = lifetime.unlimited();
             let interrupted = async {
-                match select(pin!(session.wait()), pin!(lifetime.cancelled())).await {
-                    Either::Left((failure, _)) => failure,
-                    Either::Right((cancel, _)) => lifetime.ended(cancel),
+                tokio::select! {
+                    failure = session.wait() => failure,
+                    cancel = open.cancelled() => open.ended(cancel),
                 }
             };
             let ended = Box::pin(pty::run(command, interrupted)).await;
@@ -50,30 +45,29 @@ impl requests::Command for Exec {
         .await
     }
 
-    async fn capture(self, lifetime: &Run, host: &Host, Streams { stdout, stderr }: Streams<'_>) -> Result<Output<Cancel>, DeploymentError> {
+    async fn capture(self, lifetime: &Run, host: &Host, Streams { stdout, stderr }: Streams<'_>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
         Box::pin(defined(lifetime, host, async |run, definition| {
             let (mut command, mut session) = Box::pin(prepare(run, definition.document(), self.app.name(), &self.command, host)).await?;
             let mut lost = None;
             let interrupted = async {
-                match select(pin!(session.wait()), pin!(run.interrupted())).await {
-                    Either::Left((failure, _)) => {
+                tokio::select! {
+                    failure = session.wait() => {
                         lost = Some(failure);
                         Cancel::Requested
                     }
-                    Either::Right((cancel, _)) => cancel,
+                    cancel = run.interrupted() => cancel,
                 }
             };
             let captured = Box::pin(Group::capture(&mut command, self.stdin.as_deref().map(str::as_bytes), (stdout, stderr), Stop::within().into(), interrupted)).await;
-            session.finish(DeploymentError::cleaned(captured.map_err(not_run), lost.map_or(Ok(()), Err))).await
+            let captured = captured.map_err(|source| DeploymentError::from(source).during("run the command"));
+            session.finish(DeploymentError::cleaned(captured, lost.map_or(Ok(()), Err))).await
         }))
         .await
     }
 }
 
-fn not_run(source: io::Error) -> DeploymentError { DeploymentError::from(source).during("run the command") }
-
 async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString], host: &Host) -> Result<(Command, Session), DeploymentError> {
-    let (program, arguments) = command.split_first().ok_or_else(|| not_run(ErrorKind::InvalidInput.into()))?;
+    let (program, arguments) = command.split_first().ok_or_else(|| DeploymentError::Destination { name: app.to_string(), reason: "state the command to run in it".to_owned() })?;
     let app = document.apps.iter().find(|held| held.id.name() == app).ok_or_else(|| DeploymentError::Undeclared {
         kind: Kind::App,
         name: app.clone(),
@@ -86,15 +80,14 @@ async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString
     let addresses = dependencies.needed(&app.id);
     let instances = &declared.instances;
     let needed = instances.iter().filter(|instance| addresses.contains(&instance.address())).cloned().collect::<Vec<_>>();
-    run.bounded(async || crate::configuration::write_bounded(&document.backend, [app], host, run.parallel).await).await?;
+    run.bounded(async || crate::configuration::write(&document.backend, [app], host, run.parallel).await).await?;
     let resources = Resources { instances: needed, containers: Vec::new(), daemons: Vec::new() };
-    let mut session = Box::pin(LocalEnvironment::new(document, host, resources, Lifetime::Command, run.parallel).start(run)).await?;
-    if let Err(unready) = DeploymentError::all(core::mem::take(&mut session.outcome.failures)) {
-        return session.finish(Err(unready)).await;
-    }
-    let shares = match Bindings::new(instances).connect(document, app, &crate::services::serving(&session.record), Access::Loopback, &BTreeMap::new()) {
+    let mut session = Box::pin(LocalEnvironment::new(document, host, recorded, resources, Lifetime::Command, run.parallel).start(run)).await?;
+    let started = DeploymentError::all(core::mem::take(&mut session.outcome.failures));
+    let connected = started.and_then(|()| Ok(Bindings::new(instances).connect(document, app, &crate::services::serving(&session.record.0), Access::Loopback, &BTreeMap::new())?));
+    let shares = match connected {
         Ok(shares) => shares,
-        Err(errors) => return session.finish(Err(errors.into())).await,
+        Err(error) => return session.finish(Err(error)).await,
     };
     let service = app.id.name().as_ref();
     let identity = ServiceIdentity { instance: Some(format!("{service}.{}", process::id())), ..ServiceIdentity::new(document.backend.as_ref(), LOCAL, service) };

@@ -1,36 +1,19 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use bytesize::KIB;
-use itertools::Itertools;
 use procfs_core::net::InterfaceDeviceStatus;
 use procfs_core::{CpuTime, DiskStats, ExplicitSystemInfo, FromBufRead, FromBufReadSI, FromRead, KernelStats, LoadAverage, Uptime, parse_pressure_record};
 use uuid::Uuid;
 
-use super::{Activity, DiskActivity, Distribution, Fact, FilesystemUsage, Host, InterfaceActivity, Memory, Pressure, PressureResource, Swap, platform};
+use super::storage::Filesystem;
+use super::{Activity, DiskActivity, Distribution, Fact, Host, InterfaceActivity, Memory, Pressure, PressureResource, Swap, platform};
 use crate::errors::MachineError;
 use crate::machine::Machine;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const FILESYSTEMS: &str = r#"
-    seen=' '
-    while read -r _ _ device _ target details; do
-        details=${details#* - }
-        kind=${details%% *} details=${details#* }
-        source=${details%% *} options=${details##* }
-        case "$kind $source $target" in
-            overlay\ *\ / | *\ /dev/*\ *) ;;
-            autofs\ * | ceph\ * | overlay\ * | *:*\ * | *\ //*) continue;;
-        esac
-        case $seen in *" $device "*) continue;; esac
-        seen="$seen$device "
-        case $source$target in *\\*) source=$(printf '%b' "$source") target=$(printf '%b' "$target");; esac
-        printf '%s\037%s\037%s\037%s\037%s\036' "$kind" "$source" "$target" "${options%%,*}" "$(stat -f -c '%S %b %f %a' -- "$target")"
-    done < /proc/self/mountinfo"#;
-
-const PROBES: [&str; 13] = [
+const PROBES: [&str; 12] = [
     "uname -srm",
     "test -e /etc/os-release || exec cat /usr/lib/os-release; exec cat /etc/os-release",
     "cat /proc/sys/kernel/random/boot_id",
@@ -43,18 +26,15 @@ const PROBES: [&str; 13] = [
     "cat /proc/uptime",
     "cat /proc/diskstats",
     "cat /proc/net/dev",
-    FILESYSTEMS,
 ];
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn observe(machine: &Machine) -> Result<Host, MachineError> {
+    let (probed, filesystems) = tokio::join!(machine.batch(PROBES, [""; 0]), Filesystem::local(machine));
     let mut commands = PROBES.into_iter();
-    let [names, release, boot, stat, meminfo, loadavg, cpu, memory, io, uptime, disks, interfaces, filesystems] = machine.batch(PROBES, [""; 0]).await?.map(|output| {
-        let command = match commands.next() {
-            Some(FILESYSTEMS) | None => "stat -f on each mount",
-            Some(command) => command,
-        };
+    let [names, release, boot, stat, meminfo, loadavg, cpu, memory, io, uptime, disks, interfaces] = probed?.map(|output| {
+        let command = commands.next().unwrap_or_default();
         machine.require_success(output, || command.to_owned()).map(|printed| (command, String::from_utf8_lossy_owned(printed)))
     });
     let (_, names) = names?;
@@ -98,7 +78,8 @@ pub(super) async fn observe(machine: &Machine) -> Result<Host, MachineError> {
                 let used = DiskStats::from_buf_read(text.as_bytes())?.0.into_iter().filter(|disk| disk.reads > 0 || disk.writes > 0);
                 let activity = used.map(|disk| {
                     let [read_bytes, written_bytes] = [disk.sectors_read, disk.sectors_written].map(|sectors| sectors.saturating_mul(SECTOR));
-                    (disk.name, DiskActivity { reads: Some(disk.reads), read_bytes, writes: Some(disk.writes), written_bytes })
+                    let number = Some(format!("{}:{}", disk.major, disk.minor));
+                    (disk.name, DiskActivity { number, reads: Some(disk.reads), read_bytes, writes: Some(disk.writes), written_bytes })
                 });
                 Ok(activity.collect())
             }),
@@ -108,10 +89,7 @@ pub(super) async fn observe(machine: &Machine) -> Result<Host, MachineError> {
                 });
                 Ok(activity.collect())
             }),
-            filesystems: read(machine, filesystems, |text| {
-                let held = text.split_terminator('\u{1e}').filter_map(filesystem).map(|usage| (usage.mount.clone(), usage)).collect::<BTreeMap<_, _>>();
-                Ok((!held.is_empty()).then(|| held.into_values().collect()).ok_or("no filesystem with a capacity")?)
-            }),
+            filesystems: filesystems.into(),
         },
     })
 }
@@ -124,20 +102,4 @@ fn modes(time: &CpuTime) -> BTreeMap<&'static str, f64> {
     let stated = [("user", time.user_duration()), ("nice", time.nice_duration()), ("system", time.system_duration()), ("idle", time.idle_duration())].map(|(mode, spent)| (mode, Some(spent)));
     let reported = [("iowait", time.iowait_duration()), ("interrupt", time.irq_duration()), ("softirq", time.softirq_duration()), ("steal", time.steal_duration())];
     stated.into_iter().chain(reported).filter_map(|(mode, spent)| Some((mode, spent?.as_secs_f64()))).collect()
-}
-
-fn filesystem(row: &str) -> Option<FilesystemUsage> {
-    let [kind, device, mount, mode, counts] = row.split('\u{1f}').collect_array()?;
-    let counts = counts.split(' ').map(|count| count.parse::<u64>().ok()).collect::<Option<Vec<_>>>()?;
-    let [unit, capacity, free, available] = counts.into_iter().collect_array()?;
-    let bytes = |count: u64| count.saturating_mul(unit);
-    (capacity > 0).then(|| FilesystemUsage {
-        device: device.to_owned(),
-        kind: kind.to_owned(),
-        mount: PathBuf::from(mount),
-        read_only: mode == "ro",
-        capacity_bytes: bytes(capacity),
-        used_bytes: bytes(capacity.saturating_sub(free)),
-        available_bytes: bytes(available),
-    })
 }

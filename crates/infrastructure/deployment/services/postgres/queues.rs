@@ -1,22 +1,23 @@
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::LazyLock;
 
 use backon::{ExponentialBuilder, Retryable};
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use sqlx::{Connection, PgConnection};
-use zirbana::hosting::ServiceKind;
-use zirbana_jobs::postgres::Postgres;
-use zirbana_jobs::postgres::schema::{Definition, Privileges, QueueDefinition, QueueLocation, RemoteDatabase, RemoteQueue, Schema, StreamStorage};
+use zirbana::errors::grouped;
+use zirbana::hosting::{ResourceKind, ServiceKind};
+use zirbana::names::Name;
+use zirbana_jobs::postgres::schema::{Installed, QueueDefinition, QueueLocation, RelayWork, RemoteDatabase, RemoteQueue, Schema, StreamStorage};
+use zirbana_jobs::postgres::{OutboxRelay, Postgres};
 use zirbana_jobs::{JobsError, PositiveDuration};
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::connection::Bindings;
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{DeliveryMode, MessageBinding, Share, resource_name};
 use zirbana_postgres::databases::Claim;
-use zirbana_postgres::roles::privileges::{SchemaGrant, grant_schema};
+use zirbana_postgres::roles::privileges::grant_schema;
 use zirbana_postgres::roles::{LoginSpec, RoleNames};
-use zirbana_postgres::schema::installation::{is_current, reconcile_owned};
 use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{PostgresError, Server};
 
@@ -27,8 +28,6 @@ use crate::record::Instance;
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const SCHEMA: &str = "jobs";
-
-static DECLARED: LazyLock<Definition> = LazyLock::new(|| Schema::default().definition());
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -44,8 +43,21 @@ pub(super) struct QueueWork<'request> {
     roles: &'request RoleNames,
     wanted: &'request [QueueDefinition],
     is_draining: bool,
-    is_current: bool,
-    retains_relay: bool,
+    current: Option<RelayWork>,
+}
+
+impl QueueWork<'_> {
+    fn is_retained(&self) -> bool { self.current.as_ref().is_none_or(|relay| relay.local || relay.queues.values().any(|queue| queue.retained || !queue.retired || queue.destination.is_none())) }
+
+    fn undeclared_homes(&self) -> impl Iterator<Item = &RemoteDatabase> {
+        let declared = self.wanted.iter().filter_map(|queue| match &queue.location {
+            QueueLocation::Remote { destination, .. } => destination.database.as_ref(),
+            QueueLocation::Local { .. } => None,
+        });
+        let declared = declared.collect::<Vec<_>>();
+        let retained = self.current.iter().flat_map(|relay| relay.queues.values()).filter(|queue| queue.retained);
+        retained.filter_map(|queue| queue.destination.as_ref()?.database.as_ref()).filter(move |home| !declared.contains(home))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -60,135 +72,111 @@ impl QueueRequest {
         bindings: &Bindings<'_, ServiceEngine>,
         relay_targets: usize,
     ) -> Result<Self, DeploymentError> {
-        let (definitions, producers): (Vec<_>, Vec<_>) = [(queues, ServiceKind::Queue), (streams, ServiceKind::Stream)]
-            .into_iter()
-            .flat_map(|(listed, category)| listed.iter().map(move |work| (work, category)))
-            .map(|(MessageBinding { name, native_name, delivery }, category)| {
-                let stream = (category == ServiceKind::Stream).then(StreamStorage::default);
-                let (stream, location, producers) = match delivery {
-                    DeliveryMode::Stored { retention, partition, size, senders } => {
-                        let stream = stream.map(|storage| StreamStorage { partition_size: partition.unwrap_or(storage.partition_size), max_bytes: size.map(|size| size.0) });
-                        let producers = senders.iter().map(|(owner, &replicas)| (resource_name(owner, ServiceKind::RelationalDatabase), replicas)).collect::<Vec<_>>();
-                        let retention = PositiveDuration::new(retention.as_ref().unsigned_abs()).unwrap_or(PositiveDuration::MAX);
-                        (stream, QueueLocation::Local { retention, senders: producers.iter().map(|(role, _)| role.clone()).sorted().collect() }, producers)
-                    }
-                    DeliveryMode::Forwarded(app) => {
-                        let (instance, share) = bindings
-                            .work_database(name)
-                            .ok_or_else(|| DeploymentError::Resource { address: Box::new(name.clone()), reason: format!("has no receiving database on the same machine as {database}") })?;
-                        let home = RemoteDatabase { instance: instance.name().to_string(), name: share.native_name.clone() };
-                        let destination = RemoteQueue { app: app.name().to_string(), database: Some(home) };
-                        (stream, QueueLocation::Remote { destination, senders: vec![database.to_owned()] }, Vec::new())
-                    }
-                };
-                Ok::<_, DeploymentError>((QueueDefinition { name: native_name.clone(), stream, location }, producers))
-            })
-            .process_results(|requests| requests.unzip())?;
-        Ok(Self { definitions, relay_targets, producers: producers.into_iter().flatten().collect() })
+        let definitions = queues.iter().map(|work| (work, false)).chain(streams.iter().map(|work| (work, true))).map(|(work @ MessageBinding { name, native_name, delivery }, is_stream)| {
+            let (senders, location) = match delivery {
+                DeliveryMode::Stored { retention, partition, size, .. } => {
+                    let storage = StreamStorage::default();
+                    let stream = is_stream.then(|| StreamStorage { partition_size: partition.unwrap_or(storage.partition_size), max_bytes: size.map(|size| size.0) });
+                    let retention = PositiveDuration::new(retention.as_ref().unsigned_abs()).unwrap_or(PositiveDuration::MAX);
+                    (producers(iter::once(work)).map(|(role, _)| role).sorted().collect(), QueueLocation::Local { retention, stream })
+                }
+                DeliveryMode::Forwarded(app) => {
+                    let (instance, share) = bindings
+                        .work_database(name)
+                        .ok_or_else(|| DeploymentError::Resource { address: Box::new(name.clone()), reason: format!("has no receiving database on the same machine as {database}") })?;
+                    let home = RemoteDatabase { instance: instance.name().to_string(), name: share.native_name.clone() };
+                    let destination = RemoteQueue { app: app.name().to_string(), database: Some(home) };
+                    (vec![database.to_owned()], QueueLocation::Remote { destination, is_stream })
+                }
+            };
+            Ok(QueueDefinition { name: native_name.clone(), senders, location })
+        });
+        Ok(Self { definitions: definitions.collect::<Result<_, DeploymentError>>()?, relay_targets, producers: producers(queues.iter().chain(streams)).collect() })
     }
 }
 
-fn producers(definitions: &[QueueDefinition]) -> BTreeSet<&str> {
-    let local = definitions.iter().filter_map(|queue| match &queue.location {
-        QueueLocation::Local { senders, .. } => Some(senders),
-        QueueLocation::Remote { .. } => None,
+fn producers<'definition>(messages: impl Iterator<Item = &'definition MessageBinding>) -> impl Iterator<Item = (String, usize)> {
+    let senders = messages.filter_map(|work| match &work.delivery {
+        DeliveryMode::Stored { senders, .. } => Some(senders),
+        DeliveryMode::Forwarded(_) => None,
     });
-    local.flatten().map(String::as_str).collect()
+    senders.flatten().map(|(owner, &replicas)| (resource_name(owner, ServiceKind::Resource(ResourceKind::Postgres)), replicas))
 }
 
 pub(crate) fn roles(share: &Share) -> impl Iterator<Item = String> {
     let relay = share.kind.messages().next().map(|_| engine_role(&share.native_name, EngineRole::Mover));
-    let senders = share.kind.messages().filter_map(|work| match &work.delivery {
-        DeliveryMode::Stored { senders, .. } => Some(senders.keys()),
-        DeliveryMode::Forwarded(_) => None,
+    relay.into_iter().chain(producers(share.kind.messages()).map(|(role, _)| role)).unique()
+}
+
+pub(super) fn logins<'request>(requests: &'request [DatabaseRequest<'request>], work: &BTreeMap<&str, QueueWork<'request>>, instance: &Name, live: &LiveState) -> Vec<LoginSpec<'request>> {
+    let transfers = work.values().flat_map(|held| held.undeclared_homes().map(|home| (held.roles.writer.as_str(), (home.instance.as_str(), home.name.as_str())))).collect::<BTreeSet<_>>();
+    let declared = requests.iter().filter(|request| !request.queues.definitions.is_empty()).map(|request| (&request.roles, request.queues.relay_targets, 0));
+    let retired = work.values().filter(|held| held.wanted.is_empty() && held.is_retained()).map(|held| {
+        let limit = held.roles.additional.first().and_then(|relay| live.roles.get(relay)?.connection_limit).unwrap_or_default();
+        (held.roles, 0, u64::try_from(limit).unwrap_or_default().saturating_sub(1))
     });
-    relay.into_iter().chain(senders.flatten().map(|owner| resource_name(owner, ServiceKind::RelationalDatabase))).unique()
-}
-
-pub(super) fn logins<'request>(requests: &'request [DatabaseRequest<'request>]) -> Vec<LoginSpec<'request>> {
-    let databases = requests.iter().map(|request| request.native_name).collect::<BTreeSet<_>>();
-    let relays = requests.iter().filter(|request| !request.queues.definitions.is_empty()).filter_map(|request| relay_login(&request.roles, request.queues.relay_targets));
-    let destinations = requests.iter().flat_map(|request| {
-        producers(&request.queues.definitions).into_iter().map(move |role| {
-            let replicas = request.queues.producers.get(role).copied().unwrap_or_default() as u64;
-            (role, (request.native_name, replicas.saturating_mul(u64::from(Postgres::DEFAULT_POOL_CONNECTIONS))))
-        })
+    let relays = declared.chain(retired).filter_map(|(roles, targets, kept)| {
+        let writer = roles.writer.as_str();
+        let undeclared = transfers.iter().filter(|(source, home)| *source == writer || *home == (instance.as_ref(), writer)).count();
+        let direct_connections = OutboxRelay::connections((targets + undeclared).max(1)).max(kept);
+        Some(LoginSpec { role: roles.additional.first()?, direct_connections, pooled_clients: BTreeMap::from([(writer, 1)]) })
     });
-    let senders = destinations.filter(|(role, _)| !databases.contains(role)).into_group_map();
-    let senders = senders.into_iter().sorted_by_key(|(role, _)| *role).map(|(role, clients)| LoginSpec { role, direct_connections: 1, pooled_clients: clients.into_iter().collect() });
-    relays.chain(senders).collect()
+    let senders = requests.iter().flat_map(|request| {
+        let clients = |replicas: usize| (replicas as u64).saturating_mul(2 * u64::from(Postgres::CONNECTIONS));
+        request.queues.producers.iter().map(move |(role, &replicas)| (role.as_str(), [(request.native_name, clients(replicas))]))
+    });
+    let senders = grouped(senders.filter(|(role, _)| requests.iter().all(|request| request.native_name != *role)));
+    relays.chain(senders.into_iter().map(|(role, pooled_clients)| LoginSpec { role, direct_connections: 1, pooled_clients })).collect()
 }
-
-fn relay_login(roles: &RoleNames, targets: usize) -> Option<LoginSpec<'_>> {
-    let direct_connections = 2 + targets.max(1) as u64;
-    roles.additional.first().map(|role| LoginSpec { role, direct_connections, pooled_clients: BTreeMap::from([(roles.writer.as_str(), 1)]) })
-}
-
-const fn grant(Privileges { tables, sequences, routines }: Privileges) -> SchemaGrant<'static> { SchemaGrant { tables, sequences, routines } }
-
-const WORKER: SchemaGrant<'static> = grant(Privileges::WORKER);
-const PRODUCER: SchemaGrant<'static> = grant(Privileges::PRODUCER);
 
 // --- [PLANNING]
 
 pub(super) async fn review<'request>(
     server: &Server<'_>,
-    (desired, recorded): (&'request [DatabaseRequest<'request>], &'request BTreeMap<String, RoleNames>),
+    (desired, recorded): (&'request [DatabaseRequest<'request>], &'request [(String, RoleNames)]),
     stored: &Instance,
     live: &LiveState,
     draining: Option<&BTreeSet<String>>,
 ) -> (BTreeMap<&'request str, QueueWork<'request>>, BTreeMap<&'request str, DeploymentError>) {
     let homes = recorded.iter().filter_map(|(database, roles)| {
         let held = live.databases.get(database);
-        let wanted = desired.iter().find(|request| request.native_name == database).map_or(&[][..], |request| &request.queues.definitions);
+        let wanted = desired.iter().find(|request| request.roles.writer == roles.writer).map_or(&[][..], |request| &request.queues.definitions);
         let has_relay = roles.additional.first().is_some_and(|relay| stored.share_secret(relay, Generated::Password).is_some());
         (!wanted.is_empty() || has_relay && held.is_some_and(|state| state.claim == Claim::Own)).then_some((database.as_str(), roles, wanted, held.is_some()))
     });
-    let reviewed = {
-        let reviewing = stream::iter(homes).map(async |(database, roles, wanted, exists)| {
-            let observed = async {
-                let current = if exists { server.endpoints.with_session(database, async |connection| is_current(connection, &DECLARED.schema_objects()).await).await } else { Ok(None) };
-                let is_current = match current {
-                    Ok(None) | Err(PostgresError::UnmanagedSchema { .. }) if wanted.is_empty() => return Ok(None),
-                    current => current? == Some(true),
-                };
-                let held = server.endpoints.with_session(database, async |connection| Ok(retained(connection).await));
-                let retains_relay = !is_current || held.await?.map_err(|source| DeploymentError::Queues { database: database.to_owned(), source })?;
-                Ok(Some((database, QueueWork { roles, wanted, is_draining: draining.is_some_and(|names| names.contains(database)), is_current, retains_relay })))
+    let reviewing = stream::iter(homes).map(async |(database, roles, wanted, exists)| {
+        let observed = async {
+            let installed = async |connection: &mut PgConnection| Ok(Schema::default().installed(connection).await);
+            let installed = if exists { server.endpoints.with_session(database, installed).await?.map_err(failed(database))? } else { Installed::Absent };
+            let current = match installed {
+                Installed::Absent | Installed::Foreign if wanted.is_empty() => return Ok(None),
+                Installed::Foreign => return Err(PostgresError::UnmanagedSchema { schema: SCHEMA.to_owned() }.into()),
+                Installed::Absent | Installed::Behind => None,
+                Installed::Current(work) => Some(work),
             };
-            observed.await.map_err(|source: DeploymentError| Box::new((database, source))).transpose()
-        });
-        reviewing.buffered(server.concurrency.get()).filter_map(core::future::ready).collect::<Vec<_>>().await
-    };
+            Ok(Some((database, QueueWork { roles, wanted, is_draining: draining.is_some_and(|names| names.contains(database)), current })))
+        };
+        observed.await.map_err(|source: DeploymentError| Box::new((database, source))).transpose()
+    });
+    let reviewed = reviewing.buffered(server.concurrency.get()).filter_map(core::future::ready).collect::<Vec<_>>().await;
     let (work, unread): (_, Vec<_>) = reviewed.into_iter().partition_result();
     (work, unread.into_iter().map(|failed| *failed).collect())
 }
 
-async fn retained(connection: &mut PgConnection) -> Result<bool, JobsError> {
-    let relay = Schema::default().relay_work(connection).await?;
-    Ok(relay.local || relay.queues.values().any(|queue| queue.retained || !queue.retired || queue.destination.is_none()))
-}
-
-pub(super) fn retained_logins<'request>(work: &BTreeMap<&str, QueueWork<'request>>, live: &LiveState) -> impl Iterator<Item = LoginSpec<'request>> {
-    work.values().filter(|work| work.wanted.is_empty() && work.retains_relay).filter_map(|work| {
-        let held = work.roles.additional.first().and_then(|role| live.roles.get(role)).and_then(|role| role.connection_limit).unwrap_or_default();
-        relay_login(work.roles, usize::try_from(held.saturating_sub(2)).unwrap_or_default())
-    })
-}
+fn failed(database: &str) -> impl Fn(JobsError) -> DeploymentError { move |source| DeploymentError::Queues { database: database.to_owned(), source } }
 
 // --- [EXECUTION]
 
 pub(super) async fn apply(server: &Server<'_>, database: &str, work: &QueueWork<'_>, is_ready: &(dyn Fn(&str) -> bool + Sync)) -> Result<(), DeploymentError> {
-    let QueueWork { roles, wanted, is_draining, is_current, .. } = *work;
+    let QueueWork { roles, wanted, is_draining, .. } = *work;
     let writer = roles.writer.as_str();
-    let sends = wanted.iter().any(|queue| matches!(&queue.location, QueueLocation::Remote { senders, .. } if senders.iter().any(|sender| sender == writer)));
-    let expected = producers(wanted).into_iter().chain(sends.then_some(writer)).collect::<BTreeSet<_>>();
+    let expected = wanted.iter().flat_map(|queue| &queue.senders).map(String::as_str).collect::<BTreeSet<_>>();
     let Some(relay) = roles.additional.first().filter(|relay| expected.iter().copied().chain([writer, relay.as_str()]).all(is_ready)) else { return Ok(()) };
     let schema = Schema::default();
     let changed = async |connection: &mut PgConnection| -> Result<(), JobsError> {
         let mut transaction = connection.begin().await?;
-        if !is_current {
-            Box::pin(reconcile_owned(&mut transaction, relay, &DECLARED.schema_objects())).await.map_err(|source| JobsError::Schema { schema: SCHEMA.to_owned(), source: source.into() })?;
+        if work.current.is_none() {
+            Box::pin(schema.reconcile_owned(&mut transaction, relay)).await?;
         }
         let held = schema.queues(&mut *transaction).await?;
         for retired in held.iter().filter(|queue| !wanted.iter().any(|wanted| wanted.name == queue.name)) {
@@ -199,12 +187,14 @@ pub(super) async fn apply(server: &Server<'_>, database: &str, work: &QueueWork<
         }
         let is_declared = is_draining || wanted.iter().any(|queue| matches!(queue.location, QueueLocation::Local { .. }));
         let receives = is_declared || schema.has_worker_work(&mut *transaction).await?;
-        let granted = expected.iter().map(|&role| (role, PRODUCER)).chain(receives.then_some((writer, WORKER))).collect::<BTreeMap<_, _>>();
+        let granted = expected.iter().map(|&role| (role, Schema::PRODUCER)).chain(receives.then_some((writer, Schema::WORKER))).collect::<BTreeMap<_, _>>();
         grant_schema(&mut transaction, SCHEMA, server.owner, (&granted, &roles.iter().collect::<Vec<_>>())).await?;
         Ok(transaction.commit().await?)
     };
-    let attempt =
-        async || server.endpoints.with_session(database, async |connection| Ok(changed(connection).await)).await?.map_err(|source| DeploymentError::Queues { database: database.to_owned(), source });
+    unblocked(async || server.endpoints.with_session(database, async |connection| Ok(changed(connection).await)).await?.map_err(failed(database))).await
+}
+
+pub(crate) async fn unblocked<T>(attempt: impl AsyncFn() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
     let is_blocked = |failure: &DeploymentError| matches!(failure, DeploymentError::Queues { source: JobsError::Schema { source, .. }, .. } if source.code() == Some("55P03"));
-    attempt.retry(ExponentialBuilder::default().with_jitter()).when(is_blocked).await
+    (async || attempt().await).retry(ExponentialBuilder::default().with_jitter()).when(is_blocked).await
 }

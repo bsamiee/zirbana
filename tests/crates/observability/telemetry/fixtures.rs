@@ -1,3 +1,4 @@
+use core::cell::OnceCell;
 use core::error::Error;
 use core::net::Ipv4Addr;
 use std::io;
@@ -33,6 +34,13 @@ pub(crate) fn history() -> io::Result<(TempDir, TelemetryStore)> {
     Ok((folder, store))
 }
 
+pub(crate) async fn emptied() -> Result<TelemetryStore, Failure> {
+    thread_local! { static OPEN: OnceCell<(TempDir, TelemetryStore)> = const { OnceCell::new() } }
+    let store = OPEN.with(|open| open.get_or_try_init(history).map(|(_, store)| store.clone()))?;
+    store.expire(Timestamp::MAX).await?;
+    Ok(store)
+}
+
 pub(crate) fn at(second: u64) -> Timestamp { Timestamp::UNIX_EPOCH + SignedDuration::from_secs(second.cast_signed()) }
 
 pub(crate) fn attributes(pairs: &[(&'static str, &str)]) -> Vec<opentelemetry_proto::tonic::common::v1::KeyValue> {
@@ -54,8 +62,8 @@ pub(crate) fn line(second: u64, text: &str) -> LogRecord {
 }
 
 pub(crate) fn gauge(described: &[(&'static str, &str)]) -> Batch {
-    let series = Series { time: at(1), start: None, name: "jobs", unit: "{job}" };
-    metrics(described, series.reading(number(3), Instrument::Gauge).into_iter().collect())
+    let series = Series { time: at(1), start: None, name: "jobs", unit: "{job}", instrument: Instrument::Gauge };
+    metrics(described, zirbana_telemetry::metrics::metrics([series.point(number(3), [])]))
 }
 
 pub(crate) async fn served(router: Router) -> io::Result<(String, JoinSet<io::Result<()>>)> {

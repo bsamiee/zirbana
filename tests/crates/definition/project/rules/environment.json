@@ -21,12 +21,27 @@
             "source": { "node": { "path": "./press" } },
             "resources": { "db": { "postgres": {} }, "log": { "stream": {} }, "media": { "bucket": { "name": "media" } }, "shared": { "bucket": { "name": "shared" } } }
         },
+        {
+            "id": "app:books",
+            "source": { "node": { "path": "./books" } },
+            "resources": {
+                "ledger": {
+                    "postgres": {
+                        "structure": { "refused": "sql" },
+                        "extensions": { "refused": ["vector"] },
+                        "settings": { "refused": { "TimeZone": "UTC" } },
+                        "limits": { "reservedConnections": 2, "tempFilePercent": { "refused": 20 } }
+                    }
+                },
+                "db": { "postgres": { "structure": "sql", "extensions": ["vector"], "settings": { "TimeZone": "UTC" }, "limits": { "tempFilePercent": 20 } } }
+            }
+        },
         { "id": "app:idle", "source": { "node": { "path": "./idle" } }, "resources": { "db": { "postgres": {} }, "inbox": { "receive": { "queue": { "name": "idle" } } } } }
     ],
     "environments": [
         {
             "id": "environment:production",
-            "apps": [{ "related": "app:shop" }, "app:docs", "app:mail", "app:press", { "refused": "app:ghost" }, { "refused": "app:shop" }],
+            "apps": [{ "related": "app:shop" }, "app:docs", "app:mail", "app:press", "app:books", { "refused": "app:ghost" }, { "refused": "app:shop" }],
             "postgres": { "max_connections": 200, "data_directory": { "refused": "/srv" } },
             "hosted": [
                 { "related": { "aws.rds": { "region": "eu-west-1", "class": "db.t4g.medium" } } },
@@ -46,11 +61,12 @@
                 { "id": "machine:near", "capacity": { "ssh": { "host": "near.internal" } }, "connection": { "jump": { "refused": "machine:far" } } },
                 { "id": "machine:far", "capacity": { "ssh": { "host": "far.internal" } }, "connection": { "jump": { "refused": "machine:near" } } }
             ],
+            "backup": { "store": { "aws.s3": { "bucket": "archives" } }, "schedule": { "every": "1d", "keep": 7, "within": { "refused": "25h" } } },
             "retireMachines": [
-                { "machine": { "refused": "machine:web" }, "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } }, "providerId": "1" },
+                { "machine": { "refused": "machine:web" }, "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } }, "providerId": "1", "storage": "delete" },
                 { "machine": "machine:old", "capacity": { "refused": { "ssh": { "host": "old.internal" } } }, "providerId": "2" },
-                { "related": { "machine": "machine:gone", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } }, "providerId": "3" } },
-                { "refused": { "machine": "machine:gone", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } }, "providerId": "4" } }
+                { "related": { "machine": "machine:gone", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } }, "providerId": "3", "storage": "delete" } },
+                { "refused": { "machine": "machine:gone", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } }, "providerId": "4", "storage": "delete" } }
             ],
             "ingress": { "machine": { "refused": "machine:ghost" }, "certificates": { "email": "ops@example.com" } },
             "volumes": [{ "id": "volume:data", "on": "machine:web" }, { "id": "volume:lost", "on": { "refused": "machine:ghost" } }],
@@ -58,45 +74,59 @@
                 {
                     "id": "instance:main",
                     "service": "postgres",
-                    "serves": ["app:shop", "queue:mail", { "refused": "queue:uploads" }, { "refused": "app:idle" }, { "refused": "app:ghost" }, { "refused": "queue:idle" }, { "refused": "bucket:media" }]
+                    "serves": ["app:shop", "queue:mail", { "refused": "queue:uploads" }, { "refused": "app:idle" }, { "refused": "queue:idle" }, { "refused": "bucket:media" }]
                 },
                 { "id": "instance:files", "service": "postgres", "hosted": { "refused": { "aws.objectStorage": { "region": "us-east-2" } } } },
                 { "id": "instance:events", "service": "stream", "hosted": { "aws.rds": { "region": "eu-west-1", "class": "db.t4g.medium" } } },
-                { "id": "instance:keys", "service": "bucket", "hosted": { "refused": { "doppler.project": {} } }, "volume": { "refused": "volume:ghost" } },
-                { "id": "instance:sessions", "service": "kv", "volume": "volume:data" }
+                {
+                    "id": "instance:ledger",
+                    "service": "postgres",
+                    "serves": ["app:mail"],
+                    "hosted": { "digitalocean.postgres": { "region": "fra1", "size": "db-s-1vcpu-1gb", "operators": ["203.0.113.0/24", { "refused": "203.0.113.7/24" }, { "refused": "2001:db8::/32" }] } }
+                },
+                { "id": "instance:keys", "service": "bucket", "hosted": { "aws.objectStorage": { "region": "us-east-2" } }, "volume": { "refused": "volume:ghost" } },
+                { "id": "instance:sessions", "service": "kv", "volume": "volume:data" },
+                { "id": "instance:fast", "service": "cache", "volume": { "refused": "volume:ghost" } },
+                { "id": "instance:media", "service": "bucket", "serves": ["app:mail"], "hosted": { "cloudflare.objectStorage": {} }, "volume": { "refused": "volume:data" } }
             ],
             "containers": [{ "id": "container:search", "image": "busybox:1.37.0" }],
-            "daemons": [{ "id": "daemon:sync", "command": ["sync"] }, { "id": { "refused": "daemon:outbox-relay" }, "command": ["relay"] }],
+            "daemons": [
+                { "id": "daemon:sync", "command": ["sync"], "user": "sync", "keep": { "start": "boot", "ready": "notify" } },
+                { "id": "daemon:agent", "command": ["agent"], "keep": { "start": { "refused": "login" } } },
+                { "id": { "refused": "daemon:outbox-relay" }, "command": ["relay"] }
+            ],
             "place": [
                 { "workload": "app:shop/process:work", "on": [{ "related": "machine:web" }, "machine:box", { "refused": "machine:web" }], "replicas": 3 },
                 { "workload": "app:shop/process:web", "on": { "refused": ["machine:web", "machine:ghost"] } },
                 { "workload": "app:docs/process:web" },
                 { "workload": { "refused": "app:docs/process:work" } },
-                { "workload": { "refused": "app:idle/process:web" } },
                 { "workload": { "refused": "app:shop/database:db" } },
                 { "workload": { "refused": "container:ghost" } },
-                { "workload": "app:mail/process:fill", "replicas": { "refused": 2 } },
-                { "workload": "container:search", "replicas": { "refused": "each" } },
+                { "workload": "app:mail/process:fill", "replicas": { "refused": 2 }, "memory": "4GB", "cpus": 0.5, "gpus": 1 },
+                { "workload": "container:search", "replicas": { "refused": "each" }, "memory": { "refused": "4GB" } },
                 { "workload": "daemon:sync", "replicas": 1 },
                 { "workload": "instance:main", "replicas": { "refused": 3 } },
                 { "related": { "workload": "postgres", "on": "machine:web" } },
-                { "workload": "bucket", "replicas": { "refused": 2 } },
+                { "workload": "instance:events", "on": { "refused": "machine:web" } },
+                { "workload": "instance:media" },
+                { "workload": "bucket", "on": "machine:web", "replicas": { "refused": 2 }, "cpus": { "refused": 2 } },
                 { "refused": { "workload": "postgres", "on": "machine:box" } }
             ],
             "overrides": [
                 {
                     "related": {
                         "app": "app:shop",
-                        "settings": { "logLevel": "warn", "limit": { "refused": 9007199254740992 }, "retries": { "refused": "3" }, "stripeKey": { "refused": "sk_live" }, "theme": { "refused": "dark" } },
+                        "settings": { "logLevel": "warn", "limit": { "refused": 9007199254740992 }, "retries": { "refused": "3" }, "stripeKey": { "refused": "sk" }, "theme": { "refused": "dark" } },
                         "resources": { "db": { "refused": { "existing": "shop" } }, "files": { "refused": {} }, "cache": { "refused": { "adopt": "shop" } }, "ghost": { "refused": { "adopt": "shop" } } }
                     }
                 },
                 { "app": "app:mail", "resources": { "media": { "related": { "existing": "media" } }, "shared": { "existing": "shared" } } },
                 { "app": "app:press", "resources": { "db": { "adopt": "press" }, "media": { "refused": { "adopt": "media" } }, "shared": { "existing": "shared" } } },
-                { "app": { "refused": "app:ghost" } },
+                { "app": "app:books", "resources": { "ledger": { "related": { "existing": "ledger" } }, "db": { "adopt": "books" } } },
                 { "app": { "refused": "app:idle" } },
                 { "refused": { "app": "app:shop" } }
             ]
-        }
+        },
+        { "id": "environment:programs", "apps": [], "containers": [{ "id": "container:search", "image": "busybox:1.37.0" }] }
     ]
 }

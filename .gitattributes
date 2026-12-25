@@ -1,10 +1,35 @@
-sdks/typescript/zirbana/definition.ts linguist-generated
-sdks/typescript/zirbana/providers/** linguist-generated
-sdks/python/zirbana/python/zirbana/*.py linguist-generated
+# --- [TEXT] -----------------------------------------------------------------------------
+
+* text=auto eol=lf
+
+# --- [DIFF] -----------------------------------------------------------------------------
+
+*.cs diff=csharp
+*.html diff=html
+*.md diff=markdown
+*.py diff=python
+*.rs diff=rust
+*.sh diff=bash
+
+# --- [GENERATED] ------------------------------------------------------------------------
+
+crates/definition/resources/connections.rs linguist-generated=true
+sdks/dotnet/Zirbana/Connections.g.cs linguist-generated=true
+sdks/dotnet/Zirbana.Engine/Protocol.g.cs linguist-generated=true
+sdks/python/zirbana/python/zirbana/*.py linguist-generated=true
+sdks/python/zirbana/python/zirbana/_lists.py -linguist-generated
+sdks/python/zirbana/python/zirbana/_termination.py -linguist-generated
+sdks/python/zirbana/python/zirbana/_values.py -linguist-generated
 sdks/python/zirbana/python/zirbana/engine.py -linguist-generated
 sdks/python/zirbana/python/zirbana/evaluation.py -linguist-generated
 sdks/python/zirbana/python/zirbana/jobs.py -linguist-generated
-sdks/python/zirbana/python/zirbana/_values.py -linguist-generated
-Cargo.lock linguist-generated
-pnpm-lock.yaml linguist-generated
-uv.lock linguist-generated
+sdks/python/zirbana/python/zirbana/testing.py -linguist-generated
+sdks/typescript/zirbana/database.ts linguist-generated=true
+sdks/typescript/zirbana/definition.ts linguist-generated=true
+sdks/typescript/zirbana/protocol.ts linguist-generated=true
+sdks/typescript/zirbana/providers/*.ts linguist-generated=true
+
+# --- [LOCK] -----------------------------------------------------------------------------
+
+*.lock linguist-generated=true -diff
+pnpm-lock.yaml linguist-generated=true -diff

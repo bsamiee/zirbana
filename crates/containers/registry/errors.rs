@@ -1,12 +1,11 @@
 use std::io;
-use std::path::PathBuf;
 
-use docker_credential::CredentialRetrievalError;
+use http::StatusCode;
 use itertools::Itertools;
-use oci_client::errors::{OciDistributionError, OciErrorCode};
-use oci_spec::image::{Digest, Platform};
+use oci_client::errors::OciDistributionError;
+use oci_spec::image::{Digest, Platform, Sha256Digest};
 
-use crate::credentials::{AuthConfig, Host};
+use crate::credentials::{AuthConfig, CredentialError, Host};
 use crate::index::Variant;
 use crate::platforms;
 
@@ -22,49 +21,59 @@ pub enum RegistryError {
     Request { reference: String, source: Box<OciDistributionError> },
     #[error("registry `{host}` requires a sign-in for `{reference}`. Run `docker login {host}` or state its credential in `{}`", AuthConfig::VARIABLE)]
     Unauthorized { reference: String, host: Host },
-    #[error("the credential for registry `{host}` cannot be read")]
-    Credential { host: Host, source: CredentialRetrievalError },
+    #[error(transparent)]
+    Credential(#[from] CredentialError),
     #[error("`{subject}` states `{found}` where a digest belongs")]
     Digest { subject: String, found: String, source: oci_spec::OciSpecError },
     #[error("content for `{expected}` has digest `{found}`")]
     Content { expected: Digest, found: Digest },
     #[error("`{subject}` holds JSON of another shape")]
     Decode { subject: String, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("the OCI layout {} lacks content that its index names", path.as_ref().map_or_else(|| "archive".to_owned(), |path| format!("at `{}`", path.display())))]
-    Layout { path: Option<PathBuf> },
-    #[error("the image has no single variant for {required} among {}", available.iter().format(", "))]
+    #[error("the OCI layout lacks `{entry}`")]
+    Layout { entry: String },
+    #[error("the image has no variant that runs on {required} among {}", available.iter().format(", "))]
     Platform { required: String, available: Vec<String> },
-    #[error("`{image}` is an index of images where one image belongs")]
-    Index { image: String },
+    #[error("`{image}` is no artifact with one layer of files")]
+    Artifact { image: String },
     #[error(transparent)]
     Io(#[from] io::Error),
 }
 
 impl RegistryError {
     #[must_use]
-    pub fn is_unauthorized(&self) -> bool {
+    pub fn status(&self) -> Option<StatusCode> {
         match self {
-            Self::Unauthorized { .. } => true,
-            Self::Request { source, .. } =>
-                status(source).is_some_and(|code| matches!(code, 401 | 403))
-                    || matches!(source.as_ref(), OciDistributionError::UnauthorizedError { .. })
-                    || states(source, |code| matches!(code, OciErrorCode::Unauthorized | OciErrorCode::Denied)),
-            _ => false,
+            Self::Unauthorized { .. } => Some(StatusCode::UNAUTHORIZED),
+            Self::Request { source, .. } => match source.as_ref() {
+                OciDistributionError::UnauthorizedError { .. } => Some(StatusCode::UNAUTHORIZED),
+                OciDistributionError::RegistryError { code, .. } | OciDistributionError::ServerError { code, .. } | OciDistributionError::AuthenticationFailure { status: code, .. } =>
+                    StatusCode::from_u16(*code).ok(),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
-    #[must_use]
-    pub fn is_rate_limited(&self) -> bool { matches!(self, Self::Request { source, .. } if is_rate_limited(source)) }
+    pub(crate) fn is_unauthorized(&self) -> bool { matches!(self.status(), Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)) }
 
-    #[must_use]
-    pub fn is_transient(&self) -> bool {
-        matches!(self, Self::Request { source, .. } if is_rate_limited(source)
-            || matches!(status(source), Some(408 | 500 | 502..=504))
-            || matches!(source.as_ref(), OciDistributionError::RequestError(_) | OciDistributionError::TransportError(_)))
+    pub(crate) fn is_rate_limited(&self) -> bool { self.status() == Some(StatusCode::TOO_MANY_REQUESTS) }
+
+    pub(crate) fn is_missing(&self) -> bool { self.status() == Some(StatusCode::NOT_FOUND) }
+
+    pub(crate) fn is_untrusted(&self) -> bool { matches!(self, Self::Request { source, .. } if matches!(source.as_ref(), OciDistributionError::UntrustedTokenRealm { .. })) }
+
+    pub(crate) fn is_transient(&self) -> bool {
+        match (self.status(), self) {
+            (Some(StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS), _) => true,
+            (Some(status), _) => status.is_server_error() && status != StatusCode::NOT_IMPLEMENTED,
+            (None, Self::Request { source, .. }) => match source.as_ref() {
+                OciDistributionError::RequestError(broken) => !(broken.is_builder() || broken.is_redirect() || broken.is_connect()),
+                OciDistributionError::TransportError(_) => true,
+                _ => false,
+            },
+            (None, _) => false,
+        }
     }
-
-    #[must_use]
-    pub fn is_missing(&self) -> bool { matches!(self, Self::Request { source, .. } if status(source) == Some(404) || matches!(source.as_ref(), OciDistributionError::ImageManifestNotFoundError(_))) }
 
     pub(crate) fn platform(required: &Platform, variants: &[Variant]) -> Self {
         Self::Platform { required: platforms::display(required).to_string(), available: variants.iter().map(|variant| platforms::display(&variant.platform).to_string()).collect() }
@@ -74,18 +83,6 @@ impl RegistryError {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn digest(subject: &str, text: &str) -> Result<Digest, RegistryError> {
-    text.parse().map_err(|source| RegistryError::Digest { subject: subject.to_owned(), found: text.to_owned(), source })
-}
-
-pub(crate) fn is_rate_limited(source: &OciDistributionError) -> bool { status(source) == Some(429) || states(source, |code| matches!(code, OciErrorCode::Toomanyrequests)) }
-
-const fn status(source: &OciDistributionError) -> Option<u16> {
-    match source {
-        OciDistributionError::AuthenticationFailure { status: code, .. } | OciDistributionError::RegistryError { code, .. } | OciDistributionError::ServerError { code, .. } => Some(*code),
-        _ => None,
-    }
-}
-
-fn states(source: &OciDistributionError, expected: impl Fn(&OciErrorCode) -> bool) -> bool {
-    matches!(source, OciDistributionError::RegistryError { envelope, .. } if envelope.errors.iter().any(|error| expected(&error.code)))
+    let parsed = text.strip_prefix("sha256:").unwrap_or(text).parse::<Sha256Digest>();
+    parsed.map(Digest::from).map_err(|source| RegistryError::Digest { subject: subject.to_owned(), found: text.to_owned(), source })
 }

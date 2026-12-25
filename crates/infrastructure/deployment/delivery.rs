@@ -1,3 +1,4 @@
+
 use core::num::NonZero;
 use std::env;
 use std::ffi::OsString;
@@ -8,7 +9,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tempfile::TempDir;
-use zirbana::app::process::{CronExpression, Stop};
+use zirbana::app::process::CronExpression;
 use zirbana::decoding::read;
 use zirbana::names::Name;
 use zirbana::provider::github;
@@ -187,7 +188,7 @@ pub async fn deliver(run: &Run, host: &Host, settings: Settings, action: Option<
         };
         Ok::<_, DeploymentError>(GitHub::open(client, &repository.owner, &repository.name).await?)
     };
-    let valid = |branch: String| github::valid_branch(&branch).then_some(branch.clone()).ok_or(ReconcileError::Branch(branch));
+    let valid = |branch: String| branch.parse::<github::Branch>().map(|branch| branch.to_string()).map_err(|_| ReconcileError::Branch(branch));
     let named = settings.branch.or_else(|| Some(config.as_ref()?.branch.as_ref()?.to_string())).map(valid).transpose()?;
     if let Some(Action::Pipeline { runner, schedule, .. }) = &action {
         let branch = match named {
@@ -261,7 +262,7 @@ impl Delivery<'_> {
         .await
     }
 
-    async fn checkout(&self, source: Commit) -> Result<TempDir, GitHubError> { self.github.checkout(source, self.credential.as_ref(), self.scratch.path(), Stop::within().into()).await }
+    async fn checkout(&self, source: Commit) -> Result<TempDir, GitHubError> { self.github.checkout(source, self.credential.as_ref(), self.scratch.path()).await }
 
     async fn prepare(&self, source: Commit, held: Option<Prepared>) -> Result<Prepared, DeploymentError> {
         if let Some(prepared) = held.filter(|prepared| prepared.source == source) {
@@ -337,7 +338,7 @@ impl Delivery<'_> {
 
     async fn retire(&self, trusted: &Prepared, state: &State, active: &Active, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         match Box::pin(state.retire(&trusted.run, trusted.definition.document(), &self.environment, &trusted.host, active)).await? {
-            Some(applied) => reply.send_partial(applied, |applied| applied.partial().then_some(DeploymentError::Unresolved("preview removals"))),
+            Some(applied) => reply.send_partial(applied, crate::retirement::Applied::unresolved),
             None => Ok(()),
         }
     }

@@ -7,7 +7,6 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_with::DeserializeFromStr;
 use uuid::Uuid;
-use zirbana::errors::InvalidValue;
 use zirbana::names::Name;
 use zirbana::provider::Store;
 use zirbana::reference::{Address, Id, Kind, LOCAL};
@@ -70,7 +69,7 @@ pub struct Adopt {
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Unlock {
-    #[arg(help = "Environment whose state is claimed")]
+    #[arg(help = "The named environment. A local environment ends the claims of stopped commands itself")]
     pub environment: Name,
     #[arg(value_name = "ADDRESS", help = "End the claims on these addresses alone, such as `app:shop`. Defaults to every claim")]
     #[serde(default)]
@@ -78,14 +77,15 @@ pub struct Unlock {
 }
 
 #[derive(Debug, Clone, DeserializeFromStr, JsonSchema)]
-#[schemars(with = "String", description = r#"`local` for the files of this computer, or a store in JSON as `state` holds it, such as {"aws.s3":{"bucket":"studio-state"}}"#)]
+#[schemars(with = "String")]
 pub struct Location(pub Option<Store>);
 
 impl FromStr for Location {
-    type Err = InvalidValue;
+    type Err = String;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let refused = |reason| InvalidValue::new(format!(r#"`{LOCAL}` or a store such as {{"aws.s3":{{"bucket":"studio-state"}}}} ({reason})"#), text);
+        let refused =
+            |reason: serde_path_to_error::Error<serde_json::Error>| format!("expected `{LOCAL}`, or a store in JSON as the definition's `state` holds it. It is refused at `{}`", reason.path());
         if text == LOCAL { Ok(Self(None)) } else { zirbana::decoding::read(text.as_bytes()).map(|store| Self(Some(store))).map_err(refused) }
     }
 }
@@ -93,7 +93,7 @@ impl FromStr for Location {
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Move {
-    #[arg(long, value_name = "STORE", help = r#"The new store as the definition's `state` holds it, such as '{"aws.s3":{"bucket":"studio-state"}}', or local"#)]
+    #[arg(long, value_name = "STORE", help = r#"The new store in JSON as the definition's `state` holds it, such as {"aws.s3":{"bucket":"studio-state"}}, or `local` for the files of this computer"#)]
     pub to: Location,
 }
 

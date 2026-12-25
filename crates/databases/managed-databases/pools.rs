@@ -10,6 +10,9 @@ use crate::servers::{Endpoint, Server};
 #[cfg(feature = "digitalocean")]
 mod digitalocean;
 
+#[cfg(feature = "digitalocean")]
+pub use digitalocean::held;
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

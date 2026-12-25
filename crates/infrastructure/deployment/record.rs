@@ -1,40 +1,28 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
 
-use bollard::models::{ContainerInspectResponse, Volume};
+use bollard::models::Volume;
+use futures::future::join_all;
 use itertools::Itertools;
 use jiff::Timestamp;
 use rand::distr::{Alphabetic, Alphanumeric, SampleString};
 use rand::{CryptoRng, RngExt};
 use secrecy::SecretString;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_with::{DeserializeAs, DisplayFromStr, MapPreventDuplicates, SerializeAs, serde_as, skip_serializing_none};
+use serde::{Deserialize, Serialize};
+use serde_with::{DisplayFromStr, MapPreventDuplicates, serde_as, skip_serializing_none};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
-use zirbana_docker::containers::ports;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, Routing, ServiceEngine, interface, requirements};
 use zirbana_placement::services::NativeNames;
 use zirbana_postgres::installation::Installation;
+use zirbana_provisioning::execution::Exposed;
 
 use crate::RecordError;
 use crate::services::postgres::role_names;
-use crate::state::Exposed;
 
 // --- [MODELS] --------------------------------------------------------------------------
-
-#[derive(Debug)]
-pub(crate) struct Identified<const KIND: Kind>;
-
-impl<const KIND: Kind> SerializeAs<Name> for Identified<KIND> {
-    fn serialize_as<S: Serializer>(source: &Name, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(&format_args!("{KIND}:{source}")) }
-}
-
-impl<'de, const KIND: Kind> DeserializeAs<'de, Name> for Identified<KIND> {
-    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Name, D::Error> { Id::<KIND>::deserialize(deserializer).map(|id| id.name().clone()) }
-}
 
 #[serde_as]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -50,12 +38,11 @@ impl Record {
 
     pub(crate) fn address(&self, name: &Name) -> Address { self.instances.get(name).map_or_else(|| Segment::Instance(name.clone()).into(), |held| held.address(name)) }
 
-    pub(crate) fn home(&self, owner: &Address) -> Option<(&Name, &str)> {
-        self.instances.iter().find_map(|(name, held)| {
-            let ownership = held.ownership.as_deref().filter(|held| is_durable(held.category, held.engine))?;
-            Some((name, ownership.shares.iter().find(|(_, share)| *share == owner)?.0.as_str()))
-        })
+    fn durable(&self) -> impl Iterator<Item = (&Name, &Ownership)> {
+        self.instances.iter().filter_map(|(name, held)| Some((name, held.ownership.as_deref().filter(|held| is_durable(held.category, held.engine))?)))
     }
+
+    pub(crate) fn home(&self, owner: &Address) -> Option<(&Name, &str)> { self.durable().find_map(|(name, held)| Some((name, held.shares.iter().find(|(_, share)| *share == owner)?.0.as_str()))) }
 
     pub(crate) fn proxied(&self) -> impl Iterator<Item = &Name> {
         self.instances.iter().filter(|(_, held)| held.ownership.as_ref().is_some_and(|held| interface(held.category).routing == Routing::Proxied)).map(|(name, _)| name)
@@ -77,7 +64,7 @@ impl Record {
 
     pub(crate) fn place<'part, P: 'part>(mut self, placed: impl IntoIterator<Item = (&'part zirbana_placement::services::Instance<P>, ServiceEngine)>) -> (Self, Vec<(Address, RecordError)>) {
         let placed = placed.into_iter().collect::<Vec<_>>();
-        let stored = self.instances.iter().filter_map(|(name, held)| Some((name, held.ownership.as_deref().filter(|held| is_durable(held.category, held.engine))?))).collect::<BTreeMap<_, _>>();
+        let stored = self.durable().collect::<BTreeMap<_, _>>();
         let holders = stored.iter().flat_map(|(&name, held)| held.shares.iter().map(move |(native, owner)| (owner, (name, native.as_str())))).collect::<BTreeMap<_, _>>();
         let refused = placed.iter().filter_map(|&(instance, requested)| {
             let (name, held) = (instance.name(), stored.get(instance.name()).copied());
@@ -111,7 +98,7 @@ impl Record {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ownership {
-    category: ServiceKind,
+    pub(crate) category: ServiceKind,
     pub(crate) engine: ServiceEngine,
     declared: Option<Id<{ Kind::Instance }>>,
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
@@ -132,22 +119,7 @@ pub struct Instance {
     pub postgres: Option<Box<Installation>>,
     pub system_identifier: Option<u64>,
     pub volume_created_at: Option<Timestamp>,
-    pub unrecorded: Option<Unrecorded>,
     pub ownership: Option<Box<Ownership>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Unrecorded {
-    pub volume: Timestamp,
-    pub started: Option<Timestamp>,
-    pub names: BTreeSet<String>,
-}
-
-impl Unrecorded {
-    pub(crate) fn answers(&self, volume: &Volume, server: Option<&ContainerInspectResponse>) -> bool {
-        created(volume) == Some(self.volume) && server.is_none_or(|server| started(server) == self.started)
-    }
 }
 
 impl Instance {
@@ -228,8 +200,6 @@ pub struct CredentialRequest<'part> {
 
 fn is_durable(category: ServiceKind, engine: ServiceEngine) -> bool { requirements(category, engine).is_some_and(|service| service.volume.is_some()) }
 
-pub(crate) fn started(server: &ContainerInspectResponse) -> Option<Timestamp> { server.state.as_ref()?.started_at.as_deref()?.parse().ok() }
-
 pub(crate) fn created(volume: &Volume) -> Option<Timestamp> { volume.created_at.as_deref()?.parse().ok() }
 
 pub(crate) fn draw<R>(secret: Generated, random: &mut R) -> SecretString
@@ -262,37 +232,50 @@ where R: CryptoRng {
 pub fn draw_credentials<'asked, R>(mut record: Record, instance: &Name, asked: impl IntoIterator<Item = (&'asked str, CredentialKind)>, mut random: R) -> Record
 where R: CryptoRng {
     let shares = &mut record.instances.entry(instance.clone()).or_default().shares;
-    asked.into_iter().filter(|(share, kind)| shares.get(*share).map(CredentialKind::from) != Some(*kind)).collect::<Vec<_>>().into_iter().for_each(|(share, kind)| {
+    for (share, kind) in asked {
         let mut draw = |secret| draw(secret, &mut random);
-        let drawn = match kind {
+        let held = shares.remove(share).filter(|held| CredentialKind::from(held) == kind);
+        let credential = held.unwrap_or_else(|| match kind {
             CredentialKind::Login => ShareCredentials::Login { password: draw(Generated::Password) },
             CredentialKind::Key => ShareCredentials::Key { id: draw(Generated::AccessKeyId), secret: draw(Generated::SecretAccessKey) },
-        };
-        shares.insert(share.to_owned(), drawn);
-    });
+        });
+        shares.insert(share.to_owned(), credential);
+    }
     record
 }
 
-pub fn assign_ports<'wanted>(
+pub async fn assign_ports<'wanted, Reservation, E>(
     mut record: Record,
     wanted: impl IntoIterator<Item = (&'wanted Name, NonZero<u16>)>,
     published: &BTreeSet<NonZero<u16>>,
     refused: &BTreeSet<NonZero<u16>>,
-) -> io::Result<(Record, BTreeMap<(Name, NonZero<u16>), NonZero<u16>>)> {
+    reserve: impl AsyncFn(Option<NonZero<u16>>) -> Result<Option<(NonZero<u16>, Reservation)>, E>,
+) -> Result<(Record, BTreeMap<(Name, NonZero<u16>), NonZero<u16>>, Vec<Reservation>), E> {
     let wanted = wanted.into_iter().collect::<BTreeSet<_>>();
-    let owners = record.instances.iter().flat_map(|(name, held)| held.ports.iter().map(move |(&port, &native)| (native, (name, port)))).into_grouping_map().min();
-    let unavailable = owners.keys().chain(published).chain(refused).copied().collect::<BTreeSet<_>>();
-    let kept = owners.into_iter().filter(|(native, owner)| wanted.contains(owner) && !refused.contains(native)).filter_map(|(native, owner)| {
-        let reserved = if published.contains(&native) { Ok(Some(None)) } else { ports::reserve(native).map(|held| held.map(Some)) };
-        reserved.transpose().map(|reserved| reserved.map(|listener| (owner, listener)))
+    let unavailable = record.instances.values().flat_map(|held| held.ports.values()).chain(published).chain(refused).copied().collect::<BTreeSet<_>>();
+    let recorded = wanted.iter().filter_map(|&(name, port)| Some(((name, port), *record.instances.get(name)?.ports.get(&port)?)));
+    let keeping = recorded.filter(|(_, native)| !refused.contains(native)).unique_by(|&(_, native)| native).map(async |(slot, native)| {
+        let reserved = if published.contains(&native) { Some(None) } else { reserve(Some(native)).await?.map(|(_, reservation)| Some(reservation)) };
+        Ok::<_, E>(reserved.map(|reservation| (slot, reservation)))
     });
-    let kept = kept.collect::<io::Result<BTreeMap<_, _>>>()?;
-    let free = wanted.into_iter().filter(|owner| !kept.contains_key(owner)).zip(ports::unused(&unavailable));
-    let assigned = free.map(|((instance, port), reserved)| Ok(((instance.clone(), port), reserved?))).collect::<io::Result<Vec<_>>>()?;
-    let replaced = assigned.into_iter().filter_map(|((instance, port), (native, _))| {
-        let was = record.instances.entry(instance.clone()).or_default().ports.insert(port, native)?;
-        Some(((instance, port), was))
+    let kept = join_all(keeping).await.into_iter().filter_map(Result::transpose).collect::<Result<BTreeMap<_, _>, E>>()?;
+    let drawing = wanted.iter().filter(|slot| !kept.contains_key(*slot)).map(async |&slot| {
+        let mut reservations = Vec::new();
+        let native = loop {
+            let Some((native, reservation)) = reserve(None).await? else { break None };
+            reservations.push(reservation);
+            if !unavailable.contains(&native) {
+                break Some(native);
+            }
+        };
+        Ok::<_, E>(((slot, native), reservations))
+    });
+    let (drawn, reservations): (Vec<_>, Vec<_>) = join_all(drawing).await.into_iter().collect::<Result<Vec<_>, E>>()?.into_iter().unzip();
+    let replaced = drawn.into_iter().filter_map(|((name, port), native)| {
+        let native = native?;
+        let earlier = record.instances.entry(name.clone()).or_default().ports.insert(port, native)?;
+        Some(((name.clone(), port), earlier))
     });
     let replaced = replaced.collect();
-    Ok((record, replaced))
+    Ok((record, replaced, kept.into_values().flatten().chain(reservations.into_iter().flatten()).collect()))
 }

@@ -1,9 +1,16 @@
+# --- [ALIASES] --------------------------------------------------------------------------
+
 [alias]
 xtask = "run --locked --package xtask --"
 
+# --- [BUILD] ----------------------------------------------------------------------------
+
 [build]
-build-dir = "{workspace-root}/.cache/.build/cargo"
+build-dir   = "{workspace-root}/.cache/.build/cargo"
 fingerprint = "content"
+warnings    = "deny"
+
+# --- [TARGETS] --------------------------------------------------------------------------
 
 [target.'cfg(target_env = "musl")']
 rustflags = ["-Crelocation-model=static"]
@@ -11,69 +18,50 @@ rustflags = ["-Crelocation-model=static"]
 [target.'cfg(target_vendor = "apple")']
 rustflags = ["-Zuse-sync-unwind=yes"]
 
+# --- [ENV] ------------------------------------------------------------------------------
+
+[env]
+CLIPPY_CONF_DIR                      = { value = ".config", relative = true }
+PROPTEST_DISABLE_FAILURE_PERSISTENCE = "1"
+
+# --- [RESOLVER] -------------------------------------------------------------------------
+
 [resolver]
 feature-unification = "workspace"
 
-[env]
-CLIPPY_CONF_DIR = { value = ".config", relative = true }
-PROPTEST_DISABLE_FAILURE_PERSISTENCE = "1"
+# --- [PROFILES] -------------------------------------------------------------------------
 
-[profile.dev.package.aws-sdk-cloudwatch]
-hint-mostly-unused = true
+# --- [DEV]
 
-[profile.dev.package.aws-sdk-costexplorer]
-hint-mostly-unused = true
+[profile.dev.package]
+aws-sdk-costexplorer = { hint-mostly-unused = true }
+aws-sdk-ec2          = { rustflags = ["-Zunstable-options", "--jobs-frontend=8"] }
+aws-sdk-iam          = { hint-mostly-unused = true }
+aws-sdk-pricing      = { hint-mostly-unused = true }
+aws-sdk-route53      = { hint-mostly-unused = true }
+aws-sdk-sso          = { hint-mostly-unused = true }
+zirbana-deployment   = { rustflags = ["-Zunstable-options", "--jobs-frontend=8"] }
 
-[profile.dev.package.aws-sdk-ec2]
-rustflags = ["-Zunstable-options", "--jobs-frontend=8"]
-
-[profile.dev.package.aws-sdk-iam]
-hint-mostly-unused = true
-
-[profile.dev.package.aws-sdk-pricing]
-hint-mostly-unused = true
-
-[profile.dev.package.aws-sdk-route53]
-hint-mostly-unused = true
-
-[profile.dev.package.aws-sdk-sso]
-hint-mostly-unused = true
+# --- [DIST]
 
 [profile.dist]
-rustflags = ["-Cforce-unwind-tables=no", "-Zinline-mir=yes"]
+rustflags = ["-Cforce-unwind-tables=no", "-Zinline-mir=yes", "-Cllvm-args=-enable-machine-outliner=never"]
 
-[profile.dist.package.aws-sdk-cloudwatch]
-hint-mostly-unused = true
+[profile.dist.package]
+aws-sdk-costexplorer       = { hint-mostly-unused = true }
+aws-sdk-iam                = { hint-mostly-unused = true }
+aws-sdk-pricing            = { hint-mostly-unused = true }
+aws-sdk-route53            = { hint-mostly-unused = true }
+aws-sdk-servicequotas      = { hint-mostly-unused = true }
+google-cloud-compute-v1    = { hint-mostly-unused = true }
+google-cloud-dns-v1        = { hint-mostly-unused = true }
+google-cloud-monitoring-v3 = { hint-mostly-unused = true }
+google-cloud-sql-v1        = { hint-mostly-unused = true }
 
-[profile.dist.package.aws-sdk-costexplorer]
-hint-mostly-unused = true
-
-[profile.dist.package.aws-sdk-iam]
-hint-mostly-unused = true
-
-[profile.dist.package.aws-sdk-pricing]
-hint-mostly-unused = true
-
-[profile.dist.package.aws-sdk-route53]
-hint-mostly-unused = true
-
-[profile.dist.package.aws-sdk-servicequotas]
-hint-mostly-unused = true
-
-[profile.dist.package.google-cloud-compute-v1]
-hint-mostly-unused = true
-
-[profile.dist.package.google-cloud-dns-v1]
-hint-mostly-unused = true
-
-[profile.dist.package.google-cloud-monitoring-v3]
-hint-mostly-unused = true
-
-[profile.dist.package.google-cloud-sql-v1]
-hint-mostly-unused = true
+# --- [UNSTABLE] -------------------------------------------------------------------------
 
 [unstable]
-checksum-freshness = true
-feature-unification = true
+checksum-freshness         = true
+feature-unification        = true
 profile-hint-mostly-unused = true
-profile-rustflags = true
+profile-rustflags          = true

@@ -23,14 +23,17 @@ clap.workspace = true
 derive_more = { workspace = true, features = ["debug"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
+itertools = { workspace = true, features = ["use_alloc"] }
 jiff = { workspace = true, features = ["serde", "std"] }
-rmcp.workspace = true
-schemars.workspace = true
+rmcp = { workspace = true, features = ["local", "server"] }
+schemars = { workspace = true, features = ["derive", "std"] }
 serde.workspace = true
 serde_json.workspace = true
+serde_path_to_error.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
 tokio-util = { workspace = true, features = ["rt"] }
+tracing.workspace = true
 zirbana.workspace = true
 zirbana-deployment.workspace = true
 zirbana-terminal.workspace = true

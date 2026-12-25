@@ -1,3 +1,4 @@
+use core::cmp::Ordering;
 use core::fmt;
 
 use itertools::Itertools;
@@ -31,26 +32,30 @@ pub fn display(platform: &Platform) -> impl fmt::Display {
 }
 
 #[must_use]
-pub fn matches(available: &Platform, wanted: &Platform) -> bool {
-    fn variant(platform: &Platform) -> Option<&str> {
-        platform.variant().as_deref().filter(|stated| !stated.is_empty()).or(match platform.architecture() {
-            Arch::Amd64 => Some("v1"),
-            Arch::ARM64 => Some("v8"),
-            Arch::ARM => Some("v7"),
-            _ => None,
-        })
+pub fn compare(one: &Platform, other: &Platform) -> Option<Ordering> {
+    match ((one.os(), one.architecture()) == (other.os(), other.architecture()), one.variant() == other.variant()) {
+        (false, _) => None,
+        (true, true) => Some(Ordering::Equal),
+        (true, false) => level(one)?.partial_cmp(&level(other)?),
     }
-    (available.os(), available.architecture(), variant(available)) == (wanted.os(), wanted.architecture(), variant(wanted))
+}
+
+fn level(platform: &Platform) -> Option<u8> {
+    match (platform.architecture(), platform.variant().as_deref().unwrap_or_default()) {
+        (Arch::Amd64, "") => Some(1),
+        (Arch::ARM, "") => Some(7),
+        (Arch::ARM64, "") => Some(8),
+        (_, stated) => stated.trim_start_matches('v').parse().ok(),
+    }
 }
 
 #[must_use]
 pub fn linux_architectures(platforms: &[Platform]) -> Vec<Arch> {
     let architectures = platforms.iter().filter(|platform| platform.os() == &Os::Linux).map(|platform| platform.architecture().clone());
-    architectures.unique_by(Arch::to_string).sorted_by_cached_key(Arch::to_string).collect()
+    architectures.sorted_by_cached_key(Arch::to_string).dedup().collect()
 }
 
-#[must_use]
-pub fn is_runnable(platform: &Platform) -> bool {
+pub(crate) fn is_runnable(platform: &Platform) -> bool {
     let unknown = |text: &str| matches!(text, "" | "unknown");
     !matches!(platform.os(), Os::Other(os) if unknown(os)) && !matches!(platform.architecture(), Arch::Other(architecture) if unknown(architecture))
 }

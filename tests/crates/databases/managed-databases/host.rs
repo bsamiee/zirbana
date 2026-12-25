@@ -1,0 +1,39 @@
+#![cfg(target_os = "linux")]
+
+use serde_json::json;
+use zirbana_accounts::Location;
+use zirbana_accounts::aws::{Account, Credential, connect};
+use zirbana_accounts_tests::{Moto, Outcome, keeps_the_contract, online};
+use zirbana_docker_tests::cloud;
+use zirbana_managed_databases::servers::Server;
+
+use crate::laws::{Order, REMOVAL, changes_what_is_stated_alone, leaves_one_copy};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod laws;
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[test]
+fn rds_keeps_the_contract() -> Outcome {
+    const REGION: &str = "us-west-2";
+    const SIZE: &str = "db.m7g.large";
+    online(Moto::rds(cloud()?), async |internet| {
+        let config = connect(Credential::Key { id: "testing", secret: "testing", session_token: None }, Some(REGION)).await.into_builder().endpoint_url(&internet.address).build();
+        let (client, account) = (aws_sdk_rds::Client::new(&config), &Account::new(&config, Location { region: Some(REGION.to_owned()), zone: None }));
+        let stage = async || {
+            let other = client.create_db_instance().db_instance_identifier("other").engine("postgres").engine_version("18").db_instance_class(SIZE).multi_az(true).allocated_storage(100);
+            Outcome::Ok(other.vpc_security_group_ids("sg-1").vpc_security_group_ids("sg-2").master_username("deploy").manage_master_user_password(true).send().await.map(drop)?)
+        };
+        let order = &Order::new(SIZE, None);
+        let opened = async || {
+            stage().await?;
+            Ok(order.clone())
+        };
+        keeps_the_contract::<Server, _>(internet, account, opened, Order::request).await?;
+        let sources = [json!([[{ "securityGroup": "sg-2" }, { "securityGroup": "sg-3" }]]), json!([[], [{ "network": "10.0.0.0/16" }]])];
+        changes_what_is_stated_alone(internet, account, order, "db.m7g.xlarge", stage, sources).await?;
+        leaves_one_copy(internet, account, order, &format!("final-{}", REMOVAL.simple())).await
+    })
+}

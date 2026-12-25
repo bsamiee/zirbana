@@ -1,24 +1,26 @@
+use core::net::IpAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::error::Report;
 use std::path::PathBuf;
 
-use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HostConfig, HostConfigLogConfig, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum};
+use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HostConfig, HostConfigLogConfig, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum};
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
-use validated::Validated;
 use zirbana::app::process::{Attempts, Http, Probe, Ready, Restart, Start, Stop, Supervision};
 use zirbana::app::source::ImageDigest;
 use zirbana::container::{Container, Lifetime, Logs};
 use zirbana::quantities::Size;
-use zirbana::reference::Address;
+use zirbana::reference::{Address, Id, Kind};
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::Check;
-use zirbana_docker::containers::name_of;
-use zirbana_docker::expiry::Deadline;
+use zirbana_docker::containers::{labels, name_of};
+use zirbana_docker::containers::ports::{ContainerPort, PublishedPort, publish};
+use zirbana_docker::expiry::{Deadline, ended_lifetime};
 use zirbana_docker::networks::HOST_ALIAS;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::Plan;
@@ -30,9 +32,8 @@ use zirbana_registry::{Client, PinnedImage, RegistryError};
 
 use crate::DeploymentError;
 use crate::host::paths::{Directory, EngineHome, Location};
-use crate::ingress::ContainerScope;
 use crate::network::connectivity::Publications;
-use crate::ownership::NAMESPACE;
+use crate::ownership::{NAMESPACE, WorkloadLabel, labelled};
 use crate::services::containers::ServiceLifetime;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -42,9 +43,16 @@ pub(crate) struct ContainerHost<'run> {
     pub docker: &'run Docker,
     pub daemon: &'run Daemon,
     pub declared: &'run [Container<Supervision<Start, Restart, NonZero<u16>>>],
-    pub ingress: Option<ContainerScope<'run>>,
+    pub ingress: Option<Routed<'run>>,
     pub private: Option<&'run Publications>,
     pub lifetime: ServiceLifetime<'run>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Routed<'run> {
+    pub origin: Option<IpAddr>,
+    pub containers: &'run BTreeSet<Id<{ Kind::Container }>>,
+    pub serving: &'run BTreeSet<String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -60,11 +68,8 @@ pub fn declared(
     now: Timestamp,
     (observed, deadlines): (&[ContainerInspectResponse], &BTreeMap<String, Deadline>),
 ) -> Result<ContainerSpec, DeploymentError> {
-    let identity = container.id.to_string();
     let name = project.container_name(container.id.name());
-    let labels = expiry(container.lifetime)?
-        .map(|lifetime| lifetime.deadline(project, (&name, &identity), observed, deadlines, now).map(|deadline| lifetime.labels(project, &identity, deadline)))
-        .transpose()?;
+    let labels = expiry(container.lifetime)?.map(|lifetime| lifetime.labels(&project.namespace, lifetime.deadline(project, &name, observed, deadlines, now)));
     spec(project, container, ContainerCreateBody { labels, ..ContainerCreateBody::default() }, gateway, image, &nev![format!("{NAMESPACE}.{project}")])
 }
 
@@ -92,14 +97,11 @@ pub(crate) fn spec<I>(
     };
     let is_replaced = |entry: &str| gateway.is_some() && entry.split_once(':').is_some_and(|(alias, _)| alias == HOST_ALIAS);
     let hosts = host.extra_hosts.take().into_iter().flatten().filter(|entry| !is_replaced(entry)).chain(gateway.clone()).collect::<Vec<_>>();
-    let policy = match restart {
-        Restart::Never => RestartPolicyNameEnum::NO,
-        Restart::OnFailure => RestartPolicyNameEnum::ON_FAILURE,
-        Restart::Always => RestartPolicyNameEnum::UNLESS_STOPPED,
-    };
-    let retries = match (restart, attempts) {
-        (Restart::OnFailure, Attempts::Count(count)) => i64::from(count.get()),
-        _ => 0,
+    let (policy, retries) = match (restart, attempts) {
+        (Restart::Always, _) => (RestartPolicyNameEnum::UNLESS_STOPPED, 0),
+        (Restart::OnFailure, Attempts::Unlimited) => (RestartPolicyNameEnum::ON_FAILURE, 0),
+        (Restart::OnFailure, Attempts::Count(starts)) if starts.get() > 1 => (RestartPolicyNameEnum::ON_FAILURE, i64::from(starts.get()) - 1),
+        (Restart::OnFailure | Restart::Never, _) => (RestartPolicyNameEnum::NO, 0),
     };
     let endpoint = |network: &String| (network.clone(), EndpointSettings { aliases: Some(vec![id.name().to_string()]), ..EndpointSettings::default() });
     let body = ContainerCreateBody {
@@ -123,7 +125,7 @@ pub(crate) fn spec<I>(
 
 pub fn expiry(lifetime: Lifetime) -> Result<Option<zirbana_docker::expiry::Lifetime>, DockerError> {
     match lifetime {
-        Lifetime::Expiring { time, renew } => zirbana_docker::expiry::Lifetime::new(*time.as_ref(), renew.is_some()).map(Some),
+        Lifetime::Expiring { time, renew } => zirbana_docker::expiry::Lifetime::new(*time.as_ref(), renew).map(Some),
         Lifetime::Ephemeral | Lifetime::Stable => Ok(None),
     }
 }
@@ -141,33 +143,32 @@ pub(crate) async fn planned(
     };
     let folder = home.path(Location::Directory(Directory::Deadlines));
     let expiring = containers.iter().filter_map(|container| {
-        let record = |expiring: zirbana_docker::expiry::Lifetime| (project.container_name(container.id.name()), expiring.record(project, &container.id.to_string(), &folder));
-        expiry(container.lifetime).map(|expiring| expiring.map(record)).transpose()
+        let ended = ended_lifetime(project, &container.id.to_string(), &folder);
+        expiry(container.lifetime).map(|expiring| expiring.map(|expiring| (project.container_name(container.id.name()), (ended, expiring)))).transpose()
     });
-    let expired = expiring.collect::<Result<BTreeMap<_, _>, _>>()?;
-    let held = observed.containers.iter().filter(|container| name_of(container).is_some_and(|name| expired.contains_key(name))).filter_map(|container| container.id.as_deref());
+    let expiring = expiring.collect::<Result<BTreeMap<_, _>, _>>()?;
+    let held = observed.containers.iter().filter(|container| name_of(container).is_some_and(|name| expiring.contains_key(name))).filter_map(|container| container.id.as_deref());
     let current = held.map(|id| (home.path(Location::Deadline { id }), id)).collect::<BTreeMap<_, _>>();
-    let read = machine.read_all(current.keys().chain(expired.values()).map(PathBuf::as_path), privilege).await?;
-    let read = read.into_iter().map(|(file, bytes)| Deadline::decode(&file, &bytes).map(|deadline| (file, deadline))).collect::<Validated<BTreeMap<_, _>, _>>().ok()?;
-    let deadlines = current.into_iter().filter_map(|(file, id)| Some((id.to_owned(), read.get(&file)?.clone()))).collect::<BTreeMap<_, _>>();
-    let has_expired = |container: &Container<_>| expired.get(&project.container_name(container.id.name())).is_some_and(|file| read.contains_key(file));
-    let protected = observed.containers.iter().filter(|container| ingress.is_some_and(|scope| scope.protects(container)));
-    let handed = protected.filter_map(|container| ContainerScope::declared(project, container)).collect::<BTreeSet<_>>();
+    let read = machine.read_all(current.keys().chain(expiring.values().map(|(ended, _)| ended)).map(PathBuf::as_path), privilege).await?;
+    let recorded = current.iter().filter_map(|(file, id)| {
+        let unreadable = |error: &DockerError| tracing::warn!(container = id, error = %Report::new(error), "its recorded deadline cannot be read, so it starts another");
+        Deadline::decode(file, read.get(file)?).inspect_err(unreadable).ok().map(|deadline| ((*id).to_owned(), deadline))
+    });
+    let deadlines = recorded.collect::<BTreeMap<_, _>>();
+    let has_ended = |(ended, policy): &(PathBuf, zirbana_docker::expiry::Lifetime)| read.get(ended).is_some_and(|record| policy.has_ended(record));
+    let has_expired = |container: &Container<_>| expiring.get(&project.container_name(container.id.name())).is_some_and(has_ended);
+    let serving = observed.containers.iter().filter(|container| ingress.zip(container.id.as_ref()).is_some_and(|(routed, id)| routed.serving.contains(id)));
+    let handed = serving.filter_map(|container| slot(project, container)).collect::<BTreeSet<_>>();
     let now = Timestamp::now();
     let specified = |container: &Container<_>| {
-        let mut row = declared(project, container, daemon.gateway, &images(&container.image)?, now, (&observed.containers, &deadlines))?;
-        let routed = ingress.filter(|scope| scope.routed.contains(&container.id));
+        let mut row = declared(project, container, daemon.gateway, &images(container.image.as_ref())?, now, (&observed.containers, &deadlines))?;
+        let routed = ingress.filter(|routed| routed.containers.contains(&container.id));
         if routed.is_some() || handed.contains(&container.id) {
             row.retention = Retention::KeepRunning;
         }
-        if let (Some(address), Some(port)) = (routed.and_then(|scope| scope.origin), container.port) {
-            let port = format!("{port}/tcp");
-            let exposed = row.body.exposed_ports.get_or_insert_default();
-            if !exposed.contains(&port) {
-                exposed.push(port.clone());
-            }
-            let binding = PortBinding { host_ip: Some(address.to_string()), host_port: None };
-            row.body.host_config.get_or_insert_default().port_bindings.get_or_insert_default().entry(port).or_default().get_or_insert_default().push(binding);
+        if let (Some(address), Some(port)) = (routed.and_then(|routed| routed.origin), container.port) {
+            row.body.exposed_ports = Some(vec![ContainerPort::tcp(port).to_string()]);
+            row.body.host_config.get_or_insert_default().port_bindings = Some(publish([PublishedPort::tcp(port, address, None)]));
         }
         if let (ServiceLifetime::Session { owner, .. }, Lifetime::Ephemeral) = (lifetime, container.lifetime) {
             row.project = row.project.owned_by(Clone::clone(*owner));
@@ -177,6 +178,12 @@ pub(crate) async fn planned(
     let pending = containers.iter().filter(|container| !has_expired(container));
     let (wanted, refused): (Vec<_>, Vec<_>) = pending.map(|container| specified(container).map_err(|error| Box::new((Address::from(&container.id), error)))).partition_result();
     Ok((Plan::new(project, &wanted, parts, observed)?, refused.into_iter().map(|refused| *refused).collect()))
+}
+
+fn slot(project: &Project, container: &ContainerInspectResponse) -> Option<Id<{ Kind::Container }>> {
+    let labels = labels(container);
+    let is_other = labelled(labels, Label::Session).is_some() || [WorkloadLabel::Application, WorkloadLabel::Ingress].into_iter().any(|label| labelled(labels, label).is_some());
+    labelled(labels, Label::Name).filter(|_| project.owns(labels) && !is_other)?.parse().ok()
 }
 
 pub(crate) async fn resolve_images<'read>(
@@ -190,8 +197,8 @@ pub(crate) async fn resolve_images<'read>(
         .map(async |reference| {
             if reference.digest().is_some() {
                 let pinned = PinnedImage::parse(&reference.whole())?;
-                if docker.image(&pinned.reference, Some(platform)).await?.is_some_and(|image| image.has_digest(&pinned.digest)) {
-                    return Ok(Either::Left((reference, Ok(pinned.with_credentials(registry.credentials()).await?))));
+                if docker.image(pinned.digest.as_ref(), Some(platform)).await?.is_some() {
+                    return Ok(Either::Left((reference, Ok(pinned))));
                 }
             }
             Ok::<_, DeploymentError>(Either::Right(reference))
@@ -205,7 +212,7 @@ pub(crate) async fn resolve_images<'read>(
     Ok(images)
 }
 
-fn check(probe: &Probe<NonZero<u16>>) -> Check {
+pub(crate) fn check(probe: &Probe<NonZero<u16>>) -> Check {
     match probe {
         Probe::Tcp(port) => Check::Tcp(*port),
         Probe::Http(Http { port, path }) => Check::Http { port: *port, path: path.to_string() },
@@ -218,8 +225,6 @@ fn log_limits(Logs { max_size: Size(size), max_files }: Logs) -> HostConfigLogCo
     let options = [("max-size", size.to_string()), ("max-file", max_files.to_string()), ("tag", "{{.Name}}".to_owned()), ("labels", labels)];
     HostConfigLogConfig { typ: Some("json-file".to_owned()), config: Some(options.into_iter().map(|(option, value)| (option.to_owned(), value)).collect()) }
 }
-
-pub(crate) async fn read_file(docker: &Docker, container: &str, path: &str) -> Result<Option<Vec<u8>>, DockerError> { docker.read_file(container, path, 16 * 1024 * 1024).await }
 
 pub(crate) async fn write_file(docker: &Docker, container: &str, path: &str, (uid, gid): (u32, u32), content: &[u8]) -> Result<(), DockerError> {
     docker.replace_file(&NAMESPACE, container, Upload { path: path.to_owned(), uid, gid, bytes: content.to_vec().into(), .. }).await

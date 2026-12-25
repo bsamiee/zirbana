@@ -5,8 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team};
-use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Location, Observation, Operation, ProviderError, Replay, Scope, Submission};
+use zirbana_accounts::{Kind, Location, Observation, Operation, ProviderError, Replay, Scope, Submission};
 
 use super::{Address, AddressFamily, Change, Request};
 use crate::disks::Attachment;
@@ -19,7 +18,6 @@ struct Reserved {
     ip: IpAddr,
     region: Option<RegionSlug>,
     region_slug: Option<String>,
-    project_id: Option<String>,
     #[serde(rename = "reserved_at")]
     since: Option<String>,
     locked: Option<bool>,
@@ -35,6 +33,8 @@ struct Assignee {
 
 #[async_trait]
 impl Kind<Team> for Address {
+    type Native = Value;
+
     const ENDPOINT: Endpoint =
         Endpoint { collection: |id| if id.contains(':') { "reserved_ipv6" } else { "reserved_ips" }, listings: &[("reserved_ips", &[]), ("reserved_ipv6", &[])], tagged_as: None };
     const REPLAY: Replay = Replay::Never;
@@ -43,12 +43,14 @@ impl Kind<Team> for Address {
     async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let address = PROVIDER.decode::<Reserved>(native)?;
         let id = address.ip.to_string();
-        let immutable = address.since.or(address.project_id).map_or_else(|| id.clone(), |mark| format!("{id}@{mark}"));
+        let immutable = address.since.map_or_else(|| id.clone(), |since| format!("{id}@{since}"));
         let assigned = address.droplet.map(|droplet| Attachment { machine: droplet.id.to_string(), interface: None });
         let location = Location { region: address.region_slug.or_else(|| address.region.map(|region| region.slug)), zone: None };
         let observed = Self { ip: Some(address.ip), assigned: assigned.into_iter().collect() };
         Ok(Observation { location, ..Observation::new(id, immutable, None, address.locked != Some(true), observed) })
     }
+
+    async fn recover(_: &Team, _: &Request<'_>, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { Ok(None) }
 
     async fn create(team: &Team, request: Request<'_>, _: Uuid) -> Result<Submission, ProviderError> {
         let (path, body) = match (request.family, request.machine) {
@@ -56,7 +58,7 @@ impl Kind<Team> for Address {
             (AddressFamily::Ipv4, None) => ("reserved_ips", json!({ "region": team.region()? })),
             (AddressFamily::Ipv6, _) => ("reserved_ipv6", json!({ "region_slug": team.region()? })),
         };
-        team.post::<Self>(&[path], body).await
+        team.post(&[path], body).await
     }
 
     async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {

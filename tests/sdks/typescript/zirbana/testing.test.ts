@@ -3,11 +3,10 @@ import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { inspect } from 'node:util';
 import { postgres } from 'zirbana';
-import { Engine } from 'zirbana/engine';
+import { type Child, Engine } from 'zirbana/engine';
 import { fixture } from 'zirbana/testing';
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -29,16 +28,16 @@ const script = (turns: readonly string[]) => [
 ].join('\n');
 
 const scripted = async (context: TestContext, ...turns: readonly string[]) => {
-    const { path, remove } = await mkdtempDisposable(join(tmpdir(), 'fixtures-'));
-    const executable = join(path, 'engine');
+    const { path, remove } = await mkdtempDisposable(`${tmpdir()}/fixtures-`);
+    const executable = `${path}/engine`;
     await writeFile(executable, script(turns), { mode: 0o700 });
     const engine = new Engine({ directory: path, executable });
     const start = context.mock.method(engine, 'start');
     const ended = async () => {
-        const child = start.mock.calls.at(-1)?.result;
+        const child = start.mock.calls.at(-1)?.result as Child | undefined;
         assert.ok(child);
         child.ref();
-        child.stdin?.destroy();
+        child.stdin.destroy();
         if (child.exitCode === null) await once(child, 'exit');
     };
     context.after(async () => {
@@ -47,7 +46,7 @@ const scripted = async (context: TestContext, ...turns: readonly string[]) => {
     });
     const requests = async () => {
         await ended();
-        return (await readFile(join(path, 'requests'), 'utf8')).trimEnd().split('\n').map((line) => (JSON.parse(line) as { readonly params: unknown }).params);
+        return (await readFile(`${path}/requests`, 'utf8')).trimEnd().split('\n').map((line) => (JSON.parse(line) as { readonly params: unknown }).params);
     };
     return { engine, executable, requests, start };
 };
@@ -73,18 +72,23 @@ await test('fixtures one after another ask one engine', limit, async (context) =
     assert.deepEqual([names, start.mock.callCount()], [['first', 'second'], 1]);
 });
 
-await test('a program ends with a fixture it never released, and its engine with it', limit, async (context) => {
+await Promise.all([
+    { left: 'with a fixture it never released', asks: 'await fixture(postgres(), { engine });' },
+    { left: 'after a request JSON cannot hold', asks: 'const cycle = { postgres: {} }; cycle.postgres.cycle = cycle; await assert.rejects(fixture(cycle, { engine }), TypeError);' },
+].map(({ left, asks }) => test(`a program ends ${left}, and its engine with it`, limit, async (context) => {
     const { engine, executable } = await scripted(context, held, reply(1, lease(19, 'studio')));
     const program = `
+        import assert from 'node:assert/strict';
         import { postgres } from 'zirbana';
         import { Engine } from 'zirbana/engine';
         import { fixture } from 'zirbana/testing';
         const [directory, executable] = process.argv.slice(1);
-        await fixture(postgres(), { engine: new Engine({ directory, executable }) });
+        const engine = new Engine({ directory, executable });
+        ${asks}
     `;
     const { status } = spawnSync(process.execPath, ['--input-type=module', '--eval', program, String(engine.directory), executable], { cwd: import.meta.dirname, stdio: 'inherit', timeout: 20_000 });
     assert.equal(status, 0);
-});
+})));
 
 await test('a refused release can be repeated, and releases once however often it is asked', limit, async (context) => {
     const { engine, requests } = await scripted(context, held, reply(1, lease(19, 'studio')), reply(2, { error: refusal }), reply(3, released));
@@ -92,6 +96,14 @@ await test('a refused release can be repeated, and releases once however often i
     await assert.rejects(async () => { await database[Symbol.asyncDispose](); }, { name: 'FixtureError', ...refusal });
     await Promise.all([database[Symbol.asyncDispose](), database[Symbol.asyncDispose]()]);
     assert.deepEqual((await requests()).slice(1), [{ handle: 19 }, { handle: 19 }, 'closed']);
+});
+
+await test('every request of a crowd is answered by an engine that reads late', limit, async (context) => {
+    const answer = JSON.stringify({ jsonrpc: '2.0', id: 0, ...lease(19, 'studio') }).replace('"id":0', '"id":\\1');
+    const { engine } = await scripted(context, `${held}; sleep 0.3; exec sed -u 's/.*"id":\\([0-9]*\\).*/${answer}/'`);
+    const source = postgres({ settings: { application_name: 'x'.repeat(4096) } });
+    const databases = await Promise.all(Array.from({ length: 200 }, () => fixture(source, { engine })));
+    await Promise.all(databases.map((database) => database[Symbol.asyncDispose]()));
 });
 
 await test('a leased database prints without its password', limit, async (context) => {

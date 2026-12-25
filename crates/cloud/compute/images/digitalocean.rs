@@ -2,10 +2,9 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team};
-use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Observation, Owner, ProviderError, Replay, Submission};
+use zirbana_accounts::{Kind, Observation, Owner, ProviderError, Replay, Submission};
 
-use super::Image;
+use super::{Image, check_stopped};
 use crate::disks::bytes;
 use crate::disks::digitalocean::Taken;
 use crate::machines::Machine;
@@ -15,6 +14,8 @@ use crate::machines::digitalocean::PROVIDER;
 
 #[async_trait]
 impl Kind<Team> for Image {
+    type Native = Value;
+
     const ENDPOINT: Endpoint = Endpoint { collection: |_| "snapshots", listings: &[("snapshots", &[("resource_type", "droplet")])], tagged_as: Some("image") };
     const REPLAY: Replay = Replay::Mark;
 
@@ -24,6 +25,7 @@ impl Kind<Team> for Image {
     }
 
     async fn create(team: &Team, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {
+        check_stopped(machine, PROVIDER)?;
         let started = team.act::<Machine>(&machine.identity.id, json!({ "type": "snapshot", "name": Owner::name("image", owner) })).await?;
         Ok(Submission { id: None, operation: Some(started) })
     }

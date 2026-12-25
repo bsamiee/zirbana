@@ -32,12 +32,12 @@ impl Layout {
     }
 }
 
-async fn manifest(State(blobs): State<Arc<Blobs>>, Path((_, digest)): Path<(String, String)>) -> Result<Response, RegistryError> {
-    let document = blobs.document(&errors::digest("manifest", &digest)?, None).await?;
-    Ok(([(CONTENT_TYPE.as_str(), document.media_type().to_string()), ("docker-content-digest", digest)], document.bytes).into_response())
+async fn manifest(State(blobs): State<Arc<Blobs>>, Path((_, id)): Path<(String, String)>) -> Result<Response, RegistryError> {
+    let document = blobs.document(&errors::digest("manifest", &id)?).await?;
+    Ok(([(CONTENT_TYPE.as_str(), document.media_type().to_string()), ("docker-content-digest", id)], document.bytes).into_response())
 }
 
-async fn blob(State(blobs): State<Arc<Blobs>>, Path((_, digest)): Path<(String, String)>) -> Result<Response, RegistryError> {
-    let (chunks, length) = blobs.chunks(&errors::digest("blob", &digest)?, None).await?;
-    Ok(([(CONTENT_LENGTH.as_str(), length.to_string())], Body::from_stream(chunks)).into_response())
+async fn blob(State(blobs): State<Arc<Blobs>>, Path((_, id)): Path<(String, String)>) -> Result<Response, RegistryError> {
+    let held = blobs.locate(errors::digest("blob", &id)?.digest())?;
+    Ok(([(CONTENT_LENGTH, held.size().to_string())], Body::from_stream(held.chunks().await?)).into_response())
 }

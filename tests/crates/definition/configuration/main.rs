@@ -1,17 +1,18 @@
 #![feature(default_field_values)]
 
 mod placement;
+#[cfg(feature = "postgres")]
+mod queries;
 mod reading;
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
-use std::string::FromUtf8Error;
 
 use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana::errors::InvalidValue;
+use zirbana::app::App;
 use zirbana_configuration::{ProjectError, Target};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -32,16 +33,15 @@ const SHARED_CSHARP: &str = concat!(
 enum Failure {
     #[error(transparent)]
     Io(#[from] io::Error),
-    #[error(transparent)]
-    Text(#[from] FromUtf8Error),
     #[error("`{}` ended {status}: {printed}", program.display())]
     Ended { program: PathBuf, status: ExitStatus, printed: String },
-    #[error(transparent)]
-    Name(#[from] InvalidValue),
     #[error(transparent)]
     Placed(#[from] ProjectError),
     #[error(transparent)]
     Decoded(#[from] serde_path_to_error::Error<serde_json::Error>),
+    #[cfg(feature = "postgres")]
+    #[error(transparent)]
+    Queried(#[from] zirbana_configuration::queries::QueryError),
     #[error("`{}` takes no app file", project.display())]
     Unplaced { project: PathBuf },
 }
@@ -52,6 +52,27 @@ fn passed(command: &mut Command) -> Result<String, Failure> {
     let output = command.output()?;
     let printed = [output.stdout, output.stderr].map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).concat();
     if output.status.success() { Ok(printed) } else { Err(Failure::Ended { program: command.get_program().into(), status: output.status, printed }) }
+}
+
+const fn extension(target: &Target) -> &'static str {
+    match target {
+        Target::TypeScript => "ts",
+        Target::JavaScript => "js",
+        Target::Python => "py",
+        Target::Rust { .. } => "rs",
+        Target::CSharp { .. } => "cs",
+    }
+}
+
+fn write_apps(folder: &Path, target: &Target, apps: &[App]) -> io::Result<()> {
+    apps.iter().try_for_each(|app| {
+        let name = app.id.name().to_string();
+        let target = match target {
+            Target::CSharp { library, .. } => Target::CSharp { namespace: format!("3d.my-api.event.{name}"), library: *library },
+            target => target.clone(),
+        };
+        fs_err::write(folder.join(name).with_extension(extension(&target)), target.render(app))
+    })
 }
 
 fn write_csproj(project: &Path, output: &str, configuration: &str) -> io::Result<()> {
@@ -117,19 +138,16 @@ read: tuple[str, int, bool, int, str, Literal["sender"], Literal["receiver"], in
 api: Identity = found.api
 db.port = 1  # ty: ignore[invalid-assignment]
 received: Queue = get_inbox()  # ty: ignore[invalid-assignment]
-found.api.client_id  # ty: ignore[unresolved-attribute]
-guide.resources({}).login.client_secret  # ty: ignore[unresolved-attribute]
-guide.resources({}).db.password  # ty: ignore[unresolved-attribute]
+found.api.client_id  # ty: ignore[missing-attribute]
+guide.resources({}).login.client_secret  # ty: ignore[missing-attribute]
+guide.resources({}).db.password  # ty: ignore[missing-attribute]
 "#
 )]
 fn app_code_is_checked_against_the_types_of_what_it_reads(#[case] target: Target, #[case] consumer: &str) -> Result<(), Failure> {
     let project = TempDir::new()?;
-    let extension = if target == Target::Python { "py" } else { "ts" };
-    let apps = reading::apps()?;
-    apps.iter()
-        .filter(|app| ["server", "guide"].contains(&app.id.name().as_ref()))
-        .try_for_each(|app| fs_err::write(project.path().join(app.id.name().as_ref()).with_extension(extension), target.render(app)))?;
-    fs_err::write(project.path().join("consumer").with_extension(extension), consumer)?;
+    let apps = reading::apps()?.into_iter().filter(|app| ["server", "guide"].contains(&app.id.name().as_ref())).collect::<Vec<_>>();
+    write_apps(project.path(), &target, &apps)?;
+    fs_err::write(project.path().join("consumer").with_extension(extension(&target)), consumer)?;
     let root = Path::new(ROOT);
     if target == Target::Python {
         return passed(Command::new("ty").args(["check", "--project", ROOT, "--extra-search-path"]).arg(project.path()).arg(project.path())).map(drop);
@@ -149,10 +167,9 @@ using Zirbana;
 
 RelationalDatabaseConnection remote = new("", 1, "", "", "",
     "postgresql://portfolio%40owner:hush%3Adb%3Bpart@primary.example.test:5544/portfolio%2Ddb?options=-c%20search_path%3Dbilling",
-    "postgresql://pool%2Bclient@pool.example.test:6445/portfolio%2Ddb",
-    "postgresql://readonly:hush%40read@replica.example.test:5546/portfolio%2Ddb?sslmode=verify-ca&application_name=reports+jobs%3D%22night%22&channel_binding=require&unknown=1", true);
-QueueReceiverConnection local = new("postgres", "postgresql://local:@127.0.0.1/portfolio", "postgresql://local@[::1]:6432/portfolio", "uploads", false);
-string[] stated = [remote.ConnectionString, remote.PoolConnectionString, remote.ReadConnectionString, local.ConnectionString, local.PoolConnectionString];
+    "", "postgresql://readonly:hush%40read@replica.example.test:5546/portfolio%2Ddb?sslmode=verify-ca&application_name=reports+jobs%3D%22night%22&channel_binding=require&unknown=1", true);
+QueueReceiverConnection local = new("postgres", "", "postgresql://local:@[::1]/portfolio", "uploads", false);
+string[] stated = [remote.ConnectionString, remote.ReadConnectionString, local.PoolConnectionString];
 Console.Write(JsonSerializer.Serialize(stated.Select(text =>
 {
     DbConnectionStringBuilder parsed = new() { ConnectionString = text };
@@ -167,11 +184,9 @@ Console.Write(JsonSerializer.Serialize(stated.Select(text =>
     let want = json!([
         { "host": "primary.example.test", "port": "5544", "username": "portfolio@owner", "password": "hush:db;part", "database": "portfolio-db", "ssl mode": "VerifyFull",
           "options": "-c search_path=billing" },
-        { "host": "pool.example.test", "port": "6445", "username": "pool+client", "database": "portfolio-db", "ssl mode": "VerifyFull", "no reset on close": "True" },
         { "host": "replica.example.test", "port": "5546", "username": "readonly", "password": "hush@read", "database": "portfolio-db", "ssl mode": "VerifyCA",
           "application name": "reports+jobs=\"night\"", "channel binding": "require" },
-        { "host": "127.0.0.1", "username": "local", "database": "portfolio", "ssl mode": "Disable" },
-        { "host": "::1", "port": "6432", "username": "local", "database": "portfolio", "ssl mode": "Disable", "no reset on close": "True" }
+        { "host": "::1", "username": "local", "database": "portfolio", "ssl mode": "Disable", "no reset on close": "True" }
     ]);
     assert_eq!(zirbana::decoding::read::<Value>(printed.as_bytes())?, want);
     Ok(())

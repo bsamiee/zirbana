@@ -1,7 +1,7 @@
 pub(crate) mod driver;
 pub(crate) mod state_machine;
 
-use core::future::pending;
+use core::any::Any;
 use core::mem;
 use core::num::NonZero;
 use core::panic::AssertUnwindSafe;
@@ -9,33 +9,36 @@ use core::pin::pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::collections::BTreeMap;
+use std::error::Report;
+use std::sync::Arc;
 
-use futures::future::{BoxFuture, FusedFuture, FutureExt, OptionFuture, Shared};
+use futures::future::{BoxFuture, FutureExt, Shared, TryFutureExt};
 use futures::stream::{FuturesUnordered, StreamExt};
+use jiff::fmt::friendly::SpanPrinter;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::sync::mpsc::{Receiver, UnboundedSender};
 use tokio::sync::{Mutex, oneshot, watch};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
+use uuid::Uuid;
 
 use self::state_machine::{Input, Recorded, Reply};
 use crate::duration::PositiveDuration;
-use crate::errors::{ErrorCode, JobsError};
+use crate::errors::JobsError;
 use crate::job::{Cancellation, CancellationReason, Completion, Envelope, Outcome};
-use crate::retry::RetryPolicy;
 use crate::schedule::Schedule;
-use crate::workflow::{Delivery, StepRequest};
+use crate::workflow::Delivery;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub struct Worker {
-    inputs: Sender<Input>,
+    inputs: UnboundedSender<Input>,
     slots: watch::Sender<Option<u16>>,
     events: Mutex<Receiver<Result<WorkerEvent, JobsError>>>,
     pub(crate) stopping: CancellationToken,
-    grace_period: PositiveDuration,
+    config: Arc<WorkerConfig>,
     stopped: Shared<BoxFuture<'static, Result<(), JobsError>>>,
     #[cfg(feature = "postgres")]
     pub(crate) postgres: Option<crate::Postgres>,
@@ -48,10 +51,30 @@ pub struct WorkerConfig {
     pub timeout: Option<PositiveDuration>,
     pub retry: RetryPolicy,
     pub version: Option<String>,
-    pub schedule: Option<Schedule>,
+    pub schedules: Vec<Schedule>,
     pub lease: PositiveDuration = const { PositiveDuration::new(Duration::from_secs(30)).unwrap() },
     pub poll_interval: PositiveDuration = const { PositiveDuration::new(Duration::from_secs(1)).unwrap() },
     pub grace_period: PositiveDuration = const { PositiveDuration::new(Duration::from_secs(8)).unwrap() },
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+pub struct RetryPolicy {
+    pub attempts: NonZero<u32> = const { NonZero::new(5).unwrap() },
+    pub cap: PositiveDuration = const { PositiveDuration::new(Duration::from_mins(5)).unwrap() },
+    pub initial: PositiveDuration = const { PositiveDuration::new(Duration::from_secs(1)).unwrap() },
+    pub jitter: bool,
+}
+
+impl RetryPolicy {
+    pub(crate) fn backoff(&self, job: Uuid, attempt: NonZero<u32>) -> Duration {
+        let doubled = self.initial.get().as_micros().saturating_mul(2_u128.saturating_pow(attempt.get() - 1));
+        let stated = doubled.min(self.cap.get().as_micros());
+        let share = if self.jitter { job.as_u128() % (1 << u32::BITS) } else { 0 };
+        let earlier = (stated / 2 * share) >> u32::BITS;
+        Duration::from_micros(u64::try_from(stated - earlier).unwrap_or(u64::MAX))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -66,83 +89,81 @@ pub enum WorkerEvent {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Worker {
-    async fn joined<T>(&self, result: Result<T, JobsError>) -> Result<T, JobsError> { self.stopped.clone().await.and(result) }
-
     pub async fn poll(&self, slots: u16) -> Result<WorkerEvent, JobsError> {
         let mut events = self.events.lock().await;
         let _asking = match events.try_recv() {
             Ok(event) => return event,
-            Err(_) => mem::DropGuard::new(&self.slots, |asked| asked.send_modify(|demand| *demand = None)),
+            Err(_) => mem::DropGuard::new(&self.slots, |asked| _ = asked.send_replace(None)),
         };
         self.slots.send_replace(Some(slots));
         match events.recv().await {
             Some(event) => event,
-            None => self.joined(Ok(WorkerEvent::Shutdown)).await,
+            None => self.stopped.clone().await.map(|()| WorkerEvent::Shutdown),
         }
     }
 
     pub async fn complete(&self, completion: Completion) -> Result<(), JobsError> { self.answered(|reply| Input::Completed(completion, reply)).await.map(drop) }
 
-    pub(crate) async fn request_step(&self, request: StepRequest) -> Recorded { self.answered(|reply| Input::StepRequested(request, reply)).await }
-
-    async fn answered(&self, input: impl FnOnce(Reply) -> Input) -> Recorded {
+    pub(crate) async fn answered(&self, input: impl FnOnce(Reply) -> Input) -> Recorded {
         let (reply, answer) = oneshot::channel();
-        drop(self.inputs.send(input(reply)).await);
+        drop(self.inputs.send(input(reply)));
         match answer.await {
             Ok(answered) => answered,
-            Err(_ended) => self.joined(Err(JobsError::WorkerStopped { source: None })).await,
+            Err(_ended) => self.stopped.clone().await.and(Err(JobsError::WorkerStopped { source: None })),
         }
     }
 
     pub fn shutdown(&self) { self.stopping.cancel(); }
 
-    pub async fn close(self) -> Result<(), JobsError> { self.run(NonZero::<u16>::MIN, async {}, async |_| pending().await).await }
-
-    pub async fn run(self, slots: NonZero<u16>, stop: impl Future<Output = ()>, process: impl AsyncFn(&Delivery<'_>) -> Outcome) -> Result<(), JobsError> {
-        let worker = &self;
-        let mut stop = pin!(stop.fuse());
-        let mut handlers = FuturesUnordered::new();
-        let mut cancellations = BTreeMap::<String, watch::Sender<Option<CancellationReason>>>::new();
-        let mut failure = None;
-        let ended = loop {
-            let free = slots.get().saturating_sub(u16::try_from(handlers.len()).unwrap_or(u16::MAX));
-            let fault = tokio::select! {
-                biased;
-                () = &mut stop, if !stop.is_terminated() => {
-                    worker.shutdown();
-                    Ok(())
-                }
-                Some(settled) = handlers.next() => settled,
-                polled = worker.poll(free) => match polled {
-                    Ok(WorkerEvent::Work(envelope)) => {
-                        let (cancel, cancelled) = watch::channel(None);
-                        cancellations.retain(|_, sender| !sender.is_closed());
-                        cancellations.insert(envelope.lease.delivery.clone(), cancel);
-                        handlers.push(worker.handle(envelope, cancelled, &process));
-                        Ok(())
-                    }
-                    Ok(WorkerEvent::Cancel(Cancellation { lease, reason })) => {
-                        cancellations.get(&lease.delivery).into_iter().for_each(|cancel| _ = cancel.send_replace(Some(reason)));
-                        Ok(())
-                    }
-                    Ok(WorkerEvent::Shutdown) => break Ok(()),
-                    Err(error) if worker.inputs.is_closed() => break Err(error),
-                    Err(error) => Err(error),
-                },
-            };
-            fault.err().into_iter().for_each(|error| {
-                failure.get_or_insert(error);
-                worker.shutdown();
-            });
-        };
-        drop(cancellations);
-        let settled = handlers.collect::<Vec<_>>().await;
-        failure.map_or(ended, Err).and(settled.into_iter().collect())
+    pub async fn close(self) -> Result<(), JobsError> {
+        let stopped = self.stopped.clone();
+        drop(self);
+        stopped.await
     }
 
-    async fn handle(&self, envelope: Envelope, cancelled: watch::Receiver<Option<CancellationReason>>, process: &impl AsyncFn(&Delivery<'_>) -> Outcome) -> Result<(), JobsError> {
-        let delivery = Delivery { worker: self, envelope, cancelled, turn: Mutex::new(()), released: AtomicBool::new(false), cooperative: AtomicBool::new(false) };
-        let lease = &delivery.envelope.lease;
+    pub async fn run<R: Into<Outcome>>(self, slots: NonZero<u16>, stop: impl Future<Output = ()>, process: impl AsyncFn(&Delivery<'_>) -> R) -> Result<(), JobsError> {
+        let mut stop = pin!(stop.fuse());
+        let (mut handling, mut settling) = (FuturesUnordered::new(), FuturesUnordered::new());
+        let mut cancellations = BTreeMap::<Uuid, watch::Sender<Option<CancellationReason>>>::new();
+        let mut ended = Ok(());
+        loop {
+            let free = slots.get().saturating_sub(u16::try_from(handling.len()).unwrap_or(u16::MAX));
+            tokio::select! {
+                biased;
+                () = &mut stop => self.shutdown(),
+                Some(handled) = handling.next() => {
+                    let (delivery, completion): (Uuid, Option<Completion>) = handled;
+                    cancellations.remove(&delivery);
+                    settling.extend(completion.map(|completion| self.settle(completion)));
+                }
+                () = settling.by_ref().collect::<()>(), if !settling.is_empty() => {}
+                polled = self.poll(free) => match polled {
+                    Ok(WorkerEvent::Work(envelope)) => {
+                        let (delivery, (cancel, cancelled)) = (envelope.lease.delivery, watch::channel(None));
+                        cancellations.insert(delivery, cancel);
+                        handling.push(self.handle(envelope, cancelled, &process).map(move |completion| (delivery, completion)));
+                    }
+                    Ok(WorkerEvent::Cancel(Cancellation { lease, reason })) => cancellations.get(&lease.delivery).into_iter().for_each(|cancel| _ = cancel.send_replace(Some(reason))),
+                    Ok(WorkerEvent::Shutdown) => break,
+                    Err(error) => {
+                        ended = ended.and(Err(error));
+                        if self.inputs.is_closed() {
+                            break;
+                        }
+                        self.shutdown();
+                    }
+                },
+            }
+        }
+        drop(cancellations);
+        settling.collect::<()>().await;
+        handling.map(drop).collect::<()>().await;
+        ended
+    }
+
+    async fn handle<R: Into<Outcome>>(&self, envelope: Envelope, cancelled: watch::Receiver<Option<CancellationReason>>, process: &impl AsyncFn(&Delivery<'_>) -> R) -> Option<Completion> {
+        let delivery = Delivery { worker: self, envelope, cancelled, turn: Mutex::default(), released: AtomicBool::default(), cooperative: AtomicBool::default() };
+        let lease = delivery.envelope.lease;
         let span = tracing::info_span!(
             "process work",
             otel.kind = "consumer",
@@ -153,27 +174,44 @@ impl Worker {
             position = delivery.envelope.position,
         );
         if let Err(error) = delivery.envelope.continue_trace(&span) {
-            tracing::trace!(%error, "Could not attach the sender's trace to the handler span");
+            tracing::trace!(error = %Report::new(&error), "Could not attach the sender's trace to the handler span");
         }
-        let mut handled = pin!(AssertUnwindSafe(async { process(&delivery).await }).catch_unwind().instrument(span));
+        let handling = AssertUnwindSafe(async { Into::<Outcome>::into(process(&delivery).await) }).catch_unwind().map_err(|payload| panicked(&*payload)).instrument(span);
+        let expiring = async {
+            delivery.reason().await;
+            let mut latest = delivery.cancelled.clone();
+            let grace = if delivery.cooperative.load(Ordering::Relaxed) { self.config.grace_period.get() } else { Duration::ZERO };
+            tokio::select! {
+                Ok(_) = latest.wait_for(|stated| *stated == Some(CancellationReason::Shutdown)) => {}
+                () = time::sleep(grace) => {}
+            }
+        };
         let ended = tokio::select! {
             biased;
-            ended = &mut handled => Some(ended),
-            reason = delivery.reason() => match reason {
-                CancellationReason::Timeout | CancellationReason::Lost if delivery.cooperative.load(Ordering::Relaxed) => time::timeout(self.grace_period.get(), handled).await.ok(),
-                CancellationReason::Timeout => None,
-                CancellationReason::Lost | CancellationReason::Shutdown => return Ok(()),
-            },
+            ended = handling => Some(ended),
+            () = expiring => None,
         };
-        let outcome = ended.transpose().unwrap_or_else(|panic| {
-            let message = panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied());
-            tracing::error!(job = %lease.id, delivery = %lease.delivery, ?message, "Worker handler panicked");
-            None
-        });
-        let settling = (!delivery.released.load(Ordering::Relaxed)).then(|| self.complete(lease.completion(outcome.unwrap_or(Outcome::Retry { delay: None }))));
-        match OptionFuture::from(settling).await {
-            Some(Err(error)) if error.code() != Some(ErrorCode::LeaseExpired) && !matches!(error, JobsError::WorkerStopped { source: None }) => Err(error),
-            _ => Ok(()),
-        }
+        let has_timed_out = *delivery.cancelled.borrow() == Some(CancellationReason::Timeout);
+        let overrun = self.config.timeout.filter(|_| has_timed_out).map(|limit| format!("ran longer than {}", SpanPrinter::new().unsigned_duration_to_string(&limit.get())));
+        let outcome = match (ended, overrun) {
+            (Some(Ok(Outcome::Retry { delay, reason })), overrun) => Outcome::Retry { delay, reason: reason.or(overrun) },
+            (Some(Ok(outcome)), _) => outcome,
+            (Some(Err(reason)), _) | (None, Some(reason)) => {
+                tracing::error!(job = %lease.id, delivery = %lease.delivery, attempt = lease.attempt.get(), reason, "Worker handler did not finish");
+                Outcome::Retry { delay: None, reason: Some(reason) }
+            }
+            (None, None) => return None,
+        };
+        (!delivery.released.into_inner()).then(|| lease.completion(outcome))
     }
+
+    async fn settle(&self, completion: Completion) {
+        let Completion { id, delivery, .. } = completion;
+        self.complete(completion).await.unwrap_or_else(|error| tracing::error!(job = %id, %delivery, error = %Report::new(&error), "Job outcome was not recorded"));
+    }
+}
+
+fn panicked(payload: &(dyn Any + Send)) -> String {
+    let message = payload.downcast_ref::<String>().map(String::as_str).or_else(|| payload.downcast_ref::<&str>().copied());
+    message.map_or_else(|| "panicked".to_owned(), |message| format!("panicked: {message}"))
 }

@@ -1,18 +1,17 @@
-use core::time::Duration;
+use core::future::pending;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use nonempty_collections::NEVec;
-use tokio::time;
+use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 use zirbana_machine::files::Entry;
-use zirbana_machine::Machine;
 
 use crate::errors::ServiceError;
 use crate::launchd::Domain;
-use crate::service::{Service, ServiceId};
-use crate::status::{ActiveState, ServiceStatus};
+use crate::service::{FileKind, Service, ServiceId};
+use crate::status::ServiceStatus;
 use crate::supervision::{Field, Manager, Scope, Signal, Start};
 use crate::systemd::bus::Bus;
 use crate::{launchd, systemd};
@@ -25,11 +24,7 @@ pub(crate) trait Supervisor: Send + Sync {
 
     async fn status(&self, name: &str) -> Result<ServiceStatus, ServiceError>;
 
-    async fn ended(&self, name: &str) {
-        while !matches!(self.status(name).await, Ok(ServiceStatus { active: Some(ActiveState::Failed | ActiveState::Inactive), .. })) {
-            time::sleep(Duration::from_secs(1)).await;
-        }
-    }
+    async fn ended(&self, _: &str) { pending().await }
 
     async fn open_file_limit(&self) -> Result<Option<u64>, ServiceError> { Ok(None) }
 
@@ -114,10 +109,9 @@ impl ServiceManager {
     }
 
     pub async fn installed(&self, prefix: &str, scope: Scope) -> Result<Vec<InstalledService>, NEVec<ServiceError>> {
-        let read = self.read_units(scope, prefix).await?.into_iter().filter_map(|(path, entry)| {
-            let service = ServiceId::new(path.file_stem()?.to_str()?.to_owned(), scope);
-            let is_unit = [Start::Login, Start::Manual].iter().any(|&start| self.unit_path(&service, start) == path);
-            is_unit.then(|| InstalledService { service, path, command: self.command(&entry) })
+        let read = self.read_units(scope, prefix).await?.into_iter().filter_map(|(path, entry)| match self.identify(scope, &path)? {
+            (service, FileKind::Service | FileKind::Plist) => Some(InstalledService { service, path, command: self.command(&entry) }),
+            _ => None,
         });
         Ok(read.collect())
     }
@@ -150,15 +144,22 @@ impl ServiceManager {
         }
     }
 
-    pub(crate) fn owned_paths(&self, id: &ServiceId) -> Vec<PathBuf> {
-        let unit = self.unit_path(id, Start::Login);
+    pub(crate) fn owned_paths(&self, id: &ServiceId) -> BTreeMap<PathBuf, FileKind> {
+        let (unit, programs) = (self.unit_path(id, Start::Login), (self.uploads(id), FileKind::Programs));
         match self.manager {
-            Manager::Launchd => vec![unit, self.unit_path(id, Start::Manual), self.state_path(id, "logs")],
+            Manager::Launchd => [programs, (unit, FileKind::Plist), (self.unit_path(id, Start::Manual), FileKind::Plist), (self.state_path(id, "logs"), FileKind::Logs)].into(),
             Manager::Systemd => {
                 let timer = unit.with_extension("timer");
-                vec![systemd::link(&unit, id.scope), systemd::link(&timer, id.scope), unit, timer, self.state_path(id, "env")]
+                let links = [&unit, &timer].map(|unit| (systemd::link(unit, id.scope), FileKind::Link));
+                links.into_iter().chain([programs, (unit, FileKind::Service), (timer, FileKind::Timer), (self.state_path(id, "env"), FileKind::Env)]).collect()
             }
         }
+    }
+
+    pub(crate) fn identify(&self, scope: Scope, path: &Path) -> Option<(ServiceId, FileKind)> {
+        let id = ServiceId::new(path.file_stem()?.to_str()?.to_owned(), scope);
+        let kind = if path == self.state_path(&id, "journal") { Some(FileKind::Journal) } else { self.owned_paths(&id).remove(path) };
+        kind.map(|kind| (id, kind))
     }
 
     pub(crate) fn state_path(&self, ServiceId { name, scope }: &ServiceId, extension: &str) -> PathBuf { self.folders(*scope).state.join(format!("{name}.{extension}")) }
@@ -181,7 +182,7 @@ impl ServiceManager {
 
     pub(crate) async fn read_units(&self, scope: Scope, prefix: &str) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {
         let owned = self.owned_paths(&ServiceId::new(prefix.to_owned(), scope));
-        let folders = owned.iter().filter_map(|path| path.parent()).collect::<BTreeSet<_>>();
+        let folders = owned.iter().filter(|(_, kind)| **kind != FileKind::Programs).filter_map(|(path, _)| path.parent()).collect::<BTreeSet<_>>();
         Ok(self.machine.read_folders(folders, prefix, scope.into()).await?)
     }
 

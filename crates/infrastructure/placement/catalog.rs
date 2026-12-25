@@ -5,11 +5,13 @@ use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 use zirbana::app::source::ImageDigest;
-use zirbana::hosting::{SelfHostedService, ServiceKind};
+use zirbana::hosting::{ResourceKind, SelfHostedService, ServiceKind};
 use zirbana::names::Name;
 use zirbana::quantities::Size;
+use zirbana_postgres::pgbouncer;
+use zirbana_postgres::server::PORT;
 
-use crate::postgres::{POOLER_PORT, PORT, longest_name};
+use crate::postgres::longest_name;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -50,23 +52,28 @@ impl ServiceEngine {
     const fn offering(self) -> Offering {
         match self {
             Self::Postgres => Offering {
-                serves: &[ServiceKind::RelationalDatabase],
-                ports: &[PORT, POOLER_PORT],
+                serves: const { &[(ServiceKind::Resource(ResourceKind::Postgres), Some(Size(NonZero::new(512 << 20).unwrap())))] },
+                ports: &[PORT, pgbouncer::PORT],
                 requirements: Some(Requirements { secrets: &[Generated::Password], volume: Some("/var/lib/postgresql") }),
             },
             Self::Valkey | Self::Redis => Offering {
-                serves: &[ServiceKind::Cache, ServiceKind::KeyValue],
+                serves: const {
+                    &[
+                        (ServiceKind::Resource(ResourceKind::Cache), Some(Size(NonZero::new(512 << 20).unwrap()))),
+                        (ServiceKind::Resource(ResourceKind::Kv), Some(Size(NonZero::new(1024 << 20).unwrap()))),
+                    ]
+                },
                 ports: const { &[NonZero::new(6379).unwrap()] },
                 requirements: Some(Requirements { secrets: &[Generated::Password], volume: Some("/data") }),
             },
             Self::Seaweedfs => Offering {
-                serves: &[ServiceKind::ObjectStorage],
+                serves: const { &[(ServiceKind::Resource(ResourceKind::Bucket), Some(Size(NonZero::new(256 << 20).unwrap())))] },
                 ports: const { &[NonZero::new(8333).unwrap()] },
                 requirements: Some(Requirements { secrets: &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey], volume: Some("/data") }),
             },
-            Self::Traefik => Offering { serves: &[ServiceKind::ReverseProxy], requirements: Some(Requirements { .. }), .. },
-            Self::Rustfs => Offering { serves: &[ServiceKind::ObjectStorage], .. },
-            Self::Zitadel => Offering { serves: &[ServiceKind::Identity], .. },
+            Self::Traefik => Offering { serves: const { &[(ServiceKind::ReverseProxy, Some(Size(NonZero::new(64 << 20).unwrap())))] }, requirements: Some(Requirements { .. }), .. },
+            Self::Rustfs => Offering { serves: &[(ServiceKind::Resource(ResourceKind::Bucket), None)], .. },
+            Self::Zitadel => Offering { serves: &[(ServiceKind::Resource(ResourceKind::Identity), None)], .. },
             Self::Cloudflared => Offering { serves: &[], .. },
         }
     }
@@ -103,7 +110,7 @@ pub struct Requirements {
 }
 
 struct Offering {
-    serves: &'static [ServiceKind],
+    serves: &'static [(ServiceKind, Option<Size>)],
     ports: &'static [NonZero<u16>] = &[],
     requirements: Option<Requirements> = None,
 }
@@ -115,16 +122,16 @@ pub fn engines(selected: SelfHostedService) -> impl Iterator<Item = (ServiceKind
         SelfHostedService::Redis => ServiceEngine::Redis,
         SelfHostedService::Rustfs => ServiceEngine::Rustfs,
     };
-    engine.offering().serves.iter().map(move |&kind| (kind, engine))
+    engine.offering().serves.iter().map(move |&(kind, _)| (kind, engine))
 }
 
 #[must_use]
 pub fn interface(category: ServiceKind) -> Interface {
     match category {
-        ServiceKind::RelationalDatabase | ServiceKind::Queue | ServiceKind::Stream => Interface { engine: Some(ServiceEngine::Postgres), lengths: 1..=longest_name(), .. },
-        ServiceKind::ObjectStorage => Interface { engine: Some(ServiceEngine::Seaweedfs), lengths: 3..=63, separator: '-', routing: Routing::Proxied },
-        ServiceKind::Cache | ServiceKind::KeyValue => Interface { engine: Some(ServiceEngine::Valkey), .. },
-        ServiceKind::Identity => Interface { engine: Some(ServiceEngine::Zitadel), .. },
+        ServiceKind::Resource(ResourceKind::Postgres | ResourceKind::Stream) | ServiceKind::Queue => Interface { engine: Some(ServiceEngine::Postgres), lengths: 1..=longest_name(), .. },
+        ServiceKind::Resource(ResourceKind::Bucket) => Interface { engine: Some(ServiceEngine::Seaweedfs), lengths: 3..=63, separator: '-', routing: Routing::Proxied },
+        ServiceKind::Resource(ResourceKind::Cache | ResourceKind::Kv) => Interface { engine: Some(ServiceEngine::Valkey), .. },
+        ServiceKind::Resource(ResourceKind::Identity) => Interface { engine: Some(ServiceEngine::Zitadel), .. },
         ServiceKind::ReverseProxy => Interface { engine: Some(ServiceEngine::Traefik), .. },
         ServiceKind::Process | ServiceKind::SecretStore => Interface { .. },
     }
@@ -143,21 +150,15 @@ pub fn major(engine: ServiceEngine) -> NonZero<u16> {
 #[must_use]
 #[expect(clippy::expect_used, reason = "`main` and each category's kebab-case word are lowercase words joined by one `-`, all `Name` admits")]
 pub fn instance(category: ServiceKind) -> Name {
-    let word = if category == ServiceKind::RelationalDatabase { "main".to_owned() } else { category.to_string() };
+    let word = if category == ServiceKind::Resource(ResourceKind::Postgres) { "main".to_owned() } else { category.to_string() };
     Name::try_new(word).expect("a category's word")
 }
 
 #[must_use]
 pub fn requirements(category: ServiceKind, engine: ServiceEngine) -> Option<Requirements> {
     let Offering { serves, requirements, .. } = engine.offering();
-    requirements.filter(|_| serves.contains(&category))
+    requirements.filter(|_| serves.iter().any(|(kind, _)| *kind == category))
 }
 
 #[must_use]
-pub const fn memory_limit(category: ServiceKind) -> Option<Size> {
-    match category {
-        ServiceKind::Cache => Some(Size(const { NonZero::new(512 << 20).unwrap() })),
-        ServiceKind::KeyValue => Some(Size(const { NonZero::new(1 << 30).unwrap() })),
-        _ => None,
-    }
-}
+pub fn service_memory(category: ServiceKind, engine: ServiceEngine) -> Option<Size> { engine.offering().serves.iter().find(|(kind, _)| *kind == category).and_then(|(_, memory)| *memory) }

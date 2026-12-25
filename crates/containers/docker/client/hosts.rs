@@ -1,4 +1,3 @@
-use std::io::ErrorKind;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,13 +34,10 @@ impl Host {
         }
     }
 
-    pub async fn answer(self) -> Result<Option<Docker>, DockerError> {
+    pub async fn answer(self) -> Result<Docker, DockerError> {
         let docker = Docker::connect(self)?;
-        match docker.open_stream().await {
-            Ok(_) => Ok(Some(docker)),
-            Err(DockerError::Unreachable { source, .. }) if matches!(source.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Ok(None),
-            Err(refused) => Err(refused),
-        }
+        let unanswered = docker.api().ping().await.map_err(DockerError::from).err().filter(|failure| failure.status().is_none());
+        unanswered.map_or(Ok(docker), Err)
     }
 }
 
@@ -58,7 +54,7 @@ pub fn configured() -> Result<Option<PathBuf>, DockerError> {
         ("unix", "") => Ok(None),
         ("unix", socket) if Path::new(socket).is_absolute() => Ok(Some(socket.into())),
         ("tcp" | "http" | "https" | "ssh", _) => {
-            tracing::info!(%host, "Docker's configured engine is on another machine, so this computer's own is used");
+            tracing::info!(%host, "Docker's configured endpoint is no local socket, so this computer's own engine is used");
             Ok(None)
         }
         _ => Err(DockerError::UnsupportedHost { host }),

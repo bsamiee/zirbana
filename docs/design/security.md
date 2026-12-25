@@ -1,52 +1,113 @@
 # [SECURITY]
 
-Secrets, user and device identity, authorization, customer API keys, operator access, audit and artifact trust are independently declared capabilities.
-
-[Secret store package](../../crates/security/secret-stores/README.md) operations read Doppler configs. [Bucket state](../../crates/infrastructure/state/README.md) supports sealed records and replacement recipients. The definition accepts `identity()`, and no provider deploys it. Supplier lifecycle, directory migration and other access operations below follow the target contract.
+Secrets come from the team, and the engine generates the passwords between an app and its services. Each value ends as plain text in the container that uses it.
 
 ## [01]-[SECRETS]
 
-`secret()` supplies a named runtime value. State-sealing identities, the app's secret store, provider login and build access have independent scopes. Sealed state can store generated credentials. Self-hosted OpenBao or Infisical and hosted alternatives such as AWS Secrets Manager, Google Secret Manager, Azure Key Vault, Vault and Doppler can supply app values. Each driver states its selected version, scope, payload and access semantics.
+Declare a secret as an app setting. The definition holds its key and never its value.
 
-Resolve secrets only for the operation that consumes them. Plans and generated app interfaces carry names and types. Runtime values change through the consuming process's bindings. An operation that depends on a secret names its missing or inaccessible reference without emitting its value. Moving secret stores compares versions and changes bindings alongside their readers. Preserve prior copies through the recovery interval and retire them under their owning policy.
+```ts
+import { app, backend, environment, machine, node, secret, ssh } from 'zirbana';
+import { doppler } from 'zirbana/doppler';
 
-## [02]-[ROTATION]
+const shop = app('shop', node('./shop'), { settings: { stripeKey: secret() } });
+const web = machine('web', ssh({ host: '203.0.113.7' }));
+const production = environment('production', web, { hosted: [doppler.project()], secretConfig: 'prd' });
 
-Create a scoped successor and record its identity. Observe use at the intended consumers. Drain old sessions or wait for the expiry of existing grants, then retire the old credential. After interruption, compare both versions with observed consumers and resume. If a supplier cannot hold concurrent credentials, plan the required interruption.
+export default backend('acme', shop, production);
+```
 
-| [INDEX] | [CREDENTIAL]     | [SUCCESSOR_AND_RETIREMENT]                                           |
-| :-----: | :--------------- | :------------------------------------------------------------------- |
-|  [01]   | PostgreSQL login | New login with required grants, then disable and drain               |
-|  [02]   | Valkey user      | Persist overlapping passwords, then retire the old one               |
-|  [03]   | Provider access  | New scoped key or token, then revoke the predecessor                 |
-|  [04]   | Signed grants    | New signing identity with verifiers overlapping through grant expiry |
-|  [05]   | State recipient  | Reseal reachable state and history to the intended readers           |
-|  [06]   | Data key         | Make it current for writes and retain predecessor while referenced   |
+`app:shop` reads this secret as `ZIRBANA_STRIPE_KEY`, and the engine takes its value from `ZIRBANA_APP_SHOP__STRIPE_KEY`. SSH keys, supplier tokens and the state key have [variables](../../cli/README.md#02-options) too.
 
-Directory removal, state resealing and service credential replacement have different effects. Resealing controls later copies. An earlier copy already readable by a former recipient remains readable to them. The plan identifies dependent grants and shared credentials that must change to end continuing access.
+Where the engine looks for them depends on the environment:
+- `up` and `exec` read app secrets from the shell, also when an environment uses Doppler
+- Named environments read all of them from the shell as well, unless `doppler.project()` is their secret store
+- With Doppler, the engine reads the project named like the backend and the config in `secretConfig`, by default the environment's name
+- Doppler then has to hold SSH keys and supplier credentials too. The shell and a cloud login of this computer no longer count
+- Credentials of the state store and `ZIRBANA_ROOT_KEY` can stay in the shell. Doppler wins when both have them
 
-## [03]-[IDENTITY_AND_AUTHORIZATION]
+App settings alone take `secret()`. The `env` of a container or daemon is text in the definition, so everyone who reads the repository can read it. Run a program that needs a secret as an app. Apps made with `files` refuse secrets because browsers download their settings, and no build receives one.
 
-`identity({ callback })` supplies an issuer, discovery or JWKS address, audience and, where requested, an app client. A server app can hold confidential credentials. A file or native app uses a public client and PKCE. Derive allowed redirects from declared routes and native callbacks. Machine clients request the receiving app's audience and get independently scoped credentials.
+## [02]-[READERS]
 
-Self-hosted Zitadel and Keycloak, and hosted options such as Zitadel Cloud, Auth0, WorkOS, Cognito and Google Identity Platform, report supported SSO, tenants, SCIM, passkeys and workload identities. Keep organization identity, member and group state, and external issuer mappings at their native scope. Changing directories preserves stable app users through explicit issuer and subject mappings. A passkey's relying-party binding and unsupported password export can require re-enrollment. Plans state those effects and how still-valid sessions transition. [OAuth security best practice](https://www.rfc-editor.org/rfc/rfc9700) · [SCIM](https://www.rfc-editor.org/rfc/rfc7644.html) · [WebAuthn](https://www.w3.org/TR/webauthn-3/)
+Reports, plans and messages of the engine never print a secret or a generated password. Their values are in these places:
 
-Authorization supplies one relationship store, its model or schema and the native app interface. Self-hosted OpenFGA or SpiceDB and hosted Auth0 FGA or Authzed use their own model and relationship semantics. A rollout keeps the former model usable by retained releases where the supplier supports parallel versions. Plan incompatible tuple changes and their ordered transfer. Refuse a model change stranding live relationships. A change of model language needs an explicit translation and a compatible relationship move. [OpenFGA model migrations](https://openfga.dev/docs/modeling/migrating/migrating-models)
+| [INDEX] | [PLACE]                      | [CONTENT]                                    | [READER]                                |
+| :-----: | :--------------------------- | :------------------------------------------- | :-------------------------------------- |
+|  [01]   | App container                | Its secrets and service logins, as variables | Code of the app, Docker on that machine |
+|  [02]   | Service container            | Administrator password of that server        | Docker on that machine                  |
+|  [03]   | `/var/lib/zirbana/daemons`   | Units of relay and backup timer, mode `0600` | `root` on that machine                  |
+|  [04]   | Shared state                 | Every generated password, sealed             | Each key named in `state share`         |
+|  [05]   | `~/.zirbana` without a store | Every generated password, plain, mode `0600` | Your user on that computer              |
 
-## [04]-[CUSTOMER_API_KEYS]
+Docker access to a machine is access to everything on it. When the engine signs in as another user than `root`, it adds that user to the `docker` group. Members can read the variables of each container, and `psql` inside a PostgreSQL container asks them for no password. In the unit of the backup timer are the password of the PostgreSQL administrator and the credentials of the backup store.
 
-Scoped services issue, expire and revoke customer keys and meter their use. Return generated high-entropy keys at issuance. Retain a verifier, owner, key identity and policy without retaining the presented key. A named route can use the engine's authorization service beside its proxy, a hosted API gateway or a compatible managed key service.
+App secrets are not in the state. It holds a keyed digest of them, which shows a change. Saved plans hold the digest and its key, so their reader can test a guess. Long random values withstand that, a short password does not.
 
-Observe revocation and effective limits at each serving endpoint. A cache has an explicit maximum age and the distributed counters declare their scope, consistency and outage policy. Unknown credentials and exhausted budgets have distinct results. Authorized requests carry verified owner and key identity to the app. Usage records keep a stable key, meter and period to join the [billing contract](company-services.md).
+- Agents with the tools `exec` or `connect` read every credential those commands print
+- Programs under `exec` inherit your shell, including `DOPPLER_TOKEN` and `ZIRBANA_ROOT_KEY`. The engine removes the `ZIRBANA_APP_` variables alone
+- [Previews](releases.md#061-previews) run the code of a pull request with the secrets of the environment they copy
 
-## [05]-[OPERATORS_AND_AUDIT]
+Services listen on the loopback address of their machine, and on its private address when an app on another machine uses them. The engine encrypts neither connection, so use an encrypting mesh on a network you share with others. Connections to [DigitalOcean PostgreSQL](postgresql.md#06-digitalocean) use TLS and verify the server, which stands open to every address unless you state `operators`. Volumes, buckets and database archives are not encrypted by the engine.
 
-Access rules grant named operations on a project or environment to people or groups from an external or self-hosted directory. A viewer can inspect authorized state and telemetry. An editor can change deployments. Administrative grants cover access and state changes. Interactive shells, database credentials, state access and release mutations each use their own scope. A lease to a shell or database records its issuer, expiry and the revocation boundary of already open sessions.
+## [03]-[STATE_KEYS]
 
-Audit logs accept app events in the originating transaction. Operator, service and directory events retain actor, action, scope, time, release and result. Export immutable batches with stable identities to the selected retention store. Record the last accepted batch and compare its manifest and retention before replaying after a restore. Apply the declared retention, 365 days by default. Removing the application stops new records and keeps the retained archive and its declared readers.
+State in the files of one computer is plain. In a [shared store](definition.md#05-stores) it is always sealed, and the engine opens it with `ZIRBANA_ROOT_KEY` alone. Only `state unlock` works without that key. Give each person and each runner a key of their own, and pass the public keys to [`state share`](../../cli/README.md#047-teammate_needs_access).
 
-## [06]-[ARTIFACT_TRUST]
+One random data key encrypts the records of an environment, and the public key of each reader encrypts that data key. Whoever can read the store still sees the names of environments, the public keys, and who holds a claim: user ID, host, command and addresses.
 
-Image identity is the digest used by the release. Attach the bill of materials, provenance and signatures to that digest. A selected policy states required signer identities, artifact evidence, accepted findings and time-bounded exceptions. Evaluate it against the exact artifacts deploying to each target. Refusals identify the affected digest and missing evidence or finding. Keep runtime findings tied to the running release.
+- `state share` writes the records again under a new data key. Each environment has to be free of other runs
+- When it stops at one environment, those before it have the new readers and the others the old. Run it again
+- New environments take the readers of one beside them
 
-Use Sigstore or another selected trust service. Grype can scan self-hosted artifacts. Hosted registries and scanners include Amazon ECR, Artifact Registry, Microsoft Defender and Docker Scout. Promotion preserves attestations and carries operator policy independently of the registry. [Sigstore signature verification](https://docs.sigstore.dev/cosign/verifying/verify/)
+Keep the key of a second reader offline. If the last key is lost, nobody can open the state. The apps keep running, but the only copies of the service passwords are the variables of the containers. With a new state, the engine refuses each server whose volume holds data under a password it does not know.
+
+## [04]-[CHANGED_VALUES]
+
+Change a secret in Doppler or the shell, then run `zirbana apply production`. Nothing watches the store, so the old value stays in use until then. The plan shows that the settings of the app differ, without the value. `apply` releases the app again, `release` tasks included.
+
+Keep the former value valid at its supplier until `apply` ends. Old and new containers can serve together during the change, and a failed release returns to the old ones. The containers kept for a rollback also hold the former value, until the next release of the app.
+
+`rollback` runs the earlier release with the present values. It needs a value for each secret that release declares, so keep a secret in the store while you could still go back to a release that reads it.
+
+Changing `ZIRBANA_MACHINE_WEB_KEY` alone locks the engine out. It writes the public key once, when it creates a server. Add the new public key to the machine, change the variable, then delete the old public key from the machine.
+
+No command replaces a generated password. The engine draws it once and sets it again when a database or cache holds another, so a change by hand is undone. When the administrator password of a server no longer matches the record, the engine cannot sign in, so leave it alone.
+
+After a leak, cut the access to the machine and its private network first, since nothing else reaches the services on it. For DigitalOcean PostgreSQL, restrict `operators`. To get a new password, declare the database, bucket or cache under another key, copy the data, move the app and delete the old one with `destroy --delete`. For the administrator password, move to a new `instance` in the same way.
+
+## [05]-[SERVICE_LOGINS]
+
+Each app has its own login at each service and reaches its own data alone. For `app:shop` with a database `db`, a key-value store `carts` and a bucket `files`:
+
+| [INDEX] | [SERVER]        | [LOGIN]         | [RIGHTS]                                                          |
+| :-----: | :-------------- | :-------------- | :---------------------------------------------------------------- |
+|  [01]   | PostgreSQL      | `postgres`      | Everything. Used by the engine, PgBouncer and the backup timer    |
+|  [02]   | PostgreSQL      | `shop_db`, more | [Logins of a database](postgresql.md#02-logins)                   |
+|  [03]   | Valkey or Redis | `default`       | Everything. Used by the engine                                    |
+|  [04]   | Valkey or Redis | `shop_carts`    | Data commands on keys and channels that start with `shop_carts:`  |
+|  [05]   | SeaweedFS       | Generated key   | Everything. Used by the engine                                    |
+|  [06]   | SeaweedFS       | `shop-files`    | List, read, write and delete in its bucket. No delete with `lock` |
+
+Apps that send to a queue in the database of another app get a login there that can call `send` and `signal` and reads no table.
+
+On its own servers the engine marks each login it makes, and refuses a database when somebody else already took the name of one.
+
+`zirbana connect` signs in as `shop_db`, or as `postgres` with the address of the server. The engine keeps no record of who connected.
+
+## [06]-[DEPARTURES]
+
+People who leave keep what they copied. Close each way in, and start with the machines:
+1. Delete their public key from each machine. If the team shares one key per machine, replace it as described above
+2. Run `state share` with a list that leaves them out, and revoke their access to the store
+3. Revoke their Doppler access and every supplier token they could read, then replace the app secrets they could read
+4. If they could open the state, they know every generated password. Those stay valid, so keep the machines and networks closed to them
+
+To avoid the shared key, let each person sign in with their own SSH key: state `connection: { identity: sshAgent() }` on the machine. Sessions that are open during the change last until they are closed. A bucket that keeps old versions still holds records under the former data key, and the former readers can open plans that were saved for them.
+
+## [07]-[NOT_BUILT]
+
+- Offer to replace the generated passwords when `state share` removes a reader. A new data key does not take back what they saw
+- Tie app users to issuer and subject, so that they survive a change of directory. Passkeys are bound to a domain, and their owners enroll again
+- Keep each authorization model while a rollback can reach a release that uses it. The older release checks access against the model it was built for
+- Keep the audit archive after the app is removed

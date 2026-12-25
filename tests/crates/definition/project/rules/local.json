@@ -22,7 +22,7 @@
             "auto_explain.log_analyze": true,
             "work_mem": { "refused": "1MB" },
             "WORK_MEM": { "refused": "2MB" },
-            "9lives": { "refused": 1 },
+            "auto_explain.9lives": { "refused": 1 },
             "pg stat": { "refused": 1 },
             "Port": { "refused": 5433 }
         },
@@ -31,33 +31,39 @@
             {
                 "id": "instance:main",
                 "service": "postgres",
-                "serves": [{ "related": "app:shop" }, "queue:mail", { "refused": "queue:uploads" }, { "refused": "app:ghost" }, { "refused": "queue:ghost" }, { "refused": "bucket:media" }, { "related": "app:shop" }]
+                "serves": [{ "related": "app:shop" }, "queue:mail", { "refused": "queue:uploads" }, { "refused": "app:ghost" }, { "refused": "queue:ghost" }, { "related": "app:shop" }]
             },
             { "id": "instance:other", "service": "postgres", "serves": [{ "refused": "app:shop" }, "app:mail"] },
             { "id": "instance:events", "service": "stream", "serves": ["app:shop", { "refused": "queue:mail" }] },
             { "related": { "id": "instance:rest", "service": "cache" } },
             { "refused": { "id": "instance:more", "service": "cache" } },
+            { "id": "instance:kept", "service": "kv", "volume": { "refused": "volume:ghost" } },
             { "id": "instance:cloud", "service": "postgres", "hosted": { "refused": { "aws.rds": { "region": "eu-west-1", "class": "db.t4g.medium" } } } }
         ],
+        "volumes": [{ "id": "volume:own" }, { "id": "volume:lost", "on": { "refused": "machine:web" } }],
         "containers": [
             { "id": "container:task", "image": "busybox:1.37.0", "lifetime": "ephemeral", "keep": { "restart": { "refused": "on-failure" } } },
             { "id": "container:once", "image": "busybox:1.37.0", "lifetime": "ephemeral", "keep": { "restart": "never" } },
             { "id": "container:session", "image": "busybox:1.37.0", "lifetime": "ephemeral" },
+            { "id": "container:started", "image": "busybox:1.37.0", "lifetime": "ephemeral", "keep": { "start": { "refused": "boot" } } },
             { "id": "container:search", "image": "busybox:1.37.0", "keep": { "restart": "always" } },
             { "id": "container:login", "image": "busybox:1.37.0", "keep": { "start": { "refused": "login" }, "attempts": { "refused": 3 }, "ready": { "refused": "notify" } } },
-            { "id": "container:stopped", "image": "busybox:1.37.0", "keep": { "refused": { "restart": "never", "ready": { "refused": { "http": "/health" } } } } },
+            { "id": "container:stopped", "image": "busybox:1.37.0", "keep": { "restart": { "refused": "never" }, "ready": { "refused": { "http": "/health" } } } },
             { "id": "container:counted", "image": "busybox:1.37.0", "keep": { "start": "manual", "restart": "on-failure", "attempts": 3, "ready": { "http": ":9100/health" } } },
             { "id": "container:probed", "image": "busybox:1.37.0", "port": 7700, "keep": { "ready": { "http": "/health" } } }
         ],
         "daemons": [
-            { "id": "daemon:sync", "command": ["sync"], "after": { "refused": ["daemon:vpn", "daemon:net"] } },
-            { "id": "daemon:self", "command": ["self"], "after": { "refused": ["daemon:self"] } },
+            { "id": "daemon:sync", "command": ["sync"], "after": { "refused": { "refused": ["daemon:sync", "daemon:vpn", "daemon:net"] } } },
             { "id": "daemon:left", "command": ["left"], "after": { "refused": ["daemon:right"] } },
             { "id": "daemon:right", "command": ["right"], "after": { "refused": ["daemon:left", "daemon:net"] } },
-            { "id": "daemon:upper", "command": ["upper"], "after": ["daemon:exporter", "daemon:net", "daemon:left"] },
+            { "id": "daemon:outbox-relay", "command": ["relay"], "after": ["daemon:exporter", "daemon:net", "daemon:left"] },
             { "id": "daemon:exporter", "command": ["exporter", "--port"], "binary": { "file": "./bin/exporter" }, "after": ["daemon:net"] },
-            { "id": "daemon:renamed", "command": [{ "refused": "exporter" }], "binary": { "file": "./bin/export" } },
+            { "id": "daemon:renamed", "command": ["exporter"], "binary": { "file": "./bin/export" } },
             { "id": "daemon:rooted", "command": [{ "refused": "/opt/exporter" }], "binary": { "file": "./bin/exporter" } },
+            { "id": "daemon:nameless", "command": ["exporter"], "binary": { "file": { "refused": "./bin/.." } } },
+            { "id": "daemon:signed", "command": ["signed"], "user": { "refused": "backup" }, "keep": { "start": { "refused": "boot" }, "ready": { "refused": { "http": "/metrics" } } } },
+            { "id": "daemon:rooting", "command": ["rooting"], "scope": "system", "user": "backup", "keep": { "start": { "refused": "login" }, "ready": { "http": ":9100/metrics" } } },
+            { "id": "daemon:shared", "command": ["shared"], "scope": "system", "after": { "refused": ["daemon:rooting", "daemon:net"] } },
             { "id": "daemon:net", "command": ["/opt/net"] }
         ]
     }

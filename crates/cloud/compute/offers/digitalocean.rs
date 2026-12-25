@@ -1,30 +1,24 @@
-use std::collections::{BTreeMap, BTreeSet};
+use core::slice;
+use std::error::Report;
 
 use async_trait::async_trait;
-use bytesize::{GIB, MIB};
+use bytesize::GIB;
 use futures::future;
 use jiff::Timestamp;
+use oci_spec::image::Arch;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use zirbana_accounts::digitalocean::Team;
-use zirbana_accounts::{ProviderError, Refusal, Scope};
+use zirbana_accounts::{ProviderError, Refusal};
 use zirbana_costs::prices::digitalocean::skus;
-use zirbana_costs::prices::{Charge, Period, Price, Product};
+use zirbana_costs::prices::{Charge, Period, Price};
 
 use super::{Availability, Catalog, Location, LocationKind, Offer, Storage};
-use crate::hardware::{Hardware, architecture};
+use crate::hardware::Hardware;
 use crate::machines;
 use crate::machines::digitalocean::{Gpus, PROVIDER};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Deserialize)]
-struct Region {
-    slug: String,
-    available: bool,
-    #[serde(default)]
-    sizes: Vec<String>,
-}
 
 #[derive(Deserialize)]
 struct Size {
@@ -34,10 +28,9 @@ struct Size {
     vcpus: u32,
     memory: u64,
     disk: u64,
-    architecture: Option<String>,
     gpu_info: Option<Gpus>,
-    price_hourly: Option<Decimal>,
-    price_monthly: Option<Decimal>,
+    price_hourly: f32,
+    price_monthly: f32,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -46,84 +39,46 @@ struct Size {
 impl Catalog for Team {
     async fn offers(&self, size: Option<&machines::Size>, _: Timestamp) -> Result<Vec<Offer>, ProviderError> {
         let name = size.map(|size| size.name(PROVIDER)).transpose()?;
-        let groups: &[&str] = match name {
-            None => &["droplets", "gpu-droplet-standard", "droplet-v5"],
-            Some(slug) if is_gpu(slug) => &["gpu-droplet-standard"],
-            Some(slug) if v5_class(slug).is_some() => &["droplet-v5"],
-            Some(_) => &["droplets"],
-        };
-        let (sizes, regions) = (self.client.list::<Size>(["sizes"], []), self.client.list::<Region>(["regions"], []));
-        let (sizes, regions, account, listing) = future::join4(sizes, regions, self.client.account(), skus(&self.client, groups)).await;
-        let is_locked = account.is_ok_and(|account| account.status == "locked");
-        let regions = regions.map(|regions| regions.into_iter().map(|region| (region.slug.clone(), region)).collect::<BTreeMap<_, _>>());
-        let offers = sizes?.into_iter().filter(|listed| name.is_none_or(|name| listed.slug == name)).map(|listed| {
-            let (prices, price_warnings) = listing.quote(&listed.slug, |product| listed.is_priced_by(product));
-            let (prices, price_warnings) = if prices.is_empty() { (listed.prices(), listing.failure.iter().map(ToString::to_string).collect()) } else { (prices, price_warnings) };
-            Offer { prices, price_warnings, ..listed.offer(regions.as_ref(), self.location().region.as_ref(), is_locked) }
-        });
-        Ok(offers.collect())
+        let (sizes, account) = future::join(self.client.list::<Size>(["sizes"], []), self.client.account()).await;
+        let is_locked = account.as_ref().is_ok_and(|account| account.status == "locked");
+        let warnings = account.err().iter().map(|error| Report::new(error).to_string()).collect::<Vec<_>>();
+        let listed = sizes?.into_iter().filter(|listed| name.is_none_or(|name| listed.slug == name));
+        Ok(listed.map(|listed| Offer { warnings: warnings.clone(), ..listed.offer(self.location.region.as_ref(), is_locked) }).collect())
     }
 
     async fn storage_prices(&self, kind: Option<&str>, _: Timestamp) -> Result<Vec<Price>, ProviderError> {
         let group = match kind {
-            None => "volume-volumes",
+            None | Some("b1") => "volume-volumes",
             Some("snapshot") => "volume-volume-snapshots",
-            Some(kind) => return Err(PROVIDER.refuse(kind, Refusal::Unsupported("DigitalOcean sells one kind of volume"))),
+            Some(kind) => return Err(PROVIDER.refuse(kind, Refusal::Unsupported("the catalog prices standard volumes alone"))),
         };
         skus(&self.client, &[group]).await.prices()
     }
 }
 
-fn is_gpu(slug: &str) -> bool { slug.starts_with("gpu-") }
-
-fn v5_class(slug: &str) -> Option<&'static str> {
-    match slug.split_once('-')?.0 {
-        "s5" => Some("Shared"),
-        "g5" => Some("Dedicated"),
-        _ => None,
-    }
-}
-
 impl Size {
-    fn is_priced_by(&self, product: &Product) -> bool {
-        let Some(class) = v5_class(&self.slug) else { return product.has("size_slug", &self.slug) };
-        let gibibytes = (Decimal::from(self.memory) / Decimal::from(GIB / MIB)).normalize();
-        let shape = [("cpu_type", class), ("vcpu", &self.vcpus.to_string()), ("memory_gb", &gibibytes.to_string()), ("disk_gb", &self.disk.to_string())];
-        !product.attributes.contains_key("size_slug") && shape.into_iter().all(|(name, value)| product.has(name, value))
-    }
-
     fn prices(&self) -> Vec<Price> {
-        let rates = [(self.price_hourly, Charge::Usage, Period::Hour), (self.price_monthly, Charge::Cap, Period::Month)];
-        let stated = rates.into_iter().filter_map(|(amount, charge, period)| Some((amount.filter(|amount| *amount > Decimal::ZERO)?, charge, period)));
-        stated.map(|(amount, charge, period)| Price { product: self.slug.clone(), currency: "USD".to_owned(), amount, charge, period, .. }).collect()
+        let dollars = |amount: f32| amount.to_string().parse::<Decimal>().ok().filter(|amount| *amount > Decimal::ZERO);
+        let usage = dollars(self.price_hourly).map(|amount| Price { product: self.slug.clone(), currency: "USD".to_owned(), amount, period: Period::Hour, .. });
+        let within_a_month = |hours: Decimal| hours.round() < Decimal::from(31 * 24);
+        let cap = usage.as_ref().zip(dollars(self.price_monthly)).filter(|(hourly, monthly)| within_a_month(*monthly / hourly.amount));
+        let cap = cap.map(|(hourly, amount)| Price { amount, charge: Charge::Cap, period: Period::Month, ..hourly.clone() });
+        usage.into_iter().chain(cap).collect()
     }
 
-    fn offer(&self, catalog: Result<&BTreeMap<String, Region>, &ProviderError>, selected: Option<&String>, is_locked: bool) -> Offer {
-        let listed = catalog.ok();
-        let sold = |region: &Region| region.sizes.contains(&self.slug);
-        let everywhere = self.regions.iter().chain(listed.into_iter().flatten().filter(|(_, region)| sold(region)).map(|(slug, _)| slug));
-        let ids = selected.map_or_else(|| everywhere.collect::<BTreeSet<_>>(), |region| [region].into());
-        let locations = ids.into_iter().map(|id| {
-            let availability = match (self.regions.contains(id), listed.map(|regions| regions.get(id))) {
-                _ if is_locked || !self.available => Availability::Unavailable,
-                (_, Some(Some(region))) if !region.available => Availability::Unavailable,
-                (true, Some(Some(region))) if sold(region) => Availability::Offered,
-                (false, Some(region)) if !region.is_some_and(sold) => Availability::Unavailable,
-                _ => Availability::Unknown,
-            };
-            Location { kind: LocationKind::Region, id: id.clone(), availability }
+    fn offer(self, selected: Option<&String>, is_locked: bool) -> Offer {
+        let locations = selected.map_or(self.regions.as_slice(), slice::from_ref).iter().map(|region| {
+            let is_sold = !is_locked && self.available && self.regions.contains(region);
+            Location { kind: LocationKind::Region, id: region.clone(), availability: if is_sold { Availability::Offered } else { Availability::Unavailable } }
         });
+        let prices = self.prices();
         Offer {
             provider: PROVIDER,
-            name: self.slug.clone(),
-            hardware: Hardware {
-                gpus: self.gpu_info.as_ref().map_or(Some(0), |gpu| gpu.count),
-                architectures: self.architecture.as_deref().filter(|arch| !arch.is_empty()).map(architecture).into_iter().collect(),
-                ..Hardware::sized(Some(self.vcpus), Some(self.memory))
-            },
+            name: self.slug,
+            hardware: Hardware { gpus: self.gpu_info.as_ref().map_or(Some(0), |gpu| gpu.count), architectures: vec![Arch::Amd64], ..Hardware::sized(Some(self.vcpus), Some(self.memory)) },
             storage: self.disk.checked_mul(GIB).filter(|&bytes| bytes > 0).map(Storage::Included),
             locations: locations.collect(),
-            warnings: catalog.err().map(ToString::to_string).into_iter().collect(),
+            prices,
             ..
         }
     }

@@ -1,18 +1,19 @@
+use core::cmp::Ordering;
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use gix::ObjectId;
 use itertools::Itertools;
-use nonempty_collections::NEVec;
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use serde_with::{DisplayFromStr, serde_as};
-use zirbana_registry::{PinnedImage, platforms, sha256};
+use zirbana_registry::{canonical_digest, platforms, tagged};
 
-use crate::ecosystems::{Application, BaseImages, BuildInputs, EcosystemError, in_repository, join_within, normalize, pinned};
+use crate::ecosystems::{Application, BaseImages, BuildInputs, EcosystemError, IMAGES, VariableName, in_repository, join, join_within};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -49,8 +50,8 @@ pub struct ImageDefinition {
     #[serde_as(as = "DisplayFromStr")]
     pub tree: ObjectId,
     pub dockerfile: String,
-    pub arguments: BTreeMap<String, String>,
-    pub secrets: BTreeSet<String>,
+    pub arguments: BTreeMap<VariableName, String>,
+    pub secrets: BTreeSet<VariableName>,
     pub labels: BTreeMap<String, String>,
     pub cross: bool,
     pub platforms: NEVec<Platform>,
@@ -58,16 +59,20 @@ pub struct ImageDefinition {
 
 impl ImageDefinition {
     #[must_use]
-    #[expect(clippy::expect_used, reason = "A definition holds text, maps of text and platform values alone")]
-    pub fn digest(&self) -> Digest { sha256(&serde_jcs::to_vec(self).expect("canonical JSON of a definition")) }
+    pub fn digest(&self) -> Digest { identity(self) }
 
-    pub(crate) fn on(self, mut platforms: NEVec<Platform>) -> Self {
-        platforms.sort_by_key(|platform| platforms::display(platform).to_string());
+    pub(crate) fn on(self, platforms: NEVec<Platform>) -> Self {
+        let spelled = |platform: Platform| match platforms::new(platform.os().clone(), platform.architecture().clone(), None) {
+            general if platforms::compare(&general, &platform) == Some(Ordering::Equal) => general,
+            _ => platform,
+        };
+        let mut platforms = platforms.into_nonempty_iter().map(spelled).sorted_by_key(|platform| platforms::display(platform).to_string()).collect::<NEVec<_>>();
+        platforms.dedup();
         Self { platforms, ..self }
     }
 
     #[must_use]
-    pub fn published_in(&self, repository: &Reference) -> Reference { tagged(repository, self.digest().digest().to_owned()) }
+    pub fn published_in(&self, repository: &Reference) -> Reference { tagged(repository, self.digest().digest()) }
 }
 
 pub(crate) struct Recipe {
@@ -95,87 +100,80 @@ pub(crate) struct Steps {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Recipe {
-    pub(crate) fn new(content: &Content, inputs: Option<BuildInputs>, generated: &BTreeMap<String, String>) -> Result<Self, EcosystemError> {
-        const PUBLIC: &str = "/public";
-        let mut written = generated.iter().map(|(path, text)| Ok((join_within("", path)?, text.as_bytes().to_vec()))).collect::<Result<BTreeMap<_, _>, EcosystemError>>()?;
-        let served = match content {
-            Content::Files { folder, .. } => Some(join_within("", &normalize(folder))?),
-            Content::Application(_) => None,
+    pub(crate) fn files(folder: &Path, generated: &BTreeMap<String, String>) -> Result<Self, EcosystemError> {
+        let folder = join_within("", folder)?;
+        Ok(Self { dockerfile: format!("{}\n", served(CONTEXT, &format!("/{folder}"))), cross: true, paths: BTreeSet::from([PathBuf::from(folder)]), written: written(generated)? })
+    }
+
+    pub(crate) fn application(application: &Application, inputs: BuildInputs, folder: Option<&Path>, generated: &BTreeMap<String, String>) -> Result<Self, EcosystemError> {
+        let BuildInputs { root, files, manifests, sources, placeholders, images: BaseImages { builder, runtime }, package_manager, steps } = inputs;
+        let toolchain = (builder.digest.to_string(), package_manager.as_ref().map(ToString::to_string));
+        let stores = steps.stores.iter().map(|target| cache_mount(target, &identity(&(&toolchain, target)), false));
+        let secrets = application.secrets.iter().map(|name| format!("--mount=type=secret,id={name},env={name},required=true"));
+        let mounts = stores.chain(secrets).collect::<Vec<_>>();
+        let run = |step: &str, kept: &[String]| iter::once("RUN").chain(mounts.iter().chain(kept).map(String::as_str)).chain([step]).join(" ");
+
+        let stated = application.cache.iter().map(|path| Ok(in_repository(&join_within("", path)?)));
+        let kept = stated.chain(steps.outputs.iter().map(|&target| Ok(target.to_owned()))).collect::<Result<BTreeSet<_>, EcosystemError>>()?;
+        let scope = |target: &String| identity(&(&application.project, &root, &toolchain, &steps.build, &application.arguments, target));
+        let targets = kept.iter().enumerate().map(|(index, target)| format!("ARG KEPT_{index}={}", escaped(target)));
+        let outputs = kept.iter().enumerate().map(|(index, target)| cache_mount(&format!("$KEPT_{index}"), &scope(target), true)).collect::<Vec<_>>();
+
+        let early = files.iter().chain(manifests.iter().filter(|_| !steps.lockfile_only)).collect::<BTreeSet<_>>();
+        let (package, last) = match folder {
+            Some(folder) => (None, served("build", &join(&steps.output, &join_within("", folder)?))),
+            None => (steps.package, format!("FROM {}\n{}", runtime.reference, steps.runtime)),
         };
-        let Some((application, inputs)) = content.application().zip(inputs) else {
-            let folder = served.unwrap_or_default();
-            let outside = written.keys().find(|path| !Path::new(path).starts_with(&folder));
-            outside.map_or(Ok(()), |path| Err(EcosystemError::Outside { path: PathBuf::from(path) }))?;
-            let dockerfile = assemble([], pinned("static_web_server"), copy("src", &folder, PUBLIC));
-            return Ok(Self { dockerfile, cross: true, paths: BTreeSet::from([PathBuf::from(folder)]), written });
-        };
-        let BuildInputs { root, files, manifests, sources, placeholders, installed: _, images: BaseImages { builder, runtime }, package_manager, steps } = inputs;
-        let (sources, placeholders) = match &application.command {
-            Some(_) => (BTreeSet::from([String::new()]), BTreeSet::new()),
-            None => (sources, placeholders),
-        };
-        let paths = files.iter().chain(&manifests).chain(&sources).map(PathBuf::from).collect();
-        let packages = package_manager.as_ref().map(ToString::to_string);
-        let store = sha256(json!([builder.reference, packages]).to_string().as_bytes());
-        let output = sha256(json!([application.project, normalize(application.ecosystem.folder()), store.digest(), steps.build, application.arguments]).to_string().as_bytes());
-        let kept = steps.outputs.iter().copied().map(str::to_owned).chain(application.cache.iter().map(|kept| in_repository(&normalize(kept)))).unique();
-        let stores = steps.stores.iter().map(|target| cache_mount(target, &store, false)).collect::<Vec<_>>();
-        let outputs = kept.map(|target| cache_mount(&target, &output, true)).collect::<Vec<_>>();
-        let secrets = application.secrets.iter().map(|name| format!("--mount=type=secret,id={name},env={name},required=true")).collect::<Vec<_>>();
-        let run = |step: String, writes: bool| iter::once("RUN").chain(stores.iter().chain(&secrets).chain(outputs.iter().filter(|_| writes)).chain([&step]).map(String::as_str)).join(" ");
-        let held = |path: &String| sources.iter().any(|source| Path::new(path).starts_with(source));
-        let early = gather(iter::chain(&manifests, &placeholders));
-        let sources = gather(iter::chain(&sources, written.keys().filter(|path| !held(path))));
-        let (runtime, last) = match &served {
-            Some(relative) => (pinned("static_web_server"), copy("build", &normalize(&Path::new(&steps.output).join(relative)), PUBLIC)),
-            None => (&runtime, steps.runtime),
-        };
-        let stage = iter::once(format!("FROM {}{} AS build", if steps.native { "--platform=$BUILDPLATFORM " } else { "" }, builder.reference))
-            .chain(["ARG BUILDPLATFORM\nARG TARGETPLATFORM\nARG TARGETARCH".to_owned()])
+        let instructions = iter::once(format!("FROM {}{} AS build", if steps.native { "--platform=$BUILDPLATFORM " } else { "" }, builder.reference))
+            .chain(["ARG TARGETPLATFORM TARGETARCH\nENV SOURCE_DATE_EPOCH=315532800".to_owned()])
             .chain(steps.prelude)
-            .chain([format!("WORKDIR {}", in_repository(&root))])
-            .chain(gather(&files))
-            .chain(early.clone().filter(|_| !steps.lockfile_only))
-            .chain(steps.install.map(|step| run(step, false)))
-            .chain(sources)
-            .chain(early.filter(|_| steps.lockfile_only))
-            .chain(steps.prepare.map(|step| run(step, false)))
+            .chain([format!("WORKDIR {}", escaped(&in_repository(&root)))])
+            .chain(steps.install.map(|step| [gather(CONTEXT, "", early, &in_repository("")), run(&step, &[])]).into_iter().flatten())
+            .chain([copy(CONTEXT, "/", &in_repository(""))])
+            .chain(steps.prepare.map(|step| run(&step, &[])))
             .chain(application.arguments.keys().map(|name| format!("ARG {name}")))
-            .chain(steps.build.map(|step| run(step, true)))
-            .chain(steps.package.filter(|_| served.is_none()).map(|step| run(step, false)));
-        let dockerfile = assemble(stage, runtime, last);
-        written.extend(placeholders.into_iter().map(|path| (path, Vec::new())));
+            .chain(targets)
+            .chain(steps.build.as_ref().map(|step| run(step, &outputs)))
+            .chain(package.map(|step| run(&step, &[])))
+            .chain([last]);
+        let dockerfile = format!("{}\n", instructions.format("\n"));
+
+        let (paths, placeholders) = match &application.command {
+            Some(_) => (BTreeSet::from([PathBuf::new()]), BTreeSet::new()),
+            None => ([files, manifests, sources].into_iter().flatten().map(PathBuf::from).collect(), placeholders),
+        };
+        let written = placeholders.into_iter().map(|path| (path, vec![0xFF])).chain(written(generated)?).collect();
         Ok(Self { dockerfile, cross: steps.native, paths, written })
     }
 }
 
-pub(crate) fn tagged(repository: &Reference, tag: String) -> Reference { Reference::with_tag(repository.registry().to_owned(), repository.repository().to_owned(), tag) }
-
-pub(crate) fn part(whole: &Reference, part: &str) -> Reference { tagged(whole, [whole.tag().unwrap_or("cache"), part].join("-").replace(['/', ','], "-")) }
-
-fn assemble(stage: impl IntoIterator<Item = String>, runtime: &PinnedImage, last: String) -> String {
-    let lines = iter::once(format!("FROM scratch AS src\nCOPY --from={CONTEXT} . /")).chain(stage).chain([format!("FROM {}", runtime.reference), last]);
-    format!("{}\n", lines.format("\n"))
+fn written(generated: &BTreeMap<String, String>) -> Result<BTreeMap<String, Vec<u8>>, EcosystemError> {
+    generated.iter().map(|(path, text)| Ok((join_within("", path)?, text.as_bytes().to_vec()))).collect()
 }
 
-fn gather<'path>(paths: impl IntoIterator<Item = &'path String>) -> Option<String> {
-    let paths = paths.into_iter().map(String::as_str).collect::<Vec<_>>();
-    match paths.as_slice() {
-        [] => None,
-        whole if whole.contains(&"") => Some(copy("src", "", &in_repository(""))),
-        paths => Some(format!("COPY --parents --from=src {}", exec_form(paths.iter().copied().chain(["/repo/"])))),
-    }
+#[expect(clippy::expect_used, reason = "Definitions, scopes and evaluations hold text, lists and maps of text, flags and platforms alone")]
+pub(crate) fn identity(value: &impl Serialize) -> Digest { canonical_digest(value).expect("canonical JSON of text") }
+
+pub(crate) fn part(whole: &Reference, part: &str) -> Reference { tagged(whole, &[whole.tag().unwrap_or("cache"), part].join("-").replace(['/', ','], "-")) }
+
+pub(crate) fn gather<'path>(stage: &str, from: &str, paths: impl IntoIterator<Item = &'path String>, to: &str) -> String {
+    let words = paths.into_iter().map(|path| pattern(&format!("{from}/./{path}"))).chain([escaped(&format!("{to}/"))]).map(Value::from);
+    format!("COPY --parents --from={stage} [{}]", words.format(", \\\n  "))
 }
+
+fn served(stage: &str, folder: &str) -> String { format!("FROM {}\n{}", IMAGES.static_web_server.reference, copy(stage, folder, "/public")) }
 
 pub(crate) fn packaged(from: &str) -> String { format!("WORKDIR /app\n{}", copy("build", from, ".")) }
 
-pub(crate) fn copy(stage: &str, from: &str, to: &str) -> String { format!("COPY --from={stage} {}", exec_form([if from.is_empty() { "." } else { from }, to])) }
+pub(crate) fn copy(stage: &str, from: &str, to: &str) -> String { format!("COPY --from={stage} {}", exec_form([&*pattern(from), &*escaped(to)])) }
 
 pub(crate) fn exec_form<'word>(words: impl IntoIterator<Item = &'word str>) -> String { words.into_iter().collect::<Value>().to_string() }
 
+pub(crate) fn escaped(text: &str) -> String { text.chars().flat_map(|character| r#"\$"' "#.contains(character).then_some('\\').into_iter().chain([character])).collect() }
+
+fn pattern(path: &str) -> String { escaped(&path.chars().map(|character| if r"*?\^[!".contains(character) { format!(r"[\{character}]") } else { character.to_string() }).collect::<String>()) }
+
 pub(crate) fn cache_mount(target: &str, scope: &Digest, locked: bool) -> String {
-    let escaped = target.replace('\\', r"\\").replace('$', r"\$").replace('\'', r"\'").replace('"', r#"\"""#);
-    let id = sha256([scope.digest(), target].join("\0").as_bytes());
     let sharing = if locked { ",sharing=locked" } else { "" };
-    format!(r#"--mount=type=cache,"target={escaped}",id={}-$BUILDPLATFORM-$TARGETPLATFORM{sharing}"#, id.digest())
+    format!("--mount=type=cache,target={target},id={}-$TARGETPLATFORM{sharing}", scope.digest())
 }

@@ -14,9 +14,14 @@ test    = false
 doctest = false
 bench   = false
 
+[[test]]
+name = "code_hosts"
+path = "../../../tests/crates/infrastructure/code-hosts/main.rs"
+
 [dependencies]
 base64.workspace = true
 gix.workspace = true
+http.workspace = true
 jiff = { workspace = true, features = ["serde", "std"] }
 secrecy.workspace = true
 serde.workspace = true
@@ -27,6 +32,15 @@ tokio = { workspace = true, features = ["io-util", "process"] }
 url = { workspace = true, features = ["serde"] }
 zirbana-accounts.workspace = true
 zirbana-terminal.workspace = true
+
+[dev-dependencies]
+fs-err.workspace = true
+rstest.workspace = true
+temp-env.workspace = true
+walkdir.workspace = true
+zirbana-accounts-tests.workspace = true
+zirbana-code-hosts-tests.workspace = true
+zirbana-faults.workspace = true
 
 [lints]
 workspace = true

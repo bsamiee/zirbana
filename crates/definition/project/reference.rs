@@ -5,13 +5,12 @@ use core::str::FromStr;
 
 use ipnet::IpNet;
 use itertools::Itertools;
-use nonempty_collections::NEVec;
+use nonempty_collections::{NEVec, NonEmptyIterator};
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use crate::errors::{InvalidValue, led};
-use crate::names::{Domain, Key, Label, NAME, Name, Platform, domain};
+use crate::names::{Domain, Key, Label, NAME, Name, domain};
 use crate::schema::{Annotation, record};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -25,8 +24,7 @@ pub const LOCAL: &str = "local";
 macro_rules! segments {
     (named { $($named:ident($value:ty)),+ $(,)? } single { $($single:ident),+ $(,)? }) => {
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, strum::EnumDiscriminants)]
-        #[strum_discriminants(name(Kind), derive(PartialOrd, Ord, Hash, ConstParamTy, derive_more::Display, strum::EnumString))]
-        #[strum_discriminants(display(rename_all = "kebab-case"), strum(serialize_all = "kebab-case"))]
+        #[strum_discriminants(name(Kind), derive(PartialOrd, Ord, Hash, ConstParamTy, strum::Display, strum::EnumString), strum(serialize_all = "kebab-case"))]
         pub enum Segment { $($named($value),)+ $($single),+ }
 
         impl Segment {
@@ -45,8 +43,9 @@ macro_rules! segments {
             fn from_str(s: &str) -> Result<Self, Self::Err> {
                 let (kind, value) = s.split_once(':').map_or((s, None), |(kind, value)| (kind, Some(value)));
                 match (kind.parse::<Kind>(), value) {
-                    $((Ok(Kind::$named), Some(value)) => value.parse().map(Self::$named).map_err(|reason| InvalidValue::new(format!("the address of a {kind} ({reason})"), s)),)+
+                    $((Ok(Kind::$named), Some(value)) => value.parse().map(Self::$named).map_err(|reason| InvalidValue::new(format!("an address of kind `{kind}`: {reason}"), s)),)+
                     $((Ok(Kind::$single), None) => Ok(Self::$single),)+
+                    (Err(_), Some(_)) => Err(InvalidValue::new(format!("an address, as no kind is called `{kind}`"), s)),
                     _ => Err(InvalidValue::new(ADDRESS, s)),
                 }
             }
@@ -58,13 +57,13 @@ const ADDRESS: &str = "an address: `<kind>:<name>` parts joined by `/`, such as 
 
 segments! {
     named {
-        App(Name), Process(Name), Replica(NonZero<u32>), Artifact(Platform),
+        App(Name), Process(Name), Replica(NonZero<u32>),
         Database(Key), Cache(Key), Kv(Key), Stream(Key), Identity(Key), Setting(Key), Bucket(Label), Queue(Label),
         Environment(Name), Machine(Name), Disk(Name), Snapshot(Name), Address(Name), Image(Name),
-        Network(Name), Subnet(IpNet), StaticRoute(IpNet), Peering(Name),
+        Network(Name), Subnet(IpNet), Peering(Name),
         Instance(Name), Volume(Name), Container(Name), Daemon(Name), Zone(Domain), Route(Domain),
     }
-    single { Ingress, Forwarding, Membership, Gateway, RouteTable, Attachment, Tunnel, Runtime, Services, Daemons, Artifacts, Backup, Release }
+    single { Ingress, Forwarding, Gateway, RouteTable, Attachment, Tunnel, Runtime, Services, Daemons, Artifacts, Backup, Release }
 }
 
 impl fmt::Display for Segment {
@@ -84,11 +83,13 @@ impl Address {
     pub fn kind(&self) -> Kind { self.0.last().into() }
 
     #[must_use]
-    pub fn child(&self, segment: Segment) -> Self {
-        let mut segments = self.0.clone();
-        segments.push(segment);
-        Self(segments)
-    }
+    pub fn root(&self) -> &Segment { self.0.first() }
+
+    #[must_use]
+    pub fn join(&self, below: impl IntoIterator<Item = Segment>) -> Self { Self(self.0.nonempty_iter().cloned().chain(below).collect()) }
+
+    #[must_use]
+    pub fn child(&self, segment: Segment) -> Self { self.join([segment]) }
 
     #[must_use]
     pub fn parent(&self) -> Option<Self> { self.segments().split_last().and_then(|(_, above)| NEVec::try_from_slice(above)).map(Self) }
@@ -97,9 +98,7 @@ impl Address {
     pub fn contains(&self, other: &Self) -> bool { other.segments().starts_with(self.segments()) }
 
     #[must_use]
-    pub fn moved(&self, from: &Self, to: &Self) -> Option<Self> {
-        self.segments().strip_prefix(from.segments()).map(|rest| rest.iter().cloned().fold(to.clone(), |address, segment| address.child(segment)))
-    }
+    pub fn moved(&self, from: &Self, to: &Self) -> Option<Self> { self.segments().strip_prefix(from.segments()).map(|below| to.join(below.iter().cloned())) }
 }
 
 impl From<Segment> for Address {
@@ -111,8 +110,8 @@ impl FromStr for Address {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let parts = s.split('/').collect_vec();
-        let continues = |_: &&str, next: &&str| next.split(':').next().is_none_or(|word| word.parse::<Kind>().is_err());
-        let segments = parts.chunk_by(continues).map(|part| part.join("/").parse()).collect::<Result<_, _>>()?;
+        let is_prefix_length = |_: &&str, part: &&str| part.bytes().all(|byte| byte.is_ascii_digit());
+        let segments = parts.chunk_by(is_prefix_length).map(|part| part.join("/").parse()).collect::<Result<_, _>>()?;
         NEVec::try_from_vec(segments).map(Self).ok_or_else(|| InvalidValue::new(ADDRESS, s))
     }
 }
@@ -120,7 +119,26 @@ impl FromStr for Address {
 // --- [IDENTITIES]
 
 impl Kind {
+    #[must_use]
+    pub const fn reserved(self) -> Option<&'static str> {
+        match self {
+            Self::Environment => Some(LOCAL),
+            _ => None,
+        }
+    }
+
     pub(crate) const fn spans_environments(self) -> bool { matches!(self, Self::App | Self::Environment | Self::Machine) }
+
+    fn named(self, identity: &str) -> Result<&str, InvalidValue> {
+        let name = identity.split_once(':').filter(|(kind, _)| kind.parse::<Self>() == Ok(self)).map(|(_, name)| name);
+        name.ok_or_else(|| self.refused(identity))
+    }
+
+    fn refused(self, found: impl Into<String>) -> InvalidValue { InvalidValue::new(format!("an identity written `{self}:<name>`{}", self.exception()), found) }
+
+    const fn extent(self) -> &'static str { if self.spans_environments() { "the backend" } else { "its environment" } }
+
+    fn exception(self) -> impl fmt::Display { led(" other than ", self.reserved().map(|word| format!("`{word}`"))) }
 }
 
 macro_rules! field {
@@ -131,9 +149,9 @@ macro_rules! field {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
-#[schemars(description = format!("Unique {KIND} name within {}{}. The document writes it as `{KIND}:<name>`.", if KIND.spans_environments() { "the backend" } else { "its environment" }, led(" other than ", reserved(KIND).map(|word| format!("`{word}`")))))]
+#[schemars(description = format!("Unique {KIND} name within {}{}. The document writes it as `{KIND}:<name>`.", KIND.extent(), KIND.exception()))]
 #[schemars(with = "String", rename = "Id_{KIND}", transform = Annotation::Kind { word: &KIND.to_string(), part: field!(Self, name) })]
-#[schemars(extend("pattern" = format!("^{KIND}:{}{}$", reserved(KIND).into_iter().format_with("", |word, write| write(&format_args!("(?!{word}$)"))), NAME), "maxLength" = KIND.to_string().len() + 64))]
+#[schemars(extend("pattern" = format!("^{KIND}:{}{NAME}$", led("", KIND.reserved().map(|word| format!("(?!{word}$)")))), "maxLength" = KIND.to_string().len() + 64))]
 #[display("{KIND}:{name}")]
 pub struct Id<const KIND: Kind> {
     name: Name,
@@ -146,10 +164,6 @@ impl<const KIND: Kind> Id<KIND> {
     pub fn parse_name(name: &str) -> Result<Self, InvalidValue> { Name::try_new(name).and_then(Self::try_from) }
 }
 
-impl<const KIND: Kind> AsRef<Name> for Id<KIND> {
-    fn as_ref(&self) -> &Name { self.name() }
-}
-
 impl<const KIND: Kind> core::borrow::Borrow<Name> for Id<KIND> {
     fn borrow(&self) -> &Name { self.name() }
 }
@@ -158,22 +172,21 @@ impl<const KIND: Kind> TryFrom<Name> for Id<KIND> {
     type Error = InvalidValue;
 
     fn try_from(value: Name) -> Result<Self, Self::Error> {
-        match reserved(KIND) {
-            Some(word) if value.as_ref() == word => Err(unidentified(KIND, format!("{KIND}:{value}"))),
+        match KIND.reserved() {
+            Some(word) if value.as_ref() == word => Err(KIND.refused(format!("{KIND}:{value}"))),
             Some(_) | None => Ok(Self { name: value }),
         }
     }
 }
 
+impl<const KIND: Kind> From<Id<KIND>> for Name {
+    fn from(id: Id<KIND>) -> Self { id.name }
+}
+
 impl<const KIND: Kind> FromStr for Id<KIND> {
     type Err = InvalidValue;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.split_once(':').map(|(kind, name)| (kind.parse::<Kind>(), name)) {
-            Some((Ok(kind), name)) if kind == KIND => Self::parse_name(name),
-            Some((Ok(_) | Err(_), _)) | None => Err(unidentified(KIND, s)),
-        }
-    }
+    fn from_str(s: &str) -> Result<Self, Self::Err> { KIND.named(s).and_then(Self::parse_name) }
 }
 
 macro_rules! identified {
@@ -188,7 +201,7 @@ macro_rules! identified {
             fn try_from(value: &Address) -> Result<Self, Self::Error> {
                 match value.segments() {
                     [Segment::$kind(name)] => name.clone().try_into(),
-                    _ => Err(unidentified(Kind::$kind, value.to_string())),
+                    _ => Err(Kind::$kind.refused(value.to_string())),
                 }
             }
         }
@@ -199,18 +212,34 @@ identified!(App, Environment, Machine, Disk, Snapshot, Address, Image, Network, 
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
 #[schemars(description = "Domain of the zone. The document writes it as `zone:<domain>`.")]
-#[schemars(with = "String", extend("pattern" = format!("^zone:{}$", domain())), transform = Annotation::Kind { word: "zone", part: field!(Self, domain) })]
-#[display("zone:{domain}")]
+#[schemars(with = "String", transform = Annotation::Kind { word: &Kind::Zone.to_string(), part: field!(Self, domain) })]
+#[schemars(extend("pattern" = format!(r"^{}:(?!(?:.*\.)?[0-9]+$){}$", Kind::Zone, domain()), "maxLength" = Kind::Zone.to_string().len() + 254))]
+#[display("{}:{domain}", Kind::Zone)]
 pub struct ZoneId {
-    pub domain: Domain,
+    domain: Domain,
+}
+
+impl ZoneId {
+    #[must_use]
+    pub const fn domain(&self) -> &Domain { &self.domain }
+}
+
+impl TryFrom<Domain> for ZoneId {
+    type Error = InvalidValue;
+
+    fn try_from(value: Domain) -> Result<Self, Self::Error> {
+        match value.as_ref().rsplit('.').next() {
+            Some(last) if last.bytes().all(|byte| byte.is_ascii_digit()) =>
+                Err(InvalidValue::new("the domain of a zone, such as `example.com`, whose last label is never a number", value.to_string())),
+            Some(_) | None => Ok(Self { domain: value }),
+        }
+    }
 }
 
 impl FromStr for ZoneId {
     type Err = InvalidValue;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        s.strip_prefix("zone:").and_then(|domain| Domain::try_new(domain).ok()).map(|domain| Self { domain }).ok_or_else(|| InvalidValue::new("a zone: `zone:` and a domain", s))
-    }
+    fn from_str(s: &str) -> Result<Self, Self::Err> { Kind::Zone.named(s).and_then(Domain::try_new).and_then(Self::try_from) }
 }
 
 impl From<&ZoneId> for Address {
@@ -220,7 +249,7 @@ impl From<&ZoneId> for Address {
 #[expect(clippy::module_name_repetitions, reason = "`Process` is the process itself")]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
 #[schemars(with = "String", description = "Address of an app's process, such as `app:shop/process:web`.", transform = Annotation::Reference(vec!["process"]))]
-#[display("{app}/process:{process}")]
+#[display("{app}/{}:{process}", Kind::Process)]
 pub struct ProcessReference {
     pub app: Id<{ Kind::App }>,
     pub process: Name,
@@ -288,15 +317,12 @@ impl Origin {
     }
 }
 
-#[derive(Deserialize, Serialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[record]
 struct NativeIdentity {
-    #[schemars(description = "Native ID of an object to read. The engine uses it and never changes or removes it.")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    existing: Option<String>,
-    #[schemars(description = "Native ID of an existing object to take over. The engine then manages it as one it created.")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    adopt: Option<String>,
+    #[schemars(description = "Native ID of an object to read. The engine uses it and never changes or removes it.", length(min = 1))]
+    existing: Option<String> = None,
+    #[schemars(description = "Native ID of an existing object to take over. The engine then manages it as one it created.", length(min = 1))]
+    adopt: Option<String> = None,
 }
 
 impl TryFrom<NativeIdentity> for Origin {
@@ -307,8 +333,8 @@ impl TryFrom<NativeIdentity> for Origin {
             (None, None) => Ok(Self::Create),
             (Some(id), None) if !id.is_empty() => Ok(Self::Existing(id)),
             (None, Some(id)) if !id.is_empty() => Ok(Self::Adopt(id)),
-            (Some(id), Some(_)) => Err(InvalidValue::new("one choice: `existing` reads an object, `adopt` takes it over", id)),
-            (Some(id), None) | (None, Some(id)) => Err(InvalidValue::new("the native ID of an existing object", id)),
+            (Some(_), Some(_)) => Err(InvalidValue::withheld("one native ID, as `existing` to read the object or as `adopt` to take it over")),
+            (Some(_), None) | (None, Some(_)) => Err(InvalidValue::withheld("the native ID of an existing object")),
         }
     }
 }
@@ -316,22 +342,9 @@ impl TryFrom<NativeIdentity> for Origin {
 impl From<Origin> for NativeIdentity {
     fn from(value: Origin) -> Self {
         match value {
-            Origin::Create => Self { existing: None, adopt: None },
-            Origin::Existing(id) => Self { existing: Some(id), adopt: None },
-            Origin::Adopt(id) => Self { existing: None, adopt: Some(id) },
+            Origin::Create => Self { .. },
+            Origin::Existing(id) => Self { existing: Some(id), .. },
+            Origin::Adopt(id) => Self { adopt: Some(id), .. },
         }
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-#[must_use]
-pub const fn reserved(kind: Kind) -> Option<&'static str> {
-    match kind {
-        Kind::Environment => Some(LOCAL),
-        Kind::App => Some("pg"),
-        _ => None,
-    }
-}
-
-fn unidentified(kind: Kind, found: impl Into<String>) -> InvalidValue { InvalidValue::new(format!("an identity written `{kind}:` and a name{}", led(" other than ", reserved(kind))), found) }

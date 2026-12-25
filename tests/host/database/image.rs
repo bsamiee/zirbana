@@ -1,76 +1,34 @@
 use core::error::Error;
-use core::iter;
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
 
-use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
-use nonempty_collections::NonEmptyArrayExt;
+use sqlx::AssertSqlSafe;
+use zirbana::errors::InvalidValue;
 use zirbana::resource::postgres::{Extension, Setting};
-use zirbana_deployment::ownership::NAMESPACE;
-use zirbana_docker::containers::health::{Check, Probe};
-use zirbana_docker::{ContainerSpec, Docker, Project};
-use zirbana_docker_tests::Object;
 use zirbana_placement::postgres::{image, installation, parameters};
-use zirbana_registry::PinnedImage;
 
-use crate::support::endpoint::local_docker;
-use crate::support::{own, unique};
+use super::settings::Own;
 
-const PASSWORD: &str = "zirbana\"trial";
-
-async fn psql(docker: &Docker, container: &str, database: &str, statements: &[&str]) -> Result<String, Box<dyn Error>> {
-    let command = iter::chain(["psql", "-XqAt", "--username=postgres", "--dbname", database, "--set=ON_ERROR_STOP=1"], statements.iter().flat_map(|statement| ["--command", statement]));
-    let exec = ExecConfig { cmd: Some(command.map(str::to_owned).collect()), env: Some(vec![format!("PGPASSWORD={PASSWORD}")]), ..ExecConfig::default() };
-    Ok(String::from_utf8(docker.output(container, exec).await?)?)
-}
+// --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn the_spatial_image_installs_the_offered_extensions_and_runs_native_queries() -> Result<(), Box<dyn Error>> {
-    let docker = local_docker().await?;
-    let extensions = BTreeSet::from(["postgis", "pg_stat_statements", "pgactive", "pg_textsearch", "pg_cron", "pgaudit", "pg_net", "pg_tle", "pg_ivm", "vchord"].map(Extension::from));
-    let requested = installation([("extensions", &extensions)]).map_err(io::Error::other)?;
-    let image = image(&requested);
-    let image = PinnedImage::new(&image.reference, image.digest.clone(), None);
-    let server = unique("host-extensions");
-    own(&docker, &[Object::Named(&server)])?;
-    let project = Project::new(NAMESPACE, server.clone());
-    let (offered, created, evidence) = async {
-        docker.acquire(&image, None).await?;
-        let settings = parameters(&requested, &BTreeMap::from([("max_worker_processes".to_owned(), Setting::Integer(24))])).map_err(io::Error::other)?;
-        let body = ContainerCreateBody {
-            cmd: Some(iter::chain(["postgres".to_owned()], settings.into_iter().flat_map(|(name, value)| ["-c".to_owned(), format!("{name}={value}")])).collect()),
-            env: Some(vec![format!("POSTGRES_PASSWORD={PASSWORD}")]),
-            host_config: Some(HostConfig::default()),
-            ..ContainerCreateBody::default()
-        };
-        let command = ["pg_isready", "--host=127.0.0.1", "--username=postgres"].map(str::to_owned).into_nonempty_vec();
-        let probe = Probe { check: Some(Check::Command(command)), within: Duration::from_mins(2) };
-        let spec = ContainerSpec { project: project.clone(), name: server.clone(), identity: format!("instance:{server}"), image: image.clone(), body, probe, .. };
-        docker.converge(&spec).await.map_err(|failures| io::Error::other(format!("{failures:?}")))?;
-        let offered = psql(&docker, &server, "postgres", &["SELECT name, default_version FROM pg_available_extensions ORDER BY name"]).await?;
-        let names = offered
-            .lines()
-            .map(|row| row.split_once('|').map(|(name, _)| name.to_owned()).ok_or_else(|| io::Error::other(format!("no extension version in {row:?}"))))
-            .collect::<Result<BTreeSet<_>, _>>()?;
-        let statements = names.iter().map(|name| format!("CREATE EXTENSION IF NOT EXISTS \"{}\" CASCADE", name.replace('"', "\"\""))).collect::<Vec<_>>();
-        psql(&docker, &server, "postgres", &["CREATE DATABASE extensions TEMPLATE template0"]).await?;
-        psql(&docker, &server, "extensions", &statements.iter().map(String::as_str).collect::<Vec<_>>()).await?;
-        let created = psql(&docker, &server, "extensions", &["SELECT extname, extversion FROM pg_extension ORDER BY extname"]).await?;
-        let evidence = psql(
-            &docker,
-            &server,
-            "extensions",
-            &[
-                "SELECT current_setting('server_version_num')::int / 10000, ST_Distance(ST_MakePoint(1,2), ST_MakePoint(4,6)), '[2,3]'::vector <-> '[2,10]'::vector",
-                "SELECT count(*) FROM pg_stat_statements WHERE query LIKE '%ST_Distance%'",
-            ],
-        )
-        .await?;
-        Ok::<_, Box<dyn Error>>((offered, created, evidence))
+async fn every_extension_the_spatial_image_offers_installs_in_one_database_and_answers() -> Result<(), Box<dyn Error>> {
+    let preloaded = ["postgis", "pg_stat_statements", "pgactive", "pg_textsearch", "pg_cron", "pgaudit", "pg_net", "pg_tle", "pg_ivm", "vchord"];
+    let preloaded = preloaded.into_iter().map(|name| Ok(Extension::Name(name.parse()?))).collect::<Result<BTreeSet<_>, InvalidValue>>()?;
+    let requested = installation([("extensions", &preloaded)])?;
+    let settings = parameters(&requested, &BTreeMap::from([("max_worker_processes".to_owned(), Setting::Integer(24))]))?;
+    let own = Own::start("host-extensions", &image(&requested), &settings).await?;
+    let [direct, _] = own.ports;
+    sqlx::raw_sql("CREATE DATABASE extensions TEMPLATE template0").execute(&mut own.login(direct, "postgres").await?).await?;
+    let mut database = own.login(direct, "extensions").await?;
+    for name in sqlx::query_scalar::<_, String>("SELECT quote_ident(name) FROM pg_available_extensions ORDER BY name").fetch_all(&mut database).await? {
+        let created = sqlx::raw_sql(AssertSqlSafe(format!("CREATE EXTENSION IF NOT EXISTS {name} CASCADE"))).execute(&mut database).await;
+        created.map_err(|failure| format!("{name}: {failure}"))?;
     }
-    .await?;
-    assert_eq!(created, offered, "one database loads every offered extension at its advertised default version");
-    assert_eq!(evidence.lines().collect::<Vec<_>>(), ["19|5|7", "1"]);
+    let missed = sqlx::query_scalar::<_, String>("SELECT name::text FROM pg_available_extensions WHERE installed_version IS DISTINCT FROM default_version").fetch_all(&mut database).await?;
+    assert_eq!(missed, Vec::<String>::new(), "extensions at another version than the image offers");
+    let distances = "SELECT ST_Distance(ST_MakePoint(1,2), ST_MakePoint(4,6)), '[2,3]'::vector <-> '[2,10]'::vector";
+    assert_eq!(sqlx::query_as::<_, (f64, f64)>(distances).fetch_one(&mut database).await?, (5.0, 7.0), "distances of points and vectors");
+    let recorded = "SELECT count(*) FROM pg_stat_statements WHERE query LIKE '%ST_Distance%'";
+    assert_eq!(sqlx::query_scalar::<_, i64>(recorded).fetch_one(&mut database).await?, 1, "statements a preloaded library recorded");
     Ok(())
 }

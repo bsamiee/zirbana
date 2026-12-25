@@ -6,12 +6,12 @@ use oci_spec::image::Digest;
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_with::serde_as;
+use serde_with::{TryFromInto, serde_as};
 use zirbana::app::{App, Setting};
 use zirbana::environment::{Environment, Override};
 use zirbana::hosting::{Place, Workload};
 use zirbana::names::Name;
-use zirbana::reference::{Address, Kind, ProcessReference, ResourceOptions, Segment};
+use zirbana::reference::{Address, Id, Kind, ProcessReference, ResourceOptions, Segment};
 use zirbana::route::{Route, Target};
 use zirbana_docker::DockerError;
 use zirbana_placement::placement::Placement;
@@ -24,7 +24,6 @@ use crate::DeploymentError;
 use crate::accounts::credentials::app_variable;
 use crate::application::image::Builds;
 use crate::ingress::Publication;
-use crate::record::Identified;
 use crate::report::Schema;
 use crate::state::Snapshot;
 
@@ -49,7 +48,7 @@ pub(crate) struct Contents {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Replica {
-    #[serde_as(as = "Identified<{ Kind::Machine }>")]
+    #[serde_as(as = "TryFromInto<Id<{ Kind::Machine }>>")]
     pub machine: Name,
     pub process: ProcessReference,
     pub number: Option<NonZero<usize>>,
@@ -60,10 +59,11 @@ pub(crate) struct Replica {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Running {
-    #[serde_as(as = "BTreeMap<Identified<{ Kind::Machine }>, _>")]
+    #[serde_as(as = "BTreeMap<TryFromInto<Id<{ Kind::Machine }>>, _>")]
     pub images: BTreeMap<Name, Digest>,
     pub containers: BTreeMap<String, Replica>,
     pub routes: Option<Publication>,
+    pub last_runs: BTreeMap<Address, String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

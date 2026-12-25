@@ -1,3 +1,4 @@
+use core::convert::identity;
 use core::iter;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::num::NonZero;
@@ -5,107 +6,137 @@ use std::collections::BTreeSet;
 use std::io;
 use std::net::TcpListener;
 
-use bollard::models::{ContainerInspectResponse, HostConfig, PortMap, PortSummaryTypeEnum};
+use bollard::models::{ContainerInspectResponse, HostConfig, PortBinding, PortMap, PortSummaryTypeEnum};
 use itertools::Itertools;
 use rustix::io::Errno;
-use rustix::net::sockopt::set_socket_reuseaddr;
-use rustix::net::{SocketAddrAny, SocketType, bind};
+use tokio::net::TcpSocket;
 
-use crate::containers::is_running;
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+#[display("{number}/{protocol}")]
+pub struct ContainerPort {
+    pub number: NonZero<u16>,
+    pub protocol: PortSummaryTypeEnum,
+}
+
+impl ContainerPort {
+    #[must_use]
+    pub const fn tcp(number: NonZero<u16>) -> Self { Self { number, protocol: PortSummaryTypeEnum::TCP } }
+
+    #[must_use]
+    pub fn parse(key: &str) -> Option<Self> {
+        let (number, protocol) = key.split_once('/').unwrap_or((key, ""));
+        let protocol = match protocol.to_ascii_lowercase().parse().ok()? {
+            PortSummaryTypeEnum::EMPTY => PortSummaryTypeEnum::TCP,
+            stated => stated,
+        };
+        Some(Self { number: number.parse().ok()?, protocol })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PublishedPort {
+    pub container: ContainerPort,
+    pub address: Option<IpAddr>,
+    pub port: Option<NonZero<u16>>,
+}
+
+impl PublishedPort {
+    #[must_use]
+    pub const fn tcp(container: NonZero<u16>, address: IpAddr, port: Option<NonZero<u16>>) -> Self { Self { container: ContainerPort::tcp(container), address: Some(address), port } }
+
+    #[must_use]
+    pub fn socket(&self) -> Option<SocketAddr> { Some(SocketAddr::new(self.address?, self.port?.get())) }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        let shares_address = |(left, right): (IpAddr, IpAddr)| left == right || left.is_ipv4() == right.is_ipv4() && (left.is_unspecified() || right.is_unspecified());
+        self.port.is_some() && self.port == other.port && self.container.protocol == other.container.protocol && self.address.zip(other.address).is_none_or(shares_address)
+    }
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn bindings(ports: Option<&PortMap>) -> impl Iterator<Item = (&str, Option<IpAddr>, Option<NonZero<u16>>)> {
-    ports.into_iter().flatten().flat_map(|(target, bindings)| {
-        bindings.iter().flatten().map(move |binding| {
-            let address = binding.host_ip.as_deref().and_then(|address| address.parse::<IpAddr>().ok()).map(|address| address.to_canonical());
-            (target.as_str(), address, binding.host_port.as_deref().and_then(|port| port.parse().ok()))
-        })
+// --- [BINDINGS]
+
+pub fn publish(ports: impl IntoIterator<Item = PublishedPort>) -> PortMap {
+    let bindings = ports.into_iter().map(|PublishedPort { container, address, port }| {
+        let binding = PortBinding { host_ip: address.map(|address| address.to_string()), host_port: port.map(|port| port.to_string()) };
+        (container.to_string(), binding)
+    });
+    bindings.into_group_map().into_iter().map(|(container, bindings)| (container, Some(bindings))).collect()
+}
+
+pub fn requested(host: Option<&HostConfig>) -> impl Iterator<Item = PublishedPort> {
+    const ANY: &[PortBinding] = &[PortBinding { host_ip: None, host_port: None }];
+    let ports = host.and_then(|host| host.port_bindings.as_ref()).into_iter().flatten();
+    ports.flat_map(|(container, bindings)| read(container, bindings.as_deref().filter(|bindings| !bindings.is_empty()).unwrap_or(ANY)))
+}
+
+pub fn served(held: &ContainerInspectResponse) -> impl Iterator<Item = PublishedPort> {
+    let ports = held.network_settings.as_ref().and_then(|settings| settings.ports.as_ref()).into_iter().flatten();
+    ports.flat_map(|(container, bindings)| read(container, bindings.as_deref().unwrap_or_default()))
+}
+
+fn read(container: &str, bindings: &[PortBinding]) -> impl Iterator<Item = PublishedPort> {
+    let container = ContainerPort::parse(container);
+    bindings.iter().filter_map(move |binding| {
+        let address = binding.host_ip.as_deref().and_then(|address| address.parse::<IpAddr>().ok());
+        let port = binding.host_port.as_deref().and_then(|port| port.parse().ok());
+        Some(PublishedPort { container: container?, address: address.map(|address| address.to_canonical()), port })
     })
 }
 
-fn fixed_ports(ports: Option<&PortMap>) -> impl Iterator<Item = (PortSummaryTypeEnum, NonZero<u16>, Option<IpAddr>)> {
-    bindings(ports).filter_map(|(target, address, fixed)| {
-        let protocol = target.rsplit_once('/').map_or(Ok(PortSummaryTypeEnum::TCP), |(_, protocol)| protocol.parse()).ok()?;
-        Some((protocol, fixed?, address.filter(|address| !address.is_unspecified())))
-    })
-}
-
-pub(crate) fn conflict(left: Option<&PortMap>, right: Option<&PortMap>) -> bool {
-    fixed_ports(left).any(|(left_protocol, left_port, left_host)| {
-        fixed_ports(right)
-            .any(|(right_protocol, right_port, right_host)| left_protocol == right_protocol && left_port == right_port && left_host.zip(right_host).is_none_or(|(one, other)| one == other))
-    })
-}
-
-pub(crate) fn matches(requested: &HostConfig, held: &ContainerInspectResponse) -> bool {
-    let declared = bindings(requested.port_bindings.as_ref()).sorted_unstable().collect::<Vec<_>>();
-    let Some(current) = &held.host_config else { return declared.is_empty() && requested.publish_all_ports != Some(true) };
-    let publish_all = requested.publish_all_ports == Some(true);
-    if publish_all != (current.publish_all_ports == Some(true)) || declared.iter().copied().ne(bindings(current.port_bindings.as_ref()).sorted_unstable()) {
-        return false;
-    }
-    let served = bindings(held.network_settings.as_ref().and_then(|network| network.ports.as_ref())).collect::<Vec<_>>();
-    let covers = |&(target, address, port): &(&str, Option<IpAddr>, Option<NonZero<u16>>), &(live_target, live_address, live_port): &(&str, Option<IpAddr>, Option<NonZero<u16>>)| {
-        target == live_target && address.is_none_or(|address| live_address == Some(address)) && live_port.is_some_and(|live_port| port.is_none_or(|port| live_port == port))
-    };
-    !is_running(held)
-        || declared.iter().all(|binding| served.iter().any(|live| covers(binding, live))) && (publish_all || served.iter().all(|live| declared.iter().any(|binding| covers(binding, live))))
+pub fn endpoint(held: &ContainerInspectResponse, port: NonZero<u16>, accepts: impl Fn(&IpAddr) -> bool) -> Option<SocketAddr> {
+    served(held).filter(|published| published.container == ContainerPort::tcp(port)).filter_map(|published| published.socket()).find(|socket| accepts(&socket.ip()))
 }
 
 #[must_use]
-pub fn published(observed: &[ContainerInspectResponse]) -> BTreeSet<NonZero<u16>> {
-    observed
-        .iter()
-        .flat_map(|held| {
-            let declared = held.host_config.as_ref().and_then(|host| host.port_bindings.as_ref());
-            let live = held.network_settings.as_ref().and_then(|settings| settings.ports.as_ref());
-            fixed_ports(declared).chain(fixed_ports(live))
-        })
-        .map(|(_, port, _)| port)
-        .collect()
-}
+pub fn published(observed: &[ContainerInspectResponse]) -> BTreeSet<NonZero<u16>> { observed.iter().flat_map(occupied).filter_map(|published| published.port).collect() }
+
+fn occupied(held: &ContainerInspectResponse) -> impl Iterator<Item = PublishedPort> { requested(held.host_config.as_ref()).chain(served(held)) }
+
+pub(crate) fn conflict(next: Option<&HostConfig>, held: &ContainerInspectResponse) -> bool { requested(next).any(|next| occupied(held).any(|held| next.overlaps(&held))) }
 
 pub(crate) fn allocated(message: &str) -> Option<NonZero<u16>> {
-    let taken = message.contains("address already in use") || message.ends_with("port is already allocated");
-    let (_, binding) = message.split_once("failed to bind host port ").or_else(|| message.split_once("Bind for ")).filter(|_| taken)?;
-    binding.split(['/', ' ']).next()?.rsplit_once(':')?.1.parse().ok()
+    let is_taken = ["address already in use", "port is already allocated"].into_iter().any(|cause| message.contains(cause));
+    let port = |word: &str| word.trim_end_matches(':').split('/').next()?.rsplit_once(':')?.1.parse().ok();
+    is_taken.then(|| message.split_whitespace().rev().find_map(port)).flatten()
 }
 
+// --- [RESERVATION]
+
 pub fn reserve(port: NonZero<u16>) -> io::Result<Option<TcpListener>> {
-    match TcpListener::bind((Ipv4Addr::LOCALHOST, port.get())).and_then(|listener| exclusive(port).map(|()| listener).map_err(io::Error::from)) {
+    match TcpListener::bind((Ipv4Addr::LOCALHOST, port.get())) {
         Err(source) if source.kind() == io::ErrorKind::AddrInUse => Ok(None),
-        reserved => reserved.map(Some),
+        bound => bound.and_then(|listener| Ok(is_exclusive(port)?.then_some(listener))),
     }
 }
 
 pub fn unused(unavailable: &BTreeSet<NonZero<u16>>) -> impl Iterator<Item = io::Result<(NonZero<u16>, TcpListener)>> {
     let candidates = iter::repeat_with(|| {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        let port = NonZero::new(listener.local_addr()?.port()).filter(|port| !unavailable.contains(port));
-        match port.map(|port| (port, exclusive(port))) {
-            Some((port, Ok(()))) => Ok(Some((port, listener))),
-            None | Some((_, Err(Errno::ADDRINUSE))) => Ok(None),
-            Some((_, Err(source))) => Err(source.into()),
+        match NonZero::new(listener.local_addr()?.port()) {
+            Some(port) if !unavailable.contains(&port) => Ok(is_exclusive(port)?.then_some((port, listener))),
+            _ => Ok(None),
         }
     });
     candidates.filter_map(Result::transpose)
 }
 
-fn exclusive(port: NonZero<u16>) -> rustix::io::Result<()> {
+fn is_exclusive(port: NonZero<u16>) -> io::Result<bool> {
     let addresses = cfg_select! {
         target_vendor = "apple" => [IpAddr::V6(Ipv6Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::UNSPECIFIED), IpAddr::V4(Ipv4Addr::UNSPECIFIED)],
         _ => [IpAddr::V6(Ipv6Addr::LOCALHOST)],
     };
-    addresses.into_iter().map(|address| SocketAddrAny::from(SocketAddr::new(address, port.get()))).try_for_each(|address| {
-        let opened = cfg_select! {
-            target_vendor = "apple" =>
-                rustix::net::socket(address.address_family(), SocketType::STREAM, None).and_then(|socket| rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC).map(|()| socket)),
-            _ => rustix::net::socket_with(address.address_family(), SocketType::STREAM, rustix::net::SocketFlags::CLOEXEC, None),
-        };
-        match opened.and_then(|socket| set_socket_reuseaddr(&socket, true).and_then(|()| bind(&socket, &address))) {
-            Err(Errno::AFNOSUPPORT | Errno::ADDRNOTAVAIL) => Ok(()),
-            outcome => outcome,
+    let is_free = |address: IpAddr| {
+        let opened = if address.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() };
+        let bound = opened.and_then(|socket| socket.set_reuseaddr(true).and_then(|()| socket.bind(SocketAddr::new(address, port.get()))));
+        match bound.as_ref().map_err(Errno::from_io_error) {
+            Err(Some(Errno::ADDRINUSE)) => Ok(false),
+            Err(Some(Errno::AFNOSUPPORT | Errno::ADDRNOTAVAIL)) => Ok(true),
+            _ => bound.map(|()| true),
         }
-    })
+    };
+    addresses.into_iter().map(is_free).process_results(|mut answers| answers.all(identity))
 }

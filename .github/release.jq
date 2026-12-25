@@ -3,36 +3,20 @@
 # --- [PLAN]
 
 def engine:
-    . as $target
-    | capture("^(?<arch>[^-]+)-[^-]+-(?<os>[^-]+)") as {$arch, $os}
-    | ({aarch64: "arm64", x86_64: "x64"}[$arch] // error({kind: "unsupported_arch", $arch, $target})) as $cpu
+    capture("^(?<arch>[^-]+)-[^-]+-(?<os>[^-]+)") as {$arch, $os}
     | {
-        platform: "\($os)-\($cpu)",
-        $target,
+        target: .,
+        platform: "\($os)-\({aarch64: "arm64", x86_64: "x64"}[$arch])",
         system: "\($arch)-\($os)",
         wheel: ({linux: "--zig --auditwheel check --compatibility manylinux2014 musllinux_1_2"}[$os] // "")
       };
 
-def plan_data:
+def plan:
     . as [{workspace: {package: {$version}}}, {toolchain: {$targets}}]
-    | (select($ENV.GITHUB_REF_TYPE == "tag" and $ENV.GITHUB_REF_NAME != "v\($version)") | error({kind: "untagged", ref: $ENV.GITHUB_REF_NAME, $version})),
-      {
-        $version,
-        tag: ((select($version | split("+")[0] | contains("-")) | "next") // "latest"),
-        include: [$targets[] | engine]
-      };
-
-def plan_emit($publish; $epoch):
-    plan_data
-    | (
-        [
-          "version=\(.version)",
-          "tag=\(.tag)",
-          "source-date=\($epoch)",
-          "engine-matrix=\({include} | tojson)"
-        ] | join("\n")
-      ),
-      "### Release plan\n\n| Field | Value |\n| --- | --- |\n| Version | `\(.version)` |\n| npm dist-tag | `\(.tag)` |\n| Publish | `\($publish)` |\n| `SOURCE_DATE_EPOCH` | `\($epoch)` |\n| Targets | `\(.include | map(.platform) | join(", "))` |";
+    | (select($ENV.GITHUB_REF_TYPE == "tag" and $ENV.GITHUB_REF_NAME != "v\($version)") | error("tag \($ENV.GITHUB_REF_NAME) names another version than \($version)")),
+      "version=\($version)",
+      "tag=\(if $version | split("+")[0] | contains("-") then "next" else "latest" end)",
+      "engines=\({include: [$targets[] | engine]} | tojson)";
 
 # --- [MANIFESTS]
 
@@ -51,7 +35,7 @@ def platform_manifest($version; $platform):
 
 def launcher_manifest($version; platforms):
     del(.devDependencies)
-    | ((.exports, .imports)[] | select(endswith(".ts"))) |= "./dist/\(ltrimstr("./") | rtrimstr(".ts")).js"
+    | ((.exports, .imports, .sideEffects)[] | select(endswith(".ts"))) |= "./dist/\(ltrimstr("./") | rtrimstr(".ts")).js"
     | . + {
         $version,
         bin: {(.name): "dist/launcher.js"},

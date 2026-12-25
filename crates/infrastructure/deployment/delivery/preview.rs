@@ -2,11 +2,11 @@ use core::iter;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use hmac_sha256::Hash;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use zirbana::environment::Scheduling;
+use sha2::{Digest, Sha256};
+use zirbana::machine::Reach;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Segment};
@@ -64,7 +64,7 @@ impl State {
     pub(super) async fn read(run: &Run, document: &Document, environment: &Name, host: &Host, repository: NonZero<u64>) -> Result<Self, DeploymentError> {
         let index = Name::try_new(format!("previews-{}", namespace(repository, environment)))?;
         document.environment(&index).is_none().ok_or_else(|| ReconcileError::Conflict(index.clone()))?;
-        let storage = Operator::open(run, document, Some(crate::plan::environment(document, environment)?), host, Scope::Access).await?.store().await?;
+        let storage = Operator::open(run, document, Some(crate::plan::environment(document, environment)?), host, Scope::Access).await?.store().await?.clone();
         let (release, recorded) = tokio::join!(storage.read(environment), storage.read(&index));
         let (release, previews) = (release?, active(&recorded?)?);
         Ok(Self { backend: document.backend.clone(), basis: release.basis()?, applied: release.applied().and_then(|applied| applied.source), previews, storage, index })
@@ -134,8 +134,7 @@ fn scope(document: &mut Document, production: &Name, Active { template, preview,
     let original = crate::plan::environment(document, template)?;
     let placement = crate::plan::placement(document, original, &NativeNames::default())?;
     let is_zoned = || original.ingress.is_some() && original.routes.iter().all(|route| route.zone.as_ref().is_none_or(|zone| Some(zone) == original.zone.as_ref()));
-    let is_isolated = original.scheduling == Scheduling::Machine
-        && original.machines.iter().all(|machine| machine.uses_ssh() && !machine.capacity.launches())
+    let is_isolated = original.machines.iter().all(|machine| matches!(machine.reach(), Reach::Direct(..) | Reach::Found(_)))
         && original.assets().next().is_none()
         && original.retire_machines.is_empty()
         && original.networks.is_empty()
@@ -153,8 +152,8 @@ fn scope(document: &mut Document, production: &Name, Active { template, preview,
 }
 
 fn namespace(repository: NonZero<u64>, production: &Name) -> String {
-    let mut scope = Hash::new();
+    let mut scope = Sha256::new();
     scope.update(repository.get().to_be_bytes());
     scope.update(production.as_ref().as_bytes());
-    hex::encode(&scope.finalize()[..16])
+    hex::encode(&scope.finalize().0[..16])
 }

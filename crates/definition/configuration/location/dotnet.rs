@@ -1,3 +1,4 @@
+use core::iter;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -5,15 +6,16 @@ use futures::future::join_all;
 use globset::GlobBuilder;
 use itertools::Itertools;
 use serde::Deserialize;
+use zirbana_filesystem::existing;
 
-use super::{GeneratedFile, Library, Target, Workspace, present};
+use super::{GeneratedFile, Library, Target, Workspace};
 use crate::csharp;
 use crate::errors::{ProjectError, refused, unread};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const FILE: &str = "zirbana/Zirbana.g.cs";
-const LIBRARY: &str = "Zirbana";
+const LIBRARIES: [&str; 2] = ["Zirbana", "Zirbana.Engine"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -47,9 +49,8 @@ struct Items {
 
 impl Items {
     fn library(&self) -> Library {
-        let packaged = self.packages.iter().any(|package| package.identity.eq_ignore_ascii_case(LIBRARY));
-        let built = self.projects.iter().any(|project| project.filename.eq_ignore_ascii_case(LIBRARY));
-        if packaged || built { Library::Referenced } else { Library::Embedded }
+        let mut named = iter::chain(self.packages.iter().map(|package| &package.identity), self.projects.iter().map(|project| &project.filename));
+        if named.any(|name| LIBRARIES.iter().any(|library| name.eq_ignore_ascii_case(library))) { Library::Referenced } else { Library::Embedded }
     }
 }
 
@@ -76,14 +77,13 @@ struct CompileGlob {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn locate(workspace: &Workspace<'_>, project: &Path) -> Result<Option<GeneratedFile>, ProjectError> {
-    let Some(stem) = project.file_stem().and_then(|stem| stem.to_str()).filter(|_| project.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("csproj"))) else { return Ok(None) };
-    if !present(fs_err::tokio::metadata(project).await).map_err(unread(project))?.is_some_and(|found| found.is_file()) {
-        return Ok(None);
-    }
+pub(super) async fn locate(workspace: &Workspace<'_>, project: &Path) -> Result<GeneratedFile, ProjectError> {
+    let is_file = fs_err::tokio::metadata(project).await.map_err(unread(project))?.is_file();
+    let stem = project.file_stem().and_then(|stem| stem.to_str()).filter(|_| is_file && project.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("csproj")));
+    let stem = stem.ok_or_else(|| refused(project, "is no C# project file. Name the `.csproj` itself"))?;
     let folder = project.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let path = folder.join(FILE);
-    let actual = present(fs_err::tokio::canonicalize(&path).await).map_err(unread(&path))?;
+    let actual = existing(fs_err::tokio::canonicalize(&path).await).map_err(unread(&path))?;
 
     let evaluated = evaluate(workspace, folder, project, None).await?;
     let frameworks = evaluated.properties.target_frameworks.split(';').map(str::trim).filter(|name| !name.is_empty() && evaluated.properties.target_framework.trim().is_empty());
@@ -100,7 +100,7 @@ pub(super) async fn locate(workspace: &Workspace<'_>, project: &Path) -> Result<
     }
     let library = if targets.iter().all(|(_, library)| *library == Library::Referenced) { Library::Referenced } else { Library::Embedded };
     match targets.iter().map(|(namespace, _)| namespace).all_equal_value() {
-        Ok(namespace) => Ok(Some(GeneratedFile { path, target: Target::CSharp { namespace: namespace.clone(), library } })),
+        Ok(namespace) => Ok(GeneratedFile { path, target: Target::CSharp { namespace: namespace.clone(), library } }),
         Err(_) => Err(refused(project, format_args!("produces different root namespaces: {}", targets.iter().map(|(namespace, _)| namespace).format(", ")))),
     }
 }
@@ -121,7 +121,7 @@ async fn evaluate(workspace: &Workspace<'_>, folder: &Path, project: &Path, fram
             "-getItem:Compile,MSBuildItemGlob,PackageReference,ProjectReference",
         ])
         .args(framework.map(|framework| format!("-p:TargetFramework={framework}")));
-    workspace.evaluated(command, project, "MSBuild", &[]).await
+    workspace.evaluated(command, project, "MSBuild").await
 }
 
 async fn compiles(Evaluation { items, .. }: &Evaluation, folder: &Path, path: &Path, actual: Option<&Path>) -> bool {
