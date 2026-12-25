@@ -71,7 +71,7 @@ pub(crate) fn service(Operator { document, project, held, .. }: &Operator<'_>, n
     });
     let sources = Record { instances: sources.collect::<Result<_, _>>()? };
     let secret = Secret::from(store);
-    let variables = secret.variables().chain(secret.ancillary_variables());
+    let variables = secret.variables();
     let credentials = variables.filter_map(|name| Some((name.to_string(), held.names.get(name.as_ref())?.expose_secret().to_owned()))).collect();
     let scheduled = Scheduled { backend: document.backend.clone(), environment: named.id.name().clone(), store: store.clone(), schedule, databases, record: sources, credentials };
     Ok(Some(Service {

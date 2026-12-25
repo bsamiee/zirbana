@@ -29,7 +29,7 @@ fn sets(rows: &[(&str, &str, &[&str])]) -> Result<Vec<RecordSet>, DnsError> {
 
 #[test]
 fn route53_orders_once_and_replaces_records_of_every_kind_as_planned() -> Outcome {
-    online(Moto::route53(cloud()?), async |internet| {
+    online(Moto::enveloped(cloud()?), async |internet| {
         let zones = connected(&internet.address).await;
         orders_once::<Zone, _>(internet, &*zones, async || Ok(()), |()| DOMAIN).await?;
         let parts = format!("\"{}\" \"{}\"", "k".repeat(255), "k".repeat(45));

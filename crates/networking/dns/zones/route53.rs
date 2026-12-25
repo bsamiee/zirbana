@@ -12,10 +12,9 @@ use futures::stream::TryChunksError;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use hickory_resolver::proto::rr::Name;
 use uuid::Uuid;
-use zirbana_accounts::aws::{Account, items, read_error, write_error};
+use zirbana_accounts::aws::{Account, items, read_error, submitted, write_error};
 use zirbana_accounts::aws_sdk::ThrottledAlone;
 use zirbana_accounts::http::pages;
-use zirbana_accounts::route53::submitted;
 use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Submission, Supplier, present};
 
 use super::{Visibility, Zone, ZoneProvider, create_once, owned, sought_names, sought_rows, unused};
@@ -93,9 +92,9 @@ impl ZoneProvider for Account {
             let zones = pages(PROVIDER, (TextForm::OCTAL.name(apex), None::<String>), async |(name, id)| {
                 let page = client.list_hosted_zones_by_name().dns_name(name).set_hosted_zone_id(id).send().await.map_err(read_error("find a Route 53 hosted zone"))?;
                 let next = page.next_dns_name.filter(|next| is_name(apex, next)).map(|next| (next, page.next_hosted_zone_id));
-                Ok((stream::iter(page.hosted_zones.into_iter().map(Ok)), Ok(next)))
+                Ok((page.hosted_zones, Ok(next)))
             });
-            zones.try_flatten().try_filter(|zone| ready(is_name(apex, zone.name()) && visibility(zone) != Some(Visibility::Private))).try_collect().await
+            zones.try_filter(|zone| ready(is_name(apex, zone.name()) && visibility(zone) != Some(Visibility::Private))).try_collect().await
         };
         stream::once(named).map_ok(|zones| found(self, zones)).try_flatten().boxed()
     }
@@ -179,8 +178,8 @@ fn rows<'read>(account: &'read Account, zone: &'read str, name: Option<&'read Na
         async move {
             let page = request.send().await.map_err(read_error("list Route 53 record sets"))?;
             let next = page.next_record_name.filter(|next| serves(next)).map(|next| (Some(next), page.next_record_type, page.next_record_identifier));
-            Ok((stream::iter(page.resource_record_sets.into_iter().map(Ok)), Ok(next)))
+            Ok((page.resource_record_sets, Ok(next)))
         }
     });
-    rows.try_flatten().try_filter(move |row| ready(serves(row.name())))
+    rows.try_filter(move |row| ready(serves(row.name())))
 }

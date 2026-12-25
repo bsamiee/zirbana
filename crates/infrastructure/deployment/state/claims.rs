@@ -259,7 +259,7 @@ async fn stored(document: &Document, host: &Host, held: &Secrets) -> Result<Arc<
     let secret = Secret::from(store);
     let is_held = unheld([(secret.clone(), Subject::Backend)], |name| held.names.contains_key(name), false).is_ok();
     let value = |name: &str| if is_held { held.names.get(name).cloned() } else { named(held, name) };
-    let credentials = secret.variables().chain(secret.ancillary_variables()).filter_map(|name| Some((name.to_string(), value(&name)?))).collect();
+    let credentials = secret.variables().filter_map(|name| Some((name.to_string(), value(&name)?))).collect();
     let opened = Accounts::new(&credentials, true).open(store).await?;
     opened.state.ok_or_else(|| StateFailure::Unconditional { store: store.to_string() }.into())
 }

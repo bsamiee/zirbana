@@ -1,9 +1,9 @@
-use core::fmt;
+use core::{fmt, iter};
 use std::borrow::Cow;
 use std::ffi::OsStr;
 
 use heck::AsShoutySnakeCase;
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use zirbana::hosting::HostedService;
 use zirbana::machine::Capacity;
 use zirbana::names::{Key, VariableName};
@@ -18,64 +18,40 @@ use super::providers::Place;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CredentialSets {
     any: &'static [&'static [&'static str]],
-    beside: Option<&'static str> = None,
+    pub(super) beside: Option<&'static str> = None,
     ambient: bool = false,
 }
 
 impl CredentialSets {
-    pub(super) fn iter(self) -> impl Iterator<Item = &'static [&'static str]> { self.any.iter().copied() }
+    pub(super) fn first_complete<V>(self, value: impl Fn(&'static str) -> Option<V>, allows_login: bool) -> Option<Vec<(&'static str, V)>> {
+        let complete = self.any.iter().find_map(|names| names.iter().map(|&name| Some((name, value(name)?))).collect());
+        complete.or_else(|| (self.ambient && allows_login && self.any.iter().copied().flatten().all(|&name| value(name).is_none())).then(Vec::new))
+    }
 }
 
-pub const AWS_ACCESS_KEY_ID: &str = "AWS_ACCESS_KEY_ID";
-pub const AWS_ROLE_ARN: &str = "AWS_ROLE_ARN";
-pub const AWS_SECRET_ACCESS_KEY: &str = "AWS_SECRET_ACCESS_KEY";
-pub const AWS_SESSION_TOKEN: &str = "AWS_SESSION_TOKEN";
-pub const AWS_WEB_IDENTITY_TOKEN_FILE: &str = "AWS_WEB_IDENTITY_TOKEN_FILE";
-pub const AWS: CredentialSets = CredentialSets { any: &[&[AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY], &[AWS_ROLE_ARN, AWS_WEB_IDENTITY_TOKEN_FILE]], beside: Some(AWS_SESSION_TOKEN), ambient: true };
-
-pub const AZURE_AUTHORITY_HOST: &str = "AZURE_AUTHORITY_HOST";
-pub const AZURE_ACCESS_TOKEN: &str = "AZURE_ACCESS_TOKEN";
-pub const AZURE_CLIENT_ID: &str = "AZURE_CLIENT_ID";
-pub const AZURE_CLIENT_SECRET: &str = "AZURE_CLIENT_SECRET";
-pub const AZURE_FEDERATED_TOKEN_FILE: &str = "AZURE_FEDERATED_TOKEN_FILE";
-pub const AZURE_TENANT_ID: &str = "AZURE_TENANT_ID";
-pub const AZURE: CredentialSets = CredentialSets {
-    any: &[&[AZURE_ACCESS_TOKEN], &[AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET], &[AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_FEDERATED_TOKEN_FILE], &[AZURE_CLIENT_ID]],
-    beside: Some(AZURE_AUTHORITY_HOST),
+pub(super) const AWS: CredentialSets =
+    CredentialSets { any: &[&["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"], &["AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE"]], beside: Some("AWS_SESSION_TOKEN"), ambient: true };
+pub(super) const AZURE: CredentialSets = CredentialSets {
+    any: &[&["AZURE_ACCESS_TOKEN"], &["AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET"], &["AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_FEDERATED_TOKEN_FILE"], &["AZURE_CLIENT_ID"]],
+    beside: Some("AZURE_AUTHORITY_HOST"),
     ambient: true,
 };
-
-pub const BACKBLAZE: CredentialSets = CredentialSets { any: &[&["B2_APPLICATION_KEY_ID", "B2_APPLICATION_KEY"]], .. };
-
-pub const CLOUDFLARE: CredentialSets = CredentialSets { any: &[&["CLOUDFLARE_API_TOKEN"]], .. };
-pub const R2: CredentialSets = CredentialSets { any: &[&["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT"]], beside: Some(R2_SESSION_TOKEN), .. };
-pub const R2_BUCKETS: CredentialSets = CredentialSets { any: &[&["CLOUDFLARE_API_TOKEN", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT"]], ..R2 };
-pub const R2_SESSION_TOKEN: &str = "R2_SESSION_TOKEN";
-
-pub const DIGITALOCEAN: CredentialSets = CredentialSets { any: &[&["DIGITALOCEAN_TOKEN"], &["DIGITALOCEAN_ACCESS_TOKEN"]], .. };
-pub const SPACES: CredentialSets = CredentialSets { any: &[&["SPACES_KEY", "SPACES_SECRET"]], .. };
+pub(super) const BACKBLAZE: CredentialSets = CredentialSets { any: &[&["B2_APPLICATION_KEY_ID", "B2_APPLICATION_KEY"]], .. };
+pub(super) const CLOUDFLARE: CredentialSets = CredentialSets { any: &[&["CLOUDFLARE_API_TOKEN"]], .. };
+pub(super) const DIGITALOCEAN: CredentialSets = CredentialSets { any: &[&["DIGITALOCEAN_TOKEN"], &["DIGITALOCEAN_ACCESS_TOKEN"]], .. };
+pub(super) const DOPPLER: CredentialSets = CredentialSets { any: &[&[DOPPLER_TOKEN]], .. };
+pub(super) const GOOGLE: CredentialSets = CredentialSets { any: &[&["GOOGLE_SERVICE_ACCOUNT_JSON"], &["GOOGLE_EXTERNAL_ACCOUNT_JSON"]], ambient: true, .. };
+pub(super) const HOSTINGER: CredentialSets = CredentialSets { any: &[&["HOSTINGER_API_TOKEN"]], .. };
+pub(super) const INCUS: CredentialSets = CredentialSets { any: &[&["INCUS_CLIENT_IDENTITY"]], beside: Some("INCUS_SERVER_CA"), .. };
+pub(super) const NETBIRD: CredentialSets = CredentialSets { any: &[&["NETBIRD_TOKEN"]], .. };
+pub(super) const POSTGRES: CredentialSets = CredentialSets { any: &[&["PGPASSWORD"]], .. };
+pub(super) const R2: CredentialSets = CredentialSets { any: &[&["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT"]], beside: Some("R2_SESSION_TOKEN"), .. };
+const R2_BUCKETS: CredentialSets = CredentialSets { any: &[&["CLOUDFLARE_API_TOKEN", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT"]], ..R2 };
+pub(super) const S3: CredentialSets = CredentialSets { any: &[&["S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"]], beside: Some("S3_SESSION_TOKEN"), .. };
+pub(super) const SPACES: CredentialSets = CredentialSets { any: &[&["SPACES_KEY", "SPACES_SECRET"]], .. };
+pub(super) const TAILSCALE: CredentialSets = CredentialSets { any: &[&["TAILSCALE_API_KEY"], &["TAILSCALE_OAUTH_CLIENT_ID", "TAILSCALE_OAUTH_CLIENT_SECRET"]], .. };
 
 pub const DOPPLER_TOKEN: &str = "DOPPLER_TOKEN";
-pub const DOPPLER: CredentialSets = CredentialSets { any: &[&[DOPPLER_TOKEN]], .. };
-
-pub const GOOGLE_EXTERNAL_ACCOUNT: &str = "GOOGLE_EXTERNAL_ACCOUNT_JSON";
-pub const GOOGLE_SERVICE_ACCOUNT: &str = "GOOGLE_SERVICE_ACCOUNT_JSON";
-pub const GOOGLE: CredentialSets = CredentialSets { any: &[&[GOOGLE_SERVICE_ACCOUNT], &[GOOGLE_EXTERNAL_ACCOUNT]], ambient: true, .. };
-
-pub const HOSTINGER: CredentialSets = CredentialSets { any: &[&["HOSTINGER_API_TOKEN"]], .. };
-
-pub const INCUS: CredentialSets = CredentialSets { any: &[&["INCUS_CLIENT_IDENTITY"]], beside: Some(INCUS_SERVER_CA), .. };
-pub const INCUS_SERVER_CA: &str = "INCUS_SERVER_CA";
-
-pub const NETBIRD: CredentialSets = CredentialSets { any: &[&["NETBIRD_TOKEN"]], .. };
-
-pub const POSTGRES: CredentialSets = CredentialSets { any: &[&["PGPASSWORD"]], .. };
-
-pub const S3: CredentialSets = CredentialSets { any: &[&["S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY"]], beside: Some(S3_SESSION_TOKEN), .. };
-pub const S3_SESSION_TOKEN: &str = "S3_SESSION_TOKEN";
-
-pub const TAILSCALE: CredentialSets = CredentialSets { any: &[&["TAILSCALE_API_KEY"], &["TAILSCALE_OAUTH_CLIENT_ID", "TAILSCALE_OAUTH_CLIENT_SECRET"]], .. };
-
 pub const ROOT_KEY: &str = "ZIRBANA_ROOT_KEY";
 const APP_VARIABLE_PREFIX: &str = "ZIRBANA_APP_";
 
@@ -88,38 +64,29 @@ pub enum Secret {
 }
 
 impl Secret {
-    #[must_use]
-    pub fn credential(scope: Option<&VariableName>, sets: CredentialSets) -> Self { Self::Credential { scope: scope.cloned(), sets } }
+    pub(super) fn credential(scope: Option<&VariableName>, sets: CredentialSets) -> Self { Self::Credential { scope: scope.cloned(), sets } }
 
-    pub(crate) fn of_capacity(capacity: &Capacity, scope: Option<&VariableName>) -> Option<Self> {
+    pub(super) fn of_capacity(capacity: &Capacity, scope: Option<&VariableName>) -> Option<Self> {
         let place = Place::of_capacity(capacity, None).filter(|_| !matches!(capacity, Capacity::Incus(incus::Machine { endpoint: incus::Endpoint::Unix(_), .. })))?;
-        Some(Self::credential(scope.or_else(|| capacity.credential_scope()), sets_of(&place)))
+        Some(Self::credential(scope.or_else(|| capacity.credential_scope()), place.supplier().1))
     }
 
-    pub(crate) fn of_zone(zone: &DnsZone) -> Option<Self> {
-        let sets = if matches!(zone, DnsZone::Cloudflare(_)) { CLOUDFLARE } else { sets_of(&Place::of_zone(zone)?) };
+    pub(super) fn of_zone(zone: &DnsZone) -> Option<Self> {
+        let sets = if matches!(zone, DnsZone::Cloudflare(_)) { CLOUDFLARE } else { Place::of_zone(zone)?.supplier().1 };
         Some(Self::credential(zone.credential_scope(), sets))
     }
 
-    pub fn variables(&self) -> impl Iterator<Item = Cow<'_, str>> { self.sets().into_iter().flatten() }
-
-    pub(crate) fn ancillary_variables(&self) -> impl Iterator<Item = Cow<'_, str>> {
+    pub fn variables(&self) -> impl Iterator<Item = Cow<'_, str>> {
         match self {
-            Self::Named(_) => None,
-            Self::Credential { scope, sets } => sets.beside.map(|name| credential_variable(scope.as_ref(), name)),
+            Self::Named(name) => Either::Left(iter::once(Cow::Borrowed(name.as_ref()))),
+            Self::Credential { scope, sets } => Either::Right(sets.any.iter().copied().flatten().chain(&sets.beside).map(move |name| credential_variable(scope.as_ref(), name))),
         }
-        .into_iter()
     }
 
-    pub(super) fn is_supplied(&self, held: impl Fn(&str) -> bool, allow_ambient: bool) -> bool {
-        let is_ambient = allow_ambient && matches!(self, Self::Credential { scope: None, sets } if sets.ambient);
-        self.sets().iter().any(|set| set.iter().all(|name| held(name))) || is_ambient && !self.variables().any(|name| held(&name))
-    }
-
-    fn sets(&self) -> Vec<Vec<Cow<'_, str>>> {
+    pub(super) fn is_supplied(&self, held: impl Fn(&str) -> bool, allows_login: bool) -> bool {
         match self {
-            Self::Named(name) => vec![vec![Cow::Borrowed(name.as_ref())]],
-            Self::Credential { scope, sets } => sets.iter().map(|set| set.iter().map(|name| credential_variable(scope.as_ref(), name)).collect()).collect(),
+            Self::Named(name) => held(name.as_ref()),
+            Self::Credential { scope, sets } => sets.first_complete(|name| held(&credential_variable(scope.as_ref(), name)).then_some(()), allows_login && scope.is_none()).is_some(),
         }
     }
 }
@@ -165,16 +132,16 @@ impl From<&Mesh> for Secret {
 }
 
 impl From<&Provider> for Secret {
-    fn from(provider: &Provider) -> Self { Self::credential(provider.credential_scope(), sets_of(&provider.into())) }
+    fn from(provider: &Provider) -> Self { Self::credential(provider.credential_scope(), Place::from(provider).supplier().1) }
 }
 
 impl fmt::Display for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Named(name) => write!(f, "secret `{name}`"),
-            Self::Credential { .. } => {
-                let sets = self.sets();
-                write!(f, "credential {}", sets.iter().format_with(", or ", |set, joined| joined(&set.iter().format_with(" with ", |name, out| out(&format_args!("`{name}`"))))))
+            Self::Credential { scope, sets } => {
+                let row = |names: &&[&str]| names.iter().map(|name| format!("`{}`", credential_variable(scope.as_ref(), name))).join(" with ");
+                write!(f, "credential {}", sets.any.iter().map(row).format(", or "))
             }
         }
     }
@@ -182,18 +149,7 @@ impl fmt::Display for Secret {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const fn sets_of(place: &Place<'_>) -> CredentialSets {
-    match place {
-        Place::Aws { .. } => AWS,
-        Place::Azure { .. } => AZURE,
-        Place::Digitalocean { .. } => DIGITALOCEAN,
-        Place::Google { .. } => GOOGLE,
-        Place::Hostinger { .. } => HOSTINGER,
-        Place::Incus { .. } => INCUS,
-    }
-}
-
-pub(crate) fn credential_variable<'variable>(scope: Option<&VariableName>, name: &'variable str) -> Cow<'variable, str> {
+pub(super) fn credential_variable<'variable>(scope: Option<&VariableName>, name: &'variable str) -> Cow<'variable, str> {
     scope.map_or(Cow::Borrowed(name), |scope| Cow::Owned(format!("{scope}_{name}")))
 }
 

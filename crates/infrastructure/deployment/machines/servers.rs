@@ -20,7 +20,7 @@ use zirbana_ssh::SshError;
 use zirbana_state::StateFailure;
 
 use crate::accounts::Accounts;
-use crate::accounts::compute::{is_ordered, launch, provider, retention, size};
+use crate::accounts::compute::{launch, provider, retention, size};
 use crate::inventory::Provision;
 use crate::machines::connections::{Connections, login};
 use crate::network::Topology;
@@ -88,18 +88,15 @@ fn allocated(machine: &Machine, state: &Snapshot) -> Result<Option<Recorded>, De
 fn retains(machine: &Machine, recorded: &Capacity) -> Result<(), DeploymentError> {
     let is_here = recorded.provider_scope() == machine.capacity.provider_scope();
     is_here.ok_or_else(|| unsupported(machine, format!("its server is recorded as {recorded}, in another account or location than declared. Retire that server first")))?;
-    let login = match machine.reach() {
-        Reach::Created(login) if launch(recorded, &login).is_some() => Some(login),
-        _ => None,
-    };
-    let launched = |capacity: &Capacity| launch(capacity, login.as_ref()?);
+    let Reach::Created(login) = machine.reach() else { return Ok(()) };
+    let Some(former) = launch(recorded, &login) else { return Ok(()) };
+    let is_kept = |next: &Capacity| launch(next, &login).is_some_and(|next| next.is_same(former.as_ref()));
     let stated = |capacity: &Capacity| BTreeMap::<String, BTreeMap<String, Value>>::deserialize(serde_json::to_value(capacity)?);
     let (held, wanted) = (stated(recorded)?, stated(&machine.capacity)?);
     let fixed = iter::zip(&held, &wanted).flat_map(|((kind, held), (_, wanted))| {
         held.keys().chain(wanted.keys()).unique().filter_map(move |option| {
             let changed = held.iter().filter(|(name, _)| *name != option).chain(wanted.get_key_value(option)).collect::<BTreeMap<_, _>>();
             let changed = Capacity::deserialize(json!({ kind.as_str(): changed }));
-            let is_kept = |next: &Capacity| launched(recorded).is_none_or(|former| launched(next).is_some_and(|next| next.is_same(former.as_ref())));
             changed.map(|changed| (!is_kept(&changed)).then_some(option)).transpose()
         })
     });
@@ -117,7 +114,7 @@ fn outstanding(machine: &Machine, held: Option<&Recorded>, Observation { identit
         (Origin::Existing(_), true, _) => Ok(None),
         (Origin::Existing(_), false, _) => Err(unsupported(machine, format!("declared {}, found {observed}", machine.capacity))),
         (_, _, PowerState::Deleting | PowerState::Deleted | PowerState::Unknown) => Err(unsupported(machine, format!("server {} is {}", identity.id, observed.state))),
-        (_, false, _) if is_ordered(&machine.capacity) =>
+        (_, false, _) if matches!(machine.capacity, Capacity::Hostinger(_)) =>
             Err(unsupported(machine, format!("declared {}, found {observed}. Its provider sells another size as an order of its own. Place it there, or declare the present size", machine.capacity))),
         (_, false, _) => Ok(Some(Provision::Resize)),
         (_, true, _) if held.is_none() => Ok(Some(Provision::Adopt)),
@@ -174,15 +171,13 @@ pub(crate) async fn converge(
     match due {
         Some(Provision::Resize) => {
             step.change(machines, &held, Change::Power(Power::Off), Some(Change::Power(Power::Cut))).await?;
-            let resized = step.change(machines, &held, Change::Resize(&size), None).await.map(drop).map_err(DeploymentError::from);
-            let is_decided = resized.is_ok() || step.request.outcome.is_some();
-            let settled = if is_decided {
-                let started = step.change(machines, &held, Change::Power(Power::On), None).await;
-                DeploymentError::cleaned(resized, started.map(drop).map_err(DeploymentError::from))
-            } else {
-                resized
-            };
-            settled?;
+            match step.change(machines, &held, Change::Resize(&size), None).await.map(drop).map_err(DeploymentError::from) {
+                Err(unsettled) if step.request.outcome.is_none() => return Err(unsettled),
+                resized => {
+                    let started = step.change(machines, &held, Change::Power(Power::On), None).await;
+                    DeploymentError::cleaned(resized, started.map(drop).map_err(DeploymentError::from))?;
+                }
+            }
         }
         Some(Provision::Start) => drop(step.change(machines, &held, Change::Power(Power::On), None).await?),
         Some(Provision::Allocate | Provision::Initialize | Provision::Adopt) | None => (),
@@ -206,14 +201,7 @@ pub(crate) async fn standing(machines: &dyn Supplier<machines::Machine>, held: &
     Ok(machines.recorded(held).await?.filter(|found| found.observed.power != PowerState::Deleted))
 }
 
-pub(crate) async fn record_host(claim: &Claim, name: &Name, host_key: String) -> Result<(), StateFailure> {
-    claim
-        .update(|state| {
-            state.hosts.insert(name.clone(), host_key);
-            Ok(())
-        })
-        .await
-}
+pub(crate) async fn record_host(claim: &Claim, name: &Name, host_key: String) -> Result<(), StateFailure> { claim.update(|state| Ok(state.hosts.insert(name.clone(), host_key))).await.map(drop) }
 
 // --- [FIRST_LOGIN]
 

@@ -44,11 +44,10 @@ impl Allowance for Project {
         let usage = usage(&self.client).await?.ok_or_else(|| PROVIDER.refuse(project, Refusal::Absent))?;
         let pool = self.pool.as_ref().map(|pool| format!("disk.{pool}"));
         let disks = iter::once("disk").chain(pool.as_deref()).map(|name| (name, disk_bytes));
+        let scope = QuotaScope { provider: PROVIDER, account: project.to_owned(), region: None };
         let limited = counts.into_iter().chain(disks).filter_map(|(name, required)| {
             let resource = usage.get(name)?;
-            let limit = u64::try_from(resource.limit).ok()?;
-            let scope = QuotaScope { provider: PROVIDER, account: project.to_owned(), region: None };
-            Some(Quota { scope, name: name.to_owned(), used: Some(resource.usage), limit: Some(limit), required, observed: None, counts_reservations: false }.complete())
+            Some(scope.quota(name, Some(resource.usage), Some(resource.limit.try_into().ok()?), required))
         });
         Ok(limited.collect())
     }

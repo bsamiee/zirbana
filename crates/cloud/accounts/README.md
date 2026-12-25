@@ -59,8 +59,8 @@ Each package lists the rights its kinds need. Connecting asks the provider nothi
 - `cloudflare::Account` can leave its ID out while the token lists exactly one account
 - `google::Client::account` names the signed-in account by its email, and is `None` for an external account that impersonates none
 - Access tokens of Azure and session tokens of AWS end after a while, and are not renewed
-- `ManagedIdentity` of Azure takes the client ID of a user-assigned identity
-- For the system-assigned identity of an Azure machine, set `AZURE_TOKEN_CREDENTIALS=prod`, or `Environment` passes it over
+- `ManagedIdentity` of Azure takes the client ID of a user-assigned identity, or `None` for the system-assigned one of the machine
+- `Environment` passes over the system-assigned identity of an Azure machine, unless `AZURE_TOKEN_CREDENTIALS=prod` is set
 
 ### [02.1]-[SECRETS_OF_AN_ENVIRONMENT]
 
@@ -251,6 +251,8 @@ What differs by account is in `Scope`:
 - `location` limits it to a region and zone. Name both on each `Observation` too, as nothing derives one from the other
 - `status` follows an `Operation`. Write it when an order or change returns one
 - `reaches` is needed when one login opens more than one account
+
+Keep a `Cache` in the account for what holds as long as the login, such as a client or an account ID. Its clones share what one of them read, and a failed read is tried again.
 
 ## [07]-[LIMITS]
 

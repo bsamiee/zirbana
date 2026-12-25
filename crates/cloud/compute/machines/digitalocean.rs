@@ -12,7 +12,7 @@ use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team, marked, network_tag, owner_tag};
 use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
-use super::{Change, DiskRetention, Machine, MachineDisk, Power, PowerState, Removal, Request};
+use super::{Change, DiskRetention, Machine, MachineDisk, Power, PowerState, Request};
 use crate::hardware::Hardware;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -88,17 +88,16 @@ impl Kind<Team> for Machine {
         let addresses = |scope: &str| droplet.networks.values().flatten().filter(|interface| interface.scope == scope).map(|interface| interface.ip_address).unique().collect();
         let has_address = droplet.networks.values().any(|interfaces| !interfaces.is_empty());
         let is_ready = droplet.locked != Some(true) && (power == PowerState::Stopped || power == PowerState::Running && has_address);
-        let data = droplet.volume_ids.into_iter().flatten().map(|volume| MachineDisk { id: Some(volume), interface: None, retention: DiskRetention::Retain, boot: false });
+        let data = droplet.volume_ids.into_iter().flatten().map(|volume| MachineDisk { id: Some(volume), retention: DiskRetention::Retain, boot: false, .. });
         let observed = Self {
             state: droplet.status,
             power,
             size: droplet.size_slug,
             hardware: Hardware { gpus: droplet.size.and_then(|size| size.gpu_info.map_or(Some(0), |gpus| gpus.count)), ..Hardware::sized(droplet.vcpus, droplet.memory) },
-            disks: iter::once(MachineDisk::ephemeral()).chain(data).collect(),
-            interfaces: Vec::new(),
+            disks: iter::once(MachineDisk { retention: DiskRetention::Delete, boot: true, .. }).chain(data).collect(),
             public: addresses("public"),
             private: addresses("private"),
-            removal: Removal::Stopped,
+            ..
         };
         let (id, owner) = (droplet.id.to_string(), marked(droplet.tags.iter().flatten()));
         let location = Location { region: Some(droplet.region.slug), zone: None };

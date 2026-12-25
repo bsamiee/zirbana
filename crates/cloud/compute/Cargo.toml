@@ -45,7 +45,7 @@ required-features = ["azure", "digitalocean", "google", "hostinger", "incus"]
 
 [[test]]
 name = "host"
-path = "../../../tests/crates/cloud/compute/host/main.rs"
+path = "../../../tests/crates/cloud/compute/host.rs"
 test = false
 required-features = ["aws"]
 

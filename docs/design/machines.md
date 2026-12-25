@@ -87,6 +87,7 @@ Disks arrive in the server as raw block devices. Zirbana does not format or moun
 - Azure chooses Trusted Launch for new servers where image and size allow it, unless `launch.security` states `'standard'` or `'trusted-launch'`
 - Trusted Launch turns on Secure Boot and a virtual TPM, so unsigned drivers such as CUDA need `'standard'`. An ordered server keeps its choice
 - Regional disks and global addresses of Google Cloud have their resource path as ID, such as `projects/shop/regions/europe-west1/disks/data`
+- Regional disks and global addresses of Google Cloud have their resource path as ID, such as `projects/shop/regions/europe-west1/disks/data`
 - Regional disks work like others. Global addresses are adopted and removed alone, as they belong to a load balancer and no server takes one
 - Reserved addresses replace the public address a server was launched with. AWS, Azure and Google Cloud give that one up, and connections to it end
 - AWS and DigitalOcean move an address in one step. Azure and Google Cloud release it first, and it answers nowhere for that moment

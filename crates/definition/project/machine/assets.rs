@@ -16,7 +16,8 @@ use crate::schema::{builder, record, words};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(untagged)]
 pub enum Asset<'environment> {
     Disk(&'environment Disk),
     Snapshot(&'environment DiskSnapshot),

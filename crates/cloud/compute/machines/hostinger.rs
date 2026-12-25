@@ -15,9 +15,9 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 use zirbana_accounts::hostinger::{Client, Subscription, cents};
 use zirbana_accounts::http::{Response, pages, stated};
-use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Progress, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier};
+use zirbana_accounts::{Discovery, Location, Observation, Operation, Owner, Progress, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier};
 
-use super::{BootDisk, Change, Machine, MachineDisk, Power, PowerState, Removal, Request};
+use super::{BootDisk, Change, DiskRetention, Machine, MachineDisk, Power, PowerState, Removal, Request};
 use crate::hardware::Hardware;
 use crate::offers::hostinger::{Plan, plans};
 
@@ -201,8 +201,6 @@ pub struct UpgradeEstimate {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn gone(machine: &str) -> Progress { Progress::Failed { reason: format!("VPS {machine} no longer exists") } }
-
 fn path<'path>(machine: &'path str, rest: &'path str) -> impl Iterator<Item = &'path str> { SERVERS.into_iter().chain([machine]).chain(rest.split('/')) }
 
 impl Account {
@@ -243,7 +241,7 @@ impl Account {
             let Page { data, meta } = self.client.get(path(&machine.identity.id, "backups"), &[("page", page.to_string().as_str())]).await?;
             Ok((data, Ok((page.saturating_mul(meta.per_page) < meta.total).then(|| page + 1))))
         })
-        .try_concat()
+        .try_collect()
         .await
     }
 
@@ -315,53 +313,8 @@ impl Account {
     async fn name(&self, server: &VirtualMachine, hostname: &str) -> Result<Progress, ProviderError> {
         match (server.is_ready(), server.is_named(hostname)) {
             (true, true) => Ok(Progress::Finished),
-            (true, false) => {
-                self.client.submit(Method::PUT, path(&server.id.to_string(), "hostname"), Some(&json!({ "hostname": hostname }))).await?;
-                Ok(Progress::Pending { after: None })
-            }
+            (true, false) => self.client.submit(Method::PUT, path(&server.id.to_string(), "hostname"), Some(&json!({ "hostname": hostname }))).await.map(|()| Progress::Pending { after: None }),
             (false, _) => Ok(Progress::Pending { after: None }),
-        }
-    }
-
-    async fn follow_purchase(&self, order: &Order, machine: Option<NonZero<u64>>, setup: &Setup) -> Result<Progress, ProviderError> {
-        let (number, hostname) = (order.id, setup.hostname.as_str());
-        let is_bought = |server: &VirtualMachine| Some(server.id) == machine || order.subscription_id.is_some() && server.subscription_id == order.subscription_id || server.is_named(hostname);
-        let servers = self.servers().await?;
-        let bought = PROVIDER.unique(format_args!("order {number}"), servers.into_iter().filter(is_bought))?;
-        match bought.as_ref().map(|server| (server, server.state.as_str(), server.power())) {
-            None => self.follow_payment(order, hostname).await,
-            Some((server, state, PowerState::Deleting | PowerState::Deleted)) => Ok(Progress::Failed { reason: format!("VPS {} of order {number} is {state}", server.id) }),
-            Some((server, state @ "error", _) | (server, state, PowerState::Suspended)) =>
-                Ok(Progress::Awaiting(format!("VPS {} of order {number} is in state {state}. Finish its setup or restore it in hPanel", server.id))),
-            Some((server, "initial", _)) if !server.is_locked() && !server.is_named(hostname) => self.install(&server.id.to_string(), setup).await.map(|()| Progress::Pending { after: None }),
-            Some((server, ..)) => self.name(server, hostname).await,
-        }
-    }
-
-    async fn follow_payment(&self, order: &Order, hostname: &str) -> Result<Progress, ProviderError> {
-        let paid = OptionFuture::from(order.subscription_id.as_deref().map(|id| self.subscribed(id))).await.transpose()?.flatten();
-        Ok(match paid.and_then(|paid| paid.status) {
-            Some(state) if matches!(state.as_str(), "cancelled" | "transferred") => Progress::Failed { reason: format!("the subscription of order {} is {state}", order.id) },
-            _ => order.payment(&format!("If its VPS already waits for setup in hPanel, set it up there with the hostname {hostname}")),
-        })
-    }
-
-    async fn follow_upgrade(&self, order: &Order, machine: &str, from: Option<&str>) -> Result<Progress, ProviderError> {
-        Ok(match self.server(machine).await? {
-            None => gone(machine),
-            Some(server) if server.plan.as_deref() == from => order.payment(&format!("VPS {machine} keeps its plan until then")),
-            Some(server) if server.is_ready() => Progress::Finished,
-            Some(_) => Progress::Pending { after: None },
-        })
-    }
-
-    async fn follow_ending(&self, machine: &str, subscription: &str) -> Result<Progress, ProviderError> {
-        match self.server(machine).await?.map(|server| server.power()) {
-            None | Some(PowerState::Deleted) => Ok(Progress::Finished),
-            Some(_) => Ok(match self.subscribed(subscription).await? {
-                Some(Subscription { is_auto_renewed: Some(true), .. }) => Progress::Failed { reason: format!("VPS {machine} stays, as subscription {subscription} still renews") },
-                ending => Progress::Ending { at: ending.and_then(|held| held.expires_at) },
-            }),
         }
     }
 
@@ -387,11 +340,10 @@ impl Account {
             power,
             size: size.unwrap_or(plan),
             hardware: Hardware::sized(server.cpus, server.memory),
-            disks: vec![MachineDisk::ephemeral()],
-            interfaces: Vec::new(),
+            disks: vec![MachineDisk { retention: DiskRetention::Delete, boot: true, .. }],
             public: server.ipv4.into_iter().chain(server.ipv6).flatten().filter_map(|interface| interface.address).unique().collect(),
-            private: Vec::new(),
             removal: Removal::TermEnd,
+            ..
         };
         let location = Location { region: server.data_center_id.map(|center| center.to_string()), zone: None };
         Ok(Observation { name: server.hostname, location, failure, ..Observation::new(id.clone(), id, owner, ready, observed) })
@@ -402,20 +354,6 @@ impl Account {
     async fn act(&self, machine: &Observation<Machine>, action: &str, body: &Value, hostname: Option<String>) -> Result<Operation, ProviderError> {
         let started: Started = self.client.write(Method::POST, path(&machine.identity.id, action), body).await?;
         Ok(Receipt::Action { machine: machine.identity.id.clone(), action: started.id, hostname }.into())
-    }
-
-    async fn follow_action(&self, machine: &str, action: NonZero<u64>, hostname: Option<&str>) -> Result<Progress, ProviderError> {
-        let found = self.client.find::<Started>(path(machine, &format!("actions/{action}"))).await?;
-        match (found.map(|found| found.state.unwrap_or_default()).as_deref(), hostname) {
-            (None, _) => Ok(Progress::Expired),
-            (Some("success"), None) => Ok(Progress::Finished),
-            (Some("success"), Some(hostname)) => match self.server(machine).await? {
-                None => Ok(gone(machine)),
-                Some(server) => self.name(&server, hostname).await,
-            },
-            (Some(state @ ("error" | "cancelled")), _) => Ok(Progress::Failed { reason: format!("action {action} on VPS {machine} is {state}") }),
-            (Some(_), _) => Ok(Progress::Pending { after: None }),
-        }
     }
 }
 
@@ -428,11 +366,53 @@ impl Scope for Account {
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(None) }
 
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
+        let gone = |machine: &str| Progress::Failed { reason: format!("VPS {machine} no longer exists") };
         match operation.receipt(PROVIDER)? {
-            Receipt::Action { machine, action, hostname } => self.follow_action(&machine, action, hostname.as_deref()).await,
-            Receipt::Purchase { order, machine, setup } => self.follow_purchase(&order, machine, &setup).await,
-            Receipt::Upgrade { order, machine, from } => self.follow_upgrade(&order, &machine, from.as_deref()).await,
-            Receipt::Ending { machine, subscription } => self.follow_ending(&machine, &subscription).await,
+            Receipt::Action { machine, action, hostname } => {
+                let found = self.client.find::<Started>(path(&machine, &format!("actions/{action}"))).await?;
+                match (found.map(|found| found.state.unwrap_or_default()).as_deref(), hostname) {
+                    (None, _) => Ok(Progress::Expired),
+                    (Some("success"), None) => Ok(Progress::Finished),
+                    (Some("success"), Some(hostname)) => match self.server(&machine).await? {
+                        None => Ok(gone(&machine)),
+                        Some(server) => self.name(&server, &hostname).await,
+                    },
+                    (Some(state @ ("error" | "cancelled")), _) => Ok(Progress::Failed { reason: format!("action {action} on VPS {machine} is {state}") }),
+                    (Some(_), _) => Ok(Progress::Pending { after: None }),
+                }
+            }
+            Receipt::Purchase { order, machine, setup } => {
+                let (number, hostname, servers) = (order.id, setup.hostname.as_str(), self.servers().await?);
+                let is_bought = |server: &VirtualMachine| Some(server.id) == machine || order.subscription_id.is_some() && server.subscription_id == order.subscription_id || server.is_named(hostname);
+                let bought = PROVIDER.unique(format_args!("order {number}"), servers.into_iter().filter(is_bought))?;
+                match bought.as_ref().map(|server| (server, server.state.as_str(), server.power())) {
+                    None => {
+                        let paid = OptionFuture::from(order.subscription_id.as_deref().map(|id| self.subscribed(id))).await.transpose()?.flatten();
+                        Ok(match paid.and_then(|paid| paid.status).as_deref() {
+                            Some(state @ ("cancelled" | "transferred")) => Progress::Failed { reason: format!("the subscription of order {number} is {state}") },
+                            _ => order.payment(&format!("If its VPS already waits for setup in hPanel, set it up there with the hostname {hostname}")),
+                        })
+                    }
+                    Some((server, state, PowerState::Deleting | PowerState::Deleted)) => Ok(Progress::Failed { reason: format!("VPS {} of order {number} is {state}", server.id) }),
+                    Some((server, state @ "error", _) | (server, state, PowerState::Suspended)) =>
+                        Ok(Progress::Awaiting(format!("VPS {} of order {number} is in state {state}. Finish its setup or restore it in hPanel", server.id))),
+                    Some((server, "initial", _)) if !server.is_locked() && !server.is_named(hostname) => self.install(&server.id.to_string(), &setup).await.map(|()| Progress::Pending { after: None }),
+                    Some((server, ..)) => self.name(server, hostname).await,
+                }
+            }
+            Receipt::Upgrade { order, machine, from } => Ok(match self.server(&machine).await? {
+                None => gone(&machine),
+                Some(server) if server.plan == from => order.payment(&format!("VPS {machine} keeps its plan until then")),
+                Some(server) if server.is_ready() => Progress::Finished,
+                Some(_) => Progress::Pending { after: None },
+            }),
+            Receipt::Ending { machine, subscription } => Ok(match self.server(&machine).await?.map(|server| server.power()) {
+                None | Some(PowerState::Deleted) => Progress::Finished,
+                Some(_) => match self.subscribed(&subscription).await? {
+                    Some(Subscription { is_auto_renewed: Some(true), .. }) => Progress::Failed { reason: format!("VPS {machine} stays, as subscription {subscription} still renews") },
+                    ending => Progress::Ending { at: ending.and_then(|held| held.expires_at) },
+                },
+            }),
         }
     }
 }
@@ -440,14 +420,6 @@ impl Scope for Account {
 #[async_trait]
 impl Supplier<Machine> for Account {
     fn list(&self) -> Discovery<'_, Machine> { stream::once(self.servers()).map_ok(|servers| stream::iter(servers).map(Ok)).try_flatten().and_then(|server| self.observe(server)).boxed() }
-
-    async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Machine>>, ProviderError> {
-        let found = match lookup {
-            Lookup::Id(id) => self.server(id).await?,
-            Lookup::Owner(owner) => PROVIDER.unique(lookup, self.servers().await?.into_iter().filter(|server| server.owner() == Some(Owner::Request(owner))))?,
-        };
-        OptionFuture::from(found.map(|server| self.observe(server))).await.transpose()
-    }
 
     fn replay(&self) -> Replay { Replay::Mark }
 
@@ -476,12 +448,8 @@ impl Supplier<Machine> for Account {
     }
 
     async fn delete(&self, found: &Observation<Machine>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        match self.server(&found.identity.id).await? {
-            None => Ok(None),
-            Some(server) => {
-                let subscription = self.renew(server.subscription()?, false).await?.id;
-                Ok(Some(Receipt::Ending { machine: found.identity.id.clone(), subscription }.into()))
-            }
-        }
+        let Some(server) = self.server(&found.identity.id).await? else { return Ok(None) };
+        let subscription = self.renew(server.subscription()?, false).await?.id;
+        Ok(Some(Receipt::Ending { machine: found.identity.id.clone(), subscription }.into()))
     }
 }

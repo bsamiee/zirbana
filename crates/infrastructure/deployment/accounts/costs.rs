@@ -37,14 +37,14 @@ impl<'account> BillingScope<'account> {
     #[must_use]
     pub fn of(capacity: &'account Capacity, environment: &'account Environment) -> Option<Self> {
         let account = match capacity {
-            Capacity::Aws(spec) => Some(BilledAccount::Aws { region: home_region(&spec.region) }),
-            Capacity::Azure(spec) => Some(BilledAccount::Azure { subscription: &spec.subscription }),
-            Capacity::Digitalocean(_) => Some(BilledAccount::Digitalocean),
-            Capacity::Google(spec) => Some(BilledAccount::Google { project: &spec.project, export: environment.billing_exports.get(&spec.project) }),
-            Capacity::Hostinger(_) => Some(BilledAccount::Hostinger),
-            Capacity::Ssh(_) | Capacity::Incus(_) => None,
+            Capacity::Aws(spec) => BilledAccount::Aws { region: home_region(&spec.region) },
+            Capacity::Azure(spec) => BilledAccount::Azure { subscription: &spec.subscription },
+            Capacity::Digitalocean(_) => BilledAccount::Digitalocean,
+            Capacity::Google(spec) => BilledAccount::Google { project: &spec.project, export: environment.billing_exports.get(&spec.project) },
+            Capacity::Hostinger(_) => BilledAccount::Hostinger,
+            Capacity::Ssh(_) | Capacity::Incus(_) => return None,
         };
-        account.map(|account| Self { account, credential: capacity.credential_scope() })
+        Some(Self { account, credential: capacity.credential_scope() })
     }
 }
 
@@ -54,7 +54,7 @@ impl Accounts {
     pub async fn statement(&self, scope: BillingScope<'_>, period: Range<Date>, at: Timestamp) -> Result<Statement, AccountError> {
         let (accounts, location) = (self.scope(scope.credential), Location::default());
         let account: Box<dyn Billing> = match scope.account {
-            BilledAccount::Aws { region } => Box::new(aws::Account::new(&accounts.aws(region, Provider::Aws).await?, location)),
+            BilledAccount::Aws { region } => Box::new(aws::Account::new(&accounts.aws(Some(region), Provider::Aws).await?, location)),
             BilledAccount::Azure { subscription } => Box::new(azure::Subscription { client: accounts.azure(Provider::Azure)?, id: subscription.to_owned(), group: None, location }),
             BilledAccount::Digitalocean => Box::new(accounts.digitalocean(Provider::Digitalocean)?),
             BilledAccount::Google { project, export } => {

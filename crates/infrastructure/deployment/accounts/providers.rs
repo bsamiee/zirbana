@@ -11,8 +11,7 @@ use zirbana::network;
 use zirbana::provider::{self, DnsZone, ObjectStorage};
 use zirbana_accounts::{Location, Observation, Provider, Resource, Supplier, aws, azure, cloudflare, digitalocean, google, incus};
 use zirbana_compute::addresses::Address;
-use zirbana_compute::disks::{Disk, Snapshot};
-use zirbana_compute::images::Image;
+use zirbana_compute::disks::{Disk, Image, Snapshot};
 use zirbana_compute::inventory::{Compute, Stock};
 use zirbana_compute::machines::{Machine, hostinger};
 use zirbana_dns::zones::Zone;
@@ -24,7 +23,7 @@ use zirbana_mesh_networks::peers::Peer;
 use zirbana_mesh_networks::{netbird, tailscale};
 use zirbana_virtual_networks::Networks;
 
-use super::credentials::{NETBIRD, TAILSCALE};
+use super::credentials::{AWS, AZURE, CredentialSets, DIGITALOCEAN, GOOGLE, HOSTINGER, INCUS, NETBIRD, TAILSCALE};
 use super::{AccountError, Accounts};
 use crate::DeploymentError;
 
@@ -86,14 +85,16 @@ impl<'declared> Place<'declared> {
         }
     }
 
-    pub(crate) const fn provider(&self) -> Provider {
+    pub(crate) const fn provider(&self) -> Provider { self.supplier().0 }
+
+    pub(super) const fn supplier(&self) -> (Provider, CredentialSets) {
         match self {
-            Self::Aws { .. } => Provider::Aws,
-            Self::Azure { .. } => Provider::Azure,
-            Self::Digitalocean { .. } => Provider::Digitalocean,
-            Self::Google { .. } => Provider::Google,
-            Self::Hostinger { .. } => Provider::Hostinger,
-            Self::Incus { .. } => Provider::Incus,
+            Self::Aws { .. } => (Provider::Aws, AWS),
+            Self::Azure { .. } => (Provider::Azure, AZURE),
+            Self::Digitalocean { .. } => (Provider::Digitalocean, DIGITALOCEAN),
+            Self::Google { .. } => (Provider::Google, GOOGLE),
+            Self::Hostinger { .. } => (Provider::Hostinger, HOSTINGER),
+            Self::Incus { .. } => (Provider::Incus, INCUS),
         }
     }
 }
@@ -117,26 +118,15 @@ pub(crate) trait Cloud: Compute + Networks + ZoneProvider + Catalog + servers::A
 impl<Held: Compute + Networks + ZoneProvider + Catalog + servers::Access> Cloud for Held {}
 
 #[derive(Debug)]
-pub(crate) enum Account {
-    Cloud(Arc<dyn Cloud>),
-    Compute(Arc<dyn Compute>),
-}
+pub(crate) struct Account(Arc<dyn Compute>);
 
 impl Account {
-    pub(crate) fn stock(&self) -> &dyn Compute {
-        match self {
-            Self::Cloud(held) => &**held,
-            Self::Compute(held) => &**held,
-        }
-    }
+    pub(crate) fn stock(&self) -> &dyn Compute { &*self.0 }
 
-    pub(crate) fn machines(&self) -> &dyn Supplier<Machine> { self.stock().stock().machines }
-
-    pub(crate) fn addresses(&self) -> Result<&dyn Supplier<Address>, AccountError> { self.storage() }
+    pub(crate) fn machines(&self) -> &dyn Supplier<Machine> { self.0.stock().machines }
 
     pub(crate) fn storage<T: Stocked>(&self) -> Result<&dyn Supplier<T>, AccountError> {
-        let held = self.stock();
-        T::among(held.stock()).ok_or_else(|| AccountError::Unavailable { target: held.provider().to_string(), missing: T::NAME })
+        T::among(self.0.stock()).ok_or_else(|| AccountError::Unavailable { target: self.0.provider().to_string(), missing: T::NAME })
     }
 }
 
@@ -161,33 +151,27 @@ stocked!(Disk in disks, Snapshot in snapshots, Image in images, Address in addre
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Accounts {
-    async fn at(&self, place: Place<'_>, target: impl fmt::Display) -> Result<Account, AccountError> {
+    async fn cloud(&self, place: Place<'_>, target: impl fmt::Display) -> Result<Arc<dyn Cloud>, AccountError> {
         let located = |region: Option<&str>, zone: Option<&str>| Location { region: region.map(str::to_owned), zone: zone.map(str::to_owned) };
         Ok(match place {
-            Place::Aws { region, zone } => Account::Cloud(Arc::new(aws::Account::new(&self.aws(region, target).await?, located(Some(region), zone)))),
-            Place::Azure { subscription, group, region, zone } => {
-                let subscription = azure::Subscription { client: self.azure(target)?, id: subscription.to_owned(), group: group.map(str::to_owned), location: located(region, zone) };
-                Account::Cloud(Arc::new(subscription))
-            }
-            Place::Digitalocean { region } => Account::Cloud(Arc::new(digitalocean::Team::new(self.digitalocean(target)?, region.map(str::to_owned)))),
-            Place::Google { project, region, zone } => Account::Cloud(Arc::new(google::Project { client: self.google(target)?, id: project.to_owned(), location: located(region, zone) })),
-            Place::Hostinger { data_center } => Account::Compute(Arc::new(hostinger::Account::new(self.hostinger(target)?, data_center))),
-            Place::Incus { machine, pool } => Account::Compute(Arc::new(incus::Project::new(self.incus(machine)?, pool.map(str::to_owned)))),
+            Place::Aws { region, zone } => Arc::new(aws::Account::new(&self.aws(Some(region), target).await?, located(Some(region), zone))),
+            Place::Azure { subscription, group, region, zone } =>
+                Arc::new(azure::Subscription { client: self.azure(target)?, id: subscription.to_owned(), group: group.map(str::to_owned), location: located(region, zone) }),
+            Place::Digitalocean { region } => Arc::new(digitalocean::Team::new(self.digitalocean(target)?, region.map(str::to_owned))),
+            Place::Google { project, region, zone } => Arc::new(google::Project { client: self.google(target)?, id: project.to_owned(), location: located(region, zone) }),
+            Place::Hostinger { .. } | Place::Incus { .. } => return Err(AccountError::Unavailable { target: place.provider().to_string(), missing: "networks, DNS zones or managed databases" }),
         })
-    }
-
-    async fn cloud(&self, place: Place<'_>, target: impl fmt::Display) -> Result<Arc<dyn Cloud>, AccountError> {
-        match self.at(place, target).await? {
-            Account::Cloud(held) => Ok(held),
-            Account::Compute(held) => Err(AccountError::Unavailable { target: held.provider().to_string(), missing: "networks, DNS zones or managed databases" }),
-        }
     }
 
     pub(crate) async fn compute(&self, capacity: &Capacity, id: Option<&str>) -> Result<Account, AccountError> { self.scope(capacity.credential_scope()).placed(capacity, id, None).await }
 
     pub(crate) async fn placed(&self, capacity: &Capacity, id: Option<&str>, placement: Option<DiskPlacement>) -> Result<Account, AccountError> {
         let place = Place::of_capacity(capacity, id).ok_or_else(|| AccountError::Unavailable { target: capacity.to_string(), missing: "provider account" })?;
-        self.at(place.within(placement.as_ref()), capacity).await
+        Ok(Account(match place.within(placement.as_ref()) {
+            Place::Hostinger { data_center } => Arc::new(hostinger::Account::new(self.hostinger(capacity)?, data_center)),
+            Place::Incus { machine, pool } => Arc::new(incus::Project::new(self.incus(machine)?, pool.map(str::to_owned))),
+            place => self.cloud(place, capacity).await?,
+        }))
     }
 
     pub(crate) async fn database_account(&self, target: impl fmt::Display, offering: &HostedService) -> Result<Arc<dyn Cloud>, AccountError> {
@@ -216,16 +200,20 @@ impl Accounts {
     pub(crate) async fn mesh_peers(&self, mesh: &network::Mesh) -> Result<Vec<Observation<Peer>>, AccountError> {
         let account = self.scope(mesh.credential_scope());
         let peers: Arc<dyn Supplier<Peer>> = match mesh {
-            network::Mesh::Netbird(network::Netbird { endpoint, .. }) => Arc::new(netbird::Client::connect(endpoint.as_ref().clone(), account.token(NETBIRD, mesh)?)?),
-            network::Mesh::Tailscale(network::Tailnet { tailnet, .. }) => Arc::new(account.tailscale(mesh)?.tailnet(tailnet)),
+            network::Mesh::Netbird(network::Netbird { endpoint, .. }) => {
+                let [token] = account.keys(NETBIRD, mesh)?;
+                Arc::new(netbird::Client::connect(endpoint.as_ref().clone(), token)?)
+            }
+            network::Mesh::Tailscale(network::Tailnet { tailnet, .. }) => {
+                let client = account.client(&account.clients.tailscale, TAILSCALE, mesh, |row| match *row {
+                    [(_, token)] => Some(tailscale::Client::connect(tailscale::Credential::AccessToken(token))),
+                    [(_, id), (_, secret)] => Some(tailscale::Client::connect(tailscale::Credential::OauthClient { id, secret })),
+                    _ => None,
+                });
+                Arc::new(client?.tailnet(tailnet))
+            }
         };
         Ok(peers.discover().try_collect().await?)
-    }
-
-    fn tailscale(&self, mesh: &network::Mesh) -> Result<tailscale::Client, AccountError> {
-        let oauth = || self.keys(TAILSCALE, mesh).map(|[id, secret]| tailscale::Credential::OauthClient { id, secret });
-        let connect = || Ok(tailscale::Client::connect(self.token(TAILSCALE, mesh).map(tailscale::Credential::AccessToken).or_else(|_| oauth())?)?);
-        self.clients.tailscale.get_or_try_init(connect).cloned()
     }
 
     // --- [ZONES]

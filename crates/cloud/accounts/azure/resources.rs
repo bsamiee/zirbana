@@ -57,10 +57,6 @@ pub struct Resource<P> {
     pub rest: Map<String, Value>,
 }
 
-impl<P> Resource<P> {
-    pub fn tag(&self, tag: &str) -> Option<&str> { self.tags.as_ref()?.iter().find_map(|(key, value)| key.eq_ignore_ascii_case(tag).then_some(value.as_str())) }
-}
-
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Reference {
     pub id: Option<String>,

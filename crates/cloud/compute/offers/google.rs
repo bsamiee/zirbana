@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::error::Report;
 
 use async_trait::async_trait;
-use bytesize::{GB, GIB};
+use bytesize::GIB;
 use futures::{TryStreamExt, future};
 use google_cloud_billing_v1::model::Sku;
 use google_cloud_compute_v1::client::{MachineTypes, Zones};
@@ -19,9 +19,9 @@ use zirbana_accounts::compute_engine::zone_of;
 use zirbana_accounts::google::{Project, items, optional};
 use zirbana_accounts::{ProviderError, Scope};
 use zirbana_costs::prices::google::{covers, price, skus};
-use zirbana_costs::prices::{Measure, Period, Price};
+use zirbana_costs::prices::{Period, Price};
 
-use super::{Availability, Catalog, Location, LocationKind, Offer, Storage};
+use super::{Availability, Catalog, Location, LocationKind, Offer, Storage, notes};
 use crate::hardware::{Hardware, architecture};
 use crate::machines::Size;
 use crate::machines::google::PROVIDER;
@@ -80,7 +80,7 @@ impl Catalog for Project {
                 storage: limit.map(|total_bytes| Storage::AttachmentLimit { total_bytes, devices: machine.maximum_persistent_disks.and_then(|count| count.try_into().ok()) }),
                 locations: [Location { kind: LocationKind::Zone { region: Some(region.to_owned()) }, id: zone.to_owned(), availability }].into(),
                 prices: quoted.iter().cloned().collect(),
-                notes: status.as_ref().err().map(|error| Report::new(error).to_string()).into_iter().chain(unlisted).chain(shared).collect(),
+                notes: notes([status.as_ref().err()]).into_iter().chain(unlisted).chain(shared).collect(),
                 price_warnings: quoted.err().into_iter().collect(),
                 ..
             }
@@ -113,9 +113,16 @@ impl<'catalog> Meters<'catalog> {
     fn hourly(&self, machine: &MachineType, hardware: &Hardware) -> Result<Price, String> {
         let name = machine.name.as_deref().unwrap_or_default();
         let parts = self.parts(machine, hardware).ok_or_else(|| format!("The public price list has no on-demand rate for {name}, or Compute Engine describes it in part"))?;
-        let costs = parts.iter().map(|(subject, quantity)| match self.of(subject) {
-            [sku] => hourly_cost(sku, *quantity),
-            _ => Err(format!("The regional catalog has no single on-demand price of {subject} for {name}")),
+        let costs = parts.iter().map(|(subject, quantity)| {
+            let [sku] = self.of(subject) else { return Err(format!("The regional catalog has no single on-demand price of {subject} for {name}")) };
+            let Price { amount, product, measure, period, .. } = price(sku).map_err(|error| Report::new(error).to_string())?;
+            let hours = match period {
+                Period::Hour => Some(1),
+                Period::Month => Some(730),
+                _ => None,
+            };
+            let cost = hours.and_then(|hours| amount.checked_mul(*quantity)?.checked_div(Decimal::from(measure.size()) * Decimal::from(hours)));
+            cost.ok_or_else(|| format!("{product}: no hourly cost follows from its unit"))
         });
         let amount = costs.sum::<Result<_, _>>()?;
         let product = format!("{name} ({})", parts.iter().map(|(subject, _)| subject).format(", "));
@@ -133,20 +140,17 @@ impl<'catalog> Meters<'catalog> {
             ([series, ..], Some(chips)) => Some((series.replacen("ct", "TpuV", 1), chips.into())),
             _ => shares_card(machine).then(|| ("1/8 vGPU no lssd".to_owned(), vcpus / Decimal::from(6))),
         };
-        match whole {
-            Some(part) => Some(vec![part]),
-            None => self.components(machine, &words, vcpus, Decimal::from(hardware.memory_bytes?)),
+        if let Some(part) = whole {
+            return Some(vec![part]);
         }
-    }
-
-    fn components(&self, machine: &MachineType, words: &[&str], vcpus: Decimal, memory: Decimal) -> Option<Vec<(String, Decimal)>> {
-        let family = self.family(words)?;
-        let cores = shared_cores(machine.name.as_deref()?).or_else(|| (machine.is_shared_cpu != Some(true)).then_some(vcpus))?;
+        let family = self.family(&words)?;
+        let memory = Decimal::from(hardware.memory_bytes?);
+        let cores = shared_cores(name).or_else(|| (machine.is_shared_cpu != Some(true)).then_some(vcpus))?;
         let ceiling = if family == "custom" { Decimal::new(65, 1) } else { Decimal::from(8) } * cores * Decimal::from(GIB);
         let included = if words.ends_with(&["ext"]) { memory.min(ceiling) } else { memory };
         let premium = words.starts_with(&["m2"]).then(|| format!("Memory Optimized Upgrade Premium for {family}"));
         let rated = iter::once(family.to_owned()).chain(premium).flat_map(|group| [(format!("{group} Core"), cores), (format!("{group} Ram"), included)]);
-        let disk = match words {
+        let disk = match words.as_slice() {
             ["a2" | "a3" | "c3" | "c3d", ..] => "SSD backed Local Storage".to_owned(),
             _ => format!("{family} Local SSD"),
         };
@@ -188,22 +192,6 @@ fn meter(description: &str) -> String {
     words.filter(|word| !matches!(*word, "amd" | "arm" | "gpu" | "nvidia" | "running" | "tesla")).map(|word| if word == "plus" { "mega" } else { word }).collect()
 }
 
-fn hourly_cost(sku: &Sku, quantity: Decimal) -> Result<Decimal, String> {
-    let Price { amount, product, measure, period, .. } = price(sku).map_err(|error| Report::new(error).to_string())?;
-    let unit = match measure {
-        Measure::Item => 1,
-        Measure::Gibibyte => GIB,
-        Measure::Gigabyte => GB,
-    };
-    let hours = match period {
-        Period::Hour => Some(1),
-        Period::Month => Some(730),
-        _ => None,
-    };
-    let cost = hours.and_then(|hours| amount.checked_mul(quantity)?.checked_div(Decimal::from(unit) * Decimal::from(hours)));
-    cost.ok_or_else(|| format!("{product}: no hourly cost follows from its unit"))
-}
-
 // --- [SPECIFICATIONS]
 
 pub(crate) async fn machine_type(project: &Project, zone: &str, name: &str) -> Result<Option<MachineType>, ProviderError> {
@@ -215,7 +203,7 @@ async fn listed(project: &Project, zone: &str, name: &str) -> Result<Option<Mach
         let types = project.client.open(MachineTypes::builder()).await?;
         optional(types.get().set_project(&project.id).set_zone(zone).set_machine_type(name).send().await, "read the Compute Engine machine type")
     };
-    project.client.cached(&format!("{}/{zone}/{name}", project.id), read).await
+    project.client.cache.get(&format!("{}/{zone}/{name}", project.id), read).await
 }
 
 fn custom_machine_type(name: &str) -> Option<MachineType> {

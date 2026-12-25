@@ -1,4 +1,6 @@
 use core::fmt::{self, Debug};
+#[cfg(feature = "hostinger")]
+use core::iter;
 use core::ops::Range;
 use std::error::Report;
 
@@ -9,7 +11,7 @@ use jiff::civil::Date;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "hostinger")]
-use zirbana_accounts::hostinger::Subscription;
+use zirbana_accounts::hostinger::{Client, Subscription};
 use zirbana_accounts::{Owner, Provider, ProviderError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -22,8 +24,6 @@ mod azure;
 mod digitalocean;
 #[cfg(feature = "google")]
 pub mod google;
-#[cfg(feature = "hostinger")]
-mod hostinger;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -57,16 +57,13 @@ impl fmt::Display for Statement {
         writeln!(out)?;
         self.balances.iter().try_for_each(|balance| writeln!(out, "    {balance}"))?;
         #[cfg(feature = "hostinger")]
-        self.subscriptions.iter().try_for_each(|subscription| {
-            let currency = subscription.currency_code.as_ref().map_or_default(|code| format!(" {code}"));
-            write!(out, "    subscription · {}", subscription.id)?;
-            [&subscription.name, &subscription.status].into_iter().flatten().filter(|part| !part.is_empty()).try_for_each(|part| write!(out, " · {part}"))?;
-            subscription.total_price.iter().try_for_each(|amount| write!(out, " · total {amount}{currency}"))?;
-            subscription.renewal_price.iter().try_for_each(|amount| write!(out, " · renewal {amount}{currency}"))?;
-            subscription.next_billing_at.iter().try_for_each(|at| write!(out, " · next charge {at}"))?;
-            subscription.expires_at.iter().try_for_each(|at| write!(out, " · ends {at}"))?;
-            subscription.is_auto_renewed.iter().try_for_each(|renews| write!(out, " · {}", if *renews { "auto-renew" } else { "no auto-renew" }))?;
-            writeln!(out)
+        self.subscriptions.iter().try_for_each(|held| {
+            let currency = held.currency_code.as_ref().map_or_default(|code| format!(" {code}"));
+            let texts = [&held.name, &held.status].map(|text| text.clone().filter(|text| !text.is_empty()));
+            let amounts = [("total", held.total_price), ("renewal", held.renewal_price)].map(|(name, amount)| amount.map(|amount| format!("{name} {amount}{currency}")));
+            let dates = [("next charge", held.next_billing_at), ("ends", held.expires_at)].map(|(name, at)| at.map(|at| format!("{name} {at}")));
+            let renewal = held.is_auto_renewed.map(|renews| if renews { "auto-renew" } else { "no auto-renew" }.to_owned());
+            writeln!(out, "    subscription · {}", iter::once(Some(held.id.clone())).chain(texts).chain(amounts).chain(dates).chain([renewal]).flatten().format(" · "))
         })?;
         self.charges.iter().try_for_each(|charge| writeln!(out, "    {charge}"))?;
         self.warnings.iter().try_for_each(|warning| writeln!(out, "    Unknown · {warning}"))
@@ -143,4 +140,15 @@ pub struct Balance {
 pub struct ProjectBilling {
     pub project_id: String,
     pub billing_enabled: bool,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[cfg(feature = "hostinger")]
+#[async_trait]
+impl Billing for Client {
+    async fn statement(&self, period: Range<Date>, _: Timestamp) -> Result<Statement, ProviderError> {
+        let unlisted = Provider::Hostinger.refuse("the charges of the period", "Hostinger reports what each subscription costs, not what was charged");
+        Ok(Statement { subscriptions: self.subscriptions().await?, ..Statement::new(Provider::Hostinger, None, period, [Err(unlisted)]) })
+    }
 }

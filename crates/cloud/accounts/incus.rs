@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use reqwest::header::{ETAG, HeaderValue, IF_MATCH};
-use reqwest::{Certificate, Identity, Method, StatusCode, Url};
+use reqwest::{Certificate, Identity, Method, RequestBuilder, StatusCode, Url};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -13,10 +13,9 @@ use uuid::Uuid;
 
 use crate::errors::{ProviderError, Refusal};
 use crate::http;
-use crate::kind::{Kind, Natives};
 use crate::provider::{Operation, Progress, Provider, Submission};
 use crate::resource::{Location, Lookup, Observation};
-use crate::supplier::Scope;
+use crate::supplier::{Kind, Natives, Scope};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -91,7 +90,7 @@ impl Client {
 
     async fn submit_to(&self, member: Option<&str>, method: Method, path: &[&str], etag: Option<HeaderValue>, body: Option<Value>) -> Result<Option<Operation>, ProviderError> {
         let request = self.api.request(method, path.iter().copied())?.query(&[("target", member)]).headers(etag.map(|etag| (IF_MATCH, etag)).into_iter().collect());
-        let started = self.api.send(http::stating(request, body.as_ref())).await.and_then(|response| match response.status {
+        let started = self.api.send(body.iter().fold(request, RequestBuilder::json)).await.and_then(|response| match response.status {
             StatusCode::ACCEPTED => response.decode::<Envelope<Background>>().map(|answer| Some(Operation::new(PROVIDER, answer.metadata.id.into()))),
             _ => response.accepted().map(|_| None),
         });

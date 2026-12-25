@@ -15,7 +15,7 @@ use serde::Deserialize;
 use zirbana_accounts::azure::Subscription;
 use zirbana_accounts::{ProviderError, Refusal, Scope};
 use zirbana_costs::prices::azure::on_demand;
-use zirbana_costs::prices::{Listing, Price, Product};
+use zirbana_costs::prices::{Price, Product};
 
 use super::{Availability, Catalog, Location, LocationKind, Offer, Storage};
 use crate::hardware::{Hardware, architecture};
@@ -107,11 +107,10 @@ impl Catalog for Subscription {
     async fn offers(&self, size: Option<&Size>, at: Timestamp) -> Result<Vec<Offer>, ProviderError> {
         let (size, region) = (size.map(|size| size.name(PROVIDER)).transpose()?, location_name(self.region()?));
         let (sold, listing) = future::join(skus(self, &region), on_demand("Virtual Machines", &region, size.map(|size| ("armSkuName", size)), at)).await;
-        let listing = Listing { products: listing.products.into_iter().filter(is_linux_on_demand).collect(), ..listing };
         let sold = sold?;
         let asked = sold.iter().filter(|sku| size.is_none_or(|size| sku.name.eq_ignore_ascii_case(size)));
         let offers = asked.map(|sku| {
-            let (prices, price_warnings) = listing.quote(&sku.name, |product| product.has("armSkuName", &sku.name));
+            let (prices, price_warnings) = listing.quote(&sku.name, |product| product.has("armSkuName", &sku.name) && is_linux_on_demand(product));
             let locations = sku.locations(&region, self.location().zone.as_ref());
             Offer { provider: PROVIDER, name: sku.name.clone(), hardware: sku.hardware(), storage: sku.storage(), locations, prices, price_warnings, .. }
         });
@@ -120,10 +119,7 @@ impl Catalog for Subscription {
 
     async fn storage_prices(&self, kind: Option<&str>, bytes: NonZero<u64>, at: Timestamp) -> Result<Vec<Price>, ProviderError> {
         match disk_meter(kind.unwrap_or(STANDARD_DISK), PROVIDER.gibibytes(bytes)?) {
-            Some((product, meter)) => {
-                let listing = on_demand("Storage", &location_name(self.region()?), Some(("productName", product)), at).await;
-                Listing { products: listing.products.into_iter().filter(|sold| sold.has("meterName", &meter)).collect(), ..listing }.prices()
-            }
+            Some((product, meter)) => on_demand("Storage", &location_name(self.region()?), [("productName", product), ("meterName", meter.as_str())], at).await.prices(),
             None => Ok(Vec::new()),
         }
     }
@@ -160,7 +156,7 @@ async fn skus(subscription: &Subscription, region: &str) -> Result<Arc<[Resource
         let listed = subscription.client.list::<ResourceSku>(url).try_filter(|sku| ready(sku.resource_type.eq_ignore_ascii_case("virtualMachines")));
         listed.try_collect::<Vec<_>>().await.map(Arc::<[_]>::from)
     };
-    subscription.client.cached(&format!("{}/{region}", subscription.id.to_ascii_lowercase()), read).await
+    subscription.client.cache.get(&format!("{}/{region}", subscription.id.to_ascii_lowercase()), read).await
 }
 
 pub(crate) async fn sku(subscription: &Subscription, region: &str, size: &str) -> Result<ResourceSku, ProviderError> {

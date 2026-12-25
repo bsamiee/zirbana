@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use aws_sdk_costexplorer::Client;
 use aws_sdk_costexplorer::types::{DateInterval, Dimension, DimensionValues, Expression, Granularity, Group, GroupDefinition, GroupDefinitionType, ResultByTime};
 use futures::future::join3;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, stream};
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
@@ -17,8 +17,6 @@ use zirbana_accounts::{Provider, ProviderError};
 use super::{Billing, Charge, ChargeCategory, Statement};
 
 // --- [VALUES] --------------------------------------------------------------------------
-
-const PROVIDER: Provider = Provider::Aws;
 
 const COST: &str = "UnblendedCost";
 const QUANTITY: &str = "UsageQuantity";
@@ -44,17 +42,16 @@ impl Billing for Account {
             charges(&client, &account, &Dimension::RecordType, period.clone()),
         ))
         .await;
-        let by_resource = by_resource.into_iter().collect::<Result<Vec<_>, _>>();
-        let unread = if by_resource.is_ok() { period.end } else { recent };
-        let latest = charges(&client, &account, &Dimension::Region, unread..period.end).await;
-        let by_resource = by_resource.map_or_else(|error| vec![Err(error)], |rows| rows.into_iter().map(Ok).collect());
-        Ok(Statement::new(PROVIDER, Some(account), period, by_resource.into_iter().chain(latest).chain(earlier).chain(besides_usage)))
+        let is_whole = by_resource.iter().all(Result::is_ok);
+        let latest = charges(&client, &account, &Dimension::Region, if is_whole { period.end } else { recent }..period.end).await;
+        let by_resource = by_resource.into_iter().filter(|row| is_whole || row.is_err());
+        Ok(Statement::new(Provider::Aws, Some(account), period, by_resource.chain(latest).chain(earlier).chain(besides_usage)))
     }
 }
 
 async fn charges(client: &Client, account: &str, detail: &Dimension, Range { start, end }: Range<Date>) -> Vec<Result<Charge, ProviderError>> {
-    let listed = pages(PROVIDER, None, async |token: Option<String>| {
-        let interval = DateInterval::builder().start(start.to_string()).end(end.to_string()).build().map_err(ProviderError::sdk(PROVIDER, "form the Cost Explorer date range"))?;
+    let listed = pages(Provider::Aws, None, async |token: Option<String>| {
+        let interval = DateInterval::builder().start(start.to_string()).end(end.to_string()).build().map_err(ProviderError::sdk(Provider::Aws, "form the Cost Explorer date range"))?;
         let among = |key: Dimension, values: Vec<String>| Expression::builder().dimensions(DimensionValues::builder().key(key).set_values(Some(values)).build()).build();
         let besides_usage = among(Dimension::RecordType, BESIDES_USAGE.iter().flat_map(|(_, kinds)| *kinds).map(|kind| (*kind).to_owned()).collect());
         let kinds = if *detail == Dimension::RecordType { besides_usage } else { Expression::builder().not(besides_usage).build() };
@@ -75,11 +72,11 @@ async fn charges(client: &Client, account: &str, detail: &Dimension, Range { sta
         };
         Ok((days.iter().flatten().flat_map(|day| day.groups().iter().map(|group| charge(detail, day, group))).collect::<Vec<_>>(), Ok(next.map(Some))))
     });
-    stream::iter((start < end).then_some(listed)).flatten().map_ok(stream::iter).try_flatten().collect().await
+    stream::iter((start < end).then_some(listed)).flatten().map(Result::flatten).collect().await
 }
 
 fn charge(detail: &Dimension, day: &ResultByTime, group: &Group) -> Result<Charge, ProviderError> {
-    let unreadable = || ProviderError::sdk(PROVIDER, "read a Cost Explorer charge")(format!("incomplete row for {:?}", group.keys()));
+    let unreadable = || ProviderError::sdk(Provider::Aws, "read a Cost Explorer charge")(format!("incomplete row for {:?}", group.keys()));
     let metric = |name| {
         let value = group.metrics()?.get(name)?;
         Some((value.amount()?.parse::<Decimal>().ok()?, value.unit().filter(|unit| !matches!(*unit, "" | "N/A"))?.to_owned()))

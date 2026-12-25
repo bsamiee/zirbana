@@ -4,7 +4,7 @@ use core::future::ready;
 use async_trait::async_trait;
 use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
 use aws_sdk_s3::types::{DefaultRetention, ObjectLockRetentionMode, ServerSideEncryption};
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt};
 use reqwest::{Method, RequestBuilder, Url};
 use serde::de::{DeserializeOwned, IgnoredAny, IntoDeserializer, value};
 use serde::{Deserialize, Serialize};
@@ -220,8 +220,8 @@ impl Supplier<Bucket> for Buckets {
             let Page { result, result_info } = self.api.send(request).await?.decode()?;
             Ok((result.buckets, Ok(result_info.cursor.filter(|next| !next.is_empty()).map(Some))))
         });
-        let observed = listed.map_ok(|buckets| stream::iter(buckets).map(async |native: Native| self.observe(&native.name.clone(), ready(Ok(native))).await).buffered(CONCURRENT_READS));
-        observed.try_flatten().try_filter_map(async |found| Ok(found)).boxed()
+        let observed = listed.map_ok(async |native: Native| self.observe(&native.name.clone(), ready(Ok(native))).await).try_buffered(CONCURRENT_READS);
+        observed.try_filter_map(async |found| Ok(found)).boxed()
     }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Bucket>>, ProviderError> {

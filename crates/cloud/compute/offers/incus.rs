@@ -1,6 +1,5 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
-use std::error::Report;
 
 use async_trait::async_trait;
 use futures::future;
@@ -11,7 +10,7 @@ use serde::Deserialize;
 use zirbana_accounts::ProviderError;
 use zirbana_accounts::incus::{Client, Project};
 
-use super::{Availability, Catalog, HostResources, Location, LocationKind, Offer};
+use super::{Availability, Catalog, HostResources, Location, LocationKind, Offer, notes};
 use crate::hardware::{Hardware, architecture};
 use crate::machines::Size;
 use crate::machines::incus::PROVIDER;
@@ -66,39 +65,31 @@ struct Member {
 #[async_trait]
 impl Catalog for Project {
     async fn offers(&self, size: Option<&Size>, at: Timestamp) -> Result<Vec<Offer>, ProviderError> {
-        match size.map(|size| size.limits(PROVIDER)).transpose()? {
-            None => Ok(Vec::new()),
-            Some((cpus, memory_bytes)) => {
-                let sized = Hardware { vcpus: cpus.map(NonZero::get), memory_bytes: memory_bytes.map(NonZero::get), ..Hardware::default() };
-                Ok(vec![offered(self, sized, at).await])
-            }
-        }
-    }
-}
-
-async fn offered(Project { client, location, .. }: &Project, sized: Hardware, at: Timestamp) -> Offer {
-    let member = location.region.as_deref().map(|member| ("target", member));
-    let (host, held, architectures) = future::join3(client.read::<Resources>(&["resources"], member.as_slice()), usage(client), architectures(client, member)).await;
-    let is_closed = matches!(held, Ok(None)) || architectures.as_ref().is_ok_and(Vec::is_empty);
-    let availability = if is_closed { Availability::Unavailable } else { Availability::Unknown };
-    let notes = [host.as_ref().err(), held.as_ref().err(), architectures.as_ref().err()].into_iter().flatten().map(|error| Report::new(error).to_string()).collect();
-    let host_resources = host.ok().map(|host| HostResources {
-        architecture: host.cpu.architecture,
-        cpu_threads: host.cpu.total,
-        gpus: host.gpu.map(|gpu| gpu.total),
-        memory_bytes: host.memory.total,
-        used_memory_bytes: host.memory.used,
-        observed: at,
-    });
-    Offer {
-        provider: PROVIDER,
-        name: client.project().to_owned(),
-        hardware: Hardware { architectures: architectures.unwrap_or_default(), ..sized },
-        host_resources,
-        storage: None,
-        locations: [Location { kind: LocationKind::Project, id: client.project().to_owned(), availability }].into(),
-        notes,
-        ..
+        let Some(size) = size else { return Ok(Vec::new()) };
+        let (Self { client, location, .. }, (cpus, memory_bytes)) = (self, size.limits(PROVIDER)?);
+        let member = location.region.as_deref().map(|member| ("target", member));
+        let (host, held, architectures) = future::join3(client.read::<Resources>(&["resources"], member.as_slice()), usage(client), architectures(client, member)).await;
+        let is_closed = matches!(held, Ok(None)) || architectures.as_ref().is_ok_and(Vec::is_empty);
+        let availability = if is_closed { Availability::Unavailable } else { Availability::Unknown };
+        let notes = notes([host.as_ref().err(), held.as_ref().err(), architectures.as_ref().err()]);
+        let host_resources = host.ok().map(|host| HostResources {
+            architecture: host.cpu.architecture,
+            cpu_threads: host.cpu.total,
+            gpus: host.gpu.map(|gpu| gpu.total),
+            memory_bytes: host.memory.total,
+            used_memory_bytes: host.memory.used,
+            observed: at,
+        });
+        Ok(vec![Offer {
+            provider: PROVIDER,
+            name: client.project().to_owned(),
+            hardware: Hardware { vcpus: cpus.map(NonZero::get), memory_bytes: memory_bytes.map(NonZero::get), architectures: architectures.unwrap_or_default(), ..Hardware::default() },
+            host_resources,
+            storage: None,
+            locations: [Location { kind: LocationKind::Project, id: client.project().to_owned(), availability }].into(),
+            notes,
+            ..
+        }])
     }
 }
 

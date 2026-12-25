@@ -8,7 +8,7 @@ use aws_sdk_s3::config::{BehaviorVersion, Builder, Region, RequestChecksumCalcul
 use aws_sdk_s3::error::{ErrorMetadata, ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::primitives::DateTime;
 use aws_types::SdkConfig;
-use futures::{FutureExt, Stream, TryStreamExt, stream};
+use futures::{FutureExt, Stream};
 use http::StatusCode;
 use zirbana_accounts::aws_sdk::{self, AccessKey};
 use zirbana_accounts::http::pages;
@@ -129,7 +129,7 @@ impl ObjectStorage {
         E: ProvideErrorMetadata + Error + Send + Sync + 'static,
         Answer: Future<Output = Result<(Vec<Item>, Option<bool>, [Option<String>; 2]), SdkError<E>>> + 'storage,
     {
-        let listed = pages(self.provider, [None, None], move |markers| {
+        pages(self.provider, [None, None], move |markers| {
             let answer = request(markers);
             async move {
                 let (items, is_truncated, next) = answer.await.map_err(self.read_error(operation))?;
@@ -140,8 +140,7 @@ impl ObjectStorage {
                 };
                 Ok((items, next))
             }
-        });
-        listed.map_ok(|items| stream::iter(items.into_iter().map(Ok))).try_flatten()
+        })
     }
 
     pub(crate) async fn settled<T: PartialEq, Reading, Writing>(

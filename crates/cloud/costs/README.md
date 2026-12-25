@@ -76,7 +76,7 @@ Reading charges is tested with answers written from the API references. Compare 
 | [INDEX] | [FEATURE]      | [FUNCTION]                   | [READS]                                               | [RIGHTS]                  |
 | :-----: | :------------- | :--------------------------- | :---------------------------------------------------- | :------------------------ |
 |  [01]   | `aws-prices`   | `prices::aws::on_demand`     | On-demand products of a service that match your terms | `pricing:GetProducts`     |
-|  [02]   | `azure`        | `prices::azure::on_demand`   | Meters of a service, valid at a time                  | No account                |
+|  [02]   | `azure`        | `prices::azure::on_demand`   | Meters of a service that match your terms             | No account                |
 |  [03]   | `digitalocean` | `prices::digitalocean::skus` | Products of the groups you name                       | Any token                 |
 |  [04]   | `google`       | `prices::google::skus`       | Every SKU of a service. `covers` selects a region     | Cloud Billing API enabled |
 

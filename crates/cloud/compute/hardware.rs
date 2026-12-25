@@ -37,19 +37,14 @@ impl Hardware {
 
 impl fmt::Display for Hardware {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.vcpus {
-            Some(count) => write!(formatter, "{count} vCPUs"),
-            None => formatter.write_str("vCPUs unreported"),
-        }?;
-        match self.memory_bytes {
-            Some(bytes) => write!(formatter, ", {} memory", ByteSize::b(bytes).display().iec()),
-            None => formatter.write_str(", memory unreported"),
-        }?;
-        self.gpus.iter().try_for_each(|gpus| write!(formatter, ", {gpus} GPUs"))?;
-        if !self.architectures.is_empty() {
-            write!(formatter, ", {}", self.architectures.iter().format("/"))?;
-        }
-        self.warning.iter().try_for_each(|reason| write!(formatter, ", hardware unavailable ({reason})"))
+        let parts = [
+            Some(self.vcpus.map_or_else(|| "vCPUs unreported".to_owned(), |count| format!("{count} vCPUs"))),
+            Some(self.memory_bytes.map_or_else(|| "memory unreported".to_owned(), |bytes| format!("{} memory", ByteSize::b(bytes).display().iec()))),
+            self.gpus.map(|gpus| format!("{gpus} GPUs")),
+            (!self.architectures.is_empty()).then(|| self.architectures.iter().join("/")),
+            self.warning.as_ref().map(|reason| format!("hardware unavailable ({reason})")),
+        ];
+        write!(formatter, "{}", parts.into_iter().flatten().format(", "))
     }
 }
 
