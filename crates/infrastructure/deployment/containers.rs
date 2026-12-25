@@ -1,3 +1,4 @@
+use core::net::IpAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -14,10 +15,10 @@ use zirbana::app::process::{Attempts, Http, Probe, Ready, Restart, Start, Stop, 
 use zirbana::app::source::ImageDigest;
 use zirbana::container::{Container, Lifetime, Logs};
 use zirbana::quantities::Size;
-use zirbana::reference::Address;
+use zirbana::reference::{Address, Id, Kind};
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::Check;
-use zirbana_docker::containers::name_of;
+use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::expiry::Deadline;
 use zirbana_docker::networks::HOST_ALIAS;
 use zirbana_docker::projects::Observation;
@@ -30,9 +31,8 @@ use zirbana_registry::{Client, PinnedImage, RegistryError};
 
 use crate::DeploymentError;
 use crate::host::paths::{Directory, EngineHome, Location};
-use crate::ingress::ContainerScope;
 use crate::network::connectivity::Publications;
-use crate::ownership::NAMESPACE;
+use crate::ownership::{NAMESPACE, WorkloadLabel, labelled};
 use crate::services::containers::ServiceLifetime;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -42,9 +42,16 @@ pub(crate) struct ContainerHost<'run> {
     pub docker: &'run Docker,
     pub daemon: &'run Daemon,
     pub declared: &'run [Container<Supervision<Start, Restart, NonZero<u16>>>],
-    pub ingress: Option<ContainerScope<'run>>,
+    pub ingress: Option<Routed<'run>>,
     pub private: Option<&'run Publications>,
     pub lifetime: ServiceLifetime<'run>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Routed<'run> {
+    pub origin: Option<IpAddr>,
+    pub containers: &'run BTreeSet<Id<{ Kind::Container }>>,
+    pub serving: &'run BTreeSet<String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -148,16 +155,16 @@ pub(crate) async fn planned(
     let read = read.into_iter().map(|(file, bytes)| Deadline::decode(&file, &bytes).map(|deadline| (file, deadline))).collect::<Validated<BTreeMap<_, _>, _>>().ok()?;
     let deadlines = current.into_iter().filter_map(|(file, id)| Some((id.to_owned(), read.get(&file)?.clone()))).collect::<BTreeMap<_, _>>();
     let has_expired = |container: &Container<_>| expired.get(&project.container_name(container.id.name())).is_some_and(|file| read.contains_key(file));
-    let protected = observed.containers.iter().filter(|container| ingress.is_some_and(|scope| scope.protects(container)));
-    let handed = protected.filter_map(|container| ContainerScope::declared(project, container)).collect::<BTreeSet<_>>();
+    let serving = observed.containers.iter().filter(|container| ingress.zip(container.id.as_ref()).is_some_and(|(routed, id)| routed.serving.contains(id)));
+    let handed = serving.filter_map(|container| slot(project, container)).collect::<BTreeSet<_>>();
     let now = Timestamp::now();
     let specified = |container: &Container<_>| {
         let mut row = declared(project, container, daemon.gateway, &images(&container.image)?, now, (&observed.containers, &deadlines))?;
-        let routed = ingress.filter(|scope| scope.routed.contains(&container.id));
+        let routed = ingress.filter(|routed| routed.containers.contains(&container.id));
         if routed.is_some() || handed.contains(&container.id) {
             row.retention = Retention::KeepRunning;
         }
-        if let (Some(address), Some(port)) = (routed.and_then(|scope| scope.origin), container.port) {
+        if let (Some(address), Some(port)) = (routed.and_then(|routed| routed.origin), container.port) {
             let port = format!("{port}/tcp");
             let exposed = row.body.exposed_ports.get_or_insert_default();
             if !exposed.contains(&port) {
@@ -174,6 +181,12 @@ pub(crate) async fn planned(
     let pending = containers.iter().filter(|container| !has_expired(container));
     let (wanted, refused): (Vec<_>, Vec<_>) = pending.map(|container| specified(container).map_err(|error| Box::new((Address::from(&container.id), error)))).partition_result();
     Ok((Plan::new(project, &wanted, parts, observed)?, refused.into_iter().map(|refused| *refused).collect()))
+}
+
+fn slot(project: &Project, container: &ContainerInspectResponse) -> Option<Id<{ Kind::Container }>> {
+    let labels = labels(container);
+    let is_other = labelled(labels, Label::Session).is_some() || [WorkloadLabel::Application, WorkloadLabel::Ingress].into_iter().any(|label| labelled(labels, label).is_some());
+    labelled(labels, Label::Name).filter(|_| project.owns(labels) && !is_other)?.parse().ok()
 }
 
 pub(crate) async fn resolve_images<'read>(

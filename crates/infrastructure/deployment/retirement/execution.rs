@@ -1,0 +1,219 @@
+use core::num::NonZero;
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Report;
+use std::path::{Path, PathBuf};
+use std::sync::nonpoison::Mutex;
+
+use futures::{StreamExt, stream};
+use itertools::Itertools;
+use tokio::time::sleep;
+use zirbana::names::Name;
+use zirbana::reference::{Address, Segment};
+use zirbana_docker::containers::{is_running, labels};
+use zirbana_machine::Machine;
+use zirbana_provisioning::execution::{Execution, Outputs, Step};
+
+use super::data::Cleared;
+use super::discovery::Inputs;
+use super::observation::Runtime;
+use super::report::{Effect, Outcome, Reason, Settlement, Stage, Target};
+use super::{Applied, RemovalError, Retirement, Role, Selection, changed, in_use};
+use crate::DeploymentError;
+use crate::continuity::schedule::unschedule;
+use crate::ingress::{detach, dns};
+use crate::machines::daemons::{manager, supervise};
+use crate::ownership::{WorkloadLabel, labelled};
+use crate::suppliers::Suppliers;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+pub(super) struct Removing<'run> {
+    pub(super) plan: &'run Retirement,
+    pub(super) inputs: &'run Inputs<'run>,
+    pub(super) suppliers: Suppliers<'run>,
+    pub(super) machines: &'run BTreeMap<Name, Runtime>,
+    pub(super) found: BTreeMap<&'run Target, &'run Effect>,
+    pub(super) is_blocked: bool,
+    pub(super) bound: NonZero<usize>,
+    pub(super) settled: Mutex<BTreeMap<Target, Settlement>>,
+}
+
+struct Member<'run> {
+    target: &'run Target,
+    effect: &'run Effect,
+    id: &'run str,
+    before: &'run BTreeSet<String>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Removing<'_> {
+    pub(super) async fn perform(&self, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
+        let address = &step.change.address;
+        let performed = match Role::of(address, step.change.part_of.is_some()) {
+            Role::Gateway => self.close(address).await,
+            Role::Workloads | Role::Services | Role::Networks => Box::pin(self.discard(step)).await,
+            Role::Daemons => self.stop_daemons(address).await,
+            Role::Timer => self.stop_timer(address).await,
+            Role::Server => Box::pin(self.clear(step)).await,
+            Role::Share => Err(RemovalError::refused("its server still holds what nobody named").into()),
+            Role::Route | Role::Zone | Role::Machine | Role::Hosted | Role::Object => return Box::pin(self.supply(step)).await,
+        };
+        performed.map(|()| Outputs::default())
+    }
+
+    // --- [REVIEW]
+
+    fn actions(&self, step: &Address) -> impl Iterator<Item = (&Target, &Effect)> {
+        self.plan.actions.iter().filter(move |(target, effect)| changed(target, effect) == *step).map(|(target, effect)| (target, effect))
+    }
+
+    fn confirmed(&self, target: &Target, reviewed: &Effect) -> Result<&Effect, RemovalError> { self.found.get(target).copied().filter(|found| reviewed.is_confirmed(found)).ok_or(RemovalError::Drift) }
+
+    fn reviewed(&self, step: &Address) -> Result<&Effect, RemovalError> {
+        let (target, effect) = self.actions(step).next().ok_or(RemovalError::Drift)?;
+        self.confirmed(target, effect)
+    }
+
+    fn runtime(&self, step: &Address) -> Result<&Runtime, RemovalError> {
+        let name = if let [Segment::Machine(name), ..] = step.segments() { Some(name) } else { None };
+        let (runtime, reviewed) = name.and_then(|name| self.machines.get(name).zip(self.plan.engines.get(name))).ok_or(RemovalError::Drift)?;
+        (runtime.engine == *reviewed).then_some(runtime).ok_or_else(|| RemovalError::DifferentEngine { expected: reviewed.clone(), actual: runtime.engine.clone() })
+    }
+
+    // --- [MACHINES]
+
+    async fn close(&self, step: &Address) -> Result<(), DeploymentError> {
+        let runtime = self.runtime(step)?;
+        let is_serving = runtime.view.containers.iter().any(|held| labelled(labels(held), WorkloadLabel::Ingress).is_some() && is_running(held));
+        match self.inputs.named.machines.iter().find(|machine| Address::from(&machine.id).contains(step)) {
+            Some(machine) if is_serving => detach(self.suppliers.connections.project, &runtime.docker, &machine.id, &self.suppliers.claim.state()).await,
+            _ => Ok(()),
+        }
+    }
+
+    async fn host(&self, step: &Address) -> Result<(Machine, PathBuf), DeploymentError> {
+        self.reviewed(step)?;
+        let zirbana_docker::Host::Ssh(connection) = self.runtime(step)?.docker.host() else {
+            return Err(RemovalError::refused("the supervisor of its machine has no SSH connection").into());
+        };
+        let machine = Machine::from(connection.clone());
+        let home = machine.home().await?;
+        Ok((machine, home))
+    }
+
+    async fn stop_daemons(&self, step: &Address) -> Result<(), DeploymentError> {
+        let ((machine, home), state) = (self.host(step).await?, self.suppliers.claim.state());
+        let is_included = |daemon: &_| self.inputs.protection(&state, &Address::from(daemon)).is_none();
+        supervise(&manager(machine, &home), Path::new("/"), self.suppliers.connections.project, None, &[], &is_included, self.bound).await
+    }
+
+    async fn stop_timer(&self, step: &Address) -> Result<(), DeploymentError> {
+        let (machine, home) = self.host(step).await?;
+        unschedule(&machine, &home, self.suppliers.connections.project).await
+    }
+
+    // --- [CONTAINERS]
+
+    fn members(&self, step: &Address) -> impl Iterator<Item = Member<'_>> {
+        self.actions(step).filter_map(|(target, effect)| match (target, effect) {
+            (Target::Container { id, .. }, Effect::Container { before, .. }) | (Target::Network { id, .. }, Effect::Network { before }) => Some(Member { target, effect, id, before }),
+            _ => None,
+        })
+    }
+
+    async fn discard(&self, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
+        let runtime = self.runtime(&step.change.address)?;
+        self.suppliers.claim.require_current().await?;
+        let ids = self.members(&step.change.address).map(|member| member.id).collect::<BTreeSet<_>>();
+        let (independent, dependent): (Vec<_>, Vec<_>) = self.members(&step.change.address).partition(|member| member.before.iter().all(|user| !ids.contains(user.as_str())));
+        let mut failures = Vec::new();
+        for members in <[_; 2]>::from((independent, dependent)) {
+            let standing = self.standing();
+            let removing = stream::iter(&members).map(|member| self.remove(step, runtime, member, &standing)).buffer_unordered(self.bound.get());
+            failures.extend(removing.collect::<Vec<_>>().await.into_iter().filter_map(Result::err));
+        }
+        DeploymentError::all(failures)
+    }
+
+    fn standing(&self) -> BTreeSet<&str> {
+        let settled = self.settled.lock();
+        let left = self.plan.actions.iter().filter(|(target, _)| !matches!(settled.get(target), Some(Settlement::Removed | Settlement::Absent)));
+        left.filter_map(|(target, _)| if let Target::Container { id, .. } = target { Some(id.as_str()) } else { None }).collect()
+    }
+
+    async fn remove(&self, step: &Step<'_, Address, DeploymentError>, runtime: &Runtime, member: &Member<'_>, standing: &BTreeSet<&str>) -> Result<(), DeploymentError> {
+        let Member { target, effect, id, before } = *member;
+        let removing = async {
+            step.remaining()?;
+            if !self.found.contains_key(target) && !runtime.holds(id) {
+                return Ok(Settlement::Absent);
+            }
+            self.confirmed(target, effect)?;
+            before.iter().all(|user| !standing.contains(user.as_str())).ok_or_else(|| RemovalError::refused("a container that uses it still stands"))?;
+            let is_service = matches!(effect, Effect::Container { stage: Stage::Service | Stage::ServiceFrontend, .. });
+            (!(self.is_blocked && is_service)).ok_or_else(in_use)?;
+            runtime.docker.remove_owned(self.suppliers.connections.project, id).await?;
+            Ok::<_, DeploymentError>(Settlement::Removed)
+        };
+        let removed = removing.await;
+        let settlement = removed.as_ref().map_or_else(|error| Settlement::Unavailable(Report::new(error).to_string()), Settlement::clone);
+        self.settled.lock().insert(target.clone(), settlement);
+        removed.map(drop).map_err(|error| error.during(format!("remove {target}")))
+    }
+
+    // --- [RESOURCES]
+
+    async fn clear(&self, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
+        let (state, address) = (self.suppliers.claim.state(), &step.change.address);
+        let named = self.plan.actions.iter().filter_map(|(target, effect)| match target {
+            Target::Resource(owner) if self.inputs.server(&state, owner).is_some_and(|server| server.address == *address) => Some(self.confirmed(target, effect).map(|_| owner)),
+            _ => None,
+        });
+        let named = named.collect::<Result<BTreeSet<_>, _>>()?;
+        let Some(server) = named.first().and_then(|owner| self.inputs.server(&state, owner)) else { return Ok(()) };
+        let Cleared { settled, unnamed } = server.clear(&named, self.machines, self.is_blocked, self.bound).await?;
+        settled.into_iter().for_each(|(owner, result)| step.settle_part(&owner, result));
+        if !unnamed.is_empty() {
+            let whole = server.whole();
+            let reason = Reason::Stated(format!("it holds {}, which nobody named. Name `{whole}` to delete its volume with everything on it", unnamed.iter().format(", ")));
+            self.settled.lock().insert(Target::Resource(whole), Settlement::Kept(reason));
+        }
+        Ok(())
+    }
+
+    async fn supply(&self, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
+        let address = &step.change.address;
+        let is_powered = matches!(self.reviewed(address)?, Effect::Machine(found) if found.power.is_some());
+        (!(self.is_blocked && is_powered)).ok_or_else(in_use)?;
+        if let Selection::Obsolete { data } = &self.plan.selection {
+            let state = self.suppliers.claim.state();
+            let unnamed = self.inputs.unnamed(&state, address, data, self.bound).await?;
+            unnamed.map_or(Ok(()), |reason| Err(RemovalError::refused(reason)))?;
+        }
+        if is_powered && let Some(left) = dns::expiry(&self.suppliers.claim.state(), |_| true)? {
+            step.idle(sleep(left)).await?;
+        }
+        Box::pin(self.suppliers.perform(step, None)).await
+    }
+
+    // --- [REPORTS]
+
+    pub(super) fn report(self, outcomes: Vec<Outcome>, execution: Execution<Address, DeploymentError>, ended: Option<DeploymentError>) -> Applied {
+        let (Execution { completed, failed, withheld }, mut settled) = (execution, self.settled.into_inner());
+        let unsettled = |target: &Target, step: &Address| match (failed.get(step), withheld.get(step)) {
+            (Some(failure), _) => Settlement::Unavailable(Report::new(failure).to_string()),
+            (None, Some(needs)) if needs.is_empty() => Settlement::Unavailable("the run ended before its turn".to_owned()),
+            (None, Some(needs)) => Settlement::Unavailable(format!("waits for {}", needs.iter().format(", "))),
+            (None, None) if completed.contains_key(step) && !matches!(self.found.get(target), Some(Effect::Object(None))) => Settlement::Removed,
+            (None, None) => Settlement::Absent,
+        };
+        let planned = self.plan.actions.iter().map(|(target, effect)| {
+            let settlement = settled.remove(target).unwrap_or_else(|| unsettled(target, &changed(target, effect)));
+            Outcome { target: target.clone(), settlement }
+        });
+        let planned = planned.collect::<Vec<_>>();
+        let beside = settled.into_iter().map(|(target, settlement)| Outcome { target, settlement });
+        Applied { outcomes: outcomes.into_iter().chain(planned).chain(beside).collect(), failures: crate::rollout::Outcome::unfinished(failed, BTreeMap::new(), ended).failures }
+    }
+}
