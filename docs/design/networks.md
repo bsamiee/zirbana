@@ -52,7 +52,7 @@ Rules somebody else made are never closed. `plan` lists each one, and says when 
 
 Old rules stay open when closing them would shut out the address this run logs in from. The plan names the address, and `apply` ends with a failure until `operators` admits it or somebody applies from an address that it does. A new network gives no login to compare. If you leave yourself out there, the first `apply` cannot log in. State the right range and run `apply` again, which first opens SSH through the supplier's API and then connects.
 
-EC2 machines with `securityGroups` are guarded by those groups alone. Zirbana neither changes nor reads them, and `operators` has no effect there. Networks under `existing` or `adopt` keep their firewall as it is, so open the ports for SSH and the proxy yourself.
+EC2 machines with `securityGroups` are guarded by those groups alone. Zirbana neither changes nor reads them, and neither `operators` nor the ports of the proxy have an effect there. `plan` names each such machine with its groups. Networks under `existing` or `adopt` keep their firewall as it is, so open the ports for SSH and the proxy yourself.
 
 ## [03]-[PROVIDER_NETWORKS]
 

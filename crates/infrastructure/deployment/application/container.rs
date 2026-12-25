@@ -113,7 +113,7 @@ impl Workload<'_> {
             (described(&identity).collect::<Vec<_>>(), Provenance { labels: BTreeMap::from([(NAMESPACE.key(WorkloadLabel::Release), revision)]), variables: released })
         });
         let served = site.iter().flat_map(|_| iter::once("SERVER_ROOT=/public".to_owned()).chain(port.map(|port| format!("SERVER_PORT={port}"))));
-        let stated_env = variables.iter().map(|(key, value)| format!("{key}={value}")).chain(port.map(|target| format!("PORT={target}"))).chain(served);
+        let stated_env = variables.iter().map(|(key, value)| format!("{key}={value}")).chain(port.map(listening).map(|(variable, value)| format!("{variable}={value}"))).chain(served);
         let base = ContainerCreateBody {
             entrypoint,
             labels: Some(HashMap::from([(NAMESPACE.key(WorkloadLabel::Application), address.clone()), (NAMESPACE.key(Label::Manager), "application".to_owned())])),
@@ -136,6 +136,8 @@ impl Workload<'_> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn listening(port: NonZero<u16>) -> (&'static str, String) { ("PORT", port.to_string()) }
 
 pub(crate) fn process_name(project: &Project, app: &Name, process: &Name, replica: Option<NonZero<usize>>) -> String {
     match replica {

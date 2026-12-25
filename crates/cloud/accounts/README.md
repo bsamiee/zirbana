@@ -30,13 +30,13 @@ pub async fn adopt(token: &str, name: &str, owner: Uuid) -> Result<Option<Record
     let disks: &dyn Supplier<Disk> = &team;
     let named = disks.discover().try_filter(|disk| ready(disk.name.as_deref() == Some(name))).try_next().await?;
     let Some(disk) = named else { return Ok(None) };
-    let held = Recorded { identity: disk.identity, owner: Some(owner) };
+    let held = disks.record(disk.identity, Some(owner)).await?;
     disks.adopt(&held).await?;
     Ok(Some(held))
 }
 ```
 
-Store the `Recorded` it returns. Every later change or removal takes it, and is refused when the disk is no longer the one you recorded.
+Store the `Recorded` it returns. Every later change or removal takes it, and is refused when the disk is no longer the one you recorded. It also names the account. Finding nothing counts as gone only with a login of that account, and is a failure with any other. Hostinger names no account, so nothing found counts as gone there.
 
 ## [02]-[CREDENTIALS]
 
@@ -72,12 +72,13 @@ Every kind has these operations at every provider.
 |  [03]   | `create`    | Sends one order, marked with the UUID you pass, and returns without waiting                  |
 |  [04]   | `made`      | Finds what an earlier `create` made for that UUID                                            |
 |  [05]   | `adopt`     | Writes your mark on an object that has none. Refuses an object with another mark             |
-|  [06]   | `change`    | Compares the object with the change, and sends it only when they differ                      |
-|  [07]   | `remove`    | Deletes the object you recorded. Does nothing when it is gone                                |
-|  [08]   | `survey`    | Lists every object with its holder, and what your declarations would change. Sends no change |
-|  [09]   | `status`    | Says how far an operation is. Any process with the same account can ask                      |
+|  [06]   | `release`   | Marks the object as nobody's, so that any owner can adopt it. Does nothing without your mark |
+|  [07]   | `change`    | Compares the object with the change, and sends it only when they differ                      |
+|  [08]   | `remove`    | Deletes the object you recorded. Does nothing when it is gone                                |
+|  [09]   | `survey`    | Lists every object with its holder, and what your declarations would change. Sends no change |
+|  [10]   | `status`    | Says how far an operation is. Any process with the same account can ask                      |
 
-`create`, `adopt`, `change` and `remove` return a `Submission`. Store it as JSON. When it holds an operation, ask `status` until that is `Finished`, and wait between questions as long as `Looks::after` says. Then `read` until the object is `ready`.
+`create`, `adopt`, `release`, `change` and `remove` return a `Submission`. Store it as JSON. When it holds an operation, ask `status` until that is `Finished`, and wait between questions as long as `Looks::after` says. Then `read` until the object is `ready`.
 
 - `ready` means that the provider has finished working on the object. A machine that is off is ready too
 - `change` and `remove` send nothing while the provider still works on it, and return no error. Repeat them until `read` shows the result
@@ -107,7 +108,7 @@ When `made` finds the object, continue with it. When it finds nothing, `Supplier
 
 `Replay::repeats` answers the same question for the time since your first attempt. [Lost replies](../../../docs/design/providers.md#04-lost_replies) lists what each provider offers. These promises come from the documentation of the providers, and no order to a real account has tested them.
 
-Repeat `adopt`, `change` and `remove` without asking. They read first and send what is missing. [`zirbana-provisioning`](../../infrastructure/provisioning/README.md) does all of this for you and keeps the records.
+Repeat `adopt`, `release`, `change` and `remove` without asking. They read first and send what is missing. [`zirbana-provisioning`](../../infrastructure/provisioning/README.md) does all of this for you and keeps the records.
 
 ## [05]-[ADD_A_KIND]
 
@@ -184,7 +185,7 @@ Certificates take no tag at DigitalOcean, so the name holds the owner and `MARKS
 
 `mutation` is what makes `rejected` true or false. An error without it counts as rejected, also after a lost reply.
 
-`Kind` works with the accounts of this package. For a part of another object, implement `Supplier` itself, and for an account type of your own also `Scope`. `Provider` is a closed list, so a company it does not name needs a new variant here.
+`Kind` works with the accounts of this package. For a part of another object, implement `Supplier` itself, and for an account type of your own also `Scope`. Where one login reaches more than one account, write `Scope::reaches` too. `Provider` is a closed list, so a company it does not name needs a new variant here.
 
 ## [06]-[OTHER_REQUESTS]
 
@@ -193,3 +194,6 @@ Certificates take no tag at DigitalOcean, so the name holds the owner and `MARKS
 - `get`, `find` and `ask` are repeated up to 3 times after a broken connection, a 408, a 429 or a 5xx
 - `write`, `submit` and `delete` are repeated only after a 429, or when no connection was opened
 - `send` and `query` return an answer with any status. Call `accepted` or `decode` on it, and `mutation` on the error of a write
+- `look_once` runs work that looks once at each host and each issuer of credentials. One that never answered fails each later request with the same `Unreachable`
+- Hosts that answered are asked again after a failure. All APIs of Google Cloud count as one host
+- Tasks that the work of `look_once` spawns look for themselves

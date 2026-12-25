@@ -1,7 +1,5 @@
 use core::iter;
-use std::collections::{BTreeMap, BTreeSet};
-
-use itertools::Itertools;
+use std::collections::BTreeMap;
 use zirbana::app::App;
 use zirbana::names::Key;
 use zirbana::reference::{Address, ProcessReference};
@@ -52,13 +50,6 @@ impl<'definition, P> Bindings<'definition, P> {
     #[must_use]
     pub fn work_database(&self, owner: &Address) -> Option<(&'definition Instance<P>, &'definition Share)> {
         self.served.get(owner).copied().filter(|(_, share)| share.kind.messages().any(|message| message.name == *owner))
-    }
-
-    #[must_use]
-    pub fn transfer_counts(&self) -> BTreeMap<&'definition Address, usize> {
-        let homes = self.served.values().flat_map(|&(_, share)| share.kind.messages().filter_map(move |message| Some([&share.owner, &self.served.get(&message.name)?.1.owner])));
-        let transfers = homes.filter(|[outbox, home]| outbox != home).collect::<BTreeSet<_>>();
-        transfers.into_iter().flatten().sorted_unstable().dedup_with_count().map(|(count, owner)| (owner, count)).collect()
     }
 
     pub fn resolve(&self, app: &'definition App) -> impl ExactSizeIterator<Item = (&'definition Key, Connection<'definition>, Result<Binding<'definition, P>, PlanError>)> {

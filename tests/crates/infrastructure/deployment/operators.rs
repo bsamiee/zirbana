@@ -1,5 +1,6 @@
 use core::error::Error;
 use core::num::NonZero;
+use std::collections::BTreeMap;
 
 use rstest::rstest;
 use zirbana_deployment::network::internet_access::InternetAccess;
@@ -22,7 +23,7 @@ fn rules_that_would_shut_out_the_caller_are_noticed_before_they_close(
 ) -> Result<(), Box<dyn Error>> {
     let rules = |sources: &[&str]| sources.iter().map(|source| Ok(IngressRule { protocol: Protocol::Tcp(22.into()), source: source.parse()? })).collect::<Result<_, Box<dyn Error>>>();
     let observed = Firewall { ingress: rules(held)?, unmanaged: rules(foreign)?, ..Firewall::default() };
-    let access = InternetAccess { operators: rules(operators)?, desired: rules(operators)?, ready: true, observed };
+    let access = InternetAccess { operators: rules(operators)?, desired: rules(operators)?, ready: true, observed, guarded: BTreeMap::new() };
     assert_eq!(access.shuts_out("198.51.100.7".parse()?, NonZero::new(port).ok_or("a port")?), want, "{access:?}");
     Ok(())
 }

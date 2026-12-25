@@ -133,7 +133,7 @@ async fn types_of_a_query(docker: &Docker, project: &Project, image: &PinnedImag
 
 - `Shared` keeps the server for later leases with the same image and settings, and copies each database from a template. Release drops the copy
 - That server runs until you remove its containers, `<namespace>.<project>.<hash>.postgres` and the same name with `-pgbouncer`
-- `Fixture` releases itself when dropped, in the background. Killed processes leave their database or server behind
+- `Fixture` and a dropped `lease` release themselves in the background. Await `Docker::finished` before the process ends. Killed processes leave their database or server behind
 
 ## [04]-[ADMINISTRATION]
 
@@ -150,11 +150,14 @@ Each role and database gets a comment with `Server::owner`. `DatabaseSpec::acqui
 |  [03]   | `Read`        | Both logins get their rights on the objects present, and nothing else | Refused            |
 
 - `Adopt` sets new passwords for logins that exist under the names in `roles`. Former owners of objects lose their rights in the database
+- Large objects of a former owner go to the writer, and so do row policies and user mappings that named that owner
 - `Create` and `Adopt` revoke what `PUBLIC` could do, so other logins need grants of their own
-- Grants that somebody gave your logins by hand are revoked by the next call
+- Grants, memberships and attributes that somebody gave your logins by hand are revoked by the next call
+- Logins also lose the databases that `databases`, `logins` and `recorded` do not name for them, so state all of them in one call
 - Tables made after a `Read` need another one before the logins reach them. One database can be read by many requests, each with its own `roles`
 - `ServerSpec::recorded` lists databases you managed before, with their roles. Those missing from `databases` keep their data and lose their logins
-- `Server::drop_database` ends all sessions and deletes database and roles. It refuses both without your mark. Repeat it after an interruption
+- `Server::drop_database` ends all sessions, deletes database and roles, and revokes what the roles hold elsewhere. Repeat it if interrupted
+- It refuses both without your mark, and roles that own objects in another database
 
 ### [04.2]-[SERVERS_OF_A_PROVIDER]
 

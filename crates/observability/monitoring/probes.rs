@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use futures::stream::{self, Stream};
 use jiff::Timestamp;
-use reqwest::header::HeaderMap;
+use reqwest::header::{CONTENT_TYPE, HeaderMap};
 use reqwest::redirect::Policy;
 use reqwest::tls::TlsInfo;
 use reqwest::{Client, ClientBuilder, Method, StatusCode, Url};
@@ -82,18 +82,12 @@ pub struct Check<'name> {
     pub probe: ProbeIdentity<'name>,
     pub endpoint: String,
     pub started: Timestamp,
-    pub elapsed: Duration,
-    #[serde(flatten)]
-    pub answer: Answer,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub struct Answer {
-    pub method: Option<String>,
-    pub status: Option<u16>,
-    pub peer: Option<IpAddr>,
-    pub certificate_expires: Option<Timestamp>,
-    pub failure: Option<Failure>,
+    pub elapsed: Duration = Duration::ZERO,
+    pub method: Option<String> = None,
+    pub status: Option<u16> = None,
+    pub peer: Option<IpAddr> = None,
+    pub certificate_expires: Option<Timestamp> = None,
+    pub failure: Option<Failure> = None,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -111,8 +105,8 @@ pub struct CheckResult {
 }
 
 impl From<&Check<'_>> for CheckResult {
-    fn from(Check { started, elapsed, answer, .. }: &Check<'_>) -> Self {
-        Self { started: *started, elapsed: *elapsed, failure: answer.failure.as_ref().map(|failure| failure.kind.clone()), certificate_expires: answer.certificate_expires }
+    fn from(check: &Check<'_>) -> Self {
+        Self { started: check.started, elapsed: check.elapsed, failure: check.failure.as_ref().map(|failure| failure.kind.clone()), certificate_expires: check.certificate_expires }
     }
 }
 
@@ -146,13 +140,13 @@ impl<'name> Probe<'name> {
         let (endpoint, connection) = match target {
             Target::Http(request) => {
                 (!request.expected.is_empty()).ok_or_else(|| InvalidSetting::new("status", "names no HTTP status"))?;
-                let (endpoint, tls) = (&request.endpoint, tls(certificates)?);
-                let client = client("endpoint", endpoint, |client| client.pool_max_idle_per_host(0).tls_info(true).tls_backend_preconfigured(tls))?;
+                let endpoint = &request.endpoint;
+                let client = client("endpoint", endpoint, certificates, |client| client.pool_max_idle_per_host(0).tls_info(true))?;
                 (format!("{}{}", &endpoint[..Position::BeforeUsername], &endpoint[Position::BeforeHost..Position::AfterPath]), Connection::Http(client, request))
             }
             Target::Tcp(address) => (format!("tcp://{address}"), Connection::Socket(address, None)),
             Target::Tls(address) => {
-                let name = ServerName::try_from(address.name()).map_err(|source| InvalidSetting::new("endpoint", source.to_string()))?;
+                let name = ServerName::try_from(address.host.to_string().trim_matches(['[', ']']).to_owned()).map_err(|source| InvalidSetting::new("endpoint", source.to_string()))?;
                 (format!("tls://{address}"), Connection::Socket(address, Some((Arc::new(tls(certificates)?), name))))
             }
         };
@@ -162,26 +156,27 @@ impl<'name> Probe<'name> {
     #[must_use]
     pub fn timeout(self, limit: Duration) -> Self { Self { timeout: limit.min(self.timeout), ..self } }
 
-    pub async fn check(&self) -> Check<'name> { self.perform(Timestamp::now()).await }
+    pub async fn check(&self) -> Check<'name> {
+        let clock = Instant::now();
+        let mut check = Check { probe: self.identity, endpoint: self.endpoint.clone(), started: Timestamp::now(), .. };
+        let expired = |_| Err(Failure { kind: "timeout".to_owned(), message: format!("no complete answer within {}", shown(self.timeout)) });
+        let failure = timeout(self.timeout, self.connection.attempt(&mut check)).await.unwrap_or_else(expired).err();
+        Check { elapsed: clock.elapsed(), failure, ..check }
+    }
 
     pub fn checks(self) -> impl Stream<Item = Check<'name>> {
         stream::unfold((None, self), async |(last, probe)| {
-            let (index, started) = next_interval(probe.interval, last).await;
-            Some((probe.perform(started).await, (Some(index), probe)))
+            while let Some(rest) = last.and_then(|started| probe.interval.rest(started, Timestamp::now())) {
+                sleep(rest).await;
+            }
+            let check = probe.check().await;
+            let started = check.started;
+            Some((check, (Some(started), probe)))
         })
-    }
-
-    async fn perform(&self, started: Timestamp) -> Check<'name> {
-        let clock = Instant::now();
-        let mut answer = Answer::default();
-        let expired = |_| Err(Failure { kind: "timeout".to_owned(), message: format!("no complete answer within {}", shown(self.timeout)) });
-        let failure = timeout(self.timeout, self.connection.attempt(&mut answer)).await.unwrap_or_else(expired).err();
-        Check { probe: self.identity, endpoint: self.endpoint.clone(), started, elapsed: clock.elapsed(), answer: Answer { failure, ..answer } }
     }
 }
 
-pub(crate) fn client(setting: &'static str, endpoint: &Url, configure: impl FnOnce(ClientBuilder) -> ClientBuilder) -> Result<Client, InvalidSetting> {
-    matches!(endpoint.scheme(), "http" | "https").ok_or_else(|| InvalidSetting::new(setting, "is no HTTP or HTTPS address"))?;
+pub(crate) fn client(setting: &'static str, endpoint: &Url, certificates: &[CertificateDer<'static>], configure: impl FnOnce(ClientBuilder) -> ClientBuilder) -> Result<Client, InvalidSetting> {
     let client = Client::builder().user_agent(concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"))).redirect(Policy::none());
     let client = match endpoint.host() {
         Some(Host::Domain("localhost")) => client.no_proxy(),
@@ -189,6 +184,12 @@ pub(crate) fn client(setting: &'static str, endpoint: &Url, configure: impl FnOn
         Some(Host::Ipv6(address)) if address.is_loopback() => client.no_proxy(),
         _ => client,
     };
+    let client = match (endpoint.scheme(), tls(certificates)) {
+        ("http" | "https", Ok(config)) => Ok(client.tls_backend_preconfigured(config)),
+        ("http", Err(_)) => Ok(client.tls_certs_only([])),
+        ("https", Err(refused)) => Err(refused),
+        _ => Err(InvalidSetting::new(setting, "is no HTTP or HTTPS address")),
+    }?;
     configure(client).build().map_err(|source| InvalidSetting::new(setting, Report::new(source).to_string()))
 }
 
@@ -203,56 +204,39 @@ fn tls(certificates: &[CertificateDer<'static>]) -> Result<ClientConfig, Invalid
     config.map_err(|source| InvalidSetting::new("certificates", source.to_string()))
 }
 
-async fn next_interval(interval: Interval, last: Option<i128>) -> (i128, Timestamp) {
-    loop {
-        let now = Timestamp::now();
-        match interval.index(now) {
-            index if last == Some(index) => sleep(interval.start(index + 1).duration_since(now).unsigned_abs()).await,
-            index => break (index, now),
-        }
-    }
-}
-
 // --- [CONNECTIONS]
 
 impl Connection {
-    async fn attempt(&self, answer: &mut Answer) -> Result<(), Failure> {
+    async fn attempt(&self, check: &mut Check<'_>) -> Result<(), Failure> {
         match self {
             Self::Http(client, HttpRequest { endpoint, method, headers, body, expected, answer_limit }) => {
-                answer.method = Some(method.to_string());
+                check.method = Some(method.to_string());
                 let mut response = client.request(method.clone(), endpoint.clone()).headers(headers.clone()).body(body.clone()).send().await?;
                 let status = response.status();
-                answer.status = Some(status.as_u16());
-                answer.peer = response.remote_addr().map(|peer| peer.ip());
-                answer.certificate_expires = response.extensions().get::<TlsInfo>().and_then(TlsInfo::peer_certificate).and_then(expiry);
+                check.status = Some(status.as_u16());
+                check.peer = response.remote_addr().map(|peer| peer.ip());
+                check.certificate_expires = response.extensions().get::<TlsInfo>().and_then(TlsInfo::peer_certificate).and_then(expiry);
                 expected.contains(&status).ok_or_else(|| Failure { kind: status.as_str().to_owned(), message: status.to_string() })?;
+                let is_event_stream = response.headers().get(CONTENT_TYPE).is_some_and(|media| media.as_bytes().to_ascii_lowercase().starts_with(b"text/event-stream"));
+                let limit = if is_event_stream { 0 } else { *answer_limit };
                 let mut read = 0;
-                while read < *answer_limit
+                while read < limit
                     && let Some(part) = response.chunk().await?
                 {
                     read += part.len();
                 }
             }
             Self::Socket(address, tls) => {
-                let addresses = lookup_host((address.name(), address.port)).await.map_err(|source| Failure::new("dns", source))?.collect::<Vec<_>>();
+                let addresses = lookup_host(address.to_string()).await.map_err(|source| Failure::new("dns", source))?.collect::<Vec<_>>();
                 let stream = TcpStream::connect(addresses.as_slice()).await.map_err(|source| Failure::new("connect", source))?;
-                answer.peer = stream.peer_addr().ok().map(|peer| peer.ip());
+                check.peer = stream.peer_addr().ok().map(|peer| peer.ip());
                 if let Some((config, name)) = tls {
                     let secured = TlsConnector::from(Arc::clone(config)).connect(name.clone(), stream).await.map_err(|source| Failure::new("tls", source))?;
-                    answer.certificate_expires = secured.get_ref().1.peer_certificates().and_then(<[_]>::first).and_then(|held| expiry(held));
+                    check.certificate_expires = secured.get_ref().1.peer_certificates().and_then(<[_]>::first).and_then(|held| expiry(held));
                 }
             }
         }
         Ok(())
-    }
-}
-
-impl Address {
-    fn name(&self) -> String {
-        match &self.host {
-            Host::Ipv6(address) => address.to_string(),
-            host => host.to_string(),
-        }
     }
 }
 
@@ -291,7 +275,7 @@ impl From<reqwest::Error> for Failure {
 
 impl fmt::Display for Check<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { probe, endpoint, started, elapsed, answer: Answer { method, status, certificate_expires, failure, .. } } = self;
+        let Self { probe, endpoint, started, elapsed, method, status, certificate_expires, failure, .. } = self;
         write!(out, "{started} · {}{endpoint} · {} · {:.3}s", method.as_ref().map_or_default(|method| format!("{method} ")), probe.location, elapsed.as_secs_f64())?;
         status.iter().try_for_each(|status| write!(out, " · {status}"))?;
         certificate_expires.iter().try_for_each(|expires| write!(out, " · certificate expires {expires}"))?;

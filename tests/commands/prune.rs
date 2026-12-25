@@ -1,4 +1,5 @@
 use std::io;
+use std::os::unix::net::UnixListener;
 
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 
@@ -40,6 +41,15 @@ fn one_part_that_fails_holds_back_no_other_part_of_a_prune() -> io::Result<()> {
     let answer = Answer::of(&mut project.engine(&["prune"]))?;
     let named = answer.stderr.contains(&project.docker().display().to_string());
     assert_eq!((answer.status, answer.stdout.as_str(), named, listed(&project, Directory::Engine)?), (Some(69), "engine 1.4.2\n", true, 0), "{}", answer.stderr);
+    Ok(())
+}
+
+#[test]
+fn a_prune_out_of_time_lists_what_it_removed_until_then() -> io::Result<()> {
+    let project = generated()?;
+    let _docker = UnixListener::bind(project.docker())?;
+    let answer = Answer::of(&mut project.engine(&["--timeout", "3s", "prune"]))?;
+    assert_eq!((answer.status, answer.stdout.as_str(), listed(&project, Directory::Engine)?), (Some(75), "engine 1.4.2\n", 0), "{}", answer.stderr);
     Ok(())
 }
 
