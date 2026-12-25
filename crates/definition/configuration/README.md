@@ -36,7 +36,7 @@ Code in `web` then imports `getDb` from `zirbana/resources.ts`. [App access](../
 |  [01]   | Node with a config | Files that `tsconfig.json` or `jsconfig.json` compiles           | Node 26, TypeScript 7.1 or later |
 |  [02]   | Node without one   | Folder of the app                                                | Nothing                          |
 |  [03]   | Python             | `pyproject.toml` and the packages on disk                        | Nothing                          |
-|  [04]   | C#                 | Compile items and root namespace of each target framework        | `dotnet`                         |
+|  [04]   | C#                 | Compile items of each target framework                           | `dotnet`                         |
 |  [05]   | Rust               | Binary in `bin` or `default-run`, else library, else only binary | `cargo`                          |
 
 `Toolchain::path` replaces `PATH` for these programs. `compiler_root` names a folder with TypeScript for apps that have none, by default the root. `bound` limits how many programs run at once, by default to the number of processors.
@@ -59,7 +59,7 @@ Importing the file reads no variable. Each read takes them as they are at that m
 
 To pass a connection to another library, both have to use the same types. Add [`zirbana-resources`](../resources/README.md) to a Rust app, or [`Zirbana`](../../../sdks/dotnet/Zirbana/README.md) to a C# app. `locate` sees that dependency and puts the choice into `Target` as `Library`. In Cargo it has to be a normal dependency that is not optional, renamed or limited to a platform. In .NET, every target framework needs the reference.
 
-Node and Python apps call `getDb()` and `get_db()`. Rust apps declare `mod resources;` in the root file of their target and call `resources::DB.read()`. C# apps call `Resources.Db.Read()` from their root namespace.
+Node and Python apps call `getDb()` and `get_db()`. Rust apps declare `mod resources;` in the root file of their target and call `resources::DB.read()`. C# files declare everything in a namespace of their own, so no name of the project conflicts with theirs. The app `shop` states `using Zirbana.ShopApp;` and calls `Resources.Db.Read()`.
 
 `resources()`, `resources::RESOURCES.read()` and `Resources.Load()` read everything the app declares. Call them at the start of a process that must not run with a part of its values. Each reader also takes another source than the environment, such as `read_from` in Rust, or `Resources.Db.Read(name => configuration[name])` in ASP.NET Core.
 

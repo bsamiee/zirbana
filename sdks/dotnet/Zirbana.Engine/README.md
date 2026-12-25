@@ -16,12 +16,12 @@ No version is on NuGet before the first release. Until then, [reference a checko
 
 ## [01]-[WORK]
 
-`WorkAsync` runs a handler for each job of a queue the app receives, up to `Slots` at once. This `Program.cs` of a worker project handles the queue `receipts` of an app with the root namespace `Mail`:
+`WorkAsync` runs a handler for each job of a queue the app receives, up to `Slots` at once. This `Program.cs` of a worker project handles the queue `receipts` of the app `mail`:
 
 ```csharp
 using System.Text.Json;
-using Mail;
 using Zirbana;
+using Zirbana.MailApp;
 
 HostApplicationBuilder builder = Host.CreateApplicationBuilder(args);
 builder.Services.AddSingleton<Engine>().AddHostedService<Receipts>();
@@ -62,8 +62,8 @@ Jobs run at least once. `job.Id` is the same on every attempt, so pass it to an 
 
 ```csharp
 using Npgsql;
-using Shop;
 using Zirbana;
+using Zirbana.ShopApp;
 
 await using Fixture db = await new Engine().FixtureAsync(Resources.Db);
 await using NpgsqlDataSource source = NpgsqlDataSource.Create(db.Connection.PoolConnectionString);
