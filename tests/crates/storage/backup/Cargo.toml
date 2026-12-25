@@ -39,7 +39,6 @@ rstest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 zirbana-accounts.workspace = true
 zirbana-docker-tests.workspace = true
-zirbana-object-storage = { workspace = true, features = ["transfers"] }
 
 [lints]
 workspace = true

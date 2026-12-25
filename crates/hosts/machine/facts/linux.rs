@@ -78,7 +78,8 @@ pub(super) async fn observe(machine: &Machine) -> Result<Host, MachineError> {
                 let used = DiskStats::from_buf_read(text.as_bytes())?.0.into_iter().filter(|disk| disk.reads > 0 || disk.writes > 0);
                 let activity = used.map(|disk| {
                     let [read_bytes, written_bytes] = [disk.sectors_read, disk.sectors_written].map(|sectors| sectors.saturating_mul(SECTOR));
-                    (disk.name, DiskActivity { reads: Some(disk.reads), read_bytes, writes: Some(disk.writes), written_bytes })
+                    let number = Some(format!("{}:{}", disk.major, disk.minor));
+                    (disk.name, DiskActivity { number, reads: Some(disk.reads), read_bytes, writes: Some(disk.writes), written_bytes })
                 });
                 Ok(activity.collect())
             }),
