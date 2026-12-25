@@ -56,8 +56,8 @@ try
             {
                 case "stop": stop.Cancel(); stopped.SetResult(); return Outcome.Completed;
                 case "ignore": await stopped.Task; return Outcome.Completed;
-                case "throw": throw new InvalidDataException();
-                case "reject": return Outcome.Failed;
+                case "throw": throw new InvalidDataException("no such order");
+                case "reject": return Outcome.Failed("paid twice");
                 case "delay": return Outcome.Retry(TimeSpan.FromMilliseconds(1.5));
                 default: await Task.Delay(Timeout.Infinite, cancelled); return Outcome.Completed;
             }
@@ -171,8 +171,13 @@ def test_every_delivery_is_settled_once_with_the_outcome_of_its_handler(exchange
     assert closed == "closed"
     assert "shutdown" in settled
     outcomes = {line["complete"]["delivery"]: line["complete"]["outcome"] for line in settled if line != "shutdown"}
-    retry = {"retry": {"delay": None}}
-    assert outcomes == {"throw": retry, "reject": "failed", "delay": {"retry": {"delay": "1500us"}}, "wait": retry, "stop": "completed"}
+    assert outcomes == {
+        "throw": {"retry": {"delay": None, "reason": "System.IO.InvalidDataException: no such order"}},
+        "reject": {"failed": {"reason": "paid twice"}},
+        "delay": {"retry": {"delay": "1500us", "reason": None}},
+        "wait": {"retry": {"delay": None, "reason": "System.Threading.Tasks.TaskCanceledException: A task was canceled."}},
+        "stop": "completed",
+    }
     assert len(settled) == len(outcomes) + 1
     assert sorted(seen) == ["throw InvalidDataException", "wait TaskCanceledException"]
 
