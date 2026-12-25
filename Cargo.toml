@@ -2,7 +2,7 @@
 
 [workspace]
 resolver = "3"
-members  = ["cli", "crates/*/*", "tests/crates/cloud/accounts", "tests/crates/containers/docker", "tests/crates/definition/project", "tests/crates/infrastructure/placement", "tests/crates/hosts/ssh", "tests/crates/messaging/jobs", "tests/crates/storage/backup", "tests/faults", "xtask"]
+members  = ["cli", "crates/*/*", "tests/crates/cloud/accounts", "tests/crates/containers/docker", "tests/crates/definition/project", "tests/crates/infrastructure/code-hosts", "tests/crates/infrastructure/placement", "tests/crates/hosts/ssh", "tests/crates/messaging/jobs", "tests/crates/storage/backup", "tests/faults", "xtask"]
 
 [workspace.package]
 version    = "0.0.0"
@@ -24,6 +24,7 @@ zirbana-bindings          = { path = "crates/definition/bindings", version = "=0
 zirbana-build             = { path = "crates/containers/build", version = "=0.0.0" }
 zirbana-code-hosts        = { path = "crates/infrastructure/code-hosts", version = "=0.0.0" }
 zirbana-compute           = { path = "crates/cloud/compute", version = "=0.0.0" }
+zirbana-code-hosts-tests  = { path = "tests/crates/infrastructure/code-hosts" }
 zirbana-configuration     = { path = "crates/definition/configuration", version = "=0.0.0" }
 zirbana-costs             = { path = "crates/cloud/costs", version = "=0.0.0" }
 zirbana-deployment        = { path = "crates/infrastructure/deployment", version = "=0.0.0" }
