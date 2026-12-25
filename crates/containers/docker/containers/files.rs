@@ -10,6 +10,7 @@ use tar::{Archive, Builder, Header};
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, copy_buf};
 use tokio_util::io::{ReaderStream, StreamReader};
 use uuid::Uuid;
+use zirbana_terminal::process::{CommandError, ExitStatus, line};
 
 use crate::client::{Docker, within};
 use crate::containers::exec::Limits;
@@ -152,10 +153,10 @@ impl Docker {
 
     async fn run_within(&self, namespace: &Namespace, container: &str, command: &[&str], paths: &[&str], limits: Limits) -> Result<Vec<u8>, DockerError> {
         let own = words(command, "", paths);
-        let invocation = own.join(" ");
+        let invocation = line(&own);
         let config = ExecConfig { user: Some("0".to_owned()), privileged: Some(true), cmd: Some(own), ..ExecConfig::default() };
-        match self.capture(container, config, None, limits).await?.success(container, invocation) {
-            Err(DockerError::Exited { status: 126 | 127, .. }) => {
+        match self.capture(container, config, None, limits).await?.success(|| invocation).map_err(DockerError::exited(container)) {
+            Err(DockerError::Exited { source: CommandError { status: ExitStatus::Exited(126 | 127), .. }, .. }) => {
                 let host = HostConfig { pid_mode: Some(format!("container:{container}")), cap_add: Some(vec!["SYS_PTRACE".to_owned()]), ..HostConfig::default() };
                 self.run_beside(namespace, container, host, words(command, "/proc/1/root", paths), limits).await
             }
@@ -164,9 +165,9 @@ impl Docker {
     }
 
     async fn run_beside(&self, namespace: &Namespace, container: &str, host: HostConfig, command: Vec<String>, limits: Limits) -> Result<Vec<u8>, DockerError> {
-        let invocation = command.join(" ");
+        let invocation = line(&command);
         let started = HelperContainer::with_curl(self, namespace, host).await?;
-        started.scoped(async |helper| helper.run(command, limits).await?.success(container, invocation)).await
+        started.scoped(async |helper| helper.run(command, limits).await?.success(|| invocation).map_err(DockerError::exited(container))).await
     }
 }
 

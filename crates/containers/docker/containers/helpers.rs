@@ -10,9 +10,10 @@ use oci_spec::image::Platform;
 use serde::Deserialize;
 use tokio::io::AsyncWrite;
 use zirbana_registry::{PinnedImage, platforms};
+use zirbana_terminal::process::CommandOutput;
 
 use crate::client::Docker;
-use crate::containers::exec::{Attached, Limits, Output};
+use crate::containers::exec::{Attached, Limits};
 use crate::containers::health::unchecked;
 use crate::errors::DockerError;
 use crate::projects::{Namespace, Project, warn};
@@ -59,7 +60,7 @@ impl HelperContainer {
     #[must_use]
     pub fn id(&self) -> &str { &self.id }
 
-    pub async fn run(&self, command: Vec<String>, limits: Limits) -> Result<Output, DockerError> {
+    pub async fn run(&self, command: Vec<String>, limits: Limits) -> Result<CommandOutput, DockerError> {
         self.docker.capture(self.id(), ExecConfig { cmd: Some(command), ..ExecConfig::default() }, None, limits).await
     }
 
