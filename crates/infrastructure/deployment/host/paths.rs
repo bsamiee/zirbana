@@ -3,6 +3,20 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 use zirbana::daemon::Scope;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+macro_rules! product {
+    () => {
+        "zirbana"
+    };
+}
+
+pub const SESSION_NAME: &str = "session";
+
+pub const LIMA_INSTANCE: &str = product!();
+
+pub const RESOURCE_PREFIX: &str = concat!(product!(), ".");
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, derive_more::Display)]
@@ -19,20 +33,6 @@ pub enum Directory {
     Checkouts,
     Lima,
 }
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-macro_rules! product {
-    () => {
-        "zirbana"
-    };
-}
-
-pub const SESSION_NAME: &str = "session";
-
-pub const LIMA_INSTANCE: &str = product!();
-
-pub const RESOURCE_PREFIX: &str = concat!(product!(), ".");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineHome<'home> {
@@ -84,35 +84,32 @@ pub enum Location<'name> {
 impl EngineHome<'_> {
     #[must_use]
     pub fn path(self, location: Location<'_>) -> PathBuf {
-        let data = || match self {
+        let data = match self {
             Self::User(home) => home.join(concat!(".", product!())),
             Self::System => PathBuf::from(concat!("/var/lib/", product!())),
         };
-        let programs = || match self {
-            Self::User(_) => data(),
-            Self::System => PathBuf::from(concat!("/usr/local/sbin/", product!())),
+        let folder = |directory: Directory| match (self, directory) {
+            (Self::System, Directory::Engine) => Path::new(concat!("/usr/local/sbin/", product!())).join(directory.to_string()),
+            _ => data.join(directory.to_string()),
         };
-        let joined = |directory: Directory| data().join(directory.to_string());
-        let run = |directory: Directory| programs().join(directory.to_string());
-        let socket = |version, suffix| joined(Directory::Session).join(format!("{version}.{suffix}"));
+        let socket = |version, suffix| folder(Directory::Session).join(format!("{version}.{suffix}"));
         match location {
-            Location::Data => data(),
-            Location::MaintenanceLock => data().join("prune.lock"),
-            Location::InstallLock => data().join("install.lock"),
-            Location::Directory(Directory::Engine) => run(Directory::Engine),
-            Location::Directory(directory) => joined(directory),
-            Location::Engine { version } => run(Directory::Engine).join(version).join(product!()),
-            Location::Log { name } => joined(Directory::Logs).join(format!("{name}.log")),
-            Location::Deadline { id } => joined(Directory::Deadlines).join(id),
+            Location::Data => data,
+            Location::MaintenanceLock => data.join("prune.lock"),
+            Location::InstallLock => data.join("install.lock"),
+            Location::Directory(directory) => folder(directory),
+            Location::Engine { version } => folder(Directory::Engine).join(version).join(product!()),
+            Location::Log { name } => folder(Directory::Logs).join(format!("{name}.log")),
+            Location::Deadline { id } => folder(Directory::Deadlines).join(id),
             Location::Socket { version } => socket(version, "sock"),
             Location::SocketLock { version } => socket(version, "sock.lock"),
             Location::SessionLock { version } => socket(version, "lock"),
-            Location::FixtureLock { instance } => joined(Directory::Fixture).join(format!("{instance}.lock")),
-            Location::Checkout { project } => joined(Directory::Checkouts).join(project),
-            Location::CheckoutLock { project } => joined(Directory::Checkouts).with_added_extension("locks").join(project),
-            Location::Guest => joined(Directory::Lima).join(LIMA_INSTANCE),
-            Location::GuestLock => joined(Directory::Lima).join("start.lock"),
-            Location::LimaRelease => data().join("tools/lima"),
+            Location::FixtureLock { instance } => folder(Directory::Fixture).join(format!("{instance}.lock")),
+            Location::Checkout { project } => folder(Directory::Checkouts).join(project),
+            Location::CheckoutLock { project } => folder(Directory::Checkouts).with_added_extension("locks").join(project),
+            Location::Guest => folder(Directory::Lima).join(LIMA_INSTANCE),
+            Location::GuestLock => folder(Directory::Lima).join("start.lock"),
+            Location::LimaRelease => data.join("tools/lima"),
             Location::Limactl => self.path(Location::LimaRelease).join(zirbana_lima::Lima::PROGRAM),
         }
     }

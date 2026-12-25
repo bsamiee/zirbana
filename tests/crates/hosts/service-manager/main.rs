@@ -3,7 +3,6 @@
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod fixtures;
-mod launchd;
 mod logs;
 mod plan;
 mod readiness;
