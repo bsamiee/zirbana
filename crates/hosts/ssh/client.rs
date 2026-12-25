@@ -153,9 +153,7 @@ impl Client {
                 return Err(SshError::Login { host: options.host.to_string(), user: options.user.to_string(), remaining: remaining_methods, partial: partial_success });
             }
         }
-        if matches!(options.host_keys, HostKeyPolicy::AcceptNew) {
-            options.host_keys = HostKeyPolicy::Known(vec![key.clone()]);
-        }
+        options.host_keys = options.host_keys.learned(&key);
         let sessions = options.max_sessions.map(|limit| Arc::new(Semaphore::new(limit.get().min(Semaphore::MAX_PERMITS))));
         drop(initializing.disarm());
         Ok(Self(Arc::new(Inner { options, key, handle, state, sessions, caller_stream })))

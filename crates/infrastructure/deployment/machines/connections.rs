@@ -99,7 +99,7 @@ impl<'environment> Connections<'environment> {
         let Connection { host: identity, jump, timeout, keepalive, unanswered, sessions, algorithms, .. } = &machine.connection;
         let trusted = match identity {
             Some(HostIdentity::Key(key)) => HostKeyPolicy::Known(vec![public_key(machine, key)?]),
-            Some(HostIdentity::Authority(key)) => HostKeyPolicy::CertificateAuthority(public_key(machine, key)?),
+            Some(HostIdentity::Authority(key)) => HostKeyPolicy::CertificateAuthority(vec![public_key(machine, key)?]),
             None => match state.contents.hosts.get(machine.id.name()) {
                 Some(key) => HostKeyPolicy::Known(vec![public_key(machine, key)?]),
                 None => {
