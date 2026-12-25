@@ -232,7 +232,7 @@ impl Saved {
             Self::Deployment(plan) => deployed(Box::pin(plan.apply(&run.with_parallel(parallel), document, host)).await, reply),
             Self::Rollback(plan) => deployed(Box::pin(plan.restore(&run.with_parallel(parallel), document, host)).await, reply),
             Self::Removal(plan) => match plan.apply(run, document, host).await {
-                Ok(applied) => reply.send_partial(applied, |applied| applied.partial().then_some(DeploymentError::Unresolved("removals"))),
+                Ok(applied) => reply.send_partial(applied, crate::retirement::Applied::unresolved),
                 Err(error) => Err(error),
             },
         };

@@ -249,7 +249,7 @@ pub(super) async fn sample(Metrics { environment, otlp, retain, history }: Metri
 pub(super) async fn cost(Cost { environment, billed }: Cost, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     let dates = billed.map(|BillingPeriod { from, until }| from..until);
     declared(lifetime, host, Some(&environment), async |run, document| {
-        let costs = run.bounded(async || observation::cost::read(run, document, &environment, host, dates).await).await?;
+        let costs = run.observing(async || observation::cost::read(run, document, &environment, host, dates).await).await?;
         reply.send_partial(costs, |costs| costs.partial().then_some(DeploymentError::Unresolved("cost observations")))
     })
     .await

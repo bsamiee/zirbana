@@ -85,13 +85,14 @@ What a change needs and `Evidence` does not list is created with it, under `Reas
 
 ## [03]-[ASSIGNMENT]
 
-Workloads outside the change keep the machines `Evidence` finds them on, with their processors, memory, accelerators and ports.
+Workloads outside the change keep the machines `Evidence` finds them on. They hold their ports, and the larger of what their containers may take and what the definition states.
 
 - `Evidence::running` counts copies per machine. `Evidence::present` lists what has no machine, such as databases and hosted instances
 - `Evidence::retained` names the machine that stores an instance's data, and the instance stays there
 - Resources of an app with a running process count as present
 - `Limits::disk_bytes` is the space left to write, without what is stored already
-- Processes, containers and services reserve the disk their rotated logs can take
+- New copies of processes, containers and services reserve the disk their rotated logs can take. For running ones `disk_bytes` already excludes what they wrote
+- A release counts one set of copies, although old and new ones run side by side until the new ones are ready
 - `catalog::service_memory` states what a service reserves. Object storage adds the amount of the proxy in front of it
 - `Placement::service_memory` states the memory to configure a service with. PostgreSQL servers add an equal share of what is free
 - PostgreSQL, SeaweedFS and Traefik that already run reserve at most what other running workloads leave
@@ -103,7 +104,7 @@ Workloads outside the change keep the machines `Evidence` finds them on, with th
 - Changed apps have to reach what they call, and stay reachable for their callers
 - Servers that pass messages between their databases need one machine, because an outbox relay reaches only the databases beside it
 
-Running copies are kept first. Copies then spread over failure domains and machines, and the cheapest machines win. Prices decide nothing while one is unknown or in another currency.
+Running copies are kept first. Copies then spread over failure domains and machines, and the cheapest machines win. A machine without `Limits::failure_domain` counts as none. Prices decide only where the change can choose among machines without neighbors, and nothing while one of those has no price or another currency.
 
 - `Placement::choices` states where each workload runs, and why it runs on no other machine
 - `Placement::refused` holds each chosen address that got no machine, with the reasons. `solve` places the others, and fails when none fits

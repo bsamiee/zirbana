@@ -1,59 +1,71 @@
-use core::fmt;
+use core::num::NonZero;
 use core::ops::Range;
-use std::collections::BTreeMap;
+use core::{fmt, iter};
+use std::collections::BTreeSet;
 use std::io;
 
-use futures::future::{OptionFuture, join};
-use futures::{StreamExt, stream};
-use itertools::Itertools;
+use futures::future::OptionFuture;
+use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use jiff::civil::Date;
 use serde::Serialize;
 use serde_with::serde_as;
+use zirbana::environment::Environment;
+use zirbana::errors::grouped;
+use zirbana::machine::Capacity;
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
-use zirbana::reference::Origin;
-use zirbana_accounts::look_once;
+use zirbana::reference::{Address, Kind, Origin, Segment};
 use zirbana_costs::charges::Statement;
+use zirbana_managed_databases::offers::Offer;
+use zirbana_placement::services::ServicePlacement;
 
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
-use crate::accounts::{AccountError, BillingScope, Offering};
+use crate::accounts::{AccountError, Accounts, BillingScope, Offering};
 use crate::host::{Host, Run};
+use crate::inventory::each;
 use crate::operator::Operator;
 use crate::report::Outcome;
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
 pub struct Report<'document> {
     pub at: Timestamp,
     pub backend: &'document Name,
     pub environment: &'document Name,
-    pub quotes: Vec<Quote<'document>>,
-    pub existing_machines: Vec<&'document Name>,
+    pub machines: Vec<Quote<Offering>>,
+    pub databases: Vec<Quote<Offer>>,
+    pub unpriced: BTreeSet<Address>,
+    pub unrecorded: BTreeSet<Address>,
+    pub existing: BTreeSet<Address>,
     pub billing: Option<Billing<'document>>,
 }
 
 #[serde_as]
 #[derive(Debug, Serialize)]
-pub struct Quote<'document> {
-    pub machines: Vec<&'document Name>,
-    pub account: Option<&'document VariableName>,
+#[serde(bound(serialize = "Listed: Serialize"))]
+pub struct Quote<Listed> {
+    pub resources: BTreeSet<Address>,
+    pub product: String,
+    pub account: Option<VariableName>,
     #[serde_as(serialize_as = "Outcome")]
-    pub evidence: Result<Option<Offering>, AccountError>,
+    pub evidence: Result<Listed, AccountError>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct Billing<'document> {
     pub dates: Range<Date>,
     pub accounts: Vec<Account<'document>>,
-    pub unsupported: Vec<&'document Name>,
+    pub unread: BTreeSet<Name>,
 }
 
 #[serde_as]
 #[derive(Debug, Serialize)]
 pub struct Account<'document> {
     pub scope: BillingScope<'document>,
-    pub environment_machines: Vec<&'document Name>,
+    pub environment_machines: BTreeSet<&'document Name>,
     #[serde_as(serialize_as = "Outcome")]
     pub evidence: Result<Statement, AccountError>,
 }
@@ -61,73 +73,112 @@ pub struct Account<'document> {
 impl Report<'_> {
     #[must_use]
     pub fn partial(&self) -> bool {
-        self.quotes.iter().any(|quote| quote.evidence.is_err())
+        self.machines.iter().any(|quote| quote.evidence.as_ref().map_or(true, |offering| !offering.offer.price_warnings.is_empty()))
+            || self.databases.iter().any(|quote| quote.evidence.as_ref().map_or(true, |offer| offer.prices.is_empty()))
             || self.billing.iter().flat_map(|billing| &billing.accounts).any(|account| account.evidence.as_ref().map_or(true, |statement| !statement.warnings.is_empty()))
     }
 }
 
 impl fmt::Display for Report<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(out, "{}/{} · cost observed {}", self.backend, self.environment, self.at)?;
-        self.quotes.iter().try_for_each(|quote| {
-            write!(out, "  {} · ", quote.machines.iter().format(", "))?;
-            match &quote.evidence {
-                Ok(Some(offering)) => {
-                    write!(out, "{}", offering.offer.provider)?;
-                    quote.account.iter().try_for_each(|account| write!(out, " ({account})"))?;
-                    writeln!(out, " · {offering}")
-                }
-                Ok(None) => writeln!(out, "no catalog quote"),
-                Err(error) => writeln!(out, "quote failed · {}", std::error::Report::new(error)),
-            }
-        })?;
-        self.existing_machines.iter().try_for_each(|machine| writeln!(out, "  {machine} · existing machine"))?;
-        self.billing.iter().try_for_each(|billing| {
-            writeln!(out, "Billing from {} until {} exclusive", billing.dates.start, billing.dates.end)?;
-            billing.accounts.iter().try_for_each(|account| {
-                write!(out, "  {} · ", account.environment_machines.iter().format(", "))?;
-                match &account.evidence {
-                    Ok(statement) => write!(out, "{statement}"),
-                    Err(error) => writeln!(out, "billing failed · {}", std::error::Report::new(error)),
-                }
-            })?;
-            billing.unsupported.iter().try_for_each(|machine| writeln!(out, "  {machine} · billing unavailable"))
-        })
+        writeln!(out, "{}/{} · catalog prices of the declared sizes at {}", self.backend, self.environment, self.at)?;
+        self.machines.iter().try_for_each(|quote| writeln!(out, "  {quote}"))?;
+        self.databases.iter().try_for_each(|quote| writeln!(out, "  {quote}"))?;
+        [(&self.unpriced, "price unknown"), (&self.unrecorded, "not created yet"), (&self.existing, "existing, managed elsewhere")]
+            .into_iter()
+            .filter(|(resources, _)| !resources.is_empty())
+            .try_for_each(|(resources, standing)| writeln!(out, "  {} · {standing}", resources.iter().format(", ")))?;
+        self.billing.iter().try_for_each(|billing| write!(out, "{billing}"))
     }
 }
 
+impl<Listed> Quote<Listed> {
+    fn new(resources: BTreeSet<Address>, product: &impl fmt::Display, account: Option<&VariableName>, answer: Result<Option<Listed>, AccountError>) -> Option<Self> {
+        Some(Self { resources, product: product.to_string(), account: account.cloned(), evidence: answer.transpose()? })
+    }
+}
+
+impl<Listed: fmt::Display> fmt::Display for Quote<Listed> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{} · {}", self.resources.iter().format(", "), self.product)?;
+        self.account.iter().try_for_each(|account| write!(out, " ({account})"))?;
+        match &self.evidence {
+            Ok(listed) => write!(out, " · {listed}"),
+            Err(error) => write!(out, " · quote failed · {}", std::error::Report::new(error)),
+        }
+    }
+}
+
+impl fmt::Display for Billing<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(out, "Billing of the accounts that hold machines, from {} until {} exclusive", self.dates.start, self.dates.end)?;
+        self.accounts.iter().try_for_each(|account| {
+            write!(out, "  {} · ", account.environment_machines.iter().format(", "))?;
+            match &account.evidence {
+                Ok(statement) => write!(out, "{statement}"),
+                Err(error) => writeln!(out, "billing failed · {}", std::error::Report::new(error)),
+            }
+        })?;
+        self.unread.iter().try_for_each(|machine| writeln!(out, "  {machine} · billing unavailable"))
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 pub async fn read<'document>(run: &Run, document: &'document Document, environment: &Name, host: &Host, billed: Option<Range<Date>>) -> Result<Report<'document>, DeploymentError> {
-    let environment = crate::plan::environment(document, environment)?;
-    billed.as_ref().filter(|dates| dates.is_empty()).map_or(Ok(()), |_| Err(io::Error::new(io::ErrorKind::InvalidInput, "The first billing date must precede the exclusive end date")))?;
-    let Operator { accounts, .. } = Operator::open(run, document, Some(environment), host, Scope::Access).await?;
-    let existing_machines = environment.machines.iter().filter(|machine| machine.origin.id().is_some()).map(|machine| machine.id.name()).collect();
-    let priced = environment.machines.iter().filter(|machine| !matches!(machine.origin, Origin::Existing(_)));
-    let catalog = zirbana::errors::grouped::<_, _, Vec<_>>(priced.map(|machine| (&machine.capacity, [machine.id.name()])));
-    let at = Timestamp::now();
-    let quotes = stream::iter(catalog)
-        .map(async |(capacity, machines)| Quote { machines, account: capacity.credential_scope(), evidence: accounts.offering(capacity, at).await })
-        .buffered(run.parallel.get())
-        .collect();
-    let billing = OptionFuture::from(billed.map(async |dates| {
-        let mut requested = BTreeMap::<_, Vec<_>>::new();
-        let mut unsupported = Vec::new();
-        let machines = environment.machines.iter().map(|machine| (machine.id.name(), &machine.capacity));
-        let retiring = environment.retire_machines.iter().map(|retired| (retired.machine.name(), &retired.capacity));
-        machines.chain(retiring).for_each(|(name, capacity)| match BillingScope::of(capacity) {
-            Some(scope) => requested.entry(scope).or_default().push(name),
-            None => unsupported.push(name),
-        });
-        let accounts = stream::iter(requested)
-            .map(async |(scope, mut environment_machines)| {
-                environment_machines.sort_unstable();
-                environment_machines.dedup();
-                Account { scope, environment_machines, evidence: accounts.statement(scope, dates.clone(), at).await }
-            })
-            .buffered(run.parallel.get())
-            .collect()
-            .await;
-        Billing { dates, accounts, unsupported }
-    }));
-    let (quotes, billing): (Vec<_>, _) = look_once(join(quotes, billing)).await;
-    Ok(Report { at, backend: &document.backend, environment: environment.id.name(), quotes, existing_machines, billing })
+    let named = crate::plan::environment(document, environment)?;
+    let is_ordered = billed.as_ref().is_none_or(|dates| !dates.is_empty());
+    is_ordered.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "The first billing date must precede the exclusive end date"))?;
+    let operator = Operator::open(run, document, Some(named), host, Scope::Access).await?;
+    let state = operator.state().await?;
+    let (accounts, standing, at) = (&operator.accounts, state.declaration(named), Timestamp::now());
+    let placed = crate::plan::placement(document, named, &state.native())?;
+    let hosted = placed.resources.instances.iter().filter_map(|instance| Some((instance, instance.placed.provider()?)));
+    let priced = standing.machines.iter().filter(|machine| !matches!(machine.origin, Origin::Existing(_)));
+    let capacities = grouped::<_, _, BTreeSet<_>>(priced.map(|machine| (&machine.capacity, [Address::from(&machine.id)])));
+    let (machines, databases, billing) = tokio::join!(
+        each(capacities, run.parallel, async |(capacity, resources)| Quote::new(resources, capacity, capacity.credential_scope(), accounts.offering(capacity, at).await)),
+        each(hosted.clone(), run.parallel, async |(instance, service)| {
+            let answer = accounts.database_offer(service, instance.placed.major, at).await;
+            Quote::new(BTreeSet::from([instance.address()]), service, service.credential_scope(), answer)
+        }),
+        OptionFuture::from(billed.map(|dates| bill(accounts, named, &standing, dates, at, run.parallel))),
+    );
+    let (machines, databases) = (machines.into_iter().flatten().collect::<Vec<_>>(), databases.into_iter().flatten().collect::<Vec<_>>());
+    let (existing, managed): (BTreeSet<_>, Vec<_>) = supplied(&standing).partition_map(|(address, origin)| match origin {
+        Origin::Existing(_) => Either::Left(address),
+        Origin::Create | Origin::Adopt(_) => Either::Right(address),
+    });
+    let stated = managed.into_iter().chain(hosted.map(|(instance, _)| instance.address())).collect::<BTreeSet<_>>();
+    let owned = state.standing().map(|address| Ok::<_, DeploymentError>(state.held(address)?.and_then(|held| held.owner).map(|_| address.clone())));
+    let owned = owned.filter_map(Result::transpose).collect::<Result<BTreeSet<_>, _>>()?;
+    let quoted = iter::chain(machines.iter().flat_map(|quote| &quote.resources), databases.iter().flat_map(|quote| &quote.resources)).collect::<Vec<_>>();
+    let is_unpriced = |address: &&Address| is_metered(address) && !quoted.iter().any(|whole| whole.contains(address));
+    let unpriced = stated.iter().chain(&owned).filter(is_unpriced).cloned().collect();
+    let unrecorded = stated.iter().filter(|address| !state.standing().any(|held| address.contains(held))).cloned().collect();
+    Ok(Report { at, backend: &document.backend, environment: named.id.name(), machines, databases, unpriced, unrecorded, existing, billing })
+}
+
+fn supplied(environment: &Environment) -> impl Iterator<Item = (Address, &Origin)> {
+    let gateways = environment.networks.iter().flat_map(|network| {
+        let gateway = move |cidr| Address::from(&network.id).child(Segment::Subnet(cidr)).child(Segment::Gateway);
+        network.subnets.iter().filter_map(move |subnet| Some((gateway(subnet.cidr), &subnet.nat.as_ref()?.origin)))
+    });
+    let machines = environment.machines.iter().map(|machine| (Address::from(&machine.id), &machine.origin));
+    machines.chain(environment.assets().map(|asset| (asset.address(), asset.origin()))).chain(gateways)
+}
+
+fn is_metered(address: &Address) -> bool {
+    !matches!(address.kind(), Kind::Network | Kind::Subnet | Kind::StaticRoute | Kind::RouteTable | Kind::Forwarding | Kind::Ingress | Kind::Attachment | Kind::Route)
+}
+
+async fn bill<'document>(accounts: &Accounts, named: &'document Environment, standing: &Environment, dates: Range<Date>, at: Timestamp, bound: NonZero<usize>) -> Billing<'document> {
+    let machines = named.machines.iter().map(|machine| (&machine.id, &machine.capacity));
+    let machines = machines.chain(named.retire_machines.iter().map(|retired| (&retired.machine, &retired.capacity)));
+    let asked = grouped::<_, _, BTreeSet<_>>(machines.filter_map(|(machine, capacity)| Some((BillingScope::of(capacity)?, [machine.name()]))));
+    let is_unread = |capacity: &Capacity| BillingScope::of(capacity).is_none_or(|scope| !asked.contains_key(&scope));
+    let unread = standing.machines.iter().filter(|machine| is_unread(&machine.capacity)).map(|machine| machine.id.name());
+    let unread = unread.chain(named.retire_machines.iter().filter(|retired| is_unread(&retired.capacity)).map(|retired| retired.machine.name())).cloned().collect();
+    let statements = each(asked, bound, async |(scope, environment_machines)| Account { scope, environment_machines, evidence: accounts.statement(scope, dates.clone(), at).await }).await;
+    Billing { dates, accounts: statements, unread }
 }
