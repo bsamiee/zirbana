@@ -181,19 +181,25 @@ fn ordered(inputs: &Inputs<'_>, steps: &BTreeSet<Address>) -> Result<Graph<Addre
             ..removal
         })
     });
-    linked(state, changes.collect::<Result<_, DeploymentError>>()?)
+    linked(inputs, state, changes.collect::<Result<_, DeploymentError>>()?)
 }
 
-fn linked(state: &Snapshot, changes: Vec<Change<Address, Value>>) -> Result<Graph<Address, Value>, DeploymentError> {
+fn linked(inputs: &Inputs<'_>, state: &Snapshot, changes: Vec<Change<Address, Value>>) -> Result<Graph<Address, Value>, DeploymentError> {
     let removed = changes.iter().filter(|change| change.action != Action::Run).map(|change| change.address.clone()).collect::<BTreeSet<_>>();
-    Ok(Graph::new(changes, state.records.iter().filter(|(address, _)| removed.contains(*address)))?)
+    let judged = state.records.iter().filter(|(address, _)| removed.contains(*address)).map(|(address, record)| {
+        let mut record = record.clone();
+        record.protect(inputs.protection(state, address).is_some());
+        (address, record)
+    });
+    let judged = judged.collect::<BTreeMap<_, _>>();
+    Ok(Graph::new(changes, judged.iter().map(|(address, record)| (*address, record)))?)
 }
 
 // --- [REVIEW]
 
 pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Host, selection: Selection) -> Result<Retirement, DeploymentError> {
     let inputs = Inputs::read(run, document, environment, host, &selection).await?;
-    let Discovery { machines, actions, outcomes } = run.bounded(async || inputs.discover(&inputs.state, &selection, run.parallel).await).await?;
+    let Discovery { machines, actions, outcomes } = run.observing(async || inputs.discover(&inputs.state, &selection, run.parallel).await).await?;
     let gateways = machines.keys().filter(|_| matches!(selection, Selection::Workloads)).map(|machine| changes::machine(machine, Some(Segment::Ingress)));
     let steps = actions.iter().map(|(target, effect)| changed(target, effect)).chain(gateways).collect::<BTreeSet<_>>();
     let planned = Retirement {
@@ -216,6 +222,8 @@ impl Retirement {
     #[must_use]
     pub fn partial(&self) -> bool { self.outcomes.iter().any(Outcome::is_unresolved) }
 
+    fn gives_up(&self) -> bool { !self.actions.is_empty() && self.actions.iter().all(|(_, effect)| matches!(effect, Effect::Abandoned(_))) }
+
     const fn is_whole(&self) -> bool { matches!(self.selection, Selection::Workloads) }
 
     fn scope(&self, state: &Snapshot) -> Scope {
@@ -234,7 +242,7 @@ impl Retirement {
     }
 
     fn require_settled(&self, state: &Snapshot, scope: &Scope) -> Result<(), RemovalError> {
-        state.unsettled(scope).filter(|_| !self.is_whole()).map_or(Ok(()), |pending| Err(RemovalError::Deploying(pending.revision)))
+        state.unsettled(scope).filter(|_| !(self.is_whole() || self.gives_up())).map_or(Ok(()), |pending| Err(RemovalError::Deploying(pending.revision)))
     }
 
     fn require_reviewed(&self, state: &Snapshot, scope: &Scope, gone: &BTreeSet<&Address>) -> Result<(), StateFailure> {
@@ -265,20 +273,20 @@ impl Retirement {
             let gone = self.gone(&inputs, &state);
             self.require_reviewed(&state, &scope, &gone)?;
             self.require_settled(&state, &scope)?;
-            let graph = self.remaining(&state, &gone)?;
-            let discovery = run.bounded(async || self.discovery(run, &inputs, &state, &gone).await).await?;
+            let graph = self.remaining(&inputs, &state, &gone)?;
+            let discovery = run.observing(async || self.discovery(run, &inputs, &state, &gone).await).await?;
             Box::pin(self.execute(run, &inputs, discovery, graph, claim)).await
         });
         removing.await
     }
 
-    fn remaining(&self, state: &Snapshot, gone: &BTreeSet<&Address>) -> Result<Graph<Address, Value>, DeploymentError> {
+    fn remaining(&self, inputs: &Inputs<'_>, state: &Snapshot, gone: &BTreeSet<&Address>) -> Result<Graph<Address, Value>, DeploymentError> {
         let left = self
             .graph
             .iter()
             .filter(|change| !gone.contains(&change.address))
             .map(|change| Change { dependencies: change.dependencies.iter().filter(|needed| !gone.contains(*needed)).cloned().collect(), ..change.clone() });
-        linked(state, left.collect())
+        linked(inputs, state, left.collect())
     }
 
     async fn discovery(&self, run: &Run, inputs: &Inputs<'_>, state: &Snapshot, gone: &BTreeSet<&Address>) -> Result<Discovery, DeploymentError> {
@@ -343,7 +351,7 @@ impl fmt::Display for Retirement {
         writeln!(out, "Retirement plan for {}.{}", self.backend, self.environment)?;
         self.actions.iter().try_for_each(|(target, effect)| writeln!(out, "  {target}: {effect}"))?;
         self.outcomes.iter().try_for_each(|item| writeln!(out, "  {item}"))?;
-        writeln!(out, "Removing a Docker container preserves its mounts. The disks of a retired machine follow their declared disposition. State history stays in place.")
+        writeln!(out, "Every other volume stays. The disks of a retired machine follow their declared disposition. State history stays in place.")
     }
 }
 
@@ -353,6 +361,6 @@ impl fmt::Display for Applied {
 
 fn in_use() -> RemovalError { RemovalError::refused("cannot retire a service while another workload could still be using it") }
 
-fn protected(held: &Address) -> String { format!("{held} is protected. Declare it with `protect` set to `false` and apply that before it can go") }
+pub(crate) fn protected(held: &Address) -> String { format!("{held} is protected. Declare it with `protect` set to `false` and apply that before it can go") }
 
 fn unavailable(target: Target, error: impl Error) -> Outcome { Outcome { target, settlement: Settlement::Unavailable(Report::new(error).to_string()) } }

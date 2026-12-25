@@ -1,3 +1,4 @@
+
 use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
@@ -142,7 +143,7 @@ async fn a_write_whose_caller_or_connection_goes_leaves_the_file_whole() -> Resu
     let (here, bytes) = (Machine::Local, vec![b'n'; 200_000]);
     endless.as_file().set_len(1 << 40)?;
     for privilege in [Privilege::User, Privilege::Root] {
-        let client = Client::open(ClientConfig { max_sessions: Some(NonZero::<usize>::MIN), ..container.options.clone() }).await?;
+        let client = Client::open(ClientConfig { max_sessions: NonZero::<usize>::MIN, ..container.options.clone() }).await?;
         let (writer, root) = (Machine::from(client.clone()), home.path().join(format!("{privilege:?}")));
         let (path, roots) = (root.join("unit"), [root]);
         plant(&here, &roots, Privilege::User).await?;

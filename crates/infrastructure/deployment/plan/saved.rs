@@ -60,7 +60,7 @@ impl Executable {
         let named = environment(document, &self.environment)?;
         (self.backend == document.backend && self.definition == Fingerprint::of(document)?).ok_or_else(|| self.stale("the backend definition changed"))?;
         (self.engine == engine(host).await?).ok_or_else(|| self.stale("the engine version changed"))?;
-        let Proposal { plan, deployment, .. } = run.bounded(async || Box::pin(observe(run, document, named, &self.apps, host, Review::Execute(self))).await).await?;
+        let Proposal { plan, deployment, .. } = run.observing(async || Box::pin(observe(run, document, named, &self.apps, host, Review::Execute(self))).await).await?;
         match deployment {
             Some(deployment) if !plan.partial() => Box::pin(crate::apply::apply(run, plan, deployment, None)).await,
             _ => Err(DeploymentError::PartialPlan(Box::new(plan))),

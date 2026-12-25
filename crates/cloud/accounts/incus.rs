@@ -35,7 +35,9 @@ pub struct Client {
 impl Client {
     pub fn unix(socket: &Path, project: &str) -> Result<Self, ProviderError> {
         let http = http::builder().unix_socket(socket).build().map_err(ProviderError::Client)?;
-        Self::new(http, Url::parse("http://localhost").map_err(ProviderError::sdk(PROVIDER, "address the Unix socket"))?, project)
+        let mut client = Self::new(http, Url::parse("http://localhost").map_err(ProviderError::sdk(PROVIDER, "address the Unix socket"))?, project)?;
+        client.api.host = socket.display().to_string();
+        Ok(client)
     }
 
     pub fn https(endpoint: Url, identity: &[u8], authority: Option<&[u8]>, project: &str) -> Result<Self, ProviderError> {

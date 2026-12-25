@@ -115,7 +115,7 @@ impl Trial {
         self.converge(&self.engine, "second").await.map_err(|failure| format!("the next run: {failure}"))?;
         assert_eq!(self.held().await?, self.serving("second", &[]), "the next run after {line}");
         if self.names == IN_TURN {
-            assert_eq!(self.engine.read_file(&self.project.container_name("store"), STORED, Limits { .. }).await?.as_deref(), Some(ORDERS), "the volume after {line}");
+            assert_eq!(self.engine.read_file(&self.project.namespace, &self.project.container_name("store"), STORED, Limits { .. }).await?.as_deref(), Some(ORDERS), "the volume after {line}");
         }
         Ok(())
     }
@@ -298,7 +298,7 @@ async fn candidates_that_never_become_ready_leave_their_predecessors_serving(#[c
     assert_eq!(trial.held().await?, trial.serving("first", &[]));
     if removes_itself {
         for (path, content) in [(REVISION, b"first".as_slice()), (SCRATCH, ORDERS)] {
-            assert_eq!(trial.engine.read_file(&unready, path, Limits { .. }).await?.as_deref(), Some(content), "{path} of the earlier version");
+            assert_eq!(trial.engine.read_file(&trial.project.namespace, &unready, path, Limits { .. }).await?.as_deref(), Some(content), "{path} of the earlier version");
         }
     }
     let (refusing, _wire) = cut(trial.home.path(), &Arc::new(Line::new(Fault::Unsent, 0)))?;

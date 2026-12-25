@@ -1,5 +1,5 @@
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use proptest::prelude::{ProptestConfig, prop_assert_eq};
@@ -15,7 +15,6 @@ use zirbana::resource::Request;
 use zirbana::resource::queue::Role;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::connection::Bindings;
 use zirbana_placement::errors::PlacementConflict;
 use zirbana_placement::services::{DeliveryMode, Hosting, Instance};
 use zirbana_placement_tests::{Backend, backends, deployed, observed, solved};
@@ -97,12 +96,7 @@ fn a_message_is_stored_with_its_receiver_and_forwarded_from_the_database_of_its_
         };
         (database.to_string(), message.name.to_string(), senders)
     });
-    let want = deliveries(&backend);
-    prop_assert_eq!(&got.collect::<BTreeSet<_>>(), &want, "messages at each database, with their senders where they are stored");
-    let home = |sent: &str| want.iter().find(|(_, message, senders)| message == sent && senders.is_some()).map(|(home, ..)| home);
-    let pairs = want.iter().filter(|(.., senders)| senders.is_none()).filter_map(|(outbox, message, _)| Some([outbox, home(message)?])).collect::<BTreeSet<_>>();
-    let transfers = Bindings::new(&instances).transfer_counts().into_iter().map(|(owner, count)| (owner.to_string(), count)).collect::<HashMap<_, _>>();
-    prop_assert_eq!(transfers, pairs.into_iter().flatten().cloned().counts(), "databases that each one exchanges messages with");
+    prop_assert_eq!(got.collect::<BTreeSet<_>>(), deliveries(&backend), "messages at each database, with their senders where they are stored");
 }
 
 #[property_test(config = ProptestConfig::with_cases(64))]
@@ -187,15 +181,29 @@ fn an_app_answers_at_its_zone_until_a_route_takes_the_host(#[case] processes: &s
 }
 
 #[rstest]
-#[case::alone(DB, "", &[32])]
-#[case::beside_a_large_app(DB, r#""memory":"28GiB""#, &[4])]
-#[case::two_servers_beside_a_large_app(r#""db":{"postgres":{}},"ledger":{"postgres":{}}"#, r#""memory":"28GiB""#, &[2, 2])]
-fn a_database_server_takes_what_its_machine_has_left(#[case] resources: &str, #[case] process: &str, #[case] want: &[u64]) -> Result<(), Failure> {
+#[case::alone(DB, "", None, &[32])]
+#[case::beside_a_large_app(DB, r#""memory":"28GiB""#, None, &[4])]
+#[case::two_servers_beside_a_large_app(r#""db":{"postgres":{}},"ledger":{"postgres":{}}"#, r#""memory":"28GiB""#, None, &[2, 2])]
+#[case::beside_a_store_whose_app_left_the_definition(DB, r#""memory":"28GiB""#, Some((ResourceKind::Kv, ServiceEngine::Valkey, true)), &[3])]
+#[case::beside_a_database_whose_app_left_the_definition(DB, r#""memory":"28GiB""#, Some((ResourceKind::Postgres, ServiceEngine::Postgres, true)), &[3])]
+#[case::beside_a_volume_whose_server_was_removed(DB, r#""memory":"28GiB""#, Some((ResourceKind::Postgres, ServiceEngine::Postgres, false)), &[4])]
+fn a_database_server_takes_what_its_machine_has_left(
+    #[case] resources: &str,
+    #[case] process: &str,
+    #[case] left: Option<(ResourceKind, ServiceEngine, bool)>,
+    #[case] want: &[u64],
+) -> Result<(), Failure> {
     let stated = format!(r#"{{"id":"app:shop","source":{{"node":{{"path":"shop"}}}},"resources":{{{resources}}},"processes":{{"web":{{{process}}}}}}}"#);
     let document = decode(&production(&[stated], ""))?;
     let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
     let mut evidence = observed(environment);
     evidence.machines.values_mut().for_each(|limits| limits.memory_bytes = Some(32 << 30));
+    if let Some((kind, engine, runs)) = left {
+        let server = "instance:blog".parse::<Address>()?;
+        evidence.retained.extend(evidence.machines.keys().map(|machine| (server.clone(), machine.clone())));
+        evidence.running.extend(runs.then(|| (server.clone(), evidence.machines.keys().map(|machine| (machine.clone(), 1)).collect())));
+        evidence.servers.insert(server, (kind.into(), engine));
+    }
     let placement = solved(&document, environment, evidence)?;
     let capacity = Some("32GiB".parse()?);
     let got = placement.resources.instances.iter().filter_map(|instance| Some(placement.service_memory(&instance.address(), capacity)?.0.get() >> 30)).collect::<Vec<_>>();

@@ -101,7 +101,9 @@ Tasks that run longer than their `timeout` are killed and count as failed. Witho
 
 `apply` does not repeat a failed task, which can have done half of its work. Its container stays with its output until the app's next release. After a success, both are removed at once. To run the same task again from its beginning, or after its container is gone, look at what it did and [settle its open request](../../cli/README.md#041-apply_stopped).
 
-Failed seeds hold back every release of their app, also after you corrected them. Once the request is settled, the app is released without that seed, and you load the rows yourself. The next `up` does run a failed task or seed again.
+Failed seeds hold back every release of their app, also after you corrected them. Settle the request, and the next `apply` runs the seed as it is declared then. To load the rows yourself, take the seed out of the definition. The next `up` runs a failed task or seed again by itself. To turn a failed task into a process that serves, settle its request first.
+
+When the app moved to another machine, `apply` looks for the earlier task on the machine where it started, and waits there if it still runs. If that machine does not answer and nobody knows how the task ended, `apply` refuses. Settle a task only after its container has ended, because the next one does not wait for it.
 
 ## [05]-[HOST_SUPERVISORS]
 
@@ -117,6 +119,8 @@ One daemon runs on one machine. In a named environment it runs as `root`, unless
 Daemons have no second copy during a change. A new unit, variable or uploaded program stops the running one and starts the new one, and `plan` prints `interruption: service`. When the new one does not start or become ready in time, the previous unit and program return and start again. Daemons named in `after` start first, and one that fails holds back those that name it. Apps do not wait for daemons. HTTP checks of a daemon state their port, as in `:7000/health`, and ask `localhost`.
 
 When files of others override a unit, as `systemctl edit` writes them, the plan names those files and `apply` leaves that daemon alone. After you update a program that the host itself supplies, run [`daemon restart`](../../cli/README.md), as no plan notices the update.
+
+Named environments reserve the names `outbox-relay` and `backup` for the outbox relay and the backup timer of a machine. `daemon status` takes them too.
 
 When nothing declares a daemon any more, `apply` removes it with its uploaded program. Files it wrote stay.
 

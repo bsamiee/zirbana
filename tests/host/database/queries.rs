@@ -160,7 +160,7 @@ async fn rows_carried_by_generated_queries_equal_the_rows_postgresql_holds(#[cas
     let app = serde_path_to_error::deserialize::<_, App>(json!({"id": "app:shop", "source": {"node": {"path": "./shop"}}, "resources": {"db": {"postgres": {}}}}))?;
     let compiler = json!({"extends": format!("{ROOT}/tests/fixtures/tsconfig.json"), "compilerOptions": {"types": ["node"], "skipLibCheck": true}});
     fs_err::create_dir(folder.path().join("zirbana"))?;
-    fs_err::os::unix::fs::symlink(format!("{SDK}/node_modules"), folder.path().join("node_modules"))?;
+    fs_err::os::unix::fs::symlink(format!("{ROOT}/node_modules"), folder.path().join("node_modules"))?;
     let files = [("tsconfig.json", compiler.to_string()), ("package.json", json!({"type": "module"}).to_string()), (module, target.render_with_queries(&app, &queries)?)];
     files.into_iter().try_for_each(|(file, text)| fs_err::write(folder.path().join(file), text))?;
     ["carry.ts", "carry.py"].into_iter().try_for_each(|file| fs_err::copy(format!("{ROOT}/tests/host/fixtures/queries/{file}"), folder.path().join(file)).map(drop))?;

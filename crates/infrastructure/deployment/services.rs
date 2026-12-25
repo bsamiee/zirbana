@@ -32,12 +32,12 @@ use self::containers::{Definition, ServiceContainer, ServiceInstance, specs};
 use self::ports::{Installing, Operations};
 use self::postgres::queues::{QueueRequest, roles};
 use self::postgres::schemas::{SchemaInput, SchemaInputs};
-use self::postgres::{DatabaseRequest, InstalledServer};
+use self::postgres::{DatabaseRequest, InstalledServer, Reconciled};
 use crate::application::task::intend_seeds;
 use crate::containers::{ContainerHost, pinned, planned};
 use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
 use crate::state::Claim;
-use crate::worker::draining_receivers;
+use crate::worker::transfers;
 use crate::{DeploymentError, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -90,12 +90,12 @@ struct ShareRequest<'definition> {
 }
 
 impl<'definition> ShareRequest<'definition> {
-    fn new(source: &Instance, share: &'definition Share, inputs: &SchemaInputs, bindings: &Bindings<'_, ServiceEngine>, relay_targets: usize) -> Result<Self, DeploymentError> {
+    fn new(source: &Instance, share: &'definition Share, inputs: &SchemaInputs, bindings: &Bindings<'_, ServiceEngine>) -> Result<Self, DeploymentError> {
         let (instance, owner) = (source.name(), &share.owner);
         match &share.kind {
             ShareKind::Database { structure, queues, streams, .. } => {
                 let captured = |requested| inputs.get(instance, owner, requested).ok_or_else(|| std::io::Error::other(format!("no matching captured schema for {owner} on {instance}")));
-                let queued = QueueRequest::resolve(&share.native_name, queues, streams, bindings, relay_targets)?;
+                let queued = QueueRequest::resolve(&share.native_name, queues, streams, bindings)?;
                 Ok(Self { share, is_selected: true, schema: structure.as_ref().map(captured).transpose()?, queues: queued })
             }
             ShareKind::Identity(_) => Err(Site::from(owner.clone()).refuse(format!("requests a {}, which this engine cannot provision", source.category)).into()),
@@ -184,10 +184,8 @@ impl<'definition> Services<'definition> {
         memory: impl Fn(&Instance) -> Option<Size>,
     ) -> (Self, Vec<(Address, DeploymentError)>) {
         let bindings = Bindings::new(instances);
-        let transfers = bindings.transfer_counts();
         let resolved = instances.iter().map(|source| {
-            let targets = |share: &Share| transfers.get(&share.owner).copied().unwrap_or_default();
-            let (requests, refused) = attributed(source.shares.iter().map(|share| (share.owner.clone(), ShareRequest::new(source, share, inputs, &bindings, targets(share)))));
+            let (requests, refused) = attributed(source.shares.iter().map(|share| (share.owner.clone(), ShareRequest::new(source, share, inputs, &bindings))));
             let plan = requirements(source.category, source.placed).ok_or_else(|| unsupported(source)).and_then(|requirements| {
                 let installation = source.postgres_installation().map_err(postgres::invalid(source.name()))?;
                 Ok(ServicePlan { source, requirements, installation, memory: memory(source), requests })
@@ -327,10 +325,13 @@ impl<'definition> Services<'definition> {
         claim: &Claim,
         retires: bool,
         settled: impl Fn(&Address, Result<(), DeploymentError>),
-    ) -> Result<(), DeploymentError> {
-        let Some(plan) = self.entries.iter().find(|plan| !plan.is_proxy()) else { return Ok(()) };
+    ) -> Result<bool, DeploymentError> {
+        let Some(plan) = self.entries.iter().find(|plan| !plan.is_proxy()) else { return Ok(false) };
         let filling = Box::pin(self.fill(plan, document, docker, claim, retires, settled));
-        let Some(proxy) = self.entries.iter().find(|entry| entry.is_proxy()) else { return DeploymentError::all(filling.await?) };
+        let Some(proxy) = self.entries.iter().find(|entry| entry.is_proxy()) else {
+            let Reconciled { leaves_databases, failures } = filling.await?;
+            return DeploymentError::all(failures).map(|()| leaves_databases);
+        };
         let _writing = proxies.lock().await;
         let state = claim.state();
         let proxy = self.target(docker, state.services.stored(proxy.source.name())?);
@@ -340,10 +341,10 @@ impl<'definition> Services<'definition> {
         });
         let overwritable = overwritable.collect::<Vec<_>>();
         let retained = traefik::tighten_buckets(proxy, &overwritable).await?;
-        let failed = filling.await?;
+        let Reconciled { leaves_databases, failures: failed } = filling.await?;
         let enabled = overwritable.iter().filter(|entry| failed.is_empty() && entry.0 == *plan.source.name() || retained.contains(entry)).collect::<Vec<_>>();
         let opened = if enabled.len() == retained.len() { Ok(()) } else { traefik::load_buckets(proxy, enabled).await };
-        DeploymentError::all(failed.into_iter().chain(opened.err()))
+        DeploymentError::all(failed.into_iter().chain(opened.err())).map(|()| leaves_databases)
     }
 
     async fn fill(
@@ -354,25 +355,27 @@ impl<'definition> Services<'definition> {
         claim: &Claim,
         retires: bool,
         settled: impl Fn(&Address, Result<(), DeploymentError>),
-    ) -> Result<Vec<DeploymentError>, DeploymentError> {
+    ) -> Result<Reconciled, DeploymentError> {
         let state = claim.state();
         let (record, name) = (&state.services, plan.source.name());
-        let wanted = plan.requests.iter().flat_map(ShareRequest::logins).map(|(login, _)| login).collect::<BTreeSet<_>>();
+        let movers = plan.requests.iter().map(|request| engine_role(&request.share.native_name, EngineRole::Mover));
+        let wanted = plan.requests.iter().flat_map(ShareRequest::logins).map(|(login, _)| login).chain(movers).collect::<BTreeSet<_>>();
         let mut held = record.stored(name)?.instance.clone();
         held.shares.retain(|login, _| retires || wanted.contains(login));
         let store = self.target(docker, InstanceRecord { name, instance: &held });
+        let others = |failures| Reconciled { failures, .. };
         let reconciled = match plan.source.placed {
-            ServiceEngine::Redis | ServiceEngine::Valkey => valkey::reconcile(store, &plan.requests).await,
-            ServiceEngine::Seaweedfs => seaweedfs::reconcile(store, &plan.requests).await,
+            ServiceEngine::Redis | ServiceEngine::Valkey => valkey::reconcile(store, &plan.requests).await.map(others),
+            ServiceEngine::Seaweedfs => seaweedfs::reconcile(store, &plan.requests).await.map(others),
             ServiceEngine::Postgres => {
-                let draining = draining_receivers((docker, self.project), self.names(), self.instances, record, self.bound).await?;
+                let transfers = transfers((docker, self.project), self.names(), self.instances, record, self.bound).await?;
                 let databases = plan.requests.iter().filter_map(ShareRequest::database).map(|request| request.beside(&state)).collect::<Vec<_>>();
                 let created = async |made: &BTreeSet<&Address>| intend_seeds(document, made, claim).await;
-                postgres::reconcile(&store.postgres()?, store.stored, &databases, draining.get(name), created, async |_, _| Ok(()), settled).await
+                postgres::reconcile(&store.postgres()?, store.stored, &databases, (&transfers, retires), created, async |_, _| Ok(()), settled).await
             }
-            ServiceEngine::Traefik | ServiceEngine::Cloudflared | ServiceEngine::Rustfs | ServiceEngine::Zitadel => Ok(Vec::new()),
+            ServiceEngine::Traefik | ServiceEngine::Cloudflared | ServiceEngine::Rustfs | ServiceEngine::Zitadel => Ok(others(Vec::new())),
         };
-        Ok(DeploymentError::contained(reconciled)?.unwrap_or_else(|error| vec![error]))
+        Ok(DeploymentError::contained(reconciled)?.unwrap_or_else(|error| others(vec![error])))
     }
 }
 

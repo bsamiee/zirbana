@@ -59,7 +59,7 @@ Keep one `ArchiveFormat` for the life of a prefix. With another content type or 
 
 `list` returns readable archives, newest capture first, and beside them the unreadable ones as `Unread`. If the store cannot answer for one of them, the whole call fails.
 
-Archives are `Unread` when their content type, digest, capture time or description is missing or has another form, for example after a copy without metadata. `Unread` names the ID, the size and the field.
+Archives are `Unread` when their content type, digest, capture time or description is missing or has another form, for example after a copy without metadata. `Unread` names the ID, the size, the hold and the field.
 
 - `latest` fails with `Unread` while an unreadable archive can be newer than its answer. Choose one from `list`, or save a new one
 - `open` replaces the content of a file and compares its digest. Use the file only after `Ok`, as it can hold partial or wrong content after an error
@@ -72,10 +72,10 @@ Archives are `Unread` when their content type, digest, capture time or descripti
 
 `retain` counts archives without reading their content. If your dumps are broken for longer than you keep them, the last good one is deleted.
 
-- `remove` deletes the archives you pass, such as those of a customer who leaves
-- Both go on after a failure. `Unremoved` then holds what was removed, and what is left with its cause
-- `retain` also returns `Unremoved` as long as an unreadable archive exists, although it removed the others
-- Delete an unreadable archive with `Store::remove`. It takes `Repository::key` of the subject and ID, and the `version`
+- `retain` returns what it removed, and beside it the unreadable archives of the subject
+- It goes on after a failure. `Unremoved` then holds both of these, and what is left with its cause
+- `remove` deletes one archive by its ID, readable or not. Pass the `version` you read, so that no newer object goes in its place
+- `Refusal::State` means that a hold keeps it
 - `discard_unfinished` deletes the parts that a killed `save` left on S3. Select by ID or age, as it would end a `save` that still runs
 
 ## [05]-[TRUST]

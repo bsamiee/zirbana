@@ -183,15 +183,24 @@ impl Client {
         self.write(target, async |repository| Transfer::new(&source, origin(&source, target), &repository, &self.uploads).publish(&root).await).await
     }
 
-    pub async fn claim(&self, image: &PinnedImage, tag: &Reference) -> Result<PinnedImage, RegistryError> {
+    pub async fn claim<E: From<RegistryError>>(&self, tag: &Reference, make: impl AsyncFnOnce() -> Result<Digest, E>) -> Result<PinnedImage, E> {
         const OTHER_WRITERS: Duration = Duration::from_secs(2);
-        let held = self.copy(image, &tag.clone_with_digest(image.digest.to_string())).await?;
-        let written = match self.find(tag).await? {
+        let named = match self.find(tag).await? {
             Some(named) => Ok(named),
-            None => self.copy(&held, tag).await,
+            None => {
+                let digest = make().await?;
+                let naming = self.write(tag, async |target| {
+                    let image = target.read(&target.at(&digest)).await?;
+                    match self.find(tag).await? {
+                        Some(named) => Ok(named),
+                        None => target.write(tag.tag(), &image).await.map(|()| target.pinned(image.digest)),
+                    }
+                });
+                naming.await
+            }
         };
         sleep(OTHER_WRITERS).await;
-        self.find(tag).await?.map_or(written, Ok)
+        Ok(self.find(tag).await?.map_or(named, Ok)?)
     }
 
     pub async fn join(&self, repository: &Reference, images: &[Digest]) -> Result<PinnedImage, RegistryError> {

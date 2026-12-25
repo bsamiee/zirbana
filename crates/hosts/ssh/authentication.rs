@@ -58,18 +58,10 @@ impl Auth {
             };
             match answer {
                 AuthResult::Success => Ok(()),
-                AuthResult::Failure { remaining_methods: remaining, partial_success: partial } => {
-                    let cause = if remaining.is_empty() {
-                        let ended = handle.await.err();
-                        state.cause().or_else(|| ended.map(Arc::new))
-                    } else {
-                        None
-                    };
-                    Err(match cause {
-                        Some(source) if source.is_transport_loss() => SshError::Disconnected { host: state.host.to_string(), operation, source },
-                        source => SshError::Login { host: state.host.to_string(), user: user.to_owned(), remaining, partial, source },
-                    })
-                }
+                AuthResult::Failure { remaining_methods, partial_success: partial } => Err(match state.failure.get().cloned() {
+                    Some(source) if remaining_methods.is_empty() && source.is_transport_loss() => SshError::Disconnected { host: state.host.to_string(), operation, source },
+                    source => SshError::Login { host: state.host.to_string(), user: user.to_owned(), partial, source },
+                }),
             }
         };
         within(deadline, answering).await.map_err(|elapsed| protocol(elapsed.into())).flatten()

@@ -4,8 +4,6 @@ mod node;
 mod python;
 pub(crate) mod rust;
 
-pub use self::node::PackageManager;
-
 use core::fmt;
 use core::str::FromStr;
 use std::borrow::Cow;
@@ -24,9 +22,12 @@ use zirbana_registry::PinnedImage;
 
 use self::dotnet::RollForward;
 use self::evaluation::Evaluation;
+pub use self::node::PackageManager;
 use crate::definition::{Steps, exec_form};
 
 // --- [VALUES] --------------------------------------------------------------------------
+
+const AUTOMATIC: [&str; 3] = ["BUILDPLATFORM", "TARGETARCH", "TARGETPLATFORM"];
 
 const REPOSITORY: &str = "/repo";
 
@@ -71,7 +72,7 @@ pub struct VariableName(String);
 impl VariableName {
     fn check(name: &str) -> Result<(), EcosystemError> {
         let is_name = !name.is_empty() && !name.starts_with(|first: char| first.is_ascii_digit()) && name.bytes().all(|byte| byte == b'_' || byte.is_ascii_alphanumeric());
-        is_name.ok_or_else(|| EcosystemError::Variable { name: name.to_owned() })
+        (is_name && !AUTOMATIC.contains(&name)).ok_or_else(|| EcosystemError::Variable { name: name.to_owned() })
     }
 }
 
@@ -101,6 +102,8 @@ impl Application {
         self.images.clone().map_or_else(|| select().map(|[builder, runtime]| BaseImages { builder: builder.clone(), runtime: runtime.clone() }), Ok)
     }
 
+    fn trusted(&self, bundle: &str) -> Option<String> { self.images.is_none().then(|| format!("COPY --from={} /etc/ssl/certs/ca-certificates.crt {bundle}", IMAGES.certificates.reference)) }
+
     fn custom(&self) -> Option<String> { self.command.as_ref().map(|words| exec_form(words.iter().map(String::as_str))) }
 }
 
@@ -112,6 +115,7 @@ pub struct BaseImages {
 
 #[derive(Deserialize)]
 pub(crate) struct Images {
+    pub(crate) certificates: PinnedImage,
     pub(crate) debian: PinnedImage,
     pub(crate) dotnet_runtime: Vec<PinnedImage>,
     pub(crate) dotnet_sdk: Vec<PinnedImage>,
@@ -136,9 +140,9 @@ pub struct BuildInputs {
 
 #[derive(Debug, thiserror::Error)]
 pub enum EcosystemError {
-    #[error("`{name}` is no name of a build argument or a secret, which holds ASCII letters, digits and `_` and starts with no digit")]
+    #[error("`{name}` cannot name a variable of a build. Use ASCII letters, digits and `_` with no digit first, and none of {}, which BuildKit sets", AUTOMATIC.iter().format(", "))]
     Variable { name: String },
-    #[error("cannot quote a build argument for the shell")]
+    #[error(transparent)]
     Argument(#[from] shlex::QuoteError),
     #[error("the source holds no {} at or above `{}`. Write one with the package manager, and do not ignore it in version control", lockfiles.iter().format(" or "), named(folder))]
     Unlocked { folder: PathBuf, lockfiles: &'static [&'static str] },
@@ -150,12 +154,12 @@ pub enum EcosystemError {
     Outside { path: PathBuf },
     #[error("could not read {input}")]
     Malformed { input: String, source: Box<dyn core::error::Error + Send + Sync> },
-    #[error("`{}` states {tool} {range}, which no {tool} on offer satisfies. State another range or an exact version", path.display())]
-    Unsatisfied { path: PathBuf, tool: &'static str, range: Box<Range> },
-    #[error("`{}` pins no exact release of its package manager at `{field}`", path.display())]
-    Unmanaged { path: PathBuf, field: &'static str },
-    #[error("`{}` states SDK {version} under `rollForward` {roll}, which no SDK on offer satisfies. State another version or `rollForward`", path.display())]
-    Unrolled { path: PathBuf, version: semver::Version, roll: RollForward },
+    #[error("`{}` states Node {range}, which none of {} satisfies", path.display(), offered.iter().format(", "))]
+    Unsatisfied { path: PathBuf, range: Box<Range>, offered: Vec<Version> },
+    #[error("`{}` pins no exact release of {manager} at `{field}`", path.display())]
+    Unmanaged { path: PathBuf, manager: &'static str, field: &'static str },
+    #[error("`{}` states SDK {version} under `rollForward` {roll}, which none of {} satisfies", path.display(), offered.iter().format(", "))]
+    Unrolled { path: PathBuf, version: semver::Version, roll: RollForward, offered: Vec<semver::Version> },
 }
 
 impl EcosystemError {

@@ -1,9 +1,8 @@
 use core::future::pending;
 use core::pin::pin;
-use std::io::{self, ErrorKind};
+use std::io;
 use std::os::fd::AsFd;
 
-use rustix::param::page_size;
 use rustix::termios::Winsize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -47,10 +46,7 @@ impl<Stdin: AsyncRead, Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> C
         let Self { input, mut output, terminal } = self;
         let mut raw = terminal.as_ref().map(Terminal::raw).transpose().map_err(&failed)?;
         let sending = async {
-            match send_input(input, destination).await {
-                Err(TerminalError { operation: Operation::SendInput, source }) if is_closed(&source) => (),
-                sent => sent.map_err(&failed)?,
-            }
+            send_input(input, destination).await.map_err(&failed)?;
             pending().await
         };
         let resizing = async {
@@ -96,27 +92,26 @@ impl<Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> OutputStreams<Stdou
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn send_input(input: impl AsyncRead, destination: impl AsyncWrite) -> Result<(), TerminalError> {
+pub(crate) async fn send_input(input: impl AsyncRead, destination: impl AsyncWrite) -> Result<(), TerminalError> {
     let (mut input, mut destination) = (pin!(input), pin!(destination));
-    let mut buffer = Vec::with_capacity(page_size());
+    let mut buffer = Vec::with_capacity(1 << 13);
     loop {
-        match input.read_buf(&mut buffer).await {
-            Ok(0) => return destination.shutdown().await.map_err(|source| Operation::SendInput.failure(source)),
-            Ok(_) => write(&mut destination, &buffer).await.map_err(|source| Operation::SendInput.failure(source))?,
-            Err(source) if source.kind() == ErrorKind::Interrupted => (),
-            Err(source) => return Err(Operation::ReadInput.failure(source)),
+        let length = input.read_buf(&mut buffer).await.map_err(|source| Operation::ReadInput.failure(source))?;
+        let sent = if length == 0 { destination.shutdown().await } else { write(&mut destination, &buffer).await };
+        if length == 0 || sent.is_err() {
+            return sent.or_else(|source| is_closed(&source).ok_or_else(|| Operation::SendInput.failure(source)));
         }
         buffer.clear();
     }
 }
 
-async fn deliver(destination: &mut Option<impl AsyncWrite + Unpin>, writing: Operation, bytes: &[u8]) -> Result<(), TerminalError> {
+pub(crate) async fn deliver(destination: &mut Option<impl AsyncWrite + Unpin>, writing: Operation, bytes: &[u8]) -> Result<(), TerminalError> {
     let Some(writer) = destination else { return Ok(()) };
     let written = write(writer, bytes).await.inspect_err(|_| *destination = None);
     written.or_else(|source| is_closed(&source).ok_or_else(|| writing.failure(source)))
 }
 
-pub(crate) async fn write(output: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
+async fn write(output: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {
     output.write_all(bytes).await?;
     output.flush().await
 }

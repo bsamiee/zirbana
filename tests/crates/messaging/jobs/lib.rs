@@ -11,6 +11,7 @@ use zirbana_jobs::{DeadLetter, Envelope, GroupChange, JobStatus, JobsError, Leas
 
 mod model;
 pub mod schedules;
+pub mod versions;
 
 pub use model::{Command, Counts, Leased, commands, follows};
 

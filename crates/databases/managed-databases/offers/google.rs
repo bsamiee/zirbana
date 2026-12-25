@@ -36,16 +36,19 @@ impl Catalog for Project {
         let is_unplaced = memory_bytes.is_some() && tier.region.is_empty();
         let missing = "Cloud SQL lists no release compatibility, zones, storage types, price or extensions for a tier".to_owned();
         let unplaced = is_unplaced.then(|| format!("Cloud SQL does not state whether {region} offers {size}"));
-        let warnings = iter::once(missing).chain(unplaced).chain(flags.as_ref().err().map(|error| Report::new(error).to_string())).collect();
-        let releases = flags.into_iter().flat_map(|flags| flags.items).flat_map(|flag| flag.applies_to);
+        let notes = iter::once(missing).chain(unplaced).chain(flags.as_ref().err().map(|error| Report::new(error).to_string())).collect();
+        let versions = flags.ok().map(|flags| {
+            let releases = flags.items.into_iter().flat_map(|flag| flag.applies_to);
+            releases.filter_map(|release| release.name()?.strip_prefix("POSTGRES_").map(str::to_owned)).collect()
+        });
         Ok((is_placed || is_unplaced).then(|| Offer {
             engine: terms.engine.clone(),
-            versions: releases.filter_map(|release| release.name()?.strip_prefix("POSTGRES_").map(str::to_owned)).collect(),
+            versions,
             high_availability: Some(true),
             replicas: Some(true),
             memory_bytes,
             vcpus,
-            warnings,
+            notes,
             ..
         }))
     }

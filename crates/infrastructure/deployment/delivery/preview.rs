@@ -78,7 +78,7 @@ impl State {
         let entrance = is_public.then(|| Segment::Environment(template.clone()).into());
         let claiming = zirbana_state::Scope::write(iter::once(address.clone()).chain(entrance));
         let holder = host.claimant(format_args!("preview {production}"));
-        let applying = self.storage.claimed(&self.index, claiming, &holder, async |claim| {
+        let applying = self.storage.claimed(run, &self.index, claiming, &holder, async |claim| {
             (Timestamp::now() < preview.expires).ok_or(ReconcileError::Expired(preview.expires))?;
             let (state, receipt) = (claim.state(), serde_json::to_value(&staged)?);
             let previews = active(&state)?;
@@ -94,7 +94,7 @@ impl State {
                 claim.record(&address, |record| record.intend(Action::Create, Value::Null, receipt.clone())).await?;
             }
             let proposal = Proposal::prepare(run, &document, &target, &Apps::new(), host).await?;
-            let applied = Box::pin(proposal.apply(run, Some(Promotion { source: Some(preview.source), expected: None }))).await?;
+            let applied = Box::pin(proposal.apply(run, Some(Promotion { source: Some(preview.source), restores: None, expected: None }))).await?;
             if applied.outcome.failures.is_empty() {
                 let outputs = Outputs { values: BTreeMap::from([(ACTIVE.to_owned(), receipt)]), ..Outputs::default() };
                 claim.record(&address, |record| record.complete(outputs)).await?;
@@ -110,7 +110,7 @@ impl State {
         let target = scope(&mut retained, production, retiring)?;
         let address = Address::from(Segment::Environment(target.clone()));
         let holder = host.claimant(format_args!("retire preview {production}"));
-        let removing = self.storage.claimed(&self.index, zirbana_state::Scope::write([&address]), &holder, async |claim| {
+        let removing = self.storage.claimed(run, &self.index, zirbana_state::Scope::write([&address]), &holder, async |claim| {
             if active(&claim.state())?.get(&retiring.preview.pull) != Some(retiring) {
                 return Ok(None);
             }

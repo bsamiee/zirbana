@@ -72,7 +72,7 @@ impl Store for S3 {
     async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError> {
         match self.storage.delete_object(&self.bucket, key, version).await {
             Err(refused) if refused.status() == Some(StatusCode::FORBIDDEN) => match self.find(key).await {
-                Ok(Some(held)) if held.hold > Some(Hold::Until(Timestamp::now())) => Err(self.storage.provider().refuse(key, Refusal::State("a lock keeps it"))),
+                Ok(Some(held)) if held.hold.is_some_and(|hold| hold.is_active(Timestamp::now())) => Err(self.storage.provider().refuse(key, Refusal::State("a lock keeps it"))),
                 _ => Err(refused),
             },
             answer => answer,

@@ -74,6 +74,8 @@ pub enum Difference {
     Enablement,
     #[display("loaded unit")]
     Loaded,
+    #[display("interrupted change")]
+    Interrupted,
     #[display("{_0}")]
     Setting(String),
     #[display("variable {_0}")]
@@ -105,6 +107,7 @@ impl ServiceManager {
             (!is_running).then_some(Difference::Process),
             (!is_enrolled).then_some(Difference::Enablement),
             status.is_some_and(|status| status.needs_reload).then_some(Difference::Loaded),
+            held.contains_key(&self.state_path(id, "journal")).then_some(Difference::Interrupted),
         ];
         let stated = stated.keys().chain(found.keys()).filter(|setting| stated.get(*setting) != found.get(*setting)).cloned();
         Ok(Comparison {

@@ -6,7 +6,7 @@ use core::mem::DropGuard;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Report;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::nonpoison::Mutex;
 
 use bollard::container::StartContainerResult;
@@ -16,6 +16,7 @@ use bollard::models::{
 };
 use futures::FutureExt;
 use futures::future::{self, BoxFuture, OptionFuture};
+use itertools::Itertools;
 use nonempty_collections::{NEVec, NonEmptyIterator};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -131,11 +132,8 @@ impl Docker {
 
     async fn candidate(&self, Member { spec, predecessor, .. }: Member, is_alone: bool, receipt: String) -> Result<Candidate, DockerError> {
         let (predecessor, stated) = future::join(self.predecessor(&spec, predecessor.as_deref()), self.container_body(&spec)).await;
-        let (predecessor, (mut body, declared)) = (predecessor?, stated?);
-        let shared = inherit_storage(&mut body, &declared, predecessor.as_ref().and_then(|held| held.mounts.as_deref()).unwrap_or_default());
-        if let Some(upload) = spec.uploads.iter().find(|upload| shared.iter().any(|target| Path::new(&upload.path).starts_with(target))) {
-            return Err(DockerError::Occupied { name: spec.name, path: upload.path.clone(), holder: "predecessor" });
-        }
+        let (predecessor, (body, declared)) = (predecessor?, stated?);
+        let mut body = inherit_storage(&spec, body, &declared, predecessor.as_ref().and_then(|held| held.mounts.as_deref()).unwrap_or_default())?;
         let runs_beside = is_alone && spec.started && predecessor.as_ref().is_some_and(|held| Occupancy::from(&body).can_run_beside(held));
         let withheld = runs_beside.then(|| Withheld::take(&mut body));
         let staying = predecessor.as_ref().filter(|held| runs_beside || !ends_when_stopped(held));
@@ -158,28 +156,38 @@ impl Docker {
 
 fn ends_when_stopped(held: &ContainerInspectResponse) -> bool { is_active(held) && auto_removes(held.host_config.as_ref()) }
 
-fn inherit_storage(body: &mut ContainerCreateBody, declared: &[String], previous: &[MountPoint]) -> Vec<String> {
-    let volumes = previous.iter().filter(|held| held.typ.as_deref() == Some("volume")).filter_map(|held| Some((held.name.as_deref()?, held.destination.as_deref()?, held.rw)));
-    let volumes = volumes.collect::<Vec<_>>();
+pub(super) fn inherit_storage(spec: &ContainerSpec, mut body: ContainerCreateBody, declared: &[String], previous: &[MountPoint]) -> Result<ContainerCreateBody, DockerError> {
+    let volumes = previous.iter().filter(|held| held.typ.as_deref() == Some("volume")).collect::<Vec<_>>();
+    let held_at = |target: Option<&str>| volumes.iter().find(|held| held.destination.as_deref().map(Path::new) == target.map(Path::new));
+    let earlier = |mount: &Mount| match (mount.typ, &mount.source) {
+        (Some(MountType::VOLUME), Some(source)) => volumes.iter().find(|held| held.name.as_ref() == Some(source)),
+        (Some(MountType::VOLUME), None) => held_at(mount.target.as_deref()),
+        _ => None,
+    };
     let host = body.host_config.get_or_insert_default();
-    let bound = host.binds.iter().flatten().filter_map(|bind| bind.split(':').nth(1)).chain(host.tmpfs.iter().flat_map(HashMap::keys).map(String::as_str)).map(PathBuf::from).collect::<Vec<_>>();
-    let mounts = host.mounts.get_or_insert_default();
-    let is_held = |mount: &Mount| mount.typ == Some(MountType::VOLUME) && volumes.iter().any(|(source, ..)| mount.source.as_deref() == Some(source));
-    for mount in mounts.iter_mut().filter(|mount| is_held(mount)) {
-        mount.volume_options.get_or_insert_default().no_copy = Some(true);
-    }
-    let stated = mounts.iter().filter_map(|mount| mount.target.as_ref().map(PathBuf::from)).chain(bound).collect::<BTreeSet<_>>();
-    let inherited = volumes.iter().filter(|(_, target, _)| !stated.contains(Path::new(target)) && declared.iter().any(|declared| Path::new(declared) == Path::new(target)));
-    mounts.extend(inherited.map(|&(source, target, writable)| Mount {
-        typ: Some(MountType::VOLUME),
-        source: Some(source.to_owned()),
-        target: Some(target.to_owned()),
-        read_only: writable.map(|writable| !writable),
-        volume_options: Some(MountVolumeOptions { no_copy: Some(true), ..MountVolumeOptions::default() }),
-        ..Mount::default()
-    }));
+    let stated = host.mounts.take().unwrap_or_default();
+    let bound = host.binds.iter().flatten().map(|bind| bind.split(':').nth(1).unwrap_or(bind));
+    let in_memory = host.tmpfs.iter().flat_map(HashMap::keys).map(String::as_str);
+    let taken = stated.iter().filter_map(|mount| mount.target.as_deref()).chain(bound).chain(in_memory).map(Path::new).collect::<BTreeSet<_>>();
+    let declared = declared.iter().chain(body.volumes.iter().flatten()).unique_by(|target| Path::new(target.as_str()));
+    let open = declared.filter(|target| !taken.contains(Path::new(target.as_str())));
+    let added = open.filter_map(|target| match held_at(Some(target)) {
+        Some(held) => Some(Mount { typ: Some(MountType::VOLUME), target: Some(target.clone()), read_only: held.rw.map(|is_writable| !is_writable), ..Mount::default() }),
+        None => (!spec.is_temporary()).then(|| spec.storage(target)),
+    });
+    let added = added.collect::<Vec<_>>();
+    let mounts = stated.into_iter().chain(added).map(|mount| match earlier(&mount) {
+        Some(held) => {
+            let options = MountVolumeOptions { no_copy: Some(true), ..mount.volume_options.unwrap_or_default() };
+            Mount { source: held.name.clone(), volume_options: Some(options), ..mount }
+        }
+        None => mount,
+    });
+    let mounts = host.mounts.insert(mounts.collect());
     let is_shared = |mount: &&Mount| previous.iter().any(|held| is_same_storage(mount, held));
-    mounts.iter().filter(is_shared).filter_map(|mount| mount.target.clone()).collect()
+    let shared = mounts.iter().filter(is_shared).filter_map(|mount| mount.target.as_deref()).collect::<Vec<_>>();
+    let overwriting = spec.uploads.iter().find(|upload| shared.iter().any(|target| Path::new(&upload.path).starts_with(target)));
+    overwriting.map_or(Ok(body), |upload| Err(DockerError::Occupied { name: spec.name.clone(), path: upload.path.clone(), holder: "predecessor" }))
 }
 
 // --- [REPLACEMENT]
@@ -286,22 +294,18 @@ impl Docker {
         let (id, config, host) = (id_of(held)?, held.config.clone().unwrap_or_default(), held.host_config.clone().unwrap_or_default());
         let borrows_network = host.network_mode.as_deref().is_some_and(|mode| mode.starts_with("container:"));
         let has_own_name = !borrows_network && host.uts_mode.as_deref() != Some("host") && config.hostname.as_ref().is_some_and(|hostname| !id.starts_with(hostname));
-        let is_named = |mount: &Mount| mount.typ != Some(MountType::VOLUME) || mount.source.as_ref().is_some_and(|source| !source.is_empty());
-        let mut body = ContainerCreateBody {
+        let body = ContainerCreateBody {
             hostname: config.hostname.clone().filter(|_| has_own_name),
             exposed_ports: config.exposed_ports.clone().filter(|_| !borrows_network),
             entrypoint: Some(config.entrypoint.clone().unwrap_or_default()),
             image: held.image.clone(),
-            host_config: Some(HostConfig {
-                binds: host.binds.clone().map(|binds| binds.into_iter().filter(|bind| bind.contains(':')).collect()),
-                mounts: host.mounts.clone().map(|mounts| mounts.into_iter().filter(is_named).collect()),
-                ..host.clone()
-            }),
+            host_config: Some(HostConfig { binds: host.binds.clone().map(|binds| binds.into_iter().filter(|bind| bind.contains(':')).collect()), ..host.clone() }),
             networking_config: Some(NetworkingConfig { endpoints_config: Some(joined(held).collect()) }),
             ..decode(name, &serde_json::to_vec(&config)?)?
         };
         let previous = held.mounts.as_deref().unwrap_or_default();
-        drop(inherit_storage(&mut body, &previous.iter().filter_map(|mount| mount.destination.clone()).collect::<Vec<_>>(), previous));
+        let volumes = previous.iter().filter(|mount| mount.typ.as_deref() == Some("volume")).filter_map(|mount| mount.destination.clone()).collect::<Vec<_>>();
+        let body = inherit_storage(&ContainerSpec { uploads: Vec::new(), ..spec.clone() }, body, &volumes, previous)?;
         let copy = self.create_named(spec, name, body).await?;
         let is_kept =
             |upload: &&Upload| host.readonly_rootfs == Some(true) || previous.iter().filter_map(|mount| mount.destination.as_deref()).any(|target| Path::new(&upload.path).starts_with(target));
