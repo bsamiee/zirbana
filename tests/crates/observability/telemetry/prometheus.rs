@@ -254,7 +254,7 @@ wait_seconds_sum{route="/cart",otel_scope_name="checkout",otel_scope_version="2"
     let [point] = &*held.data_points else { return Err(format!("{held:?} is no single point").into()) };
     assert_eq!((metric.unit.as_str(), point.time_unix_nano, point.count, point.sum), ("s", 25_500_000_000, 11, Some(17.5)));
     assert_eq!((&point.attributes, &*point.explicit_bounds, &*point.bucket_counts), (&attributes(&[("route", "/cart")]), &[0.25, 1.0][..], &[2, 5, 4][..]));
-    let exemplars = point.exemplars.iter().map(|held| (hex::encode(&held.trace_id), text_of(&held.filtered_attributes), held.time_unix_nano));
+    let exemplars = point.exemplars.iter().map(|exemplar| (hex::encode(&exemplar.trace_id), text_of(&exemplar.filtered_attributes), exemplar.time_unix_nano));
     let traced = ("0af7651916cd43dd8448eb211c80319c".to_owned(), stated(&[("user", "7")]), 9_500_000_000);
     assert_eq!(exemplars.collect::<Vec<_>>(), [traced, (String::new(), stated(&[("trace_id", "abcd")]), 25_500_000_000)], "an identifier that is none stays a label");
     Ok(())
