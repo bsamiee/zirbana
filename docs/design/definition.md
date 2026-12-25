@@ -6,14 +6,14 @@ Write `backend.ts` or `backend.py`, or construct a document with the Rust librar
 
 ## [01]-[EVALUATION]
 
-| [INDEX] | [LANGUAGE] | [PROJECT_VALUE] | [SOURCE_POSITION]   |
-| :-----: | :--------- | :-------------- | :------------------ |
-|  [01]   | TypeScript | Default export  | V8 call site        |
-|  [02]   | Python     | `project` value | Python caller frame |
+| [INDEX] | [LANGUAGE] | [PROJECT_VALUE] | [SOURCE_POSITION] |
+| :-----: | :--------- | :-------------- | :---------------- |
+|  [01]   | TypeScript | Default export  | V8 call site      |
+|  [02]   | Python     | `project` value | Argument or key   |
 
-Projects compose ordinary modules under one entry point. Discovery reports every candidate when the directory supplies competing entry points. Each host runs in the project directory with its toolchain and writes a document and source positions to the supplied output directory. Compiler errors and user logs stay separate from the document. Container-only and daemon-only definitions use the same entry point.
+Projects compose ordinary modules under one entry point. Discovery reports every candidate when the directory supplies competing entry points. Each host runs in the project directory with its toolchain and writes a document and source positions to the supplied output directory. Compiler errors and user logs stay separate from the document. Python points at the line of the argument or literal key at fault, TypeScript at the call that holds it. Container-only and daemon-only definitions use the same entry point.
 
-Rust publishes one JSON Schema. Schema annotations describe builder names, positional arguments and variants. Builders leave out an omitted option and keep an empty collection. TypeScript evaluation refuses an undefined variable, an uncalled builder, an unawaited promise and any other value JSON cannot hold. It names the path that holds the value and the line of the declaration around it. An error a builder throws shows the frames of the project alone. Constant defaults belong to the model. Platform and supplier defaults belong to resolution. Definition identity excludes diagnostic positions and host-specific absolute paths.
+Rust publishes one JSON Schema. Schema annotations describe builder names, positional arguments and variants. Builders leave out an omitted option and keep an empty collection. Evaluation refuses an uncalled builder and any other value JSON cannot hold, in TypeScript an undefined variable or an unawaited promise as well. It names the path and the line of each. An error raised in a builder shows the frames of the project alone. Constant defaults belong to the model. Platform and supplier defaults belong to resolution. Definition identity excludes diagnostic positions and host-specific absolute paths.
 
 ## [02]-[IDENTITY]
 
