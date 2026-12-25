@@ -167,7 +167,6 @@ Archives, declared schemas and settings of the server need a container and are r
 
 - `ServerSpec::logins` creates further logins, and `roles::privileges::grant_schema` gives them stated rights in one schema and revokes the rest
 - `Server::repack` rewrites a bloated table while it serves. Its `lock_timeout` bounds each wait for a lock, among them the exclusive one at the end
-- `Server::vacuum_priorities` lists the tables that autovacuum visits next
 - `Server::extension_indexes` lists indexes built before the last update of their extension, and `Server::rebuild_indexes` rebuilds those you name
 - `Endpoints::reconnect_pooler` renews the pool's connections and returns `false` if transactions outlasted the time you gave
 - `Endpoints::with_session` opens an administrator's session. It waits 30 seconds for the server, 3 for a lock and without limit for a statement
@@ -177,18 +176,9 @@ Archives, declared schemas and settings of the server need a container and are r
 
 ## [05]-[DECLARED_SCHEMAS]
 
-`DatabaseSpec::schema` takes a `Declaration`, SQL files that describe the whole schema. `schema::read` loads them from a folder. Each plan runs them in an empty database on a temporary server, reads both catalogs and compares every object:
+`DatabaseSpec::schema` takes a `Declaration`, SQL files that describe the whole schema. `schema::read` loads them from a folder. Each plan runs them in an empty database on a temporary server, reads both catalogs and compares every object.
 
-| [INDEX] | [TREATMENT]     | [OBJECTS]                                                                                             |
-| :-----: | :-------------- | :---------------------------------------------------------------------------------------------------- |
-|  [01]   | Compared        | Schemas, tables, partitions, columns, defaults, identities, constraints, indexes, extended statistics |
-|  [02]   | Compared        | Views, materialized views, sequences, enums, domains, ranges, composite types                         |
-|  [03]   | Compared        | Functions, procedures, aggregates, triggers, rules, row policies                                      |
-|  [04]   | Compared        | Storage options, replica identity, comments, security labels                                          |
-|  [05]   | Refused by name | Collations, conversions, operators and their classes, text search objects, casts, transforms          |
-|  [06]   | Refused by name | Base types, languages, foreign tables and servers, typed tables, publications, subscriptions          |
-|  [07]   | Refused by name | Event triggers, extensions, schemas in `Server::reserved_schemas`                                     |
-|  [08]   | Without effect  | Rows, grants, default privileges, settings of a database                                              |
+Rows, grants, default privileges and settings of a database have no effect in these files. Kinds that are not compared, such as extensions, publications, foreign tables, operators and text search objects, are refused by name.
 
 Compared objects that the database holds and the files lack are dropped, also when somebody made them by hand. For schemas, tables, columns, sequences and types, `allowed_hazards` has to hold the kind of loss. Indexes, constraints, views, functions, triggers and permissive policies are dropped without it. `ExposeRows` has to be allowed before row security is disabled, no longer forced, or loses a restrictive policy.
 
@@ -204,10 +194,9 @@ Some edits replace an object instead of changing it:
 - Views, policies, triggers and functions that depend on a replaced object are made again with it
 - New columns go to the end of the table. Order of columns is not compared
 
-Files are SQL alone, without commands of `psql`, and stand at the top of the folder. They run in the order of their names, and each statement commits on its own. When neither the files nor the database changed since the last apply, no temporary server starts. The deployment guide has [allowed losses](../../../docs/design/postgresql.md#034-losses), [order of the statements](../../../docs/design/postgresql.md#033-execution) and [what an interrupted change leaves](../../../docs/design/postgresql.md#035-order_and_failure).
+Files are SQL alone, without commands of `psql`, and stand at the top of the folder. They run in the order of their names, and each statement commits on its own. The deployment guide has [allowed losses](../../../docs/design/postgresql.md#034-losses), [order of the statements](../../../docs/design/postgresql.md#033-execution) and [what an interrupted change leaves](../../../docs/design/postgresql.md#035-order_and_failure).
 
 `Server::plan` returns the difference as `DatabaseChange::ApplySchema`. Its `compared` is `None` for a new database, or holds the reason when another change of the plan has to come first. Otherwise it is a `Comparison`:
-- `changes` holds the statements in run order, `before`, `together` and `online`, and the allowed `hazards` among them
 - `locks` names each locked table and whether reads wait too. `Definition` is brief, `Scan` reads all rows, `Rewrite` writes them
 - `locks` comes from a run on a copy without rows, and holds the error when that run failed
 
