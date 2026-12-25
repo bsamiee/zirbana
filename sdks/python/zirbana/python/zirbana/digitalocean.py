@@ -22,7 +22,7 @@ class Launch(TypedDict):
     """An image slug or numeric ID in the region."""
     ipv6: NotRequired[bool]
     subnet: NotRequired[str]
-    """UUID of an existing subnet of `vpc`. Omit when a declared subnet assigns this machine."""
+    """UUID of an existing subnet of `vpc`. Leave it out when a declared subnet lists this machine."""
     vpc: NotRequired[str]
     """VPC UUID. Omit to use the regional default VPC."""
 
@@ -65,19 +65,19 @@ def postgres(
     *,
     region: str,
     size: str,
+    admits: ListOf[zirbana.Admission] | None = None,
     credential: str | None = None,
-    operators: ListOf[zirbana.IpNet] | None = None,
 ) -> Postgres:
     """DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams.
 
     Args:
         region: The DigitalOcean region slug.
         size: The database plan size slug.
-        operators: IPv4 ranges that can connect to the cluster. Include the computer that runs the engine and the machines of the apps it serves. Omit to leave its rules as they are. A new cluster admits every address.
+        admits: Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone.
     """
     return build(
         Postgres,
-        {"region": region, "size": size, "credential": credential, "operators": operators},
+        {"region": region, "size": size, "admits": admits, "credential": credential},
         tag="digitalocean.postgres",
     )
 

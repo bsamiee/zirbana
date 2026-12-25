@@ -14,11 +14,12 @@ use sqlx::types::Json;
 use sqlx::{Connection, PgConnection};
 use walkdir::WalkDir;
 
-use self::changes::{Catalog, Changes, HazardKind, Lock, Online};
+use self::changes::{Catalog, Changes, Lock, Online};
 use crate::connection::{execute, milliseconds};
 use crate::databases::{Database, DatabaseChange};
 use crate::errors::PostgresError;
 use crate::extensions::ExtensionChange;
+use crate::hazards::HazardKind;
 use crate::installation::LOCK_TIMEOUT;
 use crate::server::Server;
 
@@ -187,11 +188,13 @@ impl Server<'_> {
             for statement in &changes.before {
                 run(connection, "", statement).await?;
             }
-            let mut transaction = connection.begin().await?;
-            for statement in &changes.together {
-                run(&mut transaction, &bounded, statement).await?;
+            for statements in &changes.transactions {
+                let mut transaction = connection.begin().await?;
+                for statement in statements {
+                    run(&mut transaction, &bounded, statement).await?;
+                }
+                transaction.commit().await?;
             }
-            transaction.commit().await?;
             for Online { statement, blocks } in &changes.online {
                 run(connection, if *blocks { &bounded } else { "" }, statement).await?;
             }

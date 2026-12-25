@@ -1,5 +1,6 @@
 #![cfg_attr(feature = "client", feature(default_field_values, error_reporter, nonpoison_mutex, sync_nonpoison))]
 
+pub mod hazards;
 pub mod installation;
 pub mod pgbouncer;
 

@@ -145,6 +145,8 @@ pub async fn review(account: &dyn Compute, records: &Records, machine: &str, siz
 - Azure: machines on a `NetworkAttachment` get a public address unless `Launch::private` is true
 - AWS: without `Launch::public_ip`, the subnet decides about a public address. A removed image takes its snapshots along, except one that another image uses, which needs `ec2:DeleteSnapshot`
 - Google Cloud: in a project with OS Login, `create` adds the key to the profile of the signed-in account, where it stays. `Launch::user` has no effect, and `Compute::user` names the login
+- Google Cloud: a reserved IPv6 address is a /96 range of one subnet, which needs external IPv6. State the subnet and who uses the range with `AddressFamily::Ipv6(Some(SubnetRange { .. }))`, or pass the machine it is for
+- Google Cloud: `Unassign` of an IPv6 range leaves the network interface with IPv4 alone. An interface with IPv6 alone keeps its range as long as the machine exists
 - Google Cloud: regional disks and global addresses have their resource path as ID. `create` orders zonal disks and regional addresses
 - DigitalOcean: name a `Launch::user` other than `root`, whose expired password refuses every command over SSH
 - DigitalOcean: reserved addresses record no owner, so store the IP that `create` returns

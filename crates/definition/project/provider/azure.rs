@@ -1,3 +1,4 @@
+use crate::hosting::Admission;
 use crate::machine::{AssetOption, Login, Offering, ProviderLocation, ProviderScope};
 use crate::names::VariableName;
 use crate::provider::ProviderName;
@@ -63,16 +64,21 @@ pub enum Image {
 }
 
 #[record(PartialOrd, Ord)]
-#[schemars(rename = "azure.FlexibleServer", description = "Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable.")]
+#[schemars(rename = "azure.FlexibleServer", description = "Azure Database for PostgreSQL Flexible Server. New servers require databases without extensions, schema files, queues or streams.")]
 pub struct FlexibleServer {
     #[schemars(description = "The Azure subscription ID.")]
     pub subscription: ProviderName,
     #[schemars(description = "The Azure location name.")]
     pub region: ProviderName,
+    #[schemars(description = "Resource group of the server.")]
+    pub resource_group: ProviderName,
     #[schemars(description = "The Flexible Server SKU tier.")]
     pub tier: ProviderName,
     #[schemars(description = "The Flexible Server SKU name.")]
     pub size: ProviderName,
+    #[schemars(description = "Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone.")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub admits: Vec<Admission> = Vec::new(),
     pub credential: Option<VariableName> = None,
 }
 

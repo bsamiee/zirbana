@@ -356,10 +356,10 @@ pub(crate) async fn observe(environment: &Environment, accounts: &Accounts, stat
     .await
 }
 
-const fn family(address: &ReservedAddress) -> addresses::AddressFamily {
+const fn family(address: &ReservedAddress) -> addresses::AddressFamily<'static> {
     match address.family {
         AddressFamily::Ipv4 => addresses::AddressFamily::Ipv4,
-        AddressFamily::Ipv6 => addresses::AddressFamily::Ipv6,
+        AddressFamily::Ipv6 => addresses::AddressFamily::Ipv6(None),
     }
 }
 

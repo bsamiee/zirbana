@@ -19,7 +19,7 @@ use crate::network::{Subnet, Vpc};
 use crate::project::{Declaration, Document, cycles, index};
 use crate::provider::{DnsZone, ProviderName, Store, google};
 use crate::quantities::{Duration, Interval};
-use crate::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
+use crate::reference::{Adoption, Address, Id, Kind, Origin, ProcessReference, Segment};
 use crate::resource::queue::Role;
 use crate::resource::{Request, postgres};
 use crate::route::{Addressed, Edge, Ingress, Route};
@@ -63,7 +63,7 @@ pub struct Environment {
     pub self_hosted: Vec<SelfHostedService> = Vec::new(),
     #[schemars(description = "Repository that receives images built for this environment and the source of each. Defaults to the backend's `registry`.")]
     pub registry: Option<ImageRepository> = None,
-    #[schemars(description = "Destination and schedule of database recovery copies.")]
+    #[schemars(description = "Destination and schedule of recovery copies of databases and key-value stores.")]
     pub backup: Option<Backups> = None,
     #[schemars(description = "Named service instances that can serve requests from more than one app.")]
     pub instances: Vec<Instance> = Vec::new(),
@@ -252,7 +252,7 @@ pub struct Override {
 }
 
 #[record]
-#[schemars(description = "Bucket and schedule for database recovery copies.", transform = builder(&["store"]))]
+#[schemars(description = "Bucket and schedule for recovery copies of databases and key-value stores.", transform = builder(&["store"]))]
 pub struct Backups {
     #[schemars(description = "Existing bucket, separate from the backend's state.")]
     pub store: Store,
@@ -261,14 +261,14 @@ pub struct Backups {
 }
 
 #[record(Copy)]
-#[schemars(description = "An explicit schedule and retention policy for database recovery copies in the selected bucket.")]
+#[schemars(description = "An explicit schedule and retention policy for recovery copies in the selected bucket.")]
 pub struct BackupSchedule {
-    #[schemars(description = "Time between scheduled backup attempts for one database.")]
+    #[schemars(description = "Time between scheduled backup attempts for one database or key-value store.")]
     pub every: Interval,
     #[schemars(description = "Longest time one run may take before it is ended, so that it holds no later one back. Defaults to `every`, which it cannot exceed.")]
     pub within: Option<Duration> = None,
-    #[schemars(description = "Number of completed recovery copies kept for each database.")]
-    pub keep: NonZero<usize>,
+    #[schemars(description = "Time to keep each copy the schedule made, such as `30d`. The newest one stays, and copies made on request stay until you remove them.")]
+    pub keep: Duration,
 }
 
 impl BackupSchedule {
@@ -349,7 +349,7 @@ fn check_override(at: &Site, Override { app, settings, resources }: &Override, f
                 let publishing = found.resources.keys().find(|&held| found.publishing_database(held) == Some(key))?;
                 format!("`{publishing}` keeps its messages in tables of `{key}`, and `existing` never changes a database. `adopt` takes it over")
             }
-            (Some(Request::Postgres(_)), Origin::Adopt(login)) if postgres::reserves_login(login) =>
+            (Some(Request::Postgres(_)), Origin::Adopt(Adoption { id: login, .. })) if postgres::reserves_login(login) =>
                 format!("PostgreSQL reserves the login `{login}`, which `adopt` takes over with the database. `existing` gives the app a login of its own"),
             (Some(Request::Postgres(_) | Request::Bucket(_)), origin) if origin.mark().is_some() => format!("`{key}` is stored on a server and carries no mark. State its name alone"),
             (Some(Request::Postgres(_) | Request::Bucket(_)), Origin::Existing(_) | Origin::Adopt(_)) => return None,

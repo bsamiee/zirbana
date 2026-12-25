@@ -10,6 +10,7 @@ import zirbana._values
 
 lazy from zirbana import aws, azure, backblaze, cloudflare, digitalocean, doppler, github, google, hostinger, incus, netbird, tailscale
 lazy from zirbana._records import BackupSchedule, DiskPlacementResourceGroup, DiskPlacementStoragePool, DiskSlotDevice, DiskSlotLun, Docker, ExtensionNameVersion, HostIdentityHostAuthority, HostIdentityHostKey, Lifecycle, Limits, Logs, MachineConnection, Origin, PostgresLimits, Process, ProcessRunSeed, ReadyExec, ReadyHttp, ReadyTcp, RegistryConnectionAuthority, RequestProcess, SshAlgorithms, Stop, Structure, Supervision
+lazy from zirbana._records import BackupSchedule, DiskPlacementResourceGroup, DiskPlacementStoragePool, DiskSlotDevice, DiskSlotLun, Docker, ExtensionNameVersion, HostIdentityHostAuthority, HostIdentityHostKey, Lifecycle, Limits, Logs, MachineConnection, Message, Origin, PostgresLimits, Process, ProcessRunSeed, ReadyExec, ReadyHttp, ReadyTcp, RequestProcess, SshAlgorithms, Stop, Structure, Supervision
 lazy from typing import Literal
 lazy from zirbana._lists import ListOf
 
@@ -18,6 +19,7 @@ __all__ = [
     "Address",
     "AddressFamily",
     "Alert",
+    "Admission",
     "App",
     "Attempts",
     "Backend",
@@ -69,6 +71,7 @@ __all__ = [
     "IpNet",
     "Ipv4Net",
     "Ipv6Net",
+    "JsonType",
     "Kv",
     "Lifecycle",
     "Lifetime",
@@ -80,6 +83,7 @@ __all__ = [
     "MachineConnection",
     "MachineImage",
     "Mesh",
+    "Message",
     "Nat",
     "NetworkProvider",
     "Node",
@@ -217,6 +221,10 @@ type Address = str
 type AddressFamily = Literal["ipv4", "ipv6"]
 
 
+type Admission = Literal["runner"] | IpNet
+"""An IPv4 range, or `runner` for the public address of the computer that applies."""
+
+
 type Attempts = Literal["unlimited"] | int
 """Maximum start attempts. Accepts a positive count or `unlimited`."""
 
@@ -301,6 +309,10 @@ type Ipv4Net = str
 
 type Ipv6Net = str
 """An IPv6 address with prefix length"""
+
+
+type JsonType = Literal["object", "array", "string", "number", "integer", "boolean", "null"]
+"""Type of a JSON value."""
 
 
 type Lifetime = Literal["stable"] | Expiring
@@ -542,13 +554,13 @@ def backend(
 
 
 class Backups(Declaration):
-    """Bucket and schedule for database recovery copies."""
+    """Bucket and schedule for recovery copies of databases and key-value stores."""
 
     __slots__ = ()
 
 
 def backups(store: Store, /, *, schedule: BackupSchedule | None = None) -> Backups:
-    """Bucket and schedule for database recovery copies.
+    """Bucket and schedule for recovery copies of databases and key-value stores.
 
     Args:
         store: Existing bucket, separate from the backend's state.
@@ -1250,42 +1262,45 @@ def machine_image(
 
 
 class Nat(Declaration):
-    """Gateway through which the machines of a DigitalOcean subnet reach the internet."""
+    """Gateway through which machines without a public address reach the internet."""
 
     __slots__ = ()
 
 
 def nat(
     *,
-    address: str | None = None,
+    addresses: ListOf[str] | None = None,
     adopt: str | None = None,
     aliases: ListOf[Address] | None = None,
     existing: str | None = None,
     mark: str | None = None,
     protect: bool | None = None,
     size: int | None = None,
+    uplink: IpNet | None = None,
 ) -> Nat:
-    """Gateway through which the machines of a DigitalOcean subnet reach the internet.
+    """Gateway through which machines without a public address reach the internet.
 
     Args:
-        address: An allocated, unassigned public IPv4 address from the provider account.
+        addresses: Allocated, unassigned public IPv4 addresses of the provider account. DigitalOcean takes one, Azure up to 16. Omit to let the provider choose.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
         mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
-        size: DigitalOcean NAT gateway size. Required when creating a gateway.
+        size: Size of a DigitalOcean gateway, required for a new one. The other providers sell no sizes.
+        uplink: Range of the subnet that holds an AWS gateway, which has its own way to the internet. Required at AWS alone.
     """
     return build(
         Nat,
         {
-            "address": address,
+            "addresses": addresses,
             "adopt": adopt,
             "aliases": aliases,
             "existing": existing,
             "mark": mark,
             "protect": protect,
             "size": size,
+            "uplink": uplink,
         },
     )
 
@@ -1489,6 +1504,7 @@ def stream(
     aliases: ListOf[Address] | None = None,
     database: str | Postgres | None = None,
     entries_per_partition: int | None = None,
+    message: Message | None = None,
     protect: bool | None = None,
     retention: Duration | None = None,
     size: Size | None = None,
@@ -1499,6 +1515,7 @@ def stream(
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         database: The app's PostgreSQL request it publishes from. Omit to use the app's only PostgreSQL request.
         entries_per_partition: Entries stored together in one partition. Retention and `size` remove whole partitions. Defaults to 200,000.
+        message: Type of each record's payload, which the generated connection of each app carries. Without one, a payload is any JSON value.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
         retention: Retention for unread entries. Defaults to 7 days.
         size: Maximum retained bytes. The stream removes its oldest partitions to meet this limit. Omit for no size limit.
@@ -1509,6 +1526,7 @@ def stream(
             "aliases": aliases,
             "database": database,
             "entriesPerPartition": entries_per_partition,
+            "message": message,
             "protect": protect,
             "retention": retention,
             "size": size,
@@ -1529,6 +1547,7 @@ def queue(
     *,
     aliases: ListOf[Address] | None = None,
     database: str | Postgres | None = None,
+    message: Message | None = None,
     protect: bool | None = None,
     retention: Duration | None = None,
 ) -> Queue:
@@ -1538,12 +1557,20 @@ def queue(
         name: Name shared by sending and receiving apps.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         database: The app's PostgreSQL request it sends from. It also stores a queue without a name. State it when the app has more than one.
+        message: Type of each job's payload, which the generated connection of each app carries. Without one, a payload is any JSON value.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
         retention: Retention of completed and dead-letter jobs. Defaults to 7 days.
     """
     return build(
         Queue,
-        {"name": name, "aliases": aliases, "database": database, "protect": protect, "retention": retention},
+        {
+            "name": name,
+            "aliases": aliases,
+            "database": database,
+            "message": message,
+            "protect": protect,
+            "retention": retention,
+        },
         tag="queue",
         reference=None if name is None else f"queue:{name}",
     )
@@ -1867,6 +1894,7 @@ def subnet(
     adopt: str | None = None,
     aliases: ListOf[Address] | None = None,
     existing: str | None = None,
+    ipv6: bool | None = None,
     location: str | None = None,
     machines: ListOf[Machine] | None = None,
     mark: str | None = None,
@@ -1879,6 +1907,7 @@ def subnet(
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
+        ipv6: Give the subnet a part of the IPv6 range that AWS picks for the network, beside its `cidr`.
         location: AWS Availability Zone or Google Cloud region of the subnet, required for a new one. Omit it at other providers.
         machines: Machines with an address in the subnet. A provider's machine joins one subnet.
         mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
@@ -1891,6 +1920,7 @@ def subnet(
             "adopt": adopt,
             "aliases": aliases,
             "existing": existing,
+            "ipv6": ipv6,
             "location": location,
             "machines": machines,
             "mark": mark,
@@ -1962,6 +1992,7 @@ def vpc(
     aliases: ListOf[Address] | None = None,
     existing: str | None = None,
     mark: str | None = None,
+    ipv6: bool | None = None,
     operators: ListOf[IpNet] | None = None,
     peers: ListOf[Vpc] | None = None,
     protect: bool | None = None,
@@ -1976,6 +2007,7 @@ def vpc(
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
         mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
+        ipv6: Have AWS pick an IPv6 range for the network, beside its `blocks`. Azure takes one you state in `blocks`.
         operators: Source CIDRs for public SSH on a virtual network this environment creates. Required when a machine in the network exposes SSH.
         peers: Other networks in this environment to peer with. Declare each peering once.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
@@ -1990,6 +2022,7 @@ def vpc(
             "aliases": aliases,
             "existing": existing,
             "mark": mark,
+            "ipv6": ipv6,
             "operators": operators,
             "peers": peers,
             "protect": protect,

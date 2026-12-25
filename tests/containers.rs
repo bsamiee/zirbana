@@ -35,7 +35,7 @@ fn specified(fields: &str, now: Timestamp, observed: &[ContainerInspectResponse]
     let resources = resolved(&document, Os::Linux, &NativeNames::default()).map_err(|refusals| format!("{refusals:?}"))?;
     let container = resources.containers.first().ok_or("the declared container")?;
     let owner = project(&literal!(Name, "tools"), &literal!(Name, "local"));
-    Ok(declared(&owner, container, Gateway::Bridge(Ipv4Addr::LOCALHOST.into()), &PinnedImage::parse(IMAGE)?, now, (observed, records))?)
+    Ok(declared(&owner, container, Gateway::Bridge(Ipv4Addr::LOCALHOST.into()), &PinnedImage::parse(IMAGE)?, now, (observed, records), BTreeMap::new())?)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -48,6 +48,7 @@ fn specified(fields: &str, now: Timestamp, observed: &[ContainerInspectResponse]
 #[case::a_label_that_holds_no_time(TWO_DAYS, SEARCH, &[("zirbana.deadline", "soon")], None, Some(48))]
 #[case::another_policy(r#","lifetime":{"expiring":{"time":"2d","renew":true}}"#, SEARCH, &[], None, Some(48))]
 #[case::another_name(TWO_DAYS, "zirbana.tools.local.other", &[], None, Some(48))]
+#[case::its_former_name(r#","lifetime":{"expiring":{"time":"2d"}},"aliases":["container:other"]"#, "zirbana.tools.local.other", &[], None, Some(18))]
 #[case::another_project(TWO_DAYS, SEARCH, &[("zirbana.project", "shop.local")], None, Some(48))]
 #[case::a_container_that_stays(r#","command":["sleep","300"]"#, SEARCH, &[], Some(("held", 5)), None)]
 fn a_container_ends_when_the_one_it_replaces_would_have(

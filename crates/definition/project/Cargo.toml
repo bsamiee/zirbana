@@ -28,6 +28,7 @@ itertools = { workspace = true, features = ["use_std"] }
 jiff.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
 oci-spec = { workspace = true, features = ["distribution", "image"] }
+percent-encoding = { workspace = true, features = ["alloc"] }
 petgraph = { workspace = true, features = ["graphmap", "std"] }
 regex.workspace = true
 schemars = { workspace = true, features = ["derive", "std", "url2", "uuid1"] }
@@ -41,7 +42,7 @@ strum.workspace = true
 thiserror.workspace = true
 url = { workspace = true, features = ["serde"] }
 uuid ={ workspace = true, features = ["serde"] }
-zirbana-postgres.workspace = true
+zirbana-postgres = { workspace = true, features = ["schema"] }
 zirbana-service-manager = { workspace = true, features = ["schema"] }
 zirbana-telemetry = { workspace = true, features = ["schema"] }
 

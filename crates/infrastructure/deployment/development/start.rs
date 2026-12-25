@@ -39,7 +39,7 @@ use crate::services::Services;
 use crate::services::ports::{settle, start};
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::state::{Claim, sealed};
-use crate::worker::{awaited, routes};
+use crate::worker::{Relays, awaited};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -245,8 +245,8 @@ impl<'run> Starting<'run> {
     }
 
     async fn relay(&self) -> Result<(), DeploymentError> {
-        let LocalEnvironment { document, resources, project, bound, .. } = self.environment;
-        let (state, mut relay) = (self.claim.state(), routes(&resources.instances, &document.backend)?);
+        let LocalEnvironment { resources, project, bound, .. } = self.environment;
+        let (state, mut relay) = (self.claim.state(), Relays::new(&resources.instances));
         let runtime = (&self.engine()?.docker, project);
         let expecting = awaited(runtime, resources.instances.iter().map(Instance::name), &state.services, *bound).await?;
         relay.retain(runtime, &state.services, expecting, *bound).await?;

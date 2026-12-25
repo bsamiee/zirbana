@@ -13,11 +13,15 @@ export type Blob = {
     readonly credential?: string;
 };
 
-/** Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable. */
+/** Azure Database for PostgreSQL Flexible Server. New servers require databases without extensions, schema files, queues or streams. */
 export type FlexibleServer = {
+    /** Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone. */
+    readonly admits?: ReadonlyArray<import("#definition").Admission>;
     readonly credential?: string;
     /** The Azure location name. */
     readonly region: string;
+    /** Resource group of the server. */
+    readonly resourceGroup: string;
     /** The Flexible Server SKU name. */
     readonly size: string;
     /** The Azure subscription ID. */
@@ -94,7 +98,7 @@ function virtualMachine(...stated: unknown[]): unknown {
     return build({"builder":"azure.virtualMachine","kind":"Capacity","tag":"azure.virtualMachine"}, stated);
 }
 
-/** Azure Database for PostgreSQL Flexible Server. Provisioning is unavailable. */
+/** Azure Database for PostgreSQL Flexible Server. New servers require databases without extensions, schema files, queues or streams. */
 function flexibleServer(options: FlexibleServer): {
     readonly "azure.flexibleServer": FlexibleServer;
 };

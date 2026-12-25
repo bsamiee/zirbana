@@ -3,6 +3,8 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::nonpoison::Mutex;
 
+use futures::{StreamExt, stream};
+use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use secrecy::SecretString;
 use serde_json::{Value, json};
@@ -17,14 +19,16 @@ use zirbana_placement::postgres::{EngineRole, engine_role, image, parameters};
 use zirbana_placement::services::{self as placed, Share, ShareKind};
 use zirbana_postgres::databases::{Acquisition, ChangeTarget, DatabaseRefusal, Effect, SchemaState, ServerPlan, ServerSpec};
 use zirbana_postgres::docker::{Configuration, Container};
+use zirbana_postgres::hazards::HazardKind;
 use zirbana_postgres::installation::{Installation, InvalidSettings, PORT, RoleNames};
 use zirbana_postgres::schema::Comparison;
-use zirbana_postgres::schema::changes::{HazardKind, Lock, Work};
+use zirbana_postgres::schema::changes::{Lock, Work};
 use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, Endpoints, PostgresError, Server, pgbouncer};
 use zirbana_provisioning::graph::{DataEffect, Interruption};
 use zirbana_registry::PinnedImage;
 
+use self::indexes::OutdatedIndexes;
 use self::queues::{QueueRequest, SCHEMA};
 use self::schemas::{SchemaInput, SchemaInputs};
 use super::ServiceTarget;
@@ -37,6 +41,7 @@ use crate::{DeploymentError, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+pub(crate) mod indexes;
 pub(crate) mod queues;
 pub(crate) mod schemas;
 
@@ -191,6 +196,7 @@ fn owner<'request>(desired: &[DatabaseRequest<'request>], database: &str) -> Opt
 pub(crate) struct Review {
     pub(crate) observed: LiveState,
     pub(crate) live: BTreeMap<Address, Live>,
+    pub(crate) outdated_indexes: BTreeMap<String, OutdatedIndexes>,
     pub(crate) failures: Vec<(Address, DeploymentError)>,
 }
 
@@ -241,18 +247,27 @@ async fn review(target: ServiceTarget<'_>, requests: &[DatabaseRequest<'_>]) -> 
     let (plan, failed) = server.plan(&spec, &observed, unread).await;
     let read = requests.iter().filter(|request| !failed.contains_key(request.native_name));
     let unserved = spec.unserved_copies(&observed, server.concurrency);
-    let live = read.map(|request| (request.owner.clone(), request.live(&plan, &observed, &unserved))).collect();
-    let failures = failed.into_iter().filter_map(|(database, failure)| {
-        let owner = owner(requests, &database)?;
-        Some((owner.clone(), refused(failure, stored.name, Some(owner))))
+    let enough = (!unserved.is_empty()).then(|| spec.connections_for_release(&observed, server.concurrency)).flatten();
+    let live = read.map(|request| (request.owner.clone(), request.live(&plan, &observed, (&unserved, enough)))).collect();
+    let owned = requests.iter().filter(|request| !matches!(request.share.origin, Origin::Existing(_))).map(|request| request.native_name).unique();
+    let extended = owned.filter(|database| observed.databases.get(*database).is_some_and(|held| !held.extensions.is_empty()));
+    let inspected = stream::iter(extended).map(async |database| {
+        let updates = observed.extension_changes.get(database).map_or(&[][..], Vec::as_slice);
+        let outdated = OutdatedIndexes::read(&server, database, updates).await;
+        outdated.map(|outdated| Some((database.to_owned(), outdated?))).map_err(|failure| (database.to_owned(), failure))
     });
-    Ok(Review { observed, live, failures: failures.collect() })
+    let (outdated, uninspected): (Vec<_>, Vec<_>) = inspected.buffered(server.concurrency.get()).collect::<Vec<_>>().await.into_iter().partition_result();
+    let failures = failed.into_iter().chain(uninspected).filter_map(|(database, failure)| {
+        let app = owner(requests, &database)?;
+        Some((app.clone(), refused(failure, stored.name, Some(app))))
+    });
+    Ok(Review { observed, live, outdated_indexes: outdated.into_iter().flatten().collect(), failures: failures.collect() })
 }
 
 impl DatabaseRequest<'_> {
     fn absent(&self) -> Live { Live { standing: Standing::Absent, effects: (Interruption::None, DataEffect::None), shown: self.schema.map_or(Value::Null, SchemaInput::first) } }
 
-    fn live(&self, plan: &ServerPlan, observed: &LiveState, unserved: &BTreeMap<&str, u64>) -> Live {
+    fn live(&self, plan: &ServerPlan, observed: &LiveState, (unserved, enough): (&BTreeMap<&str, u64>, Option<u32>)) -> Live {
         let concerns = |change: &DatabaseChange| match change {
             DatabaseChange::GrantAccess { roles, .. } => *roles == self.roles,
             _ => !matches!(self.share.origin, Origin::Existing(_)),
@@ -309,7 +324,8 @@ impl DatabaseRequest<'_> {
             Some(_) => json!({ "schema": schema }),
         };
         let crowded = self.roles.runtime().into_iter().filter_map(|login| Some(format!("{} new copies find no direct connection as `{login}`", unserved.get(login)?))).collect::<Vec<_>>();
-        let crowded = (!crowded.is_empty()).then(|| ("release".to_owned(), json!(crowded)));
+        let raised = enough.map(|enough| format!("`max_connections` of {enough} gives every copy its own"));
+        let crowded = (!crowded.is_empty()).then(|| ("release".to_owned(), crowded.into_iter().chain(raised).collect()));
         let shown = match (schema, crowded) {
             (schema, None) => schema,
             (Value::Object(schema), crowded) => schema.into_iter().chain(crowded).collect(),

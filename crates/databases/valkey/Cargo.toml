@@ -22,7 +22,7 @@ required-features = ["client"]
 [features]
 default = ["client"]
 client = ["dep:derive_more", "dep:futures", "dep:hex", "dep:jiff", "dep:nonempty-collections", "dep:redis", "dep:secrecy", "dep:serde", "dep:sha2", "dep:thiserror", "dep:tokio"]
-docker = ["client", "dep:bollard", "dep:zirbana-docker", "dep:zirbana-registry"]
+docker = ["client", "dep:bollard", "dep:zirbana-docker", "dep:zirbana-registry", "tokio/fs"]
 opentelemetry = ["client", "dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
 
 [dependencies]

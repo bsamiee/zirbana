@@ -83,6 +83,7 @@ impl SecurityRule {
             denies: !self.access.eq_ignore_ascii_case("Allow"),
             traffic: IngressRule::read(&self.protocol, ports.iter().copied(), sources.iter().copied()).filter(|rules| is_whole && !rules.is_empty()),
             text: format!("{name}: {} {} {} from {} to {}", self.access, self.protocol, ports.join(","), named(&sources), named(&destinations)),
+            ..
         }
     }
 }
@@ -115,7 +116,7 @@ impl Kind<Subscription> for Firewall {
         let (held, group) = (&found.observed, sibling(account, GROUPS, owner)?);
         let is_ruled = held.opens(wanted).is_empty() && held.closes(wanted).is_empty();
         match wanted.subnets.iter().find(|(range, _)| is_ruled && !held.covers([*range])) {
-            Some((_, subnet)) => refer(account, GROUPS, &group, subnet, true, attempt).await,
+            Some((_, subnet)) => refer(account, GROUPS, subnet, (None, Some(&group)), attempt).await,
             None => account.edit(GROUPS, &group, attempt, |native| rewrite(native, "securityRules", |rows| governed(wanted, owner, rows))).await,
         }
     }
@@ -125,7 +126,7 @@ impl Kind<Subscription> for Firewall {
         let url = account.url(GROUPS, &named(owner))?;
         let Some(group) = account.client.resource::<SecurityGroup>(&url).await? else { return Ok(None) };
         match group.properties.and_then(|held| attached(held.subnets.first())) {
-            Some(subnet) => refer(account, GROUPS, &url.path().to_ascii_lowercase(), &subnet, false, attempt).await,
+            Some(subnet) => refer(account, GROUPS, &subnet, (Some(url.path()), None), attempt).await,
             None => account.client.change(Method::Delete, &url, group.etag.as_deref().map(Revision::Match), attempt, None::<&Value>).await,
         }
     }

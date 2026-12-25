@@ -49,7 +49,7 @@ begin
         insert into jobs.inbox as i (id, origin, queue, outbox_position, digest) select e.id, source, named.name, e.position, decode(e.digest, 'hex') from entry e where e.outcome <> 'conflict'
             on conflict (id, origin) do update set outbox_position = greatest(i.outbox_position, excluded.outbox_position)
     )
-    select array_agg(json_build_object('id', e.id, 'position', reached, 'outcome', e.outcome)) into answers from entry e cross join (select count(*) from signalled) s;
+    select array_agg(json_build_object('id', e.id, 'position', reached, 'outcome', e.outcome, 'retention', named.retention)) into answers from entry e cross join (select count(*) from signalled) s;
     return answers;
 exception when data_exception or check_violation or program_limit_exceeded then
     return case when half = 0 then array[json_build_object('id', messages[1]->'id', 'outcome', 'refused', 'refusal', sqlerrm)]
@@ -79,14 +79,25 @@ end $$;
 create or replace function jobs.acknowledge(answers json) returns table (settled bigint, conflicts text[]) language sql as $$
     with answered as (update jobs.outbox o
                      set acknowledged_at = case when a.outcome in ('accepted', 'duplicate') then clock_timestamp() end,
-                         conflicted_at = case when a.outcome in ('conflict', 'refused') then clock_timestamp() end, accepted_position = a.position, refusal = a.refusal
-                     from json_to_recordset(acknowledge.answers) a (id uuid, position bigint, outcome text, refusal text)
+                         conflicted_at = case when a.outcome in ('conflict', 'refused') then clock_timestamp() end, accepted_position = a.position,
+                         retention = a.retention, refusal = a.refusal
+                     from json_to_recordset(acknowledge.answers) a (id uuid, position bigint, outcome text, retention interval, refusal text)
                      where o.id = a.id and o.acknowledged_at is null and o.conflicted_at is null returning o.queue, o.conflicted_at, o.refusal)
     select count(*), coalesce(array_agg(distinct concat_ws(': ', queue, refusal)) filter (where conflicted_at is not null), '{}') from answered
 $$;
 
+create or replace function jobs.resolve_conflict(queue text, id uuid, resolution jobs.conflict_resolution) returns boolean language sql as $$
+    with resolved as (
+        update jobs.outbox o set id = n.id, digest = jobs.digest(o.queue, n.id, o.signal, o.key, o.delay, o.message, o.headers),
+                                 acknowledged_at = case resolve_conflict.resolution when 'discard' then clock_timestamp() end,
+                                 conflicted_at = null, accepted_position = null, retention = null, refusal = null
+        from (select case resolve_conflict.resolution when 'discard' then resolve_conflict.id else uuidv7() end as id) n
+        where o.queue = resolve_conflict.queue and o.id = resolve_conflict.id and o.conflicted_at is not null returning jobs.notify_relay(o.queue))
+    select exists (select from resolved) from jobs.find_queue(resolve_conflict.queue)
+$$;
+
 create or replace function jobs.requeue_after_restore(target json, wanted text[] default null) returns int language sql as $$
-    with reopened as (update jobs.outbox o set acknowledged_at = null, accepted_position = null
+    with reopened as (update jobs.outbox o set acknowledged_at = null, accepted_position = null, retention = null
                       from jobs.installation s
                       where (requeue_after_restore.wanted is null or o.queue = any(requeue_after_restore.wanted)) and o.conflicted_at is null
                         and o.accepted_position > coalesce((requeue_after_restore.target->'positions'->>s.origin::text)::bigint, 0) returning 1)

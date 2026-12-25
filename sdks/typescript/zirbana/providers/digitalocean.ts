@@ -21,7 +21,7 @@ export type Launch = {
     /** An image slug or numeric ID in the region. */
     readonly image: string;
     readonly ipv6?: boolean;
-    /** UUID of an existing subnet of `vpc`. Omit when a declared subnet assigns this machine. */
+    /** UUID of an existing subnet of `vpc`. Leave it out when a declared subnet lists this machine. */
     readonly subnet?: string;
     /** VPC UUID. Omit to use the regional default VPC. */
     readonly vpc?: string;
@@ -29,9 +29,9 @@ export type Launch = {
 
 /** DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams. */
 export type Postgres = {
+    /** Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone. */
+    readonly admits?: ReadonlyArray<import("#definition").Admission>;
     readonly credential?: string;
-    /** IPv4 ranges that can connect to the cluster. Include the computer that runs the engine and the machines of the apps it serves. Omit to leave its rules as they are. A new cluster admits every address. */
-    readonly operators?: ReadonlyArray<import("#definition").IpNet>;
     /** The DigitalOcean region slug. */
     readonly region: string;
     /** The database plan size slug. */

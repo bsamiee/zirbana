@@ -9,7 +9,6 @@ use uuid::Uuid;
 use zirbana_postgres::errors::Cause;
 
 use crate::job::Lease;
-use crate::workflow::Operation;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -51,8 +50,6 @@ impl From<&sqlx::Error> for ErrorCode {
 pub enum JobsError {
     #[error("delivery {delivery} of {id} holds no lease of this worker")]
     LeaseLost { id: Uuid, delivery: Uuid },
-    #[error("job {id} met {met}, where its run recorded {recorded}")]
-    NonDeterministic { id: Uuid, recorded: Operation, met: Operation },
     #[error("job {id} completed before it read all of its recorded operations")]
     UnreadSteps { id: Uuid },
     #[error("step `{step}` of job {id} did not finish")]
@@ -69,8 +66,8 @@ pub enum JobsError {
     #[error("PostgreSQL did not confirm the commit: {cause}")]
     CommitUnknown { cause: Arc<sqlx::Error> },
     #[cfg(feature = "postgres")]
-    #[error("more than one outbox destination is assigned to queue {queue}")]
-    DuplicateDestination { queue: String },
+    #[error("no login reaches {destination}, which receives {}", queues.join(", "))]
+    UnknownDestination { destination: String, queues: Vec<String> },
     #[cfg(feature = "postgres")]
     #[error("the store answered {code}: {cause}")]
     Store { code: ErrorCode, cause: Arc<sqlx::Error> },
@@ -83,11 +80,11 @@ impl JobsError {
     #[must_use]
     pub fn code(&self) -> Option<ErrorCode> {
         match self {
-            Self::NonDeterministic { .. } | Self::UnreadSteps { .. } => Some(ErrorCode::NonDeterministic),
+            Self::UnreadSteps { .. } => Some(ErrorCode::NonDeterministic),
             Self::LeaseLost { .. } => Some(ErrorCode::LeaseExpired),
             Self::UnfinishedStep { .. } | Self::UnsupportedOperation { .. } | Self::Payload { .. } => Some(ErrorCode::InvalidArgument),
             #[cfg(feature = "postgres")]
-            Self::DuplicateDestination { .. } => Some(ErrorCode::InvalidArgument),
+            Self::UnknownDestination { .. } => Some(ErrorCode::Refused),
             #[cfg(feature = "postgres")]
             Self::Store { code, .. } => Some(*code),
             #[cfg(feature = "postgres")]

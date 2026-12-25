@@ -41,7 +41,7 @@ class Launch(TypedDict):
     sshKey: NotRequired[str]
     """Name of an existing EC2 key pair to admit beside the engine's own key."""
     subnet: NotRequired[str]
-    """An existing subnet ID. Omit when a declared subnet assigns this machine."""
+    """An existing subnet ID. Leave it out when a declared subnet lists this machine."""
 
 
 class Ec2(Declaration):
@@ -75,19 +75,24 @@ def ec2(
 
 
 class Rds(Declaration):
-    """Amazon RDS for PostgreSQL in an AWS region. Provisioning is unavailable."""
+    """Amazon RDS for PostgreSQL in an AWS region. New servers require databases without extensions, schema files, queues or streams."""
 
     __slots__ = ()
 
 
-def rds(*, class_: str, region: str, credential: str | None = None) -> Rds:
-    """Amazon RDS for PostgreSQL in an AWS region. Provisioning is unavailable.
+def rds(*, class_: str, region: str, credential: str | None = None, security_groups: ListOf[str] | None = None) -> Rds:
+    """Amazon RDS for PostgreSQL in an AWS region. New servers require databases without extensions, schema files, queues or streams.
 
     Args:
         class_: The RDS database instance class.
         region: The AWS region.
+        security_groups: IDs of existing security groups, whose rules decide who connects to the server. Include one that admits the computer that applies. Omit to use the default group of the VPC, which admits its own members alone.
     """
-    return build(Rds, {"class": class_, "region": region, "credential": credential}, tag="aws.rds")
+    return build(
+        Rds,
+        {"class": class_, "region": region, "credential": credential, "securityGroups": security_groups},
+        tag="aws.rds",
+    )
 
 
 class ObjectStorage(Declaration):

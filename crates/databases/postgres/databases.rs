@@ -22,7 +22,7 @@ use crate::pgbouncer::PoolerLimits;
 use crate::roles::connection_limits::{ConnectionLimits, required_roles};
 use crate::roles::privileges::Reach;
 use crate::roles::{self, LoginSpec, Role, RoleState};
-use crate::schema::changes::HazardKind;
+use crate::hazards::HazardKind;
 use crate::schema::{Comparison, Declaration, Desired, Pending};
 use crate::server::{LiveState, Server};
 use crate::{database_settings, extensions};
@@ -348,6 +348,18 @@ impl<'spec> ServerSpec<'spec> {
 
     #[must_use]
     pub fn unserved_copies(&self, observed: &LiveState, concurrency: NonZero<usize>) -> BTreeMap<&'spec str, u64> { ConnectionLimits::divide(self, observed, concurrency).unserved }
+
+    #[must_use]
+    pub fn connections_for_release(&self, observed: &LiveState, concurrency: NonZero<usize>) -> Option<u32> {
+        const MOST: u32 = 0x3_FFFF;
+        let is_served = |max_connections| self.unserved_copies(&LiveState { max_connections, ..observed.clone() }, concurrency).is_empty();
+        let halved = |&(least, enough): &(u32, u32)| {
+            let middle = least.midpoint(enough);
+            (least < enough).then(|| if is_served(middle) { (least, middle) } else { (middle + 1, enough) })
+        };
+        let searched = is_served(MOST).then(|| iter::successors(Some((observed.max_connections.min(MOST), MOST)), halved).last());
+        searched.flatten().map(|(_, enough)| enough)
+    }
 }
 
 impl LiveState {

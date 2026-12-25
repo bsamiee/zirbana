@@ -82,6 +82,8 @@ Pass the names that servers and databases already have as `NativeNames`. The lib
 
 With `removed`, an app loses its processes, tasks, routes and caches and keeps its stored data. A database you name beside the app loses its data as well.
 
+When a queue changes its database, each sender outside the change has to stay on the machine of the new one. `PlacementConflict::Parted` names queue, sender, old and new database.
+
 Read `Placement::selection` before you act. It gives each address one role, with the reasons:
 - `Included` is created, changed or removed
 - `Required` has to be there and stays as it is

@@ -25,7 +25,7 @@ class Launch(TypedDict):
     network: NotRequired[str]
     """An existing network resource path. Omit when a subnetwork identifies its network."""
     subnetwork: NotRequired[str]
-    """An existing subnetwork resource path. Omit when a declared subnet assigns this machine."""
+    """An existing subnetwork resource path. Leave it out when a declared subnet lists this machine."""
 
 
 class Compute(Declaration):
@@ -59,22 +59,30 @@ def compute(
 
 
 class CloudSql(Declaration):
-    """Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable."""
+    """Cloud SQL for PostgreSQL in a Google Cloud project and region. New servers require databases without extensions, schema files, queues or streams."""
 
     __slots__ = ()
 
 
-def cloud_sql(*, project: str, region: str, tier: str, credential: str | None = None) -> CloudSql:
-    """Cloud SQL for PostgreSQL in a Google Cloud project and region. Provisioning is unavailable.
+def cloud_sql(
+    *,
+    project: str,
+    region: str,
+    tier: str,
+    admits: ListOf[zirbana.Admission] | None = None,
+    credential: str | None = None,
+) -> CloudSql:
+    """Cloud SQL for PostgreSQL in a Google Cloud project and region. New servers require databases without extensions, schema files, queues or streams.
 
     Args:
         project: The Google Cloud project ID.
         region: The Google Cloud region.
         tier: The Cloud SQL instance tier.
+        admits: Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone.
     """
     return build(
         CloudSql,
-        {"project": project, "region": region, "tier": tier, "credential": credential},
+        {"project": project, "region": region, "tier": tier, "admits": admits, "credential": credential},
         tag="google.cloudSql",
     )
 

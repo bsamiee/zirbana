@@ -81,7 +81,10 @@ impl Endpoints<'_> {
         let options = options.username(role).password(password.expose_secret()).database(database).application_name(env!("CARGO_PKG_NAME"));
         let options = match self.tls {
             Tls::Mode(mode) => options.ssl_mode(mode),
-            Tls::Verified { authority } => options.ssl_mode(PgSslMode::VerifyFull).ssl_root_cert_from_pem(authority.into()),
+            Tls::Verified { authority } => {
+                let mode = if self.host.parse::<IpAddr>().is_ok() { PgSslMode::VerifyCa } else { PgSslMode::VerifyFull };
+                options.ssl_mode(mode).ssl_root_cert_from_pem(authority.into())
+            }
         };
         let (options, is_diverted) = match self.host.parse::<IpAddr>() {
             Ok(address) => (options.hostaddr(address), false),

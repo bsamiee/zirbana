@@ -2,13 +2,9 @@ use core::net::IpAddr;
 
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
-#[cfg(any(feature = "azure", feature = "google"))]
-use tokio::time::sleep;
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
 use zirbana_accounts::ProviderError;
 use zirbana_accounts::{Company, Observation, Provider, Refusal, Resource, Standing, is_same};
-#[cfg(any(feature = "azure", feature = "google"))]
-use zirbana_accounts::{Looks, Operation, Progress, Scope};
 
 use crate::disks::{Attachment, Placement, settling};
 use crate::machines::Machine;
@@ -32,16 +28,27 @@ pub struct Address {
     pub assigned: Vec<Attachment>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AddressFamily {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressFamily<'input> {
     Ipv4,
-    Ipv6,
+    Ipv6(Option<SubnetRange<'input>>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubnetRange<'input> {
+    pub subnet: &'input str,
+    pub endpoint: Endpoint,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Endpoint {
+    Machine,
+    LoadBalancer,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct Request<'input> {
-    pub family: AddressFamily,
+    pub family: AddressFamily<'input>,
     pub machine: Option<&'input Observation<Machine>>,
 }
 
@@ -118,16 +125,4 @@ fn interface<'input>(place: &Placement<'input>, provider: Provider) -> Result<Op
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
 fn selected<'input>(place: &Placement<'input>, provider: Provider) -> Result<&'input str, ProviderError> {
     interface(place, provider).and_then(|held| held.ok_or(Refusal::Unsupported("it has no network interface"))).map_err(|refusal| provider.refuse(&place.machine.identity.id, refusal))
-}
-
-#[cfg(any(feature = "azure", feature = "google"))]
-pub(crate) async fn finished(account: &dyn Scope, operation: &Operation, action: &'static str) -> Result<(), ProviderError> {
-    let mut looks = Looks::default();
-    loop {
-        match account.status(operation).await.map_err(ProviderError::unconfirmed)? {
-            Progress::Pending { after } => sleep(looks.after(after)).await,
-            Progress::Failed { reason } => break Err(ProviderError::sdk(account.provider(), action)(reason)),
-            Progress::Finished | Progress::Expired | Progress::Awaiting(_) | Progress::Ending { .. } => break Ok(()),
-        }
-    }
 }

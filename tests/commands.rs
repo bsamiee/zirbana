@@ -7,6 +7,7 @@ mod mcp;
 mod objectives;
 mod outcomes;
 mod prune;
+mod restores;
 mod secrets;
 mod session;
 

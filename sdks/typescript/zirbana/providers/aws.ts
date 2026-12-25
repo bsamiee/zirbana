@@ -28,17 +28,19 @@ export type Launch = {
     readonly securityGroups?: ReadonlyArray<string>;
     /** Name of an existing EC2 key pair to admit beside the engine's own key. */
     readonly sshKey?: string;
-    /** An existing subnet ID. Omit when a declared subnet assigns this machine. */
+    /** An existing subnet ID. Leave it out when a declared subnet lists this machine. */
     readonly subnet?: string;
 };
 
-/** Amazon RDS for PostgreSQL in an AWS region. Provisioning is unavailable. */
+/** Amazon RDS for PostgreSQL in an AWS region. New servers require databases without extensions, schema files, queues or streams. */
 export type Rds = {
     /** The RDS database instance class. */
     readonly class: string;
     readonly credential?: string;
     /** The AWS region. */
     readonly region: string;
+    /** IDs of existing security groups, whose rules decide who connects to the server. Include one that admits the computer that applies. Omit to use the default group of the VPC, which admits its own members alone. */
+    readonly securityGroups?: ReadonlyArray<string>;
 };
 
 export type S3 = {
@@ -75,7 +77,7 @@ function ec2(...stated: unknown[]): unknown {
     return build({"builder":"aws.ec2","kind":"Capacity","tag":"aws.ec2"}, stated);
 }
 
-/** Amazon RDS for PostgreSQL in an AWS region. Provisioning is unavailable. */
+/** Amazon RDS for PostgreSQL in an AWS region. New servers require databases without extensions, schema files, queues or streams. */
 function rds(options: Rds): {
     readonly "aws.rds": Rds;
 };

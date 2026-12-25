@@ -38,7 +38,7 @@ impl Resource for Peer {
 
     fn compare(found: &Observation<Self>, change: &BTreeMap<IpNet, bool>, _: Provider) -> Standing {
         match &found.observed.routes {
-            None => Standing::Refused(Refusal::Unsupported("the control plane enables no routes on a peer")),
+            None => Standing::Refused(Refusal::Unsupported("the control plane tells this login no routes of the peer")),
             Some(routes) if change.iter().all(|(route, enabled)| routes.enabled.contains(&route.trunc()) == *enabled) => Standing::Settled,
             Some(_) => Standing::Differs,
         }

@@ -101,6 +101,7 @@ def _read[Found](app: str, form: type[Found], values: Mapping[str, str] | None, 
     refused: list[str] = []
 
     def decode(form: Any, variable: str, /) -> Any:
+        [form, *_] = getattr(form, "__metadata__", (form,))
         if form not in _FORMS:
             prefix = variable and f"{variable}_"
             return form(**{item.name: decode(item.type, prefix + item.name.removesuffix("_").upper()) for item in fields(form)})

@@ -44,6 +44,8 @@ declare class Alert extends Declared<"alert"> {
     readonly service?: string;
 }
 export type { Alert };
+/** An IPv4 range, or `runner` for the public address of the computer that applies. */
+export type Admission = "runner" | IpNet;
 
 /** Deployable application with a source, processes, resource requests, and settings. */
 declare class App extends Declared<"app"> {
@@ -105,17 +107,17 @@ export type Backend = {
     readonly timeout?: Duration;
 };
 
-/** An explicit schedule and retention policy for database recovery copies in the selected bucket. */
+/** An explicit schedule and retention policy for recovery copies in the selected bucket. */
 export type BackupSchedule = {
-    /** Time between scheduled backup attempts for one database. */
+    /** Time between scheduled backup attempts for one database or key-value store. */
     readonly every: Interval;
-    /** Number of completed recovery copies kept for each database. */
-    readonly keep: number;
+    /** Time to keep each copy the schedule made, such as `30d`. The newest one stays, and copies made on request stay until you remove them. */
+    readonly keep: Duration;
     /** Longest time one run may take before it is ended, so that it holds no later one back. Defaults to `every`, which it cannot exceed. */
     readonly within?: Duration;
 };
 
-/** Bucket and schedule for database recovery copies. */
+/** Bucket and schedule for recovery copies of databases and key-value stores. */
 declare class Backups extends Declared<"backups"> {
     /** Copies to take while the engine keeps running. Omit to take copies on request. */
     readonly schedule?: BackupSchedule;
@@ -376,7 +378,7 @@ declare class Environment extends Declared<"environment"> {
     readonly alerts?: ReadonlyArray<Alert>;
     /** Apps to run in this environment. Omit to run every app in the backend. An empty list runs none, beside the containers and daemons. */
     readonly apps?: ReadonlyArray<App>;
-    /** Destination and schedule of database recovery copies. */
+    /** Destination and schedule of recovery copies of databases and key-value stores. */
     readonly backup?: Backups;
     /** BigQuery table that receives the Cloud Billing export of each Google Cloud project, by project ID. `cost` reads the charges of the project there. */
     readonly billingExports?: { readonly [key: string]: string };
@@ -541,6 +543,9 @@ export type Ipv4Net = string;
 /** An IPv6 address with prefix length */
 export type Ipv6Net = string;
 
+/** Type of a JSON value. */
+export type JsonType = "object" | "array" | "string" | "number" | "integer" | "boolean" | "null";
+
 /** Readiness and shutdown settings for an application process or container. */
 export type Lifecycle = {
     /** Readiness probe. By default the health check of the image decides, then a connection to `port`. Without either, it is ready once it runs. */
@@ -674,10 +679,31 @@ export type Mesh = {
     };
 };
 
-/** Gateway through which the machines of a DigitalOcean subnet reach the internet. */
+/** JSON Schema of a value. State one type: `type` with its `properties` or `items`, `enum`, `const`, `anyOf` or `oneOf`. */
+export type Message = {
+    /** Types it can have. */
+    readonly anyOf?: readonly [Message, ...ReadonlyArray<Message>];
+    /** The one value it can have. */
+    readonly const?: SettingValue;
+    /** Comment that the generated type carries. */
+    readonly description?: string;
+    /** Every value it can have. */
+    readonly enum?: readonly [SettingValue, ...ReadonlyArray<SettingValue>];
+    /** Type of each item of an array. */
+    readonly items?: Message;
+    /** Types it can have, exactly one at a time. */
+    readonly oneOf?: readonly [Message, ...ReadonlyArray<Message>];
+    /** Fields of an object by name. */
+    readonly properties?: { readonly [key: string]: Message };
+    /** Names of the fields that every object has. The others can be absent. */
+    readonly required?: ReadonlyArray<string>;
+    readonly type?: JsonType;
+};
+
+/** Gateway through which machines without a public address reach the internet. */
 declare class Nat extends Declared<"nat"> {
-    /** An allocated, unassigned public IPv4 address from the provider account. */
-    readonly address?: string;
+    /** Allocated, unassigned public IPv4 addresses of the provider account. DigitalOcean takes one, Azure up to 16. Omit to let the provider choose. */
+    readonly addresses?: ReadonlyArray<string>;
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
@@ -688,8 +714,10 @@ declare class Nat extends Declared<"nat"> {
     readonly mark?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
-    /** DigitalOcean NAT gateway size. Required when creating a gateway. */
+    /** Size of a DigitalOcean gateway, required for a new one. The other providers sell no sizes. */
     readonly size?: number;
+    /** Range of the subnet that holds an AWS gateway, which has its own way to the internet. Required at AWS alone. */
+    readonly uplink?: IpNet;
 }
 export type { Nat };
 
@@ -870,6 +898,8 @@ export type Queue = {
     readonly database?: string | {
         readonly postgres: Postgres;
     };
+    /** Type of each job's payload, which the generated connection of each app carries. Without one, a payload is any JSON value. */
+    readonly message?: Message;
     /** Name shared by sending and receiving apps. */
     readonly name?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
@@ -900,10 +930,12 @@ export type Receive = {
     readonly queue: ReceivedQueue;
 };
 
-/** Named queue as its receiver states it. Name, retention and options match those of the apps that send to it. */
+/** Named queue as its receiver states it. Name, message, retention and options match those of the apps that send to it. */
 export type ReceivedQueue = {
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
     readonly aliases?: ReadonlyArray<Address>;
+    /** Type of each job's payload, which the generated connection of each app carries. Without one, a payload is any JSON value. */
+    readonly message?: Message;
     /** Name shared by sending and receiving apps. */
     readonly name: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
@@ -1155,6 +1187,8 @@ export type Stream = {
     };
     /** Entries stored together in one partition. Retention and `size` remove whole partitions. Defaults to 200,000. */
     readonly entriesPerPartition?: number;
+    /** Type of each record's payload, which the generated connection of each app carries. Without one, a payload is any JSON value. */
+    readonly message?: Message;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
     /** Retention for unread entries. Defaults to 7 days. */
@@ -1183,6 +1217,8 @@ declare class Subnet extends Declared<"subnet"> {
     readonly cidr: IpNet;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
+    /** Give the subnet a part of the IPv6 range that AWS picks for the network, beside its `cidr`. */
+    readonly ipv6?: boolean;
     /** AWS Availability Zone or Google Cloud region of the subnet, required for a new one. Omit it at other providers. */
     readonly location?: string;
     /** Machines with an address in the subnet. A provider's machine joins one subnet. */
@@ -1190,6 +1226,7 @@ declare class Subnet extends Declared<"subnet"> {
     /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
     readonly mark?: string;
     /** DigitalOcean NAT gateway for outbound traffic from this IPv4 subnet. */
+    /** NAT gateway for outbound traffic from this IPv4 subnet. */
     readonly nat?: Nat;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
@@ -1248,6 +1285,8 @@ declare class Vpc extends Declared<"vpc"> {
     readonly id: `network:${string}`;
     /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
     readonly mark?: string;
+    /** Have AWS pick an IPv6 range for the network, beside its `blocks`. Azure takes one you state in `blocks`. */
+    readonly ipv6?: boolean;
     /** Source CIDRs for public SSH on a virtual network this environment creates. Required when a machine in the network exposes SSH. */
     readonly operators?: ReadonlyArray<IpNet>;
     /** Other networks in this environment to peer with. Declare each peering once. */
@@ -1369,7 +1408,7 @@ export function backend(...stated: unknown[]): unknown {
 }
 
 /**
- * Bucket and schedule for database recovery copies.
+ * Bucket and schedule for recovery copies of databases and key-value stores.
  *
  * @param store Existing bucket, separate from the backend's state.
  */
@@ -1708,15 +1747,16 @@ export function machineImage(...stated: unknown[]): unknown {
     return build({"arguments":["id","machine"],"builder":"machineImage","identity":["id","image"],"kind":"machineImage"}, stated);
 }
 
-/** Gateway through which the machines of a DigitalOcean subnet reach the internet. */
+/** Gateway through which machines without a public address reach the internet. */
 export function nat(options?: Pick<Nat,
-    | "address"
+    | "addresses"
     | "adopt"
     | "aliases"
     | "existing"
     | "mark"
     | "protect"
     | "size"
+    | "uplink"
 >): Nat;
 export function nat(...stated: unknown[]): unknown {
     return build({"builder":"nat","kind":"nat"}, stated);
@@ -1831,6 +1871,7 @@ export function stream(...stated: unknown[]): unknown {
 export function queue(name: string, options?: Pick<Queue,
     | "aliases"
     | "database"
+    | "message"
     | "protect"
     | "retention"
 >): { readonly queue: Queue & { readonly name: string } };
@@ -1838,6 +1879,7 @@ export function queue(name: string, options?: Pick<Queue,
 export function queue(options?: Pick<Queue,
     | "aliases"
     | "database"
+    | "message"
     | "protect"
     | "retention"
 >): {
@@ -2026,6 +2068,7 @@ export type SubnetOptions = Pick<Subnet,
     | "adopt"
     | "aliases"
     | "existing"
+    | "ipv6"
     | "location"
     | "machines"
     | "mark"
@@ -2066,6 +2109,7 @@ export type VpcOptions = Pick<Vpc,
     | "aliases"
     | "existing"
     | "mark"
+    | "ipv6"
     | "operators"
     | "peers"
     | "protect"

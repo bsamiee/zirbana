@@ -85,17 +85,17 @@ pub(super) fn specs(
     (project, name, password): (&Project, &str, &SecretString),
     configuration: &Configuration<'_>,
     published: Option<(NonZero<u16>, Option<NonZero<u16>>)>,
+    keeps_data: bool,
 ) -> Result<NEVec<ContainerSpec>, PostgresError> {
     const INI: &str = "/etc/pgbouncer/pgbouncer.ini";
     const USERS: &str = "/etc/pgbouncer/userlist.txt";
-    let disposable = published.is_none();
     let secret = password.expose_secret();
     let spec = |alias: &str, ports: (NonZero<u16>, Option<NonZero<u16>>), uploads: Vec<Upload>, body: ContainerCreateBody| {
-        let host = HostConfig { auto_remove: disposable.then_some(true), init: Some(true), ..body.host_config.unwrap_or_default() };
+        let host = HostConfig { auto_remove: (!keeps_data).then_some(true), init: Some(true), ..body.host_config.unwrap_or_default() };
         let service = ContainerSpec::service(project, alias, configuration.image.clone(), &[ports], ContainerCreateBody { host_config: Some(host), ..body });
         ContainerSpec { probe: Probe { check: Some(Check::Command(readiness(ports.0))), within: READY, .. }, uploads, ..service }
     };
-    let storage = if disposable { Storage::Memory { settings: &[] } } else { Storage::Volume(project.container_name(name)) };
+    let storage = if keeps_data { Storage::Volume(project.container_name(name)) } else { Storage::Memory { settings: &[] } };
     let (body, uploads) = server(password, &configuration.parameters()?, configuration.planned().unwrap_or(1 << 30), storage);
     let primary = spec(name, (PORT, published.map(|(server, _)| server)), uploads, body);
     let ini = format!(

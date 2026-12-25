@@ -33,7 +33,7 @@ Once the declaration of a `kv()` is gone, the next `apply` stops a server that n
 
 A cache that nobody else uses goes with everything it kept, and leaves neither volume nor record. On a shared cache, the login goes and the keys stay until they are evicted.
 
-Copy a store before you delete it. The [Valkey package](../../crates/databases/valkey/README.md#03-copies) reads all keys of a live server into one file and starts a new server from it. A deployment does neither.
+Archive a store before you delete it. [`backup create`](backup-and-movement.md) keeps all keys of its server, and schedules cover it as they do databases.
 
 ## [05]-[NOT_BUILT]
 

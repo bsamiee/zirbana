@@ -13,7 +13,7 @@ use crate::environment::Scope;
 use crate::errors::{Refusal, Site, grouped, listed, repeated};
 use crate::names::VariableName;
 use crate::network::canonical;
-use crate::provider::{ObjectStorage, aws, azure, digitalocean, google};
+use crate::provider::{ObjectStorage, ProviderName, aws, azure, digitalocean, google};
 use crate::quantities::Size;
 use crate::reference::{Address, Id, Kind, Origin, ProcessReference, ResourceOptions, Segment};
 use crate::resource::queue::Role;
@@ -112,13 +112,50 @@ pub enum HostedService {
     DopplerProject {},
 }
 
+#[record(Copy, PartialOrd, Ord, derive_more::Display, derive_more::From)]
+#[serde(expecting = "expected an IPv4 range or `runner`")]
+#[schemars(description = "An IPv4 range, or `runner` for the public address of the computer that applies.")]
+pub enum Admission {
+    #[display("`runner`")]
+    Runner,
+    #[serde(untagged)]
+    #[display("{_0}")]
+    #[from]
+    Range(IpNet),
+}
+
 impl HostedService {
+    #[must_use]
+    pub const fn admits(&self) -> &[Admission] {
+        match self {
+            Self::AzurePostgres(azure::FlexibleServer { admits, .. })
+            | Self::GoogleCloudSql(google::CloudSql { admits, .. })
+            | Self::DigitaloceanPostgres(digitalocean::Postgres { admits, .. }) => admits.as_slice(),
+            Self::AwsRds(_) | Self::AwsObjectStorage(_) | Self::DigitaloceanSpaces(_) | Self::CloudflareR2 {} | Self::DopplerProject {} => &[],
+        }
+    }
+
+    #[must_use]
+    pub const fn size(&self) -> Option<&ProviderName> {
+        match self {
+            Self::AwsRds(aws::Rds { class: size, .. })
+            | Self::AzurePostgres(azure::FlexibleServer { size, .. })
+            | Self::GoogleCloudSql(google::CloudSql { tier: size, .. })
+            | Self::DigitaloceanPostgres(digitalocean::Postgres { size, .. }) => Some(size),
+            Self::AwsObjectStorage(_) | Self::DigitaloceanSpaces(_) | Self::CloudflareR2 {} | Self::DopplerProject {} => None,
+        }
+    }
+
     fn check(&self, root: &Site) -> Vec<Refusal> {
-        let operators = if let Self::DigitaloceanPostgres(digitalocean::Postgres { operators, .. }) = self { operators.as_slice() } else { &[] };
-        let ranges = root.key("digitalocean.postgres").rows("operators", operators);
-        let refused = ranges.filter_map(|(at, range)| match range {
-            IpNet::V4(_) => canonical((at, range)),
-            IpNet::V6(_) => Some(at.refuse(format!("DigitalOcean admits IPv4 ranges alone to a database, and `{range}` is IPv6"))),
+        let supplier = match self {
+            Self::AzurePostgres(_) => "azure.flexibleServer",
+            Self::GoogleCloudSql(_) => "google.cloudSql",
+            _ => "digitalocean.postgres",
+        };
+        let refused = root.key(supplier).rows("admits", self.admits()).filter_map(|(at, admission)| match admission {
+            Admission::Range(range @ IpNet::V4(_)) => canonical((at, range)),
+            Admission::Range(range @ IpNet::V6(_)) => Some(at.refuse(format!("a hosted database admits IPv4 ranges alone, and `{range}` is IPv6"))),
+            Admission::Runner => None,
         });
         refused.collect()
     }

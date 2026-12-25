@@ -82,7 +82,7 @@ pub(super) async fn read(
     let duties = named.machines.iter().map(|machine| machine.id.name()).flat_map(|machine| {
         let here = resources.instances.iter().filter(|instance| instance.placed.machine().is_some_and(|on| on.name() == machine));
         let messaging = here.clone().flat_map(|instance| &instance.shares).filter(|share| share.kind.messages().next().is_some()).map(|share| &share.owner).collect::<Vec<_>>();
-        let archived = here.filter(|instance| instance.placed.engine() == Some(ServiceEngine::Postgres)).flat_map(|instance| &instance.shares).map(|share| &share.owner).collect::<Vec<_>>();
+        let archived = crate::continuity::databases(here).map(|(_, share)| &share.owner).collect::<Vec<_>>();
         let relayed = (!messaging.is_empty()).then(|| (OUTBOX_RELAY, json!(messaging)));
         let archiving = scheduled.filter(|_| !archived.is_empty());
         let archiving = archiving.map(|(store, schedule)| (BACKUP, json!({ "databases": archived, "every": schedule.every, "within": schedule.limit(), "keep": schedule.keep, "store": store })));
@@ -142,9 +142,15 @@ pub(crate) fn unusable(placement: &Placement, state: &Snapshot, topology: &Topol
         );
         Some((address, DeploymentError::Reported(reason)))
     });
+    let carried = placement.resources.containers.iter().filter_map(|container| {
+        let address = Address::from(&container.id);
+        let held = state.kept.get(&address).filter(|held| held.machine != *container.on.name())?;
+        let reason = format!("{} keeps {held}. Moving it to {} requires a volume transfer. Declare it under another name to start empty there", container.id, container.on);
+        Some((address, DeploymentError::Reported(reason)))
+    });
     let (_, misplaced) = state.services.clone().place(owned(placement));
     let invalid = instances.iter().filter_map(|instance| Some((instance.address(), installed(instance, state).err()?)));
-    let refused = moved.chain(leaving).chain(misplaced.into_iter().map(|(owner, error)| (owner, error.into()))).chain(invalid).chain(topology.unattachable());
+    let refused = moved.chain(leaving).chain(carried).chain(misplaced.into_iter().map(|(owner, error)| (owner, error.into()))).chain(invalid).chain(topology.unattachable());
     refused.map(|(owner, error): (Address, DeploymentError)| error.at(owner)).collect()
 }
 
