@@ -81,6 +81,7 @@ fn recorded<'run>(state: &Snapshot, serving: impl IntoIterator<Item = &'run Proc
         running: placed.into_iter().chain(serving).collect(),
         present,
         retained: state.volumes.iter().map(|(name, on)| (state.services.address(name), on.clone())).collect(),
+        servers: state.services.instances.iter().filter_map(|(name, held)| held.ownership.as_deref().map(|owned| (held.address(name), (owned.category, owned.engine)))).collect(),
         installed: state.services.instances.iter().filter_map(|(name, held)| Some((name.clone(), held.postgres.as_deref()?.clone()))).collect(),
         ..Evidence::default()
     }

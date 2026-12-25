@@ -63,9 +63,10 @@ Empty `Evidence` means that nothing runs yet. List what does. Otherwise its memo
 |  [03]   | `present`                                 | Databases, buckets and hosted servers     | They are new, unless a process of the app runs |
 |  [04]   | `retained`                                | Machine that stores the data of a server  | Server can go to any machine                   |
 |  [05]   | `compute`                                 | Limits of a running container             | What the definition states counts              |
-|  [06]   | `installed`                               | PostgreSQL extensions of a running server | No restart is predicted                        |
-|  [07]   | `addresses`, `overlay_addresses`          | Private addresses of each machine         | Servers serve their own machine alone          |
-|  [08]   | `allocating`, `quotas`                    | Machines to order, limits of the account  | Machine exists, order has no limit             |
+|  [06]   | `servers`                                 | Category and engine of a running server   | Server outside the definition holds no memory  |
+|  [07]   | `installed`                               | PostgreSQL extensions of a running server | No restart is predicted                        |
+|  [08]   | `addresses`, `overlay_addresses`          | Private addresses of each machine         | Servers serve their own machine alone          |
+|  [09]   | `allocating`, `quotas`                    | Machines to order, limits of the account  | Machine exists, order has no limit             |
 
 `placed` lists the machines that `place` allows for each workload, so you know which ones to observe.
 

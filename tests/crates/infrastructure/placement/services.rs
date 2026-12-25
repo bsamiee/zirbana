@@ -187,15 +187,22 @@ fn an_app_answers_at_its_zone_until_a_route_takes_the_host(#[case] processes: &s
 }
 
 #[rstest]
-#[case::alone(DB, "", &[32])]
-#[case::beside_a_large_app(DB, r#""memory":"28GiB""#, &[4])]
-#[case::two_servers_beside_a_large_app(r#""db":{"postgres":{}},"ledger":{"postgres":{}}"#, r#""memory":"28GiB""#, &[2, 2])]
-fn a_database_server_takes_what_its_machine_has_left(#[case] resources: &str, #[case] process: &str, #[case] want: &[u64]) -> Result<(), Failure> {
+#[case::alone(DB, "", None, &[32])]
+#[case::beside_a_large_app(DB, r#""memory":"28GiB""#, None, &[4])]
+#[case::two_servers_beside_a_large_app(r#""db":{"postgres":{}},"ledger":{"postgres":{}}"#, r#""memory":"28GiB""#, None, &[2, 2])]
+#[case::beside_a_store_whose_app_left_the_definition(DB, r#""memory":"28GiB""#, Some((ResourceKind::Kv, ServiceEngine::Valkey)), &[3])]
+#[case::beside_a_database_whose_app_left_the_definition(DB, r#""memory":"28GiB""#, Some((ResourceKind::Postgres, ServiceEngine::Postgres)), &[3])]
+fn a_database_server_takes_what_its_machine_has_left(#[case] resources: &str, #[case] process: &str, #[case] left: Option<(ResourceKind, ServiceEngine)>, #[case] want: &[u64]) -> Result<(), Failure> {
     let stated = format!(r#"{{"id":"app:shop","source":{{"node":{{"path":"shop"}}}},"resources":{{{resources}}},"processes":{{"web":{{{process}}}}}}}"#);
     let document = decode(&production(&[stated], ""))?;
     let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
     let mut evidence = observed(environment);
     evidence.machines.values_mut().for_each(|limits| limits.memory_bytes = Some(32 << 30));
+    if let Some((kind, engine)) = left {
+        let server = "instance:blog".parse::<Address>()?;
+        evidence.running.insert(server.clone(), evidence.machines.keys().map(|machine| (machine.clone(), 1)).collect());
+        evidence.servers.insert(server, (kind.into(), engine));
+    }
     let placement = solved(&document, environment, evidence)?;
     let capacity = Some("32GiB".parse()?);
     let got = placement.resources.instances.iter().filter_map(|instance| Some(placement.service_memory(&instance.address(), capacity)?.0.get() >> 30)).collect::<Vec<_>>();

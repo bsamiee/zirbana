@@ -151,7 +151,11 @@ impl Schedule {
         let gateway = self.gateway.iter().filter(|gateway| gateway.machines.keys().any(|machine| evidence.machines.get(machine.name()).is_some_and(|limits| limits.available)));
         let running = evidence.hosts();
         let held = running.iter().filter(|(workload, _)| !covered.contains_key(*workload)).map(|(workload, hosts)| {
-            let demand = others.remove(workload).unwrap_or_else(|| Demand { workload: workload.clone(), .. }).observed(evidence);
+            let undeclared = || match evidence.servers.get(workload) {
+                Some(&(category, engine)) if category != ServiceKind::ReverseProxy => Demand::server(workload.clone(), category, engine),
+                Some(_) | None => Demand { workload: workload.clone(), .. },
+            };
+            let demand = others.remove(workload).unwrap_or_else(undeclared).observed(evidence);
             (workload.clone(), Demand { compute: Compute { disk_bytes: 0, ..demand.compute }, ..demand }.assigned(hosts.clone()))
         });
         let held = held.chain(gateway.map(|gateway| (gateway.workload.clone(), gateway.clone()))).collect();
