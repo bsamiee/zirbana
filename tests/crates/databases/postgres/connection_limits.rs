@@ -105,7 +105,7 @@ proptest! {
         let files = BTreeMap::new();
         let databases = names.iter().zip(&shares).map(|(names, &(replicas, _, structured))| DatabaseSpec {
             replicas: usize::from(replicas),
-            schema: structured.then_some(Declaration { files: &files, allowed_hazards: const { &BTreeSet::new() }, .. }),
+            schema: structured.then_some(Declaration { files: &files, allowed_hazards: const { &BTreeSet::new() }, .. }.into()),
             ..requested(names)
         }).collect::<Vec<_>>();
         let relays = names.iter().zip(&shares).filter(|(_, (_, relayed, _))| *relayed).flat_map(|(names, _)| {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use futures::TryStreamExt;
 use uuid::Uuid;
-use zirbana_virtual_networks::resources::{NextHop, Resource, State};
+use zirbana_virtual_networks::resources::{IngressRule, NextHop, Resource, State};
 use zirbana_virtual_networks::topology::{NetworkSpec, Part, ResourceKey, Source, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
 
@@ -33,14 +33,13 @@ fn network(range: &str, subnet: &str, peers: &[&str]) -> Result<NetworkSpec, ipn
 async fn peered_networks_route_to_each_other_until_the_peering_is_removed() -> Result<(), Box<dyn Error>> {
     let account = started().await?;
     let networks = Arc::new(account) as Arc<dyn Networks>;
-    let request = Uuid::new_v4();
-    let declared = |peers: &[&str]| -> Result<Topology, Box<dyn Error>> {
-        let shop = network("10.20.0.0/16", "10.20.1.0/24", peers)?;
+    let declared = |peers: &[&str], ingress: Option<BTreeSet<IngressRule>>| -> Result<Topology, Box<dyn Error>> {
+        let shop = NetworkSpec { ingress, ..network("10.20.0.0/16", "10.20.1.0/24", peers)? };
         let warehouse = network("10.30.0.0/16", "10.30.1.0/24", &[])?;
         Ok(Topology::new([("shop".to_owned(), Arc::clone(&networks), shop), ("warehouse".to_owned(), Arc::clone(&networks), warehouse)], BTreeMap::new())?)
     };
-    let peered = declared(&["warehouse"])?;
-    let observed = peered.reconcile(None, request, SETTLES).await?;
+    let peered = declared(&["warehouse"], None)?;
+    let observed = peered.reconcile(None, SETTLES).await?;
     let of = |part, network: &str| ResourceKey { part, network: network.to_owned() };
     let [opened, accepted] = [("shop", "warehouse"), ("warehouse", "shop")].map(|(network, peer)| observed.get(&of(Part::Peering(peer.to_owned()), network)));
     let (opened, accepted) = opened.zip(accepted).ok_or("a network has no peering")?;
@@ -55,10 +54,13 @@ async fn peered_networks_route_to_each_other_until_the_peering_is_removed() -> R
         assert_eq!(peered.changes(network, &observed)?, [], "a settled {network} needs no change");
     }
 
-    let apart = declared(&[])?;
-    apart.reconcile(Some(&peered), request, SETTLES).await?;
+    let public = declared(&["warehouse"], Some(BTreeSet::new()))?;
+    public.reconcile(Some(&peered), SETTLES).await?;
+    let apart = declared(&[], Some(BTreeSet::new()))?;
+    let settled = apart.reconcile(Some(&public), SETTLES).await?;
+    assert_eq!(apart.changes("shop", &settled)?, [], "the subnet reaches the internet through the main table once its own is gone");
     let left = networks.discover().try_filter(|found| core::future::ready(found.owner.is_some())).map_ok(|found| found.observed).try_collect::<Vec<_>>().await?;
-    assert!(left.iter().all(|held| matches!(held, Resource::Network(_) | Resource::Subnet(_))), "the peering leaves with its routes: {left:?}");
-    assert_eq!(left.len(), 4, "both networks and their subnets stay");
+    assert!(left.iter().all(|held| matches!(held, Resource::Network(_) | Resource::Subnet(_) | Resource::Firewall(_))), "the peering leaves with its routes: {left:?}");
+    assert_eq!(left.len(), 5, "both networks, their subnets and the firewall stay");
     Ok(())
 }

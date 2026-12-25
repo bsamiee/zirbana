@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, PoisonError};
+use std::sync::nonpoison::Mutex;
 
 use async_trait::async_trait;
 use http::{HeaderMap, Method, Request, StatusCode};
@@ -80,13 +80,13 @@ impl Cloud for Shelf {
             headers: head.headers,
             body: str::from_utf8(&body).ok().and_then(|text| text.parse().ok()).unwrap_or_default(),
         };
-        (self.rules)(&mut self.objects.lock().unwrap_or_else(PoisonError::into_inner), &call)
+        (self.rules)(&mut self.objects.lock(), &call)
     }
 
     async fn reset(&self) -> Outcome {
         let mut objects = Objects { published: self.published.parse::<Value>()?.as_object().cloned().unwrap_or_default(), ..Objects::default() };
         (self.prepare)(&mut objects);
-        *self.objects.lock().unwrap_or_else(PoisonError::into_inner) = objects;
+        *self.objects.lock() = objects;
         Ok(())
     }
 }

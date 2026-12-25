@@ -167,7 +167,8 @@ impl Snapshot {
 
     pub(crate) fn redacted(self) -> Self {
         let instances = self.services.instances.into_iter().map(|(name, held)| (name, record::Instance { secrets: BTreeMap::new(), shares: BTreeMap::new(), ..held })).collect();
-        Self { services: record::Record { instances }, release_key: None, ..self }
+        let records = self.records.into_iter().map(|(address, record)| (address, record.redacted())).collect();
+        Self { records, services: record::Record { instances }, release_key: None, ..self }
     }
 
     // --- [PROTECTION]
@@ -175,6 +176,11 @@ impl Snapshot {
     pub(crate) fn protection(&self, address: &Address) -> Option<&Address> {
         let holds = |held: &Address| address.contains(held) || self.services.home(held).is_some_and(|(instance, _)| self.services.address(instance).contains(address));
         self.records.iter().filter(|(_, record)| record.is_protected()).map(|(held, _)| held).find(|held| holds(held))
+    }
+
+    pub(crate) fn guard(&mut self, protected: &BTreeSet<Address>, is_written: impl Fn(&Address) -> bool) {
+        let guarded = self.records.iter_mut().filter(|(address, _)| is_written(address) && protected.iter().any(|held| held.contains(address)));
+        guarded.for_each(|(_, record)| record.protect(true));
     }
 
     pub(crate) fn proxies(&self, is_kept: impl Fn(&Address) -> bool) -> BTreeSet<Name> {
@@ -274,7 +280,7 @@ impl Snapshot {
             *running = earlier.chain(committed.apps.clone()).collect();
             Some(Committed { apps: running.clone(), ..committed.clone() })
         });
-        running.collect::<Vec<_>>().into_iter().rev()
+        running.collect::<Vec<_>>().into_iter().rev().unique_by(|held| held.release.revision).collect::<Vec<_>>().into_iter()
     }
 
     pub(crate) fn earlier(&self) -> Option<Committed> {

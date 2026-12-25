@@ -1,14 +1,17 @@
+use core::cmp::Reverse;
+
+use itertools::{Itertools, chain};
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::metrics::v1::Metric;
 use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
-use opentelemetry_semantic_conventions::attribute::{DB_CLIENT_CONNECTION_POOL_NAME, DB_CLIENT_CONNECTION_STATE, DB_NAMESPACE};
+use opentelemetry_semantic_conventions::attribute::{DB_CLIENT_CONNECTION_POOL_NAME, DB_CLIENT_CONNECTION_STATE, DB_NAMESPACE, USER_NAME};
 use opentelemetry_semantic_conventions::metric::{DB_CLIENT_CONNECTION_COUNT, DB_CLIENT_CONNECTION_PENDING_REQUESTS};
 use zirbana_telemetry::metrics::Instrument::{Counter, Gauge, UpDownCounter};
 use zirbana_telemetry::metrics::{Series, metrics, number};
 
 use crate::pgbouncer::PoolerSample;
-use crate::statistics::{ServerSample, WalSender};
+use crate::statistics::{DatabaseSizes, ServerSample, SlotState};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -22,29 +25,32 @@ impl ServerSample {
         let current = |name, unit, value: Option<u64>| reading(name, unit, UpDownCounter, value.map(number));
         let total = |name, unit, reset, value| Some(since(reset, name, unit).point(number(value), []));
         let seconds = |name, elapsed: Option<f64>| reading(name, "s", Gauge, elapsed.map(Value::AsDouble));
-        let bytes = |name, value: Option<u64>| reading(name, "By", Gauge, value.map(number));
         let age = |name, at: Option<Timestamp>| seconds(name, at.map(|at| self.time.duration_since(at).as_secs_f64()));
+        let is_visible = self.has_monitor_privileges;
+        let longest = |name, elapsed: Option<f64>| seconds(name, elapsed.or_else(|| is_visible.then_some(0.0)));
+        let (wait, standby, archives) = (self.oldest_lock_wait.as_ref(), self.standby.as_ref(), self.archives.as_ref());
         let readings = [
             reading("postgresql.connection.max", "{connections}", Gauge, Some(number(self.max_connections))),
-            seconds("postgresql.transaction.max_duration", self.oldest_transaction),
-            seconds("postgresql.statement.max_duration", self.oldest_statement),
-            current("postgresql.prepared_transaction.count", "{transaction}", Some(self.prepared.count)),
-            seconds("postgresql.prepared_transaction.max_duration", self.prepared.oldest),
-            seconds("postgresql.lock.max_wait_duration", self.oldest_lock_wait.map(|wait| wait.waited)),
-            current("postgresql.lock.blocker.count", "{backend}", self.oldest_lock_wait.map(|wait| wait.blocking_backends + u64::from(wait.prepared_blocker))),
-            seconds("postgresql.lock.blocker.max_transaction_duration", self.oldest_lock_wait.and_then(|wait| wait.oldest_blocker_transaction)),
-            bytes("postgresql.replication.slot.retained_wal", self.retained_wal_bytes),
-            bytes("postgresql.replication.slot.safe_wal", self.safe_wal_bytes),
-            bytes("postgresql.wal.replay_backlog", self.replay_backlog_bytes),
+            reading("postgresql.connection.reserved", "{connections}", Gauge, Some(number(self.reserved_connections))),
+            current("postgresql.role.connection_limit_reached", "{role}", is_visible.then_some(self.exhausted_roles.len() as u64)),
+            longest("postgresql.transaction.max_duration", self.oldest_transaction.as_ref().and_then(|session| session.transaction)),
+            longest("postgresql.statement.max_duration", self.oldest_statement.as_ref().and_then(|session| session.statement)),
+            current("postgresql.prepared_transaction.count", "{transaction}", Some(self.prepared.len() as u64)),
+            seconds("postgresql.prepared_transaction.max_duration", Some(self.prepared.first().map_or(0.0, |oldest| oldest.transaction))),
+            longest("postgresql.lock.max_wait_duration", wait.map(|wait| wait.waited)),
+            current("postgresql.lock.blocker.count", "{backend}", is_visible.then(|| wait.map_or(0, |wait| wait.blocking_backends + u64::from(wait.prepared_blocker)))),
+            seconds("postgresql.lock.blocker.max_transaction_duration", wait.and_then(|wait| wait.blocker.as_ref()?.transaction)),
+            reading("postgresql.wal.replay_backlog", "By", Gauge, standby.and_then(|standby| standby.replay_backlog_bytes).map(number)),
+            seconds("postgresql.wal.replay_delay", standby.and_then(|standby| standby.replay_delay)),
             total("postgresql.wal.records", "{record}", self.wal.reset, self.wal.records),
             total("postgresql.wal.io", "By", self.wal.reset, self.wal.bytes),
             total("postgresql.wal.full_page_images", "{image}", self.wal.reset, self.wal.full_page_images),
             total("postgresql.wal.buffers_full", "{event}", self.wal.reset, self.wal.buffers_full),
-            total("postgresql.archiver.archived", "{segment}", self.archives.reset, self.archives.archived),
-            total("postgresql.archiver.failed", "{attempt}", self.archives.reset, self.archives.failed),
-            age("postgresql.archiver.last_archive.age", self.archives.last_archive),
-            age("postgresql.archiver.last_failure.age", self.archives.last_failure),
-            current("postgresql.setting.pending_restart", "{setting}", Some(self.pending_restart)),
+            archives.and_then(|archives| total("postgresql.archiver.archived", "{segment}", archives.reset, archives.archived)),
+            archives.and_then(|archives| total("postgresql.archiver.failed", "{attempt}", archives.reset, archives.failed)),
+            age("postgresql.archiver.last_archive.age", archives.and_then(|archives| archives.last_archive)),
+            age("postgresql.archiver.last_failure.age", archives.and_then(|archives| archives.last_failure)),
+            current("postgresql.setting.pending_restart", "{setting}", Some(self.pending_restart.len() as u64)),
         ];
         let backends = self.backends.iter().map(|held| {
             let attributes = [
@@ -53,7 +59,7 @@ impl ServerSample {
                 KeyValue::new("postgresql.backend.state", held.state.clone()),
                 KeyValue::new("postgresql.backend.wait_event.type", held.wait_event_type.clone()),
             ];
-            let role = held.role.clone().map(|role| KeyValue::new("postgresql.role.name", role));
+            let role = held.role.clone().map(|role| KeyValue::new(USER_NAME, role));
             series("postgresql.backends", "{process}", UpDownCounter).point(number(held.count), attributes.into_iter().chain(role))
         });
         let locks = self.lock_waits.iter().flat_map(|(kind, held)| {
@@ -74,35 +80,59 @@ impl ServerSample {
                 (since(held.reset, "postgresql.temp.io", "By"), held.temp_bytes),
                 (series("postgresql.database.transaction_age", "{transaction}", Gauge), held.transaction_age),
                 (series("postgresql.database.multixact_age", "{multixact}", Gauge), held.multixact_age),
-                (series("postgresql.db_size", "By", UpDownCounter), held.size_bytes),
             ]
             .map(|(whole, value)| whole.point(number(value), [KeyValue::new(DB_NAMESPACE, database.clone())]))
         });
-        let client = |sender: &WalSender| KeyValue::new("replication_client", sender.client.clone());
-        let delays = self.senders.iter().filter_map(|sender| Some(series("postgresql.replication.data_delay", "By", Gauge).point(number(sender.replay_lag_bytes?), [client(sender)])));
-        let lags = self.senders.iter().flat_map(|sender| {
-            [("write", sender.write_lag), ("flush", sender.flush_lag), ("replay", sender.replay_lag)]
-                .map(|(operation, elapsed)| Some(series("postgresql.wal.delay", "s", Gauge).point(Value::AsDouble(elapsed?), [KeyValue::new("operation", operation), client(sender)])))
+        let consumers = self
+            .senders
+            .iter()
+            .sorted_by_key(|sender| (&sender.client, &sender.application, Reverse(sender.replay_lag_bytes)))
+            .dedup_by(|behind, other| (&behind.client, &behind.application) == (&other.client, &other.application));
+        let replication = consumers.flat_map(|sender| {
+            let lag = |operation, elapsed: Option<f64>| (series("postgresql.wal.delay", "s", Gauge), elapsed.map(Value::AsDouble), Some(KeyValue::new("operation", operation)));
+            let delay = (series("postgresql.replication.data_delay", "By", Gauge), sender.replay_lag_bytes.map(number), None);
+            [delay, lag("write", sender.write_lag), lag("flush", sender.flush_lag), lag("replay", sender.replay_lag)].map(|(whole, value, operation)| {
+                let application = sender.application.clone().map(|application| KeyValue::new("postgresql.application_name", application));
+                Some(whole.point(value?, chain!([KeyValue::new("replication_client", sender.client.clone())], application, operation)))
+            })
         });
-        let known = |states: &'static [&'static str]| if self.has_monitor_privileges { states } else { &[] };
+        let slots = self.slots.iter().flat_map(|slot| {
+            [
+                (series("postgresql.replication.slot.retained_wal", "By", Gauge), slot.retained_wal_bytes.map(number)),
+                (series("postgresql.replication.slot.safe_wal", "By", Gauge), slot.safe_wal_bytes.map(number)),
+                (series("postgresql.replication.slot.inactive_duration", "s", Gauge), slot.inactive.map(Value::AsDouble)),
+            ]
+            .map(|(whole, value)| Some(whole.point(value?, [KeyValue::new("postgresql.replication.slot.name", slot.name.clone())])))
+        });
+        let slot_states = [SlotState::Active, SlotState::Synced, SlotState::Inactive, SlotState::Invalid].map(|state| {
+            let count = self.slots.iter().filter(|slot| slot.state == state).count() as u64;
+            series("postgresql.replication.slot.count", "{slot}", UpDownCounter).point(number(count), [KeyValue::new("postgresql.replication.slot.state", state.to_string())])
+        });
+        let known = |states: &'static [&'static str]| if is_visible { states } else { &[] };
         let senders = series("postgresql.wal_sender.count", "{process}", UpDownCounter).states(
             "postgresql.wal_sender.state",
             known(&["startup", "backup", "catchup", "streaming", "stopping"]),
             self.senders.iter().map(|sender| sender.state.as_deref().unwrap_or("unknown")),
         );
-        let receiver = series("postgresql.wal_receiver.count", "{process}", UpDownCounter).states(
-            "postgresql.wal_receiver.state",
-            known(&["starting", "connecting", "streaming", "waiting", "restarting", "stopping", "stopped"]),
-            self.wal_receiver.as_deref(),
-        );
-        let slots = [("inactive", self.inactive_slots), ("invalid", self.invalid_slots)]
-            .map(|(state, count)| series("postgresql.replication.slot.count", "{slot}", UpDownCounter).point(number(count), [KeyValue::new("postgresql.replication.slot.state", state)]));
+        let receiver = standby.into_iter().flat_map(|standby| {
+            let states = known(&["starting", "connecting", "streaming", "waiting", "restarting", "stopping", "stopped"]);
+            series("postgresql.wal_receiver.count", "{process}", UpDownCounter).states("postgresql.wal_receiver.state", states, standby.receiver.as_deref())
+        });
+        let checkpoints = [("scheduled", self.checkpoints.scheduled), ("requested", self.checkpoints.requested)]
+            .map(|(cause, count)| since(self.checkpoints.reset, "postgresql.bgwriter.checkpoint.count", "{checkpoint}").point(number(count), [KeyValue::new("type", cause)]));
         let maintenance = self
             .maintenance
             .iter()
             .map(|(command, running)| series("postgresql.maintenance.count", "{operation}", UpDownCounter).point(number(*running), [KeyValue::new("postgresql.maintenance.command", command.clone())]));
-        let server = readings.into_iter().flatten().chain(backends).chain(locks).chain(databases).chain(maintenance);
-        metrics(server.chain(delays).chain(lags.flatten()).chain(senders).chain(receiver).chain(slots)).into_iter()
+        let optional = chain!(readings, replication, slots).flatten();
+        metrics(chain!(optional, backends, locks, databases, slot_states, senders, receiver, checkpoints, maintenance)).into_iter()
+    }
+}
+
+impl DatabaseSizes {
+    pub fn metrics(&self) -> impl Iterator<Item = Metric> {
+        let sizes = Series { time: self.time, start: None, name: "postgresql.db_size", unit: "By", instrument: UpDownCounter };
+        metrics(self.databases.iter().map(|(database, bytes)| sizes.point(number(*bytes), [KeyValue::new(DB_NAMESPACE, database.clone())]))).into_iter()
     }
 }
 
@@ -111,15 +141,14 @@ impl ServerSample {
 impl PoolerSample {
     pub fn metrics(&self) -> impl Iterator<Item = Metric> {
         let series = |name, unit, instrument| Series { time: self.time, start: None, name, unit, instrument };
-        let points = self.entries.iter().flat_map(|pool| {
-            let ([active, waiting], [serving, idle, unchecked, login]) = (pool.clients, pool.servers);
+        let points = self.pools.iter().flat_map(|pool| {
             let labels = [KeyValue::new(DB_CLIENT_CONNECTION_POOL_NAME, format!("{}/{}", pool.database, pool.user)), KeyValue::new(DB_NAMESPACE, pool.database.clone())];
             let connections = series(DB_CLIENT_CONNECTION_COUNT, "{connection}", UpDownCounter);
             [
-                (connections, number(serving + login), Some("used")),
-                (connections, number(idle + unchecked), Some("idle")),
-                (series(DB_CLIENT_CONNECTION_PENDING_REQUESTS, "{request}", UpDownCounter), number(waiting), None),
-                (series("pgbouncer.client.active", "{client}", UpDownCounter), number(active), None),
+                (connections, number(pool.active_servers + pool.starting_servers), Some("used")),
+                (connections, number(pool.idle_servers), Some("idle")),
+                (series(DB_CLIENT_CONNECTION_PENDING_REQUESTS, "{request}", UpDownCounter), number(pool.waiting_clients), None),
+                (series("pgbouncer.client.active", "{client}", UpDownCounter), number(pool.active_clients), None),
                 (series("pgbouncer.client.max_wait_duration", "s", Gauge), Value::AsDouble(pool.oldest_wait.as_secs_f64()), None),
             ]
             .map(|(whole, value, state)| whole.point(value, labels.iter().cloned().chain(state.map(|state| KeyValue::new(DB_CLIENT_CONNECTION_STATE, state)))))

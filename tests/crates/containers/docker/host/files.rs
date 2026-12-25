@@ -1,6 +1,6 @@
 use core::assert_matches;
 
-use bollard::models::{ContainerCreateBody, ExecConfig};
+use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
 use futures::StreamExt;
 use rstest::rstest;
 use tokio::time::timeout;
@@ -16,9 +16,12 @@ use crate::{ENDING, Outcome, PORT, echoing, engine, project, shown};
 
 const WITHOUT_PROGRAMS: &str = "ghcr.io/static-web-server/static-web-server:2.44.3@sha256:ccf2d666ffe5f8ef2ec96bc40f07757605998c04b78f7d8fdb98a584dd4f5717";
 
-async fn started(image: PinnedImage) -> Outcome<(Docker, ContainerSpec, String)> {
+async fn started(image: PinnedImage) -> Outcome<(Docker, ContainerSpec, String)> { holding(image, HostConfig::default()).await }
+
+async fn holding(image: PinnedImage, host: HostConfig) -> Outcome<(Docker, ContainerSpec, String)> {
     let (engine, echo) = (engine()?, echoing(&project("files")?, "web"));
     let body = if image == IMAGES.curl { echo.body.clone() } else { ContainerCreateBody::default() };
+    let body = ContainerCreateBody { host_config: Some(host), ..body };
     let spec = ContainerSpec { image, body, ..echo };
     let id = engine.converge(&spec).await.map_err(shown)?;
     Ok((engine, spec, id))
@@ -29,23 +32,27 @@ fn command(words: &[&str]) -> ExecConfig { ExecConfig { cmd: Some(words.iter().m
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::with_programs(IMAGES.curl.clone(), "/tmp")]
-#[case::without_programs(PinnedImage::parse(WITHOUT_PROGRAMS)?, "/public")]
+#[case::with_programs(IMAGES.curl.clone(), "/tmp", HostConfig::default())]
+#[case::without_programs(PinnedImage::parse(WITHOUT_PROGRAMS)?, "/public", HostConfig::default())]
+#[case::without_capabilities(IMAGES.curl.clone(), "/tmp", HostConfig { cap_drop: Some(vec!["ALL".to_owned()]), ..HostConfig::default() })]
 #[tokio::test]
-async fn a_file_is_replaced_whole_and_keeps_the_mode_it_had(#[case] image: PinnedImage, #[case] folder: &str) -> Outcome<()> {
-    let (engine, spec, id) = started(image).await?;
+async fn a_file_is_replaced_whole_and_keeps_the_mode_it_had(#[case] image: PinnedImage, #[case] folder: &str, #[case] host: HostConfig, #[values(true, false)] runs: bool) -> Outcome<()> {
+    let (engine, spec, id) = holding(image, host).await?;
+    if !runs {
+        engine.stop(&id).await?;
+    }
     let path = format!("{folder}/settings.toml");
     for (mode, content) in [(0o640, b"first".as_slice()), (0o600, b"second \0 generation")] {
         engine.replace_file(&spec.project.namespace, &id, Upload { path: path.clone(), mode, bytes: content.to_vec().into(), .. }).await?;
     }
     let mode = engine.file_status(&id, &path).await?.map(|held| held.file_mode & 0o777);
-    assert_eq!((mode, engine.read_file(&id, &path, 64).await?.as_deref()), (Some(0o640), Some(b"second \0 generation".as_slice())));
+    assert_eq!((mode, engine.read_file(&id, &path, Limits { .. }).await?.as_deref()), (Some(0o640), Some(b"second \0 generation".as_slice())));
     let mut archive = Vec::new();
     engine.download_archive(&id, folder, &mut archive).await?;
     assert!(!archive.windows(7).any(|name| name == b".staged"), "no staged file is left in {folder}");
-    assert_matches!(engine.read_file(&id, folder, 64).await, Err(DockerError::NotRegularFile { .. }));
-    assert_matches!(engine.read_file(&id, &path, 4).await, Err(DockerError::OutputLimit { limit: 4, .. }));
-    assert_eq!(engine.read_file(&id, &format!("{folder}/absent"), 64).await?, None);
+    assert_matches!(engine.read_file(&id, folder, Limits { .. }).await, Err(DockerError::NotRegularFile { .. }));
+    assert_matches!(engine.read_file(&id, &path, Limits { bytes: 4, .. }).await, Err(DockerError::OutputLimit { limit: 4, .. }));
+    assert_eq!(engine.read_file(&id, &format!("{folder}/absent"), Limits { .. }).await?, None);
     Ok(())
 }
 

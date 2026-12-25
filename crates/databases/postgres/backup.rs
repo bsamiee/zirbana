@@ -1,7 +1,7 @@
 use core::fmt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::{EitherOrBoth, Itertools};
+use itertools::Itertools;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
@@ -22,13 +22,23 @@ pub struct Snapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Inventory {
-    pub large_objects: BTreeMap<String, u64>,
+    pub large_objects: LargeObjects,
     pub locale: BTreeMap<String, Option<String>>,
     pub sequences: BTreeMap<String, (i64, bool)>,
     pub relations: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub partitions: BTreeMap<String, String>,
+    #[serde(default)]
+    pub supplied: BTreeSet<String>,
     pub extensions: BTreeMap<String, (String, Option<String>)>,
     pub views: BTreeMap<String, bool>,
     pub subscriptions: BTreeMap<String, Option<String>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LargeObjects {
+    pub count: u64,
+    pub bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -55,33 +65,37 @@ pub struct VerifiedRestore {
 impl Inventory {
     pub fn verify(&self, restored: &Self) -> Result<VerifiedRestore, PostgresError> {
         let reached = restored.sequences.iter().map(|(name, &held)| (name.clone(), self.sequences.get(name).copied().filter(|expected| *expected <= held).unwrap_or(held))).collect();
+        let measured = |held: &LargeObjects| BTreeMap::from([("count".to_owned(), Some(held.count)), ("bytes".to_owned(), self.large_objects.bytes.and(held.bytes))]);
+        let ([expected_supplied, expected], [supplied, rows]) = (restored.counted(self), restored.counted(restored));
         let lost = [
-            differences("large object", &self.large_objects, &restored.large_objects),
+            differences("large object", &measured(&self.large_objects), &measured(&restored.large_objects)),
             differences("database setting", &self.locale, &restored.locale),
             differences("position of sequence", &self.sequences, &reached),
-            differences("rows of", &self.relations, &restored.relations),
+            differences("rows of", &expected, &rows),
         ];
         NEVec::try_from_vec(lost.concat()).map_or(Ok(()), |differences| Err(PostgresError::Restore(differences)))?;
         let changed = [
             differences("extension", &self.extensions, &restored.extensions),
+            differences("extension rows of", &expected_supplied, &supplied),
             differences("materialized view", &self.views, &restored.views),
             differences("subscription", &self.subscriptions, &restored.subscriptions),
         ];
         Ok(VerifiedRestore {
             relations: restored.relations.len() + restored.views.len(),
             rows: restored.relations.values().copied().map(u128::from).sum(),
-            large_objects: restored.large_objects.values().copied().next().unwrap_or_default(),
+            large_objects: restored.large_objects.count,
             changed: changed.concat(),
         })
+    }
+
+    fn counted(&self, source: &Self) -> [BTreeMap<String, u64>; 2] {
+        let rows = source.relations.iter().map(|(name, &rows)| (self.partitions.get(name).unwrap_or(name), rows)).into_grouping_map().sum();
+        rows.into_iter().map(|(name, rows)| (name.clone(), rows)).partition::<BTreeMap<_, _>, _>(|(name, _)| self.supplied.contains(name)).into()
     }
 }
 
 fn differences<T: PartialEq + Serialize>(kind: &str, source: &BTreeMap<String, T>, restored: &BTreeMap<String, T>) -> Vec<InventoryDifference> {
-    let joined = source.iter().merge_join_by(restored, |(left, _), (right, _)| left.cmp(right)).map(|entry| match entry {
-        EitherOrBoth::Both((name, expected), (_, actual)) => (name, Some(expected), Some(actual)),
-        EitherOrBoth::Left((name, expected)) => (name, Some(expected), None),
-        EitherOrBoth::Right((name, actual)) => (name, None, Some(actual)),
-    });
-    let differing = joined.filter(|(_, expected, actual)| expected != actual);
+    let compared = source.keys().merge(restored.keys()).dedup().map(|name| (name, source.get(name), restored.get(name)));
+    let differing = compared.filter(|(_, expected, actual)| expected != actual);
     differing.map(|(name, expected, actual)| InventoryDifference { object: format!("{kind} {name}"), expected: json!(expected), actual: json!(actual) }).collect()
 }
