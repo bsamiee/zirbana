@@ -92,6 +92,11 @@ Workloads outside the change keep the machines `Evidence` finds them on, with th
 - Resources of an app with a running process count as present
 - `Limits::disk_bytes` is the space left to write, without what is stored already
 - Processes, containers and services reserve the disk their rotated logs can take
+- `catalog::service_memory` states what a service reserves. Object storage adds the amount of the proxy in front of it
+- `Placement::service_memory` states the memory to configure a service with. PostgreSQL servers add an equal share of what is free
+- PostgreSQL, SeaweedFS and Traefik that already run reserve at most what other running workloads leave
+- An amount left out of `Limits` was not read. It refuses the `cpus`, `memory` and `gpus` a definition states
+- Log space and the memory of services are estimates of the engine, and an amount that was not read accepts them
 - `Ingress::machine` keeps port 80 for public routes, and port 443 when `Ingress::certificates` is stated
 - Changed apps have to reach what they call, and stay reachable for their callers
 

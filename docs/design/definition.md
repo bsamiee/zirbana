@@ -6,14 +6,14 @@ Write `backend.ts` or `backend.py`, or construct a document with the Rust librar
 
 ## [01]-[EVALUATION]
 
-| [INDEX] | [LANGUAGE] | [PROJECT_VALUE] | [SOURCE_POSITION]   |
-| :-----: | :--------- | :-------------- | :------------------ |
-|  [01]   | TypeScript | Default export  | V8 call site        |
-|  [02]   | Python     | `project` value | Python caller frame |
+| [INDEX] | [LANGUAGE] | [PROJECT_VALUE] | [SOURCE_POSITION] |
+| :-----: | :--------- | :-------------- | :---------------- |
+|  [01]   | TypeScript | Default export  | V8 call site      |
+|  [02]   | Python     | `project` value | Argument or key   |
 
-Projects compose ordinary modules under one entry point. Discovery reports every candidate when the directory supplies competing entry points. Each host runs in the project directory with its toolchain and writes a document and source positions to the supplied output directory. Compiler errors and user logs stay separate from the document. Container-only and daemon-only definitions use the same entry point.
+Projects compose ordinary modules under one entry point. Discovery reports every candidate when the directory supplies competing entry points. Each host runs in the project directory with its toolchain and writes a document and source positions to the supplied output directory. Compiler errors and user logs stay separate from the document. Python points at the line of the argument or literal key at fault, TypeScript at the call that holds it. Container-only and daemon-only definitions use the same entry point.
 
-Rust publishes one JSON Schema. Schema annotations describe builder names, positional arguments and variants. Builders leave out an omitted option and keep an empty collection. TypeScript evaluation refuses an undefined variable, an uncalled builder, an unawaited promise and any other value JSON cannot hold. It names the path that holds the value and the line of the declaration around it. An error a builder throws shows the frames of the project alone. Constant defaults belong to the model. Platform and supplier defaults belong to resolution. Definition identity excludes diagnostic positions and host-specific absolute paths.
+Rust publishes one JSON Schema. Schema annotations describe builder names, positional arguments and variants. Builders leave out an omitted option and keep an empty collection. Evaluation refuses an uncalled builder and any other value JSON cannot hold, in TypeScript an undefined variable or an unawaited promise as well. It names the path and the line of each. An error raised in a builder shows the frames of the project alone. Constant defaults belong to the model. Platform and supplier defaults belong to resolution. Definition identity excludes diagnostic positions and host-specific absolute paths.
 
 ## [02]-[IDENTITY]
 
@@ -120,7 +120,7 @@ Supplier errors retain their request identity. Unknown observations block conclu
 
 ## [06]-[APP_ACCESS]
 
-Read variables directly or import generated readers. A database under `resources.db` supplies `ZIRBANA_DB_POOL_URL` for pooled connections. App setting `profile` supplies `ZIRBANA_PROFILE`. In `node('./web', { env: { BUILD_PROFILE: 'profile' } })`, the build receives `BUILD_PROFILE` from that plain setting. In a Python package named `shop`, import a reader with `from shop.app_resources import get_db`.
+Read variables directly or import generated readers. A database under `resources.db` supplies `ZIRBANA_DB_POOL_URL` for pooled connections. App setting `profile` supplies `ZIRBANA_PROFILE`. In `node('./web', { env: { BUILD_PROFILE: 'profile' } })`, the build receives `BUILD_PROFILE` from that plain setting. In a Python package named `shop`, import a reader with `from shop.app_resources import get_db`. An app without a package, such as one `main.py`, imports `app_resources` itself.
 
 | [INDEX] | [LANGUAGE] | [GENERATED_FILE]                               | [LOCATION]             |
 | :-----: | :--------- | :--------------------------------------------- | :--------------------- |
@@ -129,7 +129,7 @@ Read variables directly or import generated readers. A database under `resources
 |  [03]   | C#         | `zirbana/Zirbana.g.cs`                         | Compile items of app   |
 |  [04]   | Rust       | `resources/mod.rs`                             | Beside target source   |
 
-Node projects with `jsconfig.json` alone and static `files(...)` apps emit `zirbana/resources.js`. Generation follows inherited projects and workspaces and leaves app-owned files alone. Reading a single resource reports the missing or malformed fields of that resource. Loading all resources collects every such fault.
+Node projects with `jsconfig.json` alone and static `files(...)` apps emit `zirbana/resources.js`. Generation follows inherited projects and workspaces and leaves app-owned files alone. Where a Node app holds more than one project, `tsconfig.json` decides, then the order of its `references`. Reading a single resource reports the missing or malformed fields of that resource. Loading all resources collects every such fault.
 
 - TypeScript uses `getDb()` and Python uses `get_db()`. Both expose `resources()` to load the full set. `resources.js` gives an editor the same types
 - Rust uses `resources::DB.read()?` or `resources::RESOURCES.read()?`. Use `read_from` to supply another source

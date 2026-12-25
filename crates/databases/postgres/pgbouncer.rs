@@ -1,4 +1,5 @@
 use core::fmt;
+use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,7 +17,9 @@ use crate::errors::PostgresError;
 
 pub(crate) const DRAIN: Duration = Duration::from_secs(30);
 
-const DATABASE: &str = "pgbouncer";
+pub const NAME: &str = "pgbouncer";
+
+pub const PORT: NonZero<u16> = NonZero::new(6432).unwrap();
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -129,8 +132,8 @@ impl fmt::Display for PoolerSample {
 impl Endpoints<'_> {
     pub async fn with_pooler<T>(self, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, sqlx::Error>) -> Result<Option<T>, PostgresError> {
         let Some(port) = self.pooler else { return Ok(None) };
-        let options = self.login(ADMINISTRATOR, self.password, DATABASE)?.extra_float_digits(None).statement_cache_capacity(0);
-        self.opened((port, options), (ADMINISTRATOR, DATABASE), async |connection| Ok(run(connection).await?)).await.map(Some)
+        let options = self.login(ADMINISTRATOR, self.password, NAME)?.extra_float_digits(None).statement_cache_capacity(0);
+        self.opened((port, options), (ADMINISTRATOR, NAME), async |connection| Ok(run(connection).await?)).await.map(Some)
     }
 
     pub(crate) async fn reload_pooler(self, expected: &PoolerLimits) -> Result<(), PostgresError> {

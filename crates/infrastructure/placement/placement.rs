@@ -14,10 +14,12 @@ use zirbana::errors::{Refusal, Site, Subject, grouped};
 use zirbana::hosting::{Place, Replicas, Workload};
 use zirbana::names::Name;
 use zirbana::project::Document;
+use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, Segment};
 pub use zirbana::route::Addressed;
 use zirbana::route::Target;
 
+use crate::catalog::{ServiceEngine, service_memory};
 use crate::connection::{Binding, Bindings};
 use crate::dependencies::{Dependencies, Link, Relation};
 use crate::errors::PlacementConflict;
@@ -25,7 +27,7 @@ use crate::network::{PrivatePath, Routes};
 use crate::resources::{Os, Resources, Run, runs};
 use crate::scheduling::{Choice, Workloads};
 use crate::selection::Selection;
-use crate::services::{Instance, InstancePlacement, NativeNames, collisions, connection_copies, instances};
+use crate::services::{Instance, InstancePlacement, NativeNames, ServicePlacement, collisions, connection_copies, instances};
 use crate::supervision::{container, daemon};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -51,6 +53,19 @@ impl Placement {
 
     #[must_use]
     pub fn instance(&self, address: &Address) -> Option<&Instance<InstancePlacement>> { self.resources.instances.iter().find(|instance| instance.address().contains(address)) }
+
+    #[must_use]
+    pub fn service_memory(&self, instance: &Address, capacity: Option<Size>) -> Option<Size> {
+        let least = self.resources.instances.iter().find(|held| held.address() == *instance).and_then(|held| service_memory(held.category, held.placed.engine()?));
+        let own = self.allocations().find(|allocation| allocation.workload == instance);
+        let grown = own.zip(capacity).and_then(|(own, Size(total))| {
+            let servers = self.resources.instances.iter().filter(|held| held.placed.engine() == Some(ServiceEngine::Postgres) && held.placed.machine() == Some(own.machine));
+            let servers = servers.map(Instance::address).collect::<BTreeSet<_>>();
+            let free = total.get().saturating_sub(self.workloads.memory_on(own.machine)).checked_div(servers.len() as u64).filter(|_| servers.contains(instance))?;
+            NonZero::new(own.compute.memory.map_or(0, |Size(bytes)| bytes.get()).saturating_add(free)).map(Size)
+        });
+        least.max(grown)
+    }
 
     pub fn runs_on<'placement>(&'placement self, machine: &'placement Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'placement Run, NonZero<usize>)> {
         self.processes.iter().filter_map(move |run| Some((run, *run.on.get(machine)?)))

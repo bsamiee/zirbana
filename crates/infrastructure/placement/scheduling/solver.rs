@@ -140,8 +140,8 @@ impl Program {
         let used = hosts.into_iter().map(|(machine, held)| {
             let used = self.whole(0, 1);
             held.iter().for_each(|slot| self.implies(slot.present, [used]));
-            for (resource, room) in model.room(machine) {
-                let needed = held.iter().map(|slot| (slot.count, i128::from(slot.demand.compute.amount(resource)))).collect_vec();
+            for (limits, resource, room) in model.room(machine) {
+                let needed = held.iter().map(|slot| (slot.count, i128::from(slot.demand.amount(limits, resource)))).collect_vec();
                 let opened = (self.peak(&needed) > i128::from(room)).then(|| (used, -i128::from(room)));
                 opened.into_iter().for_each(|opened| self.limit(&needed.iter().copied().chain([opened]).collect_vec(), 0));
             }

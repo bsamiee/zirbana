@@ -7,12 +7,12 @@ use itertools::{Either, Itertools};
 use zirbana::app::process::Trigger;
 use zirbana::container::Logs;
 use zirbana::errors::grouped;
-use zirbana::hosting::Replicas;
+use zirbana::hosting::{Replicas, ServiceKind};
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, Segment};
 
-use super::evidence::{Compute, Evidence};
-use crate::catalog::{memory_limit, ports};
+use super::evidence::{Compute, Evidence, Limits, Resource};
+use crate::catalog::{Routing, ServiceEngine, interface, ports, service_memory};
 use crate::dependencies::Relation;
 use crate::placement::{Candidates, Placement, target};
 use crate::services::{Hosting, Instance};
@@ -25,7 +25,9 @@ pub(crate) struct Demand {
     pub copies: usize,
     pub machines: BTreeMap<Id<{ Kind::Machine }>, RangeInclusive<usize>>,
     pub compute: Compute = Compute { .. },
+    pub stated: Compute = Compute { .. },
     pub ports: BTreeSet<NonZero<u16>> = BTreeSet::new(),
+    pub elastic: bool = false,
 }
 
 impl Demand {
@@ -37,6 +39,8 @@ impl Demand {
     }
 
     pub(super) fn observed(self, evidence: &Evidence) -> Self { Self { compute: self.compute.reserve(evidence.compute.get(&self.workload).copied().unwrap_or_default()), ..self } }
+
+    pub(super) fn amount(&self, limits: &Limits, resource: Resource) -> u64 { limits.capacity(resource).map_or(self.stated, |_| self.compute).amount(resource) }
 
     pub(super) fn hosts(&self) -> impl Iterator<Item = (&Id<{ Kind::Machine }>, usize)> { self.machines.iter().map(|(machine, copies)| (machine, *copies.start())).filter(|(_, copies)| *copies > 0) }
 }
@@ -63,6 +67,30 @@ impl Workloads {
     pub(super) fn machine(&self, workload: &Address) -> Option<Id<{ Kind::Machine }>> { self.hosts(workload).next().map(|(machine, _)| machine.clone()) }
 
     pub(super) fn demands(&self) -> impl Iterator<Item = &Demand> { self.requested.values().chain(self.held.values()).filter(|demand| demand.workload.kind() != Kind::Machine) }
+
+    pub(crate) fn memory_on(&self, machine: &Id<{ Kind::Machine }>) -> u64 {
+        let here = self.requested.values().chain(self.held.values()).flat_map(|demand| demand.hosts().filter(|(on, _)| *on == machine).map(move |(_, copies)| (demand, copies)));
+        here.map(|(demand, copies)| demand.compute.amount(Resource::Memory).saturating_mul(copies as u64)).fold(0, u64::saturating_add)
+    }
+
+    pub(super) fn yielding(mut self, evidence: &Evidence, standing: &BTreeMap<Address, BTreeMap<Id<{ Kind::Machine }>, usize>>) -> Self {
+        let here = standing.iter().filter_map(|(workload, hosts)| Some((self.get(workload)?, hosts))).flat_map(|(demand, hosts)| {
+            let compute = evidence.compute.get(&demand.workload).copied().unwrap_or(demand.compute);
+            hosts.iter().map(move |(machine, &copies)| (machine, [(demand, u128::from(compute.amount(Resource::Memory)) * copies as u128)]))
+        });
+        let yielded = grouped::<_, _, Vec<_>>(here).into_iter().filter_map(|(machine, held)| {
+            let capacity = evidence.machines.get(machine.name())?.memory_bytes?;
+            let (elastic, fixed): (Vec<_>, Vec<_>) = held.into_iter().partition(|(demand, _)| demand.elastic);
+            let left = u128::from(capacity).saturating_sub(fixed.iter().map(|(_, bytes)| bytes).sum());
+            let wanted = elastic.iter().map(|(_, bytes)| bytes).sum::<u128>();
+            let shares = elastic.into_iter().filter(move |_| wanted > left);
+            Some(shares.map(move |(demand, bytes)| (demand.workload.clone(), u64::try_from(bytes * left / wanted).ok().and_then(NonZero::new).map(Size))))
+        });
+        for (workload, memory) in yielded.flatten().collect_vec() {
+            self.requested.get_mut(&workload).or(self.held.get_mut(&workload)).into_iter().for_each(|demand| demand.compute.memory = memory);
+        }
+        self
+    }
 
     pub(super) fn around(&self, demand: Demand) -> Self {
         let edges = self.prerequisites.iter().filter(|edge| [&edge.workload, &edge.target].contains(&&demand.workload)).cloned().collect::<BTreeSet<_>>();
@@ -96,14 +124,20 @@ impl Placement<Candidates, Candidates> {
         let processes = self.processes.iter().map(move |run| {
             let workload = Address::from(&run.process);
             let ports = run.published.filter(|_| !entered.contains(&workload)).into_iter().collect();
-            Demand { ports, ..spread(workload, &run.on, Compute { cpus: run.cpus, memory: run.memory, gpus: run.gpus, disk_bytes: written(Logs { .. }) }) }
+            let stated = Compute { cpus: run.cpus, memory: run.memory, gpus: run.gpus, .. };
+            Demand { stated, ports, ..spread(workload, &run.on, Compute { disk_bytes: written(Logs { .. }), ..stated }) }
         });
         let containers = self.resources.containers.iter().map(move |container| spread((&container.id).into(), &container.on, Compute { disk_bytes: written(container.logs), .. }));
-        let daemons = self.resources.daemons.iter().map(move |daemon| spread((&daemon.id).into(), &daemon.on, Compute { cpus: daemon.limits.cpus, memory: daemon.limits.memory, .. }));
+        let daemons = self.resources.daemons.iter().map(move |daemon| {
+            let stated = Compute { cpus: daemon.limits.cpus, memory: daemon.limits.memory, .. };
+            Demand { stated, ..spread((&daemon.id).into(), &daemon.on, stated) }
+        });
         let instances = self.resources.instances.iter().filter_map(move |instance| match &instance.placed.hosting {
             Hosting::Machine { engine, on } => {
                 let disk_bytes = ports(*engine).iter().map(|_| written(Logs { .. })).sum();
-                Some(spread(instance.address(), on, Compute { memory: memory_limit(instance.category), disk_bytes, .. }))
+                let front = service_memory(ServiceKind::ReverseProxy, ServiceEngine::Traefik).filter(|_| interface(instance.category).routing == Routing::Proxied);
+                let memory = service_memory(instance.category, *engine).into_iter().chain(front).map(|Size(bytes)| bytes).reduce(|own, front| own.saturating_add(front.get())).map(Size);
+                Some(Demand { elastic: !matches!(engine, ServiceEngine::Valkey | ServiceEngine::Redis), ..spread(instance.address(), on, Compute { memory, disk_bytes, .. }) })
             }
             Hosting::Provider(_) => None,
         });

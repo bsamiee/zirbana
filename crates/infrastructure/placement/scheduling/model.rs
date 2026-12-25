@@ -9,7 +9,7 @@ use strum::VariantArray;
 use zirbana::errors::grouped;
 use zirbana::reference::{Address, Id, Kind};
 
-use super::evidence::{Evidence, Price, Resource};
+use super::evidence::{Evidence, Limits, Price, Resource};
 use super::solver::{Search, assign};
 use super::workloads::{Demand, Prerequisite, Workloads};
 use crate::PlanError;
@@ -50,7 +50,6 @@ pub(super) struct Model<'model> {
     pub(super) workloads: &'model Workloads,
     pub(super) evidence: &'model Evidence,
     pub(super) paths: &'model Routes,
-    pub(super) provisional: bool,
 }
 
 impl<'model> Model<'model> {
@@ -63,12 +62,10 @@ impl<'model> Model<'model> {
         vacant.filter_map(|machine| Some((machine, self.evidence.machines.get(machine.name())?.cost.as_ref()))).collect()
     }
 
-    pub(super) fn room(&self, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (Resource, u64)> {
-        let limits = self.evidence.machines.get(machine.name());
-        let is_pending = self.provisional && self.evidence.pending_disk.contains(machine.name());
-        Resource::VARIANTS.iter().filter_map(move |&resource| match limits?.capacity(resource) {
-            None if is_pending && resource == Resource::Disk => None,
-            capacity => Some((resource, capacity.unwrap_or_default().saturating_sub(u64::try_from(required(self.neighbors(machine), resource)).unwrap_or(u64::MAX)))),
+    pub(super) fn room(&self, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'model Limits, Resource, u64)> {
+        self.evidence.machines.get(machine.name()).into_iter().cartesian_product(Resource::VARIANTS).map(move |(limits, &resource)| {
+            let held = u64::try_from(required(limits, self.neighbors(machine), resource)).unwrap_or(u64::MAX);
+            (limits, resource, limits.capacity(resource).unwrap_or_default().saturating_sub(held))
         })
     }
 
@@ -83,14 +80,13 @@ impl<'model> Model<'model> {
     }
 
     pub(super) fn crowded(&self, machine: &Id<{ Kind::Machine }>, demands: &[(&Demand, usize)]) -> impl Iterator<Item = PlacementConflict> {
-        let resources = self.room(machine).filter_map(move |(resource, room)| {
-            let needed = required(demands.iter().copied(), resource);
-            (needed > u128::from(room)).then(|| PlacementConflict::Capacity {
+        let resources = self.room(machine).filter_map(move |(limits, resource, room)| {
+            (required(limits, demands.iter().copied(), resource) > room.into()).then(|| PlacementConflict::Capacity {
                 machine: machine.name().clone(),
                 resource,
-                required: needed,
-                held: required(self.neighbors(machine), resource),
-                observed: self.evidence.machines.get(machine.name()).and_then(|limits| limits.capacity(resource)),
+                needed: amounts(limits, demands.iter().copied(), resource),
+                held: amounts(limits, self.neighbors(machine), resource),
+                observed: limits.capacity(resource),
             })
         });
         let ports = grouped::<_, _, Vec<_>>(demands.iter().flat_map(|&(demand, _)| demand.ports.iter().map(move |&port| (port, [&demand.workload]))));
@@ -144,7 +140,7 @@ impl<'model> Model<'model> {
 
     fn eligible(&self, demand: &'model Demand, machine: &'model Id<{ Kind::Machine }>, copies: &RangeInclusive<usize>) -> Result<RangeInclusive<usize>, PlacementConflict> {
         self.suitable(demand, machine)?;
-        let fits = self.room(machine).filter_map(|(resource, room)| room.checked_div(demand.compute.amount(resource)));
+        let fits = self.room(machine).filter_map(|(limits, resource, room)| room.checked_div(demand.amount(limits, resource)));
         let most = fits.min().map_or(*copies.end(), |fits| usize::try_from(fits).unwrap_or(usize::MAX).min(*copies.end()));
         self.unreachable(demand, machine).chain(self.overcommitted([(demand, machine, (*copies.start()).max(1))])).next().map_or_else(|| Ok(*copies.start()..=most), Err)
     }
@@ -188,8 +184,13 @@ impl<'model> Model<'model> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn required<'demand>(placed: impl IntoIterator<Item = (&'demand Demand, usize)>, resource: Resource) -> u128 {
-    placed.into_iter().map(|(demand, copies)| u128::from(demand.compute.amount(resource)) * copies as u128).sum()
+fn required<'demand>(limits: &Limits, placed: impl IntoIterator<Item = (&'demand Demand, usize)>, resource: Resource) -> u128 {
+    placed.into_iter().map(|(demand, copies)| u128::from(demand.amount(limits, resource)) * copies as u128).sum()
+}
+
+fn amounts<'demand>(limits: &Limits, placed: impl IntoIterator<Item = (&'demand Demand, usize)>, resource: Resource) -> BTreeMap<Address, u128> {
+    let amounts = placed.into_iter().map(|(demand, copies)| (demand.workload.clone(), required(limits, [(demand, copies)], resource)));
+    amounts.filter(|(_, amount)| *amount > 0).collect()
 }
 
 pub(super) fn by_machine<'model>(placed: impl IntoIterator<Item = (&'model Demand, &'model Id<{ Kind::Machine }>, usize)>) -> BTreeMap<&'model Id<{ Kind::Machine }>, Vec<(&'model Demand, usize)>> {
