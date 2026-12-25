@@ -15,15 +15,12 @@ use zirbana::names::Name;
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_filesystem::{existing, replacement};
 
-use crate::errors::{ProjectError, unread};
-use crate::location::SourceTree;
+use crate::location::{ProjectError, SourceTree, unread};
 use crate::variables::SIGNATURE;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const MARK: &str = "*\n";
-
-const RECORD: &str = ".zirbana/generated.json";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -45,16 +42,15 @@ struct Origin {
 impl SourceTree<'_> {
     pub async fn write<'app>(&self, apps: &[App], files: impl IntoIterator<Item = (&'app Name, impl AsRef<Path>, String)>) -> Result<Written, (Option<Name>, ProjectError)> {
         let files = files.into_iter().map(|(app, path, text)| (app.clone(), path.as_ref().to_owned(), text)).collect::<Vec<_>>();
-        let left_out = apps.iter().filter(|app| !matches!(app.source, Source::Image(_))).map(|app| app.id.name()).filter(|name| files.iter().all(|(app, ..)| app != *name));
-        let left_out = left_out.cloned().collect::<BTreeSet<_>>();
+        let sourced = apps.iter().filter(|app| !matches!(app.source, Source::Image(_))).map(|app| app.id.name().clone()).collect::<BTreeSet<_>>();
         let root = fs_err::tokio::canonicalize(self.root).await.map_err(|source| (None::<Name>, unread(self.root)(source)))?;
-        let writing = spawn_blocking(move || write(&root, &left_out, files).map_err(|(app, error)| (app, error.within(&root))));
+        let writing = spawn_blocking(move || write(&root, &sourced, files).map_err(|(app, error)| (app, error.within(&root))));
         writing.await.unwrap_or_else(|stopped| resume_unwind(stopped.into_panic()))
     }
 }
 
-fn write(root: &Path, left_out: &BTreeSet<Name>, files: Vec<(Name, PathBuf, String)>) -> Result<Written, (Option<Name>, ProjectError)> {
-    let record = root.join(RECORD);
+fn write(root: &Path, sourced: &BTreeSet<Name>, files: Vec<(Name, PathBuf, String)>) -> Result<Written, (Option<Name>, ProjectError)> {
+    let record = root.join(".zirbana/generated.json");
     let unrecorded = |source: io::Error| (None::<Name>, unread(&record)(source));
     if files.is_empty() && existing(fs_err::metadata(&record)).map_err(unrecorded)?.is_none() {
         return Ok(Written::default());
@@ -65,20 +61,16 @@ fn write(root: &Path, left_out: &BTreeSet<Name>, files: Vec<(Name, PathBuf, Stri
         saving.transpose().map_err(unrecorded)
     };
     let planned = files.into_iter().map(|(app, path, text)| {
-        let digest = hex::encode(Sha256::digest(&text));
-        match edits(&root.join(&path), text) {
-            Ok(edits) => Ok((path, Origin { app, digest }, edits)),
-            Err(error) => Err((Some(app), error)),
-        }
+        let origin = Origin { app, digest: hex::encode(Sha256::digest(&text)) };
+        let edits = edits(&root.join(&path), text).map_err(|error| (Some(origin.app.clone()), error))?;
+        Ok::<_, (Option<Name>, ProjectError)>((path, origin, edits))
     });
     let planned = planned.collect::<Result<Vec<_>, _>>()?;
     let recorded = iter::chain(former.clone(), planned.iter().map(|(path, origin, _)| (path.clone(), origin.clone()))).collect::<BTreeMap<_, _>>();
     save(&former, &recorded)?;
-    planned.iter().try_for_each(|(_, Origin { app, .. }, edits)| {
-        let replaced = edits.iter().try_for_each(|(path, text)| replace(path, text).map_err(unread(path)));
-        replaced.map_err(|error| (Some(app.clone()), error))
-    })?;
-    let is_needed = |path: &Path, app: &Name| left_out.contains(app) || planned.iter().any(|(written, ..)| written == path);
+    let mut edits = planned.iter().flat_map(|(_, origin, edits)| edits.iter().map(move |edit| (origin, edit)));
+    edits.try_for_each(|(origin, (path, text))| replace(path, text).map_err(|source| (Some(origin.app.clone()), unread(path)(source))))?;
+    let is_needed = |path: &Path, app: &Name| planned.iter().any(|(written, ..)| written == path) || sourced.contains(app) && planned.iter().all(|(_, origin, _)| origin.app != *app);
     let (needed, obsolete): (BTreeMap<_, _>, BTreeMap<_, _>) = recorded.clone().into_iter().partition(|(path, Origin { app, .. })| is_needed(path, app));
     let retired = obsolete.into_iter().map(|(path, Origin { app, digest })| {
         let file = root.join(path);
@@ -121,10 +113,8 @@ fn retire(file: &Path, digest: &str) -> io::Result<(Option<PathBuf>, Option<Path
             let removed = held.map(|_| file.to_owned());
             let rule = existing(fs_err::read(&mark))?.filter(|rule| rule == MARK.as_bytes()).map(|_| mark);
             iter::chain(&removed, &rule).try_for_each(fs_err::remove_file)?;
-            let left = fs_err::read_dir(folder)?.map_ok(|entry| entry.path()).collect::<io::Result<Vec<_>>>()?;
-            match left.as_slice() {
-                [compiled] if compiled.ends_with("__pycache__") => fs_err::remove_dir_all(compiled)?,
-                _ => {}
+            if let [compiled] = fs_err::read_dir(folder)?.map_ok(|entry| entry.path()).collect::<io::Result<Vec<_>>>()?.as_slice() && compiled.ends_with("__pycache__") {
+                fs_err::remove_dir_all(compiled)?;
             }
             match existing(fs_err::remove_dir(folder)) {
                 Err(refused) if refused.kind() == ErrorKind::DirectoryNotEmpty => Ok((removed.clone(), removed.map(|_| folder.to_owned()))),

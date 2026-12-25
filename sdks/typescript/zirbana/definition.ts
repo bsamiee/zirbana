@@ -32,6 +32,9 @@ export type Address = string;
 
 export type AddressFamily = "ipv4" | "ipv6";
 
+/** An IPv4 range, or `runner` for the public address of the computer that applies. */
+export type Admission = "runner" | IpNet;
+
 /** Limit on a stored metric of this environment, which `telemetry alert` judges for each series of the metric. */
 declare class Alert extends Declared<"alert"> {
     /** Name of the metric whose series the rule judges. */
@@ -44,8 +47,6 @@ declare class Alert extends Declared<"alert"> {
     readonly service?: string;
 }
 export type { Alert };
-/** An IPv4 range, or `runner` for the public address of the computer that applies. */
-export type Admission = "runner" | IpNet;
 
 /** Deployable application with a source, processes, resource requests, and settings. */
 declare class App extends Declared<"app"> {
@@ -1225,7 +1226,6 @@ declare class Subnet extends Declared<"subnet"> {
     readonly machines?: ReadonlyArray<Machine>;
     /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
     readonly mark?: string;
-    /** DigitalOcean NAT gateway for outbound traffic from this IPv4 subnet. */
     /** NAT gateway for outbound traffic from this IPv4 subnet. */
     readonly nat?: Nat;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
@@ -1283,10 +1283,10 @@ declare class Vpc extends Declared<"vpc"> {
     readonly existing?: string;
     /** Unique network name within its environment. The document writes it as `network:<name>`. */
     readonly id: `network:${string}`;
-    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
-    readonly mark?: string;
     /** Have AWS pick an IPv6 range for the network, beside its `blocks`. Azure takes one you state in `blocks`. */
     readonly ipv6?: boolean;
+    /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
+    readonly mark?: string;
     /** Source CIDRs for public SSH on a virtual network this environment creates. Required when a machine in the network exposes SSH. */
     readonly operators?: ReadonlyArray<IpNet>;
     /** Other networks in this environment to peer with. Declare each peering once. */
@@ -2108,8 +2108,8 @@ export type VpcOptions = Pick<Vpc,
     | "adopt"
     | "aliases"
     | "existing"
-    | "mark"
     | "ipv6"
+    | "mark"
     | "operators"
     | "peers"
     | "protect"

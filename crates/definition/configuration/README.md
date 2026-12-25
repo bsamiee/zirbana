@@ -36,7 +36,7 @@ These programs have to be installed:
 - Node 26 and TypeScript 7.1 or later, for Node apps with a `tsconfig.json` or `jsconfig.json`
 - `dotnet` for C# apps, and `cargo` for Rust apps
 
-`Toolchain::path` replaces `PATH` for them. `compiler_root` names a folder with TypeScript for apps that have none.
+`SourceTree::search_path` replaces `PATH` for them. `compiler_root` names a folder with TypeScript for apps that have none.
 
 ## [02]-[WRITING]
 

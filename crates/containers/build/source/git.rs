@@ -57,20 +57,15 @@ impl Checkout {
         let git = ThreadSafeRepository::open_opts(storage.path(), options())?;
         repository.objects = git.to_thread_local().objects;
         let whole = edited(&repository, committed, removed, written(&repository, &index, &changed)?.into_iter().chain(nested))?;
-        let own = if prefix.as_os_str().is_empty() {
-            whole
-        } else {
-            let held = repository.find_tree(whole)?.lookup_entry_by_path(prefix)?.filter(|entry| entry.mode().is_tree());
-            held.map_or_else(|| Ok(repository.write_object(Tree::empty())?.detach()), |entry| Ok::<_, SourceError>(entry.object_id()))?
+        let own = match repository.find_tree(whole)?.lookup_entry_by_path(prefix)? {
+            _ if prefix.as_os_str().is_empty() => whole,
+            Some(entry) if entry.mode().is_tree() => entry.object_id(),
+            _ => repository.write_object(Tree::empty())?.detach(),
         };
         let files = repository.index_from_tree(&own)?;
         let (fetched, pointers): (Vec<_>, Vec<_>) = large_files(&repository, &index, &files, prefix)?.into_iter().partition_result();
-        let (tree, files) = if fetched.is_empty() {
-            (own, files)
-        } else {
-            let content = edited(&repository, own, [], fetched)?;
-            (content, repository.index_from_tree(&content)?)
-        };
+        let tree = edited(&repository, own, [], fetched)?;
+        let files = if tree == own { files } else { repository.index_from_tree(&tree)? };
         let unread = files.entries().iter().filter(|entry| entry.mode.is_submodule()).map(|entry| (entry.path(&files).to_owned(), Refusal::Uninitialized));
         let within = refused.into_iter().chain(dirty).filter_map(|(path, reason)| Some((named(located(&path).strip_prefix(prefix).ok()?), reason)));
         let refusals = within.chain(pointers).chain(unread).collect();

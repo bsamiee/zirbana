@@ -272,7 +272,7 @@ impl<'run> Starting<'run> {
                 }
             };
             let source = capture.as_ref().map(|capture| capture.definition().digest());
-            let image = image((docker, daemon), &host.registry(document, None)?, (&self.project, app), capture, *bound).await?;
+            let image = image((docker, &daemon.platform), &host.registry(document, None)?, (&self.project, app), capture).await?;
             let source = source.unwrap_or_else(|| image.reference.digest.clone());
             Ok(Acquired { image, source })
         };

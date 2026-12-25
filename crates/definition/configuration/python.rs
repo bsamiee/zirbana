@@ -6,27 +6,18 @@ use genco::tokens::{quoted, register};
 use heck::{AsSnakeCase, AsUpperCamelCase};
 use itertools::Itertools;
 use serde_json::{Value, json};
+use zirbana::app::App;
 use zirbana::names::python_identifier;
-use zirbana::resource::connection::{Encoding, Interface};
+use zirbana::resource::connection::Interface;
 use zirbana::resource::postgres::Setting;
 
 use crate::messages::{Body, Definition, Field, Type};
-use crate::variables::{Entry, Record, Typed, Variables, WHOLE, formatted};
+use crate::variables::{Entry, Scalar, Typed, Variables, WHOLE, formatted};
 
 #[cfg(feature = "postgres")]
 pub(crate) mod queries;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-const fn scalar(encoding: Encoding) -> &'static str {
-    match encoding {
-        Encoding::Text => "str",
-        Encoding::Secret => "Secret",
-        Encoding::Port => "Port",
-        Encoding::Integer => "int",
-        Encoding::Flag => "bool",
-    }
-}
 
 fn class(path: &str, shadowing: &HashSet<String>) -> python::Tokens {
     let (module, name) = path.rsplit_once('.').unwrap_or(("builtins", path));
@@ -41,8 +32,8 @@ fn docstring(text: &str) -> String { format!(r#""""{text}""""#) }
 
 fn carried(entry: &Entry<'_>) -> Option<python::Tokens> {
     let name = match entry.typed {
-        Typed::Record(Record { interface: Interface::QueueSender, .. }) => "QueueProducer".to_owned(),
-        typed => typed.name(scalar),
+        Typed::Record(Interface::QueueSender) => "QueueProducer".to_owned(),
+        typed => typed.name(|scalar| scalar.python),
     };
     let import = python::import("zirbana.jobs", name.as_str()).with_alias(format!("Typed{name}"));
     entry.message.as_ref().map(|message| quote!($import[$(annotated(message))]))
@@ -50,10 +41,8 @@ fn carried(entry: &Entry<'_>) -> Option<python::Tokens> {
 
 fn annotated(typed: &Type<'_>) -> python::Tokens {
     match typed {
-        Type::String => quote!(str),
+        Type::Scalar(encoding) => quote!($(Scalar::from(*encoding).python)),
         Type::Number => quote!(float),
-        Type::Integer => quote!(int),
-        Type::Boolean => quote!(bool),
         Type::Null => quote!(None),
         Type::Constant(values) => {
             let values = values.iter().map(|value| if let Setting::Boolean(flag) = value { AsUpperCamelCase(flag.to_string()).to_string() } else { json!(value).to_string() });
@@ -96,16 +85,14 @@ fn definition(Definition { name, description, body }: &Definition<'_>) -> python
     }
 }
 
-pub(crate) fn render(variables: &Variables<'_>, queries: Option<python::Tokens>) -> String {
-    let app = &quote!($(quoted(variables.app.as_ref())));
+pub(crate) fn render(app: &App, queries: Option<python::Tokens>) -> String {
+    let variables = Variables::new(app, python_identifier);
+    let keys = &variables.entries.iter().map(|entry| entry.name.clone()).collect();
+    let held = |entry: &Entry<'_>| entry.typed.name(|scalar| scalar.python);
+    let read = |entry: &Entry<'_>| -> python::Tokens { quote!(_read($(quoted(variables.app)), $(held(entry)), values, $(quoted(entry.variable.as_ref())))) };
     let mapping = &python::import("collections.abc", "Mapping");
     let input = &quote!(values: $mapping[str, str] | None = None, /);
     let dataclass = &quote!($("\n\n")@$(python::import("dataclasses", "dataclass"))(frozen=True, slots=True, kw_only=True));
-    let entries = variables.entries.iter().map(|entry| (python_identifier(entry.key.as_ref()), entry.typed.name(scalar), entry));
-    let entries = &entries.collect::<Vec<_>>();
-    let keys = &entries.iter().map(|(name, ..)| name.clone()).collect();
-    let fixtures = entries.iter().filter_map(|(name, held, entry)| Some((name, held, entry.fixture.as_ref()?))).collect::<Vec<_>>();
-    let read = |held: &str, entry: &Entry<'_>| -> python::Tokens { quote!(_read($app, $held, values, $(quoted(entry.variable.as_ref())))) };
 
     let mut reading = include_str!("python/reading.py").trim_end().split("\n\n\n");
     let imports = reading.next().into_iter().flat_map(str::lines).filter_map(|line| line.strip_prefix("from ")?.split_once(" import "));
@@ -117,9 +104,9 @@ pub(crate) fn render(variables: &Variables<'_>, queries: Option<python::Tokens>)
             class $(record.interface.to_string()):
                 $(docstring(record.interface.description()))
                 $['\n']
-                $(for field in record.fields() =>
-                    $(AsSnakeCase(field.property.to_string()).to_string()): $(scalar(field.encoding))
-                    $(field.doc.map(docstring))
+                $(for (property, encoding, doc) in record.fields() =>
+                    $(AsSnakeCase(property.to_string()).to_string()): $(Scalar::from(encoding).python)
+                    $(doc.map(docstring))
                     $['\r']
                 )
                 $(if let Some(role) = record.interface.role() =>
@@ -130,18 +117,18 @@ pub(crate) fn render(variables: &Variables<'_>, queries: Option<python::Tokens>)
         class Resources:
             $(docstring(&variables.description()))
             $['\n']
-            $(for (name, held, entry) in entries =>
-                $name: $(if let Some(typed) = carried(entry) { $(python::import("typing", "Annotated"))[$typed, $held] } else { $(class(held, keys)) })
+            $(for entry in &variables.entries =>
+                $(&entry.name): $(if let Some(typed) = carried(entry) { $(python::import("typing", "Annotated"))[$typed, $(held(entry))] } else { $(class(&held(entry), keys)) })
                 $['\r']
             )
         $("\n\n")def resources($input) -> Resources:
             $(docstring(WHOLE))
-            return _read($app, Resources, values, "ZIRBANA")
-        $(for (name, held, entry) in entries =>
-            $("\n\n")def get_$name($input) -> $(if let Some(typed) = carried(entry) { $typed } else { $held }):
-                return $(if let Some(typed) = carried(entry) { $(python::import("typing", "cast"))($typed, $(read(held, entry))) } else { $(read(held, entry)) })
+            return _read($(quoted(variables.app)), Resources, values, "ZIRBANA")
+        $(for entry in &variables.entries =>
+            $("\n\n")def get_$(&entry.name)($input) -> $(if let Some(typed) = carried(entry) { $typed } else { $(held(entry)) }):
+                return $(if let Some(typed) = carried(entry) { $(python::import("typing", "cast"))($typed, $(read(entry))) } else { $(read(entry)) })
         )
-        $(if !fixtures.is_empty() =>
+        $(if variables.fixtures().next().is_some() =>
             $dataclass
             class Fixture[Record]:
                 app: str
@@ -153,11 +140,11 @@ pub(crate) fn render(variables: &Variables<'_>, queries: Option<python::Tokens>)
             $("\n\n")class fixtures:
                 $(docstring("Databases a test starts with `fixture` of the Zirbana SDK."))
                 $['\n']
-                $(for (name, held, request) in fixtures =>
-                    $name = Fixture(
-                        app=$app,
+                $(for (entry, request) in variables.fixtures() =>
+                    $(&entry.name) = Fixture(
+                        app=$(quoted(variables.app)),
                         request=$(python::import("json", "loads"))($(format!(r#"r"""{request}""""#))),
-                        record=$held,
+                        record=$(held(entry)),
                     )
                     $['\r']
                 )

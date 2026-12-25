@@ -1,7 +1,6 @@
 use zirbana::app::App;
 use zirbana_postgres::statements::{Description, Type};
 
-use crate::variables::Variables;
 use crate::{Target, python, typescript};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -66,8 +65,8 @@ impl Target {
         let is_typescript = *self == Self::TypeScript;
         match (self, statements) {
             (_, []) => Ok(self.render(app)),
-            (Self::TypeScript | Self::JavaScript, _) => Ok(typescript::render(&Variables::from(app), is_typescript, Some(typescript::queries::render(statements, is_typescript)?))),
-            (Self::Python, _) => Ok(python::render(&Variables::from(app), Some(python::queries::render(statements)?))),
+            (Self::TypeScript | Self::JavaScript, _) => Ok(typescript::render(app, is_typescript, Some(typescript::queries::render(statements, is_typescript)?))),
+            (Self::Python, _) => Ok(python::render(app, Some(python::queries::render(statements)?))),
             (Self::Rust { .. } | Self::CSharp { .. }, [first, ..]) => Err(first.refused(format!("only Node and Python apps receive queries. Remove `queries` from `{}`", first.resource))),
         }
     }

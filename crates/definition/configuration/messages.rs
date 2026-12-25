@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use heck::AsUpperCamelCase;
 use strum::VariantArray;
 use zirbana::names::Key;
-use zirbana::resource::connection::Interface;
+use zirbana::resource::connection::{Encoding, Interface};
 use zirbana::resource::message::{Form, Message};
 use zirbana::resource::postgres::Setting;
 
@@ -17,10 +17,8 @@ const RESERVED: &str = "Annotated Any Array Bool Callable ClassVar Decode Entry 
 
 #[derive(Clone)]
 pub(crate) enum Type<'app> {
-    String,
+    Scalar(Encoding),
     Number,
-    Integer,
-    Boolean,
     Null,
     Constant(Vec<&'app Setting>),
     List(Box<Self>),
@@ -79,10 +77,10 @@ impl<'app> Messages<'app> {
 
     fn typed(&mut self, owner: &str, message: &'app Message) -> Type<'app> {
         match &message.form {
-            Form::String => Type::String,
+            Form::String => Type::Scalar(Encoding::Text),
             Form::Number => Type::Number,
-            Form::Integer => Type::Integer,
-            Form::Boolean => Type::Boolean,
+            Form::Integer => Type::Scalar(Encoding::Integer),
+            Form::Boolean => Type::Scalar(Encoding::Flag),
             Form::Null => Type::Null,
             Form::Constant(values) => Type::Constant(values.iter().collect()),
             Form::Array(item) => Type::List(self.typed(&format!("{owner}Item"), item).into()),

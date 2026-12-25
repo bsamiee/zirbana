@@ -1,3 +1,4 @@
+use core::fmt::Display;
 use core::iter;
 use core::num::NonZero;
 use std::collections::BTreeMap;
@@ -5,6 +6,7 @@ use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use futures::future::join_all;
 use itertools::Itertools;
@@ -13,13 +15,10 @@ use tokio::io::empty;
 use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
 use zirbana::app::App;
-use zirbana::app::source::{Base, Files, Package, Source};
+use zirbana::app::source::{Base, Files, Source};
 use zirbana::decoding::read;
 use zirbana_filesystem::existing;
 use zirbana_terminal::process::{CommandOutput, ExitStatus, Process};
-
-use crate::errors::{ProjectError, refused, unread};
-use crate::variables::Variables;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -33,7 +32,8 @@ mod typescript;
 #[derive(Debug, Clone, Copy)]
 pub struct SourceTree<'root> {
     pub root: &'root Path,
-    pub toolchain: Toolchain<'root> = Toolchain { .. },
+    pub search_path: Option<&'root OsStr> = None,
+    pub compiler_root: Option<&'root Path> = None,
     pub bound: Option<NonZero<usize>> = None,
 }
 
@@ -42,8 +42,7 @@ impl SourceTree<'_> {
         let apps = apps.into_iter().collect::<Vec<_>>();
         let root = fs_err::tokio::canonicalize(self.root).await.map_err(unread(self.root))?;
         let slots = Semaphore::new(self.bound.or_else(|| std::thread::available_parallelism().ok()).map_or(1, NonZero::get));
-        let workspace = &Workspace { root, toolchain: self.toolchain, slots };
-        let at = |package: &Package| workspace.root.join(&*package.path);
+        let workspace = &Workspace { tree: self, root, slots };
         let located = join_all(apps.iter().map(async |app| {
             let file = match &app.source {
                 Source::Image(_) => return Ok(None),
@@ -51,12 +50,15 @@ impl SourceTree<'_> {
                     let folder = workspace.root.join(&**folder);
                     fs_err::tokio::read_dir(&folder).await.map_err(unread(&folder)).map(|_| typescript::script(&folder, true))
                 }
-                Source::Base(base) | Source::Files(Files { from: Some(base), .. }) => match base {
-                    Base::Node(node) => typescript::locate(workspace, &at(&node.package)).await,
-                    Base::Python(package) => python::locate(at(package)).await,
-                    Base::Rust(krate) => cargo::locate(workspace, &at(&krate.package), krate.bin.as_ref().map(AsRef::as_ref)).await,
-                    Base::Dotnet(package) => dotnet::locate(workspace, &at(package)).await,
-                },
+                Source::Base(base) | Source::Files(Files { from: Some(base), .. }) => {
+                    let project = workspace.root.join(&*base.package().path);
+                    match base {
+                        Base::Node(_) => typescript::locate(workspace, &project).await,
+                        Base::Python(_) => python::locate(project).await,
+                        Base::Rust(krate) => cargo::locate(workspace, &project, krate.bin.as_ref().map(AsRef::as_ref)).await,
+                        Base::Dotnet(_) => dotnet::locate(workspace, &project).await,
+                    }
+                }
             }?;
             workspace.inside(file).await.map(Some)
         }))
@@ -73,9 +75,9 @@ impl SourceTree<'_> {
     }
 }
 
-struct Workspace<'root> {
+struct Workspace<'tree> {
+    tree: &'tree SourceTree<'tree>,
     root: PathBuf,
-    toolchain: Toolchain<'root>,
     slots: Semaphore,
 }
 
@@ -95,7 +97,7 @@ impl Workspace<'_> {
         let unavailable = |reason: String| ProjectError::Unavailable { tool, project: project.into(), reason };
         let _permit = self.slots.acquire().await.map_err(|error| unread(project)(io::Error::other(error)))?;
         let mut command = tokio::process::Command::from(command);
-        command.envs(self.toolchain.path.map(|path| ("PATH", path)));
+        command.envs(self.tree.search_path.map(|path| ("PATH", path)));
         let process = Process::spawn(&mut command).map_err(|source| match source.kind() {
             ErrorKind::NotFound => unavailable(format!("{source}. Install `{}`, or add its folder to the search path", command.as_std().get_program().display())),
             _ => unread(project)(source),
@@ -122,7 +124,7 @@ pub enum Target {
     CSharp { library: Library },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Library {
     Embedded,
     Referenced,
@@ -131,19 +133,45 @@ pub enum Library {
 impl Target {
     #[must_use]
     pub fn render(&self, app: &App) -> String {
-        let variables = Variables::from(app);
         match self {
-            Self::TypeScript => crate::typescript::render(&variables, true, None),
-            Self::JavaScript => crate::typescript::render(&variables, false, None),
-            Self::Python => crate::python::render(&variables, None),
-            Self::Rust { library } => crate::rust::render(&variables, *library),
-            Self::CSharp { library } => crate::csharp::render(&variables, *library),
+            Self::TypeScript => crate::typescript::render(app, true, None),
+            Self::JavaScript => crate::typescript::render(app, false, None),
+            Self::Python => crate::python::render(app, None),
+            Self::Rust { library } => crate::rust::render(app, *library),
+            Self::CSharp { library } => crate::csharp::render(app, *library),
         }
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Toolchain<'root> {
-    pub path: Option<&'root OsStr> = None,
-    pub compiler_root: Option<&'root Path> = None,
+#[derive(Debug, Clone, thiserror::Error)]
+#[non_exhaustive]
+pub enum ProjectError {
+    #[error("`{}` {reason}", project.display())]
+    Refused { project: PathBuf, reason: String },
+    #[error("{tool} cannot evaluate `{}`: {reason}", project.display())]
+    Unavailable { tool: &'static str, project: PathBuf, reason: String },
+    #[error("`{}` cannot be written, as {holder} takes its name", target.display())]
+    Taken { target: PathBuf, holder: String },
+    #[error("could not access `{}`", path.display())]
+    Inaccessible { path: PathBuf, source: Arc<io::Error> },
 }
+
+impl ProjectError {
+    pub(crate) fn within(mut self, root: &Path) -> Self {
+        let (named, stated) = match &mut self {
+            Self::Refused { project: named, reason: stated } | Self::Unavailable { project: named, reason: stated, .. } | Self::Taken { target: named, holder: stated } => (named, Some(stated)),
+            Self::Inaccessible { path: named, .. } => (named, None),
+        };
+        if let Ok(inside) = named.strip_prefix(root) {
+            *named = if inside.as_os_str().is_empty() { ".".into() } else { inside.into() };
+        }
+        stated.into_iter().for_each(|text| *text = text.replace(&format!("{}/", root.display()), ""));
+        self
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn refused(project: &Path, reason: impl Display) -> ProjectError { ProjectError::Refused { project: project.into(), reason: reason.to_string() } }
+
+pub(crate) fn unread(path: &Path) -> impl FnOnce(io::Error) -> ProjectError { move |source| ProjectError::Inaccessible { path: path.into(), source: Arc::new(source) } }

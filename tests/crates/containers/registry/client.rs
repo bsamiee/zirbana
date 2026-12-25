@@ -258,9 +258,14 @@ async fn equal_images_have_one_digest_in_any_order_and_two_of_one_platform_and_s
         platform.set_os_version(version);
         platform
     });
-    let (_, entries) = packed(windows).await?;
-    let read = Layout::read(archived(&entries)?).await?;
-    assert_eq!(read.variants().iter().map(|held| held.platform.os_version().clone()).collect::<BTreeSet<_>>(), BTreeSet::from(versions), "one architecture of Windows in two versions");
+    let (digest, entries) = packed(windows).await?;
+    let listed = entries.get(&address(digest.as_ref())).map(|index| (PathBuf::from("index.json"), index.clone()));
+    let flat = entries.clone().into_iter().chain(listed).collect::<Entries>();
+    for (archive, form) in [(&entries, "one image"), (&flat, "a list of images")] {
+        let read = Layout::read(archived(archive)?).await?;
+        let found = read.variants().iter().map(|held| held.platform.os_version().clone()).collect::<BTreeSet<_>>();
+        assert_eq!(found, BTreeSet::from(versions.clone()), "one architecture of Windows in two versions, in an archive of {form}");
+    }
     assert!(entries.values().any(|bytes| bytes.windows(12).any(|key| key == br#""os.version""#)), "the index spells the key as the image specification does");
     Ok(())
 }

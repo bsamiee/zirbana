@@ -1,3 +1,4 @@
+use core::iter;
 use std::collections::HashSet;
 
 use genco::lang::csharp;
@@ -6,50 +7,40 @@ use genco::tokens::quoted;
 use heck::AsUpperCamelCase;
 use itertools::Itertools;
 use serde_json::Value;
-use zirbana::resource::connection::{Encoding, Interface, Property};
+use zirbana::app::App;
+use zirbana::resource::connection::{Interface, Property};
 use zirbana::resource::postgres::Setting;
 
 use crate::location::Library;
 use crate::messages::{Body, Definition, Type, distinct};
-use crate::variables::{LIBRARY, Record, Typed, Variables, WHOLE, formatted, passage};
+use crate::variables::{Entry, LIBRARY, Record, Scalar, Typed, Variables, WHOLE, formatted, passage};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const fn scalar(encoding: Encoding) -> &'static str {
-    match encoding {
-        Encoding::Text => "string",
-        Encoding::Secret => "Secret",
-        Encoding::Port => "int",
-        Encoding::Flag => "bool",
-        Encoding::Integer => "long",
-    }
-}
-
-fn declaration(record: Record) -> csharp::Tokens {
-    let Record { interface, is_public } = record;
+fn declaration(record: &Record) -> csharp::Tokens {
+    let Record { interface, properties } = record;
     let name = &format!("{interface}Connection");
-    let roles = match interface {
-        _ if is_public => "",
-        Interface::Queue => " : IJobSender, IJobReceiver",
-        Interface::QueueSender | Interface::Stream => " : IJobSender",
-        Interface::QueueReceiver => " : IJobReceiver",
+    let roles = match (record.is_whole(), interface) {
+        (true, Interface::Queue) => " : IJobSender, IJobReceiver",
+        (true, Interface::QueueSender | Interface::Stream) => " : IJobSender",
+        (true, Interface::QueueReceiver) => " : IJobReceiver",
         _ => "",
     };
-    let fields = &record.fields().map(|field| (AsUpperCamelCase(field.property.to_string()).to_string(), field)).collect_vec();
-    let is_postgres = interface.properties().contains(&Property::PoolUrl);
-    let urls = fields.iter().filter(|_| is_postgres).filter_map(|(property, field)| Some((property, property.strip_suffix("Url")?, field.property == Property::PoolUrl)));
+    let fields = &record.fields().map(|(property, encoding, doc)| (AsUpperCamelCase(property.to_string()).to_string(), property, encoding, doc)).collect_vec();
+    let is_postgres = properties.contains(&Property::PoolUrl);
+    let urls = fields.iter().filter(|_| is_postgres).filter_map(|(parameter, property, ..)| Some((parameter, parameter.strip_suffix("Url")?, *property == Property::PoolUrl)));
     quote! {
         $(format!("/// <summary>{}</summary>", interface.description()))
-        $(for (property, field) in fields => $(field.doc.map(|doc| format!(r#"/// <param name="{property}">{doc}</param>"#)))$['\r'])
+        $(for (parameter, .., doc) in fields => $(doc.map(|doc| format!(r#"/// <param name="{parameter}">{doc}</param>"#)))$['\r'])
         public sealed record $name(
-            $(for (property, field) in fields join (,$['\r']) => $(scalar(field.encoding)) $property))$roles
+            $(for (parameter, _, encoding, _) in fields join (,$['\r']) => $(Scalar::from(*encoding).csharp) $parameter))$roles
         {
-            $(for (property, route, is_pooled) in urls =>
-                public Secret $(route)ConnectionString => PostgresKeywords.$(if is_pooled { Pooled } else { Direct })($property, Tls);
+            $(for (parameter, route, is_pooled) in urls =>
+                public Secret $(route)ConnectionString => PostgresKeywords.$(if is_pooled { Pooled } else { Direct })($parameter, Tls);
                 $['\n']
             )
             public static $name Read(Variables variables, string name) => new(
-                $(for (_, field) in fields join (,$['\r']) => variables.$(field.encoding.to_string())($$$(quoted(format!("{{name}}_{}", field.property))))));
+                $(for (_, property, encoding, _) in fields join (,$['\r']) => variables.$(encoding.to_string())($$$(quoted(format!("{{name}}_{property}"))))));
         }
     }
 }
@@ -57,18 +48,16 @@ fn declaration(record: Record) -> csharp::Tokens {
 fn annotated(typed: &Type<'_>) -> String {
     let sole = |names: Vec<String>| names.into_iter().unique().exactly_one().unwrap_or_else(|_| "JsonElement".to_owned());
     match typed {
-        Type::String => "string".to_owned(),
+        Type::Scalar(encoding) => Scalar::from(*encoding).csharp.to_owned(),
         Type::Number => "double".to_owned(),
-        Type::Integer => "long".to_owned(),
-        Type::Boolean => "bool".to_owned(),
         Type::Null => "JsonElement?".to_owned(),
         Type::Constant(values) => {
             let kinds = values.iter().map(|value| match value {
-                Setting::Text(_) => "string".to_owned(),
-                Setting::Integer(_) => "long".to_owned(),
-                Setting::Boolean(_) => "bool".to_owned(),
+                Setting::Text(_) => "string",
+                Setting::Integer(_) => "long",
+                Setting::Boolean(_) => "bool",
             });
-            sole(kinds.collect())
+            sole(kinds.map(ToOwned::to_owned).collect())
         }
         Type::List(item) => format!("IReadOnlyList<{}>", annotated(item)),
         Type::Union(members) => {
@@ -124,35 +113,31 @@ pub fn library() -> String {
     let body = quote! {
         namespace Zirbana;
         $['\n']
-        $(for record in Record::shared() join ($['\n']) => $(declaration(record)))
+        $(for record in Record::every() join ($['\n']) => $(declaration(&record)))
     };
     file(LIBRARY, body)
 }
 
-pub(crate) fn render(variables: &Variables<'_>, library: Library) -> String {
-    let app = &quote!($(quoted(variables.app.as_ref())));
+pub(crate) fn render(app: &App, library: Library) -> String {
+    let variables = Variables::new(app, |key| AsUpperCamelCase(key).to_string());
     let (_, records) = variables.shared_and_own(library);
     let (imports, reading): (Vec<_>, Vec<_>) = match library {
         Library::Referenced if variables.definitions.is_empty() => (vec!["using System;"], Vec::new()),
         Library::Referenced => (vec!["using System;", "using System.Collections.Generic;", "using System.Text.Json;", "using System.Text.Json.Serialization;"], Vec::new()),
         Library::Embedded => include_str!("csharp/Reading.cs").lines().filter(|line| !line.starts_with("namespace ")).partition(|line| line.starts_with("using ")),
     };
-    let entries = variables.entries.iter().map(|entry| {
-        let (typed, read) = match entry.typed {
-            Typed::Value(encoding) => (scalar(encoding).to_owned(), format!("static (variables, name) => variables.{encoding}(name)")),
-            Typed::Record(Record { interface, .. }) => {
-                let message = entry.message.as_ref().filter(|_| library == Library::Referenced).map(|message| format!("<{}>", annotated(message)));
-                let connection = format!("{interface}Connection{}", message.unwrap_or_default());
-                (connection.clone(), format!("{connection}.Read"))
-            }
-        };
-        let fixture = entry.fixture.as_ref().filter(|_| library == Library::Referenced).map(|request| format!("\"\"\"\n{request}\n\"\"\""));
-        (AsUpperCamelCase(entry.key.as_ref()).to_string(), typed, entry.variable.as_ref(), read, fixture)
-    });
-    let entries = &entries.collect_vec();
+    let held = |entry: &Entry<'_>| match (entry.typed, &entry.message, library) {
+        (Typed::Record(interface), Some(message), Library::Referenced) => format!("{interface}Connection<{}>", annotated(message)),
+        (Typed::Record(interface), ..) => format!("{interface}Connection"),
+        (Typed::Value(encoding), ..) => Scalar::from(encoding).csharp.to_owned(),
+    };
+    let read = |entry: &Entry<'_>| match entry.typed {
+        Typed::Record(_) => format!("{}.Read", held(entry)),
+        Typed::Value(encoding) => format!("static (variables, name) => variables.{encoding}(name)"),
+    };
     let messages = variables.definitions.iter().filter(|_| library == Library::Referenced).filter_map(definition);
     let body: csharp::Tokens = quote! {
-        namespace Zirbana.$(AsUpperCamelCase(variables.app.as_ref()).to_string())App;
+        namespace Zirbana.$(AsUpperCamelCase(variables.app).to_string())App;
         $['\n']
         $(passage(imports))
         $['\n']
@@ -160,21 +145,21 @@ pub(crate) fn render(variables: &Variables<'_>, library: Library) -> String {
         $(for message in messages => $message$['\n'])
         $(format!("/// <summary>{}</summary>", variables.description()))
         public sealed record ResourceValues(
-            $(for (key, typed, ..) in entries join (,$['\r']) => $typed $key));
+            $(for entry in &variables.entries join (,$['\r']) => $(held(entry)) $(&entry.name)));
         $['\n']
         public static class Resources
         {
-            $(for (key, typed, variable, read, fixture) in entries =>
-                public static readonly Resource<$typed> $key =
-                    new($app, $(quoted(*variable)), $read$(if let Some(request) = fixture => ,
-                        $(for line in request.lines() join ($['\r']) => $line)));
+            $(for entry in &variables.entries =>
+                public static readonly Resource<$(held(entry))> $(&entry.name) =
+                    new($(quoted(variables.app)), $(quoted(entry.variable.as_ref())), $(read(entry))$(if let (Some(request), Library::Referenced) = (&entry.fixture, library) => ,
+                        $(for line in iter::chain(["\"\"\""], request.lines()).chain(["\"\"\""]) join ($['\r']) => $line)));
                 $['\n']
             )
             $(format!("/// <summary>{WHOLE}</summary>"))
             public static ResourceValues Load(Func<string, string?>? source = null)
             {
-                Resource<ResourceValues> values = new($app, "ZIRBANA", static (variables, _) => new(
-                    $(for (key, ..) in entries join (,$['\r']) => $key.Find(variables))));
+                Resource<ResourceValues> values = new($(quoted(variables.app)), "ZIRBANA", static (variables, _) => new(
+                    $(for entry in &variables.entries join (,$['\r']) => $(&entry.name).Find(variables))));
                 return source is null ? values.Read() : values.Read(source);
             }
         }

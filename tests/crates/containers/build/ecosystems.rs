@@ -255,17 +255,17 @@ async fn a_crate_is_built_from_what_cargo_links_and_its_files_load_alone_with_ev
 #[case::package_manager_with_no_exact_version(
     "web/apps/portfolio",
     &[("package.json", r#"{ "packageManager": "pnpm@^12" }"#)],
-    |refused: &EcosystemError| matches!(refused, EcosystemError::Unmanaged { path, manager: "pnpm", field: "packageManager" } if path == Path::new("web/package.json"))
+    |refused: &EcosystemError| matches!(refused, EcosystemError::Unmanaged { path, manager: PackageManager::Pnpm, field: "packageManager" } if path == Path::new("web/package.json"))
 )]
 #[case::dev_engines_name_another_manager(
     "web/apps/portfolio",
     &[("package.json", r#"{ "packageManager": "pnpm@12.23.0", "devEngines": { "packageManager": { "name": "npm", "version": "^11" } } }"#)],
-    |refused: &EcosystemError| matches!(refused, EcosystemError::Unmanaged { path, manager: "pnpm", field: "devEngines.packageManager" } if path == Path::new("web/package.json"))
+    |refused: &EcosystemError| matches!(refused, EcosystemError::Unmanaged { path, manager: PackageManager::Pnpm, field: "devEngines.packageManager" } if path == Path::new("web/package.json"))
 )]
 #[case::dev_engines_range_the_lockfile_records_no_version_of(
     "web/apps/portfolio",
     &[("package.json", r#"{ "devEngines": { "packageManager": { "name": "pnpm", "version": "^13" } } }"#)],
-    |refused: &EcosystemError| matches!(refused, EcosystemError::Unmanaged { path, manager: "pnpm", field: "devEngines.packageManager" } if path == Path::new("web/package.json"))
+    |refused: &EcosystemError| matches!(refused, EcosystemError::Unmanaged { path, manager: PackageManager::Pnpm, field: "devEngines.packageManager" } if path == Path::new("web/package.json"))
 )]
 #[tokio::test]
 async fn a_node_app_no_build_can_install_is_refused_naming_its_cause(#[case] app: &str, #[case] changed: &[(&str, &str)], #[case] is_cause: fn(&EcosystemError) -> bool) {

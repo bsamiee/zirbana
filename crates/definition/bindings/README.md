@@ -20,8 +20,8 @@ struct Server {
 fn main() -> Result<(), Box<dyn Error>> {
     let schema = schema_for!(Server);
     let bindings = Bindings::compile(&schema).map_err(|faults| faults.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))?;
-    for file in bindings.render(Language::PYTHON, "hosting", "1.0.0") {
-        println!("{}\n{}", file.path.display(), file.source);
+    for (path, source) in bindings.render(Language::PYTHON, "hosting", "1.0.0") {
+        println!("{}\n{source}", path.display());
     }
     Ok(())
 }
@@ -31,7 +31,7 @@ Python then calls `server("web", ports=[80])`, and TypeScript `server('web', { p
 
 ## [01]-[GENERATED_FILES]
 
-`render` takes the name and version of your package and returns texts with paths. It writes nothing.
+`render` takes the name and version of your package and returns the text of each file by its path. It writes nothing.
 
 | [INDEX] | [CONTENT]                       | [TYPESCRIPT]            | [PYTHON]                                         |
 | :-----: | :------------------------------ | :---------------------- | :----------------------------------------------- |

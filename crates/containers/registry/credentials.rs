@@ -107,29 +107,21 @@ impl AuthConfig {
         let (answer, answered) = oneshot::channel();
         let config = self.clone();
         thread::spawn(move || answer.send(config.search(&server)));
-        let found = match timeout(PATIENCE, answered).await {
-            Ok(Ok(found)) => found,
-            Ok(Err(_)) | Err(_) => Err(ErrorKind::TimedOut.into()),
-        };
-        found.map_err(|source| CredentialError { host: host.clone(), source: Arc::new(source) })
+        let found = timeout(PATIENCE, answered).await.ok().and_then(Result::ok);
+        found.unwrap_or_else(|| Err(ErrorKind::TimedOut.into())).map_err(|source| CredentialError { host: host.clone(), source: Arc::new(source) })
     }
 
     fn search(&self, server: &str) -> io::Result<Option<Credential>> {
         let stated = self.document.iter().map(|document| Ok(document.expose_secret().as_bytes().to_vec()));
         let saved = self.file.iter().map(fs_err::read).filter(|saved| !matches!(saved, Err(absent) if absent.kind() == ErrorKind::NotFound));
-        stated.chain(saved).find_map(|document| document.and_then(|document| read(&document, server)).transpose()).transpose()
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn read(document: &[u8], server: &str) -> io::Result<Option<Credential>> {
-    match docker_credential::get_credential_from_reader(document, server) {
-        Ok(DockerCredential::UsernamePassword(user, password)) => Ok(Some(Credential::Password(user, password.into()))),
-        Ok(DockerCredential::IdentityToken(token)) => Ok(Some(Credential::Identity(token.into()))),
-        Err(CredentialRetrievalError::NoCredentialConfigured) => Ok(None),
-        Err(CredentialRetrievalError::ConfigReadError) if document.is_empty() => Ok(None),
-        Err(CredentialRetrievalError::HelperFailure { stdout, .. }) if stdout.starts_with("credentials not found") => Ok(None),
-        Err(unread) => Err(io::Error::other(unread)),
+        let read = |document: Vec<u8>| match docker_credential::get_credential_from_reader(document.as_slice(), server) {
+            Ok(DockerCredential::UsernamePassword(user, password)) => Ok(Some(Credential::Password(user, password.into()))),
+            Ok(DockerCredential::IdentityToken(token)) => Ok(Some(Credential::Identity(token.into()))),
+            Err(CredentialRetrievalError::NoCredentialConfigured) => Ok(None),
+            Err(CredentialRetrievalError::ConfigReadError) if document.is_empty() => Ok(None),
+            Err(CredentialRetrievalError::HelperFailure { stdout, .. }) if stdout.starts_with("credentials not found") => Ok(None),
+            Err(unread) => Err(io::Error::other(unread)),
+        };
+        stated.chain(saved).find_map(|document| document.and_then(read).transpose()).transpose()
     }
 }

@@ -12,7 +12,7 @@ use zirbana::names::Key;
 use zirbana::project::Document;
 use zirbana::resource::Request;
 use zirbana_configuration::queries::Query;
-use zirbana_configuration::{GeneratedFile, SourceTree, Toolchain, Written};
+use zirbana_configuration::{GeneratedFile, SourceTree, Written};
 use zirbana_postgres::schema::read;
 
 use crate::development::checkouts::register;
@@ -24,7 +24,7 @@ use crate::{DeploymentError, FailureClass};
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn source_tree<'root>(host: &'root Host, root: &'root Path, bound: NonZero<usize>) -> SourceTree<'root> {
-    SourceTree { root, toolchain: Toolchain { path: Some(&host.path), compiler_root: Some(&host.root) }, bound: Some(bound) }
+    SourceTree { root, search_path: Some(&host.path), compiler_root: Some(&host.root), bound: Some(bound) }
 }
 
 pub async fn write<'app>(document: &Document, apps: impl IntoIterator<Item = &'app App>, host: &Host, bound: NonZero<usize>) -> Result<Written, DeploymentError> {

@@ -31,7 +31,6 @@ use tokio::task;
 use zirbana_registry::layout::{Files, Layer};
 use zirbana_terminal::process::CommandError;
 
-use self::jujutsu::WorkingCopy;
 use crate::ecosystems::{Ecosystem, is_manifest, rust, within};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -115,10 +114,10 @@ impl Snapshot {
         Ok(())
     }
 
-    pub(crate) fn unpack(files: &mut Files, hash: Kind) -> Result<Self, SourceError> {
-        let (storage, git) = bare(hash)?;
+    pub(crate) fn unpack(files: &mut Files, expected: ObjectId) -> Result<Self, SourceError> {
+        let (storage, git) = bare(expected.kind())?;
         let repository = git.to_thread_local();
-        let mut editor = repository.edit_tree(ObjectId::empty_tree(hash))?;
+        let mut editor = repository.edit_tree(ObjectId::empty_tree(expected.kind()))?;
         for entry in files.entries()? {
             let mut entry = entry?;
             let path = BString::from(entry.path_bytes().into_owned());
@@ -130,7 +129,8 @@ impl Snapshot {
             };
             editor.upsert(path, kind, object)?;
         }
-        Ok(Self { tree: editor.write()?.detach(), git, storage: Arc::new(storage) })
+        let found = editor.write()?.detach();
+        if found == expected { Ok(Self { tree: found, git, storage: Arc::new(storage) }) } else { Err(SourceError::Changed { expected, found }) }
     }
 }
 
@@ -150,8 +150,8 @@ pub struct WorkingTree {
 impl WorkingTree {
     pub async fn read(folder: &Path) -> Result<Self, SourceError> {
         let folder = fs_err::tokio::canonicalize(folder).await?;
-        let jujutsu = jujutsu::working_copy(&folder).await?;
-        blocking(move || jujutsu.map_or_else(|| git::checkout(&folder), WorkingCopy::checkout)?.capture(&folder)).await
+        let jujutsu = jujutsu::checkout(&folder).await?;
+        blocking(move || jujutsu.map_or_else(|| git::checkout(&folder), Ok)?.capture(&folder)).await
     }
 
     #[must_use]

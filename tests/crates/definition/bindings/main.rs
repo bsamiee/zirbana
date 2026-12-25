@@ -137,9 +137,9 @@ fn the_packages_ship_what_the_schema_renders() -> Result<(), Failure> {
     let schema = Document::schema();
     let bindings = Bindings::compile(&schema).map_err(|errors| errors.first().to_string())?;
     for (language, package) in [(zirbana_bindings::Language::TYPESCRIPT, "sdks/typescript/zirbana"), (zirbana_bindings::Language::PYTHON, "sdks/python/zirbana")] {
-        for file in bindings.render(language, "zirbana", Version::VERSION) {
-            let shipped = Path::new(ROOT).join(package).join(file.path);
-            assert!(fs_err::read_to_string(&shipped)? == file.source, "`cargo xtask generate` writes another {}", shipped.display());
+        for (path, source) in bindings.render(language, "zirbana", Version::VERSION) {
+            let shipped = Path::new(ROOT).join(package).join(path);
+            assert!(fs_err::read_to_string(&shipped)? == source, "`cargo xtask generate` writes another {}", shipped.display());
         }
     }
     Ok(())
@@ -325,9 +325,9 @@ fn a_field_reaches_the_record_under_any_name(#[case] language: zirbana_bindings:
         }
     }))?;
     let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
-    let rendered = Bindings::compile(&schema).map_err(|errors| errors.first().to_string())?.render(language, "zirbana", "1.0.0").into_iter().map(|file| (file.path, file.source));
+    let rendered = Bindings::compile(&schema).map_err(|errors| errors.first().to_string())?.render(language, "zirbana", "1.0.0");
     let shipped = runtime.iter().map(|file| Ok((file.into(), fs_err::read_to_string(Path::new(ROOT).join(sdk).join(file))?)));
-    rendered.map(Ok).chain(shipped).try_for_each(|file: io::Result<(PathBuf, String)>| {
+    rendered.into_iter().map(Ok).chain(shipped).try_for_each(|file: io::Result<(PathBuf, String)>| {
         let (path, text) = file?;
         let path = project.path().join(path);
         fs_err::create_dir_all(path.with_file_name(""))?;

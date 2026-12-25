@@ -2,29 +2,18 @@ use genco::lang::rust;
 use genco::quote;
 use genco::tokens::quoted;
 use heck::{AsShoutySnakeCase, AsSnakeCase};
-use zirbana::resource::connection::Encoding;
+use zirbana::app::App;
 
 use crate::location::Library;
-use crate::variables::{LIBRARY, Record, Variables, WHOLE, formatted, passage};
+use crate::variables::{Entry, LIBRARY, Record, Scalar, Variables, WHOLE, formatted, passage};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn identifier(property: &str) -> String {
-    let name = AsSnakeCase(property).to_string();
-    match syn::parse_str::<syn::Ident>(&name) {
-        Err(_) if matches!(name.as_str(), "crate" | "self" | "super") => format!("{name}_"),
-        Ok(_) if name != "gen" => name,
-        Ok(_) | Err(_) => format!("r#{name}"),
-    }
-}
-
-const fn scalar(encoding: Encoding) -> &'static str {
-    match encoding {
-        Encoding::Text => "String",
-        Encoding::Secret => "Secret",
-        Encoding::Port => "core::num::NonZero<u16>",
-        Encoding::Flag => "bool",
-        Encoding::Integer => "i64",
+    match AsSnakeCase(property).to_string() {
+        name if matches!(name.as_str(), "crate" | "self" | "super") => format!("{name}_"),
+        name if name == "gen" || syn::parse_str::<syn::Ident>(&name).is_err() => format!("r#{name}"),
+        name => name,
     }
 }
 
@@ -40,8 +29,8 @@ fn declaration(name: &str, description: &str, fields: impl IntoIterator<Item = (
     }
 }
 
-fn connection(record: Record) -> rust::Tokens {
-    let fields = record.fields().map(|field| (field.property.to_string(), field.doc, scalar(field.encoding).to_owned()));
+fn connection(record: &Record) -> rust::Tokens {
+    let fields = record.fields().map(|(property, encoding, doc)| (property.to_string(), doc, Scalar::from(encoding).rust.to_owned()));
     declaration(&record.interface.to_string(), record.interface.description(), fields)
 }
 
@@ -53,19 +42,18 @@ pub fn library() -> String {
         use crate::reading::{Secret, Value, Variables, record};
         $['\n']
         record! {
-            $(for record in Record::shared() join ($['\n']) => $(connection(record)))
+            $(for record in Record::every() join ($['\n']) => $(connection(&record)))
         }
     };
     formatted::<rust::Rust>(&tokens)
 }
 
-pub(crate) fn render(variables: &Variables<'_>, library: Library) -> String {
-    let app = &quote!($(quoted(variables.app.as_ref())));
+pub(crate) fn render(app: &App, library: Library) -> String {
+    let variables = Variables::new(app, |key| AsShoutySnakeCase(key).to_string());
+    let held = |entry: &Entry<'_>| entry.typed.name(|scalar| scalar.rust);
+    let fields = variables.entries.iter().map(|entry| (entry.name.clone(), None, held(entry)));
     let source = if library == Library::Embedded { "self::reading" } else { "zirbana_resources" };
     let (shared, own) = variables.shared_and_own(library);
-    let entries = variables.entries.iter().map(|entry| (AsShoutySnakeCase(entry.key.as_ref()).to_string(), entry.variable.as_ref(), entry.typed.name(scalar)));
-    let entries = &entries.collect::<Vec<_>>();
-    let fields = entries.iter().map(|(property, _, typed)| (property.clone(), None, typed.clone()));
     let tokens: rust::Tokens = quote! {
         $(format!("// {}", variables.heading()))
         #![cfg_attr(rustfmt, rustfmt::skip)]
@@ -81,10 +69,10 @@ pub(crate) fn render(variables: &Variables<'_>, library: Library) -> String {
         }
         $['\n']
         $(format!("/// {WHOLE}"))
-        pub const RESOURCES: Resource<Resources> = Resource::new($app, "ZIRBANA");
+        pub const RESOURCES: Resource<Resources> = Resource::new($(quoted(variables.app)), "ZIRBANA");
         $['\n']
-        $(for (property, variable, typed) in entries =>
-            pub const $property$(if property == "RESOURCES" { _ }): Resource<$typed> = Resource::new($app, $(quoted(*variable)));$['\r'])
+        $(for entry in &variables.entries =>
+            pub const $(&entry.name)$(if entry.name == "RESOURCES" { _ }): Resource<$(held(entry))> = Resource::new($(quoted(variables.app)), $(quoted(entry.variable.as_ref())));$['\r'])
         $(if library == Library::Embedded {
             $['\n']
             mod reading {
