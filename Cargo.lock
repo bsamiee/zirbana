@@ -649,29 +649,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aws-sdk-secretsmanager"
-version = "1.134.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36373256a8f25d0494416b770710231d40c4d28f9920d2b2b85311382f13aa34"
-dependencies = [
- "arc-swap",
- "aws-credential-types",
- "aws-runtime",
- "aws-smithy-async",
- "aws-smithy-http",
- "aws-smithy-json",
- "aws-smithy-observability",
- "aws-smithy-runtime",
- "aws-smithy-runtime-api",
- "aws-smithy-schema",
- "aws-smithy-types",
- "aws-types",
- "fastrand",
- "regex-lite",
- "tracing",
-]
-
-[[package]]
 name = "aws-sdk-servicequotas"
 version = "1.128.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1083,9 +1060,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0f70007233e586a768f2ce64eb6446d968eefd89e6bfc389a865c94e3c1866ca"
 dependencies = [
  "aws-smithy-async",
- "aws-smithy-types",
  "futures-core",
- "jiff 1.1.1",
 ]
 
 [[package]]
@@ -10294,7 +10269,7 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "aws-sdk-rds",
- "aws-sdk-secretsmanager",
+ "aws-smithy-types",
  "aws-smithy-types-convert",
  "axum",
  "azure_core",
@@ -10302,13 +10277,12 @@ dependencies = [
  "bytesize",
  "derive_more",
  "futures",
- "google-cloud-gax",
  "google-cloud-sql-v1",
+ "google-cloud-wkt",
  "ipnet",
  "itertools 0.16.0",
  "jiff 1.1.1",
  "reqwest",
- "rstest",
  "rust_decimal",
  "secrecy",
  "serde",
@@ -10810,7 +10784,6 @@ name = "zirbana-valkey"
 version = "0.0.0"
 dependencies = [
  "bollard",
- "bytesize",
  "derive_more",
  "futures",
  "hex",
@@ -10820,10 +10793,12 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-proto",
  "redis",
+ "rstest",
  "secrecy",
  "serde",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-util",
  "zirbana-docker",
  "zirbana-registry",
  "zirbana-telemetry",

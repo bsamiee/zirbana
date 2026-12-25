@@ -1,21 +1,52 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
-use bytesize::GIB;
 use futures::future::join;
-use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Deserialize;
-use zirbana_accounts::digitalocean::Team;
 use zirbana_accounts::{ProviderError, Scope};
+use zirbana_accounts::digitalocean::Team;
+use zirbana_costs::prices::Product;
 use zirbana_costs::prices::digitalocean::skus;
-use zirbana_costs::prices::{Measure, Price, Product};
 
 use super::{Catalog, Offer, Terms};
 use crate::servers::Engine;
 use crate::servers::digitalocean::slug;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[async_trait]
+impl Catalog for Team {
+    fn engines(&self) -> &'static [Engine] { &[Engine::Postgres, Engine::Valkey] }
+
+    async fn list(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> {
+        let (region, size, group) = (self.region()?, terms.size, slug(&terms.engine));
+        let (response, listing) = join(self.client.get::<Listed>(["databases", "options"], &[]), skus(&self.client, &[group])).await;
+        let Listed { mut options, version_availability } = response?;
+        let Some(offered) = options.remove(group).filter(|engine| engine.regions.iter().any(|listed| listed == region)) else { return Ok(None) };
+        let nodes = offered.layouts.iter().filter(|layout| layout.sizes.iter().any(|listed| listed == size)).map(|layout| layout.num_nodes).collect::<Vec<_>>();
+        if nodes.is_empty() {
+            return Ok(None);
+        }
+        let ended = version_availability.get(group).into_iter().flatten().flatten();
+        let ended = ended.filter(|row| [row.end_of_availability, row.end_of_life].into_iter().flatten().any(|end| end <= terms.at)).filter_map(|row| row.release.as_ref()).collect::<BTreeSet<_>>();
+        let (prices, warnings) = listing.quote(size, |product| is_priced_by(size, product));
+        Ok(Some(Offer {
+            engine: terms.engine.clone(),
+            versions: offered.versions.into_iter().filter(|version| !ended.contains(version)).collect(),
+            high_availability: if nodes.iter().flatten().any(|&count| count > 1) { Some(true) } else { nodes.iter().all(Option::is_some).then_some(false) },
+            prices,
+            warnings,
+            ..
+        }))
+    }
+}
+
+fn is_priced_by(size: &str, product: &Product) -> bool {
+    let count = |unit: &str| size.split('-').find_map(|part| part.strip_suffix(unit)).unwrap_or_default();
+    let class = if matches!(size.split('-').nth(1), Some("s" | "amd" | "intel")) { "Shared" } else { "Dedicated" };
+    [("vcpu", count("vcpu")), ("memory_gb", count("gb")), ("cpu_type", class)].into_iter().all(|(name, value)| product.has(name, value))
+}
 
 #[derive(Deserialize)]
 struct Listed {
@@ -27,62 +58,22 @@ struct Listed {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Options {
-    regions: BTreeSet<String>,
-    versions: BTreeSet<String>,
+    regions: Vec<String>,
+    versions: Vec<String>,
     layouts: Vec<Layout>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct Layout {
-    num_nodes: u32,
-    sizes: BTreeSet<String>,
+    num_nodes: Option<u32>,
+    sizes: Vec<String>,
 }
 
 #[derive(Deserialize)]
 struct Version {
     #[serde(rename = "version")]
-    release: String,
+    release: Option<String>,
     end_of_availability: Option<Timestamp>,
     end_of_life: Option<Timestamp>,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-#[async_trait]
-impl Catalog for Team {
-    fn engines(&self) -> &'static [Engine] { &[Engine::Postgres, Engine::Valkey] }
-
-    async fn list(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> {
-        let (region, size, engine) = (self.region()?, terms.size, slug(&terms.engine, terms.tier));
-        let group = engine.replace('_', "-");
-        let (listed, listing) = join(self.client.get::<Listed>(["databases", "options"], &[]), skus(&self.client, &[&group])).await;
-        let Listed { mut options, mut version_availability } = listed?;
-        let offered = options.remove(&engine).filter(|offered| offered.regions.contains(region)).and_then(|offered| {
-            let nodes = offered.layouts.iter().filter(|layout| layout.sizes.contains(size)).map(|layout| layout.num_nodes).max()?;
-            Some((offered.versions, nodes))
-        });
-        Ok(offered.map(|(versions, nodes)| {
-            let rows = version_availability.remove(&engine).flatten().into_iter().flatten();
-            let ended = rows.filter(|row| [row.end_of_availability, row.end_of_life].into_iter().flatten().any(|end| end <= terms.at)).map(|row| row.release).collect::<BTreeSet<_>>();
-            let count = |unit: &str| size.split('-').find_map(|part| part.strip_suffix(unit)?.parse::<u32>().ok());
-            let (vcpus, gibibytes) = (count("vcpu"), count("gb"));
-            let class = if size.starts_with("db-") { "Shared" } else { "Dedicated" };
-            let is_shaped = |product: &Product, name: &str, wanted: Option<u32>| wanted.is_some_and(|amount| product.has(name, &amount.to_string()));
-            let (nodal, unpriced) = listing.quote(size, |product| product.has("cpu_type", class) && is_shaped(product, "vcpu", vcpus) && is_shaped(product, "memory_gb", gibibytes));
-            let nodal = nodal.into_iter().unique_by(|price| (price.amount, price.unit_rate())).collect::<Vec<_>>();
-            let rates = nodal.iter().filter_map(Price::unit_rate).count();
-            let ambiguous = (rates > 1).then(|| format!("The catalog names no size, and {rates} rates fit the vCPUs, memory and CPU class of {size}"));
-            let storage = listing.products.iter().flat_map(|product| &product.prices).filter(|price| price.measure == Measure::Gibibyte).unique_by(|price| (price.amount, price.unit_rate()));
-            Offer {
-                engine: terms.engine.clone(),
-                versions: &versions - &ended,
-                high_availability: Some(nodes > 1),
-                memory_bytes: gibibytes.map(|memory| u64::from(memory) * GIB),
-                vcpus,
-                prices: nodal.iter().chain(storage).cloned().collect(),
-                warnings: unpriced.into_iter().chain(ambiguous).collect(),
-                ..
-            }
-        }))
-    }
 }
