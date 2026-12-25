@@ -9697,6 +9697,7 @@ dependencies = [
  "clap",
  "clap-verbosity-flag",
  "derive_more",
+ "flate2",
  "fs-err",
  "futures",
  "hex",
@@ -9729,6 +9730,7 @@ dependencies = [
  "shlex",
  "sqlx",
  "sysexits",
+ "tar",
  "tempfile",
  "thiserror 2.0.24",
  "tiny_http",
@@ -9748,6 +9750,7 @@ dependencies = [
  "zirbana-deployment",
  "zirbana-docker",
  "zirbana-docker-tests",
+ "zirbana-faults",
  "zirbana-filesystem",
  "zirbana-jobs",
  "zirbana-jobs-tests",
@@ -10005,8 +10008,8 @@ dependencies = [
 name = "zirbana-docker"
 version = "0.0.0"
 dependencies = [
+ "axum",
  "backon",
- "base64 0.23.1",
  "bollard",
  "derive_more",
  "fs-err",
@@ -10036,9 +10039,9 @@ dependencies = [
  "serde_path_to_error",
  "smol-tar",
  "strum 0.28.0",
+ "tar",
  "tempfile",
  "thiserror 2.0.24",
- "tiny_http",
  "tokio",
  "tokio-util",
  "toml 1.2.3+spec-1.1.0",
@@ -10048,6 +10051,7 @@ dependencies = [
  "uuid",
  "validated",
  "zirbana-docker-tests",
+ "zirbana-faults",
  "zirbana-filesystem",
  "zirbana-machine",
  "zirbana-registry",
@@ -10522,6 +10526,7 @@ dependencies = [
  "futures",
  "hex",
  "hmac-sha256",
+ "hyper",
  "itertools 0.16.0",
  "oci-client",
  "oci-spec",
@@ -10536,6 +10541,9 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
+ "uuid",
+ "zirbana-docker-tests",
+ "zirbana-faults",
 ]
 
 [[package]]
