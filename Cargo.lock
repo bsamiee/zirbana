@@ -10026,6 +10026,7 @@ dependencies = [
  "hickory-resolver",
  "itertools 0.16.0",
  "jiff 1.1.1",
+ "proptest",
  "reqwest",
  "rstest",
  "serde",
@@ -10107,9 +10108,11 @@ version = "0.0.0"
 dependencies = [
  "async-trait",
  "futures",
+ "http",
  "itertools 0.16.0",
  "proptest",
  "reqwest",
+ "rstest",
  "secrecy",
  "serde",
  "serde_json",
@@ -10701,6 +10704,7 @@ dependencies = [
  "zirbana-faults",
  "zirbana-filesystem",
  "zirbana-machine",
+ "zirbana-ssh",
  "zirbana-ssh-tests",
  "zirbana-terminal",
 ]

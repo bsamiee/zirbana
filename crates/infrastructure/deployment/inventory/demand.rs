@@ -14,7 +14,7 @@ use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana_accounts::Observation;
-use zirbana_compute::offers::{Availability, Storage};
+use zirbana_compute::offers::{self, Availability, LocationKind, Storage};
 use zirbana_docker::containers::{is_running, labels};
 use zirbana_mesh_networks::peers::Peer;
 use zirbana_placement::PlanError;
@@ -53,9 +53,9 @@ pub(crate) fn evidence<'observed>(
         processes.counts().into_iter().map(move |(process, copies)| (Address::from(process), [(name.clone(), copies)]))
     });
     let addresses = hosts.iter().filter_map(|(&name, host)| Some((name.clone(), host.addresses()?))).collect::<BTreeMap<_, _>>();
-    let peers = peers.into_iter().filter_map(|peer| Some((peer.name.as_deref()?, &peer.observed))).into_group_map();
+    let peers = peers.into_iter().filter(|peer| peer.ready).filter_map(|peer| Some((peer.name.as_deref()?, &peer.observed))).into_group_map();
     let overlay_addresses = addresses.iter().filter_map(|(name, addresses)| {
-        let peer = peers.get(name.as_ref())?.iter().exactly_one().ok().filter(|peer| peer.connected != Some(false))?;
+        let peer = peers.get(name.as_ref())?.iter().exactly_one().ok()?;
         Some((name.clone(), addresses & &peer.addresses)).filter(|(_, common)| !common.is_empty())
     });
     let evidence = Evidence { machines: machines.collect(), running: grouped(running), overlay_addresses: overlay_addresses.collect(), addresses, ..Evidence::default() };
@@ -132,12 +132,19 @@ impl Machine {
                 }
             }
         };
-        let running = server.and_then(|server| server.location.zone.as_ref().or(server.location.region.as_ref()));
-        let sold = || offer?.locations.iter().filter(|location| location.availability == Availability::Offered).exactly_one().ok().map(|location| &location.id);
-        let domain = provider(&declared.capacity).zip(running.or_else(sold));
+        let sold = || offer?.locations.iter().filter(|location| location.availability == Availability::Offered).exactly_one().ok();
+        let place = |region: Option<&str>, zone: Option<&str>| Some([region, zone].into_iter().flatten().join("/")).filter(|place| !place.is_empty());
+        let domain = provider(&declared.capacity).and_then(|provider| {
+            let running = server.and_then(|server| place(server.location.region(provider), server.location.zone.as_deref()));
+            let location = running.or_else(|| match sold()? {
+                offers::Location { kind: LocationKind::Zone { region }, id, .. } => place(region.as_deref(), Some(id)),
+                offers::Location { id, .. } => Some(id.clone()),
+            });
+            Some(FailureDomain { provider: provider.to_string(), location: location? })
+        });
         let prices = offer.into_iter().flat_map(|offer| &offer.prices);
         Limits {
-            failure_domain: domain.map(|(provider, location)| FailureDomain { provider: provider.to_string(), location: location.clone() }),
+            failure_domain: domain,
             cost: prices.filter_map(|price| Some(Price { currency: price.currency.clone(), per_second: price.unit_rate()? })).exactly_one().ok(),
             ..capacity
         }
@@ -169,6 +176,8 @@ impl Inventory {
         let serving = requested.processes.iter().filter(|run| !run.trigger.is_task()).map(|run| &run.process);
         let is_unseen = |name: &Name| self.machines.get(name).is_some_and(|machine| machine.host.as_ref().and_then(ssh::Observation::containers).is_none());
         let recorded = state.map_or_default(|state| recorded(state, serving, is_unseen));
+        let is_ordered = |name: &Name| self.machines.get(name).is_some_and(|machine| machine.provision == Some(Provision::Allocate));
+        let standing = recorded.running.into_iter().map(|(workload, on)| (workload, on.into_iter().filter(|(machine, _)| !is_ordered(machine)).collect()));
         let images = planner.images(requested).into_iter().filter_map(|(user, image)| Some((user, self.platforms.get(&image.whole())?))).collect_vec();
         let machines = named.machines.iter().filter_map(|declared| {
             let name = declared.id.name();
@@ -183,7 +192,7 @@ impl Inventory {
         let (quotas, notes) = self.quotas();
         let evidence = Evidence {
             machines: machines.collect(),
-            running: grouped(observed.running.into_iter().chain(recorded.running)),
+            running: grouped(observed.running.into_iter().chain(standing)),
             compute: compute(reached),
             addresses: private.filter(|(_, held)| !held.is_empty()).chain(observed.addresses).collect(),
             pending_network: starting.clone(),
@@ -206,8 +215,8 @@ impl Inventory {
         let demands = included.map(|allocation| (allocation.machine.name(), demand(&allocation))).into_grouping_map().sum();
         self.machines.iter_mut().for_each(|(name, machine)| machine.requested = demands.get(name).copied().unwrap_or_default());
         self.notes.extend(placement.termination.map(|_| "the time for placement ran out, so another assignment may keep more workloads where they run, spread them wider or cost less".to_owned()));
-        self.failures.extend(placement.refused.iter().map(|(address, conflicts)| DeploymentError::from(PlanError::Conflicts(conflicts.clone())).at(address.clone())));
         (!planner.is_whole()).then(|| self.narrow(|subject| works::concerns(&placement.selection, true, named, subject)));
+        self.failures.extend(placement.refused.iter().map(|(address, conflicts)| DeploymentError::from(PlanError::Conflicts(conflicts.clone())).at(address.clone())));
         self.failures.extend(crate::ingress::unreachable(named, &placement).into_iter().map(|(subject, error)| error.at(subject)));
         self.failures.extend(state.into_iter().flat_map(|state| works::unusable(&placement, state, &operator.topology(named))));
         Some(placement)
