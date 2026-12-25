@@ -65,7 +65,7 @@ async fn a_dropped_command_ends_with_every_process_it_started(#[case] script: &s
 #[tokio::test]
 async fn a_finished_command_leaves_running_what_it_started() -> Result<(), Box<dyn Error>> {
     let folder = TempDir::new()?;
-    let ((answers, mut answer, _), (requests, _, mut request)) = (fifo(folder.path(), "answers")?, fifo(folder.path(), "requests")?);
+    let ((answers, mut answer, _writer), (requests, _reader, mut request)) = (fifo(folder.path(), "answers")?, fifo(folder.path(), "requests")?);
     let daemon = r#"{ read -r line; echo "$line"; } <"$1" >"$2" 2>/dev/null & echo started"#;
     assert_eq!(Machine::Local.exec(shell(daemon, [requests, answers]), &[], Privilege::User).await?, b"started\n");
     request.write_all(b"serving\n").await?;
