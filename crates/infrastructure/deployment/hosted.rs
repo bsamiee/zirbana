@@ -23,7 +23,7 @@ use zirbana::reference::{Address, Origin, Segment};
 use zirbana_accounts::digitalocean::Team;
 use zirbana_accounts::{Declaration, Lookup, Observation, Recorded, Records, Scope, Supplier, Survey};
 use zirbana_managed_databases::offers::Offer;
-use zirbana_managed_databases::pools::{self, Pool, Pooler};
+use zirbana_managed_databases::pools::{self, Pool};
 use zirbana_managed_databases::servers::{self, Access, Capacity, Connection, Endpoint, Engine, Server};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::connection::{HostedEndpoint, NamedPool, PostgresPool, Tls};
@@ -158,7 +158,7 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
         let wanted = servers::Request {
             name,
             engine: Engine::Postgres,
-            origin: servers::Origin::Empty { edition: None, version: Some(&version), administrator: None },
+            origin: servers::Origin::Empty { version: Some(&version), administrator: None },
             capacity: &capacity,
             network: None,
             sources: None,
@@ -208,15 +208,15 @@ pub(crate) async fn share(
         _ => None,
     });
     let requests = requests.update(|desired| _ = desired.settings.entry(IDLE_IN_TRANSACTION.0.to_owned()).or_insert_with(|| IDLE_IN_TRANSACTION.1.to_owned())).collect::<Vec<_>>();
-    let open = team.pools(&cluster.identity.id).await?;
+    let open = pools::held(&team, &cluster.identity.id).await?;
     let (named, databases) = (Mutex::new(BTreeMap::new()), Mutex::new(Vec::new()));
     let pooled = async |database: &str, connections: Option<u64>| {
         let user = &requests.iter().find(|request| request.native_name == database).ok_or_else(|| unsupported_by(name, format!("declares no database {database}")))?.roles.writer;
         let size = connections.and_then(|connections| NonZero::new(u32::try_from(connections).ok()?)).ok_or_else(|| unsupported_by(name, "invalid pool size"))?;
-        let (holder, settings) = (Uuid::new_v5(&owner, user.as_bytes()), pools::Settings { database, user: Some(user), size, .. });
+        let holder = Uuid::new_v5(&owner, user.as_bytes());
         let changed = match open.iter().find(|pool| pool.is_owned_by(holder)) {
-            Some(pool) => pools.change(&Recorded { identity: pool.identity.clone(), owner: Some(holder) }, &settings, owner).await,
-            None => pools.create(pools::Request { server: &cluster, settings }, holder).await,
+            Some(pool) => pools.change(&Recorded { identity: pool.identity.clone(), owner: Some(holder) }, &size, owner).await,
+            None => pools.create(pools::Request { server: &cluster, database, user, size }, holder).await,
         }?;
         let pool = OptionFuture::from(changed.id.as_deref().map(|id| pools.read(Lookup::Id(id)))).await.transpose()?.flatten();
         let pool = pool.ok_or_else(|| unsupported_by(name, "the provider holds no such pool"))?.observed;
@@ -243,7 +243,7 @@ pub(crate) async fn release_pools(change: &Change, unclaimed: &BTreeSet<String>,
     let (identity, owner) = (&held.identity, change.configuration.holder(held));
     let team = change.configuration.account(accounts).await?;
     let pools: &dyn Supplier<Pool> = &team;
-    for pool in team.pools(&identity.id).await? {
+    for pool in pools::held(&team, &identity.id).await? {
         let holder = unclaimed.iter().map(|database| Uuid::new_v5(&owner, database.as_bytes())).find(|holder| pool.is_owned_by(*holder));
         if holder.is_some() {
             pools.remove(&Recorded { identity: pool.identity.clone(), owner: holder }, owner).await?;

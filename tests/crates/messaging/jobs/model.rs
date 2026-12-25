@@ -142,7 +142,7 @@ impl Model {
         let read = self.log.iter().copied().enumerate().take(end).skip(start).collect::<Vec<_>>();
         for (position, (number, key)) in read {
             let is_behind = key.is_some() && self.open().any(|job| job.key == key);
-            let due = if is_behind { Duration::MAX } else { self.now + Duration::from_nanos((position - start) as u64) };
+            let due = if is_behind { Duration::MAX } else { self.now };
             self.jobs.push(Job { position: Some(position), ..Job::new(number, key, due) });
         }
         self.group = Some(end.max(start));
@@ -169,7 +169,7 @@ impl Model {
                     spent.state = State::Dead(DeadLetterCause::Attempts);
                     self.unblock();
                 }
-                None => break due.into_iter().filter(|(at, _)| *at == first).map(|(_, tied)| tied).collect(),
+                None => break due.into_iter().filter(|(at, _)| *at == first).map(|(_, tied)| tied).take(if is_stream { 1 } else { usize::MAX }).collect(),
             }
         }
     }
