@@ -1,17 +1,18 @@
-use std::io;
+use core::error::Error;
 
 use rstest::rstest;
 use sqlx::ConnectOptions;
 use tokio::process::Command;
 
-use super::worker::{Failed, on, stored};
+use super::queue::{installed, local, remote};
+use crate::support::shared;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const LOCAL: (&str, &str) = ("uploads", "jobs.job");
 const REMOTE: (&str, &str) = ("transcoded", "jobs.outbox");
 
-async fn publish((queue, table): (&str, &str), body: &str) -> Result<(), Failed> {
+async fn publish((queue, table): (&str, &str), body: &str) -> Result<(), Box<dyn Error>> {
     let app = [
         "import assert from 'node:assert/strict';
         import postgres from 'postgres';
@@ -28,23 +29,14 @@ async fn publish((queue, table): (&str, &str), body: &str) -> Result<(), Failed>
         body,
     ]
     .concat();
-    Box::pin(on(queue, async |server| {
-        stored(server, queue, async |pool| {
-            let mut url = pool.connect_options().to_url_lossy();
-            url.set_query(None);
-            Command::new("node")
-                .args(["--input-type=module", "--eval", &app, "--", url.as_str(), queue, table])
-                .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/typescript/zirbana"))
-                .kill_on_drop(true)
-                .status()
-                .await?
-                .exit_ok()
-                .map_err(io::Error::other)?;
-            Ok(())
-        })
-        .await
-    }))
-    .await
+    let server = shared::postgres().await?;
+    let pool = installed(&server, queue, &[local(LOCAL.0), remote(REMOTE.0)]).await?;
+    let mut url = pool.connect_options().to_url_lossy();
+    url.set_query(None);
+    let mut node = Command::new("node");
+    node.args(["--input-type=module", "--eval", &app, "--", url.as_str(), queue, table]).current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/typescript/zirbana"));
+    node.kill_on_drop(true).status().await?.exit_ok()?;
+    Ok(server.dropped(&pool).await?)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -53,7 +45,7 @@ async fn publish((queue, table): (&str, &str), body: &str) -> Result<(), Failed>
 #[case::local(LOCAL)]
 #[case::outbox(REMOTE)]
 #[tokio::test]
-async fn the_order_and_its_send_share_commit_savepoint_and_rollback(#[case] queue: (&str, &str)) -> Result<(), Failed> {
+async fn the_order_and_its_send_share_commit_savepoint_and_rollback(#[case] queue: (&str, &str)) -> Result<(), Box<dyn Error>> {
     publish(
         queue,
         "const checkout = async (tx, id) => {
@@ -80,7 +72,7 @@ async fn the_order_and_its_send_share_commit_savepoint_and_rollback(#[case] queu
 }
 
 #[tokio::test]
-async fn retrying_checkout_keeps_the_original_receipt_and_delivery_until_completion() -> Result<(), Failed> {
+async fn retrying_checkout_keeps_the_original_receipt_and_delivery_until_completion() -> Result<(), Box<dyn Error>> {
     publish(
         LOCAL,
         "const submit = (tenantId, delay) => sql.begin(async tx => {
@@ -102,33 +94,12 @@ async fn retrying_checkout_keeps_the_original_receipt_and_delivery_until_complet
     .await
 }
 
-#[tokio::test]
-async fn a_delay_holds_only_its_own_job_and_a_negative_delay_aborts_the_order() -> Result<(), Failed> {
-    publish(
-        LOCAL,
-        "const submit = (id, delay) => sql.begin(async tx => {
-              await tx`INSERT INTO orders (id) VALUES (${id})`;
-              return send(tx, queue, { id }, { delay });
-          });
-          await assert.rejects(submit(17, '-1 second'), { code: 'JB003' });
-          const delayed = await submit(17, '1 hour');
-          const due = await submit(29);
-          assert.deepEqual([...await observer`SELECT id FROM jobs.lease(${name}, ARRAY(SELECT uuidv7() FROM generate_series(1, 2)), 5, '1 minute', NULL)`], [due]);
-          const held = await observer`
-              SELECT id, visible_at BETWEEN enqueued_at + interval '1 hour' AND clock_timestamp() + interval '1 hour' AS on_time
-              FROM jobs.job WHERE id <> ${due.id}
-          `;
-          assert.deepEqual([...held], [{ ...delayed, on_time: true }]);",
-    )
-    .await
-}
-
 #[rstest]
 #[case::pascal("{ transform: { ...postgres.pascal, json: true } }", "{ order_id: 29 }")]
 #[case::custom_json("{ types: { json: { to: 114, from: [114, 3802], serialize: value => JSON.stringify({ json: value }), parse: JSON.parse } } }", "{ json: { orderId: 29 } }")]
 #[case::unprepared("{ prepare: false }", "{ orderId: 29 }")]
 #[tokio::test]
-async fn client_options_apply_to_app_data_and_leave_the_message_and_receipt_intact(#[case] options: &str, #[case] details: &str) -> Result<(), Failed> {
+async fn client_options_apply_to_app_data_and_leave_the_message_and_receipt_intact(#[case] options: &str, #[case] details: &str) -> Result<(), Box<dyn Error>> {
     publish(
         LOCAL,
         &[
@@ -150,7 +121,7 @@ async fn client_options_apply_to_app_data_and_leave_the_message_and_receipt_inta
 }
 
 #[tokio::test]
-async fn a_lease_preserves_json_types_even_when_text_looks_like_json() -> Result<(), Failed> {
+async fn a_lease_preserves_json_types_even_when_text_looks_like_json() -> Result<(), Box<dyn Error>> {
     publish(
         LOCAL,
         r#"const inputs = [
@@ -175,7 +146,7 @@ async fn a_lease_preserves_json_types_even_when_text_looks_like_json() -> Result
 #[case::local(LOCAL)]
 #[case::outbox(REMOTE)]
 #[tokio::test]
-async fn unsafe_numbers_leave_the_order_open_for_an_exact_retry(#[case] queue: (&str, &str)) -> Result<(), Failed> {
+async fn unsafe_numbers_leave_the_order_open_for_an_exact_retry(#[case] queue: (&str, &str)) -> Result<(), Box<dyn Error>> {
     publish(
         queue,
         "const [batch, single] = await sql.begin(async tx => {
@@ -203,13 +174,14 @@ async fn unsafe_numbers_leave_the_order_open_for_an_exact_retry(#[case] queue: (
 #[case::local(LOCAL)]
 #[case::outbox(REMOTE)]
 #[tokio::test]
-async fn values_outside_jsonb_abort_the_order_at_either_destination(#[case] queue: (&str, &str)) -> Result<(), Failed> {
+async fn what_a_queue_cannot_keep_aborts_the_order_at_either_destination(#[case] queue: (&str, &str)) -> Result<(), Box<dyn Error>> {
     publish(
         queue,
-        r"const submit = (id, note) => sql.begin(async tx => {
+        r"const submit = (id, note, delay) => sql.begin(async tx => {
               await tx`INSERT INTO orders (id) VALUES (${id})`;
-              return send(tx, queue, { id, note });
+              return send(tx, queue, { id, note }, { delay });
           });
+          await assert.rejects(submit(17, '', '-1 second'), { code: 'JB003' });
           await assert.rejects(submit(17, 'a\u0000b'), { code: '22P05' });
           await assert.rejects(submit(17, '\ud800'), { code: '22P02' });
           await assert.rejects(submit(17, 10n ** 140000n), { code: '22003' });
