@@ -103,7 +103,7 @@ impl SchemaInputs {
     }
 
     pub(crate) fn folders(&self) -> BTreeMap<PathBuf, Arc<BTreeMap<PathBuf, Vec<u8>>>> {
-        let captured = self.0.values().flat_map(BTreeMap::values).filter_map(|input| match input {
+        let captured = self.0.values().filter_map(|input| match input {
             SchemaInput::Captured(captured) => Some((captured.source.folder.to_path_buf(), Arc::clone(&captured.files))),
             SchemaInput::Applied(_) => None,
         });
