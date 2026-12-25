@@ -7,12 +7,12 @@ use url::Host;
 use validated::Validated;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
+use zirbana_postgres::pgbouncer;
 
 use super::Credential;
 use crate::PlanError;
 use crate::catalog::{REGION, Routing, ServiceEngine, interface, ports};
 use crate::errors::service;
-use crate::postgres::POOLER;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -106,7 +106,7 @@ pub(super) fn endpoint<'target>(
     };
     let (server, pooler) = match listening {
         [] => return Err(refused(format!("gives no connection value for {category}"))),
-        [server, poolers @ ..] => (reached(*server, instance.to_string()), poolers.first().map(|&port| reached(port, format!("{instance}-{POOLER}"))).transpose()),
+        [server, poolers @ ..] => (reached(*server, instance.to_string()), poolers.first().map(|&port| reached(port, format!("{instance}-{}", pgbouncer::NAME))).transpose()),
     };
     let endpoint = Validated::from(server).map2(Validated::from(pooler), |(host, port), pooler| HostedEndpoint {
         host,

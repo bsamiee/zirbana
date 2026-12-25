@@ -14,7 +14,7 @@ use zirbana_docker::statistics::ContainerUsage;
 use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::postgres::{POOLER, POOLER_PORT};
+use zirbana_postgres::pgbouncer;
 use zirbana_postgres::pgbouncer::PoolerSample;
 use zirbana_postgres::statistics::ServerSample as PostgresSample;
 use zirbana_valkey::ServerSample as ValkeySample;
@@ -72,8 +72,10 @@ impl ContainerSamples {
         let pools = record
             .into_iter()
             .flat_map(|record| &record.instances)
-            .filter(|(_, instance)| instance.postgres.is_some() || instance.ports.contains_key(&POOLER_PORT))
-            .filter_map(|(name, instance)| Some((unit(project, name, Some(POOLER)).ok()?, ServiceTarget { docker, project, stored: InstanceRecord { name, instance }, bound: sampling.parallel })))
+            .filter(|(_, instance)| instance.postgres.is_some() || instance.ports.contains_key(&pgbouncer::PORT))
+            .filter_map(|(name, instance)| {
+                Some((unit(project, name, Some(pgbouncer::NAME)).ok()?, ServiceTarget { docker, project, stored: InstanceRecord { name, instance }, bound: sampling.parallel }))
+            })
             .collect::<BTreeMap<_, _>>();
         let sampled = stream::iter(held.into_iter().filter(|container| project.runs_currently(container)))
             .map(|container| read(docker, container, &pools, sampling))

@@ -8,8 +8,10 @@ use zirbana::app::source::ImageDigest;
 use zirbana::hosting::{SelfHostedService, ServiceKind};
 use zirbana::names::Name;
 use zirbana::quantities::Size;
+use zirbana_postgres::pgbouncer;
+use zirbana_postgres::server::PORT;
 
-use crate::postgres::{POOLER_PORT, PORT, longest_name};
+use crate::postgres::longest_name;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -51,7 +53,7 @@ impl ServiceEngine {
         match self {
             Self::Postgres => Offering {
                 serves: &[ServiceKind::RelationalDatabase],
-                ports: &[PORT, POOLER_PORT],
+                ports: &[PORT, pgbouncer::PORT],
                 requirements: Some(Requirements { secrets: &[Generated::Password], volume: Some("/var/lib/postgresql") }),
             },
             Self::Valkey | Self::Redis => Offering {

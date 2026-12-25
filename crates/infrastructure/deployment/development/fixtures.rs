@@ -13,9 +13,11 @@ use zirbana_docker::{Docker, projects};
 use zirbana_leases::{Isolation, LeaseKey, LeaseRequest, ReleaseMode};
 use zirbana_placement::catalog::{ServiceEngine, instance};
 use zirbana_placement::connection::{Connection, outputs};
-use zirbana_placement::postgres::{POOLER_PORT, PORT, installation};
+use zirbana_placement::postgres::installation;
 use zirbana_postgres::docker::{self, Fixture, FixtureDatabase};
+use zirbana_postgres::pgbouncer;
 use zirbana_postgres::schema::read;
+use zirbana_postgres::server::PORT;
 use zirbana_postgres::statements::Description;
 
 use crate::development::checkouts::registered;
@@ -66,7 +68,7 @@ pub(crate) async fn lease(docker: &Docker, home: EngineHome<'_>, owner: &project
 
 pub(crate) fn connection(fixture: &Fixture) -> Result<Vec<(Property, SecretString)>, DeploymentError> {
     let category = ServiceKind::RelationalDatabase;
-    let ports = [(PORT, fixture.ports.server), (POOLER_PORT, fixture.ports.pooler)].into();
+    let ports = [(PORT, fixture.ports.server), (pgbouncer::PORT, fixture.ports.pooler)].into();
     let connection = Connection::Database { native_name: &fixture.database, login: &fixture.database, password: &fixture.password, reader: &fixture.reader_password };
     Ok(outputs(connection, category, &instance(category), ServiceEngine::Postgres, &ports)?)
 }

@@ -14,10 +14,10 @@ use zirbana::resource::bucket::Bucket;
 use zirbana::resource::postgres::Postgres;
 use zirbana::resource::queue::{Queue, Receive, Role};
 use zirbana::resource::stream::Stream;
+use zirbana_postgres::server::MAX_IDENTIFIER_LENGTH;
 
 use super::{BucketPolicy, DeliveryMode, MessageBinding, NativeNames, Share, ShareKind, sender_role};
 use crate::catalog::interface;
-use crate::postgres::MAX_IDENTIFIER_LENGTH;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
