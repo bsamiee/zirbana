@@ -1,4 +1,4 @@
-#![feature(error_reporter)]
+#![feature(default_field_values, error_reporter)]
 
 pub mod alerts;
 mod errors;

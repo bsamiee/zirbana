@@ -373,6 +373,18 @@ pub(crate) fn built_app(project: &Project, image: &str) -> Option<Name> {
     image.repository().strip_prefix(&format!("{NAMESPACE}/{}/", project.name))?.parse().ok()
 }
 
+pub(crate) async fn discard_unneeded(docker: &Docker, project: &Project, known: &[Digest], needed: &[Digest], is_whole: bool, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+    let is_one_of = |held: &Image, among: &[Digest]| among.iter().any(|digest| held.has_digest(digest));
+    let is_pulled = |held: &Image, image: &str| image == held.id.as_ref() || image.parse::<Reference>().is_ok_and(|name| name.digest().is_some());
+    let is_ours = |held: &Image, image: &str| match built_app(project, image) {
+        Some(_) => is_whole || is_one_of(held, known),
+        None => is_pulled(held, image) && is_one_of(held, known),
+    };
+    let pruned = docker.prune_images(None, |held, image| !is_ours(held, image) || is_one_of(held, needed), bound).await?;
+    tracing::info!(project = project.name, images = pruned.len(), "removed what no release needs");
+    Ok(())
+}
+
 async fn loaded(capture: &Capture, registry: &Client, (project, app): (&Project, &App), engines: &NEVec<&Docker>) -> Result<PinnedImage, DeploymentError> {
     let repository = local(project, app.id.name());
     Ok(Box::pin(capture.build(&Build { registry, repository: &repository, destination: Destination::Engines(engines), .. })).await?)

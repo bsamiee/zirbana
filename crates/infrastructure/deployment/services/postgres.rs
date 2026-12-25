@@ -33,6 +33,7 @@ use crate::changes::{Live, Standing};
 use crate::containers::pinned;
 use crate::record::{Instance, InstanceRecord};
 use crate::state::Snapshot;
+use crate::worker::Transfers;
 use crate::{DeploymentError, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -65,7 +66,7 @@ pub(crate) struct DatabaseRequest<'request> {
 
 impl<'request> DatabaseRequest<'request> {
     pub(crate) fn new(share: &'request Share, (extensions, settings): (&BTreeSet<Extension>, &BTreeMap<String, Setting>), limits: Limits) -> Self {
-        const NO_QUEUES: &QueueRequest = &QueueRequest { definitions: Vec::new(), relay_targets: 0, producers: BTreeMap::new() };
+        const NO_QUEUES: &QueueRequest = &QueueRequest { definitions: Vec::new(), producers: BTreeMap::new() };
         Self {
             owner: &share.owner,
             native_name: share.object(),
@@ -320,22 +321,27 @@ impl DatabaseRequest<'_> {
 
 // --- [RECONCILIATION]
 
+pub(crate) struct Reconciled {
+    pub(crate) leaves_databases: bool = false,
+    pub(crate) failures: Vec<DeploymentError>,
+}
+
 pub(crate) async fn reconcile(
     server: &Server<'_>,
     stored: InstanceRecord<'_>,
     desired: &[DatabaseRequest<'_>],
-    draining: Option<&BTreeSet<String>>,
+    (transfers, retires): (&Transfers, bool),
     created: impl AsyncFnOnce(&BTreeSet<&Address>) -> Result<(), DeploymentError>,
     opened: impl AsyncFn(&DatabaseRequest<'_>, Option<u64>) -> Result<(), DeploymentError>,
     settled: impl Fn(&Address, Result<(), DeploymentError>),
-) -> Result<Vec<DeploymentError>, DeploymentError> {
+) -> Result<Reconciled, DeploymentError> {
     let databases = desired.iter().map(DatabaseRequest::spec).collect::<Vec<_>>();
     let recorded = recorded_roles(desired, stored.instance);
-    let declared = queues::logins(desired, &BTreeMap::new(), stored.name, &LiveState::default());
+    let declared = queues::logins(desired, &BTreeMap::new(), transfers);
     let spec = ServerSpec { databases: &databases, logins: &declared, recorded: &recorded };
     let (observed, unread) = server.observe(&spec, &passwords(stored.instance)).await?;
-    let (work, unreviewed) = queues::review(server, (desired, &recorded), stored.instance, &observed, draining).await;
-    let logins = queues::logins(desired, &work, stored.name, &observed);
+    let (work, unreviewed) = queues::review(server, (desired, &recorded), stored.instance, &observed, transfers).await;
+    let logins = queues::logins(desired, &work, transfers);
     let spec = ServerSpec { logins: &logins, ..spec };
     let (plan, unplanned) = server.plan(&spec, &observed, unread).await;
     let is_selected = |database: &str| {
@@ -349,6 +355,8 @@ pub(crate) async fn reconcile(
     let failed = unreviewed.into_iter().map(|(database, failure)| (database.to_owned(), failure)).chain(unplanned);
     let failed = failed.filter(|(database, _)| is_selected(database)).collect::<BTreeMap<_, _>>();
     let plan = plan.without(&spec, |database| failed.contains_key(database)).of(&spec, is_selected);
+    let (leaving, changes): (Vec<_>, Vec<_>) = plan.changes.into_iter().partition(|change| !retires && matches!(change, DatabaseChange::LeaveDatabases { .. }));
+    let plan = ServerPlan { changes, ..plan };
     let making = plan.created();
     created(&desired.iter().filter(|request| making.contains(request.native_name)).map(|request| request.owner).collect()).await?;
     let known = desired.iter().map(|request| request.native_name).chain(work.keys().copied());
@@ -377,5 +385,5 @@ pub(crate) async fn reconcile(
         Ok(())
     };
     let left = server.apply(&plan, &ready, &|role| stored.instance.share_secret(role, Generated::Password), attached, async |database: &str, result| finish(database, result)).await;
-    Ok(left.into_iter().chain(undeclared.into_inner()).collect())
+    Ok(Reconciled { leaves_databases: !leaving.is_empty(), failures: left.into_iter().chain(undeclared.into_inner()).collect() })
 }

@@ -204,13 +204,13 @@ async fn a_local_server_whose_volume_was_deleted_starts_empty_on_its_port() -> R
     let case = LocalServices::new("host-lost-volume").await?;
     let apply = async || case.apply(json!({"portfolio": {"sessions": { "kv": {} }}}), shared(ResourceKind::Kv, &[])).await;
     apply().await?;
-    let held = case.stored(ServiceKind::KeyValue).await?;
-    let (port, admin, unit) = (recorded_port(&held, REDIS)?, secret(&held, Generated::Password)?, case.container(ServiceKind::KeyValue));
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Kv)).await?;
+    let (port, admin, unit) = (recorded_port(&held, REDIS)?, secret(&held, Generated::Password)?, case.container(ServiceKind::Resource(ResourceKind::Kv)));
     assert_eq!(call::<String>(&login(port, "default", admin).await?, &["SET", "kept", "value"]).await?, "OK");
     case.docker.remove(&unit).await?;
     case.docker.remove_volume(&unit).await?;
     apply().await?;
-    let again = case.stored(ServiceKind::KeyValue).await?;
+    let again = case.stored(ServiceKind::Resource(ResourceKind::Kv)).await?;
     assert_eq!(recorded_port(&again, REDIS)?, port);
     assert_ne!(again.volume_created_at, held.volume_created_at);
     assert_eq!(call::<Option<String>>(&login(port, "default", secret(&again, Generated::Password)?).await?, &["GET", "kept"]).await?, None);

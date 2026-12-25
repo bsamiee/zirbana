@@ -1,3 +1,4 @@
+use core::iter;
 use core::num::NonZero;
 use std::error::Report;
 use std::path::{Path, PathBuf};
@@ -137,8 +138,8 @@ impl Failure {
     pub(crate) fn new(error: &DeploymentError, partial: Option<Value>, directory: Option<&Path>) -> Self {
         let positions = error.positions().into_iter().map(|(position, related)| Position { file: position.0.display().to_string(), line: position.1, related }).collect();
         let next = error.advice().map(|Advice { command, environment }| {
-            let arguments = [("environment", json!(environment))].into_iter().chain(directory.map(|directory| ("directory", json!(directory))));
-            Next { name: tool_name(command), arguments: arguments.map(|(name, value)| (name.to_owned(), value)).collect() }
+            let directory = directory.map(|directory| ("directory".to_owned(), json!(directory)));
+            Next { name: tool_name(command), arguments: iter::chain([("environment".to_owned(), json!(environment))], directory).collect() }
         });
         Self { message: Report::new(error).to_string(), class: error.class(), next, partial, cancelled: error.is_cancelled(), positions }
     }

@@ -2555,6 +2555,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "fallible-iterator"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4443176a9f2c162692bd3d352d745ef9413eec5782a80d8fd6f8a1ac692a07f7"
+
+[[package]]
 name = "faster-hex"
 version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4336,12 +4342,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hmac-sha256"
-version = "1.1.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85cee263a262c89b17538eb1e14bda909041bd04697952806b2e5511afa42fc6"
-
-[[package]]
 name = "hpke"
 version = "0.15.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5339,12 +5339,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
 
 [[package]]
-name = "negotiator"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f3527dd5f9e904b119418f5246d2701ba72ec5f8381223a455fa27a0c2df80d"
-
-[[package]]
 name = "new_zealand"
 version = "1.0.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6068,6 +6062,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
 dependencies = [
  "portable-atomic",
+]
+
+[[package]]
+name = "postgres-protocol"
+version = "0.6.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66fa7b6325c7a79f4910bff926c57c858fd5fcd64ce0d8e8da19ab0719466ce0"
+dependencies = [
+ "base64 0.23.1",
+ "byteorder",
+ "bytes",
+ "fallible-iterator",
+ "hmac",
+ "md-5",
+ "memchr",
+ "rand 0.10.5",
+ "sha2",
+ "stringprep",
 ]
 
 [[package]]
@@ -9487,6 +9499,7 @@ dependencies = [
  "hyper-util",
  "itertools 0.16.0",
  "jiff 1.1.1",
+ "object_store",
  "reqwest",
  "rstest",
  "rust_decimal",
@@ -9669,6 +9682,7 @@ dependencies = [
  "plist",
  "proptest",
  "rand 0.10.5",
+ "rcgen",
  "redis",
  "reqwest",
  "rmcp",
@@ -9906,6 +9920,7 @@ dependencies = [
  "shlex",
  "sqlx",
  "strum 0.28.0",
+ "temp-env",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
@@ -10069,11 +10084,13 @@ name = "zirbana-faults"
 version = "0.0.0"
 dependencies = [
  "aws-smithy-runtime-api",
+ "axum",
  "derive_more",
  "futures",
  "hyper",
  "hyper-util",
  "proptest",
+ "tempfile",
  "tokio",
  "tokio-util",
 ]
@@ -10443,7 +10460,7 @@ dependencies = [
  "fs-err",
  "futures",
  "hex",
- "hmac-sha256",
+ "hmac",
  "itertools 0.16.0",
  "jiff 1.1.1",
  "nonempty-collections",
@@ -10452,6 +10469,7 @@ dependencies = [
  "opentelemetry-semantic-conventions",
  "pbkdf2",
  "petgraph",
+ "postgres-protocol",
  "proptest",
  "rand 0.10.5",
  "rstest",
@@ -10474,6 +10492,7 @@ dependencies = [
  "zirbana-filesystem",
  "zirbana-registry",
  "zirbana-telemetry",
+ "zirbana-terminal",
 ]
 
 [[package]]
@@ -10667,6 +10686,7 @@ version = "0.0.0"
 dependencies = [
  "derive_more",
  "fs-err",
+ "futures",
  "hmac",
  "nix 0.32.0",
  "russh",
@@ -10761,7 +10781,6 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "backon",
- "derive_more",
  "flate2",
  "fs-err",
  "futures",
@@ -10769,7 +10788,6 @@ dependencies = [
  "http-body-util",
  "itertools 0.16.0",
  "jiff 1.1.1",
- "negotiator",
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry-semantic-conventions",
@@ -10779,6 +10797,7 @@ dependencies = [
  "proptest",
  "prost",
  "rcgen",
+ "regex",
  "reqwest",
  "rstest",
  "serde",

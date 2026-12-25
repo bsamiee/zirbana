@@ -18,7 +18,7 @@ use tempfile::TempDir;
 use zirbana_faults::{Line, interleaved, order, paused};
 use zirbana_state::store::Stored;
 use zirbana_state::{Files, Scope, StateFailure, Store};
-use zirbana_state_tests::{Memory, Step, follows, holder, keeps, over};
+use zirbana_state_tests::{Memory, Parted, Step, follows, holder, keeps, over};
 
 use crate::Claim;
 
@@ -70,6 +70,13 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
 #[property_test]
 fn an_environment_answers_every_sequence_as_a_map_with_one_writer_per_address(#[strategy = steps()] steps: Vec<Step>) {
     paused(async { tokio::spawn(async move { follows(&over(Memory::default()), steps).await }).await })???;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ended_claim_answers_a_removal_of_what_it_never_saw_and_the_value_of_its_successor_stays() -> Result<(), Parted> {
+    let everything = |by| Step::Claim { by, write: "", read: None };
+    let written = |by, value| Step::Write { by, changes: vec![("app", value)] };
+    follows(&over(Memory::default()), [everything(0), Step::TakeOver { at: "" }, everything(2), written(2, Some(0)), written(0, None)]).await
 }
 
 #[property_test(config = ProptestConfig::with_cases(32))]

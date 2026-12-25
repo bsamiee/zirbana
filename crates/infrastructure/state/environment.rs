@@ -177,6 +177,8 @@ impl Environment {
 
     // --- [CLAIMS]
 
+    pub(crate) async fn require_held(&self, claim: Uuid) -> Result<(), StateFailure> { self.open().await?.is_some_and(|(_, head)| head.is_held(claim)).ok_or_else(|| self.ended()) }
+
     pub async fn claim<A: Address, V: Value>(&self, scope: Scope, holder: &Holder) -> Result<Claim<A, V>, StateFailure> {
         let id = Uuid::new_v4();
         let (presence, opened) = tokio::join!(self.attend(id), self.open());

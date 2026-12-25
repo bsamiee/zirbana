@@ -6,6 +6,7 @@ use itertools::Itertools;
 use reqwest::{Method, RequestBuilder};
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
+use uuid::Uuid;
 
 use crate::errors::{ProviderError, present};
 use crate::http::{self, Response};
@@ -16,8 +17,16 @@ use crate::provider::Provider;
 #[derive(Debug, Clone, Deref, From)]
 pub struct Client(http::Client);
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct Account {
+    pub id: Uuid,
+    pub name: String,
+}
+
 impl Client {
     pub fn connect(token: &str) -> Result<Self, ProviderError> { http::Client::hosted(Provider::Cloudflare, "https://api.cloudflare.com/client/v4/")?.authorized("Bearer", token).map(Self) }
+
+    pub async fn accounts(&self) -> Result<Vec<Account>, ProviderError> { self.list(|| self.request(Method::GET, ["accounts"])).await }
 
     pub async fn read<T>(&self, request: RequestBuilder) -> Result<T, ProviderError>
     where T: DeserializeOwned {
