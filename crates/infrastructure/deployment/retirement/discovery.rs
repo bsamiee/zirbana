@@ -16,7 +16,7 @@ use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::route::Visibility;
 use zirbana_accounts::{Recorded, Refusal};
 use zirbana_docker::Docker;
-use zirbana_placement::placement::{Candidates, Placement};
+use zirbana_placement::placement::Intent;
 
 use super::observation::{InUse, Observing, Runtime};
 use super::report::{Effect, Outcome, Reason, Settlement, Target};
@@ -40,7 +40,7 @@ pub(super) struct Inputs<'definition> {
     pub(super) operator: Operator<'definition>,
     pub(super) recorded: Environment,
     pub(super) accounts: Accounts,
-    pub(super) placed: Option<Placement<Candidates, Candidates>>,
+    pub(super) placed: Option<Intent>,
     pub(super) state: Snapshot,
     protected: BTreeSet<Address>,
 }
@@ -62,7 +62,7 @@ impl<'definition> Inputs<'definition> {
         let is_empty = named.machines.is_empty() && named.instances.is_empty() && named.place.is_empty() && named.hosted.is_empty() && document.hosted.is_empty();
         let is_placed = matches!(selection, Selection::Obsolete { .. }) && !is_empty;
         let placed = is_placed.then(|| crate::plan::placement(document, named, &state.native())).transpose()?;
-        let recorded = state.declared.as_deref().cloned().unwrap_or_else(|| Environment::new(named.id.clone()));
+        let recorded = state.declared.as_deref().cloned().unwrap_or_else(|| Environment { id: named.id.clone(), .. });
         let accounts = operator.accounts.clone();
         Ok(Self { named, operator, recorded, accounts, placed, state, protected: protected(document, Some(named)) })
     }

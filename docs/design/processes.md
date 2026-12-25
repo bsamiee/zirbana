@@ -31,6 +31,9 @@ export default backend('shop', api, environment('production', host, place(api.pr
 |  [05]   | `keep.stop.within`       | 10 seconds                 | Time for connections to end, and again for the program |
 |  [06]   | `run`                    | `continuous`               | `release` and `{ seed: 'db' }` make it a task          |
 |  [07]   | `memory`, `cpus`, `gpus` | None                       | Limit of each copy, which placement reserves           |
+|  [08]   | `timeout`                | No limit                   | Time for one run of a [task](#04-tasks)                |
+
+`cpus` takes fractions down to a thousandth, such as `0.5`. `memory`, `cpus` and `gpus` in a `place` rule replace those of the process in that environment.
 
 One copy runs unless `place` states `replicas`. `replicas: 'each'` runs one copy on every machine the rule allows.
 
@@ -88,7 +91,7 @@ Tasks run in the new image, after the [schema](postgresql.md#03-declarative_sche
 
 `seed` tasks run once, after Zirbana created the database they name. A database under `existing` or `adopt` is never seeded, nor is one that was there before the seed was declared. If a database is deleted and created again, the seed runs again.
 
-Tasks have no time limit. When you stop `apply`, or its `--timeout` ends it, the task runs on in its container.
+Tasks that run longer than their `timeout` are killed and count as failed. Without one they have no limit. When you stop `apply`, or its `--timeout` ends it, the task runs on in its container, and its time goes on.
 
 | [INDEX] | [EARLIER_TASK]    | [NEXT_APPLY]                                                                   |
 | :-----: | :---------------- | :----------------------------------------------------------------------------- |
