@@ -6,15 +6,17 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::path::Path;
-use std::sync::Arc;
 
-use bollard::models::{ContainerInspectResponse, ContainerSummary, ContainerSummaryStateEnum, DeviceRequest, SystemInfo};
+use bollard::models::{ContainerInspectResponse, ContainerSummary, ContainerSummaryStateEnum, DeviceRequest};
 use bytesize::ByteSize;
 use futures::future::OptionFuture;
+use nonempty_collections::nev;
+use oci_spec::image::Arch;
 use serde::Serialize;
 use serde_with::{serde_as, skip_serializing_none};
 use zirbana::names::Name;
-use zirbana::reference::{Id, Kind, ProcessReference};
+use zirbana::reference::{Id, Kind, ProcessReference, Segment};
+use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::devices::DeviceError;
 use zirbana_docker::{Daemon, DockerError, Label, Project};
 use zirbana_machine::docker::{GROUP, Installation, RELEASE};
@@ -38,12 +40,10 @@ pub struct Observation {
     #[serde(flatten)]
     pub machine: Host,
     #[serde_as(as = "Outcome")]
-    pub docker: Result<Docker, Arc<DockerError>>,
+    pub docker: Result<Docker, DeploymentError>,
     pub connectivity: Fact<Vec<Interface>>,
     #[serde_as(as = "Option<Outcome>")]
     pub accelerators: Option<Result<Accelerators, DeviceError>>,
-    #[serde_as(as = "Option<Outcome>")]
-    containers: Option<Result<BTreeMap<String, Container>, Arc<DockerError>>>,
     #[serde(skip_serializing_if = "core::ops::Not::not")]
     pub bootstrap: bool,
 }
@@ -68,22 +68,25 @@ impl Container {
 #[derive(Debug, Serialize)]
 pub struct Accelerators {
     pub assignable: u32,
-    #[serde(skip)]
+    #[serde(flatten)]
     pub inventory: zirbana_docker::devices::Accelerators,
 }
 
+#[serde_as]
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Docker {
     pub id: Option<String>,
     pub name: Option<String>,
     pub version: Option<String>,
-    pub distribution: Option<String>,
-    pub cpus: Option<u64>,
+    pub architecture: Arch,
+    pub cpus: Option<NonZero<u32>>,
     pub memory_bytes: Option<u64>,
-    pub storage_driver: Option<String>,
-    pub running_containers: Option<u64>,
-    pub filesystem: Option<Fact<Filesystem>>,
+    pub filesystem: Fact<Filesystem>,
+    #[serde_as(as = "Outcome")]
+    pub(crate) containers: Result<BTreeMap<String, Container>, DeploymentError>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -115,90 +118,78 @@ impl<'placement> GpuWorkloads<'placement> {
     fn requests(&self) -> BTreeMap<String, NonZero<u16>> { self.0.iter().map(|(name, workload)| (name.clone(), workload.count)).collect() }
 
     fn predecessor<'native>(&self, project: &Project, container: &'native ContainerInspectResponse) -> Option<&'native str> {
-        let name = container.name.as_deref()?.trim_start_matches('/');
-        let workload = self.0.get(name)?;
-        let labels = container.config.as_ref()?.labels.as_ref();
-        let application = labelled(labels, WorkloadLabel::Application).and_then(|host| ProcessReference::from_hostname(host).ok());
-        (workload.replica.is_some()
-            && project.owns(labels)
-            && labelled(labels, Label::Session).is_none()
-            && labelled(labels, Label::Name) == Some(name)
-            && application.as_ref() == Some(workload.process))
-        .then_some(name)
+        let (name, labels) = (name_of(container)?, labels(container));
+        let is_replica = self.0.get(name)?.replica.is_some();
+        (is_replica && project.owns(labels) && labelled(labels, Label::Session).is_none() && labelled(labels, Label::Name) == Some(name)).then_some(name)
     }
 
     pub(crate) fn claim(self, target: &Name, inventory: &zirbana_docker::devices::Accelerators) -> Result<BTreeMap<(ProcessReference, NonZero<usize>), DeviceRequest>, DeploymentError> {
-        let mut claimed = inventory.claim(&self.requests())?;
-        self.0
-            .into_iter()
-            .map(|(name, GpuWorkload { process, replica, .. })| {
-                let replica = replica.unwrap_or(NonZero::<usize>::MIN);
-                let request = claimed.remove(&name).ok_or_else(|| DeploymentError::Unsupported { target: target.clone(), reason: format!("no GPU assignment for {process} replica {replica}") })?;
-                Ok(((process.clone(), replica), request))
-            })
-            .collect()
+        let mut claimed = inventory.claim(&self.requests()).map_err(|error| DeploymentError::from(error).at(Segment::Machine(target.clone())))?;
+        let assigned = self.0.into_iter().filter_map(|(name, GpuWorkload { process, replica, .. })| Some(((process.clone(), replica.unwrap_or(NonZero::<usize>::MIN)), claimed.remove(&name)?)));
+        Ok(assigned.collect())
     }
 }
 
 impl Observation {
     pub(crate) fn limits(&self) -> Limits {
-        let (cpus, memory, docker) = (self.machine.cpus.0.as_ref().ok(), self.machine.memory.0.as_ref().ok(), self.docker.as_ref().ok());
-        let docker_cpus = docker.and_then(|docker| docker.cpus).map(|count| u32::try_from(count).unwrap_or(u32::MAX));
+        let docker = self.docker.as_ref().ok();
+        let (cpus, memory) = (self.machine.cpus.0.as_ref().ok().map(|count| count.get()), self.machine.memory.0.as_ref().ok().map(|memory| memory.total.get()));
         Limits {
-            available: docker.is_some() || self.bootstrap,
-            cpus: cpus.map(|cpus| cpus.get()).into_iter().chain(docker_cpus).min(),
-            memory_bytes: memory.map(|memory| memory.total.get()).into_iter().chain(docker.and_then(|docker| docker.memory_bytes)).min(),
+            available: self.containers().is_some() || self.bootstrap,
+            cpus: docker.map_or(cpus, |docker| Some(docker.cpus?.get().min(cpus.unwrap_or(u32::MAX)))),
+            memory_bytes: memory.into_iter().chain(docker.and_then(|docker| docker.memory_bytes)).min(),
             gpus: self.accelerators.as_ref().and_then(|observed| Some(observed.as_ref().ok()?.assignable)),
-            disk_bytes: docker.and_then(|docker| docker.filesystem.as_ref()?.0.as_ref().ok()?.writable_bytes()),
+            disk_bytes: docker.and_then(|docker| docker.filesystem.0.as_ref().ok()?.writable_bytes()),
             ..Limits::default()
         }
     }
 
     pub(crate) fn addresses(&self) -> Option<BTreeSet<IpAddr>> { self.connectivity.0.as_ref().ok().map(|interfaces| interfaces.iter().flat_map(Interface::routable_addresses).collect()) }
 
-    pub(crate) fn containers(&self) -> Option<&BTreeMap<String, Container>> { self.containers.as_ref()?.as_ref().ok() }
+    pub(crate) fn containers(&self) -> Option<&BTreeMap<String, Container>> { self.docker.as_ref().ok()?.containers.as_ref().ok() }
 
     pub(crate) fn engine(&self) -> Option<&str> { self.docker.as_ref().ok()?.id.as_deref() }
 }
 
 impl fmt::Display for Observation {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { machine: Host { cpus, memory, operating_system, kernel, architecture, pressure, .. }, docker, accelerators, containers, bootstrap, .. } = self;
+        let Self { machine: Host { cpus, memory, operating_system, kernel, architecture, pressure, .. }, docker, accelerators, bootstrap, .. } = self;
         write!(out, "{operating_system} {kernel} ({architecture})")?;
         known(out, "CPU count", &cpus.0, |out, cpus| write!(out, ", {cpus} CPUs"))?;
         known(out, "memory", &memory.0, |out, memory| write!(out, ", {} memory", ByteSize(memory.total.get())))?;
-        known(out, "Docker", docker, |out, Docker { name, version, filesystem, .. }| {
+        known(out, "Docker", docker, |out, Docker { name, version, filesystem, containers, .. }| {
             write!(out, ", Docker {}", version.as_deref().unwrap_or("version unavailable"))?;
             name.iter().try_for_each(|name| write!(out, " on {name}"))?;
-            let Some(filesystem) = filesystem else { return out.write_str(", Docker storage root unreported") };
             known(out, "Docker storage", &filesystem.0, |out, filesystem| match filesystem.writable_bytes() {
                 Some(bytes) => write!(out, ", {} available storage", ByteSize(bytes)),
                 None => known(out, "Docker storage", &filesystem.mount.0, |out, _| out.write_str(", Docker storage writability unknown")),
-            })
+            })?;
+            known(out, "containers of this project", containers, |_, _| Ok(()))
         })?;
         if *bootstrap {
-            out.write_str(", Docker baseline precedes disk admission")?;
+            out.write_str(", `apply` prepares Docker and then reads its disk")?;
         }
-        accelerators.iter().try_for_each(|observed| known(out, "GPU availability", observed, |out, Accelerators { assignable, .. }| write!(out, ", {assignable} allocatable GPUs")))?;
-        containers.iter().try_for_each(|observed| known(out, "running processes", observed, |_, _| Ok(())))?;
+        accelerators.iter().try_for_each(|observed| {
+            known(out, "GPU availability", observed, |out, Accelerators { assignable, inventory }| write!(out, ", {assignable} of {} GPUs allocatable", inventory.devices.len()))
+        })?;
         pressure.iter().try_for_each(|(resource, measured)| {
             known(out, &format!("{resource} pressure"), &measured.0, |out, load| {
                 write!(out, ", {resource} pressure {:.2}% over 10s", load.some.avg10)?;
                 load.full.iter().try_for_each(|stall| write!(out, " ({:.2}% all non-idle tasks stalled)", stall.avg10))
             })
-        })
+        })?;
+        docker.iter().flat_map(|docker| &docker.warnings).try_for_each(|warning| write!(out, "\n  {warning}"))
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn current<'inventory>(project: &'inventory Project, containers: &'inventory [ContainerSummary]) -> impl Iterator<Item = (Cow<'inventory, str>, &'inventory ContainerSummary)> + Clone {
+pub(crate) fn current<'inventory>(project: &'inventory Project, containers: &'inventory [ContainerSummary]) -> impl Iterator<Item = (Cow<'inventory, str>, &'inventory ContainerSummary)> {
     containers.iter().filter_map(move |native| {
-        let labels = native.labels.as_ref();
-        let name = labelled(labels, Label::Name)?;
-        let name = name.parse::<Id<{ Kind::Container }>>().map_or(Cow::Borrowed(name), |container| Cow::Owned(project.container_name(container.name())));
-        let canonical = project.runs_currently(native) && labelled(labels, Label::Session).is_none() && native.names.iter().flatten().any(|actual| actual.trim_start_matches('/') == name.as_ref());
-        canonical.then_some((name, native))
+        let labels = native.labels.as_ref().filter(|&labels| project.owns(Some(labels)) && labelled(Some(labels), Label::Session).is_none());
+        let stated = labelled(labels, Label::Name)?;
+        let name = stated.parse::<Id<{ Kind::Container }>>().map_or(Cow::Borrowed(stated), |container| Cow::Owned(project.container_name(container.name())));
+        native.names.iter().flatten().any(|actual| actual.trim_start_matches('/') == name.as_ref()).then_some((name, native))
     })
 }
 
@@ -206,47 +197,48 @@ pub(crate) type Engine = (zirbana_docker::Docker, Daemon, zirbana_docker::projec
 
 pub(crate) async fn observe(connection: &zirbana_ssh::Client, project: &Project, workloads: &GpuWorkloads<'_>, bound: NonZero<usize>) -> Result<(Observation, Option<Engine>), DeploymentError> {
     let host = zirbana_machine::Machine::from(connection.clone());
-    let engine = async {
-        let engine = zirbana_docker::Docker::connect(zirbana_docker::Host::from(connection))?;
+    let engine = zirbana_docker::Docker::connect(zirbana_docker::Host::from(connection))?;
+    let answered = async {
         let (daemon, held) = tokio::join!(engine.daemon(), engine.observe_project(project, bound));
-        let held = held.map_err(|failures| failures.into_iter().next().unwrap_or_else(|| DockerError::Missing { subject: project.to_string() }));
-        let (daemon, held) = (daemon?, held?);
-        let root = daemon.info.docker_root_dir.as_deref().filter(|path| !path.is_empty()).map(Path::new);
-        let filesystem = OptionFuture::from(root.map(async |path| Fact::from(Filesystem::observe(&host, path).await)));
-        let accelerators = OptionFuture::from((!workloads.0.is_empty()).then(async || {
-            let discovered = daemon.info.discovered_devices.as_deref();
-            let inventory = zirbana_docker::devices::Accelerators::observe(&engine, &host, discovered, bound, |container| workloads.predecessor(project, container)).await?;
-            Ok(Accelerators { assignable: inventory.available(&workloads.requests()), inventory })
-        }));
-        let (filesystem, accelerators) = tokio::join!(filesystem, accelerators);
-        Ok::<_, DockerError>((Docker::read(&daemon.info, filesystem), accelerators, (engine, daemon, held)))
-    };
-    let (machine, engine, interfaces) = tokio::join!(Host::observe(&host), Box::pin(engine), Interface::observe(&host));
-    let (docker, accelerators, engine) = match engine {
-        Ok((docker, accelerators, engine)) => (Ok(docker), accelerators, Some(engine)),
-        Err(error) => (Err(Arc::new(error)), None, None),
-    };
-    let owned = engine.iter().flat_map(|(_, _, held)| &held.listed).filter(|native| project.owns(native.labels.as_ref())).cloned().collect::<Vec<_>>();
-    let containers = current(project, &owned).filter_map(|(name, native)| Some((name.into_owned(), Container::read(native)?))).collect();
-    let containers = docker.as_ref().map(|_| containers).map_err(Arc::clone);
-    let bootstrap = docker.is_err() && Installation::observe(&host, GROUP).await.is_ok_and(|state| !state.changes(&RELEASE).is_empty());
-    Ok((Observation { machine: machine?, docker, connectivity: interfaces.into(), accelerators, containers: Some(containers), bootstrap }, engine))
-}
-
-impl Docker {
-    fn read(info: &SystemInfo, filesystem: Option<Fact<Filesystem>>) -> Self {
-        Self {
-            id: info.id.clone().filter(|id| !id.is_empty()),
-            name: info.name.clone(),
-            version: info.server_version.clone(),
-            distribution: info.operating_system.clone(),
-            cpus: positive(info.ncpu),
-            memory_bytes: positive(info.mem_total),
-            storage_driver: info.driver.clone(),
-            running_containers: info.containers_running.and_then(|count| u64::try_from(count).ok()),
-            filesystem,
+        match daemon {
+            Ok(daemon) => {
+                let info = &daemon.info;
+                let storage = async {
+                    let folder = info.docker_root_dir.as_deref().filter(|folder| !folder.is_empty()).ok_or_else(|| host.malformed("Docker data folder", None))?;
+                    Filesystem::observe(&host, Path::new(folder)).await
+                };
+                let accelerators = OptionFuture::from((!workloads.0.is_empty()).then(async || {
+                    let discovered = info.discovered_devices.as_deref();
+                    let inventory = zirbana_docker::devices::Accelerators::observe(&engine, &host, discovered, bound, |container| workloads.predecessor(project, container)).await?;
+                    Ok(Accelerators { assignable: inventory.available(&workloads.requests()), inventory })
+                }));
+                let (filesystem, accelerators) = tokio::join!(storage, accelerators);
+                let (containers, held) = match held {
+                    Ok(held) => (Ok(current(project, &held.listed).filter_map(|(name, native)| Some((name.into_owned(), Container::read(native)?))).collect()), Some(held)),
+                    Err(failures) => (Err(failures.into()), None),
+                };
+                let docker = Docker {
+                    id: info.id.clone().filter(|id| !id.is_empty()),
+                    name: info.name.clone(),
+                    version: info.server_version.clone(),
+                    architecture: daemon.platform.architecture().clone(),
+                    cpus: info.ncpu.filter(|_| info.cpu_cfs_quota != Some(false)).and_then(|count| NonZero::new(u32::try_from(count).ok()?)),
+                    memory_bytes: info.mem_total.and_then(|bytes| u64::try_from(bytes).ok()).filter(|&bytes| bytes > 0),
+                    filesystem: filesystem.into(),
+                    containers,
+                    warnings: info.warnings.clone().unwrap_or_default(),
+                };
+                (Ok(docker), accelerators, held.map(|held| (engine.clone(), daemon, held)), false)
+            }
+            Err(error @ DockerError::ImageStore { .. }) => (Err(error.into()), None, None, false),
+            Err(error) => match Installation::observe(&host, GROUP).await {
+                Ok(installation) => (Err(error.into()), None, None, !installation.changes(&RELEASE).is_empty()),
+                Err(unread) => (Err(DeploymentError::Failed(nev![error.into(), unread.into()])), None, None, false),
+            },
         }
-    }
+    };
+    let (machine, connectivity, (docker, accelerators, reached, bootstrap)) = tokio::join!(Host::observe(&host), Interface::observe(&host), Box::pin(answered));
+    Ok((Observation { machine: machine?, docker, connectivity: connectivity.into(), accelerators, bootstrap }, reached))
 }
 
 fn known<T, E: Error>(out: &mut fmt::Formatter<'_>, subject: &str, reading: &Result<T, E>, show: impl FnOnce(&mut fmt::Formatter<'_>, &T) -> fmt::Result) -> fmt::Result {
@@ -255,5 +247,3 @@ fn known<T, E: Error>(out: &mut fmt::Formatter<'_>, subject: &str, reading: &Res
         Err(error) => write!(out, ", {subject} unknown ({})", Report::new(error)),
     }
 }
-
-fn positive(value: Option<i64>) -> Option<u64> { value.and_then(|value| u64::try_from(value).ok()).and_then(NonZero::new).map(NonZero::get) }

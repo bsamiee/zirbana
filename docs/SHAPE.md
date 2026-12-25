@@ -36,7 +36,7 @@ Pass machines, instances, containers and daemons to a named environment. It runs
 
 Local development uses app requests by default. To group local databases, pass `local(instance('postgres', 'development', { serves: [api] }))` to `backend` alongside `production`. Include local containers and daemons in the same `local` call.
 
-- Sources include Node projects locked by pnpm, Python projects locked by uv, .NET project files, Rust crates, files and existing images
+- Sources include Node projects locked by pnpm, npm, Yarn or Bun, Python projects locked by uv, .NET project files, Rust crates, files and existing images
 - Pass a single-process app to `place(api, { on: host })` or `route(api)`. Evaluation lists the choices when an app has more
 - Give another app `resources: { catalog: api }` to call `api` through `getCatalog().url` on the same host
 - Select one process by name with `route(api.processes.web)` in TypeScript or `route(api.processes["web"])` in Python
@@ -92,7 +92,7 @@ Work with each resource through its own interface.
 
 - Open a Redis client with the generated URL and apply its prefix to keys and channels
 - Pass the bucket endpoint, credentials, region, addressing and checksum options to an S3 client
-- Publish inside an app transaction with [`send`](design/jobs-and-streams.md). Run `work` in a process with receiver access
+- Publish inside an app transaction with [`send`](design/jobs-and-streams.md), or `SendAsync` in C#. Run `work` or `WorkAsync` in a process with receiver access
 - Manage installed daemons through [host services](../crates/hosts/service-manager/README.md). Apps use the protocol their daemon serves
 
 `zirbana/testing` in TypeScript and `zirbana.testing` in Python start an isolated PostgreSQL database for one scope. A generated fixture includes the declared schema, settings and extensions.
@@ -104,7 +104,7 @@ import { fixtures } from './zirbana/resources.ts';
 await using db = await fixture(fixtures.db);
 ```
 
-In Python, import `fixtures` from the generated app package and run from the project root. Set `engine=Engine(directory=project_root)` to run from elsewhere. Pass `instance="own"` for a dedicated server. Pass `postgres(extensions=["pg_trgm"])` in place of a generated fixture for a database without an app.
+In Python, import `fixtures` from the generated app package and run from the project root. Set `engine=Engine(directory=project_root)` to run from elsewhere. Pass `instance="own"` for a dedicated server. Pass `postgres(extensions=["pg_trgm"])` in place of a generated fixture for a database without an app. In C#, `await engine.FixtureAsync(Resources.Db)` of [Zirbana.Engine](../sdks/dotnet/Zirbana.Engine/README.md#02-test) takes the generated resource itself.
 
 ```python
 import psycopg
@@ -134,9 +134,9 @@ Both the [CLI](../cli/README.md) and [MCP server](../crates/infrastructure/mcp/)
 |  [11]   | `daemon status`, `daemon restart`                       | Inspect a supervised process or restart one installed unit                     |
 |  [12]   | `prune`                                                 | Remove what ended sessions, expired containers and unused engines left         |
 
-Name apps to change them alone, as in `zirbana apply production app:shop`. Their dependencies come with them and other apps keep running. `plan` lists each change with its reason and effects, and names who else is affected.
+Name apps to change them alone, as in `zirbana apply production app:shop`. Their dependencies come with them and other apps keep running. `plan` lists each change with its reason and effects, and names who else is affected. A change to a database shows its [statements and the tables they lock](design/postgresql.md#03-declarative_schema), and a change to a daemon [what differs on its host](design/processes.md#05-host_supervisors).
 
-Save a plan with `zirbana plan production --out release.json` and review the report. A second checkout can run `zirbana apply --plan release.json` against the same state. Repeat that command after an interruption. A plan whose inputs changed is refused with the address that changed.
+Save a plan with `zirbana plan production --out release.json` and review the report. A second checkout can run `zirbana apply --plan release.json` against the same state. Repeat that command after an interruption. A plan whose inputs or live objects changed is refused with the address that changed.
 
 Apps built from source are identified by a digest of their captured inputs, which `plan` prints. With `registry: 'ghcr.io/acme/shop'` on the backend or an environment, images go to that repository with the source each was built from. Anyone who can pull from it can read that source. A second runner then deploys the plan without the source or another build. Without `registry`, the image is built on a machine of the environment and copied to the others.
 
@@ -165,7 +165,6 @@ Named requests identify shared data. Repeating an unnamed request under another 
 - Existing resources grant access. Adoption establishes management and records which fields the engine owns
 - Aliases move recorded addresses. Protection survives a missing declaration until an explicit change releases it
 - Provider-native resources expose typed input properties and outputs. The provider defines replacement, field ownership and replay behavior
-- Saved plans bind the document, engine, state, live identities, artifacts and inputs. A selection includes its dependencies
 - Automation clients receive typed progress, receipts, failures and an outcome for each operation
 - Fixtures, workers and generated access share the production resource contracts in all four languages
 - Local mail, SMS and payment requests use captures or test accounts. An environment sending real events names the supplier

@@ -1,10 +1,13 @@
 use std::collections::{BTreeMap, HashSet};
 
+use itertools::Itertools;
+use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use sqlx::postgres::types::Oid;
-use sqlx::postgres::{PgDatabaseError, PgErrorPosition, PgTypeInfo, PgTypeKind};
+use sqlx::postgres::{PgColumn, PgDatabaseError, PgErrorPosition, PgStatement, PgTypeInfo};
 use sqlx::types::Json;
-use sqlx::{Either, Executor, PgConnection, SqlSafeStr, SqlStr, Statement, TypeInfo};
+use sqlx::{Either, Executor, PgConnection, SqlSafeStr, Statement, TypeInfo};
+use validated::Validated;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -40,14 +43,36 @@ pub enum DescribeError {
     Rejected { name: String, position: Option<Position>, error: Box<PgDatabaseError> },
     #[error("could not describe PostgreSQL statement `{name}`: {error}")]
     Unavailable { name: String, error: Box<sqlx::Error> },
+    #[error("could not read the types and constraints of the described PostgreSQL statements: {error}")]
+    Catalog { error: Box<sqlx::Error> },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn describe(connection: &mut PgConnection, name: &str, sql: impl SqlSafeStr + Send) -> Result<Description, DescribeError> {
+    let parsed = [(name, parse(connection, name, sql).await?)];
+    let catalog = Catalog::read(connection, &parsed).await?;
+    let [statement] = &parsed;
+    catalog.description(statement)
+}
+
+pub async fn describe_all<'query>(connection: &mut PgConnection, statements: impl IntoIterator<Item = (&'query str, impl SqlSafeStr + Send)>) -> Result<Vec<Description>, NEVec<DescribeError>> {
+    let mut parsed = Vec::new();
+    for (name, sql) in statements {
+        match parse(connection, name, sql).await {
+            Ok(statement) => parsed.push(Ok((name, statement))),
+            Err(refusal @ DescribeError::Rejected { .. }) => parsed.push(Err(refusal)),
+            Err(failure) => return Err(NEVec::new(failure)),
+        }
+    }
+    let parsed = parsed.into_iter().collect::<Validated<Vec<_>, _>>().ok()?;
+    let catalog = Catalog::read(connection, &parsed).await.map_err(NEVec::new)?;
+    parsed.iter().map(|statement| catalog.description(statement)).collect::<Validated<Vec<_>, _>>().ok()
+}
+
+async fn parse(connection: &mut PgConnection, name: &str, sql: impl SqlSafeStr + Send) -> Result<PgStatement, DescribeError> {
     let sql = sql.into_sql_str();
-    let (parameters, columns) = describe_statement(connection, sql.clone()).await.map_err(|source| DescribeError::new(name, sql.as_str(), source))?;
-    Ok(Description { name: name.to_owned(), parameters, columns })
+    connection.prepare(sql.clone()).await.map_err(|source| DescribeError::new(name, sql.as_str(), source))
 }
 
 impl DescribeError {
@@ -76,49 +101,44 @@ impl Position {
     }
 }
 
-fn wire_oid(kind: &PgTypeInfo) -> Result<Oid, sqlx::Error> {
-    match kind.kind() {
-        PgTypeKind::Domain(base) => wire_oid(base),
-        _ => kind.oid().ok_or_else(|| sqlx::Error::TypeNotFound { type_name: kind.name().to_owned() }),
+// --- [CATALOG]
+
+struct Catalog {
+    types: BTreeMap<u32, Type>,
+    required: HashSet<(Oid, i16)>,
+}
+
+impl Catalog {
+    async fn read(connection: &mut PgConnection, statements: &[(&str, PgStatement)]) -> Result<Self, DescribeError> {
+        let columns = statements.iter().flat_map(|(_, statement)| statement.columns());
+        let kinds = statements.iter().flat_map(|(_, statement)| parameters(statement)).chain(columns.clone().map(sqlx::Column::type_info)).filter_map(PgTypeInfo::oid);
+        let (relations, attributes): (Vec<_>, Vec<_>) = columns.filter_map(origin).unique().unzip();
+        let query = sqlx::query_as::<_, (Json<BTreeMap<u32, Type>>, Vec<(Oid, i16)>)>(include_str!("statements.sql")).bind(kinds.unique().collect_vec()).bind(relations).bind(attributes);
+        let (Json(types), required) = query.fetch_one(connection).await.map_err(|error| DescribeError::Catalog { error: Box::new(error) })?;
+        Ok(Self { types, required: required.into_iter().collect() })
+    }
+
+    fn description(&self, (name, statement): &(&str, PgStatement)) -> Result<Description, DescribeError> {
+        let data_type = |kind: &PgTypeInfo| {
+            let known = kind.oid().and_then(|oid| self.types.get(&oid.0)).cloned();
+            known.ok_or_else(|| DescribeError::Unavailable { name: (*name).to_owned(), error: Box::new(sqlx::Error::TypeNotFound { type_name: kind.name().to_owned() }) })
+        };
+        let may_add_nulls = may_add_nulls(statement.sql().as_str());
+        let columns = statement.columns().iter().map(|column| {
+            let is_required = origin(column).is_some_and(|origin| self.required.contains(&origin));
+            Ok(Column { name: sqlx::Column::name(column).to_owned(), data_type: data_type(sqlx::Column::type_info(column))?, is_nullable: may_add_nulls || !is_required })
+        });
+        let columns = columns.collect::<Result<_, DescribeError>>()?;
+        Ok(Description { name: (*name).to_owned(), parameters: parameters(statement).iter().map(data_type).collect::<Result<_, _>>()?, columns })
     }
 }
+
+fn parameters(statement: &PgStatement) -> &[PgTypeInfo] { statement.parameters().and_then(Either::left).unwrap_or_default() }
+
+fn origin(column: &PgColumn) -> Option<(Oid, i16)> { column.relation_id().zip(column.relation_attribute_no()) }
 
 fn may_add_nulls(sql: &str) -> bool {
-    const PRODUCERS: [&str; 9] = ["left", "right", "full", "grouping", "rollup", "cube", "merge", "old", "new"];
-    sql.split(|character: char| !character.is_alphanumeric() && character != '_').any(|word| PRODUCERS.iter().any(|producer| word.eq_ignore_ascii_case(producer)))
-}
-
-async fn describe_statement(connection: &mut PgConnection, sql: SqlStr) -> Result<(Vec<Type>, Vec<Column>), sqlx::Error> {
-    let may_add_nulls = may_add_nulls(sql.as_str());
-    let statement = (&mut *connection).prepare(sql).await?;
-    let parameters = match statement.parameters() {
-        Some(Either::Left(types)) => Ok(types),
-        Some(Either::Right(_)) | None => Err(sqlx::Error::Protocol("PostgreSQL returned no parameter types for the prepared statement".to_owned())),
-    }?;
-    let columns = statement.columns();
-    let types = parameters.iter().chain(columns.iter().map(sqlx::Column::type_info)).map(wire_oid).collect::<Result<HashSet<_>, _>>()?;
-    if types.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let (Json(types), required) = sqlx::query_as::<_, (Json<BTreeMap<u32, Type>>, Vec<bool>)>(
-        "SELECT (SELECT pg_catalog.jsonb_object_agg(t.oid, pg_catalog.jsonb_build_object('schema', n.nspname, 'name', t.typname))
-                 FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) t.typnamespace WHERE t.oid OPERATOR(pg_catalog.=) ANY($1)),
-                ARRAY(SELECT coalesce(a.attnotnull, false) AND NOT EXISTS (
-                          SELECT FROM pg_catalog.pg_constraint c WHERE c.conrelid OPERATOR(pg_catalog.=) o.relation AND c.contype OPERATOR(pg_catalog.=) 'n'
-                              AND NOT c.convalidated AND o.attribute OPERATOR(pg_catalog.=) ANY(c.conkey))
-                      FROM ROWS FROM (pg_catalog.unnest($2::oid[]), pg_catalog.unnest($3::int2[])) WITH ORDINALITY o(relation, attribute, position)
-                      LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) o.relation AND a.attnum OPERATOR(pg_catalog.=) o.attribute ORDER BY o.position)",
-    )
-    .bind(types.into_iter().collect::<Vec<_>>())
-    .bind(columns.iter().map(|column| column.relation_id().unwrap_or_default()).collect::<Vec<_>>())
-    .bind(columns.iter().map(|column| column.relation_attribute_no().unwrap_or_default()).collect::<Vec<_>>())
-    .fetch_one(connection)
-    .await?;
-    let data_type = |kind: &PgTypeInfo| types.get(&wire_oid(kind)?.0).cloned().ok_or_else(|| sqlx::Error::TypeNotFound { type_name: kind.name().to_owned() });
-    let parameters = parameters.iter().map(data_type).collect::<Result<_, sqlx::Error>>()?;
-    let columns = columns
-        .iter()
-        .zip(required)
-        .map(|(column, is_required)| Ok(Column { name: sqlx::Column::name(column).to_owned(), data_type: data_type(sqlx::Column::type_info(column))?, is_nullable: may_add_nulls || !is_required }));
-    Ok((parameters, columns.collect::<Result<_, sqlx::Error>>()?))
+    const PRODUCERS: [(&str, [&str; 3]); 3] = [("join", ["left", "right", "full"]), ("group", ["grouping", "rollup", "cube"]), ("returning", ["old", "new", "merge"])];
+    let holds = |keyword: &str| sql.split(|character: char| !character.is_alphanumeric() && character != '_').any(|word| word.eq_ignore_ascii_case(keyword));
+    PRODUCERS.iter().any(|(clause, producers)| holds(clause) && producers.iter().any(|producer| holds(producer)))
 }

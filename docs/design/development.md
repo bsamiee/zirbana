@@ -2,7 +2,7 @@
 
 Local development uses deployment's app graph and native service interfaces. Durable local apply, development sessions, fixtures and timed sandboxes have distinct lifetimes.
 
-[CLI usage](../../cli/README.md), the [TypeScript fixture API](../../sdks/typescript/zirbana/README.md) and the [Python fixture API](../../sdks/python/zirbana/README.md) cover available operations. Selecting apps for a session, source synchronization, checkout cloning, timed sandboxes and fixtures for other services are [planned](../ROADMAP.md).
+[CLI usage](../../cli/README.md), and the fixtures of [TypeScript](../../sdks/typescript/zirbana/README.md), [Python](../../sdks/python/zirbana/README.md) and [.NET](../../sdks/dotnet/Zirbana.Engine/README.md) cover available operations. Selecting apps for a session, source synchronization, checkout cloning, timed sandboxes and fixtures for other services are [planned](../ROADMAP.md).
 
 ## [01]-[LOCAL_ENVIRONMENT]
 

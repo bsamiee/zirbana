@@ -1,10 +1,13 @@
+use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::future::OptionFuture;
+use futures::{StreamExt, stream};
 use secrecy::SecretString;
+use tokio::sync::OnceCell;
 use zirbana::hosting::ServiceKind;
 use zirbana::reference::Address;
 use zirbana::resource::Request;
@@ -15,9 +18,11 @@ use zirbana_filesystem::Cache;
 use zirbana_leases::{Isolation, LeaseKey, LeaseRequest, ReleaseMode};
 use zirbana_placement::catalog::{ServiceEngine, instance};
 use zirbana_placement::connection::{Connection, outputs};
-use zirbana_placement::postgres::{POOLER_PORT, PORT, installation};
+use zirbana_placement::postgres::installation;
 use zirbana_postgres::docker::{self, Fixture, FixtureDatabase};
+use zirbana_postgres::pgbouncer;
 use zirbana_postgres::schema::read;
+use zirbana_postgres::server::PORT;
 use zirbana_postgres::statements::Description;
 use zirbana_state::records::Fingerprint;
 
@@ -81,7 +86,7 @@ async fn database(
 
 pub(crate) fn connection(fixture: &Fixture) -> Result<Vec<(Property, SecretString)>, DeploymentError> {
     let category = ServiceKind::RelationalDatabase;
-    let ports = [(PORT, fixture.ports.server), (POOLER_PORT, fixture.ports.pooler)].into();
+    let ports = [(PORT, fixture.ports.server), (pgbouncer::PORT, fixture.ports.pooler)].into();
     let connection = Connection::Database { native_name: &fixture.database, login: &fixture.database, password: &fixture.password, reader: &fixture.reader_password };
     Ok(outputs(connection, category, &instance(category), ServiceEngine::Postgres, &ports)?)
 }
@@ -101,28 +106,33 @@ pub(crate) async fn source_root(home: &Path) -> Result<PathBuf, DeploymentError>
     Ok(working)
 }
 
-pub(crate) async fn describe(root: &Path, host: &Host, subject: &Address, postgres: &Postgres, statements: BTreeMap<String, String>) -> Result<Vec<(String, Description)>, DeploymentError> {
-    let schema = schema(root, postgres).await?;
-    let stated = (&host.engine.version, ServiceEngine::Postgres.image(), postgres, schema.as_ref().map(|schema| schema.declared().approval_digest()), &statements);
-    let (key, purpose) = (Fingerprint::of(&stated)?.to_string(), Fingerprint::of(subject)?.to_string());
-    let readings = Cache::new(EngineHome::User(&host.home).path(Location::Directory(Directory::Readings)), host.root.clone());
-    let produce = async || Ok::<_, DeploymentError>(serde_json::to_vec(&described(host, postgres, schema.as_ref(), statements).await?)?);
-    Ok(zirbana::decoding::read(&readings.get_or_insert(&key, &purpose, produce).await?)?)
-}
-
-async fn described(host: &Host, postgres: &Postgres, schema: Option<&SchemaInput>, statements: BTreeMap<String, String>) -> Result<Vec<(String, Description)>, DeploymentError> {
+pub(crate) async fn describe(
+    root: &Path,
+    host: &Host,
+    bound: NonZero<usize>,
+    requests: Vec<(Address, Postgres, BTreeMap<String, String>)>,
+) -> Result<Vec<Result<Vec<(String, Description)>, DeploymentError>>, DeploymentError> {
     let home = EngineHome::User(&host.home);
-    let docker = guest::connect(home).await?;
     let key = LeaseKey::of_this_process().map_err(|source| DeploymentError::Session { exchange: Exchange::Hold, source })?;
-    let owner = ownership::session(home, &host.engine.version, key.as_ref())?;
-    let mut holding = sessions::held(&host.home, &host.engine, &key).await?;
-    let result = async {
-        let mut fixture = database(&docker, home, &owner, postgres, schema, Isolation::Shared).await?;
-        let lock_timeout = postgres.structure.as_ref().map_or(Duration::from_secs(3), |structure| structure.lock_timeout.into());
-        let described = fixture.describe(statements, lock_timeout).await.map_err(DeploymentError::from);
-        DeploymentError::cleaned(described, fixture.release().await.map_err(DeploymentError::from))
+    let (readings, holding) = (Cache::new(home.path(Location::Directory(Directory::Readings)), host.root.clone()), OnceCell::new());
+    let hold = async || Ok::<_, DeploymentError>((guest::connect(home).await?, ownership::session(home, &host.engine.version, key.as_ref())?, sessions::held(&host.home, &host.engine, &key).await?));
+    let described = stream::iter(requests).map(async |(subject, postgres, statements)| {
+        let schema = schema(root, &postgres).await?;
+        let stated = (&host.engine.version, ServiceEngine::Postgres.image(), &postgres, schema.as_ref().map(|schema| schema.declared().approval_digest()), &statements);
+        let (stated, purpose) = (Fingerprint::of(&stated)?.to_string(), Fingerprint::of(&subject)?.to_string());
+        let produce = async || {
+            let (docker, owner, _) = holding.get_or_try_init(hold).await?;
+            let mut fixture = database(docker, home, owner, &postgres, schema.as_ref(), Isolation::Shared).await?;
+            let lock_timeout = postgres.structure.as_ref().map_or(Duration::from_secs(3), |structure| structure.lock_timeout.into());
+            let described = fixture.describe(statements, lock_timeout).await.map_err(DeploymentError::from);
+            let described = DeploymentError::cleaned(described, fixture.release().await.map_err(DeploymentError::from))?;
+            Ok::<_, DeploymentError>(serde_json::to_vec(&described)?)
+        };
+        Ok(zirbana::decoding::read(&readings.get_or_insert(&stated, &purpose, produce).await?)?)
+    });
+    let described = described.buffered(bound.get()).collect().await;
+    if let Some((_, _, mut lease)) = holding.into_inner() {
+        lease.release(&key, ReleaseMode::Immediate).await.map_err(|source| DeploymentError::Session { exchange: Exchange::Fixture, source })?;
     }
-    .await;
-    let release = holding.release(&key, ReleaseMode::Immediate).await.map_err(|source| DeploymentError::Session { exchange: Exchange::Fixture, source });
-    DeploymentError::cleaned(result, release)
+    Ok(described)
 }

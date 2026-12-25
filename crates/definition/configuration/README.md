@@ -13,10 +13,13 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
 }
 ```
 
-- `SourceTree::locate` finds the file of each app through TypeScript 7, a Python build backend, MSBuild compile items or a Cargo target. It answers for each app, so one fault hides no other file
-- `SourceTree::write` writes rendered text to the located paths with a `.gitignore`. It refuses a folder that holds other code, and leaves a deleted `.gitignore` deleted for a team that checks the file in
+- `SourceTree::locate` finds the file of each app through TypeScript 7.1 or later, `pyproject.toml`, MSBuild compile items or a Cargo target
+- Each app has an answer of its own, so one fault hides no other file
+- `SourceTree::write` writes rendered text to the located paths with a `.gitignore`, and refuses a folder that holds other code
+- A deleted `.gitignore` stays deleted, for a team that checks the file in
 - `SourceTree { root, .. }` takes a `Toolchain` with the command search path and TypeScript compiler, and a `bound` on concurrent tools
-- `ProjectError` distinguishes a project change from a missing tool, a name that is taken and a file that cannot be read or written. It keeps the tool's own diagnostic and names files relative to the tree
+- `ProjectError` tells a project to change from a missing tool, a taken name and a file that cannot be read or written
+- It keeps the tool's own diagnostic and names files relative to the tree
 
 With the `postgres` feature, pass each SQL statement, resource key and [PostgreSQL description](../../databases/postgres/README.md) to `Target::render_with_queries` as a `queries::Query`, then pass the rendered text to `SourceTree::write`. Node apps get Postgres.js operations. Python apps get statements and positional arguments for Psycopg raw cursors.
 

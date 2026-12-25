@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 use itertools::Itertools;
 use serde::Serialize;
 use sqlx::types::Json;
-use sqlx::{Connection, FromRow, PgConnection};
+use sqlx::{AssertSqlSafe, Connection, FromRow, PgConnection};
 
-use crate::connection::execute_formatted;
+use crate::connection::{identifier, literal};
 use crate::databases::{Database, DatabaseSpec};
 use crate::errors::PostgresError;
 use crate::server::Server;
@@ -22,6 +22,13 @@ pub struct ExtensionChange {
     pub installed: Option<String>,
     pub version: String,
     pub dependency: bool,
+}
+
+impl ExtensionChange {
+    pub(crate) fn statement(&self) -> String {
+        let (name, version) = (identifier(&self.name), literal(&self.version));
+        self.installed.as_ref().map_or_else(|| format!("CREATE EXTENSION {name} VERSION {version}"), |_| format!("ALTER EXTENSION {name} UPDATE TO {version}"))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -92,12 +99,8 @@ pub(crate) async fn apply(connection: &mut PgConnection, database: &str, request
     let held = installed(&mut transaction).await?;
     let changes = changes(&mut transaction, database, requested, paths, &held).await?;
     select_paths(&mut transaction, paths).await?;
-    for ExtensionChange { name, installed, version, .. } in changes {
-        let statement = match installed {
-            None => "SELECT pg_catalog.format('CREATE EXTENSION %I VERSION %L', $1::text, $2::text)",
-            Some(_) => "SELECT pg_catalog.format('ALTER EXTENSION %I UPDATE TO %L', $1::text, $2::text)",
-        };
-        execute_formatted(&mut transaction, sqlx::query_scalar(statement).bind(name).bind(version)).await?;
+    for change in changes {
+        sqlx::raw_sql(AssertSqlSafe(change.statement())).execute(&mut *transaction).await?;
     }
     Ok(transaction.commit().await?)
 }

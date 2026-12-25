@@ -87,12 +87,13 @@ impl ServiceManager {
 
     pub async fn observe(&self, prefix: &str, services: &[Service]) -> Result<Observation, NEVec<ServiceError>> {
         let observing = async |scope: Scope| {
-            let uploads = services.iter().filter(|service| service.id.scope == scope).filter_map(|service| self.upload(service));
-            let (copies, sources) = uploads.unzip::<_, _, Vec<_>, Vec<_>>();
+            let wanted = || services.iter().filter(move |service| service.id.scope == scope);
+            let programs = wanted().filter_map(|service| Some(PathBuf::from(self.execution(service).ok()?.0))).filter(|program| program.is_absolute()).collect::<BTreeSet<_>>();
+            let sources = wanted().filter_map(|service| service.upload.clone()).collect::<BTreeSet<_>>();
             let (files, supervisor, held, stated) = tokio::join!(
                 self.read_units(scope, prefix),
                 self.connect(scope, Privilege::User),
-                self.machine.digests(copies.iter().map(PathBuf::as_path), false, scope.into()),
+                self.machine.digests(programs.iter().map(PathBuf::as_path), false, scope.into()),
                 Machine::Local.digests(sources.iter().map(PathBuf::as_path), false, Privilege::User),
             );
             let (files, supervisor, digests) = (files?, supervisor?, iter::chain(held?, stated?).collect());

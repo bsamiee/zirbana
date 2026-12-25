@@ -241,7 +241,7 @@ impl<'run> Starting<'run> {
                     let sources = self.sources.get_or_try_init(async || Sources::open(host, &apps, *bound).await).await?;
                     let written = sources.write(app).await?;
                     self.session.lock().files.extend(written);
-                    Some(sources.capture(&self.project, app, &nev![(docker, &daemon.platform)]).await?)
+                    Some(sources.capture(&self.project, app, nev![daemon.platform.clone()], Some((docker, &daemon.platform))).await?)
                 }
             };
             image((docker, daemon), host, (&self.project, app), capture, *bound).await

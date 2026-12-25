@@ -29,6 +29,30 @@ use crate::support::{own_project, unique};
     &["dist/server.js"],
     "ui 37\n"
 )]
+#[case::npm(
+    "npm",
+    Ecosystem::Node { folder: "./apps/portfolio".into() },
+    &["apps/portfolio", "packages/ui"],
+    ("apps/portfolio/zirbana/resources.js", "const proof = 37;\n"),
+    &["dist/server.js"],
+    "ui 37\n"
+)]
+#[case::yarn(
+    "yarn",
+    Ecosystem::Node { folder: "./apps/portfolio".into() },
+    &["apps/portfolio", "packages/ui"],
+    ("apps/portfolio/zirbana/resources.js", "const proof = 37;\n"),
+    &["dist/server.js"],
+    "ui 37\n"
+)]
+#[case::bun(
+    "bun",
+    Ecosystem::Node { folder: "./apps/portfolio".into() },
+    &["apps/portfolio", "packages/ui"],
+    ("apps/portfolio/zirbana/resources.js", "const proof = 37;\n"),
+    &["bun", "dist/server.js"],
+    "ui 37\n"
+)]
 #[case::node_outside_a_workspace("lone", Ecosystem::Node { folder: "./".into() }, &[""], ("zirbana/resources.js", "const proof = 37;\n"), &["dist/server.js"], "lone 37 on 24\n")]
 #[case::python(
     "python",
@@ -106,7 +130,7 @@ async fn a_refused_build_returns_what_its_command_said_and_names_no_image() -> R
     let repository = repository(&docker)?;
     let capture = captured(&docker, "lone", Content::Application(application), &[], repository.repository()).await?;
     let refused = loaded(&docker, &capture, &repository).await;
-    assert_matches!(refused.as_ref().map_err(NEVec::first), Err(BuildError::Solve { step: Some(_), output, source, .. }) if output.as_ref() == "fixture refused the build" && source.message().contains("exit code: 17"));
+    assert_matches!(refused.as_ref().map_err(NEVec::first), Err(BuildError::Solve { step: Some(_), output, status, .. }) if output.as_ref() == "fixture refused the build" && status.message().contains("exit code: 17"));
     assert_eq!(docker.image(&capture.definition().published_in(&repository).whole(), None).await?, None);
     Ok(())
 }

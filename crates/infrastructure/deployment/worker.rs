@@ -9,6 +9,7 @@ use itertools::Itertools;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
+use sqlx::PgConnection;
 use sqlx::postgres::PgConnectOptions;
 use zirbana::app::process::{Attempts, Restart, Start, Supervision};
 use zirbana::daemon::{CommandLine, Daemon, OUTBOX_RELAY, Scope};
@@ -17,13 +18,15 @@ use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana_docker::{Docker, Project};
 use zirbana_jobs::JobsError;
-use zirbana_jobs::postgres::schema::{QueueWork, RelayWork, RemoteQueue, Schema};
+use zirbana_jobs::postgres::schema::{Installed, QueueWork, RelayWork, RemoteQueue, Schema};
 use zirbana_jobs::postgres::{OutboxRelay, RelayGroup};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, ServiceEngine};
-use zirbana_placement::postgres::{EngineRole, PORT, engine_role};
+use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{DeliveryMode, Instance, Share, ShareKind};
 use zirbana_postgres::Endpoints;
+use zirbana_postgres::server::PORT;
+use zirbana_provisioning::execution::Exposed;
 
 use crate::DeploymentError;
 use crate::continuity::schedule::{self, Scheduled};
@@ -32,8 +35,8 @@ use crate::host::Run;
 use crate::host::paths::{EngineHome, Location};
 use crate::record::{InstanceRecord, Record};
 use crate::services::ServiceTarget;
+use crate::services::postgres::queues::unblocked;
 use crate::services::postgres::recorded_roles;
-use crate::state::Exposed;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -120,22 +123,31 @@ async fn observed<'record>(
 }
 
 async fn relay_work(endpoints: Endpoints<'_>, instance: &Name, databases: Vec<String>) -> Result<Vec<(Database, RelayWork)>, DeploymentError> {
-    let schema = Schema::default();
     let mut observed = Vec::new();
     for name in databases {
-        let found = Box::pin(endpoints.with_session(&name, async |connection| {
-            let working = async { Ok::<_, JobsError>(if schema.is_installed(&mut *connection).await? { Some(schema.relay_work(connection).await?) } else { None }) };
-            Ok(working.await)
-        }))
-        .await;
-        match found {
-            Ok(Ok(work)) => observed.extend(work.map(|work| (Database { instance: instance.clone(), name }, work))),
-            Ok(Err(source)) => return Err(DeploymentError::Queues { database: name, source }),
-            Err(source) if source.code() == Some("3D000") => {}
-            Err(source) => return Err(source.into()),
+        let read = async || {
+            let asked = endpoints.with_session(&name, async |connection| Ok(held_work(connection, &engine_role(&name, EngineRole::Mover)).await)).await?;
+            asked.map_err(|source| DeploymentError::Queues { database: name.clone(), source })
+        };
+        match Box::pin(unblocked(read)).await {
+            Ok(work) => observed.extend(work.map(|work| (Database { instance: instance.clone(), name }, work))),
+            Err(DeploymentError::Postgres(source)) if source.code() == Some("3D000") => {}
+            Err(source) => return Err(source),
         }
     }
     Ok(observed)
+}
+
+async fn held_work(connection: &mut PgConnection, owner: &str) -> Result<Option<RelayWork>, JobsError> {
+    let schema = Schema::default();
+    match schema.installed(&mut *connection).await? {
+        Installed::Absent | Installed::Foreign => Ok(None),
+        Installed::Current(work) => Ok(Some(work)),
+        Installed::Behind => match schema.relay_work(&mut *connection).await {
+            Ok(work) => Ok(Some(work)),
+            Err(_) => schema.upgraded_work(connection, owner).await.map(Some),
+        },
+    }
 }
 
 fn home(RemoteQueue { database, .. }: &RemoteQueue) -> Option<Database> {
