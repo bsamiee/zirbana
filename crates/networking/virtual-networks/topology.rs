@@ -468,7 +468,15 @@ impl Topology {
             self.settle(&key, true, request, within).await?;
         }
         if let Some(previous) = previous {
-            let is_dropped = |key: &ResourceKey| !kept.contains(key) && !matches!(key.part, Part::Firewall | Part::Ingress(_)) && !matches!(previous.source(key), Source::Read(_));
+            let is_open = |key: &ResourceKey| self.networks.get(&key.network).is_some_and(|(_, spec)| spec.ingress.is_none());
+            let is_dropped = |key: &ResourceKey| {
+                let leaves = match key.part {
+                    Part::Firewall => false,
+                    Part::Ingress(_) => is_open(key),
+                    _ => !matches!(previous.source(key), Source::Read(_)),
+                };
+                leaves && !kept.contains(key)
+            };
             for key in previous.keys().into_iter().rev().filter(is_dropped) {
                 previous.settle(&key, true, request, within).await?;
             }

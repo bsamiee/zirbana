@@ -1,15 +1,19 @@
 use core::error::Error;
+use core::future::ready;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use aws_sdk_ec2::types::{IpPermission, IpRange};
+use futures::TryStreamExt;
 use uuid::Uuid;
+use zirbana_accounts_tests::{Moto, converges, online};
+use zirbana_docker_tests::cloud;
 use zirbana_virtual_networks::resources::{IngressRule, Protocol};
-use zirbana_virtual_networks::topology::{Action, NetworkSpec, Observed, Part, ResourceKey, SubnetSpec};
+use zirbana_virtual_networks::topology::{Action, NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
 
-use crate::cloud::started;
+use crate::cloud::{connected, started};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -22,7 +26,7 @@ fn topology(networks: &Arc<dyn Networks>, owner: Uuid, ingress: &BTreeSet<Ingres
     let subnet = SubnetSpec { location: Some("us-west-2a".to_owned()), ..SubnetSpec::default() };
     let spec = NetworkSpec {
         owner,
-        source: Default::default(),
+        source: Source::Create,
         prefixes: BTreeSet::from(["10.20.0.0/16".parse()?]),
         subnets: BTreeMap::from([("10.20.1.0/24".parse()?, subnet)]),
         peers: BTreeSet::new(),
@@ -68,11 +72,25 @@ async fn a_created_network_admits_the_stated_rules_and_keeps_those_of_another_ow
     let changed = topology(&networks, owner, &moved)?;
     let planned = changed.changes(NETWORK, &changed.observe(changed.keys()).await?)?;
     assert_eq!(planned.iter().map(|(_, action)| *action).collect::<Vec<_>>(), [Action::Create, Action::Delete, Action::Delete], "a rule opens before those it replaces close");
-    let observed = changed.reconcile(Some(&wanted), request, SETTLES).await?;
-    assert_eq!(admitted(&observed)?, (&moved, &BTreeSet::from([by_hand])), "rules without a reason close, and another owner's stay");
+    let settled = changed.reconcile(Some(&wanted), request, SETTLES).await?;
+    assert_eq!(admitted(&settled)?, (&moved, &BTreeSet::from([by_hand])), "rules without a reason close, and another owner's stay");
 
     let nothing = Topology::new([], BTreeMap::new())?;
     nothing.reconcile(Some(&changed), request, SETTLES).await?;
     assert_eq!(changed.observe(changed.keys()).await?, Observed::default(), "the network leaves with its subnet, firewall and gateway");
     Ok(())
+}
+
+#[test]
+fn a_network_cut_at_any_write_is_finished_by_the_next_run() -> Result<(), Box<dyn Error>> {
+    online(Moto::ec2(cloud()?), async |internet| {
+        let networks = Arc::new(connected(&internet.address).await) as Arc<dyn Networks>;
+        let wanted = topology(&networks, Uuid::from_u128(4), &BTreeSet::from([rule(22, "203.0.113.7/32")?, rule(443, "0.0.0.0/0")?]))?;
+        let left = async |(): &()| {
+            let observed = wanted.observe(wanted.keys()).await?;
+            let owned = networks.discover().try_filter(|found| ready(found.owner.is_some())).try_collect::<Vec<_>>().await?;
+            Ok((wanted.changes(NETWORK, &observed)?, owned.len()))
+        };
+        converges(internet, async || Ok(()), async |()| Ok(wanted.reconcile(None, Uuid::new_v4(), SETTLES).await.map(drop)?), left).await
+    })
 }

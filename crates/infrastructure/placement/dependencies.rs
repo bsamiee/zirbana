@@ -107,8 +107,8 @@ impl Dependencies {
     pub(crate) fn present(&self, evidence: &Evidence) -> BTreeSet<&Address> {
         let mut present = self.addresses().filter(|address| evidence.lists(address)).collect::<BTreeSet<_>>();
         present.extend(self.links.iter().filter(|link| link.relation == Relation::Runs && evidence.lists(&link.to)).map(|link| &link.from));
-        let needs = self.links.iter().filter(|link| link.relation == Relation::Needs && link.to.kind() != Kind::Instance).map(|link| (&link.from, [link]));
-        let held = reach(&grouped(needs), present.iter().copied().filter(|address| address.kind() == Kind::App), |link| Some(&link.to));
+        let held = self.links.iter().filter(|link| link.relation == Relation::Needs && link.from.kind() == Kind::App && present.contains(&link.from));
+        let held = held.map(|link| &link.to).collect_vec();
         present.extend(held);
         present
     }
