@@ -34,7 +34,6 @@ use crate::application::image::{Engine, Runnable};
 use crate::application::process::Launch;
 use crate::application::task::{Attempt, Task};
 use crate::application::{AppHost, Runtime};
-use crate::changes::within;
 use crate::ingress::{self, Backend, Gateway, Ingress, Publication, Published, ROUTES, origin, publications, routed};
 use crate::release::{Contents, Replica, Running, is_resumed};
 use crate::state::{Claim, Snapshot};
@@ -206,7 +205,7 @@ impl<'run> Deploying<'run> {
             let (app, connectivity, state) = (held.declared()?, self.connectivity()?, self.claim.state());
             let hosted = self.databases.iter().filter_map(|(&name, cell)| Some((name, cell.get()?))).collect();
             let target = (id, &host.ready()?.docker, &self.operator.project);
-            let provided = connectivity.values(target, (self.operator.document, &self.placement, app), (&state.services, &hosted), &self.operator.held.names, self.bound).await?;
+            let provided = connectivity.values(target, (self.operator.document, &self.placement, app), (&state.services, &hosted), &self.operator.held.names).await?;
             configuration::deployed(app, self.named, provided)
         });
         configured.await.cloned()
@@ -255,8 +254,7 @@ impl<'run> Deploying<'run> {
         let sent = step.receipt::<Attempt>()?.filter(|sent| sent.container.is_some());
         sent.is_none_or(|sent| sent.machine.as_ref() == Some(on)).ok_or_else(|| refused(&step.change.address, "was started on a different machine"))?;
         let device = runtime.devices.get(&(ProcessReference { app: app.id.clone(), process: name.clone() }, NonZero::<usize>::MIN)).cloned();
-        let state = self.claim.state();
-        let task = Task { host: self.apps_on(runtime, &runtime.docker), app, name, process, machine: Some(on.clone()), device, instances: &host.target.instances, record: &state.services };
+        let task = Task { host: self.apps_on(runtime, &runtime.docker), app, name, process, machine: Some(on.clone()), device };
         let prepare = async { Ok((held.runnable(on.name())?, self.configured(held, host).await?)) };
         let identity = held.identity.ok_or_else(|| DeploymentError::Unplaced { environment: held.name.clone() });
         Box::pin(task.run(ready(identity), prepare, step)).await
@@ -300,10 +298,10 @@ impl<'run> Deploying<'run> {
         self.ingress.get().ok_or_else(|| DeploymentError::Unsupported { target: self.named.id.name().clone(), reason: "the ingress proxy is not running".to_owned() })
     }
 
-    pub(super) async fn connect_tunnel(&self, address: &Address) -> Result<(), DeploymentError> {
+    pub(super) async fn connect_tunnel(&self, address: &Address, within: Duration) -> Result<(), DeploymentError> {
         let tunnel = address.parent().unwrap_or_else(|| address.clone());
         let held = self.claim.state().held(&tunnel)?.ok_or_else(|| refused(&tunnel, "has no recorded native identity"))?;
-        self.entrance()?.connect(&tunnel, &held, &self.operator.accounts, within(&tunnel)).await
+        self.entrance()?.connect(&tunnel, &held, &self.operator.accounts, within).await
     }
 
     pub(super) async fn publish_app(&self, name: &Name) -> Result<(), DeploymentError> {
@@ -341,8 +339,8 @@ impl<'run> Deploying<'run> {
 
     pub(super) async fn announce(&self, host: &Domain, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let ingress = self.entrance()?;
-        let (connected, limit) = (self.host(ingress.gateway.owner.name())?.ready()?.connection.host(), within(&step.change.address));
-        ingress.announce(host, connected, &self.operator.accounts, step, &self.claim.state(), limit).await
+        let connected = self.host(ingress.gateway.owner.name())?.ready()?.connection.host();
+        ingress.announce(host, connected, &self.operator.accounts, step, &self.claim.state()).await
     }
 
     // --- [COMMITS]

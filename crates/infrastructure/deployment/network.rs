@@ -320,7 +320,7 @@ impl<'deployment> Topology<'deployment> {
         let Some(network) = state.held(address)? else { return Ok(BTreeSet::new()) };
         let known = state.records.keys().filter(|held| address.contains(held) || held.segments().first().is_some_and(|root| matches!(root, Segment::Network(_))));
         let known = known.map(|held| Ok(state.held(held)?.map(|held| held.identity.id))).collect::<Result<BTreeSet<_>, DeploymentError>>()?;
-        let peerings = state.standing().filter(|held| held.kind() == Kind::Peering).flat_map(parts_of).filter(|key| key.network == name.as_ref());
+        let peerings = state.standing().filter(|held| held.kind() == Kind::Peering).flat_map(parts_of);
         let peerings = self.open(state, |_| BTreeSet::new()).await?.observe(peerings).await?;
         let known = known.into_iter().chain(peerings.values().map(|found| Some(found.identity.id.clone()))).collect::<BTreeSet<_>>();
         let client = self.clients().await.into_iter().find(|(declared, _)| declared.id.name() == name).ok_or_else(|| refused(address, "has no recorded declaration"))?.1?;

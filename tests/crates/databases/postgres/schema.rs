@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use zirbana_postgres::databases::{ChangeTarget, Database, DatabaseRefusal, SchemaState};
 use zirbana_postgres::roles::RoleNames;
 use zirbana_postgres::schema::changes::{Catalog, Changes, Hazard, HazardKind};
-use zirbana_postgres::schema::{Declaration, read};
+use zirbana_postgres::schema::{Declaration, Desired, read};
 use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, PostgresError};
 
@@ -26,7 +26,7 @@ const PORTFOLIO: &str = "portfolio_db";
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn structured<'request>(roles: &'request RoleNames, schema: &'request BTreeMap<PathBuf, Vec<u8>>) -> DatabaseSpec<'request> {
-    DatabaseSpec { schema: Some(Declaration { files: schema, allowed_hazards: const { &BTreeSet::new() }, .. }), ..requested(roles) }
+    DatabaseSpec { schema: Some(Declaration { files: schema, allowed_hazards: const { &BTreeSet::new() }, .. }.into()), ..requested(roles) }
 }
 
 fn compared(live: &Value, desired: &Value, allowed: &[HazardKind]) -> Result<Changes, PostgresError> {
@@ -58,7 +58,7 @@ async fn a_schema_directory_supplies_only_sql_to_the_database_and_keeps_its_rece
     let schema = read(directory.path()).await?;
     let allow = BTreeSet::from([HazardKind::DropColumn]);
     let names = roles(PORTFOLIO);
-    let desired = DatabaseSpec { schema: Some(Declaration { files: &schema, allowed_hazards: &allow, lock_timeout: Duration::from_millis(250) }), ..requested(&names) };
+    let desired = DatabaseSpec { schema: Some(Declaration { files: &schema, allowed_hazards: &allow, lock_timeout: Duration::from_millis(250) }.into()), ..requested(&names) };
     let observed = server(14);
     let expected = DatabaseChange::ApplySchema {
         database: PORTFOLIO.to_owned(),
@@ -67,7 +67,7 @@ async fn a_schema_directory_supplies_only_sql_to_the_database_and_keeps_its_rece
         allowed_hazards: allow.clone(),
         digest: digest.to_owned(),
         lock_timeout: Duration::from_millis(250),
-        desired: None,
+        compared: None,
     };
     let got = accepted(spec(&[desired]).plan(&observed, NonZero::<usize>::MIN))?;
     assert_eq!(got.changes.last(), Some(&expected), "{entries:?}");
@@ -126,7 +126,8 @@ fn schema_changes_name_each_hazard_and_refuse_the_ones_not_allowed() -> Result<(
 
 #[tokio::test]
 async fn schema_refusals_preserve_each_databases_cause_and_relative_path() -> Result<(), Box<dyn Error>> {
-    let [legacy, leaving, nested, cased, both, ready] = ["legacy_db", "leaving_db", "nested_db", "extension_case_db", "both_db", "ready_db"].map(roles);
+    let [legacy, leaving, nested, cased, both, ready, newer, gone] = ["legacy_db", "leaving_db", "nested_db", "extension_case_db", "both_db", "ready_db", "newer_db", "gone_db"].map(roles);
+    let applied = |names| DatabaseSpec { schema: Some(Desired::Applied("earlier")), ..requested(names) };
     let directory = tempfile::tempdir()?;
     let nested_path = directory.path().join("nested/archive/2026");
     let cased_path = directory.path().join("cased");
@@ -136,9 +137,21 @@ async fn schema_refusals_preserve_each_databases_cause_and_relative_path() -> Re
         .into_iter()
         .try_for_each(|(path, sql)| fs_err::write(path, sql))?;
     let [legacy_files, nested_files, upper_files, mixed_files] = [files(&SAMPLE), read(&directory.path().join("nested")).await?, read(&cased_path).await?, read(&directory.path().join("both")).await?];
-    let wanted = [structured(&legacy, &legacy_files), requested(&leaving), structured(&nested, &nested_files), structured(&cased, &upper_files), structured(&both, &mixed_files), requested(&ready)];
+    let wanted = [
+        structured(&legacy, &legacy_files),
+        requested(&leaving),
+        structured(&nested, &nested_files),
+        structured(&cased, &upper_files),
+        structured(&both, &mixed_files),
+        requested(&ready),
+        applied(&newer),
+        applied(&gone),
+    ];
     let held = |name: &str, schema| (name.to_owned(), Database { owner: name.to_owned(), schema, ..Database::default() });
-    let observed = LiveState { databases: BTreeMap::from([held("legacy_db", SchemaState::Unmanaged), held("leaving_db", SchemaState::Applied(DIGEST.to_owned()))]), ..server(100) };
+    let observed = LiveState {
+        databases: BTreeMap::from([held("legacy_db", SchemaState::Unmanaged), held("leaving_db", SchemaState::Applied(DIGEST.to_owned())), held("newer_db", SchemaState::Applied(DIGEST.to_owned()))]),
+        ..server(100)
+    };
     let misplaced = |database: &str, path: &str| DatabaseRefusal::SchemaFile { database: database.to_owned(), path: path.into() };
     let expected = [
         DatabaseRefusal::SchemaManagement { database: "legacy_db".to_owned() },
@@ -146,6 +159,8 @@ async fn schema_refusals_preserve_each_databases_cause_and_relative_path() -> Re
         misplaced("nested_db", "archive/2026/schema.sql"),
         misplaced("extension_case_db", "indexes.SQL"),
         misplaced("both_db", "hidden/relations.sQl"),
+        DatabaseRefusal::SchemaChanged { database: "newer_db".to_owned(), expected: "earlier".to_owned(), found: Some(DIGEST.to_owned()) },
+        DatabaseRefusal::Absent { database: "gone_db".to_owned() },
     ];
     let (plan, refusals) = spec(&wanted).plan(&observed, NonZero::<usize>::MIN);
     let changed = plan.changes.iter().filter_map(|change| if let ChangeTarget::Database(database) = change.target() { Some(database) } else { None }).collect::<BTreeSet<_>>();

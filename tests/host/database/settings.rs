@@ -4,11 +4,12 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::io;
-use std::sync::{Mutex, PoisonError};
+use std::sync::nonpoison::Mutex;
 
 use secrecy::SecretString;
 use sqlx::{Connection, PgConnection};
 use zirbana_deployment::ownership::NAMESPACE;
+use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::Upload;
 use zirbana_postgres::configuration::SettingsFile;
 use zirbana_postgres::roles::RoleNames;
@@ -36,7 +37,7 @@ async fn a_server_configuration_tells_restarts_from_reloads_and_refuses_what_it_
         let path = sqlx::query_scalar::<_, String>("SHOW config_file").fetch_one(&mut session).await?;
         let applied = owned(&[("log_min_duration_statement", "500ms"), ("log_disconnections", "off"), ("log_lock_waits", "on")]);
         let docker = local_docker().await?;
-        let held = docker.read_file(&server.container, &path, 1 << 20).await?.unwrap_or_default();
+        let held = docker.read_file(&server.container, &path, Limits { .. }).await?.unwrap_or_default();
         let inherited = format!("{path}.inherited");
         for (file, content) in [(&inherited, held), (&path, FILE.render(&inherited, &applied))] {
             docker.replace_file(&NAMESPACE, &server.container, Upload { path: file.to_owned(), uid: 999, gid: 999, bytes: content.into(), .. }).await?;
@@ -77,9 +78,9 @@ async fn a_database_takes_its_extensions_with_their_dependencies_and_its_setting
             let (observed, unread) = administered.observe(&spec, &credentials).await.map_err(io::Error::other)?;
             let (plan, refusals) = spec.plan(&observed, administered.concurrency);
             let failures = Mutex::new(Vec::new());
-            let settled = async |_: &str, result: Result<(), PostgresError>| failures.lock().unwrap_or_else(PoisonError::into_inner).extend(result.err());
+            let settled = async |_: &str, result: Result<(), PostgresError>| failures.lock().extend(result.err());
             let left = administered.apply::<PostgresError>(&plan, &BTreeSet::new(), &|_| Some(&password), async |_, _| Ok(()), settled).await;
-            let failures = failures.into_inner().unwrap_or_else(PoisonError::into_inner);
+            let failures = failures.into_inner();
             assert!(unread.is_empty() && refusals.is_empty() && left.is_empty() && failures.is_empty(), "{unread:?} {refusals:?} {left:?} {failures:?}");
             Ok::<_, io::Error>((observed, plan))
         };

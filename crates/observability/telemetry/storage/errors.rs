@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use super::database::UnixNanos;
 use super::{Page, Query, RECORD, ServiceIdentity, StoreError, TelemetryStore};
-use crate::signals::{Batch, attribute, text, timestamp};
+use crate::signals::{Batch, attribute, severity, text, timestamp};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -69,7 +69,6 @@ pub enum Evidence {
 pub(super) struct ErrorRow {
     event: Option<i64>,
     at: UnixNanos,
-    #[serde(flatten)]
     exception: Exception,
 }
 
@@ -119,18 +118,17 @@ impl TelemetryStore {
         let page = self.page::<ErrorGroup>(
             query,
             now,
-            "SELECT error.*, record.batch, position, trace, telemetry_resource.attributes AS resource, namespace, service, environment
-             FROM telemetry_error AS error JOIN telemetry_latest AS record ON record.id = error.record",
+            "SELECT error.id, error.event, error.at, error.message, error.exception, thrown.kind, thrown.function, thrown.file, thrown.frame,
+                    ifnull(thrown.first, error.at) AS first, thrown.deployment AS first_deployment,
+                    record.batch, position, trace, telemetry_resource.attributes AS resource, namespace, service, environment
+             FROM telemetry_error AS error JOIN telemetry_latest AS record ON record.id = error.record LEFT JOIN telemetry_exception AS thrown ON thrown.id = error.exception",
             "at BETWEEN ?1 ->> 'since' AND ?1 ->> 'until'",
             &[&RECORD],
             "ranked AS (
                  SELECT *, row_number() OVER (whole ORDER BY at DESC, trace DESC, id DESC) AS rank, count(event) OVER whole AS span_events, count(*) OVER whole AS occurrences
-                 FROM selected WINDOW whole AS (PARTITION BY ifnull(identity, id))
+                 FROM selected WINDOW whole AS (PARTITION BY ifnull(exception, -id))
              )
-             SELECT *, at AS last, trace AS latest_trace, occurrences - span_events AS log_records, count(*) OVER () AS total,
-                    ifnull((SELECT min(at) FROM telemetry_error WHERE identity = ranked.identity), at) AS first,
-                    (SELECT deployment FROM telemetry_error AS error JOIN telemetry_record AS record ON record.id = error.record JOIN telemetry_resource AS resource ON resource.id = record.resource
-                     WHERE identity = ranked.identity ORDER BY at, deployment IS NULL LIMIT 1) AS first_deployment
+             SELECT *, at AS last, nullif(lower(hex(trace)), '') AS latest_trace, occurrences - span_events AS log_records, count(*) OVER () AS total
              FROM ranked WHERE rank = 1 ORDER BY at DESC, id DESC",
         );
         let page = page.await?;
@@ -155,13 +153,12 @@ impl fmt::Display for ErrorGroup {
             Evidence::Exception => write!(out, "{} · {} span events and {} log records", self.exception.kind.as_deref().unwrap_or_default(), self.span_events, self.log_records),
             Evidence::FailedSpan { span } => write!(out, "failed span {}", span.name),
             Evidence::ErrorLog { log } => {
-                let severity = Some(log.severity_text.as_str()).filter(|name| !name.is_empty()).unwrap_or_else(|| log.severity_number().as_str_name());
                 let body = log.body.as_ref().and_then(|body| match body.value.as_ref()? {
                     Value::StringValue(body) => Some(body.as_str()),
                     _ => None,
                 });
                 let detail = [Some(log.event_name.as_str()), body].into_iter().flatten().find(|detail| !detail.is_empty()).unwrap_or("log");
-                write!(out, "{severity} {detail}")
+                write!(out, "{} {detail}", severity(log).unwrap_or_default())
             }
         }
     }

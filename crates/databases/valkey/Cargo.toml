@@ -20,12 +20,12 @@ path = "../../../tests/crates/databases/valkey/main.rs"
 
 [features]
 docker = ["dep:bollard", "dep:zirbana-docker", "dep:zirbana-registry"]
-opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:zirbana-telemetry"]
+opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
 
 [dependencies]
 bollard = { workspace = true, optional = true }
 bytesize = { workspace = true, features = ["std"] }
-derive_more = { workspace = true, features = ["from"] }
+derive_more = { workspace = true, features = ["display", "from"] }
 futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
 hmac-sha256.workspace = true
@@ -33,7 +33,8 @@ jiff = { workspace = true, features = ["serde", "std"] }
 nonempty-collections.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }
-redis.workspace = true
+opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
+redis = { workspace = true, features = ["acl"] }
 secrecy.workspace = true
 serde.workspace = true
 thiserror.workspace = true

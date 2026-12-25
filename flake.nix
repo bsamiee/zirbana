@@ -91,16 +91,17 @@
             docker = true;
             drivers = isLinux;
             programs = [
-              "oxlint"
               "pytest"
               "tsc"
               pkgs.local.docker-client
-              pkgs.local.ruff
+            ]
+            ++ lib.optionals isLinux [
+              "oxlint"
               pkgs.local.ty
             ];
             definition = {
               project.name = "zirbana";
-              sandbox.environment = "rasm";
+              sandbox.environment = "zirbana";
               build.output_dirs = [
                 ".cache/.build"
                 "target"
@@ -138,6 +139,11 @@
                   '';
                 }
                 {
+                  name = "disk";
+                  check = "findmnt -no OPTIONS / | grep -qw nobarrier";
+                  run = "sudo mount -o remount,barrier=0,lazytime /";
+                }
+                {
                   name = "sysctl";
                   run = "sudo sysctl -qw fs.inotify.max_user_instances=524288 fs.inotify.max_user_watches=524288";
                 }
@@ -145,17 +151,15 @@
               ensure = [
                 {
                   name = "snapshot-scope";
-                  check = ''test -f "$HOME/.boatignore" && printf "%s\n" $IMAGE_ROOTS | grep -v "^$HOME/" | xargs -r -I{} test -f {}/.boatignore'';
+                  check = ''test -f "$HOME/.boatignore"'';
                   run = ''
                     set -eu
                     {
                         printf '%s\n' $IMAGE_ROOTS | grep "^$HOME/" | sed "s|^$HOME||; s|\$|/|"
-                        printf '/%s/.cache/.build/**/incremental/\n' "''${PWD#"$HOME"/}"
                         printf '%s\n' /.local/cache/sccache/
                     } > "$HOME/.boatignore"
                     printf '%s\n' $IMAGE_ROOTS | grep -v "^$HOME/" | while read -r root; do
                         sudo install -d -o "$(id -u)" -g "$(id -g)" "$root"
-                        printf '%s\n' '*' '!.boatignore' > "$root/.boatignore"
                     done
                   '';
                 }
@@ -172,7 +176,8 @@
                 }
               ];
               base = {
-                max_age_hours = 24;
+                max_age_hours = 6;
+                stale_inputs = [ "Cargo.lock" ];
                 warm = ''
                   set -eu
                   flakenv exec -- cargo fetch --locked
@@ -186,7 +191,7 @@
                       sudo mksquashfs "$1" "$image.new" -comp zstd -Xcompression-level 3 -b 1M -noappend -no-progress -quiet
                       sudo chown "$(id -u):$(id -g)" "$image.new"
                       mv "$image.new" "$image.sqsh"
-                      mountpoint -q "$1" || sudo find "$1" -mindepth 1 ! -name .boatignore -delete
+                      mountpoint -q "$1" || sudo find "$1" -mindepth 1 -delete
                   }
                   for root in $IMAGE_ROOTS; do pack "$root"; done
                 '';

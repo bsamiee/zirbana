@@ -30,35 +30,34 @@ export = [
     "dep:backon",
     "dep:flate2",
     "dep:fs-err",
-    "dep:http",
+    "dep:futures",
     "dep:http-body-util",
-    "dep:httpdate",
     "dep:reqwest",
     "dep:serde_with",
     "dep:tonic",
-    "dep:tonic-prost",
     "dep:tonic-types",
-    "dep:tower",
     "prost/derive",
     "reqwest/http2",
     "tokio/time",
 ]
-prometheus = ["dep:hex", "dep:http-body-util", "dep:itertools", "dep:prometheus-scraper", "dep:reqwest", "tokio/rt", "tokio/time"]
+prometheus = ["dep:hex", "dep:http-body-util", "dep:itertools", "dep:prometheus-scraper", "dep:reqwest", "tokio/rt"]
 receive = [
     "storage",
     "dep:axum",
     "dep:futures",
+    "dep:http-body-util",
     "dep:negotiator",
     "dep:prometheus-client",
     "dep:tonic",
     "dep:tonic-prost",
     "dep:tonic-types",
-    "dep:tower-http",
     "dep:tracing",
     "tokio/net",
     "tokio/time",
+    "tonic/router",
+    "tonic/server",
 ]
-storage = ["dep:flate2", "dep:fs-err", "dep:hex", "dep:sqlx", "dep:sqlx-core", "dep:sqlx-sqlite", "dep:tokio", "dep:uuid", "fs-err/tokio", "tokio/sync"]
+storage = ["dep:flate2", "dep:fs-err", "dep:futures", "dep:hex", "dep:sqlx", "dep:sqlx-core", "dep:sqlx-sqlite", "dep:tokio", "dep:uuid", "fs-err/tokio", "tokio/rt", "tokio/sync"]
 viewer = ["receive"]
 
 # --- [DEPENDENCIES] ---------------------------------------------------------------------
@@ -68,11 +67,9 @@ axum = { workspace = true, features = ["http1", "http2", "json", "query", "tokio
 backon = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 fs-err = { workspace = true, optional = true }
-futures = { workspace = true, features = ["alloc", "async-await"], optional = true }
+futures = { workspace = true, features = ["alloc"], optional = true }
 hex = { workspace = true, optional = true }
-http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
-httpdate = { workspace = true, optional = true }
 itertools = { workspace = true, features = ["use_std"], optional = true }
 jiff = { workspace = true, features = ["serde", "std"] }
 negotiator = { workspace = true, optional = true }
@@ -88,7 +85,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_with = { workspace = true, optional = true }
-sqlx = { workspace = true, optional = true }
+sqlx = { workspace = true, features = ["derive"], optional = true }
 sqlx-core = { workspace = true, features = ["json"], optional = true }
 sqlx-sqlite = { workspace = true, features = ["json"], optional = true }
 strum = { workspace = true, features = ["std"] }
@@ -97,8 +94,6 @@ tokio = { workspace = true, optional = true }
 tonic = { workspace = true, features = ["gzip"], optional = true }
 tonic-prost = { workspace = true, optional = true }
 tonic-types = { workspace = true, optional = true }
-tower = { workspace = true, optional = true }
-tower-http = { workspace = true, features = ["decompression-gzip"], optional = true }
 tracing = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 
@@ -107,7 +102,7 @@ derive_more = { workspace = true, features = ["display", "error", "from"] }
 fs-err.workspace = true
 futures = { workspace = true, features = ["std"] }
 itertools = { workspace = true, features = ["use_std"] }
-proptest.workspace = true
+proptest = { workspace = true, features = ["attr-macro"] }
 prost = { workspace = true, features = ["derive"] }
 rcgen.workspace = true
 reqwest = { workspace = true, features = ["json", "stream"] }

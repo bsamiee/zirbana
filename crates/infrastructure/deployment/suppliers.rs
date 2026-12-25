@@ -14,7 +14,6 @@ use zirbana_provisioning::supplier::Native;
 
 use crate::application::task::{self, Attempt};
 use crate::apply::execute;
-use crate::changes::within;
 use crate::host::Run;
 use crate::ingress::{dns, edge};
 use crate::machines::connections::Connections;
@@ -87,7 +86,7 @@ impl Suppliers<'_> {
                     ([], Action::Remove) => Box::pin(asset.remove(step)).await,
                     ([], _) => Box::pin(asset.acquire(step)).await,
                     (_, Action::Remove) => Box::pin(asset.detach(step)).await,
-                    (_, _) => Box::pin(asset.attach(step)).await,
+                    (..) => Box::pin(asset.attach(step)).await,
                 }
             }
             ([Segment::Machine(_)], Action::Remove) => {
@@ -107,10 +106,11 @@ impl Suppliers<'_> {
             ([Segment::Zone(_)], _) => Box::pin(dns::acquire(accounts, step, state)).await,
             ([Segment::Zone(_), Segment::Tunnel], Action::Remove) => Box::pin(edge::remove((environment, project), accounts, self.dockers.values(), step, state)).await,
             ([Segment::Zone(_), Segment::Tunnel], _) => Box::pin(edge::create(environment, accounts, step, state)).await,
-            ([Segment::Route(_)], Action::Remove) => Box::pin(dns::withdraw(environment, project, accounts, |machine| self.dockers.get(machine), step, state, within(address))).await,
+            ([Segment::Route(_)], Action::Remove) => Box::pin(dns::withdraw(environment, project, accounts, |machine| self.dockers.get(machine), step, state)).await,
             ([Segment::Route(_)], _) => Box::pin(dns::confirm(environment, accounts, step)).await,
             ([Segment::App(_), Segment::Process(_)], _) => {
-                let machine = state.record(address).and_then(Attempt::latest).and_then(|attempt| attempt.machine);
+                let attempt = state.record(address).and_then(Attempt::latest).filter(|attempt| attempt.container.is_some());
+                let machine = attempt.ok_or_else(|| refused(address, "has not started. Run `apply` to continue it"))?.machine;
                 let docker = machine.and_then(|machine| self.dockers.get(&machine)).ok_or_else(|| refused(address, "ran on a machine that is unavailable"))?;
                 Box::pin(task::observe(docker, step)).await
             }

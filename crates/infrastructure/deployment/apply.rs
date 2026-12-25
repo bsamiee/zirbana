@@ -140,8 +140,7 @@ async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Grap
     let planning = Planning::new(assignment, plan.inventory().ok_or_else(|| DeploymentError::Unplaced { environment: named.id.name().clone() })?, &state)?;
     let hosts = named.machines.iter().map(|machine| (machine.id.name(), Host::new(machine, assignment, &planning, refusals))).collect::<BTreeMap<_, _>>();
     let covered = if apps.is_empty() { BTreeSet::from([environment()]) } else { apps.iter().map(Address::from).collect() };
-    claim.retain().await?;
-    let release = begin(&planning, deployment, Revision::new(host.started), source, &covered, claim).await?;
+    let release = begin(&planning, deployment, &protected, Revision::new(host.started), source, &covered, claim).await?;
     let begun = claim.state();
     let releases = planning.deployed().filter_map(|app| Some((app.id.name().clone(), Some(app), Some(contents.get(app.id.name())?))));
     let releases = releases.chain(planning.undeclared().into_iter().map(|name| (name, None, None)));
@@ -226,14 +225,14 @@ impl Deploying<'_> {
             [Segment::App(_), Segment::Process(_)] => return Box::pin(self.run_process(&ProcessReference::try_from(address)?, step)).await,
             [Segment::App(name), Segment::Release] => return Box::pin(self.release_app(name, step)).await,
             [container @ Segment::Container(_), Segment::Ingress] => return Box::pin(self.publish_container(&container.clone().into(), step)).await,
-            [Segment::Machine(name), Segment::Ingress] if step.change.action == Action::Remove => return Box::pin(self.leave_gateway(name, step)).await,
+            [Segment::Machine(name), Segment::Ingress, Segment::Release] => return Box::pin(self.leave_gateway(name, step)).await,
             [Segment::Machine(name), Segment::Release] => return Box::pin(self.finish_containers(name, step)).await,
             [Segment::Machine(name), Segment::Runtime] => step.bounded(Box::pin(self.prepare(name))).await?,
             [Segment::Machine(name), Segment::Services] => step.bounded(Box::pin(self.serve(name, step))).await?,
             [Segment::Machine(name), Segment::Daemons] => step.bounded(Box::pin(self.supervise(name))).await?,
             [Segment::Machine(name), Segment::Artifacts] => step.bounded(Box::pin(self.discard(name))).await?,
             [Segment::Machine(name), Segment::Ingress] => step.bounded(Box::pin(self.open_gateway(name))).await?,
-            [Segment::Zone(_), Segment::Tunnel, Segment::Runtime] => step.bounded(self.connect_tunnel(address)).await?,
+            [Segment::Zone(_), Segment::Tunnel, Segment::Runtime] => step.bounded(self.connect_tunnel(address, step.remaining()?)).await?,
             [Segment::Instance(_)] => step.bounded(self.database(address, step)).await?,
             [Segment::Instance(_), Segment::Release] => step.bounded(Box::pin(self.release_shares(address))).await?,
             [Segment::App(name), Segment::Artifacts] => step.bounded(self.acquire(name)).await?,
@@ -340,6 +339,7 @@ impl Deploying<'_> {
 async fn begin(
     planning: &Planning<'_>,
     deployment: &Deployment<'_>,
+    protected: &BTreeSet<Address>,
     revision: Revision,
     source: Option<Commit>,
     covered: &BTreeSet<Address>,
@@ -374,6 +374,7 @@ async fn begin(
             }
         }
         state.begin_release(&identity, covered)?;
+        state.guard(protected, |address| claim.writes(address));
         state.services = core::mem::take(&mut state.services).place(owned(placement)).0;
         Ok(identity)
     });

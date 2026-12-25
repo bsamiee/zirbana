@@ -14,7 +14,7 @@ use hyper::body::Incoming;
 use hyper::client::conn::http1 as client;
 use hyper::server::conn::http1 as server;
 use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
@@ -26,12 +26,12 @@ use crate::Line;
 
 // --- [HTTP] ----------------------------------------------------------------------------
 
-pub fn http(socket: &Path, upstream: &Path, line: &Arc<Line>, is_effect: fn(&Method) -> bool) -> io::Result<AbortOnDropHandle<io::Result<()>>> {
+pub fn http(socket: &Path, upstream: &Path, line: &Arc<Line>, is_effect: fn(&Method, &Uri) -> bool) -> io::Result<AbortOnDropHandle<io::Result<()>>> {
     let upstream = upstream.to_owned();
     Ok(relayed(UnixListener::bind(socket)?, move || UnixStream::connect(upstream.clone()), line, is_effect))
 }
 
-pub async fn http_over_tcp(upstream: SocketAddr, line: &Arc<Line>, is_effect: fn(&Method) -> bool) -> io::Result<(SocketAddr, AbortOnDropHandle<io::Result<()>>)> {
+pub async fn http_over_tcp(upstream: SocketAddr, line: &Arc<Line>, is_effect: fn(&Method, &Uri) -> bool) -> io::Result<(SocketAddr, AbortOnDropHandle<io::Result<()>>)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     Ok((listener.local_addr()?, relayed(listener, move || TcpStream::connect(upstream), line, is_effect)))
 }
@@ -40,7 +40,7 @@ fn relayed<S, D>(
     mut listener: impl Listener<Io: AsyncRead + AsyncWrite + Send + Unpin + 'static, Addr: Send> + Send + 'static,
     dial: impl Fn() -> D + Clone + Send + Sync + 'static,
     line: &Arc<Line>,
-    is_effect: fn(&Method) -> bool,
+    is_effect: fn(&Method, &Uri) -> bool,
 ) -> AbortOnDropHandle<io::Result<()>>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -54,7 +54,7 @@ where
             let (dial, line) = (dial.clone(), Arc::clone(&line));
             serving.spawn(async move {
                 let answer = service_fn(async |request: Request<Incoming>| {
-                    let is_counted = is_effect(request.method());
+                    let is_counted = is_effect(request.method(), request.uri());
                     let sending = forwarded(dial(), request);
                     if is_counted { line.call(sending, || io::Error::from(io::ErrorKind::ConnectionReset)).await } else { sending.await }
                 });

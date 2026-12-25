@@ -138,11 +138,11 @@ fn a_plan_reaches_the_declared_services_and_starts_none_beside_one_that_leaves_w
             }
             _ => (),
         }
-        Ok::<_, NEVec<io::Error>>(resources.into_iter().map(|resource| (resource, String::new())).collect())
+        Ok::<_, NEVec<io::Error>>(resources.into_iter().map(|_| String::new()).collect())
     };
     let plan = Plan::new(&project(), &wanted, &[], &observed(&before)?)?;
     let progress = Builder::new_current_thread().build()?.block_on(plan.execute(const { NonZero::new(4).unwrap() }, apply));
-    prop_assert_eq!((held.into_inner(), broken.into_inner(), progress.withheld), (after.clone(), Vec::new(), Vec::new()));
+    prop_assert_eq!((held.into_inner(), broken.into_inner(), progress.withheld), (after.clone(), Vec::new(), BTreeMap::new()));
     let again = Plan::new(&project(), &wanted, &[], &observed(&after)?)?;
     let changed = again.steps.iter().filter(|step| !matches!(step.change, Change::Keep { update: None, run: None, .. })).collect::<Vec<_>>();
     prop_assert_eq!(changed, Vec::<&_>::new(), "a second plan");

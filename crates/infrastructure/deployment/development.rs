@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use futures::future::OptionFuture;
 use itertools::Itertools;
+use nonempty_collections::NEVec;
 use serde_json::Value;
 use tokio::net::UnixStream;
 use validated::Validated;
@@ -26,18 +27,20 @@ use zirbana_machine::Machine;
 use zirbana_placement::catalog::{ServiceEngine, service_memory};
 use zirbana_placement::resources::Resources;
 use zirbana_provisioning::graph::Graph;
-use zirbana_service_manager::ServiceId;
-use zirbana_service_manager::plan::Plan as Supervision;
+use zirbana_service_manager::ServiceError;
 
+use self::graph::Reading;
 use self::graph::here;
 use self::start::Starting;
 use crate::application::process::Launch;
 use crate::apply::execute;
+use crate::changes::protected;
 use crate::containers::{ContainerHost, resolve_images};
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, released};
+use crate::inventory::supervision::Supervised;
 use crate::machines::bootstrap::{Installation, installations};
-use crate::machines::daemons::{located, manager, refused, service, service_prefix};
+use crate::machines::daemons::{located, manager, planned, refused, service, service_prefix};
 use crate::ownership::{WorkloadLabel, checkout, labelled, session};
 use crate::plan::local_resources;
 use crate::record::{Record, assign_ports};
@@ -176,16 +179,16 @@ impl<'run> LocalEnvironment<'run> {
 
     pub(crate) async fn inspect(&self) -> Result<Plan, DeploymentError> {
         let state = local(self.host, &self.project, self.document).await?;
-        let (refused, report) = self.planned(&state).await?;
-        DeploymentError::owned(refused.into_iter().map(|(owner, error)| (Some(owner), error))).map(|()| report)
+        self.planned(&state, true).await
     }
 
     pub(crate) async fn apply(&self, run: &Run) -> Result<Applied, DeploymentError> {
         self.claimed(run, async |claim| {
-            let (_, plan) = run.bounded(async || self.planned(&claim.state()).await).await?;
+            let plan = run.bounded(async || self.planned(&claim.state(), false).await).await?;
             let graph = plan.changes.clone().ok_or_else(|| DeploymentError::Unplaced { environment: plan.environment.clone() })?;
             let declared = graph.iter().map(|change| change.address.clone()).chain(self.document.apps.iter().map(|app| Address::from(&app.id))).collect::<BTreeSet<_>>();
             let forgetting = claim.update(|state| {
+                state.guard(&protected(self.document, None), |_| true);
                 state.forget(|address| declared.iter().any(|held| held.contains(address)));
                 Ok::<_, DeploymentError>(())
             });
@@ -201,7 +204,7 @@ impl<'run> LocalEnvironment<'run> {
             return Ok(Session { home: self.host.home.clone(), ..Session::default() });
         }
         let lease = OptionFuture::from(self.needs_docker().then(|| run.bounded(async || self.lease().await.map_err(|source| source.at(here(Some(Segment::Runtime))))))).await.transpose()?;
-        self.claimed(run, async |claim| self.converge(run, claim, self.graph(&claim.state(), self.needs_docker(), &BTreeMap::new())?, lease).await).await
+        self.claimed(run, async |claim| self.converge(run, claim, self.graph(&claim.state(), self.needs_docker(), &Reading::default())?, lease).await).await
     }
 
     async fn lease(&self) -> Result<Client<UnixStream>, DeploymentError> {
@@ -246,15 +249,18 @@ impl<'run> LocalEnvironment<'run> {
 
     fn keeps(&self, state: &Snapshot, address: &Address) -> bool { state.protection(address).is_some() && !self.resources.dependencies(self.document).declares(address) }
 
-    async fn supervision(&self, state: &Snapshot) -> Result<(Vec<Installation>, Supervision), DeploymentError> {
+    async fn supervision(&self, state: &Snapshot) -> Result<(Vec<Installation>, Supervised), DeploymentError> {
         let (host, prefix, services) = (self.host, service_prefix(&self.project), manager(Machine::Local, &self.host.home));
         let wanted = self.resources.daemons.iter().map(|daemon| service(&prefix, daemon, &host.home, &host.root)).collect::<Vec<_>>();
-        let is_kept = |service: &ServiceId| service.name.strip_prefix(&prefix).and_then(|name| Some(Segment::Daemon(name.parse().ok()?))).is_some_and(|daemon| self.keeps(state, &daemon.into()));
+        let reading = async {
+            let (observed, plan) = planned(&services, &prefix, &wanted).await?;
+            let changes = plan.stages().flatten().filter_map(|change| Some((Address::from(Segment::Daemon(change.service.name.strip_prefix(&prefix)?.parse().ok()?)), change)));
+            Ok::<_, NEVec<ServiceError>>(Supervised::read(&services, &wanted, &observed, changes.filter(|(daemon, _)| !self.keeps(state, daemon)))?)
+        };
         let scopes = self.scopes();
-        let (installed, planned) =
-            tokio::join!(installations(host, &scopes), async { Ok(services.plan(&prefix, &wanted, &services.observe(&prefix, &wanted).await?)?.of(|service| !is_kept(service))) });
+        let (installed, supervised) = tokio::join!(installations(host, &scopes), reading);
         let installed = installed.map_or_else(Validated::Fail, Validated::Good);
-        installed.map2(planned.map_or_else(Validated::Fail, Validated::Good), |installed, planned| (installed, planned)).ok().map_err(|failures| refused(failures, &prefix, None))
+        installed.map2(supervised.map_or_else(Validated::Fail, Validated::Good), |installed, supervised| (installed, supervised)).ok().map_err(|failures| refused(failures, &prefix, None))
     }
 
     fn disposable(&self, observed: Observation, state: &Snapshot) -> Observation {
@@ -294,7 +300,7 @@ impl<'run> LocalEnvironment<'run> {
         };
         let operations =
             services.changes(&ContainerHost { files: host, docker, daemon, declared: &resources.containers, ingress: None, private: None, lifetime }, &record, unusable, observed, image).await?;
-        let operations = if operations.unread.is_empty() { operations } else { operations.without_removals() };
-        Ok((record, replaced, operations))
+        let plan = if operations.unread.is_empty() { operations.plan } else { operations.plan.without_removals() };
+        Ok((record, replaced, Operations { plan, ..operations }))
     }
 }

@@ -40,6 +40,7 @@ use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::ownership::{NAMESPACE, WorkloadLabel, labelled, project, unit};
 use zirbana_deployment::record::Instance;
 use zirbana_deployment::state::{ClaimStore, DeploymentIdentity, Snapshot};
+use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::{Docker, Host, Label, Project};
 use zirbana_docker_tests::Object;
 use zirbana_placement::catalog::{Generated, ServiceEngine};
@@ -58,18 +59,18 @@ use crate::support::{home, own, unique};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const MACHINE: &str = "FROM public.ecr.aws/docker/library/debian:13.8-slim
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends iproute2 openssh-server && mkdir -p /run/sshd
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends iproute2 openssh-server && mkdir -p /run/sshd /var/lib/docker
 ";
 const ENTRY: [&str; 3] = ["sh", "-c", "echo serving; exec sleep infinity"];
-const WITHIN: Duration = Duration::from_mins(2);
+pub(super) const WITHIN: Duration = Duration::from_mins(2);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [MACHINE]
 
-struct Machine {
-    writes: UnboundedReceiver<String>,
-    holding: watch::Sender<fn(&str) -> bool>,
+pub(super) struct Machine {
+    pub(super) writes: UnboundedReceiver<String>,
+    pub(super) holding: watch::Sender<fn(&str) -> bool>,
     cutting: watch::Sender<fn(&str) -> bool>,
     port: u16,
 }
@@ -108,7 +109,7 @@ impl Machine {
         Ok(())
     }
 
-    fn written(&mut self) -> Vec<String> { iter::from_fn(|| self.writes.try_recv().ok()).collect() }
+    pub(super) fn written(&mut self) -> Vec<String> { iter::from_fn(|| self.writes.try_recv().ok()).collect() }
 }
 
 fn creates_application(request: &str) -> bool { request.starts_with("POST ") && request.contains("/containers/create?") && request.contains(".app.") }
@@ -195,15 +196,15 @@ enum Role {
     Pooler,
 }
 
-struct Trial {
-    docker: Docker,
-    machine: Machine,
+pub(super) struct Trial {
+    pub(super) docker: Docker,
+    pub(super) machine: Machine,
     project: Project,
     environment: Name,
     store: ClaimStore,
-    folder: TempDir,
-    author: TempDir,
-    runner: TempDir,
+    pub(super) folder: TempDir,
+    pub(super) author: TempDir,
+    pub(super) runner: TempDir,
     key: String,
 }
 
@@ -216,7 +217,7 @@ impl Trial {
         command
     }
 
-    fn command(&self, checkout: &TempDir, arguments: &[&str]) -> Command {
+    pub(super) fn command(&self, checkout: &TempDir, arguments: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_zirbana"));
         command
             .env_clear()
@@ -352,7 +353,7 @@ async fn native(arguments: &[&str], input: &str) -> Result<(), Box<dyn Error>> {
     succeeded(child.wait_with_output().await?).map(drop)
 }
 
-fn succeeded(output: Output) -> Result<Vec<u8>, Box<dyn Error>> {
+pub(super) fn succeeded(output: Output) -> Result<Vec<u8>, Box<dyn Error>> {
     let Output { status, stdout, stderr } = output;
     status.success().ok_or_else(|| format!("{status}\n{}\n{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr)))?;
     Ok(stdout)
@@ -370,7 +371,7 @@ fn source() -> Value { json!({ "image": { "reference": ServiceEngine::Traefik.im
 
 fn web() -> Value { json!({ "id": "app:web", "source": source(), "resources": { "db": { "postgres": {} } }, "processes": { "serve": { "entry": ENTRY } } }) }
 
-async fn prepared(case: &str, (apps, instances, registry): (Value, Value, Option<&Reference>), run: impl AsyncFnOnce(&mut Trial) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
+pub(super) async fn prepared(case: &str, (apps, instances, registry): (Value, Value, Option<&Reference>), run: impl AsyncFnOnce(&mut Trial) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
     let (docker, folder) = (local_docker().await?, home()?);
     let (author, runner) = (TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?);
     let (backend, environment) = (Name::try_new(unique(case))?, Name::try_new("production")?);
@@ -501,7 +502,7 @@ async fn a_saved_build_deploys_from_another_runner(#[case] is_published: bool) -
         own(&trial.docker, &[Object::Image(&format!("{NAMESPACE}/{backend}/web"))])?;
         let (applied, _) = trial.applied(&trial.runner).await?;
         let workloads = trial.workloads().await?;
-        let served = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", page.len()).await?;
+        let served = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", Limits { .. }).await?;
         assert_eq!((workloads.len(), served.as_deref()), (2, Some(page.as_bytes())), "replicas of the release and what one serves");
         let running = async |place: &Reference| -> Result<(), Box<dyn Error>> {
             own(&trial.docker, &[Object::Image(&format!("{}/{}", place.registry(), place.repository()))])?;
@@ -528,7 +529,7 @@ async fn a_saved_build_deploys_from_another_runner(#[case] is_published: bool) -
         assert_eq!((changed.failures.as_slice(), changed.release == applied.release), ([].as_slice(), false), "a changed page takes a release of its own");
         let returned = timeout(WITHIN, trial.command(&trial.author, &["rollback", trial.environment.as_ref(), "--apply", "--json"]).output()).await??;
         let returned: Report = read(&succeeded(returned)?)?;
-        let serving = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", page.len()).await?;
+        let serving = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", Limits { .. }).await?;
         assert_eq!((returned.release.fingerprint, serving.as_deref()), (applied.release.fingerprint, Some(page.as_bytes())), "the rollback serves the first page from the image it kept");
 
         fs_err::write(&page_file, page.to_uppercase())?;
@@ -541,7 +542,7 @@ async fn a_saved_build_deploys_from_another_runner(#[case] is_published: bool) -
         let printed = String::from_utf8_lossy(&older.stdout);
         let named = printed.contains("app:web") && printed.contains("the definition names no `registry`");
         assert_eq!((older.status.success(), named), (is_published, !is_published), "{printed} {}", String::from_utf8_lossy(&older.stderr));
-        let shown = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", page.len()).await?;
+        let shown = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", Limits { .. }).await?;
         let want = if is_published { next } else { page.to_uppercase() };
         assert_eq!(
             (shown.as_deref(), is_published || trial.workloads().await? == held),
@@ -715,6 +716,59 @@ async fn an_app_whose_schema_is_refused_leaves_its_neighbor_on_the_same_server_r
         assert_eq!((second.released, second.failures), (BTreeSet::from(["blog".to_owned(), "web".to_owned()]), Vec::new()));
         let kept = trial.workloads().await?;
         assert!(web.iter().all(|name| kept.get(name) == serving.get(name)), "the released neighbor keeps its containers");
+        Ok(())
+    }))
+    .await
+}
+
+// --- [REVIEW]
+
+#[tokio::test]
+async fn a_review_shows_the_statements_of_a_schema_change_and_a_saved_one_is_refused_once_the_database_changed() -> Result<(), Box<dyn Error>> {
+    let app = json!({ "id": "app:web", "source": source(), "resources": { "db": { "postgres": { "structure": "./sql" } } }, "processes": { "serve": { "entry": ENTRY } } });
+    Box::pin(prepared("release-schema", (json!([app]), json!([]), None), async |trial| {
+        const TABLE: &str = "create table posts (id int primary key, body text);\n";
+        let environment = trial.environment.to_string();
+        let write = |sql: &str| {
+            [&trial.author, &trial.runner].into_iter().try_for_each(|checkout| {
+                fs_err::create_dir_all(checkout.path().join("sql"))?;
+                fs_err::write(checkout.path().join("sql/posts.sql"), sql)
+            })
+        };
+        let planned = async |arguments: &[&str]| -> Result<Result<String, String>, Box<dyn Error>> {
+            let printed = timeout(WITHIN, trial.command(&trial.author, &[&["plan", &environment], arguments].concat()).output()).await??;
+            let text = String::from_utf8(printed.stdout)?;
+            let change = text.split_inclusive('\n').skip_while(|line| !line.contains(" app:web/database:db, as ")).enumerate();
+            let change = change.take_while(|(index, line)| *index == 0 || line.starts_with(' ')).map(|(_, line)| line).collect::<String>();
+            Ok((!change.is_empty()).then_some(change).ok_or_else(|| format!("{text}{}", String::from_utf8_lossy(&printed.stderr))))
+        };
+        let saved = trial.path("release.json").display().to_string();
+        let run = async |sql: &'static str| Ok::<_, Box<dyn Error>>(sqlx::raw_sql(sql).execute(&mut trial.database(PORT).await?).await.map(drop)?);
+
+        write(TABLE)?;
+        let first = planned(&[]).await?.map_err(|printed| format!("the first review lists the database: {printed}"))?;
+        assert!(first.starts_with("create ") && first.contains("  schema:\n    first:\n      posts.sql\n  interruption: none, data: none"), "{first}");
+        succeeded(timeout(WITHIN, trial.command(&trial.author, &["apply", &environment]).output()).await??)?;
+        assert_eq!(planned(&[]).await?.ok(), None, "an applied folder needs no change");
+
+        write(&format!("{TABLE}alter table posts add column stars int;\ncreate index by_body on posts (body);\n"))?;
+        let changed = planned(&["--out", &saved]).await?.map_err(|printed| format!("the review lists the database: {printed}"))?;
+        let statements = "    statements:\n      ALTER TABLE public.posts ADD COLUMN stars integer\n      CREATE INDEX CONCURRENTLY by_body ON public.posts USING btree (body)\n";
+        assert!(changed.contains(statements) && changed.contains("      public.posts blocks reads and writes briefly\n") && changed.contains("interruption: queries, data: retained"), "{changed}");
+        run("ALTER TABLE posts ADD COLUMN stars int").await?;
+        let refused = trial.apply(&trial.runner).await?;
+        let reason = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!((ExitCode::try_from(refused.status), reason.contains("app:web/database:db changed after the review")), (Ok(ExitCode::DataErr), true), "{reason}");
+        trial.review().await?;
+        succeeded(trial.apply(&trial.runner).await?)?;
+
+        run("CREATE INDEX stray ON posts (stars)").await?;
+        let drifted = planned(&[]).await?.map_err(|printed| format!("the review lists the changed database: {printed}"))?;
+        assert!(drifted.contains("as schema changed outside the recorded requests") && drifted.contains("DROP INDEX CONCURRENTLY public.stray") && drifted.contains("interruption: none"), "{drifted}");
+        let server = trial.workloads().await?.into_keys().find(|name| !name.contains(".app.") && !name.contains(pgbouncer::NAME)).ok_or("PostgreSQL runs")?;
+        trial.docker.stop(&server).await?;
+        let unread = planned(&[]).await?.map_err(|printed| format!("the review lists the unread database: {printed}"))?;
+        assert!(unread.contains("  unresolved: its server does not run\n  interruption: unknown"), "{unread}");
         Ok(())
     }))
     .await
@@ -1037,10 +1091,15 @@ async fn a_route_moves_with_each_release_and_survives_an_interrupted_and_a_faile
         stated(&failing, &third)?;
         [(zone, ""), (routes, ""), (r#""port":8080,"#, ""), (r#","port":8080"#, "")].into_iter().try_for_each(|(from, to)| stated(from, to))?;
         let withdrawn = applied(trial).await?;
-        assert_eq!((withdrawn.failures, served(trial).await), (Vec::new(), None), "an app without routes leaves the proxy");
+        let proxies = trial.workloads().await?.into_keys().filter(|name| name.contains(".ingress.")).collect::<Vec<_>>();
+        let certificates = trial.docker.volume(&format!("{proxy}.state")).await?.map(|volume| volume.name);
+        assert_eq!((withdrawn.failures, proxies, certificates), (Vec::new(), Vec::new(), None), "the proxy and its certificates go with the last route");
+        let plan = succeeded(timeout(WITHIN, trial.command(&trial.author, &["plan", &environment]).output()).await??)?;
+        assert!(String::from_utf8_lossy(&plan).contains("nothing to change"), "{}", String::from_utf8_lossy(&plan));
         Ok(())
     }))
     .await
 }
 
 mod removal;
+mod rollback;
