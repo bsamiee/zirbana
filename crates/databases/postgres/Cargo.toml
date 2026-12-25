@@ -17,45 +17,72 @@ bench = false
 [[test]]
 name = "postgres"
 path = "../../../tests/crates/databases/postgres/main.rs"
+required-features = ["client"]
 
 [features]
-docker = ["dep:bollard", "dep:rand", "dep:tracing", "dep:zirbana-docker", "dep:zirbana-filesystem", "dep:zirbana-registry", "dep:zirbana-terminal"]
-opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
+default = ["client"]
+client = [
+    "dep:backon",
+    "dep:base64",
+    "dep:bytesize",
+    "dep:derive_more",
+    "dep:fs-err",
+    "dep:futures",
+    "dep:hex",
+    "dep:hmac",
+    "dep:jiff",
+    "dep:pbkdf2",
+    "dep:petgraph",
+    "dep:postgres-protocol",
+    "dep:secrecy",
+    "dep:serde_json",
+    "dep:serde_path_to_error",
+    "dep:sha2",
+    "dep:sqlx",
+    "dep:sqlx-core",
+    "dep:sqlx-postgres",
+    "dep:stringprep",
+    "dep:tokio",
+    "dep:validated",
+    "dep:walkdir",
+]
+docker = ["client", "dep:bollard", "dep:rand", "dep:tracing", "dep:zirbana-docker", "dep:zirbana-filesystem", "dep:zirbana-registry", "dep:zirbana-terminal"]
+opentelemetry = ["client", "dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
 
 [dependencies]
-backon.workspace = true
-base64.workspace = true
+backon = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
 bollard = { workspace = true, optional = true }
-bytesize.workspace = true
-derive_more = { workspace = true, features = ["display", "from"] }
-fs-err.workspace = true
-futures = { workspace = true, features = ["alloc"] }
-hex.workspace = true
-hmac.workspace = true
+bytesize = { workspace = true, optional = true }
+derive_more = { workspace = true, features = ["display", "from"], optional = true }
+fs-err = { workspace = true, optional = true }
+futures = { workspace = true, features = ["alloc"], optional = true }
+hex = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
 itertools = { workspace = true, features = ["use_std"] }
-jiff = { workspace = true, features = ["serde", "std"] }
+jiff = { workspace = true, features = ["serde", "std"], optional = true }
 nonempty-collections.workspace = true
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
-pbkdf2.workspace = true
-petgraph = { workspace = true, features = ["graphmap", "std"] }
-postgres-protocol.workspace = true
+pbkdf2 = { workspace = true, optional = true }
+petgraph = { workspace = true, features = ["graphmap", "std"], optional = true }
+postgres-protocol = { workspace = true, optional = true }
 rand = { workspace = true, features = ["alloc"], optional = true }
-secrecy.workspace = true
+secrecy = { workspace = true, optional = true }
 serde.workspace = true
-serde_json.workspace = true
-serde_path_to_error.workspace = true
-sha2.workspace = true
-sqlx = { workspace = true, features = ["derive", "postgres"] }
-sqlx-core = { workspace = true, features = ["_tls-rustls-aws-lc-rs"] }
-sqlx-postgres = { workspace = true, features = ["json"] }
-stringprep.workspace = true
+serde_json = { workspace = true, optional = true }
+serde_path_to_error = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+sqlx = { workspace = true, features = ["derive", "postgres"], optional = true }
+sqlx-core = { workspace = true, features = ["_tls-rustls-aws-lc-rs"], optional = true }
+sqlx-postgres = { workspace = true, features = ["json"], optional = true }
+stringprep = { workspace = true, optional = true }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "time"], optional = true }
 tracing = { workspace = true, optional = true }
-validated.workspace = true
-walkdir.workspace = true
+validated = { workspace = true, optional = true }
+walkdir = { workspace = true, optional = true }
 zirbana-docker = { workspace = true, optional = true }
 zirbana-filesystem = { workspace = true, optional = true }
 zirbana-registry = { workspace = true, optional = true }

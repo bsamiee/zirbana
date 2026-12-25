@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use std::error::Report;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -7,7 +8,6 @@ use std::path::{Path, PathBuf};
 use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
@@ -23,7 +23,7 @@ use zirbana_machine::Machine;
 use zirbana_state::{Holder, Scope, StateFailure};
 
 use super::cleanup::{entries, vacant};
-use crate::application::image::{built, built_app};
+use crate::application::image::discard_unneeded;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, released};
 use crate::machines::daemons::{manager, service_prefix};
@@ -166,8 +166,7 @@ pub(crate) async fn registered(home: &Path, project: &str) -> Result<Option<Chec
 pub(super) async fn collect(docker: Option<&Docker>, folder: &Path, bound: NonZero<usize>, stop: &CancellationToken) -> Result<(Vec<PathBuf>, Vec<DeploymentError>), DeploymentError> {
     let recorded = entries(EngineHome::User(folder).path(Location::Directory(Directory::Checkouts))).await?;
     let recorded = recorded.into_iter().filter(|(_, metadata)| metadata.is_dir()).map(|(records, _)| records);
-    let reached = docker.map(async |engine| Ok::<_, DeploymentError>((engine, engine.api().info().await?.id)));
-    let reached = OptionFuture::from(reached).await.transpose()?;
+    let reached = OptionFuture::from(docker.cloned().map(identified)).await.transpose()?;
     let removing = stream::iter(recorded).map(async |records| match records.file_name().and_then(OsStr::to_str) {
         Some(unfinished) if unfinished.starts_with('.') => fs_err::tokio::remove_dir_all(&records).await.map(|()| None).map_err(DeploymentError::from),
         Some(name) => remove(reached.as_ref(), folder, &Project::new(NAMESPACE, name), &records, bound).await,
@@ -177,18 +176,26 @@ pub(super) async fn collect(docker: Option<&Docker>, folder: &Path, bound: NonZe
     Ok((removed.into_iter().flatten().collect(), failures))
 }
 
-pub(super) async fn discard_images(docker: &Docker, project: &Project, _holding: &Lock, bound: NonZero<usize>) -> Result<(), NEVec<DockerError>> {
-    docker.prune_images(Some(&built(project)), |_, image| built_app(project, image).is_none(), bound).await.map(drop)
+async fn identified(docker: Docker) -> Result<(Docker, Option<String>), DockerError> {
+    let native = docker.api().info().await?;
+    Ok((docker, native.id))
 }
 
-async fn remove(reached: Option<&(&Docker, Option<String>)>, folder: &Path, project: &Project, records: &Path, bound: NonZero<usize>) -> Result<Option<PathBuf>, DeploymentError> {
+async fn remove(reached: Option<&(Docker, Option<String>)>, folder: &Path, project: &Project, records: &Path, bound: NonZero<usize>) -> Result<Option<PathBuf>, DeploymentError> {
     let Some(holding) = vacant(lock(folder, &project.name)).await? else { return Ok(None) };
     let Some(checkout) = registered(folder, &project.name).await? else { return Ok(None) };
+    let elsewhere = checkout.docker.as_ref().filter(|held| reached.and_then(|(_, daemon)| daemon.as_deref()) != Some(held.daemon.as_str())).and_then(|held| held.socket.strip_prefix("unix://"));
+    let recorded = OptionFuture::from(elsewhere.map(async |socket| identified(Endpoint::socket(Path::new(socket)).answer().await?).await)).await.transpose();
+    let recorded = recorded.unwrap_or_else(|failure| {
+        tracing::debug!(error = %Report::new(failure), folder = %Path::new(&checkout.folder).display(), "the recorded engine of a checkout does not answer");
+        None
+    });
+    let reached = recorded.as_ref().or(reached);
     let required = checkout.require(reached.and_then(|(_, daemon)| daemon.as_deref()));
     let reached = reached.filter(|_| checkout.docker.is_some());
     if !checkout.is_gone().await? {
-        let discarding = reached.filter(|_| required.is_ok()).map(|(docker, _)| discard_images(docker, project, &holding, bound));
-        return Ok(OptionFuture::from(discarding).await.transpose().map(|_| None)?);
+        let discarding = reached.filter(|_| required.is_ok()).map(|(docker, _)| discard_unneeded(docker, project, &[], &[], true, bound));
+        return OptionFuture::from(discarding).await.transpose().map(|_| None);
     }
     let root = PathBuf::from(&checkout.folder);
     let incomplete =
@@ -197,7 +204,7 @@ async fn remove(reached: Option<&(&Docker, Option<String>)>, folder: &Path, proj
         required?;
         let Some((docker, _)) = reached else { return Ok(None) };
         let observed = docker.observe_project(project, bound).await.map_err(|failures| incomplete(failures.into()))?;
-        Ok::<_, DeploymentError>(Some((*docker, observed)))
+        Ok::<_, DeploymentError>(Some((docker, observed)))
     };
     let observed = observing.await;
     if let Ok(Some((_, observed))) = &observed
@@ -209,8 +216,7 @@ async fn remove(reached: Option<&(&Docker, Option<String>)>, folder: &Path, proj
     if let Some((docker, observed)) = observed? {
         let removing = async {
             docker.apply_plan(project, Plan::new(project, &[], &[], &observed)?, bound).await?;
-            discard_images(docker, project, &holding, bound).await?;
-            Ok::<_, DeploymentError>(())
+            discard_unneeded(docker, project, &[], &[], true, bound).await
         };
         removing.await.map_err(incomplete)?;
         if !observed.volumes.is_empty() {

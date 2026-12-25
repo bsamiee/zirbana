@@ -8,8 +8,8 @@ use zirbana::app::source::ImageDigest;
 use zirbana::hosting::{ResourceKind, SelfHostedService, ServiceKind};
 use zirbana::names::Name;
 use zirbana::quantities::Size;
+use zirbana_postgres::installation::PORT;
 use zirbana_postgres::pgbouncer;
-use zirbana_postgres::server::PORT;
 
 use crate::postgres::longest_name;
 

@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgExecutor, SqlSafeStr, SqlStr};
 use zirbana_postgres::PostgresError;
+use zirbana_postgres::installation::MAX_IDENTIFIER_LENGTH;
 use zirbana_postgres::roles::privileges::SchemaGrant;
 use zirbana_postgres::schema::installation::{self, IdentityColumn, SchemaChange, SchemaObjects};
-use zirbana_postgres::server::MAX_IDENTIFIER_LENGTH;
 
 use crate::duration::PositiveDuration;
 use crate::errors::JobsError;
@@ -198,7 +198,7 @@ impl Schema {
                     SELECT FROM jobs.job j WHERE j.queue = q.name AND j.finished_at IS NULL
                     UNION ALL SELECT FROM jobs.job j WHERE j.queue = q.name AND j.outcome >= 'failed' AND j.finished_at > statement_timestamp() - q.retention
                     UNION ALL SELECT FROM jobs.stream_buffer b WHERE b.stream = q.name
-                    UNION ALL SELECT FROM jobs.stream_record r WHERE r.stream = q.name
+                    UNION ALL SELECT FROM jobs.stream_partition p JOIN jobs.stream s ON s.name = p.stream WHERE p.stream = q.name AND p.first_position < s.next_position
                 )
             )",
         ))
@@ -209,7 +209,8 @@ impl Schema {
     pub async fn relay_work(&self, executor: impl PgExecutor<'_>) -> Result<RelayWork, JobsError> {
         let Json(work) = sqlx::query_scalar(self.sql(
             "SELECT json_build_object(
-                 'local', EXISTS (SELECT FROM jobs.job UNION ALL SELECT FROM jobs.signal UNION ALL SELECT FROM jobs.stream_buffer UNION ALL SELECT FROM jobs.stream_record),
+                 'local', EXISTS (SELECT FROM jobs.job UNION ALL SELECT FROM jobs.signal UNION ALL SELECT FROM jobs.stream_buffer
+                                  UNION ALL SELECT FROM jobs.stream_partition p JOIN jobs.stream s ON s.name = p.stream WHERE p.first_position < s.next_position),
                  'queues', coalesce(json_object_agg(q.name, json_build_object(
                      'destination', CASE WHEN q.remote_app IS NOT NULL THEN json_build_object('app', q.remote_app, 'database', q.remote_database) END,
                      'retired', q.retired, 'retained', jobs.holds_records(q),

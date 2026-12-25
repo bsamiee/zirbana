@@ -200,6 +200,8 @@ impl Store for Relayed {
 
     async fn maintain(&self) -> Result<(), JobsError> { self.target.maintain().await }
 
+    async fn status(&self, id: Uuid) -> Result<Option<JobStatus>, JobsError> { self.target.status(id).await }
+
     async fn counts(&self) -> Result<Option<Counts>, JobsError> { self.target.counts().await }
 }
 

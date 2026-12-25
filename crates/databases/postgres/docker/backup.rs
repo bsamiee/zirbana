@@ -20,10 +20,11 @@ use super::Container;
 use super::containers::{SETTINGS_FILE, upload};
 use super::helpers::{Disposable, Helper, Session, WORKING_DIRECTORY, draw, with_disposable};
 use crate::backup::{Inventory, Snapshot, VerifiedRestore};
-use crate::connection::{ADMINISTRATOR, execute, execute_formatted, identifier, literal};
+use crate::connection::{execute, execute_formatted, identifier, literal};
 use crate::errors::PostgresError;
+use crate::installation::{ADMINISTRATOR, MAX_IDENTIFIER_LENGTH};
 use crate::replica::Replica;
-use crate::server::{MAX_IDENTIFIER_LENGTH, Server};
+use crate::server::Server;
 
 // --- [VALUES] --------------------------------------------------------------------------
 

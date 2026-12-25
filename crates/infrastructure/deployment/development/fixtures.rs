@@ -22,9 +22,9 @@ use zirbana_placement::catalog::{ServiceEngine, instance};
 use zirbana_placement::connection::{Credential, outputs};
 use zirbana_placement::postgres::{EngineRole, engine_role, installation};
 use zirbana_postgres::docker::{self, Fixture, FixtureDatabase};
+use zirbana_postgres::installation::PORT;
 use zirbana_postgres::pgbouncer;
 use zirbana_postgres::schema::{Declaration, read};
-use zirbana_postgres::server::PORT;
 use zirbana_postgres::statements::Description;
 use zirbana_state::records::Fingerprint;
 

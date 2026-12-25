@@ -13,9 +13,9 @@ use proptest::sample::{select, subsequence};
 use proptest::{option, property_test};
 use rstest::rstest;
 use serde_json::{Value, json};
+use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts::cloudflare::Client;
 use zirbana_accounts::{Provider, ProviderError, Refusal, Scope};
-use zirbana_object_storage::AccessKey;
 use zirbana_object_storage::buckets::access::{Access, public_policies, public_read};
 use zirbana_object_storage::buckets::cloudflare::Buckets;
 use zirbana_object_storage::buckets::lifecycle::expiring;
@@ -319,7 +319,7 @@ fn a_login_writes_to_its_bucket_and_deletes_unless_the_bucket_is_locked(#[strate
 #[case::another_store("https://0a1b.example.com", None)]
 #[tokio::test]
 async fn an_r2_endpoint_names_the_account_that_says_who_reads_its_buckets(#[case] endpoint: &str, #[case] account: Option<&str>) -> Result<(), ProviderError> {
-    let buckets = Buckets::at(Client::connect("token")?, endpoint, AccessKey { id: KEY, secret: "secret", session_token: None });
+    let buckets = Buckets::at(Client::connect("token")?, endpoint, AccessKey { id: KEY, secret: "secret", session_token: None }).await;
     assert_eq!(buckets.is_ok(), account.is_some(), "{endpoint}");
     let Ok(buckets) = buckets else { return Ok(()) };
     assert_eq!(buckets.account().await?.as_deref(), account);

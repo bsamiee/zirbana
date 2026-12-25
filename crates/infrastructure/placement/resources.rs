@@ -4,14 +4,15 @@ use nonempty_collections::{NEBTreeMap, NEVec};
 use serde::Serialize;
 use validated::Validated;
 use zirbana::app::App;
-use zirbana::app::process::{Cpus, Lifecycle, Process, Restart, Start, Supervision, Trigger};
+use zirbana::app::process::{Cpus, Process, Lifecycle, Supervision, Trigger};
 use zirbana::app::source::Source;
 use zirbana::container::Container;
-use zirbana::daemon::{Daemon, Scope};
+use zirbana::daemon::Daemon;
 use zirbana::errors::{Refusal, Site, Subject, repeated};
 use zirbana::project::Document;
 use zirbana::quantities::Size;
 use zirbana::reference::{Id, Kind, ProcessReference};
+use zirbana_service_manager::supervision::{Restart, Scope, Start};
 
 use crate::PlanError;
 use crate::catalog::{Routing, ServiceEngine, interface};

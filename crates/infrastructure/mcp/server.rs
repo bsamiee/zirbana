@@ -24,12 +24,12 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use zirbana::app::process::Stop;
 use zirbana::project::Document;
 use zirbana::quantities::Duration;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::{Host, Run};
 use zirbana_deployment::requests::{self, Reply, Request, defined};
+use zirbana_service_manager::supervision::Stop;
 
 use crate::tools::{self, Answer, Failure, Scope};
 
@@ -174,7 +174,7 @@ impl Session {
         let work = work(self.clone(), Call { scope, stop: stop.clone(), progress });
         if !is_read && context.client_capabilities().is_some_and(|client| client.supports_tasks()) {
             let retained = limit.map(|limit| {
-                let budget = core::time::Duration::from(limit).saturating_add(Stop::within().into());
+                let budget = core::time::Duration::from(limit).saturating_add(<Stop>::GRACE);
                 DEFAULT_TASK_TTL_MS.max(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX))
             });
             let task = tasks.spawn(TaskOptions::new().with_ttl_ms(retained), move |task| {

@@ -1,6 +1,7 @@
 use core::error;
 use std::sync::OnceLock;
 
+use aws_credential_types::Credentials;
 use aws_credential_types::provider::error::CredentialsError;
 use aws_runtime::retries::classifiers::THROTTLING_ERRORS;
 use aws_smithy_http_client::proxy::ProxyConfig;
@@ -23,6 +24,18 @@ use crate::provider::Provider;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccessKey<'credential> {
+    pub id: &'credential str,
+    pub secret: &'credential str,
+    pub session_token: Option<&'credential str>,
+}
+
+impl AccessKey<'_> {
+    #[must_use]
+    pub fn credentials(self) -> Credentials { Credentials::new(self.id, self.secret, self.session_token.map(str::to_owned), None, "configured") }
+}
+
 #[derive(Debug)]
 pub struct ThrottledAlone;
 
@@ -44,9 +57,9 @@ impl ClassifyRetry for ThrottledAlone {
 }
 
 #[derive(Debug)]
-struct Unechoed(SharedHttpConnector);
+struct Redacting(SharedHttpConnector);
 
-impl HttpConnector for Unechoed {
+impl HttpConnector for Redacting {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
         let token = request.headers().get("x-amz-security-token").map(str::to_owned);
         let answered = self.0.call(request);
@@ -74,7 +87,7 @@ pub fn http_client() -> SharedHttpClient {
     };
     let shared = || {
         let pooled = Builder::new().build_with_connector_fn(connector);
-        http_client_fn(move |settings, components| SharedHttpConnector::new(Unechoed(pooled.http_connector(settings, components))))
+        http_client_fn(move |settings, components| SharedHttpConnector::new(Redacting(pooled.http_connector(settings, components))))
     };
     CLIENT.get_or_init(shared).clone()
 }

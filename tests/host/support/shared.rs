@@ -24,7 +24,7 @@ use zirbana_leases::endpoint::Endpoint;
 use zirbana_leases::{Client, LeaseKey};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::docker::Container;
-use zirbana_postgres::server::PORT;
+use zirbana_postgres::installation::PORT;
 use zirbana_postgres::{Endpoints, Server};
 use zirbana_registry::PinnedImage;
 use zirbana_valkey::container::{self, ServerConfig, Storage};

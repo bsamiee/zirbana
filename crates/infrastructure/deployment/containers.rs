@@ -11,13 +11,12 @@ use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
-use zirbana::app::process::{Http, Lifecycle, Probe, Ready, Stop};
+use zirbana::app::process::{Ready, Lifecycle};
 use zirbana::app::source::ImageDigest;
-use zirbana::container::{Container, Lifetime, Logs};
+use zirbana::container::{Container, Lifetime};
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_docker::containers::files::Upload;
-use zirbana_docker::containers::health::Check;
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::containers::ports::{ContainerPort, PublishedPort, publish};
 use zirbana_docker::expiry::{Deadline, ended_lifetime};
@@ -29,6 +28,7 @@ use zirbana_docker::{ContainerSpec, Daemon, Docker, DockerError, Gateway, Host, 
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 use zirbana_registry::{Client, PinnedImage, RegistryError};
+use zirbana_service_manager::supervision::{Logs, Stop};
 
 use crate::DeploymentError;
 use crate::host::paths::{Directory, EngineHome, Location};
@@ -87,7 +87,7 @@ pub(crate) fn spec<I>(
     let Lifecycle { ready, stop: Stop { signal, within: stop } } = keep;
     let probe = match ready {
         None => zirbana_docker::containers::health::Probe { port: *port, .. },
-        Some(Ready::Probe { probe, within }) => zirbana_docker::containers::health::Probe { check: Some(check(probe)), within: (*within).into(), .. },
+        Some(Ready::Probe { probe, within }) => zirbana_docker::containers::health::Probe { check: Some(probe.into()), within: (*within).into(), .. },
         Some(Ready::Notify) => return Err(DeploymentError::Unsupported { target: id.name().clone(), reason: "a container cannot announce readiness through `notify`".to_owned() }),
     };
     let env = base.env.into_iter().flatten().chain(env.iter().map(|(key, value)| format!("{key}={value}"))).collect::<Vec<_>>();
@@ -202,15 +202,7 @@ pub(crate) async fn resolve_images<'read>(
     Ok(images)
 }
 
-pub(crate) fn check(probe: &Probe<NonZero<u16>>) -> Check {
-    match probe {
-        Probe::Tcp(port) => Check::Tcp(*port),
-        Probe::Http(Http { port, path }) => Check::Http { port: *port, path: path.to_string() },
-        Probe::Exec(command) => Check::Command(command.clone()),
-    }
-}
-
-fn log_limits(Logs { max_size: Size(size), max_files }: Logs) -> HostConfigLogConfig {
+fn log_limits(Logs { max_size: Size(size), max_files }: Logs<Size>) -> HostConfigLogConfig {
     let labels = [Label::Project, Label::Name].map(|label| NAMESPACE.key(label)).join(",");
     let options = [("max-size", size.to_string()), ("max-file", max_files.to_string()), ("tag", "{{.Name}}".to_owned()), ("labels", labels)];
     HostConfigLogConfig { typ: Some("json-file".to_owned()), config: Some(options.into_iter().map(|(option, value)| (option.to_owned(), value)).collect()) }

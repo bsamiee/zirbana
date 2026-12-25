@@ -22,7 +22,7 @@ use jiff::Timestamp;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
-use opentelemetry_proto::tonic::common::v1::{KeyValue, any_value};
+use opentelemetry_proto::tonic::common::v1::KeyValue;
 use opentelemetry_proto::tonic::logs::v1::SeverityNumber;
 use opentelemetry_proto::tonic::metrics::v1::metric::Data;
 use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value as Number;
@@ -42,9 +42,10 @@ use tokio::time::{sleep, timeout};
 use zirbana_docker_tests::{docker, named};
 use zirbana_faults::wire::served;
 use zirbana_telemetry::export::{Delivery, Destination, Destinations};
+use zirbana_telemetry::metrics::{Point, points};
 use zirbana_telemetry::prometheus::scrape;
 use zirbana_telemetry::receive::Limits;
-use zirbana_telemetry::signals::{log_record, resource_attributes, resource_logs, resource_metrics, resource_spans};
+use zirbana_telemetry::signals::{log_record, resource_attributes, resource_logs, resource_metrics, resource_spans, text};
 use zirbana_telemetry::storage::Query;
 use zirbana_telemetry::{Batch, OtlpExporter, OtlpReceiver, Protocol, ServiceIdentity, TelemetryStore};
 
@@ -67,7 +68,7 @@ const SOURCES: [(&str, &[&str], &str); 4] = [
 const FORMATS: [&str; 2] = ["application/vnd.google.protobuf;proto=io.prometheus.client.MetricFamily;encoding=delimited", "text/plain;version=0.0.4"];
 const PATIENCE: Duration = Duration::from_secs(30);
 
-// --- [SERVERS] -------------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 async fn running(purpose: &'static str, options: Vec<String>) -> Result<String, Failure> {
     let started = spawn_blocking(move || {
@@ -101,7 +102,7 @@ async fn until<T>(attempt: impl AsyncFn() -> Result<Option<T>, Failure>) -> Resu
 
 async fn asked(client: &Client, address: &str, accept: &str) -> Result<Response, Failure> { Ok(client.get(address).header(ACCEPT, accept).send().await?.error_for_status()?) }
 
-// --- [PROMETHEUS] ----------------------------------------------------------------------
+// --- [PROMETHEUS]
 
 fn series<Text: AsRef<str>>(metric: &str, labels: impl IntoIterator<Item = (Text, Text)>) -> String {
     let named = |(name, value): (Text, Text)| {
@@ -136,55 +137,38 @@ fn read_by_prometheus(answer: &Value) -> Result<BTreeMap<String, String>, Failur
     rows.iter().map(read).collect()
 }
 
-#[expect(clippy::cast_precision_loss, reason = "Prometheus reads whole numbers as doubles too")]
 fn read_by_us(metric: &Metric) -> Result<Vec<(String, String)>, Failure> {
-    let labels = |held: &[KeyValue]| {
-        let text = |pair: &KeyValue| if let Some(any_value::Value::StringValue(text)) = pair.value.as_ref().and_then(|value| value.value.as_ref()) { text.clone() } else { String::new() };
-        held.iter().map(|pair| (pair.key.clone(), text(pair))).collect::<Vec<_>>()
+    let labels = |held: &[KeyValue], bound: Option<(&str, f64)>| {
+        let stated = held.iter().map(|pair| (pair.key.clone(), text(held, &pair.key).unwrap_or_default().to_owned()));
+        stated.chain(bound.map(|(name, value)| (name.to_owned(), value.to_string()))).collect::<Vec<_>>()
     };
-    let with = |held: &[KeyValue], name: &str, bound: f64| labels(held).into_iter().chain([(name.to_owned(), bound.to_string())]).collect::<Vec<_>>();
-    let name = &metric.name;
-    let numbers = |points: &[NumberDataPoint]| {
-        let value = |held: &NumberDataPoint| match held.value {
-            Some(Number::AsInt(value)) => (value as f64).to_string(),
-            Some(Number::AsDouble(value)) => value.to_string(),
-            None => "absent".to_owned(),
-        };
-        points.iter().map(|held| (series(name, labels(&held.attributes)), value(held))).collect::<Vec<_>>()
-    };
-    let totals = |held: &[KeyValue], count: u64, sum: f64| [("count", count.to_string()), ("sum", sum.to_string())].map(|(part, value)| (series(&format!("{name}_{part}"), labels(held)), value));
-    Ok(match metric.data.as_ref().ok_or("a metric without data")? {
-        Data::Gauge(held) => numbers(&held.data_points),
-        Data::Sum(held) => numbers(&held.data_points),
-        Data::Summary(held) => {
-            let read = held.data_points.iter().flat_map(|point| {
-                let quantiles = point.quantile_values.iter().map(|share| (series(name, with(&point.attributes, "quantile", share.quantile)), share.value.to_string()));
-                iter::chain(totals(&point.attributes, point.count, point.sum), quantiles).collect::<Vec<_>>()
-            });
-            read.collect()
-        }
-        Data::Histogram(held) => {
-            let read = held.data_points.iter().flat_map(|point| {
-                let bounds = point.explicit_bounds.iter().copied().chain([f64::INFINITY]);
+    let read = points(metric).flat_map(Point::readings).map(|reading| {
+        let named = series(&reading.name, labels(reading.point.attributes, reading.quantile.map(|share| ("quantile", share))));
+        (named, reading.value.map_or_else(|| "absent".to_owned(), |value| value.to_string()))
+    });
+    match &metric.data {
+        Some(Data::Histogram(held)) => {
+            let buckets = held.data_points.iter().flat_map(|point| {
                 let counted = point.bucket_counts.iter().scan(0, |total, count| {
                     *total += count;
                     Some(*total)
                 });
-                let buckets = bounds.zip(counted).map(|(bound, count)| (series(&format!("{name}_bucket"), with(&point.attributes, "le", bound)), count.to_string()));
-                iter::chain(totals(&point.attributes, point.count, point.sum.unwrap_or(f64::NAN)), buckets).collect::<Vec<_>>()
+                let bounds = point.explicit_bounds.iter().copied().chain([f64::INFINITY]);
+                bounds.zip(counted).map(|(bound, count)| (series(&format!("{}_bucket", metric.name), labels(&point.attributes, Some(("le", bound)))), count.to_string())).collect::<Vec<_>>()
             });
-            read.collect()
+            Ok(read.chain(buckets).collect())
         }
-        Data::ExponentialHistogram(held) => {
-            let read = held.data_points.iter().map(|point| {
+        Some(Data::ExponentialHistogram(held)) => {
+            let distributions = held.data_points.iter().map(|point| {
                 let zeros = (point.zero_count > 0).then(|| (point.zero_threshold, point.zero_count.to_string()));
                 let above = point.positive.iter().flat_map(|side| (side.offset + 1..).zip(&side.bucket_counts)).filter(|(_, count)| **count > 0);
                 let above = above.map(|(index, count)| ((f64::from(index) * (-f64::from(point.scale)).exp2()).exp2(), count.to_string()));
-                Ok((series(name, labels(&point.attributes)), distribution(&point.count.to_string(), &point.sum.unwrap_or(f64::NAN).to_string(), iter::chain(zeros, above))?))
+                Ok((series(&metric.name, labels(&point.attributes, None)), distribution(&point.count.to_string(), &point.sum.unwrap_or(f64::NAN).to_string(), iter::chain(zeros, above))?))
             });
-            read.collect::<Result<_, Failure>>()?
+            distributions.collect()
         }
-    })
+        _ => Ok(read.collect()),
+    }
 }
 
 #[tokio::test]
@@ -237,7 +221,7 @@ async fn a_scrape_reads_every_series_that_prometheus_reads() -> Result<(), Failu
     Ok(())
 }
 
-// --- [COLLECTOR] -----------------------------------------------------------------------
+// --- [COLLECTOR]
 
 async fn collector(exporters: Value, environment: &str) -> Result<(String, [String; 2]), Failure> {
     let [grpc, http] = unused()?;

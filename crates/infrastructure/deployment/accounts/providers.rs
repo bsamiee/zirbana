@@ -9,14 +9,13 @@ use zirbana::machine::Capacity;
 use zirbana::machine::assets::DiskPlacement;
 use zirbana::network;
 use zirbana::provider::{self, DnsZone, ObjectStorage};
-use zirbana_accounts::{Location, Observation, Provider, Resource, Supplier, aws, azure, digitalocean, google, incus};
+use zirbana_accounts::{Location, Observation, Provider, Resource, Supplier, aws, azure, cloudflare, digitalocean, google, incus};
 use zirbana_compute::addresses::Address;
 use zirbana_compute::disks::{Disk, Snapshot};
 use zirbana_compute::images::Image;
 use zirbana_compute::inventory::{Compute, Stock};
 use zirbana_compute::machines::{Machine, hostinger};
 use zirbana_dns::zones::Zone;
-use zirbana_dns::zones::cloudflare::Zones;
 use zirbana_dns::{ZoneClient, ZoneProvider};
 use zirbana_edge::cloudflare::{CacheRules, Tunnels};
 use zirbana_managed_databases::offers::{Catalog, Offer, Terms};
@@ -233,7 +232,7 @@ impl Accounts {
     pub(crate) async fn zone_provider(&self, zone: &DnsZone) -> Result<Option<Arc<dyn ZoneProvider>>, AccountError> {
         let account = self.scope(zone.credential_scope());
         Ok(match (zone, Place::of_zone(zone)) {
-            (DnsZone::Cloudflare(place), _) => Some(Arc::new(Zones { client: account.cloudflare(zone.id())?, account: place.at.account.as_ref().map(ToString::to_string) })),
+            (DnsZone::Cloudflare(place), _) => Some(Arc::new(cloudflare::Account { client: account.cloudflare(zone.id())?, id: place.at.account.as_ref().map(ToString::to_string) })),
             (_, Some(place)) => Some(account.cloud(place, zone.id()).await?),
             (_, None) => None,
         })
@@ -249,10 +248,10 @@ impl Accounts {
 
     pub(crate) async fn edge(&self, zone: &DnsZone, tunnel: &provider::cloudflare::Tunnel) -> Result<(Tunnels, CacheRules), DeploymentError> {
         let bound = self.zone_client(zone).await?;
-        let account = bound.zone().observed.account.as_deref().and_then(|account| account.parse().ok());
         let unavailable = || AccountError::Unavailable { target: zone.id().to_string(), missing: "Cloudflare account for its tunnel" };
-        let (rules, account) = self.cache_rules(zone, bound.zone())?.zip(account).ok_or_else(unavailable)?;
-        Ok((Tunnels::new(self.scope(tunnel.credential.as_ref()).cloudflare(zone.id())?, account), rules))
+        let rules = self.cache_rules(zone, bound.zone())?.ok_or_else(unavailable)?;
+        let account = cloudflare::Account { client: self.scope(tunnel.credential.as_ref()).cloudflare(zone.id())?, id: bound.zone().observed.account.clone() };
+        Ok((Tunnels::open(account).await?, rules))
     }
 
     pub(crate) fn cache_rules(&self, zone: &DnsZone, authority: &Observation<Zone>) -> Result<Option<CacheRules>, AccountError> {

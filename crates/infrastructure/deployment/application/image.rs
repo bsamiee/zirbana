@@ -364,11 +364,9 @@ pub(crate) async fn image((docker, daemon): (&Docker, &Daemon), host: &Host, (pr
     Ok(docker.acquire(&image, Some(platform)).await?.into())
 }
 
-pub(crate) fn built(project: &Project) -> String { format!("{NAMESPACE}/{}/*", project.name) }
-
 fn local(project: &Project, app: &Name) -> Reference { Reference::with_tag(zirbana_registry::Host::DOCKER_HUB.to_string(), format!("{NAMESPACE}/{}/{app}", project.name), String::new()) }
 
-pub(crate) fn built_app(project: &Project, image: &str) -> Option<Name> {
+fn built_app(project: &Project, image: &str) -> Option<Name> {
     let image = image.parse::<Reference>().ok()?;
     image.repository().strip_prefix(&format!("{NAMESPACE}/{}/", project.name))?.parse().ok()
 }
@@ -381,7 +379,7 @@ pub(crate) async fn discard_unneeded(docker: &Docker, project: &Project, known: 
         None => is_pulled(held, image) && is_one_of(held, known),
     };
     let pruned = docker.prune_images(None, |held, image| !is_ours(held, image) || is_one_of(held, needed), bound).await?;
-    tracing::info!(project = project.name, images = pruned.len(), "removed what no release needs");
+    tracing::info!(project = project.name, images = pruned.len(), "removed what no release or session needs");
     Ok(())
 }
 

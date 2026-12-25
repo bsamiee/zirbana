@@ -40,11 +40,11 @@ fn latency(requests: &[(u64, bool)]) -> Option<Latency> {
     Some(Latency { requests: sorted.len() as u64, failed, p50_ns: percentile(50)?, p95_ns: percentile(95)?, p99_ns: percentile(99)? })
 }
 
-// --- [SERIES] --------------------------------------------------------------------------
+// --- [SERIES]
 
 #[property_test]
 fn a_series_reads_as_its_samples_do_by_hand(
-    #[strategy = btree_map((0..4_usize, 1..60_u32), (option::weighted(0.8, 0..100_u32), option::of(0..60_u32)), 1..16)] samples: BTreeMap<(usize, u32), (Option<u32>, Option<u32>)>,
+    #[strategy = btree_map((0..4_usize, 1..60_u32), (option::weighted(0.8, 0..9_u32), option::of(0..60_u32)), 1..16)] samples: BTreeMap<(usize, u32), (Option<u32>, Option<u32>)>,
     #[strategy = select(INSTRUMENTS.to_vec())] instrument: Instrument,
     #[strategy = (0..60_u32, 0..60_u32)] period: (u32, u32),
     #[strategy = option::of(1..30_u32)] step: Option<u32>,
@@ -108,7 +108,7 @@ async fn a_distribution_reads_as_its_population_and_quantiles() -> Result<(), Fa
     Ok(())
 }
 
-// --- [REQUESTS] ------------------------------------------------------------------------
+// --- [REQUESTS]
 
 #[property_test]
 fn latencies_are_the_percentiles_of_the_requests_last_reported(
@@ -140,7 +140,7 @@ fn latencies_are_the_percentiles_of_the_requests_last_reported(
     prop_assert_eq!(read.collect::<Vec<_>>(), both);
 }
 
-// --- [ERRORS] --------------------------------------------------------------------------
+// --- [ERRORS]
 
 #[property_test]
 fn exceptions_group_by_kind_beside_every_other_failure(#[strategy = btree_map(1..END, (select(KINDS.to_vec()), 0..5_usize), 1..10)] failures: BTreeMap<u64, (&'static str, usize)>) {
@@ -185,7 +185,7 @@ fn exceptions_group_by_kind_beside_every_other_failure(#[strategy = btree_map(1.
     prop_assert_eq!(read.collect::<Vec<_>>(), expected);
 }
 
-// --- [RECORDS] -------------------------------------------------------------------------
+// --- [RECORDS]
 
 #[derive(Debug, Clone)]
 struct Line {

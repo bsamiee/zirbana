@@ -41,7 +41,7 @@ async fn stored(store: &TelemetryStore) -> Result<Vec<Vec<String>>, Failure> {
     Ok(store.batches(&query, at(10 * NOW)).await?.records.iter().rev().map(|held| texts(&held.batch)).collect())
 }
 
-// --- [MODEL] ---------------------------------------------------------------------------
+// --- [MODEL]
 
 #[derive(Debug, Clone)]
 enum Step {
@@ -116,7 +116,7 @@ fn a_batch_is_stored_once_and_kept_while_it_is_young_or_owed(#[strategy = steps(
     })?;
 }
 
-// --- [FILES] ---------------------------------------------------------------------------
+// --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn work_that_stops_at_any_await_leaves_each_batch_whole_or_absent() -> Result<(), Failure> {

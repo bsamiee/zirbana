@@ -28,17 +28,16 @@ use std::sync::Arc;
 use secrecy::ExposeSecret;
 use url::Url;
 use uuid::Uuid;
-use zirbana_accounts::cloudflare::Client;
+use zirbana_accounts::cloudflare::{Account, Client};
 use zirbana_accounts::{Lookup, Recorded, Refusal, Scope, Supplier};
 use zirbana_dns::records::{RecordSet, Ttl};
-use zirbana_dns::zones::cloudflare::Zones;
 use zirbana_dns::{Publication, ZoneClient};
 use zirbana_edge::Connector;
 use zirbana_edge::cloudflare::Tunnels;
 
 pub async fn publish(token: &str, owner: Uuid, origin: Url) -> Result<Publication, Box<dyn Error>> {
-    let client = Client::connect(token)?;
-    let tunnels = Tunnels::connect(client.clone()).await?;
+    let account = Account { client: Client::connect(token)?, id: None };
+    let tunnels = Tunnels::open(account.clone()).await?;
     if tunnels.read(Lookup::Owner(owner)).await?.is_none() {
         tunnels.create((), owner).await?;
     }
@@ -53,7 +52,7 @@ pub async fn publish(token: &str, owner: Uuid, origin: Url) -> Result<Publicatio
     };
     let hostname = tunnels.serve(&held, &routes, Duration::from_mins(2), run).await?;
 
-    let zones = Zones { client, account: tunnels.account().await? };
+    let zones = Account { id: tunnels.account().await?, ..account };
     let zone = ZoneClient::open(Arc::new(zones), "example.com", None).await?;
     let record = RecordSet::parse("www.example.com", "CNAME", Ttl::Automatic, [hostname.as_str()])?.proxied()?;
     let plan = zone.plan(&Publication::new(zone.zone().clone(), owner, vec![record]), false).await?;
@@ -68,7 +67,7 @@ Each run also starts another connector. Cloudflare spreads visitors over all con
 ## [02]-[CLOUDFLARE]
 
 - Your token needs `Cloudflare Tunnel Edit` for the account, `Cache Rules Edit` for the zone, and what `zirbana-dns` asks for
-- `Tunnels::connect` finds the account and refuses a token that reaches more than one. `Tunnels::new` takes the account ID instead
+- `Tunnels::open` finds the account and refuses a token that lists more than one, unless `Account` states the ID
 - Zone and tunnel have to be in one account, and the record has to be proxied
 - Cloudflare holds the certificate for visitors. Its free one covers the zone and one label below, such as `www.example.com`
 

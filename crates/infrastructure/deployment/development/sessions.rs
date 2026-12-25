@@ -23,8 +23,9 @@ use zirbana_leases::server::{Exclusive, Policy, report_ready};
 use zirbana_leases::{Client, LeaseError, LeaseKey, LeaseRequest};
 use zirbana_postgres::docker::Fixture;
 
+use crate::application::image::discard_unneeded;
 use crate::application::task::settle_interrupted;
-use crate::development::checkouts::{discard_images, reclaimed};
+use crate::development::checkouts::reclaimed;
 use crate::development::{cleanup, fixtures, guest};
 use crate::host::paths::{Directory, EngineHome, Location, SESSION_NAME};
 use crate::host::{Engine, claimant, processors, released};
@@ -94,8 +95,8 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
             None
         });
         docker.remove_scope(removable(&identity, engine, Some(key.as_ref())), bound).await?;
-        if let Some(holding) = holding {
-            let discarded = discard_images(&docker, &Project::new(NAMESPACE, key.as_ref()), &holding, bound).await.map_err(DeploymentError::from);
+        if let Some(_holding) = holding {
+            let discarded = discard_unneeded(&docker, &Project::new(NAMESPACE, key.as_ref()), &[], &[], true, bound).await;
             discarded.unwrap_or_else(|failure| tracing::warn!(%key, error = %Report::new(failure), "could not remove the session's images, which stay until `prune`"));
         }
         existing(fs_err::tokio::remove_file(fixtures::lock(home, &engine.version, key.as_ref())).await)?;
