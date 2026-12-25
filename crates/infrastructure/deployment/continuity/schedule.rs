@@ -58,14 +58,15 @@ pub(crate) fn required<'declared>(named: &'declared Environment, instances: &[In
     (!databases.is_empty()).then_some((&backups.store, schedule, databases))
 }
 
-pub(crate) async fn schedule(
-    machine: (&zirbana_ssh::Client, &Path),
+pub(crate) fn name(project: &Project) -> String { service_name(&format!("backup-{project}")) }
+
+pub(crate) fn service(
     (backend, environment): (&Name, &Name),
     wanted: Option<(&Store, BackupSchedule, BTreeSet<Database>)>,
     record: &Record,
     held: &BTreeMap<String, SecretString>,
-) -> Result<(), DeploymentError> {
-    let scheduled = wanted
+) -> Result<Option<Service>, DeploymentError> {
+    wanted
         .map(|(store, schedule, databases)| {
             let secret = Secret::from(store);
             let variables = secret.variables().chain(secret.ancillary_variables());
@@ -84,7 +85,7 @@ pub(crate) async fn schedule(
                     Ok::<_, DeploymentError>((name.clone(), source))
                 })
                 .collect::<Result<_, _>>()?;
-            Ok::<_, DeploymentError>(Scheduled {
+            let scheduled = Scheduled {
                 backend: backend.clone(),
                 environment: environment.clone(),
                 store: store.clone(),
@@ -92,10 +93,28 @@ pub(crate) async fn schedule(
                 databases,
                 record: Record { instances },
                 credentials: variables.filter_map(|name| Some((name.to_string(), held.get(name.as_ref())?.expose_secret().to_owned()))).collect(),
+            };
+            Ok(Service {
+                id: ServiceId::new(name(&project(backend, environment)), Scope::System),
+                program: engine_path(EngineHome::System).display().to_string(),
+                arguments: Duty::command(),
+                environment: [(VARIABLE.to_owned(), serde_json::to_string(&Duty::Archive(Box::new(scheduled)))?)].into(),
+                schedule: Some(Schedule::Interval(schedule.every.into())),
+                stop: Stop { signal: None, within: Duration::from_secs(90) },
+                ..
             })
         })
-        .transpose()?;
-    arrange(machine, &project(backend, environment), scheduled).await
+        .transpose()
+}
+
+pub(crate) async fn schedule(
+    machine: (&zirbana_ssh::Client, &Path),
+    owner: (&Name, &Name),
+    wanted: Option<(&Store, BackupSchedule, BTreeSet<Database>)>,
+    record: &Record,
+    held: &BTreeMap<String, SecretString>,
+) -> Result<(), DeploymentError> {
+    arrange(machine, &project(owner.0, owner.1), service(owner, wanted, record, held)?).await
 }
 
 pub(crate) async fn unschedule((connection, machine): (&zirbana_ssh::Client, &Name), project: &Project) -> Result<(), DeploymentError> {
@@ -103,21 +122,8 @@ pub(crate) async fn unschedule((connection, machine): (&zirbana_ssh::Client, &Na
     arrange((connection, &resolved.home), project, None).await
 }
 
-async fn arrange((connection, home): (&zirbana_ssh::Client, &Path), project: &Project, wanted: Option<Scheduled>) -> Result<(), DeploymentError> {
-    let name = service_name(&format!("backup-{project}"));
-    let wanted = wanted.map(|scheduled| {
-        let every = scheduled.schedule.every;
-        Ok::<_, DeploymentError>(Service {
-            id: ServiceId::new(name.clone(), Scope::System),
-            program: engine_path(EngineHome::System).display().to_string(),
-            arguments: Duty::command(),
-            environment: [(VARIABLE.to_owned(), serde_json::to_string(&Duty::Archive(Box::new(scheduled)))?)].into(),
-            schedule: Some(Schedule::Interval(every.into())),
-            stop: Stop { signal: None, within: Duration::from_secs(90) },
-            ..
-        })
-    });
-    Ok(manager(Machine::from(connection.clone()), home).reconcile(&name, wanted.transpose()?.as_slice(), NonZero::<usize>::MIN).await?)
+async fn arrange((connection, home): (&zirbana_ssh::Client, &Path), project: &Project, wanted: Option<Service>) -> Result<(), DeploymentError> {
+    Ok(manager(Machine::from(connection.clone()), home).reconcile(&name(project), wanted.as_slice(), NonZero::<usize>::MIN).await?)
 }
 
 pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, store, schedule, databases, record, credentials }: Scheduled) -> Result<Backups, DeploymentError> {

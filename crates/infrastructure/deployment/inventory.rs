@@ -28,6 +28,7 @@ use zirbana_provisioning::graph::Action;
 
 use self::holdings::Surveying;
 use crate::accounts::{AccountError, Accounts, AssetDetails, Offering};
+use crate::changes::Live;
 use crate::ingress::{dns, edge};
 use crate::machines::servers::Access;
 use crate::plan::Planner;
@@ -76,6 +77,10 @@ pub struct Inventory {
     instances: BTreeMap<Name, Address>,
     #[serde(skip)]
     pub(crate) standing: BTreeSet<Address>,
+    #[serde(skip)]
+    pub(crate) live: BTreeMap<Address, Live>,
+    #[serde(skip)]
+    pub(crate) leaving: BTreeMap<Address, Name>,
     #[serde(skip)]
     outside: BTreeSet<Name>,
 }
@@ -468,3 +473,4 @@ pub(crate) mod demand;
 pub mod holdings;
 pub mod rollout;
 pub mod ssh;
+pub(crate) mod supervision;

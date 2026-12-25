@@ -87,6 +87,7 @@ impl<'plan> Planning<'plan> {
             state: self.state,
             standing: self.standing(),
             works: &self.works,
+            live: &self.inventory.live,
             protected: protected(self.operator.document, Some(self.named)),
             refusals: grouped::<_, _, Vec<_>>(unresolved).into_iter().map(|(subject, reasons)| (subject, reasons.join("\n"))).collect(),
         };
@@ -118,7 +119,7 @@ impl<'plan> Planning<'plan> {
         let is_shared = |address: &Address| matches!(address.segments().first(), Some(Segment::Machine(_) | Segment::Network(_) | Segment::Zone(_)));
         let gains = |change: &Change<Address, Value>| match &change.reason {
             Reason::Missing | Reason::Unfinished => true,
-            Reason::Declared(fields) => ["extensions", "queues", "streams"].into_iter().any(|field| fields.contains(field)),
+            Reason::Declared(fields) | Reason::Drifted(fields) => ["extensions", "queues", "streams"].into_iter().any(|field| fields.contains(field)),
             _ => false,
         };
         let changed = graph.changes().map(|change| claimed(&change.address));
@@ -188,6 +189,11 @@ impl<'plan> Planning<'plan> {
         };
         let observed = self.machines.get(machine).and_then(|reached| reached.engine.as_ref());
         observed.is_some_and(|(_, _, observed)| observed.containers.iter().filter(is_ours).filter_map(name_of).any(|name| !declared.contains(name)))
+    }
+
+    fn leaves(&self, address: &Address) -> bool {
+        let is_moved = self.works.contains_key(address) || self.placement.dependencies.declares(address);
+        !is_moved && !self.keeps(address) && (self.includes(address) || address.segments().len() > 1 && self.is_whole())
     }
 
     pub(crate) fn keeps(&self, address: &Address) -> bool { !self.placement.dependencies.declares(address) && self.state.protection(address).is_some() }
@@ -300,7 +306,9 @@ impl<'plan> Planning<'plan> {
             let whole = machine(name, Some(Segment::Daemons));
             let serves = here.iter().flat_map(|instance| &instance.shares).any(|share| self.includes(&share.owner));
             let kept = self.works.keys().filter(|address| serves && matches!(address.segments(), [Segment::Machine(on), Segment::Daemon(_)] if on == name));
-            let kept = kept.map(|daemon| Wanted::part(daemon.clone(), &whole, Value::Null)).collect();
+            let left = self.inventory.leaving.iter().filter(|(address, on)| *on == name && self.leaves(address));
+            let left = left.map(|(address, _)| Wanted { part_of: Some(whole.clone()), ..Wanted::new(address.clone(), Goal::Withdrawn, Value::Null) });
+            let kept = kept.map(|daemon| Wanted::part(daemon.clone(), &whole, Value::Null)).chain(left).collect();
             let services = services(name, &here, resources.containers.iter().filter(|container| container.on.name() == name), recorded, &includes)?;
             Ok([services, daemons(name, resources.daemons.iter().filter(|daemon| daemon.on.name() == name && includes(&(&daemon.id).into())))?, kept].concat())
         });

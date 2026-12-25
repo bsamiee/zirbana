@@ -34,7 +34,7 @@ use crate::containers::{ContainerHost, resolve_images};
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, released};
 use crate::machines::bootstrap::{Installation, installations};
-use crate::machines::daemons::{located, manager, refused, service, service_prefix};
+use crate::machines::daemons::{located, manager, planned, refused, service, service_prefix};
 use crate::ownership::{WorkloadLabel, checkout, labelled, session};
 use crate::plan::local_resources;
 use crate::record::{Record, assign_ports};
@@ -242,7 +242,7 @@ impl<'run> LocalEnvironment<'run> {
         let is_kept = |service: &ServiceId| service.name.strip_prefix(&prefix).and_then(|name| Some(Segment::Daemon(name.parse().ok()?))).is_some_and(|daemon| self.keeps(state, &daemon.into()));
         let scopes = self.scopes();
         let (installed, planned) =
-            tokio::join!(installations(host, &scopes), async { Ok(services.plan(&prefix, &wanted, &services.observe(&prefix, &wanted).await?)?.of(|service| !is_kept(service))) });
+            tokio::join!(installations(host, &scopes), async { Ok(planned(&services, &prefix, &wanted).await?.1.of(|service| !is_kept(service))) });
         let installed = installed.map_or_else(Validated::Fail, Validated::Good);
         installed.map2(planned.map_or_else(Validated::Fail, Validated::Good), |installed, planned| (installed, planned)).ok().map_err(|failures| refused(failures, &prefix, None))
     }

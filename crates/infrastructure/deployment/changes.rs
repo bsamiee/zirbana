@@ -131,14 +131,36 @@ pub(crate) fn nature(address: &Address, work: &Value) -> Nature {
     }
 }
 
+// --- [OBSERVATIONS]
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Standing {
+    Absent,
+    Same,
+    Differs(BTreeSet<String>),
+    Unread,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Live {
+    pub standing: Standing,
+    pub effects: (Interruption, DataEffect),
+    pub shown: Value,
+}
+
+impl Live {
+    pub(crate) fn unread(reason: &str) -> Self { Self { standing: Standing::Unread, effects: (Interruption::Unknown, DataEffect::Unknown), shown: json!({ "unresolved": reason }) } }
+}
+
 pub(crate) fn within(address: &Address) -> Duration { nature(address, &Value::Null).within.unwrap_or_default() }
 
-fn effects(change: &Change<Address, Value>, prices: Option<&[Price]>) -> (Interruption, DataEffect, Option<Vec<Charge>>) {
+fn effects(change: &Change<Address, Value>, live: Option<&Live>, prices: Option<&[Price]>) -> (Interruption, DataEffect, Option<Vec<Charge>>) {
     let nature = nature(&change.address, &change.work);
     let cost = prices.map_or_else(|| (!nature.is_unpriced).then(Vec::new), charges);
     match (change.action, &change.reason) {
         (Action::Keep | Action::Check | Action::Read, _) => (Interruption::None, DataEffect::None, Some(Vec::new())),
         (_, Reason::Declared(fields)) if fields.iter().eq([PROTECT]) => (Interruption::None, DataEffect::None, Some(Vec::new())),
+        _ if let Some(Live { effects: (interruption, data), .. }) = live => (*interruption, *data, cost),
         (Action::Run, _) if change.address.kind() == Kind::Process => (Interruption::None, DataEffect::Unknown, cost),
         (Action::Create | Action::Adopt | Action::Run, _) | (_, Reason::Missing) => (Interruption::None, nature.made, cost),
         _ => (nature.changed.0, nature.changed.1, cost),
@@ -161,6 +183,7 @@ pub(crate) struct Decisions<'run> {
     pub state: &'run Snapshot,
     pub standing: BTreeSet<Address>,
     pub works: &'run BTreeMap<Address, Value>,
+    pub live: &'run BTreeMap<Address, Live> = const { &BTreeMap::new() },
     pub protected: BTreeSet<Address>,
     pub refusals: BTreeMap<Address, String> = BTreeMap::new(),
 }
@@ -187,14 +210,18 @@ impl Decisions<'_> {
         };
         let decided = wanted.iter().map(|(address, wanted)| {
             let change = Change { dependencies: related(wanted, Order::Needs), after: related(wanted, Order::After), ..self.decided(wanted) };
-            (address, if self.refusals.contains_key(address) { Change { action: Action::Run, recorded: false, basis: None, ..change } } else { change })
+            let refused = self.refusals.get(address).map(|reason| Live::unread(reason));
+            let live = refused.as_ref().or_else(|| self.live.get(address));
+            let change = Change { observed: live.map(|live| live.shown.clone()).filter(|shown| !shown.is_null()), ..change };
+            (address, if refused.is_some() { Change { action: Action::Run, recorded: false, basis: None, ..change } } else { change })
         });
         let decided = decided.collect::<BTreeMap<_, _>>();
         let changes = decided.iter().map(|(address, change)| {
             let is_reconciled = matches!(wanted.get(*address), Some(Wanted { goal: Goal::Workload | Goal::Recorded, .. }));
-            let change = self.settled(change.clone(), renewal(&decided, address).filter(|_| is_reconciled), stays(address));
-            let (interruption, data, cost) = effects(&change, priced(address));
-            Change { interruption, data, cost, ..change }
+            let change = self.settled(change.clone(), self.renewal(&decided, address).filter(|_| is_reconciled), stays(address));
+            let refused = self.refusals.get(address).map(|reason| Live::unread(reason));
+            let (interruption, data, cost) = effects(&change, refused.as_ref().or_else(|| self.live.get(address)), priced(address));
+            Change { observed: change.observed.filter(|_| change.action.is_change()), interruption, data, cost, ..change }
         });
         let records = self.state.records.iter().filter(|(address, _)| wanted.contains_key(address));
         Graph::new(changes, records).map_err(|invalid| DeploymentError::Unsupported { target: target.clone(), reason: invalid.to_string() })
@@ -215,11 +242,16 @@ impl Decisions<'_> {
             Goal::Supplied(_) | Goal::Workload | Goal::Recorded => {
                 let first = if let Goal::Supplied(first) = *goal { first } else { Action::Create };
                 let revision = if first == Action::Read { Action::Read } else { Action::Update };
-                match standing.map(|request| protection.into_iter().chain(fields(&request.work, &work)).collect::<BTreeSet<_>>()) {
-                    None => (first, if matches!(first, Action::Read | Action::Adopt) { Reason::Unrecorded } else { Reason::Missing }),
-                    Some(changed) if !changed.is_empty() => (revision, Reason::Declared(changed)),
-                    Some(_) if self.standing.contains(address) => (if matches!(goal, Goal::Supplied(_)) { Action::Keep } else { Action::Check }, Reason::Standing),
-                    Some(_) => (revision, Reason::Drifted(BTreeSet::from([address.to_string()]))),
+                let live = self.live.get(address).map(|live| &live.standing);
+                let changed = standing.map(|request| fields(&request.work, &work)).map(|changed| if live == Some(&Standing::Same) { BTreeSet::new() } else { changed });
+                match (changed.map(|changed| protection.into_iter().chain(changed).collect::<BTreeSet<_>>()), live) {
+                    (None, Some(Standing::Same | Standing::Differs(_))) => (Action::Update, Reason::Unrecorded),
+                    (None, _) => (first, if matches!(first, Action::Read | Action::Adopt) { Reason::Unrecorded } else { Reason::Missing }),
+                    (Some(_), Some(Standing::Absent)) => (Action::Create, Reason::Missing),
+                    (Some(changed), _) if !changed.is_empty() => (revision, Reason::Declared(changed)),
+                    (Some(_), Some(Standing::Differs(differs))) if !differs.is_empty() => (revision, Reason::Drifted(differs.clone())),
+                    (Some(_), _) if self.standing.contains(address) => (if matches!(goal, Goal::Supplied(_)) { Action::Keep } else { Action::Check }, Reason::Standing),
+                    (Some(_), _) => (revision, Reason::Drifted(BTreeSet::from([address.to_string()]))),
                 }
             }
         };
@@ -253,18 +285,23 @@ impl Decisions<'_> {
             Some(true) => Change { action: Action::Update, reason: Reason::Standing, ..next },
         }
     }
-}
 
-fn renewal<'decided>(decided: &'decided BTreeMap<&Address, Change<Address, Value>>, address: &Address) -> Option<&'decided Address> {
-    let needed = |of: &Address| decided.get(of).into_iter().flat_map(|change| &change.dependencies).filter_map(|needed| decided.get(needed));
-    let created = |of: &Address| needed(of).find(|change| change.action == Action::Create && change.address.kind() != Kind::Artifacts);
-    let renewing = match address.segments() {
-        [Segment::App(_), Segment::Process(_)] => created(address),
-        [owner @ (Segment::App(_) | Segment::Container(_)), Segment::Ingress] =>
-            needed(address).find(|change| change.address.segments().first() == Some(owner) && (change.action.is_change() || created(&change.address).is_some())),
-        _ => None,
-    };
-    renewing.map(|change| &change.address)
+    fn renewal<'decided>(&self, decided: &'decided BTreeMap<&Address, Change<Address, Value>>, address: &Address) -> Option<&'decided Address> {
+        let needed = |of: &Address| decided.get(of).into_iter().flat_map(|change| &change.dependencies).filter_map(|needed| decided.get(needed));
+        let created = |of: &Address| needed(of).find(|change| change.action == Action::Create && change.address.kind() != Kind::Artifacts);
+        let is_unread = |of: &Address| self.live.get(of).is_some_and(|live| live.standing == Standing::Unread);
+        let renewing = match address.segments() {
+            [Segment::App(_), Segment::Process(_)] => created(address),
+            [owner @ (Segment::App(_) | Segment::Container(_)), Segment::Ingress] =>
+                needed(address).find(|change| change.address.segments().first() == Some(owner) && (change.action.is_change() || created(&change.address).is_some())),
+            [.., Segment::Database(_)] | [Segment::Machine(_), Segment::Daemon(_)] if is_unread(address) => {
+                let needed = &decided.get(decided.get(address)?.part_of.as_ref()?)?.dependencies;
+                decided.values().find(|change| change.action.is_change() && [Some(&change.address), change.part_of.as_ref()].into_iter().flatten().any(|part| needed.contains(part)))
+            }
+            _ => None,
+        };
+        renewing.map(|change| &change.address)
+    }
 }
 
 pub(crate) fn change(state: &Snapshot, address: Address, action: Action, work: Value) -> Change<Address, Value> {

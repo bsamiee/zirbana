@@ -715,6 +715,59 @@ async fn an_app_whose_schema_is_refused_leaves_its_neighbor_on_the_same_server_r
     .await
 }
 
+// --- [REVIEW]
+
+#[tokio::test]
+async fn a_review_shows_the_statements_of_a_schema_change_and_a_saved_one_is_refused_once_the_database_changed() -> Result<(), Box<dyn Error>> {
+    let app = json!({ "id": "app:web", "source": source(), "resources": { "db": { "postgres": { "structure": "./sql" } } }, "processes": { "serve": { "entry": ENTRY } } });
+    Box::pin(prepared("release-schema", (json!([app]), json!([]), None), async |trial| {
+        const TABLE: &str = "create table posts (id int primary key, body text);\n";
+        let environment = trial.environment.to_string();
+        let write = |sql: &str| {
+            [&trial.author, &trial.runner].into_iter().try_for_each(|checkout| {
+                fs_err::create_dir_all(checkout.path().join("sql"))?;
+                fs_err::write(checkout.path().join("sql/posts.sql"), sql)
+            })
+        };
+        let planned = async |arguments: &[&str]| -> Result<Option<String>, Box<dyn Error>> {
+            let printed = timeout(WITHIN, trial.command(&trial.author, &[&["plan", &environment], arguments].concat()).output()).await??;
+            let text = String::from_utf8(printed.stdout)?;
+            let change = text.split_inclusive('\n').skip_while(|line| !line.contains(" app:web/database:db, as ")).enumerate();
+            let change = change.take_while(|(index, line)| *index == 0 || line.starts_with(' ')).map(|(_, line)| line).collect::<String>();
+            Ok((!change.is_empty()).then_some(change))
+        };
+        let saved = trial.path("release.json").display().to_string();
+        let run = async |sql: &'static str| Ok::<_, Box<dyn Error>>(sqlx::raw_sql(sql).execute(&mut trial.database(PORT).await?).await.map(drop)?);
+
+        write(TABLE)?;
+        let first = planned(&[]).await?.ok_or("the first review lists the database")?;
+        assert!(first.starts_with("create ") && first.contains("  schema:\n    first:\n      posts.sql\n  interruption: none, data: none"), "{first}");
+        succeeded(timeout(WITHIN, trial.command(&trial.author, &["apply", &environment]).output()).await??)?;
+        assert_eq!(planned(&[]).await?, None, "an applied folder needs no change");
+
+        write(&format!("{TABLE}alter table posts add column stars int;\ncreate index by_body on posts (body);\n"))?;
+        let changed = planned(&["--out", &saved]).await?.ok_or("the review lists the database")?;
+        let statements = "    statements:\n      ALTER TABLE public.posts ADD COLUMN stars integer\n      CREATE INDEX CONCURRENTLY by_body ON public.posts USING btree (body)\n";
+        assert!(changed.contains(statements) && changed.contains("      public.posts blocks reads and writes briefly\n") && changed.contains("interruption: queries, data: retained"), "{changed}");
+        run("ALTER TABLE posts ADD COLUMN stars int").await?;
+        let refused = trial.apply(&trial.runner).await?;
+        let reason = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!((ExitCode::try_from(refused.status), reason.contains("app:web/database:db changed after the review")), (Ok(ExitCode::DataErr), true), "{reason}");
+        trial.review().await?;
+        succeeded(trial.apply(&trial.runner).await?)?;
+
+        run("CREATE INDEX stray ON posts (stars)").await?;
+        let drifted = planned(&[]).await?.ok_or("the review lists the changed database")?;
+        assert!(drifted.contains("as schema changed outside the recorded requests") && drifted.contains("DROP INDEX CONCURRENTLY public.stray") && drifted.contains("interruption: none"), "{drifted}");
+        let server = trial.workloads().await?.into_keys().find(|name| !name.contains(".app.") && !name.contains(POOLER)).ok_or("PostgreSQL runs")?;
+        trial.docker.stop(&server).await?;
+        let unread = planned(&[]).await?.ok_or("the review lists the unread database")?;
+        assert!(unread.contains("  unresolved: its server does not answer\n  interruption: unknown"), "{unread}");
+        Ok(())
+    }))
+    .await
+}
+
 // --- [ROLLBACK]
 
 #[tokio::test]

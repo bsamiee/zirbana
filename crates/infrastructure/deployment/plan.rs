@@ -34,6 +34,7 @@ use crate::application::image::Builds;
 use crate::apply::graph::{Assignment, Planning, Proposed};
 use crate::development::{Lifetime, LocalEnvironment};
 use crate::host::{Host, Run, SYSTEM};
+use crate::inventory::supervision::supervised;
 use crate::inventory::{Inventory, Reached, Stays, inventory, unread};
 use crate::machines::servers::Access;
 use crate::operator::Operator;
@@ -217,9 +218,9 @@ async fn observe<'project>(
     let machines = inventory.observe(&planner, &mut candidates, access.unwrap_or_default(), state.as_ref()).await?;
     let assigned = inventory.assign(&planner, &candidates, state.as_ref(), &machines, run.deadline()).await;
     if let Some((accepted, state)) = assigned.as_ref().zip(state.as_ref()) {
-        if review.is_kept() {
-            inventory.rollout(&planner, accepted, &machines, state).await;
-        }
+        let reviewing = inventory.rollout(&planner, accepted, &machines, &artifacts.schemas, state);
+        let ((), supervised) = tokio::join!(reviewing, supervised(&planner, accepted, &machines, state));
+        inventory.supervise(supervised);
         inventory.manage(&planner, accepted, concerns, state).await;
     }
     if let Some(state) = &state {

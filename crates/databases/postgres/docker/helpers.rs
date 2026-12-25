@@ -1,6 +1,7 @@
 use core::iter;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Report;
 use std::path::PathBuf;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
@@ -18,10 +19,12 @@ use zirbana_docker::projects::Namespace;
 use zirbana_docker::{Docker, DockerError};
 
 use super::containers::{self, SERVER_PORT, SETTINGS_FILE};
-use crate::connection::{ADMINISTRATOR, MAINTENANCE_SETTINGS};
+use crate::connection::{ADMINISTRATOR, MAINTENANCE_SETTINGS, literal};
 use crate::errors::PostgresError;
+use crate::extensions::ExtensionChange;
 use crate::replica::Replica;
-use crate::schema::changes::Catalog;
+use crate::schema::Comparison;
+use crate::schema::changes::{Catalog, Changes, HazardKind, Lock};
 use crate::server::Server;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -34,6 +37,13 @@ const PROGRAM_SETTINGS: [(&str, &str); MAINTENANCE_SETTINGS.len() + 1] = {
     stated.copy_from_slice(MAINTENANCE_SETTINGS);
     settings
 };
+
+const REHEARSAL: &str = "SET search_path = '';\nSET check_function_bodies = off;\n";
+
+const OWNER: &[u8] = b"SELECT format('CREATE ROLE %I', :'owner') WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = :'owner') \\gexec
+\\getenv password PGPASSWORD
+ALTER ROLE :\"owner\" LOGIN PASSWORD :'password' CONNECTION LIMIT -1;
+ALTER DATABASE :\"target\" OWNER TO :\"owner\";";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -93,8 +103,6 @@ impl Session<'_> {
 
 pub(super) fn draw() -> SecretString { Alphanumeric.sample_string(&mut UnwrapErr(SysRng), 32).into() }
 
-fn literal(text: &str) -> String { format!("'{}'", text.replace('\'', "''")) }
-
 fn options(settings: &[(&str, &str)]) -> impl core::fmt::Display { settings.iter().map(|(name, value)| format!("-c {name}={value}")).join(" ") }
 
 pub(super) async fn query(docker: &Docker, container: &str, database: &str, sql: &str) -> Result<Vec<u8>, PostgresError> {
@@ -115,26 +123,72 @@ impl Server<'_> {
         PostgresError::cleaned(outcome, client.close().await.map_err(PostgresError::from))
     }
 
-    pub(crate) async fn declared(&self, (database, owner): (&str, &str), files: &[(PathBuf, Vec<u8>)]) -> Result<Catalog, PostgresError> {
+    pub(crate) async fn compare(
+        &self,
+        (database, owner): (&str, &str),
+        files: &[(PathBuf, Vec<u8>)],
+        extensions: &[ExtensionChange],
+        allowed: &BTreeSet<HazardKind>,
+    ) -> Result<Comparison, PostgresError> {
         let text = |(file, bytes): &(PathBuf, Vec<u8>)| String::from_utf8(bytes.clone()).map_err(|source| PostgresError::refused(format_args!("SQL file `{}`", file.display()), source.utf8_error()));
         let texts = files.iter().map(text).collect::<Result<Vec<_>, _>>()?;
         let (container, password, fence) = (self.container()?, draw(), draw());
         let fence = fence.expose_secret();
+        let live = self.catalog(database).await?;
         let (replica, settings) = self.endpoints.with_session(database, async |connection| Ok((Replica::read(&mut *connection).await?, SETTINGS_FILE.stated(connection).await?))).await?;
         let shadow = Disposable { image: container.image().await?, network: container.project.network().name, password: &password, settings: &settings, in_memory: true };
-        let declare = async |helper: Helper<'_>| {
-            let scratch = replica.create(helper.administrator("127.0.0.1", ADMINISTRATOR, &password), database, &BTreeSet::new()).await?;
-            scratch.psql(replica.prepare.iter().join(";\n").as_bytes(), &[]).await?;
-            let login = b"\\getenv password PGPASSWORD\nALTER ROLE :\"owner\" LOGIN PASSWORD :'password' CONNECTION LIMIT -1;";
-            scratch.psql(login, &["-v", &format!("owner={owner}")]).await?;
-            let limits = MAINTENANCE_SETTINGS.iter().copied().filter(|(name, _)| !matches!(*name, "search_path" | "local_preload_libraries")).collect::<Vec<_>>();
+        let limits = MAINTENANCE_SETTINGS.iter().copied().filter(|(name, _)| !matches!(*name, "search_path" | "local_preload_libraries")).collect::<Vec<_>>();
+        let extended = extensions.iter().map(ExtensionChange::statement).join(";\n");
+        let comparing = async |helper: Helper<'_>| {
+            let administrator = helper.administrator("127.0.0.1", ADMINISTRATOR, &password);
+            let owned = [("owner", owner), ("target", database)].map(|(name, value)| format!("{name}={value}"));
+            let owned = owned.each_ref().map(|value| ["-v", value]).concat();
+            let created = async |held: &BTreeSet<String>| {
+                let scratch = replica.create(administrator, database, held).await?;
+                scratch.psql(replica.prepare.join(";\n").as_bytes(), &[]).await?;
+                scratch.psql(OWNER, &owned).await.map(|_| scratch)
+            };
+            let scratch = created(&BTreeSet::new()).await?;
+            scratch.psql(extended.as_bytes(), &[]).await?;
+            let session = Session { user: owner, settings: &limits, ..scratch };
             let declaration = format!("\\restrict {fence}\nBEGIN;\n{}\nCOMMIT;\n\\unrestrict {fence}\n", texts.join("\n"));
-            Session { user: owner, settings: &limits, ..scratch }.psql(declaration.as_bytes(), &[]).await?;
+            session.psql(declaration.as_bytes(), &[]).await?;
             let reserved = self.reserved_schemas.iter().format_with(",", |name, out| out(&format_args!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))));
             let query = format!("SET search_path = '';\n{}\n\\bind :reserved \\g\n", Catalog::QUERY.replace("$2", "NULL"));
-            PostgresError::decode("psql", &scratch.psql(query.as_bytes(), &["-v", &format!("reserved={{{reserved}}}")]).await?)
+            let desired = PostgresError::decode::<Catalog>("psql", &scratch.psql(query.as_bytes(), &["-v", &format!("reserved={{{reserved}}}")]).await?)?;
+            let changes = live.changes(&desired, database, allowed)?;
+            if live.is_empty() || changes.is_empty() {
+                return Ok(Comparison { changes, locks: Ok(Vec::new()), desired });
+            }
+            let rehearsing = async {
+                administrator.psql(b"DROP DATABASE :\"target\" WITH (FORCE)", &owned).await?;
+                let scratch = created(&replica.roles.keys().cloned().collect()).await?;
+                session.psql(format!("{REHEARSAL}{}", live.created(database)?.statements().join(";\n")).as_bytes(), &[]).await?;
+                scratch.psql(extended.as_bytes(), &[]).await?;
+                changes.rehearse(session).await
+            };
+            let locks = rehearsing.await.map_err(|failure: PostgresError| Report::new(failure).to_string());
+            Ok(Comparison { changes, locks, desired })
         };
-        with_disposable(container.docker, &container.project.namespace, shadow, declare).await
+        with_disposable(container.docker, &container.project.namespace, shadow, comparing).await
+    }
+}
+
+impl Changes {
+    async fn rehearse(&self, session: Session<'_>) -> Result<Vec<Lock>, PostgresError> {
+        const HELD: &str = "SELECT pg_catalog.pg_stat_force_next_flush(), coalesce(jsonb_agg(jsonb_build_object('oid', c.oid, 'name', c.oid::regclass, 'filenode', c.relfilenode)), '[]') AS held
+            FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'm', 'v') AND n.nspname <> 'information_schema' AND NOT starts_with(n.nspname, 'pg_') \\gset";
+        const LOCKS: &str = include_str!("../schema/locks.sql");
+        let alone = |statement: &String| {
+            format!(
+                "{HELD}\n\\set ON_ERROR_STOP 0\nBEGIN;\n{statement};\n\\if :ERROR\nROLLBACK;\n\\set ON_ERROR_STOP 1\n{statement};\n\\else\n\\set ON_ERROR_STOP 1\n{LOCKS};\nCOMMIT;\n\\endif\n"
+            )
+        };
+        let together = (!self.together.is_empty()).then(|| format!("{HELD}\nBEGIN;\n{};\n{LOCKS};\nCOMMIT;\n", self.together.join(";\n")));
+        let script = self.before.iter().map(alone).chain(together).chain(self.online.iter().map(alone)).join("");
+        let printed = session.psql(format!("{REHEARSAL}{script}").as_bytes(), &[]).await?;
+        let read = printed.split(|&byte| byte == b'\n').filter(|line| !line.is_empty()).map(|line| PostgresError::decode::<Vec<Lock>>("psql", line));
+        Ok(read.collect::<Result<Vec<_>, _>>()?.concat())
     }
 }
 

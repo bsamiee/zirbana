@@ -105,6 +105,10 @@ fn connect(options: PgConnectOptions) -> BoxFuture<'static, Result<PgConnection,
 
 fn close(connection: PgConnection) -> BoxFuture<'static, Result<(), sqlx::Error>> { connection.close().boxed() }
 
+pub(crate) fn identifier(name: &str) -> String { format!("\"{}\"", name.replace('"', "\"\"")) }
+
+pub(crate) fn literal(text: &str) -> String { format!("'{}'", text.replace('\'', "''")) }
+
 pub(crate) async fn execute_formatted(connection: &mut PgConnection, statement: QueryScalar<'_, Postgres, String, PgArguments>) -> Result<(), sqlx::Error> {
     match statement.fetch_optional(&mut *connection).await? {
         Some(written) => connection.execute(sqlx::raw_sql(AssertSqlSafe(written))).await.map(drop),

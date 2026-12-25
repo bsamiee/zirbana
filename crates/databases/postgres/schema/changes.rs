@@ -81,6 +81,26 @@ pub struct Changes {
     pub before: Vec<String>,
     pub together: Vec<String>,
     pub online: Vec<String>,
+    pub hazards: Vec<Hazard>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
+#[serde(rename_all = "lowercase")]
+pub enum Work {
+    #[display("briefly")]
+    Definition,
+    #[display("while its rows are read")]
+    Scan,
+    #[display("while it is rewritten")]
+    Rewrite,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
+#[display("{relation} blocks {} {work}", if *reads { "reads and writes" } else { "writes" })]
+pub struct Lock {
+    pub relation: String,
+    pub reads: bool,
+    pub work: Work,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,7 +112,7 @@ enum Fate {
 }
 
 impl fmt::Display for Changes {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "{}", [&self.before, &self.together, &self.online].into_iter().flatten().format("; ")) }
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { write!(out, "{}", self.statements().format("; ")) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -100,6 +120,8 @@ impl fmt::Display for Changes {
 impl Changes {
     #[must_use]
     pub const fn is_empty(&self) -> bool { self.before.is_empty() && self.together.is_empty() && self.online.is_empty() }
+
+    pub fn statements(&self) -> impl Iterator<Item = &String> { [&self.before, &self.together, &self.online].into_iter().flatten() }
 }
 
 impl Object {
@@ -139,6 +161,8 @@ struct Comparison<'schema> {
 }
 
 impl Catalog {
+    pub(crate) fn is_empty(&self) -> bool { self.objects.is_empty() }
+
     pub(crate) fn names(&self) -> impl Iterator<Item = &str> { self.objects.keys().map(String::as_str) }
 
     pub(crate) fn stated(&self) -> impl Iterator<Item = String> { self.objects.iter().map(|(id, object)| format!("{id}\0{}", object.stated())) }
@@ -160,15 +184,20 @@ impl Catalog {
         foreign.into_keys().find(|id| id.starts_with("routine ")).map_or(Ok(Self { objects: kept, ..Self::default() }), Err)
     }
 
+    pub(crate) fn created(&self, database: &str) -> Result<Changes, PostgresError> {
+        let created = Self { reserved: Vec::new(), unsupported: Vec::new(), ..self.clone() };
+        Self::default().changes(&created, database, &BTreeSet::new())
+    }
+
     pub fn changes(&self, desired: &Self, database: &str, allowed: &BTreeSet<HazardKind>) -> Result<Changes, PostgresError> {
         let refused = |reason: String| PostgresError::refused(format_args!("database `{database}`"), reason);
         let named = [("reserved", &desired.reserved), ("unsupported", &desired.unsupported)].into_iter().filter(|(_, objects)| !objects.is_empty());
         let named = named.map(|(kind, objects)| format!("declares {kind} {}", objects.iter().format(", "))).join(", ");
         named.is_empty().ok_or_else(|| refused(named))?;
         let compared = Comparison::new(&self.objects, &desired.objects).map_err(refused)?;
-        let denied = compared.hazards().filter(|hazard| !allowed.contains(&hazard.kind)).collect::<BTreeSet<_>>();
+        let (hazards, denied): (BTreeSet<_>, BTreeSet<_>) = compared.hazards().partition(|hazard| allowed.contains(&hazard.kind));
         NEVec::try_from_vec(denied.into_iter().collect()).map_or(Ok(()), |hazards| Err(PostgresError::Hazards { database: database.to_owned(), hazards }))?;
-        compared.changes().map_err(refused)
+        Ok(Changes { hazards: hazards.into_iter().collect(), ..compared.changes().map_err(refused)? })
     }
 }
 
@@ -222,7 +251,7 @@ impl<'schema> Comparison<'schema> {
         let extended = self.live.iter().filter_map(|(id, held)| held.extended_by(self.desired.get(id)?)).flatten();
         let Departures { obsolete, asides, dropped, trailing, retired } = self.departures()?;
         let (created, online) = self.arrivals()?;
-        Ok(Changes { before: extended.chain(obsolete).collect(), together: [asides, dropped, created, trailing].concat(), online: [online, retired].concat() })
+        Ok(Changes { before: extended.chain(obsolete).collect(), together: [asides, dropped, created, trailing].concat(), online: [online, retired].concat(), ..Changes::default() })
     }
 
     fn departures(&self) -> Result<Departures, String> {

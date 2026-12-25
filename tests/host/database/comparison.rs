@@ -1,11 +1,21 @@
 use core::error::Error;
+use core::num::NonZero;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::PathBuf;
 
 use bollard::models::ExecConfig;
+use futures::{StreamExt, TryStreamExt, stream};
 use secrecy::ExposeSecret;
 use serde_json::json;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_jobs::postgres::schema::Schema;
+use zirbana_postgres::docker::Container;
+use zirbana_postgres::roles::RoleNames;
+use zirbana_postgres::schema::Declaration;
+use zirbana_postgres::schema::changes::{HazardKind, Lock, Work};
 use zirbana_postgres::schema::installation::{is_current, reconcile};
+use zirbana_postgres::{DatabaseChange, DatabaseSpec, Endpoints, Server, ServerSpec};
 
 use super::worker::{Failed, lease, leased, on, stored};
 use crate::support::services::{LocalServices, endpoints, shared};
@@ -40,7 +50,57 @@ CREATE RULE kept AS ON DELETE TO shop.orders WHERE OLD.total > 1201 DO INSTEAD N
 CREATE POLICY reading ON shop.orders USING (total < 1201);
 ";
 
+const SHOP: &str = "
+CREATE TABLE orders (id bigint PRIMARY KEY, total int, code text);
+CREATE VIEW recent AS SELECT id FROM orders;
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+";
+
 // --- [TESTS] ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_comparison_states_its_statements_and_what_waits_for_their_locks() -> Result<(), Box<dyn Error>> {
+    let case = LocalServices::new("host-locks").await?;
+    fs_err::create_dir_all(case.host.root.join("shop/sql"))?;
+    fs_err::write(case.host.root.join("shop/sql/schema.sql"), SHOP)?;
+    case.apply(json!({"shop": {"db": {"postgres": {"structure": "sql"}}}}), shared(ResourceKind::Postgres, &[])).await?;
+    let held = case.stored(ServiceKind::RelationalDatabase).await?;
+    let name = zirbana_placement::catalog::instance(ServiceKind::RelationalDatabase);
+    let container = Some(Container { docker: &case.docker, project: &case.project, name: name.as_ref() });
+    let server = Server { endpoints: Endpoints { container, pooler: None, ..endpoints(&held)? }, owner: "zirbana", reserved_schemas: &["jobs"], concurrency: NonZero::<usize>::MIN, .. };
+    let (roles, extensions, settings, allowed) = (RoleNames::derived("shop_db"), BTreeMap::new(), BTreeMap::new(), BTreeSet::from([HazardKind::AlterColumnType]));
+    let compared = async |sql: &str| {
+        let files = BTreeMap::from([(PathBuf::from("schema.sql"), sql.as_bytes().to_vec())]);
+        let schema = Some(Declaration { files: &files, allowed_hazards: &allowed, .. });
+        let databases = [DatabaseSpec { name: "shop_db", roles: &roles, extensions: &extensions, settings: &settings, schema, replicas: 1, .. }];
+        let spec = ServerSpec { databases: &databases, logins: &[], recorded: const { &BTreeMap::new() } };
+        let (observed, unread) = server.observe(&spec, &BTreeMap::new()).await?;
+        let (plan, failed) = server.plan(&spec, &observed, unread).await;
+        failed.into_values().next().map_or(Ok(()), Err)?;
+        let compared = plan.changes.into_iter().find_map(|change| if let DatabaseChange::ApplySchema { compared, .. } = change { compared } else { None });
+        Ok::<_, Box<dyn Error>>(compared.transpose().map_err(io::Error::other)?)
+    };
+    assert_eq!(compared(SHOP).await?, None, "an applied folder changes nothing");
+    let orders = |reads, work| vec![Lock { relation: "public.orders".to_owned(), reads, work }];
+    let edits = [
+        ("ALTER TABLE orders ADD COLUMN note text;", orders(true, Work::Definition)),
+        ("ALTER TABLE orders ADD COLUMN drawn float DEFAULT random();", orders(true, Work::Rewrite)),
+        ("ALTER TABLE orders ADD CONSTRAINT single EXCLUDE USING btree (code WITH =);", orders(true, Work::Scan)),
+        ("ALTER TABLE orders ADD CONSTRAINT positive CHECK (total > 0);", orders(true, Work::Definition)),
+        ("CREATE INDEX by_code ON orders (code);", Vec::new()),
+        ("CREATE TRIGGER touched BEFORE UPDATE ON orders FOR EACH ROW EXECUTE FUNCTION touch();", orders(false, Work::Definition)),
+        ("CREATE TABLE line (id bigint REFERENCES orders);", orders(false, Work::Definition)),
+        ("CREATE FUNCTION twice(int) RETURNS int LANGUAGE sql RETURN $1 * 2;", Vec::new()),
+    ];
+    let found = stream::iter(&edits).map(async |(edit, _)| compared(&format!("{SHOP}{edit}")).await).buffered(4).try_collect::<Vec<_>>().await?;
+    for ((edit, expected), found) in edits.into_iter().zip(found) {
+        let found = found.ok_or("the edit changes the schema")?;
+        assert_eq!(found.locks, Ok(expected), "{edit} as {}", found.changes);
+    }
+    let widened = compared(&SHOP.replace("total int", "total bigint")).await?.ok_or("the edit changes the schema")?;
+    assert_eq!((widened.changes.hazards.iter().map(ToString::to_string).collect::<Vec<_>>(), widened.locks), (vec!["alter-column-type at public.orders.total".to_owned()], Ok(orders(true, Work::Rewrite))));
+    Ok(())
+}
 
 #[tokio::test]
 async fn a_changed_declaration_reaches_every_kind_of_object() -> Result<(), Box<dyn Error>> {
