@@ -34,6 +34,7 @@ use self::graph::here;
 use self::start::Starting;
 use crate::application::process::Launch;
 use crate::apply::execute;
+use crate::changes::protected;
 use crate::containers::{ContainerHost, resolve_images};
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, released};
@@ -187,6 +188,7 @@ impl<'run> LocalEnvironment<'run> {
             let graph = plan.changes.clone().ok_or_else(|| DeploymentError::Unplaced { environment: plan.environment.clone() })?;
             let declared = graph.iter().map(|change| change.address.clone()).chain(self.document.apps.iter().map(|app| Address::from(&app.id))).collect::<BTreeSet<_>>();
             let forgetting = claim.update(|state| {
+                state.guard(&protected(self.document, None), |_| true);
                 state.forget(|address| declared.iter().any(|held| held.contains(address)));
                 Ok::<_, DeploymentError>(())
             });
@@ -218,7 +220,15 @@ impl<'run> LocalEnvironment<'run> {
 
     async fn claimed<T>(&self, run: &Run, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         let (_holding, claim) = run.bounded(async || checkouts::claimed(self.host, &self.project, ClaimStore::checkout(&self.host.home, &self.project.name).renaming(self.document)).await).await?;
-        let worked = Box::pin(work(&claim)).await;
+        let worked = async {
+            let keeping = claim.update(|state| {
+                state.keep_key(&Snapshot::fresh_key());
+                Ok::<_, DeploymentError>(())
+            });
+            keeping.await?;
+            Box::pin(work(&claim)).await
+        };
+        let worked = worked.await;
         released(claim, worked).await
     }
 
@@ -298,7 +308,7 @@ impl<'run> LocalEnvironment<'run> {
         };
         let operations =
             services.changes(&ContainerHost { files: host, docker, daemon, declared: &resources.containers, ingress: None, private: None, lifetime }, &record, unusable, observed, image).await?;
-        let operations = if operations.unread.is_empty() { operations } else { operations.without_removals() };
-        Ok((record, replaced, operations))
+        let plan = if operations.unread.is_empty() { operations.plan } else { operations.plan.without_removals() };
+        Ok((record, replaced, Operations { plan, ..operations }))
     }
 }

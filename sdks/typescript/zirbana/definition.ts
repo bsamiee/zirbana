@@ -2,7 +2,7 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build, declaration, type Keyed, type Undeclared } from "#/values";
+import { build, declaration, type Keyed, type Undeclared } from "#values";
 
 /** What one of these builders returned. */
 declare class Declared<Builder extends string> {
@@ -142,17 +142,17 @@ export type Bucket = {
 export type Capacity = {
     readonly ssh: Ssh;
 } | {
-    readonly "digitalocean.droplet": import("#/providers/digitalocean").Droplet;
+    readonly "digitalocean.droplet": import("#providers/digitalocean").Droplet;
 } | {
-    readonly "aws.ec2": import("#/providers/aws").Ec2;
+    readonly "aws.ec2": import("#providers/aws").Ec2;
 } | {
-    readonly "azure.virtualMachine": import("#/providers/azure").VirtualMachine;
+    readonly "azure.virtualMachine": import("#providers/azure").VirtualMachine;
 } | {
-    readonly "google.compute": import("#/providers/google").Compute;
+    readonly "google.compute": import("#providers/google").Compute;
 } | {
-    readonly "hostinger.vps": import("#/providers/hostinger").Vps;
+    readonly "hostinger.vps": import("#providers/hostinger").Vps;
 } | {
-    readonly "incus.machine": import("#/providers/incus").Machine;
+    readonly "incus.machine": import("#providers/incus").Machine;
 };
 
 /** Standalone Docker container with its own lifetime and restart policy. */
@@ -240,7 +240,7 @@ export type DatabaseUrl = string;
 export type Days = string;
 
 export type Delivery = {
-    readonly "github.delivery": import("#/providers/github").Delivery;
+    readonly "github.delivery": import("#providers/github").Delivery;
 };
 
 /** Block storage that outlives its machine. */
@@ -319,7 +319,7 @@ export type DockerStart = "login";
 export type Duration = string;
 
 export type Edge = {
-    readonly "cloudflare.tunnel": import("#/providers/cloudflare").Tunnel;
+    readonly "cloudflare.tunnel": import("#providers/cloudflare").Tunnel;
 };
 
 /** Deployment environment with its own machines, services, application settings, and routes. */
@@ -406,13 +406,13 @@ export type HostIdentity = {
 
 /** Hosted service for a resource category. Regional offerings specify their own provider and region. */
 export type HostedService = {
-    readonly "aws.rds": import("#/providers/aws").Rds;
+    readonly "aws.rds": import("#providers/aws").Rds;
 } | {
-    readonly "azure.flexibleServer": import("#/providers/azure").FlexibleServer;
+    readonly "azure.flexibleServer": import("#providers/azure").FlexibleServer;
 } | {
-    readonly "google.cloudSql": import("#/providers/google").CloudSql;
+    readonly "google.cloudSql": import("#providers/google").CloudSql;
 } | {
-    readonly "digitalocean.postgres": import("#/providers/digitalocean").Postgres;
+    readonly "digitalocean.postgres": import("#providers/digitalocean").Postgres;
 } | {
     readonly "aws.objectStorage": ObjectStorage;
 } | {
@@ -590,7 +590,7 @@ export type MachineConnection = {
     readonly port?: number;
     /** Use a private address reachable from the engine. Defaults to the kind of address the server has. */
     readonly private?: boolean;
-    /** Maximum concurrent commands and streams on the connection. Defaults to workload demand, subject to the server's session limit. */
+    /** Maximum concurrent commands on the connection. Defaults to 10, the limit of an OpenSSH server that states none. */
     readonly sessions?: number;
     /** Timeout for connecting and authenticating. Defaults to 30 seconds. */
     readonly timeout?: Duration;
@@ -1028,7 +1028,7 @@ export type StorageDisposition = "retain" | "delete";
 
 /** Existing store for remote state or backups. */
 export type Store = {
-    readonly "aws.s3": import("#/providers/aws").S3;
+    readonly "aws.s3": import("#providers/aws").S3;
 } | {
     readonly "cloudflare.r2": AccountBucket;
 } | {
@@ -1036,7 +1036,7 @@ export type Store = {
 } | {
     readonly "google.storage": AccountBucket;
 } | {
-    readonly "azure.blob": import("#/providers/azure").Blob;
+    readonly "azure.blob": import("#providers/azure").Blob;
 } | {
     readonly s3Compatible: S3Compatible;
 } | {
@@ -1163,15 +1163,15 @@ export type { Vpc };
 
 /** DNS zone at its provider. Without `existing` or `adopt`, the engine reads the zone the account serves for this domain. */
 export type Zone = {
-    readonly "cloudflare.zone": import("#/providers/cloudflare").Zone;
+    readonly "cloudflare.zone": import("#providers/cloudflare").Zone;
 } | {
-    readonly "digitalocean.zone": import("#/providers/digitalocean").Zone;
+    readonly "digitalocean.zone": import("#providers/digitalocean").Zone;
 } | {
-    readonly "aws.route53": import("#/providers/aws").Zone;
+    readonly "aws.route53": import("#providers/aws").Zone;
 } | {
-    readonly "google.dns": import("#/providers/google").Zone;
+    readonly "google.dns": import("#providers/google").Zone;
 } | {
-    readonly "azure.dns": import("#/providers/azure").Zone;
+    readonly "azure.dns": import("#providers/azure").Zone;
 } | {
     readonly externalZone: {
         /** Domain of the zone. The document writes it as `zone:<domain>`. */

@@ -5,7 +5,7 @@ use futures::future::OptionFuture;
 use http::StatusCode;
 use serde_json::{Map, Value, json};
 use zirbana_accounts::http::parse;
-use zirbana_accounts::{Provider, ProviderError, Refusal};
+use zirbana_accounts::{Provider, ProviderError, Refusal, present};
 
 use crate::client::{ObjectStorage, is_unsupported, settled};
 
@@ -21,6 +21,7 @@ pub(super) const CONTESTED: &str = "another statement of its policy already deci
 pub enum Access {
     Policy(Option<Value>),
     Switch(bool),
+    Served(String),
 }
 
 impl Access {
@@ -28,6 +29,7 @@ impl Access {
     pub fn is_public(&self) -> bool {
         match self {
             Self::Switch(is_public) => *is_public,
+            Self::Served(_) => true,
             Self::Policy(policy) => is_open(policy.as_ref()),
         }
     }
@@ -44,7 +46,7 @@ pub fn public_read(held: Option<&Value>, bucket: &str, public: bool, provider: P
     let is_contested = public && others.iter().any(|statement| is_anonymous(statement));
     (!is_contested).ok_or_else(|| refused(CONTESTED))?;
     let wanted = public.then(|| json!({ "Sid": STATEMENT, "Effect": "Allow", "Principal": "*", "Action": "s3:GetObject", "Resource": format!("arn:aws:s3:::{bucket}/*") }));
-    let merged = (!owned.into_iter().map(expanded).eq(wanted.as_ref().map(expanded))).then(|| {
+    let merged = (!owned.into_iter().eq(&wanted)).then(|| {
         let fields = held.and_then(Value::as_object).cloned().unwrap_or_else(|| Map::from_iter([("Version".to_owned(), "2012-10-17".into())]));
         iter::chain(fields, [("Statement".to_owned(), others.into_iter().cloned().chain(wanted).collect())]).collect()
     });
@@ -76,46 +78,38 @@ fn is_anonymous(statement: &Value) -> bool {
     statement.get("NotPrincipal").is_some() || statement.get("Principal").is_some_and(|principal| is_wildcard(principal) || principal.as_object().is_some_and(|types| types.values().any(is_wildcard)))
 }
 
-fn expanded(statement: &Value) -> Value {
-    match statement {
-        Value::Object(fields) => fields.iter().map(|(field, value)| (field.clone(), if field == "Principal" && value == "*" { json!({ "AWS": ["*"] }) } else { expanded(value) })).collect(),
-        Value::String(text) => json!([text]),
-        value => value.clone(),
-    }
-}
-
 // --- [REQUESTS]
 
 impl ObjectStorage {
     pub(super) async fn policy(&self, bucket: &str) -> Result<Option<Value>, ProviderError> {
         const READ: &str = "read the bucket policy";
-        let answer = self.setting(self.s3.get_bucket_policy().bucket(bucket).send().await, "NoSuchBucketPolicy", READ)?;
+        let answer = present(self.s3.get_bucket_policy().bucket(bucket).send().await.map_err(self.read_error(READ)))?;
         answer.and_then(|answer| answer.policy).map(|text| parse(text.as_bytes())).transpose().map_err(ProviderError::sdk(self.provider, READ))
     }
 
     pub(super) async fn public_access_block(&self, bucket: &str) -> Result<Option<PublicAccessBlockConfiguration>, ProviderError> {
-        let answer = self.s3.get_public_access_block().bucket(bucket).send().await;
-        Ok(self.setting(answer, "NoSuchPublicAccessBlockConfiguration", "read the bucket's public access block")?.and_then(|answer| answer.public_access_block_configuration))
+        let answer = self.s3.get_public_access_block().bucket(bucket).send().await.map_err(self.read_error("read the bucket's public access block"));
+        Ok(present(answer)?.and_then(|answer| answer.public_access_block_configuration))
     }
 
     pub(super) async fn set_public(&self, bucket: &str, public: bool) -> Result<(), ProviderError> {
-        OptionFuture::from(public.then(|| self.block_public_policies(bucket, false))).await.transpose()?;
-        settled(
-            async || self.policy(bucket).await,
-            |held: &Option<Value>| Ok(public_read(held.as_ref(), bucket, public, self.provider)?.map(Some)),
-            async |stated: Option<Value>| match stated.filter(|policy| statements(Some(policy)).is_some_and(|listed| !listed.is_empty())) {
-                Some(policy) => self.s3.put_bucket_policy().bucket(bucket).policy(policy.to_string()).send().await.map(drop).map_err(self.write_error("write the bucket policy")),
-                None => self.s3.delete_bucket_policy().bucket(bucket).send().await.map(drop).map_err(self.write_error("delete the bucket policy")),
-            },
-        )
-        .await?;
-        let is_closed = !public && !is_open(self.policy(bucket).await?.as_ref());
-        OptionFuture::from(is_closed.then(|| self.block_public_policies(bucket, true))).await.transpose().map(drop)
+        let merged = |held: &Option<Value>| public_read(held.as_ref(), bucket, public, self.provider);
+        let is_blocked = if public { Some(false) } else { merged(&self.policy(bucket).await?)?.filter(|left| !is_open(Some(left))).map(|_| true) };
+        let is_switched = match OptionFuture::from(is_blocked.map(|blocked| self.block_public_policies(bucket, blocked))).await {
+            Some(Err(error)) if !public && error.status() == Some(StatusCode::FORBIDDEN) => false,
+            switched => switched.transpose()?.unwrap_or_default(),
+        };
+        let write = async |stated: Option<Value>| match stated.filter(|policy| statements(Some(policy)).is_some_and(|listed| !listed.is_empty())) {
+            Some(policy) => self.s3.put_bucket_policy().bucket(bucket).policy(policy.to_string()).send().await.map(drop).map_err(self.write_error("write the bucket policy")),
+            None => self.s3.delete_bucket_policy().bucket(bucket).send().await.map(drop).map_err(self.write_error("delete the bucket policy")),
+        };
+        let written = settled(async || self.policy(bucket).await, |held: &Option<Value>| Ok(merged(held)?.map(Some)), write).await;
+        written.map(drop).map_err(|error| if is_switched { error.unconfirmed() } else { error })
     }
 
-    async fn block_public_policies(&self, bucket: &str, are_blocked: bool) -> Result<(), ProviderError> {
+    async fn block_public_policies(&self, bucket: &str, are_blocked: bool) -> Result<bool, ProviderError> {
         let read = async || match self.public_access_block(bucket).await {
-            Err(error) if is_unsupported(&error) || are_blocked && error.status() == Some(StatusCode::FORBIDDEN) => Ok(None),
+            Err(error) if is_unsupported(&error) => Ok(None),
             block => block,
         };
         let write = async |stated: Option<PublicAccessBlockConfiguration>| {

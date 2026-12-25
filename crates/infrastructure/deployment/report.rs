@@ -68,7 +68,7 @@ impl<T: Serialize, E: Error> SerializeAs<Result<T, E>> for Outcome {
 #[derive(Debug, Serialize)]
 pub struct Plan {
     pub backend: Name,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip)]
     pub executable: Option<Box<crate::plan::Executable>>,
     pub environment: Name,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -243,8 +243,6 @@ impl Plan {
             (report.capture, report.image) = (Some(planned.capture.clone()), planned.image().cloned());
         }
     }
-
-    pub(crate) fn schemas(&self) -> &[Schema] { if let Scope::Named { schemas, .. } = &self.scope { schemas } else { &[] } }
 
     pub(crate) fn propose(&mut self, selected: Selection, proposed: Graph<Address, Value>) {
         if let Scope::Named { selection, .. } = &mut self.scope {

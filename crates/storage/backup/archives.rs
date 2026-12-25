@@ -47,6 +47,8 @@ pub struct Archive {
     pub subject: Subject,
     pub id: Uuid,
     pub captured: Timestamp,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     pub bytes: u64,
     pub sha256: String,
     pub hold: Option<Hold>,
@@ -80,6 +82,8 @@ fn segment(service: &str) -> Cow<'_, str> {
 }
 
 impl Archive {
+    pub(crate) const fn order(&self) -> (Timestamp, Uuid) { (self.captured, self.id) }
+
     pub fn read_description<'archive, Description: Deserialize<'archive>>(&'archive self) -> Result<Description, RepositoryError> {
         serde_path_to_error::deserialize(&self.description).map_err(|source| RepositoryError::Description { subject: self.subject.clone(), id: self.id, source })
     }
@@ -90,13 +94,14 @@ impl ArchiveFormat {
         [(self.metadata_name, description), (DIGEST, sha256.clone()), (CAPTURED, captured.to_string())]
     }
 
-    pub(crate) fn read(&self, subject: &Subject, id: Uuid, object: &Object) -> Option<Archive> {
+    pub(crate) fn read(&self, subject: &Subject, id: Uuid, object: Object) -> Option<Archive> {
         let stated = (object.content_type.as_deref() == Some(self.content_type)).then_some(&object.metadata)?;
         let field = |name: &str| stated.iter().find(|(held, _)| held.eq_ignore_ascii_case(name)).map(|(_, value)| value);
         Some(Archive {
             subject: subject.clone(),
             id,
             captured: field(CAPTURED)?.parse().ok()?,
+            version: object.version,
             bytes: object.bytes,
             sha256: field(DIGEST)?.clone(),
             hold: object.hold,

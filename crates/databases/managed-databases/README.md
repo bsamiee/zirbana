@@ -41,7 +41,7 @@ pub async fn orders(token: &str, droplet: &str, owner: Uuid) -> Result<Connectio
     let request = Request {
         name: "orders",
         engine: Engine::Postgres,
-        origin: Origin::Empty { edition: None, version: Some("18"), administrator: None },
+        origin: Origin::Empty { version: Some("18"), administrator: None },
         capacity: &capacity,
         network: None,
         sources: Some(&sources),
@@ -63,20 +63,22 @@ pub async fn orders(token: &str, droplet: &str, owner: Uuid) -> Result<Connectio
 Fields you leave out keep what the provider has or chooses. Fields you state are applied exactly or refused.
 
 - `Origin::Empty` makes a new server. `Origin::Backup` and `Origin::Time` copy data, version and logins of another one by its ID
-- Cloud SQL restores backups alone
+- Cloud SQL restores backups alone, and RDS restores to a time while the source exists
 - `Origin::Empty` takes the administrator. Azure requires one, Cloud SQL accepts `postgres`, and DigitalOcean issues its own
 - Without an administrator, RDS keeps a generated password in Secrets Manager, where `Access::connection` reads it
 - Without an administrator, Cloud SQL leaves `postgres` without a password
 - `Request::network` places the server on a private network, and `sources` is the exact set that can reach it
 - With an empty set of sources, nobody reaches the server. RDS and DigitalOcean cannot do that and refuse it
 - DigitalOcean clusters without rules are open to every address, and read as `0.0.0.0/0`
-- Azure takes no sources with the order. Send `Change::Admit` once the server is ready. `Source::Tag("AzureCloud")` admits every address of Azure
+- Azure takes no sources with the order. Send `Change::Admit` once the server is ready.
+- On a private network, Azure servers have no firewall and refuse any set
 - `Change::Resize` sets size, nodes and storage. Storage never shrinks, and a standby stays while `Capacity::nodes` is `None`
 - `Supplier::survey` lists the servers of an account with their holders before you adopt one
 - `Engine::Other` names a server of another engine, which can be read and not created
 - `Server::zone` is where the primary runs now. A failover changes it
 - `Access::backups` lists what `Origin::Backup` accepts, on RDS and Cloud SQL also for a server that is gone
 - Removal on RDS and Cloud SQL takes a final backup first, except of a replica. RDS cannot copy a failed server, and keeps its automated backups
-- Azure restores a removed server for five days, with `Origin::Time` at the time of removal. DigitalOcean destroys the backups with the cluster
-- `Pool` takes a server and `Settings`: database, user, mode and size. Its change states them again
-- `offers::Catalog::offer` reads versions, zones, storage, extensions, parameters and prices of one size. `warnings` lists what the provider left out
+- Azure restores a removed server for five days, with `Origin::Time` at the time of removal. Give the copy another name
+- DigitalOcean destroys the backups with the cluster
+- `Pool` takes the server, database and user it serves. Its change is its size. `pools::held` reads the pools of one server
+- `offers::Catalog::offer` reads versions, zones, storage, extensions and the price of one node for a size. `warnings` lists what the provider left out

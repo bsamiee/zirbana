@@ -28,7 +28,7 @@ use zirbana_placement::selection::Change;
 use zirbana_placement::services::{Instance, NativeNames, ServicePlacement};
 use zirbana_registry::platforms::linux_architectures;
 use zirbana_registry::{Client, PinnedImage, platforms};
-use zirbana_state::records::Fingerprint;
+use zirbana_state::records::{Fingerprint, Revision};
 
 use crate::accounts::requirements::Scope;
 use crate::application::image::Builds;
@@ -74,10 +74,6 @@ enum Review<'plan> {
     Capture { saves: bool },
     Execute(&'plan Executable),
     Restore(&'plan BTreeMap<Name, (Contents, Running)>),
-}
-
-impl Review<'_> {
-    const fn is_kept(self) -> bool { matches!(self, Self::Capture { .. } | Self::Execute(_)) }
 }
 
 pub type Apps = BTreeSet<Id<{ Kind::App }>>;
@@ -155,6 +151,7 @@ pub(crate) struct Opening<'project> {
 pub(crate) struct Deployment<'project> {
     pub assignment: Assignment<'project>,
     pub artifacts: Artifacts<'project>,
+    pub reviewed: Option<Revision>,
     pub scope: zirbana_state::Scope,
     pub basis: BTreeMap<Address, Fingerprint>,
     pub key: SecretString,
@@ -219,7 +216,7 @@ async fn observe<'project>(
     let planner = Planner { operator, named, apps: chosen.clone(), bound: run.parallel };
     let selected = candidates.dependencies.select(&planner.selecting(), &Evidence::default())?;
     let concerns = |subject: &Subject| planner.is_whole() || works::concerns(&selected, false, named, subject);
-    let (mut inventory, mut artifacts, access) = planner.survey(&candidates, stored, missing.into_iter().filter(|refusal| concerns(&refusal.at.subject)).collect()).await;
+    let (mut inventory, mut artifacts, access) = planner.survey(&candidates, stored, missing.into_iter().filter(|refusal| concerns(&refusal.at.subject)).collect(), review).await;
     let (access, state) = inventory.settle(&named.id, access).unzip();
     let machines = inventory.observe(&planner, &mut candidates, access.unwrap_or_default(), state.as_ref()).await?;
     let assigned = inventory.assign(&planner, &candidates, state.as_ref(), &machines, run.deadline()).await;
@@ -289,15 +286,19 @@ impl<'project> Planner<'project> {
         candidates: &Placement<Candidates, Candidates>,
         stored: Result<Snapshot, DeploymentError>,
         missing: Vec<Refusal>,
+        review: Review<'_>,
     ) -> (Inventory, Artifacts<'project>, Result<(BTreeMap<Name, Result<Access, DeploymentError>>, Snapshot), DeploymentError>) {
         let (operator, document, users) = (&self.operator, self.operator.document, self.images(candidates));
         let registry = Client::new(operator.registries());
-        let (mut inventory, discovered, access, (schemas, unread_schemas)) = tokio::join!(
-            inventory(self, candidates, missing),
-            registry.resolve_all(users.iter().map(|(_, image)| *image)),
-            crate::apply::access(operator, self.named, stored, self.bound),
-            SchemaInputs::capture(&operator.host.root, &candidates.resources.instances, self.bound)
-        );
+        let applied = if let (Review::Restore(_), Ok(state)) = (review, &stored) { Some(SchemaInputs::applied(&candidates.resources.instances, state)) } else { None };
+        let schemas = async {
+            match applied {
+                Some(applied) => (applied, Vec::new()),
+                None => SchemaInputs::capture(&operator.host.root, &candidates.resources.instances, self.bound).await,
+            }
+        };
+        let (mut inventory, discovered, access, (schemas, unread_schemas)) =
+            tokio::join!(inventory(self, candidates, missing), registry.resolve_all(users.iter().map(|(_, image)| *image)), crate::apply::access(operator, self.named, stored, self.bound), schemas);
         let (found, failed): (Vec<_>, Vec<_>) = discovered.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()).partition_map(|(reference, answer)| match answer {
             Ok((image, platforms)) => Either::Left(((reference.clone(), image), (reference.whole(), linux_architectures(&platforms)))),
             Err(error) => Either::Right((reference, Report::new(error).to_string())),
@@ -364,7 +365,7 @@ impl<'project> Planner<'project> {
     ) -> Result<Proposal<'project>, DeploymentError> {
         let evidence = plan.inventory().ok_or_else(|| DeploymentError::Unplaced { environment: self.named.id.name().clone() })?;
         let reviewed = if let Review::Execute(saved) = review { Some(saved) } else { None };
-        let key = state.key().or_else(|| reviewed.map(|saved| saved.key.clone())).unwrap_or_else(Snapshot::fresh_key);
+        let key = state.key().or_else(|| reviewed?.key.clone()).unwrap_or_else(Snapshot::fresh_key);
         let works = works::read(&self, &placement, evidence, &artifacts, state, &key).await?;
         let (contents, selection) = (self.contents(&placement, &artifacts, state, &key)?, placement.selection.clone());
         let assignment = Assignment { planner: self, placement, machines, works, contents };
@@ -372,11 +373,11 @@ impl<'project> Planner<'project> {
         let scope = if assignment.is_whole() && matches!(review, Review::Restore(_)) { crate::rollback::scope(&graph) } else { scope };
         let basis = state.parts(&scope)?;
         reviewed.map_or(Ok(()), |saved| saved.compare(&graph, &basis, state))?;
-        if review.is_kept() && !plan.partial() {
-            plan.executable = Some(Box::new(Executable::capture(&assignment, &graph, &basis, &key).await?));
+        if matches!(review, Review::Capture { saves: true }) && !plan.partial() {
+            plan.executable = Some(Box::new(Executable::capture(&assignment, &graph, &basis, state.key().is_none().then(|| key.clone())).await?));
         }
         plan.propose(selection, graph);
-        Ok(Proposal { plan, deployment: Some(Deployment { assignment, artifacts, scope, basis, key, refusals }), opening: None, restored: None })
+        Ok(Proposal { plan, deployment: Some(Deployment { assignment, artifacts, reviewed: reviewed.map(|saved| saved.revision), scope, basis, key, refusals }), opening: None, restored: None })
     }
 }
 

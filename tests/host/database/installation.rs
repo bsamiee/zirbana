@@ -18,20 +18,15 @@ use crate::support::shared;
 const ORDERS: &str = "orders";
 
 const FORMER: &str = "
-drop function jobs.enqueue_scheduled;
-create function jobs.enqueue_scheduled(name text, due timestamptz, first boolean) returns timestamptz language sql as 'select due';
+drop function jobs.recover_lease;
+create function jobs.recover_lease(name text) returns timestamptz language sql as 'select null::timestamptz';
 alter function jobs.send stable;
 ";
 
 fn former() -> Definition {
     let current = Schema::default().definition();
-    let indexes = current.indexes.lines().filter(|line| !line.contains(" job_finished ")).collect::<Vec<_>>().join("\n");
-    Definition {
-        indexes,
-        routines: format!("{}{FORMER}", current.routines.replace("alter function jobs.send stable;", "")),
-        objects: current.objects.replace("dropped_records bigint not null default 0,", ""),
-        ..current
-    }
+    let declaration = current.declaration.lines().filter(|line| ![" job_finished ", "    dropped_records "].iter().any(|added| line.contains(added))).collect::<Vec<_>>().join("\n");
+    Definition { declaration: format!("{declaration}{FORMER}"), ..current }
 }
 
 async fn number(pool: &PgPool, statement: String) -> Result<i64, sqlx::Error> { sqlx::query_scalar(AssertSqlSafe(statement)).fetch_one(pool).await }
@@ -94,7 +89,7 @@ async fn a_release_is_refused_before_it_touches_a_function_of_the_application(#[
     let pool = installed(&server, "functions", &[]).await?;
     sqlx::raw_sql(AssertSqlSafe(function)).execute(&pool).await?;
     let current = Schema::default().definition();
-    let release = Definition { routines: format!("{}create or replace function jobs.refund(int) returns bigint language sql as 'select 0::bigint';", current.routines), ..current };
+    let release = Definition { declaration: format!("{}create or replace function jobs.refund(int) returns bigint language sql as 'select 0::bigint';", current.declaration), ..current };
     let refused = reconcile(&mut *pool.acquire().await?, &release.schema_objects()).await;
     assert!(matches!(refused, Err(PostgresError::Refused { .. })), "{refused:?} with {function}");
     assert_eq!(number(&pool, format!("SELECT {call}")).await?, 1_999, "the application's answer afterwards");
@@ -132,15 +127,15 @@ async fn a_reconciliation_behind_an_open_send_gives_up_at_its_lock_timeout_and_s
     let (server, schema) = (shared::postgres().await?, Schema::default());
     let pool = installed(&server, "locks", &[local(ORDERS)]).await?;
     let current = schema.definition();
-    let indexes = format!("{}create index job_enqueued on jobs.job (enqueued_at);", current.indexes);
-    let release = SchemaObjects { indexes: &indexes, lock_timeout: Duration::from_nanos(1), ..current.schema_objects() };
+    let declaration = format!("{}create index job_enqueued on jobs.job (enqueued_at);", current.declaration);
+    let release = SchemaObjects { declaration: &declaration, lock_timeout: Duration::from_nanos(1), ..current.schema_objects() };
     let (mut owner, mut open) = (pool.acquire().await?, pool.begin().await?);
     let sent = schema.send(&mut *open, ORDERS, &NewJob::new(&1)?).await?;
     let refused = reconcile(&mut owner, &release).await;
     assert_eq!(refused.as_ref().err().and_then(PostgresError::code), Some("55P03"), "{refused:?} behind an open send");
     open.commit().await?;
     assert_eq!(reconcile(&mut owner, &release).await?, SchemaChange::Repaired);
-    assert!(schema.status(&pool, ORDERS, &sent).await?.is_some(), "the send that held the lock is gone");
+    assert!(schema.status(&pool, ORDERS, sent).await?.is_some(), "the send that held the lock is gone");
     drop(owner);
     Ok(server.dropped(&pool).await?)
 }
