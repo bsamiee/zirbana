@@ -68,7 +68,7 @@ axum = { workspace = true, features = ["http1", "http2", "json", "query", "tokio
 backon = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 fs-err = { workspace = true, optional = true }
-futures = { workspace = true, features = ["alloc", "async-await"], optional = true }
+futures = { workspace = true, features = ["alloc"], optional = true }
 hex = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
@@ -88,7 +88,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_with = { workspace = true, optional = true }
-sqlx = { workspace = true, optional = true }
+sqlx = { workspace = true, features = ["derive"], optional = true }
 sqlx-core = { workspace = true, features = ["json"], optional = true }
 sqlx-sqlite = { workspace = true, features = ["json"], optional = true }
 strum = { workspace = true, features = ["std"] }
@@ -107,7 +107,7 @@ derive_more = { workspace = true, features = ["display", "error", "from"] }
 fs-err.workspace = true
 futures = { workspace = true, features = ["std"] }
 itertools = { workspace = true, features = ["use_std"] }
-proptest.workspace = true
+proptest = { workspace = true, features = ["attr-macro"] }
 prost = { workspace = true, features = ["derive"] }
 rcgen.workspace = true
 reqwest = { workspace = true, features = ["json", "stream"] }

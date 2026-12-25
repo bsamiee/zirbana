@@ -25,7 +25,7 @@ cloudflare = ["dep:async-trait", "dep:backon", "dep:futures", "dep:itertools", "
 [dependencies]
 async-trait = { workspace = true, optional = true }
 backon = { workspace = true, optional = true }
-futures = { workspace = true, features = ["std"], optional = true }
+futures = { workspace = true, features = ["alloc"], optional = true }
 itertools = { workspace = true, features = ["use_std"], optional = true }
 reqwest = { workspace = true, features = ["json", "query"], optional = true }
 secrecy.workspace = true

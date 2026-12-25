@@ -32,11 +32,11 @@ async-trait.workspace = true
 aws-sdk-costexplorer = { workspace = true, optional = true }
 aws-types = { workspace = true, optional = true }
 derive_more = { workspace = true, features = ["display"] }
-futures = { workspace = true, features = ["async-await", "std"], optional = true }
+futures = { workspace = true, features = ["alloc"], optional = true }
 google-cloud-bigquery-v2 = { workspace = true, optional = true }
 google-cloud-billing-v1 = { workspace = true, optional = true }
 google-cloud-wkt = { workspace = true, optional = true }
-itertools = { workspace = true, features = ["use_std"] }
+itertools = { workspace = true, features = ["use_alloc"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 reqwest = { workspace = true, optional = true }
 rust_decimal = { workspace = true, features = ["std"] }

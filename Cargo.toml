@@ -77,25 +77,25 @@ futures          = { version = "0.3.34", default-features = false }
 tokio            = { version = "1.55.0", default-features = false }
 tokio-io-timeout = { version = "1.2.1", default-features = false }
 tokio-stream     = { version = "0.1.19", default-features = false }
-tokio-util       = { version = "0.7.20", default-features = false, features = ["codec"] }
+tokio-util       = { version = "0.7.20", default-features = false }
 
 # --- [AWS]
 
-aws-config               = { version = "1.15.0", default-features = false, features = ["behavior-version-latest", "credentials-process", "rt-tokio", "sso"] }
+aws-config               = { version = "1.15.0", default-features = false, features = ["credentials-process", "rt-tokio", "sso"] }
 aws-credential-types     = { version = "1.4.0", default-features = false }
 aws-runtime              = { version = "1.12.0", default-features = false }
 aws-s3-transfer          = { version = "1.0.0", default-features = false, features = ["sdk-v1"] }
-aws-sdk-cloudwatch       = { version = "1.150.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
-aws-sdk-costexplorer     = { version = "1.148.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
-aws-sdk-ec2              = { version = "1.293.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
-aws-sdk-iam              = { version = "1.146.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
-aws-sdk-pricing          = { version = "1.131.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
-aws-sdk-rds              = { version = "1.172.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
-aws-sdk-route53          = { version = "1.144.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
-aws-sdk-s3               = { version = "1.167.0", default-features = false, features = ["behavior-version-latest", "http-1x", "rt-tokio"] }
+aws-sdk-cloudwatch       = { version = "1.150.0", default-features = false }
+aws-sdk-costexplorer     = { version = "1.148.0", default-features = false }
+aws-sdk-ec2              = { version = "1.293.0", default-features = false }
+aws-sdk-iam              = { version = "1.146.0", default-features = false }
+aws-sdk-pricing          = { version = "1.131.0", default-features = false }
+aws-sdk-rds              = { version = "1.172.0", default-features = false }
+aws-sdk-route53          = { version = "1.144.0", default-features = false }
+aws-sdk-s3               = { version = "1.167.0", default-features = false, features = ["rt-tokio"] }
 aws-sdk-secretsmanager   = { version = "1.134.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
-aws-sdk-servicequotas    = { version = "1.129.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
-aws-sdk-sts              = { version = "1.135.0", default-features = false, features = ["behavior-version-latest", "rt-tokio"] }
+aws-sdk-servicequotas    = { version = "1.129.0", default-features = false }
+aws-sdk-sts              = { version = "1.135.0", default-features = false }
 aws-smithy-async         = { version = "1.3.1", default-features = false }
 aws-smithy-http-client   = { version = "1.6.2", default-features = false }
 aws-smithy-runtime-api   = { version = "1.23.1", default-features = false, features = ["client"] }
@@ -117,7 +117,7 @@ rpds                 = { version = "1.2.1", default-features = false, features =
 
 # --- [COMMAND_LINE]
 
-clap                = { version = "4.6.10", default-features = false, features = ["derive", "env", "error-context", "help", "std", "usage"] }
+clap                = { version = "4.6.10", default-features = false, features = ["std"] }
 clap-verbosity-flag = { version = "3.0.4", default-features = false, features = ["tracing"] }
 shlex               = { version = "2.0.1", default-features = false, features = ["std"] }
 
@@ -128,20 +128,20 @@ bollard-buildkit-proto = { version = "0.10.0", default-features = false }
 bollard-stubs          = { version = "1.57.0-rc.29.10.0", default-features = false }
 docker_credential      = { version = "1.4.0", default-features = false }
 oci-client             = { version = "0.20.0", default-features = false, features = ["rustls-tls"] }
-oci-spec               = { version = "0.10.0", default-features = false, features = ["distribution", "image"] }
+oci-spec               = { version = "0.10.0", default-features = false }
 
 # --- [DATABASES]
 
 jiff-sqlx     = { version = "1.0.0", default-features = false, features = ["postgres"] }
-redis         = { version = "2.0.0-rc.6", default-features = false, features = ["acl", "tokio-comp"] }
-sqlx          = { version = "0.9.1", default-features = false, features = ["derive"] }
+redis         = { version = "2.0.0-rc.6", default-features = false, features = ["tokio-comp"] }
+sqlx          = { version = "0.9.1", default-features = false }
 sqlx-core     = { version = "0.9.1", default-features = false, features = ["_rt-tokio"] }
 sqlx-postgres = { version = "0.9.1", default-features = false }
 sqlx-sqlite   = { version = "0.9.1", default-features = false, features = ["bundled"] }
 
 # --- [DERIVES]
 
-derive_more = { version = "2.1.1", default-features = false, features = ["display"] }
+derive_more = { version = "2.1.1", default-features = false }
 nutype      = { version = "0.8.1", default-features = false, features = ["derive_unchecked"] }
 strum       = { version = "0.28.0", default-features = false, features = ["derive"] }
 
@@ -150,7 +150,7 @@ strum       = { version = "0.28.0", default-features = false, features = ["deriv
 base64           = { version = "0.23.1", default-features = false, features = ["alloc"] }
 hex              = { version = "0.4.3", default-features = false, features = ["alloc"] }
 hex-literal      = { version = "1.1.0", default-features = false }
-percent-encoding = { version = "2.3.2", default-features = false, features = ["alloc"] }
+percent-encoding = { version = "2.3.2", default-features = false }
 
 # --- [ERRORS]
 
@@ -168,15 +168,15 @@ walkdir           = { version = "3.1.1", default-features = false }
 
 # --- [GIT]
 
-gix          = { version = "0.91.0", default-features = false, features = ["sha1", "sha256", "status"] }
-gix-validate = "0.13.2"
+gix          = { version = "0.91.0", default-features = false, features = ["sha1", "sha256"] }
+gix-validate = { version = "0.13.2", default-features = false }
 
 # --- [GOOGLE_CLOUD]
 
 google-cloud-auth          = { version = "1.20.0", default-features = false, features = ["default-rustls-provider"] }
 google-cloud-bigquery-v2   = { version = "1.2.0", default-features = false, features = ["default-rustls-provider"] }
 google-cloud-billing-v1    = { version = "1.14.0", default-features = false, features = ["default-rustls-provider"] }
-google-cloud-compute-v1    = { version = "4.3.0", default-features = false, features = ["instances", "machine-types", "projects", "regions", "zones", "default-rustls-provider"] }
+google-cloud-compute-v1    = { version = "4.3.0", default-features = false, features = ["default-rustls-provider"] }
 google-cloud-dns-v1        = { version = "2.3.0", default-features = false, features = ["default-rustls-provider"] }
 google-cloud-gax           = { version = "1.16.0", default-features = false }
 google-cloud-monitoring-v3 = { version = "1.15.0", default-features = false, features = ["default-rustls-provider"] }
@@ -185,7 +185,7 @@ google-cloud-wkt           = { version = "1.12.0", default-features = false }
 
 # --- [HASHING]
 
-aws-lc-rs   = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+aws-lc-rs   = { version = "1.20.0", default-features = false, features = ["aws-lc-sys"] }
 hmac        = { version = "0.13.0", default-features = false }
 hmac-sha256 = { version = "1.1.17", default-features = false }
 md-5        = { version = "0.11.0", default-features = false }
@@ -197,8 +197,8 @@ axum           = { version = "0.8.9", default-features = false }
 http           = { version = "1.6.0", default-features = false, features = ["std"] }
 http-body-util = { version = "0.1.5", default-features = false }
 httpdate       = { version = "1.0.4", default-features = false }
-hyper          = { version = "1.13.1", default-features = false, features = ["client", "http1"] }
-hyper-util     = { version = "0.1.22", default-features = false, features = ["tokio"] }
+hyper          = { version = "1.13.1", default-features = false }
+hyper-util     = { version = "0.1.22", default-features = false }
 negotiator     = { version = "0.1.0", default-features = false }
 reqwest        = { version = "0.13.5", default-features = false }
 tower          = { version = "0.5.3", default-features = false, features = ["util"] }
@@ -220,7 +220,7 @@ ipnet            = { version = "2.12.3", default-features = false, features = ["
 
 bytesize     = { version = "2.9.0", default-features = false }
 microlp      = { version = "0.9.0", default-features = false }
-rand         = { version = "0.10.5", default-features = false, features = ["alloc"] }
+rand         = { version = "0.10.5", default-features = false, features = ["sys_rng"] }
 rust_decimal = { version = "1.43.0", default-features = false, features = ["serde"] }
 
 # --- [OBJECT_STORAGE]
@@ -237,7 +237,7 @@ prometheus-client                  = { version = "0.26.0", default-features = fa
 prometheus-scraper                 = { version = "0.2.0", default-features = false }
 tracing                            = { version = "0.1.45", default-features = false }
 tracing-opentelemetry              = { version = "0.34.0", default-features = false }
-tracing-subscriber                 = { version = "0.3.24", default-features = false, features = ["env-filter", "fmt"] }
+tracing-subscriber                 = { version = "0.3.24", default-features = false }
 
 # --- [PACKAGES]
 
@@ -250,7 +250,7 @@ semver             = { version = "1.0.28", default-features = false }
 
 jsonrpsee-types = { version = "0.26.2", default-features = false }
 prost           = { version = "0.14.6", default-features = false }
-rmcp            = { version = "3.17.0", default-features = false, features = ["local", "server", "transport-async-rw"] }
+rmcp            = { version = "3.17.0", default-features = false, features = ["transport-async-rw"] }
 tonic           = { version = "0.14.11", default-features = false }
 tonic-health    = { version = "0.14.11", default-features = false }
 tonic-prost     = { version = "0.14.11", default-features = false }
@@ -265,7 +265,7 @@ secrecy          = { version = "0.10.3", default-features = false }
 # --- [SERIALIZATION]
 
 erased-serde        = { version = "0.4.12", default-features = false, features = ["std"] }
-jsonc-parser        = { version = "0.34.2", default-features = false, features = ["serde"] }
+jsonc-parser        = { version = "0.34.2", default-features = false }
 plist               = { version = "1.11.0", default-features = false, features = ["serde"] }
 schemars            = { version = "1.2.3", default-features = false }
 serde               = { version = "1.0.230", default-features = false, features = ["derive", "std"] }
@@ -287,15 +287,15 @@ russh = "0.67.1"
 nix          = { version = "0.32.0", default-features = false }
 procfs-core  = { version = "0.18.0", default-features = false }
 rlimit       = { version = "0.12.0", default-features = false }
-rustix       = { version = "1.1.7", default-features = false, features = ["fs", "process", "std"] }
+rustix       = { version = "1.1.7", default-features = false, features = ["std"] }
 sysctl       = { version = "0.7.1", default-features = false }
 sysinfo      = { version = "0.40.5", default-features = false, features = ["system"] }
-zbus         = { version = "6.8.0", default-features = false, features = ["p2p", "tokio"] }
+zbus         = { version = "6.8.0", default-features = false, features = ["p2p", "proxy", "tokio"] }
 zbus_systemd = { version = "0.26201.0", default-features = false }
 
 # --- [TESTING]
 
-proptest  = { version = "1.12.0", default-features = false, features = ["attr-macro", "std"] }
+proptest  = { version = "1.12.0", default-features = false, features = ["std"] }
 rstest    = { version = "0.29.1", default-features = false }
 temp-env  = { version = "0.3.6", default-features = false }
 tiny_http = { version = "0.12.0", default-features = false }
@@ -453,12 +453,6 @@ str_to_string        = "warn"
 string_add           = "warn"
 string_lit_chars_any = "warn"
 string_slice         = "warn"
-
-# --- [UNSAFETY]
-
-multiple_unsafe_ops_per_block = "warn"
-undocumented_unsafe_blocks    = "warn"
-unnecessary_safety_comment    = "warn"
 
 # --- [VISIBILITY]
 

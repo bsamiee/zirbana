@@ -18,7 +18,7 @@ bench = false
 doppler = ["dep:reqwest", "dep:secrecy", "dep:zirbana-accounts"]
 
 [dependencies]
-reqwest = { workspace = true, features = ["json", "query"], optional = true }
+reqwest = { workspace = true, features = ["query"], optional = true }
 secrecy = { workspace = true, features = ["serde"], optional = true }
 
 zirbana-accounts = { workspace = true, optional = true }

@@ -43,8 +43,8 @@ google-cloud-dns-v1 = { workspace = true, optional = true }
 
 async-trait.workspace = true
 backon.workspace = true
-derive_more = { workspace = true, features = ["display", "from"] }
-futures = { workspace = true, features = ["async-await", "std"] }
+derive_more = { workspace = true, features = ["display"] }
+futures = { workspace = true, features = ["alloc"] }
 hickory-resolver = { workspace = true, features = ["serde"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde"] }

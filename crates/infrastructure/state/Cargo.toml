@@ -41,18 +41,17 @@ serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 serde_path_to_error.workspace = true
 serde_with = { workspace = true, features = ["base64", "hex"] }
-sqlx = { workspace = true, optional = true }
+sqlx = { workspace = true, features = ["postgres"], optional = true }
 sqlx-core = { workspace = true, optional = true, features = ["_tls-rustls-aws-lc-rs"] }
 sqlx-postgres = { workspace = true, optional = true, features = ["uuid"] }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
-uuid = { workspace = true, features = ["v4", "v8", "serde"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+uuid = { workspace = true, features = ["serde", "v4"] }
 walkdir.workspace = true
 zirbana-filesystem.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true

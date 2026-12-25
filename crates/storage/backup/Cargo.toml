@@ -30,7 +30,7 @@ serde_json.workspace = true
 serde_path_to_error.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
-uuid = { workspace = true, features = ["serde", "std"] }
+uuid = { workspace = true, features = ["serde"] }
 zirbana-accounts.workspace = true
 zirbana-object-storage = { workspace = true, features = ["transfers"] }
 

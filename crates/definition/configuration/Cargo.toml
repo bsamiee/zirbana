@@ -46,7 +46,6 @@ zirbana-resources.workspace = true
 [dev-dependencies]
 rstest.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]
 workspace = true

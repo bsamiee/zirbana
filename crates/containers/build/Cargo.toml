@@ -26,17 +26,17 @@ cargo-util-schemas.workspace = true
 derive_more = { workspace = true, features = ["debug", "display", "from_str"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["std"] }
-gix = { workspace = true, features = ["parallel"] }
+gix = { workspace = true, features = ["parallel", "status"] }
 hex.workspace = true
 hmac-sha256.workspace = true
-hyper = { workspace = true, features = ["http2", "server"] }
-hyper-util = { workspace = true, features = ["service"] }
+hyper = { workspace = true, features = ["client", "http2", "server"] }
+hyper-util = { workspace = true, features = ["service", "tokio"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
-jsonc-parser.workspace = true
+jsonc-parser = { workspace = true, features = ["serde"] }
 nodejs-semver.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
-oci-spec.workspace = true
+oci-spec = { workspace = true, features = ["distribution", "image"] }
 prost.workspace = true
 rawzip.workspace = true
 secrecy.workspace = true

@@ -56,13 +56,13 @@ async-trait.workspace = true
 backon.workspace = true
 bytes.workspace = true
 derive_more = { workspace = true, features = ["display", "from"] }
-futures = { workspace = true, features = ["async-await", "std"] }
+futures = { workspace = true, features = ["alloc"] }
 http = { workspace = true, optional = true }
-hyper-util = { workspace = true, features = ["client-legacy"] }
+hyper-util = { workspace = true, features = ["client-legacy", "tokio"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 rust_decimal = { workspace = true, optional = true }
-reqwest = { workspace = true, features = ["form", "gzip", "http2", "json", "query", "rustls"] }
+reqwest = { workspace = true, features = ["gzip", "http2", "json", "query", "rustls"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
