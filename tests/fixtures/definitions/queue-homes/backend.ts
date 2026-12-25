@@ -1,4 +1,4 @@
-import { app, backend, environment, instance, local, machine, node, place, postgres, queue, receive, route } from 'zirbana';
+import { app, backend, environment, ingress, instance, local, machine, node, place, postgres, queue, receive, route } from 'zirbana';
 import { aws } from 'zirbana/aws';
 import { azure } from 'zirbana/azure';
 import { cloudflare } from 'zirbana/cloudflare';
@@ -33,6 +33,7 @@ const production = environment(
     }),
     place(billing, { on: primary }),
     route(shop.processes.web),
+    ingress(primary),
     { zone: cloudflare.zone('example.com'), apps: [billing, shop, mail] },
 );
 

@@ -54,7 +54,7 @@ impl Sources {
         let view = working.checkout(apps.iter().filter_map(|app| app.source.base()).map(ecosystem).collect()).await?;
         let [view_root, canonical_root] = &[fs_err::tokio::canonicalize(view.path()).await?, fs_err::tokio::canonicalize(&host.root).await?];
         let packages = apps.iter().filter_map(|app| match app.source.base() {
-            Some(Base::Node(package)) => Some(package.path.as_path()),
+            Some(Base::Node(package)) => Some(&*package.path),
             _ => None,
         });
         for directory in packages.flat_map(Path::ancestors).unique() {
@@ -103,7 +103,7 @@ impl Sources {
 
     pub(crate) async fn capture(&self, backend: &Name, app: &App, platforms: NEVec<Platform>, engine: Option<(&Docker, &Platform)>) -> Result<Capture, DeploymentError> {
         let content = match &app.source {
-            Source::Image(source) => return Err(missing(source.reference()).into()),
+            Source::Image(source) => return Err(missing(&source.reference).into()),
             Source::Base(base) => Content::Application(application(backend, base)?),
             Source::Files(Files { folder, from }) => Content::Files { folder: folder.to_path_buf(), from: from.as_ref().map(|base| application(backend, base)).transpose()? },
         };
@@ -299,7 +299,7 @@ fn ecosystem(base: &Base) -> Ecosystem {
     match base {
         Base::Node(Package { path, .. }) => Ecosystem::Node { folder: path.to_path_buf() },
         Base::Python(Package { path, .. }) => Ecosystem::Python { folder: path.to_path_buf() },
-        Base::Rust(Crate { package: Package { path, .. }, bin }) => Ecosystem::Rust { folder: path.to_path_buf(), binary: bin.clone() },
+        Base::Rust(Crate { package: Package { path, .. }, bin }) => Ecosystem::Rust { folder: path.to_path_buf(), binary: bin.as_ref().map(ToString::to_string) },
         Base::Dotnet(Package { path, .. }) => Ecosystem::Dotnet { project: path.to_path_buf() },
     }
 }
@@ -321,7 +321,7 @@ pub(crate) async fn image((docker, daemon): (&Docker, &Daemon), host: &Host, (pr
     let image = match (&app.source, capture) {
         (_, Some(capture)) => loaded(&capture, &Client::new(host.registries(None)), (project, app), &nev![docker]).await?,
         (Source::Image(source), None) => {
-            let reference = source.reference();
+            let reference = &source.reference.reference;
             resolve_images((docker, platform), [reference], host, bound).await?.remove(reference).ok_or_else(|| missing(reference))??
         }
         (_, None) => return Err(missing(&app.id).into()),

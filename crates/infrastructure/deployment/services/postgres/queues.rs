@@ -4,7 +4,7 @@ use backon::{ExponentialBuilder, Retryable};
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use sqlx::{Connection, PgConnection};
-use zirbana::hosting::ServiceKind;
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_jobs::postgres::schema::{Installed, QueueDefinition, QueueLocation, RelayWork, RemoteDatabase, RemoteQueue, Schema, StreamStorage};
 use zirbana_jobs::postgres::{OutboxRelay, Postgres};
 use zirbana_jobs::{JobsError, PositiveDuration};
@@ -56,16 +56,16 @@ impl QueueRequest {
         bindings: &Bindings<'_, ServiceEngine>,
         relay_targets: usize,
     ) -> Result<Self, DeploymentError> {
-        let (definitions, producers): (Vec<_>, Vec<_>) = [(queues, ServiceKind::Queue), (streams, ServiceKind::Stream)]
+        let (definitions, producers): (Vec<_>, Vec<_>) = [(queues, ServiceKind::Queue), (streams, ServiceKind::Resource(ResourceKind::Stream))]
             .into_iter()
             .flat_map(|(listed, category)| listed.iter().map(move |work| (work, category)))
             .map(|(MessageBinding { name, native_name, delivery }, category)| {
-                let is_stream = category == ServiceKind::Stream;
+                let is_stream = category == ServiceKind::Resource(ResourceKind::Stream);
                 let (senders, location, producers) = match delivery {
                     DeliveryMode::Stored { retention, partition, size, senders } => {
                         let storage = StreamStorage::default();
                         let stream = is_stream.then(|| StreamStorage { partition_size: partition.unwrap_or(storage.partition_size), max_bytes: size.map(|size| size.0) });
-                        let producers = senders.iter().map(|(owner, &replicas)| (resource_name(owner, ServiceKind::RelationalDatabase), replicas)).collect::<Vec<_>>();
+                        let producers = senders.iter().map(|(owner, &replicas)| (resource_name(owner, ServiceKind::Resource(ResourceKind::Postgres)), replicas)).collect::<Vec<_>>();
                         let retention = PositiveDuration::new(retention.as_ref().unsigned_abs()).unwrap_or(PositiveDuration::MAX);
                         (producers.iter().map(|(role, _)| role.clone()).sorted().collect(), QueueLocation::Local { retention, stream }, producers)
                     }
@@ -96,7 +96,7 @@ pub(crate) fn roles(share: &Share) -> impl Iterator<Item = String> {
         DeliveryMode::Stored { senders, .. } => Some(senders.keys()),
         DeliveryMode::Forwarded(_) => None,
     });
-    relay.into_iter().chain(senders.flatten().map(|owner| resource_name(owner, ServiceKind::RelationalDatabase))).unique()
+    relay.into_iter().chain(senders.flatten().map(|owner| resource_name(owner, ServiceKind::Resource(ResourceKind::Postgres)))).unique()
 }
 
 pub(super) fn logins<'request>(requests: &'request [DatabaseRequest<'request>]) -> Vec<LoginSpec<'request>> {

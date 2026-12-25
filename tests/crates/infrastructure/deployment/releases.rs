@@ -77,7 +77,7 @@ fn replace(state: &mut Snapshot, address: &Address) {
 }
 
 async fn left(backend: &Backend, state: Snapshot) -> Result<Checkout, Failure> {
-    let emptied = Environment::new(backend.environment.id.clone());
+    let emptied = Environment { id: backend.environment.id.clone(), .. };
     let checkout = Checkout::of(Document { environments: vec![emptied], ..Document::new(backend.document.backend.clone()) })?;
     checkout.update(|held| *held = state).await?;
     Ok(checkout)
@@ -222,7 +222,7 @@ fn a_saved_plan_finishes_its_own_run_and_repeats_without_a_write(#[strategy = pa
         let (part, _) = changes.select(|change| begun.contains(&change.address));
         let claim = checkout.store.open(&checkout.environment, Scope::everything(), &holder()).await?;
         let partial = part
-            .execute(&execution::Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: (&claim).into(), .. }, async |_, _| Ok::<_, DeploymentError>(Outputs::default()))
+            .execute(&execution::Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(&claim), .. }, async |_, _| Ok::<_, DeploymentError>(Outputs::default()))
             .await;
         prop_assert!(partial.failed.is_empty(), "{:?}", partial.failed);
         claim.release().await?;

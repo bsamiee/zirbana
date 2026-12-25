@@ -4,17 +4,32 @@
 where the schema declares it, and the form of this file in the generator's `python.rs`.
 """
 
+from typing import TypedDict
 from zirbana._values import Declaration, build
 import zirbana
 
+lazy from typing import NotRequired
 lazy from zirbana._lists import ListOf
 
-__all__ = ["CloudSql", "Compute", "Dns", "Storage", "Vpc", "cloud_sql", "compute", "dns", "storage", "vpc"]
+__all__ = ["CloudSql", "Compute", "Dns", "Launch", "Storage", "Vpc", "cloud_sql", "compute", "dns", "storage", "vpc"]
 
+
+
+class Launch(TypedDict):
+    """Image and network of a Compute Engine instance to create."""
+
+    externalIp: NotRequired[bool]
+    """Assign a public IPv4 address."""
+    image: str
+    """The source image resource path for the boot disk."""
+    network: NotRequired[str]
+    """An existing network resource path. Omit when a subnetwork identifies its network."""
+    subnetwork: NotRequired[str]
+    """An existing subnetwork resource path. Omit when a declared subnet assigns this machine."""
 
 
 class Compute(Declaration):
-    """A Compute Engine instance in a Google Cloud project and zone. Without `image`, the plan prices the offering and creates nothing."""
+    """A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing."""
 
     __slots__ = ()
 
@@ -25,33 +40,20 @@ def compute(
     project: str,
     zone: str,
     credential: str | None = None,
-    external_ip: bool | None = None,
-    image: str | None = None,
-    network: str | None = None,
-    subnetwork: str | None = None,
+    launch: Launch | None = None,
 ) -> Compute:
-    """A Compute Engine instance in a Google Cloud project and zone. Without `image`, the plan prices the offering and creates nothing.
+    """A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing.
 
     Args:
         machine_type: The Compute Engine machine type name.
         project: The Google Cloud project ID.
         zone: The Compute Engine zone.
         credential: Credential variable prefix for Google Cloud.
-        image: The source image resource path for the boot disk.
-        network: An existing network resource path. Omit when a subnetwork identifies its network.
+        launch: Image and network of the instance to create.
     """
     return build(
         Compute,
-        {
-            "machineType": machine_type,
-            "project": project,
-            "zone": zone,
-            "credential": credential,
-            "externalIp": external_ip,
-            "image": image,
-            "network": network,
-            "subnetwork": subnetwork,
-        },
+        {"machineType": machine_type, "project": project, "zone": zone, "credential": credential, "launch": launch},
         tag="google.compute",
     )
 
@@ -78,13 +80,13 @@ def cloud_sql(*, project: str, region: str, tier: str, credential: str | None = 
 
 
 class Vpc(Declaration):
-    """Declaration that `google.vpc()` makes."""
+    """Google Cloud VPC network of a project. Each of its subnets states a region."""
 
     __slots__ = ()
 
 
 def vpc(project: str, /, *, credential: str | None = None) -> Vpc:
-    """Declaration that `google.vpc()` makes."""
+    """Google Cloud VPC network of a project. Each of its subnets states a region."""
     return build(Vpc, {"project": project, "credential": credential}, tag="google.vpc")
 
 
@@ -105,7 +107,7 @@ def storage(bucket: str, /, *, credential: str | None = None) -> Storage:
 
 
 class Dns(Declaration):
-    """Cloud DNS managed zone in its Google Cloud project. State the managed zone name or ID as `existing` or `adopt`."""
+    """Cloud DNS public managed zone in its Google Cloud project. State its name or ID as `existing` or `adopt` when the project holds several zones of the domain."""
 
     __slots__ = ()
 
@@ -121,7 +123,7 @@ def dns(
     existing: str | None = None,
     protect: bool | None = None,
 ) -> Dns:
-    """Cloud DNS managed zone in its Google Cloud project. State the managed zone name or ID as `existing` or `adopt`.
+    """Cloud DNS public managed zone in its Google Cloud project. State its name or ID as `existing` or `adopt` when the project holds several zones of the domain.
 
     Args:
         domain: Domain of the zone. The document writes it as `zone:<domain>`.
