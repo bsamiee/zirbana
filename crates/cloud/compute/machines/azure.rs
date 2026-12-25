@@ -325,9 +325,11 @@ impl Kind<Subscription> for Machine {
     }
 
     async fn check_removal(subscription: &Subscription, found: &Observation<Self>) -> Result<(), ProviderError> {
-        let machine = find::<VirtualMachine>(subscription, VIRTUAL_MACHINES, &found.identity.id);
+        let url = subscription.url(VIRTUAL_MACHINES, &found.identity.id)?;
+        let machine = subscription.client.find::<Resource<VirtualMachine>>(&url);
         let (exclusive, connected, machine) = join3(check_exclusive(subscription, found, None), connected(subscription, found), machine).await;
-        let (connected, NetworkProfile { network_interfaces }) = (exclusive.and(connected)?, machine?.network_profile);
+        let (connected, machine) = (exclusive.and(connected)?, machine?.and_then(|native| native.properties));
+        let NetworkProfile { network_interfaces } = machine.map_or_default(|machine| machine.network_profile);
         let is_deleted = |held: &Resource<InterfaceSettings>| held.properties.as_ref().is_some_and(|settings| settings.delete_option == Some(DeleteOption::Delete));
         let deleted = network_interfaces.iter().filter(|held| is_deleted(held)).filter_map(|held| held.id.as_deref()).collect::<Vec<_>>();
         let lost = connected.into_iter().find(|part| found.owner.as_ref() != Some(&part.mark) && deleted.iter().any(|id| is_same(PROVIDER, id, &part.card)));

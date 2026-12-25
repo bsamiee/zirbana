@@ -41,6 +41,8 @@ pub fn price(sku: &Sku) -> Result<Price, ProviderError> {
         let is_flat = tiers.is_sorted_by(|(left, ..), (right, ..)| left < right) && tiers.iter().skip_while(|(_, rate, _)| rate.is_zero()).all(|(_, rate, _)| *rate == amount);
         Some(((amount, currency.clone()), &pricing.usage_unit, if is_flat { "" } else { ", with other rates for other amounts" }))
     };
-    let (rate, unit, limits) = rate().ok_or_else(|| ProviderError::sdk(Provider::Google, "read a price")(format!("{product}: the catalog states no whole rate")))?;
+    let (rate, unit, limits) = rate().ok_or_else(|| {
+        ProviderError::sdk(Provider::Google, "read a price")(format!("{product}: Cloud Billing lists no rate for it, or one without an amount. Look it up at https://cloud.google.com/skus"))
+    })?;
     Price::read(Provider::Google, product, rate, unit, limits)
 }

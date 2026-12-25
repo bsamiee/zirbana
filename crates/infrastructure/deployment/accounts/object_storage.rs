@@ -128,7 +128,7 @@ impl Accounts {
                     None => accounts.region_of(name, store).await?,
                 };
                 let config = accounts.aws(Some(&region), store).await?;
-                let credentials = accounts.issuing(SharedCredentials::new(accounts.login(AWS, store, |_| config.credentials_provider())?), AWS, store).await?;
+                let credentials = accounts.issuing(SharedCredentials::new(accounts.login(AWS, store, |_, _| config.credentials_provider())?), AWS, store).await?;
                 let domain = match aws::home_region(&region) {
                     "cn-northwest-1" => "amazonaws.com.cn",
                     "eusc-de-east-1" => "amazonaws.eu",

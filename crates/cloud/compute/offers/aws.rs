@@ -89,7 +89,14 @@ async fn listing(account: &Account, terms: &[(&str, &str)]) -> Listing {
     let region = async {
         let Some(name) = account.location().zone.as_deref() else { return account.region().map(str::to_owned) };
         let group = named(&zones(account).await?, name).and_then(AvailabilityZone::network_border_group).map(str::to_owned);
-        group.ok_or_else(|| PROVIDER.refuse(name, Refusal::Unsupported("its prices follow from its network border group, and the region has none for a zone of this name")))
+        group.ok_or_else(|| {
+            PROVIDER.refuse(
+                name,
+                Refusal::Unsupported(
+                    "its prices follow from its network border group, and the region has no zone of this name. Name one that `aws ec2 describe-availability-zones --all-availability-zones` lists",
+                ),
+            )
+        })
     };
     match region.await {
         Ok(region) => on_demand(account.config(), "AmazonEC2", terms.iter().copied().chain([("regionCode", region.as_str())])).await,

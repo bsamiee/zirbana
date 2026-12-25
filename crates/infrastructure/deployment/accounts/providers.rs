@@ -205,9 +205,9 @@ impl Accounts {
                 Arc::new(netbird::Client::connect(endpoint.as_ref().clone(), token)?)
             }
             network::Mesh::Tailscale(network::Tailnet { tailnet, .. }) => {
-                let client = account.client(&account.clients.tailscale, TAILSCALE, mesh, |row| match *row {
-                    [(_, token)] => Some(tailscale::Client::connect(tailscale::Credential::AccessToken(token))),
-                    [(_, id), (_, secret)] => Some(tailscale::Client::connect(tailscale::Credential::OauthClient { id, secret })),
+                let client = account.client(&account.clients.tailscale, TAILSCALE, mesh, |_, values| match *values {
+                    [token] => Some(tailscale::Client::connect(tailscale::Credential::AccessToken(token))),
+                    [id, secret] => Some(tailscale::Client::connect(tailscale::Credential::OauthClient { id, secret })),
                     _ => None,
                 });
                 Arc::new(client?.tailnet(tailnet))
