@@ -17,7 +17,7 @@ use zirbana::provider::github::{Branch, Repository};
 use zirbana::provider::incus::SocketPath;
 use zirbana::provider::{DatabaseUrl, ProviderName};
 use zirbana::quantities::{Days, Duration, Interval, Size};
-use zirbana::reference::{Address, Id, Kind, ProcessReference, ZoneId};
+use zirbana::reference::{Address, Id, Kind, ProcessReference, RecordedAddress, ZoneId};
 use zirbana::resource::postgres::{ExtensionName, ExtensionVersion};
 use zirbana::route::Email;
 use zirbana_project_tests::project;
@@ -99,6 +99,17 @@ fn found<T: FromStr<Err = InvalidValue>>(text: &str) -> Option<String> { text.pa
 #[case::app(kept::<Id<{ Kind::App }>>, &["app:local", "app:pg"], &["app:shop/process:web"])]
 #[case::process(kept::<ProcessReference>, &["app:shop/process:web"], &["app:shop", "app:shop/process:web/replica:1"])]
 #[case::address(kept::<Address>, &["app:shop/runtime"], &["app", "shop", "release:x", "/app:shop", "app:shop/web", "app:shop/databse:db", "app:shop/24", "bucket:a-b_c"])]
+#[case::recorded_address(
+    kept::<RecordedAddress>,
+    &["studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8", "studio/production/network:main/subnet:10.0.1.0/24@67e55044-10b1-426f-9247-bb680e5fe0c8"],
+    &[
+        "app:shop/database:db",
+        "studio/production/app:shop",
+        "studio/production@67e55044-10b1-426f-9247-bb680e5fe0c8",
+        "studio/local/app:shop@67e55044-10b1-426f-9247-bb680e5fe0c8",
+        "studio/production/app:shop@latest"
+    ]
+)]
 #[case::duration(kept::<Duration>, &["1h 30m", "175307616h"], &["0s", "-5s", "1mo", "1s 1ns", "175307616h 1s"])]
 #[case::days(kept::<Days>, &["7d", "65535d"], &["0d", "36h", "1d 1ms", "3000000000d"])]
 #[case::interval(kept::<Interval>, &["1m", "45m", "7h", "84h", "168h"], &["36h", "48h", "7m", "61m", "90s", "14d", "1h 1ms"])]

@@ -129,7 +129,7 @@ pub(crate) fn instances<'scope>(
             (row, None) => {
                 let at = instance.site(&root.subject);
                 let engine = Validated::from(instance.engine(&environment.self_hosted, &at));
-                engine.map2(candidates(environment, &at.subject, row).into(), |engine, on| Hosting::Machine { engine, on })
+                engine.map2(candidates(environment, &at.subject, row).into(), Hosting::run_by)
             }
         };
         let major = instance.placed.stated.and_then(|stated| stated.major);

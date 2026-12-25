@@ -344,6 +344,8 @@ fn check_override(at: &Site, Override { app, settings, resources }: &Override, f
                 let publishing = found.resources.keys().find(|&held| found.publishing_database(held) == Some(key))?;
                 format!("`{publishing}` keeps its messages in tables of `{key}`, and `existing` never changes a database. `adopt` takes it over")
             }
+            (Some(Request::Postgres(_)), Origin::Adopt(login)) if postgres::reserves_login(login) =>
+                format!("PostgreSQL reserves the login `{login}`, which `adopt` takes over with the database. `existing` gives the app a login of its own"),
             (Some(Request::Postgres(_) | Request::Bucket(_)), Origin::Existing(_) | Origin::Adopt(_)) => return None,
             (Some(Request::Postgres(_) | Request::Bucket(_)), Origin::Create) => format!("state the native ID of `{key}` as `existing` or `adopt`"),
             (Some(_), _) => format!("`{key}` is neither a database nor a bucket"),

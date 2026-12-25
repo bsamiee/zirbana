@@ -102,7 +102,7 @@ Missing:
 - Declared disks that are formatted, mounted at boot and grown together with their filesystem
 - Declared volumes on a disk, mounted in processes, containers and service instances, with placement that keeps them together
 - Memory, processors, settings and volume per service instance
-- Limits for containers, and memory and ports that other programs of a host hold, counted by placement
+- Limits for containers, counted by placement
 - Plans that name the files a container loses when it moves to another machine
 
 Done when PostgreSQL runs on a declared disk, the disk grows without a restart, and a replaced machine opens the same database from it.
@@ -201,7 +201,7 @@ Within reach: `Timing::Calendar` in `hosts/service-manager/schedule.rs` runs a p
 Missing:
 - Schedules for processes and daemons, with a time limit and rules for overlap and missed runs
 - One record per due time with exit status and output, readable after its container is gone
-- Processes and containers that run on request with the same record, a failed `release` or seed task among them
+- Processes and containers that run on request with the same record
 
 Done when an export runs at 02:00 in Vienna with no client, a run missed during a reboot follows it once, and one command lists the last ten runs with their output.
 
@@ -304,7 +304,6 @@ Missing:
 - Security and Docker updates and the reboot they need, in a stated window and one machine at a time
 - Host firewall from the same routes and operators as the provider's, which keeps the session that changes it
 - Packages, files and kernel settings that a team states
-- Releases that the state forgets once no rollback can reach them, as it keeps every one
 
 Needs the [controller](#022-controller) for the window and [lasting routes](#016-lasting_routes) for the reboot.
 
@@ -917,9 +916,12 @@ Tenant SaaS and ledger are complete.
 
 Works: each environment has its own machines, stores and secrets, and restates what it shares with others. Programs can create environments, as a definition is code. Nothing relates one to another.
 
+Within reach: `RecordedAddress` in `definition/project/reference.rs` names an object of another backend with its environment and revision.
+
 Missing:
 - One declaration for many cells, with what differs
-- References to an output of another backend, which its producer keeps while somebody refers to it
+- Field of a definition that takes such an address, with the output read from the producer's state at that revision
+- Record at the producer of who refers to an object, which keeps the object and its revision until the last reference is gone
 - Releases that proceed cell by cell and stop at the first that fails its judgment
 - Commands and reports over all cells
 

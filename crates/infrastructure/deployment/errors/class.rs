@@ -195,7 +195,7 @@ pub(super) fn export(error: &DeliveryError) -> FailureClass {
 
 pub(super) const fn removal(error: &RemovalError) -> FailureClass {
     match error {
-        RemovalError::Drift | RemovalError::Changed(_) | RemovalError::DifferentEngine { .. } => FailureClass::Retry,
+        RemovalError::Stale { .. } => FailureClass::Retry,
         RemovalError::Deploying(_) | RemovalError::Refused(_) => FailureClass::Refused,
     }
 }

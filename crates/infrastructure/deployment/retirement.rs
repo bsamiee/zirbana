@@ -7,6 +7,7 @@ use std::sync::nonpoison::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_with::serde_as;
+use shlex::Quoter;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Segment};
@@ -39,7 +40,7 @@ pub(crate) mod resources;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Selection {
     Obsolete { data: BTreeSet<String> },
@@ -82,14 +83,20 @@ pub struct Applied {
 pub enum RemovalError {
     #[error("the environment has unfinished deployment {0}")]
     Deploying(Revision),
-    #[error("Docker engine changed from {expected} to {actual}")]
-    DifferentEngine { expected: String, actual: String },
-    #[error("the observed dependencies or ownership changed")]
-    Drift,
-    #[error("{0} changed after the removal was planned")]
-    Changed(Box<Address>),
+    #[error("{difference}")]
+    Stale { difference: Difference, selection: Selection },
     #[error("{0}")]
     Refused(Cow<'static, str>),
+}
+
+#[derive(Debug, derive_more::Display)]
+pub enum Difference {
+    #[display("Docker engine changed from {expected} to {actual}")]
+    Engine { expected: String, actual: String },
+    #[display("the observed dependencies or ownership changed")]
+    Observed,
+    #[display("{_0} changed after the removal was planned")]
+    Recorded(Box<Address>),
 }
 
 impl RemovalError {
@@ -229,6 +236,8 @@ impl Retirement {
     #[must_use]
     pub fn is_partial(&self) -> bool { self.outcomes.iter().any(Outcome::is_unresolved) }
 
+    fn stale(&self, difference: Difference) -> RemovalError { RemovalError::Stale { difference, selection: self.selection.clone() } }
+
     fn gives_up(&self) -> bool { !self.actions.is_empty() && self.actions.iter().all(|(_, effect)| matches!(effect, Effect::Abandoned(_))) }
 
     fn scope(&self, state: &Snapshot) -> Scope {
@@ -262,7 +271,7 @@ impl Retirement {
         };
         let current = state.parts(scope)?;
         let changed = current.keys().chain(self.basis.keys()).find(|part| current.get(*part) != self.basis.get(*part) && !is_ours(part));
-        changed.map_or(Ok(()), |part| Err(RemovalError::Changed(Box::new(part.clone())).into()))
+        changed.map_or(Ok(()), |part| Err(self.stale(Difference::Recorded(Box::new(part.clone()))).into()))
     }
 }
 
@@ -311,7 +320,7 @@ impl Retirement {
         let machines = machines.into_iter().map(|(name, runtime)| (name, Runtime { docker: claim.fenced(runtime.docker), ..runtime })).collect::<BTreeMap<_, _>>();
         let ids = inputs.named.machines.iter().filter_map(|machine| Some((machine.id.clone(), machines.get(machine.id.name())?.docker.clone()))).collect();
         let (reviewed, retiring) = (self.actions.iter().map(|(target, _)| target).collect::<BTreeSet<_>>(), inputs.retiring());
-        outcomes.extend(actions.iter().filter(|(target, _)| !reviewed.contains(target)).map(|(target, _)| Outcome::unavailable(target.clone(), RemovalError::Drift)));
+        outcomes.extend(actions.iter().filter(|(target, _)| !reviewed.contains(target)).map(|(target, _)| Outcome::unavailable(target.clone(), self.stale(Difference::Observed))));
         let removing = Removing {
             plan: self,
             inputs,
@@ -348,6 +357,15 @@ impl Applied {
     pub fn unresolved(self) -> Vec<DeploymentError> {
         let unexplained = (self.failures.is_empty() && self.is_partial()).then_some(DeploymentError::Unresolved("removals"));
         self.failures.into_iter().chain(unexplained).collect()
+    }
+}
+
+impl fmt::Display for Selection {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Obsolete { data } => data.iter().try_for_each(|named| write!(out, " --delete {}", Quoter::new().allow_nul(true).quote(named).map_err(|_| fmt::Error)?)),
+            Self::Workloads => out.write_str(" --workloads"),
+        }
     }
 }
 

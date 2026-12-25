@@ -39,14 +39,14 @@ Tools are named after commands, with hyphens for spaces, as in `state-repair`. O
 
 Each tool carries a hint, by which a client can decide whether to ask you:
 
-| [INDEX] | [HINT]      | [TOOLS]                                                                                                         |
-| :-----: | :---------- | :-------------------------------------------------------------------------------------------------------------- |
-|  [01]   | Read-only   | `config`, `logs`, `cost`, `daemon-status`, and those that list, inspect or query, such as `backup-list`         |
-|  [02]   | Destructive | `apply`, `delivery`, `exec`, `connect`, `prune`, `backup-create`, `daemon-restart`, `telemetry-retention`       |
-|  [03]   | Destructive | `state-unlock`, `state-move`, `state-share`                                                                     |
-|  [04]   | Neither     | All others, such as `plan`, `rollback`, `destroy`, `backup-remove`, `up`, `down`, `generate` and `state-repair` |
+| [INDEX] | [HINT]      | [TOOLS]                                                                                                                   |
+| :-----: | :---------- | :------------------------------------------------------------------------------------------------------------------------ |
+|  [01]   | Read-only   | `config`, `logs`, `cost`, `daemon-status`, and those that list, inspect or query, such as `backup-list`                   |
+|  [02]   | Destructive | `apply`, `delivery`, `exec`, `connect`, `prune`, `backup-create`, `daemon-restart`, `telemetry-retention`                 |
+|  [03]   | Destructive | `state-unlock`, `state-move`, `state-share`                                                                               |
+|  [04]   | Neither     | All others, such as `plan`, `rollback`, `repeat`, `destroy`, `backup-remove`, `up`, `down`, `generate` and `state-repair` |
 
-`rollback`, `destroy` and `backup-remove` only plan here. To carry one out, the agent saves its plan with `out: "rollback.json"` and passes that file to `apply` as `plan`. Your client can ask you at that call.
+`rollback`, `repeat`, `destroy` and `backup-remove` only plan here. To carry one out, the agent saves its plan with `out: "rollback.json"` and passes that file to `apply` as `plan`. Your client can ask you at that call.
 
 Hints confine nobody:
 - `exec` and `connect` run any command, so an agent that may call them without a question can do everything else as well

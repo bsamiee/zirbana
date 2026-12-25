@@ -15,7 +15,7 @@
             "source": { "node": { "path": "./mail" } },
             "resources": { "inbox": { "receive": { "queue": { "name": "mail" } } } }
         },
-        { "id": "app:docs", "source": { "files": { "folder": "./docs" } } }
+        { "id": "app:pg", "source": { "node": { "path": "./pg" } }, "resources": { "views": { "cache": {} } } }
     ],
     "local": {
         "postgres": {
