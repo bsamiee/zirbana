@@ -40,14 +40,13 @@ Programs that use it need nightly Rust and a Tokio runtime with I/O and time ena
 |  [03]   | `revoked`     | Refuses these keys, and certificates they issued, whatever else accepts them |
 |  [04]   | `accepts_new` | Accepts any key that is not revoked while `keys` and `authorities` are empty |
 
-Hosts are refused before the login. With `keys`, `SshError::HostKey` holds the fingerprint the host presented and those expected. Compare the first with the host over another way, then list the new key. Nothing accepts it for you. Without `keys`, or for a revoked key, the error is `SshError::HostIdentity`.
+Hosts are refused before the login. `SshError::HostKey` holds the fingerprint the host presented, and the reason when its certificate is refused. Compare the fingerprint with the host over another way, then list the new key. Nothing accepts it for you.
 
 `accepts_new` checks nothing on the first connection, and the package stores nothing. Save `Client::host_key` and state it in `keys` for the next run, otherwise a changed key goes unnoticed. Within one run, `Client::reconnect` accepts only the key it saw first.
 
 `HostKeyPolicy::with_known_hosts` adds what files of OpenSSH hold for the host, with hashed and wildcard names, `@cert-authority` and `@revoked`. It never writes them.
 
-- For a port other than 22, `[host]:port` counts before an entry without a port
-- With `accepts_new`, a key recorded without the port is ignored, and the first key that port presents is accepted
+- For a port other than 22, a key counts when it is recorded as `[host]:port`. Authorities and revocations count with and without the port
 - Missing files count as empty. A line about the host that cannot be read is an error if it can revoke a key, or if no key or authority of the host is known without it. `SshError::KnownHostsLine` names it. Other such lines are skipped with a warning through `tracing`
 - An unknown marker counts as an unreadable `@revoked`, and a line whose hosts cannot be read is about every host
 

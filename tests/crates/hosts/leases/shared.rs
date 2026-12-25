@@ -63,8 +63,8 @@ fn steps() -> impl Strategy<Value = Vec<(usize, Step, u64)>> {
 #[derive(Debug, Default)]
 struct Use {
     holders: BTreeSet<usize>,
-    until: Option<u64>,
-    timed: bool,
+    limit: Option<u64>,
+    grace: Option<u64>,
     owed: bool,
     cleaning: Option<u64>,
     waiting: Vec<(u64, usize, Call)>,
@@ -72,21 +72,19 @@ struct Use {
 
 impl Use {
     fn hold(&mut self, who: usize, lasts: Option<u64>, now: u64) {
-        let standing = self.until.filter(|at| *at > now && (self.timed || lasts.is_some()));
-        self.until = standing.max(lasts.map(|lasts| now + lasts));
-        self.timed = self.until.is_some();
+        self.limit = self.limit.max(lasts.map(|lasts| now + lasts));
         self.holders.extend(lasts.is_none().then_some(who));
     }
 
-    fn leave(&mut self, who: usize, now: u64) -> bool {
+    fn leave(&mut self, who: usize, until: u64) -> bool {
         let is_left = self.holders.remove(&who);
-        if is_left && self.holders.is_empty() {
-            (self.timed, self.until) = (self.until.is_some(), self.until.max(Some(now + GRACE)));
-        }
+        self.grace = if is_left { Some(until) } else { self.grace };
         is_left
     }
 
-    fn is_due(&self, at: u64) -> bool { self.holders.is_empty() && self.until.is_some_and(|until| until <= at) }
+    fn due(&self) -> Option<u64> { self.limit.max(self.grace).filter(|_| self.holders.is_empty()) }
+
+    fn is_due(&self, at: u64) -> bool { self.due().is_some_and(|due| due <= at) }
 }
 
 #[derive(Debug, Default)]
@@ -101,10 +99,10 @@ impl Model {
     fn ask(&mut self, id: u64, who: usize, key: LeaseKey, call: Call) {
         let now = self.now;
         let held = self.uses.entry(key).or_default();
-        let is_limited = (held.timed || !held.holders.is_empty()) && held.until.is_some_and(|at| at > now);
+        let is_limited = held.limit > Some(now);
         let is_taken = match call {
             Call::Hold(_) if held.owed => {
-                held.until = held.until.or(held.cleaning.is_none().then_some(now));
+                held.grace = held.grace.or(held.cleaning.is_none().then_some(now));
                 return held.waiting.push((id, who, call));
             }
             Call::Hold(lasts) => {
@@ -112,18 +110,18 @@ impl Model {
                 true
             }
             Call::Renew(lasts) => {
-                held.until = held.until.max(is_limited.then_some(now + lasts));
+                held.limit = held.limit.max(is_limited.then_some(now + lasts));
                 is_limited
             }
-            Call::Release(ReleaseMode::Grace) => held.leave(who, now),
-            Call::Release(ReleaseMode::Immediate) => held.holders.remove(&who),
+            Call::Release(ReleaseMode::Grace) => held.leave(who, now + GRACE),
+            Call::Release(ReleaseMode::Immediate) => held.leave(who, now),
             Call::Release(ReleaseMode::Timed) => {
-                held.until = held.until.filter(|_| !is_limited);
+                (held.limit, held.grace) = if is_limited { (None, Some(now)) } else { (held.limit, held.grace) };
                 is_limited
             }
         };
-        if is_taken && held.holders.is_empty() && held.until.is_none() {
-            (held.owed, held.timed, held.until) = (true, false, Some(now));
+        if is_taken && held.due() == Some(now) {
+            (held.owed, held.limit) = (true, None);
             held.waiting.push((id, who, call));
         } else {
             self.answers.push((id, (!is_taken).then_some(-32602)));
@@ -140,7 +138,7 @@ impl Model {
     fn leave(&mut self, who: usize) {
         self.uses.values_mut().for_each(|held| {
             held.waiting.retain(|(_, waiter, _)| *waiter != who);
-            held.leave(who, self.now);
+            held.leave(who, self.now + GRACE);
         });
     }
 
@@ -160,14 +158,12 @@ impl Model {
     fn pass(&mut self, time: u64, concurrency: usize) {
         let later = self.now + time;
         while self.uses.values().filter(|held| held.cleaning.is_some()).count() < concurrency
-            && let Some((key, held)) = self.uses.iter_mut().filter(|(_, held)| held.is_due(later)).min_by_key(|(_, held)| held.until)
+            && let Some((key, held)) = self.uses.iter_mut().filter(|(_, held)| held.is_due(later)).min_by_key(|(_, held)| held.due())
         {
-            let start = held.until.take().max(Some(self.now));
-            (held.owed, held.timed, held.cleaning) = (true, false, start);
+            let start = held.due().max(Some(self.now));
+            (held.owed, held.limit, held.grace, held.cleaning) = (true, None, None, start);
             self.cleaned.extend(start.map(|at| (at, key.clone())));
         }
-        let standing = self.uses.values_mut().filter(|held| !held.holders.is_empty());
-        standing.for_each(|held| held.until = held.until.filter(|at| *at > later));
         self.now = later;
     }
 }
@@ -206,7 +202,7 @@ async fn follow(steps: Vec<(usize, Step, u64)>, concurrency: NonZero<usize>) -> 
         let (near, far) = duplex(4096);
         dial.send(Ok(far)).map(|()| BufReader::new(near).lines())
     };
-    let serving = serve(UnboundedReceiverStream::new(dialled), policy, clean, async || Ok(()), pending());
+    let serving = serve(UnboundedReceiverStream::new(dialled), policy, clean, || false, pending());
     let work = async {
         let mut model = Model::default();
         let mut peers = iter::repeat_with(connect).take(PEERS).collect::<Result<Vec<_>, _>>()?;
@@ -272,7 +268,7 @@ async fn a_silent_client_and_a_stuck_cleanup_hold_others_up_only_to_their_limits
         Ok::<_, io::Error>(())
     };
     let incoming = stream::iter([Ok(first), Ok(second)]).chain(stream::pending());
-    let outcome = timeout(Duration::from_hours(1), serve(incoming, policy, clean, async || Ok(()), shutdown)).await?;
+    let outcome = timeout(Duration::from_hours(1), serve(incoming, policy, clean, || false, shutdown)).await?;
     assert_matches!(called, Some((Ok(()), Ok(()), Ok(()), admitted)) if admitted == silence);
     assert_matches!(outcome.stop, Err(LeaseError::Timeout { limit, .. }) if limit == drain);
     assert_eq!((outcome.remaining, started.elapsed()), (BTreeMap::from([(stuck, LeaseState::Cleaning { waiters: 0 })]), silence + drain));

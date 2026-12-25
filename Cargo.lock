@@ -10686,6 +10686,7 @@ version = "0.0.0"
 dependencies = [
  "derive_more",
  "fs-err",
+ "futures",
  "hmac",
  "nix 0.32.0",
  "russh",
