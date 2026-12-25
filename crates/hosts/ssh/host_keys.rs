@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 use hmac::{Hmac, KeyInit, Mac};
 use russh::Preferred;
-use russh::keys::ssh_key::known_hosts::{Entry, HostPatterns, KnownHosts, Marker};
+use russh::keys::ssh_key::known_hosts::{HostPatterns, KnownHosts, Marker};
 use russh::keys::ssh_key::public::KeyData;
 use russh::keys::{Algorithm, Certificate, HashAlg, PublicKey, PublicKeyOrCertificate, ssh_key};
 use sha1::Sha1;
@@ -29,25 +29,29 @@ impl HostKeyPolicy {
     pub async fn with_known_hosts(self, files: impl IntoIterator<Item = PathBuf>, host: Arc<str>, port: NonZero<u16>) -> Result<Self, SshError> {
         let files = files.into_iter().collect::<Vec<_>>();
         let reading = spawn_blocking(move || {
-            let entries = files.into_iter().map(|path| recorded(&path).map_err(|source| SshError::KnownHosts { path, source })).collect::<Result<Vec<_>, _>>()?.concat();
+            let mut lines = files.iter().map(|path| recorded(path)).collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect::<Vec<_>>();
             let exact = match port.get() {
                 22 => host.to_string(),
                 port => format!("[{host}]:{port}"),
             };
-            let named = |marker: Option<Marker>, name: &str| {
-                let marked = entries.iter().filter(|entry| entry.marker().copied() == marker && is_named(entry.host_patterns(), name));
-                marked.map(|entry| entry.public_key().clone()).collect::<Vec<_>>()
+            let mut named = |marker: Option<Marker>, name: &str| {
+                let about = lines.extract_if(.., |(marked, hosts, _)| *marked == marker && hosts.as_ref().is_none_or(|hosts| is_named(hosts, name)));
+                about.map(|(.., key)| key).collect::<Vec<_>>()
             };
-            let found = |marker, is_final: bool| Some(named(marker, &exact)).filter(|keys| is_final || !keys.is_empty()).unwrap_or_else(|| named(marker, &host));
-            let (keys, authorities) = (found(None, self.accepts_new), found(Some(Marker::CertAuthority), false));
-            let revoked = [exact.as_str(), host.as_ref()].map(|name| named(Some(Marker::Revoked), name)).concat();
-            Ok(Self { keys: [self.keys, keys].concat(), authorities: [self.authorities, authorities].concat(), revoked: [self.revoked, revoked].concat(), ..self })
+            let revoked = [exact.as_str(), host.as_ref()].map(|name| named(Some(Marker::Revoked), name)).into_iter().flatten().collect::<Result<Vec<_>, _>>()?;
+            let mut found = |marker, is_final: bool| Some(named(marker, &exact)).filter(|keys| is_final || !keys.is_empty()).unwrap_or_else(|| named(marker, &host));
+            let stated = [found(None, self.accepts_new), found(Some(Marker::CertAuthority), false)];
+            let is_unknown = self.keys.is_empty() && self.authorities.is_empty() && stated.iter().flatten().all(Result::is_err);
+            let [keys, authorities] = stated.map(|keys| keys.into_iter().filter(|key| is_unknown || key.is_ok()).collect::<Result<Vec<_>, _>>());
+            Ok(Self { keys: [self.keys, keys?].concat(), authorities: [self.authorities, authorities?].concat(), revoked: [self.revoked, revoked].concat(), ..self })
         });
         reading.await.map_err(io::Error::from)?
     }
 
+    const fn accepts_any(&self) -> bool { self.accepts_new && self.keys.is_empty() && self.authorities.is_empty() }
+
     pub(crate) fn learned(self, key: &PublicKey) -> Self {
-        let first = (self.accepts_new && self.keys.is_empty()).then(|| key.clone());
+        let first = self.accepts_any().then(|| key.clone());
         Self { keys: iter::chain(first, self.keys).collect(), ..self }
     }
 
@@ -75,18 +79,19 @@ impl HostKeyPolicy {
         let among = |keys: &[PublicKey], stated: &KeyData| keys.iter().any(|held| held.key_data() == stated);
         let is_revoked = iter::chain([key], certificate.map(Certificate::signature_key)).any(|stated| among(&self.revoked, stated));
         (!is_revoked).ok_or_else(|| refused(None))?;
+        let first = || seen.get_or_init(|| PublicKey::new(key.clone(), ""));
         let known = match self.keys.as_slice() {
-            [] if self.accepts_new => seen.get().map_or_default(slice::from_ref),
+            [] if self.accepts_any() => slice::from_ref(first()),
             keys => keys,
         };
         let certified = certificate.map(|certificate| self.certified(host, certificate));
-        let is_trusted = matches!(certified, Some(Ok(()))) || among(known, key) || self.accepts_new && known.is_empty();
+        let is_trusted = matches!(certified, Some(Ok(()))) || among(known, key);
         is_trusted.ok_or_else(|| match known {
             [] => refused(certified.and_then(Result::err)),
             stated =>
                 SshError::HostKey { host: host.to_owned(), expected: stated.iter().map(|held| held.fingerprint(HashAlg::Sha256)).collect(), presented: Box::new(key.fingerprint(HashAlg::Sha256)) },
         })?;
-        seen.get_or_init(|| PublicKey::new(key.clone(), ""));
+        first();
         Ok(())
     }
 
@@ -99,10 +104,19 @@ impl HostKeyPolicy {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn recorded(path: &Path) -> io::Result<Vec<Entry>> {
-    let written = fs_err::read(path).or_else(|absent| (absent.kind() == ErrorKind::NotFound).then(Vec::new).ok_or(absent))?;
-    let written = String::from_utf8_lossy_owned(written);
-    Ok(KnownHosts::new(&written).filter_map(|entry| entry.inspect_err(|error| tracing::warn!(path = %path.display(), %error, "skipped a line of known hosts")).ok()).collect())
+fn recorded(path: &Path) -> Result<Vec<(Option<Marker>, Option<HostPatterns>, Result<PublicKey, SshError>)>, SshError> {
+    let read = fs_err::read(path).or_else(|absent| (absent.kind() == ErrorKind::NotFound).then(Vec::new).ok_or(absent));
+    let written = read.map(String::from_utf8_lossy_owned).map_err(|source| SshError::KnownHosts { path: path.to_owned(), source })?;
+    let lines = written.lines().zip(1_usize..).filter_map(|(text, line)| {
+        let entry = KnownHosts::new(text).next()?;
+        let mut fields = text.split_whitespace().peekable();
+        let marker = fields.next_if(|field| field.starts_with('@')).map(|marker| marker.parse().unwrap_or(Marker::Revoked));
+        let hosts = fields.next().and_then(|stated| stated.parse::<HostPatterns>().ok().filter(|hosts| hosts.to_string() == stated));
+        let key = entry.and_then(|entry| hosts.is_some().then(|| PublicKey::from(entry)).ok_or(ssh_key::Error::FormatEncoding));
+        let key = key.inspect_err(|error| tracing::warn!(path = %path.display(), line, %error, "could not read a line of known hosts"));
+        Some((marker, hosts, key.map_err(|source| SshError::KnownHostsLine { path: path.to_owned(), line, source: Box::new(source) })))
+    });
+    Ok(lines.collect())
 }
 
 fn is_named(patterns: &HostPatterns, name: &str) -> bool {

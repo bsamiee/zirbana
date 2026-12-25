@@ -1,24 +1,40 @@
-with recursive held(name, version) as (
-    select key, value from jsonb_each_text($2)
-), requested(name, version) as (
-    select key collate "C", coalesce(value, default_version) from jsonb_each_text($1) left join pg_available_extensions a on a.name = key
-), steps(name, version, previous, depth) as (
-    select r.name, r.version, h.version, 0 from requested r left join held h using (name) where h.name is null or r.version is distinct from h.version
+with recursive available(name, version) as materialized (
+    select name::text collate "C", default_version from pg_available_extensions
+), installable(name, version, requires) as materialized (
+    select name::text, version, requires::text[] from pg_available_extension_versions
+), requested(database, name, version) as materialized (
+    select d.key, e.key collate "C", coalesce(e.value, a.version, '')
+    from jsonb_each($1) d cross join jsonb_each_text(d.value) e left join available a on a.name = e.key
+), held(database, name, version) as materialized (
+    select d.key, e.key collate "C", e.value
+    from jsonb_each(coalesce($2, (select jsonb_build_object(current_database(), jsonb_object_agg(extname, extversion)) from pg_extension))) d
+    cross join jsonb_each_text(d.value) e
+), outdated(database, name, version) as materialized (
+    select database, name, h.version from held h full join requested r using (database, name) left join available a using (name)
+    where h.version is distinct from coalesce(r.version, a.version, h.version)
+), updates(name, source, target, versions) as materialized (
+    select name, u.source, u.target, (string_to_array(u.path, '--'))[2:]
+    from (select distinct name from outdated join available using (name) where outdated.version is not null) n
+    cross join pg_extension_update_paths(name) u where u.path is not null
+), steps(database, name, installed, version, depth) as (
+    select r.database, r.name, h.version, r.version, 0
+    from requested r left join held h using (database, name) where r.database in (select database from outdated)
     union all
-    select q.name::text, coalesce(r.version, a.default_version), h.version, s.depth + 1
+    select s.database, q.name, h.version,
+           coalesce(r.version, case when h.version is null or (q.name, h.version, a.version) in (select name, source, target from updates) then a.version end, h.version, ''),
+           s.depth + 1
     from steps s
-    cross join lateral (
-        select distinct unnest(v.requires) from pg_available_extension_versions v
-        where v.name = s.name and v.version = any(coalesce(
-            (select (string_to_array(path, '--'))[2:] from pg_extension_update_paths(s.name) where source = s.previous and target = s.version), array[s.version]))
-    ) q(name)
-    left join pg_available_extensions a on a.name = q.name left join requested r on r.name = q.name left join held h on h.name = q.name
-    where h.name is null or r.version <> h.version
-) cycle name set is_cycle using visited
-select name, previous as installed, coalesce(version, '') as version, name not in (select name from requested) as dependency,
-       case when version is null then 'is unavailable or has no default version on this server'
-            when previous is null and not exists (select from pg_available_extension_versions v where v.name = s.name and v.version = s.version)
+    left join updates u on (u.name, u.source, u.target) = (s.name, s.installed, s.version)
+    cross join lateral (select distinct unnest(i.requires) from installable i where i.name = s.name and i.version = any(coalesce(u.versions, array[s.version]))) q(name)
+    left join available a on a.name = q.name
+    left join requested r on (r.database, r.name) = (s.database, q.name)
+    left join held h on (h.database, h.name) = (s.database, q.name)
+) cycle database, name set is_cycle using visited
+select database, name, installed, version, min(depth) > 0 as dependency,
+       case when version = '' then 'is unavailable or has no default version on this server'
+            when installed is null and (name, version) not in (select name, version from installable)
                 then format('has no installation path for version %s on this server', version)
-            when previous is not null and not exists (select from pg_extension_update_paths(s.name) where source = previous and target = s.version and path is not null)
-                then format('has no update path from %s to %s on this server', previous, version) end as refusal
-from steps s where not is_cycle group by name, previous, version order by max(depth) desc, name
+            when installed is not null and (name, installed, version) not in (select name, source, target from updates)
+                then format('has no update path from %s to %s on this server', installed, version) end as refusal
+from steps where not is_cycle and installed is distinct from version
+group by database, name, installed, version order by database, max(depth) desc, name

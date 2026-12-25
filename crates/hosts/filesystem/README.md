@@ -26,25 +26,21 @@ None is on by default.
 
 ## [01]-[ONE_FILE]
 
-After a failed write, a kill or a power loss, the path of `replace` holds the old or the new version with its mode, never a part of one. A hidden `.<file>.<random>` can stay beside it, and nothing deletes that file.
-
-On Linux the new version is on the disk once the call returns. On a Mac, a power loss shortly after can bring the old version back. Use `place` where that matters.
+After a failed write, a kill or a power loss, the path of `replace` holds the old or the new version with its mode, never a part of one. A hidden `.tmp<random>` can stay beside it, and nothing deletes that file. The new version is on the disk once the call returns.
 
 - `replace` keeps the owner of the former file where the process may set it. `replacement::create` gives the file to the process
-- `replacement::stage` returns the open file, to write in steps. Its mode is reduced by the umask. Dropped before `commit`, it changes nothing
+- `replacement::stage` returns the open file, to write in steps. Its mode is reduced by the umask, and on a Mac a power loss shortly after `commit` can bring the old version back. Dropped before `commit`, it changes nothing
 - Links at the path are replaced themselves, and their target stays
 - Hard links to the former file keep the old content. ACLs and extended attributes are not copied
 
 ## [02]-[MORE_PATHS]
 
-`replacement::place` takes a batch of files, links, copies and removals. It prepares all of them before it changes the first path, so a full disk, a missing right or a file stated where a folder stands changes nothing. Copies read what was there before the batch.
+`replacement::place` takes a batch of files, links, copies and removals. It prepares all of them before it changes the first path, so a full disk, a missing right or a file stated where a folder stands changes nothing. Copies read what was there before the batch, and nothing is written or removed through a link that the batch places.
 
 Renames follow in the order of the batch. After a kill, a power loss or a failed rename among them, the first paths are new and the others old, and hidden `.<random>.<number>` entries can stay. Place the same batch again to complete it, unless a copy reads a path that the batch also changes.
 
 - Copies share their content with the source through hard links where they can. Change such a file with `replace`, as writing into it changes both
 - Folders are exchanged in one step. Where a filesystem cannot, the old one is deleted first, and a kill then leaves the new one under its hidden name
-
-`replacement::publish` syncs a prepared `TempDir` and gives it its name. `Taken::Keep` discards it when a folder with content has the name. `Taken::Exchange` replaces that folder and deletes it. Create the `TempDir` on the filesystem of the destination. From another one, `Taken::Exchange` fails after it deleted the old folder, and the prepared folder is deleted too.
 
 ## [03]-[LOCKS]
 

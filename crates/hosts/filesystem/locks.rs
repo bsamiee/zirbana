@@ -2,6 +2,7 @@
 use core::time::Duration;
 use std::fs::TryLockError;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 #[cfg(feature = "async-locks")]
@@ -37,21 +38,23 @@ impl Lock {
     #[cfg(feature = "async-locks")]
     pub async fn acquire_async(path: impl Into<std::path::PathBuf>, access: Access) -> io::Result<Self> {
         let path = path.into();
-        let lock = blocking(move || Self::open(&path)).await?;
-        let mut delays = ExponentialBuilder::new().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_millis(250)).without_max_times().build();
-        while !lock.is_granted(access)? {
+        let mut delays = ExponentialBuilder::new().with_min_delay(Duration::from_millis(10)).with_max_delay(Duration::from_millis(250)).without_max_times().with_jitter().build();
+        loop {
+            let asked = path.clone();
+            if let Some(lock) = blocking(move || Self::try_acquire(&asked, access)).await? {
+                return Ok(lock);
+            }
             tokio::time::sleep(delays.next().unwrap_or_default()).await;
         }
-        Ok(lock)
     }
 
     pub fn try_acquire(path: &Path, access: Access) -> io::Result<Option<Self>> {
         let lock = Self::open(path)?;
-        Ok(lock.is_granted(access)?.then_some(lock))
+        Ok((lock.is_granted(access)? && lock.file.metadata()?.nlink() > 0).then_some(lock))
     }
 
     pub fn is_held(path: &Path) -> io::Result<bool> {
-        let held = existing(fs_err::OpenOptions::new().read(true).write(true).open(path))?;
+        let held = existing(fs_err::File::open(path))?;
         held.map_or(Ok(false), |file| Self { file }.is_granted(Access::Exclusive).map(|granted| !granted))
     }
 

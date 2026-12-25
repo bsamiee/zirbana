@@ -16,14 +16,8 @@ Use the words of the capability or protocol, and one word for a concept in the R
 
 ## [02]-[LANGUAGES]
 
-| [INDEX] | [LANGUAGE] | [TYPES]          | [FUNCTIONS]  | [CONSTANTS]        | [FILES]      |
-| :-----: | :--------- | :--------------- | :----------- | :----------------- | :----------- |
-|  [01]   | Rust       | `UpperCamelCase` | `snake_case` | `UPPER_SNAKE_CASE` | `snake_case` |
-|  [02]   | TypeScript | `PascalCase`     | `camelCase`  | `UPPER_SNAKE_CASE` | `kebab-case` |
-|  [03]   | Python     | `CapWords`       | `snake_case` | `UPPER_SNAKE_CASE` | `snake_case` |
-|  [04]   | C#         | `PascalCase`     | `PascalCase` | `PascalCase`       | `PascalCase` |
-|  [05]   | SQL        | `snake_case`     | `snake_case` |                    | `snake_case` |
-
+Each language keeps its own convention for the case of a name. These rules decide where it has none or more than one:
+- Write constants in TypeScript as `UPPER_SNAKE_CASE`, its files in `kebab-case` and all names in SQL as `snake_case`
 - Use kebab case for Cargo packages, features and CLI subcommands
 - Name an error type for its operation or subject, and treat an acronym as a word (`DnsError`). TypeScript follows the first half (`FixtureError`)
 - Make the file of a TypeScript subject its entry point, as `testing.ts` is for `zirbana/testing`

@@ -55,4 +55,3 @@ Section dividers fill the line to column 90. Subsection dividers end at the brac
 
 - Put identity and defaults before inputs and dependencies, and outputs after the steps that produce them
 - Keep related settings under their tool's own tables. Overrides, match priority, YAML anchors and other evaluation order come before grouping
-- Group editor settings by tool and keep workspace paths relative to the checkout

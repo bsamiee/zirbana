@@ -12,7 +12,10 @@ use zirbana_lima::LimaError;
 use zirbana_machine::MachineError;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::errors::Cause;
+use zirbana_provisioning::execution::Fault;
+use zirbana_postgres::statements::DescribeError;
 use zirbana_registry::RegistryError;
+use zirbana_reverse_proxy::RouteError;
 use zirbana_service_manager::ServiceError;
 use zirbana_ssh::SshError;
 use zirbana_state::StateFailure;
@@ -77,7 +80,7 @@ impl From<&JobsError> for FailureClass {
         match failure {
             JobsError::Schema { source, .. } => postgres(source),
             JobsError::Store { code: ErrorCode::Unavailable | ErrorCode::Refused, cause } => Cause::from(cause.as_ref()).into(),
-            JobsError::WorkerStopped { .. } | JobsError::UnexpectedReply => Self::Defect,
+            JobsError::WorkerStopped { .. } => Self::Defect,
             JobsError::CommitUnknown { .. } | JobsError::IncompleteShutdown { .. } => Self::Unavailable,
             _ if failure.code() == Some(ErrorCode::LeaseExpired) => Self::Retry,
             _ => Self::Refused,
@@ -112,6 +115,15 @@ pub(super) fn service(error: &ServiceError) -> FailureClass {
         ServiceError::DependencyCycle { .. } | ServiceError::Duplicate { .. } | ServiceError::Overridden { .. } | ServiceError::Unowned { .. } | ServiceError::Unsupported { .. } =>
             FailureClass::Refused,
         _ => FailureClass::Unavailable,
+    }
+}
+
+pub(super) const fn route(error: &RouteError) -> FailureClass {
+    match error {
+        RouteError::Path { .. } | RouteError::Duplicate { .. } | RouteError::Upstream(_) => FailureClass::Refused,
+        RouteError::Encode(_) => FailureClass::Defect,
+        RouteError::Unanswered { .. } => FailureClass::Retry,
+        RouteError::Decode(_) | RouteError::Answer(_) | RouteError::Unloaded { .. } | RouteError::Uncertified { .. } => FailureClass::Unavailable,
     }
 }
 
@@ -169,6 +181,15 @@ pub(super) fn delivery(error: &ReconcileError) -> FailureClass {
     }
 }
 
+pub(super) fn change(fault: &Fault) -> FailureClass {
+    match fault {
+        Fault::Stale | Fault::Unfinished(_) => FailureClass::Retry,
+        Fault::Unrecorded(source) => source.downcast_ref().map_or(FailureClass::Unavailable, state),
+        Fault::Open | Fault::Unresolved(_) | Fault::Rejected(_) => FailureClass::Refused,
+        Fault::Unusable { .. } => FailureClass::Defect,
+    }
+}
+
 pub(super) fn state(error: &StateFailure) -> FailureClass {
     match error {
         StateFailure::Store(object_store::Error::PermissionDenied { .. } | object_store::Error::Unauthenticated { .. }) => FailureClass::Forbidden,
@@ -192,7 +213,7 @@ pub(super) fn ssh(error: &SshError) -> FailureClass {
     match error {
         SshError::HostKey { .. } | SshError::HostIdentity { .. } | SshError::Login { .. } | SshError::Agent { .. } => FailureClass::Forbidden,
         SshError::Disconnected { source, .. } => ssh(source),
-        SshError::PrivateKey { .. } | SshError::KnownHosts { .. } | SshError::Argument { .. } => FailureClass::Refused,
+        SshError::PrivateKey { .. } | SshError::KnownHosts { .. } | SshError::KnownHostsLine { .. } | SshError::Argument { .. } => FailureClass::Refused,
         _ => FailureClass::Unavailable,
     }
 }
@@ -200,11 +221,8 @@ pub(super) fn ssh(error: &SshError) -> FailureClass {
 pub(super) fn registry(error: &RegistryError) -> FailureClass {
     match error {
         RegistryError::Io(source) => source.into(),
-        RegistryError::Shared(shared) => registry(shared),
-        _ if error.is_unauthorized() => FailureClass::Forbidden,
-        _ if error.is_rate_limited() => FailureClass::Retry,
-        _ if error.is_missing() => FailureClass::Refused,
-        _ => FailureClass::Unavailable,
+        RegistryError::Credential(_) => FailureClass::Forbidden,
+        _ => error.status().into(),
     }
 }
 
@@ -212,14 +230,12 @@ pub(super) fn docker(error: &DockerError) -> FailureClass {
     match error {
         DockerError::Cleanup { failure, .. } => docker(failure),
         DockerError::Io(source) => source.into(),
-        DockerError::Unreachable(ConnectionError::Socket { source, .. }) => source.as_ref().into(),
+        DockerError::Unreachable(ConnectionError::Socket { source, .. }) if !error.is_stopped() => source.as_ref().into(),
         DockerError::Unreachable(ConnectionError::Ssh(source)) => ssh(source),
         DockerError::Registry(source) => registry(source),
-        DockerError::Ssh(source) => ssh(source),
         DockerError::ImageChanged { .. } | DockerError::InputChanged { .. } | DockerError::PortAllocated { .. } | DockerError::TimedOut { .. } => FailureClass::Retry,
         DockerError::Conflict(_)
         | DockerError::Occupied { .. }
-        | DockerError::SharedUpload { .. }
         | DockerError::Unretainable { .. }
         | DockerError::Exited { .. }
         | DockerError::UnsupportedHost { .. } => FailureClass::Refused,
@@ -234,12 +250,13 @@ pub(super) fn postgres(error: &PostgresError) -> FailureClass {
         PostgresError::Cleanup { failure: source, .. } | PostgresError::SchemaApply { source, .. } => postgres(source),
         PostgresError::Docker(source) => docker(source),
         PostgresError::Io(source) => source.into(),
-        PostgresError::Session { error, .. } | PostgresError::Query(error) => Cause::from(error.as_ref()).into(),
+        PostgresError::Session { error, .. } | PostgresError::Query(error) | PostgresError::Statement(DescribeError::Unavailable { error, .. } | DescribeError::Catalog { error }) =>
+            Cause::from(error.as_ref()).into(),
         PostgresError::Database(_)
         | PostgresError::Hazards { .. }
         | PostgresError::Refused { .. }
         | PostgresError::Restore(_)
-        | PostgresError::Statement(zirbana_postgres::statements::DescribeError::Rejected { .. }) => FailureClass::Refused,
+        | PostgresError::Statement(DescribeError::Rejected { .. }) => FailureClass::Refused,
         _ => FailureClass::Unavailable,
     }
 }

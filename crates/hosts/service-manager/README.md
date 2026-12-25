@@ -84,7 +84,7 @@ No second copy runs beside the old one, so a service is away until its new proce
 
 When `systemctl edit`, `systemctl mask` or a package put another file over a unit, that service is left as it is. `apply` changes the others and returns `ServiceError::Overridden` with the paths, at each run until that file is gone.
 
-`apply` does what the plan says and does not compare the host again. If time passed since `observe`, observe and plan again.
+`apply` does what the plan says. It looks at the host again for such files alone. If time passed since `observe`, observe and plan again.
 
 ## [03]-[FAILURE_AND_INTERRUPTION]
 
@@ -128,25 +128,30 @@ With a `schedule`, a service runs at its times and ends. The crate `croner` pars
 ```rust
 #![feature(default_field_values)]
 
+use core::time::Duration;
+
 use croner::Cron;
 use nonempty_collections::nev;
 use zirbana_service_manager::supervision::Scope;
-use zirbana_service_manager::{Schedule, Service, ServiceId};
+use zirbana_service_manager::{Schedule, Service, ServiceId, Timing};
 
 fn export() -> Result<Service, Box<dyn std::error::Error>> {
-    let schedule = Schedule::Calendar { patterns: nev!["30 3 * * *".parse::<Cron>()?], zone: None };
+    let schedule = Schedule { timing: Timing::Calendar { patterns: nev!["30 3 * * *".parse::<Cron>()?], zone: None }, within: Duration::from_hours(1) };
     Ok(Service { id: ServiceId::new("example.export".to_owned(), Scope::System), program: "/opt/example/export".to_owned(), schedule: Some(schedule), .. })
 }
 ```
 
 - Without a `zone`, the clock of the host counts. Times that it skips are skipped, and systemd runs a repeated one once
-- `Schedule::Interval` has fixed times when it divides a day into whole minutes or a week into whole hours. They derive from the name of the service
-- Other intervals, such as 36 hours, count from the last run. The first run after a boot comes within 15 minutes
-- Under launchd, such an interval and every `background` service also run at each load
+- `Timing::Interval` takes a `Period`, which divides a day into whole minutes or a week into whole hours
+- Times of an interval are fixed and derive from the name of the service
+- Other intervals, such as 36 hours, have no `Period`, as neither manager counts them across a restart
+- Under launchd, every `background` service also runs at each load
 - Missed calendar times are made up by one run: under systemd at the next boot, under launchd after sleep alone
-- Times that come during a run start no second one. Runs have no time limit
+- Times that come during a run start no second one. `within` ends a run that takes longer, so one that hangs holds no later run back
+- Under systemd, `stop` states how a run past `within` is ended
+- Under launchd, the program starts through `/usr/bin/perl`, whose alarm sends `ALRM`. It has to leave that signal alone
 - `Restart::OnFailure` repeats a failed run until it succeeds. `readiness`, `Restart::Always` and counted attempts are refused
-- launchd knows whole minutes, and patterns it cannot follow exactly are refused
+- launchd knows whole minutes. Patterns it cannot follow exactly are refused, such as every day of February, and so are more than 1,000 entries
 
 ## [07]-[CONTROL_AND_LOGS]
 

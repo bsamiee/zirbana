@@ -38,7 +38,7 @@ Programs that use it need nightly Rust and a Tokio runtime with I/O and time ena
 |  [01]   | `keys`        | Accepts these keys                                                            |
 |  [02]   | `authorities` | Accepts a valid host certificate for this host name that one of them issued   |
 |  [03]   | `revoked`     | Refuses these keys, and certificates they issued, whatever else accepts them  |
-|  [04]   | `accepts_new` | Accepts any key while `keys` is empty, also from a host without a certificate |
+|  [04]   | `accepts_new` | Accepts any key that is not revoked while `keys` and `authorities` are empty  |
 
 Hosts are refused before the login. With `keys`, `SshError::HostKey` holds the fingerprint the host presented and those expected. Compare the first with the host over another way, then list the new key. Nothing accepts it for you. Without `keys`, or for a revoked key, the error is `SshError::HostIdentity`.
 
@@ -48,7 +48,8 @@ Hosts are refused before the login. With `keys`, `SshError::HostKey` holds the f
 
 - For a port other than 22, `[host]:port` counts before an entry without a port
 - With `accepts_new`, a key recorded without the port is ignored, and the first key that port presents is accepted
-- Missing files count as empty. An unreadable line is skipped with a warning through `tracing`, also when it is `@revoked`
+- Missing files count as empty. A line about the host that cannot be read is an error if it can revoke a key, or if no key or authority of the host is known without it. `SshError::KnownHostsLine` names it. Other such lines are skipped with a warning through `tracing`
+- An unknown marker counts as an unreadable `@revoked`, and a line whose hosts cannot be read is about every host
 
 ## [02]-[CONNECTION]
 
@@ -64,6 +65,8 @@ Hosts are refused before the login. With `keys`, `SshError::HostKey` holds the f
 State `timeout` and `keepalive`. Without them, a call to a host that vanished waits until the operating system gives up, which can take hours, and through a jump host without end.
 
 After the first command, a client holds one session open ahead of the next while the limit allows it. It counts toward `MaxSessions` like a running command.
+
+Start a command that stays, such as `journalctl --follow`, with `hold`. It leaves one session of the limit free for further commands, and opens a connection of its own when there is none to spare.
 
 Connections stay open until their last `Client`, process, forward and stream is dropped. `Client::open_stream` uses a stream you provide. `reconnect` cannot open that again and returns `SshError::CallerStream`.
 

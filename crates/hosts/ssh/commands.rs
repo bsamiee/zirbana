@@ -142,11 +142,17 @@ impl Client {
 
     pub async fn process(&self, command: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<Process<SshError>, SshError> {
         let line = quoted(command)?;
-        let name = String::from_utf8_lossy(&line).into_owned();
-        let mut session = self.session().await?;
-        let write = session.write.clone();
-        session.request("request command execution", NoExitStatus::Refused, write.exec(true, line)).await?;
-        Ok(process(session, name))
+        started(self.session().await?, line).await
+    }
+
+    pub async fn hold(&self, command: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<Process<SshError>, SshError> {
+        const HELD_AND_FREE: u32 = 2;
+        let line = quoted(command)?;
+        let session = match self.0.sessions.limit.clone().map(|limit| limit.try_acquire_many_owned(HELD_AND_FREE)).transpose() {
+            Ok(places) => self.opening(places.and_then(|mut places| places.split(1))).await.map_err(|source| self.failure("open a session", source))?,
+            Err(_) => self.reconnect().await?.session().await?,
+        };
+        started(session, line).await
     }
 
     pub async fn subsystem(&self, name: &str) -> Result<Process<SshError>, SshError> {
@@ -155,6 +161,12 @@ impl Client {
         session.request("request a subsystem", NoExitStatus::Refused, write.request_subsystem(true, name)).await?;
         Ok(process(session, format!("subsystem {name}")))
     }
+}
+
+async fn started(mut session: DropGuard<Session, fn(Session)>, line: Vec<u8>) -> Result<Process<SshError>, SshError> {
+    let (name, write) = (String::from_utf8_lossy(&line).into_owned(), session.write.clone());
+    session.request("request command execution", NoExitStatus::Refused, write.exec(true, line)).await?;
+    Ok(process(session, name))
 }
 
 fn process(mut session: DropGuard<Session, fn(Session)>, command: String) -> Process<SshError> {
