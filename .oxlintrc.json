@@ -24,10 +24,23 @@
     "unicorn/prefer-event-target": "off"
   },
   "ignorePatterns": [
-    "crates/definition/configuration/typescript",
     "examples/guestbook/api",
     "sdks/typescript/zirbana/{database,definition}.ts",
     "sdks/typescript/zirbana/providers",
     "tests/fixtures/definitions/queue-homes/moved/misuse.ts"
+  ],
+  "overrides": [
+    {
+      "files": ["crates/definition/configuration/typescript/reading.ts"],
+      "rules": {
+        "no-array-constructor": "off",
+        "no-unused-vars": "off",
+        "typescript/no-explicit-any": "off",
+        "typescript/no-unnecessary-type-parameters": "off",
+        "typescript/no-unsafe-argument": "off",
+        "typescript/no-unsafe-assignment": "off",
+        "typescript/no-unsafe-return": "off"
+      }
+    }
   ]
 }

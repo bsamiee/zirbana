@@ -10,5 +10,6 @@
     "module": "nodenext",
     "types": ["node"]
   },
-  "include": ["crates/definition", "host/fixtures", "sdks/engine.js", "sdks/typescript"]
+  "include": ["crates/definition", "host/fixtures", "sdks/engine.js", "sdks/typescript"],
+  "exclude": ["host/fixtures/queries"]
 }
