@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use tokio::time::advance;
 use zirbana_accounts::aws_sdk::write_error;
 use zirbana_accounts::http::{Client, Grant, Issuer};
-use zirbana_accounts::{Location, Operation, Progress, Provider, ProviderError, Scope as _, azure, digitalocean, google};
+use zirbana_accounts::{Location, Operation, Progress, Provider, ProviderError, Scope as _, azure, cloudflare, digitalocean, google};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -90,6 +90,19 @@ async fn a_change_no_server_received_is_rejected() -> Result<(), Box<dyn Error>>
     assert_eq!(written.err().as_ref().map(ProviderError::rejected), Some(true));
     let unbuilt = Client::hosted(Provider::Netbird, "http://netbird.lan:33073/api/")?.write::<Value>(Method::POST, ["setup-keys"], &json!({})).await;
     assert_eq!(unbuilt.err().as_ref().map(ProviderError::rejected), Some(true));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn cloudflare_says_why_it_refuses_a_deletion_as_it_does_for_a_write() -> Result<(), Box<dyn Error>> {
+    let refusal = answer("403 Forbidden", r#"{"success":false,"errors":[{"code":10000,"message":"Authentication error"}],"messages":[],"result":null}"#);
+    let (client, _) = serve(vec![refusal.clone(), refusal])?;
+    let client = cloudflare::Client::from(client);
+    let written = client.write::<Value>(client.request(Method::PUT, ["zones", "1"])?).await.map(drop);
+    for refused in [written, client.delete(["zones", "1"]).await] {
+        let told = refused.err().ok_or("the change counts as made")?;
+        assert!(told.rejected() && told.to_string().ends_with("answered 403 Forbidden: 10000: Authentication error"), "{told}");
+    }
     Ok(())
 }
 

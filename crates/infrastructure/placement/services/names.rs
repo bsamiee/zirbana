@@ -64,6 +64,8 @@ fn unusable<P: ServicePlacement>(instance: &Instance<P>, share: &Share) -> impl 
     let own = if matches!(share.kind, ShareKind::Bucket(_)) { share.object() } else { share.native_name.as_str() };
     let reserved = match (instance.placed.provider(), &share.kind) {
         (Some(HostedService::AwsObjectStorage(_)), _) if share.origin == Origin::Create && aws::reserves_bucket_name(own) => Some(format!("Amazon S3 reserves the bucket name `{own}`")),
+        (_, ShareKind::Database { .. }) if [".", ".."].contains(&share.object()) || share.object().contains(['/', '?', '#', '\t', '\n', '\r']) =>
+            Some(format!("connection URLs cannot name the database {:?}, because clients read `/`, `?`, `#`, line breaks and lone dots there in different ways", share.object())),
         (_, ShareKind::Database { .. }) if own == ADMINISTRATOR || own.starts_with("pg_") =>
             Some(format!("PostgreSQL reserves the login `{own}`, which `adopt` takes over with the database. `existing` gives the app a login of its own")),
         _ => None,

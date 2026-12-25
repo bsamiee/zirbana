@@ -16,7 +16,7 @@ use zirbana_accounts::{ProviderError, Scope};
 use zirbana_costs::prices::{Charge, Period, Price};
 
 use super::{Availability, Catalog, Location, LocationKind, Offer, Storage};
-use crate::hardware::{Hardware, architecture};
+use crate::hardware::Hardware;
 use crate::machines::Size;
 use crate::machines::hostinger::{Account, PROVIDER};
 use crate::quotas::Allowance;
@@ -70,6 +70,14 @@ impl PlanPrice {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl Account {
+    pub async fn quote(&self, plan: &str, price: &str) -> Result<Price, ProviderError> {
+        let sold = plans(&self.client).await?.into_iter().filter(|held| held.id.as_deref() == Some(plan)).flat_map(|held| held.prices.into_iter().flatten());
+        let listed = PROVIDER.unique(format_args!("price {price} for VPS plan {plan}"), sold.filter(|item| item.id.as_deref() == Some(price)))?;
+        listed.and_then(PlanPrice::price).ok_or_else(|| PROVIDER.refuse(price, "the VPS catalog lists no complete price of this plan under that name"))
+    }
+}
+
 impl Allowance for Account {}
 
 #[async_trait]
@@ -94,25 +102,19 @@ impl Plan {
         let quoted = self.prices.into_iter().flatten().map(|price| price.price().ok_or_else(|| format!("The billing catalog holds an incomplete price for {name}")));
         let (prices, incomplete): (Vec<_>, Vec<_>) = quoted.partition_result();
         let unpriced = (prices.is_empty() && incomplete.is_empty()).then(|| format!("The billing catalog names no price for {name}"));
-        let stated = |field: &str| self.metadata.as_ref()?.get(field);
-        let count = |field: &str| stated(field).and_then(|value| value.as_u64().or_else(|| value.as_str()?.trim().parse().ok())).filter(|count| *count > 0);
+        let untaxed = (!prices.is_empty()).then(|| "Hostinger adds VAT to each amount when it is ordered".to_owned());
+        let count = |field: &str| self.metadata.as_ref()?.get(field).and_then(|value| value.as_u64().or_else(|| value.as_str()?.trim().parse().ok())).filter(|count| *count > 0);
         Offer {
             provider: PROVIDER,
             name,
-            hardware: Hardware { architectures: stated("architecture").and_then(Value::as_str).map(architecture).into_iter().collect(), ..Hardware::sized(count("cpus"), count("memory")) },
+            hardware: Hardware::sized(count("cpus"), count("memory")),
             storage: count("disk_space").and_then(|mib| mib.checked_mul(MIB)).map(Storage::Included),
             locations: BTreeSet::new(),
             prices,
-            price_warnings: incomplete.into_iter().chain(unpriced).collect(),
+            price_warnings: incomplete.into_iter().chain(unpriced).chain(untaxed).collect(),
             ..
         }
     }
 }
 
 pub(crate) async fn plans(client: &Client) -> Result<Vec<Plan>, ProviderError> { client.get(["billing", "v1", "catalog"], &[("category", "VPS")]).await }
-
-pub(crate) async fn price(client: &Client, name: &str, price: &str) -> Result<Price, ProviderError> {
-    let sold = plans(client).await?.into_iter().filter(|plan| plan.id.as_deref() == Some(name)).flat_map(|plan| plan.prices.into_iter().flatten());
-    let listed = PROVIDER.unique(format_args!("price {price} for VPS plan {name}"), sold.filter(|item| item.id.as_deref() == Some(price)))?;
-    listed.and_then(PlanPrice::price).ok_or_else(|| PROVIDER.refuse(price, "the VPS catalog lists no complete price of this plan under that name"))
-}
