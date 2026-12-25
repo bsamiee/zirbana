@@ -50,11 +50,11 @@ fn account(endpoint: &str, line: &Arc<Line>) -> ObjectStorage {
     ObjectStorage::aws(&config, Location { region: Some(REGION.to_owned()), zone: None })
 }
 
-async fn kept(buckets: &dyn Supplier<Bucket>, name: &str, spec: BucketSpec, owner: Uuid) -> Result<Recorded, Failure> {
+async fn kept(buckets: &dyn Supplier<Bucket>, name: &str, spec: &BucketSpec, owner: Uuid) -> Result<Recorded, Failure> {
     buckets.create((name, spec), owner).await?;
     let found = buckets.made(&(name, spec), owner).await?.ok_or("the bucket was not made")?;
     let held = Recorded { identity: found.identity, owner: Some(owner), account: None };
-    buckets.change(&held, &spec, Uuid::new_v4()).await?;
+    buckets.change(&held, spec, Uuid::new_v4()).await?;
     Ok(held)
 }
 
@@ -67,16 +67,16 @@ async fn a_bucket_cut_at_any_request_is_made_changed_and_removed_once_beside_ano
     let spec = BucketSpec { public: true, append_only: true, expiration_days: NonZero::new(30), ..BucketSpec::default() };
     let making = every_fault(4, async |line| {
         let (name, owner, other) = (Uuid::new_v4().to_string(), Uuid::new_v4(), Uuid::new_v4());
-        let ended = line.until_killed(kept(&account(&endpoint, line), &name, spec, owner)).await;
+        let ended = line.until_killed(kept(&account(&endpoint, line), &name, &spec, owner)).await;
         let [finishing, further] = [intact(), intact()];
-        let held = kept(&account(&endpoint, &finishing), &name, spec, owner).await.map_err(|failure| format!("{failure:?} after {ended:?}"))?;
-        kept(&account(&endpoint, &further), &name, spec, owner).await?;
+        let held = kept(&account(&endpoint, &finishing), &name, &spec, owner).await.map_err(|failure| format!("{failure:?} after {ended:?}"))?;
+        kept(&account(&endpoint, &further), &name, &spec, owner).await?;
         assert!((finishing.met() == 0 || !matches!(ended, Some(Ok(_)))) && further.met() == 0, "{ended:?} left {} writes, and the next run {}", finishing.met(), further.met());
         let rules = whole.s3().get_bucket_lifecycle_configuration().bucket(&name).send().await?;
         assert!(rules.rules().iter().any(|rule| rule.id() == Some("archive")), "the rule another writer put over ours is gone after {ended:?}");
 
         let buckets: &dyn Supplier<Bucket> = &whole;
-        let stranger = buckets.create((&name, spec), other).await;
+        let stranger = buckets.create((&name, &spec), other).await;
         assert!(stranger.is_err_and(|error| error.is_rejected()), "the bucket of another request is not made again");
         assert_eq!(buckets.read(Lookup::Owner(owner)).await?.map(|found| found.identity).as_ref(), Some(&held.identity), "one bucket holds the mark");
         buckets.remove(&held, owner).await?;

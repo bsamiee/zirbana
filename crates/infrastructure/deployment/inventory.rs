@@ -27,7 +27,7 @@ use zirbana_dns::zones::Zone;
 use zirbana_docker::Project;
 use zirbana_managed_databases::offers;
 use zirbana_mesh_networks::peers::Peer;
-use zirbana_object_storage::buckets::{Bucket, BucketSpec};
+use zirbana_object_storage::buckets::Bucket;
 use zirbana_placement::placement::{Intent, Placement};
 use zirbana_placement::services::{BucketPolicy, ServicePlacement, Share, ShareKind};
 use zirbana_provisioning::graph::Action;
@@ -41,6 +41,7 @@ use crate::machines::servers::{self, Access};
 use crate::plan::Planner;
 use crate::report::ErrorReport;
 use crate::retirement::data::holds_data;
+use crate::services::bucket_spec;
 use crate::state::Snapshot;
 use crate::suppliers::unsupported_by;
 use crate::{DeploymentError, hosted, storage};
@@ -343,17 +344,13 @@ async fn buckets<'placed>(
 ) -> Result<Vec<(&'placed Share, Result<Option<BucketEvidence>, DeploymentError>)>, DeploymentError> {
     let Some(storage) = accounts.service_storage(offering).await? else { return Ok(Vec::new()) };
     let policies = shares.iter().filter_map(|share| if let ShareKind::Bucket(policy) = &share.kind { Some((share, policy)) } else { None });
-    let read = async |share: &Share, &BucketPolicy { public, expire, lock }: &BucketPolicy| {
-        let expiration_days = expire.map(|days| days.0.into());
-        let spec = BucketSpec { public, expiration_days, append_only: lock, ..BucketSpec::default() };
-        match (storage.find(Lookup::Id(share.object())).await?, share.origin.id()) {
-            (Some(found), _) => {
-                let standing = Bucket::compare(&found, &spec, storage.provider());
-                Ok(Some(BucketEvidence { owner: share.owner.clone(), offering: offering.clone(), name: share.object().to_owned(), standing, bucket: found.observed }))
-            }
-            (None, Some(id)) => Err(DeploymentError::Reported(format!("{id} is gone at its supplier"))),
-            (None, None) => Ok(None),
+    let read = async |share: &Share, policy: &BucketPolicy| match (storage.find(Lookup::Id(share.object())).await?, share.origin.id()) {
+        (Some(found), _) => {
+            let standing = Bucket::compare(&found, &bucket_spec(policy), storage.provider());
+            Ok(Some(BucketEvidence { owner: share.owner.clone(), offering: offering.clone(), name: share.object().to_owned(), standing, bucket: found.observed }))
         }
+        (None, Some(id)) => Err(DeploymentError::Reported(format!("{id} is gone at its supplier"))),
+        (None, None) => Ok(None),
     };
     Ok(each(policies, bound, async |(share, policy)| (share, read(share, policy).await)).await)
 }

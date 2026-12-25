@@ -1,11 +1,12 @@
 use core::num::NonZero;
+use std::collections::BTreeSet;
 
 use aws_sdk_iam::types::StatusType;
 use aws_sdk_s3::operation::get_bucket_lifecycle_configuration::GetBucketLifecycleConfigurationOutput;
 use aws_sdk_s3::types::builders::LifecycleRuleBuilder;
 use aws_sdk_s3::types::{
-    BucketVersioningStatus, DefaultRetention, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, NoncurrentVersionExpiration, ObjectLockConfiguration, ObjectLockEnabled,
-    ObjectLockRetentionMode, ObjectLockRule, PublicAccessBlockConfiguration,
+    BucketVersioningStatus, CorsRule, DefaultRetention, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, NoncurrentVersionExpiration, ObjectLockConfiguration,
+    ObjectLockEnabled, ObjectLockRetentionMode, ObjectLockRule, PublicAccessBlockConfiguration,
 };
 use proptest::collection::btree_map;
 use proptest::prelude::*;
@@ -18,6 +19,7 @@ use zirbana_accounts::cloudflare::Client;
 use zirbana_accounts::{Provider, ProviderError, Refusal, Scope};
 use zirbana_object_storage::buckets::access::{Access, public_policies, public_read};
 use zirbana_object_storage::buckets::cloudflare::Buckets;
+use zirbana_object_storage::buckets::cors::allowing;
 use zirbana_object_storage::buckets::lifecycle::expiring;
 use zirbana_object_storage::buckets::{Bucket, BucketChange, BucketSpec, Retained};
 use zirbana_object_storage::seaweedfs::{Grant, Identity, Tenancy, Tenant, TenantChange};
@@ -26,6 +28,7 @@ use zirbana_object_storage::seaweedfs::{Grant, Identity, Tenancy, Tenant, Tenant
 
 const TENANCY: Tenancy<'static> = Tenancy { user: "shop", bucket: "files" };
 const KEY: &str = "current";
+const SHOP: &str = "https://shop.example";
 const LONGEST: u32 = 36_500;
 const LONGEST_ON_BACKBLAZE: u32 = 3_000;
 
@@ -38,6 +41,7 @@ struct Settings {
     block: Option<PublicAccessBlockConfiguration>,
     versioning: Option<BucketVersioningStatus>,
     lifecycle: Option<GetBucketLifecycleConfigurationOutput>,
+    cors: Vec<CorsRule>,
     lock: Option<ObjectLockConfiguration>,
     retained: Retained,
 }
@@ -59,9 +63,11 @@ struct Change {
 }
 
 impl Change {
-    fn desired(&self) -> Option<Grant<'static>> { self.stated.map(|(spec, is_read)| Grant { key: AccessKey { id: KEY, secret: "secret", session_token: None }, former: self.former, spec, is_read }) }
+    fn desired(&self) -> Option<Grant<'_>> {
+        self.stated.as_ref().map(|(spec, is_read)| Grant { key: AccessKey { id: KEY, secret: "secret", session_token: None }, former: self.former, spec, is_read: *is_read })
+    }
 
-    fn contradicts(&self) -> bool { self.stated.is_some_and(|(spec, is_read)| !is_read && self.first.bucket.clone().unwrap_or_default().contradicts(spec, Provider::S3Compatible)) }
+    fn contradicts(&self) -> bool { self.stated.as_ref().is_some_and(|(spec, is_read)| !is_read && self.first.bucket.clone().unwrap_or_default().contradicts(spec, Provider::S3Compatible)) }
 
     fn finished(&self) -> Result<Held, TestCaseError> {
         let mut held = self.first.clone();
@@ -75,7 +81,7 @@ impl Change {
 
     fn buckets(&self) -> Result<(Settings, Settings, BucketSpec), TestCaseError> {
         let [before, after] = [self.first.clone(), self.finished()?].map(|held| held.bucket.unwrap_or_default());
-        Ok((before, after, self.stated.map_or_default(|(spec, _)| spec)))
+        Ok((before, after, self.stated.as_ref().map_or_default(|(spec, _)| spec.clone())))
     }
 }
 
@@ -99,7 +105,7 @@ impl Settings {
 
     fn states(&self, sid: &str) -> bool { self.statements(false).iter().any(|statement| statement.get("Sid").is_some_and(|held| held == sid)) }
 
-    fn contradicts(&self, spec: BucketSpec, provider: Provider) -> bool {
+    fn contradicts(&self, spec: &BucketSpec, provider: Provider) -> bool {
         let is_unversioned = (self.lock.is_some() || provider == Provider::Backblaze) && !spec.append_only && spec.versioned == Some(false);
         is_unversioned || self.states("ForeignRead") || self.states("ForeignDenial") && spec.public || spec.expiration_days.is_some_and(|days| i32::try_from(days.get()).is_err())
     }
@@ -109,9 +115,9 @@ impl Settings {
     }
 
     fn observed(&self) -> Bucket {
-        let Self { switch, policy, block, versioning, lifecycle, lock, retained } = self.clone();
+        let Self { switch, policy, block, versioning, lifecycle, cors, lock, retained } = self.clone();
         let access = Ok(switch.map_or(Access::Policy(policy), Access::Switch));
-        Bucket { access, public_access_block: Ok(block), versioning: Ok(versioning), lifecycle: Ok(lifecycle), object_lock: Ok(lock), retained: Ok(retained), .. }
+        Bucket { access, public_access_block: Ok(block), versioning: Ok(versioning), lifecycle: Ok(lifecycle), cors: Ok(cors), object_lock: Ok(lock), retained: Ok(retained), .. }
     }
 
     fn accept(&mut self, change: BucketChange, provider: Provider) -> Result<(), ProviderError> {
@@ -152,6 +158,10 @@ impl Settings {
             BucketChange::Expire { days, replaced_days } => {
                 let merged = expiring(self.lifecycle.as_ref(), days, replaced_days, provider)?;
                 self.lifecycle = merged.or_else(|| self.lifecycle.take()).filter(|held| !held.rules().is_empty());
+            }
+            BucketChange::AllowOrigins(origins) => {
+                self.cors = allowing(&self.cors, &origins, provider)?.unwrap_or_default();
+                self.cors.iter_mut().for_each(|rule| rule.allowed_methods.reverse());
             }
         }
         Ok(())
@@ -234,6 +244,12 @@ fn lifecycles() -> impl Strategy<Value = Option<GetBucketLifecycleConfigurationO
     })
 }
 
+fn pages() -> impl Strategy<Value = Vec<CorsRule>> {
+    let rule = |id: &str, origin: &str| CorsRule::builder().id(id).allowed_methods("GET").allowed_origins(origin).build().ok();
+    let rules = [rule("partner", "https://partner.example"), rule("browser-access", SHOP)];
+    subsequence(rules.into_iter().flatten().collect::<Vec<_>>(), 0..=2)
+}
+
 fn versions() -> impl Strategy<Value = (Option<BucketVersioningStatus>, Option<ObjectLockConfiguration>, Retained)> {
     let retention =
         (select(vec![ObjectLockRetentionMode::Governance, ObjectLockRetentionMode::Compliance]), prop_oneof![2 => select(vec![1, 30]).prop_map(|days| (Some(days), None)), 1 => Just((None, Some(1)))])
@@ -249,7 +265,16 @@ fn settings() -> impl Strategy<Value = Settings> {
     let blocks = (any::<bool>(), any::<bool>())
         .prop_map(|(policy, public)| PublicAccessBlockConfiguration::builder().block_public_acls(true).block_public_policy(policy).restrict_public_buckets(public).build());
     let access = prop_oneof![4 => (policies(), option::of(blocks)).prop_map(|(policy, block)| (None, policy, block)), 1 => any::<bool>().prop_map(|is_public| (Some(is_public), None, None))];
-    (access, versions(), lifecycles()).prop_map(|((switch, policy, block), (versioning, lock, retained), lifecycle)| Settings { switch, policy, block, versioning, lifecycle, lock, retained })
+    (access, versions(), lifecycles(), pages()).prop_map(|((switch, policy, block), (versioning, lock, retained), lifecycle, cors)| Settings {
+        switch,
+        policy,
+        block,
+        versioning,
+        lifecycle,
+        cors,
+        lock,
+        retained,
+    })
 }
 
 fn tenants() -> impl Strategy<Value = Held> {
@@ -262,11 +287,13 @@ fn tenants() -> impl Strategy<Value = Held> {
 fn specs() -> impl Strategy<Value = BucketSpec> {
     let days = prop_oneof![3 => select(vec![1, 30, 366]), 1 => select(vec![LONGEST_ON_BACKBLAZE + 1, LONGEST, LONGEST + 1, u32::MAX])];
     let days = mostly(days.prop_filter_map("a day", NonZero::new));
-    (any::<bool>(), select(vec![None, Some(true), Some(false)]), days, any::<bool>()).prop_map(|(public, versioned, expiration_days, append_only)| BucketSpec {
+    let origins = subsequence(vec![SHOP, "http://localhost:5173"], 0..=2).prop_map(|origins| origins.into_iter().map(str::to_owned).collect::<BTreeSet<_>>());
+    (any::<bool>(), select(vec![None, Some(true), Some(false)]), days, any::<bool>(), origins).prop_map(|(public, versioned, expiration_days, append_only, origins)| BucketSpec {
         public,
         versioned,
         expiration_days,
         append_only,
+        origins,
     })
 }
 
@@ -303,7 +330,7 @@ fn a_login_holds_its_stated_keys_and_leaves_with_its_request(#[strategy = finish
     let held = change.finished()?;
     let kept = change.former.filter(|former| change.first.user.as_ref().is_some_and(|user| user.keys.contains_key(*former)));
     let keys = held.user.as_ref().map(|user| user.keys.keys().map(String::as_str).collect::<Vec<_>>());
-    prop_assert_eq!(keys, change.stated.map(|_| core::iter::once(KEY).chain(kept).collect()));
+    prop_assert_eq!(keys, change.stated.as_ref().map(|_| core::iter::once(KEY).chain(kept).collect()));
     prop_assert!(change.stated.is_none() || held.active().contains(&KEY), "the stated key is active");
 }
 
@@ -338,7 +365,8 @@ fn a_login_that_reads_the_bucket_of_another_changes_none_of_its_settings(#[strat
 #[property_test]
 fn statements_rules_and_locks_of_others_outlast_every_change(#[strategy = finishable(Just(false))] change: Change) {
     let (before, after, spec) = change.buckets()?;
-    prop_assert_eq!((after.statements(false), after.rules(false)), (before.statements(false), before.rules(false)));
+    let foreign = |held: &Settings| held.cors.iter().filter(|rule| rule.id() == Some("partner")).cloned().collect::<Vec<_>>();
+    prop_assert_eq!((after.statements(false), after.rules(false), foreign(&after)), (before.statements(false), before.rules(false), foreign(&before)));
     let is_foreign = before.retention().is_some() && !before.owns_retention();
     prop_assert!(spec.append_only || !is_foreign || after.lock == before.lock, "{:?} became {:?}", before.lock, after.lock);
     prop_assert!(!is_foreign || after.held_days() >= before.held_days(), "a lock of others got shorter");
@@ -354,6 +382,17 @@ fn a_bucket_is_open_to_everybody_exactly_while_it_is_stated_public(#[strategy = 
     prop_assert!(!spec.public || is_blocked.is_none_or(|flags| flags == (Some(false), Some(false))), "the block still closes the bucket");
     let was_opened = !before.statements(true).is_empty() && !spec.public && !after.states("ForeignRead");
     prop_assert!(!was_opened || is_blocked.is_none_or(|flags| flags == (Some(true), Some(true))), "the block that public access opened stays open");
+}
+
+#[property_test]
+fn pages_of_the_stated_origins_alone_read_and_upload(#[strategy = finishable(Just(false))] change: Change) {
+    let (_, after, spec) = change.buckets()?;
+    let texts = |held: &[String]| held.iter().cloned().collect::<BTreeSet<_>>();
+    let owned = after.cors.iter().filter(|rule| rule.id() == Some("browser-access"));
+    let answered = owned.map(|rule| [rule.allowed_origins(), rule.allowed_methods(), rule.allowed_headers(), rule.expose_headers()].map(texts)).collect::<Vec<_>>();
+    let [methods, headers, exposed] = [&["DELETE", "GET", "HEAD", "POST", "PUT"][..], &["*"], &["ETag"]].map(|words| words.iter().map(|word| (*word).to_owned()).collect());
+    let expected = (!spec.origins.is_empty()).then_some([spec.origins, methods, headers, exposed]);
+    prop_assert_eq!(answered, expected.into_iter().collect::<Vec<_>>());
 }
 
 #[property_test]
@@ -383,9 +422,9 @@ fn a_locked_bucket_holds_every_version_for_at_least_the_days_asked(#[strategy = 
 #[property_test]
 fn a_store_that_keeps_every_version_locks_for_as_long_as_it_can(#[strategy = settings()] held: Settings, #[strategy = specs()] spec: BucketSpec) {
     let mut bucket = Settings { versioning: Some(BucketVersioningStatus::Enabled), ..held };
-    let plan = |current: &Settings| current.observed().changes("files", Some(spec), Provider::Backblaze);
+    let plan = |current: &Settings| current.observed().changes("files", Some(&spec), Provider::Backblaze);
     let planned = plan(&bucket);
-    prop_assert_eq!(planned.is_err(), bucket.contradicts(spec, Provider::Backblaze), "{:?} is refused before anything is written", spec);
+    prop_assert_eq!(planned.is_err(), bucket.contradicts(&spec, Provider::Backblaze), "{:?} is refused before anything is written", spec);
     let Ok(changes) = planned else { return Ok(()) };
     let accepted = changes.into_iter().try_for_each(|change| bucket.accept(change, Provider::Backblaze));
     accepted.map_err(|failure| TestCaseError::fail(failure.to_string()))?;
@@ -398,7 +437,7 @@ fn a_store_that_keeps_every_version_locks_for_as_long_as_it_can(#[strategy = set
 fn a_setting_nobody_could_read_is_neither_guessed_nor_overwritten(
     #[strategy = settings()] held: Settings,
     #[strategy = specs()] spec: BucketSpec,
-    #[strategy = 0..6_usize] field: usize,
+    #[strategy = 0..7_usize] field: usize,
     is_lacking: bool,
 ) {
     let (mut observed, mut readable) = (held.observed(), held.clone());
@@ -426,20 +465,25 @@ fn a_setting_nobody_could_read_is_neither_guessed_nor_overwritten(
             readable.lock = None;
             spec.append_only
         }
+        5 => {
+            observed.cors = Err(failure);
+            !spec.origins.is_empty()
+        }
         _ => {
             observed.retained = Err(failure);
             spec.append_only
         }
     };
-    let changes = observed.changes("files", Some(spec), Provider::S3Compatible);
-    let is_refused = is_needed || readable.contradicts(spec, Provider::S3Compatible);
+    let changes = observed.changes("files", Some(&spec), Provider::S3Compatible);
+    let is_refused = is_needed || readable.contradicts(&spec, Provider::S3Compatible);
     prop_assert_eq!(changes.is_err(), is_refused, "{:?} is refused for a setting it needs, and for readers it cannot tell", spec);
     let is_overwritten = changes.unwrap_or_default().iter().any(|change| match change {
         BucketChange::SetPublic(_) => field == 0,
         BucketChange::PutVersioning(_) => field == 2,
         BucketChange::Expire { .. } => field == 3,
         BucketChange::PutObjectLock { .. } => field == 4,
-        BucketChange::RetainVersions { .. } => field == 5,
+        BucketChange::AllowOrigins(_) => field == 5,
+        BucketChange::RetainVersions { .. } => field == 6,
     });
     prop_assert!(!is_overwritten, "the unread setting is written");
 }

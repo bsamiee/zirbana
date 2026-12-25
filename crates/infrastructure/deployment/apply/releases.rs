@@ -237,7 +237,7 @@ impl<'run> Deploying<'run> {
             let hosted = self.databases.iter().filter_map(|(&name, cell)| Some((name, cell.get()?))).collect();
             let target = (id, &host.ready()?.docker, &self.operator.project);
             let provided = connectivity.values(target, (self.operator.document, &self.placement, app), (&state.services, &hosted), &self.operator.held.names).await?;
-            configuration::deployed(app, self.named, provided)
+            configuration::deployed((self.operator.document, self.named), app, provided, &self.operator.held.names)
         });
         configured.await.cloned()
     }

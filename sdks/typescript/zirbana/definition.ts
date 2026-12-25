@@ -32,6 +32,19 @@ export type Address = string;
 
 export type AddressFamily = "ipv4" | "ipv6";
 
+/** Limit on a stored metric of this environment, which `telemetry alert` judges for each series of the metric. */
+declare class Alert extends Declared<"alert"> {
+    /** Name of the metric whose series the rule judges. */
+    readonly metric: string;
+    /** Judge the growth of a counter per second in place of its value. */
+    readonly rate?: boolean;
+    /** Rule as name=above:limit:held:fresh-for, name=below:limit:held:fresh-for or name=absent:held. The name tells its alerts from those of the other rules. */
+    readonly rule: string;
+    /** Service whose series the rule judges. Defaults to every service of the environment. */
+    readonly service?: string;
+}
+export type { Alert };
+
 /** Deployable application with a source, processes, resource requests, and settings. */
 declare class App extends Declared<"app"> {
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
@@ -135,6 +148,8 @@ export type Bucket = {
     readonly lock?: boolean;
     /** Shared bucket name. Omit to create a bucket private to the app. */
     readonly name?: string;
+    /** Web origins, such as `https://shop.example.com`, whose pages can read and write objects with a signed URL. Omit to answer no page. */
+    readonly origins?: ReadonlyArray<string>;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
     readonly protect?: boolean;
     /** Allow object reads without credentials to everybody who reaches the store. On a machine that is its private addresses alone. Defaults to `false`. */
@@ -332,6 +347,8 @@ export type Edge = {
 declare class Environment extends Declared<"environment"> {
     /** Public addresses owned independently of any machine. */
     readonly addresses?: ReadonlyArray<ReservedAddress>;
+    /** Limits on stored metrics, which `telemetry alert` judges. */
+    readonly alerts?: ReadonlyArray<Alert>;
     /** Apps to run in this environment. Omit to run every app in the backend. An empty list runs none, beside the containers and daemons. */
     readonly apps?: ReadonlyArray<App>;
     /** Destination and schedule of database recovery copies. */
@@ -1134,6 +1151,8 @@ export type Supervision = {
 declare class Telemetry extends Declared<"telemetry"> {
     /** Collector base URL. HTTP exporters append the path for each signal. */
     readonly endpoint: string;
+    /** Request headers the collector asks for, such as an API key, each with the name of the secret that holds its value. No plan, state or log shows the value. */
+    readonly headers?: { readonly [key: string]: string };
     /** Destination of logs. Defaults to the collector. */
     readonly logs?: Otlp;
     /** Destination of metrics. Defaults to the collector. */
@@ -1226,6 +1245,17 @@ export type { ProcessHandle };
 export function acme(email: string, options?: Pick<Acme, "directory">): Acme;
 export function acme(...stated: unknown[]): unknown {
     return build({"arguments":["email"],"builder":"acme","kind":"acme"}, stated);
+}
+
+/**
+ * Limit on a stored metric of this environment, which `telemetry alert` judges for each series of the metric.
+ *
+ * @param rule Rule as name=above:limit:held:fresh-for, name=below:limit:held:fresh-for or name=absent:held. The name tells its alerts from those of the other rules.
+ * @param metric Name of the metric whose series the rule judges.
+ */
+export function alert(rule: string, metric: string, options?: Pick<Alert, "rate" | "service">): Alert;
+export function alert(...stated: unknown[]): unknown {
+    return build({"arguments":["rule","metric"],"builder":"alert","kind":"alert"}, stated);
 }
 
 /**
@@ -1453,6 +1483,7 @@ export type EnvironmentOptions = Pick<Environment,
  * @param declarations What it holds, as the builders return it, and one object with its options.
  */
 export function environment(name: string, ...declarations: (Declared<
+    | "alert"
     | "backups"
     | "container"
     | "daemon"
@@ -1472,7 +1503,7 @@ export function environment(name: string, ...declarations: (Declared<
     | "vpc"
 > | EnvironmentOptions)[]): Environment;
 export function environment(...stated: unknown[]): unknown {
-    return build({"arguments":["id"],"builder":"environment","declarations":{"backups":"backup","container":["containers"],"daemon":["daemons"],"disk":["disks"],"diskSnapshot":["snapshots"],"ingress":"ingress","instance":["instances"],"machine":["machines"],"machineImage":["images"],"override":["overrides"],"place":["place"],"reservedAddress":["addresses"],"retireMachine":["retireMachines"],"route":["routes"],"scrape":["prometheus"],"telemetry":"telemetry","vpc":["networks"]},"identity":["id","environment"],"kind":"environment"}, stated);
+    return build({"arguments":["id"],"builder":"environment","declarations":{"alert":["alerts"],"backups":"backup","container":["containers"],"daemon":["daemons"],"disk":["disks"],"diskSnapshot":["snapshots"],"ingress":"ingress","instance":["instances"],"machine":["machines"],"machineImage":["images"],"override":["overrides"],"place":["place"],"reservedAddress":["addresses"],"retireMachine":["retireMachines"],"route":["routes"],"scrape":["prometheus"],"telemetry":"telemetry","vpc":["networks"]},"identity":["id","environment"],"kind":"environment"}, stated);
 }
 
 export type IngressOptions = Pick<Ingress, "addresses" | "ttl"> & Undeclared;
@@ -1643,6 +1674,7 @@ export function bucket(name: string, options?: Pick<Bucket,
     | "aliases"
     | "expire"
     | "lock"
+    | "origins"
     | "protect"
     | "public"
 >): { readonly bucket: Bucket & { readonly name: string } };
@@ -1651,6 +1683,7 @@ export function bucket(options?: Pick<Bucket,
     | "aliases"
     | "expire"
     | "lock"
+    | "origins"
     | "protect"
     | "public"
 >): {
@@ -1908,6 +1941,7 @@ export function subnet(...stated: unknown[]): unknown {
  * @param endpoint Collector base URL. HTTP exporters append the path for each signal.
  */
 export function telemetry(endpoint: string, options?: Pick<Telemetry,
+    | "headers"
     | "logs"
     | "metrics"
     | "protocol"

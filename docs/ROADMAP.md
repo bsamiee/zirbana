@@ -209,9 +209,9 @@ Done when an export runs at 02:00 in Vienna with no client, a run missed during 
 
 Nobody can say what happened last night, as nothing is collected while no client is attached.
 
-Works: `observability/telemetry` receives, stores and queries OTLP and keeps a sending queue across restarts. `metrics` takes one sample into a file on the operator's computer. Deployed apps get the variables of a declared collector. Each copy of an app keeps one log file of 50 MB, and `logs` cannot reach a replaced one.
+Works: `observability/telemetry` receives, stores and queries OTLP and keeps a sending queue across restarts. `metrics` takes one sample into a file on the operator's computer. Deployed apps get the variables of a declared collector, with headers whose values are secrets. `telemetry serve --otlp` passes on what it receives. Each copy of an app keeps one log file of 50 MB, and `logs` cannot reach a replaced one.
 
-Within reach: `Destinations::headers` authenticates to a receiver, and no definition can state a header, which Grafana Cloud, Datadog and Honeycomb require. `ServiceManager::logs` streams the journal of a daemon. `Schema::statistics` in `messaging/jobs` reads depth, age, lag and dead jobs in one query.
+Within reach: `ServiceManager::logs` streams the journal of a daemon. `Schema::statistics` in `messaging/jobs` reads depth, age, lag and dead jobs in one query.
 
 Missing:
 - Collector on each machine for samples, container output, journals and declared Prometheus endpoints, with a queue that survives a restart
@@ -228,12 +228,12 @@ Done when a colleague reads the log of a container that earlier releases replace
 
 Every company needs a call when a route, a backup or a payout fails.
 
-Works: `observability/monitoring` probes HTTP, TCP and TLS, evaluates availability and burn rates, and delivers to a webhook until it is accepted. All of it runs once for each `telemetry slo` that a person starts. Failed backups are a line in the journal of their machine.
+Works: `observability/monitoring` probes HTTP, TCP and TLS, evaluates availability and burn rates, and delivers to a webhook until it is accepted. `alert` in an environment states a limit on a stored metric, and `telemetry alert` judges it for each series. All of it runs once for each `telemetry slo` or `telemetry alert` that a person starts. Failed backups are a line in the journal of their machine.
 
-Within reach: `ThresholdRule` and `MonitoringStore::evaluate_series` judge any series above, below or absent. `Proxy::certificates` reads the certificate that each name serves. `RelayGroup::failures` holds what each relay cannot deliver, and nothing reads it.
+Within reach: `Proxy::certificates` reads the certificate that each name serves. `RelayGroup::failures` holds what each relay cannot deliver, and nothing reads it.
 
 Missing:
-- Objectives, rules and receivers in the definition, evaluated on the team's machines
+- Objectives and receivers in the definition, and evaluation on the team's machines
 - Rules that hold unless changed: unreachable route, late backup, ending certificate, full disk, dead job, stuck relay, process in a restart loop
 - Probes of public routes from another machine
 - PagerDuty, Slack and mail beside the webhook, by severity
@@ -574,7 +574,7 @@ Within reach: `BucketSpec.versioned` keeps versions, and no field sets it.
 
 Missing:
 - Routes to buckets, and the public address among the values of the app
-- Allowed browser origins, signed uploads in parts and signed downloads
+- Signed uploads in parts and signed downloads
 - Second copy of each object on another disk
 
 Needs [program values](#012-program_values) and [entrances](#042-entrances).

@@ -357,7 +357,7 @@ async fn what_a_collector_forwards_is_stored_though_the_first_answer_was_503() -
         let is_first = seen.lock().insert(way);
         async move { if is_first { StatusCode::SERVICE_UNAVAILABLE.into_response() } else { next.run(request).await } }
     });
-    let (endpoint, _serving) = served(OtlpReceiver::new(store.clone(), Limits::default()).router().layer(once)).await?;
+    let (endpoint, _serving) = served(OtlpReceiver::new(store.clone(), Limits::default(), []).router().layer(once)).await?;
     let retry = json!({ "initial_interval": "100ms" });
     let exporters = json!({
         "otlp": { "endpoint": endpoint.trim_start_matches("http://").parse::<SocketAddr>()?.to_string(), "tls": { "insecure": true }, "retry_on_failure": retry },

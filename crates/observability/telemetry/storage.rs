@@ -152,6 +152,13 @@ impl TelemetryStore {
         self.expire(now).await
     }
 
+    pub async fn abandon(&self, destination: &str, now: Timestamp) -> Result<(), StoreError> {
+        let mut transaction = self.indexed().await?;
+        sqlx::query("UPDATE delivery SET settled = TRUE WHERE topic = 'telemetry' AND destination = ?").bind(destination).execute(&mut *transaction).await?;
+        evict(&mut transaction, now).await?;
+        Ok(transaction.commit().await?)
+    }
+
     pub async fn expire(&self, now: Timestamp) -> Result<(), StoreError> {
         let mut transaction = self.indexed().await?;
         evict(&mut transaction, now).await?;
@@ -163,13 +170,9 @@ async fn evict(connection: &mut SqliteConnection, now: Timestamp) -> sqlx::Resul
     let expired = sqlx::query(
         "
         DELETE FROM telemetry_batch WHERE sequence IN (
-            SELECT sequence FROM retention CROSS JOIN telemetry_batch AS batch ON signal = subject AND received < ?1 - age
-            WHERE NOT EXISTS (
-                SELECT 1 FROM delivery JOIN telemetry_destination ON name = destination
-                WHERE topic = 'telemetry' AND item = json_array(signal, batch.sequence) AND NOT settled AND named >= ?1 - age
-            )
-        );
-        DELETE FROM telemetry_destination WHERE named < ?1 - (SELECT max(age) FROM retention);
+            SELECT sequence FROM retention CROSS JOIN telemetry_batch AS batch ON signal = subject AND received < ? - age
+            WHERE NOT EXISTS (SELECT 1 FROM delivery WHERE topic = 'telemetry' AND item = json_array(signal, batch.sequence) AND NOT settled)
+        )
         ",
     );
     expired.bind(UnixNanos::from(now)).execute(connection).await.map(drop)
@@ -196,13 +199,12 @@ impl TelemetryStore {
         let repeated = held.map(|row| Ok::<_, sqlx::Error>((content(&row)? == encoded).then_some(row.try_get::<i64, _>("sequence")?))).transpose()?.flatten();
         let recorded = sqlx::query_scalar::<_, i64>(
             "
-            INSERT INTO telemetry_destination SELECT value, ?1 FROM json_each(?2) WHERE TRUE ON CONFLICT (name) DO UPDATE SET named = max(named, excluded.named);
-            UPDATE telemetry_batch SET received = max(received, ?1) WHERE sequence = ?3;
-            DELETE FROM telemetry_batch WHERE sequence IS NOT ?3 AND (signal, identity) = (?4, ?5);
-            INSERT INTO telemetry_batch (received, signal, identity, payload, first, last) SELECT ?1, ?4, ?5, ?6, ?7, ?8 WHERE ?3 IS NULL RETURNING sequence;
+            UPDATE telemetry_batch SET received = max(received, ?1) WHERE sequence = ?2;
+            DELETE FROM telemetry_batch WHERE sequence IS NOT ?2 AND (signal, identity) = (?3, ?4);
+            INSERT INTO telemetry_batch (received, signal, identity, payload, first, last) SELECT ?1, ?3, ?4, ?5, ?6, ?7 WHERE ?2 IS NULL RETURNING sequence;
             ",
         );
-        let recorded = recorded.bind(UnixNanos::from(received)).bind(Json(destinations)).bind(repeated).bind(signal).bind(identity).bind(payload).bind(first).bind(last);
+        let recorded = recorded.bind(UnixNanos::from(received)).bind(repeated).bind(signal).bind(identity).bind(payload).bind(first).bind(last);
         let recorded = recorded.fetch_optional(&mut *transaction).await?;
         if let Some(sequence) = recorded {
             index(&mut transaction, sequence, &rows).await?;

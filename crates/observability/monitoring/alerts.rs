@@ -4,6 +4,7 @@ use core::str::FromStr;
 use core::time::Duration;
 use std::collections::BTreeMap;
 
+use itertools::Itertools;
 use jiff::{Span, SpanRelativeTo, Timestamp};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -45,8 +46,7 @@ impl FromStr for BurnRateRule {
         let refused = || InvalidSetting::new("alert", format!("`{text}` is no name=budget:short-window:long-window, such as page=0.02:5m:1h"));
         let (name, windows) = text.split_once('=').filter(|(name, _)| !name.is_empty()).ok_or_else(refused)?;
         let [budget, short, long] = windows.split(':').collect::<Vec<_>>().try_into().map_err(|_| refused())?;
-        let window = |stated: &str| stated.parse::<Span>().and_then(|span| span.to_duration(SpanRelativeTo::days_are_24_hours())).and_then(Duration::try_from).map_err(|_| refused());
-        Ok(Self { name: name.to_owned(), budget: budget.parse().map_err(|_| refused())?, short: window(short)?, long: window(long)? })
+        Ok(Self { name: name.to_owned(), budget: budget.parse().map_err(|_| refused())?, short: window(short).ok_or_else(refused)?, long: window(long).ok_or_else(refused)? })
     }
 }
 
@@ -73,12 +73,49 @@ pub struct ThresholdRule {
     pub held: Duration,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, strum::EnumDiscriminants)]
 #[serde(rename_all = "snake_case")]
+#[strum_discriminants(name(BoundKind), derive(strum::Display, strum::EnumString), strum(serialize_all = "snake_case"))]
 pub enum Bound {
     Above { limit: f64, fresh_for: Duration },
     Below { limit: f64, fresh_for: Duration },
     Absent,
+}
+
+impl FromStr for ThresholdRule {
+    type Err = InvalidSetting;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let rule = text.split_once('=').filter(|(name, _)| !name.is_empty()).and_then(|(name, stated)| {
+            let (kind, settings) = stated.split_once(':')?;
+            let limited = |bound: fn(f64, Duration) -> Bound| {
+                let [limit, held, fresh_for] = settings.split(':').collect_array()?;
+                let limit = limit.parse::<f64>().ok().filter(|limit| limit.is_finite())?;
+                Some((bound(limit, window(fresh_for)?), window(held)?))
+            };
+            let (bound, held) = match kind.parse::<BoundKind>().ok()? {
+                BoundKind::Above => limited(|limit, fresh_for| Bound::Above { limit, fresh_for }),
+                BoundKind::Below => limited(|limit, fresh_for| Bound::Below { limit, fresh_for }),
+                BoundKind::Absent => window(settings).map(|held| (Bound::Absent, held)),
+            }?;
+            Some(Self { name: name.to_owned(), bound, held })
+        });
+        rule.ok_or_else(|| {
+            let reason = format!("`{text}` is no name=above:limit:held:fresh-for, name=below:limit:held:fresh-for or name=absent:held, such as queue=above:1000:10m:3m");
+            InvalidSetting::new("alert", reason)
+        })
+    }
+}
+
+impl fmt::Display for ThresholdRule {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { name, bound, held } = self;
+        write!(out, "{name}={}", BoundKind::from(bound))?;
+        match bound {
+            Bound::Above { limit, fresh_for } | Bound::Below { limit, fresh_for } => write!(out, ":{limit}:{}:{}", shown(*held), shown(*fresh_for)),
+            Bound::Absent => write!(out, ":{}", shown(*held)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -95,6 +132,8 @@ impl From<ProbeIdentity<'_>> for BTreeMap<String, String> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn window(stated: &str) -> Option<Duration> { stated.parse::<Span>().and_then(|span| span.to_duration(SpanRelativeTo::days_are_24_hours())).and_then(Duration::try_from).ok() }
 
 // --- [BURN_RATES]
 
@@ -126,6 +165,14 @@ impl ObjectiveReport<'_> {
 // --- [THRESHOLDS]
 
 impl ThresholdRule {
+    #[must_use]
+    pub const fn period(&self) -> Duration {
+        match self.bound {
+            Bound::Above { fresh_for, .. } | Bound::Below { fresh_for, .. } => self.held.saturating_add(fresh_for),
+            Bound::Absent => self.held,
+        }
+    }
+
     pub fn evaluate(&self, subject: BTreeMap<String, String>, samples: impl IntoIterator<Item = (Timestamp, f64)>, through: Timestamp) -> Alert<ThresholdState> {
         let mut samples = samples.into_iter().filter(|(at, value)| *at <= through && !value.is_nan()).collect::<Vec<_>>();
         samples.sort_by_key(|(at, _)| *at);

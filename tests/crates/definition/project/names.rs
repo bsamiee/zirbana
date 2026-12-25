@@ -12,12 +12,13 @@ use zirbana::container::ImageReference;
 use zirbana::daemon::{Program, WorkingDirectory};
 use zirbana::errors::InvalidValue;
 use zirbana::machine::{Certificate, Cipher, Compression, HostKeyAlgorithm, KeyExchange, Mac, PublicKey};
-use zirbana::names::{ContainerVariable, Domain, Endpoint, Folder, Host, HttpsEndpoint, Key, Name, Platform, UserName, VariableName};
+use zirbana::names::{ContainerVariable, Domain, Endpoint, Folder, Host, HttpsEndpoint, Key, Name, Platform, Threshold, UserName, VariableName};
 use zirbana::provider::github::{Branch, Repository};
 use zirbana::provider::incus::SocketPath;
 use zirbana::provider::{DatabaseUrl, ProviderName};
 use zirbana::quantities::{Days, Duration, Interval, Size};
 use zirbana::reference::{Address, Id, Kind, ProcessReference, ZoneId};
+use zirbana::resource::bucket::WebOrigin;
 use zirbana::resource::postgres::{ExtensionName, ExtensionVersion};
 use zirbana::route::Email;
 use zirbana_project_tests::project;
@@ -94,6 +95,16 @@ fn found<T: FromStr<Err = InvalidValue>>(text: &str) -> Option<String> { text.pa
     &["mysql://state.internal/studio", "postgresql://state.internal/", "postgresql:/studio", "postgresql://state.internal//"]
 )]
 #[case::https_endpoint(kept::<HttpsEndpoint>, &["https://a.example/v1"], &["http://a.example/v1"])]
+#[case::web_origin(
+    kept::<WebOrigin>,
+    &["https://shop.example.com", "http://localhost:5173", "http://[::1]:8080"],
+    &["*", "https://*.example.com", "https://shop.example.com/", "https://shop.example.com:443", "https://Shop.example.com", "shop.example.com", "ftp://shop.example.com", "null"]
+)]
+#[case::threshold(
+    kept::<Threshold>,
+    &["disk=above:0.9:10m:3m", "load=below:-1:1h 30m:3m", "heartbeat=absent:5m"],
+    &["=absent:5m", "disk=near:0.9:10m:3m", "disk=above:0.9:10m", "disk=above:0.9:10:3m", "disk=above:0.9:10x:3m", "heartbeat=absent:0.9:5m", "heartbeat=absent:0s"]
+)]
 #[case::zone(kept::<ZoneId>, &["zone:2.0.192.in-addr.arpa", "zone:7box"], &["example.com", "zone:192.0.2.1", "zone:7"])]
 #[case::environment(kept::<Id<{ Kind::Environment }>>, &["environment:pg"], &["environment:local", "production", "machine:web"])]
 #[case::app(kept::<Id<{ Kind::App }>>, &["app:local", "app:pg"], &["app:shop/process:web"])]

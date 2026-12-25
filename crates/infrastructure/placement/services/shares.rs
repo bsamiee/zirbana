@@ -7,6 +7,7 @@ use serde::Serialize;
 use strum::VariantArray;
 use zirbana::quantities::{Days, Duration, Size};
 use zirbana::reference::{Address, Id, Kind, Origin};
+use zirbana::resource::bucket::WebOrigin;
 use zirbana::resource::identity::Identity;
 use zirbana::resource::postgres::{Extension, Limits, Setting, Structure};
 use zirbana_postgres::installation::{Installation, InvalidSettings};
@@ -107,9 +108,10 @@ impl fmt::Display for ShareKind {
                 let messages = self.messages().map(|message| format!("{} {message}", message.name.kind()));
                 extended.into_iter().chain(configured).chain([limited]).chain(structured).chain(messages).collect_vec()
             }
-            Self::Bucket(BucketPolicy { public, expire, lock }) => {
+            Self::Bucket(BucketPolicy { public, expire, lock, origins }) => {
                 let access = [if *public { "public" } else { "private" }, if *lock { "locked" } else { "unlocked" }].map(str::to_owned);
-                vec![format!("bucket {}", iter::chain(access, expire.map(|expire| format!("expires after {expire}"))).format(", "))]
+                let answered = origins.iter().map(|origin| format!("answers pages of {origin}"));
+                vec![format!("bucket {}", iter::chain(access, expire.map(|expire| format!("expires after {expire}"))).chain(answered).format(", "))]
             }
             Self::Prefix | Self::Identity(_) => Vec::new(),
         };
@@ -117,11 +119,12 @@ impl fmt::Display for ShareKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct BucketPolicy {
     pub public: bool,
     pub expire: Option<Days>,
     pub lock: bool,
+    pub origins: BTreeSet<WebOrigin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
