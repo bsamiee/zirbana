@@ -121,7 +121,7 @@ def test_the_worker_keeps_the_contract(tmp_path: Path, caplog: pytest.LogCapture
                 async def run() -> object:
                     observed["effects"].append(name)
                     await asyncio.sleep(0)
-                    for asked in effect.get("asks", []):
+                    for asked in asks if isinstance(asks := effect.get("asks"), list) else ():
                         await follow(asked, job)
                     return fail() if "fails" in effect else effect["returns"]
 

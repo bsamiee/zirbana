@@ -388,10 +388,7 @@ impl<S: Store> Run<'_, S> {
             }),
         };
         let unfinished = self.unfinished.entry(lease.delivery).or_default();
-        let expected = match self.in_hand.contains(&lease.delivery) {
-            false => Err(ErrorCode::LeaseExpired),
-            true => self.model.operate(lease.delivery, (&operation, number.get()), delay, result),
-        };
+        let expected = if self.in_hand.contains(&lease.delivery) { self.model.operate(lease.delivery, (&operation, number.get()), delay, result) } else { Err(ErrorCode::LeaseExpired) };
         match &expected {
             Ok(None) if operation.kind == OperationKind::Step => _ = unfinished.insert(operation.name.clone()),
             Ok(Some(_)) if operation.kind == OperationKind::Step => _ = unfinished.remove(&operation.name),

@@ -52,7 +52,7 @@ await Promise.all(rows.map(({ name, reasons = [], effects = [], results = [], fa
         } else if ('step' in word) {
             observed.results.push(await job.step(word.step, async () => {
                 observed.effects.push(word.step);
-                await Array.fromAsync(word.asks ?? [], (asked) => follow(asked, job, over, stop));
+                await Array.fromAsync(word.asks ?? [], (inner) => follow(inner, job, over, stop));
                 return word.fails === true ? fail() : word.returns;
             }));
         } else if ('sleep' in word) await job.sleep(word.sleep);

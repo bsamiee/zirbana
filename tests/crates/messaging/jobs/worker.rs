@@ -382,12 +382,12 @@ async fn a_step_that_ran_beside_another_and_is_gone_diverges_its_job() -> Result
     let (queue, stop) = (MemoryQueue::new(PositiveDuration::week()), Notify::new());
     let id = queue.send(NewJob::new(&1)?);
     let run = queue.worker(config()).run(ONE, stop.notified(), async |delivery| {
-        let step = async |name: &str| delivery.step(name, async || Ok::<_, JobsError>(1)).await.map(drop);
+        let record = async |name: &str| delivery.step(name, async || Ok::<_, JobsError>(1)).await.map(drop);
         if delivery.envelope().lease.attempt.get() == 1 {
-            let _recorded = tokio::join!(step("charge"), step("mail"));
+            let _recorded = tokio::join!(record("charge"), record("mail"));
             return Outcome::Retry { delay: None, reason: None };
         }
-        let _charged = step("charge").await;
+        let _charged = record("charge").await;
         stop.notify_one();
         Outcome::Completed
     });
