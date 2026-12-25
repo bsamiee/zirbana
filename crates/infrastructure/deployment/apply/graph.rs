@@ -101,7 +101,7 @@ impl<'plan> Planning<'plan> {
             protected: protected(self.operator.document, Some(self.named)),
             refusals: grouped::<_, _, Vec<_>>(unresolved).into_iter().map(|(subject, reasons)| (subject, reasons.join("\n"))).collect(),
         };
-        let stays = |address: &Address| !(matches!(address.segments(), [Segment::Network(_), Segment::Ingress]) || self.covers(address));
+        let stays = |address: &Address| !(matches!(address.segments(), [Segment::Network(_), Segment::Ingress] | [.., Segment::RouteTable]) || self.covers(address));
         let priced = |address: &Address| match address.segments() {
             [Segment::Machine(name)] => Some(self.inventory.machines.get(name).and_then(|machine| Some(machine.observed.as_ref()?.offer.prices.as_slice())).unwrap_or_default()),
             [Segment::Instance(_), Segment::Runtime] => {
@@ -201,6 +201,10 @@ impl<'plan> Planning<'plan> {
             }
             _ => Vec::new(),
         }
+    }
+
+    pub(crate) fn way<'host>(&'host self, host: &'host Name) -> impl Iterator<Item = &'host Name> {
+        iter::successors(Some(host), move |host| self.named.machines.iter().find(|machine| machine.id.name() == *host)?.connection.jump.as_ref().map(Id::name))
     }
 
     pub(crate) fn units(&self, address: &Address) -> BTreeSet<String> { self.placed(address).into_iter().map(|(_, unit)| unit).collect() }
@@ -480,11 +484,6 @@ impl<'plan> Relations<'plan> {
         self.planning.named.assets().any(|held| held.address() == address && held.attachment().is_some_and(|target| target.name() == host))
     }
 
-    fn way<'host>(&'host self, host: &'host Name) -> impl Iterator<Item = &'host Name> {
-        let machines = &self.planning.named.machines;
-        iter::successors(Some(host), move |host| machines.iter().find(|machine| machine.id.name() == *host)?.connection.jump.as_ref().map(Id::name))
-    }
-
     fn moves_to(&self, asset: &Segment, host: &Name) -> bool { self.moving.contains(&asset.clone().into()) && self.is_attached(asset, host) }
 
     fn runs_on(&self, app: &Name, process: Option<&Name>, host: &Name) -> bool {
@@ -500,8 +499,9 @@ impl<'plan> Relations<'plan> {
         let enters_at = |asset: &Segment| gateway.as_ref().is_some_and(|gateway| self.moves_to(asset, gateway.name()));
         let captures = |image: &Segment, host: &Name| named.assets().any(|asset| asset.address() == image.clone().into() && asset.machine().is_some_and(|machine| machine.name() == host));
         match (of.address.segments(), on.address.segments()) {
-            ([Segment::Network(_), Segment::Subnet(_) | Segment::Ingress], [Segment::Network(_)])
-            | ([Segment::Network(_), Segment::Ingress, Segment::Release], [Segment::Network(_), Segment::Ingress])
+            ([Segment::Network(_), Segment::Subnet(_)], [Segment::Network(_)])
+            | ([Segment::Network(_), Segment::Ingress], [Segment::Network(_)] | [Segment::Network(_), Segment::Subnet(_)])
+            | ([Segment::Network(_), Segment::Subnet(_), Segment::RouteTable] | [Segment::Network(_), Segment::Ingress, Segment::Release], [Segment::Network(_), Segment::Ingress])
             | ([Segment::Zone(_), Segment::Tunnel, Segment::Runtime], [Segment::Zone(_), Segment::Tunnel])
             | ([Segment::Machine(_), Segment::Artifacts] | [Segment::Machine(_), Segment::Ingress, Segment::Release], [Segment::Machine(_), Segment::Runtime])
             | ([Segment::Machine(_), Segment::Daemons | Segment::Release], [Segment::Machine(_), Segment::Services])
@@ -521,9 +521,9 @@ impl<'plan> Relations<'plan> {
                 needs(topology.joins(network, host)),
 
             ([Segment::Machine(host)], [Segment::Network(network), Segment::Subnet(cidr)]) => needs(topology.is_member(network, cidr, host)),
-            ([Segment::Machine(host), Segment::Runtime | Segment::Forwarding], [Segment::Machine(other)]) => needs(is_same || !is_leaving && self.way(host).any(|step| step == other)),
+            ([Segment::Machine(host), Segment::Runtime | Segment::Forwarding], [Segment::Machine(other)]) => needs(is_same || !is_leaving && planning.way(host).any(|step| step == other)),
             ([Segment::Machine(host)], [image @ Segment::Image(_)]) => after(captures(image, host)),
-            ([Segment::Machine(host), Segment::Runtime], [Segment::Network(network), Segment::Ingress]) => needs(self.way(host).any(|step| topology.joins(network, step))),
+            ([Segment::Machine(host), Segment::Runtime], [Segment::Network(network), Segment::Ingress]) => needs(planning.way(host).any(|step| topology.joins(network, step))),
             ([Segment::Machine(host), Segment::Runtime], [Segment::Network(network), Segment::Subnet(cidr), Segment::RouteTable]) =>
                 needs(topology.is_member(network, cidr, host) && !topology.routes_through(network, cidr, host)),
             ([Segment::Machine(host), Segment::Runtime], [asset, Segment::Attachment]) => needs(self.is_attached(asset, host) && !self.moves_to(asset, host)),
