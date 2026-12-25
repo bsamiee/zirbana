@@ -26,7 +26,7 @@ use crate::application::configuration::{self, Configuration, inherited};
 use crate::application::container::{Mode, Workload, gpu_request, process_name};
 use crate::application::image::{Runnable, Sources, image};
 use crate::application::process::Launch;
-use crate::application::task::{Purpose, Task, data, data_identity, settle_interrupted};
+use crate::application::task::{Purpose, Task, data_identity, data_shares, settle_interrupted};
 use crate::application::{AppHost, application, launching};
 use crate::errors::both;
 use crate::host::paths::EngineHome;
@@ -266,7 +266,7 @@ impl<'run> Starting<'run> {
     }
 
     async fn run(&self, step: &mut Step<'_, Address, DeploymentError>, app: &App, name: &Name, process: &Process) -> Result<Outputs, DeploymentError> {
-        let task = Task { host: self.host()?, app, name, process, machine: None, device: process.gpus.map(gpu_request) };
+        let task = Task { host: self.host()?, app, name, process, machine: None, device: process.gpus.map(gpu_request), last: self.claim.state().last_runs.get(&step.change.address).cloned() };
         Box::pin(task.run(self.purpose(app, process), async { self.configured(app) }, step)).await
     }
 
@@ -274,9 +274,8 @@ impl<'run> Starting<'run> {
         let LocalEnvironment { document, resources, .. } = self.environment;
         let (image, _) = self.configured(app)?;
         let settings = inherited(app).ok().map(|settings| settings.into_iter().map(|(name, value)| (name.to_string(), OsString::into_encoded_bytes(value))).collect::<BTreeMap<_, _>>());
-        let (docker, state) = (Some(&self.engine()?.docker), self.claim.state());
-        let shares = data(&resources.dependencies(document), &resources.instances, &app.id).into_iter().map(|(instance, share)| (instance.name(), share, docker));
-        let data = data_identity(&state.services, &self.environment.project, shares).await?;
+        let shares = data_shares(&resources.dependencies(document), &resources.instances, &app.id);
+        let data = data_identity(&self.claim.state().services, &self.project, shares, |_| Ok(Some(&self.engine()?.docker))).await?;
         Ok(Purpose::Release { contents: Fingerprint::of(&(process, settings, &image.reference.digest))?, data })
     }
 
