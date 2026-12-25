@@ -3,7 +3,8 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+use std::sync::nonpoison::{Mutex, MutexGuard};
 
 use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
@@ -156,7 +157,7 @@ impl MemoryQueue {
     }
 
     fn lock(&self) -> (MutexGuard<'_, State>, Moment) {
-        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.0.lock();
         let now = Moment { at: Instant::now(), wall: Timestamp::now() };
         state.delete_expired(now.at);
         (state, now)

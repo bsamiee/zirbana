@@ -1,4 +1,4 @@
-#![feature(default_field_values, error_reporter)]
+#![feature(default_field_values, error_reporter, nonpoison_mutex, sync_nonpoison)]
 
 #[cfg(feature = "bindings")]
 pub mod bindings;
