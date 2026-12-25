@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, TryStreamExt, stream};
+use http::StatusCode;
 use itertools::{Either, Itertools};
 use nonempty_collections::{NEVec, NonEmptyIterator, nev};
 use oci_spec::distribution::Reference;
@@ -25,7 +26,7 @@ use zirbana_configuration::{GeneratedFile, ProjectError, SourceTree};
 use zirbana_docker::images::Image;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_filesystem::Cache;
-use zirbana_registry::{Client, PinnedImage, RegistryError, platforms};
+use zirbana_registry::{Client, PinnedImage, platforms};
 
 use crate::DeploymentError;
 use crate::containers::resolve_images;
@@ -255,9 +256,9 @@ impl Builds<'_> {
         let pulled = |machine: &Name, platform: Option<Platform>, digests: Vec<&Digest>| {
             let (kept, failed): (Vec<_>, Vec<_>) = digests.iter().filter_map(|digest| published.get(digest)).map(Result::as_ref).partition_result();
             let runs = |variant: &Platform| platform.as_ref().is_none_or(|running| platforms::compare(running, variant).is_some_and(Ordering::is_ge));
-            match (kept.iter().find(|(_, variants)| variants.iter().any(runs)), failed.into_iter().find(|error| !error.is_missing()), repository) {
+            match (kept.iter().find(|(_, variants)| variants.iter().any(runs)), failed.into_iter().find(|error| error.status() != Some(StatusCode::NOT_FOUND)), repository) {
                 (Some((image, _)), ..) => Ok(image.clone()),
-                (None, Some(unread), _) => Err(DeploymentError::from(RegistryError::from(Arc::clone(unread))).at(Segment::Machine(machine.clone()))),
+                (None, Some(unread), _) => Err(DeploymentError::from(Arc::clone(unread)).at(Segment::Machine(machine.clone()))),
                 (None, None, repository) => {
                     let variants = kept.iter().flat_map(|(_, variants)| variants).map(|variant| platforms::display(variant).to_string()).unique().join(", ");
                     let reason = match repository {
