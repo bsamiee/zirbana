@@ -6,8 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::incus::{Endpoint, Project, Row, snapshots};
-use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Standing, Submission};
+use zirbana_accounts::{Kind, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Standing, Submission};
 
 use super::{Instance, PROVIDER, Properties};
 use crate::machines::{Machine, PowerState};
@@ -54,10 +53,14 @@ struct Taken {
 
 #[async_trait]
 impl Kind<Project> for InstanceSnapshot {
+    type Native = Row;
+
     const ENDPOINT: Endpoint = Endpoint { names: &["instances", "snapshots"], query: &[] };
     const MARKS: bool = false;
 
-    fn rows(project: &Project) -> BoxStream<'_, Result<Row, ProviderError>> { snapshots(Machine::rows(project)) }
+    fn rows<'scope>(project: &'scope Project, _: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Row, ProviderError>> { snapshots(project.client.rows(vec!["instances"])) }
+
+    fn id(_: &Project, request: &SnapshotRequest<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(format!("{}/{}", request.machine.identity.id, Owner::name("snapshot", owner)))) }
 
     async fn observe(_: &Project, Row { id, native }: Row) -> Result<Observation<Self>, ProviderError> {
         let taken = PROVIDER.decode::<Taken>(native)?;
