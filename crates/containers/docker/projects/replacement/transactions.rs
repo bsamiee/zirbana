@@ -83,7 +83,7 @@ impl Record {
 
 #[derive(Debug)]
 pub(crate) struct Transaction {
-    pub(super) id: String,
+    pub(crate) id: String,
     pub(crate) records: Vec<Record>,
     left: Option<Handover>,
 }
@@ -121,6 +121,8 @@ impl Transaction {
     pub(super) fn keeps_predecessors(&self) -> bool { self.id.ends_with("true") }
 
     pub(crate) fn concerns(&self, name: &str) -> bool { self.id.starts_with(&key(name)) || self.records.iter().any(|record| record.name == name) }
+
+    pub(super) fn installed(&self, id: &str) -> bool { self.candidates().any(|record| record.id == id) }
 
     pub(crate) fn candidates(&self) -> impl DoubleEndedIterator<Item = &Record> { self.records.iter().filter(|record| record.is_candidate()) }
 
@@ -175,6 +177,11 @@ pub(super) fn retained_address(project: &Project, id: &str) -> String { format!(
 
 impl Docker {
     pub(super) async fn transactions(&self, project: &Project) -> Result<Vec<Transaction>, DockerError> {
+        project.orphans_finished().await;
+        self.read_transactions(project).await
+    }
+
+    pub(super) async fn read_transactions(&self, project: &Project) -> Result<Vec<Transaction>, DockerError> {
         let containers = self.project_containers(project).await?;
         let own = containers.iter().filter(|held| project.matches(held.labels.as_ref())).filter_map(|held| held.id.as_ref()).collect::<BTreeSet<_>>();
         let mut transactions = Transaction::read(project, containers.iter().flat_map(Named::listed));

@@ -14,7 +14,7 @@ use zirbana::app::process::{Ready, Restart, Start, Supervision};
 use zirbana::app::source::Source;
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;
-use zirbana::environment::{Backups, Environment, Scheduling};
+use zirbana::environment::{Backups, Environment};
 use zirbana::errors::grouped;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::{Name, VariableName};
@@ -25,7 +25,8 @@ use zirbana_docker::projects::Observation;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Routing, ServiceEngine, interface, major, ports};
 use zirbana_placement::connection::{Binding, Bindings};
-use zirbana_placement::placement::{Candidates, Placement};
+use zirbana_placement::network::Routes;
+use zirbana_placement::placement::{Intent, Placement};
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::resources::{Resources, Run, runs};
 use zirbana_placement::scheduling::Choice;
@@ -97,7 +98,6 @@ pub enum Scope {
     Named {
         #[serde(skip_serializing_if = "Selection::is_empty")]
         selection: Selection,
-        scheduling: Scheduling,
         #[serde(skip_serializing_if = "BTreeMap::is_empty")]
         choices: BTreeMap<Address, Choice>,
         basis: Option<Fingerprint>,
@@ -105,7 +105,7 @@ pub enum Scope {
         schemas: Vec<Schema>,
         ingress: Option<Box<Withheld<zirbana::route::Ingress>>>,
         #[serde(rename = "privatePaths")]
-        private_paths: zirbana_placement::network::Routes,
+        private_paths: Routes,
         #[serde(flatten)]
         archiving: Option<Box<Archiving>>,
         routes: Vec<Addressed>,
@@ -281,44 +281,39 @@ impl Plan {
 
     #[must_use]
     pub fn named<'image>(document: &Document, environment: &Environment, placement: &Placement, images: impl IntoIterator<Item = &'image PinnedImage>, inventory: Inventory) -> Self {
-        Self::project(document, environment, placement, images, inventory, |on| Some(on.clone()), |on| on.iter().map(|(machine, &copies)| (machine.clone(), copies)).collect())
+        let runs = placement.processes.iter().map(|run| Run { on: run.on.iter().map(|(machine, &copies)| (machine.clone(), copies)).collect(), ..run.clone() });
+        let decided = (placement.choices.clone(), placement.paths.clone());
+        Self::project((document, environment), (&placement.resources, &placement.routes), runs, decided, images, inventory, |on| Some(on.clone()))
     }
 
-    pub(crate) fn unplaced<'image>(
-        document: &Document,
-        environment: &Environment,
-        placement: &Placement<Candidates, Candidates>,
-        images: impl IntoIterator<Item = &'image PinnedImage>,
-        inventory: Inventory,
-    ) -> Self {
-        Self::project(document, environment, placement, images, inventory, |_| None, |_| BTreeMap::new())
+    pub(crate) fn unplaced<'image>(document: &Document, environment: &Environment, intent: &Intent, images: impl IntoIterator<Item = &'image PinnedImage>, inventory: Inventory) -> Self {
+        let runs = intent.processes.iter().map(|run| Run { on: BTreeMap::new(), ..run.clone() });
+        Self::project((document, environment), (&intent.resources, &intent.routes), runs, <_>::default(), images, inventory, |_| None)
     }
 
-    fn project<'image, M: Clone, P: Clone>(
-        document: &Document,
-        environment: &Environment,
-        placement: &Placement<M, P>,
+    fn project<'image, M: Clone>(
+        (document, environment): (&Document, &Environment),
+        (resources, routes): (&Resources<M, InstancePlacement<M>>, &[Addressed]),
+        runs: impl IntoIterator<Item = Run<BTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>>>,
+        (choices, paths): (BTreeMap<Address, Choice>, Routes),
         images: impl IntoIterator<Item = &'image PinnedImage>,
         mut inventory: Inventory,
         machine: impl Fn(&M) -> Option<Id<{ Kind::Machine }>>,
-        copies: impl Fn(&P) -> BTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>,
     ) -> Self {
         let closed = "SSH is closed to the declared `operators`, so machines behind it were not read. `apply` opens it first and plans the rest then";
         inventory.notes.extend(inventory.excludes_operators().then(|| closed.to_owned()));
         let scope = Scope::Named {
             selection: Selection::default(),
-            scheduling: environment.scheduling,
-            choices: placement.choices.clone(),
-            routes: placement.routes.clone(),
+            choices,
+            routes: routes.to_vec(),
             images: images.into_iter().cloned().sorted_unstable_by(|left, right| left.reference.cmp(&right.reference)).map(Withheld::from).collect(),
             inventory: Box::new(inventory),
             ingress: environment.ingress.clone().map(|ingress| Box::new(ingress.into())),
-            private_paths: placement.paths.clone(),
+            private_paths: paths,
             basis: None,
             schemas: Vec::new(),
-            archiving: environment.backup.clone().map(|backups| Box::new(Archiving { backup: backups.into(), coverage: Coverage::of(&placement.resources.instances) })),
+            archiving: environment.backup.clone().map(|backups| Box::new(Archiving { backup: backups.into(), coverage: Coverage::of(&resources.instances) })),
         };
-        let runs = placement.processes.iter().map(|run| Run { on: copies(&run.on), ..run.clone() });
         let placed = |InstancePlacement { hosting, major }: &_| {
             let hosting = match hosting {
                 Hosting::Machine { engine, on } => Hosting::Machine { engine: *engine, on: machine(on) },
@@ -326,7 +321,7 @@ impl Plan {
             };
             InstancePlacement { hosting, major: *major }
         };
-        Self::new((document, Some(environment)), &placement.resources, runs, &machine, placed, scope)
+        Self::new((document, Some(environment)), resources, runs, &machine, placed, scope)
     }
 
     fn new<M: Clone, P: Clone>(
@@ -363,7 +358,7 @@ fn application<P>(app: &App, runs: Vec<Run<BTreeMap<Id<{ Kind::Machine }>, NonZe
     let (source, access) = match &app.source {
         Source::Files(files) => (format!("files at {}", files.folder.display()), "loopback"),
         Source::Base(base) => (format!("build at {}", base.folder().display()), "bridge"),
-        Source::Image(image) => (image.reference().whole(), "bridge"),
+        Source::Image(image) => (image.reference.to_string(), "bridge"),
     };
     let resources = app.connections().map(|(key, need)| {
         let supplier = match bindings.get(app, key) {

@@ -17,8 +17,8 @@ use zirbana_deployment::ownership;
 use zirbana_machine::Machine;
 use zirbana_placement::resources::resolved;
 use zirbana_placement::services::NativeNames;
-use zirbana_service_manager::supervision::Scope;
-use zirbana_service_manager::{Schedule, Service, ServiceId};
+use zirbana_service_manager::supervision::{Period, Scope};
+use zirbana_service_manager::{Schedule, Service, ServiceId, Timing};
 use zirbana_ssh::authentication::Auth;
 use zirbana_ssh_tests::Container;
 
@@ -68,7 +68,8 @@ async fn a_review_and_a_status_read_the_units_of_a_host_by_the_names_an_apply_gi
     let project = Project::from_json(&serde_json::to_vec(&document)?)?;
     let installed = resolved(project.document(), SYSTEM, &NativeNames::default()).map_err(|refusals| refusals.first().to_string())?.daemons;
     let installed = installed.iter().map(|stated| Service { program: "/usr/bin/sleep".to_owned(), ..service(&prefix, stated, &services.home, Path::new("/")) });
-    let archive = Service { id: ServiceId::new(format!("{prefix}{BACKUP}"), Scope::System), program: "/usr/bin/true".to_owned(), schedule: Some(Schedule::Interval(Duration::from_hours(24))), .. };
+    let daily = Schedule { timing: Timing::Interval(Period::from_mins(24 * 60).ok_or("a day has slots")?), within: Duration::from_mins(5) };
+    let archive = Service { id: ServiceId::new(format!("{prefix}{BACKUP}"), Scope::System), program: "/usr/bin/true".to_owned(), schedule: Some(daily), .. };
     services.reconcile(&prefix, &installed.chain([archive]).collect::<Vec<_>>(), NonZero::<usize>::MIN).await.map_err(|failures| failures.first().to_string())?;
 
     let held = planned(&[daemon("agent", "600")]).await?;
@@ -77,8 +78,8 @@ async fn a_review_and_a_status_read_the_units_of_a_host_by_the_names_an_apply_gi
     let former = listed(&held, "remove daemon:former, as nothing declares it").ok_or_else(|| held.clone())?;
     assert!(former.contains("interruption: service"), "{former}");
     assert!(listed(&held, "remove machine:web/daemon:backup, as nothing declares it").is_some(), "no database asks for the timer: {held}");
-    for (daemon, is_installed) in [("daemon:agent", true), ("daemon:backup", true), ("daemon:absent", false)] {
-        let status = run(&["daemon", "status", daemon, environment.as_ref()]).await?;
+    for (named, is_installed) in [("daemon:agent", true), ("daemon:backup", true), ("daemon:absent", false)] {
+        let status = run(&["daemon", "status", named, environment.as_ref()]).await?;
         assert_eq!(status.contains("  web · system · systemd · "), is_installed, "{status}");
     }
 

@@ -20,7 +20,7 @@ use super::report::{Effect, Outcome, Reason, Settlement, Stage, Target};
 use super::{Applied, RemovalError, Retirement, Role, Selection, changed, in_use};
 use crate::DeploymentError;
 use crate::ingress::{detach, dns};
-use crate::machines::daemons::{manager, supervise};
+use crate::machines::daemons::{manager, service_prefix, supervise};
 use crate::ownership::{WorkloadLabel, labelled};
 use crate::suppliers::Suppliers;
 
@@ -52,8 +52,7 @@ impl Removing<'_> {
         let performed = match Role::of(address, step.change.part_of.is_some()) {
             Role::Gateway => self.close(address).await,
             Role::Workloads | Role::Services | Role::Networks => Box::pin(self.discard(step)).await,
-            Role::Daemons => self.stop(address, |daemon| daemon.name().as_ref() != BACKUP && self.inputs.protection(&self.suppliers.claim.state(), &daemon.into()).is_none()).await,
-            Role::Timer => self.stop(address, |daemon| daemon.name().as_ref() == BACKUP).await,
+            Role::Daemons | Role::Timer => self.stop(address).await,
             Role::Server => Box::pin(self.clear(step)).await,
             Role::Share => Err(RemovalError::refused("its server still holds what nobody named").into()),
             Role::Route | Role::Zone | Role::Machine | Role::Hosted | Role::Object => return Box::pin(self.supply(step)).await,
@@ -91,14 +90,18 @@ impl Removing<'_> {
         }
     }
 
-    async fn stop(&self, step: &Address, is_included: impl Fn(&Id<{ Kind::Daemon }>) -> bool) -> Result<(), DeploymentError> {
+    async fn stop(&self, step: &Address) -> Result<(), DeploymentError> {
         self.reviewed(step)?;
         let zirbana_docker::Host::Ssh(connection) = self.runtime(step)?.docker.host() else {
             return Err(RemovalError::refused("the supervisor of its machine has no SSH connection").into());
         };
-        let machine = Machine::from(connection.clone());
+        let (machine, state) = (Machine::from(connection.clone()), self.suppliers.claim.state());
         let home = machine.home().await?;
-        supervise(&manager(machine, &home), self.suppliers.connections.project, None, &[], &is_included, self.bound).await
+        let is_included = |daemon: &Id<{ Kind::Daemon }>| match step.segments() {
+            [_, Segment::Daemon(timer)] => daemon.name() == timer,
+            _ => daemon.name().as_ref() != BACKUP && self.inputs.protection(&state, &daemon.into()).is_none(),
+        };
+        supervise(&manager(machine, &home), &service_prefix(self.suppliers.connections.project), None, &[], &is_included, self.bound).await
     }
 
     // --- [CONTAINERS]
@@ -112,7 +115,6 @@ impl Removing<'_> {
 
     async fn discard(&self, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
         let runtime = self.runtime(&step.change.address)?;
-        self.suppliers.claim.require_current().await?;
         let ids = self.members(&step.change.address).map(|member| member.id).collect::<BTreeSet<_>>();
         let (independent, dependent): (Vec<_>, Vec<_>) = self.members(&step.change.address).partition(|member| member.before.iter().all(|user| !ids.contains(user.as_str())));
         let mut failures = Vec::new();

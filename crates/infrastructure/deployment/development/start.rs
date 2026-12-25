@@ -165,6 +165,7 @@ impl<'run> Starting<'run> {
             }
         };
         let Some((docker, daemon)) = reached else { return Ok(()) };
+        let docker = self.claim.fenced(docker);
         let checkout = self.claim.state().checkout.clone().map(|checkout| checkout.bound(&docker, daemon.info.id.as_deref())).transpose()?;
         let binding = self.claim.update(|state| {
             state.checkout = checkout;
@@ -192,8 +193,9 @@ impl<'run> Starting<'run> {
 
     async fn supervise(&self) -> Result<(), DeploymentError> {
         let LocalEnvironment { host, resources, project, bound, .. } = self.environment;
-        let services = resources.daemons.iter().map(|daemon| service(&service_prefix(project), daemon, &host.home, &host.root)).collect::<Vec<_>>();
-        supervise(&manager(Machine::Local, &host.home), project, None, &services, &|daemon| !self.environment.keeps(&self.claim.state(), &daemon.into()), *bound).await
+        let prefix = service_prefix(project);
+        let services = resources.daemons.iter().map(|daemon| service(&prefix, daemon, &host.home, &host.root)).collect::<Vec<_>>();
+        supervise(&manager(Machine::Local, &host.home), &prefix, None, &services, &|daemon| !self.environment.keeps(&self.claim.state(), &daemon.into()), *bound).await
     }
 
     // --- [SERVICES]
@@ -220,7 +222,7 @@ impl<'run> Starting<'run> {
             drawing.await?;
             let mut session = self.session.lock();
             session.moved = replaced.into_iter().chain(core::mem::take(&mut session.moved)).collect();
-            Ok((record, operations))
+            Ok(operations)
         };
         start(docker, project, *bound, &services.reserved_ports(), prepare, self.claim, step).await
     }
@@ -253,7 +255,7 @@ impl<'run> Starting<'run> {
                 Source::Image(_) => None,
                 Source::Base(_) | Source::Files(_) => {
                     let apps = document.apps.iter().collect::<Vec<_>>();
-                    let sources = self.sources.get_or_try_init(async || Sources::open(host, &apps, *bound).await).await?;
+                    let sources = self.sources.get_or_try_init(async || Sources::open(host, &document.apps, &apps, *bound).await).await?;
                     let written = sources.write(app).await?;
                     self.session.lock().files.extend(written);
                     Some(sources.capture(&document.backend, app, nev![daemon.platform.clone()], Some((docker, &daemon.platform))).await?)

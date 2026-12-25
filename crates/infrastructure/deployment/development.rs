@@ -19,7 +19,7 @@ use zirbana::daemon::Scope;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Segment};
-use zirbana_docker::containers::ports::published;
+use zirbana_docker::containers::ports::{self, published};
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Daemon, Docker, DockerError, Label, Owner, Project};
@@ -29,7 +29,6 @@ use zirbana_machine::Machine;
 use zirbana_placement::catalog::{ServiceEngine, service_memory};
 use zirbana_placement::resources::Resources;
 use zirbana_provisioning::graph::Graph;
-use zirbana_registry::RegistryError;
 use zirbana_service_manager::ServiceError;
 
 use self::graph::{Reading, here};
@@ -194,7 +193,7 @@ impl<'run> LocalEnvironment<'run> {
     pub(crate) async fn apply(&self, run: &Run) -> Result<Applied, DeploymentError> {
         self.claimed(run, async |claim| {
             let mut plan = run.bounded(async || self.planned(&claim.state(), false).await).await?;
-            let graph = plan.graph.take().map(|Kept(graph)| graph).ok_or_else(|| DeploymentError::Unplaced { environment: plan.environment.clone() })?;
+            let graph = plan.graph.take().map(|Kept(graph)| graph).ok_or_else(|| DeploymentError::Unplanned { name: plan.environment.clone() })?;
             let declared = graph.iter().map(|change| change.address.clone()).chain(self.document.apps.iter().map(|app| Address::from(&app.id))).collect::<BTreeSet<_>>();
             let forgetting = claim.update(|state| {
                 state.guard(&protected(self.document, None), |_| true);
@@ -285,8 +284,8 @@ impl<'run> LocalEnvironment<'run> {
     fn disposable(&self, observed: Observation, state: &Snapshot) -> Observation {
         let declared = self.resources.dependencies(self.document);
         let kept = state.kept_units(&self.project, |address| declared.declares(address));
-        let containers = observed.containers.into_iter().filter(|held| name_of(held).is_none_or(|name| !kept.contains(name)));
-        Observation { containers: containers.collect(), ..observed }
+        let serving = observed.containers.iter().filter(|held| name_of(held).is_some_and(|name| kept.contains(name))).filter_map(|held| held.id.clone()).collect();
+        Observation { serving, ..observed }
     }
 
     async fn operations(
@@ -299,12 +298,16 @@ impl<'run> LocalEnvironment<'run> {
         refused: &BTreeSet<NonZero<u16>>,
     ) -> Result<(Record, BTreeMap<(Name, NonZero<u16>), NonZero<u16>>, Operations), DeploymentError> {
         let (Self { host, resources, lifetime, bound, .. }, owner) = (self, self.owner()?);
-        let images = resolve_images((docker, &daemon.platform), resources.containers.iter().map(|container| &container.image), host, *bound).await?;
+        let images = resolve_images((docker, &daemon.platform), resources.containers.iter().map(|container| container.image.as_ref()), host, *bound).await?;
         let images = images.into_iter().map(|(reference, resolved)| (reference, resolved.map_err(Arc::new))).collect::<HashMap<_, _>>();
         let (placed, misplaced) = previous.place(resources.instances.iter().map(|instance| (instance, instance.placed)));
         let (drawn, undrawn) = services.credentials(placed, &observed);
         let unusable = misplaced.into_iter().map(|(address, error)| (address, error.into())).chain(undrawn).unique_by(|(address, _)| address.clone()).collect();
-        let (record, replaced) = assign_ports(drawn, services.ports(), &published(&observed.containers), refused)?;
+        let reserve = async |port: Option<NonZero<u16>>| match port {
+            Some(port) => ports::reserve(port).map(|held| held.map(|held| (port, held))),
+            None => ports::unused(&BTreeSet::new()).next().transpose(),
+        };
+        let (record, replaced, _) = assign_ports(drawn, services.ports(), &published(&observed.containers), refused, reserve).await?;
         let durable = observed.containers.iter().filter(|container| labelled(labels(container), WorkloadLabel::ServiceEngine).is_some() && labelled(labels(container), Label::Session).is_none());
         let durable = durable.filter_map(name_of).map(str::to_owned).collect();
         let (retain_others, lifetime) = match lifetime {
@@ -314,7 +317,7 @@ impl<'run> LocalEnvironment<'run> {
         let observed = Observation { home: Some(owner.home.clone()), retain_others, ..observed };
         let image = |reference: &_| {
             let resolved = images.get(reference).ok_or_else(|| DockerError::Missing { subject: ToString::to_string(reference) })?;
-            resolved.clone().map_err(|error| RegistryError::from(error).into())
+            Ok(resolved.clone()?)
         };
         let operations =
             services.changes(&ContainerHost { files: host, docker, daemon, declared: &resources.containers, ingress: None, private: None, lifetime }, &record, unusable, observed, image).await?;

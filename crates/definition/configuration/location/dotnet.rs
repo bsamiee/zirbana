@@ -77,11 +77,10 @@ struct CompileGlob {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn locate(workspace: &Workspace<'_>, project: &Path) -> Result<Option<GeneratedFile>, ProjectError> {
-    let Some(stem) = project.file_stem().and_then(|stem| stem.to_str()).filter(|_| project.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("csproj"))) else { return Ok(None) };
-    if !existing(fs_err::tokio::metadata(project).await).map_err(unread(project))?.is_some_and(|found| found.is_file()) {
-        return Ok(None);
-    }
+pub(super) async fn locate(workspace: &Workspace<'_>, project: &Path) -> Result<GeneratedFile, ProjectError> {
+    let is_file = fs_err::tokio::metadata(project).await.map_err(unread(project))?.is_file();
+    let stem = project.file_stem().and_then(|stem| stem.to_str()).filter(|_| is_file && project.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("csproj")));
+    let stem = stem.ok_or_else(|| refused(project, "is no C# project file. Name the `.csproj` itself"))?;
     let folder = project.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let path = folder.join(FILE);
     let actual = existing(fs_err::tokio::canonicalize(&path).await).map_err(unread(&path))?;
@@ -101,7 +100,7 @@ pub(super) async fn locate(workspace: &Workspace<'_>, project: &Path) -> Result<
     }
     let library = if targets.iter().all(|(_, library)| *library == Library::Referenced) { Library::Referenced } else { Library::Embedded };
     match targets.iter().map(|(namespace, _)| namespace).all_equal_value() {
-        Ok(namespace) => Ok(Some(GeneratedFile { path, target: Target::CSharp { namespace: namespace.clone(), library } })),
+        Ok(namespace) => Ok(GeneratedFile { path, target: Target::CSharp { namespace: namespace.clone(), library } }),
         Err(_) => Err(refused(project, format_args!("produces different root namespaces: {}", targets.iter().map(|(namespace, _)| namespace).format(", ")))),
     }
 }

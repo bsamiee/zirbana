@@ -1,11 +1,10 @@
-use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
+use itertools::{Either, Itertools};
 use oci_spec::image::Arch;
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
-use zirbana::app::process::{Restart, Start, Supervision};
-use zirbana::daemon::{BACKUP, Daemon, OUTBOX_RELAY, Scope};
+use zirbana::daemon::{BACKUP, Daemon, OUTBOX_RELAY};
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
@@ -99,47 +98,38 @@ impl Host<'_> {
         });
         let instances = here.collect::<Vec<_>>();
         let relay = self.relay(&services, &architecture, &instances).await;
-        let Planner { operator, named, .. } = self.planner;
-        let archive = schedule::service(&operator.document.backend, named, &instances, &self.state.services, &operator.held.names);
-        self.daemons(&services, relay, archive).await
+        let archive = schedule::service(&self.planner.operator, self.planner.named, &instances, &self.state.services);
+        self.daemons(&services, [(literal!(Name, OUTBOX_RELAY), relay), (literal!(Name, BACKUP), archive)]).await
     }
 
-    async fn relay(&self, services: &ServiceManager, architecture: &Arch, instances: &[Instance]) -> Result<Option<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>, DeploymentError> {
+    async fn relay(&self, services: &ServiceManager, architecture: &Arch, instances: &[Instance]) -> Result<Option<Service>, DeploymentError> {
         let Self { planner: Planner { operator, bound, .. }, state, id, reached, checksums, .. } = self;
         let (mut relays, record) = (worker::routes(instances, id.name())?, &state.services);
-        let Some((docker, ..)) = reached.engine.as_ref().filter(|_| relays.needs_engine(record)) else { return Ok(None) };
+        let Some((docker, ..)) = reached.engine.as_ref().filter(|_| instances.iter().any(|instance| worker::exchanges(instance, record))) else { return Ok(None) };
         relays.retain((docker, &operator.project), record, *bound).await?;
         let version = released(&services.machine, id.name(), architecture, &operator.host.engine, checksums).await?.version;
-        Ok(relays.daemon(id, record, &version)?.map(|daemon| Daemon { on: (), ..daemon }))
+        Ok(relays.daemon(record, &version)?.map(|daemon| service(&service_prefix(&operator.project), &daemon, &services.home, &operator.host.root)))
     }
 
-    async fn daemons(
-        &self,
-        services: &ServiceManager,
-        relay: Result<Option<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>, DeploymentError>,
-        archive: Result<Option<Service>, DeploymentError>,
-    ) -> Result<Supervised, DeploymentError> {
+    async fn daemons(&self, services: &ServiceManager, duties: [(Name, Result<Option<Service>, DeploymentError>); 2]) -> Result<Supervised, DeploymentError> {
         let Self { planner: Planner { operator, named, bound, .. }, placement, id, .. } = self;
         let (prefix, target) = (service_prefix(&operator.project), Some(named.id.name()));
-        let (relay, unrelayed) = relay.map_or_else(|error| (None, Some(error)), |relay| (relay, None));
-        let (archive, unscheduled) = archive.map_or_else(|error| (None, Some(error)), |archive| (archive, None));
+        let (duties, unread): (Vec<_>, Vec<_>) = duties.into_iter().partition_map(|(name, duty)| duty.map_or_else(|error| Either::Right((name, error)), Either::Left));
         let here = placement.resources.daemons.iter().filter(|daemon| daemon.on == **id).cloned().map(|daemon| Daemon { on: (), ..daemon });
-        let here = located(&services.machine, Manager::Systemd.default_path().as_ref(), here.chain(relay).collect(), target, *bound).await?;
-        let wanted = here.iter().map(|daemon| service(&prefix, daemon, &services.home, &operator.host.root)).chain(archive).collect::<Vec<_>>();
+        let here = located(&services.machine, Manager::Systemd.default_path().as_ref(), here.collect(), target, *bound).await?;
+        let wanted = here.iter().map(|daemon| service(&prefix, daemon, &services.home, &operator.host.root)).chain(duties.into_iter().flatten()).collect::<Vec<_>>();
         let (observed, plan) = planned(services, &prefix, &wanted).await.map_err(|failures| refused(failures, &prefix, target))?;
-        let duty = |name: Name| machine(id.name(), Some(Segment::Daemon(name)));
+        let duty = |name: &Name| machine(id.name(), Some(Segment::Daemon(name.clone())));
         let address = |change: &Change| {
             let name = change.service.name.strip_prefix(&prefix)?.parse::<Name>().ok()?;
             match name.as_ref() {
-                BACKUP => unscheduled.is_none().then(|| duty(name)),
-                OUTBOX_RELAY => unrelayed.is_none().then(|| duty(name)),
+                BACKUP | OUTBOX_RELAY => unread.iter().all(|(held, _)| *held != name).then(|| duty(&name)),
                 _ => Some(Segment::Daemon(name).into()),
             }
         };
         let read = plan.stages().flatten().filter_map(|change| Some((address(change)?, change)));
         let supervised = Supervised::read(services, &wanted, &observed, read)?;
-        let unread = [(literal!(Name, BACKUP), unscheduled), (literal!(Name, OUTBOX_RELAY), unrelayed)];
-        Ok(unread.into_iter().filter_map(|(name, error)| Some(self.unread(&duty(name), error?))).fold(supervised, Supervised::joined))
+        Ok(unread.into_iter().map(|(name, error)| self.unread(&duty(&name), error)).fold(supervised, Supervised::joined))
     }
 
     fn unread(&self, address: &Address, error: DeploymentError) -> Supervised {

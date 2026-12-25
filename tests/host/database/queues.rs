@@ -15,7 +15,7 @@ use zirbana_jobs::{ErrorCode, JobsError, NewJob, Outcome, Postgres, Schedule, Wo
 use zirbana_jobs_tests::work;
 use zirbana_postgres::roles::privileges::grant_schema;
 
-use super::queue::{installed, local, remote};
+use super::queue::{installed, local, remote, stream};
 use super::server::{sqlstate, until};
 use crate::support::shared;
 
@@ -25,8 +25,8 @@ const ORDERS: &str = "orders";
 
 fn purposes(name: &str) -> [QueueDefinition; 4] {
     let elsewhere = RemoteQueue { app: "mail".to_owned(), database: Some(RemoteDatabase { instance: "main".to_owned(), name: "spare".to_owned() }) };
-    let moved = QueueDefinition { location: QueueLocation::Remote { destination: elsewhere, senders: Vec::new() }, ..local(name) };
-    [local(name), QueueDefinition { stream: Some(StreamStorage::default()), ..local(name) }, remote(name), moved]
+    let moved = QueueDefinition { location: QueueLocation::Remote { destination: elsewhere, is_stream: false }, ..local(name) };
+    [local(name), stream(name, StreamStorage::default()), remote(name), moved]
 }
 
 fn code<T>(answer: Result<T, JobsError>) -> Option<ErrorCode> { answer.err().and_then(|refusal| refusal.code()) }
@@ -40,7 +40,7 @@ async fn pid(connection: &mut PgConnection) -> Result<i32, sqlx::Error> { sqlx::
 // --- [PURPOSE]
 
 #[tokio::test]
-async fn a_queue_changes_its_purpose_only_once_no_open_or_committed_send_remains() -> Result<(), Box<dyn Error>> {
+async fn a_queue_changes_its_purpose_once_no_send_remains_and_its_destination_once_none_is_open() -> Result<(), Box<dyn Error>> {
     let (server, schema) = (shared::postgres().await?, Schema::default());
     let pool = installed(&server, "purpose", &[]).await?;
     let rows = iproduct!(0..4_usize, 0..4_usize, [true, false]).filter(|(from, to, _)| from != to);
@@ -65,8 +65,9 @@ async fn a_queue_changes_its_purpose_only_once_no_open_or_committed_send_remains
             }
             change.await
         };
-        assert_eq!(code(answer), commits.then_some(ErrorCode::WrongQueueKind), "{held:?} to {wanted:?} where committing is {commits}");
-        assert_eq!(defined(&pool, &name).await?, Some(if commits { held } else { wanted }), "the definition afterwards");
+        let is_refused = commits && ![&held, &wanted].iter().all(|queue| matches!(queue.location, QueueLocation::Remote { .. }));
+        assert_eq!(code(answer), is_refused.then_some(ErrorCode::WrongQueueKind), "{held:?} to {wanted:?} where committing is {commits}");
+        assert_eq!(defined(&pool, &name).await?, Some(if is_refused { held } else { wanted }), "the definition afterwards");
         Ok::<_, Box<dyn Error>>(())
     });
     for outcome in changed.buffer_unordered(3).collect::<Vec<_>>().await {
@@ -170,7 +171,7 @@ async fn a_started_workflow_stays_with_its_version_until_it_is_routed_to_another
     schema.send(&pool, ORDERS, &NewJob::new(&"started")?).await?;
     let started = work(&second).await?;
     second.step(&started.lease, "charge", Some(serde_json::value::to_raw_value(&1)?)).await?;
-    second.complete(started.lease.completion(Outcome::Retry { delay: zirbana_jobs::PositiveDuration::new(Duration::from_millis(1)), reason: None })).await?;
+    second.complete(started.lease.completion(Outcome::Retry { delay: Some(Duration::from_millis(1)), reason: None })).await?;
     schema.send(&pool, ORDERS, &NewJob::new(&"fresh")?).await?;
     let taken = work(&first).await?;
     assert_eq!(taken.decode::<&str>()?, "fresh", "an older version passes a run it cannot read");
@@ -188,10 +189,7 @@ async fn a_sender_reaches_the_queues_that_admit_it_and_a_worker_everything_but_t
     let pool = installed(&server, "access", &[]).await?;
     let database = pool.connect_options().get_database().unwrap_or_default().to_owned();
     let [sender, worker] = ["sender", "worker"].map(|role| format!("{database}_{role}"));
-    let admitting = |name: &str, admits: bool| {
-        let QueueLocation::Local { retention, .. } = local(name).location else { return local(name) };
-        QueueDefinition { location: QueueLocation::Local { retention, senders: admits.then(|| sender.clone()).into_iter().collect() }, ..local(name) }
-    };
+    let admitting = |name: &str, admits: bool| QueueDefinition { senders: admits.then(|| sender.clone()).into_iter().collect(), ..local(name) };
     for queue in [admitting("open", true), admitting("private", false), remote("elsewhere")] {
         schema.define(&pool, &queue).await?;
     }
@@ -233,7 +231,7 @@ async fn a_sender_reaches_the_queues_that_admit_it_and_a_worker_everything_but_t
 #[tokio::test]
 async fn finished_work_goes_once_its_window_has_passed_and_unfinished_work_keeps_its_steps_and_signals(#[case] beyond: &str, #[case] kept: i64) -> Result<(), Box<dyn Error>> {
     let (server, schema) = (shared::postgres().await?, Schema::default());
-    let events = QueueDefinition { stream: Some(StreamStorage { partition_size: const { NonZero::new(2).unwrap() }, max_bytes: None }), ..local("events") };
+    let events = stream("events", StreamStorage { partition_size: const { NonZero::new(2).unwrap() }, max_bytes: None });
     let pool = installed(&server, "retention", &[local(ORDERS), local("idle"), events, remote("mail")]).await?;
     let jobs = Postgres::new(pool.clone(), Schema::default());
     let worker = jobs.queue(ORDERS.to_owned(), WorkerConfig::default());
@@ -279,7 +277,7 @@ async fn finished_work_goes_once_its_window_has_passed_and_unfinished_work_keeps
 #[tokio::test]
 async fn a_stream_past_its_size_drops_its_oldest_records_and_tells_the_reader_how_many() -> Result<(), Box<dyn Error>> {
     let (server, schema) = (shared::postgres().await?, Schema::default());
-    let stored = |max_bytes| QueueDefinition { stream: Some(StreamStorage { partition_size: const { NonZero::new(10).unwrap() }, max_bytes }), ..local("events") };
+    let stored = |max_bytes| stream("events", StreamStorage { partition_size: const { NonZero::new(10).unwrap() }, max_bytes });
     let pool = installed(&server, "size", &[stored(None)]).await?;
     for number in 0..25 {
         schema.send(&pool, "events", &NewJob::new(&number)?).await?;

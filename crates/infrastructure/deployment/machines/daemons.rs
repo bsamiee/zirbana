@@ -188,17 +188,16 @@ pub(crate) async fn planned(manager: &ServiceManager, prefix: &str, services: &[
 
 pub(crate) async fn supervise(
     manager: &ServiceManager,
-    project: &Project,
+    prefix: &str,
     environment: Option<&Name>,
     services: &[Service],
     is_included: &dyn Fn(&Id<{ Kind::Daemon }>) -> bool,
     bound: NonZero<usize>,
 ) -> Result<(), DeploymentError> {
-    let prefix = service_prefix(project);
-    let concerns = |service: &ServiceId| service.name.strip_prefix(&prefix).and_then(|name| Id::parse_name(name).ok()).is_some_and(|daemon| is_included(&daemon));
+    let concerns = |service: &ServiceId| service.name.strip_prefix(prefix).and_then(|name| Id::parse_name(name).ok()).is_some_and(|daemon| is_included(&daemon));
     let reconciled = async {
-        manager.recover(&prefix, bound).await?;
-        manager.apply(&planned(manager, &prefix, services).await?.1.of(concerns), bound).await
+        manager.recover(prefix, bound).await?;
+        manager.apply(&planned(manager, prefix, services).await?.1.of(concerns), bound).await
     };
-    reconciled.await.map_err(|failures| refused(failures, &prefix, environment))
+    reconciled.await.map_err(|failures| refused(failures, prefix, environment))
 }

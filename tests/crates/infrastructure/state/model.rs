@@ -150,6 +150,7 @@ pub async fn follows(environment: &Environment, steps: impl IntoIterator<Item = 
                     let drafted = model.claims.get(*user).map(|held| (held.drafted(&model.state, changes), held.standing));
                     match (answer, drafted) {
                         (Ok(()), Some((Some(next), Standing::Live))) => model.state = next,
+                        (Ok(()), Some((Some(next), Standing::Ended))) if next == model.state => (),
                         (Err(StateFailure::Conflict { .. }), Some((None, Standing::Live))) | (Err(StateFailure::Conflict { .. } | StateFailure::Ended { .. }), Some((_, Standing::Ended))) => (),
                         (answer, _) => return Err(format!("{step:?} answered {answer:?} beside {model:?}").into()),
                     }

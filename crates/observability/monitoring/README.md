@@ -144,12 +144,9 @@ pub async fn judge_queue(file: &Path) -> Result<(), Box<dyn Error>> {
 
 Names of its definition and its rule, with the subject, identify an alert. Its subject is a probe or a series. A new target, window, limit or webhook address continues it. `Definition` names a group of rules that you evaluate together. It has to list all of them each time, because `record_alerts` ends the alerts of its rules that are missing.
 
-- `ObjectiveReport::definition` joins the names of probe and objective
-- Objectives with different names, such as `pages` and `tickets`, give one probe separate rules and receivers
+- Objectives with different names, such as `pages` and `tickets`, give one probe separate rules and receivers. `ObjectiveReport::definition` joins both names
 - Programs that share one definition name and state different rules end each other's alerts at every run
 - Alerts on a probe or series you no longer evaluate keep firing. To end them, call `record_alerts` once without their rule
-- Destinations added during an incident are told that the alert fires
-- Destinations you removed during it are told only how it ends, if you still call `deliver` for them
 
 ### [03.4]-[DELIVERY]
 
