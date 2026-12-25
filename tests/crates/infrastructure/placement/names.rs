@@ -123,6 +123,8 @@ fn a_name_is_accepted_up_to_what_its_reader_takes(#[case] longest: usize, #[case
     r#","instances":[{"service":"postgres","id":"instance:shared"}],"overrides":[{"app":"app:blog","resources":{"db":{"existing":"ledger"}}},{"app":"app:shop","resources":{"db":{"adopt":"blog_db"}}}]"#,
     &["`app:shop/database:db` <- `app:blog/database:db`"]
 )]
+#[case::a_database_whose_name_clients_read_differently_in_a_url(&[app("shop", r#""db":{"postgres":{}}"#)], r#","overrides":[{"app":"app:shop","resources":{"db":{"existing":"a/b"}}}]"#, &["`app:shop/database:db`"])]
+#[case::a_database_whose_name_every_client_decodes(&[app("shop", r#""db":{"postgres":{}}"#)], r#","overrides":[{"app":"app:shop","resources":{"db":{"existing":"50% é b"}}}]"#, &[])]
 #[case::long_names_no_server_reads(&[app("shop", &format!(r#""db":{{"postgres":{{}}}},"{}":{{"cache":{{}}}},"{}":{{"queue":{{}}}}"#, "c".repeat(90), "q".repeat(90)))], "", &[])]
 #[case::a_bucket_of_two_letters(&[app("shop", r#""files":{"bucket":{"name":"cv"}}"#)], "", &["`bucket:cv`"])]
 #[case::a_bucket_ending_as_an_access_point(&[app("shop", r#""S3Alias":{"bucket":{}}"#)], S3, &["`app:shop/bucket:S3Alias`"])]
