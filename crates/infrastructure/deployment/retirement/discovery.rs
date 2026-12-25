@@ -1,4 +1,5 @@
 use core::iter;
+use core::net::SocketAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,6 +18,7 @@ use zirbana_accounts::{Recorded, Refusal};
 use zirbana_docker::Docker;
 use zirbana_placement::placement::Intent;
 
+use super::hosts::Departure;
 use super::observation::{InUse, Observing, Runtime};
 use super::report::{Effect, Outcome, Reason, Target};
 use super::resources::{is_retired, retirable};
@@ -41,6 +43,8 @@ pub(super) struct Inputs<'definition> {
     pub(super) accounts: Accounts,
     pub(super) placed: Option<Intent>,
     pub(super) state: Snapshot,
+    pub(super) former: BTreeSet<Name>,
+    pub(super) forgotten: BTreeSet<Name>,
     stated: Protections,
 }
 
@@ -63,7 +67,25 @@ impl<'definition> Inputs<'definition> {
         let placed = is_placed.then(|| crate::plan::placement(document, named, &state.native())).transpose()?;
         let recorded = state.declared.as_deref().cloned().unwrap_or_else(|| Environment { id: named.id.clone(), .. });
         let accounts = operator.accounts.clone();
-        Ok(Self { named, operator, recorded, accounts, placed, state, stated: Protections::stated(document, Some(named)) })
+        let stated = Protections::stated(document, Some(named));
+        let inputs = Self { named, operator, recorded, accounts, placed, state, former: BTreeSet::new(), forgotten: BTreeSet::new(), stated };
+        let (forgotten, former) = match selection {
+            Selection::Obsolete { data } => inputs.departed(data)?,
+            Selection::Workloads => Default::default(),
+        };
+        Ok(Self { former, forgotten, ..inputs })
+    }
+
+    fn departed(&self, data: &BTreeSet<String>) -> Result<(BTreeSet<Name>, BTreeSet<Name>), DeploymentError> {
+        let (state, holding) = (&self.state, self.holding(&self.state, &BTreeSet::new())?);
+        let is_needed = |held: &Address| self.declares(held) || held.kind() != Kind::Instance && self.protection(state, held).is_some();
+        let judged = state.former(self.named).map(|machine| {
+            let address = Address::from(&machine.id);
+            let is_free = !holding.get(&address).is_some_and(|held| held.iter().any(is_needed)) && !crate::ingress::occupied(state, &machine.id)?;
+            let name = machine.id.name().clone();
+            Ok::<_, DeploymentError>(if data.contains(&address.to_string()) { Some(Either::Left(name)) } else { is_free.then_some(Either::Right(name)) })
+        });
+        Ok(judged.filter_map(Result::transpose).collect::<Result<Vec<_>, _>>()?.into_iter().partition_map(core::convert::identity))
     }
 
     // --- [DEFINITION]
@@ -83,7 +105,11 @@ impl<'definition> Inputs<'definition> {
         state.protections(release.as_ref().unwrap_or(address)).find(|held| !is_lifted(held)).or_else(|| self.stated.protected().find(is_disposed))
     }
 
-    pub(super) fn has_left(&self, machine: &Name) -> bool { self.named.machines.iter().all(|declared| declared.id.name() != machine) }
+    pub(super) fn has_left(&self, machine: &Name) -> bool { !self.former.contains(machine) && self.named.machines.iter().all(|declared| declared.id.name() != machine) }
+
+    pub(super) fn machines(&self) -> impl Iterator<Item = &Machine> { self.named.machines.iter().chain(self.departing()) }
+
+    pub(super) fn departing(&self) -> impl Iterator<Item = &Machine> { self.recorded.machines.iter().filter(|machine| self.former.contains(machine.id.name())) }
 
     pub(super) fn retiring(&self) -> BTreeSet<Address> { self.named.retire_machines.iter().map(|request| Address::from(&request.machine)).collect() }
 
@@ -92,22 +118,28 @@ impl<'definition> Inputs<'definition> {
     pub(super) async fn discover(&self, state: &Snapshot, selection: &Selection, bound: NonZero<usize>) -> Result<Discovery, DeploymentError> {
         let reached = async {
             let (machines, unread) = self.reach(state, selection, bound).await;
+            let Departure { services, runtimes, settled } = self.depart(state, &machines, unread.iter().any(Outcome::blocks_retirement), bound).await;
+            let machines = machines.into_iter().chain(runtimes).collect::<BTreeMap<_, _>>();
             let objects = async {
                 match selection {
-                    Selection::Obsolete { data } => Box::pin(self.objects(state, &machines, data, bound)).await,
+                    Selection::Obsolete { data } => {
+                        let forgotten = self.forgotten.iter().map(|name| changes::machine(name, None).to_string()).collect::<BTreeSet<_>>();
+                        Box::pin(self.objects(state, &machines, &(data - &forgotten), bound)).await
+                    }
                     Selection::Workloads => Ok(Default::default()),
                 }
             };
             let (withdrawn, objects) = tokio::join!(self.withdrawn(state, selection, (&machines, &unread), bound), objects);
-            (machines, unread, withdrawn, objects)
+            (machines, unread, withdrawn, objects, services, settled)
         };
-        let ((machines, unread, withdrawn, objects), retired) = tokio::join!(reached, self.retired(state, bound));
+        let ((machines, unread, withdrawn, objects, services, settled), retired) = tokio::join!(reached, self.retired(state, bound));
         let (objects, retained) = objects?;
         let (found, failed): (Vec<_>, Vec<_>) = withdrawn.into_iter().chain(retired).partition_result();
         let is_unread = unread.iter().any(Outcome::blocks_retirement);
         let (workloads, kept): (Vec<_>, Vec<_>) = self.workloads(state, selection, &machines, is_unread)?.into_iter().unzip();
         let emptied = self.emptied(state, &objects);
         let kept = kept.into_iter().flatten().filter(|outcome| !matches!(&outcome.target, Target::Volume { name, .. } if emptied.contains(name)));
+        let workloads = workloads.into_iter().flatten().chain(objects).collect::<Vec<_>>();
         let outcomes = unread.into_iter().chain(failed).chain(kept).chain(retained).collect::<Vec<_>>();
         let units = match selection {
             Selection::Obsolete { .. } => Vec::new(),
@@ -115,8 +147,10 @@ impl<'definition> Inputs<'definition> {
             Selection::Workloads => vec![Segment::Daemons, Segment::Daemon(literal!(Name, BACKUP))],
         };
         let supervised = machines.keys().cartesian_product(units).map(|(machine, unit)| (Target::Resource(changes::machine(machine, Some(unit))), Effect::Units));
-        let actions = found.into_iter().chain(supervised).chain(workloads.into_iter().flatten()).chain(objects).collect();
-        let outcomes = outcomes.into_iter().chain(self.allocations(state, &machines, &emptied)?).collect();
+        let judged = self.emptying(state, (&services, &machines), &workloads, &outcomes, &emptied).await;
+        let (emptying, standing): (Vec<_>, Vec<_>) = settled.into_iter().chain(judged).partition_map(core::convert::identity);
+        let outcomes = outcomes.into_iter().chain(standing).chain(self.allocations(state, &machines, &emptied)?).collect();
+        let actions = found.into_iter().chain(supervised).chain(workloads).chain(emptying).collect();
         Ok(Discovery { machines, actions, outcomes })
     }
 
@@ -127,9 +161,10 @@ impl<'definition> Inputs<'definition> {
         let proxies = state.proxies(|address| is_whole || self.declares(address) || self.protection(state, address).is_some());
         let instances = self.placed.iter().flat_map(|placed| &placed.resources.instances).map(|instance| instance.name().clone()).chain(proxies).collect::<BTreeSet<_>>();
         let backends = (!is_whole || is_unread).then(|| crate::ingress::retained_backends(state)).transpose()?.unwrap_or_default();
-        let reached = self.named.machines.iter().filter_map(|machine| Some((&machine.id, machines.get(machine.id.name())?)));
+        let reached = self.machines().filter_map(|machine| Some((&machine.id, machines.get(machine.id.name())?)));
         let read = reached.map(|(machine, runtime)| {
-            let in_use = (!is_whole).then(|| InUse { recovery: recoverable.iter().flat_map(|running| running.on(machine.name())).collect(), upstreams: &upstreams });
+            let is_staying = !is_whole && !self.former.contains(machine.name());
+            let in_use = is_staying.then(|| InUse { recovery: recoverable.iter().flat_map(|running| running.on(machine.name())).collect(), upstreams: &upstreams });
             Observing { inputs: self, state, machine, runtime, instances: &instances, backends: backends.get(machine.name()), in_use }.read()
         });
         Ok(read.collect())
@@ -146,7 +181,7 @@ impl<'definition> Inputs<'definition> {
         servers.map(|(name, _)| self.operator.project.container_name(name)).collect()
     }
 
-    fn allocations(&self, state: &Snapshot, reached: &BTreeMap<Name, Runtime>, emptied: &BTreeSet<String>) -> Result<Vec<Outcome>, DeploymentError> {
+    fn holding(&self, state: &Snapshot, emptied: &BTreeSet<String>) -> Result<BTreeMap<Address, BTreeSet<Address>>, DeploymentError> {
         let live = state.records.iter().flat_map(|(address, record)| record.live().map(move |request| (address, request)));
         let assigned = live.map(|(address, request)| {
             Ok::<_, DeploymentError>(match address.segments() {
@@ -164,23 +199,31 @@ impl<'definition> Inputs<'definition> {
             .iter()
             .filter(|(instance, _)| !emptied.contains(&self.operator.project.container_name(instance)))
             .map(|(instance, on)| (changes::machine(on, None), [state.services.address(instance)]));
-        let holding = grouped::<_, _, BTreeSet<_>>(assigned.into_iter().flatten().chain(stored));
+        Ok(grouped(assigned.into_iter().flatten().chain(stored)))
+    }
+
+    fn allocations(&self, state: &Snapshot, reached: &BTreeMap<Name, Runtime>, emptied: &BTreeSet<String>) -> Result<Vec<Outcome>, DeploymentError> {
+        let holding = self.holding(state, emptied)?;
         let allocated = state.records.iter().filter(|(address, record)| !record.is_vacant() && matches!(address.segments(), [Segment::Machine(_)]));
         let allocated = allocated.map(|(address, _)| address.clone()).collect::<BTreeSet<_>>();
         let enrolled = state.hosts.keys().map(|name| changes::machine(name, None)).collect::<BTreeSet<_>>();
-        let known = self.named.machines.iter().map(|machine| Address::from(&machine.id)).chain(self.retiring()).collect::<BTreeSet<_>>();
+        let known = self.named.machines.iter().map(|machine| Address::from(&machine.id)).chain(self.retiring());
+        let known = known.chain(self.former.iter().chain(&self.forgotten).map(|name| changes::machine(name, None))).collect::<BTreeSet<_>>();
+        let entered = state.former(self.named).map(|machine| Ok(crate::ingress::occupied(state, &machine.id)?.then(|| Address::from(&machine.id))));
+        let entered = entered.filter_map(Result::transpose).collect::<Result<BTreeSet<_>, DeploymentError>>()?;
         let dropped = allocated.iter().chain(&enrolled).chain(holding.keys()).filter(|machine| !known.contains(*machine)).collect::<BTreeSet<_>>();
         let dropped = dropped.into_iter().map(|machine| {
             let reason = match (state.removable(machine)?, holding.get(machine)) {
                 (Some(Recorded { identity, owner: Some(_), .. }), _) => Reason::Unretired(identity.id),
                 (None, _) if allocated.contains(machine) => Reason::Ordered,
                 (_, Some(holding)) if holding.iter().all(|held| held.kind() != Kind::Instance && self.declares(held)) => Reason::Moving(holding.clone()),
+                _ if entered.contains(machine) => Reason::Stated("the definition dropped it, and routes still lead over it. Run `apply` first, which withdraws them there".to_owned()),
                 (_, Some(holding)) => Reason::Holding(holding.clone()),
                 (_, None) => Reason::Undeclared,
             };
             Ok(Outcome::kept(machine.clone(), reason))
         });
-        reached.keys().map(|name| Ok(Outcome::kept(changes::machine(name, None), Reason::Declared))).chain(dropped).collect()
+        reached.keys().filter(|name| !self.former.contains(*name)).map(|name| Ok(Outcome::kept(changes::machine(name, None), Reason::Declared))).chain(dropped).collect()
     }
 
     // --- [OBSERVATION]
@@ -214,6 +257,17 @@ impl<'definition> Inputs<'definition> {
         reading.buffered(bound.get()).collect().await
     }
 
+    pub(super) async fn runtime(&self, docker: Docker, live: impl Future<Output = Result<BTreeSet<SocketAddr>, DeploymentError>>, bound: NonZero<usize>) -> Result<Runtime, DeploymentError> {
+        let (identity, view, live) = tokio::join!(docker.api().info(), Box::pin(docker.observe_project(&self.operator.project, bound)), live);
+        let unnamed = || RemovalError::refused("its Docker engine did not provide an identity").into();
+        let engine = identity.map_err(DeploymentError::from).and_then(|info| info.id.filter(|id| !id.is_empty()).ok_or_else(unnamed));
+        let runtime = Validated::from(engine).map3(Validated::from(view.map_err(DeploymentError::from)), Validated::from(live), |engine, view, live| {
+            let upstreams = live.into_iter().map(|address| (address.ip().to_canonical(), address.port()).into()).collect();
+            Runtime { docker, engine, view, upstreams }
+        });
+        runtime.ok().map_err(DeploymentError::from)
+    }
+
     async fn reach(&self, state: &Snapshot, selection: &Selection, bound: NonZero<usize>) -> (BTreeMap<Name, Runtime>, Vec<Outcome>) {
         let (project, connections) = (&self.operator.project, self.operator.connections(self.named));
         let observe = async |machine: &Machine| {
@@ -225,14 +279,7 @@ impl<'definition> Inputs<'definition> {
                     Selection::Workloads => Ok(BTreeSet::new()),
                 }
             };
-            let (identity, view, live) = tokio::join!(docker.api().info(), Box::pin(docker.observe_project(project, bound)), live);
-            let unnamed = || RemovalError::refused("its Docker engine did not provide an identity").into();
-            let engine = identity.map_err(DeploymentError::from).and_then(|info| info.id.filter(|id| !id.is_empty()).ok_or_else(unnamed));
-            let runtime = Validated::from(engine).map3(Validated::from(view.map_err(DeploymentError::from)), Validated::from(live), |engine, view, live| {
-                let upstreams = live.into_iter().map(|address| (address.ip().to_canonical(), address.port()).into()).collect();
-                Runtime { docker, engine, view, upstreams }
-            });
-            runtime.ok().map_err(DeploymentError::from)
+            self.runtime(docker.clone(), live, bound).await
         };
         let reached = stream::iter(&self.named.machines).map(async |machine| (&machine.id, observe(machine).await)).buffer_unordered(bound.get()).collect::<BTreeMap<_, _>>().await;
         let engines = grouped::<_, _, BTreeSet<_>>(reached.iter().filter_map(|(machine, runtime)| Some((runtime.as_ref().ok()?.engine.clone(), [*machine]))));

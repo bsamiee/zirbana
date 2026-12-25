@@ -62,8 +62,8 @@ pub(crate) async fn engine(connection: zirbana_ssh::Client, within: Duration) ->
             let preparing = async {
                 let mut prepared = machine.clone();
                 let installation = Installation::observe(&prepared, GROUP).await?;
-                let release = required_release(&installation, &failure);
-                prepare(&mut prepared, &installation.changes(&release), &release, GROUP, within).await?;
+                let (release, receipt) = (required_release(&installation, &failure), EngineHome::System.path(Location::DockerReceipt));
+                prepare(&mut prepared, &installation.changes(&release), &release, GROUP, &receipt, within).await?;
                 Ok(answered(prepared.into_client()?).await?)
             };
             machine.while_locked(&EngineHome::System.path(Location::InstallLock), Privilege::Root, preparing, DeploymentError::from).await

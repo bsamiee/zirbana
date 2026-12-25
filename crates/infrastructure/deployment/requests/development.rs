@@ -2,6 +2,7 @@ use core::fmt;
 use std::borrow::Cow;
 use std::path::PathBuf;
 
+use clap::ValueHint;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -10,7 +11,8 @@ use zirbana::project::Document;
 
 use super::{Reply, declared, defined};
 use crate::DeploymentError;
-use crate::development::{Session, cleanup};
+use crate::development::edits::Edits;
+use crate::development::{Session, checkouts, cleanup};
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run};
 
@@ -39,6 +41,15 @@ pub struct Prune {
     pub system: bool,
 }
 
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub struct Rebind {
+    #[arg(help = "ID of the Docker engine to give up with its data, as the refusal of another command names it")]
+    pub engine: String,
+    #[arg(long, value_name = "FOLDER", value_hint = ValueHint::DirPath, help = "Folder of the checkout, which can be deleted. Defaults to the project's folder")]
+    pub folder: Option<PathBuf>,
+}
+
 #[derive(Debug, Serialize, derive_more::Display)]
 #[serde(transparent)]
 #[display("{text}")]
@@ -60,14 +71,8 @@ impl fmt::Display for GeneratedFiles {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn up(_: Up, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-    declared(lifetime, host, None, async |run, document| {
-        let session = Box::pin(Session::start(run, document, host)).await?;
-        match reply.send(&session) {
-            Ok(()) => session.hold(run).await,
-            unsent => session.finish(unsent).await,
-        }
-    })
-    .await
+    let edits = lifetime.bounded(async || Ok::<_, DeploymentError>(Edits::open(&host.root).await)).await?;
+    declared(lifetime, host, None, async |run, document| Box::pin(Session::start(run, document, host)).await?.follow(lifetime, host, edits, reply).await).await
 }
 
 pub(super) async fn config(Config { schema }: Config, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
@@ -99,4 +104,9 @@ pub(super) async fn prune(Prune { system }: Prune, run: &Run, host: &Host, reply
         removed = &mut collecting => (removed, None),
     };
     reply.send_partial(removed?, |removed| removed.failures.into_iter().chain(ended))
+}
+
+pub(super) async fn rebind(Rebind { engine, folder }: Rebind, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    let folder = host.root.join(folder.unwrap_or_default()).components().collect::<PathBuf>();
+    reply.send(&run.bounded(async || checkouts::rebind(host, &folder, &engine, run.parallel).await).await?)
 }

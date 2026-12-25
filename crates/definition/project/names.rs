@@ -26,6 +26,7 @@ const KEY: &str = "[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*";
 
 macro_rules! text {
     (@named($expected:literal, $text:ident)) => { $crate::errors::InvalidValue::new($expected, $text) };
+    (@verbatim($expected:literal, $text:ident)) => { $crate::errors::InvalidValue { expected: $expected.into(), found: Some($text.to_owned()) } };
     (@withheld($expected:literal, $text:ident)) => { $crate::errors::InvalidValue::withheld($expected) };
     ($($name:ident($found:ident $expected:literal $(, $pattern:expr $(, $longest:literal)?)?) $(where $held:expr)?;)+) => {$(
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde_with::DeserializeFromStr, serde_with::SerializeDisplay, derive_more::AsRef, derive_more::Display)]

@@ -199,7 +199,7 @@ impl Visitor for Registered {
                 let about = format!("End the session `{}` holds for this directory. Its containers stop unless another session of the directory runs", tool.name);
                 let hints = ToolAnnotations::new().read_only(false).destructive(false).idempotent(true).open_world(false);
                 self.0.add_route(route(Tool::new("down", about, JsonObject::new()).with_input_schema::<Scope>().with_annotations(hints), release));
-                tool.description = Some(format!("{}. Answers once they run and holds them until `down`, the next call for this directory, or the end of this server", R::ABOUT).into());
+                tool.description = Some(format!("{}. Answers once they run, follows edits and holds them until `down`, the next call for this directory, or the end of this server", R::ABOUT).into());
                 route(tool, hold::<R>)
             }
             Answers::Stated(schema) => route(tool.with_raw_output_schema(or_failure(schema())), answer::<R>),

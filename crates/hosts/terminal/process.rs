@@ -2,6 +2,7 @@ use core::future::{pending, poll_fn};
 use core::mem::DropGuard;
 use core::pin::{Pin, pin};
 use core::task::{Context, Poll, Waker, ready};
+use core::time::Duration;
 use core::{fmt, iter};
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
@@ -11,7 +12,7 @@ use std::process::Stdio;
 use std::task::waker_fn;
 
 use rustix::fs::{Mode, OFlags, open};
-use rustix::io::Errno;
+use rustix::io::{Errno, write};
 use rustix::process::{Pid, Signal, getpgid, getpgrp, getpid, getsid, kill_process, setsid};
 use rustix::termios::{isatty, tcgetpgrp};
 use shlex::bytes::Quoter;
@@ -226,6 +227,41 @@ impl<Error: core::error::Error + Send + Sync + 'static> AsyncWrite for Process<E
     }
 }
 
+// --- [WATCHER]
+
+#[derive(Debug)]
+struct Watcher(Child);
+
+impl Watcher {
+    fn start() -> io::Result<Self> {
+        const SCRIPT: &str = r#"
+            freeze() {
+                $elevation kill -s STOP -- "$1" || return
+                echo "$1"
+                ps -A -o pid= -o ppid= | while read -r process parent; do test "$parent" != "$1" || freeze "$process"; done
+            }
+            is_alive() {
+                for process in $tree; do $elevation kill -s 0 -- "$process" && return; done
+                false
+            }
+            read -r root tenths elevation || exit
+            read -r end
+            tree=$(freeze "$root")
+            $elevation kill -s TERM -- $tree
+            $elevation kill -s CONT -- $tree
+            while test "$tenths" -gt 0 && is_alive; do sleep 0.1; tenths=$((tenths - 1)); done
+            $elevation kill -s KILL -- $(for process in $tree; do freeze "$process"; done)
+        "#;
+        start(Command::new("sh").args(["-c", SCRIPT]).current_dir("/").process_group(0).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())).map(Self)
+    }
+
+    fn follow(&self, root: Option<i32>, grace: Duration, elevation: &str) -> io::Result<()> {
+        let (root, input) = root.zip(self.0.stdin.as_ref()).ok_or(ErrorKind::NotConnected)?;
+        write(input, format!("{root} {} {elevation}\n", grace.as_millis().div_ceil(100)).as_bytes())?;
+        Ok(())
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [COMMANDS]
@@ -264,7 +300,7 @@ async fn converse<Received, Error: From<io::Error>>(input: impl AsyncRead, write
 
 // --- [FOREGROUND]
 
-pub async fn run<Stop>(mut command: Command, stopped: impl Future<Output = Stop>) -> Result<Result<ExitStatus, Stop>, TerminalError> {
+pub async fn run<Stop>(mut command: Command, grace: Duration, stopped: impl Future<Output = Stop>) -> Result<Result<ExitStatus, Stop>, TerminalError> {
     let failed = |source: io::Error| Operation::Control("run the command").failure(source);
     let is_hangup_ignored = Command::new("sh").args(["-c", "kill -HUP $$"]).status().await.is_ok_and(|ended| ended.success());
     let caught = (!is_hangup_ignored).then_some(SignalKind::hangup()).into_iter().chain([SignalKind::terminate(), SignalKind::interrupt(), SignalKind::quit()]);
@@ -273,9 +309,11 @@ pub async fn run<Stop>(mut command: Command, stopped: impl Future<Output = Stop>
     let terminal = [stdout.as_fd(), stderr.as_fd(), stdin.as_fd()].into_iter().find_map(|fd| Terminal::open(fd, fd).transpose()).transpose()?;
     let give_back = if isatty(&stdout) { Terminal::recover } else { Terminal::restore };
     let controlling = open("/dev/tty", OFlags::RDONLY | OFlags::NOCTTY | OFlags::CLOEXEC, Mode::empty()).ok();
+    let watcher = Watcher::start().map_err(failed)?;
     let mut child = start(&mut command).map_err(failed)?;
     let recovering = DropGuard::new(terminal, |held| held.iter().for_each(|held| give_back(held).unwrap_or_else(unrestored)));
     let tree = DropGuard::new(child.id(), |process| process.into_iter().for_each(end));
+    watcher.follow(child.id().map(u32::cast_signed), grace, "").map_err(failed)?;
     let status = loop {
         tokio::select! {
             biased;
@@ -288,6 +326,7 @@ pub async fn run<Stop>(mut command: Command, stopped: impl Future<Output = Stop>
             kind = &mut received => child.id().into_iter().for_each(|process| forward(kind, process, controlling.as_ref())),
         }
     };
+    drop(watcher);
     _ = DropGuard::dismiss(tree);
     if matches!(status, ExitStatus::Exited(_)) {
         drop(DropGuard::dismiss(recovering));

@@ -14,7 +14,7 @@ use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use super::{ExitStatus, converse, start};
+use super::{ExitStatus, Watcher, converse, start};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -23,6 +23,7 @@ pub struct Group {
     pub(super) child: Child,
     exited: CancellationToken,
     is_elevated: bool,
+    watcher: Option<Watcher>,
 }
 
 impl Drop for Group {
@@ -32,7 +33,7 @@ impl Drop for Group {
 impl Group {
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
         let child = start(command.process_group(0))?;
-        Ok(Self { child, exited: CancellationToken::new(), is_elevated: Path::new(command.as_std().get_program()).ends_with("sudo") })
+        Ok(Self { child, exited: CancellationToken::new(), is_elevated: Path::new(command.as_std().get_program()).ends_with("sudo"), watcher: None })
     }
 
     pub(super) fn piped(command: &mut Command) -> io::Result<(Self, Pipe<ChildStdout>, Pipe<ChildStderr>)> {
@@ -44,6 +45,7 @@ impl Group {
 
     pub async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
         let status = self.child.wait().await;
+        self.watcher = None;
         self.exited.cancel();
         status
     }
@@ -55,7 +57,10 @@ impl Group {
         grace: Duration,
         interrupted: impl Future<Output = Reason>,
     ) -> io::Result<Result<ExitStatus, Reason>> {
+        let watcher = Watcher::start()?;
         let (mut group, mut output, mut errors) = Self::piped(command.stdin(input.map_or_else(Stdio::null, |_| Stdio::piped())))?;
+        watcher.follow(group.child.id().map(|leader| -leader.cast_signed()), grace, if group.is_elevated { "sudo -n" } else { "" })?;
+        group.watcher = Some(watcher);
         let (mut stdin, mut group) = (group.child.stdin.take(), group);
         let receiving = async {
             let (printed, reported) = tokio::join!(async move { copy(&mut output, &mut stdout).await }, async move { copy(&mut errors, &mut stderr).await });

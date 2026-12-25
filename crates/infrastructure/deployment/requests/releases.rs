@@ -203,7 +203,7 @@ pub(super) async fn destroy(Destroy { environment, workloads, delete, review: Re
 }
 
 pub(super) async fn deliver(Delivery { action, settings }: Delivery, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-    delivery::deliver(run, host, settings, action, reply).await
+    run.connected(async |lifetime| delivery::deliver(lifetime, host, settings, action, reply).await).await
 }
 
 pub(super) async fn reviewed<Reviewed: Answer + Into<Saved>>(

@@ -43,7 +43,7 @@ Each tool carries a hint, by which a client can decide whether to ask you:
 | :-----: | :---------- | :-------------------------------------------------------------------------------------------------------------- |
 |  [01]   | Read-only   | `config`, `logs`, `cost`, `daemon-status`, and those that list, inspect or query, such as `backup-list`         |
 |  [02]   | Destructive | `apply`, `delivery`, `exec`, `connect`, `prune`, `backup-create`, `daemon-restart`, `telemetry-retention`       |
-|  [03]   | Destructive | `state-unlock`, `state-move`, `state-share`                                                                     |
+|  [03]   | Destructive | `rebind`, `state-unlock`, `state-move`, `state-share`                                                           |
 |  [04]   | Neither     | All others, such as `plan`, `rollback`, `destroy`, `backup-remove`, `up`, `down`, `generate` and `state-repair` |
 
 `rollback`, `destroy` and `backup-remove` only plan here. To carry one out, the agent saves its plan with `out: "rollback.json"` and passes that file to `apply` as `plan`. Your client can ask you at that call.
@@ -57,7 +57,7 @@ Hints confine nobody:
 
 Operations end with their client. When the agent cancels a call or closes the connection, or you stop the server, each operation [ends in order](../../../docs/design/releases.md#03-interruption). Call `apply` again to continue.
 
-`up` answers once the apps run, and the server holds the [session](../../../docs/design/development.md#01-sessions) until `down`, the next `up` for the folder or its own end. Read `failures` in the answer, as the call succeeds when one app serves. Call `down` before a local `apply`.
+`up` answers once the apps run, and the server holds the [session](../../../docs/design/development.md#01-sessions) until `down`, the next `up` for the folder or its own end. Read `failures` in the answer, as the call succeeds when one app serves. The session [follows edits](../../../docs/design/development.md#011-edits), and the resource `zirbana://sessions` holds its state after the last one: `failures` says why an edit is not live, and `earlier` names the processes that stay at their version from before. Call `down` before a local `apply`.
 
 When a local operation has added your user to the group `docker`, the call fails with a message that names the group. Log in again and start the client from there.
 

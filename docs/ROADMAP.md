@@ -333,14 +333,13 @@ All ten companies work this way every day. This phase completes none of them and
 
 ### [03.1]-[EDITING]
 
-Works: `up` runs each app against its real services and keeps their data. It watches nothing. Each edit is another `up`, with a new image, a stopped and started container and every `release` task again (`deployment/development/start.rs`).
+Works: `up` runs each app against its real services and keeps their data. It follows edits of the source, definition and schema folders, and the old processes serve on when one fails. Each edit still takes a new image, a stopped and started container and, for a changed app, its `release` tasks again (`deployment/development/edits.rs`).
 
 Within reach: `Docker::upload_archive` in `containers/docker` puts files into a running container. Build recipes already separate dependencies from source (`Steps` in `containers/build/definition.rs`).
 
 Missing:
 - Images with the dependencies alone, into which changed files go, and processes that reload or restart
-- New images when a dependency or build input changes, while the running one stays until its successor is built
-- Changes of schema, settings and definition in a running session
+- New values of settings from the shell in a running session
 - `release` tasks that run when their own input changed
 - One process outside its container under a debugger, reached by the others
 

@@ -5,7 +5,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Report;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::future::OptionFuture;
@@ -32,6 +32,7 @@ use zirbana_provisioning::graph::Graph;
 use zirbana_service_manager::ServiceError;
 use zirbana_service_manager::supervision::Scope;
 
+use self::edits::Edits;
 use self::graph::{Reading, here};
 use self::start::Starting;
 use crate::application::process::Launch;
@@ -49,6 +50,7 @@ use crate::ownership::{WorkloadLabel, checkout, labelled, session};
 use crate::plan::local_resources;
 use crate::record::{Record, assign_ports};
 use crate::report::Plan;
+use crate::requests::{Reply, defined};
 use crate::rollout::{Applied, Outcome, waiting};
 use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
@@ -56,12 +58,13 @@ use crate::services::ports::Operations;
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::state::{Claim, ClaimStore, Snapshot};
 use crate::worker::finish;
-use crate::{DeploymentError, Exchange, worker};
+use crate::{Definition, DeploymentError, Exchange, worker};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub mod checkouts;
 pub mod cleanup;
+pub mod edits;
 pub mod fixtures;
 mod graph;
 pub mod guest;
@@ -97,9 +100,12 @@ pub struct Session {
     home: PathBuf,
     pub files: Vec<PathBuf>,
     pub processes: Vec<Launch>,
+    pub earlier: Vec<Launch>,
     pub ports: BTreeMap<Name, BTreeMap<NonZero<u16>, NonZero<u16>>>,
     #[serde(serialize_with = "relocated")]
     pub moved: BTreeMap<(Name, NonZero<u16>), NonZero<u16>>,
+    #[serde(skip)]
+    schemas: Kept<BTreeMap<PathBuf, Arc<BTreeMap<PathBuf, Vec<u8>>>>>,
     #[serde(skip)]
     pub(crate) record: Kept<Record>,
     #[serde(flatten)]
@@ -110,20 +116,44 @@ fn relocated<S: Serializer>(moved: &BTreeMap<(Name, NonZero<u16>), NonZero<u16>>
     serializer.collect_seq(moved.iter().map(|((instance, port), before)| json!({ "instance": instance, "port": port, "from": before })))
 }
 
-impl fmt::Display for Session {
+#[derive(Debug, Default)]
+struct Told {
+    files: Vec<PathBuf>,
+    processes: Vec<Launch>,
+    ports: BTreeMap<Name, BTreeMap<NonZero<u16>, NonZero<u16>>>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+struct Followed<'held> {
+    session: &'held Session,
+    #[serde(skip)]
+    told: &'held Told,
+}
+
+impl fmt::Display for Followed<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { files, processes, ports, moved, outcome: Outcome { withheld, failures, .. }, .. } = self;
-        for (instance, published) in ports.iter().filter(|(_, published)| !published.is_empty()) {
+        let Self { session: Session { files, processes, earlier, ports, moved, outcome: Outcome { withheld, failures, .. }, .. }, told } = self;
+        let is_new = |process: &&Launch| {
+            let shown = |launch: &Launch| (launch.id.clone(), launch.image.clone(), launch.endpoint());
+            told.processes.iter().all(|held| held.reference != process.reference || shown(held) != shown(process))
+        };
+        for (instance, published) in ports.iter().filter(|(instance, published)| !published.is_empty() && told.ports.get(*instance) != Some(*published)) {
             writeln!(out, "part {instance}: {}", published.iter().format_with(", ", |(port, native), entry| entry(&format_args!("{}:{native} for port {port}", Ipv4Addr::LOCALHOST))))?;
         }
         for (instance, port, before, published) in moved.iter().filter_map(|((instance, port), before)| Some((instance, port, before, ports.get(instance)?.get(port)?))) {
             writeln!(out, "port {port} of part {instance} moved from {before}, which another process holds, to {published}")?;
         }
-        files.iter().try_for_each(|path| writeln!(out, "file {}", path.display()))?;
-        processes.iter().try_for_each(|process| writeln!(out, "{process}"))?;
+        files.iter().filter(|path| !told.files.contains(path)).try_for_each(|path| writeln!(out, "file {}", path.display()))?;
+        processes.iter().filter(is_new).try_for_each(|process| writeln!(out, "{process}"))?;
         write!(out, "{}", waiting(withheld))?;
+        earlier.iter().try_for_each(|process| writeln!(out, "{} stays at its earlier version", process.reference))?;
         failures.iter().try_for_each(|failure| writeln!(out, "failed {}", Report::new(failure)))
     }
+}
+
+impl fmt::Display for Session {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { Followed { session: self, told: &Told::default() }.fmt(out) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -132,8 +162,7 @@ impl fmt::Display for Session {
 
 impl Session {
     pub async fn start(run: &Run, document: &Document, host: &Host) -> Result<Self, DeploymentError> {
-        let environment = run.bounded(async || LocalEnvironment::declared(document, host, Lifetime::Session, run.parallel).await).await?;
-        let session = Box::pin(environment.start(run)).await?;
+        let session = Self::begun(run, document, host).await?;
         let is_over = session.outcome.failures.iter().any(|failure| matches!(failure, DeploymentError::Ended { .. } | DeploymentError::Session { .. }));
         let is_serving = session.processes.iter().any(Launch::is_continuous) || document.apps.is_empty() && !session.ports.is_empty();
         if session.outcome.failures.is_empty() || is_serving && !is_over {
@@ -142,21 +171,77 @@ impl Session {
         session.finish(Ok(Self::default())).await
     }
 
+    async fn begun(run: &Run, document: &Document, host: &Host) -> Result<Self, DeploymentError> {
+        let environment = run.bounded(async || LocalEnvironment::declared(document, host, Lifetime::Session, run.parallel).await).await?;
+        Box::pin(environment.start(run)).await
+    }
+
     pub async fn wait(&mut self) -> DeploymentError {
         let Self { held: Kept(held), home, .. } = self;
-        let cleaning = async {
-            cleanup::collect_if_due(home).await;
-            pending().await
-        };
         tokio::select! {
             ended = lost(held) => ended,
-            ended = cleaning => ended,
+            ended = cleaning(home) => ended,
         }
     }
 
-    pub async fn hold(mut self, run: &Run) -> Result<(), DeploymentError> {
-        let result = run.held(async || Err(self.wait().await)).await;
-        self.finish(result).await
+    pub async fn follow(self, run: &Run, host: &Host, edits: Option<Edits>, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+        tokio::select! {
+            ended = Box::pin(self.followed(run, host, edits, reply)) => ended,
+            ended = cleaning(&host.home) => Err(ended),
+        }
+    }
+
+    async fn followed(mut self, run: &Run, host: &Host, mut edits: Option<Edits>, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+        let mut told = Told::default();
+        loop {
+            let waiting = async || {
+                reply.send(&Followed { session: &self, told: &told })?;
+                let edited = async {
+                    match &mut edits {
+                        Some(edits) => edits.next(&self.schemas.0).await,
+                        None => pending().await,
+                    }
+                };
+                tokio::select! {
+                    ended = lost(&mut self.held.0) => Err(ended),
+                    () = edited => Ok(()),
+                }
+            };
+            let waited = run.unlimited().bounded(waiting).await;
+            match waited {
+                Ok(()) => (self, told) = self.renewed(run, host).await,
+                Err(DeploymentError::Ended { .. }) => return self.finish(Ok(())).await,
+                Err(failure) => return self.finish(Err(failure)).await,
+            }
+        }
+    }
+
+    async fn renewed(mut self, run: &Run, host: &Host) -> (Self, Told) {
+        let told = Told { files: self.files.clone(), processes: core::mem::take(&mut self.processes), ports: self.ports.clone() };
+        let standing = told.processes.iter().filter(|held| held.is_continuous()).cloned().chain(core::mem::take(&mut self.earlier)).collect::<Vec<_>>();
+        let start = async |lifetime: &Run, definition: &Definition| {
+            let document = definition.document();
+            let session = Box::pin(Self::begun(lifetime, document, host)).await?;
+            let is_left = |held: &&Launch| {
+                let is_declared = document.apps.iter().any(|app| app.id == held.reference.app && app.process(&held.reference.process).is_some());
+                is_declared && session.processes.iter().all(|started| started.reference != held.reference)
+            };
+            let earlier = standing.iter().filter(is_left).cloned().collect();
+            let failures = session.outcome.failures.into_iter().map(|failure| definition.with_source(failure)).collect();
+            Ok::<_, DeploymentError>(Self { earlier, outcome: Outcome { failures, ..session.outcome }, ..session })
+        };
+        let started = Box::pin(defined(&run.renewed(), host, start)).await;
+        match started {
+            Err(failure) => (Self { earlier: standing, moved: BTreeMap::new(), outcome: Outcome { failures: vec![failure], ..Outcome::default() }, ..self }, told),
+            Ok(next) => {
+                let is_replaced = next.relays.0.is_some() || next.outcome.failures.is_empty();
+                let (left, kept) = if is_replaced { (self.relays.0, next.relays) } else { (None, self.relays) };
+                if let Some(Err(failure)) = OptionFuture::from(left.map(|relays| finish(relays, Ok(())))).await {
+                    tracing::warn!(error = %Report::new(failure), "could not end what delivered messages before the edit");
+                }
+                (Self { relays: kept, ..next }, told)
+            }
+        }
     }
 
     pub(crate) async fn finish<T>(self, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
@@ -166,6 +251,11 @@ impl Session {
             None => result,
         }
     }
+}
+
+async fn cleaning(home: &Path) -> DeploymentError {
+    cleanup::collect_if_due(home).await;
+    pending().await
 }
 
 async fn lost(held: &mut Option<Client<UnixStream>>) -> DeploymentError {
@@ -211,13 +301,14 @@ impl<'run> LocalEnvironment<'run> {
         if self.lifetime == Lifetime::Command && !self.needs_docker() {
             return Ok(Session { home: self.host.home.clone(), ..Session::default() });
         }
-        let lease = OptionFuture::from(self.needs_docker().then(|| run.bounded(async || Box::pin(self.lease()).await.map_err(|source| source.at(here(Some(Segment::Runtime))))))).await.transpose()?;
+        let lease = OptionFuture::from(self.needs_docker().then(|| run.bounded(async || Box::pin(self.lease(run)).await.map_err(|source| source.at(here(Some(Segment::Runtime))))))).await.transpose()?;
         self.claimed(run, async |claim| Box::pin(self.converge(run, claim, self.graph(&claim.state(), self.needs_docker(), Reading::default())?, lease)).await).await
     }
 
-    async fn lease(&self) -> Result<(Client<UnixStream>, (Docker, Daemon)), DeploymentError> {
+    async fn lease(&self, run: &Run) -> Result<(Client<UnixStream>, (Docker, Daemon)), DeploymentError> {
         let Self { document, host, recorded, project, bound, .. } = self;
         tracing::info!(project = project.name, "waiting for the session");
+        OptionFuture::from(guest::asked(document, host, true)?.map(|_| self.claimed(run, async |_| Ok(())))).await.transpose()?;
         guest::converge(document, host, true, *bound).await?;
         let (docker, daemon) = Box::pin(guest::docker(EngineHome::User(&host.home))).await?;
         recorded.checkout.as_ref().map_or(Ok(()), |checkout| checkout.require(daemon.info.id.as_deref()))?;
@@ -227,7 +318,8 @@ impl<'run> LocalEnvironment<'run> {
     }
 
     async fn claimed<T>(&self, run: &Run, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let (_holding, claim) = run.bounded(async || checkouts::claimed(self.host, &self.project, ClaimStore::local(self.document, self.host)).await).await?;
+        let guest = guest::asked(self.document, self.host, self.needs_docker())?;
+        let (_holding, claim) = run.bounded(async || checkouts::claimed(self.host, &self.project, ClaimStore::local(self.document, self.host), guest).await).await?;
         let worked = Box::pin(work(&claim)).await;
         released(claim, worked).await
     }

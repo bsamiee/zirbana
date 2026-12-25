@@ -225,7 +225,19 @@ impl client::Handler for Handler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> impl Future<Output = Result<(), SshError>> + Send {
-        tokio::spawn(incoming(self.state.clone(), connected_address.to_owned(), connected_port, channel, reply));
+        let connected = Target::Tcp { host: connected_address.into(), port: u16::try_from(connected_port).unwrap_or_default() };
+        tokio::spawn(incoming(self.state.clone(), connected, channel, reply));
+        ready(Ok(()))
+    }
+
+    fn server_channel_open_forwarded_streamlocal(
+        &mut self,
+        channel: Channel<Msg>,
+        socket_path: &str,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> impl Future<Output = Result<(), SshError>> + Send {
+        tokio::spawn(incoming(self.state.clone(), Target::Unix(socket_path.into()), channel, reply));
         ready(Ok(()))
     }
 }

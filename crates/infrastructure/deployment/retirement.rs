@@ -33,6 +33,7 @@ use crate::suppliers::Suppliers;
 pub(crate) mod data;
 mod discovery;
 mod execution;
+mod hosts;
 mod observation;
 pub mod report;
 pub(crate) mod resources;
@@ -149,7 +150,7 @@ impl Role {
             Self::Services => (&[Self::Workloads, Self::Daemons], &[Self::Server]),
             Self::Networks => (&[], &[Self::Workloads, Self::Daemons, Self::Services]),
             Self::Timer => (&[Self::Workloads, Self::Daemons, Self::Services], &[]),
-            Self::Machine => (&[Self::Workloads, Self::Daemons, Self::Services, Self::Server, Self::Route], &[]),
+            Self::Machine => (&[Self::Workloads, Self::Daemons, Self::Services, Self::Server, Self::Route], &[Self::Networks]),
             Self::Hosted => (&[Self::Workloads, Self::Daemons, Self::Services, Self::Server], &[]),
             Self::Zone => (&[Self::Route], &[]),
             Self::Object => (&[Self::Machine], &[]),
@@ -174,8 +175,8 @@ fn ordered(inputs: &Inputs<'_>, steps: &BTreeSet<Address>) -> Result<Graph<Addre
     let roles = steps.iter().chain(servers.values()).map(|step| (Role::of(step, servers.contains_key(step)), step)).collect::<BTreeSet<_>>();
     let playing = |chosen: &[Role]| roles.iter().filter(|(role, _)| chosen.contains(role)).map(|&(_, step)| step.clone()).collect();
     let changes = roles.iter().map(|&(role, step)| {
-        let ((needs, after), recorded) = (role.waits(), role.is_recorded());
         let request = inputs.named.retire_machines.iter().find(|request| Address::from(&request.machine) == *step);
+        let ((needs, after), recorded) = (role.waits(), role.is_recorded() && (role != Role::Machine || request.is_some()));
         let removal = change(state, step.clone(), if role == Role::Server { Action::Run } else { Action::Remove }, serde_json::to_value(request)?);
         Ok(Change {
             dependencies: playing(needs),
@@ -183,7 +184,7 @@ fn ordered(inputs: &Inputs<'_>, steps: &BTreeSet<Address>) -> Result<Graph<Addre
             part_of: servers.get(step).cloned(),
             basis: removal.basis.filter(|_| recorded),
             recorded,
-            within: removal.within.filter(|_| recorded || role == Role::Server),
+            within: removal.within.filter(|_| recorded || matches!(role, Role::Server | Role::Machine)),
             ..removal
         })
     });
@@ -208,7 +209,8 @@ pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Hos
     let Discovery { machines, actions, outcomes } = run.observing(async || inputs.discover(&inputs.state, &selection, run.parallel).await).await?;
     let emptied = machines.keys().filter(|_| selection.is_whole());
     let emptied = emptied.flat_map(|machine| [Segment::Ingress, Segment::Release].map(|part| changes::machine(machine, Some(part))));
-    let steps = actions.iter().map(|(target, effect)| changed(target, effect)).chain(emptied).collect::<BTreeSet<_>>();
+    let left = machines.keys().filter(|machine| inputs.former.contains(*machine)).map(|machine| changes::machine(machine, Some(Segment::Release)));
+    let steps = actions.iter().map(|(target, effect)| changed(target, effect)).chain(emptied).chain(left).collect::<BTreeSet<_>>();
     let planned = Retirement {
         backend: document.backend.clone(),
         environment: environment.clone(),
@@ -243,7 +245,11 @@ impl Retirement {
 
     fn gone(&self, inputs: &Inputs<'_>, state: &Snapshot) -> BTreeSet<&Address> {
         let is_gone = |address: &Address| state.record(address).is_none_or(Record::is_vacant) && inputs.server(state, address).is_none();
-        self.graph.iter().filter(|change| change.recorded && is_gone(&change.address)).map(|change| &change.address).collect()
+        let has_left = |change: &Change<Address, Value>| match change.address.segments() {
+            [Segment::Machine(name), ..] => !change.recorded && inputs.has_left(name) && !state.hosts.contains_key(name),
+            _ => false,
+        };
+        self.graph.iter().filter(|change| has_left(change) || change.recorded && is_gone(&change.address)).map(|change| &change.address).collect()
     }
 
     fn require_settled(&self, state: &Snapshot, scope: &Scope) -> Result<(), RemovalError> {
@@ -309,7 +315,7 @@ impl Retirement {
     async fn execute(&self, run: &Run, inputs: &Inputs<'_>, Discovery { machines, actions, mut outcomes }: Discovery, graph: Graph<Address, Value>, claim: &Claim) -> Result<Applied, DeploymentError> {
         let (state, connections) = (claim.state(), inputs.operator.connections(&inputs.recorded));
         let machines = machines.into_iter().map(|(name, runtime)| (name, Runtime { docker: claim.fenced(runtime.docker), ..runtime })).collect::<BTreeMap<_, _>>();
-        let ids = inputs.named.machines.iter().filter_map(|machine| Some((machine.id.clone(), machines.get(machine.id.name())?.docker.clone()))).collect();
+        let ids = inputs.machines().filter_map(|machine| Some((machine.id.clone(), machines.get(machine.id.name())?.docker.clone()))).collect();
         let (reviewed, retiring) = (self.actions.iter().map(|(target, _)| target).collect::<BTreeSet<_>>(), inputs.retiring());
         outcomes.extend(actions.iter().filter(|(target, _)| !reviewed.contains(target)).map(|(target, _)| Outcome::unavailable(target.clone(), RemovalError::Drift)));
         let removing = Removing {

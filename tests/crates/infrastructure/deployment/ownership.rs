@@ -156,6 +156,24 @@ async fn a_complete_apply_forgets_each_machine_it_no_longer_uses_unless_it_holds
     Ok(())
 }
 
+#[tokio::test]
+async fn a_server_of_the_team_that_left_the_definition_stays_recorded_until_it_answers_or_is_forgotten_by_name() -> Result<(), Box<dyn Error>> {
+    let (former, project) = (declaring(&json!([]), on("old"))?, declaring(&json!([]), json!({}))?);
+    let studio = Studio::holding(|state| {
+        state.declared = former.document().environments.first().cloned().map(Box::new);
+        state.hosts.insert(literal!(Name, "old"), "ssh-ed25519 AAAA".to_owned());
+        Ok(())
+    });
+    let studio = studio.await?;
+    let planned = studio.apply(&project).await?;
+    assert!(planned.contains("undeclared: machine:old stays as it is until `destroy` empties it"), "{planned}");
+    for (named, is_partial, left) in [(&[][..], true, 1), (&["machine:old"], false, 0)] {
+        let applied = studio.destroy(&project, named).await?;
+        assert_eq!((applied.is_partial(), studio.state().await?.hosts.len()), (is_partial, left), "after {named:?} was named: {applied}");
+    }
+    Ok(())
+}
+
 #[rstest]
 #[case::a_database(DATABASE, |protect| json!({ "db": { "postgres": { "protect": protect } } }))]
 #[case::a_bucket_of_one_app(BUCKET, |protect| json!({ "media": { "bucket": { "protect": protect } } }))]

@@ -41,7 +41,7 @@ impl requests::Command for Exec {
                     cancel = open.cancelled() => open.ended(cancel),
                 }
             };
-            let ended = Box::pin(zirbana_terminal::process::run(command, interrupted)).await;
+            let ended = Box::pin(zirbana_terminal::process::run(command, <Stop>::GRACE, interrupted)).await;
             session.finish(ended.map_err(DeploymentError::from).flatten()).await
         })
         .await

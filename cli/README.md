@@ -21,11 +21,12 @@ zirbana rollback production
 
 | [INDEX] | [COMMAND]                    | [CHANGES]                                                              | [KEEPS]                       |
 | :-----: | :--------------------------- | :--------------------------------------------------------------------- | :---------------------------- |
-|  [01]   | `up`                         | Runs all apps and their services until Ctrl+C                          | Databases with their data     |
+|  [01]   | `up`                         | Runs all apps and their services until Ctrl+C, and follows your edits  | Databases with their data     |
 |  [02]   | `exec app:shop -- <command>` | Starts services of that app for one command of yours                   | Apps, which it does not start |
 |  [03]   | `generate`                   | Writes the typed connection file of each app                           |                               |
 |  [04]   | `apply`                      | Installs services, containers and daemons that outlast a session       | Apps, which only `up` starts  |
 |  [05]   | `prune`                      | Removes what ended sessions, unused engines and deleted checkouts left | Volumes, which it lists       |
+|  [06]   | `rebind <engine>`            | Binds the checkout to the Docker engine in use, in place of a lost one | Engines that hold its data    |
 
 `prune` prints the engines and checkouts it removed. [Development](../docs/design/development.md) explains sessions and how to delete local data. On a machine you deploy to, `prune --system` cleans the engine installed there.
 
@@ -238,6 +239,7 @@ Read the first report before you run the second command. `destroy` removes every
 
 - Data that nobody recorded, such as a database made by hand, keeps the volume of its server. `--delete instance:rows/runtime` deletes all of it
 - Ordered servers run on and cost money until [`retireMachine`](../docs/design/machines.md#08-retirement) names them
+- Servers you own run on, and `destroy` [empties them](../docs/design/machines.md#09-servers_you_keep) once they left the definition
 - While a release is unfinished, `destroy` refuses. Complete it with `apply` first
 - After an interruption, repeat the command
 

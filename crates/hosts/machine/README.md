@@ -16,7 +16,7 @@ async fn prepare(mut machine: Machine) -> Result<Host, Box<dyn Error>> {
     let within = Duration::from_mins(5);
     machine.ensure_program("curl", "curl", within).await?;
     let changes = Installation::observe(&machine, GROUP).await?.changes(&RELEASE);
-    docker::prepare(&mut machine, &changes, &RELEASE, GROUP, within).await?;
+    docker::prepare(&mut machine, &changes, &RELEASE, GROUP, Path::new("/var/lib/example/docker"), within).await?;
     machine.write(Path::new("/etc/motd"), b"managed\n", 0o644, Privilege::Root).await?;
     Ok(Host::observe(&machine).await?)
 }
@@ -29,7 +29,7 @@ async fn prepare(mut machine: Machine) -> Result<Host, Box<dyn Error>> {
 | [INDEX] | [FOR]                                | [NEEDS_ON_THE_HOST]                                                    |
 | :-----: | :----------------------------------- | :--------------------------------------------------------------------- |
 |  [01]   | `Privilege::Root`                    | Login as `root`, or `sudo` without a password                          |
-|  [02]   | Files over SSH                       | `sh`, `find`, `base64` and `sha256sum`. Tests run on Debian 13         |
+|  [02]   | Files over SSH                       | `sh`, `dd`, `find`, `base64` and `sha256sum`. Tests run on Debian 13   |
 |  [03]   | `install` over SSH or through `sudo` | `curl`, and access to the URL from the host                            |
 |  [04]   | `while_locked` over SSH              | `flock` from util-linux, or `lockf` on a Mac                           |
 |  [05]   | `ensure_program`                     | `apt-get`, `dnf`, `yum`, `apk`, `zypper` or `pacman`                   |
@@ -38,14 +38,17 @@ async fn prepare(mut machine: Machine) -> Result<Host, Box<dyn Error>> {
 
 ## [02]-[HOST_CHANGES]
 
-Nothing in this package undoes these changes later.
+`docker::remove` and `sysctl::reconcile` without settings undo their part. The rest stays.
 
 - `ensure_program` installs a package when its program is missing. It never updates one
 - `docker::prepare` adds Docker's package repository, installs Docker, enables its service and adds the login to its group
+- Where no Docker was, `docker::prepare` first writes the file you name as its receipt. An update writes none
+- `docker::remove` removes Docker's packages, its repository and the receipt. Images, volumes, settings and the group stay
+- Call `docker::remove` only where the receipt exists and the containers are gone. It can be repeated
 - `sysctl::reconcile` sets kernel settings and keeps them in `/etc/sysctl.d/<owner>.conf`
 - Kernel settings you take out leave that file, and keep their value until the host restarts
 
-Show `Installation::changes` before `prepare` runs them. `Install` also updates a Docker that is older than the release you state, which restarts it and stops the containers. `AddToGroup` lets the login act as root on that host through Docker.
+Show `Installation::changes` before `prepare` runs them. `Update` replaces a Docker that is older than the release you state or lacks its client, which restarts it and stops the containers. `AddToGroup` lets the login act as root on that host through Docker.
 
 When a step fails, `PreparationError` names it and earlier steps stay. Observe again and prepare what is left.
 
@@ -57,7 +60,7 @@ Dropping the future or the `Process` ends the command. This computer kills it wi
 
 ## [04]-[FILES]
 
-`write`, `link`, `remove` and `place` prepare everything beside the destinations and then rename, as [`replacement::place`](../filesystem/README.md#02-more_paths) does. A failure before the first rename changes nothing.
+`write`, `link`, `remove` and `place` prepare everything beside the destinations and then rename, as [`replacement::place`](../filesystem/README.md#02-more_paths) does. A failure before the first rename changes nothing, and neither does a list of paths that arrives in part.
 
 - New files belong to the login, or to root with `Privilege::Root`. The former owner is not kept
 - `place` holds its contents in memory. `upload` streams a local file
@@ -65,7 +68,7 @@ Dropping the future or the `Process` ends the command. This computer kills it wi
 - `Content::Copy` shares content through hard links where it can, so replace such a file and do not write into it
 - Over SSH, a replaced folder is missing for a moment
 
-`read_all`, `read_folders` and `digests` take many paths in one round trip and leave out missing files.
+`place`, `read_all`, `read_folders` and `digests` take any number of paths in one round trip. Paths can hold every byte but NUL. The reads leave out missing files. `existing` tells which paths are there, and `remove_empty` removes those of your folders that hold nothing.
 
 ## [05]-[LOST_CONNECTION]
 

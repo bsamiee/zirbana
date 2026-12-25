@@ -128,6 +128,14 @@ impl SchemaInputs {
         self.0.iter().flat_map(|(instance, shares)| shares.iter().map(move |(owner, input)| Schema { instance: instance.clone(), owner: owner.clone(), digest: input.digest() }))
     }
 
+    pub(crate) fn folders(&self) -> BTreeMap<PathBuf, Arc<BTreeMap<PathBuf, Vec<u8>>>> {
+        let captured = self.0.values().flat_map(BTreeMap::values).filter_map(|input| match input {
+            SchemaInput::Captured(captured) => Some((captured.source.folder.to_path_buf(), Arc::clone(&captured.files))),
+            SchemaInput::Applied(_) => None,
+        });
+        captured.collect()
+    }
+
     pub(crate) fn get(&self, instance: &Name, owner: &Address, structure: &Structure) -> Option<SchemaInput> {
         let is_current = |input: &&SchemaInput| if let SchemaInput::Captured(captured) = input { captured.source == *structure } else { true };
         self.0.get(instance)?.get(owner).filter(is_current).cloned()

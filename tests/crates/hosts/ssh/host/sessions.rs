@@ -24,6 +24,7 @@ use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 use zirbana_faults::abandoned;
 use zirbana_ssh::authentication::Auth;
+use zirbana_ssh::forwarding::Target;
 use zirbana_ssh::{Client, ClientConfig, SshError};
 use zirbana_ssh_tests::Container;
 use zirbana_terminal::console::Console;
@@ -97,13 +98,13 @@ async fn a_dropped_client_call_gives_its_session_back_at_every_await() -> Result
 #[tokio::test]
 async fn a_dropped_remote_forward_gives_its_port_back_at_every_await() -> Result<(), Box<dyn Error>> {
     let (_container, client) = Container::start().await?;
-    let port = SocketAddr::from((Ipv4Addr::LOCALHOST, 7_400));
+    let port = Target::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 7_400)));
     let work = async {
         for polls in 0.. {
-            if let Some(forward) = abandoned(polls, client.forward_remote(port, None)).await.transpose()? {
+            if let Some(forward) = abandoned(polls, client.forward_remote(port.clone(), None)).await.transpose()? {
                 return forward.close().await;
             }
-            client.forward_remote(port, None).await?.close().await?;
+            client.forward_remote(port.clone(), None).await?.close().await?;
         }
         Ok(())
     };
@@ -169,15 +170,20 @@ async fn a_command_cut_off_before_its_output_ended_is_no_success() -> Result<(),
     Ok(())
 }
 
+#[rstest]
+#[case::port(ANY.into())]
+#[case::unix_socket(Target::Unix("/tmp/service.sock".into()))]
 #[tokio::test]
-async fn a_closed_or_dropped_remote_forward_ends_its_relays_and_frees_its_port() -> Result<(), Box<dyn Error>> {
-    let (_container, client) = Container::start().await?;
+async fn a_closed_or_dropped_remote_forward_ends_its_relays_and_frees_its_address(#[case] stated: Target) -> Result<(), Box<dyn Error>> {
+    let (container, _) = Container::start().await?;
+    container.configure("StreamLocalBindUnlink yes", "")?;
+    let client = container.connect().await?;
     let work = async {
         let listener = TcpListener::bind(ANY).await?;
-        let mut forward = client.forward_remote(ANY, Some(listener.local_addr()?.into())).await?;
-        let address = forward.address();
+        let mut forward = client.forward_remote(stated.clone(), Some(listener.local_addr()?.into())).await?;
+        let address = forward.address().clone();
         for is_closed in [true, false] {
-            let mut there = client.direct(address.into()).await?;
+            let mut there = client.direct(address.clone()).await?;
             let (mut here, _) = listener.accept().await?;
             there.write_all(b"question").await?;
             assert_eq!(&read(&mut here).await?, b"question");
@@ -185,10 +191,11 @@ async fn a_closed_or_dropped_remote_forward_ends_its_relays_and_frees_its_port()
             assert_eq!(&read(&mut there).await?, b"answer");
             if is_closed {
                 forward.close().await?;
-                forward = client.forward_remote(address, Some(listener.local_addr()?.into())).await?;
+                assert_matches!(client.direct(address.clone()).await.map(drop), Err(SshError::ChannelOpen { .. }), "nothing listens at {address}");
+                forward = client.forward_remote(address.clone(), Some(listener.local_addr()?.into())).await?;
             } else {
                 drop(forward);
-                forward = client.forward_remote(ANY, None).await?;
+                forward = client.forward_remote(stated.clone(), None).await?;
             }
             assert_eq!((here.read(&mut [0]).await?, there.read(&mut [0]).await?), (0, 0), "both peers see the end");
         }
@@ -202,7 +209,7 @@ async fn a_closed_local_forward_ends_its_relays_and_leaves_its_connection_open()
     let (_container, client) = Container::start().await?;
     let work = async {
         let forward = client.forward_local(ANY, SocketAddr::from((Ipv4Addr::LOCALHOST, 22)).into()).await?;
-        let address = forward.address();
+        let address = *forward.address();
         let mut banner = TcpStream::connect(address).await?;
         assert_eq!(&read(&mut banner).await?, b"SSH-2.0-");
         forward.close().await?;
@@ -219,8 +226,8 @@ async fn a_far_end_that_hangs_up_ends_a_forward_that_still_has_data_to_send() ->
     let (_container, client) = Container::start().await?;
     let work = async {
         let listener = TcpListener::bind(ANY).await?;
-        let there = client.forward_remote(ANY, Some(listener.local_addr()?.into())).await?;
-        let here = client.forward_local(ANY, there.address().into()).await?;
+        let there = client.forward_remote(ANY.into(), Some(listener.local_addr()?.into())).await?;
+        let here = client.forward_local(ANY, there.address().clone()).await?;
         let mut sender = TcpStream::connect(here.address()).await?;
         drop(listener.accept().await?);
         let sent = copy(&mut repeat(0), &mut sender).await;

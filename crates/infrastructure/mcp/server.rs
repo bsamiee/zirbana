@@ -43,8 +43,9 @@ const SESSIONS: &str = "zirbana://sessions";
 
 const INSTRUCTIONS: &str = "Operate a backend from its definition. `directory` selects a project by path. \
     `plan`, `rollback` and `destroy` change nothing deployed: save their plan with `out` and pass that file to `apply` as `plan`. \
-    `up` answers once the apps run, also when a terminal already runs them, and `down` ends what it holds. \
-    zirbana://sessions holds the ports of each session `up` holds, or the failure that ended it. Call `up` again to restore one. \
+    `up` answers once the apps run, also when a terminal already runs them, follows your edits, and `down` ends what it holds. \
+    zirbana://sessions holds the ports of each session `up` holds, with the `failures` of the last edit and the `earlier` processes that still serve, \
+    or the failure that ended it. Call `up` again to restore one. \
     A failure names its class, the call to make next and what finished before it.";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -71,7 +72,7 @@ struct State {
 
 struct Held {
     stop: CancellationToken,
-    value: Value,
+    value: Rc<RefCell<Value>>,
     lost: Rc<OnceCell<Failure>>,
 }
 
@@ -81,12 +82,15 @@ pub(crate) struct Call {
     progress: mpsc::UnboundedSender<String>,
 }
 
-struct First(Option<oneshot::Sender<Value>>);
+struct Latest {
+    value: Rc<RefCell<Value>>,
+    first: Option<oneshot::Sender<()>>,
+}
 
-impl Reply for First {
+impl Reply for Latest {
     fn send(&mut self, value: &dyn requests::Answer) -> Result<(), DeploymentError> {
-        let value = serde_json::to_value(value)?;
-        self.0.take().into_iter().for_each(|first| drop(first.send(value.clone())));
+        self.value.replace(serde_json::to_value(value)?);
+        self.first.take().into_iter().for_each(|first| _ = first.send(()));
         Ok(())
     }
 }
@@ -205,7 +209,7 @@ impl Session {
     fn sessions(&self) -> JsonObject {
         let held = self.0.held.borrow();
         let standing = held.iter().filter(|(_, session)| !session.stop.is_cancelled());
-        standing.map(|(root, Held { value, lost, .. })| (root.display().to_string(), lost.get().map_or_else(|| json!({ "running": value }), |failure| json!({ "lost": failure })))).collect()
+        standing.map(|(root, Held { value, lost, .. })| (root.display().to_string(), lost.get().map_or_else(|| json!({ "running": &*value.borrow() }), |failure| json!({ "lost": failure })))).collect()
     }
 }
 
@@ -237,7 +241,7 @@ impl ServerHandler for Session {
                 Resource::new(DOCUMENT, "document").with_mime_type("application/json").with_description("The evaluated definition of the server's project"),
                 Resource::new(SESSIONS, "sessions")
                     .with_mime_type("application/json")
-                    .with_description("Each directory `up` holds, with its ports and endpoints, or the failure that ended its session"),
+                    .with_description("Each directory `up` holds, with its ports, endpoints and what its last edit failed on, or the failure that ended its session"),
             ])
         }))
     }
@@ -267,19 +271,20 @@ pub(crate) async fn hold<R: Request>(request: R, session: Session, call: Call) -
     let State { children, held, .. } = session.0.as_ref();
     let started = async {
         let (run, host) = session.open(R::NAME, call).await?;
-        let (root, lost, (answered, first)) = (host.root.clone(), Rc::<OnceCell<Failure>>::default(), oneshot::channel());
-        let ended = lost.clone();
+        let (root, lost, value, (answered, first)) = (host.root.clone(), Rc::<OnceCell<Failure>>::default(), Rc::<RefCell<Value>>::default(), oneshot::channel());
+        let (ended, mut latest) = (Rc::clone(&lost), Latest { value: Rc::clone(&value), first: Some(answered) });
         let running = children.spawn_local(async move {
-            request.answer(&run, &host, &mut First(Some(answered))).await.inspect_err(|error| {
+            request.answer(&run, &host, &mut latest).await.inspect_err(|error| {
                 tracing::warn!(command = R::NAME, error = %Report::new(error), "ended");
                 drop(ended.set(Failure::new(error, None, directory.as_deref())));
             })
         });
         match first.await {
-            Ok(value) => {
-                let former = held.borrow_mut().insert(root, Held { stop, value: value.clone(), lost });
+            Ok(()) => {
+                let answer = value.borrow().clone();
+                let former = held.borrow_mut().insert(root, Held { stop, value, lost });
                 former.into_iter().for_each(|former| former.stop.cancel());
-                Ok(value)
+                Ok(answer)
             }
             Err(_) => running.await.map_err(|panicked| DeploymentError::Reported(panicked.to_string()))?.map(|()| json!({})),
         }

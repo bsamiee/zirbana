@@ -35,7 +35,7 @@ const MARK: &str = "confidential-";
 
 const PROBED: [&str; 8] = ["--name", "cart", "--location", "office", "--namespace", "tools", "--environment", "production"];
 
-const REQUESTS: [(&str, &[&str]); 33] = [
+const REQUESTS: [(&str, &[&str]); 34] = [
     ("apply", &["production"]),
     ("backup create", &["production"]),
     ("backup list", &["production"]),
@@ -54,6 +54,7 @@ const REQUESTS: [(&str, &[&str]); 33] = [
     ("metrics", &["production", "--retain", "--otlp"]),
     ("plan", &["production", "--out", "plan.json"]),
     ("prune", &[]),
+    ("rebind", &["former"]),
     ("rollback", &["production", "--out", "rollback.json"]),
     ("state adopt", &["production", "machine:web"]),
     ("state history", &["production"]),

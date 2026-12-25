@@ -19,7 +19,8 @@ use zirbana_ssh_tests::with_host;
 #[case::distribution_build(Some("39.7.1+distribution.7"), true, Answering, Membership::Effective, &[])]
 #[case::running_with_an_old_login(Some("39.7.1"), true, Running, Membership::NextLogin, &[Change::Reconnect])]
 #[case::working_access_through_another_policy(Some("39.7.1"), true, Answering, Membership::Absent, &[])]
-#[case::reachable_prerelease(Some("39.7.1-rc.1"), true, Answering, Membership::Effective, &[Change::Install, Change::Start])]
+#[case::reachable_prerelease(Some("39.7.1-rc.1"), true, Answering, Membership::Effective, &[Change::Update, Change::Start])]
+#[case::daemon_without_its_client(Some("39.7.1"), false, Running, Membership::Effective, &[Change::Update, Change::Start])]
 fn docker_preparation_orders_the_missing_prerequisites(
     #[case] release: Option<&str>,
     #[case] cli: bool,

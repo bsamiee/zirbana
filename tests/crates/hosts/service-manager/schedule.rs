@@ -23,6 +23,8 @@ use super::fixtures::{HOURLY, home, property_list, service, services};
 
 const STARTS: usize = 6;
 
+const DAYS: usize = (STARTS + 1) * 366;
+
 fn export(timing: Timing) -> Service {
     Service { schedule: Some(Schedule { timing, within: Duration::from_mins(5) }), restart: Restart::Never, ..service("export", Scope::User, &["/opt/bin/export"]) }
 }
@@ -53,21 +55,32 @@ fn starts(job: &Value, from: DateTime) -> Result<Vec<DateTime>, Box<dyn Error>> 
         let [hours, minutes] = [("Hour", 24), ("Minute", 60)].map(|(key, end)| (0..end).filter(|value| holds(row, key, *value)).collect::<Vec<_>>());
         iproduct!(hours, minutes).map(move |(hour, minute)| day.at(hour, minute, 0, 0))
     };
-    let days = from.date().series(1.day()).take((STARTS + 1) * 366);
+    let dates = match job.get("ProgramArguments").and_then(Value::as_array).map(Vec::as_slice) {
+        Some([_, first, _, second, _, dates, ..]) if first == "-e" && second == "-e" => dates.as_str(),
+        _ => None,
+    };
+    let runs = |start: &DateTime| {
+        let units = [start.month(), start.day(), start.weekday().to_sunday_zero_offset(), start.hour(), start.minute()];
+        dates.is_none_or(|dates| dates.split('|').any(|date| date.split(' ').zip_eq(units).all(|(stated, unit)| stated == r"\d+" || stated.parse() == Ok(unit))))
+    };
+    let days = from.date().series(1.day()).take(DAYS);
     let started = days.flat_map(|day| rows.iter().filter(move |row| falls(row, day)).flat_map(move |row| times(row, day)).sorted().dedup());
-    Ok(started.filter(|start| *start >= from).take(STARTS).collect())
+    Ok(started.filter(|start| *start >= from && runs(start)).take(STARTS).collect())
 }
 
 fn compared(patterns: &[String], from: DateTime) -> Result<[Vec<DateTime>; 2], Box<dyn Error>> {
     let crons = patterns.iter().map(|pattern| pattern.parse::<Cron>()).collect::<Result<Vec<_>, _>>()?;
-    let stated = crons.iter().flat_map(|cron| cron.iter_from(from, Direction::Forward).take(STARTS)).sorted().dedup().take(STARTS).collect::<Vec<_>>();
+    let end = from.date().checked_add(i64::try_from(DAYS)?.days())?;
+    let stated = crons.iter().flat_map(|cron| cron.iter_from(from, Direction::Forward).take(STARTS)).filter(|start| start.date() < end);
+    let stated = stated.sorted().dedup().take(STARTS).collect::<Vec<_>>();
     let timing = Timing::Calendar { patterns: NEVec::try_from_vec(crons).ok_or("a calendar has a pattern")?, zone: None };
     Ok([starts(&job(timing)?, from)?, stated])
 }
 
 fn patterns() -> impl Strategy<Value = Vec<String>> {
     let dated = r"(0|7|\*/20|3,41) (\*|0|5,22|9-17/4) (\*|1|28|31|\*/10|13,27) (\*|1,7|4-6|12) \*";
-    vec(prop_oneof![dated, r"(0|7|\*/20|3,41) (\*|0|5,22|9-17/4) (\*|1|\*/10) \* (MON|6,0|1-5)"], 1..4)
+    let leap = r"(0|7|3,41) (0|5,22|9-17/4) (\*|29|1,29|27-29) (\*|2|2-4) \*";
+    vec(prop_oneof![dated, leap, r"(0|7|\*/20|3,41) (\*|0|5,22|9-17/4) (\*|1|\*/10) \* (MON|6,0|1-5)"], 1..4)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -97,7 +110,6 @@ fn an_interval_passes_between_any_two_starts_across_the_end_of_a_week() -> Resul
 #[case::day_counted_from_the_end(Manager::Launchd, calendar("7 5 L * *", None), Field::Schedule)]
 #[case::weekday_of_a_month(Manager::Launchd, calendar("7 5 * 3 MON", None), Field::Schedule)]
 #[case::more_entries_than_launchd_reads_at_once(Manager::Launchd, calendar("* * * 12 *", None), Field::Schedule)]
-#[case::february_with_its_leap_day(Manager::Launchd, calendar("0 9 * 2 *", None), Field::Schedule)]
 #[case::zone_beside_the_clock_of_the_host(Manager::Launchd, calendar("7 5 * * *", Some(TimeZone::UTC)), Field::TimeZone)]
 #[case::zone_without_a_name(Manager::Systemd, calendar("7 5 * * *", Some(TimeZone::fixed(Offset::constant(-5)))), Field::TimeZone)]
 fn a_schedule_its_manager_cannot_state_is_refused(#[case] manager: Manager, #[case] timing: Result<Timing, Box<dyn Error>>, #[case] want: Field) -> Result<(), Box<dyn Error>> {

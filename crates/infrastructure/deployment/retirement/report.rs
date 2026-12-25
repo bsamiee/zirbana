@@ -2,6 +2,7 @@ use core::error::Error;
 use core::fmt;
 use std::collections::BTreeSet;
 use std::error::Report;
+use std::path::PathBuf;
 
 use bollard::models::ContainerStateStatusEnum;
 use itertools::Itertools;
@@ -60,11 +61,36 @@ impl Allocation {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+pub enum DockerRemoval {
+    Absent,
+    Found,
+    Holding(BTreeSet<String>),
+    Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Emptying {
+    pub units: BTreeSet<String>,
+    pub paths: BTreeSet<PathBuf>,
+    pub docker: DockerRemoval,
+}
+
+impl Emptying {
+    pub(super) fn is_done(&self) -> bool { self.units.is_empty() && self.paths.is_empty() && self.docker != DockerRemoval::Removed }
+
+    pub(super) fn is_confirmed(&self, found: &Self) -> bool {
+        found.units.is_subset(&self.units) && found.paths.is_subset(&self.paths) && (found.docker != DockerRemoval::Removed || self.docker == DockerRemoval::Removed)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Effect {
     Container { owner: Option<Address>, stage: Stage, status: Option<ContainerStateStatusEnum>, before: BTreeSet<String>, volumes: BTreeSet<String> },
     Network { before: BTreeSet<String> },
     Units,
     Machine(ProviderImpact),
+    Host(Emptying),
     Records(BTreeSet<RecordSet>),
     Object(Option<String>),
     Abandoned(Address),
@@ -82,6 +108,7 @@ impl Effect {
                 let is_named = |held: &Allocation| reviewed.allocation.as_ref().is_some_and(|named| held.disks_to(DiskRetention::Delete).all(|disk| named.disks.contains(disk)));
                 found.allocation.as_ref().is_none_or(is_named) && *found == ProviderImpact { allocation: found.allocation.clone(), ..reviewed.clone() }
             }
+            (Self::Host(reviewed), Self::Host(found)) => reviewed.is_confirmed(found),
             (Self::Object(_), Self::Object(None)) => true,
             (Self::Network { before }, Self::Network { before: left }) => left.is_subset(before),
             (Self::Container { owner, stage, status, before, volumes }, Self::Container { owner: held, stage: level, status: now, before: left, volumes: stored }) =>
@@ -142,6 +169,7 @@ pub enum Settlement {
     Removed,
     Absent,
     Forgotten,
+    Emptied,
     Kept(Reason),
     Unavailable(String),
 }
@@ -194,6 +222,7 @@ impl fmt::Display for Outcome {
             Settlement::Removed => write!(out, "removed {target}"),
             Settlement::Absent => write!(out, "{target} was already absent"),
             Settlement::Forgotten => write!(out, "forgot {target}, and deleted nothing"),
+            Settlement::Emptied => write!(out, "emptied {target}, whose server runs on"),
             Settlement::Kept(reason) => write!(out, "kept {target}: {reason}"),
             Settlement::Unavailable(error) => write!(out, "{target}: {error}"),
         }
@@ -225,10 +254,24 @@ impl fmt::Display for Effect {
                     kept => write!(out, ". It leaves {}, which can cost money", kept.iter().format(", ")),
                 }
             }
+            Self::Host(Emptying { units, paths, docker }) => {
+                let docker_engine = (*docker == DockerRemoval::Removed).then(|| "Docker".to_owned());
+                let removed = units.iter().map(|unit| format!("unit {unit}")).chain(paths.iter().map(|path| path.display().to_string())).chain(docker_engine).collect::<Vec<_>>();
+                match removed.as_slice() {
+                    [] => out.write_str("forget it, as nothing of the engine is left on it"),
+                    removed => write!(out, "remove {} from it", removed.iter().format(", ")),
+                }?;
+                match docker {
+                    DockerRemoval::Absent => Ok(()),
+                    DockerRemoval::Found => out.write_str(". Docker stays, as the engine did not install it"),
+                    DockerRemoval::Holding(held) => write!(out, ". Docker stays, as the server still needs it for {}", held.iter().format(", ")),
+                    DockerRemoval::Removed => out.write_str(". The images stay in /var/lib/docker and /var/lib/containerd"),
+                }
+            }
             Self::Records(records) if records.is_empty() => out.write_str("forget it, as its zone holds no record of it"),
             Self::Records(records) => write!(out, "withdraw {}", records.iter().map(RecordSet::key).format(", ")),
             Self::Object(Some(object)) => write!(out, "delete {object}"),
-            Self::Abandoned(machine) => write!(out, "forget it, as {machine} left the definition. Its volume stays there if the machine still exists"),
+            Self::Abandoned(machine) => write!(out, "forget it, as {machine} left the definition. What is on that server stays there"),
             Self::Object(None) => out.write_str("forget it, as its provider holds none"),
         }
     }
