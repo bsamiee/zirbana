@@ -2,7 +2,6 @@ use core::iter;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
-use backon::{ConstantBuilder, Retryable};
 use itertools::Itertools;
 use jiff::Timestamp;
 use rustls_pki_types::DnsName;
@@ -91,25 +90,23 @@ impl<H: Host> Proxy<H> {
         let left = || within.saturating_sub(started.elapsed());
         let file = format!("certificates-{}", hex::encode(Sha256::digest(names.iter().join(",").as_bytes())));
         let orders = orders(&format!("{file}_{}", Timestamp::now().as_nanosecond()), resolver, names);
-        let attempt = async || {
+        loop {
             let placed = self.install(&file, &orders, left()).await;
             let withdrawn = self.host.write(&self.path(&file), None).await;
-            placed.and(withdrawn).map_err(Some)?;
+            placed.and(withdrawn)?;
             let next = (started.elapsed() * 4).clamp(SHORTEST_WAIT, LONGEST_WAIT);
             let wait = Some(next).filter(|next| *next + SHORTEST_WAIT <= left()).unwrap_or_else(left);
-            until(wait, async || self.certificates(names).await, Option::is_some).await.map_err(Some)?.ok_or(None)
-        };
-        let rounds = ConstantBuilder::default().with_delay(Duration::ZERO).without_max_times();
-        match attempt.retry(rounds).when(|failure| failure.is_none() && !left().is_zero()).await {
-            Ok(covered) => Ok(covered),
-            Err(Some(failure)) => Err(failure),
-            Err(None) => {
-                let is_ours = |entry: &LogEntry| entry.router_name.strip_suffix(FILE_PROVIDER).is_some_and(|id| orders.routers.contains_key(id));
-                let ours = self.logged_errors().await.into_iter().filter(is_ours);
-                let latest = ours.map(|entry| (entry.router_name.clone(), entry.reason())).collect::<BTreeMap<_, _>>();
-                Err(RouteError::Uncertified { names: names.clone(), reasons: latest.into_values().collect() }.into())
+            if let Some(covered) = until(wait, async || self.certificates(names).await, Option::is_some).await? {
+                return Ok(covered);
+            }
+            if left().is_zero() {
+                break;
             }
         }
+        let is_ours = |entry: &LogEntry| entry.router_name.strip_suffix(FILE_PROVIDER).is_some_and(|id| orders.routers.contains_key(id));
+        let ours = self.logged_errors().await.into_iter().filter(is_ours);
+        let latest = ours.map(|entry| (entry.router_name.clone(), entry.reason())).collect::<BTreeMap<_, _>>();
+        Err(RouteError::Uncertified { names: names.clone(), reasons: latest.into_values().collect() }.into())
     }
 }
 

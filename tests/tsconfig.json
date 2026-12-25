@@ -1,15 +1,10 @@
 {
+  "extends": "../tsconfig.base.json",
   "compilerOptions": {
     "allowJs": true,
-    "allowImportingTsExtensions": true,
     "checkJs": true,
-    "exactOptionalPropertyTypes": true,
-    "lib": ["esnext"],
-    "noEmit": true,
-    "noUncheckedIndexedAccess": true,
-    "module": "nodenext",
-    "types": ["node"]
+    "lib": ["esnext"]
   },
-  "include": ["crates/definition", "host/fixtures", "sdks/engine.js", "sdks/typescript"],
+  "include": ["crates/definition", "host/fixtures", "sdks"],
   "exclude": ["host/fixtures/queries"]
 }

@@ -1,18 +1,11 @@
 {
-  "include": ["*.ts", "providers/*.ts", "package.json"],
+  "extends": "../../../tsconfig.base.json",
+  "include": ["*.ts", "providers/*.ts"],
   "compilerOptions": {
-    "composite": true,
-    "noEmit": true,
-    "tsBuildInfoFile": "../../../.cache/.build/typescript/zirbana.tsbuildinfo",
-    "module": "nodenext",
-    "types": ["node"],
-    "erasableSyntaxOnly": true,
-    "verbatimModuleSyntax": true,
-    "exactOptionalPropertyTypes": true,
-    "noUncheckedIndexedAccess": true,
-    "noPropertyAccessFromIndexSignature": true,
-    "noFallthroughCasesInSwitch": true,
-    "noImplicitOverride": true,
-    "noUnusedLocals": true
+    "noEmit": false,
+    "allowImportingTsExtensions": false,
+    "declaration": true,
+    "rootDir": ".",
+    "outDir": "dist"
   }
 }

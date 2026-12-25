@@ -163,8 +163,8 @@ Install `@types/node` to compile code that uses `zirbana/engine`, `zirbana/jobs`
 
 The `zirbana` command, `work`, `fixture` and `Engine` all start the engine. They take the first of these:
 1. `executable` of the `Engine`, as a path or a name on `PATH`
-2. Package `@zirbana/cli-<platform>-<arch>`, an optional dependency of this one
-3. `zirbana` on `PATH`, in a checkout of the repository alone
+2. `zirbana` on `PATH`, in a checkout of the repository alone
+3. Package `@zirbana/cli-<platform>-<arch>`, an optional dependency of this one
 
 Without the package of its platform, a command fails and names it. This happens after an installation with `--omit=optional` and on platforms without an engine.
 
