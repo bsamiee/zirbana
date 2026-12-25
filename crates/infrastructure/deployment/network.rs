@@ -16,14 +16,15 @@ use zirbana::names::Name;
 use zirbana::network::{Subnet, Vpc};
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::route::Ingress;
-use zirbana_accounts::{Identity, Lookup, Provider, Recorded, Scope, Supplier};
+use zirbana_accounts::{Lookup, Provider, Recorded, Scope, Supplier};
 use zirbana_compute::machines::NetworkAttachment;
 use zirbana_machine::sysctl::{self, forwarding_key};
 use zirbana_provisioning::execution::{Outputs, Step};
+use zirbana_provisioning::graph::Action;
 use zirbana_virtual_networks::Networks;
-use zirbana_virtual_networks::group::{Goal, Group, Members};
+use zirbana_virtual_networks::group::{Goal, Group};
 use zirbana_virtual_networks::resources::{IngressRule, Machine};
-use zirbana_virtual_networks::topology::{self, Action, NatSpec, NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec};
+use zirbana_virtual_networks::topology::{self, NatSpec, NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec};
 
 use self::internet_access::InternetAccess;
 use crate::accounts::Accounts;
@@ -152,8 +153,8 @@ impl<'deployment> Topology<'deployment> {
         let observed = native.observe(keys).await?;
         let changes = native.changes(&name, &observed)?;
         let is_ready = changes.iter().all(|(key, _)| key.part != Part::Firewall);
-        let firewall = observed.get(&ResourceKey { part: Part::Firewall, network: name });
-        let internet_access = firewall.and_then(|found| InternetAccess::of(self.environment, declared, ingress, is_ready, found));
+        let firewall = observed.get(&ResourceKey { part: Part::Firewall, network: name.clone() });
+        let internet_access = firewall.and_then(|found| InternetAccess::of(self.environment, declared, native.ingress(&name).unwrap_or_default(), is_ready, found));
         Ok(Network { observed, changes, internet_access })
     }
 
@@ -218,8 +219,8 @@ impl<'deployment> Topology<'deployment> {
 
     // --- [RECONCILIATION]
 
-    fn group<'topology>(&self, native: &'topology topology::Topology, address: &Address, held: &Recorded, goal: Goal) -> Result<Group<'topology>, DeploymentError> {
-        Group::new(native, self.keys(native, address), held, goal).ok_or_else(|| refused(address, "is no part of a declared provider network"))
+    fn group<'topology>(&self, native: &'topology topology::Topology, address: &Address, goal: Goal) -> Result<Group<'topology>, DeploymentError> {
+        Group::new(native, self.keys(native, address), goal).ok_or_else(|| refused(address, "is no part of a declared provider network"))
     }
 
     pub(crate) async fn converge(&self, rules: impl Fn(&Vpc) -> BTreeSet<IngressRule>, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
@@ -244,11 +245,8 @@ impl<'deployment> Topology<'deployment> {
 
     pub(crate) async fn close(&self, network: &Name, ingress: Option<&Ingress>, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
         let native = self.open(state, |opened| internet_access::rules(self.environment, opened, ingress)).await?;
-        let observed = native.observe([ResourceKey { part: Part::Firewall, network: network.to_string() }]).await?;
-        let keys = native.closings(network.as_ref(), &observed).collect::<Vec<_>>();
-        let held = recorded(None, &Segment::Network(network.clone()).into(), step.request.id);
-        if let Some(closing) = Group::new(&native, keys, &held, Goal::Absent) {
-            step.remove(&closing as &dyn Supplier<Members>, &held).await?;
+        if let Some(closing) = Group::new(&native, [ResourceKey { part: Part::Ingress, network: network.to_string() }], Goal::Stated) {
+            step.change(&closing as &dyn Supplier<Observed>, &closing.recorded(None, step.request.id), (), None).await?;
         }
         Ok(Outputs::default())
     }
@@ -278,8 +276,8 @@ impl<'deployment> Topology<'deployment> {
             return self.remove(&native, step, state).await;
         }
         let is_ours = state.held(&machine.into())?.is_some_and(|held| held.owner.is_some()) && self.environment.machines.iter().any(|held| held.id == *machine && held.origin == Origin::Create);
-        let group = self.group(&native, address, &recorded(None, address, step.request.id), Goal::Stated)?;
-        let is_reached = (&group as &dyn Supplier<Members>).read(Lookup::Id("")).await?.is_some_and(|found| found.observed.is_reached);
+        let group = self.group(&native, address, Goal::Stated)?;
+        let is_reached = (&group as &dyn Supplier<Observed>).read(Lookup::Id("")).await?.is_some_and(|found| found.ready);
         (is_reached || is_ours).ok_or_else(|| unsupported_by(machine.name(), "the engine cannot change forwarding on a borrowed interface"))?;
         self.ensure(&native, step, state).await
     }
@@ -293,11 +291,11 @@ impl<'deployment> Topology<'deployment> {
         let goal = if address.kind() == Kind::Gateway { Goal::Usable } else { Goal::Stated };
         let stated = origin.unwrap_or(&Origin::Create);
         let acquired = state.acquired(address, stated)?;
-        let held = recorded(acquired.clone(), address, step.request.id);
-        let group = self.group(native, address, &held, goal)?;
-        let supplier: &dyn Supplier<Members> = &group;
+        let group = self.group(native, address, goal)?;
+        let held = group.recorded(acquired.clone(), step.request.id);
+        let supplier: &dyn Supplier<Observed> = &group;
         if matches!(stated, Origin::Existing(_)) {
-            let found = supplier.read(Lookup::Id("")).await?.filter(|found| found.observed.is_reached);
+            let found = supplier.read(Lookup::Id("")).await?.filter(|found| found.ready);
             let found = found.ok_or_else(|| refused(address, "is not ready as declared, and `existing` never changes it. `adopt` takes it over"))?;
             return Ok(object(&Recorded { identity: found.identity, owner: None }, stated)?.with(PROVIDER, &group.provider())?);
         }
@@ -307,7 +305,7 @@ impl<'deployment> Topology<'deployment> {
         let found = if is_created { step.create(supplier, ()).await? } else { step.change(supplier, &held, (), None).await? };
         let made = Recorded { identity: found.identity, ..held };
         let made = match goal {
-            Goal::Usable => Recorded { identity: step.change(&self.group(native, address, &made, Goal::Stated)? as &dyn Supplier<Members>, &made, (), None).await?.identity, ..made },
+            Goal::Usable => Recorded { identity: step.change(&self.group(native, address, Goal::Stated)? as &dyn Supplier<Observed>, &made, (), None).await?.identity, ..made },
             Goal::Stated | Goal::Absent => made,
         };
         let is_adopted = state.output(address, ADOPTED)?.unwrap_or_else(|| origin.is_some() && !is_created);
@@ -318,9 +316,9 @@ impl<'deployment> Topology<'deployment> {
 
     pub(crate) async fn find(&self, state: &Snapshot, address: &Address) -> Result<Option<String>, DeploymentError> {
         let native = self.open(state, |_| BTreeSet::new()).await?;
-        let group = self.group(&native, address, &recorded(state.held(address)?, address, Uuid::nil()), Goal::Absent)?;
-        let found = (&group as &dyn Supplier<Members>).read(Lookup::Id("")).await?;
-        let is_same = found.as_ref().zip(state.held(address)?).is_none_or(|(found, held)| found.is(group.provider(), &held.identity));
+        let (group, held) = (self.group(&native, address, Goal::Absent)?, state.held(address)?);
+        let found = (&group as &dyn Supplier<Observed>).read(Lookup::Id(held.as_ref().map_or("", |held| &held.identity.id))).await?;
+        let is_same = found.as_ref().zip(held).is_none_or(|(found, held)| found.is(group.provider(), &held.identity));
         is_same.ok_or_else(|| refused(address, "has a different native identity from the recorded one"))?;
         Ok(found.map(|found| found.identity.id))
     }
@@ -340,8 +338,8 @@ impl<'deployment> Topology<'deployment> {
 
     async fn remove(&self, native: &topology::Topology, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
         let address = &step.change.address.clone();
-        let held = recorded(state.held(address)?, address, step.request.id);
-        step.remove(&self.group(native, address, &held, Goal::Absent)? as &dyn Supplier<Members>, &held).await?;
+        let group = self.group(native, address, Goal::Absent)?;
+        step.remove(&group as &dyn Supplier<Observed>, &group.recorded(state.held(address)?, step.request.id)).await?;
         Ok(Outputs::default())
     }
 
@@ -377,18 +375,12 @@ impl<'deployment> Topology<'deployment> {
                 let networks = self.members().filter(|(_, member)| member.name() == machine).map(|(network, _)| network);
                 networks.map(|network| ResourceKey { part: Part::IpForwarding(machine.to_string()), network: network.to_string() }).collect()
             }
-            [Segment::Network(network), Segment::Ingress] =>
-                native.keys().into_iter().filter(|held| held.network == network.as_ref() && matches!(held.part, Part::Firewall | Part::Ingress(_))).collect(),
+            [Segment::Network(network), Segment::Ingress] => vec![ResourceKey { part: Part::Firewall, network: network.to_string() }],
             [.., Segment::RouteTable] => parts_of(address).into_iter().filter(|table| native.keys().contains(table)).collect(),
             _ => parts_of(address),
         };
         keys.into_iter().filter(|held| native.provider(&held.network).is_some()).collect()
     }
-}
-
-fn recorded(held: Option<Recorded>, address: &Address, request: Uuid) -> Recorded {
-    let held = held.unwrap_or_else(|| Recorded { identity: Identity { id: address.to_string(), immutable: address.to_string() }, owner: None });
-    Recorded { owner: held.owner.or(Some(request)), ..held }
 }
 
 fn parts_of(address: &Address) -> Vec<ResourceKey> {

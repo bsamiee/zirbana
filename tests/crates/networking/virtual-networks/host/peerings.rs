@@ -33,14 +33,13 @@ fn network(range: &str, subnet: &str, peers: &[&str]) -> Result<NetworkSpec, ipn
 async fn peered_networks_route_to_each_other_until_the_peering_is_removed() -> Result<(), Box<dyn Error>> {
     let account = started().await?;
     let networks = Arc::new(account) as Arc<dyn Networks>;
-    let request = Uuid::new_v4();
     let declared = |peers: &[&str]| -> Result<Topology, Box<dyn Error>> {
         let shop = network("10.20.0.0/16", "10.20.1.0/24", peers)?;
         let warehouse = network("10.30.0.0/16", "10.30.1.0/24", &[])?;
         Ok(Topology::new([("shop".to_owned(), Arc::clone(&networks), shop), ("warehouse".to_owned(), Arc::clone(&networks), warehouse)], BTreeMap::new())?)
     };
     let peered = declared(&["warehouse"])?;
-    let observed = peered.reconcile(None, request, SETTLES).await?;
+    let observed = peered.reconcile(None, SETTLES).await?;
     let of = |part, network: &str| ResourceKey { part, network: network.to_owned() };
     let [opened, accepted] = [("shop", "warehouse"), ("warehouse", "shop")].map(|(network, peer)| observed.get(&of(Part::Peering(peer.to_owned()), network)));
     let (opened, accepted) = opened.zip(accepted).ok_or("a network has no peering")?;
@@ -56,7 +55,7 @@ async fn peered_networks_route_to_each_other_until_the_peering_is_removed() -> R
     }
 
     let apart = declared(&[])?;
-    apart.reconcile(Some(&peered), request, SETTLES).await?;
+    apart.reconcile(Some(&peered), SETTLES).await?;
     let left = networks.discover().try_filter(|found| core::future::ready(found.owner.is_some())).map_ok(|found| found.observed).try_collect::<Vec<_>>().await?;
     assert!(left.iter().all(|held| matches!(held, Resource::Network(_) | Resource::Subnet(_))), "the peering leaves with its routes: {left:?}");
     assert_eq!(left.len(), 4, "both networks and their subnets stay");

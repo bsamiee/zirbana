@@ -10,7 +10,7 @@ use uuid::Uuid;
 use zirbana_accounts_tests::{Moto, converges, online};
 use zirbana_docker_tests::cloud;
 use zirbana_virtual_networks::resources::{IngressRule, Protocol};
-use zirbana_virtual_networks::topology::{Action, NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec};
+use zirbana_virtual_networks::topology::{NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
 
 use crate::cloud::{connected, started};
@@ -20,7 +20,7 @@ use crate::cloud::{connected, started};
 const NETWORK: &str = "shop";
 const SETTLES: Duration = Duration::from_secs(30);
 
-fn rule(port: u16, source: &str) -> Result<IngressRule, ipnet::AddrParseError> { Ok(IngressRule { protocol: Protocol::Tcp, ports: port.into(), source: source.parse()? }) }
+fn rule(port: u16, source: &str) -> Result<IngressRule, ipnet::AddrParseError> { Ok(IngressRule { protocol: Protocol::Tcp(port.into()), source: source.parse()? }) }
 
 fn topology(networks: &Arc<dyn Networks>, owner: Uuid, ingress: &BTreeSet<IngressRule>) -> Result<Topology, Box<dyn Error>> {
     let subnet = SubnetSpec { location: Some("us-west-2a".to_owned()), ..SubnetSpec::default() };
@@ -48,19 +48,19 @@ async fn a_created_network_admits_the_stated_rules_and_keeps_those_of_another_ow
     let account = started().await?;
     let client = aws_sdk_ec2::Client::new(account.config());
     let networks = Arc::new(account) as Arc<dyn Networks>;
-    let (owner, request) = (Uuid::new_v4(), Uuid::new_v4());
+    let owner = Uuid::new_v4();
     let first = BTreeSet::from([rule(22, "203.0.113.7/32")?, rule(443, "0.0.0.0/0")?]);
     let wanted = topology(&networks, owner, &first)?;
-    assert_eq!(wanted.changes(NETWORK, &wanted.observe(wanted.keys()).await?)?.len(), 5, "a network, its subnet, its firewall and both rules are new");
-    let observed = wanted.reconcile(None, request, SETTLES).await?;
+    assert_eq!(wanted.changes(NETWORK, &wanted.observe(wanted.keys()).await?)?.len(), 3, "a network, its subnet and its firewall are new");
+    let observed = wanted.reconcile(None, SETTLES).await?;
     assert_eq!(admitted(&observed)?, (&first, &BTreeSet::new()), "every stated rule is admitted");
     assert_eq!(wanted.changes(NETWORK, &observed)?, [], "a settled network needs no change");
 
     let within = BTreeSet::from([rule(22, "203.0.113.7/32")?, rule(443, "198.51.100.0/24")?]);
     let narrowed = topology(&networks, owner, &within)?;
-    let observed = narrowed.reconcile(Some(&wanted), request, SETTLES).await?;
+    let observed = narrowed.reconcile(Some(&wanted), SETTLES).await?;
     assert_eq!(admitted(&observed)?, (&within, &BTreeSet::new()), "a narrower rule opens before the one that contained it closes");
-    wanted.reconcile(Some(&narrowed), request, SETTLES).await?;
+    wanted.reconcile(Some(&narrowed), SETTLES).await?;
 
     let by_hand = rule(5432, "198.51.100.0/24")?;
     let groups = client.describe_security_groups().send().await?;
@@ -71,12 +71,12 @@ async fn a_created_network_admits_the_stated_rules_and_keeps_those_of_another_ow
     let moved = BTreeSet::from([rule(22, "203.0.113.9/32")?]);
     let changed = topology(&networks, owner, &moved)?;
     let planned = changed.changes(NETWORK, &changed.observe(changed.keys()).await?)?;
-    assert_eq!(planned.iter().map(|(_, action)| *action).collect::<Vec<_>>(), [Action::Create, Action::Delete, Action::Delete], "a rule opens before those it replaces close");
-    let settled = changed.reconcile(Some(&wanted), request, SETTLES).await?;
+    assert_eq!(planned.iter().map(|(_, action)| *action).collect::<Vec<_>>(), [Action::Update, Action::Update], "the firewall opens rules, and what it no longer states closes after it");
+    let settled = changed.reconcile(Some(&wanted), SETTLES).await?;
     assert_eq!(admitted(&settled)?, (&moved, &BTreeSet::from([by_hand])), "rules without a reason close, and another owner's stay");
 
     let nothing = Topology::new([], BTreeMap::new())?;
-    nothing.reconcile(Some(&changed), request, SETTLES).await?;
+    nothing.reconcile(Some(&changed), SETTLES).await?;
     assert_eq!(changed.observe(changed.keys()).await?, Observed::default(), "the network leaves with its subnet, firewall and gateway");
     Ok(())
 }
@@ -91,6 +91,6 @@ fn a_network_cut_at_any_write_is_finished_by_the_next_run() -> Result<(), Box<dy
             let owned = networks.discover().try_filter(|found| ready(found.owner.is_some())).try_collect::<Vec<_>>().await?;
             Ok((wanted.changes(NETWORK, &observed)?, owned.len()))
         };
-        converges(internet, async || Ok(()), async |()| Ok(wanted.reconcile(None, Uuid::new_v4(), SETTLES).await.map(drop)?), left).await
+        converges(internet, async || Ok(()), async |()| Ok(wanted.reconcile(None, SETTLES).await.map(drop)?), left).await
     })
 }

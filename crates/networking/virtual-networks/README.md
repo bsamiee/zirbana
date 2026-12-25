@@ -11,7 +11,7 @@ Each provider is a feature: `aws`, `azure`, `digitalocean` and `google`. No feat
 |  [03]   | Firewall      |  Yes  |   Yes   |      Yes       |      Yes       |
 |  [04]   | Peering       |  Yes  |   Yes   |      Yes       |      Yes       |
 |  [05]   | NAT gateway   |  No   |   No    |      Yes       |       No       |
-|  [06]   | IP forwarding |  Yes  |   Yes   |     Always     |  At creation   |
+|  [06]   | IP forwarding |  Yes  |   Yes   |     Always     |      Yes       |
 |  [07]   | Route table   |  Yes  |   Yes   |     Routes     | Tagged routes  |
 
 ## [01]-[USE]
@@ -37,10 +37,10 @@ use zirbana_virtual_networks::Topology;
 use zirbana_virtual_networks::resources::{IngressRule, Protocol};
 use zirbana_virtual_networks::topology::{NetworkSpec, Observed, Source, SubnetSpec};
 
-pub async fn shop(account: Account, owner: Uuid, request: Uuid, office: IpNet) -> Result<Observed, ProviderError> {
+pub async fn shop(account: Account, owner: Uuid, office: IpNet) -> Result<Observed, ProviderError> {
     let range = |text: &str| text.parse::<IpNet>().map_err(ProviderError::sdk(zirbana_accounts::Provider::Aws, "read the range"));
-    let web = IngressRule { protocol: Protocol::Tcp, ports: 443.into(), source: range("0.0.0.0/0")? };
-    let ssh = IngressRule { protocol: Protocol::Tcp, ports: 22.into(), source: office };
+    let web = IngressRule { protocol: Protocol::Tcp(443.into()), source: range("0.0.0.0/0")? };
+    let ssh = IngressRule { protocol: Protocol::Tcp(22.into()), source: office };
     let network = NetworkSpec {
         owner,
         source: Source::Create,
@@ -50,11 +50,11 @@ pub async fn shop(account: Account, owner: Uuid, request: Uuid, office: IpNet) -
         ingress: Some(BTreeSet::from([web, ssh])),
     };
     let topology = Topology::new([("shop".to_owned(), Arc::new(account) as _, network)], BTreeMap::new())?;
-    topology.reconcile(None, request, Duration::from_mins(5)).await
+    topology.reconcile(None, Duration::from_mins(5)).await
 }
 ```
 
-`reconcile` creates what is missing, opens rules before it closes others and removes what `previous` declared and the new `Topology` dropped. Call it again with the same values after an interruption.
+`reconcile` reads the account once and refuses what cannot be done before it changes anything. It then creates what is missing, opens rules before it closes others, and removes what `previous` declared and the new `Topology` dropped. Resources that do not depend on each other change at the same time. Call it again with the same values after an interruption.
 
 ## [02]-[OWNERSHIP]
 
@@ -67,23 +67,24 @@ pub async fn shop(account: Account, owner: Uuid, request: Uuid, office: IpNet) -
 
 ## [03]-[STEPS]
 
-Callers that record each step use one `ResourceKey` at a time:
-- `keys` lists the resources of the `Topology` in creation order, and `dependencies` names what each one needs first
+Callers that record each step run it through [`zirbana-provisioning`](../../infrastructure/provisioning/README.md):
+- `keys` lists the resources of the `Topology`, and `dependencies` names what each one needs first
 - `observe` reads a set of keys with their dependencies, and `changes` returns what remains to do for one network
-- `apply` sends one change and `status` follows its operation. Repeat both until `action` returns nothing
-- `closings` lists firewall rules to close. Remove them once their traffic moved
-- `delete` removes one resource, and `is_absent` answers whether anything of it remains
-- `Group` is a `Supplier` over the keys that one recorded request covers, such as both sides of a peering or a firewall with its rules
-- `ProviderError::rejected` is false after a lost reply. Read the key again before sending the change again
+- `Group` is a `Supplier` over the keys that one recorded request covers, such as both sides of a peering. Pass it to `Step::create`, `change` or `remove`
+- `Goal::Stated` brings the keys to their declaration, `Goal::Usable` stops once they serve, and `Goal::Absent` removes them with what they enclose
+- `ProviderError::rejected` is false after a lost reply. The next read decides what is left to do
 
 ## [04]-[FIREWALLS]
 
-- `Firewall::ingress` holds rules of the owner, and `unmanaged` holds rules of others. A wider rule of another owner satisfies a request
-- `undecoded` describes each rule the package cannot compare. It can open more than the listed rules
-- AWS attaches an internet gateway with a default route, writes to the default security group and gives subnets public addresses
+- A new firewall holds every stated rule before it filters traffic. `Part::Firewall` opens rules, and `Part::Ingress` then closes those of the owner that are no longer stated
+- Traffic inside the network and from its peers is admitted. `Topology::ingress` returns the stated rules with the ranges a provider needs for it
+- `Firewall::ingress` holds rules of the owner, and `unmanaged` holds rules of others that reach every machine. A wider rule of another owner satisfies a request
+- `undecoded` describes each rule the package cannot compare. It can open or close more than the listed rules
+- `ingress: None` leaves the firewall alone. After a declaration that had rules, it closes them and keeps the firewall in place
+- AWS attaches an internet gateway with a default route, writes to the default security group and gives subnets public addresses, except those with a default route of their own
 - Azure writes to one network security group and attaches it to subnets that have none
-- Google Cloud writes one firewall rule per source, with another for traffic inside the network
-- DigitalOcean writes to a cloud firewall on the tag `vpc:<ID>`. Droplets take the tag from `apply`, or at creation from `zirbana-compute`
+- Google Cloud writes one firewall rule per source
+- DigitalOcean writes to a cloud firewall on the tag `vpc:<ID>`. Droplets take the tag from the firewall, or at creation from `zirbana-compute`
 
 ## [05]-[ROUTES]
 

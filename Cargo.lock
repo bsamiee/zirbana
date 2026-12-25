@@ -10805,16 +10805,19 @@ dependencies = [
  "google-cloud-compute-v1",
  "ipnet",
  "itertools 0.16.0",
+ "jiff 1.1.1",
  "reqwest",
  "serde",
  "serde_json",
  "serde_with",
  "strum 0.28.0",
  "tokio",
+ "tokio-util",
  "uuid",
  "zirbana-accounts",
  "zirbana-accounts-tests",
  "zirbana-docker-tests",
+ "zirbana-provisioning",
 ]
 
 [[package]]

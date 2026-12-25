@@ -37,7 +37,7 @@ async fn keep_the_contract(internet: &Internet, networks: &dyn Networks) -> Outc
 }
 
 async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
-    let rule = |port: u16, source: &str| Ok::<_, Box<dyn Error>>(IngressRule { protocol: Protocol::Tcp, ports: port.into(), source: source.parse()? });
+    let rule = |port: u16, source: &str| Ok::<_, Box<dyn Error>>(IngressRule { protocol: Protocol::Tcp(port.into()), source: source.parse()? });
     let nat = networks.nat_gateways().map(|_| NatSpec { size: NonZero::new(1), ..NatSpec::default() });
     let place = |range: &str, outward: Option<NatSpec>, ingress| Ok::<_, Box<dyn Error>>(NetworkSpec { subnets: BTreeMap::from([(range.replace("0.0/16", "1.0/24").parse()?, SubnetSpec { nat: outward, ..SubnetSpec::default() })]), ingress, ..spec(range)? });
     let shop = NetworkSpec { peers: BTreeSet::from(["warehouse".to_owned()]), ..place("10.20.0.0/16", nat, Some(BTreeSet::from([rule(443, "0.0.0.0/0")?, rule(22, "203.0.113.7/32")?])))? };
@@ -45,7 +45,7 @@ async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
     let declared = Topology::new(specs.clone().map(|(name, spec)| (name.to_owned(), Arc::clone(&networks), spec)), BTreeMap::new())?;
     let nothing = Topology::new([], BTreeMap::new())?;
     let held = async || Ok(networks.discover().map_ok(|found| found.map(|observed| format!("{:?}", discriminant(&observed)))).map_ok(|found| found.observed).try_collect::<Vec<_>>().await?.into_iter().counts());
-    let settle = async |wanted: &Topology, previous| wanted.reconcile(previous, Uuid::new_v4(), SETTLES).await;
+    let settle = async |wanted: &Topology, previous| wanted.reconcile(previous, SETTLES).await;
     let left = async |(): &()| {
         let observed = declared.observe(declared.keys()).await?;
         let changes = ["shop", "warehouse"].map(|network| declared.changes(network, &observed).map_err(|error| error.to_string()));

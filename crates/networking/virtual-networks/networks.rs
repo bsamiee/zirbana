@@ -1,8 +1,8 @@
 use core::future::ready;
 
 use futures::{StreamExt, TryStreamExt, stream};
-#[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
-use zirbana_accounts::Owner;
+#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+use zirbana_accounts::{Owner, Provider, Standing};
 use zirbana_accounts::{Discovery, Observation, ProviderError, Supplier};
 
 use crate::resources::{Firewall, IpForwarding, NatGateway, Network, Peering, Resource, RouteTable, Subnet};
@@ -26,38 +26,55 @@ const NAME: &str = "network";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reach {
+    Nothing,
+    Network,
+    Peers,
+}
+
 pub trait Networks: Supplier<Network> + Supplier<Subnet> + Supplier<Firewall> + Supplier<Peering> + Supplier<RouteTable> + Supplier<IpForwarding> {
     fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError>;
 
     fn nat_gateways(&self) -> Option<&dyn Supplier<NatGateway>> { None }
 
     fn routes_peerings(&self) -> bool { false }
+
+    fn admits(&self) -> Reach { Reach::Peers }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl dyn Networks + '_ {
+    pub fn discover(&self) -> Discovery<'_, Resource> {
+        let held = [listed::<Network>(self), listed::<Firewall>(self), listed::<RouteTable>(self), listed::<IpForwarding>(self)];
+        stream::select_all(held).chain(self.parts()).boxed()
+    }
+
     pub async fn contents(&self, network: &str) -> Result<Vec<Observation<Resource>>, ProviderError> {
         let is_inside = |found: &Observation<Resource>| match &found.observed {
             Resource::Subnet(subnet) => subnet.network == network && !subnet.default,
-            Resource::Peering(peering) => peering.network == network,
+            Resource::Peering(peering) => [&peering.network, &peering.remote].into_iter().any(|end| end == network),
             Resource::NatGateway(gateway) => gateway.placements.iter().any(|placement| placement.network == network),
-            Resource::Network(_) | Resource::Firewall(_) | Resource::Ingress(_) | Resource::IpForwarding(_) | Resource::RouteTable(_) => false,
+            _ => false,
         };
-        self.discover().try_filter(|found| ready(is_inside(found))).try_collect().await
+        self.parts().try_filter(|found| ready(is_inside(found))).try_collect().await
     }
 
-    pub fn discover(&self) -> Discovery<'_, Resource> {
-        fn found<T>(supplier: &dyn Supplier<T>) -> Discovery<'_, Resource>
-        where
-            T: zirbana_accounts::Resource,
-            Resource: From<T>,
-        {
-            supplier.discover().map_ok(|found| found.map(Resource::from)).boxed()
-        }
-        let held = [found::<Network>(self), found::<Subnet>(self), found::<Firewall>(self), found::<Peering>(self), found::<RouteTable>(self), found::<IpForwarding>(self)];
-        stream::select_all(held.into_iter().chain(self.nat_gateways().map(found))).boxed()
-    }
+    fn parts(&self) -> Discovery<'_, Resource> { stream::select_all([listed::<Subnet>(self), listed::<Peering>(self)].into_iter().chain(self.nat_gateways().map(listed))).boxed() }
+}
+
+fn listed<T>(supplier: &dyn Supplier<T>) -> Discovery<'_, Resource>
+where
+    T: zirbana_accounts::Resource,
+    Resource: From<T>,
+{
+    supplier.discover().map_ok(|found| found.map(Resource::from)).boxed()
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+fn held<T: zirbana_accounts::Resource>(found: Observation<T>, wanted: &T::Change<'_>, provider: Provider) -> Option<Observation<T>> {
+    Some(found).filter(|found| found.owner.is_some() || T::compare(found, wanted, provider) == Standing::Settled)
 }
 
 #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
