@@ -120,7 +120,9 @@ export default backend('shop', app('site', files('./public')), production, stagi
 |  [03]   | Pull request closed                               | Removes its preview. After a merge, applies the head of the branch |
 |  [04]   | `drift` schedule, or every 5 minutes for previews | Compares production with its last delivery, removes ended previews |
 
-Delivery always reads the head of the branch, so a late or repeated event never brings back an older commit. If the branch or the state moves while it prepares, it stops with status 75. After a rollback, the next push releases the head again. Its scheduled job changes nothing in production. When `plan` would change something, it prints the plan and fails with the commit and the addresses that differ. It compares with the commit of the last release, or with the head of the branch when that release was applied by hand.
+Delivery always reads the head of the branch, so a late or repeated event never brings back an older commit. If the branch or the state moves while it prepares, it stops with status 75. After a rollback, the next push releases the head again.
+
+Scheduled runs compare production with the commit of its last release, or with the head of the branch when that release names none, as after an `apply` by hand. They print the plan and change nothing in production. When the plan has changes, the job fails with status 65, the commit and the addresses that differ. When the plan is incomplete, for example because a machine does not answer, the job fails with status 69 and names no difference, as such a plan also has changes for what it could not read.
 
 ### [06.1]-[PREVIEWS]
 

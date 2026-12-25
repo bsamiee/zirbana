@@ -357,21 +357,17 @@ impl Delivery<'_> {
             failures.extend(expiry.await.err());
         }
         let drift = async {
-            let applied = match state.applied {
-                Some(source) => self.prepare(source, Some(trusted)).await?,
-                None => {
-                    tracing::info!(environment = %self.environment, branch = %self.branch, "no release from GitHub is applied. The plan compares with the head of the branch");
-                    trusted
-                }
-            };
+            let applied = self.prepare(state.applied.unwrap_or(trusted.source), Some(trusted)).await?;
             let (document, actual) = (applied.definition.document(), &applied.definition.document().backend);
             (*actual == state.backend).ok_or_else(|| ReconcileError::CheckoutBackend { expected: state.backend.clone(), actual: actual.clone() })?;
             let inspected = crate::plan::inspect(&applied.run, document, &Target::Named(self.environment.clone()), &Apps::new(), &applied.host, false).await;
             let plan = inspected.map_err(|error| applied.definition.with_source(error))?;
             reply.send_partial(plan, |plan| {
                 let changes = plan.changes.iter().flat_map(|graph| graph.changes()).map(|change| change.address.clone()).collect();
-                let drifted = NEVec::try_from_vec(changes).map(|changes| ReconcileError::Drifted { environment: self.environment.clone(), commit: applied.source, changes }.into());
-                drifted.into_iter().chain(plan.partial().then(|| DeploymentError::PartialPlan(Box::new(plan))))
+                match NEVec::try_from_vec(changes) {
+                    _ if plan.partial() => Some(DeploymentError::PartialPlan(Box::new(plan))),
+                    changes => changes.map(|changes| ReconcileError::Drifted { environment: self.environment.clone(), commit: applied.source, changes }.into()),
+                }
             })
         };
         let drift = drift.await;
