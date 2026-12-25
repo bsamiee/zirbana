@@ -66,7 +66,7 @@ impl Kind<Subscription> for Server {
             ..
         };
         let created = native.rest.get("systemData").and_then(|system| system.get("createdAt")?.as_str()).unwrap_or(id).to_owned();
-        Ok(Observation { ready, failure, ..native.observe(Some(created), None, observed)? })
+        Ok(Observation { ready, failure, ..native.observe(Some(created), observed)? })
     }
 
     async fn create(subscription: &Subscription, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {

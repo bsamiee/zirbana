@@ -4,9 +4,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use futures::StreamExt;
 use futures::future::join_all;
 use futures::stream::BoxStream;
-use futures::StreamExt;
 use google_cloud_compute_v1::model::{self, AttachedDisk, DisksResizeRequest, RegionDisksResizeRequest, disk, disks, image, instances, region_disks, snapshot};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
