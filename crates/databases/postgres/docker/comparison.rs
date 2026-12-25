@@ -4,11 +4,15 @@ use std::error::Report;
 use std::path::PathBuf;
 
 use itertools::Itertools;
+use nonempty_collections::NEVec;
 use secrecy::ExposeSecret;
+use serde::Deserialize;
 
 use super::containers::SETTINGS_FILE;
 use super::helpers::{Disposable, Helper, Session, draw, with_disposable};
-use crate::connection::{ADMINISTRATOR, MAINTENANCE_SETTINGS};
+use crate::connection::{ADMINISTRATOR, MAINTENANCE_SETTINGS, literal};
+use crate::database_settings;
+use crate::databases::{DatabaseRefusal, Effect};
 use crate::errors::PostgresError;
 use crate::extensions::ExtensionChange;
 use crate::replica::Replica;
@@ -20,12 +24,25 @@ use crate::server::Server;
 
 const REHEARSAL: &str = "SET search_path = '';\nSET check_function_bodies = off;\n";
 
+const EFFECTS: &str = include_str!("../schema/effects.sql");
+
+const NOTED: &[u8] = b"SELECT coalesce(jsonb_agg(jsonb_build_object('path', path, 'statement', statement, 'effect', effect) ORDER BY place), '[]')
+FROM (SELECT path, statement, effect, min(place) AS place FROM \"folder effects\".effects GROUP BY path, statement, effect) noted;
+DROP SCHEMA \"folder effects\" CASCADE;";
+
 const OWNER: &[u8] = b"SELECT format('CREATE ROLE %I', :'owner') WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = :'owner') \\gexec
 \\getenv password PGPASSWORD
 ALTER ROLE :\"owner\" LOGIN PASSWORD :'password' CONNECTION LIMIT -1;
 ALTER DATABASE :\"target\" OWNER TO :\"owner\";";
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct Noted {
+    path: PathBuf,
+    statement: String,
+    effect: Effect,
+}
 
 struct Basis {
     live: Catalog,
@@ -45,7 +62,7 @@ impl Server<'_> {
         });
         let (held, image) = tokio::join!(reading, container.image());
         let ((live, replica, settings), image) = (held?, image?);
-        let around = serde_json::json!([Catalog::QUERY, self.reserved_schemas, image, settings, replica.create, replica.prepare, replica.roles.keys().collect_vec()]);
+        let around = serde_json::json!([Catalog::QUERY, EFFECTS, self.reserved_schemas, image, settings, replica.create, replica.prepare, replica.roles.keys().collect_vec()]);
         let digest = digest(iter::once(around.to_string()).chain(live.compared()));
         Ok(Basis { live, replica, settings, image, digest })
     }
@@ -59,36 +76,48 @@ impl Server<'_> {
         &self,
         (database, owner): (&str, &str),
         files: &[(PathBuf, Vec<u8>)],
-        extensions: &[ExtensionChange],
+        (extensions, configured): (&[ExtensionChange], Option<&BTreeMap<String, String>>),
         allowed: &BTreeSet<HazardKind>,
         known: Option<&str>,
     ) -> Result<Option<Comparison>, PostgresError> {
         let basis = self.basis(database).await?;
-        if extensions.is_empty() && known == Some(&basis.digest) {
+        if extensions.is_empty() && configured.is_none() && known == Some(&basis.digest) {
             return Ok(None);
         }
         let Basis { live, replica, settings, image, .. } = basis;
-        let text = |(file, bytes): &(PathBuf, Vec<u8>)| String::from_utf8(bytes.clone()).map_err(|source| PostgresError::refused(format_args!("SQL file `{}`", file.display()), source.utf8_error()));
-        let texts = files.iter().map(text).collect::<Result<Vec<_>, _>>()?;
+        let text = |(file, bytes): &(PathBuf, Vec<u8>)| {
+            let refused = |reason: String| PostgresError::refused(format_args!("SQL file `{}`", file.display()), reason);
+            let sql = str::from_utf8(bytes).map_err(|source| refused(source.to_string()))?;
+            let name = file.to_str().ok_or_else(|| refused("has a name that is no UTF-8".to_owned()))?;
+            Ok(format!("SELECT pg_catalog.set_config('declaration.file', {}, false);\n{sql}\n;", literal(name)))
+        };
+        let texts = files.iter().map(text).collect::<Result<Vec<_>, PostgresError>>()?;
         let (container, password, fence) = (self.container()?, draw(), draw());
         let fence = fence.expose_secret();
         let shadow = Disposable { image, network: container.project.network().name, password: &password, settings: &settings, in_memory: true };
         let limits = MAINTENANCE_SETTINGS.iter().copied().filter(|(name, _)| !matches!(*name, "search_path" | "local_preload_libraries")).collect::<Vec<_>>();
         let extended = extensions.iter().map(ExtensionChange::statement).join(";\n");
+        let configured = configured.map(|stated| {
+            format!("SELECT changes FROM ({}) settled(unusable, changes) \\gexec\n", database_settings::CHANGES.replace("$1", &format!("{}::jsonb", literal(&serde_json::json!(stated).to_string()))))
+        });
+        let prepared = format!("{};\n{}", replica.prepare.join(";\n"), configured.unwrap_or_default());
         let comparing = async |helper: Helper<'_>| {
             let administrator = helper.administrator("127.0.0.1", ADMINISTRATOR, &password);
             let names = [format!("owner={owner}"), format!("target={database}")];
             let variables = names.each_ref().map(|name| ["-v", name]).concat();
             let created = async |held: &BTreeSet<String>| {
                 let scratch = replica.create(administrator, database, held).await?;
-                scratch.psql(replica.prepare.join(";\n").as_bytes(), &[]).await?;
+                scratch.psql(prepared.as_bytes(), &[]).await?;
                 scratch.psql(OWNER, &variables).await.map(|_| scratch)
             };
             let scratch = created(&BTreeSet::new()).await?;
-            scratch.psql(extended.as_bytes(), &[]).await?;
+            scratch.psql(format!("{extended};\n{EFFECTS}").as_bytes(), &[]).await?;
             let session = Session { user: owner, settings: &limits, ..scratch };
             let declaration = format!("\\restrict {fence}\nBEGIN;\n{}\nCOMMIT;\n\\unrestrict {fence}\n", texts.join("\n"));
             session.psql(declaration.as_bytes(), &[]).await?;
+            let noted = PostgresError::decode::<Vec<Noted>>("psql", &scratch.psql(NOTED, &[]).await?)?;
+            let refused = noted.into_iter().map(|Noted { path, statement, effect }| DatabaseRefusal::SchemaStatement { database: database.to_owned(), path, statement, effect }.into());
+            NEVec::try_from_vec(refused.collect()).map_or(Ok(()), |refused| Err(PostgresError::independent(refused)))?;
             let reserved = self.reserved_schemas.iter().format_with(",", |name, out| out(&format_args!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))));
             let query = format!("BEGIN;\n{};\n{}\n\\bind :reserved \\g\nCOMMIT;\n", Catalog::SETTINGS, Catalog::QUERY.replace("$2", "NULL"));
             let desired = PostgresError::decode::<Catalog>("psql", &scratch.psql(query.as_bytes(), &["-v", &format!("reserved={{{reserved}}}")]).await?)?;

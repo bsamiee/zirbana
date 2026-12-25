@@ -15,7 +15,7 @@ use zirbana::resource::postgres::{Extension, Limits, Setting};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::{EngineRole, engine_role, image, parameters};
 use zirbana_placement::services::{self as placed, Share, ShareKind};
-use zirbana_postgres::databases::{Acquisition, ChangeTarget, DatabaseRefusal, SchemaState, ServerPlan, ServerSpec};
+use zirbana_postgres::databases::{Acquisition, ChangeTarget, DatabaseRefusal, Effect, SchemaState, ServerPlan, ServerSpec};
 use zirbana_postgres::docker::{Configuration, Container};
 use zirbana_postgres::installation::{Installation, InvalidSettings};
 use zirbana_postgres::roles::RoleNames;
@@ -163,10 +163,23 @@ fn refused(failure: PostgresError, instance: &Name, owner: Option<&Address>) -> 
     match failure {
         PostgresError::Independent(failures) => failures.into_nonempty_iter().map(|cause| refused(cause, instance, owner)).collect::<NEVec<_>>().into(),
         PostgresError::Database(DatabaseRefusal::Connections { available, .. }) => at("limits").refuse(format!("`{instance}` leaves {available} connections to every replica of it")).into(),
-        PostgresError::Database(DatabaseRefusal::SchemaManagement { .. }) => at("structure").refuse("the database already took another folder").into(),
+        PostgresError::Database(DatabaseRefusal::SchemaManagement { gains, .. }) => at("structure")
+            .refuse(if gains {
+                "the database already holds tables that no folder made. Remove `structure`, or state it on a new database"
+            } else {
+                "a folder made the tables of this database. State `structure` again, as an app that gives it up would lose the owner of its tables"
+            })
+            .into(),
         PostgresError::Database(refusal @ DatabaseRefusal::SchemaChanged { .. }) => at("structure").refuse(refusal.to_string()).into(),
         PostgresError::Database(DatabaseRefusal::SchemaFile { path, .. }) =>
             at("structure").refuse(format!("`{}` is no `.sql` file at the top of the folder, and nothing else runs", path.display())).into(),
+        PostgresError::Database(DatabaseRefusal::SchemaStatement { path, statement, effect, .. }) => {
+            let instead = match effect {
+                Effect::Rows => "changes rows, where a schema has none. Run it from a process whose `run` is `release` or `seed`",
+                Effect::Privileges => "changes privileges, where the roles of the database get theirs from Zirbana",
+            };
+            at("structure").refuse(format!("`{statement}` in `{}` {instead}", path.display())).into()
+        }
         failure => failure.into(),
     }
 }

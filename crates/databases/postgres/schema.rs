@@ -12,7 +12,7 @@ use sqlx::{Connection, PgConnection};
 use walkdir::WalkDir;
 
 use self::changes::{Catalog, Changes, HazardKind, Lock, Online};
-use crate::connection::{LOCK_TIMEOUT, execute, milliseconds};
+use crate::connection::{LOCK_TIMEOUT, execute, identifier, milliseconds};
 use crate::databases::{Database, DatabaseChange};
 use crate::errors::PostgresError;
 use crate::extensions::ExtensionChange;
@@ -104,6 +104,16 @@ pub(crate) fn digest(pieces: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Stri
 
 // --- [RECONCILIATION]
 
+const FORMATS: &str = "
+    SELECT string_agg(format('SET %I TO %L', s.name, coalesce(own.value, stated.setting, s.boot_val)), '; ')
+    FROM pg_catalog.pg_settings s
+    LEFT JOIN LATERAL (
+        SELECT substring(entry FROM strpos(entry, '=') + 1) AS value FROM pg_catalog.pg_db_role_setting CROSS JOIN unnest(setconfig) entry
+        WHERE lower(split_part(entry, '=', 1)) = lower(s.name) AND setrole IN (0, to_regrole($1)) AND setdatabase IN (0, (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()))
+        ORDER BY setrole = 0, setdatabase = 0 LIMIT 1) own ON true
+    LEFT JOIN pg_catalog.pg_file_settings stated ON lower(stated.name) = lower(s.name) AND stated.applied
+    WHERE s.name IN ('TimeZone', 'DateStyle', 'extra_float_digits')";
+
 impl Catalog {
     pub(crate) const QUERY: &str = include_str!("schema/catalog.sql");
 
@@ -121,7 +131,14 @@ impl Catalog {
 
 #[cfg(not(feature = "docker"))]
 impl Server<'_> {
-    fn compare(&self, (database, _): (&str, &str), _: &[(PathBuf, Vec<u8>)], _: &[ExtensionChange], _: &BTreeSet<HazardKind>, _: Option<&str>) -> core::future::Ready<Result<Option<Comparison>, PostgresError>> {
+    fn compare(
+        &self,
+        (database, _): (&str, &str),
+        _: &[(PathBuf, Vec<u8>)],
+        _: (&[ExtensionChange], Option<&BTreeMap<String, String>>),
+        _: &BTreeSet<HazardKind>,
+        _: Option<&str>,
+    ) -> core::future::Ready<Result<Option<Comparison>, PostgresError>> {
         core::future::ready(Err(self.incomparable(database)))
     }
 
@@ -132,14 +149,21 @@ impl Server<'_> {
 }
 
 impl Server<'_> {
-    pub(crate) async fn compared(&self, change: DatabaseChange, held: Option<&Database>, extensions: &[ExtensionChange], is_changing: bool) -> Result<Option<DatabaseChange>, PostgresError> {
+    pub(crate) async fn compared(
+        &self,
+        change: DatabaseChange,
+        held: Option<&Database>,
+        pending: (&[ExtensionChange], Option<&BTreeMap<String, String>>),
+        is_changing: bool,
+    ) -> Result<Option<DatabaseChange>, PostgresError> {
         match (change, held) {
             (DatabaseChange::ApplySchema { database, roles, files, allowed_hazards, digest, lock_timeout, compared: None }, Some(held)) => {
                 let known = held.schema_basis.as_deref().filter(|_| held.schema.digest() == Some(&digest));
-                let compared = match self.compare((&database, &roles.owner), &files, extensions, &allowed_hazards, known).await {
+                let compared = match self.compare((&database, &roles.owner), &files, pending, &allowed_hazards, known).await {
                     Ok(None) => return Ok(None),
                     Ok(Some(found)) => Ok(Box::new(found)),
-                    Err(failure) if is_changing && !matches!(failure, PostgresError::Hazards { .. }) => Err(Report::new(failure).to_string()),
+                    Err(failure) if is_changing && !matches!(failure, PostgresError::Hazards { .. } | PostgresError::Database(_) | PostgresError::Independent(_)) =>
+                        Err(Report::new(failure).to_string()),
                     Err(failure) => return Err(failure),
                 };
                 Ok(Some(DatabaseChange::ApplySchema { database, roles, files, allowed_hazards, digest, lock_timeout, compared: Some(compared) }))
@@ -156,7 +180,7 @@ impl Server<'_> {
         let wanted = match compared {
             Some(Ok(compared)) => &compared.desired,
             Some(Err(_)) | None => {
-                read = Box::pin(self.compare((database, owner), files, &[], allowed_hazards, None)).await?;
+                read = Box::pin(self.compare((database, owner), files, (&[], None), allowed_hazards, None)).await?;
                 &read.as_ref().ok_or_else(|| PostgresError::refused(format_args!("database `{database}`"), "was not compared with its declared schema"))?.desired
             }
         };
@@ -171,6 +195,7 @@ impl Server<'_> {
         if changes.is_empty() {
             return Ok(());
         }
+        let formats = self.endpoints.with_session(database, async |connection| Ok(sqlx::query_scalar(FORMATS).bind(identifier(owner)).fetch_one(connection).await?)).await?;
         let bounded = format!("SET LOCAL lock_timeout = {}; ", milliseconds(lock_timeout));
         let options = self.endpoints.maintaining(owner, password, (database, Duration::ZERO))?.options([("check_function_bodies", "off")]);
         let changing = self.endpoints.opened(options, async |connection| {
@@ -178,6 +203,7 @@ impl Server<'_> {
                 let ran = execute(held, format!("{bound}{statement}")).await;
                 ran.map_err(|source| PostgresError::SchemaApply { database: database.to_owned(), statement: statement.clone(), source: Box::new(source.into()) })
             };
+            execute(connection, formats).await?;
             for statement in &changes.before {
                 run(connection, "", statement).await?;
             }

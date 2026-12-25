@@ -41,6 +41,22 @@ enum Origin {
     Managed,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Guard {
+    #[default]
+    Open,
+    Enabled,
+    Forced,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Policy {
+    Permissive,
+    Restrictive,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Object {
@@ -67,8 +83,9 @@ pub struct Object {
     position: Option<i64>,
     bounds: Option<[i64; 2]>,
     loses: Option<HazardKind>,
-    exposes: Option<HazardKind>,
     converts: Option<HazardKind>,
+    guard: Guard,
+    policy: Option<Policy>,
     needs: BTreeSet<String>,
 }
 
@@ -246,16 +263,28 @@ impl<'schema> Comparison<'schema> {
 
     fn converts(&self, id: &str) -> bool { self.fates.get(id) == Some(&Fate::Altered) && self.desired[id].converts.is_some() }
 
+    fn opens(&self, id: &str) -> bool {
+        let (held, wanted) = (self.live.get(id), self.desired.get(id));
+        let is_unguarded = held.zip(wanted).is_some_and(|(held, wanted)| held.guard > wanted.guard && !(self.leaves(id) && held.loses.is_some()));
+        let table = held.or(wanted).and_then(|policy| policy.parent.as_ref()).filter(|table| !self.leaves(table));
+        let is_guarded = table.and_then(|table| self.live.get(table)).is_some_and(|table| table.guard > Guard::Open);
+        let admits = held.is_some_and(|held| held.policy == Some(Policy::Restrictive)) || wanted.is_some_and(|wanted| wanted.policy == Some(Policy::Permissive));
+        is_unguarded || is_guarded && admits && held.map(Object::stated) != wanted.map(Object::stated)
+    }
+
     fn hazards(&self) -> impl Iterator<Item = Hazard> {
-        self.fates.iter().filter_map(|(&id, fate)| {
+        let objects = chain!(self.live, self.desired).filter(|(id, _)| self.opens(id));
+        let opened = objects.map(|(_, object)| Hazard { kind: HazardKind::ExposeRows, path: object.path.clone() });
+        let lost = self.fates.iter().filter_map(|(&id, fate)| {
             let leaving = |held: Option<&String>| held.is_some_and(|parent| self.leaves(parent) || self.live[parent].parent.as_ref().is_some_and(|parent| self.leaves(parent)));
             let kind = match (fate, self.live.get(id), self.desired.get(id)) {
-                (Fate::Dropped | Fate::Replaced, Some(held), _) => held.loses.or(held.exposes.filter(|_| *fate == Fate::Dropped)).filter(|_| !leaving(held.parent.as_ref()) && !leaving(held.owner.as_ref())),
+                (Fate::Dropped | Fate::Replaced, Some(held), _) => held.loses.filter(|_| !leaving(held.parent.as_ref()) && !leaving(held.owner.as_ref())),
                 (Fate::Altered, Some(held), Some(wanted)) => wanted.converts.or_else(|| held.restarts(wanted).then_some(HazardKind::RestartSequence)),
                 _ => None,
             };
             Some(Hazard { kind: kind?, path: self.live.get(id)?.path.clone() })
-        })
+        });
+        lost.chain(opened)
     }
 
     fn changes(&self) -> Result<Changes, String> {

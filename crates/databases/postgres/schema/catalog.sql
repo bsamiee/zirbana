@@ -102,7 +102,7 @@ with recursive managers(query) as (
     from namespaces n where nspname <> 'public' and not exists (select from pg_extension e where e.extnamespace = n.oid) and ('pg_namespace'::regclass::oid, oid) not in (select classid, objid from members)
 
     union all
-    select 'pg_class'::regclass, r.oid, 0, r.id, r.path, jsonb_build_object('origin', case when r.is_managed then 'managed' end, 'shape', concat(pg_get_partkeydef(r.oid)), 'drop', 'DROP TABLE ' || r.rel, 'loses', 'drop-table',
+    select 'pg_class'::regclass, r.oid, 0, r.id, r.path, jsonb_build_object('origin', case when r.is_managed then 'managed' end, 'guard', case when r.relrowsecurity and not r.is_managed then case when r.relforcerowsecurity then 'forced' else 'enabled' end end, 'shape', concat(pg_get_partkeydef(r.oid)), 'drop', 'DROP TABLE ' || r.rel, 'loses', 'drop-table',
         'create', concat_ws(' ', 'CREATE', case r.relpersistence when 'u' then 'UNLOGGED' end, 'TABLE', r.rel,
             case when r.relispartition then format('PARTITION OF %s %s', i.parents, pg_get_expr(r.relpartbound, r.oid)) else format('(%s)', l.clauses) end,
             case when not r.relispartition then 'INHERITS (' || i.parents || ')' end, 'PARTITION BY ' || pg_get_partkeydef(r.oid), 'USING ' || quote_ident(r.method)))
@@ -146,7 +146,7 @@ with recursive managers(query) as (
     from products x where not x.is_constraint
 
     union all
-    select 'pg_class'::regclass, r.oid, 0, r.id, r.path, jsonb_build_object('shape', case r.relkind when 'v' then l.columns end,
+    select 'pg_class'::regclass, r.oid, 0, r.id, r.path, jsonb_build_object('shape', case r.relkind when 'v' then l.columns end, 'guard', (select 'enabled' from pg_options_to_table(r.reloptions) where option_name = 'security_invoker' and option_value::bool),
         'create', concat_ws(' ', 'CREATE', q.kind, r.rel, 'USING ' || quote_ident(r.method), q.query, case when r.relkind = 'm' and not r.relispopulated then 'WITH NO DATA' end),
         'alter', case r.relkind when 'v' then concat_ws(' ', 'CREATE OR REPLACE VIEW', r.rel, q.query) end, 'drop', concat_ws(' ', 'DROP', q.kind, r.rel), 'definition', q.query)
     from relations r left join lists l on l.oid = r.oid cross join lateral (select case r.relkind when 'v' then 'VIEW' else 'MATERIALIZED VIEW' end, concat_ws(' ', case r.relkind when 'v' then 'WITH (' || array_to_string(r.reloptions, ', ') || ')' end, 'AS', rtrim(pg_get_viewdef(r.oid), '; '))) q(kind, query)
@@ -206,7 +206,7 @@ with recursive managers(query) as (
     from pg_rewrite w join relations r on r.oid = w.ev_class and not r.is_managed left join firing f on f.code = w.ev_enabled where w.rulename <> '_RETURN'
 
     union all
-    select 'pg_policy'::regclass, p.oid, 0, format('policy %I on %s', p.polname, r.rel), concat_ws('.', r.path, p.polname), jsonb_build_object('parent', r.id, 'exposes', case when not p.polpermissive then 'expose-rows' end, 'drop', format('DROP POLICY %I ON %s', p.polname, r.rel),
+    select 'pg_policy'::regclass, p.oid, 0, format('policy %I on %s', p.polname, r.rel), concat_ws('.', r.path, p.polname), jsonb_build_object('parent', r.id, 'policy', case when p.polpermissive then 'permissive' else 'restrictive' end, 'drop', format('DROP POLICY %I ON %s', p.polname, r.rel),
         'create', concat_ws(' ', format('CREATE POLICY %I ON %s AS %s FOR %s TO %s', p.polname, r.rel, case when p.polpermissive then 'PERMISSIVE' else 'RESTRICTIVE' end,
             case p.polcmd when '*' then 'ALL' when 'r' then 'SELECT' when 'a' then 'INSERT' when 'w' then 'UPDATE' else 'DELETE' end, (select string_agg(case role when 0 then 'PUBLIC' else quote_ident(pg_get_userbyid(role)) end, ', ') from unnest(p.polroles) role)),
             'USING (' || pg_get_expr(p.polqual, p.polrelid) || ')', 'WITH CHECK (' || pg_get_expr(p.polwithcheck, p.polrelid) || ')'))
@@ -218,7 +218,7 @@ with recursive managers(query) as (
     from pg_statistic_ext s join pg_namespace n on n.oid = s.stxnamespace join relations r on r.oid = s.stxrelid and not r.is_managed
 
     union all
-    select null, null, null, s.name, r.path, jsonb_build_object('parent', r.id, 'is_inline', s.is_inline, 'follows_column', true, 'exposes', case when s.name ~ '^(forced )?row security of ' then 'expose-rows' end, 'shape', case when not starts_with(s.name, 'partition ') then '' end, 'create', s.set, 'alter', s.set, 'drop', s.reset, 'needs', s.needs)
+    select null, null, null, s.name, r.path, jsonb_build_object('parent', r.id, 'is_inline', s.is_inline, 'follows_column', true, 'shape', case when not starts_with(s.name, 'partition ') then '' end, 'create', s.set, 'alter', s.set, 'drop', s.reset, 'needs', s.needs)
     from relations r join settings s on s.oid = r.oid where not r.is_managed
 ), keys(classid, objid, subid, id) as materialized (
     select classid, objid, subid, id from objects where classid is not null
