@@ -21,8 +21,11 @@ use aws_types::SdkConfig;
 use futures::{Stream, TryStreamExt};
 
 use crate::aws_sdk;
+use crate::cache::Cache;
 use crate::errors::ProviderError;
 use crate::provider::Provider;
+#[cfg(feature = "aws-dns")]
+use crate::provider::{Operation, Progress};
 use crate::resource::Location;
 use crate::supplier::Scope;
 
@@ -52,13 +55,14 @@ pub enum Credential<'credential> {
 pub struct Account {
     config: SdkConfig,
     location: Location,
+    cache: Cache,
 }
 
 impl Account {
     #[must_use]
     pub fn new(config: &SdkConfig, location: Location) -> Self {
         let transport = config.http_client().unwrap_or_else(pooled);
-        Self { config: within(config, &location).into_builder().http_client(transport).build(), location }
+        Self { config: within(config, &location).into_builder().http_client(transport).build(), location, cache: Cache::default() }
     }
 
     #[must_use]
@@ -71,6 +75,11 @@ impl Account {
     pub fn zone(&self, names: [Option<&str>; 2]) -> Option<String> {
         let selected = |name: &&str| self.location.zone.as_deref() == Some(*name);
         names.into_iter().flatten().find(selected).or(names[0]).or(names[1]).map(str::to_owned)
+    }
+
+    pub async fn cached<T>(&self, key: &str, load: impl AsyncFnOnce() -> Result<T, ProviderError>) -> Result<T, ProviderError>
+    where T: Clone + Send + Sync + 'static {
+        self.cache.get(Provider::Aws, key, load).await
     }
 }
 
@@ -85,6 +94,9 @@ impl Scope for Account {
     }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { account_id(&self.config).await.map(Some) }
+
+    #[cfg(feature = "aws-dns")]
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { crate::route53::progress(&self.config, &operation.receipt::<String>(Provider::Aws)?).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

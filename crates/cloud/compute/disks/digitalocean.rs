@@ -7,8 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team, marked, owner_tag};
-use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Location, Observation, Operation, Owner, ProviderError, Refusal, Replay, Scope, Submission};
+use zirbana_accounts::{Kind, Location, Observation, Operation, Owner, ProviderError, Refusal, Replay, Scope, Submission};
 
 use super::{Attachment, Change, Disk, Request, Snapshot, bytes};
 use crate::machines::digitalocean::{PROVIDER, RegionSlug, numeric};
@@ -53,6 +52,8 @@ impl Taken {
 
 #[async_trait]
 impl Kind<Team> for Disk {
+    type Native = Value;
+
     const ENDPOINT: Endpoint = Endpoint { collection: |_| "volumes", listings: &[("volumes", &[])], tagged_as: Some("volume") };
     const REPLAY: Replay = Replay::Mark;
 
@@ -74,7 +75,7 @@ impl Kind<Team> for Disk {
             "size_gigabytes": PROVIDER.gibibytes::<u64>(request.bytes)?,
             "snapshot_id": request.snapshot.map(|snapshot| &snapshot.id),
         });
-        team.post::<Self>(&["volumes"], body).await
+        team.post(&["volumes"], body).await
     }
 
     async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -93,6 +94,8 @@ impl Kind<Team> for Disk {
 
 #[async_trait]
 impl Kind<Team> for Snapshot {
+    type Native = Value;
+
     const ENDPOINT: Endpoint = Endpoint { collection: |_| "snapshots", listings: &[("snapshots", &[("resource_type", "volume")])], tagged_as: Some("volume_snapshot") };
     const REPLAY: Replay = Replay::Mark;
 
@@ -102,6 +105,6 @@ impl Kind<Team> for Snapshot {
     }
 
     async fn create(team: &Team, disk: &Observation<Disk>, owner: Uuid) -> Result<Submission, ProviderError> {
-        team.post::<Self>(&["volumes", &disk.identity.id, "snapshots"], json!({ "name": Owner::name("volume", owner), "tags": [owner_tag(owner)] })).await
+        team.post(&["volumes", &disk.identity.id, "snapshots"], json!({ "name": Owner::name("volume", owner), "tags": [owner_tag(owner)] })).await
     }
 }

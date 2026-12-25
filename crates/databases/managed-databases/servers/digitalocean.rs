@@ -18,8 +18,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{self, Answer, Team, marked, owner_tag};
 use zirbana_accounts::http::stated;
-use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Location, Observation, Operation, Provider, ProviderError, Refusal, Scope, Submission};
+use zirbana_accounts::{Kind, Location, Observation, Operation, Provider, ProviderError, Refusal, Scope, Submission};
 
 use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Network, Origin, Request, Role, Server, Source, State};
 
@@ -122,6 +121,8 @@ struct Certificate {
 
 #[async_trait]
 impl Kind<Team> for Server {
+    type Native = Value;
+
     const ENDPOINT: digitalocean::Endpoint = digitalocean::Endpoint { collection: |_| "databases", listings: &[("databases", &[])], tagged_as: Some("database") };
 
     async fn observe(team: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
@@ -172,7 +173,7 @@ impl Kind<Team> for Server {
             ("rules", json!(request.sources.map(rules).transpose()?)),
             ("tags", json!([owner_tag(owner)])),
         ];
-        team.post::<Self>(&["databases"], iter::chain(origin, wanted).filter(|(_, value)| !value.is_null()).collect()).await
+        team.post(&["databases"], iter::chain(origin, wanted).filter(|(_, value)| !value.is_null()).collect()).await
     }
 
     async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {

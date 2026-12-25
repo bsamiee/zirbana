@@ -9,8 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team, marked, network_tag, owner_tag};
-use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Location, Observation, Operation, Provider, ProviderError, Refusal, Replay, Scope, Submission};
+use zirbana_accounts::{Kind, Location, Observation, Operation, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, Power, PowerState, Request, user_data};
 use crate::hardware::Hardware;
@@ -70,6 +69,8 @@ struct Interface {
 
 #[async_trait]
 impl Kind<Team> for Machine {
+    type Native = Value;
+
     const ENDPOINT: Endpoint = Endpoint { collection: |_| "droplets", listings: &[("droplets", &[]), ("droplets", &[("type", "gpus")])], tagged_as: Some("droplet") };
     const REPLAY: Replay = Replay::Mark;
 
@@ -115,7 +116,7 @@ impl Kind<Team> for Machine {
             "vpc_uuid": vpc,
             "subnet_uuid": subnet,
         });
-        team.post::<Self>(&["droplets"], body).await
+        team.post(&["droplets"], body).await
     }
 
     async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {

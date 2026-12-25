@@ -22,8 +22,9 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::time::advance;
 use zirbana_accounts::aws_sdk::write_error;
+use zirbana_accounts::digitalocean::Team;
 use zirbana_accounts::http::{Client, Grant, Issuer};
-use zirbana_accounts::{Location, Provider, ProviderError, google};
+use zirbana_accounts::{Location, Operation, Provider, ProviderError, google};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -174,6 +175,19 @@ async fn a_credential_is_issued_again_only_when_it_ended(#[case] answers: &[&str
         advance(between).await;
     }
     assert_eq!((served.join().map_err(|_| "the server stopped")??, desk.0.load(Ordering::Relaxed)), (answers.len(), issued));
+    Ok(())
+}
+
+#[rstest]
+#[case::machine(r#"{"droplet":{"id":7},"links":{"actions":[{"id":9,"rel":"create"}]}}"#, "7", Some(9))]
+#[case::address(r#"{"reserved_ip":{"ip":"203.0.113.7","region":{"slug":"fra1"}}}"#, "203.0.113.7", None)]
+#[case::zone(r#"{"domain":{"name":"example.com","ttl":1800}}"#, "example.com", None)]
+#[tokio::test(start_paused = true)]
+async fn an_accepted_order_keeps_its_identity_whatever_else_the_answer_holds(#[case] reply: &str, #[case] id: &str, #[case] action: Option<u64>) -> Result<(), Box<dyn Error>> {
+    let (client, served) = serve(vec![answer("202 Accepted", reply)])?;
+    let ordered = Team::new(client.into(), None).post(&["orders"], json!({})).await?;
+    assert_eq!((ordered.id.as_deref(), ordered.operation), (Some(id), action.map(|action| Operation::new(Provider::Digitalocean, action.into()))));
+    assert_eq!(served.join().map_err(|_| "the server stopped")??, 1, "nothing is asked beside the order");
     Ok(())
 }
 

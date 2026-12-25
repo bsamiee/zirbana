@@ -14,8 +14,7 @@ use serde_with::{DefaultOnNull, serde_as};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Answer, Endpoint, Team};
 use zirbana_accounts::http::stated;
-use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Discovery, Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier};
+use zirbana_accounts::{Discovery, Kind, Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier};
 
 use super::{Networks, named, named_owner};
 use crate::resources::{Connection, NatGateway, Network, Peering, Placement, Segment, State, Subnet, TimeoutSeconds, Translation};
@@ -64,6 +63,8 @@ impl Vpc {
 
 #[async_trait]
 impl Kind<Team> for Network {
+    type Native = Value;
+
     const ENDPOINT: Endpoint = Endpoint { collection: |_| "vpcs", listings: &[("vpcs", &[])], tagged_as: None };
     const MARKS: bool = false;
 
@@ -73,7 +74,7 @@ impl Kind<Team> for Network {
     }
 
     async fn create(team: &Team, spec: &NetworkSpec, owner: Uuid) -> Result<Submission, ProviderError> {
-        team.post::<Self>(&["vpcs"], json!({ "name": named(owner), "region": team.region()?, "ip_range": default_range(spec) })).await
+        team.post(&["vpcs"], json!({ "name": named(owner), "region": team.region()?, "ip_range": default_range(spec) })).await
     }
 }
 
@@ -115,6 +116,8 @@ struct NativePeering {
 
 #[async_trait]
 impl Kind<Team> for Peering {
+    type Native = Value;
+
     const ENDPOINT: Endpoint = Endpoint { collection: |_| "vpc_peerings", listings: &[("vpc_peerings", &[])], tagged_as: None };
     const MARKS: bool = false;
 
@@ -133,7 +136,7 @@ impl Kind<Team> for Peering {
     }
 
     async fn create(team: &Team, Connection { network, remote, .. }: Connection<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        team.post::<Self>(&["vpc_peerings"], json!({ "name": named(owner), "vpc_ids": [network, remote] })).await
+        team.post(&["vpc_peerings"], json!({ "name": named(owner), "vpc_ids": [network, remote] })).await
     }
 
     async fn apply(_: &Team, _: &Observation<Self>, _: &Connection<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Ok(None) }
@@ -174,6 +177,8 @@ struct PublicGateway {
 
 #[async_trait]
 impl Kind<Team> for NatGateway {
+    type Native = Value;
+
     const ENDPOINT: Endpoint = Endpoint { collection: |_| "vpc_nat_gateways", listings: &[("vpc_nat_gateways", &[])], tagged_as: None };
     const REPLAY: Replay = Replay::Mark;
     const MARKS: bool = false;
@@ -195,7 +200,7 @@ impl Kind<Team> for NatGateway {
         let settings = settings(&name, size, [&placement], wanted.timeouts);
         let creation = json!({ "region": team.region()?, "type": "PUBLIC", "egresses": { "public_gateways": address.map(|ip| [json!({ "ip": ip })]) } });
         let body = [settings, creation].into_iter().filter_map(|part| if let Value::Object(fields) = part { Some(fields) } else { None });
-        team.post::<Self>(&["vpc_nat_gateways"], body.flatten().collect()).await
+        team.post(&["vpc_nat_gateways"], body.flatten().collect()).await
     }
 
     async fn apply(team: &Team, found: &Observation<Self>, wanted: &Translation<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {

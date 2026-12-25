@@ -13,8 +13,8 @@ use uuid::Uuid;
 use crate::errors::{ProviderError, Refusal};
 use crate::http;
 use crate::provider::{Operation, Progress, Provider, Submission};
-use crate::resource::{Location, Observation};
-use crate::rest::{Kind, Rest};
+use crate::kind::{Kind, Natives};
+use crate::resource::{Location, Lookup, Observation};
 use crate::supplier::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -141,18 +141,16 @@ impl Project {
     #[must_use]
     pub const fn new(client: Client, pool: Option<String>) -> Self { Self { client, pool, location: Location { region: None, zone: None } } }
 
-    pub fn path<T: Kind<Self>>(id: &str) -> Result<Vec<&str>, ProviderError> { T::ENDPOINT.at(id) }
-
-    pub async fn unchanged<T: Kind<Self>, Native>(&self, found: &Observation<T>, immutable: impl FnOnce(&Native) -> Option<String>) -> Result<(Native, HeaderValue), ProviderError>
+    pub async fn unchanged<T: Kind<Self, Native = Row>, Native>(&self, found: &Observation<T>, immutable: impl FnOnce(&Native) -> Option<String>) -> Result<(Native, HeaderValue), ProviderError>
     where Native: DeserializeOwned {
         let id = &found.identity.id;
-        let (native, etag) = self.client.versioned::<Native>(&Self::path::<T>(id)?, &[]).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
+        let (native, etag) = self.client.versioned::<Native>(&T::ENDPOINT.at(id)?, &[]).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
         (immutable(&native).as_ref() == Some(&found.identity.immutable)).ok_or_else(|| PROVIDER.refuse(id, Refusal::Replaced))?;
         Ok((native, etag.ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?))
     }
 
-    pub async fn post<T: Kind<Self>>(&self, id: String, body: Value) -> Result<Submission, ProviderError> {
-        let path = Self::path::<T>(&id)?;
+    pub async fn post<T: Kind<Self, Native = Row>>(&self, id: String, body: Value) -> Result<Submission, ProviderError> {
+        let path = T::ENDPOINT.at(&id)?;
         let collection = path.split_last().map_or(&[][..], |(_, collection)| collection);
         let operation = self.client.submit(Method::POST, collection, None, Some(body)).await?;
         Ok(Submission::new(id, operation))
@@ -166,6 +164,8 @@ impl Scope for Project {
     fn location(&self) -> &Location { &self.location }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.client.project().to_owned())) }
+
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
 
 #[derive(Debug, Clone)]
@@ -181,7 +181,7 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
-    fn at(self, id: &str) -> Result<Vec<&str>, ProviderError> {
+    pub fn at(self, id: &str) -> Result<Vec<&str>, ProviderError> {
         let names = id.split('/').collect::<Vec<_>>();
         (names.len() == self.names.len()).ok_or_else(|| PROVIDER.refuse(id, "its ID names each resource that holds it, then the resource itself"))?;
         Ok(self.names.iter().zip(names).flat_map(|(collection, name)| collection.split('/').chain([name])).collect())
@@ -189,21 +189,18 @@ impl Endpoint {
 }
 
 #[async_trait]
-impl Rest for Project {
+impl Natives<Row> for Project {
     type Endpoint = Endpoint;
-    type Native = Row;
 
-    fn rows(&self, endpoint: Endpoint) -> BoxStream<'_, Result<Row, ProviderError>> { self.client.rows(endpoint.names.to_vec()) }
+    fn rows(&self, endpoint: Endpoint, _: Option<Lookup<'_>>) -> BoxStream<'_, Result<Row, ProviderError>> { self.client.rows(endpoint.names.to_vec()) }
 
     async fn fetch(&self, endpoint: Endpoint, id: &str) -> Result<Option<Row>, ProviderError> {
         Ok(self.client.find(&endpoint.at(id)?, endpoint.query).await?.map(|native| Row { id: id.to_owned(), native }))
     }
 
-    async fn erase(&self, endpoint: Endpoint, id: &str, _: Option<&str>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.client.submit(Method::DELETE, &endpoint.at(id)?, None, None).await
+    async fn erase<T: Sync>(&self, endpoint: Endpoint, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.client.submit(Method::DELETE, &endpoint.at(&found.identity.id)?, None, None).await
     }
-
-    async fn progress(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

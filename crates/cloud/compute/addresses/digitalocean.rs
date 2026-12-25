@@ -5,8 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team};
-use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Location, Observation, Operation, ProviderError, Replay, Scope, Submission};
+use zirbana_accounts::{Kind, Location, Observation, Operation, ProviderError, Replay, Scope, Submission};
 
 use super::{Address, AddressFamily, Change, Request};
 use crate::disks::Attachment;
@@ -35,6 +34,8 @@ struct Assignee {
 
 #[async_trait]
 impl Kind<Team> for Address {
+    type Native = Value;
+
     const ENDPOINT: Endpoint =
         Endpoint { collection: |id| if id.contains(':') { "reserved_ipv6" } else { "reserved_ips" }, listings: &[("reserved_ips", &[]), ("reserved_ipv6", &[])], tagged_as: None };
     const REPLAY: Replay = Replay::Never;
@@ -56,7 +57,7 @@ impl Kind<Team> for Address {
             (AddressFamily::Ipv4, None) => ("reserved_ips", json!({ "region": team.region()? })),
             (AddressFamily::Ipv6, _) => ("reserved_ipv6", json!({ "region_slug": team.region()? })),
         };
-        team.post::<Self>(&[path], body).await
+        team.post(&[path], body).await
     }
 
     async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
