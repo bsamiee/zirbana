@@ -185,7 +185,7 @@ pub(super) fn postgres(error: &PostgresError) -> FailureClass {
         PostgresError::Cleanup { source, .. } | PostgresError::SchemaApply { source, .. } => postgres(source),
         PostgresError::Docker(source) => docker(source),
         PostgresError::Io(source) => source.into(),
-        PostgresError::Session { .. } | PostgresError::Query(_) => error.cause().map_or(FailureClass::Unavailable, FailureClass::from),
+        PostgresError::Session { source, .. } | PostgresError::Query(source) => Cause::from(source.as_ref()).into(),
         PostgresError::Database(_)
         | PostgresError::Hazards { .. }
         | PostgresError::Refused { .. }

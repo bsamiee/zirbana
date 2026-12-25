@@ -107,9 +107,6 @@ impl PostgresError {
         }
     }
 
-    #[must_use]
-    pub fn cause(&self) -> Option<Cause> { self.query().map(Cause::from) }
-
     pub(crate) fn decode<'answer, T: Deserialize<'answer>>(tool: &'static str, answer: &'answer [u8]) -> Result<T, Self> {
         let mut json = serde_json::Deserializer::from_slice(answer);
         let mut track = serde_path_to_error::Track::new();
