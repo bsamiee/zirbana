@@ -115,7 +115,7 @@ impl Incus {
                 self.volume.answer()
             }
             (Method::GET, ["storage-pools", "fast", "volumes", "custom", _, "snapshots", _]) => Reply::Absent.answer(),
-            (Method::GET, _) if address == format!("{VOLUMES}?project=studio&recursion=2") => match &self.volume {
+            (Method::GET, _) if address == format!("{VOLUMES}?project=studio&recursion=1") => match &self.volume {
                 Reply::Found(volume) => incus::found(&json!([volume])),
                 held => held.answer(),
             },
