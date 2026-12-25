@@ -16,6 +16,7 @@ use procfs_core::net::{TcpNetEntries, TcpState};
 use procfs_core::{ExplicitSystemInfo, FromBufReadSI};
 use serde_json::Value;
 use tokio::time::timeout;
+use zirbana_terminal::process::{CommandError, ExitStatus};
 
 use crate::client::{Docker, Host};
 use crate::containers::exec::Limits;
@@ -49,16 +50,16 @@ wait"#;
         let command = ["sh", "-c", DIAL_ALL, "sh"].map(str::to_owned).into_iter().chain(dials.values().cloned()).collect();
         let limits = Limits { within: window.saturating_add(Limits { .. }.within), .. };
         let config = ExecConfig { cmd: Some(command), ..ExecConfig::default() };
-        let printed = self.capture(container, config, None, limits).await?.success(container, "nc".to_owned())?;
+        let printed = self.capture(container, config, None, limits).await?.success(|| "nc".to_owned()).map_err(DockerError::exited(container))?;
         let printed = String::from_utf8_lossy(&printed);
         let answers = printed.lines().filter_map(|line| {
             let [status, dialed, reason] = line.splitn(3, '\t').collect_array()?;
-            Some((dialed, (status.parse::<i64>().ok()?, reason)))
+            Some((dialed, (status.parse::<u32>().ok()?, reason)))
         });
         let answers = answers.collect::<HashMap<_, _>>();
         let unreached = dials.into_iter().filter_map(|(end, dialed)| match answers.get(dialed.as_str()) {
             Some((0, _)) => None,
-            Some(&(status, reason)) => Some((end, DockerError::Exited { container: container.to_owned(), command: dialed, status, stderr: reason.to_owned() })),
+            Some(&(status, reason)) => Some((end, DockerError::exited(container)(CommandError { command: dialed, status: ExitStatus::Exited(status), diagnostic: reason.to_owned() }))),
             None => Some((end, DockerError::missing(dialed))),
         });
         Ok(unreached.collect())
@@ -150,7 +151,7 @@ impl Docker {
         let watching = async {
             let started = HelperContainer::in_network(self, namespace, format!("container:{container}")).await?;
             let command = ["sh", "-c", UNTIL_IDLE].map(str::to_owned).into();
-            let watched = started.scoped(async |helper| helper.run(command, Limits { within, .. }).await?.success(container, "awk".to_owned()));
+            let watched = started.scoped(async |helper| helper.run(command, Limits { within, .. }).await?.success(|| "awk".to_owned()).map_err(DockerError::exited(container)));
             watched.await.map(drop)
         };
         timeout(within, watching).await.unwrap_or(Ok(()))
@@ -189,7 +190,7 @@ impl Docker {
         let body = ContainerCreateBody { image: Some(image.id.to_string()), env: Some(vec![format!("RULES={rules}")]), host_config: Some(host), ..ContainerCreateBody::default() };
         let started = HelperContainer::start(self, namespace, body, None).await?;
         let command = ["sh", "-c", COUNT].map(str::to_owned).into();
-        let listing = started.scoped(async |helper| helper.run(command, Limits { .. }).await?.success(id, "nft --json --file -".to_owned())).await?;
+        let listing = started.scoped(async |helper| helper.run(command, Limits { .. }).await?.success(|| "nft --json --file -".to_owned()).map_err(DockerError::exited(id))).await?;
         let subject = format!("connection counter of container {id}");
         let counted = decode::<Value>(&subject, &listing)?.pointer("/nftables/1/counter/packets").and_then(Value::as_u64);
         counted.ok_or_else(|| DockerError::missing(subject))
