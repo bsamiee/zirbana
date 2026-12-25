@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::value::to_raw_value;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
-use zirbana_jobs::{DeadLetterCause, ErrorCode, JobStatus, Lease, NewJob, Operation, OperationKind, Outcome, PositiveDuration, Replay, RetryPolicy, SignalResult, Worker, WorkerConfig};
+use zirbana_jobs::{DeadLetterCause, ErrorCode, GroupChange, JobStatus, Lease, NewJob, Operation, OperationKind, Outcome, PositiveDuration, Replay, RetryPolicy, SignalResult, Worker, WorkerConfig};
 
 use crate::{Failed, Store, work};
 
@@ -186,7 +186,7 @@ impl Model {
             Outcome::Failed { .. } => job.state = State::Dead(DeadLetterCause::Failed),
             Outcome::Diverged => job.state = State::Dead(DeadLetterCause::Diverged),
             Outcome::Retry { .. } if job.attempt >= ATTEMPTS.get() => job.state = State::Dead(DeadLetterCause::Attempts),
-            Outcome::Retry { delay, .. } => job.returned(now + delay.map_or(BACKOFF, PositiveDuration::get)),
+            Outcome::Retry { delay, .. } => job.returned(now + delay.unwrap_or(BACKOFF)),
         }
         Ok(())
     }
@@ -201,6 +201,9 @@ impl Model {
             return Err(ErrorCode::NonDeterministic);
         }
         if job.steps.len() == place {
+            if operation.kind == OperationKind::Step && result.is_none() {
+                return Ok(None);
+            }
             job.steps.push(Step { operation: operation.clone(), deadline: (operation.kind != OperationKind::Step).then_some(now + delay), result: None });
         }
         let Some(step) = job.steps.get_mut(place) else { return Err(ErrorCode::NonDeterministic) };
@@ -230,15 +233,18 @@ impl Model {
         self.jobs.iter_mut().filter(is_waiting).map(|job| job.due = now).count()
     }
 
-    fn move_group(&mut self, to: Option<u64>) -> bool {
+    fn move_group(&mut self, to: Option<u64>) -> GroupChange {
         let now = self.now;
-        if self.group.is_none() || self.open().any(|job| matches!(job.state, State::Held { .. }) && job.due > now) {
-            return false;
+        if self.group.is_none() {
+            return GroupChange::Absent;
+        }
+        if self.open().any(|job| matches!(job.state, State::Held { .. }) && job.due > now) {
+            return GroupChange::Busy;
         }
         let target = to.map(|position| if position == u64::MAX { self.log.len() } else { usize::try_from(position).unwrap_or(usize::MAX) });
         self.jobs.retain(|job| !job.is_open() && job.position < target);
         self.group = target;
-        true
+        GroupChange::Applied
     }
 
     fn counts(&self, is_stream: bool) -> Counts {
@@ -269,6 +275,7 @@ struct Run<'store, S> {
     workers: [Worker; 2],
     leases: Vec<(usize, Lease)>,
     in_hand: BTreeSet<Uuid>,
+    unfinished: BTreeMap<Uuid, Operation>,
     sent: u32,
 }
 
@@ -338,11 +345,27 @@ impl<S: Store> Run<'_, S> {
         let is_repeated = outcome == Outcome::Completed && self.model.jobs.iter().any(|job| job.state == State::Done { delivery: lease.delivery });
         let holder = self.model.holder(lease.delivery).filter(|_| was_in_hand);
         let named = format!("{outcome:?} of {lease:?}");
+        let is_unfinished = self.unfinished.remove(&lease.delivery).is_some() && was_in_hand && outcome == Outcome::Completed;
+        let is_returned = is_unfinished && holder.is_some();
         let expected = match holder {
+            Some(job) if is_unfinished => Model::settle(job, &Outcome::Retry { delay: None, reason: None }, now).and(Err(ErrorCode::InvalidArgument)),
             Some(job) => Model::settle(job, &outcome, now),
+            None if is_unfinished => Err(ErrorCode::InvalidArgument),
             None => (was_in_hand && is_repeated).ok_or(ErrorCode::LeaseExpired),
         };
-        agreed(&answer.map_err(|error| error.code()), &expected.map_err(Some), named)
+        agreed(&answer.map_err(|error| error.code()), &expected.map_err(Some), named)?;
+        if is_returned { self.stored(lease.id).await } else { Ok(()) }
+    }
+
+    async fn stored(&self, id: Uuid) -> Result<(), Failed> {
+        let is_dead = self.model.jobs.iter().any(|job| job.id == Some(id) && matches!(job.state, State::Dead(_)));
+        let storing = async {
+            while matches!(self.store.status(id).await?, Some(JobStatus::Pending { leased: true })) || is_dead && self.store.dead_letters().await?.iter().all(|letter| letter.id != id) {
+                sleep(TICK).await;
+            }
+            Ok(())
+        };
+        timeout(Duration::from_secs(30), storing).await?
     }
 
     async fn operate(&mut self, lease: Leased, stated: (Operation, u32), is_replaying: bool, result: Option<String>) -> Result<(), Failed> {
@@ -356,7 +379,7 @@ impl<S: Store> Run<'_, S> {
         let recording = result.as_deref().map(to_raw_value).transpose()?;
         let answer = match operation.kind {
             OperationKind::Step => client.step(&lease, &operation.name, recording).await.map(|held| held.map(|text| text.get().trim_matches('"').to_owned())),
-            OperationKind::Sleep => client.sleep(&lease, positive(delay)).await.map(|woke| woke.then(|| "true".to_owned())),
+            OperationKind::Sleep => client.sleep(&lease, delay).await.map(|woke| woke.then(|| "true".to_owned())),
             OperationKind::Wait => client.wait(&lease, &operation.name, positive(delay)).await.map(|received| {
                 received.map(|received| match received {
                     SignalResult::Signal(payload) => payload.get().to_owned(),
@@ -364,21 +387,22 @@ impl<S: Store> Run<'_, S> {
                 })
             }),
         };
-        let expected = if self.in_hand.contains(&lease.delivery) { self.model.operate(lease.delivery, &operation, delay, result) } else { Err(ErrorCode::LeaseExpired) };
-        if self.model.holder(lease.delivery).is_none() {
+        let is_passing = self.unfinished.get(&lease.delivery).is_some_and(|step| *step != operation);
+        let expected = match self.in_hand.contains(&lease.delivery) {
+            false => Err(ErrorCode::LeaseExpired),
+            true if is_passing => Err(ErrorCode::InvalidArgument),
+            true => self.model.operate(lease.delivery, &operation, delay, result),
+        };
+        match &expected {
+            Ok(None) if operation.kind == OperationKind::Step => drop(self.unfinished.insert(lease.delivery, operation.clone())),
+            Ok(Some(_)) => drop(self.unfinished.remove(&lease.delivery)),
+            Ok(None) | Err(_) => {}
+        }
+        if !is_passing && self.model.holder(lease.delivery).is_none() {
             self.in_hand.remove(&lease.delivery);
         }
         agreed(&answer.map_err(|error| error.code()), &expected.clone().map_err(Some), format_args!("{operation} of {lease:?}"))?;
-        if expected == Err(ErrorCode::NonDeterministic) {
-            timeout(Duration::from_secs(30), async {
-                while self.store.dead_letters().await?.iter().all(|letter| letter.id != lease.id) {
-                    sleep(TICK).await;
-                }
-                Ok::<_, Failed>(())
-            })
-            .await??;
-        }
-        Ok(())
+        if expected == Err(ErrorCode::NonDeterministic) { self.stored(lease.id).await } else { Ok(()) }
     }
 
     async fn replay(&mut self, letter: Index) -> Result<(), Failed> {
@@ -513,7 +537,7 @@ impl<S: Store> Run<'_, S> {
 
 pub async fn follows<S: Store>(store: &S, commands: &[Command]) -> Result<(), Failed> {
     let workers = [store.worker(config()), store.worker(config())];
-    let mut run = Run { store, model: Model::default(), workers, leases: Vec::new(), in_hand: BTreeSet::new(), sent: 0 };
+    let mut run = Run { store, model: Model::default(), workers, leases: Vec::new(), in_hand: BTreeSet::new(), unfinished: BTreeMap::new(), sent: 0 };
     for command in commands {
         run.apply(command).await?;
     }
@@ -528,7 +552,7 @@ fn outcome() -> impl Strategy<Value = Outcome> {
     prop_oneof![
         5 => Just(Outcome::Completed),
         6 => Just(Outcome::Retry { delay: None, reason: None }),
-        1 => (1_u32..4).prop_map(|steps| Outcome::Retry { delay: Some(positive(STEP * steps)), reason: None }),
+        1 => (0_u32..4).prop_map(|steps| Outcome::Retry { delay: Some(STEP * steps), reason: None }),
         2 => Just(Outcome::Failed { reason: None }),
         1 => Just(Outcome::Diverged),
     ]

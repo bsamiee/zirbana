@@ -14,7 +14,7 @@ use tokio::sync::OnceCell;
 use uuid::Uuid;
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, RemoteQueue, Schema, StreamStorage};
 use zirbana_jobs::postgres::{OutboxRelay, RelayGroup};
-use zirbana_jobs::{DeadLetter, InitialPosition, JobStatus, JobsError, Lease, NewJob, Operation, OperationKind, PositiveDuration, Postgres, Replay, Worker, WorkerConfig};
+use zirbana_jobs::{DeadLetter, GroupChange, InitialPosition, JobStatus, JobsError, Lease, NewJob, Operation, OperationKind, PositiveDuration, Postgres, Replay, Worker, WorkerConfig};
 use zirbana_jobs_tests::{Command, Counts, Leased, Store, commands, follows};
 
 use super::server::until;
@@ -27,12 +27,16 @@ const GROUP: &str = "mail";
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(super) fn local(name: &str) -> QueueDefinition {
-    QueueDefinition { name: name.to_owned(), stream: None, location: QueueLocation::Local { retention: PositiveDuration::week(), senders: Vec::new() } }
+    QueueDefinition { name: name.to_owned(), senders: Vec::new(), location: QueueLocation::Local { retention: PositiveDuration::week(), stream: None } }
 }
 
 pub(super) fn remote(name: &str) -> QueueDefinition {
     let destination = RemoteQueue { app: "mail".to_owned(), database: None };
-    QueueDefinition { location: QueueLocation::Remote { destination, senders: Vec::new() }, ..local(name) }
+    QueueDefinition { location: QueueLocation::Remote { destination, is_stream: false }, ..local(name) }
+}
+
+pub(super) fn stream(name: &str, storage: StreamStorage) -> QueueDefinition {
+    QueueDefinition { location: QueueLocation::Local { retention: PositiveDuration::week(), stream: Some(storage) }, ..local(name) }
 }
 
 pub(super) async fn installed(server: &Shared, purpose: &str, queues: &[QueueDefinition]) -> Result<PgPool, Box<dyn Error>> {
@@ -139,7 +143,7 @@ impl Store for Streamed {
 
     async fn complete(&self, lease: &Lease) -> Option<Result<bool, JobsError>> { self.0.complete(lease).await }
 
-    async fn move_group(&self, to: Option<u64>) -> Result<bool, JobsError> {
+    async fn move_group(&self, to: Option<u64>) -> Result<GroupChange, JobsError> {
         let (schema, stream) = (self.0.jobs.schema(), &self.0.name);
         let target = to.map(|position| match position {
             0 => InitialPosition::Start,
@@ -174,7 +178,7 @@ struct Relayed {
 
 impl Relayed {
     async fn delivered<T>(&self, sent: Result<T, JobsError>) -> Result<T, JobsError> {
-        until(&self.source, "NOT EXISTS (SELECT FROM jobs.outbox WHERE acknowledged_at IS NULL)").await.map_err(|_late| JobsError::UnexpectedReply)?;
+        until(&self.source, "NOT EXISTS (SELECT FROM jobs.outbox WHERE acknowledged_at IS NULL)").await.map_err(|_late| JobsError::WorkerStopped { source: None })?;
         sent
     }
 }
@@ -246,7 +250,7 @@ fn a_worker_whose_job_ended_elsewhere_follows_the_model(#[values(OperationKind::
 fn a_consumer_group_follows_the_model_in_the_order_of_each_key() -> Result<(), Box<dyn Error>> {
     modelled(24, &commands(), &async |_, held| {
         let storage = StreamStorage { partition_size: const { NonZero::new(4).unwrap() }, max_bytes: None };
-        Schema::default().define(&held.pool, &QueueDefinition { stream: Some(storage), ..local(&held.name) }).await?;
+        Schema::default().define(&held.pool, &stream(&held.name, storage)).await?;
         Ok(Streamed(held))
     })
 }

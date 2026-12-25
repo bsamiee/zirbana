@@ -927,7 +927,7 @@ export type S3Compatible = {
 /** Scheduling mode for environment workloads. */
 export type Scheduling = "machine" | "cluster";
 
-export type SchemaRisk = "drop-schema" | "drop-table" | "drop-column" | "drop-sequence" | "drop-type" | "alter-column-type" | "restart-sequence";
+export type SchemaRisk = "drop-schema" | "drop-table" | "drop-column" | "drop-sequence" | "drop-type" | "alter-column-type" | "restart-sequence" | "expose-rows";
 
 /** User or system service manager scope. */
 export type Scope = "user" | "system";
@@ -1067,7 +1067,7 @@ export type Structure = {
     readonly allow?: ReadonlyArray<SchemaRisk>;
     /** SQL directory relative to the application source. */
     readonly folder: string;
-    /** Maximum wait to acquire a statement lock before retrying. Defaults to 3 seconds. */
+    /** Longest wait of one statement for a lock that blocks the app. Defaults to 3 seconds. */
     readonly lockTimeout?: Duration;
 };
 
