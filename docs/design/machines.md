@@ -6,16 +6,16 @@ Machines are Linux servers that the engine reaches over SSH. You name a server y
 
 ## [01]-[DECLARATION]
 
-Name a server you own with `machine('web', ssh({ host: '203.0.113.7', user: 'deploy' }))`. Its login needs `sudo` without a password. Builders below can order a server, once you state the option in the second column. Without it, `plan` prints the price of the size and `apply` creates nothing.
+Name a server you own with `machine('web', ssh({ host: '203.0.113.7', user: 'deploy' }))`. Its login needs `sudo` without a password. Builders below can order a server, once you state the option in the second column. Without it, `plan` prints the price of the size and `apply` creates nothing. `launch` holds what a new server starts with, as in `launch: { image: 'debian-13-x64' }`.
 
-| [INDEX] | [BUILDER]              | [ORDERS_WITH] | [ALSO_NEEDS]                                           | [LOGIN_USER]           | [BOOT_DISK] |
-| :-----: | :--------------------- | :------------ | :----------------------------------------------------- | :--------------------- | :---------- |
-|  [01]   | `aws.ec2`              | `ami`         | `subnet`, or a `vpc` of the environment                | Any, stated            | Can stay    |
-|  [02]   | `azure.virtualMachine` | `image`       | `resourceGroup`, with `networkInterface` or a `vpc`    | Any but `root`, stated | Can stay    |
-|  [03]   | `google.compute`       | `image`       | `network`, `subnetwork`, or a `vpc` of the environment | Any but `root`, stated | Can stay    |
-|  [04]   | `digitalocean.droplet` | `image`       | `region`                                               | `root`                 | Deleted     |
-|  [05]   | `hostinger.vps`        | `order`       | `dataCenter`                                           | `root`                 | Deleted     |
-|  [06]   | `incus.machine`        | `image`       | Nothing                                                | Any, or `root`         | Deleted     |
+| [INDEX] | [BUILDER]              | [ORDERS_WITH]  | [ALSO_NEEDS]                                               | [LOGIN_USER]       | [BOOT_DISK] |
+| :-----: | :--------------------- | :------------- | :--------------------------------------------------------- | :----------------- | :---------- |
+|  [01]   | `aws.ec2`              | `launch.ami`   | `launch.subnet`, or a `vpc`                                | Any, stated        | Can stay    |
+|  [02]   | `azure.virtualMachine` | `launch.image` | `resourceGroup`, with `launch.networkInterface` or a `vpc` | Not `root`, stated | Can stay    |
+|  [03]   | `google.compute`       | `launch.image` | `launch.network`, `launch.subnetwork`, or a `vpc`          | Not `root`, stated | Can stay    |
+|  [04]   | `digitalocean.droplet` | `launch.image` | `region`                                                   | `root`             | Deleted     |
+|  [05]   | `hostinger.vps`        | `order`        | `dataCenter`                                               | `root`             | Deleted     |
+|  [06]   | `incus.machine`        | `launch.image` | Nothing                                                    | Any, or `root`     | Deleted     |
 
 `[BOOT_DISK]` says what becomes of the boot disk when the server is retired. New servers get the disk size of their image or plan, as the definition has no option for it.
 
@@ -69,7 +69,7 @@ Before you take a server you own out of the definition, move its workloads with 
 
 | [INDEX] | [CHANGE]                                       | [EFFECT]                                |
 | :-----: | :--------------------------------------------- | :-------------------------------------- |
-|  [01]   | Size, or `cpus` and `memoryBytes` on Incus     | Server stops, changes size and starts   |
+|  [01]   | Size, or `cpus` and `memory` on Incus          | Server stops, changes size and starts   |
 |  [02]   | `plan` on Hostinger                            | Refused. Hostinger sells it as an order |
 |  [03]   | Image, network or another launch option        | Refused. Declare another machine        |
 |  [04]   | Account, region or zone, also one stated later | Refused until that server is retired    |
@@ -102,7 +102,7 @@ Disks arrive in the server as raw block devices. Zirbana does not format or moun
 
 Machines that do not exist yet count with the hardware of their offer. When an amount could not be read, workloads that state a limit for it are refused.
 
-Processes and daemons reserve the memory they state, and each service a fixed amount. Shortages name every workload with what it takes. Services that already run give way to the workloads beside them, except caches and key-value stores. PostgreSQL servers then [share what is left](postgresql.md).
+Processes and daemons reserve the memory and processors they state, and each service a fixed amount of memory. `place(api, { memory: '2GiB', cpus: 1.5 })` gives a process another size in one environment. Shortages name every workload with what it takes. Services that already run give way to the workloads beside them, except caches and key-value stores. PostgreSQL servers then [share what is left](postgresql.md).
 
 `gpus` asks for whole GPUs. Machines that turn out to be the same host are refused. Use the [placement package](../../crates/infrastructure/placement/README.md) for what a change includes.
 
@@ -130,7 +130,7 @@ import { digitalocean } from 'zirbana/digitalocean';
 
 const size = { region: 'fra1', size: 's-1vcpu-1gb' };
 const former = machine('web', digitalocean.droplet(size));
-const web = machine('web-2', digitalocean.droplet({ ...size, image: 'debian-13-x64' }));
+const web = machine('web-2', digitalocean.droplet({ ...size, launch: { image: 'debian-13-x64' } }));
 
 export const production = environment('production', web, retireMachine(former, digitalocean.droplet(size), '481516234', { storage: 'delete' }));
 ```
@@ -157,7 +157,7 @@ In the supplier's console, find what the engine ordered by its [mark](providers.
 
 ## [09]-[NOT_BUILT]
 
-`scheduling: 'cluster'` is refused. Autoscaling and failover between regions do not exist. Whoever builds them follows these decisions:
+Clusters, autoscaling and failover between regions do not exist. Whoever builds them follows these decisions:
 - K3s runs without its own ingress and registry, as routes and images must work the same on Docker and on a cluster
 - Daemons stay units of a declared machine and never become pods, as they need its host
 - One owner decides the number of copies, as a release must not reset what an autoscaler chose

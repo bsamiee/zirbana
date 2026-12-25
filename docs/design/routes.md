@@ -33,6 +33,7 @@ Hostnames are the `subdomain` of the route in front of the `zone`. Environments 
 
 - If one process of the environment listens, it needs no route and answers at the zone. That ends when a route names it or takes its hostname
 - If more than one listens, state a route for each one the outside reaches. Zones without any route are then refused
+- Routes need an `ingress` in their environment, and evaluation refuses them without one
 - Without a `zone` nothing has a hostname. Processes listen on `127.0.0.1` of its machine alone
 
 Routes can share a hostname and differ in `path`. `/api` matches `/api` and `/api/users` but not `/apis`. Longest paths win, and the app receives the path unchanged.

@@ -165,7 +165,7 @@ List an extension by name, or as `{ name, version }`. Dependencies come with it.
 
 `hosted: digitalocean.postgres({ region, size })` on an environment or an instance orders a Managed PostgreSQL cluster. It has one node and the newest major version offered, unless the instance states `major`. Logins, grants, extensions and database settings work as above, and each database gets a DigitalOcean pool in transaction mode.
 
-Zirbana orders the cluster without trusted sources, which leaves it open to every address. Passwords and TLS alone protect it. Add trusted sources at DigitalOcean that include your machines and the computer that applies.
+`operators: ['203.0.113.0/24']` names the IPv4 ranges that can connect. Include the machines of the apps and the computer that applies. Without it, a new cluster is open to every address, and passwords and TLS alone protect it. Rules you set at DigitalOcean stay as long as you state none here. On a cluster under `existing`, the plan refuses ranges that differ from its rules.
 
 Apps connect through the public address. Their containers hold the cluster's certificate authority as `/etc/ssl/<instance>.pem`, and each URL ends in `sslmode=verify-full&sslrootcert=` with that path. Drivers that ignore both, such as `tokio-postgres`, need the file in their own TLS settings.
 

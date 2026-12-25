@@ -3,15 +3,16 @@
 `zirbana` defines apps, their resource requests, environments, machines, networks and routes. Build a definition in Rust or decode JSON produced by another SDK.
 
 ```rust
-use zirbana::app::source::Image;
-use zirbana::app::source::Source;
+#![feature(default_field_values)]
+
+use zirbana::app::source::{Image, Source};
 use zirbana::{App, Document, Environment};
 
 fn main() -> Result<(), Box<dyn core::error::Error>> {
     let image: Image = "docker.io/library/nginx@sha256:5f6331ca5f4e2af66746bb0898921452ecf71e224aba46f2665e8d2467dbcf0c".parse()?;
     let mut document = Document::new("studio".parse()?);
-    document.apps.push(App::new("app:web".parse()?, Source::Image(image)));
-    document.environments.push(Environment::new("environment:production".parse()?));
+    document.apps.push(App { id: "app:web".parse()?, source: Source::Image(image), .. });
+    document.environments.push(Environment { id: "environment:production".parse()?, .. });
 
     let project = document.compile()?;
     project.document().write_json(std::io::stdout())?;
@@ -27,4 +28,4 @@ fn main() -> Result<(), Box<dyn core::error::Error>> {
 
 `local.instances` groups resource requests on the development computer. Both local and named environments use `serves` to assign requests to instances.
 
-Each declaration has a `reference::Address`, such as `app:shop/database:db`. `Document::declarations` lists them with their source position, aliases, protection and native ID, and `Project::renames` maps a recorded address to its current one.
+Each declaration has a `reference::Address`, such as `app:shop/database:db`. `Document::declarations` lists them with their source position, aliases, protection and native ID, and `Document::renames` maps a recorded address to its current one.
