@@ -19,7 +19,7 @@ class AccountBucket(TypedDict):
 
 class Acme(TypedDict):
     directory: NotRequired[str]
-    """The ACME directory URL. Omit it to use the ingress provider's default."""
+    """The ACME directory URL over HTTPS. Omit it to use the ingress provider's default."""
     email: str
     """Contact address for the ACME account."""
 
@@ -661,7 +661,7 @@ MeshNetbirdNetwork = TypedDict("MeshNetbirdNetwork", {"netbird.network": _MeshNe
 class MeshNetbirdNetworkFields(TypedDict):
     credential: NotRequired[str]
     endpoint: str
-    """Management API root, including its API path. Hosted and self-managed endpoints use the same contract."""
+    """Management API root over HTTPS, including its API path. Hosted and self-managed endpoints use the same contract."""
 
 class Nat(TypedDict):
     address: NotRequired[str]

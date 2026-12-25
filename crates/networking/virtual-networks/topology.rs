@@ -213,8 +213,7 @@ impl Steps for Admission<'_> {
     async fn read(&self, _: &Source, _: Uuid) -> Result<Option<Observation<Resource>>, ProviderError> {
         let Observation { identity, ready, observed, .. } = &self.firewall;
         let owner = self.firewall.owner.clone().filter(|_| observed.ingress.contains(&self.rule));
-        let is_admitted = owner.is_some() || observed.unmanaged.iter().any(|held| held.covers(&self.rule));
-        Ok(is_admitted.then(|| Observation::new(&identity.id, &identity.immutable, owner, *ready, self.rule.into())))
+        Ok(observed.admits(&self.rule).then(|| Observation::new(&identity.id, &identity.immutable, owner, *ready, self.rule.into())))
     }
 
     fn compare(&self, found: &Observation<Resource>) -> Standing { if found.ready { Standing::Settled } else { Standing::Underway } }

@@ -69,30 +69,32 @@ impl Names<'_> {
 
     pub(super) async fn publish(&self, desired: Vec<RecordSet>, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
         let Self { zone, owner, within, .. } = *self;
+        let bound = zone.zone().clone();
         let address = &step.change.address.clone();
         let (standing, sent) = (state.output::<Published>(address, PUBLISHED)?, step.receipt::<Published>()?);
         let is_served = standing.iter().chain(&sent).all(|held| zone.is(&held.publication.zone));
         is_served.ok_or_else(|| refused(address, "has records in a different zone than the one that serves it now"))?;
-        let (previous, resumed) = match sent.map(|sent| sent.publication) {
-            Some(sent) if sent.desired == desired => (sent.previous, true),
-            Some(sent) => {
+        let (publication, resumed) = match (sent.map(|sent| sent.publication), standing.map(|held| held.publication)) {
+            (Some(sent), _) if sent.desired == desired => (sent, true),
+            (Some(sent), _) => {
                 let untouched = Publication { desired: sent.previous.clone(), ..sent.clone() };
                 if holds(zone, &untouched, false).await.unwrap_or(false) {
-                    (sent.previous, false)
+                    (Publication { desired, ..sent }, false)
                 } else {
                     zone.settle(&sent, true, within).await?;
-                    (sent.desired, false)
+                    (sent.next(Timestamp::now(), desired), false)
                 }
             }
-            None => (standing.map_or_default(|held| held.publication.desired), false),
+            (None, Some(held)) => (held.next(agreed(state, address), desired), false),
+            (None, None) => (Publication::new(bound.clone(), owner, desired), false),
         };
-        let published = Published { gateway: self.gateway.clone(), publication: Publication { zone: zone.zone().clone(), owner, previous, desired } };
-        let Published { publication, .. } = &published;
-        if resumed || publication.previous != publication.desired || !holds(zone, publication, false).await? {
+        let published = Published { gateway: self.gateway.clone(), publication: Publication { zone: bound, owner, ..publication } };
+        let sending = &published.publication;
+        if resumed || sending.previous != sending.desired || !holds(zone, sending, false).await? {
             step.idle(ready(())).await?;
             step.submit(&published).await?;
         }
-        zone.settle(publication, resumed, within).await?;
+        zone.settle(sending, resumed, within).await?;
         Ok(Outputs::default().with(PUBLISHED, &published)?)
     }
 }
@@ -110,12 +112,14 @@ pub(super) fn standing(state: &Snapshot, address: &Address) -> Result<Option<Vec
     Ok(state.output::<Published>(address, PUBLISHED)?.map(|held| held.publication.desired))
 }
 
+fn agreed(state: &Snapshot, address: &Address) -> Timestamp { state.record(address).and_then(|record| record.standing.as_ref()?.ended).unwrap_or_else(Timestamp::now) }
+
 pub(crate) fn expiry(state: &Snapshot, concerns: impl Fn(&Address) -> bool) -> Result<Option<Duration>, DeploymentError> {
     let standing = state.records.iter().filter(|(address, _)| concerns(address)).filter_map(|(_, record)| record.standing.as_ref());
     let remaining = standing.filter_map(|request| {
-        let since = Duration::try_from(Timestamp::now().duration_since(request.ended?)).unwrap_or_default();
+        let agreed = request.ended?;
         let held = evidence::<Published>(request, PUBLISHED).transpose()?;
-        held.map(|held| held.publication.outlived_by()?.checked_sub(since)).transpose()
+        held.map(|held| Duration::try_from(held.publication.cached_until(agreed)?.duration_since(Timestamp::now())).ok()).transpose()
     });
     remaining.process_results(|remaining| remaining.max())
 }
@@ -177,7 +181,7 @@ pub(crate) async fn withdraw<'docker>(
 
 fn withdrawal(address: &Address, state: &Snapshot) -> Result<Option<Published>, DeploymentError> {
     let managed = state.output::<Published>(address, PUBLISHED)?.filter(|held| held.publication.zone.observed.provider.is_some());
-    Ok(managed.map(|Published { gateway, publication }| Published { gateway, publication: Publication { previous: publication.desired, desired: Vec::new(), ..publication } }))
+    Ok(managed.map(|Published { gateway, publication }| Published { gateway, publication: publication.next(agreed(state, address), Vec::new()) }))
 }
 
 async fn unrouted(project: &Project, docker: Option<&Docker>, address: &Address) -> Result<Domain, DeploymentError> {
