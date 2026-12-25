@@ -46,6 +46,7 @@ rstest.workspace = true
 rustls-webpki.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
 zirbana-docker-tests.workspace = true
+zirbana-faults.workspace = true
 
 [lints]
 workspace = true

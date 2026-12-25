@@ -6,24 +6,16 @@ use zirbana_terminal::program::ignore_broken_pipe;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Output {
-    Json,
-    Text,
+#[derive(Debug, Clone, Copy, Default, clap::Args)]
+pub(crate) struct Output {
+    #[arg(long, global = true, help = "Print each result as compact JSON")]
+    pub(crate) json: bool,
 }
 
 impl Reply for Output {
     fn send(&mut self, value: &dyn Answer) -> Result<(), DeploymentError> {
-        match self {
-            Self::Json => print(&[serde_json::to_vec(value)?.as_slice(), b"\n"].concat()),
-            Self::Text => print(value.to_string().as_bytes()),
-        }
+        let text = if self.json { format!("{}\n", serde_json::to_string(value)?) } else { value.to_string() };
+        let mut out = io::stdout().lock();
+        ignore_broken_pipe(out.write_all(text.as_bytes()).and_then(|()| out.flush())).map_err(|source| DeploymentError::from(source).during("print the result"))
     }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn print(bytes: &[u8]) -> Result<(), DeploymentError> {
-    let mut out = io::stdout().lock();
-    ignore_broken_pipe(out.write_all(bytes).and_then(|()| out.flush())).map_err(|source| DeploymentError::from(source).during("print the result"))
 }
