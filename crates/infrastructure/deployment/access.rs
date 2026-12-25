@@ -254,10 +254,7 @@ impl Command for Connect {
                 None => destination.attach(&lifetime.unlimited(), &self.command, Console::stdio()?).await,
                 Some(Streams { stdout, stderr }) => destination.attach(run, &self.command, Console::new(self.stdin.as_deref().unwrap_or_default().as_bytes(), stdout, stderr, None)).await,
             };
-            match ended {
-                Err(DeploymentError::Ended { cancel, .. }) => Ok(Err(cancel)),
-                ended => ended.map(Ok),
-            }
+            DeploymentError::interrupted(ended)
         })
         .await
     }

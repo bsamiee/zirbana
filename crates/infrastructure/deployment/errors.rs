@@ -321,6 +321,13 @@ impl DeploymentError {
             (Ok(_), Err(failure)) => Err(failure),
         }
     }
+
+    pub(crate) fn interrupted<T>(result: Result<T, Self>) -> Result<Result<T, Cancel>, Self> {
+        match result {
+            Err(Self::Ended { cancel, .. }) => Ok(Err(cancel)),
+            result => result.map(Ok),
+        }
+    }
 }
 
 impl<E> From<NEVec<E>> for DeploymentError
