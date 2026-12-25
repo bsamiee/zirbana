@@ -61,8 +61,7 @@ impl<'topology> Group<'topology> {
         Some(Self { topology, provider: topology.provider(&keys.first()?.network)?, keys, goal, known: None })
     }
 
-    #[must_use]
-    pub fn beside(self, known: Observed) -> Self { Self { known: Some(known), ..self } }
+    pub(crate) fn beside(self, known: Observed) -> Self { Self { known: Some(known), ..self } }
 
     #[must_use]
     pub fn recorded(&self, held: Option<Recorded>, request: Uuid) -> Recorded {
