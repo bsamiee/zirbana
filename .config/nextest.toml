@@ -1,21 +1,29 @@
-nextest-version = { required = "0.9.152" }
+# --- [PROFILES] -------------------------------------------------------------------------
+
+# --- [DEFAULT]
 
 [profile.default]
 fail-fast      = false
+slow-timeout   = { period = "60s", terminate-after = 3 }
+leak-timeout   = { period = "200ms", result = "fail" }
 status-level   = "slow"
 failure-output = "final"
-default-filter = "not binary(host)"
-leak-timeout   = { period = "200ms", result = "fail" }
-slow-timeout   = { period = "60s", terminate-after = 3 }
 
 [[profile.default.overrides]]
-filter       = "test(/^commands::(emit|session)::/)"
-slow-timeout = { period = "15s", terminate-after = 2 }
+filter       = "test(/^commands::/)"
+slow-timeout = { period = "10s", terminate-after = 2 }
+
+# --- [HOST]
 
 [profile.host]
-default-filter = "binary(host) & not test(/^(account|remote::build|platform)::/)"
+default-filter = "binary(host) & not test(/^remote::build::/)"
 test-threads   = 14
 
 [[profile.host.overrides]]
 filter       = "test(/^(app|database|image|remote::release)::/)"
 slow-timeout = { period = "120s", terminate-after = 5 }
+
+[[profile.host.overrides]]
+filter           = "test(/^runtime::interruption::/)"
+slow-timeout     = { period = "120s", terminate-after = 5 }
+threads-required = 4

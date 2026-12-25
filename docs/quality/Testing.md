@@ -11,9 +11,9 @@ Run commands from the checkout's root in its shell. Select the packages you chan
 |  [03]   | Whole host suite            | `cargo nextest run -p zirbana-cli --test host --profile host --no-fail-fast`                    |
 |  [04]   | Host cases by name          | `cargo nextest run -p zirbana-cli --test host --profile host -E 'test(<name>)'`                 |
 |  [05]   | Host suite of a package     | `cargo nextest run -p <package> --test host --profile host`                                     |
-|  [06]   | Lint                        | `cargo clippy --workspace --all-targets --all-features -- -D warnings`                          |
-|  [07]   | Lint of the host suite      | `cargo clippy -p zirbana-cli --test host -- -D warnings`                                        |
-|  [08]   | Python SDK                  | `pytest` and `ty check`                                                                         |
+|  [06]   | Lint                        | `cargo clippy --workspace --all-targets --all-features --keep-going`                            |
+|  [07]   | Lint of the host suites     | `cargo clippy --workspace --test host --all-features --keep-going`                              |
+|  [08]   | Python SDK                  | `pytest`, `ruff check` and `ty check`                                                           |
 |  [09]   | TypeScript SDK              | `node --test tests/sdks/typescript/zirbana/*.test.ts` and `tsc -p tests/tsconfig.json --noEmit` |
 
 - Add `--features zirbana-dns/aws,zirbana-virtual-networks/aws,zirbana-compute/aws` for the AWS cases of those packages
@@ -21,9 +21,9 @@ Run commands from the checkout's root in its shell. Select the packages you chan
 
 ## [02]-[SANDBOXES]
 
-Commands that agents call as `cargo`, `pnpm`, `uv`, `docker`, `pytest`, `ruff`, `ty`, `tsc` or `oxlint` run in the checkout's Boat sandbox, and the files they change come back. `devSandbox` in [`flake.nix`](../../flake.nix) defines it.
+Commands that agents call as `cargo`, `pnpm`, `uv`, `docker`, `pytest`, `ty`, `tsc` or `oxlint` run in the checkout's Boat sandbox, and the files they change come back. `devSandbox` in [`flake.nix`](../../flake.nix) defines it.
 
-- Type each command as you would on this machine. `node` and `git` run here
+- Type each command as you would on this machine. `node`, `ruff` and `git` run here, and so do calls that need sources alone, such as `cargo fmt`, `cargo metadata` and `uv lock`
 - Run `flakenv reload` after you merge a change of `flake.nix` or `flake.lock`
 - Read the last line of a failed run. Above 30% CPU steal, repeat a case that failed on time before you look for a defect
 - Run `boatparty release` when a checkout's work is finished

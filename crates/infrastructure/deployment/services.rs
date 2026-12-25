@@ -1,7 +1,6 @@
 use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
 
@@ -16,9 +15,9 @@ use zirbana::app::process::{Probe, Ready};
 use zirbana::errors::{Site, Subject};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
+use zirbana::quantities::Size;
 use zirbana::reference::{Address, Segment};
 use zirbana::resource::postgres::Setting;
-use zirbana_docker::containers::is_running;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Project};
 use zirbana_placement::catalog::{Generated, Requirements, Routing, ServiceEngine, interface, ports, requirements};
@@ -36,8 +35,7 @@ use self::postgres::queues::{QueueRequest, roles};
 use self::postgres::schemas::{SchemaInput, SchemaInputs};
 use self::postgres::{DatabaseRequest, InstalledServer};
 use crate::containers::{ContainerHost, pinned, planned};
-use crate::record::{self, CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, Unrecorded, draw_credentials, draw_secrets};
-use crate::state::Claim;
+use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
 use crate::worker::{draining_receivers, exchanges};
 use crate::{DeploymentError, FailureClass, RecordError};
 
@@ -46,6 +44,7 @@ use crate::{DeploymentError, FailureClass, RecordError};
 pub(crate) mod containers;
 pub(crate) mod ports;
 pub(crate) mod postgres;
+mod removal;
 pub(crate) mod seaweedfs;
 pub(crate) mod traefik;
 pub(crate) mod valkey;
@@ -75,19 +74,6 @@ impl<'target> ServiceTarget<'target> {
             _ => Err(DeploymentError::Unsupported { target: self.stored.name.clone(), reason: "no question lists what this server holds".to_owned() }),
         }
     }
-}
-
-pub(crate) async fn record_unrecorded(docker: &Docker, project: &Project, name: &Name, claim: &Claim, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-    let (state, unit) = (claim.state(), project.container_name(name));
-    let Some((server, volume)) = docker.container(&unit).await?.filter(is_running).zip(docker.volume(&unit).await?) else { return Ok(()) };
-    let answered = ServiceTarget { docker, project, stored: state.services.stored(name)?, bound }.unrecorded().await;
-    let answered = answered.inspect_err(|error| tracing::warn!(instance = %name, error = %Report::new(error), "cannot list what the server holds, so a removal will keep its volume")).ok();
-    let unrecorded = answered.zip(record::created(&volume)).map(|(names, volume)| Unrecorded { volume, started: record::started(&server), names });
-    let recording = claim.update(|next| {
-        next.services.instances.get_mut(name).into_iter().for_each(|held| held.unrecorded.clone_from(&unrecorded));
-        Ok(())
-    });
-    recording.await
 }
 
 struct ShareRequest<'definition> {
@@ -130,6 +116,7 @@ struct ServicePlan<'definition> {
     requirements: Requirements,
     volume: Option<String>,
     installation: Option<Installation>,
+    memory: Option<Size>,
     requests: Vec<ShareRequest<'definition>>,
 }
 
@@ -157,11 +144,11 @@ pub(crate) struct Services<'definition> {
 
 // --- [ENGINES]
 
-fn container(engine: ServiceEngine, category: ServiceKind, secrets: &BTreeMap<Generated, SecretString>) -> Option<ServiceContainer> {
+fn container(engine: ServiceEngine, category: ServiceKind, memory: Option<Size>, secrets: &BTreeMap<Generated, SecretString>) -> Option<ServiceContainer> {
     match engine {
-        ServiceEngine::Redis => Some(valkey::container(Engine::Redis, category, secrets)),
-        ServiceEngine::Valkey => Some(valkey::container(Engine::Valkey, category, secrets)),
-        ServiceEngine::Seaweedfs => Some(seaweedfs::container(secrets)),
+        ServiceEngine::Redis => Some(valkey::container(Engine::Redis, category, memory, secrets)),
+        ServiceEngine::Valkey => Some(valkey::container(Engine::Valkey, category, memory, secrets)),
+        ServiceEngine::Seaweedfs => Some(seaweedfs::container(memory, secrets)),
         ServiceEngine::Traefik => Some(traefik::container()),
         ServiceEngine::Cloudflared | ServiceEngine::Postgres | ServiceEngine::Rustfs | ServiceEngine::Zitadel => None,
     }
@@ -189,6 +176,7 @@ impl<'definition> Services<'definition> {
         postgres: &'definition BTreeMap<String, Setting>,
         bound: NonZero<usize>,
         inputs: &SchemaInputs,
+        memory: impl Fn(&Instance) -> Option<Size>,
     ) -> (Self, Vec<(Address, DeploymentError)>) {
         let bindings = Bindings::new(instances);
         let transfers = bindings.transfer_counts();
@@ -201,7 +189,7 @@ impl<'definition> Services<'definition> {
             let plan = requirements.and_then(|requirements| {
                 let installation = source.postgres_installation().map_err(postgres::invalid(source.name()))?;
                 let volume = requirements.volume.map(|_| project.container_name(source.name()));
-                Ok(ServicePlan { source, requirements, volume, installation, requests })
+                Ok(ServicePlan { source, requirements, volume, installation, memory: memory(source), requests })
             });
             (plan.map_err(|error| Box::new((source.address(), error))), refused)
         });
@@ -286,16 +274,14 @@ impl<'definition> Services<'definition> {
         undrawn.is_empty().ok_or_else(|| DeploymentError::foreign(FailureClass::Defect, RecordError::Missing { instance: name.clone(), field: undrawn }))?;
         let (image, containers, server, installed, installation) = match &plan.installation {
             None => {
-                let container = container(source.placed, source.category, &stored.instance.secrets).ok_or_else(|| unsupported(source))?;
+                let container = container(source.placed, source.category, plan.memory, &stored.instance.secrets).ok_or_else(|| unsupported(source))?;
                 (pinned(source.placed.image()), Definition::Described(Box::new(container)), None, None, None)
             }
             Some(requested) => {
                 let is_held = plan.volume.as_ref().is_some_and(|unit| observed.volumes.iter().any(|volume| volume.name == *unit));
                 let preserved = if is_held { requested.clone().preserving(stored.instance.postgres.as_deref()) } else { Ok(requested.clone()) };
                 let installation = preserved.map_err(postgres::invalid(name))?;
-                let servers = self.entries.iter().filter(|other| other.installation.is_some()).count();
-                let memory = host.ingress.and_then(|_| u64::try_from(host.daemon.info.mem_total?).ok());
-                let installed = InstalledServer::new(&installation, self.postgres, (memory, servers)).map_err(postgres::invalid(name))?;
+                let installed = InstalledServer::new(&installation, self.postgres, plan.memory).map_err(postgres::invalid(name))?;
                 let server = ServiceTarget { docker: host.docker, project: self.project, stored, bound: self.bound }.postgres()?;
                 let containers = Definition::Specified(server.containers(&installed.configuration())?);
                 (installed.image.clone(), containers, Some(server), Some(installed), Some(installation))

@@ -5,7 +5,8 @@ use itertools::Itertools;
 use secrecy::SecretString;
 use zirbana::app::process::{Probe, Ready};
 use zirbana::hosting::ServiceKind;
-use zirbana_placement::catalog::{Generated, memory_limit};
+use zirbana::quantities::Size;
+use zirbana_placement::catalog::Generated;
 use zirbana_valkey::Server;
 use zirbana_valkey::container::{Engine, PORT, ServerConfig, Storage};
 
@@ -17,10 +18,10 @@ use crate::{DeploymentError, RecordError};
 
 pub(super) fn ready(engine: Engine) -> (NonZero<u16>, Ready<NonZero<u16>>) { (PORT, Ready::Probe { probe: Probe::Exec(engine.ready()), .. }) }
 
-pub(super) fn container(engine: Engine, category: ServiceKind, secrets: &BTreeMap<Generated, SecretString>) -> ServiceContainer {
+pub(super) fn container(engine: Engine, category: ServiceKind, memory: Option<Size>, secrets: &BTreeMap<Generated, SecretString>) -> ServiceContainer {
     let password = &secrets[&Generated::Password];
     let storage = if category == ServiceKind::KeyValue { Storage::Durable } else { Storage::Cache };
-    let server = ServerConfig { engine, storage, max_memory: memory_limit(category).map(|limit| limit.0), administrator: password };
+    let server = ServerConfig { engine, storage, max_memory: memory.map(|Size(bytes)| bytes), administrator: password };
     let (port, ready) = ready(engine);
     ServiceContainer { command: server.command(), env: vec![(Engine::PASSWORD_VARIABLE, password.clone())], uploads: vec![server.users()], port, ready }
 }
@@ -34,7 +35,7 @@ pub(super) async fn others(target: ServiceTarget<'_>, known: &BTreeSet<&str>) ->
     connected(target, async |server| Ok(server.other_data(known).await?)).await
 }
 
-pub(crate) async fn dispose(target: ServiceTarget<'_>, name: &str) -> Result<(), DeploymentError> { connected(target, async |server| Ok(server.clear(name).await?)).await }
+pub(super) async fn dispose(target: ServiceTarget<'_>, name: &str) -> Result<(), DeploymentError> { connected(target, async |server| Ok(server.clear(name).await?)).await }
 
 pub(super) async fn reconcile(target: ServiceTarget<'_>, requests: &[ShareRequest<'_>]) -> Result<Vec<DeploymentError>, DeploymentError> {
     let is_wanted = |user: &str| requests.iter().any(|request| request.share.native_name == user);

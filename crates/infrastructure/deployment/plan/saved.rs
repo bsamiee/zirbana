@@ -8,6 +8,7 @@ use serde_with::serde_as;
 use zirbana::names::Name;
 use zirbana::project::{Document, Version};
 use zirbana::reference::{Address, Segment};
+use zirbana_provisioning::execution::Exposed;
 use zirbana_provisioning::graph::{Change, Graph, Reason};
 use zirbana_state::records::Fingerprint;
 
@@ -16,7 +17,7 @@ use crate::DeploymentError;
 use crate::apply::graph::Assignment;
 use crate::host::{Host, Run};
 use crate::rollout::Applied;
-use crate::state::{Exposed, Snapshot};
+use crate::state::Snapshot;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -76,23 +77,32 @@ impl Executable {
         let is_carried = |saved: &Change<Address, Value>| state.record(&saved.address).is_none_or(|record| self.graph.carries(&saved.address, record));
         let has_begun =
             self.graph.changes().filter(|change| change.recorded).any(|change| state.record(&change.address).is_some_and(|record| record.basis() != change.basis || record.open().is_some()));
+        let is_reviewed = |now: &Change<Address, Value>, saved: &Change<Address, Value>| now.observed == saved.observed || has_begun && is_within(now.observed.as_ref(), saved.observed.as_ref());
         let holds = |saved: &Change<Address, Value>| match known.get(&saved.address) {
             None => !saved.action.is_change(),
-            Some(now) if (now.action, &now.work) == (saved.action, &saved.work) => now.basis == saved.basis || !saved.recorded,
+            Some(now) if (now.action, &now.work) == (saved.action, &saved.work) => (now.basis == saved.basis || !saved.recorded) && is_reviewed(now, saved),
             Some(now) if now.reason == Reason::Unfinished => now.work == saved.work,
             Some(now) => saved.action.is_change() && !now.action.is_change() && has_begun && is_carried(saved),
         };
         if let Some(saved) = self.graph.iter().find(|saved| !holds(saved)) {
             return changed(&saved.address);
         }
-        let is_reviewed = |address: &Address| self.graph.iter().any(|saved| saved.address == *address);
-        if let Some(added) = live.changes().find(|change| !is_reviewed(&change.address)) {
+        let is_listed = |address: &Address| self.graph.iter().any(|saved| saved.address == *address);
+        if let Some(added) = live.changes().find(|change| !is_listed(&change.address)) {
             return changed(&added.address);
         }
         match current.keys().chain(self.basis.keys()).find(|part| !has_begun && current.get(*part) != self.basis.get(*part)) {
             Some(part) => changed(part),
             None => Ok(()),
         }
+    }
+}
+
+fn is_within(now: Option<&Value>, saved: Option<&Value>) -> bool {
+    match (now, saved) {
+        (Some(Value::Object(now)), Some(Value::Object(saved))) => now.iter().all(|(name, value)| is_within(Some(value), saved.get(name))),
+        (Some(Value::Array(now)), Some(Value::Array(saved))) => now.iter().all(|item| saved.contains(item)),
+        (now, saved) => now.is_none() || now == saved,
     }
 }
 

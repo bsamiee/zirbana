@@ -1,0 +1,135 @@
+use std::io;
+use std::net::TcpListener;
+#[cfg(target_os = "linux")]
+use std::os::unix::net::UnixListener;
+use std::process::Stdio;
+
+use rstest::rstest;
+use rustix::io::Errno;
+use secrecy::ExposeSecret;
+use zirbana_state::StateKey;
+
+use super::{Answer, Project, answering, parsed};
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+const HOSTS: &str = r#"apps: [{ id: "app:web", source: { node: { path: "./web" } } }],
+    environments: [{ id: "environment:production", machines: [{ id: "machine:web", capacity: { ssh: { host: "203.0.113.7" } } }] }]"#;
+
+const STORE: &str = r#"state: { "s3Compatible": { bucket: "studio", endpoint: "http://127.0.0.1:1", region: "here" } }"#;
+
+const PROBE: [&str; 11] = ["telemetry", "probe", "tcp://127.0.0.1:1", "--name", "cart", "--location", "office", "--namespace", "tools", "--environment", "production"];
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[rstest]
+#[case::unknown_command(HOSTS, &["deploy"], 64)]
+#[case::unknown_log_filter(HOSTS, &["plan", "--log", "zirbana=loud"], 64)]
+#[case::argument_out_of_grammar(HOSTS, &["state", "unlock", "container/web"], 64)]
+#[case::undeclared_environment(HOSTS, &["plan", "staging"], 65)]
+#[case::same_store("", &["state", "move", "--to", "local"], 65)]
+#[case::store_without_conditions("", &["state", "move", "--to", r#"{"backblaze.b2":{"bucket":"studio"}}"#], 65)]
+#[case::absent_program(HOSTS, &["exec", "app:web", "--", "./absent"], 65)]
+#[case::unresolved_plan(HOSTS, &["plan", "production"], 69)]
+#[case::endpoint_that_is_down("", &PROBE, 69)]
+#[case::store_without_a_credential(STORE, &["state", "inspect", "production"], 77)]
+fn a_failure_states_its_class_and_reads_alike_as_text_and_as_json(#[case] definition: &str, #[case] arguments: &[&str], #[case] status: i32) -> io::Result<()> {
+    let project = Project::declaring(definition)?;
+    let text = Answer::of(&mut project.engine(arguments))?;
+    assert_eq!((text.status, text.stderr.starts_with("error: ")), (Some(status), true), "{text:?}");
+    if status != 64 && arguments.first() != Some(&"exec") {
+        let json = Answer::of(project.engine(arguments).arg("--json"))?;
+        assert_eq!((json.status, &json.stderr, json.stdout.is_empty()), (text.status, &text.stderr, text.stdout.is_empty()));
+    }
+    Ok(())
+}
+
+#[rstest]
+fn what_a_supplier_answers_decides_the_status_whichever_request_met_it(
+    #[values(&["state", "inspect", "production"], &["backup", "list", "production"])] arguments: &[&str],
+    #[values(("401 Unauthorized", 77), ("403 Forbidden", 77), ("429 Too Many Requests", 75), ("500 Internal Server Error", 69))] (answer, status): (&'static str, i32),
+) -> io::Result<()> {
+    let peer = answering(answer)?;
+    let store = |bucket: &str| format!(r#"{{ "s3Compatible": {{ bucket: "{bucket}", endpoint: "http://{peer}", region: "here" }} }}"#);
+    let state = if arguments.first() == Some(&"state") { format!("state: {},", store("state")) } else { String::new() };
+    let project = Project::declaring(&format!(r#"{state} environments: [{{ id: "environment:production", backup: {{ store: {} }} }}]"#, store("archives")))?;
+    let asked = project.engine(arguments).envs([("S3_ACCESS_KEY_ID", "trial"), ("S3_SECRET_ACCESS_KEY", "trial"), ("ZIRBANA_ROOT_KEY", StateKey::generate().expose_secret())]).output();
+    let ended = Answer::from(asked?);
+    assert_eq!(ended.status, Some(status), "{arguments:?} met {answer}: {}", ended.stderr);
+    Ok(())
+}
+
+#[rstest]
+#[case::undeclared(&["plan"])]
+#[case::named(&["plan", "production"])]
+#[case::claims(&["state", "unlock", "production"])]
+#[case::history(&["telemetry", "retention"])]
+#[case::files(&["generate"])]
+fn standard_output_holds_the_answer_alone(#[case] arguments: &[&str]) -> io::Result<()> {
+    let project = Project::declaring(HOSTS)?;
+    let answer = Answer::of(project.engine(arguments).args(["--json", "-vvvv"]))?;
+    parsed(&answer.stdout).map(drop)
+}
+
+#[test]
+fn a_request_with_a_wrong_argument_evaluates_no_definition() -> io::Result<()> {
+    let project = Project::new(&[("backend.ts", r#"import { writeFileSync } from "node:fs"; writeFileSync("evaluated", "");"#)])?;
+    let answer = Answer::of(&mut project.engine(&["plan", "--log", "zirbana=loud"]))?;
+    assert_eq!((answer.status, fs_err::exists(project.path("evaluated"))?), (Some(64), false), "{}", answer.stderr);
+    Ok(())
+}
+
+#[test]
+fn a_plan_leaves_the_project_and_the_home_as_they_were() -> io::Result<()> {
+    let project = Project::declaring(HOSTS)?;
+    [&["plan"][..], &["plan", "production"], &["apply", "production"]].into_iter().try_for_each(|arguments| Answer::of(&mut project.engine(arguments)).map(drop))?;
+    let found = [&project.folder, &project.home].map(|folder| fs_err::read_dir(folder.path()).map(|entries| entries.flatten().map(|entry| entry.file_name()).collect::<Vec<_>>()));
+    assert_eq!(found.into_iter().collect::<io::Result<Vec<_>>>()?.concat(), ["backend.ts"]);
+    Ok(())
+}
+
+#[test]
+fn logs_and_a_report_that_nobody_reads_keep_the_status_of_the_failure() -> io::Result<()> {
+    let (reader, writer) = io::pipe()?;
+    drop(reader);
+    let status = Project::new(&[])?.engine(&PROBE).arg("-vvvv").stderr(writer).stdout(Stdio::null()).status()?;
+    assert_eq!(status.code(), Some(69));
+    Ok(())
+}
+
+#[test]
+fn a_reader_that_left_ends_a_command_as_a_success_and_a_full_disk_does_not() -> io::Result<()> {
+    let project = Project::declaring(r#"local: { daemons: [{ id: "daemon:exporter", command: ["exporter", "a".repeat(200_000)] }] }"#)?;
+    let (reader, writer) = io::pipe()?;
+    drop(reader);
+    let left = Answer::from(project.engine(&["config"]).stdout(writer).stderr(Stdio::piped()).spawn()?.wait_with_output()?);
+    assert_eq!((left.status, left.stderr.as_str()), (Some(0), ""));
+    let unwritable = fs_err::File::open(project.path("backend.ts"))?.into_file();
+    let full = Answer::from(project.engine(&["config"]).stdout(unwritable).stderr(Stdio::piped()).spawn()?.wait_with_output()?);
+    assert_eq!((full.status, full.stderr.contains(&io::Error::from(Errno::BADF).to_string())), (Some(69), true), "{}", full.stderr);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[rstest]
+fn local_work_asks_this_computer_and_never_the_engine_docker_host_names(#[values("tcp", "ssh")] scheme: &str) -> io::Result<()> {
+    let project = Project::declaring(r#"local: { containers: [{ id: "container:web", image: "busybox:1.37.0" }] }"#)?;
+    let (here, elsewhere) = (UnixListener::bind(project.docker())?, TcpListener::bind(("127.0.0.1", 0))?);
+    elsewhere.set_nonblocking(true)?;
+    let named = format!("{scheme}://{}", elsewhere.local_addr()?);
+    let engine = project.engine(&["--timeout", "2s", "plan"]).env("DOCKER_HOST", named).env("XDG_RUNTIME_DIR", project.home.path()).stderr(Stdio::piped()).spawn()?;
+    let _asking = here.accept()?;
+    let ended = Answer::from(engine.wait_with_output()?);
+    let asked = elsewhere.accept().map(drop).map_err(|error| error.kind());
+    assert_eq!((ended.status, asked), (Some(75), Err(io::ErrorKind::WouldBlock)), "{}", ended.stderr);
+    Ok(())
+}
+
+#[test]
+fn a_port_somebody_holds_is_refused_by_its_name() -> io::Result<()> {
+    let project = Project::declaring("")?;
+    let held = TcpListener::bind(("127.0.0.1", 0))?;
+    let answer = Answer::of(&mut project.engine(&["telemetry", "serve", "--bind", &held.local_addr()?.to_string()]))?;
+    assert_eq!((answer.status, answer.stdout.as_str()), (Some(69), ""), "{}", answer.stderr);
+    Ok(())
+}

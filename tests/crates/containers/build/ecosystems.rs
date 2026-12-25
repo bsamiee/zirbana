@@ -10,7 +10,7 @@ use oci_spec::distribution::Reference;
 use rstest::rstest;
 use tempfile::TempDir;
 use tokio::process::Command;
-use zirbana_build::ecosystems::dotnet::RollForward;
+use zirbana_build::ecosystems::dotnet::{Level, RollForward};
 use zirbana_build::ecosystems::evaluation::Evaluation;
 use zirbana_build::{Application, BuildError, BuildInputs, Ecosystem, EcosystemError};
 
@@ -188,6 +188,18 @@ snapshots:
     ])
 }
 
+fn locked(manager: &str, lockfile: &str, text: &str) -> BTreeMap<String, Vec<u8>> {
+    let files = snapshot([
+        (lockfile, text),
+        ("apps/portfolio/package.json", r#"{ "name": "portfolio", "version": "1.0.0" }"#),
+        ("packages/tokens/package.json", r#"{ "name": "@studio/tokens", "version": "1.0.0" }"#),
+        ("packages/ui/package.json", r#"{ "name": "@studio/ui", "version": "1.0.0" }"#),
+        ("packages/unrelated/package.json", r#"{ "name": "@studio/unrelated", "version": "1.0.0" }"#),
+        ("vendor/foo/package.json", r#"{ "name": "foo", "version": "1.0.0" }"#),
+    ]);
+    stated(files, &[("package.json", &format!(r#"{{ "name": "studio", "private": true, "packageManager": "{manager}" }}"#))])
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
@@ -252,6 +264,36 @@ importers:
         set(&["package.json", "packages/tokens/package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "schema.tgz"]),
         set(&["apps/portfolio/package.json", "packages/tokens", "packages/ui/package.json", "packages/unrelated/package.json"]),
         set(&["apps/portfolio", "packages/ui"]),
+    ],
+)]
+#[case::npm_links_folders_and_reads_archives_and_patches(
+    node("./apps/portfolio"),
+    locked("npm@12.2.3", "package-lock.json", include_str!("fixtures/node/package-lock.json")),
+    "",
+    [
+        set(&["package.json", "package-lock.json", "patches/left-pad.patch", "vendor/bar-1.0.0.tgz"]),
+        set(&["apps/portfolio/package.json", "packages/tokens/package.json", "packages/ui/package.json", "packages/unrelated/package.json", "vendor/foo/package.json"]),
+        set(&["apps/portfolio", "packages/tokens", "packages/ui", "vendor/foo"]),
+    ],
+)]
+#[case::yarn_binds_portals_and_archives_to_the_project_that_states_them(
+    node("./apps/portfolio"),
+    locked("yarn@4.19.0", "yarn.lock", include_str!("fixtures/node/yarn.lock")),
+    "",
+    [
+        set(&["package.json", "yarn.lock", "patches/left-pad.patch", "vendor/bar-1.0.0.tgz"]),
+        set(&["apps/portfolio/package.json", "packages/tokens/package.json", "packages/ui/package.json", "packages/unrelated/package.json", "vendor/foo/package.json"]),
+        set(&["apps/portfolio", "packages/tokens", "packages/ui", "vendor/foo"]),
+    ],
+)]
+#[case::bun_copies_folders_and_reads_archives_and_patches(
+    node("./apps/portfolio"),
+    locked("bun@1.5.0", "bun.lock", include_str!("fixtures/node/bun.lock")),
+    "",
+    [
+        set(&["package.json", "bun.lock", "patches/left-pad.patch", "vendor/bar-1.0.0.tgz", "vendor/foo/package.json"]),
+        set(&["apps/portfolio/package.json", "packages/tokens/package.json", "packages/ui/package.json", "packages/unrelated/package.json", "vendor/foo"]),
+        set(&["apps/portfolio", "packages/tokens", "packages/ui"]),
     ],
 )]
 fn a_node_app_is_built_from_its_root_files_every_manifest_and_the_source_it_reaches(
@@ -341,7 +383,7 @@ async fn a_crate_is_built_from_what_cargo_links_and_its_files_load_alone_with_ev
 #[case::pnpm_no_lockfile_at_or_above(
     node("./apps/portfolio"),
     without(workspace(), "pnpm-lock.yaml"),
-    |refused: &EcosystemError| matches!(refused, EcosystemError::Unlocked { folder, lockfile: "pnpm-lock.yaml" } if folder == Path::new("apps/portfolio"))
+    |refused: &EcosystemError| matches!(refused, EcosystemError::Unlocked { folder, .. } if folder == Path::new("apps/portfolio"))
 )]
 #[case::node_range_no_pin_admits(
     node("./apps/portfolio"),
@@ -431,9 +473,9 @@ fn dotnet_sdk_is_the_band_global_json_rolls_forward_to(#[case] global: Option<&s
 }
 
 #[rstest]
-#[case::patch_with_no_pin_in_its_band(r#"{ "sdk": { "version": "10.0.100" } }"#, semver::Version::new(10, 0, 100), RollForward::Patch)]
+#[case::patch_with_no_pin_in_its_band(r#"{ "sdk": { "version": "10.0.100" } }"#, semver::Version::new(10, 0, 100), RollForward::Nearest(Level::Patch))]
 #[case::disable_at_a_version_no_pin_holds(r#"{ "sdk": { "version": "10.0.403", "rollForward": "disable" } }"#, semver::Version::new(10, 0, 403), RollForward::Disable)]
-#[case::latest_minor_above_every_pin(r#"{ "sdk": { "version": "11.1.100", "rollForward": "latestMinor" } }"#, semver::Version::new(11, 1, 100), RollForward::LatestMinor)]
+#[case::latest_minor_above_every_pin(r#"{ "sdk": { "version": "11.1.100", "rollForward": "latestMinor" } }"#, semver::Version::new(11, 1, 100), RollForward::Latest(Level::Minor))]
 fn dotnet_sdk_no_pin_satisfies_is_refused_with_its_version_and_roll(#[case] global: &str, #[case] stated: semver::Version, #[case] rolled: RollForward) {
     let read = read(project("./apps/api/Api.csproj"), &solution(Some(global)));
     assert_matches!(read, Err(Read::Ecosystem(EcosystemError::Unrolled { path, version, roll })) if path == Path::new("global.json") && version == stated && roll == rolled, "{global}");

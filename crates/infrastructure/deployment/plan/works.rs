@@ -1,13 +1,9 @@
 use std::collections::BTreeMap;
 
-use futures::TryStreamExt;
-use futures::future::join_all;
-use hmac_sha256::Hash;
-use itertools::Itertools;
+use futures::future::{OptionFuture, join_all};
 use oci_spec::distribution::Reference;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
-use tokio_util::io::ReaderStream;
 use zirbana::app::process::Trigger;
 use zirbana::app::source::{ImageDigest, Source};
 use zirbana::app::{App, Setting};
@@ -23,15 +19,17 @@ use zirbana_placement::placement::Placement;
 use zirbana_placement::selection::{Role, Selection};
 use zirbana_placement::services::{Instance, InstancePlacement, ServicePlacement};
 use zirbana_postgres::installation::Installation;
+use zirbana_registry::platforms;
 use zirbana_state::records::Fingerprint;
 
 use crate::DeploymentError;
 use crate::accounts::credentials::app_variable;
 use crate::changes::{self, above, joined};
 use crate::containers::pinned;
+use crate::host::digest;
 use crate::inventory::Inventory;
 use crate::network::Topology;
-use crate::plan::{Artifacts, Planner};
+use crate::plan::{Artifacts, Planner, platform};
 use crate::state::Snapshot;
 use crate::worker::Duty;
 
@@ -48,7 +46,7 @@ pub(super) async fn read(
     let host = operator.host;
     let sealed = |value: Value| Fingerprint::of(&(key.expose_secret(), value)).map(|digest| digest.to_string());
     let image = |reference: &Reference| images.get(reference).map(|image| image.reference.clone());
-    let platform = |machine: &Name| inventory.machines.get(machine).and_then(|held| held.architectures().iter().exactly_one().ok()).map(|architecture| format!("linux/{architecture}"));
+    let platform = |machine: &Name| platform(inventory, machine).map(|platform| platforms::display(&platform).to_string());
     let resources = &placement.resources;
     let apps = operator.document.apps.iter().map(|app| {
         let name = app.id.name();
@@ -77,11 +75,11 @@ pub(super) async fn read(
     let daemons = resources.daemons.iter().map(async |daemon| {
         let program = match &daemon.binary {
             Binary::Present => None,
-            Binary::File(file) => Some(digest(&host.root.join(file)).await.map_err(|error| DeploymentError::from(error).at(&daemon.id))?),
+            Binary::File(file) => Some(hex::encode(digest(host.root.join(file)).await.map_err(|error| DeploymentError::from(error).at(&daemon.id))?)),
         };
         Ok((Address::from(&daemon.id), json!({ "digest": program, "platform": platform(daemon.on.name()), "environment": sealed(serde_json::to_value(&daemon.env)?)? })))
     });
-    let (engine, scheduled) = (hex::encode(host.engine.digest().await?), named.backup.as_ref().and_then(|backups| Some((backups.store.name(), backups.schedule?))));
+    let scheduled = named.backup.as_ref().and_then(|backups| Some((backups.store.name(), backups.schedule?)));
     let duties = named.machines.iter().map(|machine| machine.id.name()).flat_map(|machine| {
         let here = resources.instances.iter().filter(|instance| instance.placed.machine().is_some_and(|on| on.name() == machine));
         let messaging = here.clone().flat_map(|instance| &instance.shares).filter(|share| share.kind.messages().next().is_some()).map(|share| &share.owner).collect::<Vec<_>>();
@@ -89,33 +87,26 @@ pub(super) async fn read(
         let relayed = (!messaging.is_empty()).then(|| (OUTBOX_RELAY, json!(messaging)));
         let archiving = scheduled.filter(|_| !archived.is_empty());
         let archiving = archiving.map(|(store, schedule)| ("backup", json!({ "databases": archived, "every": schedule.every, "keep": schedule.keep, "store": store })));
-        [relayed, archiving]
-            .into_iter()
-            .flatten()
-            .filter_map(|(duty, stated)| {
-                let work = json!({ "command": Duty::command(), "digest": engine, "platform": platform(machine), "scope": "system", "for": stated });
-                Some((changes::machine(machine, Some(Segment::Daemon(duty.parse().ok()?))), work))
-            })
-            .collect::<Vec<_>>()
+        [relayed, archiving].into_iter().flatten().map(|(duty, stated)| (machine, duty, stated)).collect::<Vec<_>>()
     });
+    let duties = duties.collect::<Vec<_>>();
+    let engine = OptionFuture::from((!duties.is_empty()).then(|| host.engine.digest()));
     let schemas = schemas.digests().map(|schema| (schema.owner, json!({ "schema": schema.digest })));
     let apps = apps.collect::<Result<Vec<_>, serde_json::Error>>()?.into_iter().flatten();
     let containers = containers.collect::<Result<Vec<_>, serde_json::Error>>()?;
-    let daemons = join_all(daemons).await.into_iter().collect::<Result<Vec<_>, DeploymentError>>()?;
+    let (daemons, engine) = tokio::join!(join_all(daemons), engine);
+    let daemons = daemons.into_iter().collect::<Result<Vec<_>, DeploymentError>>()?;
+    let engine = engine.transpose()?.map(hex::encode);
+    let duties = duties.into_iter().filter_map(|(machine, duty, stated)| {
+        let work = json!({ "command": Duty::command(), "digest": engine, "platform": platform(machine), "scope": "system", "for": stated });
+        Some((changes::machine(machine, Some(Segment::Daemon(duty.parse().ok()?))), work))
+    });
     Ok(apps.chain(services).chain(schemas).chain(containers).chain(daemons).chain(duties).collect())
 }
 
 fn held<'held>(app: &App, secrets: &'held BTreeMap<String, SecretString>) -> BTreeMap<String, Option<&'held str>> {
     let named = app.settings.iter().filter(|(_, setting)| matches!(setting, Setting::Secret {})).map(|(key, _)| app_variable(&app.id, key));
     named.map(|name| (name.to_string(), secrets.get(name.as_ref()).map(ExposeSecret::expose_secret))).collect()
-}
-
-async fn digest(file: &std::path::Path) -> std::io::Result<String> {
-    let hash = ReaderStream::new(fs_err::tokio::File::open(file).await?).try_fold(Hash::new(), async |mut hash, bytes| {
-        hash.update(bytes);
-        Ok(hash)
-    });
-    Ok(hex::encode(hash.await?.finalize()))
 }
 
 pub(crate) fn service_image(instance: &Instance<InstancePlacement>, state: &Snapshot) -> Option<ImageDigest> {

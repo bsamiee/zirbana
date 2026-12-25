@@ -1,3 +1,4 @@
+use core::cmp::Ordering;
 use core::fmt;
 
 use itertools::Itertools;
@@ -31,26 +32,37 @@ pub fn display(platform: &Platform) -> impl fmt::Display {
 }
 
 #[must_use]
-pub fn matches(available: &Platform, wanted: &Platform) -> bool {
-    fn variant(platform: &Platform) -> Option<&str> {
-        platform.variant().as_deref().filter(|stated| !stated.is_empty()).or(match platform.architecture() {
-            Arch::Amd64 => Some("v1"),
-            Arch::ARM64 => Some("v8"),
-            Arch::ARM => Some("v7"),
-            _ => None,
-        })
+pub fn compare(one: &Platform, other: &Platform) -> Option<Ordering> {
+    match (level(one), level(other)) {
+        _ if (one.os(), one.architecture()) != (other.os(), other.architecture()) => None,
+        (Some((base, extended)), Some((other_base, other_extended))) => match (base.cmp(&other_base), extended.cmp(&other_extended)) {
+            (Ordering::Equal, order) | (order, Ordering::Equal) => Some(order),
+            (order, extension) => (order == extension).then_some(order),
+        },
+        _ => (one.variant() == other.variant()).then_some(Ordering::Equal),
     }
-    (available.os(), available.architecture(), variant(available)) == (wanted.os(), wanted.architecture(), variant(wanted))
+}
+
+fn level(platform: &Platform) -> Option<(u8, u8)> {
+    let stated = platform.variant().as_deref().unwrap_or_default().trim_start_matches('v');
+    let (major, minor) = stated.split_once('.').unwrap_or((stated, "0"));
+    match (platform.architecture(), major, minor.parse::<u8>().ok()?) {
+        (Arch::Amd64, "", 0) => Some((1, 0)),
+        (Arch::ARM, "", 0) => Some((7, 0)),
+        (Arch::Amd64 | Arch::ARM, version, 0) => Some((version.parse().ok()?, 0)),
+        (Arch::ARM64, "" | "8", revision) => Some((revision, 0)),
+        (Arch::ARM64, "9", revision) => Some((revision.saturating_add(5), revision.saturating_add(1))),
+        _ => None,
+    }
 }
 
 #[must_use]
 pub fn linux_architectures(platforms: &[Platform]) -> Vec<Arch> {
     let architectures = platforms.iter().filter(|platform| platform.os() == &Os::Linux).map(|platform| platform.architecture().clone());
-    architectures.unique_by(Arch::to_string).sorted_by_cached_key(Arch::to_string).collect()
+    architectures.sorted_by_cached_key(Arch::to_string).dedup().collect()
 }
 
-#[must_use]
-pub fn is_runnable(platform: &Platform) -> bool {
+pub(crate) fn is_runnable(platform: &Platform) -> bool {
     let unknown = |text: &str| matches!(text, "" | "unknown");
     !matches!(platform.os(), Os::Other(os) if unknown(os)) && !matches!(platform.architecture(), Arch::Other(architecture) if unknown(architecture))
 }

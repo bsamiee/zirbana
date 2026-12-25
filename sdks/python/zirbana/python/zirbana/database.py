@@ -1,5 +1,8 @@
 """Resources of app `fixture`, written by `zirbana generate`. Change the app's definition in place of this file."""
 
+# flake8: noqa
+# fmt: off
+
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
 from json import dumps
@@ -42,18 +45,18 @@ class RelationalDatabase:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Resources:
-    """Resources and settings of this app."""
+    """Resources and settings of app `fixture`."""
 
     database: RelationalDatabase
 
 
+def resources(values: Mapping[str, str] | None = None, /) -> Resources:
+    """Every resource and setting at once. An error names each variable that is missing or malformed."""
+    return _read("fixture", Resources, values, "ZIRBANA")
+
+
 def get_database(values: Mapping[str, str] | None = None, /) -> RelationalDatabase:
     return _read("fixture", RelationalDatabase, values, "ZIRBANA_DATABASE")
-
-
-def resources(values: Mapping[str, str] | None = None, /) -> Resources:
-    """Read every resource and setting, from the environment unless `values` holds them."""
-    return _read("fixture", Resources, values, "ZIRBANA")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -69,7 +72,7 @@ class Fixture[Record]:
 
 
 class fixtures:
-    """Databases a test starts with `fixture` from `zirbana.testing`."""
+    """Databases a test starts with `fixture` of the Zirbana SDK."""
 
     database = Fixture(
         app="fixture",
@@ -110,5 +113,6 @@ def _read[Found](app: str, form: type[Found], values: Mapping[str, str] | None, 
 
     found = decode(form, name)
     if refused:
-        raise LookupError(f"app {app} cannot read its resources: {', '.join(refused)}: start it with `zirbana exec app:{app} -- <command>`")
+        advice = f": start it with `zirbana exec app:{app} -- <command>`" if source is environ else ""
+        raise LookupError(f"app {app} cannot read its resources: {', '.join(refused)}{advice}")
     return cast("Found", found)

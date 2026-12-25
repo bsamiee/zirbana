@@ -184,6 +184,95 @@ async fn what_was_named_goes_and_its_volume_only_with_the_last_of_its_content(#[
         for (unit, held) in used {
             let image = held.config.and_then(|config| config.image).ok_or("the server names no image")?;
             let folder = held.mounts.into_iter().flatten().find(|mount| mount.name.as_ref() == Some(unit)).and_then(|mount| mount.destination).ok_or("the server mounts no volume")?;
+            let script = "alone() { postgres --single -D \"$PGDATA\" postgres; }; echo 'CREATE DATABASE late' | alone; case $(echo 'SELECT datname FROM pg_database' | alone) in *late*) ;; *) exit 1 ;; esac";
+            native(&["run", "--rm", "--user=postgres", "--entrypoint=sh", &format!("--volume={unit}:{folder}"), &image, "-ec", script], "").await?;
+        }
+        let named = servers.iter().map(|(index, server, _)| format!("app:w{index}/{}", server.request().1)).collect::<Vec<_>>();
+        for attempt in ["first", "same again"] {
+            let output = trial.destroy(&named).await?;
+            let volumes = trial.volumes().await?;
+            let wrong = servers.iter().filter(|(_, server, unit)| server.is_emptied() == volumes.contains(unit)).collect::<Vec<_>>();
+            let mut left = Vec::new();
+            for address in &named {
+                left.extend(trial.holds(address).await?.then_some(address));
+            }
+            assert!(
+                output.status.success() && wrong.is_empty() && left.is_empty(),
+                "{attempt}: volumes decided wrongly {wrong:#?}, still recorded {left:?}\n{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        for (index, server, unit) in servers.iter().filter(|(_, server, _)| !server.is_emptied()) {
+            let output = trial.destroy(&[format!("instance:s{index}/runtime")]).await?;
+            let is_gone = !trial.volumes().await?.contains(unit);
+            let is_kept = server.is_nameable() || trial.holds(&format!("app:n{index}/{}", server.request().1)).await?;
+            assert!((is_gone, is_kept) == (server.is_nameable(), true), "{server:?} named by itself\n{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        }
+        Ok(())
+    }))
+    .await
+}
+
+#[rstest]
+#[case::beside_other_databases(&[
+    server(Kind::Postgres, Beside::Nothing, Left::Stopped),
+    server(Kind::Postgres, Beside::Retained, Left::Stopped),
+    server(Kind::Postgres, Beside::Existing, Left::Stopped),
+    server(Kind::Postgres, Beside::Unrecorded, Left::Stopped),
+])]
+#[case::by_the_way_it_left(&[
+    server(Kind::Postgres, Beside::Nothing, Left::Killed),
+    server(Kind::Postgres, Beside::Unrecorded, Left::Killed),
+    server(Kind::Postgres, Beside::Unrecorded, Left::Paused),
+    server(Kind::Postgres, Beside::Nothing, Left::StoppedThenUsed),
+])]
+#[case::of_other_kinds(&[
+    server(Kind::Bucket, Beside::Nothing, Left::Stopped),
+    server(Kind::Bucket, Beside::Unrecorded, Left::Stopped),
+    server(Kind::Kv, Beside::Nothing, Left::Stopped),
+    server(Kind::Kv, Beside::Unrecorded, Left::Stopped),
+])]
+#[tokio::test]
+async fn what_was_named_goes_and_its_volume_only_with_the_last_of_its_content(#[case] servers: &[Server]) -> Result<(), Box<dyn Error>> {
+    let app = |name: &str, resources: Value| json!({ "id": format!("app:{name}"), "source": source(), "resources": resources, "processes": { "serve": { "entry": ENTRY } } });
+    Box::pin(prepared("remove-held", (json!([app("web", json!({}))]), json!([]), None), async |trial| {
+        let servers = servers.iter().copied().enumerate().map(|(index, server)| (index, server, trial.project.container_name(format_args!("s{index}")))).collect::<Vec<_>>();
+        let define = |held: &[(usize, Server, String)], has_readers: bool| {
+            let users = |index: usize, server: Server| {
+                let is_shared = server.beside == Beside::Retained || has_readers && server.beside == Beside::Existing;
+                iter::once(format!("w{index}")).chain(is_shared.then(|| format!("n{index}"))).collect::<Vec<_>>()
+            };
+            let apps = held.iter().flat_map(|(index, server, _)| users(*index, *server).into_iter().map(|name| app(&name, json!({ "held": { server.request().0: {} } }))));
+            let instances = held.iter().map(|(index, server, _)| {
+                let serves = users(*index, *server).into_iter().map(|name| format!("app:{name}")).collect::<Vec<_>>();
+                json!({ "service": server.request().0, "id": format!("instance:s{index}"), "serves": serves })
+            });
+            let reading = held.iter().filter(|(_, server, _)| has_readers && server.beside == Beside::Existing);
+            let overrides = reading.map(|(index, ..)| json!({ "app": format!("app:n{index}"), "resources": { "held": { "existing": "ledger" } } }));
+            trial.define(&iter::once(app("web", json!({}))).chain(apps).collect::<Vec<_>>(), &instances.collect::<Vec<_>>(), &overrides.collect::<Vec<_>>())
+        };
+        define(&servers, false)?;
+        trial.converge().await?;
+        for (index, server, _) in servers.iter().filter(|(_, server, _)| matches!(server.beside, Beside::Existing | Beside::Unrecorded) || server.kind == Kind::Kv) {
+            trial.add(*server, &format!("s{index}")).await?;
+        }
+        define(&servers, true)?;
+        trial.converge().await?;
+        let mut used = Vec::new();
+        for (_, server, unit) in &servers {
+            match server.left {
+                Left::Stopped => (),
+                Left::Killed => trial.docker.remove(unit).await?,
+                Left::Paused => trial.docker.api().pause_container(unit).await?,
+                Left::StoppedThenUsed => used.push((unit, trial.docker.api().inspect_container(unit, None).await?)),
+            }
+        }
+        define(&[], false)?;
+        trial.run(&["apply", trial.environment.as_ref()]).await?;
+        for (unit, held) in used {
+            let image = held.config.and_then(|config| config.image).ok_or("the server names no image")?;
+            let folder = held.mounts.into_iter().flatten().find(|mount| mount.name.as_ref() == Some(unit)).and_then(|mount| mount.destination).ok_or("the server mounts no volume")?;
             let script =
                 "alone() { postgres --single -D \"$PGDATA\" postgres; }; echo 'CREATE DATABASE late' | alone; case $(echo 'SELECT datname FROM pg_database' | alone) in *late*) ;; *) exit 1 ;; esac";
             native(&["run", "--rm", "--user=postgres", "--entrypoint=sh", &format!("--volume={unit}:{folder}"), &image, "-ec", script], "").await?;
@@ -286,6 +375,41 @@ async fn a_removal_stopped_between_two_servers_is_finished_by_the_next_and_its_a
     .await
 }
 
+#[tokio::test]
+async fn a_removal_stopped_between_two_servers_is_finished_by_the_next_and_its_app_can_return() -> Result<(), Box<dyn Error>> {
+    let app = |name: &str| json!({ "id": format!("app:{name}"), "source": source(), "resources": { "db": { "postgres": {} } }, "processes": { "serve": { "entry": ENTRY } } });
+    let plain = json!({ "id": "app:web", "source": source(), "processes": { "serve": { "entry": ENTRY } } });
+    let all = [plain.clone(), app("first"), app("second")];
+    Box::pin(prepared("remove-stopped", (json!(all), json!([]), None), async |trial| {
+        fn deletes_second(request: &str) -> bool { request.starts_with("DELETE ") && request.contains("/volumes/") && request.contains("second") }
+        trial.converge().await?;
+        let volumes = trial.volumes().await?;
+        assert_eq!(volumes.len(), 2, "{volumes:?}");
+        trial.define(&[plain], &[], &[])?;
+        trial.converge().await?;
+        trial.machine.written();
+        trial.machine.holding.send_replace(deletes_second);
+        let data = ["app:first/database:db", "app:second/database:db"].map(str::to_owned);
+        let mut removing = trial.command(&trial.author, &["destroy", trial.environment.as_ref(), "--apply", "--delete", &data[0], "--delete", &data[1]]).spawn()?;
+        timeout(WITHIN, async { while !trial.machine.writes.recv().await.is_none_or(|write| deletes_second(&write)) {} }).await?;
+        timeout(WITHIN, async {
+            while trial.holds(&data[0]).await? {
+                tokio::task::yield_now().await;
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await??;
+        removing.kill().await?;
+        trial.machine.holding.send_replace(|_| false);
+        let finished = trial.destroy(&data).await?;
+        assert!(finished.status.success() && trial.volumes().await?.is_empty(), "the same removal again: {}{}", String::from_utf8_lossy(&finished.stdout), String::from_utf8_lossy(&finished.stderr));
+        trial.define(&all, &[], &[])?;
+        trial.converge().await?;
+        assert_eq!(trial.volumes().await?, volumes, "both apps have a database again");
+        Ok(())
+    }))
+    .await
+}
 #[tokio::test]
 async fn a_docker_that_stops_answering_after_the_release_leaves_the_result_of_the_run() -> Result<(), Box<dyn Error>> {
     static HAS_ENDED: AtomicBool = AtomicBool::new(false);

@@ -1,9 +1,11 @@
+use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::future::OptionFuture;
+use futures::{StreamExt, stream};
 use secrecy::SecretString;
 use zirbana::hosting::ServiceKind;
 use zirbana::resource::Request;
@@ -13,9 +15,11 @@ use zirbana_docker::{Docker, projects};
 use zirbana_leases::{Isolation, LeaseKey, LeaseRequest, ReleaseMode};
 use zirbana_placement::catalog::{ServiceEngine, instance};
 use zirbana_placement::connection::{Connection, outputs};
-use zirbana_placement::postgres::{POOLER_PORT, PORT, installation};
+use zirbana_placement::postgres::installation;
 use zirbana_postgres::docker::{self, Fixture, FixtureDatabase};
+use zirbana_postgres::pgbouncer;
 use zirbana_postgres::schema::read;
+use zirbana_postgres::server::PORT;
 use zirbana_postgres::statements::Description;
 
 use crate::development::checkouts::registered;
@@ -44,7 +48,7 @@ pub(crate) async fn lease(docker: &Docker, home: EngineHome<'_>, owner: &project
         .await
         .transpose()?;
     let requested = installation([(DATABASE, &postgres.extensions)]).map_err(&invalid)?;
-    let installed = InstalledServer::new(&requested, &BTreeMap::new(), (None, 1)).map_err(invalid)?;
+    let installed = InstalledServer::new(&requested, &BTreeMap::new(), None).map_err(invalid)?;
     let project = ownership::fixture(owner.clone());
     let lock = home.path(Location::FixtureLock { instance: &project.name });
     let isolation = match asked.instance {
@@ -66,7 +70,7 @@ pub(crate) async fn lease(docker: &Docker, home: EngineHome<'_>, owner: &project
 
 pub(crate) fn connection(fixture: &Fixture) -> Result<Vec<(Property, SecretString)>, DeploymentError> {
     let category = ServiceKind::RelationalDatabase;
-    let ports = [(PORT, fixture.ports.server), (POOLER_PORT, fixture.ports.pooler)].into();
+    let ports = [(PORT, fixture.ports.server), (pgbouncer::PORT, fixture.ports.pooler)].into();
     let connection = Connection::Database { native_name: &fixture.database, login: &fixture.database, password: &fixture.password, reader: &fixture.reader_password };
     Ok(outputs(connection, category, &instance(category), ServiceEngine::Postgres, &ports)?)
 }
@@ -86,22 +90,27 @@ pub(crate) async fn source_root(home: &Path) -> Result<PathBuf, DeploymentError>
     Ok(working)
 }
 
-pub async fn describe(root: &Path, host: &Host, postgres: &Postgres, statements: BTreeMap<String, String>) -> Result<Vec<(String, Description)>, DeploymentError> {
-    if statements.is_empty() {
+pub async fn describe(
+    root: &Path,
+    host: &Host,
+    bound: NonZero<usize>,
+    requests: Vec<(Postgres, BTreeMap<String, String>)>,
+) -> Result<Vec<Result<Vec<(String, Description)>, DeploymentError>>, DeploymentError> {
+    if requests.is_empty() {
         return Ok(Vec::new());
     }
     let home = EngineHome::User(&host.home);
-    let docker = guest::connect(home).await?;
+    let docker = &guest::connect(home).await?;
     let key = LeaseKey::of_this_process().map_err(|source| DeploymentError::Session { exchange: Exchange::Hold, source })?;
-    let owner = ownership::session(home, &host.engine.version, key.as_ref())?;
+    let owner = &ownership::session(home, &host.engine.version, key.as_ref())?;
     let mut holding = sessions::held(&host.home, &host.engine, &key).await?;
-    let result = async {
-        let mut fixture = lease(&docker, home, &owner, root, LeaseRequest::new(Request::Postgres(postgres.clone()), Isolation::Shared)).await?;
+    let described = stream::iter(requests).map(async |(postgres, statements)| {
         let lock_timeout = postgres.structure.as_ref().map_or(Duration::from_secs(3), |structure| structure.lock_timeout.into());
+        let mut fixture = lease(docker, home, owner, root, LeaseRequest::new(Request::Postgres(postgres), Isolation::Shared)).await?;
         let described = fixture.describe(statements, lock_timeout).await.map_err(DeploymentError::from);
         DeploymentError::cleaned(described, fixture.release().await.map_err(DeploymentError::from))
-    }
-    .await;
-    let release = holding.release(&key, ReleaseMode::Immediate).await.map_err(|source| DeploymentError::Session { exchange: Exchange::Fixture, source });
-    DeploymentError::cleaned(result, release)
+    });
+    let described = described.buffered(bound.get()).collect().await;
+    holding.release(&key, ReleaseMode::Immediate).await.map_err(|source| DeploymentError::Session { exchange: Exchange::Fixture, source })?;
+    Ok(described)
 }

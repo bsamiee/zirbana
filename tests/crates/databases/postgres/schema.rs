@@ -67,7 +67,7 @@ async fn a_schema_directory_supplies_only_sql_to_the_database_and_keeps_its_rece
         allowed_hazards: allow.clone(),
         digest: digest.to_owned(),
         lock_timeout: Duration::from_millis(250),
-        desired: None,
+        compared: None,
     };
     let got = accepted(spec(&[desired]).plan(&observed, NonZero::<usize>::MIN))?;
     assert_eq!(got.changes.last(), Some(&expected), "{entries:?}");
