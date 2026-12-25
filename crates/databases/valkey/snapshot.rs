@@ -1,8 +1,8 @@
 use std::io::{self, ErrorKind};
 
-use redis::{Cmd, RedisError, RedisResult, Value, cmd, parse_redis_value, parse_redis_value_async};
+use redis::{Cmd, cmd, parse_redis_value};
 use secrecy::{ExposeSecret, SecretString};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, copy};
 
 use crate::server::{ADMINISTRATOR, ValkeyError};
 
@@ -10,48 +10,39 @@ use crate::server::{ADMINISTRATOR, ValkeyError};
 
 pub async fn copy_dataset(server: impl AsyncRead + AsyncWrite + Unpin, password: &SecretString, output: &mut (impl AsyncWrite + Unpin)) -> Result<u64, ValkeyError> {
     let mut server = BufReader::new(server);
-    let refused = |command| ValkeyError::command(ADMINISTRATOR, command);
-    answer(&mut server, cmd("AUTH").arg((ADMINISTRATOR, password.expose_secret()))).await.map_err(refused("AUTH"))?;
-    answer(&mut server, cmd("REPLCONF").arg(("capa", "eof", "rdb-only", 1))).await.map_err(refused("REPLCONF"))?;
-    match answer(&mut server, cmd("REPLCONF").arg(("version", "255.255.255"))).await {
-        Err(source) if source.code() != Some("ERR") => Err(refused("REPLCONF")(source)),
-        Ok(_) | Err(_) => Ok(()),
-    }?;
-    let announced = announcement(&mut server).await.map_err(refused("SYNC"))?;
+    answer(&mut server, "AUTH", cmd("AUTH").arg((ADMINISTRATOR, password.expose_secret()))).await?;
+    answer(&mut server, "REPLCONF", cmd("REPLCONF").arg(("capa", "eof", "rdb-only", 1))).await?;
+    let announced = answer(&mut server, "SYNC", &cmd("SYNC")).await?;
     let copying = async {
-        let (mark, length) = match announced.strip_prefix("EOF:") {
-            Some(mark) => (mark, None),
-            None => ("", Some(announced.parse::<u64>().map_err(|source| io::Error::new(ErrorKind::InvalidData, source))?)),
+        let copied = match announced.trim_end().strip_prefix('$').map(|length| (length.strip_prefix("EOF:"), length.parse())) {
+            Some((Some(mark), _)) => until_mark(&mut server, mark.as_bytes(), output).await,
+            Some((None, Ok(length))) => copy(&mut (&mut server).take(length), output).await.and_then(|copied| (copied == length).then_some(copied).ok_or_else(|| ErrorKind::UnexpectedEof.into())),
+            _ => Err(ErrorKind::InvalidData.into()),
         };
-        let mut dataset = server.take(length.unwrap_or(u64::MAX));
-        let (mut held, mut copied) = (Vec::with_capacity(1 << 16), 0);
-        while dataset.read_buf(&mut held).await? > 0 {
-            let ready = held.len().saturating_sub(mark.len());
-            output.write_all(held.drain(..ready).as_slice()).await?;
-            copied += ready as u64;
-        }
-        output.flush().await?;
-        (held == mark.as_bytes() && length.is_none_or(|length| length == copied)).then_some(copied).ok_or_else(|| io::Error::from(ErrorKind::UnexpectedEof))
+        output.flush().await.and(copied)
     };
     copying.await.map_err(|source| ValkeyError::Snapshot { source })
 }
 
-async fn answer(server: &mut (impl AsyncRead + AsyncWrite + Unpin), command: &Cmd) -> RedisResult<Value> {
-    server.write_all(&command.get_packed_command()).await?;
-    server.flush().await?;
-    parse_redis_value_async(&mut <_ as Default>::default(), server).await?.extract_error()
+async fn answer(server: &mut (impl AsyncBufRead + AsyncWrite + Unpin), name: &'static str, command: &Cmd) -> Result<String, ValkeyError> {
+    let failed = |source| ValkeyError::Snapshot { source };
+    server.write_all(&command.get_packed_command()).await.map_err(failed)?;
+    let mut line = String::new();
+    while line.trim_end().is_empty() {
+        line.clear();
+        (server.read_line(&mut line).await.map_err(failed)? > 0).then_some(()).ok_or_else(|| failed(ErrorKind::UnexpectedEof.into()))?;
+    }
+    let refused = line.starts_with('-').then(|| parse_redis_value(line.as_bytes()).and_then(redis::Value::extract_error));
+    refused.transpose().map_err(ValkeyError::command(ADMINISTRATOR, name)).map(|_| line)
 }
 
-async fn announcement(server: &mut (impl AsyncBufReadExt + AsyncWrite + Unpin)) -> RedisResult<String> {
-    server.write_all(&cmd("SYNC").get_packed_command()).await?;
-    server.flush().await?;
-    while server.fill_buf().await?.starts_with(b"\n") {
-        server.consume(1);
+async fn until_mark(server: &mut (impl AsyncRead + Unpin), mark: &[u8], output: &mut (impl AsyncWrite + Unpin)) -> io::Result<u64> {
+    let (mut held, mut copied) = (Vec::with_capacity(1 << 16), 0);
+    while server.read_buf(&mut held).await? > 0 {
+        let ready = held.len().saturating_sub(mark.len());
+        output.write_all(held.get(..ready).unwrap_or_default()).await?;
+        held.drain(..ready);
+        copied += ready as u64;
     }
-    let mut line = String::new();
-    server.read_line(&mut line).await?;
-    line.trim_end().strip_prefix('$').map(str::to_owned).ok_or_else(|| {
-        let refusal = parse_redis_value(line.as_bytes()).and_then(Value::extract_error);
-        refusal.err().unwrap_or_else(|| RedisError::from(io::Error::from(ErrorKind::InvalidData)))
-    })
+    (held == mark).then_some(copied).ok_or_else(|| ErrorKind::UnexpectedEof.into())
 }

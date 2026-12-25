@@ -1,48 +1,61 @@
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
-use nonempty_collections::NEVec;
 use validated::Validated;
 use zirbana::app::App;
 use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Site, Subject, grouped, repeated};
-use zirbana::hosting::{Replicas, SelfHostedService, ServiceKind, Workload};
+use zirbana::hosting::{self, Replicas, ResourceKind, SelfHostedService, ServiceKind, Workload};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Kind};
 
-use super::names::{derived, site};
+use super::names::derived;
 use super::requests::{RequestedShare, connection_copies, owned, requested};
-use super::{Hosting, Instance, InstancePlacement, NativeNames, ServicePlacement, Share, hosted_service};
+use super::{Hosting, Instance, InstancePlacement, NativeNames, Share, hosted_service};
 use crate::catalog::{ServiceEngine, engines, interface, major, requirements};
 use crate::placement::{Candidates, candidates};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Claim {
+    Named,
+    App(usize),
+    Category(usize),
+}
+
+impl Claim {
+    fn of(request: &RequestedShare<'_>, instance: &hosting::Instance) -> Option<Self> {
+        let distance = distance(request.kind, instance.service)?;
+        match &instance.serves {
+            None => Some(Self::Category(distance)),
+            Some(serves) if request.standalone_queue().is_some_and(|queue| serves.contains(queue)) => Some(Self::Named),
+            Some(serves) => request.consumers.iter().any(|app| serves.contains(&Address::from(*app))).then_some(Self::App(distance)),
+        }
+    }
+}
+
 struct Group<'definition> {
-    kind: ServiceKind,
-    engine: ServiceEngine,
-    declaration: Option<&'definition zirbana::hosting::Instance>,
+    category: ServiceKind,
+    address: Address,
+    declared: Option<&'definition hosting::Instance>,
     shares: Vec<Share>,
 }
 
 impl Group<'_> {
-    fn self_hosted(&self, at: &Site) -> Validated<ServiceEngine, Refusal> {
-        let Self { kind, engine, declaration, .. } = self;
-        let pinned = major(*engine);
-        let stated = declaration.and_then(|instance| instance.major).filter(|stated| *stated != pinned);
-        let version = stated.map(|stated| at.key("major").refuse(format!("{engine} {stated} is unavailable. The catalog uses {pinned}")));
-        let unsupported = requirements(kind.server(), *engine).is_none().then(|| at.clone().refuse(format!("self-hosted {engine} is unavailable")));
-        [version, unsupported].into_iter().flatten().map(Err).collect::<Validated<(), _>>().map(|()| *engine)
-    }
-
-    fn into_instance<P>(self, within: &Site, native: &NativeNames, place: impl FnOnce(&Self, &Site) -> Validated<P, Refusal>) -> Result<Instance<P>, NEVec<Refusal>> {
-        let (at, category) = (site(self.declaration.map(|instance| &instance.id), &self.shares, &within.subject), self.kind.server());
-        let declared = self.declaration.map(|instance| instance.id.clone());
-        let held = declared.iter().map(Address::from).chain(self.shares.iter().map(|share| share.owner.clone())).find_map(|owner| native.instances.get(&owner)).cloned();
-        let stated = held.or_else(|| declared.as_ref().map(|id| id.name().clone()));
-        let name = stated.map_or_else(|| derived(category, self.shares.first().map(|share| &share.owner)), Ok).map_err(|invalid| at.clone().refuse(invalid.to_string()));
-        let placed = place(&self, &at);
-        Validated::from(name).map2(placed, |name, placed| Instance { name, declared, category, shares: self.shares, placed }).ok()
+    fn engine(&self, members: &[SelfHostedService], at: &Site) -> Validated<ServiceEngine, Refusal> {
+        let category = self.category.server();
+        let selected = members.iter().copied().flat_map(engines).find_map(|(served, engine)| (served == category).then_some(engine)).or_else(|| interface(category).engine);
+        let stated = selected.zip(self.declared.and_then(|instance| instance.major)).map(|(engine, stated)| (engine, stated, major(engine)));
+        let version = stated
+            .filter(|(_, stated, pinned)| stated != pinned)
+            .map_or(Ok(()), |(engine, stated, pinned)| Err(at.key("major").refuse(format!("{engine} {stated} is unavailable. The catalog uses {pinned}"))));
+        let available = selected.filter(|&engine| requirements(category, engine).is_some()).ok_or_else(|| {
+            let server = selected.map_or_else(|| category.to_string(), |engine| engine.to_string());
+            at.clone().refuse(format!("self-hosted {server} is unavailable"))
+        });
+        Validated::from(version).map2(Validated::from(available), |(), engine| engine)
     }
 }
 
@@ -54,64 +67,72 @@ pub(crate) fn duplicate_self_hosted_services(within: &Site, members: &[SelfHoste
     repeated(kinds.map(|(kind, index)| (kind, list.index(index))), |kind| format!("more than one engine serves {kind}"))
 }
 
-fn grouped_shares<'definition>(
-    requested: Vec<RequestedShare<'_>>,
-    members: &[SelfHostedService],
-    declared: &'definition [zirbana::hosting::Instance],
+fn distance(category: ServiceKind, stated: ResourceKind) -> Option<usize> { [category, category.server()].into_iter().position(|served| served == ServiceKind::from(stated)) }
+
+fn assigned<'definition, P>(
+    requests: Vec<RequestedShare<'_>>,
+    stated: &'definition [hosting::Instance],
     within: &Site,
-) -> (Vec<Group<'definition>>, Vec<Refusal>) {
-    let at = |index| within.key("instances").index(index).key("serves");
-    let declarations = declared.iter().enumerate().map(|(index, instance)| (index, ServiceKind::from(instance.service), instance));
-    let defaults = grouped::<_, _, Vec<_>>(declarations.clone().filter(|(.., instance)| instance.serves.is_none()).map(|(index, kind, _)| (kind, [index])));
-    let duplicates = defaults.iter().flat_map(|(kind, indices)| indices.iter().skip(1).map(move |&index| at(index).refuse(format!("another {kind} instance has no `serves` list"))));
-    let queues = requested.iter().filter_map(RequestedShare::standalone_queue).collect::<BTreeSet<_>>();
-    let misplaced = declarations.clone().filter_map(|(index, kind, instance)| {
-        let reason = instance.serves.iter().flatten().filter(|serve| serve.kind() == Kind::Queue).find_map(|queue| match kind {
-            ServiceKind::RelationalDatabase => (!queues.contains(queue)).then(|| format!("choose the receiving app to place `{queue}` with its database")),
+    native: &NativeNames,
+    place: impl Fn(&Group<'definition>, &Site) -> Validated<P, Refusal>,
+) -> (Vec<Instance<P>>, Vec<Refusal>) {
+    let list = within.key("instances");
+    let rows = stated.iter().enumerate().map(|(index, instance)| (list.index(index).key("serves"), instance)).collect_vec();
+    let unlisted = rows.iter().filter(|(_, instance)| instance.serves.is_none()).map(|(at, instance)| (ServiceKind::from(instance.service), [at.clone()]));
+    let duplicates =
+        grouped::<_, _, Vec<_>>(unlisted).into_iter().flat_map(|(kind, sites)| sites.into_iter().skip(1).map(move |at| at.refuse(format!("another {kind} instance has no `serves` list"))));
+    let queues = requests.iter().filter_map(RequestedShare::standalone_queue).collect::<BTreeSet<_>>();
+    let misplaced = rows.iter().filter_map(|(at, instance)| {
+        let reason = instance.serves.iter().flatten().filter(|serve| serve.kind() == Kind::Queue).find_map(|queue| match instance.service {
+            ResourceKind::Postgres => (!queues.contains(queue)).then(|| format!("choose the receiving app to place `{queue}` with its database")),
             _ => Some(format!("`{queue}` needs a PostgreSQL instance")),
         });
-        Some(at(index).refuse(reason?))
+        Some(at.clone().refuse(reason?))
     });
-    let claims = grouped::<_, _, Vec<_>>(declarations.clone().flat_map(|(index, kind, instance)| instance.serves.iter().flatten().map(move |serve| ((kind, serve.clone()), [index]))));
     let refused = duplicates.chain(misplaced).collect_vec();
-    let assignments = requested.into_iter().map(|request| {
-        let (kind, server) = (request.kind, request.kind.server());
-        let claimed = |category, consumer| claims.get(&(category, consumer)).into_iter().flatten().copied();
-        let serving = |category| request.consumers.iter().flat_map(move |app| claimed(category, Address::from(*app))).collect_vec();
-        let consumers = [kind, server].into_iter().map(serving).find(|indices| !indices.is_empty()).unwrap_or_default();
-        let queue = request.standalone_queue().into_iter().flat_map(|name| claimed(ServiceKind::RelationalDatabase, name.clone()));
-        let stated = consumers
-            .into_iter()
-            .chain(queue)
-            .unique()
-            .sorted_unstable()
-            .at_most_one()
-            .map_err(|choices| Refusal { related: choices.map(at).collect(), ..Site::from(request.share.owner.clone()).refuse("more than one instance serves it") })?;
-        let default = || [kind, server].iter().find_map(|category| defaults.get(category)?.first().copied());
-        Ok((stated.or_else(default), request))
+
+    let choices = requests.into_iter().map(|request| {
+        let claims = rows.iter().filter_map(|(at, instance)| Some((Claim::of(&request, instance)?, at, &instance.id)));
+        match claims.min_set_by_key(|(claim, ..)| *claim).as_slice() {
+            [] => Ok((None, request)),
+            [(.., id)] | [(Claim::Category(_), _, id), ..] => Ok((Some(*id), request)),
+            several => {
+                let related = several.iter().map(|&(_, at, _)| at.clone()).collect();
+                Err(Refusal { related, ..Site::from(request.share.owner).refuse("more than one instance serves it") })
+            }
+        }
     });
-    let (assigned, conflicts): (Vec<_>, Vec<_>) = assignments.partition_result();
-    let (assigned, derived): (Vec<_>, Vec<_>) = assigned.into_iter().partition_map(|(index, RequestedShare { kind, share, .. })| match index {
-        Some(index) => Either::Left((index, [share])),
-        None => Either::Right((kind, None, vec![share])),
+    let (chosen, conflicts): (Vec<_>, Vec<_>) = choices.partition_result();
+    let (alone, together): (Vec<_>, Vec<_>) = chosen.into_iter().partition_map(|(id, RequestedShare { kind, share, .. })| match id {
+        Some(id) => Either::Right((id, [share])),
+        None => Either::Left(Group { category: kind, address: share.owner.clone(), declared: None, shares: vec![share] }),
     });
-    let mut assigned = grouped::<_, _, Vec<_>>(assigned);
-    let explicit = declarations.map(|(index, kind, instance)| (kind, Some(instance), assigned.remove(&index).unwrap_or_default()));
-    let groups = derived.into_iter().chain(explicit).filter_map(|(kind, declaration, shares)| {
-        let selected = members.iter().copied().flat_map(engines).find(|(category, _)| *category == kind.server()).map(|(_, engine)| engine);
-        let engine = selected.or_else(|| interface(kind.server()).engine)?;
-        Some(Group { kind, engine, declaration, shares })
+    let mut together = grouped::<_, _, Vec<_>>(together);
+    let named = stated.iter().map(|instance| {
+        let shares = together.remove(&instance.id).unwrap_or_default();
+        Group { category: instance.service.into(), address: Address::from(&instance.id), declared: Some(instance), shares }
     });
-    let groups = groups.sorted_by_key(|group| (group.kind.server(), group.engine, group.declaration.map(|instance| &instance.id))).collect();
-    (groups, refused.into_iter().chain(conflicts).collect())
+
+    let groups = alone.into_iter().chain(named).sorted_by_key(|group| (group.category.server(), group.declared.map(|instance| &instance.id)));
+    let (instances, unplaced): (Vec<_>, Vec<_>) = groups
+        .map(|group| {
+            let at = Site::from(group.address.clone());
+            let placed = place(&group, &at);
+            let Group { category, address, declared, shares } = group;
+            let category = category.server();
+            let held = native.instances.get(&address).or_else(|| declared.map(|instance| instance.id.name())).cloned();
+            let name = held.map_or_else(|| derived(category, Some(&address)), Ok).map_err(|invalid| at.refuse(invalid.to_string()));
+            Validated::from(name).map2(placed, |name, placed| Instance { name, declared: declared.map(|instance| instance.id.clone()), category, shares, placed }).ok()
+        })
+        .partition_result();
+    (instances, refused.into_iter().chain(conflicts).chain(unplaced.into_iter().flatten()).collect())
 }
 
 pub(crate) fn local_instances(document: &Document, native: &NativeNames) -> (Vec<Instance>, Vec<Refusal>) {
     let root = Site::from(Subject::Local);
     let (requests, unshared) = requested(&document.apps, &root.subject, native, &BTreeMap::new(), |app: &App| connection_copies(app.processes().map(|(_, process)| (&process.run, 1))));
-    let (groups, unassigned) = grouped_shares(requests, &document.local.self_hosted, &document.local.instances, &root);
-    let (instances, unplaced): (Vec<_>, Vec<_>) = groups.into_iter().map(|group| group.into_instance(&root, native, Group::self_hosted)).partition_result();
-    (instances, unshared.into_iter().chain(unassigned).chain(unplaced.into_iter().flatten()).collect())
+    let (instances, unplaced) = assigned(requests, &document.local.instances, &root, native, |group, at| group.engine(&document.local.self_hosted, at));
+    (instances, unshared.into_iter().chain(unplaced).collect())
 }
 
 pub(crate) fn instances<'scope>(
@@ -126,48 +147,42 @@ pub(crate) fn instances<'scope>(
     let overridden = environment.overrides.iter().filter_map(|row| Some((row, apps.iter().find(|app| app.id == row.app)?)));
     let origins = overridden.flat_map(|(row, app)| row.resources.iter().filter_map(|(key, origin)| Some((owned(app, key, app.resources.get(key)?), origin.clone())))).collect();
     let (requests, unshared) = requested(apps, &root.subject, native, &origins, weight);
-    let (groups, unassigned) = grouped_shares(requests, &environment.self_hosted, &environment.instances, &root);
-    let rows = environment.place.iter().enumerate().map(|(index, row)| (root.key("place").index(index), row)).collect_vec();
-    let placing = |group: &Group<'_>| {
-        let matching = |kind| rows.iter().filter(move |(_, row)| matches!(row.workload, Workload::Service(part) if ServiceKind::from(part) == kind)).collect_vec();
-        let named = group.declaration.into_iter().flat_map(|instance| rows.iter().filter(move |(_, row)| row.workload == Workload::from(&instance.id)));
-        let general = group.declaration.is_none_or(|instance| instance.serves.is_none()).then(|| [group.kind, group.kind.server()].map(matching).into_iter().find(|matched| !matched.is_empty()));
-        named.chain(general.flatten().into_iter().flatten()).collect_vec()
+
+    let (places, members) = (root.key("place"), root.key("selfHosted"));
+    let rows = environment.place.iter().enumerate().map(|(index, row)| (places.index(index), row)).collect_vec();
+    let supplied = |category: ServiceKind, declared: Option<&'scope hosting::Instance>| {
+        let claims = rows.iter().filter_map(|held @ (_, row)| {
+            let claim = match &row.workload {
+                Workload::Service(stated) => distance(category, *stated).map(Claim::Category),
+                Workload::Declared(address) => declared.filter(|instance| Address::from(&instance.id) == *address).map(|_| Claim::Named),
+            };
+            Some((claim?, held))
+        });
+        let row = claims.min_by_key(|(claim, _)| *claim).map(|(_, held)| held);
+        let shared = || hosted_service(document, environment, category.server()).filter(|_| row.is_none_or(|(_, row)| row.on.is_none()));
+        (row, declared.and_then(|instance| instance.hosted.as_ref()).or_else(shared))
     };
-    let hosted = |group: &Group<'scope>| {
-        let unplaced = placing(group).first().is_none_or(|(_, row)| row.on.is_none());
-        group.declaration.and_then(|instance| instance.hosted.as_ref()).or_else(|| hosted_service(document, environment, group.kind.server()).filter(|_| unplaced))
-    };
-    let used = groups.iter().filter(|group| hosted(group).is_none()).map(|group| (group.kind.server(), group.engine)).collect::<BTreeSet<_>>();
-    let (instances, unplaced): (Vec<_>, Vec<_>) = groups
-        .into_iter()
-        .map(|group| {
-            group.into_instance(&root, native, |group, at| {
-                let row = match placing(group).as_slice() {
-                    [] => None,
-                    [row] => Some(*row),
-                    [(first, _), rest @ ..] => {
-                        let related = rest.iter().map(|(site, _)| site.clone()).collect();
-                        return Validated::fail(Refusal { related, ..first.clone().refuse(format!("{} is placed more than once", at.subject)) });
-                    }
-                };
-                let hosting = match hosted(group) {
-                    Some(offering) => {
-                        let copied = row.filter(|(_, row)| row.replicas != Replicas::default());
-                        Validated::from(copied.map_or(Ok(Hosting::Provider(offering.clone())), |(site, _)| Err(site.key("replicas").refuse("a hosted service keeps its own copies"))))
-                    }
-                    None => group.self_hosted(at).map2(Validated::from(candidates(environment, &at.subject, row.map(|(site, row)| (site, *row)), 1)), |engine, on| Hosting::Machine { engine, on }),
-                };
-                hosting.map(|hosting| InstancePlacement { hosting, major: group.declaration.and_then(|instance| instance.major) })
-            })
-        })
-        .partition_result();
-    let list = root.key("selfHosted");
-    let replaced = environment.self_hosted.iter().enumerate().filter(|(_, engine)| !engines(**engine).any(|engine| used.contains(&engine))).filter_map(|(index, engine)| {
-        let serving = |kind| instances.iter().filter(|instance| instance.category == kind).find_map(|instance| instance.placed.provider()).or_else(|| hosted_service(document, environment, kind));
-        let offering = engines(*engine).find_map(|(kind, _)| serving(kind))?;
-        Some(list.index(index).refuse(format!("{offering} serves in its place")))
+    let (instances, unplaced) = assigned(requests, &environment.instances, &root, native, |group, at| {
+        let (row, offering) = supplied(group.category, group.declared);
+        let hosting = match offering {
+            Some(offering) => {
+                let copied = row.filter(|(_, row)| row.replicas != Replicas::default()).map(|(stated, _)| stated.key("replicas").refuse("a hosted service keeps its own copies"));
+                Validated::from(copied.map_or_else(|| Ok(Hosting::Provider(offering.clone())), Err))
+            }
+            None => {
+                let on = candidates(environment, &at.subject, row.map(|(stated, row)| (stated, *row)), 1);
+                group.engine(&environment.self_hosted, at).map2(Validated::from(on), |engine, on| Hosting::Machine { engine, on })
+            }
+        };
+        hosting.map(|hosting| InstancePlacement { hosting, major: group.declared.and_then(|instance| instance.major) })
     });
-    let refusals = unshared.into_iter().chain(unassigned).chain(unplaced.into_iter().flatten()).chain(replaced).collect();
-    (instances, refusals)
+    let replaced = environment.self_hosted.iter().enumerate().filter_map(|(index, member)| {
+        let offerings = engines(*member).flat_map(|(category, _)| {
+            let stated = environment.instances.iter().filter(move |instance| category == ServiceKind::from(instance.service));
+            iter::chain([None], stated.map(Some)).map(move |declared| supplied(category, declared).1)
+        });
+        let offerings = offerings.collect::<Option<Vec<_>>>()?;
+        Some(members.index(index).refuse(format!("{} serves in its place", offerings.first()?)))
+    });
+    (instances, unshared.into_iter().chain(unplaced).chain(replaced).collect())
 }

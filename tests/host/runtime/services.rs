@@ -199,7 +199,7 @@ async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[case] engine
         Some(DeploymentError::At { subject: Subject::Declared(instance), source })
             if instance.kind() == Kind::Instance
                 && matches!(source.as_ref(), DeploymentError::Foreign(failed)
-                    if matches!(failed.downcast_ref(), Some(ValkeyError::Command { user: login, command: "ACL SAVE", failure: refused }) if login == "default" && refused.code() == Some("ERR"))),
+                    if matches!(failed.downcast_ref(), Some(ValkeyError::Command { user: login, command: "ACL SAVE", source: refused }) if login == "default" && refused.code() == Some("ERR"))),
         "deployment attributes only the failed native ACL SAVE after the retirement",
     );
     assert!(!logged(port, peer, peer_password).await?, "the in-memory retirement already took effect");
@@ -362,14 +362,14 @@ async fn a_bucket_key_can_only_use_its_own_objects_and_can_reactivate_without_lo
     assert_eq!(effective, [(String::new(), Some(11), ExpirationStatus::Enabled), archived.clone()]);
 
     apply(None).await?;
-    assert_eq!(keys(owner).await?, [(Some(key.expose_secret().to_owned()), Some(StatusType::Inactive))], "the same IAM key remains present and inactive");
+    assert_eq!(keys(owner).await?, [], "an app that left the definition keeps no login on the server");
     assert_eq!(keys(peer).await?, [(Some(peer_key.expose_secret().to_owned()), Some(StatusType::Active))]);
     assert_eq!(refusal(put(&share, owner, b"retired key write").await), Some((403, Some("InvalidAccessKeyId".to_owned()))));
     assert_eq!(expiration().await?, [archived], "retirement leaves the independently configured lifecycle rule");
     assert_eq!(get(&admin, owner).await?.as_ref(), revised);
     assert_eq!(get(&other, peer).await?.as_ref(), shop);
     apply(Some(json!({}))).await?;
-    assert_eq!(keys(owner).await?, before, "the original key is reactivated");
+    assert_eq!(keys(owner).await?, before, "the recorded key opens the bucket again");
     assert_eq!(get(&share, owner).await?.as_ref(), revised);
     let restored = "restored.txt";
     let body = b"original credential";

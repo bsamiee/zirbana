@@ -11,7 +11,7 @@ use crate::supplier::{Resource, Scope, Supplier};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub const CONCURRENT_READS: usize = 16;
+const CONCURRENT_READS: usize = 16;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

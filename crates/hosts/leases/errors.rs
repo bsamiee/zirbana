@@ -2,6 +2,8 @@ use core::time::Duration;
 use std::io;
 use std::path::PathBuf;
 
+use jiff::fmt::friendly::SpanPrinter;
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -16,7 +18,7 @@ pub struct Refusal {
 pub enum LeaseError {
     #[error("lease key {value:?} is empty or contains a control character")]
     InvalidKey { value: String },
-    #[error("a timed lease cannot use a lifetime of {ttl:?}")]
+    #[error("a timed lease cannot use a lifetime of {}", SpanPrinter::new().unsigned_duration_to_string(ttl))]
     InvalidLifetime { ttl: Duration },
     #[error("the lease stream closed before completing the exchange")]
     Closed,
@@ -32,9 +34,11 @@ pub enum LeaseError {
     LeaseLost(#[source] Box<Self>),
     #[error("the server refused the first hold")]
     Admission(#[source] Box<Self>),
-    #[error("{operation} did not finish within {limit:?}")]
+    #[error("{operation} did not finish within {}", SpanPrinter::new().unsigned_duration_to_string(limit))]
     Timeout { operation: &'static str, limit: Duration },
-    #[error("the lease endpoint belongs to process {actual:?}, expected {started}")]
+    #[error("could not start the lease server")]
+    Start(#[source] io::Error),
+    #[error("the lease endpoint belongs to {}, expected process {started}", actual.map_or_else(|| "an unidentified process".to_owned(), |pid| format!("process {pid}")))]
     Peer { started: u32, actual: Option<u32> },
     #[error("another lease server holds `{}`", path.display())]
     Locked { path: PathBuf },

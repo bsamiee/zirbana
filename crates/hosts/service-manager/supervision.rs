@@ -1,3 +1,4 @@
+use core::fmt::Debug;
 use core::num::NonZero;
 use core::time::Duration;
 
@@ -22,7 +23,61 @@ impl Scope {
     pub const ALL: [Self; 2] = [Self::User, Self::System];
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
+#[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
+pub enum Manager {
+    Launchd,
+    Systemd,
+}
+
+impl Manager {
+    pub const LOCAL: Self = cfg_select! {
+        target_os = "macos" => Self::Launchd,
+        _ => Self::Systemd,
+    };
+
+    #[must_use]
+    pub const fn default_path(self) -> &'static str {
+        match self {
+            Self::Launchd => "/usr/bin:/bin:/usr/sbin:/sbin",
+            Self::Systemd => "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin",
+        }
+    }
+
+    #[must_use]
+    pub const fn honors(self, scope: Scope, field: Field) -> bool {
+        !matches!(
+            (self, scope, field),
+            (_, Scope::User, Field::User)
+                | (Self::Systemd, _, Field::Logs)
+                | (Self::Launchd, _, Field::Memory | Field::Cpus | Field::After | Field::Attempts | Field::StopSignal | Field::TimeZone)
+                | (Self::Launchd, Scope::System, Field::OpenFiles)
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[display(rename_all = "snake_case")]
+pub enum Field {
+    Text,
+    Environment,
+    User,
+    WorkingDirectory,
+    Memory,
+    Cpus,
+    OpenFiles,
+    After,
+    Attempts,
+    Readiness,
+    StopSignal,
+    Restart,
+    Schedule,
+    TimeZone,
+    Logs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "When a daemon or container starts."))]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
@@ -35,7 +90,7 @@ pub enum Start {
     Manual,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "Restart policy after a daemon or container exits."))]
 #[serde(rename_all = "kebab-case")]
 #[display(rename_all = "kebab-case")]
@@ -50,7 +105,7 @@ pub enum Restart {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "Maximum start attempts. Accepts a positive count or `unlimited`."))]
-#[serde(rename_all = "lowercase", expecting = "`unlimited`, or a count above zero")]
+#[serde(rename_all = "lowercase", expecting = "expected `unlimited`, or a count above zero")]
 pub enum Attempts {
     #[cfg_attr(feature = "schema", schemars(description = "Retry without an attempt limit."))]
     Unlimited,
@@ -77,29 +132,38 @@ pub enum Signal {
 #[cfg_attr(
     feature = "schema",
     derive(schemars::JsonSchema),
-    schemars(bound = "Time: schemars::JsonSchema + Serialize + From<Duration>", description = "Shutdown signal and time before forced termination.")
+    schemars(rename = "Stop", bound = "Time: schemars::JsonSchema + Serialize + TryFrom<Duration, Error: Debug>", description = "Shutdown signal and time before forced termination.")
 )]
-#[serde(default, deny_unknown_fields, bound(deserialize = "Time: Deserialize<'de> + From<Duration>"))]
+#[serde(default, deny_unknown_fields, bound(deserialize = "Time: Deserialize<'de> + TryFrom<Duration, Error: Debug>"))]
 pub struct Stop<Time = Duration> {
     #[cfg_attr(feature = "schema", schemars(description = "Initial shutdown signal. Defaults to `TERM` or the container image's stop signal."))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub signal: Option<Signal>,
     #[cfg_attr(feature = "schema", schemars(description = "Grace period before forced termination. Defaults to 10 seconds."))]
     pub within: Time,
 }
 
-impl<Time: From<Duration>> Default for Stop<Time> {
-    fn default() -> Self { Self { signal: None, within: Duration::from_secs(10).into() } }
+impl Stop {
+    pub const GRACE: Duration = Duration::from_secs(10);
+}
+
+impl<Time: TryFrom<Duration, Error: Debug>> Default for Stop<Time> {
+    #[expect(clippy::expect_used, reason = "Every type that states a grace period holds ten seconds")]
+    fn default() -> Self { Self { signal: None, within: Time::try_from(<Stop>::GRACE).expect("ten seconds") } }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "Resource limits for a native service."))]
-#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "Limits", description = "Resource limits for a native service."))]
+#[serde(default, deny_unknown_fields)]
 pub struct Limits<Size = NonZero<u64>> {
     #[cfg_attr(feature = "schema", schemars(description = "Maximum memory usage."))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub memory: Option<Size>,
     #[cfg_attr(feature = "schema", schemars(description = "Maximum CPU allocation."))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cpus: Option<NonZero<u16>>,
     #[cfg_attr(feature = "schema", schemars(description = "Maximum open file descriptors."))]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub files: Option<NonZero<u32>>,
 }
 
@@ -111,9 +175,9 @@ impl<Size> Default for Limits<Size> {
 #[cfg_attr(
     feature = "schema",
     derive(schemars::JsonSchema),
-    schemars(bound = "Size: schemars::JsonSchema + Serialize + From<NonZero<u64>>", description = "Log file limits for a Docker container or a launchd job.")
+    schemars(rename = "Logs", bound = "Size: schemars::JsonSchema + Serialize + TryFrom<NonZero<u64>, Error: Debug>", description = "Log file limits for a Docker container or a launchd job.")
 )]
-#[serde(default, deny_unknown_fields, rename_all = "camelCase", bound(deserialize = "Size: Deserialize<'de> + From<NonZero<u64>>"))]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase", bound(deserialize = "Size: Deserialize<'de> + TryFrom<NonZero<u64>, Error: Debug>"))]
 #[expect(clippy::struct_field_names, reason = "Each field is the key of the option it sets, `max-size` and `max-file`")]
 pub struct Logs<Size = NonZero<u64>> {
     #[cfg_attr(feature = "schema", schemars(description = "Log size before rotation. Defaults to 50 MB."))]
@@ -122,8 +186,9 @@ pub struct Logs<Size = NonZero<u64>> {
     pub max_files: NonZero<u32>,
 }
 
-impl<Size: From<NonZero<u64>>> Default for Logs<Size> {
-    fn default() -> Self { Self { max_size: const { NonZero::new(50_000_000).unwrap() }.into(), max_files: NonZero::<u32>::MIN } }
+impl<Size: TryFrom<NonZero<u64>, Error: Debug>> Default for Logs<Size> {
+    #[expect(clippy::expect_used, reason = "Every type that states a size holds fifty megabytes")]
+    fn default() -> Self { Self { max_size: Size::try_from(const { NonZero::new(50_000_000).unwrap() }).expect("fifty megabytes"), max_files: NonZero::<u32>::MIN } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]

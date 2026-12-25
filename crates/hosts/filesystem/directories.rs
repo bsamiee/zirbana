@@ -5,7 +5,7 @@ use std::{fs, io};
 
 pub fn create(folder: &Path) -> io::Result<()> {
     let folder = path::absolute(folder)?;
-    let missing = folder.ancestors().map(fs_err::exists).take_while(|held| !matches!(held, Ok(true))).try_fold(0, |count, held| held.map(|_| count + 1))?;
+    let missing = folder.ancestors().take_while(|held| !fs_err::exists(held).unwrap_or(false)).count();
     fs_err::create_dir_all(&folder)?;
     folder.ancestors().skip(1).take(missing).try_for_each(sync)
 }

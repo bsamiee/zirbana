@@ -27,24 +27,28 @@ zirbana-managed-databases = { version = "0.0.0", features = ["digitalocean"] }
 
 ```rust
 use std::collections::BTreeSet;
+use std::num::NonZero;
+
 use tokio::time::{Duration, sleep};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Client, Team};
 use zirbana_accounts::{Lookup, ProviderError, Supplier};
-use zirbana_managed_databases::servers::{Access, Capacity, Connection, Engine, Origin, Request, Server, Source};
+use zirbana_managed_databases::servers::{Access, Capacity, Connection, Engine, Request, Server, Source};
 
 pub async fn orders(token: &str, droplet: &str, owner: Uuid) -> Result<Connection, ProviderError> {
     let team = Team::new(Client::connect(token)?, Some("fra1".to_owned()));
     let servers: &dyn Supplier<Server> = &team;
-    let capacity = Capacity { size: "db-s-2vcpu-4gb".to_owned(), nodes: None, storage_bytes: None };
+    let capacity = Capacity { size: "db-s-2vcpu-4gb".to_owned(), nodes: NonZero::<u32>::MIN, storage_bytes: None };
     let sources = BTreeSet::from([Source::Machine(droplet.to_owned())]);
     let request = Request {
         name: "orders",
         engine: Engine::Postgres,
-        origin: Origin::Empty { edition: None, version: Some("18"), administrator: None },
+        version: Some("18"),
         capacity: &capacity,
         network: None,
-        sources: Some(&sources),
+        sources: &sources,
+        administrator: None,
+        restore: None,
     };
     servers.create(request, owner).await?;
     loop {
@@ -56,27 +60,17 @@ pub async fn orders(token: &str, droplet: &str, owner: Uuid) -> Result<Connectio
 }
 ```
 
-`Connection` holds the endpoint, the maintenance database, the administrator where the provider keeps one, and the authorities that verify the server. Without an authority, the certificate chains to a public root.
+`Connection` holds the endpoint, the administrator and maintenance database where the provider issues them, and the certificate authority that verifies the server.
 
 ## [03]-[OPERATIONS]
 
-Fields you leave out keep what the provider has or chooses. Fields you state are applied exactly or refused.
-
-- `Origin::Empty` makes a new server. `Origin::Backup` and `Origin::Time` copy data, version and logins of another one by its ID
-- Cloud SQL restores backups alone
-- `Origin::Empty` takes the administrator. Azure requires one, Cloud SQL accepts `postgres`, and DigitalOcean issues its own
-- Without an administrator, RDS keeps a generated password in Secrets Manager, where `Access::connection` reads it
-- Without an administrator, Cloud SQL leaves `postgres` without a password
-- `Request::network` places the server on a private network, and `sources` is the exact set that can reach it
-- With an empty set of sources, nobody reaches the server. RDS and DigitalOcean cannot do that and refuse it
-- DigitalOcean clusters without rules are open to every address, and read as `0.0.0.0/0`
-- Azure takes no sources with the order. Send `Change::Admit` once the server is ready. `Source::Tag("AzureCloud")` admits every address of Azure
-- `Change::Resize` sets size, nodes and storage. Storage never shrinks, and a standby stays while `Capacity::nodes` is `None`
+- `Request::network` places the server on a private network, and `sources` lists what can reach it
+- `Request::administrator` sets the login. Azure requires it for a new server, and DigitalOcean issues its own and refuses one
+- Without an administrator, RDS keeps a generated password in Secrets Manager, and Cloud SQL leaves `postgres` without a password
+- `Change::Resize` sets size, nodes and storage. `Change::Admit` replaces the allowed sources
 - `Supplier::survey` lists the servers of an account with their holders before you adopt one
 - `Engine::Other` names a server of another engine, which can be read and not created
-- `Server::zone` is where the primary runs now. A failover changes it
-- `Access::backups` lists what `Origin::Backup` accepts, on RDS and Cloud SQL also for a server that is gone
-- Removal on RDS and Cloud SQL takes a final backup first, except of a replica. RDS cannot copy a failed server, and keeps its automated backups
-- Azure restores a removed server for five days, with `Origin::Time` at the time of removal. DigitalOcean destroys the backups with the cluster
-- `Pool` takes a server and `Settings`: database, user, mode and size. Its change states them again
+- `Access::backups` lists what `Restore::Backup` accepts
+- Removal on RDS and Cloud SQL takes a final backup first. RDS takes none of a read replica
+- `Pool` takes the server, database and user it serves. Its change is its size
 - `offers::Catalog::offer` reads versions, zones, storage, extensions, parameters and prices of one size. `warnings` lists what the provider left out

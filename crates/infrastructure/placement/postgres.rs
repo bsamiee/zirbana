@@ -3,11 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use strum::VariantArray;
 use zirbana::app::source::ImageDigest;
-use zirbana::resource::postgres::{self as definition, Extension, Setting, check_settings};
-use zirbana_postgres::installation::{Installation, InvalidSetting, InvalidSettings};
+use zirbana::resource::postgres::{Extension, Setting};
+use zirbana_postgres::installation::{Installation, InvalidSettings};
+use zirbana_postgres::roles::RoleNames;
 
 use crate::catalog::{IMAGES, ServiceEngine};
-use crate::errors::none;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -18,8 +18,6 @@ pub const POOLER: &str = "pgbouncer";
 pub const PORT: NonZero<u16> = NonZero::new(5432).unwrap();
 
 pub const POOLER_PORT: NonZero<u16> = NonZero::new(6432).unwrap();
-
-pub(crate) const PORTS: [NonZero<u16>; 2] = [PORT, POOLER_PORT];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -37,27 +35,19 @@ pub fn installation<'request>(requests: impl IntoIterator<Item = (&'request str,
 }
 
 pub fn parameters(installation: &Installation, settings: &BTreeMap<String, Setting>) -> Result<BTreeMap<String, String>, InvalidSettings> {
-    let refused = check_settings(settings).map(|definition::InvalidSetting { name, reason }| InvalidSetting { name, reason: reason.into_owned() });
-    let outcome = installation.parameters(&settings.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.to_string())).collect());
-    let (parameters, conflicts) = outcome.map_or_else(|InvalidSettings(conflicts)| (BTreeMap::new(), conflicts.into()), |parameters| (parameters, Vec::new()));
-    none(refused.chain(conflicts)).map(|()| parameters).map_err(InvalidSettings)
+    installation.parameters(&settings.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.to_string())).collect())
 }
 
 #[must_use]
-#[expect(clippy::expect_used, reason = "The bundled catalog declares every release image")]
-pub fn image(installation: &Installation) -> ImageDigest {
-    if installation.is_spatial() { IMAGES.get("postgres_spatial").expect("a published OCI image") } else { ServiceEngine::Postgres.image() }.clone()
-}
+pub fn image(installation: &Installation) -> ImageDigest { if installation.is_spatial() { &IMAGES.postgres_spatial } else { ServiceEngine::Postgres.image() }.clone() }
 
-pub(crate) fn longest_name() -> usize { MAX_IDENTIFIER_LENGTH - EngineRole::VARIANTS.iter().map(|role| suffix(*role).len()).max().unwrap_or_default() }
+pub(crate) fn longest_name() -> usize { MAX_IDENTIFIER_LENGTH - EngineRole::VARIANTS.iter().map(|&role| engine_role("", role).len()).max().unwrap_or_default() }
 
 #[must_use]
-pub fn engine_role(native_name: &str, role: EngineRole) -> String { format!("{native_name}{}", suffix(role)) }
-
-const fn suffix(role: EngineRole) -> &'static str {
+pub fn engine_role(login: &str, role: EngineRole) -> String {
     match role {
-        EngineRole::Migrator => "_owner",
-        EngineRole::Mover => "_mover",
-        EngineRole::Reader => "_read",
+        EngineRole::Migrator => RoleNames::derived(login).owner,
+        EngineRole::Mover => format!("{login}_mover"),
+        EngineRole::Reader => RoleNames::derived(login).reader,
     }
 }
