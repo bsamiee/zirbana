@@ -52,7 +52,7 @@ In a named environment, a path that the image declares as `VOLUME` is kept in a 
 |  [05]   | Nothing, with a `port`     | Port accepts a connection                 |
 |  [06]   | Nothing, without a `port`  | Program started                           |
 
-State `ready` for each process that has to load something before it can answer. With a `port` alone, a copy gets requests as soon as that port accepts a connection. A worker without a port counts as ready once it runs, also when it ends right after. To ask on another port, write it before the path, as in `:9100/health`. Requests and connections reach the container through its network address, which a program that listens on `127.0.0.1` alone does not answer.
+State `ready` for each process that has to load something before it can answer. With a `port` alone, a copy gets requests as soon as that port accepts a connection. A worker without a port counts as ready once it runs, also when it ends right after. To ask on another port, write it before the path, as in `:9100/health`. Requests and connections reach the container through its network address, which a program that listens on `127.0.0.1` alone does not answer. A copy that starts beside its predecessor can get another address once it is ready, and its program runs on, so let it listen on every address and never on the one it read at its start.
 
 Copies have 60 seconds to become ready, or what `ready` states as `within`. When a copy starts beside its predecessor, its first exit ends the attempt. Where no older copy runs beside it, Docker restarts the program until the time is over.
 
