@@ -17,6 +17,7 @@ crates/definition/resources/connections.rs linguist-generated=true
 sdks/dotnet/Zirbana/Connections.g.cs linguist-generated=true
 sdks/python/zirbana/python/zirbana/*.py linguist-generated=true
 sdks/python/zirbana/python/zirbana/_lists.py -linguist-generated
+sdks/python/zirbana/python/zirbana/_termination.py -linguist-generated
 sdks/python/zirbana/python/zirbana/_values.py -linguist-generated
 sdks/python/zirbana/python/zirbana/engine.py -linguist-generated
 sdks/python/zirbana/python/zirbana/evaluation.py -linguist-generated
