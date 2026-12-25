@@ -36,6 +36,14 @@ async fn send_receipts(pool: PgPool, shutdown: impl Future<Output = ()>) -> Resu
 }
 ```
 
+Jobs run at least once. Write each handler so that it can run again for the same job, because an attempt can take effect and end before that is recorded.
+
+- Causes are a retry, a timeout, a worker or machine that dies, an outage in which another worker took the job, and a restored database
+- Upgrading the schema repeats the jobs that workers of the former version are running, once for each of their slots at most
+- `complete_in_transaction` and `step_in_transaction` commit your rows in the same database with the record, so those are written once
+- Recorded steps are read back on a later attempt. Steps that ended before their result was recorded run again
+- `idempotency_key` gives an outside service the same key on every attempt
+
 Enable `postgres`, for PostgreSQL 19. A worker renews its leases, appends streams, removes finished work past its retention and stops when its pool closes. The program runs nothing else.
 
 ## [01]-[QUEUES_AND_WORKERS]
