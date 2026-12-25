@@ -89,6 +89,10 @@ fn a_text_with_two_answers_is_no_document(#[case] text: &str, #[case] place: &st
 #[rstest]
 #[case::number_as_text(r#""apps":[{"id":"app:web","processes":{"web":{"port":"8080"}}}]"#, "apps[0].processes.web.port: found text, expected a whole number from 1 to 65535")]
 #[case::number_out_of_range(r#""apps":[{"id":"app:web","processes":{"web":{"port":70000}}}]"#, "apps[0].processes.web.port: found integer `70000`, expected a whole number from 1 to 65535")]
+#[case::count_of_none(
+    r#""environments":[{"id":"environment:live","backup":{"store":{"aws.s3":{"bucket":"b"}},"schedule":{"every":"1d","keep":0}}}]"#,
+    "environments[0].backup.schedule.keep: found integer `0`, expected a whole number from 1 to 18446744073709551615"
+)]
 #[case::empty_list(r#""apps":[{"id":"app:web","processes":{"web":{"entry":[]}}}]"#, "apps[0].processes.web.entry: the list is empty. State one item at least")]
 #[case::kind_without_options(r#""state":"aws.s3""#, "state.aws.s3: this kind takes options. Write an object with the kind as its one key")]
 #[case::two_kinds(r#""state":{"aws.s3":{"bucket":"a"},"cloudflare.r2":{"bucket":"b"}}"#, "state: found an object, expected an object with one key, which names its kind")]
@@ -101,6 +105,20 @@ fn a_text_with_two_answers_is_no_document(#[case] text: &str, #[case] place: &st
 #[case::secret_in_place_of_its_reference(r#""apps":[{"id":"app:web","source":{"node":{"path":"web"}},"settings":{"stripeKey":{"secret":"hush"}}}]"#, "apps[0].settings.stripeKey")]
 #[case::variable_no_process_can_hold(r#""local":{"containers":[{"id":"container:cache","image":"busybox","env":{"TOKEN":"hush\u0000"}}]}"#, "local.containers[0].env.TOKEN: the text holds a NUL character")]
 #[case::login_in_a_host(r#""environments":[{"id":"environment:live","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"deploy:hush@web"}}}]}]"#, "environments[0].machines[0].capacity.ssh.host: the value is not a host")]
+#[case::login_in_a_user(r#""environments":[{"id":"environment:live","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"web","user":"deploy:hush"}}}]}]"#, "environments[0].machines[0].capacity.ssh.user: the value is not a user name")]
+#[case::login_in_a_folder(r#""apps":[{"id":"app:web","source":{"dotnet":{"path":"https://studio:hush@git.internal/web"}}}]"#, "apps[0].source.dotnet.path: the value is not a path")]
+#[case::credential_in_place_of_its_prefix(r#""state":{"aws.s3":{"bucket":"b","credential":"hush/7"}}"#, "state.aws.s3.credential: the value is not a variable name")]
+#[case::value_in_the_name_of_a_variable(r#""local":{"containers":[{"id":"container:cache","image":"busybox","env":{"TOKEN=hush":""}}]}"#, "local.containers[0].env: the value is not a container's variable name")]
+#[case::value_before_a_program(r#""local":{"daemons":[{"id":"daemon:sync","command":["TOKEN=hush /srv/sync"]}]}"#, "local.daemons[0].command: the value is not a program")]
+#[case::password_of_a_probe(
+    r#""local":{"containers":[{"id":"container:cache","image":"valkey","keep":{"ready":{"tcp":6379,"exec":["valkey-cli","-a","hush","ping"]}}}]}"#,
+    "local.containers[0].keep.ready: the value is not `notify`, or one probe"
+)]
+#[case::query_of_a_probe(r#""local":{"containers":[{"id":"container:cache","image":"valkey","keep":{"ready":{"http":"health?token=hush"}}}]}"#, "local.containers[0].keep.ready.http: the value is not where")]
+#[case::private_key_in_place_of_a_public_one(
+    r#""environments":[{"id":"environment:live","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"web"}},"connection":{"host":{"hostKey":"-----BEGIN OPENSSH PRIVATE KEY-----\nhush\n"}}}]}]"#,
+    "environments[0].machines[0].connection.host.hostKey: the value is not the content of an OpenSSH public key"
+)]
 fn a_malformed_value_is_refused_by_its_place_and_what_to_write(#[case] stated: &str, #[case] want: &str) {
     let text = format!(r#"{{"schema":"{}","backend":"tools",{stated}}}"#, Version::VERSION);
     let refusal = Document::decode(text.as_bytes()).map_or_else(|error| error.to_string(), |_| String::new());

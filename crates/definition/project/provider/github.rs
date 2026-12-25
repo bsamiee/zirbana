@@ -62,7 +62,7 @@ impl FromStr for Repository {
             .unwrap_or(value)
             .split_once('/')
             .filter(|(owner, name)| [owner, name].into_iter().all(spelled))
-            .ok_or_else(|| InvalidValue::new("a GitHub repository such as `acme/shop`, with no login or token", value))?;
+            .ok_or_else(|| InvalidValue::withheld("a GitHub repository such as `acme/shop`, with no login or token"))?;
         Ok(Self { owner: owner.to_owned(), name: name.to_owned() })
     }
 }
@@ -77,7 +77,7 @@ pub struct PreviewPolicy {
 }
 
 text! {
-    Branch("a Git branch name such as `main` or `release/1.2`, without `refs/heads/`")
+    Branch(named "a Git branch name such as `main` or `release/1.2`, without `refs/heads/`")
         where |branch: &str| !branch.starts_with('-') && !branch.starts_with("refs/heads/") && gix_validate::reference::branch_name(format!("refs/heads/{branch}").as_str().into()).is_ok();
-    Runner("the label of a GitHub Actions runner such as `ubuntu-latest`") where |label: &str| !label.is_empty() && label.trim() == label;
+    Runner(named "the label of a GitHub Actions runner such as `ubuntu-latest`") where |label: &str| !label.is_empty() && label.trim() == label;
 }

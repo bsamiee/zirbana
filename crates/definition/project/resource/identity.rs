@@ -16,7 +16,7 @@ pub struct Identity {
 }
 
 text! {
-    RedirectUri("a native redirect such as `com.example.shop:/callback`: an absolute URI with no `#`, whose `http` form names `localhost` or a loopback address")
+    RedirectUri(withheld "a native redirect such as `com.example.shop:/callback`: an absolute URI with no `#`, whose `http` form names `localhost` or a loopback address")
         where |uri: &str| Url::parse(uri).is_ok_and(|uri| {
             let is_local = || match uri.host() {
                 Some(Host::Domain(name)) => name == "localhost",

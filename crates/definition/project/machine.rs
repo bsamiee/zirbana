@@ -179,29 +179,29 @@ pub struct Algorithms {
 }
 
 text! {
-    PublicKey("the content of an OpenSSH public key file, such as `ssh-ed25519 AAAAC3Nza… ops@example.com`", r"[a-z0-9@.-]+ AAAA[A-Za-z0-9+/]+={0,2}(?: [^\n]*)?\s*")
+    PublicKey(withheld "the content of an OpenSSH public key file, such as `ssh-ed25519 AAAAC3Nza… ops@example.com`", r"[a-z0-9@.-]+ AAAA[A-Za-z0-9+/]+={0,2}(?: [^\n]*)?\s*")
         where |key: &str| !key.split_once(' ').is_some_and(|(algorithm, _)| algorithm.contains("-cert"));
     Certificate(
-        "the content of an OpenSSH certificate file, such as `ssh-ed25519-cert-v01@openssh.com AAAAIHNza… ops`",
+        withheld "the content of an OpenSSH certificate file, such as `ssh-ed25519-cert-v01@openssh.com AAAAIHNza… ops`",
         r"[a-z0-9-]+-cert(?:-v01@openssh\.com)? AAAA[A-Za-z0-9+/]+={0,2}(?: [^\n]*)?\s*"
     );
     KeyExchange(
-        "an SSH key exchange such as `mlkem768x25519-sha256`, `curve25519-sha256`, `ecdh-sha2-nistp256` or `diffie-hellman-group16-sha512`",
+        named "an SSH key exchange such as `mlkem768x25519-sha256`, `curve25519-sha256`, `ecdh-sha2-nistp256` or `diffie-hellman-group16-sha512`",
         concat!(
             r"mlkem768(?:x25519|nistp256)-sha256|mlkem1024nistp384-sha384|curve25519-sha256(?:@libssh\.org)?|ecdh-sha2-nistp(?:256|384|521)",
             "|diffie-hellman-group(?:-exchange-sha(?:1|256)|1-sha1|14-sha(?:1|256)|1[5-8]-sha512)"
         )
     );
     HostKeyAlgorithm(
-        "an SSH host key algorithm such as `ssh-ed25519`, `ecdsa-sha2-nistp256` or `rsa-sha2-512`",
+        named "an SSH host key algorithm such as `ssh-ed25519`, `ecdsa-sha2-nistp256` or `rsa-sha2-512`",
         "ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|rsa-sha2-(?:256|512)|ssh-rsa|ssh-mldsa(?:44-ed25519|87-p384)"
     );
     Cipher(
-        "an SSH cipher such as `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com` or `aes256-ctr`",
+        named "an SSH cipher such as `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com` or `aes256-ctr`",
         r"chacha20-poly1305@openssh\.com|aes(?:128|256)-gcm@openssh\.com|aes(?:128|192|256)-(?:ctr|cbc)"
     );
-    Mac("an SSH message authentication code such as `hmac-sha2-256-etm@openssh.com` or `hmac-sha2-512`", r"hmac-sha(?:1|2-256|2-512)(?:-etm@openssh\.com)?");
-    Compression("an SSH compression: `none`, `zlib` or `zlib@openssh.com`", r"none|zlib(?:@openssh\.com)?");
+    Mac(named "an SSH message authentication code such as `hmac-sha2-256-etm@openssh.com` or `hmac-sha2-512`", r"hmac-sha(?:1|2-256|2-512)(?:-etm@openssh\.com)?");
+    Compression(named "an SSH compression: `none`, `zlib` or `zlib@openssh.com`", r"none|zlib(?:@openssh\.com)?");
 }
 
 // --- [CAPACITY]

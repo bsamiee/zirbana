@@ -43,7 +43,7 @@ fn found<T: FromStr<Err = InvalidValue>>(text: &str) -> Option<String> { text.pa
 #[case::user(kept::<UserName>, &["first last", "-a1"], &["sy:nc", "a/b", "a\nb", " sync", "sync ", ".", "..", "1001", "-1"])]
 #[case::platform(kept::<Platform>, &["linux/amd64", "linux/arm64/v8"], &["linux", "Linux/amd64", "linux/arm64/v8/x", "linux/release"])]
 #[case::variable(kept::<VariableName>, &["_Log9"], &["1LOG", "A-B"])]
-#[case::folder(kept::<Folder>, &["", ".", "./apps/..web", "sql/"], &["/srv", "..", "apps/../../web", "a\0b"])]
+#[case::folder(kept::<Folder>, &["", ".", "./apps/..web", "sql/"], &["/srv", "..", "apps/../../web", "a\0b", "https://git.example/shop"])]
 #[case::container_variable(kept::<ContainerVariable>, &["1.a"], &["", "MODE=x", "a\0b"])]
 #[case::program(
     kept::<Program>,
@@ -159,6 +159,7 @@ fn a_deadline_keeps_its_microseconds_and_never_ends_early_in_whole_seconds(#[cas
 #[case::in_its_login("postgresql://zirbana:hush@state.internal/studio")]
 #[case::in_its_options("postgresql://zirbana@state.internal/studio?password=hush")]
 #[case::of_its_key("postgresql://zirbana@state.internal/studio?sslpassword=hush")]
+#[case::of_its_identity_provider("postgresql://zirbana@state.internal/studio?oauth_client_secret=hush")]
 #[case::in_an_address_no_parser_reads("postgresql://zirbana:hush/x@state.internal/studio")]
 fn a_password_in_a_store_address_is_refused_and_never_repeated(#[case] text: &str) {
     let repeated = text.parse::<DatabaseUrl>().err().map(|refusal| refusal.to_string().contains("hush"));
@@ -170,6 +171,7 @@ fn a_password_in_a_store_address_is_refused_and_never_repeated(#[case] text: &st
 #[case::in_an_option(r#"{"secret":{"value":"hush"}}"#, "{}")]
 #[case::in_a_list(r#"{"secret":["hush"]}"#, "{}")]
 #[case::in_an_override(r#"{"secret":{}}"#, r#"{"stripeKey":"hush"}"#)]
+#[case::as_a_plain_value_beside_another_type(r#""hush""#, r#"{"stripeKey":1}"#)]
 #[case::as_a_reference_in_an_override(r#"{"secret":{}}"#, r#"{"stripeKey":{"secret":"hush"}}"#)]
 fn a_secret_written_in_a_definition_is_refused_and_never_repeated(#[case] setting: &str, #[case] overriding: &str) {
     let app = format!(r#"{{"id":"app:shop","source":{{"node":{{"path":"shop"}}}},"settings":{{"stripeKey":{setting}}}}}"#);
