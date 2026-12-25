@@ -1,65 +1,171 @@
 # [SERVICE_MANAGER]
 
-`zirbana-service-manager` plans, installs and recovers services and timers under systemd and launchd, on this computer or a Linux host over SSH.
+`zirbana-service-manager` installs services and timers under systemd or launchd on this computer, and under systemd on a Linux host over SSH. You state every service that should exist. It changes what differs on the host, and returns a service to its former version when the change fails.
 
 ```rust
+#![feature(default_field_values)]
+
 use core::num::NonZero;
+use core::time::Duration;
+use std::path::PathBuf;
 
 use nonempty_collections::NEVec;
-use zirbana_service_manager::{Service, ServiceError, ServiceManager};
+use zirbana_machine::Machine;
+use zirbana_service_manager::plan::Action;
+use zirbana_service_manager::supervision::{Check, Restart, Scope, Start};
+use zirbana_service_manager::{Folders, Readiness, Service, ServiceError, ServiceId, ServiceManager};
 
-async fn deploy(manager: &ServiceManager, services: &[Service]) -> Result<(), NEVec<ServiceError>> {
-    let parallel = const { NonZero::new(4).unwrap() };
+async fn install(machine: Machine) -> Result<(), NEVec<ServiceError>> {
+    let home = machine.home().await.map_err(ServiceError::from)?;
+    let folders = |root: PathBuf| Folders { state: root.join("state"), programs: root.join("programs"), logs: root.join("logs"), working: root };
+    let manager = ServiceManager::new(machine, home.clone(), folders(home.join(".example")), folders(PathBuf::from("/var/lib/example")));
+
+    let check = Check::Http { port: const { NonZero::new(8080).unwrap() }, path: "/health".to_owned() };
+    let relay = Service {
+        id: ServiceId::new("example.relay".to_owned(), Scope::System),
+        program: "relay".to_owned(),
+        upload: Some(PathBuf::from("dist/relay")),
+        arguments: vec!["--listen".to_owned(), "127.0.0.1:8080".to_owned()],
+        start: Start::Boot,
+        restart: Restart::OnFailure,
+        readiness: Some(Readiness::Check { check, within: Duration::from_secs(30), runner: Vec::new() }),
+        ..
+    };
+
+    let (services, parallel) = ([relay], const { NonZero::new(4).unwrap() });
     manager.recover("example.", parallel).await?;
-    let observation = manager.observe("example.", services).await?;
-    let plan = manager.plan("example.", services, &observation)?;
-    for change in plan.stages().flatten() {
-        println!("{}: {:?}", change.service, change.action);
+    let observation = manager.observe("example.", &services).await?;
+    let plan = manager.plan("example.", &services, &observation)?;
+    for change in plan.stages().flatten().filter(|change| change.action != Action::Unchanged) {
+        println!("changes {}", change.service);
     }
     manager.apply(&plan, parallel).await
 }
 ```
 
-`ServiceManager::reconcile` runs the four steps in one call when nobody reviews the plan.
+`recover` undoes what an interrupted run left, `observe` reads the host, `plan` compares, and `apply` changes the host. `ServiceManager::reconcile` makes all four calls when nobody reviews the plan. For a reviewer, `ServiceManager::compare` names each setting and variable that differs, and `Plan::of` keeps the services that were accepted. `parallel` bounds how many services start at the same time.
 
-`ServiceManager::compare` tells a reviewer what stands behind a change. It takes one service and the `Observation` that `plan` takes. Its `Comparison` holds the status of the service, the digest of its program on the host, whether it is installed, and each `Difference`. A difference is the program, the process, the enablement, a unit file the manager has not loaded, or a setting or variable by name.
+`Machine::Local` is this computer, and `Machine::from` takes an SSH client. Create the client with `Client::open`, as the lock and the return from a lost connection need connections of their own.
 
 ## [01]-[SERVICES]
 
-`Service` states its program, arguments, variables, limits, logs, order, restart rule, readiness and stop. Module `supervision` holds the vocabulary of those statements: `Scope`, `Start`, `Restart`, `Attempts`, `Signal`, `Stop`, `Limits`, `Logs` and `Check`, and with `Manager::honors` which `Field` of them each manager has a form for. It builds without a machine or a service manager, and feature `schema` describes it as JSON Schema. The default feature `manager` adds everything else in this document. Its `ServiceId` holds the native name and whose manager runs it. `Folders` are the caller's places for state, uploaded programs and logs, and nothing is written elsewhere beside the manager's own unit folder.
+`plan` removes every service of the prefix that your list lacks, in user and system scope. An empty list uninstalls all of them. `example.` owns `example.relay` and every name that goes on with a lowercase letter, then lowercase letters, digits or hyphens. A prefix without the last dot owns the one service of that name. Give each name to one caller: whoever uses `example.` also removes a service that somebody installed under the prefix `example.relay`.
 
-Prefixes name the set of services one caller owns. One ending in `.` owns each name that follows it with a lowercase letter, then lowercase letters, digits or hyphens. Any other owns the service of exactly that name. `plan` refuses any other name, since no later plan would remove it. It compares that set with the units found, starts dependencies first, removes what is no longer wanted, and leaves a unit alone that another file overrides. It refuses each setting the manager has no form for. launchd limits no memory and no CPU, counts no attempts, orders no services and stops with `SIGTERM` alone. Its `NumberOfFiles` for a system service also sets the limit of the whole Mac, so none is taken there. systemd keeps output in its journal, which takes no limit per service. `plan` also refuses a `user` in user scope, a variable a shell could not name, a value that holds NUL, `Restart::Always` or counted attempts beside a schedule, and an `after` that names a service of the prefix nobody states.
+Scope decides when a service starts. `Scope::System` starts it at boot, as `root` unless `user` names somebody else. `Scope::User` starts it at login and stops it with the last session of the user, so use system scope on a server. The package never enables lingering, which would start all services of that user at boot. `Start::Boot` and `Start::Login` mean the same within a scope. `Start::Manual` installs a service and leaves its start to you.
 
-An uploaded program is sent when the installed copy is missing or differs, and stays while its service states one. A program under another name replaces the former one.
+`upload` copies a file of this computer to the host, under the file name of `program`, and each plan compares both by digest. Without `upload`, `program` is a path on the host, and no plan notices its update. Call `control` with `Control::Restart` after one.
 
-User services run while their user has a session. The package never turns lingering on, which would start every service of that user at boot. A unit written while its user manager is stopped starts at the next login.
+Services get the variables they state and a default `PATH`, nothing of your shell. Values lie in a file that its owner alone can read. Create the `working` folder, in which a service without a schedule runs unless it states another.
 
-Systemd waits one second for the first automatic restart and doubles that delay up to 32 seconds on consecutive restarts. Systemd 254 and newer apply the exponential delay. Earlier versions use the one-second delay. `Attempts::Unlimited` disables the start limit. `Attempts::Count` caps starts over the lifetime of systemd's start counter. A start through this package, resetting the unit's failed state or unloading it clears that counter. A program that ended by itself with success is done under `Restart::Never` and `Restart::OnFailure`, and no plan starts it again. System services start after `network-online.target`. A stop time of zero kills at once, on launchd after one second. [Systemd restart options](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#RestartSteps=) · [Systemd start limits](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#StartLimitIntervalSec=interval)
+`plan` refuses every setting the supervisor has no form for, all in one answer. `Manager::honors` tells most of them before.
 
-## [02]-[CONNECTION]
+| [INDEX] | [SUPERVISOR] | [REFUSED]                                                                                                          |
+| :-----: | :----------- | :----------------------------------------------------------------------------------------------------------------- |
+|  [01]   | launchd      | Limits of memory and processors, `after`, counted attempts, `Readiness::Notify`, signals beside `TERM`, time zones |
+|  [02]   | launchd      | Working folder in `Desktop`, `Documents` or `Downloads`                                                            |
+|  [03]   | launchd      | `limits.files` in system scope, where it changes the limit of the whole Mac                                        |
+|  [04]   | systemd      | `logs`, as its journal has no limit for one service                                                                |
+|  [05]   | systemd      | `limits.files` in user scope above the limit of the user's manager                                                 |
+|  [06]   | Both         | `user` in user scope, `after` with a service of the prefix that the list lacks                                     |
 
-Units are started, stopped and observed through systemd's D-Bus interface, and a job ends with the result systemd states. The package reaches the manager through `systemd-stdio-bridge`, which comes with systemd. It connects to a manager's private socket where the login may open it, so a server without a user message bus still runs user services, to the system message bus otherwise, and through `sudo` on a host without one. `launchd` has no such interface, so `launchctl` stays the way to it.
+## [02]-[CHANGES]
 
-## [03]-[CHANGES_AND_RECOVERY]
+| [INDEX] | [DIFFERENCE]                                  | [EFFECT]                                       |
+| :-----: | :-------------------------------------------- | :--------------------------------------------- |
+|  [01]   | Uploaded program, argument, variable, setting | Restarts, also a manual service that runs      |
+|  [02]   | Same on a timer under systemd                 | Run under way goes on with the former version  |
+|  [03]   | Stopped by hand, or failed under systemd      | Starts, unless `Start::Manual`                 |
+|  [04]   | Ended with success, not under `Always`        | None, it counts as done                        |
+|  [05]   | Start at boot disabled, or `logs`             | Corrected while the service runs               |
+|  [06]   | Missing in the list                           | Stops, unit, variables and program are deleted |
+|  [07]   | Manager of the user does not run              | Files are written for the next login           |
 
-`apply` holds one exclusive lock for the prefix and applies one stage after another. It first reads whether an earlier change was interrupted. The services of a stage share a round trip to journal the files they replace, one to place their new files, one reload and one to forget the journal, and start together. Programs are sent before the journal is written, so a cut while sending leaves nothing to recover, and take their place with the unit files. `apply` looks for overrides again before it changes a service. When a batch of files is refused, its services are tried one at a time, so a service that cannot be placed holds back its dependents alone. They keep running as they were. systemd orders starts by itself, but would start those dependents anyway.
+No second copy runs beside the old one, so a service is away until its new process is ready. Removed services stop first. Then each service starts once those in its `after` are ready. `after` can also name other units of the host, such as `postgresql`. When a dependency restarts, the services behind it run on.
 
-A failure restores the files of its service, and starts it again only when the change had reached its process. A lost connection ends the run after the stage it broke, which is restored through a new one. `recover` waits for the lock and restores each change whose journal is still there. Applying changes over SSH requires a client opened with `Client::open`.
+When `systemctl edit`, `systemctl mask` or a package put another file over a unit, that service is left as it is. `apply` changes the others and returns `ServiceError::Overridden` with the paths, at each run until that file is gone.
 
-`installed` lists the unit files of a prefix and reads their command words, including when the manager is offline. It reads the `Exec` lines this package writes, and returns an unknown command for any other form. The words describe the file and carry no interpretation of programs or scripts launched by it.
+`apply` does what the plan says and does not compare the host again. If time passed since `observe`, observe and plan again.
+
+## [03]-[FAILURE_AND_INTERRUPTION]
+
+| [INDEX] | [EVENT]                                  | [RESULT]                                                                       |
+| :-----: | :--------------------------------------- | :----------------------------------------------------------------------------- |
+|  [01]   | Service does not start or become ready   | Its former files return, and it starts again if it ran. A new one is removed   |
+|  [02]   | Service in its `after` failed            | Runs on unchanged. `ServiceError::FailedDependencies`                          |
+|  [03]   | Connection is lost                       | Services without a known outcome are restored over a new one, and `apply` ends |
+|  [04]   | Process is killed, or its future dropped | Host stays as it was at that moment, some services can be stopped              |
+
+Services that do not depend on a failed one are changed all the same, and `apply` returns every error. It does not wait until a restored service is ready.
+
+After a kill, or when no new connection was possible, call `recover`. Until then, an `apply` that changes a service in the same scope is refused with `ServiceError::Interrupted`, and `Plan::interrupted` lists the services concerned. `recover` returns each of them to its former version, also one that already runs the new version. Then observe and plan again. `recover` can be interrupted and repeated. A cut while a program is sent needs no `recover`.
+
+`apply` holds a lock for its prefix and scope, and a second caller waits for it without a limit. The plan of the second is older than the changes of the first, so let one caller at a time work on a prefix.
 
 ## [04]-[READINESS]
 
-`Readiness::Notify` uses systemd's own protocol. `Readiness::Check` repeats a connection, a request or a command until it succeeds. A look at a port takes a quarter of `within`, from 250 milliseconds to five seconds, on `[::1]` and `127.0.0.1` side by side. The wait ends at `within`, and under systemd as soon as the process of the service ended for good. With a `runner`, systemd runs that command after each start and holds dependents until it ends, and `readiness::wait` performs the same wait for a program that is the runner. Without one the manager waits after it starts the service, and a command check of a system service then runs as root.
+Without `readiness`, a service counts as started once systemd executed the program or launchd loaded the job. A program that exits a moment later goes unnoticed, and the former version does not return.
 
-## [05]-[TIMERS]
+- `Readiness::Check` repeats a TCP connection, an HTTP request or a command on the host until it succeeds or `within` is over
+- Ports are asked on `[::1]` and `127.0.0.1`. HTTP passes with a status below 400. Commands of system services run as `root`
+- `Readiness::Notify` waits for the program's own `READY=1` to systemd
 
-`Service::schedule` runs the program on calendar patterns or an interval in place of keeping it running. Such a service takes no readiness, and gets no variables or working folder it does not state. Linux takes a time zone. systemd skips a time its clock skips and runs a repeated one once. An interval that fits no week, such as 36 hours, first runs 15 minutes after its timer starts, or after one interval if that is shorter. launchd runs it at each load. launchd follows its host's clock and whole minutes, and takes no pattern that states 29 February without 1 April, which it would start then. `status` returns whether the timer is active and enabled, its next and last times and the outcome of the last run.
+Under systemd, the wait also ends when the program ended for good. Once a service is ready, nobody asks again, and a program that hangs later is not restarted.
 
-## [06]-[LOGS]
+`apply` asks alone, and no later start is checked. To hold back the services behind it after a boot or a crash too, name a command as `runner`. systemd runs it on the host after each start, and a program of yours does the wait with `readiness::wait`. Under launchd, `apply` waits instead.
 
-`logs` returns a stream of `LogEntry` values, with the message, its time, its severity, the process that wrote it and a cursor. It starts at the last lines, at a time, or after the cursor of an entry already read. systemd states them for each entry of its journal, and a message arrives whole at any length. launchd keeps lines of text, so an entry there holds its message alone and a log starts at its last lines.
+## [05]-[RESTARTS]
 
-launchd appends to one file without end, so call `rotate_logs` on a schedule there. It works on the files of this computer with the rights of its process. It copies each log past the `Logs` its service states to a numbered file, reads on to what was written meanwhile and empties the live one. A line written between that last read and the cut is lost, and an interrupted rotation can store lines twice. Logs of services that are gone are removed.
+`Restart::OnFailure` leaves a program alone that ended with success, and `Restart::Always` starts it again. Under systemd, one second passes before the first restart, doubling up to 32 seconds from version 254 on. launchd starts a program every ten seconds at most.
 
-`control` starts, restarts, stops, enables, disables or signals a service. Starting a scheduled service runs it now. Stopping, enabling and disabling one act on its schedule.
+`Attempts::Count` gives up after that many starts, however far apart they are. Counting begins again at boot and when `apply` or `control` starts the service. Under systemd, the next plan starts a service that gave up or failed. Under launchd, a failed one with `Restart::Never` stays as it is.
+
+`stop` states the signal and the time until the kill, `TERM` and ten seconds by default. Zero kills at once, under launchd after one second.
+
+## [06]-[TIMERS]
+
+With a `schedule`, a service runs at its times and ends. The crate `croner` parses patterns:
+
+```rust
+#![feature(default_field_values)]
+
+use core::time::Duration;
+
+use croner::Cron;
+use nonempty_collections::nev;
+use zirbana_service_manager::supervision::Scope;
+use zirbana_service_manager::{Schedule, Service, ServiceId, Timing};
+
+fn export() -> Result<Service, Box<dyn std::error::Error>> {
+    let schedule = Schedule { timing: Timing::Calendar { patterns: nev!["30 3 * * *".parse::<Cron>()?], zone: None }, within: Duration::from_hours(1) };
+    Ok(Service { id: ServiceId::new("example.export".to_owned(), Scope::System), program: "/opt/example/export".to_owned(), schedule: Some(schedule), .. })
+}
+```
+
+- Without a `zone`, the clock of the host counts. Times that it skips are skipped, and systemd runs a repeated one once
+- `Timing::Interval` takes a `Period`, which divides a day into whole minutes or a week into whole hours
+- Times of an interval are fixed and derive from the name of the service
+- Other intervals, such as 36 hours, have no `Period`, as neither manager counts them across a restart
+- Under launchd, every `background` service also runs at each load
+- Missed calendar times are made up by one run: under systemd at the next boot, under launchd after sleep alone
+- Times that come during a run start no second one. `within` ends a run that takes longer, so one that hangs holds no later run back
+- Under systemd, `stop` states how a run past `within` is ended
+- Under launchd, the program starts through `/usr/bin/perl`, whose alarm sends `ALRM`. It has to leave that signal alone
+- `Restart::OnFailure` repeats a failed run until it succeeds. `readiness`, `Restart::Always` and counted attempts are refused
+- launchd knows whole minutes, and patterns it cannot follow exactly are refused
+
+## [07]-[CONTROL_AND_LOGS]
+
+`control` starts, restarts, stops, enables, disables or signals one service at once. Your list still decides, so the next plan starts a service that you stopped. For a timer, `Control::Start` runs the program now, and under systemd returns after the run, with its failure. `Control::Stop` also ends a run under way.
+
+`status` returns `None` when no supervisor runs in that scope. Under systemd it holds the state, restarts, and the next and last time of a timer. Under launchd it holds the process or its last exit, and whether the service is disabled.
+
+`logs` streams entries from the last lines, a time or a cursor. The journal of systemd gives each a time, a severity and a cursor, with which a reader continues after a lost connection. Under launchd, entries are lines of text and start at the last lines alone.
+
+Log files of launchd grow without end. Call `rotate_logs` on a schedule on that Mac, with the rights to write them. It keeps `Logs::max_files` files of about `Logs::max_size`, by default the live file and 50 MB, and deletes logs of services that are gone. A line written in the moment the live file is emptied is lost, and an interrupted rotation can store lines twice.
+
+## [08]-[REQUIREMENTS]
+
+- Nightly Rust, as `Service` has default field values
+- Hosts with systemd 244 or newer, `systemd-stdio-bridge`, and `flock` over SSH
+- `root`, or `sudo` without a password, for system scope. On this computer, `sudo` can ask in the terminal
+- `default-features = false` leaves the module `supervision`, whose types state a service. Feature `schema` adds their JSON Schema

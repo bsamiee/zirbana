@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use zirbana_accounts::ProviderError;
 use zirbana_accounts::{Fixed, Identity, Observation, Provider, Refusal, Resource, Standing, is_same};
 #[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "incus"))]
-use zirbana_accounts::{Lookup, Supplier};
+use zirbana_accounts::{Lookup, Recorded, Supplier};
 
-use crate::machines::Machine;
+use crate::machines::{Machine, MachineDisk};
 #[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "incus"))]
 use crate::machines::{DiskDisposition, DiskRetention};
 
@@ -24,7 +24,7 @@ mod azure;
 #[cfg(feature = "digitalocean")]
 pub(crate) mod digitalocean;
 #[cfg(feature = "google")]
-pub(crate) mod google;
+pub mod google;
 #[cfg(feature = "incus")]
 pub mod incus;
 
@@ -87,32 +87,36 @@ impl Resource for Disk {
 
     fn compare(found: &Observation<Self>, change: &Change<'_>, provider: Provider) -> Standing {
         let is_at = |held: &Attachment, place: &Placement<'_>| is_same(provider, &held.machine, &place.machine.identity.id);
-        let fits = |held: &Attachment, place: &Placement<'_>| place.interface.is_none_or(|wanted| held.interface.as_deref().is_some_and(|held| is_same(provider, held, wanted)));
+        let fits = |held: Option<&str>, wanted: &str| held.is_some_and(|held| is_same(provider, held, wanted));
+        let is_placed = |held: &Attachment, place: &Placement<'_>| place.interface.is_none_or(|wanted| fits(held.interface.as_deref(), wanted));
+        let is_this = |held: &MachineDisk| fits(held.id.as_deref(), &found.identity.id);
         let attached = found.observed.attached.as_slice();
-        match change {
+        let standing = match change {
             Change::Grow(bytes) => match found.observed.bytes {
                 Some(held) if held.div_ceil(GIB) > bytes.get().div_ceil(GIB) => Standing::Refused(Refusal::Unsupported("a disk cannot shrink")),
                 Some(held) if held >= bytes.get() => Standing::Settled,
                 _ => Standing::Differs,
             },
             Change::Attach(place) => match attached {
-                [] if place.interface.is_some_and(|wanted| place.machine.observed.disks.iter().any(|held| held.interface.as_deref() == Some(wanted))) =>
+                _ if attached.iter().any(|held| is_at(held, place) && is_placed(held, place)) => Standing::Settled,
+                [] if place.interface.is_some_and(|wanted| place.machine.observed.disks.iter().any(|held| !is_this(held) && fits(held.interface.as_deref(), wanted))) =>
                     Standing::Refused(Refusal::State("the machine holds another disk at the requested interface")),
                 [] => Standing::Differs,
-                [held] if is_at(held, place) && fits(held, place) => Standing::Settled,
                 _ => Standing::Refused(Refusal::State("it is attached to another machine or interface")),
             },
             Change::Detach(place) => match attached.iter().find(|held| is_at(held, place)) {
                 None => Standing::Settled,
-                Some(held) if !fits(held, place) => Standing::Refused(Refusal::State("it is attached at another interface")),
-                Some(_) if place.machine.observed.disks.iter().any(|held| held.boot && held.id.as_deref().is_some_and(|id| is_same(provider, id, &found.identity.id))) =>
-                    Standing::Refused(Refusal::Unsupported("the machine boots from it")),
+                Some(held) if !is_placed(held, place) => Standing::Refused(Refusal::State("it is attached at another interface")),
+                Some(_) if place.machine.observed.disks.iter().any(|held| held.boot && is_this(held)) => Standing::Refused(Refusal::Unsupported("the machine boots from it")),
                 Some(_) => Standing::Differs,
             },
-        }
+        };
+        settling(found, standing)
     }
 
-    fn removal(found: &Observation<Self>) -> Standing { if found.observed.attached.is_empty() { Standing::Differs } else { Standing::Refused(Refusal::State("it is attached to a machine")) } }
+    fn removal(found: &Observation<Self>) -> Standing {
+        settling(found, if found.observed.attached.is_empty() { Standing::Differs } else { Standing::Refused(Refusal::State("it is attached to a machine")) })
+    }
 }
 
 // --- [SNAPSHOTS]
@@ -133,24 +137,35 @@ impl Resource for Snapshot {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(crate) const fn is_busy<T>(found: &Observation<T>) -> bool { !found.ready && found.failure.is_none() }
+
+pub(crate) const fn settling<T>(found: &Observation<T>, standing: Standing) -> Standing {
+    match standing {
+        Standing::Settled | Standing::Differs if is_busy(found) => Standing::Underway,
+        standing => standing,
+    }
+}
+
 #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
 pub(crate) fn bytes(gibibytes: Option<impl TryInto<u64>>) -> Option<u64> { gibibytes?.try_into().ok()?.checked_mul(GIB) }
 
 #[cfg(any(feature = "azure", feature = "google"))]
 async fn check_source(snapshots: &dyn Supplier<Snapshot>, source: Option<&Identity>) -> Result<(), ProviderError> {
     let Some(source) = source else { return Ok(()) };
-    let (provider, found) = (snapshots.provider(), snapshots.find(Lookup::Id(&source.id)).await?);
-    found.is_some_and(|found| found.ready && found.is(provider, source)).ok_or_else(|| provider.refuse(&source.id, "the source snapshot changed or is still being created"))
+    let found = snapshots.require(&Recorded { identity: source.clone(), owner: None, account: None }).await?;
+    let reason = if is_busy(&found) { "the source snapshot is still being created" } else { "the source snapshot failed" };
+    found.ready.ok_or_else(|| snapshots.provider().refuse(&source.id, Refusal::State(reason)))
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "incus"))]
 pub(crate) async fn check_exclusive(disks: &dyn Supplier<Disk>, machine: &Observation<Machine>, disposition: Option<DiskDisposition>) -> Result<(), ProviderError> {
     let deleted = machine.observed.disks.iter().filter(|disk| disposition.map_or(disk.retention, |disposition| disposition.for_disk(disk)) == DiskRetention::Delete);
-    let checks = deleted.filter_map(|disk| Some((disk.id.as_deref()?, disk.boot))).map(async |(id, boot)| {
-        let is_exclusive = disks.read(Lookup::Id(id)).await?.is_some_and(|disk| {
-            (disk.owner == machine.owner || boot && disk.owner.is_none()) && disk.observed.attached.iter().all(|held| is_same(disks.provider(), &held.machine, &machine.identity.id))
-        });
-        is_exclusive.ok_or_else(|| disks.provider().refuse(id, Refusal::Foreign))
+    let is_exclusive = |disk: &Observation<Disk>, boot: bool| {
+        (disk.owner == machine.owner || boot && disk.owner.is_none()) && disk.observed.attached.iter().all(|held| is_same(disks.provider(), &held.machine, &machine.identity.id))
+    };
+    let checks = deleted.filter_map(|disk| Some((disk.id.as_deref()?, disk.boot))).map(async |(id, boot)| match disks.read(Lookup::Id(id)).await? {
+        Some(disk) if is_exclusive(&disk, boot) => Ok(()),
+        found => Err(disks.provider().refuse(id, if found.is_some() { Refusal::Foreign } else { Refusal::Absent })),
     });
     join_all(checks).await.into_iter().collect()
 }

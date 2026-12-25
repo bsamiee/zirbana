@@ -1,13 +1,14 @@
 use std::collections::BTreeMap;
 
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use serde::Serialize;
 use sqlx::types::Json;
-use sqlx::{AssertSqlSafe, Connection, FromRow, PgConnection};
+use sqlx::{FromRow, PgConnection};
 
 use crate::connection::{identifier, literal};
 use crate::databases::{Database, DatabaseSpec};
 use crate::errors::PostgresError;
+use crate::maintenance::change;
 use crate::server::Server;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -41,20 +42,21 @@ impl Server<'_> {
         databases: &[DatabaseSpec<'_>],
         held: &BTreeMap<String, Database>,
     ) -> Result<(BTreeMap<String, Vec<ExtensionChange>>, Vec<(String, PostgresError)>), PostgresError> {
-        let wanted = databases.iter().filter(|database| !database.extensions.is_empty()).collect::<Vec<_>>();
+        let wanted = databases.iter().filter(|database| !database.extensions.is_empty()).into_group_map_by(|database| paths(database.settings));
         if wanted.is_empty() {
             return Ok(Default::default());
         }
-        let changes = self.endpoints.with_session(self.endpoints.database, async |connection| {
-            let mut outcomes = Vec::with_capacity(wanted.len());
-            for DatabaseSpec { name, extensions, settings, .. } in wanted {
-                let installed = held.get(*name).map_or(const { &BTreeMap::new() }, |database| &database.extensions);
-                let changes = changes(&mut *connection, name, extensions, &paths(settings), installed).await;
-                outcomes.push(changes.map(|changes| ((*name).to_owned(), changes)).map_err(|failure| ((*name).to_owned(), failure)));
+        let resolving = self.endpoints.with_session(self.endpoints.database, async |connection| {
+            let mut outcomes = Vec::with_capacity(databases.len());
+            for (paths, sharing) in wanted.into_iter().sorted_by(|(left, _), (right, _)| left.cmp(right)) {
+                select_paths(connection, &paths).await?;
+                let requested = sharing.iter().map(|database| (database.name, database.extensions)).collect();
+                let installed = sharing.iter().filter_map(|database| Some((database.name, &held.get(database.name)?.extensions))).collect();
+                outcomes.extend(resolved(connection, &requested, Some(&installed)).await?);
             }
             Ok(outcomes)
         });
-        Ok(changes.await?.into_iter().partition_result())
+        Ok(resolving.await?.into_iter().partition_result())
     }
 }
 
@@ -62,45 +64,47 @@ fn paths(settings: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     settings.iter().map(|(name, value)| (name.to_ascii_lowercase(), value.clone())).filter(|(name, _)| PATHS.contains(&name.as_str())).collect()
 }
 
-async fn installed(connection: &mut PgConnection) -> Result<BTreeMap<String, String>, sqlx::Error> {
-    sqlx::query_as("SELECT extname::text, extversion FROM pg_catalog.pg_extension").fetch_all(connection).await.map(|rows| rows.into_iter().collect())
+async fn select_paths(connection: &mut PgConnection, paths: &BTreeMap<String, String>) -> Result<(), sqlx::Error> {
+    let selecting = sqlx::query(
+        "SELECT pg_catalog.set_config(name, coalesce($1 ->> name, reset_val), false) FROM pg_catalog.pg_settings
+         WHERE name = ANY($2) AND setting <> coalesce($1 ->> name, reset_val) AND pg_catalog.has_parameter_privilege(name, 'SET')",
+    );
+    selecting.bind(Json(paths)).bind(PATHS).execute(connection).await.map(drop)
 }
 
-async fn changes(
+async fn resolved(
     connection: &mut PgConnection,
-    database: &str,
-    requested: &BTreeMap<String, Option<String>>,
-    paths: &BTreeMap<String, String>,
-    held: &BTreeMap<String, String>,
-) -> Result<Vec<ExtensionChange>, PostgresError> {
+    requested: &BTreeMap<&str, &BTreeMap<String, Option<String>>>,
+    installed: Option<&BTreeMap<&str, &BTreeMap<String, String>>>,
+) -> Result<Vec<Result<(String, Vec<ExtensionChange>), (String, PostgresError)>>, sqlx::Error> {
     #[derive(FromRow)]
     struct Row {
+        database: String,
         #[sqlx(flatten)]
         change: ExtensionChange,
         refusal: Option<String>,
     }
-    let mut transaction = connection.begin().await?;
-    select_paths(&mut transaction, paths).await?;
-    let rows = sqlx::query_as::<_, Row>(include_str!("extensions.sql")).bind(Json(requested)).bind(Json(held)).fetch_all(&mut *transaction).await?;
-    transaction.rollback().await?;
-    let (changes, refused): (Vec<_>, Vec<_>) =
-        rows.into_iter().map(|Row { change, refusal }| refusal.map_or(Ok(change.clone()), |reason| Err(format!("extension {} {reason}", change.name)))).partition_result();
-    refused.is_empty().then_some(changes).ok_or_else(|| PostgresError::refused(format_args!("database `{database}`"), refused.iter().format(", ")))
-}
-
-async fn select_paths(connection: &mut PgConnection, paths: &BTreeMap<String, String>) -> Result<(), sqlx::Error> {
-    sqlx::query("SELECT pg_catalog.set_config(key, value, true) FROM jsonb_each_text($1) WHERE pg_catalog.current_setting(key) <> value").bind(Json(paths)).execute(connection).await.map(drop)
+    let rows = sqlx::query_as::<_, Row>(include_str!("extensions.sql")).bind(Json(requested)).bind(installed.map(Json)).fetch_all(connection).await?;
+    let mut rows = rows.into_iter().into_group_map_by(|row| row.database.clone());
+    let outcomes = requested.keys().map(|&database| {
+        let (changes, refused): (Vec<_>, Vec<_>) = rows.remove(database).into_iter().flatten().partition_map(|Row { change, refusal, .. }| match refusal {
+            None => Either::Left(change),
+            Some(reason) => Either::Right(format!("extension {} {reason}", change.name)),
+        });
+        let refusal = || (database.to_owned(), PostgresError::refused(format_args!("database `{database}`"), refused.iter().format(", ")));
+        refused.is_empty().then(|| (database.to_owned(), changes)).ok_or_else(refusal)
+    });
+    Ok(outcomes.collect())
 }
 
 // --- [EXECUTION]
 
 pub(crate) async fn apply(connection: &mut PgConnection, database: &str, requested: &BTreeMap<String, Option<String>>, paths: &BTreeMap<String, String>) -> Result<(), PostgresError> {
-    let mut transaction = connection.begin().await?;
-    let held = installed(&mut transaction).await?;
-    let changes = changes(&mut transaction, database, requested, paths, &held).await?;
-    select_paths(&mut transaction, paths).await?;
-    for change in changes {
-        sqlx::raw_sql(AssertSqlSafe(change.statement())).execute(&mut *transaction).await?;
+    select_paths(connection, paths).await?;
+    let resolved = resolved(connection, &BTreeMap::from([(database, requested)]), None).await?;
+    let changes = resolved.into_iter().collect::<Result<BTreeMap<_, _>, _>>().map_err(|(_, refusal)| refusal)?;
+    for update in changes.into_values().flatten() {
+        change(connection, database, update.statement()).await?;
     }
-    Ok(transaction.commit().await?)
+    Ok(())
 }

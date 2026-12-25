@@ -30,7 +30,7 @@ async fn data_in_the_volume_of_an_image_outlives_each_new_version() -> Outcome<(
     assert_eq!((volumes(&engine, &next).await?, engine.read_file(&next, STORED, Limits { .. }).await?.as_deref()), (stored.clone(), Some(ORDERS)), "a version that stores at the same path");
     assert_eq!(engine.container(&first.name).await?, None, "a version under another name takes over");
     let refused = refusal(engine.converge(&ContainerSpec { uploads: vec![orders()], ..renamed.clone() }).await)?;
-    assert_matches!(refused, DockerError::SharedUpload { path, .. } if path == STORED);
+    assert_matches!(refused, DockerError::Occupied { path, .. } if path == STORED);
     let moved = engine.converge(&ContainerSpec { image: storing("second", "/moved").await?, ..renamed.clone() }).await.map_err(shown)?;
     assert_eq!(engine.container(&renamed.name).await?.and_then(|held| held.id), Some(moved), "a version that stores elsewhere takes over");
     for volume in &stored {

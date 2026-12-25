@@ -1,4 +1,4 @@
-#![feature(default_field_values, error_reporter)]
+#![feature(default_field_values, error_reporter, ip)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 

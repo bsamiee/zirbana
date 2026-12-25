@@ -13,7 +13,7 @@ fn moments() -> impl Strategy<Value = Timestamp> { prop_oneof![Just(0), Just(-1)
 
 #[property_test]
 fn a_deadline_moves_only_for_new_connections_and_never_to_an_earlier_time(
-    #[strategy = option::of((moments(), 0_u64..4).prop_map(|(at, accepted)| Deadline { at, accepted, .. }))] held: Option<Deadline>,
+    #[strategy = option::of((moments(), 0_u64..4).prop_map(|(at, accepted)| Deadline { at, accepted }))] held: Option<Deadline>,
     #[strategy = moments()] labelled: Timestamp,
     #[strategy = 1_i64..100_000] seconds: i64,
     #[strategy = 0_u64..4] accepted: u64,
@@ -27,8 +27,8 @@ fn a_deadline_moves_only_for_new_connections_and_never_to_an_earlier_time(
         None if labelled < NOW => NOW + time,
         None => labelled,
     };
-    let after = renewed(held.as_ref(), Some(accepted))?;
-    prop_assert_eq!(&after, &Deadline { at, accepted, .. });
-    prop_assert_eq!(&renewed(Some(&after), Some(accepted))?, &after, "a second look at the same count");
-    prop_assert_eq!(renewed(Some(&after), None)?, after, "a container that cannot be sampled");
+    let after = renewed(held.as_ref(), Some(accepted));
+    prop_assert_eq!(&after, &Deadline { at, accepted });
+    prop_assert_eq!(&renewed(Some(&after), Some(accepted)), &after, "a second look at the same count");
+    prop_assert_eq!(renewed(Some(&after), None), after, "a container that cannot be sampled");
 }

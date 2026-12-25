@@ -29,12 +29,12 @@ Another `up` in the same checkout waits until the first has started, then shares
 
 ## [02]-[WHAT_STAYS]
 
-| [INDEX] | [EVENT]                                    | [RESULT]                                                         |
-| :-----: | :----------------------------------------- | :--------------------------------------------------------------- |
-|  [01]   | Ctrl+C, a closed terminal or a killed `up` | Containers go after 10 seconds. An `up` before that keeps them   |
-|  [02]   | Sleep                                      | Session continues after waking                                   |
-|  [03]   | Restart of Docker                          | `up` ends with a failure. Run it again                           |
-|  [04]   | Power loss                                 | Next `up` removes what is left of the old session and starts new |
+| [INDEX] | [EVENT]                                    | [RESULT]                                                             |
+| :-----: | :----------------------------------------- | :------------------------------------------------------------------- |
+|  [01]   | Ctrl+C, a closed terminal or a killed `up` | Containers are stopped 10 seconds later. `up` before that keeps them |
+|  [02]   | Sleep                                      | Session continues after waking                                       |
+|  [03]   | Restart of Docker                          | `up` ends with a failure. Run it again                               |
+|  [04]   | Power loss                                 | Next `up` removes what is left of the old session and starts new     |
 
 Databases, key-value stores and buckets keep their data in Docker volumes. No end of a session deletes them, and the next `up` opens them with the same passwords. Cache entries go with the session, and so do files an app wrote in its container. Services of `apply`, daemons and containers with the default lifetime `stable` keep running. Finished `release` tasks do not run again until [something they use changes](../../crates/infrastructure/deployment/README.md#02-local_apply), also after a killed `up`.
 
@@ -42,7 +42,7 @@ Databases, key-value stores and buckets keep their data in Docker volumes. No en
 
 ### [02.1]-[DELETE_DATA]
 
-Removing a database from the definition keeps its data. To start over with one database, drop it and run `up`, which creates it again and runs its seeds.
+Removing a database from the definition keeps its data. To start over with one database, drop it from a second terminal while `up` runs, as `connect` needs its server. Then run `up` there, which creates the database again, empty, and runs its seeds.
 
 ```sh
 zirbana connect instance:main-app-api-db -- psql -U postgres -c 'DROP DATABASE api_db WITH (FORCE)'
@@ -56,8 +56,8 @@ To remove a whole checkout, end its sessions, delete the folder and run `zirbana
 To empty a checkout and keep the folder, end its sessions and delete containers, volumes and record together. The record holds the passwords, without which a volume left behind cannot be opened.
 
 ```sh
-docker rm --force $(docker ps --all --quiet --filter "label=zirbana.folder=$(pwd -P)")
-docker volume rm $(docker volume ls --quiet --filter "label=zirbana.folder=$(pwd -P)")
+docker ps --all --quiet --filter "label=zirbana.folder=$(pwd -P)" | xargs -r docker rm --force
+docker volume ls --quiet --filter "label=zirbana.folder=$(pwd -P)" | xargs -r docker volume rm
 rm -r ~/.zirbana/checkouts/<backend>.local-<folder>-<digest>
 ```
 
@@ -108,8 +108,17 @@ Local environments run on this computer. If `DOCKER_HOST` or the Docker context 
 - Linux uses the selected socket, then rootless Docker, then `/var/run/docker.sock`. If none answers, Zirbana installs or starts Docker with `sudo`
 - Macs use the selected socket, then Docker Desktop. If neither exists, Zirbana creates a Linux virtual machine in `~/.zirbana/lima`
 - Once that virtual machine exists, it is used before Docker Desktop. Its ports are forwarded to the Mac
+- It needs macOS 13, or 15.5 on an Intel Mac
 - It starts on first use and keeps running. `local({ docker: { start: 'login' } })` starts it at sign-in
 - Set its size with `cpus` and `memory` in the same place. A change restarts it and stops the containers in it, which `plan` names first
+- Sizes that Lima refuses change nothing, and the machine keeps running
+- Commands can fail while it starts or stops. Repeat them
+
+If the virtual machine hangs, end it as a power loss would. Its disk stays, and the next command starts it again:
+
+```sh
+LIMA_HOME=~/.zirbana/lima ~/.zirbana/tools/lima/bin/limactl stop --force zirbana
+```
 
 One background process for each user and engine version removes ended sessions and writes to `~/.zirbana/logs/session.log`. If it is killed, a container called the reaper removes them at once, and each `up` ends with a failure. The reaper holds the Docker socket as root, has no network and removes only objects with a session label of this user. Set `ZIRBANA_REAPER=false` before the first session to run without it. Objects of a killed process then stay until the next session or `zirbana prune`. [Leases](../../crates/hosts/leases/README.md) is the library behind it.
 

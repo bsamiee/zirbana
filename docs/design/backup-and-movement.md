@@ -35,15 +35,16 @@ Each archive holds one database at one moment, and archives of different databas
 With `schedule`, `apply` installs a systemd timer on each machine that hosts a covered database. It runs there without your computer. New databases, schedules and credentials reach the timer with the next `apply`.
 
 - First run comes with the next slot of the timer. Run `zirbana backup create production` for an archive at once
-- State an interval that divides a day, or whole hours that divide a week, such as `6h`, `24h` or `7d`. Its slots are fixed in UTC
+- State an `every` in whole minutes that divide a day, or whole hours that divide a week, such as `6h`, `24h` or `7d`
+- Other intervals, such as `36h` or `2d`, are refused, as no restart would keep them. Slots are fixed in UTC
 - Slots missed while the machine was off run once after it starts
-- Any other interval, such as `36h`, counts from the last run, and a run also follows 15 minutes after each start of the machine
-- Databases of a machine follow one another. Runs end after `every`, and a database they did not reach gets no archive
-- Each archive needs free disk for a compressed copy in Docker's storage and another in the temporary folder
+- Databases of a machine follow one another
+- Runs end after `within`, or after `every` where it is omitted. Databases they did not reach get no archive
+- Each archive needs free disk for a compressed copy in Docker's storage and another in `/var/tmp`, or the folder in `TMPDIR`
 
 `apply` copies the credential variables of the store to the machine. Use a credential that does not expire. If none of them is set, the machine signs in to AWS, Google or Azure as itself, and not as your computer.
 
-`backup create` takes an archive now, with or without a schedule. The copy in the temporary folder is then on the computer that runs the command. If the command was interrupted after its upload, the next one finishes that archive and captures nothing new. Read the time it prints, and run it again if that time is old.
+`backup create` takes an archive now, with or without a schedule. That second copy is then on the computer that runs the command. If the command was interrupted after its upload, the next one finishes that archive and captures nothing new. Read the time it prints, and run it again if that time is old.
 
 ## [03]-[FAILURE_AND_RETENTION]
 
@@ -57,6 +58,8 @@ zirbana connect machine:web production -- sudo journalctl --unit zirbana.backup-
 Its unit name ends in `<backend>.<environment>`. `backup list` prints service, database, archive ID, moment of capture and size, newest first.
 
 After each new archive of a database, all but its newest `keep` archives are deleted. Archives of `backup create` count too, so many of them push out scheduled ones. Unfinished uploads older than `every` go as well.
+
+An archive that cannot be read, for example after a copy without its metadata, counts as none of them and is not deleted. `backup list` names it, and each run reports a failure until you delete it at the store. While it can be newer than the newest readable one, `backup test` needs an archive ID.
 
 - Databases with failing runs lose no archive
 - Without a schedule, nothing is deleted. The same holds once the database or its schedule leaves the definition
