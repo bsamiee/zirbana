@@ -47,11 +47,11 @@ Files in the volume of an image move to the new version when it declares the sam
 | :-----: | :-------------- | :------------------------------------------- | :------------------------------- |
 |  [01]   | None            | Running, and healthy if the image has checks | Engine repeats the image's check |
 |  [02]   | `Command`       | Command exits with status 0                  | Engine repeats the command       |
-|  [03]   | `Http` or `Tcp` | Helper container in its network reaches it   | Asked once more by the next plan |
+|  [03]   | `Http` or `Tcp` | Helper container in its network reaches it   | Next plan asks, unless recorded  |
 
 Results the engine recorded before the wait do not count. A failure names the command, its status and the first and last lines it printed.
 
-`Observation::ready` takes the IDs of containers a caller saw ready and recorded. A plan starts no probe for them, unless one restarted and could still be starting. Nothing then tells whether a server still answers after days, so state a command or watch it from outside.
+Each plan of a running container with an HTTP or TCP probe asks it again, `converge` included. A caller that saw it ready can record its ID and state it in `Observation::ready`. The plan then asks only if the container restarted and could still be starting. State a command as probe, or watch the server from outside, to learn that it stopped answering.
 
 Set `healthcheck` in the request to change the interval, timeout or retries, or to add a command beside an HTTP probe.
 
