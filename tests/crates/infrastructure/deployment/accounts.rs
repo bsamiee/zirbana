@@ -12,7 +12,7 @@ use zirbana::names::Name;
 use zirbana::project::{Document, Project, Version};
 use zirbana::reference::Address;
 use zirbana_accounts::digitalocean::{Client, owner_tag};
-use zirbana_accounts_tests::{Outcome, Shelf, connected};
+use zirbana_accounts_tests::{Objects, Outcome, Shelf, connected};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::plan::{Apps, Proposal};
@@ -139,18 +139,18 @@ fn a_network_of_another_account_is_never_ordered_a_second_time() -> Outcome {
 fn a_subnet_stays_with_its_routes_while_somebody_else_has_a_machine_in_it() -> Outcome {
     const OCCUPANT: &str = "vpcs/office/subnets/apps/members/stranger";
     const OWN: &str = "network:office/subnet:10.30.1.0/24";
-    let shelf = |is_occupied: bool| {
-        Shelf::digitalocean(move |objects| {
-            objects.stock("vpcs", "vpcs/office", &json!({ "id": "office", "name": "office", "region": "fra1", "ip_range": "10.30.0.0/16" }));
-            objects.stock("subnets", "vpcs/office/subnets/apps", &json!({ "id": "apps", "name": "apps", "region": "fra1", "ip_range": "10.30.1.0/24", "default": false }));
-            if is_occupied {
-                objects.stock("members", OCCUPANT, &json!({ "name": "stranger", "urn": "do:droplet:99" }));
-            }
-        })
-    };
+    fn stocked(objects: &mut Objects) {
+        objects.stock("vpcs", "vpcs/office", &json!({ "id": "office", "name": "office", "region": "fra1", "ip_range": "10.30.0.0/16" }));
+        objects.stock("subnets", "vpcs/office/subnets/apps", &json!({ "id": "apps", "name": "apps", "region": "fra1", "ip_range": "10.30.1.0/24", "default": false }));
+    }
+
+    let occupied = Shelf::digitalocean(|objects| {
+        stocked(objects);
+        objects.stock("members", OCCUPANT, &json!({ "name": "stranger", "urn": "do:droplet:99" }));
+    });
     let office = |subnets: Value| json!({ "networks": [{ "id": "network:office", "blocks": ["10.30.0.0/16"], "provider": { "digitalocean.vpc": { "region": "fra1" } }, "subnets": subnets }] });
-    for is_occupied in [true, false] {
-        connected(shelf(is_occupied), |_, runtime| {
+    for (is_occupied, shelf) in [(true, occupied), (false, Shelf::digitalocean(stocked))] {
+        connected(shelf, |_, runtime| {
             let recorded = |state: &mut Snapshot, at| {
                 let earlier = json!({ "schema": Version::VERSION, "backend": "tools", "environments": [with_id(office(json!([{ "cidr": "10.30.1.0/24" }])))] });
                 state.declared = Project::from_json(earlier.to_string().as_bytes())?.into_document().environments.into_iter().next().map(Box::new);
