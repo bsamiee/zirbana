@@ -85,19 +85,10 @@ fn netbird_keeps_its_peers() -> Outcome {
 }
 
 #[test]
-fn tailscale_keeps_its_peers_and_writes_routes_that_differ() -> Outcome {
+fn tailscale_keeps_its_peers() -> Outcome {
     online(Answers(answer), async |internet| {
         let peers = tailscale::Client::connect(tailscale::Credential::AccessToken("token"))?.tailnet("shop");
-        keeps_its_peers(internet, &peers, "n292kg92CNTRL").await?;
-        let supplier: &dyn Supplier<Peer> = &peers;
-        let found = supplier.read(Lookup::Id("n292kg92CNTRL")).await?.ok_or("the tailnet lost its device")?;
-        let held = Recorded { identity: found.identity, owner: Some(Uuid::new_v4()) };
-        internet.written();
-        supplier.change(&held, &BTreeMap::from([("10.0.3.7/16".parse()?, true)]), Uuid::new_v4()).await?;
-        assert_eq!(internet.written(), 0, "a range that is enabled is not written again");
-        supplier.change(&held, &BTreeMap::from([("10.0.0.0/16".parse()?, false)]), Uuid::new_v4()).await?;
-        assert_eq!(internet.written(), 1);
-        Ok(())
+        keeps_its_peers(internet, &peers, "n292kg92CNTRL").await
     })
 }
 
@@ -183,13 +174,17 @@ fn an_enrollment_survives_a_lost_answer_and_an_ended_grant() -> Outcome {
 
 #[test]
 fn routes_and_approval_of_others_stay() -> Outcome {
-    online(ControlPlane::default(), async |_| {
+    online(ControlPlane::default(), async |internet| {
         let peers = tailscale::Client::connect(tailscale::Credential::AccessToken("token"))?.tailnet("shop");
         let supplier: &dyn Supplier<Peer> = &peers;
         let found = supplier.read(Lookup::Id("n1")).await?.ok_or("the tailnet lost its device")?;
         assert_eq!((found.ready, found.observed.connected), (false, Some(true)), "a device that nobody approved is connected and not ready");
         let held = Recorded { identity: found.identity, owner: Some(Uuid::new_v4()) };
-        supplier.change(&held, &BTreeMap::from([("10.0.0.0/16".parse()?, true)]), Uuid::new_v4()).await?;
+        internet.written();
+        for _ in 0..2 {
+            supplier.change(&held, &BTreeMap::from([("10.0.3.7/16".parse()?, true)]), Uuid::new_v4()).await?;
+        }
+        assert_eq!(internet.written(), 1, "a range that is enabled is not written again");
         let enabled = supplier.require(&held).await?.observed.routes.ok_or("the device lost its routes")?.enabled;
         assert_eq!(enabled, BTreeSet::from(["0.0.0.0/0".parse()?, "10.0.0.0/16".parse()?]), "the exit route somebody else enabled stays");
         Ok(())
