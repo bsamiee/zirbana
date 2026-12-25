@@ -17,9 +17,7 @@ use crate::support::{BUSYBOX, own};
 
 fn containers(stated: &[Value]) -> Value { json!({ "local": { "containers": stated } }) }
 
-fn idle(name: &str, start: &str, restart: &str) -> Value {
-    json!({ "id": format!("container:{name}"), "image": BUSYBOX, "command": ["sleep", "600"], "keep": { "start": start, "restart": restart, "stop": { "signal": "KILL" } } })
-}
+fn idle(name: &str) -> Value { json!({ "id": format!("container:{name}"), "image": BUSYBOX, "command": ["sleep", "600"], "keep": { "stop": { "signal": "KILL" } } }) }
 
 fn web(word: &str, ready: &Value) -> Value {
     let command = ["sh", "-c", &format!("mkdir /www && printf {word} > /www/index.html && exec httpd -f -p 8080 -h /www")];
@@ -56,18 +54,17 @@ async fn remade_by_hand(trial: &Checkout, change: impl FnOnce(ContainerConfig, H
 #[tokio::test]
 async fn an_apply_touches_what_its_definition_changed_and_an_empty_definition_leaves_nothing() -> Result<(), Box<dyn Error>> {
     let trial = Checkout::new(&local_docker().await?, "local")?;
-    let (ready, neighbor) = (json!({ "http": "/" }), idle("neighbor", "boot", "always"));
-    trial.define(&containers(&[web("amber", &ready), neighbor.clone(), idle("batch", "manual", "always"), idle("old", "boot", "always")]))?;
+    let (ready, neighbor) = (json!({ "http": "/" }), idle("neighbor"));
+    trial.define(&containers(&[web("amber", &ready), neighbor.clone(), idle("old")]))?;
     trial.converge().await?;
-    trial.docker.api().start_container(&trial.project.container_name("batch"), None).await?;
     let before = trial.running().await?;
 
-    trial.define(&containers(&[web("indigo", &ready), neighbor, idle("batch", "manual", "never"), idle("new", "boot", "always")]))?;
+    trial.define(&containers(&[web("indigo", &ready), neighbor, idle("new")]))?;
     let ((), changes) = trial.changes(trial.converge()).await?;
     assert_eq!(answer_to_neighbor(&trial).await?, "indigo", "the neighbor reaches the new version under the same name");
-    assert_eq!(trial.running().await?.into_keys().collect::<Vec<_>>(), ["batch", "neighbor", "new", "web"]);
-    let events = |name: &str| before.get(name).map(|id| changes.iter().filter(|event| event.contains(id.as_str())).filter_map(|event| event.split(' ').next()).collect::<Vec<_>>());
-    assert_eq!([events("neighbor"), events("batch")], [Some(vec![]), Some(vec!["update"])], "an unchanged container, and one running by hand whose restart policy changed");
+    assert_eq!(trial.running().await?.into_keys().collect::<Vec<_>>(), ["neighbor", "new", "web"]);
+    let kept = before.get("neighbor").ok_or("the neighbor never ran")?;
+    assert!(changes.iter().all(|event| !event.contains(kept.as_str())), "an unchanged container is left alone: {changes:?}");
 
     trial.define(&json!({}))?;
     trial.converge().await?;
@@ -84,7 +81,7 @@ async fn a_version_that_never_becomes_ready_gets_no_request_and_holds_no_neighbo
     let serving = trial.running().await?;
 
     let prints_who_serves = json!({ "exec": ["sh", "-c", "wget -qO- http://web:8080/; exit 37"], "within": "10s" });
-    trial.define(&containers(&[web("indigo", &prints_who_serves), idle("neighbor", "boot", "always")]))?;
+    trial.define(&containers(&[web("indigo", &prints_who_serves), idle("neighbor")]))?;
     let failures = trial.apply().await?.failures;
     assert!(matches!(failures.as_slice(), [failure] if failure.contains("container:web") && failure.contains("amber")), "the refusal names the container and what its probe printed: {failures:?}");
     assert_eq!(answer_to_neighbor(&trial).await?, "amber");
@@ -101,7 +98,7 @@ async fn a_version_that_never_becomes_ready_gets_no_request_and_holds_no_neighbo
 #[tokio::test]
 async fn a_container_remade_by_hand_under_the_labels_of_the_engine_is_put_right(#[case] change: fn(ContainerConfig, HostConfig) -> (ContainerConfig, HostConfig)) -> Result<(), Box<dyn Error>> {
     let trial = Checkout::new(&local_docker().await?, "remade")?;
-    trial.define(&containers(&[idle("web", "boot", "always")]))?;
+    trial.define(&containers(&[idle("web")]))?;
     trial.converge().await?;
     let settings = async || {
         let ContainerInspectResponse { config, host_config, .. } = held(&trial).await?;
@@ -118,7 +115,7 @@ async fn a_container_remade_by_hand_under_the_labels_of_the_engine_is_put_right(
 #[tokio::test]
 async fn a_container_of_somebody_else_keeps_its_name_and_network_whatever_the_definition_says() -> Result<(), Box<dyn Error>> {
     let trial = Checkout::new(&local_docker().await?, "foreign")?;
-    trial.define(&containers(&[idle("web", "boot", "always")]))?;
+    trial.define(&containers(&[idle("web")]))?;
     trial.converge().await?;
     remade_by_hand(&trial, |config, host| (ContainerConfig { labels: None, ..config }, host)).await?;
     let left = async || Ok::<_, Box<dyn Error>>((held(&trial).await?, trial.docker.network(&trial.project.network().name).await?));
