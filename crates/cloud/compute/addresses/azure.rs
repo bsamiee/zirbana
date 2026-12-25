@@ -11,12 +11,12 @@ use itertools::Itertools;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{InterfaceAddress, NETWORK_API, NetworkInterface, Reference, Resource, ResourceId, ResourceType, Subscription};
+use zirbana_accounts::azure::{DeleteOption, InterfaceAddress, NETWORK_API, NETWORK_INTERFACES, NetworkInterface, Reference, Resource, ResourceId, ResourceType, Subscription};
 use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, ProviderError, Refusal, Submission, is_same};
 
 use super::{Address, AddressFamily, Change, Request, finished, selected};
 use crate::disks::{Attachment, Placement};
-use crate::machines::azure::{DeleteOption, NETWORK_INTERFACES, PROVIDER, cards, joined, public, read};
+use crate::machines::azure::{PROVIDER, cards, joined, public, read};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
