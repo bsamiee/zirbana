@@ -52,7 +52,7 @@ async fn names_all_inside(internet: &Internet, networks: &dyn Networks, want: &[
 
 async fn refuses_another_range(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
     let ordered = |range: &str| Ok::<_, Box<dyn Error>>(Topology::new([("shop".to_owned(), Arc::clone(&networks), spec(range)?)], BTreeMap::new())?);
-    let settle = async |topology: Topology| topology.reconcile(None, Uuid::new_v4(), Duration::from_mins(5)).await;
+    let settle = async |topology: Topology| topology.reconcile(None, Duration::from_mins(5)).await;
     settle(ordered("10.20.0.0/16")?).await?;
     internet.written();
     let answer = settle(ordered("10.30.0.0/16")?).await;

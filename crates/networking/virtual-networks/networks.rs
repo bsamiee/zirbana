@@ -1,4 +1,5 @@
 use core::future::ready;
+use std::collections::BTreeSet;
 
 use futures::{StreamExt, TryStreamExt, stream};
 #[cfg(any(feature = "aws", feature = "digitalocean"))]
@@ -65,7 +66,10 @@ impl dyn Networks + '_ {
             _ => false,
         };
         let parts = [listed::<Subnet>(self), listed::<Peering>(self)].into_iter().chain(self.nat_gateways().map(listed));
-        stream::select_all(parts).try_filter(|found| ready(is_inside(found))).try_collect().await
+        let inside = stream::select_all(parts).try_filter(|found| ready(is_inside(found))).try_collect::<Vec<_>>().await?;
+        let peers = inside.iter().filter_map(|found| found.observed.try_as_peering_ref()).filter(|peering| peering.network == network).map(|peering| peering.remote.clone()).collect::<BTreeSet<_>>();
+        let is_returned = |found: &Observation<Resource>| found.observed.try_as_peering_ref().is_some_and(|peering| peering.network != network && peers.contains(&peering.network));
+        Ok(inside.into_iter().filter(|found| !is_returned(found)).collect())
     }
 }
 
