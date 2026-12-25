@@ -52,7 +52,7 @@ async fn operate(image: &PinnedImage, password: &SecretString, logins: &BTreeMap
 - `Installation` derives preloaded libraries, background worker databases and replication settings from the extensions each database requests
 - `Server::containers` returns container definitions for a caller with its own Docker plan
 - `Server::needs_restart` names the container a change restarts. `Server::reload` checks the file first, applies the rest in place, and restores the former file on failure. Pooled sessions older than the load are retired
-- `Server::observe`, `plan` and `apply` are the steps of `reconcile`. Unreadable, refused and failed databases are returned by name, and `apply` finishes the others independently
+- `Server::reconcile` runs `observe`, `plan` and `apply`. They return unreadable, refused and failed databases by name and finish the others
 - Sessions use a forwarded port when Docker is reached over SSH
 
 ## [02]-[RECOVERY]
@@ -106,7 +106,7 @@ Writers read, change and maintain tables, so they can refresh a materialized vie
 
 ## [05]-[DECLARED_SCHEMAS]
 
-`Declaration` holds a folder of SQL. Planning runs the folder on a temporary server that matches the live database, reads both catalogs and compares every object.
+`Declaration` holds a folder of SQL. Planning runs the folder on a temporary server that matches the live database, reads both catalogs and compares every object. It then gives that server the live schema, replays the statements and reads the locks PostgreSQL took.
 
 - Changes that need no scan run in one transaction. Indexes build concurrently, and constraints on existing tables validate after it
 - After an interruption, the next plan reads the catalog and finishes the rest, including an invalid index
@@ -115,6 +115,12 @@ Writers read, change and maintain tables, so they can refresh a materialized vie
 - Apply reads the catalog again and fails while any object still differs
 - Collations, operators, text search, casts, languages, foreign tables, publications, subscriptions and event triggers are refused by name
 - `Declaration::lock_timeout` bounds each lock wait, including during concurrent index builds. It defaults to 3 seconds
+
+`Server::plan` returns the difference as `DatabaseChange::ApplySchema`. Its `compared` holds a `schema::Comparison`, the reason the comparison must wait for another change of the plan, or `None` for a new database.
+
+- `Comparison::changes` holds the statements in run order (`before`, `together`, `online`) and the allowed `hazards` among them
+- `Comparison::locks` holds each `schema::changes::Lock` of the replay, or the reason the replay failed
+- `Lock::reads` is true when reads wait besides writes. `Lock::work` is a brief `Definition`, a `Scan` of the rows or a `Rewrite`
 
 ## [06]-[STATEMENT_DESCRIPTION]
 

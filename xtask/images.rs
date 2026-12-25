@@ -29,8 +29,16 @@ pub(crate) async fn pin(workspace: &Metadata, keys: &BTreeSet<String>) -> Result
         .iter_mut()
         .flat_map(|(path, _, catalog)| {
             let path = &*path;
-            catalog.iter_mut().filter(move |(key, _)| keys.is_empty() || keys.contains(key.get())).map(move |(key, row)| {
-                let stated = row.as_value_mut().and_then(|setting| Some((setting.as_str()?.parse::<Reference>(), setting)));
+            let selected = catalog.iter_mut().filter(move |(key, _)| keys.is_empty() || keys.contains(key.get()));
+            let rows = selected.flat_map(|(key, row)| {
+                let settings = match row.as_value_mut() {
+                    Some(Value::Array(releases)) => releases.iter_mut().map(Some).collect(),
+                    setting => vec![setting],
+                };
+                settings.into_iter().map(move |setting| (key.get().to_owned(), setting))
+            });
+            rows.map(move |(key, row)| {
+                let stated = row.and_then(|setting| Some((setting.as_str()?.parse::<Reference>(), setting)));
                 let (parsed, setting) = stated.ok_or_else(|| format!("{path}: image `{key}` needs an OCI reference"))?;
                 let named = parsed.map_err(|error| format!("{path}: image `{key}`: {error}"))?;
                 let tag = named.tag().ok_or_else(|| format!("{path}: image `{key}` needs a tag"))?;

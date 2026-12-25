@@ -51,7 +51,7 @@ def platform_manifest($version; $platform):
 
 def launcher_manifest($version; platforms):
     del(.devDependencies)
-    | ((.exports, .imports)[] | select(endswith(".ts"))) |= "./dist/\(ltrimstr("./") | rtrimstr(".ts")).js"
+    | ((.exports, .imports, .sideEffects)[] | select(endswith(".ts"))) |= "./dist/\(ltrimstr("./") | rtrimstr(".ts")).js"
     | . + {
         $version,
         bin: {(.name): "dist/launcher.js"},

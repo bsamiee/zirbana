@@ -51,5 +51,6 @@ def _read[Found](app: str, form: type[Found], values: Mapping[str, str] | None, 
 
     found = decode(form, name)
     if refused:
-        raise LookupError(f"app {app} cannot read its resources: {', '.join(refused)}: start it with `zirbana exec app:{app} -- <command>`")
+        advice = f": start it with `zirbana exec app:{app} -- <command>`" if source is environ else ""
+        raise LookupError(f"app {app} cannot read its resources: {', '.join(refused)}{advice}")
     return cast("Found", found)

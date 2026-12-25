@@ -111,9 +111,9 @@ struct Catalog {
 impl Catalog {
     async fn read(connection: &mut PgConnection, statements: &[(&str, PgStatement)]) -> Result<Self, DescribeError> {
         let columns = statements.iter().flat_map(|(_, statement)| statement.columns());
-        let types = statements.iter().flat_map(|(_, statement)| parameters(statement)).chain(columns.clone().map(sqlx::Column::type_info)).filter_map(PgTypeInfo::oid);
+        let kinds = statements.iter().flat_map(|(_, statement)| parameters(statement)).chain(columns.clone().map(sqlx::Column::type_info)).filter_map(PgTypeInfo::oid);
         let (relations, attributes): (Vec<_>, Vec<_>) = columns.filter_map(origin).unique().unzip();
-        let query = sqlx::query_as::<_, (Json<BTreeMap<u32, Type>>, Vec<(Oid, i16)>)>(include_str!("statements.sql")).bind(types.unique().collect_vec()).bind(relations).bind(attributes);
+        let query = sqlx::query_as::<_, (Json<BTreeMap<u32, Type>>, Vec<(Oid, i16)>)>(include_str!("statements.sql")).bind(kinds.unique().collect_vec()).bind(relations).bind(attributes);
         let (Json(types), required) = query.fetch_one(connection).await.map_err(|error| DescribeError::Catalog { error: Box::new(error) })?;
         Ok(Self { types, required: required.into_iter().collect() })
     }

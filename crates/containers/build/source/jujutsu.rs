@@ -1,29 +1,37 @@
+use core::iter;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
+use gix::ObjectId;
 use gix::bstr::{BString, ByteSlice};
-use gix::{ObjectId, Repository};
+use gix::index::entry::Flags;
+use tokio::io::empty;
 use tokio::process::Command;
 use zirbana_filesystem::existing;
+use zirbana_terminal::process::{Process, line};
 
-use crate::source::{Captured, Refusal, SourceError, git};
+use crate::source::{Captured, Refusal, SourceError, bare, git};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub(super) struct WorkingCopy {
-    pub(super) store: PathBuf,
+    store: PathBuf,
+    root: PathBuf,
+    folder: PathBuf,
     commit: ObjectId,
     conflicted: Vec<(BString, Refusal)>,
-    prefix: PathBuf,
 }
 
 impl WorkingCopy {
-    pub(super) fn capture(self, repository: &Repository) -> Result<Captured, SourceError> {
+    pub(super) fn capture(self) -> Result<Captured, SourceError> {
+        let mut repository = gix::open(self.store)?;
+        repository.set_workdir(self.root)?;
         let tree = repository.find_commit(self.commit)?.tree_id()?.detach();
-        let refused = self.conflicted.into_iter().chain(git::lfs_pointers(repository, tree)?).collect();
-        Ok(Captured { tree, prefix: self.prefix, refused })
+        let mut index = repository.index_from_tree(&tree)?;
+        index.entries_mut().iter_mut().for_each(|entry| entry.flags.insert(Flags::ASSUME_VALID));
+        let (storage, _) = bare(repository.object_hash())?;
+        git::write(storage, repository, &index.into(), &self.folder, self.conflicted)
     }
 }
 
@@ -38,8 +46,7 @@ pub(super) async fn working_copy(folder: &Path) -> Result<Option<WorkingCopy>, S
         None => (working.as_slice(), Vec::new()),
     };
     let commit = ObjectId::from_hex(commit.trim_ascii())?;
-    let prefix = folder.strip_prefix(root).unwrap_or_else(|_| Path::new("")).to_owned();
-    Ok(Some(WorkingCopy { store: root.join(OsStr::from_bytes(store.trim_ascii_end())), commit, conflicted, prefix }))
+    Ok(Some(WorkingCopy { store: root.join(OsStr::from_bytes(store.trim_ascii_end())), root: root.to_owned(), folder: folder.to_owned(), commit, conflicted }))
 }
 
 fn workspace(folder: &Path) -> Result<Option<&Path>, SourceError> {
@@ -56,8 +63,7 @@ fn workspace(folder: &Path) -> Result<Option<&Path>, SourceError> {
 
 async fn ask(root: &Path, arguments: &[&str]) -> Result<Vec<u8>, SourceError> {
     let mut command = Command::new("jj");
-    command.arg("--repository").arg(root).args(arguments).stdin(Stdio::null()).kill_on_drop(true);
-    let line = format!("{:?}", command.as_std());
-    let output = command.output().await.map_err(|source| SourceError::Start { command: line.clone(), source })?;
-    if output.status.success() { Ok(output.stdout) } else { Err(SourceError::Ended { command: line, status: output.status, stderr: String::from_utf8_lossy_owned(output.stderr) }) }
+    command.arg("--repository").arg(root).args(arguments);
+    let name = line(iter::once(command.as_std().get_program()).chain(command.as_std().get_args()));
+    Process::spawn(&mut command, name, SourceError::from, SourceError::from)?.success(empty()).await
 }

@@ -21,8 +21,8 @@ use crate::pgbouncer::PoolerLimits;
 use crate::roles::connection_limits::{ConnectionLimits, required_roles};
 use crate::roles::privileges::Reach;
 use crate::roles::{self, LoginSpec, Role, RoleNames, RoleState};
-use crate::schema::Declaration;
-use crate::schema::changes::{Catalog, HazardKind};
+use crate::schema::changes::HazardKind;
+use crate::schema::{Comparison, Declaration};
 use crate::server::{LiveState, MAX_IDENTIFIER_LENGTH, Server};
 use crate::{database_settings, extensions};
 
@@ -136,7 +136,7 @@ pub enum DatabaseChange {
     SetTempFileLimit { database: String, roles: Vec<String>, kibibytes: Option<i32> },
     UpdateExtensions { database: String, extensions: BTreeMap<String, Option<String>>, library_paths: BTreeMap<String, String> },
     Configure { database: String, settings: BTreeMap<String, String> },
-    ApplySchema { database: String, roles: RoleNames, files: Vec<(PathBuf, Vec<u8>)>, allowed_hazards: BTreeSet<HazardKind>, digest: String, lock_timeout: Duration, desired: Option<Catalog> },
+    ApplySchema { database: String, roles: RoleNames, files: Vec<(PathBuf, Vec<u8>)>, allowed_hazards: BTreeSet<HazardKind>, digest: String, lock_timeout: Duration, compared: Option<Result<Box<Comparison>, String>> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -325,7 +325,7 @@ impl DatabaseSpec<'_> {
                 allowed_hazards: declared.allowed_hazards.clone(),
                 digest: declared.digest(),
                 lock_timeout: declared.lock_timeout,
-                desired: None,
+                compared: None,
             }),
         ];
         (changes.into_iter().flatten().collect(), refusals)
@@ -344,8 +344,8 @@ impl Server<'_> {
         let changing = changes.iter().filter(|change| prepares(change)).filter_map(|change| change.database().map(str::to_owned)).collect::<BTreeSet<_>>();
         let comparing = stream::iter(changes).map(async |change| {
             let database = change.database().unwrap_or_default().to_owned();
-            let held = observed.databases.get(&database).filter(|_| !changing.contains(&database));
-            Box::pin(self.compared(change, (held.is_some(), held.and_then(|held| held.schema.digest())))).await.map_err(|failure| (database, Box::new(failure)))
+            let extensions = observed.extension_changes.get(&database).map_or_default(Vec::as_slice);
+            Box::pin(self.compared(change, observed.databases.get(&database), extensions, changing.contains(&database))).await.map_err(|failure| (database, Box::new(failure)))
         });
         let (compared, uncompared): (Vec<_>, Vec<_>) = comparing.buffered(self.concurrency.get()).collect::<Vec<_>>().await.into_iter().partition_result();
         failures.extend(uncompared.into_iter().map(|(database, failure)| (database, *failure)));

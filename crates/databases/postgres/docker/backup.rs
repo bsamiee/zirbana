@@ -244,7 +244,7 @@ pub async fn rehearse(docker: &Docker, namespace: &Namespace, image: &str, snaps
     with_disposable(docker, namespace, server, async |helper| {
         let manifest = helper.receive(archive).await?;
         let administrator = helper.administrator("127.0.0.1", ADMINISTRATOR, &password);
-        let restored = manifest.restore(manifest.replica.create(administrator, &snapshot.database).await?, JOBS).await?;
+        let restored = manifest.restore(manifest.replica.create(administrator, &snapshot.database, &BTreeSet::new()).await?, JOBS).await?;
         let (database, jobs) = (identifier(&snapshot.database), format!("--jobs={JOBS}"));
         administrator.run("pg_amcheck", &["--database", &database, &jobs, "--install-missing", "--heapallindexed", "--checkunique"], None).await?;
         Ok(restored)
