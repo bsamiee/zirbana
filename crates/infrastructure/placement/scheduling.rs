@@ -14,7 +14,6 @@ use zirbana::literal;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::resource::postgres::Setting;
-use zirbana::route::Ingress;
 use zirbana_postgres::installation::Installation;
 
 use self::model::{Eligible, Model};
@@ -57,6 +56,7 @@ pub struct Allocation<'placement> {
 pub struct Schedule {
     candidates: Intent,
     gateway: Option<Demand>,
+    ports: BTreeMap<(Id<{ Kind::Machine }>, NonZero<u16>), Site>,
     settings: BTreeMap<String, Setting>,
     within: Subject,
     change: Change,
@@ -127,7 +127,7 @@ impl Schedule {
         if refused.is_empty() || refused.len() == tried { Ok((assigned, refused)) } else { self.separately(refused.keys().cloned().collect(), assigned, refused, options) }
     }
 
-    const fn model<'model>(&'model self, workloads: &'model Workloads) -> Model<'model> { Model { workloads, evidence: &self.evidence, paths: &self.paths } }
+    const fn model<'model>(&'model self, workloads: &'model Workloads) -> Model<'model> { Model { workloads, evidence: &self.evidence, paths: &self.paths, ports: &self.ports } }
 
     fn workloads(&self, change: &Change) -> Result<(Workloads, Vec<Instance<InstancePlacement<Candidates>>>), PlanError> {
         let (candidates, evidence) = (&self.candidates, &self.evidence);
@@ -246,13 +246,11 @@ impl Intent {
         });
         candidates.dependencies.links.extend(extending);
         let gateway = environment.ingress.as_ref().map(|ingress| {
-            let public = environment.public_ingress(&self.routes).into_iter();
-            let ports = public.flat_map(|public| [Some(Ingress::HTTP_PORT), public.certificates.as_ref().map(|_| Ingress::HTTPS_PORT)]).flatten().filter_map(NonZero::new);
             let compute = Compute { memory: service_memory(ServiceKind::ReverseProxy, ServiceEngine::Traefik), .. };
-            Demand { compute, ports: ports.collect(), elastic: true, ..Demand::pinned((&ingress.machine).into(), &ingress.machine) }
+            Demand { compute, elastic: true, ..Demand::pinned((&ingress.machine).into(), &ingress.machine) }
         });
-        let paths = Routes::new(document, environment, &evidence, true);
-        Schedule { candidates, gateway, settings: environment.postgres.clone(), within: Subject::from(&environment.id), change, evidence, paths }
+        let (paths, ports) = (Routes::new(document, environment, &evidence, true), environment.reserved_ports(&self.routes).collect());
+        Schedule { candidates, gateway, ports, settings: environment.postgres.clone(), within: Subject::from(&environment.id), change, evidence, paths }
     }
 }
 
@@ -262,10 +260,10 @@ impl Placement {
     }
 
     pub fn admit(&self, document: &Document, environment: &Environment, evidence: &Evidence) -> (Routes, Result<(), PlanError>) {
-        let paths = Routes::new(document, environment, evidence, false);
+        let (paths, ports) = (Routes::new(document, environment, evidence, false), environment.reserved_ports(&self.routes).collect());
         let requested = self.workloads.requested.iter().map(|(workload, demand)| (workload.clone(), demand.clone().observed(evidence)));
         let workloads = Workloads { requested: requested.collect(), held: self.workloads.held.clone(), prerequisites: self.workloads.prerequisites.clone() };
-        let admission = Model { workloads: &workloads, evidence, paths: &paths }.admit();
+        let admission = Model { workloads: &workloads, evidence, paths: &paths, ports: &ports }.admit();
         (paths, admission)
     }
 }

@@ -45,9 +45,10 @@
         },
         {
             "id": "environment:everyone",
-            "ingress": { "machine": "machine:edge" },
+            "zone": { "externalZone": { "id": "zone:example.edu" } },
+            "ingress": { "related": { "machine": "machine:edge" } },
             "machines": [
-                { "id": "machine:edge", "existing": "10", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } } },
+                { "id": "machine:edge", "existing": "10", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": { "refused": 80 } } },
                 { "id": "machine:shared", "existing": "11", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": 80 } }
             ],
             "networks": [
