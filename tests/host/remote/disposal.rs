@@ -13,9 +13,10 @@ use secrecy::SecretString;
 use serde_json::{Value, json};
 use tokio::process::Command;
 use zirbana::hosting::{ResourceKind, ServiceKind};
+use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_docker_tests::{Store, docker as native, store};
 use zirbana_faults::{Broken, Fault, Line, sweep};
-use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
+use zirbana_object_storage::{AddressingStyle, ObjectStorage};
 use zirbana_placement::catalog::{ServiceEngine, requirements};
 use zirbana_postgres::installation::PORT;
 
