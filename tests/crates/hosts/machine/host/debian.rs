@@ -14,7 +14,7 @@ use zirbana_machine::docker::{Installation, Membership};
 use zirbana_machine::facts::Host;
 use zirbana_machine::facts::network::{Interface, Route};
 use zirbana_machine::facts::storage::{BlockDevice, Filesystem};
-use zirbana_machine::files::{Entry, Placement};
+use zirbana_machine::files::{Content, Entry, Placement};
 use zirbana_machine::{Machine, sysctl};
 use zirbana_ssh_tests::Container;
 
@@ -27,12 +27,12 @@ async fn files_of_root_are_written_listed_and_removed_through_a_login_that_canno
     let folder = Path::new("/etc/example files");
     let (first, second) = (folder.join("app.key"), folder.join("app.conf"));
     let placed = [
-        Placement { path: first.clone(), entry: Some(Entry::File(b"\0\xffkey\n".to_vec())), mode: 0o600 },
-        Placement { path: folder.join("app.link"), entry: Some(Entry::Link(PathBuf::from("app.conf"))), mode: 0 },
-        Placement { path: folder.join("app.old"), entry: None, mode: 0 },
+        Placement { path: first.clone(), content: Content::File { bytes: b"\0\xffkey\n".to_vec(), mode: 0o600 } },
+        Placement { path: folder.join("app.link"), content: Content::Link(PathBuf::from("app.conf")) },
+        Placement { path: folder.join("app.old"), content: Content::Absent },
     ];
     machine.write(&folder.join("app.old"), b"stale", 0o644, Privilege::Root).await?;
-    machine.place(&placed, Privilege::Root).await?;
+    machine.place(placed.into(), Privilege::Root).await?;
     machine.exec(["chmod", "700", "/etc/example files"], b"", Privilege::Root).await?;
     machine.write(&second, b"port=1\n", 0o644, Privilege::Root).await?;
     let listed = machine.read_folders([folder], "app.", Privilege::Root).await?;

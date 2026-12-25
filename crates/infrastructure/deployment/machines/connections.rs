@@ -1,5 +1,4 @@
 use core::net::IpAddr;
-use core::num::NonZero;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -55,11 +54,11 @@ impl<'environment> Connections<'environment> {
 
     pub(crate) async fn open(&self, machine: &Machine, state: &Snapshot) -> Result<Client, DeploymentError> {
         match &machine.capacity {
-            Capacity::Ssh(Ssh { host, port, user }) => self.dial(machine, (host.as_ref().into(), *port, user.as_ref()), state).await,
+            Capacity::Ssh(endpoint) => self.dial(machine, endpoint, state).await,
             capacity => {
                 let recorded = state.held(&(&machine.id).into())?;
                 let reference = recorded.as_ref().map(|held| held.identity.id.as_str()).or(machine.origin.id());
-                let instance = located(self.accounts, capacity, (reference.ok_or_else(|| unsupported(machine, "the server is awaiting provisioning"))?, recorded.as_ref())).await?;
+                let instance = located(self.accounts, capacity, reference.ok_or_else(|| unsupported(machine, "the server is awaiting provisioning"))?, recorded.as_ref()).await?;
                 self.open_instance(machine, &instance, state).await
             }
         }
@@ -71,17 +70,18 @@ impl<'environment> Connections<'environment> {
         let policy = machine.server_connection().ok_or_else(|| unsupported(machine, "the provider server has no SSH connection policy"))?;
         let family = if policy.private { "private" } else { "public" };
         let host = address(&policy, observed).ok_or_else(|| unsupported(machine, format!("server {reference} has no {family} address")))?;
-        self.dial(machine, (host.to_string().into(), policy.port, policy.user.as_ref()), state).await
+        self.dial(machine, &Ssh { host: host.to_string().parse()?, port: policy.port, user: policy.user }, state).await
     }
 
-    async fn dial(&self, machine: &Machine, endpoint: (Arc<str>, NonZero<u16>, &str), state: &Snapshot) -> Result<Client, DeploymentError> {
+    async fn dial(&self, machine: &Machine, endpoint: &Ssh, state: &Snapshot) -> Result<Client, DeploymentError> {
         let opening = async {
-            let connect = || self.connect(machine, endpoint.clone(), state);
+            let connect = || self.connect(machine, endpoint, state);
             match self.jumps.get(machine.id.name()) {
                 Some(shared) => {
                     let mut held = shared.lock().await;
                     match held.as_ref() {
-                        Some(client) if !client.is_closed() && client.host() == endpoint.0.as_ref() && client.port() == endpoint.1 && client.user() == endpoint.2 => Ok(client.clone()),
+                        Some(client) if !client.is_closed() && client.host() == endpoint.host.as_ref() && client.port() == endpoint.port && client.user() == endpoint.user.as_ref() =>
+                            Ok(client.clone()),
                         _ => connect().await.inspect(|client| *held = Some(client.clone())),
                     }
                 }
@@ -89,13 +89,13 @@ impl<'environment> Connections<'environment> {
             }
         };
         tokio::time::timeout(machine.connection.timeout.into(), opening).await.map_err(|source| zirbana_ssh::SshError::Unreached {
-            host: endpoint.0.to_string(),
-            port: endpoint.1,
+            host: endpoint.host.to_string(),
+            port: endpoint.port,
             source: source.into(),
         })?
     }
 
-    async fn connect(&self, machine: &Machine, (host, port, user): (Arc<str>, NonZero<u16>, &str), state: &Snapshot) -> Result<Client, DeploymentError> {
+    async fn connect(&self, machine: &Machine, Ssh { host, port, user }: &Ssh, state: &Snapshot) -> Result<Client, DeploymentError> {
         let Connection { host: identity, jump, timeout, keepalive, unanswered, sessions, algorithms, .. } = &machine.connection;
         let trusted = match identity {
             Some(HostIdentity::Key(key)) => HostKeyPolicy::Known(vec![public_key(machine, key)?]),
@@ -104,7 +104,7 @@ impl<'environment> Connections<'environment> {
                 Some(key) => HostKeyPolicy::Known(vec![public_key(machine, key)?]),
                 None => {
                     let files = [self.home.join(".ssh/known_hosts"), "/etc/ssh/ssh_known_hosts".into()];
-                    HostKeyPolicy::known_hosts(files, host.clone(), port, HostKeyPolicy::AcceptNew).await?
+                    HostKeyPolicy::known_hosts(files, host.as_ref().into(), *port, HostKeyPolicy::AcceptNew).await?
                 }
             },
         };
@@ -118,7 +118,7 @@ impl<'environment> Connections<'environment> {
             keepalive: Some(((*keepalive).into(), (*unanswered).into())),
             max_sessions: sessions.map(Into::into),
             preferred: preferred(machine, algorithms)?,
-            ..ClientConfig::new(host, port, user.into(), self.login(machine).await?, trusted)
+            ..ClientConfig::new(host.as_ref().into(), *port, user.as_ref().into(), self.login(machine).await?, trusted)
         };
         Ok(Client::open(options).await?)
     }

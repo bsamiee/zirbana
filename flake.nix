@@ -66,7 +66,10 @@
                 pkgs.local.ty
                 pkgs.shellcheck
               ]
-              ++ lib.optional isLinux pkgs.local.docker;
+              ++ lib.optionals isLinux [
+                pkgs.gitMinimal
+                pkgs.local.docker
+              ];
               variables = {
                 DOPPLER_CONFIG = "dev";
                 DOPPLER_PROJECT = "zirbana";
@@ -108,7 +111,7 @@
                 script = "flakenv exec --";
                 github_token = true;
                 env = {
-                  IMAGE_ROOTS = "$HOME/.local/share/pnpm /usr/local/cargo $PWD/.venv";
+                  IMAGE_ROOTS = "$HOME/.local/share/pnpm /usr/local/cargo $PWD/.venv $PWD/.cache/.build/cargo";
                   OTEL_EXPORTER_OTLP_TIMEOUT = "2000";
                   OTEL_RESOURCE_ATTRIBUTES = "host.name=boat,boat.sandbox.name=$BOATPARTY_MEMBER";
                   UV_LINK_MODE = "copy";
@@ -128,7 +131,7 @@
                         upper="/var/tmp/images$target"
                         sudo mkdir -p "$lower" "$upper/upper" "$upper/work"
                         mkdir -p "$target" 2>/dev/null || sudo mkdir -p "$target"
-                        mountpoint -q "$lower" || sudo mount -t squashfs -o loop,ro "$1" "$lower"
+                        mountpoint -q "$lower" || sudo mount -t squashfs -o loop,ro,threads=multi "$1" "$lower"
                         sudo chown --reference="$lower" "$upper/upper"
                         sudo chmod --reference="$lower" "$upper/upper"
                         mountpoint -q "$target" || sudo mount -t overlay overlay -o "lowerdir=$lower,upperdir=$upper/upper,workdir=$upper/work" "$target"
@@ -199,6 +202,10 @@
                 warm = ''
                   set -eu
                   flakenv exec -- cargo fetch --locked
+                  flakenv exec -- cargo test --workspace --no-run
+                  flakenv exec -- cargo test -p zirbana-cli --test host --no-run
+                  flakenv exec -- cargo clippy --workspace --all-targets --all-features
+                  rm -rf .cache/.build/cargo/debug/incremental
                   mkdir -p "$HOME/.local/images"
                   pack() {
                       image="$HOME/.local/images/$(systemd-escape -p "$1")"

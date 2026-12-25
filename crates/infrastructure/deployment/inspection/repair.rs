@@ -20,6 +20,7 @@ use zirbana_provisioning::record::Request;
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
 use crate::application::task::Attempt;
+use crate::changes::change;
 use crate::host::{Host, Run};
 use crate::machines::connections::{Connections, enrolled};
 use crate::machines::servers;
@@ -28,7 +29,7 @@ use crate::operator::Operator;
 use crate::release::Running;
 use crate::state::{Claim, DeploymentIdentity, Snapshot, claimed};
 use crate::storage::refused;
-use crate::suppliers::{Suppliers, change};
+use crate::suppliers::Suppliers;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -182,7 +183,8 @@ fn owns(claim: &Claim, project: &Project, unit: &str) -> bool {
     let is_claimed = |kind: Kind, held: &str| claim.writes(&format_args!("{kind}:{held}"));
     match name.split('.').collect::<Vec<_>>().as_slice() {
         ["app", app, ..] => is_claimed(Kind::App, app),
-        [held] => is_claimed(Kind::Container, held) || [Some(*held), held.strip_suffix(POOLER).and_then(|held| held.strip_suffix('-'))].into_iter().flatten().any(|held| is_claimed(Kind::Instance, held)),
+        [held] =>
+            is_claimed(Kind::Container, held) || [Some(*held), held.strip_suffix(POOLER).and_then(|held| held.strip_suffix('-'))].into_iter().flatten().any(|held| is_claimed(Kind::Instance, held)),
         _ => true,
     }
 }

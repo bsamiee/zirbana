@@ -30,7 +30,7 @@ async fn prepare(machine: &Machine) -> Result<Host, MachineError> {
 
 Dropping a `Process`, or the future of `run` or `exec`, ends the command with every process it started. Over SSH they receive `TERM`. A `sudo` that hands its command to the service manager, as `run0` does, leaves it running.
 
-Files take the same path on every machine: a shell script reads, compares and places them, so any number of files costs one round trip. A written file is staged beside its destination and renamed into place. `install` places a program from a URL and leaves it alone when its digest matches, `upload` sends a local file, `link` points a name at a target, and `place` applies files, links and removals together.
+Reading or comparing any number of files costs one round trip. A written file is staged beside its destination, synced to disk and renamed into place. On this computer that happens in the process and syncs the file and its folder alone. Over SSH or through `sudo` one script places the whole batch. A Mac has no command that syncs one file, so the script flushes its disk once before the renames and once after them. `install` places a program from a URL and leaves it alone when its digest matches, `upload` sends a local file, `link` points a name at a target, and `place` applies files, links, copies and removals together. A copy puts back what another path holds, or removes its target when that path is empty, and shares the content through hard links where it can.
 
 `Machine::while_locked` holds an exclusive file lock while an operation runs. SSH holds the lock on a separate connection and requires a client opened with `Client::open`.
 
