@@ -74,7 +74,7 @@ impl DnsError {
     #[must_use]
     pub fn is_pending(&self) -> bool {
         match self {
-            Self::Unfinished { progress, .. } => progress.is_pending(),
+            Self::Unfinished { progress, .. } => matches!(progress, Progress::Pending { .. }),
             Self::Unconfirmed { .. } => true,
             Self::Provider(source) => source.retry_after().is_some(),
             Self::Protocol { .. } | Self::Exchange { .. } | Self::Refused { .. } | Self::Stale(_) | Self::Partial { .. } => false,
