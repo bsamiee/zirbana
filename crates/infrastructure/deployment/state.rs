@@ -35,8 +35,8 @@ use crate::{DeploymentError, record};
 
 mod claims;
 
+pub(crate) use claims::state_key;
 pub use claims::{Claim, ClaimStore};
-pub(crate) use claims::{local, state_key};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
