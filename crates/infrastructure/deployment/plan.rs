@@ -35,6 +35,7 @@ use crate::accounts::requirements::Scope;
 use crate::application::image::Builds;
 use crate::apply::graph::{Assignment, Planning, Proposed};
 use crate::development::{Lifetime, LocalEnvironment};
+use crate::disclosure::Kept;
 use crate::host::{Host, Run, SYSTEM};
 use crate::inventory::supervision::supervised;
 use crate::inventory::{Inventory, Observed, Reached, Stays, unread};
@@ -312,7 +313,7 @@ impl<'project> Planner<'project> {
         inventory.failures.extend(unread_schemas.into_iter().map(|(share, error)| error.at(share)).chain(unresolved).chain(unavailable));
         inventory.platforms = platforms;
         let (repository, project) = (document.registry(self.named).map(AsRef::as_ref), operator.project.clone());
-        let builds = Builds { registry, repository, project, sources: None, planned: BTreeMap::new(), restored: BTreeMap::new() };
+        let builds = Builds { registry, repository, document, project, sources: None, planned: BTreeMap::new(), restored: BTreeMap::new() };
         Ok((inventory, Artifacts { builds, images, schemas }, observed))
     }
 
@@ -327,11 +328,8 @@ impl<'project> Planner<'project> {
         };
         let recorded = if let Review::Restore(recorded) = review { recorded } else { &BTreeMap::new() };
         let (restored, built): (Vec<_>, Vec<_>) = apps.into_iter().partition_map(|app| recorded.get(app.id.name()).map_or(Either::Right(app), |held| Either::Left((app, held))));
-        let mut failures = Vec::new();
-        for (app, (contents, earlier)) in restored {
-            let engines = if is_image(app) { Vec::new() } else { hosts(app) };
-            failures.extend(builds.restore(contents, engines, app.id.name(), &earlier.images).await.err().map(|error| error.at(&app.id)));
-        }
+        let restored = restored.into_iter().map(|(app, held)| (app.id.name(), held, if is_image(app) { Vec::new() } else { hosts(app) }));
+        let unrestored = Box::pin(builds.restore(restored, |machine| platform(inventory, machine))).await;
         let built = built.into_iter().filter(|app| !is_image(app)).map(|app| {
             let on = hosts(app);
             let platforms = on.iter().map(|&(name, held)| held.map_or_else(|| platform(inventory, name), |(_, platform)| Some(platform.clone()))).collect::<Option<Vec<_>>>();
@@ -340,7 +338,7 @@ impl<'project> Planner<'project> {
         let host = Host { auth_config: operator.held.docker_auth_config.clone().or_else(|| operator.host.auth_config.clone()), ..operator.host.clone() };
         let reviewed = |app: &Name| if let Review::Execute(saved) = review { saved.capture_of(app) } else { None };
         let failed = Box::pin(builds.plan(&host, built.collect(), (reviewed, matches!(review, Review::Capture { saves: true })), self.bound)).await;
-        failures.into_iter().chain(failed.into_iter().map(|(app, error)| error.at(Segment::App(app)))).collect()
+        unrestored.into_iter().chain(failed).map(|(app, error)| error.at(Segment::App(app))).collect()
     }
 
     // --- [CHANGES]
@@ -374,7 +372,7 @@ impl<'project> Planner<'project> {
         let basis = state.parts(&scope)?;
         reviewed.map_or(Ok(()), |saved| saved.compare(&graph, &basis, state))?;
         if matches!(review, Review::Capture { saves: true }) && !plan.partial() {
-            plan.executable = Some(Box::new(Executable::capture(&assignment, &graph, &basis, state.key().is_none().then(|| key.clone())).await?));
+            plan.executable = Some(Kept(Box::new(Executable::capture(&assignment, &graph, &basis, state.key().is_none().then(|| key.clone())).await?)));
         }
         plan.propose(selection, graph);
         Ok(Proposal { plan, deployment: Some(Deployment { assignment, artifacts, reviewed: reviewed.map(|saved| saved.revision), scope, basis, key, refusals }), opening: None, restored: None })

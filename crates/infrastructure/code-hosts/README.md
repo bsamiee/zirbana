@@ -23,11 +23,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Tokens need to read contents and, for `pull`, pull requests. Public repositories work without `authorized` and with `None` in `checkout`, within GitHub's low limit for anonymous requests.
+Tokens need to read contents and, for `pull`, pull requests. Public repositories work without `authorized` and with `None` in `checkout`, within GitHub's low limit for anonymous requests. Once a limit is spent, `Limited` says until when. For GitHub Enterprise Server, give the client `https://<host>/api/v3`.
 
 ## [01]-[COMMITS]
 
-`Commit` holds an object ID with the ID of its repository. `open` follows a repository to its new name, where a `Commit` you stored stays valid. `checkout` refuses a `Commit` of another repository with `WrongOrigin`.
+`Commit` holds an object ID with the ID of its repository. `open` follows a repository to its new name, where a `Commit` you stored stays valid. Later reads go by ID, so a new repository under the old name is never read in its place. `checkout` refuses a `Commit` of another repository with `WrongOrigin`.
 
 `pull` returns a pull request with its base, head, merge commit and creation time. Turn `head.sha` into a `Commit` with `GitHub::commit`. That gives it the ID of the open repository, and GitHub serves the commits of a pull request from a fork there as well. To keep the code of strangers away from your credentials, go on only when `head.repository.map(|held| held.id)` is `Some(github.id())`. A deleted fork is `None`.
 
@@ -38,8 +38,9 @@ Tokens need to read contents and, for `pull`, pull requests. Public repositories
 `checkout` returns a temporary folder in the one you pass, with the files of the commit and of its submodules. Dropping it deletes the folder. A failed checkout leaves nothing behind. Dropping the future stops Git and deletes the folder too, so set a limit with `tokio::time::timeout`, as `checkout` has none. Only a killed process leaves its folder.
 
 - Folders hold one commit without history or tags, so `git describe` finds nothing in them
-- Settings, attributes, hooks and logins of your user have no effect. For this reason, files in Git LFS arrive as pointers
+- Settings, attributes, hooks and logins of your user have no effect
+- Files in Git LFS need `git-lfs` in `PATH`. Without it, a commit that holds some cannot be checked out
 - Your token goes to the host of the repository alone, and stands in no file, argument or error
-- Submodules on that host use the token, also those stated with an SSH address. The token needs access to them
+- Submodules on that host use the token, also those stated with an SSH or `git://` address. The token needs access to them
 - Submodules elsewhere are fetched without a login over `https`, `http` or `git`. A private one makes the checkout fail
 - With a token, a redirect of that host is refused. State the present address of a renamed submodule
