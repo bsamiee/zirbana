@@ -5,8 +5,10 @@ where the schema declares it, and the form of this file in the generator's `pyth
 """
 
 from typing import TypedDict
-from zirbana._values import Declaration, ListOf, build
+from zirbana._values import Declaration, build
 import zirbana
+
+lazy from zirbana._lists import ListOf
 
 __all__ = [
     "Blob",
@@ -24,6 +26,7 @@ __all__ = [
     "virtual_machine",
     "virtual_network",
 ]
+
 
 
 type Image = ImageId | ImageMarketplace
