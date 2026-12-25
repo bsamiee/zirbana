@@ -151,10 +151,17 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
     let configuration = serde_path_to_error::deserialize::<_, Configuration>(&step.request.work)?;
     let team = configuration.account(accounts).await?;
     let (servers, version, capacity) = (&team as &dyn Supplier<Server>, configuration.major.to_string(), configuration.capacity());
-    let (address, origin, sources) = (&step.change.address.clone(), &configuration.origin, BTreeSet::new());
+    let (address, origin) = (&step.change.address.clone(), &configuration.origin);
     let create = async |ordering: &mut Step<'_, Address, DeploymentError>| {
         let name = &configuration.resource;
-        let wanted = servers::Request { name, engine: Engine::Postgres, version: Some(&version), capacity: &capacity, network: None, sources: &sources, administrator: None, restore: None };
+        let wanted = servers::Request {
+            name,
+            engine: Engine::Postgres,
+            origin: servers::Origin::Empty { edition: None, version: Some(&version), administrator: None },
+            capacity: &capacity,
+            network: None,
+            sources: None,
+        };
         Ok(ordering.create(servers, wanted).await?)
     };
     let (held, _) = obtain(servers, address, origin, state.acquired(address, origin)?, step, create).await?;
@@ -204,10 +211,10 @@ pub(crate) async fn share(
     let pooled = async |database: &str, connections: Option<u64>| {
         let user = &requests.iter().find(|request| request.native_name == database).ok_or_else(|| unsupported_by(name, format!("declares no database {database}")))?.roles.writer;
         let size = connections.and_then(|connections| NonZero::new(u32::try_from(connections).ok()?)).ok_or_else(|| unsupported_by(name, "invalid pool size"))?;
-        let holder = Uuid::new_v5(&owner, user.as_bytes());
+        let (holder, settings) = (Uuid::new_v5(&owner, user.as_bytes()), pools::Settings { database, user: Some(user), size, .. });
         let changed = match open.iter().find(|pool| pool.is_owned_by(holder)) {
-            Some(pool) => pools.change(&Recorded { identity: pool.identity.clone(), owner: Some(holder) }, &size, owner).await,
-            None => pools.create(pools::Request { server: &cluster, database, user, size }, holder).await,
+            Some(pool) => pools.change(&Recorded { identity: pool.identity.clone(), owner: Some(holder) }, &settings, owner).await,
+            None => pools.create(pools::Request { server: &cluster, settings }, holder).await,
         }?;
         let pool = OptionFuture::from(changed.id.as_deref().map(|id| pools.read(Lookup::Id(id)))).await.transpose()?.flatten();
         let pool = pool.ok_or_else(|| unsupported_by(name, "the provider holds no such pool"))?.observed;
@@ -261,7 +268,7 @@ pub(crate) async fn survey(accounts: &Accounts, name: &Name, provider: &Postgres
     Ok((&team as &dyn Supplier<Server>).survey(records, &[Declaration { id, changes: vec![servers::Change::Resize(&capacity)] }]).await)
 }
 
-fn capacity(provider: &Postgres) -> Capacity { Capacity { size: provider.size.clone(), nodes: NonZero::<u32>::MIN, storage_bytes: None } }
+fn capacity(provider: &Postgres) -> Capacity { Capacity { size: provider.size.clone(), nodes: None, storage_bytes: None } }
 
 pub(crate) async fn major<Machine>(
     instance: &Instance<InstancePlacement<Machine>>,

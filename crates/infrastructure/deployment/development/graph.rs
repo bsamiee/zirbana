@@ -9,10 +9,10 @@ use zirbana_docker::Label;
 use zirbana_docker::projects::Observation;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_provisioning::graph::{Action, Graph};
+use zirbana_state::records::Fingerprint;
 
 use super::{Lifetime, LocalEnvironment, guest};
 use crate::DeploymentError;
-use crate::application::fingerprint;
 use crate::changes::{self, Decisions, Order, Wanted, machine};
 use crate::containers::pinned;
 use crate::errors::both;
@@ -72,8 +72,8 @@ impl LocalEnvironment<'_> {
             let settings = (instance.placed == ServiceEngine::Postgres).then_some(&document.local.postgres);
             Ok((instance.address().child(Segment::Runtime), json!({ "image": pinned(instance.placed.image()).reference, "settings": settings })))
         });
-        let environments = resources.containers.iter().map(|container| ((&container.id).into(), fingerprint(&container.env)));
-        let environments = environments.chain(resources.daemons.iter().map(|daemon| ((&daemon.id).into(), fingerprint(&daemon.env))));
+        let environments = resources.containers.iter().map(|container| ((&container.id).into(), Fingerprint::of(&container.env)));
+        let environments = environments.chain(resources.daemons.iter().map(|daemon| ((&daemon.id).into(), Fingerprint::of(&daemon.env))));
         runtimes.chain(environments.map(|(address, environment)| Ok((address, json!({ "environment": environment? }))))).collect()
     }
 
