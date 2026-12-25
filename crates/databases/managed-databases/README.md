@@ -71,12 +71,16 @@ Fields you leave out keep what the provider has or chooses. Fields you state are
 - With an empty set of sources, nobody reaches the server. RDS and DigitalOcean cannot do that and refuse it
 - DigitalOcean clusters without rules are open to every address, and read as `0.0.0.0/0`
 - Azure takes no sources with the order. Send `Change::Admit` once the server is ready. `Source::Tag("AzureCloud")` admits every address of Azure
+- On a private network, Azure servers have no firewall and refuse any set
 - `Change::Resize` sets size, nodes and storage. Storage never shrinks, and a standby stays while `Capacity::nodes` is `None`
 - `Supplier::survey` lists the servers of an account with their holders before you adopt one
 - `Engine::Other` names a server of another engine, which can be read and not created
 - `Server::zone` is where the primary runs now. A failover changes it
 - `Access::backups` lists what `Origin::Backup` accepts, on RDS and Cloud SQL also for a server that is gone
 - Removal on RDS and Cloud SQL takes a final backup first, except of a replica. RDS cannot copy a failed server, and keeps its automated backups
-- Azure restores a removed server for five days, with `Origin::Time` at the time of removal. DigitalOcean destroys the backups with the cluster
+- Azure restores a removed server for five days, with `Origin::Time` at the time of removal. Give the copy another name
+- DigitalOcean destroys the backups with the cluster
 - `Pool` takes a server and `Settings`: database, user, mode and size. Its change states them again
+- `Pooler::pools` reads the pools of one server, where `Supplier::discover` asks every cluster of the account
 - `offers::Catalog::offer` reads versions, zones, storage, extensions, parameters and prices of one size. `warnings` lists what the provider left out
+- `Terms::nodes` selects the RDS price, which differs for one node and two. The other providers price each node
