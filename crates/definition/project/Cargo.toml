@@ -29,7 +29,7 @@ itertools = { workspace = true, features = ["use_std"] }
 jiff.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
 nutype = { workspace = true, features = ["serde"] }
-oci-spec.workspace = true
+oci-spec = { workspace = true, features = ["distribution", "image"] }
 petgraph = { workspace = true, features = ["graphmap", "std"] }
 regex.workspace = true
 schemars = { workspace = true, features = ["derive", "std", "url2"] }
