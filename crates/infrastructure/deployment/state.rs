@@ -11,6 +11,7 @@ use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::machine::assets::Asset;
 use zirbana::names::Name;
+use zirbana::network::{INTERNET, Subnet, Vpc};
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::route::Route;
 use zirbana_accounts::Recorded;
@@ -157,10 +158,23 @@ impl Snapshot {
         };
         let hosts = prior.assets().filter(|asset| held(*asset)).filter_map(Asset::machine).collect::<BTreeSet<_>>();
         let is_needed = |id: &Id<{ Kind::Machine }>| live(&id.into()) || self.hosts.contains_key(id.name()) || hosts.contains(id);
+        let continued = current.networks.iter().map(|network| {
+            let segment = |cidr| Address::from(&network.id).child(Segment::Subnet(cidr));
+            let earlier = prior.networks.iter().filter(|before| before.id == network.id).flat_map(|before| &before.subnets).collect::<Vec<_>>();
+            let kept = network.subnets.iter().map(|subnet| {
+                let is_free = subnet.routes.iter().all(|route| !INTERNET.contains(&route.to)) && live(&segment(subnet.cidr).child(Segment::Gateway));
+                let gateway = earlier.iter().find(|before| is_free && before.cidr == subnet.cidr).and_then(|before| before.nat.clone());
+                Subnet { nat: subnet.nat.clone().or(gateway), ..subnet.clone() }
+            });
+            let left = earlier.iter().filter(|before| live(&segment(before.cidr)) && network.subnets.iter().all(|subnet| subnet.cidr != before.cidr));
+            let left = left.map(|before| Subnet { machines: Vec::new(), routes: Vec::new(), ..Subnet::clone(before) });
+            Vpc { subnets: kept.chain(left).collect(), ..network.clone() }
+        });
+        let networks = continued.collect::<Vec<_>>();
         let is_published = self.records.iter().any(|(address, record)| !record.is_vacant() && matches!(address.segments(), [Segment::Route(_)] | [Segment::Zone(_), Segment::Tunnel]));
         let routes = current.routes.iter().map(|route| Route { zone: route.zone.clone().or_else(|| current.zone.clone()), ..route.clone() }).collect::<Vec<_>>();
         Environment {
-            networks: with_kept(&current.networks, &prior.networks, |network| live(&(&network.id).into()) && current.networks.iter().all(|stated| stated.id != network.id)),
+            networks: with_kept(&networks, &prior.networks, |network| live(&(&network.id).into()) && networks.iter().all(|stated| stated.id != network.id)),
             machines: with_kept(&current.machines, &prior.machines, |machine| is_needed(&machine.id) && current.machines.iter().all(|stated| stated.id != machine.id)),
             disks: with_kept(&current.disks, &prior.disks, |disk| held(Asset::Disk(disk))),
             snapshots: with_kept(&current.snapshots, &prior.snapshots, |snapshot| held(Asset::Snapshot(snapshot))),

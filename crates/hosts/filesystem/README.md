@@ -31,7 +31,7 @@ After a failed write, a kill or a power loss, the path of `replace` holds the ol
 - `replace` keeps the owner of the former file where the process may set it. `replacement::create` gives the file to the process
 - `replacement::stage` returns the open file, to write in steps. Its mode is reduced by the umask, and on a Mac a power loss shortly after `commit` can bring the old version back. Dropped before `commit`, it changes nothing
 - Links at the path are replaced themselves, and their target stays
-- Hard links to the former file keep the old content. ACLs and extended attributes are not copied
+- ACLs and extended attributes are not copied
 
 ## [02]-[MORE_PATHS]
 
@@ -44,14 +44,13 @@ Renames follow in the order of the batch. After a kill, a power loss or a failed
 
 ## [03]-[LOCKS]
 
-`Lock` holds an exclusive or a shared `flock`. It ends when the value is dropped or the process dies, so no lock is left after a crash. The programs `flock` on Linux and `lockf -k` on macOS take the same lock.
+`Lock` holds an exclusive or a shared `flock` until the value is dropped. The programs `flock` on Linux and `lockf -k` on macOS take the same lock.
 
 - `acquire` waits without a limit, also when the same process holds the lock already
 - `acquire_async` leaves the blocking threads free while it waits. Drop the future to stop. Waiters are not served in order
-- `try_acquire` returns `None` when the lock is taken
 - Lock files stay. If you delete one, the next caller locks a new file beside a holder of the old one
 
-Keep lock files on a local disk. On a network filesystem, `flock` keeps out other computers only where that filesystem supports it. The library does not detect this, and no test covers it.
+Keep lock files on a local disk, as `flock` on a network filesystem can fail to keep out other computers, which the library does not detect.
 
 ## [04]-[DOWNLOADS]
 
