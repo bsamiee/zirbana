@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::encryption::{Readers, Seal};
 use crate::environment::Environment;
 use crate::errors::StateFailure;
-use crate::records::{Address, Draft, Fingerprint, Snapshot, Value};
+use crate::records::{Address, Change, Draft, Fingerprint, Snapshot, Value};
 use crate::store::put;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -61,6 +61,7 @@ pub struct Claim<A, V> {
     pub(crate) id: Uuid,
     scope: Scope,
     seal: Seal,
+    found: Snapshot<A, V>,
     state: watch::Sender<Snapshot<A, V>>,
     log: Mutex<Log<A, V>>,
     _presence: Box<dyn Any + Send + Sync>,
@@ -70,16 +71,27 @@ pub struct Claim<A, V> {
 struct Log<A, V> {
     next: u64,
     is_released: bool,
-    unanswered: Option<(Bytes, Snapshot<A, V>)>,
+    written: Vec<Change<A, V>>,
+    unanswered: Option<Unanswered<A, V>>,
+}
+
+#[derive(Debug)]
+struct Unanswered<A, V> {
+    entry: Bytes,
+    changes: Vec<Change<A, V>>,
+    state: Snapshot<A, V>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<A: Address, V: Value> Claim<A, V> {
-    pub(crate) fn new(environment: Environment, id: Uuid, scope: Scope, (state, seal): (&Snapshot<A, V>, Seal), presence: Box<dyn Any + Send + Sync>) -> Self {
-        let state = watch::Sender::new(state.within(&scope));
-        Self { environment, id, scope, seal, state, log: Mutex::new(Log { next: 1, is_released: false, unanswered: None }), _presence: presence }
+    pub(crate) fn new(environment: Environment, id: Uuid, scope: Scope, (found, seal): (Snapshot<A, V>, Seal), presence: Box<dyn Any + Send + Sync>) -> Self {
+        let state = watch::Sender::new(found.within(&scope));
+        Self { environment, id, scope, seal, found, state, log: Mutex::new(Log { next: 1, is_released: false, written: Vec::new(), unanswered: None }), _presence: presence }
     }
+
+    #[must_use]
+    pub const fn found(&self) -> &Snapshot<A, V> { &self.found }
 
     #[must_use]
     pub fn state(&self) -> Snapshot<A, V> { self.state.borrow().clone() }
@@ -103,7 +115,7 @@ impl<A: Address, V: Value> Claim<A, V> {
 
     async fn commit(&self, mut log: MutexGuard<'_, Log<A, V>>, Draft { state, changes, .. }: Draft<'_, A, V>) -> Result<(), StateFailure> {
         if !changes.is_empty() {
-            log.unanswered = Some((self.seal.seal(&self.environment.entry(self.id, log.next), serde_json::to_vec(&changes)?)?, state));
+            log.unanswered = Some(Unanswered { entry: self.seal.seal(&self.environment.entry(self.id, log.next), serde_json::to_vec(&changes)?)?, changes, state });
             self.append(&mut log).await?;
         }
         drop(log);
@@ -130,15 +142,17 @@ impl<A: Address, V: Value> Claim<A, V> {
         let mut log = self.log.lock().await;
         self.append(&mut log).await?;
         log.is_released = true;
-        self.environment.fold::<A, V>(self.id, readers).await
+        self.environment.fold(self.id, &log.written, readers).await
     }
 
     async fn append(&self, log: &mut Log<A, V>) -> Result<(), StateFailure> {
-        let Some((entry, state)) = &log.unanswered else { return Ok(()) };
+        let Some(Unanswered { entry, .. }) = &log.unanswered else { return Ok(()) };
         put(&*self.environment.store, &self.environment.entry(self.id, log.next), None, entry).await?.ok_or_else(|| self.environment.ended())?;
-        self.state.send_replace(state.clone());
-        log.next += 1;
-        log.unanswered = None;
+        if let Some(Unanswered { changes, state, .. }) = log.unanswered.take() {
+            self.state.send_replace(state);
+            log.written.extend(changes);
+            log.next += 1;
+        }
         Ok(())
     }
 }
