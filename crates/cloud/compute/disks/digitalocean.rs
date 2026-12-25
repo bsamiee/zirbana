@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team, marked, owner_tag};
-use zirbana_accounts::{Kind, Location, Observation, Operation, Owner, ProviderError, Refusal, Replay, Submission};
+use zirbana_accounts::{Kind, Location, Observation, Operation, Owner, ProviderError, Refusal, Replay, Scope, Submission};
 
 use super::{Attachment, Change, Disk, Request, Snapshot, bytes};
 use crate::machines::digitalocean::{PROVIDER, RegionSlug, numeric};
