@@ -15,7 +15,7 @@ use tokio::sync::{Mutex, OnceCell};
 use tokio::time::timeout;
 use zirbana::environment::Environment;
 use zirbana::machine::{Algorithms, Connection, HostIdentity, Identity, Machine, Reach, ServerConnection};
-use zirbana::names::Host;
+use zirbana::names::{Host, Name};
 use zirbana::reference::{Id, Kind};
 use zirbana_accounts::Observation;
 use zirbana_compute::machines::{self, PowerState};
@@ -29,6 +29,7 @@ use crate::accounts::Accounts;
 use crate::accounts::credentials::machine_variable;
 use crate::machines::servers::{located, unsupported};
 use crate::state::Snapshot;
+use crate::suppliers::Identities;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -63,20 +64,24 @@ impl<'environment> Connections<'environment> {
         Self { home, project, environment, accounts, names, jumps }
     }
 
-    pub(crate) async fn open(&self, machine: &Machine, state: &Snapshot) -> Result<Client, DeploymentError> {
-        let capacity = &machine.capacity;
+    pub(crate) fn resuming(self, opened: impl Fn(&Name) -> Option<Client>) -> Self {
+        let jumps = self.jumps.into_iter().map(|(id, jump)| (id, Jump { client: Mutex::new(opened(id.name())), ..jump })).collect();
+        Self { jumps, ..self }
+    }
+
+    pub(crate) async fn open(&self, machine: &Machine, identities: Identities<'_>) -> Result<Client, DeploymentError> {
         match machine.reach() {
-            Reach::Direct(host, login) => self.dial(machine, host, &login, state).await,
+            Reach::Direct(host, login) => self.dial(machine, host, &login, identities).await,
             Reach::Created(_) | Reach::Found(_) | Reach::Priced => {
-                let recorded = state.held(&(&machine.id).into())?;
-                let reference = recorded.as_ref().map(|held| held.identity.id.as_str()).or(machine.origin.id());
-                let instance = located(self.accounts, capacity, reference.ok_or_else(|| unsupported(machine, "the server is awaiting provisioning"))?, recorded.as_ref()).await?;
-                self.open_instance(machine, &instance, state).await
+                let held = identities.acquired(&(&machine.id).into(), &machine.origin)?;
+                let id = held.as_ref().map(|held| held.identity.id.as_str()).or(machine.origin.id());
+                let instance = located(self.accounts, &machine.capacity, id.ok_or_else(|| unsupported(machine, "the server is awaiting provisioning"))?, held.as_ref()).await?;
+                self.open_instance(machine, &instance, identities).await
             }
         }
     }
 
-    pub(crate) async fn open_instance(&self, machine: &Machine, instance: &Observation<machines::Machine>, state: &Snapshot) -> Result<Client, DeploymentError> {
+    pub(crate) async fn open_instance(&self, machine: &Machine, instance: &Observation<machines::Machine>, identities: Identities<'_>) -> Result<Client, DeploymentError> {
         let (reference, observed) = (&instance.identity.id, &instance.observed);
         (observed.power == PowerState::Running).ok_or_else(|| unsupported(machine, format!("server {reference} is {}", observed.state)))?;
         let policy = login(machine)?;
@@ -85,32 +90,44 @@ impl<'environment> Connections<'environment> {
             Some(false) => "public ",
             None => "",
         };
-        let host = address(&policy, observed).ok_or_else(|| unsupported(machine, format!("server {reference} has no {family}address")))?;
-        self.dial(machine, &host.to_string().parse()?, &policy, state).await
+        let unaddressed =
+            || SshError::Unreached { host: reference.clone(), port: policy.port, source: io::Error::new(io::ErrorKind::AddrNotAvailable, format!("its provider lists no {family}address for it")) };
+        let host = address(&policy, observed).ok_or_else(unaddressed)?;
+        self.dial(machine, &host.to_string().parse()?, &policy, identities).await
     }
 
-    async fn dial(&self, machine: &Machine, host: &Host, login: &ServerConnection, state: &Snapshot) -> Result<Client, DeploymentError> {
+    async fn dial(&self, machine: &Machine, host: &Host, login: &ServerConnection, identities: Identities<'_>) -> Result<Client, DeploymentError> {
         match self.jumps.get(&machine.id) {
-            None => self.connect(machine, host, login, state).await,
+            None => self.connect(machine, (host, login), None, identities).await,
             Some(Jump { client, .. }) => {
                 let mut held = client.lock().await;
                 let stated = (host.as_ref(), login.port, login.user.as_ref());
                 match held.as_ref().filter(|open| !open.is_closed() && (open.host(), open.port(), open.user()) == stated) {
                     Some(open) => Ok(open.clone()),
-                    None => Ok(held.insert(self.connect(machine, host, login, state).await?).clone()),
+                    None => {
+                        let presented = held.as_ref().map(|closed| closed.host_key().clone());
+                        Ok(held.insert(self.connect(machine, (host, login), presented, identities).await?).clone())
+                    }
                 }
             }
         }
     }
 
-    async fn connect(&self, machine: &Machine, host: &Host, ServerConnection { user, port, .. }: &ServerConnection, state: &Snapshot) -> Result<Client, DeploymentError> {
+    async fn connect(
+        &self,
+        machine: &Machine,
+        (host, ServerConnection { user, port, .. }): (&Host, &ServerConnection),
+        presented: Option<PublicKey>,
+        identities: Identities<'_>,
+    ) -> Result<Client, DeploymentError> {
         let Connection { host: identity, jump, timeout, keepalive, unanswered, sessions, algorithms, .. } = &machine.connection;
-        let (trusted, basis) = match (identity, state.hosts.get(machine.id.name())) {
-            (Some(HostIdentity::Key(key)), _) => (HostKeyPolicy { keys: vec![public_key(machine, key.as_ref())?], .. }, "`connection.host` states"),
-            (Some(HostIdentity::Authority(key)), _) => (HostKeyPolicy { authorities: vec![public_key(machine, key.as_ref())?], .. }, "`connection.host` states"),
-            (None, Some(key)) => (HostKeyPolicy { keys: vec![public_key(machine, key)?], .. }, "an earlier run recorded, which `connection.host` replaces"),
-            (None, None) if matches!(machine.reach(), Reach::Created(_)) => (HostKeyPolicy { accepts_new: true, .. }, "it presented first"),
-            (None, None) => {
+        let (trusted, basis) = match (identity, presented, identities.state.hosts.get(machine.id.name())) {
+            (Some(HostIdentity::Key(key)), ..) => (HostKeyPolicy { keys: vec![public_key(machine, key.as_ref())?], .. }, "`connection.host` states"),
+            (Some(HostIdentity::Authority(key)), ..) => (HostKeyPolicy { authorities: vec![public_key(machine, key.as_ref())?], .. }, "`connection.host` states"),
+            (None, Some(key), _) => (HostKeyPolicy { keys: vec![key], .. }, "it presented earlier in this run, which `connection.host` replaces"),
+            (None, None, Some(key)) => (HostKeyPolicy { keys: vec![public_key(machine, key)?], .. }, "an earlier run recorded, which `connection.host` replaces"),
+            (None, None, None) if matches!(machine.reach(), Reach::Created(_)) => (HostKeyPolicy { accepts_new: true, .. }, "it presented first"),
+            (None, None, None) => {
                 let files = [self.home.join(".ssh/known_hosts"), "/etc/ssh/ssh_known_hosts".into()];
                 (HostKeyPolicy { accepts_new: true, .. }.with_known_hosts(files, host.as_ref().into(), *port).await?, "`known_hosts` holds, which `connection.host` replaces")
             }
@@ -123,7 +140,7 @@ impl<'environment> Connections<'environment> {
             preferred: preferred(machine, algorithms)?,
             ..opened
         };
-        let jump = OptionFuture::from(jump.as_ref().map(|jump| Box::pin(self.through(jump, state)))).await.transpose().map_err(|cause| match &*cause {
+        let jump = OptionFuture::from(jump.as_ref().map(|jump| Box::pin(self.through(jump, identities)))).await.transpose().map_err(|cause| match &*cause {
             DeploymentError::Ssh(_) => SshError::Unreached { host: host.to_string(), port: *port, source: io::Error::other(cause) }.into(),
             _ => DeploymentError::foreign(cause.class(), cause),
         })?;
@@ -133,14 +150,14 @@ impl<'environment> Connections<'environment> {
         })
     }
 
-    async fn through(&self, jump: &Id<{ Kind::Machine }>, state: &Snapshot) -> Result<Client, Arc<DeploymentError>> {
+    async fn through(&self, jump: &Id<{ Kind::Machine }>, identities: Identities<'_>) -> Result<Client, Arc<DeploymentError>> {
         let Jump { machine, attempt, .. } = self.jumps.get(jump).ok_or_else(|| DeploymentError::Unplaced { environment: jump.name().clone() })?;
         let shared = {
             let mut held = attempt.lock().await;
             drop(held.take_if(|earlier| earlier.get().is_some_and(|ended| ended.as_ref().ok().is_none_or(Client::is_closed))));
             held.get_or_insert_default().clone()
         };
-        shared.get_or_init(async || self.open(machine, state).await.map_err(Arc::new)).await.clone()
+        shared.get_or_init(async || self.open(machine, identities).await.map_err(Arc::new)).await.clone()
     }
 
     pub(crate) async fn login(&self, machine: &Machine) -> Result<Auth, DeploymentError> {
@@ -188,7 +205,7 @@ pub(crate) fn login(machine: &Machine) -> Result<ServerConnection, DeploymentErr
     }
 }
 
-pub(crate) fn address(policy: &ServerConnection, instance: &machines::Machine) -> Option<IpAddr> {
+fn address(policy: &ServerConnection, instance: &machines::Machine) -> Option<IpAddr> {
     let is_link_local = |ip: &IpAddr| match ip {
         IpAddr::V4(ip) => ip.is_link_local(),
         IpAddr::V6(ip) => ip.is_unicast_link_local(),

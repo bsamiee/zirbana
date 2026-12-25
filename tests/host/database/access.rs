@@ -218,7 +218,7 @@ async fn each_connection_of_an_app_serves_its_own_requests_and_nothing_else() ->
         for (sender, queue, neighbor, receiver) in [("notify.outgoing", "uploads", "refunds", "media.inbox"), ("shop.refunds", "refunds", "uploads", "media.returns")] {
             let from = format!("{sender} over {route}");
             let statements = [GRANTS.to_owned(), sent(queue, &from), signaled(queue, &from), sent(neighbor, &from), signaled(neighbor, &from), sent("invoices", &from), JOBS.to_owned()];
-            let expected = [done("send,signal"), done("1"), done("1"), refused("42501"), refused("42501"), refused("JB002"), refused("42501")];
+            let expected = [done("send,send_batch,signal"), done("1"), done("1"), refused("42501"), refused("42501"), refused("JB002"), refused("42501")];
             assert_eq!(backend.run(route, sender, &statements).await?, expected, "{from}, which owns no database");
             assert_eq!(backend.run(route, receiver, &[consumed(queue)]).await?, [done(&from)], "{receiver} over {route}");
         }

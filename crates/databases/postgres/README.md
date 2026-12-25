@@ -48,10 +48,10 @@ async fn operate(image: &str, password: &SecretString, logins: [&SecretString; 3
 
     let (roles, files, allowed_hazards) = (RoleNames::derived("orders"), read(folder).await?, BTreeSet::new());
     let credentials = [&roles.writer, &roles.reader, &roles.owner].into_iter().cloned().zip(logins).collect::<BTreeMap<_, _>>();
-    let (extensions, settings, recorded) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let (extensions, settings) = (BTreeMap::new(), BTreeMap::new());
     let schema = Declaration { files: &files, allowed_hazards: &allowed_hazards, .. };
     let orders = DatabaseSpec { name: "orders", roles: &roles, extensions: &extensions, settings: &settings, schema: Some(schema.into()), replicas: 2, .. };
-    server.reconcile(&ServerSpec { databases: &[orders], logins: &[], recorded: &recorded }, &credentials).await?;
+    server.reconcile(&ServerSpec { databases: &[orders], logins: &[], recorded: &[] }, &credentials).await?;
 
     let snapshot = server.dump("orders", &mut tokio::fs::File::create(archive).await?).await?;
     rehearse(&docker, &project.namespace, &snapshot.image, &snapshot, tokio::fs::File::open(archive).await?).await?;
@@ -61,11 +61,11 @@ async fn operate(image: &str, password: &SecretString, logins: [&SecretString; 3
 }
 ```
 
-`image` names an image with its digest that holds PostgreSQL 19 and PgBouncer, such as `ghcr.io/bsamiee/zirbana-postgres:19`. `logins` are the passwords of `orders`, `orders_read` and `orders_owner`. You draw and store them. `replicas` counts the running copies of your app, by which connections are divided.
+`image` names an image with its digest that holds PostgreSQL 19 and PgBouncer, such as `ghcr.io/bsamiee/zirbana-postgres:19`. `logins` are the passwords of `orders`, `orders_read` and `orders_owner`. You draw and store them. `replicas` counts the running copies of your app, by which connections are divided. `surge` counts those a release starts beside them, and `ServerSpec::unserved_copies` names the ones that find no connection.
 
 - Both ports listen on `127.0.0.1` of the Docker host, without TLS. Sessions to an engine behind SSH go through a forwarded port
 - `run` can be repeated. It loads changed settings in place and restarts the container where PostgreSQL needs that, which ends every session
-- `Server::needs_restart` tells you before that. When the server cannot load a changed file, the former one is put back and `run` fails
+- `Server::needs_restart` tells you before that, for a stopped server too. Settings it cannot start with are refused while it still runs
 - `memory` sizes shared buffers, the cache estimate and maintenance memory. It does not limit the container
 - PostgreSQL takes the administrator's password when the volume is created. To change it, run `ALTER ROLE` first and then pass the new one
 - Without its volume, a server starts empty. State the number from `docker::identity` as `Server::system`, and `run` fails on any other cluster
@@ -91,7 +91,7 @@ Archives hold rows, large objects, planner statistics, extensions, settings and 
 - It refuses a role that exists with another comment than at capture, as the data would go to somebody else's login
 - Missing roles are created without a password. `reconcile` with the same owner sets the passwords. Existing roles stay as they are
 - Subscriptions are left out. `VerifiedRestore::changed` lists them, extensions of another version and materialized views that could not be refreshed
-- Databases with `pg_cron` are built as `contrib_regression`, the one other name that extension accepts. After an interruption, drop it yourself
+- Databases with `pg_cron` are built as `contrib_regression`, the one other name that extension accepts. The next `recover` drops what an interruption left
 
 ### [02.2]-[SWITCH]
 
@@ -100,7 +100,7 @@ Archives hold rows, large objects, planner statistics, extensions, settings and 
 Afterwards the former database has the name `retained`. Writes since the archive are there alone, so copy those you need and then drop it yourself. Until then, the server holds both.
 
 - After a lost reply, call `switch` again. If the former call succeeded, it refuses and lists the names the server holds, `retained` among them
-- It refuses while the serving database has a replication slot or a subscription, as these would follow the retired one
+- It refuses while the serving database has a replication slot, a subscription or a prepared transaction, as these would stay with the retired one
 
 ## [03]-[DISPOSABLE_DATABASES]
 
@@ -144,34 +144,36 @@ async fn types_of_a_query(docker: &Docker, project: &Project, image: &PinnedImag
 
 Each role and database gets a comment with `Server::owner`. `DatabaseSpec::acquisition` decides about a database that exists:
 
-| [INDEX] | [ACQUISITION] | [DATABASE_EXISTS]                                                         | [DATABASE_MISSING] |
-| :-----: | :------------ | :------------------------------------------------------------------------ | :----------------- |
-|  [01]   | `Create`      | Refused without your mark, unless its owner accepts the password you pass | Created            |
-|  [02]   | `Adopt`       | Taken over with every object, unless another owner marked it              | Refused            |
-|  [03]   | `Read`        | Both logins get their rights on the objects present, and nothing else     | Refused            |
+| [INDEX] | [ACQUISITION] | [DATABASE_EXISTS]                                                     | [DATABASE_MISSING] |
+| :-----: | :------------ | :-------------------------------------------------------------------- | :----------------- |
+|  [01]   | `Create`      | Refused without your mark, unless a login with your mark owns it      | Created            |
+|  [02]   | `Adopt`       | Taken over with every object, unless another owner marked it          | Refused            |
+|  [03]   | `Read`        | Both logins get their rights on the objects present, and nothing else | Refused            |
 
 - `Adopt` sets new passwords for logins that exist under the names in `roles`. Former owners of objects lose their rights in the database
 - `Create` and `Adopt` revoke what `PUBLIC` could do, so other logins need grants of their own
 - Grants that somebody gave your logins by hand are revoked by the next call
-- Tables made after a `Read` need another one before the logins reach them
-- `ServerSpec::recorded` names databases you managed before. Those missing from `databases` keep their data and lose their logins
+- Tables made after a `Read` need another one before the logins reach them. One database can be read by many requests, each with its own `roles`
+- `ServerSpec::recorded` lists databases you managed before, with their roles. Those missing from `databases` keep their data and lose their logins
 - `Server::drop_database` ends all sessions and deletes database and roles. It refuses both without your mark. Repeat it after an interruption
 
 ### [04.2]-[SERVERS_OF_A_PROVIDER]
 
-State host and port, the provider's administrator, `superuser: false`, and no `pooler` or `container`. Pass the provider's certificate authority as `authority`, which verifies certificate and host name. Without it `ssl_mode` counts, and its default is no TLS.
+State host and port, the provider's administrator, `superuser: false`, and no `pooler` or `container`. Pass the provider's certificate authority in `Tls::Verified`, which verifies certificate and host name. `Tls::Mode` takes another mode, and the default is no TLS.
 
-Archives, declared schemas and settings of the server need a container and are refused. `ServerSpec::pooled_connections` tells you how many connections each database leaves to the pool of the provider.
+Archives, declared schemas and settings of the server need a container and are refused. `ServerSpec::pooled_connections` tells you how many connections each writer leaves to the pool of the provider.
 
 ### [04.3]-[MAINTENANCE]
 
 - `ServerSpec::logins` creates further logins, and `roles::privileges::grant_schema` gives them stated rights in one schema and revokes the rest
 - `Server::repack` rewrites a bloated table while it serves. Its `lock_timeout` bounds each wait for a lock, among them the exclusive one at the end
 - `Server::vacuum_priorities` lists the tables that autovacuum visits next
+- `Server::extension_indexes` lists indexes built before the last update of their extension, and `Server::rebuild_indexes` rebuilds those you name
 - `Endpoints::reconnect_pooler` renews the pool's connections and returns `false` if transactions outlasted the time you gave
 - `Endpoints::with_session` opens an administrator's session. It waits 30 seconds for the server, 3 for a lock and without limit for a statement
 - `schema::installation::reconcile` installs or repairs the schema of a library. Its `rows` run each time and must bear that
-- It refuses a schema it did not install, a function somebody added, and a repair that would lose data. Indexes are built under a lock on their table
+- It repairs options changed by hand, and refuses a schema it did not install, a function, index, column or constraint somebody added, and lost data
+- Indexes of such a schema are built under a lock on their table
 
 ## [05]-[DECLARED_SCHEMAS]
 
@@ -188,7 +190,7 @@ Archives, declared schemas and settings of the server need a container and are r
 |  [07]   | Refused by name | Event triggers, extensions, schemas in `Server::reserved_schemas`                                     |
 |  [08]   | Without effect  | Rows, grants, default privileges, settings of a database                                              |
 
-Compared objects that the database holds and the files lack are dropped, also when somebody made them by hand. For schemas, tables, columns, sequences and types, `allowed_hazards` has to hold the kind of loss. Indexes, constraints, views, functions, triggers and policies are dropped without it.
+Compared objects that the database holds and the files lack are dropped, also when somebody made them by hand. For schemas, tables, columns, sequences and types, `allowed_hazards` has to hold the kind of loss. Indexes, constraints, views, functions, triggers and permissive policies are dropped without it. `ExposeRows` has to be allowed before row security is disabled, no longer forced, or loses a restrictive policy.
 
 These objects stay in the database, whatever the files say:
 - Kinds that are refused in files, such as a publication made by hand
@@ -202,14 +204,14 @@ Some edits replace an object instead of changing it:
 - Views, policies, triggers and functions that depend on a replaced object are made again with it
 - New columns go to the end of the table. Order of columns is not compared
 
-Files are SQL alone, without commands of `psql`, and stand at the top of the folder. They run in one transaction in the order of their names, so write `CREATE INDEX` without `CONCURRENTLY`. The deployment guide has [allowed losses](../../../docs/design/postgresql.md#034-losses), [order of the statements](../../../docs/design/postgresql.md#033-execution) and [what an interrupted change leaves](../../../docs/design/postgresql.md#035-order_and_failure).
+Files are SQL alone, without commands of `psql`, and stand at the top of the folder. They run in the order of their names, and each statement commits on its own. When neither the files nor the database changed since the last apply, no temporary server starts. The deployment guide has [allowed losses](../../../docs/design/postgresql.md#034-losses), [order of the statements](../../../docs/design/postgresql.md#033-execution) and [what an interrupted change leaves](../../../docs/design/postgresql.md#035-order_and_failure).
 
 `Server::plan` returns the difference as `DatabaseChange::ApplySchema`. Its `compared` is `None` for a new database, or holds the reason when another change of the plan has to come first. Otherwise it is a `Comparison`:
 - `changes` holds the statements in run order, `before`, `together` and `online`, and the allowed `hazards` among them
 - `locks` names each locked table and whether reads wait too. `Definition` is brief, `Scan` reads all rows, `Rewrite` writes them
 - `locks` comes from a run on a copy without rows, and holds the error when that run failed
 
-`PostgresError::SchemaApply` names the statement that failed. A statement that waited longer than `Declaration::lock_timeout`, 3 seconds unless stated, fails with the code `55P03`. Repeat `reconcile` in both cases.
+`PostgresError::SchemaApply` names the statement that failed. A statement that blocks others and waited longer than `Declaration::lock_timeout`, 3 seconds unless stated, fails with the code `55P03`. Index builds and validations block nobody and wait without that limit. Repeat `reconcile` in both cases.
 
 To reconcile the rest of a database without its files, state `Desired::Applied` with the digest that `Declaration::digest` returned for them. Planning refuses a database that holds another schema.
 

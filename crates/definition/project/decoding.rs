@@ -1,5 +1,7 @@
+use core::str::FromStr;
 use core::{fmt, iter};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use itertools::Itertools;
 use nonempty_collections::NEVec;
@@ -11,7 +13,7 @@ use serde_path_to_error::Track;
 use serde_untagged::UntaggedEnumVisitor;
 use serde_with::DeserializeAs;
 
-use crate::errors::led;
+use crate::errors::{InvalidValue, led};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -43,7 +45,7 @@ impl<'de> Deserialize<'de> for Json {
     }
 }
 
-impl<'de> IntoDeserializer<'de, Malformed> for Json {
+impl IntoDeserializer<'_, Malformed> for Json {
     type Deserializer = Self;
 
     fn into_deserializer(self) -> Self { self }
@@ -53,7 +55,7 @@ macro_rules! numbers {
     ($($method:ident)+) => {$(
         fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Malformed> {
             match self {
-                Self::Key(text) => serde_json::from_str(&text).unwrap_or(Self::Text(text)).deserialize_any(visitor),
+                Self::Key(text) => text.parse().map(Self::Whole).or_else(|_| text.parse().map(Self::Negative)).unwrap_or(Self::Text(text)).deserialize_any(visitor),
                 held => held.deserialize_any(visitor),
             }
         }
@@ -80,7 +82,12 @@ impl<'de> Deserializer<'de> for Json {
         }
     }
 
-    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Malformed> { if let Self::Null = self { visitor.visit_none() } else { visitor.visit_some(self) } }
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Malformed> {
+        match self {
+            Self::Null => visitor.visit_none(),
+            held => visitor.visit_some(held),
+        }
+    }
 
     fn deserialize_newtype_struct<V: Visitor<'de>>(self, _: &'static str, visitor: V) -> Result<V::Value, Malformed> { visitor.visit_newtype_struct(self) }
 
@@ -162,8 +169,15 @@ pub(crate) enum Either<A, B> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(crate) fn variables<'de, D: Deserializer<'de>, Name: FromStr<Err = InvalidValue> + Ord>(deserializer: D) -> Result<BTreeMap<Name, String>, D::Error> {
+    let stated = BTreeMap::<String, String>::deserialize(deserializer)?;
+    stated.into_iter().map(|(name, value)| Ok((name.parse().map_err(Error::custom)?, value))).collect()
+}
+
 pub fn read<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_path_to_error::Error<serde_json::Error>> {
-    let stated = serde_json::from_slice::<Json>(bytes).map_err(|source| serde_path_to_error::Error::new(Track::new().path(), source))?;
+    let mut json = serde_json::Deserializer::from_slice(bytes);
+    let stated = serde_path_to_error::deserialize::<_, Json>(&mut json)?;
+    json.end().map_err(|source| serde_path_to_error::Error::new(Track::new().path(), source))?;
     serde_path_to_error::deserialize(stated).map_err(|refused| serde_path_to_error::Error::new(refused.path().clone(), Error::custom(refused.into_inner())))
 }
 
