@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use nonempty_collections::NEVec;
 use secrecy::{ExposeSecret, SecretString};
-use url::{Host, Url};
+use url::{Host, Origin, ParseError, Url};
 use validated::Validated;
 use zirbana::app::App;
 use zirbana::errors::Subject;
@@ -12,10 +12,10 @@ use zirbana::hosting::{HostedService, ServiceKind};
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::ProcessReference;
-use zirbana::resource::connection::{Property, properties};
+use zirbana::resource::connection::{Interface, Property, properties};
 
 use crate::PlanError;
-use crate::catalog::{ServiceEngine, interface};
+use crate::catalog::ServiceEngine;
 use crate::errors::service;
 use crate::postgres::{EngineRole, engine_role};
 use crate::services::ServicePlacement;
@@ -45,6 +45,68 @@ pub enum Credential<'kept> {
     Key { id: &'kept SecretString, secret: &'kept SecretString },
 }
 
+impl Connection<'_> {
+    fn values(self, endpoint: &HostedEndpoint, supplier: Option<&HostedService>) -> Result<BTreeMap<Property, SecretString>, ParseError> {
+        let (secured, encrypted) = match endpoint.tls {
+            Tls::Disabled => ("", "false"),
+            Tls::Require | Tls::VerifyFull => ("s", "true"),
+        };
+        let primary = (&endpoint.host, endpoint.port);
+        let text = |property, value: &str| (property, Some(SecretString::from(value)));
+        let [host, port] = located(primary.0, primary.1);
+        let tls = text(Property::Tls, encrypted);
+        let database_url = |property, at: (&Host<String>, NonZero<u16>), login: (&str, &SecretString), database: &str| {
+            let mut url = login_url("postgresql", at, login, Some(database))?;
+            url.set_query(Some(&format!("sslmode={}", endpoint.tls)));
+            Ok::<_, ParseError>(text(property, url.as_str()))
+        };
+        let database_urls = |login @ (user, _): (&str, &SecretString), database: &str| {
+            let pooled = endpoint.pool.as_ref().and_then(|pool| pool.endpoint(database, user)).map(|(pooler, listens, pooled)| database_url(Property::PoolUrl, (pooler, listens), login, pooled));
+            Ok::<_, ParseError>([database_url(Property::Url, primary, login, database)?, pooled.unwrap_or(Ok((Property::PoolUrl, None)))?])
+        };
+        let store = text(Property::Store, ServiceEngine::Postgres.into());
+        Ok(match self {
+            Self::Database { native_name, login, password, reader } => {
+                let replica = endpoint.reader.as_ref().map_or(primary, |(reading, listens)| (reading, *listens));
+                let (user, secret, database) = (text(Property::User, login), text(Property::Password, password.expose_secret()), text(Property::Database, native_name));
+                let read_url = database_url(Property::ReadUrl, replica, (&engine_role(login, EngineRole::Reader), reader), native_name)?;
+                let [url, pool_url] = database_urls((login, password), native_name)?;
+                supplied::<{ Interface::RelationalDatabase.properties().len() }>([host, port, user, secret, database, url, pool_url, read_url, tls])
+            }
+            Self::Queue { name, role, database, password } => {
+                let [url, pool_url] = database_urls((role, password), database)?;
+                supplied::<{ Interface::Queue.properties().len() }>([store, url, pool_url, text(Property::Name, name), tls])
+            }
+            Self::Stream { native_name, app, password } => {
+                let [url, pool_url] = database_urls((native_name, password), native_name)?;
+                supplied::<{ Interface::Stream.properties().len() }>([store, url, pool_url, text(Property::Name, native_name), text(Property::App, app.as_ref()), tls])
+            }
+            Self::Prefix { native_name, password } => {
+                let (user, secret, prefix) = (text(Property::User, native_name), text(Property::Password, password.expose_secret()), text(Property::Prefix, &format!("{native_name}:")));
+                let url = login_url(&format!("redis{secured}"), primary, (native_name, password), None)?;
+                supplied::<{ Interface::Cache.properties().len() }>([host, port, user, secret, prefix, text(Property::Url, url.as_str()), tls])
+            }
+            Self::Bucket { native_name, id, secret } => {
+                let (path_style, checksums) = match supplier {
+                    Some(HostedService::AwsObjectStorage(_)) => ("false", "WHEN_SUPPORTED"),
+                    Some(HostedService::DigitaloceanSpaces(_)) => ("false", "WHEN_REQUIRED"),
+                    _ => ("true", "WHEN_REQUIRED"),
+                };
+                supplied::<{ Interface::ObjectStorage.properties().len() }>([
+                    text(Property::Endpoint, &Origin::Tuple(format!("http{secured}"), endpoint.host.clone(), endpoint.port.get()).ascii_serialization()),
+                    (Property::Region, endpoint.region.as_deref().map(SecretString::from)),
+                    text(Property::Bucket, native_name),
+                    text(Property::AccessKeyId, id.expose_secret()),
+                    text(Property::SecretAccessKey, secret.expose_secret()),
+                    tls,
+                    text(Property::ForcePathStyle, path_style),
+                    text(Property::RequestChecksumCalculation, checksums),
+                ])
+            }
+        })
+    }
+}
+
 impl<P: ServicePlacement> Bindings<'_, P> {
     pub fn connect(
         &self,
@@ -55,16 +117,17 @@ impl<P: ServicePlacement> Bindings<'_, P> {
         processes: &BTreeMap<ProcessReference, Host<String>>,
     ) -> Result<Vec<(VariableName, SecretString)>, NEVec<PlanError>> {
         let connections = app.connections().map(|(key, need)| {
-            let variables = need.fields.into_iter().map(|field| (field.property, field.variable));
-            match self.bind(app, key, need.request)? {
-                Binding::Process(reference) => process_values(document, reference, access, processes, variables),
-                Binding::Service(service) => {
-                    let name = service.instance.name();
+            let (subject, values) = match self.bind(app, key, need.request)? {
+                Binding::Process(reference) => (Subject::from(reference), Ok(process_values(document, reference, access, processes)?)),
+                Binding::Service(bound) => {
+                    let (name, placed) = (bound.instance.name(), &bound.instance.placed);
                     let served = kept.get(name).ok_or_else(|| PlanError::unrecorded(name))?;
-                    let connection = service.connection(app, need.request, &served.credentials)?;
-                    addressed(connection, need.kind, name, &service.instance.placed, served.endpoint, access, variables)
+                    let connection = bound.connection(app, need.request, &served.credentials)?;
+                    let endpoint = endpoints::endpoint(need.kind, name, placed.engine(), served.endpoint, access)?;
+                    (service(name), connection.values(&endpoint, placed.provider()))
                 }
-            }
+            };
+            selected((&subject, need.kind), values, need.fields.into_iter().map(|field| (field.property, field.variable)))
         });
         connections.collect::<Validated<Vec<_>, _>>().map(|values| values.into_iter().flatten().collect()).ok()
     }
@@ -79,108 +142,51 @@ pub fn outputs(
     engine: ServiceEngine,
     loopback: &BTreeMap<NonZero<u16>, NonZero<u16>>,
 ) -> Result<Vec<(Property, SecretString)>, PlanError> {
-    addressed(connection, category, instance, &engine, ServiceEndpoint::Machine(loopback), Access::Loopback, properties(category).iter().map(|&property| (property, property)))
+    let endpoint = endpoints::endpoint(category, instance, Some(engine), ServiceEndpoint::Machine(loopback), Access::Loopback)?;
+    selected((&service(instance), category), connection.values(&endpoint, None), properties(category).iter().map(|&property| (property, property)))
 }
 
-fn addressed<K>(
-    connection: Connection<'_>,
-    category: ServiceKind,
-    instance: &Name,
-    offering: &impl ServicePlacement,
-    target: ServiceEndpoint<'_>,
-    access: Access<'_>,
-    properties: impl IntoIterator<Item = (Property, K)>,
-) -> Result<Vec<(K, SecretString)>, PlanError> {
-    let engine = offering.engine();
-    let malformed = |reason: String| PlanError::unconnected(service(instance), reason);
-    let absent = |property| PlanError::unconnected(service(instance), format!("supplies no {property} value for {category}"));
-    let endpoint = endpoints::endpoint(category, instance, engine, target, access)?;
-    let (host, port, tls) = (&endpoint.host, endpoint.port, endpoint.tls != Tls::Disabled);
-    let relational = match connection {
-        Connection::Database { native_name, login, password, .. } => Some((login, password, native_name)),
-        Connection::Stream { native_name, password, .. } => Some((native_name, password, native_name)),
-        Connection::Queue { role, database, password, .. } => Some((role, password, database)),
-        Connection::Prefix { .. } | Connection::Bucket { .. } => None,
-    };
-    let value = |property| {
-        let postgres = |user: &str, password: &SecretString, database: &str| {
-            let (server, listening, database) = match (property, &endpoint.pool, &endpoint.reader) {
-                (Property::PoolUrl, pool, _) => pool.as_ref().and_then(|pool| pool.endpoint(database, user)).ok_or_else(|| absent(property))?,
-                (Property::ReadUrl, _, Some((reader, listening))) => (reader, *listening, database),
-                _ => (host, port, database),
-            };
-            located("postgresql", server, listening, user, password, database, Some(endpoint.tls)).map_err(malformed)
-        };
-        let text = match (connection, property) {
-            (_, Property::Tls) => tls.to_string(),
-            (Connection::Database { password, .. } | Connection::Prefix { password, .. }, Property::Password) => return Ok(password.clone()),
-            (Connection::Bucket { secret, .. }, Property::SecretAccessKey) => return Ok(secret.clone()),
-            (Connection::Bucket { id, .. }, Property::AccessKeyId) => return Ok(id.clone()),
-            (_, Property::Url | Property::PoolUrl) if let Some((user, password, database)) = relational => return postgres(user, password, database),
-            (Connection::Database { native_name, login, reader, .. }, Property::ReadUrl) => return postgres(&engine_role(login, EngineRole::Reader), reader, native_name),
-            (Connection::Prefix { native_name, password }, Property::Url) => return located(if tls { "rediss" } else { "redis" }, host, port, native_name, password, "", None).map_err(malformed),
-            (Connection::Database { .. } | Connection::Prefix { .. }, Property::Host) => host_name(host),
-            (Connection::Database { .. } | Connection::Prefix { .. }, Property::Port) => port.to_string(),
-            (Connection::Database { login, .. }, Property::User) => (*login).to_owned(),
-            (Connection::Database { native_name, .. }, Property::Database)
-            | (Connection::Prefix { native_name, .. }, Property::User)
-            | (Connection::Bucket { native_name, .. }, Property::Bucket)
-            | (Connection::Stream { native_name, .. }, Property::Name) => native_name.to_owned(),
-            (Connection::Prefix { native_name, .. }, Property::Prefix) => format!("{native_name}:"),
-            (Connection::Bucket { .. }, Property::Endpoint) =>
-                Url::parse(&format!("{}://{host}:{port}", if tls { "https" } else { "http" })).map_err(|source| malformed(source.to_string()))?.origin().ascii_serialization(),
-            (Connection::Bucket { .. }, Property::Region) => endpoint.region.clone().ok_or_else(|| absent(property))?,
-            (Connection::Bucket { .. }, Property::ForcePathStyle) => (!matches!(offering.provider(), Some(HostedService::AwsObjectStorage(_) | HostedService::DigitaloceanSpaces(_)))).to_string(),
-            (Connection::Bucket { .. }, Property::RequestChecksumCalculation) =>
-                if matches!(offering.provider(), Some(HostedService::AwsObjectStorage(_))) { "WHEN_SUPPORTED" } else { "WHEN_REQUIRED" }.to_owned(),
-            (Connection::Queue { .. } | Connection::Stream { .. }, Property::Store) => engine.or(interface(category).engine).ok_or_else(|| absent(property))?.to_string(),
-            (Connection::Queue { name, .. }, Property::Name) => name.to_owned(),
-            (Connection::Stream { app, .. }, Property::App) => app.to_string(),
-            _ => return Err(absent(property)),
-        };
-        Ok(SecretString::from(text))
-    };
-    properties.into_iter().map(|(property, key)| value(property).map(|value| (key, value))).collect()
-}
-
-fn process_values(
-    document: &Document,
-    reference: &ProcessReference,
-    access: Access<'_>,
-    processes: &BTreeMap<ProcessReference, Host<String>>,
-    variables: impl Iterator<Item = (Property, VariableName)>,
-) -> Result<Vec<(VariableName, SecretString)>, PlanError> {
-    let absent = |reason: &str| PlanError::unconnected(Subject::from(reference), reason);
+fn process_values(document: &Document, reference: &ProcessReference, access: Access<'_>, processes: &BTreeMap<ProcessReference, Host<String>>) -> Result<BTreeMap<Property, SecretString>, PlanError> {
+    let unconnected = |reason: &str| PlanError::unconnected(Subject::from(reference), reason);
     let app = document.apps.iter().find(|declared| declared.id == reference.app);
-    let (app, process) = app.and_then(|app| Some((app, app.process(&reference.process)?))).ok_or_else(|| absent("has no reachable endpoint"))?;
-    let port = app.serving_port(process).ok_or_else(|| absent("has no serving port"))?;
-    let host = processes.get(reference).cloned().unwrap_or_else(|| match access {
-        Access::Loopback => Host::Ipv4(Ipv4Addr::LOCALHOST),
-        Access::Bridge { .. } | Access::Private { .. } => Host::Domain(reference.hostname().to_string()),
-    });
-    let endpoint = Url::parse(&format!("http://{host}:{port}")).map_err(|source| absent(&source.to_string()))?;
-    let values = variables.filter_map(|(property, variable)| {
-        let value = match property {
-            Property::Host => host_name(&host),
-            Property::Port => port.to_string(),
-            Property::Url => endpoint.as_str().to_owned(),
-            _ => return None,
-        };
-        Some((variable, SecretString::from(value)))
-    });
-    Ok(values.collect())
+    let (app, process) = app.and_then(|app| Some((app, app.process(&reference.process)?))).ok_or_else(|| unconnected("is not declared"))?;
+    let serving = app.serving_port(process).ok_or_else(|| unconnected("listens on no port"))?;
+    let (host, port) = match (processes.get(reference), access) {
+        (Some(host), _) => (host.clone(), serving),
+        (None, Access::Loopback) => (Host::Ipv4(Ipv4Addr::LOCALHOST), process.port.ok_or_else(|| unconnected("has no fixed port on this computer. State its `port`"))?),
+        (None, Access::Bridge { .. } | Access::Private { .. }) => (Host::Domain(reference.hostname().to_string()), serving),
+    };
+    let [name, listening] = located(&host, port);
+    let url = format!("{}/", Origin::Tuple("http".to_owned(), host, port.get()).ascii_serialization());
+    Ok(supplied::<{ Interface::Process.properties().len() }>([name, listening, (Property::Url, Some(url.into()))]))
 }
 
-fn host_name(host: &Host<String>) -> String { host.to_string().trim_matches(['[', ']']).to_owned() }
+fn supplied<const LISTED: usize>(values: [(Property, Option<SecretString>); LISTED]) -> BTreeMap<Property, SecretString> {
+    values.into_iter().filter_map(|(property, value)| Some((property, value?))).collect()
+}
 
-fn located(scheme: &str, host: &Host<String>, port: NonZero<u16>, user: &str, password: &SecretString, path: &str, tls: Option<Tls>) -> Result<SecretString, String> {
-    let mut url = Url::parse(&format!("{scheme}://{host}:{port}")).map_err(|source| source.to_string())?;
-    let refused = |()| format!("is at {scheme}://{host}:{port}, which holds no login or path");
-    if !path.is_empty() {
-        url.path_segments_mut().map_err(refused)?.push(path);
-    }
-    url.set_username(user).map_err(refused)?;
-    url.set_password(Some(password.expose_secret())).map_err(refused)?;
-    tls.into_iter().for_each(|tls| _ = url.query_pairs_mut().append_pair("sslmode", &tls.to_string()));
-    Ok(SecretString::from(String::from(url)))
+fn selected<K>(
+    (subject, category): (&Subject, ServiceKind),
+    values: Result<BTreeMap<Property, SecretString>, ParseError>,
+    wanted: impl IntoIterator<Item = (Property, K)>,
+) -> Result<Vec<(K, SecretString)>, PlanError> {
+    let values = values.map_err(|source| PlanError::unconnected(subject.clone(), format!("has an address no URL can hold: {source}")))?;
+    let absent = |property| PlanError::unconnected(subject.clone(), format!("supplies no {property} value for {category}"));
+    wanted.into_iter().map(|(property, key)| values.get(&property).map(|value| (key, value.clone())).ok_or_else(|| absent(property))).collect()
+}
+
+fn located(host: &Host<String>, port: NonZero<u16>) -> [(Property, Option<SecretString>); 2] {
+    let name = match host {
+        Host::Ipv6(address) => address.to_string(),
+        Host::Domain(_) | Host::Ipv4(_) => host.to_string(),
+    };
+    [(Property::Host, Some(name.into())), (Property::Port, Some(port.to_string().into()))]
+}
+
+fn login_url(scheme: &str, (host, port): (&Host<String>, NonZero<u16>), (user, password): (&str, &SecretString), database: Option<&str>) -> Result<Url, ParseError> {
+    let escaped = |text: &str| text.replace('%', "%25");
+    let mut url = Url::parse(&format!("{scheme}://{host}:{port}"))?;
+    url.set_username(&escaped(user)).and_then(|()| url.set_password(Some(&escaped(password.expose_secret())))).map_err(|()| ParseError::EmptyHost)?;
+    url.path_segments_mut().map_err(|()| ParseError::EmptyHost)?.extend(database);
+    Ok(url)
 }
