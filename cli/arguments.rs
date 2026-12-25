@@ -12,7 +12,8 @@ use zirbana::app::process::Ready;
 use zirbana::decoding::read;
 use zirbana::quantities::{Duration, Size};
 use zirbana_deployment::host::STARTED;
-use zirbana_deployment::requests::{self, History, Request, Visitor, each};
+use zirbana_deployment::requests::telemetry::History;
+use zirbana_deployment::requests::{self, Request, Visitor, each};
 use zirbana_deployment::worker;
 use zirbana_telemetry::receive::Limits;
 
@@ -51,30 +52,13 @@ pub(crate) struct Project {
     pub(crate) started: Option<Timestamp>,
 }
 
-#[derive(Debug, Args)]
-pub(crate) struct Format {
-    #[arg(long, global = true, help = "Print each result as compact JSON")]
-    json: bool,
-}
-
-impl From<Format> for Output {
-    fn from(Format { json }: Format) -> Self { if json { Self::Json } else { Self::Text } }
-}
-
 // --- [COMMANDS]
 
 #[derive(Subcommand)]
 #[command(about = "Each command of the engine", long_about = None)]
 pub(crate) enum Command {
-    #[command(about = "Run apps and their services locally until interrupted")]
-    Up,
     #[command(flatten)]
     Request(Requested),
-    #[command(about = "Print the evaluated definition as JSON")]
-    Config {
-        #[arg(long, help = "Print the engine's definition schema")]
-        schema: bool,
-    },
     #[command(about = "Renew active lifetimes and remove expired resources and abandoned sessions")]
     Prune {
         #[arg(long, help = "Prune the engine's system folder instead of the user's")]
@@ -130,6 +114,8 @@ impl Operation {
         Self { path, about, arguments: A::augment_args, read: Box::new(read) }
     }
 
+    fn of<Stated: requests::Operation, A: Args + 'static>(run: fn(Project, A) -> Result<ExitCode, CliError>) -> Self { Self::new(Stated::NAME, Stated::ABOUT, run) }
+
     fn all() -> Vec<Self> {
         let mut listed = Listed(vec![Self::new("telemetry serve", "Serve the dashboard, Prometheus metrics and OpenTelemetry receiver", serve::telemetry)]);
         each(&mut listed);
@@ -140,9 +126,9 @@ impl Operation {
 struct Listed(Vec<Operation>);
 
 impl Visitor for Listed {
-    fn request<R: Request>(&mut self) { self.0.push(Operation::new(R::NAME, R::ABOUT, Project::answer::<R>)); }
+    fn request<R: Request>(&mut self) { self.0.push(Operation::of::<R, _>(Project::answer::<R>)); }
 
-    fn command<C: requests::Command>(&mut self) { self.0.push(Operation::new(C::NAME, C::ABOUT, Project::attach::<C>)); }
+    fn command<C: requests::Command>(&mut self) { self.0.push(Operation::of::<C, _>(Project::attach::<C>)); }
 }
 
 #[derive(Debug, Args)]
@@ -150,7 +136,7 @@ pub(crate) struct Report<R: Args> {
     #[command(flatten)]
     pub(crate) request: R,
     #[command(flatten)]
-    pub(crate) format: Format,
+    pub(crate) output: Output,
 }
 
 #[derive(Debug, Args)]
@@ -166,7 +152,7 @@ pub(crate) struct Serve {
     #[arg(long, help = "Time one export or query may take, its wait included")]
     pub(crate) request_timeout: Option<Duration>,
     #[command(flatten)]
-    pub(crate) format: Format,
+    pub(crate) output: Output,
 }
 
 // --- [SERVICES]
@@ -195,7 +181,7 @@ pub(crate) enum Internal {
     },
     #[command(about = "Relay committed outbox rows or archive the PostgreSQL databases of this machine")]
     Maintain {
-        #[arg(long, env = worker::VARIABLE)]
+        #[arg(long, env = worker::VARIABLE, hide_env_values = true)]
         encoded: String,
     },
 }

@@ -188,7 +188,7 @@ pub(crate) async fn needed(document: &Document, client: &crate::host::Host, need
         }),
     };
     let needs_tools = needs && !fs_err::tokio::try_exists(home.path(Location::Limactl)).await?;
-    let change = change.filter(|change| needs || change.keeps_running());
+    let change = change.filter(|change| needs || matches!(change, Change::Unchanged | Change::Restart(_)));
     (needs_tools || change.is_some()).then(|| lima.require_socket_room(LIMA_INSTANCE)).transpose()?;
     Ok(Needed { needs_tools, change })
 }
@@ -218,7 +218,7 @@ pub(crate) async fn converge(document: &Document, client: &crate::host::Host, ne
 }
 
 pub(crate) async fn restarted(home: EngineHome<'_>, change: Option<&Change>) -> Result<Vec<String>, DockerError> {
-    let Some((docker, _)) = OptionFuture::from(change.filter(|change| change.restarts()).map(|_| observe(home))).await.transpose()?.flatten() else { return Ok(Vec::new()) };
+    let Some((docker, _)) = OptionFuture::from(change.filter(|change| matches!(change, Change::Restart(_))).map(|_| observe(home))).await.transpose()?.flatten() else { return Ok(Vec::new()) };
     let listed = docker.api().list_containers(None::<ListContainersOptions>).await?;
     Ok(listed.iter().flat_map(names).map(str::to_owned).collect())
 }

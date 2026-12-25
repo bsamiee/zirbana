@@ -7,10 +7,9 @@ use std::sync::Arc;
 
 use futures::future::OptionFuture;
 use itertools::Itertools;
+use russh::Preferred;
 use russh::keys::agent::AgentIdentity;
-use russh::keys::agent::client::AgentClient;
 use russh::keys::{Certificate, PublicKey};
-use russh::{Preferred, keys};
 use secrecy::SecretString;
 use tokio::sync::{Mutex, OnceCell};
 use tokio::time::timeout;
@@ -21,7 +20,7 @@ use zirbana::reference::{Id, Kind};
 use zirbana_accounts::Observation;
 use zirbana_compute::machines::{self, PowerState};
 use zirbana_docker::Project;
-use zirbana_ssh::authentication::{Auth, private_key};
+use zirbana_ssh::authentication::{Auth, agent_identities, private_key};
 use zirbana_ssh::host_keys::HostKeyPolicy;
 use zirbana_ssh::{Client, ClientConfig, SshError};
 
@@ -107,13 +106,13 @@ impl<'environment> Connections<'environment> {
     async fn connect(&self, machine: &Machine, host: &Host, ServerConnection { user, port, .. }: &ServerConnection, state: &Snapshot) -> Result<Client, DeploymentError> {
         let Connection { host: identity, jump, timeout, keepalive, unanswered, sessions, algorithms, .. } = &machine.connection;
         let (trusted, basis) = match (identity, state.hosts.get(machine.id.name())) {
-            (Some(HostIdentity::Key(key)), _) => (HostKeyPolicy::Known(vec![public_key(machine, key.as_ref())?]), "`connection.host` states"),
-            (Some(HostIdentity::Authority(key)), _) => (HostKeyPolicy::CertificateAuthority(vec![public_key(machine, key.as_ref())?]), "`connection.host` states"),
-            (None, Some(key)) => (HostKeyPolicy::Known(vec![public_key(machine, key)?]), "an earlier run recorded, which `connection.host` replaces"),
-            (None, None) if matches!(machine.reach(), Reach::Created(_)) => (HostKeyPolicy::AcceptNew, "it presented first"),
+            (Some(HostIdentity::Key(key)), _) => (HostKeyPolicy { keys: vec![public_key(machine, key.as_ref())?], .. }, "`connection.host` states"),
+            (Some(HostIdentity::Authority(key)), _) => (HostKeyPolicy { authorities: vec![public_key(machine, key.as_ref())?], .. }, "`connection.host` states"),
+            (None, Some(key)) => (HostKeyPolicy { keys: vec![public_key(machine, key)?], .. }, "an earlier run recorded, which `connection.host` replaces"),
+            (None, None) if matches!(machine.reach(), Reach::Created(_)) => (HostKeyPolicy { accepts_new: true, .. }, "it presented first"),
             (None, None) => {
                 let files = [self.home.join(".ssh/known_hosts"), "/etc/ssh/ssh_known_hosts".into()];
-                (HostKeyPolicy::known_hosts(files, host.as_ref().into(), *port, HostKeyPolicy::AcceptNew).await?, "`known_hosts` holds, which `connection.host` replaces")
+                (HostKeyPolicy { accepts_new: true, .. }.with_known_hosts(files, host.as_ref().into(), *port).await?, "`known_hosts` holds, which `connection.host` replaces")
             }
         };
         let opened = ClientConfig::new(host.as_ref().into(), *port, user.as_ref().into(), self.login(machine).await?, trusted);
@@ -158,14 +157,8 @@ impl<'environment> Connections<'environment> {
             }
             Some(Identity::Agent { key: stated, socket }) => {
                 let stated = stated.as_ref().map(|text| public_key(machine, text.as_ref())).transpose()?;
-                let listing = async {
-                    let agent = match socket {
-                        Some(path) => AgentClient::connect_uds(path).await,
-                        None => AgentClient::connect_env().await,
-                    };
-                    agent?.request_identities().await
-                };
-                let listed = timeout(machine.connection.timeout.into(), listing).await.map_err(|elapsed| keys::Error::IO(elapsed.into())).flatten();
+                let listing = timeout(machine.connection.timeout.into(), agent_identities(socket.as_deref().map(Path::new))).await;
+                let listed = listing.map_err(|elapsed| russh::keys::Error::IO(elapsed.into())).flatten();
                 let held = listed.map_err(|error| unsupported(machine, format!("the SSH agent did not list its identities: {error}")))?;
                 let matching = held.into_iter().filter(|identity| stated.as_ref().is_none_or(|stated| stated.key_data() == identity.public_key().key_data()));
                 let certified = matching.sorted_by_key(|identity| matches!(identity, AgentIdentity::PublicKey { .. })).unique_by(|identity| identity.public_key().key_data().clone());
@@ -220,7 +213,7 @@ fn public_key(machine: &Machine, text: &str) -> Result<PublicKey, DeploymentErro
 }
 
 fn preferred(machine: &Machine, Algorithms { key_exchange, host_key, cipher, mac, compression }: &Algorithms) -> Result<Preferred, DeploymentError> {
-    fn named<T: AsRef<str> + Clone>(machine: &Machine, stated: &[impl AsRef<str>], library: Cow<'static, [T]>, read: impl Fn(&str) -> Option<T>) -> Result<Cow<'static, [T]>, DeploymentError> {
+    fn named<T: Clone>(machine: &Machine, stated: &[impl AsRef<str>], library: Cow<'static, [T]>, read: impl Fn(&str) -> Option<T>) -> Result<Cow<'static, [T]>, DeploymentError> {
         match stated {
             [] => Ok(library),
             stated => stated.iter().map(|name| read(name.as_ref()).ok_or_else(|| unsupported(machine, format!("no SSH algorithm of its kind is named `{}`", name.as_ref())))).collect(),

@@ -1,5 +1,3 @@
-#![feature(error_reporter)]
-
 pub mod configuration;
 mod errors;
 mod installation;

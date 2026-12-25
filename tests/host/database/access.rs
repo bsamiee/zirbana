@@ -15,7 +15,7 @@ use zirbana::reference::Kind;
 use zirbana_deployment::host::{Host, Run};
 use zirbana_deployment::plan::Target;
 use zirbana_deployment::requests::access::{Connect, Exec};
-use zirbana_deployment::requests::{Command, Streams, defined};
+use zirbana_deployment::requests::{Command, Operation, Streams, defined};
 use zirbana_deployment::rollout;
 use zirbana_placement::catalog::instance;
 use zirbana_terminal::process::ExitStatus;
@@ -121,8 +121,8 @@ process.stdout.write(JSON.stringify(Object.fromEntries(entries)));"
         let exec = Exec { app: format!("app:{app}").parse()?, command: ["node", "--input-type=module", "-e", &script].map(Into::into).into(), stdin: None };
         let (host, mut stdout, mut stderr) = (self.host(), Vec::new(), Vec::new());
         let ended = Box::pin(exec.capture(&Run::new(Exec::NAME, host.started), &host, Streams { stdout: &mut stdout, stderr: &mut stderr })).await?;
-        match ended.status {
-            Some(ExitStatus::Exited(0)) => Ok(zirbana::decoding::read(&stdout)?),
+        match ended {
+            Ok(ExitStatus::Exited(0)) => Ok(zirbana::decoding::read(&stdout)?),
             _ => Err(format!("{app} printed no connections: {ended:?}\n{}", String::from_utf8_lossy(&stderr)).into()),
         }
     }
@@ -155,8 +155,8 @@ process.stdout.write(JSON.stringify(Object.fromEntries(entries)));"
             "00000" => Ok(rows.join("\n")),
             refused => Err(refused.to_owned()),
         });
-        match ended.status {
-            Some(ExitStatus::Exited(0)) => Ok(answered.collect()),
+        match ended {
+            Ok(ExitStatus::Exited(0)) => Ok(answered.collect()),
             _ => Err(format!("{request} ended {ended:?}\n{printed}\n{}", String::from_utf8_lossy(&stderr)).into()),
         }
     }
