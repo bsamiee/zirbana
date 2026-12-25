@@ -345,7 +345,7 @@ async fn a_timer_with_nothing_but_its_variable_keeps_the_latest_rows_and_the_com
     let case = LocalServices::new("host-recovery").await?;
     let document = case.document(&json!({"docs": {"db": {"postgres": {}}}}), &services::shared(ResourceKind::Postgres, &[]));
     case.apply_document(&document).await?;
-    let (held, name) = (case.stored(ServiceKind::RelationalDatabase).await?, instance(ServiceKind::RelationalDatabase));
+    let (held, name) = (case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?, instance(ServiceKind::Resource(ResourceKind::Postgres)));
     let address = endpoints(&held)?;
     let mut app = login(address.server, "docs_db", credential(&held, "docs_db", Generated::Password)?, "docs_db").await?;
     sqlx::raw_sql("CREATE TABLE note (id int PRIMARY KEY); INSERT INTO note SELECT generate_series(1, 37)").execute(&mut app).await?;

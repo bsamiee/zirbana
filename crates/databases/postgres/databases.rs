@@ -22,7 +22,7 @@ use crate::roles::connection_limits::{ConnectionLimits, required_roles};
 use crate::roles::privileges::Reach;
 use crate::roles::{self, LoginSpec, Role, RoleNames, RoleState};
 use crate::schema::changes::HazardKind;
-use crate::schema::{Comparison, Declaration, Desired};
+use crate::schema::{Comparison, Declaration, Desired, Pending};
 use crate::server::{LiveState, MAX_IDENTIFIER_LENGTH, Server};
 use crate::{database_settings, extensions};
 
@@ -190,6 +190,15 @@ impl DatabaseChange {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, derive_more::Display)]
+#[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
+pub enum Effect {
+    Rows,
+    Privileges,
+    Settings,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DatabaseRefusal {
     #[error("database {database} needs a pooled connection for its replicas, where the server leaves {available} for every database")]
@@ -204,6 +213,8 @@ pub enum DatabaseRefusal {
     SchemaManagement { database: String },
     #[error("database {database} declares `{}`, where a schema reads the `.sql` files at the top of its folder alone", path.display())]
     SchemaFile { database: String, path: PathBuf },
+    #[error("database {database} declares `{statement}` in `{}`, where a schema changes no {effect}", path.display())]
+    SchemaStatement { database: String, path: PathBuf, statement: String, effect: Effect },
     #[error("database {database} holds {}, where schema {expected} was applied before", found.as_ref().map_or_else(|| "no declared schema".to_owned(), |found| format!("schema {found}")))]
     SchemaChanged { database: String, expected: String, found: Option<String> },
 }
@@ -217,6 +228,7 @@ impl DatabaseRefusal {
         | Self::Connections { database, .. }
         | Self::SchemaManagement { database }
         | Self::SchemaFile { database, .. }
+        | Self::SchemaStatement { database, .. }
         | Self::SchemaChanged { database, .. }) = self;
         database
     }
@@ -362,13 +374,15 @@ impl Server<'_> {
             _ => None,
         });
         let changing = changing.collect::<BTreeSet<_>>();
+        let configured = changes.iter().filter_map(|change| if let DatabaseChange::Configure { database, settings } = change { Some((database.clone(), settings.clone())) } else { None });
+        let configured = configured.collect::<BTreeMap<_, _>>();
         let comparing = stream::iter(changes).map(async |change| {
             let database = match &change {
                 DatabaseChange::ApplySchema { database, .. } => database.clone(),
                 _ => return Ok(Some(change)),
             };
-            let extensions = observed.extension_changes.get(&database).map_or_default(Vec::as_slice);
-            Box::pin(self.compared(change, observed.databases.get(&database), extensions, changing.contains(&database))).await.map_err(|failure| (database, Box::new(failure)))
+            let pending = Pending { extensions: observed.extension_changes.get(&database).map_or_default(Vec::as_slice), settings: configured.get(&database) };
+            Box::pin(self.compared(change, observed.databases.get(&database), pending, changing.contains(&database))).await.map_err(|failure| (database, Box::new(failure)))
         });
         let (compared, uncompared): (Vec<_>, Vec<_>) = comparing.buffered(self.concurrency.get()).collect::<Vec<_>>().await.into_iter().partition_result();
         failures.extend(uncompared.into_iter().map(|(database, failure)| (database, *failure)));

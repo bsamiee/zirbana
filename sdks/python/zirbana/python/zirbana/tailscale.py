@@ -11,11 +11,11 @@ __all__ = ["Tailnet", "tailnet"]
 
 
 class Tailnet(Declaration):
-    """Declaration that `tailscale.tailnet()` makes."""
+    """Tailscale network that already connects the machines."""
 
     __slots__ = ()
 
 
 def tailnet(tailnet: str, /, *, credential: str | None = None) -> Tailnet:
-    """Declaration that `tailscale.tailnet()` makes."""
+    """Tailscale network that already connects the machines."""
     return build(Tailnet, {"tailnet": tailnet, "credential": credential}, tag="tailscale.tailnet")
