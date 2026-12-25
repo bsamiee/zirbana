@@ -1,9 +1,7 @@
-use core::error::Error;
 use core::fmt;
 use core::future::pending;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 use std::sync::nonpoison::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -20,7 +18,7 @@ use zirbana_state::{Scope, StateFailure};
 use self::discovery::{Discovery, Inputs};
 use self::execution::Removing;
 use self::observation::Runtime;
-use self::report::{Effect, Outcome, Settlement, Stage, Target};
+use self::report::{Effect, Outcome, Stage, Target};
 use crate::DeploymentError;
 use crate::apply::execute;
 use crate::changes::{self, change};
@@ -46,6 +44,10 @@ pub(crate) mod resources;
 pub enum Selection {
     Obsolete { data: BTreeSet<String> },
     Workloads,
+}
+
+impl Selection {
+    const fn is_whole(&self) -> bool { matches!(self, Self::Workloads) }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -200,7 +202,7 @@ fn linked(inputs: &Inputs<'_>, state: &Snapshot, changes: Vec<Change<Address, Va
 pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Host, selection: Selection) -> Result<Retirement, DeploymentError> {
     let inputs = Inputs::read(run, document, environment, host, &selection).await?;
     let Discovery { machines, actions, outcomes } = run.observing(async || inputs.discover(&inputs.state, &selection, run.parallel).await).await?;
-    let gateways = machines.keys().filter(|_| matches!(selection, Selection::Workloads)).map(|machine| changes::machine(machine, Some(Segment::Ingress)));
+    let gateways = machines.keys().filter(|_| selection.is_whole()).map(|machine| changes::machine(machine, Some(Segment::Ingress)));
     let steps = actions.iter().map(|(target, effect)| changed(target, effect)).chain(gateways).collect::<BTreeSet<_>>();
     let planned = Retirement {
         backend: document.backend.clone(),
@@ -224,8 +226,6 @@ impl Retirement {
 
     fn gives_up(&self) -> bool { !self.actions.is_empty() && self.actions.iter().all(|(_, effect)| matches!(effect, Effect::Abandoned(_))) }
 
-    const fn is_whole(&self) -> bool { matches!(self.selection, Selection::Workloads) }
-
     fn scope(&self, state: &Snapshot) -> Scope {
         let touched = self.actions.iter().map(|(target, effect)| match effect {
             Effect::Container { owner: Some(owner), .. } => claimed(owner),
@@ -233,7 +233,7 @@ impl Retirement {
         });
         let servers = self.graph.iter().filter_map(|change| change.part_of.clone());
         let released = state.records.keys().filter(|address| is_released(address)).map(claimed).chain(state.holders().cloned()).chain([environment()]);
-        Scope::write(touched.chain(servers).chain(self.basis.keys().cloned()).chain(released.filter(|_| self.is_whole()))).reading([environment()])
+        Scope::write(touched.chain(servers).chain(self.basis.keys().cloned()).chain(released.filter(|_| self.selection.is_whole()))).reading([environment()])
     }
 
     fn gone(&self, inputs: &Inputs<'_>, state: &Snapshot) -> BTreeSet<&Address> {
@@ -242,7 +242,7 @@ impl Retirement {
     }
 
     fn require_settled(&self, state: &Snapshot, scope: &Scope) -> Result<(), RemovalError> {
-        state.unsettled(scope).filter(|_| !(self.is_whole() || self.gives_up())).map_or(Ok(()), |pending| Err(RemovalError::Deploying(pending.revision)))
+        state.unsettled(scope).filter(|_| !(self.selection.is_whole() || self.gives_up())).map_or(Ok(()), |pending| Err(RemovalError::Deploying(pending.revision)))
     }
 
     fn require_reviewed(&self, state: &Snapshot, scope: &Scope, gone: &BTreeSet<&Address>) -> Result<(), StateFailure> {
@@ -252,7 +252,7 @@ impl Retirement {
         };
         let ours = self.graph.iter().filter(|change| gone.contains(&change.address) || change.recorded && is_begun(change)).collect::<Vec<_>>();
         let is_ours = |part: &Address| {
-            let is_forgotten = self.is_whole() && is_released(part) && state.record(part).is_none();
+            let is_forgotten = self.selection.is_whole() && is_released(part) && state.record(part).is_none();
             is_forgotten || ours.iter().any(|change| [Some(&change.address), change.part_of.as_ref()].into_iter().flatten().any(|above| above.contains(part)))
         };
         let current = state.parts(scope)?;
@@ -306,7 +306,7 @@ impl Retirement {
         let machines = machines.into_iter().map(|(name, runtime)| (name, Runtime { docker: claim.fenced(runtime.docker), ..runtime })).collect::<BTreeMap<_, _>>();
         let ids = inputs.named.machines.iter().filter_map(|machine| Some((machine.id.clone(), machines.get(machine.id.name())?.docker.clone()))).collect();
         let (reviewed, retiring) = (self.actions.iter().map(|(target, _)| target).collect::<BTreeSet<_>>(), inputs.retiring());
-        outcomes.extend(actions.iter().filter(|(target, _)| !reviewed.contains(target)).map(|(target, _)| unavailable(target.clone(), RemovalError::Drift)));
+        outcomes.extend(actions.iter().filter(|(target, _)| !reviewed.contains(target)).map(|(target, _)| Outcome::unavailable(target.clone(), RemovalError::Drift)));
         let removing = Removing {
             plan: self,
             inputs,
@@ -319,7 +319,7 @@ impl Retirement {
         };
         let (execution, ended) = execute(run, graph, BTreeMap::new(), claim, false, pending(), async |step| removing.perform(step).await).await;
         let mut applied = removing.report(outcomes, execution, ended);
-        let is_finished = self.is_whole() && !applied.partial();
+        let is_finished = self.selection.is_whole() && !applied.partial();
         let left = claim.state();
         let concluding = claim.update(|draft| {
             if is_finished {
@@ -362,5 +362,3 @@ impl fmt::Display for Applied {
 fn in_use() -> RemovalError { RemovalError::refused("cannot retire a service while another workload could still be using it") }
 
 pub(crate) fn protected(held: &Address) -> String { format!("{held} is protected. Declare it with `protect` set to `false` and apply that before it can go") }
-
-fn unavailable(target: Target, error: impl Error) -> Outcome { Outcome { target, settlement: Settlement::Unavailable(Report::new(error).to_string()) } }

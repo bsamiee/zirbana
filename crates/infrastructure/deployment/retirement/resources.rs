@@ -74,7 +74,7 @@ impl Inputs<'_> {
         let defaults = defaults.collect::<Result<BTreeSet<_>, DeploymentError>>()?;
         let judged = (&undeclared - &defaults).into_iter().map(|target| {
             Ok(match self.refusal(state, &target, data.contains(&target.to_string()))? {
-                Some(reason) => Either::Right(kept(target, reason)),
+                Some(reason) => Either::Right(Outcome::kept(target, reason)),
                 None => Either::Left(target),
             })
         });
@@ -85,7 +85,7 @@ impl Inputs<'_> {
             Ok(match DeploymentError::contained(effect)? {
                 Ok(Ok(effect)) => Either::Left((target, effect)),
                 Ok(Err(reason)) => Either::Right((target, Settlement::Kept(reason))),
-                Err(error) => Either::Right((target, Settlement::Unavailable(Report::new(error).to_string()))),
+                Err(error) => Either::Right((target, Settlement::unavailable(error))),
             })
         });
         let (effects, refused): (BTreeMap<_, _>, Vec<_>) = read.collect::<Result<Vec<_>, DeploymentError>>()?.into_iter().partition_map(core::convert::identity);
@@ -96,7 +96,7 @@ impl Inputs<'_> {
             Outcome { target: Target::Resource(target), settlement }
         });
         let retained = defaults.into_iter().filter(|subnet| !leaving.iter().any(|target| target.contains(subnet)));
-        let retained = retained.map(|subnet| kept(subnet, Reason::Stated("the default subnet belongs to its network".to_owned())));
+        let retained = retained.map(|subnet| Outcome::kept(subnet, Reason::Stated("the default subnet belongs to its network".to_owned())));
         let absent = state.records.iter().filter(|(address, record)| record.removed().is_some() && data.contains(&address.to_string()));
         let absent = absent.map(|(address, _)| Outcome { target: Target::Resource(address.clone()), settlement: Settlement::Absent });
         let outcomes = settled.into_iter().chain(needed).chain(refused).chain(stranded).chain(retained).chain(absent).collect::<Vec<_>>();
@@ -117,7 +117,7 @@ impl Inputs<'_> {
         let (free, needed): (BTreeSet<_>, Vec<_>) = targets.into_iter().partition_map(|target| match consumer(state, &target, &leaving) {
             None => Either::Left(target),
             Some(_) if self.is_abandoned(state, &target) => Either::Left(target),
-            Some(consumer) => Either::Right(kept(target, needed_by(&consumer))),
+            Some(consumer) => Either::Right(Outcome::kept(target, needed_by(&consumer))),
         });
         match needed.as_slice() {
             [] => (free, needed),
@@ -208,8 +208,6 @@ impl Inputs<'_> {
         Ok((!others.is_empty()).then(|| format!("it also holds {}, which nobody named", others.iter().join(", "))))
     }
 }
-
-const fn kept(target: Address, reason: Reason) -> Outcome { Outcome { target: Target::Resource(target), settlement: Settlement::Kept(reason) } }
 
 fn consumer(state: &Snapshot, removed: &Address, leaving: &BTreeSet<Address>) -> Option<Address> {
     let is_tracked = |address: &Address| {

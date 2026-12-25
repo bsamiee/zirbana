@@ -1,6 +1,5 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 use std::sync::nonpoison::Mutex;
 
 use futures::{StreamExt, stream};
@@ -150,7 +149,7 @@ impl Removing<'_> {
             Ok::<_, DeploymentError>(Settlement::Removed)
         };
         let removed = removing.await;
-        let settlement = removed.as_ref().map_or_else(|error| Settlement::Unavailable(Report::new(error).to_string()), Settlement::clone);
+        let settlement = removed.as_ref().map_or_else(Settlement::unavailable, Settlement::clone);
         self.settled.lock().insert(target.clone(), settlement);
         removed.map(drop).map_err(|error| error.during(format!("remove {target}")))
     }
@@ -194,7 +193,7 @@ impl Removing<'_> {
     pub(super) fn report(self, outcomes: Vec<Outcome>, execution: Execution<Address, DeploymentError>, ended: Option<DeploymentError>) -> Applied {
         let (Execution { completed, failed, withheld }, mut settled) = (execution, self.settled.into_inner());
         let unsettled = |target: &Target, step: &Address| match (failed.get(step), withheld.get(step)) {
-            (Some(failure), _) => Settlement::Unavailable(Report::new(failure).to_string()),
+            (Some(failure), _) => Settlement::unavailable(failure),
             (None, Some(needs)) if needs.is_empty() => Settlement::Unavailable("the run ended before its turn".to_owned()),
             (None, Some(needs)) => Settlement::Unavailable(format!("waits for {}", needs.iter().format(", "))),
             (None, None) if matches!(self.found.get(target), Some(Effect::Abandoned(_))) => Settlement::Forgotten,

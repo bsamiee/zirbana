@@ -18,9 +18,9 @@ use zirbana_docker::Docker;
 use zirbana_placement::placement::Intent;
 
 use super::observation::{InUse, Observing, Runtime};
-use super::report::{Effect, Outcome, Reason, Settlement, Target};
+use super::report::{Effect, Outcome, Reason, Target};
 use super::resources::{is_retired, retirable};
-use super::{RemovalError, Selection, unavailable};
+use super::{RemovalError, Selection};
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
 use crate::accounts::{AccountError, Accounts};
@@ -121,7 +121,7 @@ impl<'definition> Inputs<'definition> {
     }
 
     fn workloads(&self, state: &Snapshot, selection: &Selection, machines: &BTreeMap<Name, Runtime>, is_unread: bool) -> Result<Vec<(Vec<(Target, Effect)>, Vec<Outcome>)>, DeploymentError> {
-        let is_whole = matches!(selection, Selection::Workloads);
+        let is_whole = selection.is_whole();
         let recoverable = crate::release::kept(state)?;
         let upstreams = machines.values().flat_map(|runtime| &runtime.upstreams).copied().collect::<BTreeSet<_>>();
         let proxies = state.proxies(|address| is_whole || self.declares(address) || self.protection(state, address).is_some());
@@ -147,7 +147,6 @@ impl<'definition> Inputs<'definition> {
     }
 
     fn allocations(&self, state: &Snapshot, reached: &BTreeMap<Name, Runtime>, emptied: &BTreeSet<String>) -> Result<Vec<Outcome>, DeploymentError> {
-        let kept = |machine: Address, reason: Reason| Outcome { target: Target::Resource(machine), settlement: Settlement::Kept(reason) };
         let live = state.records.iter().flat_map(|(address, record)| record.live().map(move |request| (address, request)));
         let assigned = live.map(|(address, request)| {
             Ok::<_, DeploymentError>(match address.segments() {
@@ -174,9 +173,9 @@ impl<'definition> Inputs<'definition> {
                 (_, Some(holding)) => Reason::Holding(holding.clone()),
                 (_, None) => Reason::Undeclared,
             };
-            Ok(kept(machine.clone(), reason))
+            Ok(Outcome::kept(machine.clone(), reason))
         });
-        reached.keys().map(|name| Ok(kept(changes::machine(name, None), Reason::Declared))).chain(dropped).collect()
+        reached.keys().map(|name| Ok(Outcome::kept(changes::machine(name, None), Reason::Declared))).chain(dropped).collect()
     }
 
     // --- [OBSERVATION]
@@ -194,7 +193,7 @@ impl<'definition> Inputs<'definition> {
         let reading = stream::iter(obsolete).map(async |(address, _)| {
             let target = Target::Resource(address.clone());
             match self.protection(state, address) {
-                Some(held) => Some(Err(Outcome { target, settlement: Settlement::Kept(Reason::Protected(held.clone())) })),
+                Some(held) => Some(Err(Outcome::kept(target, Reason::Protected(held.clone())))),
                 None => {
                     let records = dns::withdrawn(&self.operator.project, &self.accounts, gateway, address, state).await.transpose()?;
                     Some(answered(target, records.map(Effect::Records)))
@@ -237,12 +236,12 @@ impl<'definition> Inputs<'definition> {
                 None => Either::Left((machine.name().clone(), runtime)),
                 Some(same) => {
                     let shared = RemovalError::refused(format!("{} are one Docker engine. Keep one of them in `machines`", same.iter().format(", ")));
-                    Either::Right(unavailable(Target::Resource(machine.into()), shared))
+                    Either::Right(Outcome::unavailable(Address::from(machine), shared))
                 }
             },
             Err(DeploymentError::Account(AccountError::Provider(error))) if error.refusal() == Some(Refusal::Absent) =>
-                Either::Right(Outcome { target: Target::Resource(machine.into()), settlement: Settlement::Kept(Reason::Vanished) }),
-            Err(error) => Either::Right(unavailable(Target::Resource(machine.into()), error)),
+                Either::Right(Outcome::kept(Address::from(machine), Reason::Vanished)),
+            Err(error) => Either::Right(Outcome::unavailable(Address::from(machine), error)),
         })
     }
 }
@@ -250,7 +249,7 @@ impl<'definition> Inputs<'definition> {
 fn answered(target: Target, read: Result<Effect, DeploymentError>) -> Result<(Target, Effect), Outcome> {
     match read {
         Ok(effect) => Ok((target, effect)),
-        Err(error) => Err(unavailable(target, error)),
+        Err(error) => Err(Outcome::unavailable(target, error)),
     }
 }
 
