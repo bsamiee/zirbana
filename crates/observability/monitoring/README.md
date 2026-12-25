@@ -69,7 +69,7 @@ Each check is one attempt over a new connection, without a retry. It passes when
 |  [02]   | `tcp://host:port`     | Connection                                                                       |
 |  [03]   | `tls://host`          | Handshake with a trusted certificate, on port 443 unless you name another        |
 
-Redirects are not followed and fail. Certificates must be trusted by the system or by the roots you pass to `Probe::new`. Requests go through the proxy in `HTTP_PROXY` or `HTTPS_PROXY` unless the address is loopback, so such a check judges the proxy as well.
+Event streams pass on their status alone. Redirects are not followed and fail. Certificates must be trusted by the system or by the roots you pass to `Probe::new`. Requests go through the proxy in `HTTP_PROXY` or `HTTPS_PROXY` unless the address is loopback, so such a check judges the proxy as well.
 
 - `Failure::kind` is the HTTP status, or one of `timeout`, `dns`, `connect`, `tls`, `request` and `body`
 - Checks can take as long as their interval. `Probe::timeout` can only shorten that
@@ -151,12 +151,12 @@ Rule name and subject identify an alert, where the subject is a probe or a serie
 
 `deliver` posts what a destination is owed as JSON, in order: `delivery`, `alert`, `firing`, `since`, `through` and `evidence`. `since` is the evaluation that raised the alert, and not the first failed check. The queue is stored with the alert, so a program that stops in between sends the notification with its next `deliver`.
 
-| [INDEX] | [ANSWER]                                                           | [NOTIFICATION]                           |
-| :-----: | :----------------------------------------------------------------- | :--------------------------------------- |
-|  [01]   | 2xx                                                                | Done                                     |
-|  [02]   | 400, 413, 422                                                      | In `refused`, never sent again           |
-|  [03]   | No answer, a redirect, 401, 403, 404, 405, 410, 429, 502, 503, 504 | Waits with all others of the destination |
-|  [04]   | Any other, such as 500                                             | Waits with the later ones of its alert   |
+| [INDEX] | [ANSWER]                       | [NOTIFICATION]                           |
+| :-----: | :----------------------------- | :--------------------------------------- |
+|  [01]   | 2xx                            | Done                                     |
+|  [02]   | 400, 413, 422                  | In `refused`, never sent again           |
+|  [03]   | No answer, or any other status | Waits with all others of the destination |
+|  [04]   | 409, 500                       | Waits with the later ones of its alert   |
 
 Receivers get a notification again after a lost answer, a program that stopped before it recorded the answer, or overlapping calls of `deliver`. Its `delivery` stays the same and is also the header `Idempotency-Key`, so that the receiver can drop the copy.
 

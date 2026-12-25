@@ -1,14 +1,13 @@
 use std::error::Report;
 
-use flate2::bufread::ZlibDecoder;
 use futures::future::join_all;
 use prost::bytes::Bytes;
 use serde::{Serialize, Serializer};
 use strum::VariantArray;
 
-use super::{Queued, StoreError, TelemetryStore};
-use crate::export::{Delivery, DeliveryError, OtlpExporter};
-use crate::signals::{Batch, Protocol, Signal, read};
+use super::{Queued, StoreError, TelemetryStore, content};
+use crate::export::{Delivery, DeliveryError, Disposition, OtlpExporter};
+use crate::signals::{Batch, Protocol, Signal};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -62,9 +61,8 @@ impl TelemetryStore {
     async fn deliver_signal(&self, exporter: &OtlpExporter, signal: Signal, owed: Vec<&Queued<(Signal, i64)>>) -> Result<Export, StoreError> {
         let (reader, mut export) = (self.database.reader().await?, Export::default());
         for (left, &Queued { sequence, item: (_, batch), .. }) in (1..=owed.len() as u64).rev().zip(owed) {
-            let stored = sqlx::query_scalar::<_, Vec<u8>>("SELECT payload FROM telemetry_batch WHERE sequence = ?").bind(batch).fetch_optional(&reader).await?;
-            let Some(stored) = stored else { continue };
-            let payload = Bytes::from(read(ZlibDecoder::new(stored.as_slice())).map_err(sqlx::Error::Io)?);
+            let Some(stored) = sqlx::query("SELECT payload FROM telemetry_batch WHERE sequence = ?").bind(batch).fetch_optional(&reader).await? else { continue };
+            let payload = Bytes::from(content(&stored)?);
             let refused = |records, reason| RefusedBatch { sequence: batch, signal, records, reason };
             match exporter.forward(signal, payload.clone()).await {
                 Ok(Delivery::Accepted { warning }) => {
@@ -72,7 +70,7 @@ impl TelemetryStore {
                     export.warnings.extend(warning);
                 }
                 Ok(Delivery::Rejected { records, reason }) => export.refused.push(refused(records, reason)),
-                Err(error) if error.refuses_batch() => {
+                Err(error) if error.disposition() == Disposition::Refused => {
                     let records = Batch::decode(signal, Protocol::HttpProtobuf, &payload).map_or(0, |held| held.record_count() as u64);
                     export.refused.push(refused(records, Report::new(error).to_string()));
                 }

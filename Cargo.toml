@@ -201,7 +201,6 @@ http-auth         = { version = "0.1.10", default-features = false }
 http-body-util    = { version = "0.1.5", default-features = false }
 hyper             = { version = "1.13.1", default-features = false }
 hyper-util        = { version = "0.1.22", default-features = false }
-negotiator        = { version = "0.1.0", default-features = false }
 reqwest           = { version = "0.13.5", default-features = false }
 tower             = { version = "0.5.3", default-features = false, features = ["util"] }
 url               = { version = "2.5.9", default-features = false, features = ["std"] }
@@ -506,6 +505,9 @@ trim-paths  = "all"
 
 [profile.dev.package."*"]
 debug = false
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
 
 [profile.dev.package.sha2]
 opt-level = 3

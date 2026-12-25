@@ -6,6 +6,7 @@ use proptest::prelude::{ProptestConfig, any, prop_assert, prop_assert_eq};
 use proptest::property_test;
 use proptest::sample::{Index, select};
 use proptest::test_runner::TestCaseError;
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use zirbana::decoding::read;
@@ -15,6 +16,7 @@ use zirbana::project::Document;
 use zirbana::reference::{Address, Segment};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::{Engine, Host, Run};
+use zirbana_deployment::observation::import_releases;
 use zirbana_deployment::plan::{Apps, Executable, Target, inspect};
 use zirbana_deployment::retirement::{self, Selection, report};
 use zirbana_deployment::rollout::{Outcome, apply};
@@ -24,6 +26,9 @@ use zirbana_provisioning::execution::{self, Outputs};
 use zirbana_provisioning::graph::{Action, Graph};
 use zirbana_state::records::Fingerprint;
 use zirbana_state::{Scope, StateFailure};
+use zirbana_telemetry::signals::text;
+use zirbana_telemetry::storage::Query;
+use zirbana_telemetry::{Batch, TelemetryStore};
 
 use crate::Failure;
 use crate::environments::{Checkout, Past, Recorded, Step, holder, pasts, running, runtime};
@@ -143,6 +148,36 @@ fn a_rename_moves_records_open_requests_and_history_once(#[strategy = pasts()] p
         let beside = renaming.open(at, Scope::write(["app:store"]), &holder()).await?;
         beside.release().await.and(blog.release().await)?;
         prop_assert_eq!(checkout.state().await?.basis()?, moved, "after two more runs");
+        Ok::<_, TestCaseError>(())
+    })?;
+}
+
+#[property_test(config = ProptestConfig::with_cases(16))]
+fn an_import_adds_to_what_earlier_ones_recorded_and_repeats_without_a_write(#[strategy = pasts()] past: Past) {
+    runtime()?.block_on(async {
+        let checkout = left(&past.backend, Snapshot::default()).await?;
+        let (run, history) = (Run::new("telemetry", checkout.host.started), TelemetryStore::new(&checkout.host.home.join("history.sqlite")));
+        let (mut recorded, mut known) = (Recorded::default(), BTreeSet::new());
+        for step in &past.steps {
+            recorded = recorded.after(&past.backend, step)?;
+            checkout.update(|state| *state = recorded.state.clone()).await?;
+            let import = async || import_releases(&run, &history, false, &checkout.document, &checkout.environment, &checkout.host).await;
+            let (first, second) = (import().await?, import().await?);
+            let written = second.releases.iter().flat_map(|release| &release.signals).filter(|signal| signal.sequence.is_some()).count();
+            prop_assert_eq!((first.releases.len(), written), (second.releases.len(), 0), "a second import after {:?}", step);
+
+            let query = Query { since: Some(Timestamp::UNIX_EPOCH), limit: NonZero::new(10_000), ..Query::default() };
+            let batches = history.batches(&query, Timestamp::now()).await?.records.into_iter().map(|stored| stored.batch).collect::<Vec<_>>();
+            let logs = batches.iter().flat_map(Batch::log_records).map(|(_, log)| (text(&log.attributes, "deployment.action.id").map(str::to_owned), log.event_name.clone(), log.time_unix_nano));
+            let spans = batches.iter().flat_map(Batch::spans).map(|(_, span)| (text(&span.attributes, "deployment.action.id").map(str::to_owned), span.name.clone(), span.end_time_unix_nano));
+            let held = iter::chain(logs, spans).collect::<Vec<_>>();
+            let distinct = held.iter().cloned().collect::<BTreeSet<_>>();
+            prop_assert_eq!(held.len(), distinct.len(), "each event once after {:?}", step);
+            prop_assert!(distinct.is_superset(&known), "{:?} took away {:?}", step, &known - &distinct);
+            let released = recorded.releases.iter().flat_map(|(_, apps)| apps.values()).map(|request| Some(request.to_string()));
+            prop_assert!(released.collect::<BTreeSet<_>>().is_subset(&distinct.iter().map(|(request, ..)| request.clone()).collect()), "every app that was released after {:?}", step);
+            known = distinct;
+        }
         Ok::<_, TestCaseError>(())
     })?;
 }
