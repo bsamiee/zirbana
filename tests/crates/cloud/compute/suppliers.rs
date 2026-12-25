@@ -3,7 +3,7 @@
 use core::num::NonZero;
 
 use reqwest::Url;
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::{Declaration, Location, Lookup, Progress, Provider, Records, Resource, Standing, Supplier, azure, digitalocean, google, hostinger, incus};
 use zirbana_accounts_tests::{Answers, Internet, Outcome, Shelf, bought, google_key, keeps_the_contract, online};
@@ -174,10 +174,11 @@ fn a_hibernated_machine_is_suspended_and_resumes() -> Outcome {
 #[test]
 fn a_droplet_boots_with_the_login_its_launch_states() -> Outcome {
     const BOOTED: Answers = Answers(|request| {
-        let order = serde_json::from_slice::<serde_json::Value>(request.body()).ok()?;
-        let (_, settings) = order["user_data"].as_str()?.split_once('\n')?;
-        let settings = settings.parse::<serde_json::Value>().ok()?;
-        (settings["users"][0]["name"] == "deploy" && settings["disable_root"] == true).then(|| json!({ "droplet": { "id": 7 } }))
+        let order = str::from_utf8(request.body()).ok()?.parse::<Value>().ok()?;
+        let (_, settings) = order.get("user_data")?.as_str()?.split_once('\n')?;
+        let settings = settings.parse::<Value>().ok()?;
+        let boots = (settings.pointer("/users/0/name")?.as_str()?, settings.get("disable_root")?.as_bool()?);
+        (boots == ("deploy", true)).then(|| json!({ "droplet": { "id": 7 } }))
     });
     online(BOOTED, async |_| {
         let team = &digitalocean::Team::new(digitalocean::Client::connect("token")?, Some("fra1".to_owned()));
