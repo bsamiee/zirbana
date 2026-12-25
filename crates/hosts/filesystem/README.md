@@ -48,6 +48,7 @@ Renames follow in the order of the batch. After a kill, a power loss or a failed
 
 - `acquire` waits without a limit, also when the same process holds the lock already
 - `acquire_async` leaves the blocking threads free while it waits. Drop the future to stop. Waiters are not served in order
+- `is_held` tells of an exclusive holder alone. Any number of callers can ask at once
 - Lock files stay. If you delete one, the next caller locks a new file beside a holder of the old one
 
 Keep lock files on a local disk, as `flock` on a network filesystem can fail to keep out other computers, which the library does not detect.
