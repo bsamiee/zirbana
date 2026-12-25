@@ -1,4 +1,3 @@
-use core::fmt;
 use core::str::FromStr;
 
 use croner::CronError;
@@ -36,12 +35,13 @@ pub enum MissedTimes {
     Skip,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, SerializeDisplay, DeserializeFromStr)]
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display, SerializeDisplay, DeserializeFromStr)]
 #[cfg_attr(feature = "bindings", derive(schemars::JsonSchema), schemars(with = "String"))]
+#[display("{text}")]
 pub struct Cron {
     expression: Box<croner::Cron>,
     zone: TimeZone,
-    dst: DstRule,
+    text: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, derive_more::Display, derive_more::FromStr)]
@@ -52,16 +52,6 @@ pub enum DstRule {
     SingleValue,
     NoWildcard,
     All,
-}
-
-impl DstRule {
-    const fn native(self) -> FixedTimeRule {
-        match self {
-            Self::SingleValue => FixedTimeRule::SingleValue,
-            Self::NoWildcard => FixedTimeRule::NoWildcard,
-            Self::All => FixedTimeRule::All,
-        }
-    }
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -79,10 +69,20 @@ pub enum ScheduleError {
 impl Cron {
     pub fn new(expression: &str, zone: TimeZone, dst: DstRule) -> Result<Self, ScheduleError> {
         let refused = |source| ScheduleError::Expression { expression: expression.to_owned(), source };
-        let parsed = CronParser::builder().seconds(Seconds::Disallowed).year(Year::Disallowed).fixed_time_rule(dst.native()).build().parse(expression).map_err(refused)?;
+        let fixed = match dst {
+            DstRule::SingleValue => FixedTimeRule::SingleValue,
+            DstRule::NoWildcard => FixedTimeRule::NoWildcard,
+            DstRule::All => FixedTimeRule::All,
+        };
+        let parsed = CronParser::builder().seconds(Seconds::Disallowed).year(Year::Disallowed).fixed_time_rule(fixed).build().parse(expression).map_err(refused)?;
         parsed.find_next_occurrence(&Timestamp::now().to_zoned_datetime(zone.clone()), false).map_err(refused)?;
-        DateTimePrinter::new().time_zone_to_string(&zone).map_err(|source| ScheduleError::TimeZone { name: format!("{zone:?}"), source })?;
-        Ok(Self { expression: Box::new(parsed), zone, dst })
+        let name = DateTimePrinter::new().time_zone_to_string(&zone).map_err(|source| ScheduleError::TimeZone { name: format!("{zone:?}"), source })?;
+        let text = match (name.as_str(), dst) {
+            ("UTC", DstRule::SingleValue) => parsed.to_string(),
+            (name, DstRule::SingleValue) => format!("{parsed} [{name}]"),
+            (name, dst) => format!("{parsed} [{name}] {dst}"),
+        };
+        Ok(Self { expression: Box::new(parsed), zone, text })
     }
 
     #[must_use]
@@ -90,18 +90,6 @@ impl Cron {
 
     #[must_use]
     pub fn following(&self, at: Timestamp) -> Option<Timestamp> { self.expression.find_next_occurrence(&at.to_zoned_datetime(self.zone.clone()), false).ok().map(|slot| slot.timestamp()) }
-}
-
-impl fmt::Display for Cron {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { expression, zone, dst } = self;
-        let name = DateTimePrinter::new().time_zone_to_string(zone).map_err(|_unnamed| fmt::Error)?;
-        match (name.as_str(), dst) {
-            ("UTC", DstRule::SingleValue) => write!(formatter, "{expression}"),
-            (name, DstRule::SingleValue) => write!(formatter, "{expression} [{name}]"),
-            (name, dst) => write!(formatter, "{expression} [{name}] {dst}"),
-        }
-    }
 }
 
 impl FromStr for Cron {
