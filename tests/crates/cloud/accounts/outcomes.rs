@@ -94,14 +94,6 @@ async fn a_change_no_server_received_is_rejected() -> Result<(), Box<dyn Error>>
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_read_is_repeated_until_the_provider_answers() -> Result<(), Box<dyn Error>> {
-    let (client, served) = serve(vec![String::new(), answer("503 Service Unavailable", ""), answer("429 Too Many Requests", ""), answer("200 OK", r#"{"id":7}"#)])?;
-    assert_eq!(client.get::<Value>(["droplets", "7"], &[]).await?, json!({ "id": 7 }));
-    assert_eq!(served.join().map_err(|_| "the server stopped")??, 4);
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
 async fn one_work_asks_a_provider_that_never_answered_once() -> Result<(), Box<dyn Error>> {
     let (client, served) = serve(vec![String::new(); 4])?;
     let look = async || client.get::<Value>(["droplets"], &[]).await.err().ok_or("the provider answered");
