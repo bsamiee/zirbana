@@ -139,9 +139,15 @@ pub(crate) fn unusable(placement: &Placement, state: &Snapshot, topology: &Topol
         );
         Some((address, DeploymentError::Reported(reason)))
     });
+    let carried = placement.resources.containers.iter().filter_map(|container| {
+        let address = Address::from(&container.id);
+        let held = state.kept.get(&address).filter(|held| held.machine != *container.on.name())?;
+        let reason = format!("{} keeps {held}. Moving it to {} requires a volume transfer. Declare it under another name to start empty there", container.id, container.on);
+        Some((address, DeploymentError::Reported(reason)))
+    });
     let (_, misplaced) = state.services.clone().place(owned(placement));
     let invalid = instances.iter().filter_map(|instance| Some((instance.address(), installed(instance, state).err()?)));
-    let refused = moved.chain(leaving).chain(misplaced.into_iter().map(|(owner, error)| (owner, error.into()))).chain(invalid).chain(topology.unattachable());
+    let refused = moved.chain(leaving).chain(carried).chain(misplaced.into_iter().map(|(owner, error)| (owner, error.into()))).chain(invalid).chain(topology.unattachable());
     refused.map(|(owner, error): (Address, DeploymentError)| error.at(owner)).collect()
 }
 
