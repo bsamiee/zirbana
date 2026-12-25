@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use core::slice;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::sync::nonpoison::Mutex;
@@ -108,7 +109,7 @@ impl<'run> Starting<'run> {
     }
 
     pub(super) async fn perform(&self, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
-        let address = &step.change.address.clone();
+        let address = &step.change.address;
         let performed = match address.segments() {
             [Segment::Machine(_)] => step.bounded(Box::pin(install_local(self.environment.host, &self.environment.scopes()))).await?,
             [Segment::Machine(_), Segment::Runtime] => step.bounded(Box::pin(self.prepare())).await?,
@@ -274,7 +275,7 @@ impl<'run> Starting<'run> {
             let source = source.unwrap_or_else(|| image.reference.digest.clone());
             Ok(Acquired { image, source })
         };
-        let (acquired, settled) = tokio::join!(Box::pin(acquiring), settle_interrupted(docker, self.claim, Some(name), false));
+        let (acquired, settled) = tokio::join!(Box::pin(acquiring), settle_interrupted(docker, self.claim, Some(slice::from_ref(*app)), false));
         let (acquired, ()) = both(acquired, settled)?;
         drop(held.set(acquired));
         Ok(())
@@ -296,9 +297,10 @@ impl<'run> Starting<'run> {
 
     async fn run(&self, step: &mut Step<'_, Address, DeploymentError>, held: &LocalApp<'run>, name: &Name, process: &Process) -> Result<Outputs, DeploymentError> {
         let last = self.claim.state().last_runs.get(&step.change.address).cloned();
-        let task = Task { host: self.host()?, app: held.app, name, process, machine: None, device: process.gpus.map(gpu_request), last };
+        let host = self.host()?;
+        let task = Task { host, app: held.app, name, process, machine: None, device: process.gpus.map(gpu_request), last };
         let prepare = async { self.configured(held).await.map(|(image, configuration)| (image, configuration.clone())) };
-        Box::pin(task.run(self.purpose(held, process), prepare, step)).await
+        Box::pin(task.run(|_| Ok(host.docker), self.purpose(held, process), prepare, step)).await
     }
 
     async fn purpose(&self, held: &LocalApp<'run>, process: &Process) -> Result<Purpose, DeploymentError> {

@@ -61,8 +61,9 @@ Linux and macOS are supported, with a nightly Rust toolchain.
 |  [06]   | `retirement::plan`, then `Retirement::apply` | Apply the same plan again                   |
 |  [07]   | `development::Session::start`, then `hold`   | Start again                                 |
 |  [08]   | `continuity::backup`                         | Repeat it. An uploaded archive is completed |
-|  [09]   | `continuity::verify`, `continuity::recover`  | Repeat it                                   |
-|  [10]   | `inspection::repair`                         | Repeat it                                   |
+|  [09]   | `continuity::removal::plan`, then `apply`    | Apply the same plan again                   |
+|  [10]   | `continuity::verify`, `continuity::recover`  | Repeat it                                   |
+|  [11]   | `inspection::repair`                         | Repeat it                                   |
 
 [Releases](../../../docs/design/releases.md) describes what these operations do to an environment, and [backups](../../../docs/design/backup-and-movement.md) what an archive covers. `continuity::recover` restores a fresh copy of a live database into a temporary server. No operation here puts an archive back into service.
 

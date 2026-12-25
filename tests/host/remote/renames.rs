@@ -105,6 +105,27 @@ async fn what_an_app_keeps_in_a_volume_follows_its_rename_and_holds_it_to_its_ma
 }
 
 #[tokio::test]
+async fn a_copy_keeps_its_volume_when_its_machine_takes_the_name_of_a_former_one() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("volume-machine").await?;
+    let on = |name: &str, aliases: Value| json!({ "machines": [with(machine.named(name), &aliases)], "place": [copies("shop", name, 1)] });
+    machine.define(&json!([keeping("web", &json!({}))]), &json!({ "place": [copies("web", "machine:web", 1)] }))?;
+    machine.converge().await?;
+    let former = marks(&machine, "web", 1).await?;
+    machine.define(&json!([]), &json!({}))?;
+    machine.converge().await?;
+
+    let shop = json!([keeping("shop", &json!({ "aliases": ["app:web"] }))]);
+    machine.define(&shop, &on("machine:edge", json!({})))?;
+    machine.converge().await?;
+    let kept = marks(&machine, "shop", 1).await?;
+    assert_ne!(kept, former, "a copy on another machine starts with a volume of its own");
+    machine.define(&shop, &on("machine:web", json!({ "aliases": ["machine:edge"] })))?;
+    machine.converge().await?;
+    assert_eq!(marks(&machine, "shop", 1).await?, kept, "the copy stays on its volume");
+    Ok(())
+}
+
+#[tokio::test]
 async fn what_a_declared_container_keeps_in_a_volume_follows_its_rename() -> Result<(), Box<dyn Error>> {
     let machine = Machine::start("container-volume").await?;
     let declare = |containers: &[(&str, Value)]| {
