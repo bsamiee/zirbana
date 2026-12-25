@@ -17,7 +17,6 @@ use tokio::process::{Child, ChildStdout, Command};
 use tokio::time::timeout;
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_jobs::{DeadLetterCause, NewJob, WorkerConfig};
-use zirbana_jobs_tests::decoded;
 
 use super::worker::{Failed, on, stored};
 
@@ -189,6 +188,10 @@ async fn queued(case: &str, attempts: u32, grace: &str, run: impl AsyncFnOnce(&J
 
 async fn settlements(executor: impl PgExecutor<'_>) -> Result<BTreeSet<(String, String, String)>, sqlx::Error> {
     sqlx::query_as("SELECT id::text, settled::text, coalesce(outcome::text, 'waiting') FROM jobs.job WHERE settled IS NOT NULL").fetch(executor).try_collect().await
+}
+
+fn decoded<'text, T: Deserialize<'text>>(text: &'text str) -> Result<T, serde_path_to_error::Error<serde_json::Error>> {
+    serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(text))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------

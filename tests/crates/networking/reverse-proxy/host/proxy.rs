@@ -6,6 +6,7 @@ use std::io;
 use async_trait::async_trait;
 use zirbana_docker_tests::{docker, named};
 use zirbana_reverse_proxy::RouteError;
+use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Startup};
 use zirbana_reverse_proxy::traefik::{Administration, Host};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -34,19 +35,27 @@ pub(crate) struct Container {
 
 impl Container {
     pub(crate) fn start() -> Outcome<Self> {
-        let mut images: BTreeMap<String, String> = toml::from_str(include_str!("../../../../../crates/infrastructure/placement/images.toml"))?;
-        let image = images.remove("traefik").ok_or("the catalog names no Traefik image")?;
-        let proxy = Self { name: named("zirbana-reverse-proxy")?, image };
-        docker(&["network", "create", &proxy.name], "")?;
-        let start = format!(
-            "mkdir {DIRECTORY} && exec traefik {} --entryPoints.{ENTRY_POINT}.address=:80 --providers.file.directory={DIRECTORY} --providers.providersThrottleDuration=0s",
-            ADMINISTRATION.arguments().join(" ")
-        );
-        docker(&["run", "--detach", "--name", &proxy.name, "--network", &proxy.name, "--publish", "127.0.0.1::80", "--entrypoint", "sh", &proxy.image, "-c", &start], "")?;
-        Ok(proxy)
+        let startup = Startup { administration: ADMINISTRATION, routes: DIRECTORY, entry_points: &[EntryPoint { name: ENTRY_POINT, port: 80, .. }], ping: None, resolver: None };
+        Self::started(network()?, startup.arguments(), &["--publish", "127.0.0.1::80"])
     }
 
-    fn exec(&self, script: &str, input: &str) -> io::Result<String> { docker(&["exec", "--interactive", &self.name, "sh", "-c", script], input) }
+    pub(crate) fn started(name: String, arguments: impl Iterator<Item = String>, options: &[&str]) -> Outcome<Self> {
+        let mut images: BTreeMap<String, String> = toml::from_str(include_str!("../../../../../crates/infrastructure/placement/images.toml"))?;
+        let image = images.remove("traefik").ok_or("the catalog names no Traefik image")?;
+        let (start, arguments) = (format!("mkdir -p {DIRECTORY} && exec traefik \"$@\""), arguments.collect::<Vec<_>>());
+        let container = ["run", "--detach", "--name", &name, "--network", &name].into_iter().chain(options.iter().copied());
+        let command = ["--entrypoint", "sh", &image, "-c", &start, "traefik"].into_iter().chain(arguments.iter().map(String::as_str));
+        docker(&container.chain(command).collect::<Vec<_>>(), "")?;
+        Ok(Self { name, image })
+    }
+
+    pub(crate) fn exec(&self, script: &str, input: &str) -> io::Result<String> { docker(&["exec", "--interactive", &self.name, "sh", "-c", script], input) }
+}
+
+pub(crate) fn network() -> io::Result<String> {
+    let name = named("zirbana-reverse-proxy")?;
+    docker(&["network", "create", &name], "")?;
+    Ok(name)
 }
 
 #[async_trait]
@@ -69,4 +78,6 @@ impl Host for Container {
         let connections = self.exec("netstat -tn | awk '$6 == \"ESTABLISHED\" { print $5 }'", "")?;
         connections.lines().map(|peer| peer.trim_start_matches("::ffff:").parse().map_err(|_| Failure::Address(peer.to_owned()))).collect()
     }
+
+    async fn log(&self) -> Result<Vec<u8>, Failure> { Ok(docker(&["logs", &self.name], "")?.into_bytes()) }
 }

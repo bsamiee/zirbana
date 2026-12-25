@@ -1,9 +1,9 @@
 use core::net::SocketAddr;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use super::configuration::{LoadBalancer, Router, Routes};
+use super::configuration::{LoadBalancer, Middleware, Router, Routes, Service};
 use super::{FILE_PROVIDER, router_prefix};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -11,28 +11,21 @@ use super::{FILE_PROVIDER, router_prefix};
 #[derive(Debug, Deserialize)]
 pub struct LoadedConfiguration {
     #[serde(default)]
-    routers: BTreeMap<String, LoadedRouter>,
+    routers: BTreeMap<String, Loaded<Router>>,
     #[serde(default)]
-    services: BTreeMap<String, LoadedService>,
+    middlewares: BTreeMap<String, Loaded<Middleware>>,
+    #[serde(default)]
+    services: BTreeMap<String, Loaded<Service>>,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LoadedRouter {
+struct Loaded<T> {
     #[serde(flatten)]
-    router: Router,
-    #[serde(default)]
-    using: BTreeSet<String>,
+    stated: Option<T>,
     #[serde(default)]
     status: Status,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LoadedService {
-    load_balancer: Option<LoadBalancer>,
     #[serde(default)]
-    status: Status,
+    error: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default, PartialEq, Eq)]
@@ -46,6 +39,8 @@ enum Status {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [ROUTES]
+
 impl LoadedConfiguration {
     #[must_use]
     pub fn routes_host(&self, entry_point: &str, host: &str) -> bool {
@@ -53,44 +48,70 @@ impl LoadedConfiguration {
         self.routers.iter().any(|(id, active)| id.ends_with(FILE_PROVIDER) && id.starts_with(&prefix) && active.status == Status::Enabled)
     }
 
-    pub fn has(&self, Routes { routers, services, .. }: &Routes, owns: impl Fn(&str, &Router) -> bool) -> bool {
-        self.owned(owns).count() == routers.len()
-            && routers.iter().all(|(id, router)| self.routers.get(&format!("{id}{FILE_PROVIDER}")).is_some_and(|active| active.serves(router)))
-            && services.iter().all(|(id, service)| {
-                self.services.get(&format!("{id}{FILE_PROVIDER}")).is_some_and(|active| {
-                    active.status == Status::Enabled
-                        && active.load_balancer.as_ref().is_some_and(|pool| {
-                            pool.servers == service.load_balancer.servers && pool.servers_transport.as_deref().map(local_name) == service.load_balancer.servers_transport.as_deref()
-                        })
-                })
-            })
+    #[must_use]
+    pub fn has(&self, routes: &Routes) -> bool { self.faults(routes).next().is_none() }
+
+    pub(super) fn faults(&self, routes: &Routes) -> impl Iterator<Item = String> {
+        faults("router", &self.routers, &routes.routers, Router::is_loaded_as)
+            .chain(faults("middleware", &self.middlewares, &routes.middlewares, Middleware::eq))
+            .chain(faults("service", &self.services, &routes.services, Service::is_loaded_as))
     }
 
-    pub(super) fn upstreams_of(&self, owns: impl Fn(&str, &Router) -> bool) -> impl Iterator<Item = SocketAddr> {
-        let pools = self.owned(owns).filter_map(|(_, router)| self.services.get(&format!("{}{FILE_PROVIDER}", local_name(&router.service)))?.load_balancer.as_ref());
-        pools.flat_map(LoadBalancer::upstreams)
+    pub(super) fn revision(&self, document: &str) -> Option<&str> {
+        let mark = self.services.get(&provided(document))?.stated.as_ref()?;
+        mark.load_balancer.servers.first().map(|server| server.url.as_str())
+    }
+}
+
+fn faults<T>(kind: &str, loaded: &BTreeMap<String, Loaded<T>>, stated: &BTreeMap<String, T>, is_loaded_as: fn(&T, &T) -> bool) -> impl Iterator<Item = String> {
+    stated.iter().filter_map(move |(id, wanted)| match loaded.get(&provided(id)) {
+        Some(Loaded { stated: Some(held), status: Status::Enabled, .. }) if is_loaded_as(wanted, held) => None,
+        Some(Loaded { error, .. }) if !error.is_empty() => Some(format!("{kind} {id}: {}", error.join(", "))),
+        Some(_) => Some(format!("{kind} {id} has other settings, from another file that states it or from its entry point")),
+        None => Some(format!("{kind} {id} is absent")),
+    })
+}
+
+impl Router {
+    fn is_loaded_as(&self, held: &Self) -> bool {
+        let wanted = Self {
+            entry_points: Some(&self.entry_points).filter(|names| !names.is_empty()).unwrap_or(&held.entry_points).clone(),
+            priority: Some(self.priority).filter(|priority| *priority != 0).unwrap_or(held.priority),
+            responding_timeouts: held.responding_timeouts.clone(),
+            ..self.qualified()
+        };
+        wanted == held.qualified()
     }
 
-    fn owned(&self, owns: impl Fn(&str, &Router) -> bool) -> impl Iterator<Item = (&str, &Router)> {
-        self.routers.iter().filter_map(move |(id, active)| Some((id.strip_suffix(FILE_PROVIDER)?, &active.router)).filter(|(id, router)| owns(id, router)))
+    fn qualified(&self) -> Self { Self { service: qualified(&self.service), middlewares: self.middlewares.iter().map(|name| qualified(name)).collect(), ..self.clone() } }
+}
+
+impl Service {
+    fn is_loaded_as(&self, held: &Self) -> bool { self.qualified() == held.qualified() }
+
+    fn qualified(&self) -> Self {
+        let LoadBalancer { servers_transport, .. } = &self.load_balancer;
+        Self { load_balancer: LoadBalancer { servers_transport: servers_transport.as_deref().map(qualified), ..self.load_balancer.clone() } }
+    }
+}
+
+fn provided(id: &str) -> String { format!("{id}{FILE_PROVIDER}") }
+
+fn qualified(name: &str) -> String { name.split_once('@').map_or_else(|| provided(name), |_| name.to_owned()) }
+
+// --- [UPSTREAMS]
+
+impl LoadedConfiguration {
+    pub(super) fn upstreams_of(&self, routers: impl IntoIterator<Item: AsRef<str>>) -> impl Iterator<Item = SocketAddr> {
+        let services = routers.into_iter().filter_map(move |id| {
+            let router = self.routers.get(&provided(id.as_ref()))?.stated.as_ref()?;
+            self.services.get(&qualified(&router.service))?.stated.as_ref()
+        });
+        services.flat_map(|service| service.load_balancer.upstreams())
     }
 
     pub fn upstreams(&self) -> impl Iterator<Item = SocketAddr> + '_ {
-        self.services.iter().filter(|(id, _)| id.ends_with(FILE_PROVIDER)).filter_map(|(_, active)| active.load_balancer.as_ref()).flat_map(LoadBalancer::upstreams)
+        let services = self.services.iter().filter(|(id, _)| id.ends_with(FILE_PROVIDER)).filter_map(|(_, active)| active.stated.as_ref());
+        services.flat_map(|service| service.load_balancer.upstreams())
     }
 }
-
-impl LoadedRouter {
-    fn serves(&self, declared: &Router) -> bool {
-        let live = &self.router;
-        self.status == Status::Enabled
-            && self.using == declared.entry_points
-            && live.rule == declared.rule
-            && live.priority == declared.priority
-            && live.tls == declared.tls
-            && live.middlewares.iter().map(|name| local_name(name)).eq(declared.middlewares.iter().map(String::as_str))
-            && local_name(&live.service) == declared.service
-    }
-}
-
-fn local_name(name: &str) -> &str { name.strip_suffix(FILE_PROVIDER).unwrap_or(name) }

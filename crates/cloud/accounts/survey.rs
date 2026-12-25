@@ -128,7 +128,7 @@ impl<T: Resource> dyn Supplier<T> + '_ {
         let answered = declared.iter().zip(stated).map(|(wanted, found)| found.map(|found| (wanted, found)).map_err(ProviderError::unread(wanted.id)));
         let (answered, unread): (Vec<_>, Vec<_>) = answered.partition_result();
         let (named, absent): (Vec<_>, Vec<_>) = answered.into_iter().partition_map(|(wanted, found)| found.map_or_else(|| Either::Right(wanted.id.to_owned()), |found| Either::Left((wanted, found))));
-        let others = listed.into_iter().filter(|held| !named.iter().any(|(_, found)| found.identity == held.identity)).collect::<Vec<_>>();
+        let others = listed.into_iter().filter(|held| !named.iter().any(|(_, found)| found.is(self.provider(), &held.identity))).collect::<Vec<_>>();
         let others = others.into_iter().map(|found| (self.holder(&found, records), found)).map(|(holder, found)| Surveyed { found, holder, declared: Vec::new() });
         let named = named.into_iter().map(|(wanted, found)| {
             let holder = self.holder(&found, records);

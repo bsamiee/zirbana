@@ -74,4 +74,4 @@ function zone(...stated: unknown[]): unknown {
     return build({"builder":"cloudflare.zone","kind":"Zone","tag":"cloudflare.zone","arguments":["id"],"identity":["id","zone"]}, stated);
 }
 
-export const cloudflare: { readonly tunnel: typeof tunnel; readonly objectStorage: typeof objectStorage; readonly r2: typeof r2; readonly zone: typeof zone } = { tunnel, objectStorage, r2, zone };
+export const cloudflare = { tunnel, objectStorage, r2, zone };

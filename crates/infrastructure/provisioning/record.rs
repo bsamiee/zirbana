@@ -44,11 +44,24 @@ impl<Address> Record<Address> {
     #[must_use]
     pub fn basis(&self) -> Option<Uuid> { self.standing.as_ref().map(|request| request.id) }
 
-    #[must_use]
-    pub fn is_vacant(&self) -> bool { self.standing.is_none() && self.latest.as_ref().is_none_or(|request| request.outcome.is_some()) }
+    pub fn requests(&self) -> impl Iterator<Item = &Request<Address>> { self.standing.iter().chain(&self.latest) }
+
+    pub fn live(&self) -> impl Iterator<Item = &Request<Address>> { self.standing.iter().chain(self.open()) }
 
     #[must_use]
     pub fn open(&self) -> Option<&Request<Address>> { self.latest.as_ref().filter(|request| request.outcome.is_none()) }
+
+    #[must_use]
+    pub fn removed(&self) -> Option<&Outputs> {
+        let ended = self.latest.as_ref().filter(|request| self.standing.is_none() && request.action == Action::Remove)?;
+        ended.outcome.as_ref()?.as_ref().ok()
+    }
+
+    #[must_use]
+    pub fn is_vacant(&self) -> bool { self.live().next().is_none() }
+
+    #[must_use]
+    pub fn is_protected(&self) -> bool { self.standing.as_ref().is_some_and(|request| request.protected) }
 
     #[must_use]
     pub fn outputs(&self) -> Option<&Outputs> { self.standing.as_ref()?.outcome.as_ref()?.as_ref().ok() }
