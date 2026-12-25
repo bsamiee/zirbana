@@ -157,8 +157,17 @@ impl Environment {
         self.networks.iter().flat_map(move |network| network.subnets.iter().filter(move |subnet| subnet.machines.contains(machine)).map(move |subnet| (network, subnet)))
     }
 
+    pub fn members<'environment>(&'environment self, network: &'environment Vpc) -> impl Iterator<Item = &'environment Machine> {
+        self.machines.iter().filter(move |machine| network.contains(&machine.id))
+    }
+
+    pub fn ingress_ports(&self, network: &Vpc, ingress: Option<&Ingress>) -> impl Iterator<Item = u16> + Clone + use<> {
+        let is_reached = |gateway: &&Ingress| self.members(network).any(|machine| machine.id == gateway.machine && machine.capacity.security_groups().is_empty());
+        ingress.filter(is_reached).map(Ingress::ports).into_iter().flatten()
+    }
+
     pub fn public_ssh<'environment>(&'environment self, network: &'environment Vpc) -> impl Iterator<Item = (&'environment Machine, NonZero<u16>)> {
-        self.machines.iter().filter(|machine| network.contains(&machine.id)).filter_map(|machine| match machine.reach() {
+        self.members(network).filter(|machine| machine.capacity.security_groups().is_empty()).filter_map(|machine| match machine.reach() {
             Reach::Created(login) | Reach::Found(login) if login.private != Some(true) => Some((machine, login.port)),
             Reach::Direct(..) | Reach::Created(_) | Reach::Found(_) | Reach::Priced => None,
         })

@@ -1,8 +1,8 @@
 use core::fmt;
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 
-use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -26,7 +26,7 @@ use zirbana_provisioning::record::Request;
 use zirbana_state::records::Revision;
 use zirbana_telemetry::signals::{log_record, resource_logs, resource_spans, unix_nanos};
 use zirbana_telemetry::storage::{Export, Query, StoreError};
-use zirbana_telemetry::{Batch, ServiceIdentity, Signal, TelemetryStore};
+use zirbana_telemetry::{Batch, Protocol, ServiceIdentity, Signal, TelemetryStore};
 
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
@@ -114,20 +114,17 @@ pub async fn import<'document>(
 ) -> Result<Import<'document>, DeploymentError> {
     let state = Operator::open(run, document, Some(environment), host, Scope::Access).await?.state().await?;
     let (name, at) = (environment.id.name(), Timestamp::now());
-    let read = stream::iter(performed(&state)).map(async |release| {
-        let stored = release.stored(store, at).await?;
-        let is_missing = |batch: &Batch| !batch.is_empty() && stored.iter().all(|held| held.signal() != batch.signal());
-        let missing = release.signals(&document.backend, name).into_iter().filter(is_missing).collect::<Vec<_>>();
-        Ok::<_, DeploymentError>((release, stored, missing))
-    });
-    let releases = read.buffered(run.parallel.get()).and_then(async |(Release { revision, ended, .. }, stored, missing)| {
-        let batches = stored.into_iter().map(|batch| (batch, destination.is_some())).chain(missing.into_iter().map(|batch| (batch, true)));
-        let signals = stream::iter(batches).then(async |(batch, is_owed)| {
-            let recording = is_owed.then(|| store.record(&batch, at, Some(revision.id), destination.as_slice()));
-            let sequence = OptionFuture::from(recording).await.transpose()?.flatten();
-            Ok::<_, DeploymentError>(StoredSignal { signal: batch.signal(), sequence })
-        });
-        Ok(Deployment { revision, ended, signals: signals.try_collect().await? })
+    let read = stream::iter(performed(&state)).map(async |release| Ok::<_, DeploymentError>((release.stored(store, at).await?, release)));
+    let releases = read.buffered(run.parallel.get()).and_then(async |(stored, release)| {
+        let Release { revision, ended, .. } = release;
+        let record = async |batch: &Batch| {
+            let identity = Uuid::new_v5(&revision.id, &batch.encode(Protocol::HttpProtobuf)?);
+            Ok::<_, DeploymentError>(StoredSignal { signal: batch.signal(), sequence: store.record(batch, at, Some(identity), destination.as_slice()).await? })
+        };
+        stream::iter(stored.iter().filter(|_| destination.is_some())).map(Ok).try_for_each(async |batch| record(batch).await.map(drop)).await?;
+        let unseen = release.signals(&document.backend, name, &stored).into_iter();
+        let signals = unseen.filter(|batch| !batch.is_empty() || stored.iter().any(|held| held.signal() == batch.signal())).collect::<Vec<_>>();
+        Ok(Deployment { revision, ended, signals: stream::iter(&signals).then(record).try_collect().await? })
     });
     Ok(Import { environment: name, releases: releases.try_collect().await?, exported: None })
 }
@@ -162,16 +159,12 @@ fn app(address: &Address) -> Option<&Name> { if let [Segment::App(name), ..] = a
 
 impl Release<'_> {
     async fn stored(&self, store: &TelemetryStore, at: Timestamp) -> Result<Vec<Batch>, StoreError> {
-        let Some(ended) = self.ended.map(unix_nanos) else { return Ok(Vec::new()) };
-        let (root, trace) = (span_id(self.revision.id), self.revision.id.simple().to_string());
-        let is_finished = |batch: &Batch| {
-            batch.log_records().any(|(_, log)| log.span_id == root && log.time_unix_nano == ended) || batch.spans().any(|(_, span)| span.span_id == root && span.end_time_unix_nano == ended)
-        };
-        let query = Query { trace: Some(trace), since: Some(Timestamp::UNIX_EPOCH), until: Some(Timestamp::MAX), ..Query::default() };
-        Ok(store.batches(&query, at).await?.records.into_iter().map(|stored| stored.batch).filter(is_finished).collect())
+        let trace = Some(self.revision.id.simple().to_string());
+        let query = Query { trace, since: Some(Timestamp::UNIX_EPOCH), until: Some(Timestamp::MAX), limit: Some(NonZero::<u32>::MAX), ..Query::default() };
+        Ok(store.batches(&query, at).await?.records.into_iter().map(|stored| stored.batch).collect())
     }
 
-    fn signals(&self, backend: &Name, environment: &Name) -> [Batch; 2] {
+    fn signals(&self, backend: &Name, environment: &Name, stored: &[Batch]) -> [Batch; 2] {
         let Self { revision, ended, requests } = self;
         let release = revision.id;
         let root = Operation { release, address: Segment::Release.into(), action: Action::Update, id: release, began: revision.at, ended: *ended, failure: None };
@@ -185,11 +178,14 @@ impl Release<'_> {
             failure: request.outcome.as_ref().and_then(|outcome| outcome.as_ref().err()).map(String::as_str),
         });
         let operations = core::iter::once(root).chain(performed).collect::<Vec<_>>();
-        let spans = operations.iter().filter_map(|operation| Some((operation.service(backend, environment), [operation.span()?])));
+        let is_unseen = |span: &Span| stored.iter().flat_map(Batch::spans).all(|(_, held)| held != span);
+        let spans = operations.iter().filter_map(|operation| Some((operation.service(backend, environment), [operation.span().filter(is_unseen)?])));
         let spans = grouped::<_, _, Vec<_>>(spans).into_iter().map(|(service, held)| resource_spans(service.attributes(), held));
-        let logs = grouped::<_, _, Vec<_>>(operations.iter().map(|operation| (operation.service(backend, environment), [operation.log()])));
+        let logs = operations.iter().map(|operation| (operation.service(backend, environment), operation.log()));
+        let logs = logs.filter(|(_, log)| stored.iter().flat_map(Batch::log_records).all(|(_, held)| held != log)).map(|(service, log)| (service, [log]));
+        let logs = grouped::<_, _, Vec<_>>(logs);
         let logs = logs.into_iter().map(|(service, held)| resource_logs(service.attributes(), held));
-        [ExportTraceServiceRequest { resource_spans: spans.collect() }.into(), ExportLogsServiceRequest { resource_logs: logs.collect() }.into()]
+        [Batch::Traces(ExportTraceServiceRequest { resource_spans: spans.collect() }), Batch::Logs(ExportLogsServiceRequest { resource_logs: logs.collect() })]
     }
 }
 

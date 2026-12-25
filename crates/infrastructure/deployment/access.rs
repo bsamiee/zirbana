@@ -1,5 +1,5 @@
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::ffi::OsString;
 
@@ -24,7 +24,7 @@ use zirbana_terminal::process::ExitStatus;
 
 use crate::accounts::requirements::Scope;
 use crate::application::container::process_name;
-use crate::application::task::Attempt;
+use crate::application::task::TaskRun;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
 use crate::ownership::{WorkloadLabel, labelled};
@@ -99,6 +99,7 @@ impl<'run> Lookup<'run> {
             (_, None) => self.services(&local_resources(document, &state.native())?.instances)?,
         };
         let connections = operator.environment.map(|named| operator.connections(named));
+        let tasks = state.records.values().filter_map(|record| TaskRun::latest(record).map(|task| task.container)).collect::<BTreeSet<_>>();
         let listed = stream::iter(machines)
             .map(async |(name, machine)| {
                 let listing = async {
@@ -106,9 +107,8 @@ impl<'run> Lookup<'run> {
                         Some((connections, machine)) => connections.docker(machine, state).await?,
                         None => operator.docker(None, state).await?,
                     };
-                    let task = self.task(name);
                     let held = docker.project_containers(&operator.project).await?;
-                    Ok::<_, DeploymentError>(held.iter().filter_map(|held| self.found(held, name, &docker, &services, task.as_deref())).collect::<Vec<_>>())
+                    Ok::<_, DeploymentError>(held.iter().filter_map(|held| self.found(held, name, &docker, &services, &tasks)).collect::<Vec<_>>())
                 };
                 listing.await.map_err(|error| error.at(Segment::Machine(name.clone())))
             })
@@ -148,17 +148,7 @@ impl<'run> Lookup<'run> {
         described.collect()
     }
 
-    fn task(&self, machine: &Name) -> Option<String> {
-        let [Segment::App(_), Segment::Process(_), ..] = self.subject else { return None };
-        let attempts = self.state.records.iter().filter(|(address, _)| address.segments().starts_with(self.subject)).filter_map(|(_, record)| {
-            let at = record.latest.as_ref().or(record.standing.as_ref())?.at;
-            let attempt = Attempt::latest(record).filter(|attempt| attempt.machine.as_ref().is_some_and(|owner| owner.name() == machine))?;
-            Some((at, attempt.container?))
-        });
-        attempts.max().map(|(_, container)| container)
-    }
-
-    fn found(&self, held: &ContainerSummary, machine: &Name, docker: &Docker, services: &BTreeMap<Name, Service>, task: Option<&str>) -> Option<Container> {
+    fn found(&self, held: &ContainerSummary, machine: &Name, docker: &Docker, services: &BTreeMap<Name, Service>, tasks: &BTreeSet<String>) -> Option<Container> {
         let (project, labels, id) = (&self.operator.project, held.labels.as_ref(), held.id.clone()?);
         let (actual, stored) = (names(held).next()?, labelled(labels, Label::Name)?);
         let (address, service) = match labelled(labels, WorkloadLabel::Application) {
@@ -166,7 +156,7 @@ impl<'run> Lookup<'run> {
                 let process = ProcessReference::from_hostname(label).ok()?;
                 let replica = match actual.strip_prefix(&process_name(project, process.app.name(), &process.process, None))? {
                     "" => None,
-                    _ if stored == actual && task == Some(id.as_str()) => None,
+                    _ if stored == actual && tasks.contains(&id) => None,
                     suffix => Some(suffix.strip_prefix('.').and_then(|text| text.parse::<NonZero<u32>>().ok().filter(|index| index.to_string() == text))?),
                 };
                 let is_session = labelled(labels, Label::Session).is_some() && stored.parse::<Id<{ Kind::Container }>>().is_ok_and(|identity| *identity.name() == process.process);

@@ -57,6 +57,9 @@ where T: Resource + PartialEq {
     let is_adoptable = supplier.marks() && order.opened().await?.1.iter().any(|found| found.owner.is_none());
     for &(fault, loss) in internet.losses() {
         swept(fault, async |line| order.is_bought_once_and_found_again(line, loss).await).await?;
+        if supplier.marks() {
+            swept(fault, async |line| order.is_let_go_of_once(line, loss).await).await?;
+        }
         if is_adoptable {
             swept(fault, async |line| order.is_taken_over_once(line, loss).await).await?;
         }
@@ -138,8 +141,8 @@ where
         let (supplier, request, owner) = (self.supplier, Uuid::new_v4(), Uuid::new_v4());
         let ((held, before), case) = (self.opened().await?, format!("{} removed, {line} {loss}", type_name::<T>()));
         let found = bought(supplier, (self.request)(&held), owner).await?;
-        let recorded = Recorded { identity: found.identity.clone(), owner: Some(owner) };
-        let replaced = Recorded { identity: Identity { immutable: "earlier".to_owned(), ..found.identity }, owner: Some(owner) };
+        let recorded = Recorded { identity: found.identity.clone(), owner: Some(owner), account: None };
+        let replaced = Recorded { identity: Identity { immutable: "earlier".to_owned(), ..found.identity }, owner: Some(owner), account: None };
         let stranger = found.owner.map(|_| (Refusal::Foreign, Recorded { owner: Some(Uuid::new_v4()), ..recorded.clone() }));
         self.internet.written();
         for (refusal, other) in stranger.into_iter().chain([(Refusal::Replaced, replaced)]) {
@@ -154,13 +157,19 @@ where
         self.internet.written();
         supplier.remove(&recorded, request).await?;
         assert_eq!((census(supplier).await? == before, self.internet.written()), (true, 0), "{case}, then twice more, leaves what others hold");
+        if let Some(account) = supplier.account().await? {
+            let elsewhere = Recorded { account: Some(format!("not-{account}")), ..recorded.clone() };
+            let answers = [supplier.recorded(&elsewhere).await.map(drop), supplier.remove(&elsewhere, request).await.map(drop)];
+            assert!(answers.iter().all(Result::is_err), "{case}, looked up with the login of {account}, counts as removed for the account that has it: {answers:?}");
+            assert!(supplier.recorded(&Recorded { account: Some(account), ..recorded }).await?.is_none(), "{case} is absent in its own account");
+        }
         Ok(())
     }
 
     async fn is_taken_over_once(&self, line: &Arc<Line>, loss: Loss) -> Outcome {
         let (supplier, owner, case) = (self.supplier, Uuid::new_v4(), format!("{} adopted, {line} {loss}", type_name::<T>()));
         let unmarked = self.opened().await?.1.into_iter().find(|found| found.owner.is_none()).ok_or("the unmarked object is gone")?;
-        let held = Recorded { identity: unmarked.identity, owner: Some(owner) };
+        let held = Recorded { identity: unmarked.identity, owner: Some(owner), account: None };
         let refused = supplier.remove(&held, owner).await.err().and_then(|error| error.refusal());
         assert_eq!((refused, self.internet.written()), (Some(Refusal::Foreign), 0), "{case} before its owner is recorded");
         let answer = self.internet.losing(line, loss, supplier.adopt(&held)).await;
@@ -172,6 +181,32 @@ where
         supplier.adopt(&held).await?;
         let taken = supplier.require(&held).await?;
         assert_eq!((taken.is_owned_by(owner), taken.observed == unmarked.observed, self.internet.written()), (true, true, 0), "{case}, then twice more");
+        let next = Recorded { owner: Some(Uuid::new_v4()), ..held };
+        let foreign = supplier.adopt(&next).await.err().and_then(|error| error.refusal());
+        assert_eq!((foreign, self.internet.written()), (Some(Refusal::Foreign), 0), "{case} by another owner as well");
+        Ok(())
+    }
+
+    async fn is_let_go_of_once(&self, line: &Arc<Line>, loss: Loss) -> Outcome {
+        let (supplier, owner, case) = (self.supplier, Uuid::new_v4(), format!("{} let go of, {line} {loss}", type_name::<T>()));
+        let (held, _) = self.opened().await?;
+        let found = bought(supplier, (self.request)(&held), owner).await?;
+        let recorded = supplier.record(found.identity.clone(), Some(owner)).await?;
+        self.internet.written();
+        let answer = self.internet.losing(line, loss, supplier.release(&recorded)).await;
+        let has_written = self.internet.written() > 0;
+        let left = supplier.require(&Recorded { owner: None, ..recorded.clone() }).await?;
+        let is_told = if has_written && left.owner.is_some() { answer.is_err() } else { Self::is_told(&answer, left.owner.is_none(), false, loss) };
+        assert!(is_told, "{case} answered {answer:?} and left {left:?}");
+        self.is_followed(&answer).await?;
+        supplier.release(&recorded).await?;
+        self.internet.written();
+        supplier.release(&recorded).await?;
+        let free = supplier.require(&Recorded { owner: None, ..recorded.clone() }).await?;
+        assert_eq!((free.owner, free.observed == found.observed, self.internet.written()), (None, true, 0), "{case}, then twice more, leaves the object as it was made");
+        let next = Recorded { owner: Some(Uuid::new_v4()), ..recorded };
+        self.is_followed(&supplier.adopt(&next).await).await?;
+        assert!(supplier.require(&next).await?.is_owned_by(next.owner.unwrap_or_default()), "{case} and adopted by the next owner");
         Ok(())
     }
 

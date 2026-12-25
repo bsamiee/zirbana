@@ -25,12 +25,14 @@ pub const OUTBOX_RELAY: &str = "outbox-relay";
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[record]
-#[schemars(description = "Native service managed by launchd on macOS or systemd on Linux.", rename = "Daemon", bound = "K: JsonSchema + Default, S: JsonSchema + Default", transform = builder(&["id"]))]
+#[schemars(description = "Native service managed by launchd on macOS or systemd on Linux.")]
+#[schemars(rename = "Daemon", bound = "K: JsonSchema + Default, S: JsonSchema + Default", transform = builder(&["id"]))]
 #[serde(bound(deserialize = "K: Deserialize<'de> + Default, S: Deserialize<'de> + Default, O: Default"))]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
     pub id: Id<{ Kind::Daemon }>,
-    #[schemars(description = "Program and its arguments. The program is a name on the search path of the host, a path from `/`, or the name an uploaded `binary` gets there.", with = "Vec<String>", length(min = 1))]
+    #[schemars(description = "Program and its arguments. The program is a name on the search path of the host, a path from `/`, or the name an uploaded `binary` gets there.")]
+    #[schemars(with = "Vec<String>", length(min = 1))]
     pub command: CommandLine,
     #[schemars(description = "Executable source. Defaults to a program already installed on the host.")]
     #[serde(default)]

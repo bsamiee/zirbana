@@ -39,19 +39,18 @@ macro_rules! signals {
         #[serde(tag = "signal", content = "data", rename_all = "snake_case")]
         pub enum Batch { $($signal($module::v1::$request)),+ }
 
-        $(impl From<$module::v1::$request> for Batch {
-            fn from(request: $module::v1::$request) -> Self { Self::$signal(request) }
-        })+
-
         impl Batch {
             #[must_use]
             pub const fn signal(&self) -> Signal { match self { $(Self::$signal(_) => Signal::$signal),+ } }
 
             pub fn decode(signal: Signal, protocol: Protocol, bytes: &[u8]) -> Result<Self, Box<dyn Error + Send + Sync>> {
-                match (signal, protocol) {
-                    $((Signal::$signal, Protocol::Grpc | Protocol::HttpProtobuf) => Ok(Self::$signal(Message::decode(bytes)?)),
-                    (Signal::$signal, Protocol::HttpJson) => Ok(Self::$signal(decode_json(bytes)?)),)+
-                }
+                let batch = match (signal, protocol) {
+                    $((Signal::$signal, Protocol::Grpc | Protocol::HttpProtobuf) => Self::$signal(Message::decode(bytes)?),
+                    (Signal::$signal, Protocol::HttpJson) => Self::$signal(decode_json(bytes)?),)+
+                };
+                let unread = batch.metrics().find(|(_, metric)| protocol == Protocol::HttpJson && metric.data.is_none());
+                let problem = unread.map(|(_, metric)| format!("metric `{}` holds no data that can be read", metric.name));
+                problem.map_or(Ok(batch), |stated| Err(stated.into()))
             }
 
             pub fn encode(&self, protocol: Protocol) -> serde_json::Result<Vec<u8>> {
@@ -68,7 +67,7 @@ macro_rules! signals {
             })+
 
             #[cfg(feature = "storage")]
-            pub(crate) fn rows(&self, received: Timestamp) -> Vec<(&[KeyValue], Vec<Vec<crate::storage::RecordRow<'_>>>)> {
+            pub(crate) fn rows(&self, received: Timestamp) -> Vec<(&[KeyValue], Vec<crate::storage::RecordRow<'_>>)> {
                 match self { $(Self::$signal(request) => request.$groups.iter().map(|group| {
                     let records = group.$scopes.iter().flat_map(|scope| &scope.$records);
                     (described(group.resource.as_ref()), records.flat_map(|record| crate::storage::Record::rows(record, received)).collect())
@@ -105,7 +104,7 @@ signals!(
 );
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[cfg_attr(feature = "storage", derive(sqlx::FromRow))]
+#[cfg_attr(feature = "storage", derive(sqlx::FromRow), sqlx(default))]
 pub struct ServiceIdentity {
     pub namespace: Option<String>,
     #[serde(rename = "service")]
@@ -113,16 +112,12 @@ pub struct ServiceIdentity {
     pub name: Option<String>,
     pub environment: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "storage", sqlx(default))]
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "storage", sqlx(default))]
     pub deployment: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "storage", sqlx(default))]
     pub instance: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "storage", sqlx(default))]
     pub host: Option<String>,
 }
 

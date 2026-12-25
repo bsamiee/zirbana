@@ -194,7 +194,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
 
     pub fn secret(&self, name: &str) -> Result<&SecretString, ChangeError<Address>> { self.request.inputs.secrets.get(name).ok_or_else(|| self.missing(name)) }
 
-    fn decoded<T: DeserializeOwned>(&self, name: &str, value: Option<&Value>) -> Result<Option<T>, ChangeError<Address>> {
+    pub(crate) fn decoded<T: DeserializeOwned>(&self, name: &str, value: Option<&Value>) -> Result<Option<T>, ChangeError<Address>> {
         value.map(serde_path_to_error::deserialize).transpose().map_err(|source| self.refused(Fault::unusable(name, source)))
     }
 

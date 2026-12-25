@@ -24,7 +24,7 @@ Each declaration and each recorded part has one address, written as `<kind>:<nam
 
 Changing an address declares something new. A database under a new name is a new, empty database, and the old one stays behind with its data. So does a bucket without a name once you name it. `aliases` ties the new name to the old one.
 
-Backend and environment names have no alias, as they are part of every record and container name. Another name there starts a second deployment, and the first one keeps running without a definition.
+Backend and environment names have no alias, as they are part of every record and container name. Another name there starts a second deployment, and the first one keeps running without a definition. Previews of a renamed production environment run on too, and no later delivery ends them. Close their pull requests before you rename it.
 
 ### [02.1]-[ALIASES]
 
@@ -56,11 +56,12 @@ Removing a declaration deletes no data but that of a cache, with or without `pro
 `protect: true` counts from the next `apply` on, for the declaration and everything below its address:
 - After its declaration is gone, the object keeps running, and so does the server of a protected database
 - `destroy` keeps it, also when `--delete` names it, and `retireMachine` refuses a protected machine
+- `backup remove` refuses the archives of a protected database
 - Plans that would remove a part of a protected object are refused whole, such as the peering of a protected network
 
 Protected apps cover their own databases, but not a named bucket or queue they use. Protection also guards the object and not its content. SQL of the app, `allow` in a [declared schema](postgresql.md#03-declarative_schema) and `expire` on a bucket delete as before.
 
-To release an object, keep its declaration, set `protect` to `false` or leave it out, and apply. Removing the declaration together with its `protect` releases nothing. If the declaration is already gone, declare it again first.
+To release an object, keep its declaration, set `protect` to `false` or leave it out, and apply. Removing the declaration together with its `protect` releases nothing. If the declaration is already gone, declare it again first. Data on a machine that left the definition is released [without an `apply`](machines.md#07-loss).
 
 ## [03]-[EXISTING_OBJECTS]
 
@@ -70,7 +71,7 @@ To release an object, keep its declaration, set `protect` to `false` or leave it
 | :-----: | :------------------------------- | :------------------------------- | :----------------------------------------------- |
 |  [01]   | Object differs from declaration  | Plan refuses it                  | Changed to match, such as a larger disk          |
 |  [02]   | Declaration removed              | Next complete `apply` forgets it | Stays recorded until `destroy --delete` names it |
-|  [03]   | Option removed, declaration kept | New object is created            | Object stays managed                             |
+|  [03]   | Option removed, declaration kept | New object is created            | Object stays managed and adopted                 |
 
 With `existing`, the engine still runs containers on an existing machine, creates subnets in an existing network and databases on an existing server, and writes records into an existing zone.
 
@@ -78,7 +79,9 @@ Before the first `existing` or `adopt` in an account, `plan` lists what the acco
 
 Objects with the [mark](providers.md#03-ownership) of another project are refused. Hostinger and Cloudflare keep no mark, nor do Google Cloud for networks and DigitalOcean for networks, zones and reserved addresses. There nothing stops another project from adopting the same object.
 
-Keep `adopt` in the definition. A machine is found by it, and without it `destroy` removes an undeclared address or tunnel without asking for its name.
+State remembers that an object was adopted, also after `adopt` left the definition. A DNS zone is the exception. Without `adopt`, the engine lets go of it and reads the zone that serves the domain.
+
+To let go of an object, state its ID as `existing`. The next `apply` replaces its mark with one that names nobody, and any environment can then adopt it. Machines you own, and machines under `existing`, are forgotten by the next complete `apply` after they left the definition, unless state records data on them.
 
 To let go of an adopted object, state its ID as `existing`. Its mark `owning-request` stays at the supplier. Delete it there before any environment adopts the object again.
 
@@ -98,9 +101,9 @@ const ledger = override(orders, { resources: { db: { existing: 'ledger' } } });
 export default backend('studio', orders, environment('production', web, primary, ledger));
 ```
 
-`existing` gives each app that uses the database a login of its own, which reads and writes the rows of every table. Tables made later need another `apply` before the app can use them. This login cannot create tables, and a request with `structure`, `extensions`, `settings` or `tempFilePercent` is refused at that field. Queues and streams need tables of their own and therefore `adopt`. An existing bucket keeps its policies, and the app gets a key for its objects.
+`existing` gives each app that uses the database a login of its own, which reads and writes the rows of every table. Tables made later need another `apply` before the app can use them. Once the app no longer reads the database, an `apply` of the whole environment ends that access after the release. This login cannot create tables, and a request with `structure`, `extensions`, `settings` or `tempFilePercent` is refused at that field. Queues and streams need tables of their own and therefore `adopt`. An existing bucket keeps its policies, and the app gets a key for its objects.
 
-`adopt` takes the database with its tables. Its login of the same name gets a new password, all tables go to that login, and their former owners lose access. Programs that used the database before stop working until they have the new password. The declared schema, extensions and settings then apply as to any other database.
+`adopt` takes the database with its tables. Its login of the same name gets a new password, unless this environment already holds one for it. All tables go to that login, and their former owners lose access. Programs that used the database before stop working until they have the new password. The declared schema, extensions and settings then apply as to any other database.
 
 Apps that already have a database of their own under that key cannot switch to another one. Use a new key, or remove the request and delete its data first.
 

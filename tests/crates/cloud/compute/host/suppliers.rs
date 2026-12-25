@@ -81,8 +81,8 @@ fn a_machine_and_its_disk_are_changed_and_retired_across_a_cut_at_any_write() ->
         let is_refused = |answer: Result<Submission, ProviderError>| answer.is_err_and(|error| matches!(error.refusal(), Some(Refusal::State(_))));
         let launched = async || {
             let (server, owner) = (server(client, image).await?, Uuid::new_v4());
-            let machine = Recorded { identity: bought(machines, ordered(&server), owner).await?.identity, owner: Some(owner) };
-            let disk = Recorded { identity: bought(disks, DISK, owner).await?.identity, owner: Some(owner) };
+            let machine = Recorded { identity: bought(machines, ordered(&server), owner).await?.identity, owner: Some(owner), account: None };
+            let disk = Recorded { identity: bought(disks, DISK, owner).await?.identity, owner: Some(owner), account: None };
             let is_kept = is_refused(machines.change(&machine, &Change::Resize(&larger), owner).await) && is_refused(machines.remove(&machine, owner).await);
             assert!(is_kept, "a running machine keeps its size and stays");
             Ok((machine, disk))

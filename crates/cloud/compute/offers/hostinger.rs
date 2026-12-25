@@ -85,14 +85,14 @@ impl Catalog for Account {
     async fn offers(&self, size: Option<&Size>, _: Timestamp) -> Result<Vec<Offer>, ProviderError> {
         let name = size.map(|size| size.name(PROVIDER)).transpose()?;
         let (plans, centers) = future::join(plans(&self.client), self.client.get::<Vec<DataCenter>>(["vps", "v1", "data-centers"], &[])).await;
-        let warnings = centers.as_ref().err().map(|error| Report::new(error).to_string()).into_iter().collect::<Vec<_>>();
+        let notes = centers.as_ref().err().map(|error| Report::new(error).to_string()).into_iter().collect::<Vec<_>>();
         let selected = self.location().region.as_ref();
         let listed = centers.as_deref().unwrap_or_default().iter().filter(|center| selected.is_none_or(|id| center.id.to_string() == *id));
         let listed = listed.map(|center| (center.id.to_string(), center.location.clone(), Availability::Unknown)).collect::<Vec<_>>();
         let unlisted = selected.filter(|_| listed.is_empty()).map(|id| (id.clone(), None, if centers.is_ok() { Availability::Unavailable } else { Availability::Unknown }));
         let locations = listed.into_iter().chain(unlisted).map(|(id, country, availability)| Location { kind: LocationKind::DataCenter { country }, id, availability }).collect::<BTreeSet<_>>();
         let sold = plans?.into_iter().filter(|plan| plan.id.is_some() && name.is_none_or(|name| plan.id.as_deref() == Some(name)));
-        Ok(sold.map(|plan| Offer { locations: locations.clone(), warnings: warnings.clone(), ..plan.offer() }).collect())
+        Ok(sold.map(|plan| Offer { locations: locations.clone(), notes: notes.clone(), ..plan.offer() }).collect())
     }
 }
 

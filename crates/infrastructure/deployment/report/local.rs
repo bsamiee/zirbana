@@ -10,6 +10,7 @@ use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::{Change, Resource, Run};
 use zirbana_docker::projects::replacement::Member;
+use zirbana_machine::docker;
 use zirbana_provisioning::graph::{self, Interruption, Reason};
 use zirbana_service_manager::plan as supervisor;
 
@@ -81,6 +82,19 @@ pub fn supervised(kind: &str, plan: &supervisor::Plan) -> impl Iterator<Item = E
 pub fn installed(Installation { version, scope, differs, timer }: &Installation) -> Vec<Effect> {
     let copy = differs.then(|| Effect { action: "install", subject: format!("engine {version} {scope}"), .. });
     copy.into_iter().chain(supervised("timer", timer)).collect()
+}
+
+pub fn engine(missing: &[docker::Change]) -> impl Iterator<Item = Effect> {
+    let subject = "Docker Engine";
+    missing.iter().filter_map(move |change| {
+        let (action, subject, reason) = match change {
+            docker::Change::Install => ("install", subject.to_owned(), Reason::Missing),
+            docker::Change::Start => ("start", subject.to_owned(), Reason::Stopped),
+            docker::Change::AddToGroup => ("add", format!("this user to the group `{}`", docker::GROUP), Reason::Missing),
+            docker::Change::Reconnect => return None,
+        };
+        Some(Effect { action, subject, reason, .. })
+    })
 }
 
 #[must_use]

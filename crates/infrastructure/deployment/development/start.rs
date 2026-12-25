@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use core::slice;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::sync::nonpoison::Mutex;
@@ -161,7 +162,7 @@ impl<'run> Starting<'run> {
             Some(reached) => Some(reached.clone()),
             None => {
                 guest::converge(document, host, needs, *bound).await?;
-                if needs { Some(Box::pin(guest::docker(home)).await?) } else { guest::observe(home).await? }
+                if needs { Some(Box::pin(guest::docker(home)).await?) } else { guest::observe(home).await?.left() }
             }
         };
         let Some((docker, daemon)) = reached else { return Ok(()) };
@@ -233,7 +234,7 @@ impl<'run> Starting<'run> {
         let (services, refused) = self.environment.resolved(&self.inputs);
         let is_whole = instance.shares.iter().all(|share| refused.iter().all(|(owner, _)| *owner != share.owner));
         let settled = |owner: &Address, result: Result<(), DeploymentError>| step.settle_part(owner, result.map(|()| Outputs::default()));
-        services.contents(instance.name(), |_| true).reconcile(document, &self.engine()?.docker, &self.proxies, self.claim, is_whole, settled).await
+        services.contents(instance.name(), |_| true).reconcile(document, &self.engine()?.docker, &self.proxies, self.claim, is_whole, settled).await.map(drop)
     }
 
     async fn relay(&self) -> Result<(), DeploymentError> {
@@ -263,7 +264,7 @@ impl<'run> Starting<'run> {
             };
             image((docker, daemon), host, (&self.project, app), capture, *bound).await
         };
-        let (acquired, settled) = tokio::join!(Box::pin(acquiring), settle_interrupted(docker, self.claim, Some(name), false));
+        let (acquired, settled) = tokio::join!(Box::pin(acquiring), settle_interrupted(docker, self.claim, Some(slice::from_ref(*app)), false));
         let (acquired, ()) = both(acquired, settled)?;
         drop(held.set(acquired));
         Ok(())
@@ -285,9 +286,10 @@ impl<'run> Starting<'run> {
 
     async fn run(&self, step: &mut Step<'_, Address, DeploymentError>, held: &LocalApp<'run>, name: &Name, process: &Process) -> Result<Outputs, DeploymentError> {
         let last = self.claim.state().last_runs.get(&step.change.address).cloned();
-        let task = Task { host: self.host()?, app: held.app, name, process, machine: None, device: process.gpus.map(gpu_request), last };
+        let host = self.host()?;
+        let task = Task { host, app: held.app, name, process, machine: None, device: process.gpus.map(gpu_request), last };
         let prepare = async { self.configured(held).await.map(|(image, configuration)| (image, configuration.clone())) };
-        Box::pin(task.run(self.purpose(held, process), prepare, step)).await
+        Box::pin(task.run(|_| Ok(host.docker), self.purpose(held, process), prepare, step)).await
     }
 
     async fn purpose(&self, held: &LocalApp<'run>, process: &Process) -> Result<Purpose, DeploymentError> {
