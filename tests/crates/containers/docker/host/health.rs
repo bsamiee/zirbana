@@ -1,17 +1,19 @@
 use core::assert_matches;
-use core::num::NonZero;
 use core::time::Duration;
 use std::sync::Arc;
 
-use bollard::models::{ContainerCreateBody, HostConfig, RestartPolicy, RestartPolicyNameEnum};
+use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig, RestartPolicy, RestartPolicyNameEnum};
 use nonempty_collections::nev;
 use rstest::rstest;
 use tempfile::TempDir;
+use tokio::time::timeout;
 use zirbana_docker::containers::health::{Check, Probe};
+use zirbana_docker::containers::is_running;
+use zirbana_docker::projects::Observation;
 use zirbana_docker::{ContainerSpec, DockerError, NotReady};
 use zirbana_faults::{Fault, Line};
 
-use crate::{ENDING, Outcome, PORT, cut, echoing, engine, project, shown, swept};
+use crate::{BOUND, ENDING, Outcome, PORT, cut, echoing, engine, project, shown};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -37,24 +39,27 @@ async fn a_check_passes_by_its_status_whatever_it_prints() -> Outcome<()> {
     engine.converge(&ContainerSpec { probe: Probe { check: Some(check), within: ENDING }, ..echoing(&project, "web") }).await.map(drop).map_err(shown)
 }
 
-#[rstest]
-#[case::answers(PORT, true)]
-#[case::is_silent(NonZero::new(81).ok_or("port 0")?, false)]
 #[tokio::test]
-async fn a_first_start_cut_at_any_write_is_proven_by_the_next_run_and_asked_no_more(#[case] port: NonZero<u16>, #[case] answers: bool) -> Outcome<()> {
-    let trial = async |line: &Arc<Line>| {
-        let (engine, home, project) = (engine()?, TempDir::new_in("/tmp")?, project("health")?);
-        let within = if answers { ENDING } else { Duration::from_secs(1) };
-        let spec = ContainerSpec { probe: Probe { check: Some(Check::Tcp(port)), within }, ..echoing(&project, "web") };
-        let (docker, _wire) = cut(home.path(), line)?;
-        drop(line.until_killed(Box::pin(docker.converge(&spec))).await);
-        let started = engine.converge(&spec).await;
-        assert_eq!(started.is_ok(), answers, "the next run after {line}: {started:?}");
-        if answers {
-            let (refusing, _wire) = cut(home.path(), &Arc::new(Line::new(Fault::Unsent, 0)))?;
-            refusing.converge(&spec).await.map_err(shown)?;
-        }
-        Ok(())
+async fn a_container_its_caller_saw_ready_is_asked_again_only_after_it_restarted() -> Outcome<()> {
+    let (engine, home, project) = (engine()?, TempDir::new_in("/tmp")?, project("health")?);
+    let restart_policy = Some(RestartPolicy { name: Some(RestartPolicyNameEnum::ALWAYS), ..RestartPolicy::default() });
+    let echo = echoing(&project, "web");
+    let entrypoint = Some(["sh", "-c", "nc -lk -p 80 -e cat & until rm /tmp/end 2>/dev/null; do sleep 0.1; done"].map(str::to_owned).into());
+    let body = ContainerCreateBody { entrypoint, host_config: Some(HostConfig { restart_policy, ..HostConfig::default() }), ..echo.body.clone() };
+    let spec = ContainerSpec { body, probe: Probe { check: Some(Check::Tcp(PORT)), within: ENDING }, ..echo };
+    let id = engine.converge(&spec).await.map_err(shown)?;
+    let (refusing, _wire) = cut(home.path(), &Arc::new(Line::new(Fault::Unsent, 0)))?;
+    let again = async |ready: &[&String]| {
+        let observed = Observation { ready: ready.iter().copied().cloned().collect(), ..engine.observe_project(&project, BOUND).await.map_err(shown)? };
+        Outcome::Ok(refusing.converge_from(&spec, &observed).await.is_ok())
     };
-    swept(Fault::KilledAfter, async |line| Box::pin(trial(line)).await).await
+    assert_eq!((again(&[]).await?, again(&[&id]).await?), (false, true), "only a container nobody recorded needs a helper");
+    engine.output(&id, ExecConfig { cmd: Some(["touch", "/tmp/end"].map(str::to_owned).into()), ..ExecConfig::default() }).await?;
+    timeout(ENDING, async {
+        while engine.container(&id).await?.is_none_or(|held| held.restart_count < Some(1) || !is_running(&held)) {}
+        Outcome::Ok(())
+    })
+    .await??;
+    assert!(!again(&[&id]).await?, "a container that restarted could still be starting");
+    Ok(())
 }

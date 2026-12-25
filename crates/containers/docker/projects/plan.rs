@@ -7,7 +7,7 @@ use bollard::models::{ContainerInspectResponse, ContainerStateStatusEnum, Contai
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use itertools::{Either, Itertools};
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use nonempty_collections::{NEVec, NonEmptyIterator, nev};
 use petgraph::algo::tarjan_scc;
 use petgraph::graphmap::DiGraphMap;
@@ -328,11 +328,34 @@ impl<'plan> Index<'plan> {
         ];
         let reasons = differences.into_iter().chain(additional.into_iter().flatten()).collect::<Vec<_>>();
         Ok(if reasons.is_empty() {
-            let run = if standing.is_restored { None } else { run(spec, held, self.observed.time)? };
+            let run = if standing.is_restored { None } else { self.run(spec, held)? };
             Change::Keep { id, spec: Box::new(spec.clone()), update: update.map(Box::new), run }
         } else {
             Change::Install(nev![Member { spec: spec.clone(), predecessor: Some(id), reasons }])
         })
+    }
+
+    fn run(&self, spec: &ContainerSpec, held: &ContainerInspectResponse) -> Result<Option<Run>, DockerError> {
+        let stated = spec.request().healthcheck;
+        let recorded = held.config.as_ref().and_then(|config| config.healthcheck.as_ref());
+        let test = [stated.as_ref(), recorded].into_iter().flatten().find_map(|health| health.test.as_deref());
+        let is_repeated = test.and_then(<[String]>::first).is_some_and(|word| word != "NONE");
+        let is_healthy = held.state.as_ref().and_then(|state| state.health.as_ref()?.status) == Some(HealthStatusEnum::HEALTHY);
+        let is_unproven = if is_repeated { !is_healthy } else { spec.probe.check.is_some() && !self.is_known_ready(spec, held)? };
+        Ok(match status(held) {
+            _ if !spec.started => None,
+            Some(ContainerStateStatusEnum::CREATED | ContainerStateStatusEnum::STOPPED | ContainerStateStatusEnum::EXITED) => Some(Run::Start),
+            Some(ContainerStateStatusEnum::RESTARTING | ContainerStateStatusEnum::PAUSED) => Some(Run::Probe),
+            Some(ContainerStateStatusEnum::RUNNING) => is_unproven.then_some(Run::Probe),
+            _ => None,
+        })
+    }
+
+    fn is_known_ready(&self, spec: &ContainerSpec, held: &ContainerInspectResponse) -> Result<bool, DockerError> {
+        let started = instant("start of a container", held.state.as_ref().and_then(|state| state.started_at.as_deref()))?;
+        let is_past_starting = |started: Timestamp| Duration::try_from(self.observed.time.duration_since(started)).is_ok_and(|running| running > spec.probe.within);
+        let has_restarted = held.restart_count.is_some_and(|count| count > 0);
+        Ok(held.id.as_ref().is_some_and(|id| self.observed.ready.contains(id)) && (!has_restarted || started.is_some_and(is_past_starting)))
     }
 
     fn steps(&self, set: &[ContainerSpec], settlements: &[Settlement<'_>]) -> Result<Vec<Step>, DockerError> {
@@ -417,29 +440,6 @@ impl<'plan> Index<'plan> {
 fn attached(held: &ContainerInspectResponse) -> impl Iterator<Item = &String> { held.network_settings.iter().flat_map(|settings| settings.networks.iter().flat_map(HashMap::keys)) }
 
 fn status(held: &ContainerInspectResponse) -> Option<ContainerStateStatusEnum> { held.state.as_ref()?.status }
-
-fn run(spec: &ContainerSpec, held: &ContainerInspectResponse, now: Timestamp) -> Result<Option<Run>, DockerError> {
-    let stated = spec.request().healthcheck;
-    let recorded = held.config.as_ref().and_then(|config| config.healthcheck.as_ref());
-    let test = [stated.as_ref(), recorded].into_iter().flatten().find_map(|health| health.test.as_deref());
-    let is_checked = test.and_then(<[String]>::first).is_some_and(|word| word != "NONE");
-    let is_healthy = held.state.as_ref().and_then(|state| state.health.as_ref()?.status) == Some(HealthStatusEnum::HEALTHY);
-    let is_unproven = if is_checked { !is_healthy } else { spec.probe.check.is_some() && has_restarted_within(spec.probe.within, held, now)? };
-    Ok(match status(held) {
-        _ if !spec.started => None,
-        Some(ContainerStateStatusEnum::CREATED | ContainerStateStatusEnum::STOPPED | ContainerStateStatusEnum::EXITED) => Some(Run::Start),
-        Some(ContainerStateStatusEnum::RESTARTING | ContainerStateStatusEnum::PAUSED) => Some(Run::Probe),
-        Some(ContainerStateStatusEnum::RUNNING) => is_unproven.then_some(Run::Probe),
-        _ => None,
-    })
-}
-
-fn has_restarted_within(time: Duration, held: &ContainerInspectResponse, now: Timestamp) -> Result<bool, DockerError> {
-    let state = held.state.as_ref();
-    let ended = instant("end of a container", state.and_then(|state| state.finished_at.as_deref()))?;
-    let started = instant("start of a container", state.and_then(|state| state.started_at.as_deref()))?;
-    Ok(ended.and(started).is_some_and(|started| now.duration_since(started) < SignedDuration::try_from(time).unwrap_or(SignedDuration::MAX)))
-}
 
 // --- [PLANS]
 
@@ -597,7 +597,14 @@ impl Docker {
             Change::Pull(image) => Ok(vec![self.acquire(&image, None).await?.id.to_string()]),
             Change::CreateNetwork(request) => Ok(vec![self.ensure_network(&project.namespace, *request).await?]),
             Change::CreateVolume(request) => Ok(vec![self.ensure_volume(&project.namespace, *request).await?.name]),
-            Change::Install(members) => self.replace(members).await,
+            Change::Install(members) => match members.as_ref().as_slice() {
+                [Member { spec, predecessor: None, .. }] if spec.uploads.is_empty() => {
+                    let id = self.create(spec).await?;
+                    self.start(spec, &id).await?;
+                    Ok(vec![id])
+                }
+                _ => self.replace(members).await,
+            },
             Change::Keep { id, spec, update, run } => {
                 if let Some(body) = update {
                     self.api().update_container(&id, *body).await.map_err(DockerError::operation("update", &spec.name))?;

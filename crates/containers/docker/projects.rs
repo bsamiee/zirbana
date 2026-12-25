@@ -166,6 +166,7 @@ pub struct Observation {
     pub pending_restart: BTreeSet<String>,
     pub home: Option<String>,
     pub serving: BTreeSet<String>,
+    pub ready: BTreeSet<String>,
     pub retain_others: bool,
 }
 
