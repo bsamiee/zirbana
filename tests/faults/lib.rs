@@ -1,6 +1,7 @@
 use core::error::Error;
 use core::fmt::Debug;
 use core::future::{pending, poll_fn};
+use core::iter::repeat_n;
 use core::pin::{Pin, pin};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::Poll;
@@ -9,6 +10,8 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::{LocalBoxFuture, join_all, maybe_done};
+use proptest::collection::vec;
+use proptest::prelude::{Strategy, any, prop_oneof};
 use proptest::sample::Index;
 use proptest::test_runner::TestCaseError;
 use tokio::runtime::Builder;
@@ -137,6 +140,18 @@ pub async fn abandoned<T>(polls: usize, work: impl Future<Output = T>) -> Option
         }
     })
     .await
+}
+
+pub async fn overtaken<First, Second>(polls: usize, first: impl Future<Output = First>, second: impl Future<Output = Second>) -> (First, Second, bool) {
+    let mut first = pin!(first);
+    let early = abandoned(polls, first.as_mut()).await;
+    let (is_early, second) = (early.is_some(), second.await);
+    (if let Some(answer) = early { answer } else { first.await }, second, is_early)
+}
+
+pub fn order() -> impl Strategy<Value = Vec<Index>> {
+    let burst = (any::<Index>(), prop_oneof![1_usize..4, 1_usize..200]);
+    vec(burst, 0..16).prop_map(|bursts| bursts.into_iter().flat_map(|(actor, polls)| repeat_n(actor, polls)).collect())
 }
 
 pub async fn interleaved<T>(order: &[Index], actors: impl IntoIterator<Item = LocalBoxFuture<'_, T>>) -> Vec<T> {

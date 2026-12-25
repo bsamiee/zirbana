@@ -105,7 +105,7 @@ impl Kind<Team> for Zone {
 
     async fn create(team: &Team, domain: &str, _: Uuid) -> Result<Submission, ProviderError> {
         let name = TextForm::BARE.name(&apex(PROVIDER, domain)?);
-        team.post::<Self>(&["domains"], json!({ "name": name.trim_end_matches('.') })).await
+        team.post(&["domains"], json!({ "name": name.trim_end_matches('.') })).await
     }
 
     async fn check_removal(team: &Team, found: &Observation<Self>) -> Result<(), ProviderError> { unused(team, found).await }
