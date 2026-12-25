@@ -1,3 +1,4 @@
+use core::error::Error;
 use std::collections::BTreeSet;
 use std::io;
 #[cfg(target_os = "linux")]
@@ -9,7 +10,14 @@ use std::process::Stdio;
 use rstest::rstest;
 use rustix::io::Errno;
 use secrecy::ExposeSecret;
+use uuid::Uuid;
 use walkdir::WalkDir;
+use zirbana::literal;
+use zirbana::reference::Segment;
+use zirbana_deployment::DeploymentError;
+use zirbana_deployment::retirement::RemovalError;
+use zirbana_deployment::rollback::RestoreError;
+use zirbana_provisioning::execution::{ChangeError, Fault};
 use zirbana_state::StateKey;
 
 use super::{Answer, Project, answering, parsed};
@@ -23,7 +31,23 @@ const STORE: &str = r#"state: { "s3Compatible": { bucket: "studio", endpoint: "h
 
 const PROBE: [&str; 11] = ["telemetry", "probe", "tcp://127.0.0.1:1", "--name", "cart", "--location", "office", "--namespace", "tools", "--environment", "production"];
 
+fn unsettled(fault: Fault) -> DeploymentError { ChangeError { address: Segment::Machine(literal!(Name, "web")).into(), request: Some(Uuid::nil()), fault }.into() }
+
 // --- [TESTS] ---------------------------------------------------------------------------
+
+#[rstest]
+#[case::order_without_an_answer(unsettled(Fault::Unresolved("no answer".to_owned())), "state inspect production")]
+#[case::order_of_a_former_definition(unsettled(Fault::Open), "state repair production")]
+#[case::plan_of_an_older_state(unsettled(Fault::Stale), "plan production")]
+#[case::removal_of_an_older_state(RemovalError::Drift.into(), "destroy production")]
+#[case::rollback_of_an_older_state(RestoreError::Changed(literal!(Name, "production")).into(), "rollback production")]
+#[case::archive(DeploymentError::IncompleteBackup, "backup list production")]
+fn the_command_a_failure_advises_runs_as_printed(#[case] failure: DeploymentError, #[case] command: &str) -> Result<(), Box<dyn Error>> {
+    let advised = failure.at(Segment::Environment(literal!(Name, "production"))).advice().ok_or("no advice")?.to_string();
+    let answer = Answer::of(Project::declaring(HOSTS)?.engine(&[]).args(advised.split(' ')))?;
+    assert_eq!((advised.as_str(), answer.status == Some(64)), (command, false), "{}", answer.stderr);
+    Ok(())
+}
 
 #[rstest]
 #[case::unknown_command(HOSTS, &["deploy"], 64)]

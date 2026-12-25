@@ -11,8 +11,8 @@ use crate::store::Store;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StateFailure {
-    #[error("{address} in `{environment}` is claimed {holder}")]
-    Held { environment: String, address: String, holder: Box<Holder> },
+    #[error("{}`{environment}` is claimed {holder}", address.as_ref().map_or_default(|address| format!("{address} in ")))]
+    Held { environment: String, address: Option<String>, holder: Box<Holder> },
     #[error("the claim on `{environment}` ended. It was released, or another holder took over")]
     Ended { environment: String },
     #[error("{address} in `{environment}` changed after the plan was made")]

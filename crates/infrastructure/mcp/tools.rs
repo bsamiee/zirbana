@@ -16,8 +16,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zirbana::quantities::Duration;
-use zirbana_deployment::requests::{self, Answers, Command, Effect, Operation, Reply, Request, Streams, Visitor};
-use zirbana_deployment::{Cancel, DeploymentError, FailureClass, Recovery};
+use zirbana_deployment::requests::{self, Advice, Answers, Command, Effect, Operation, Reply, Request, Streams, Visitor};
+use zirbana_deployment::{Cancel, DeploymentError, FailureClass};
 use zirbana_terminal::capture::{Capture, Contents};
 use zirbana_terminal::process::ExitStatus;
 
@@ -136,11 +136,9 @@ pub(crate) struct Failure {
 impl Failure {
     pub(crate) fn new(error: &DeploymentError, partial: Option<Value>, directory: Option<&Path>) -> Self {
         let positions = error.positions().into_iter().map(|(position, related)| Position { file: position.0.display().to_string(), line: position.1, related }).collect();
-        let next = error.recovery().and_then(|(recovery, environment)| {
-            let settled = if let Recovery::SettleRequest(request) = recovery { Some(("request", json!(request.to_string()))) } else { None };
-            let arguments = [environment.map(|name| ("environment", json!(name))), settled, directory.map(|directory| ("directory", json!(directory)))].into_iter().flatten();
-            let arguments = arguments.map(|(name, value)| (name.to_owned(), value)).collect();
-            (environment.is_some() || recovery == Recovery::Replan).then(|| Next { name: tool_name(recovery.request()), arguments })
+        let next = error.advice().map(|Advice { command, environment }| {
+            let arguments = [("environment", json!(environment))].into_iter().chain(directory.map(|directory| ("directory", json!(directory))));
+            Next { name: tool_name(command), arguments: arguments.map(|(name, value)| (name.to_owned(), value)).collect() }
         });
         Self { message: Report::new(error).to_string(), class: error.class(), next, partial, cancelled: error.is_cancelled(), positions }
     }

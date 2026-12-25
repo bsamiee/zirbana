@@ -150,10 +150,10 @@ For a failed `seed` task, the same command releases the app without its rows. [T
 
 ```text
 error: app:shop in `production` is claimed since 2026-12-24T10:12:07Z by 1000 on runner-7, running `apply production app:shop` in zirbana-deployment 0.0.0
-next: zirbana state unlock production app:shop
+next: zirbana state inspect production
 ```
 
-Another run works on that address. Your command changed nothing and does not wait. `next:` appears also when that run is healthy, so look at the named host first.
+Another run works on that address. Your command changed nothing and does not wait. The error names no address when both runs need the whole environment. `state inspect` lists each holder and ends nothing.
 
 - It works -> wait for its end and repeat your command
 - It was killed, and state lies in a store -> its claim ends within a minute. Repeat your command then
