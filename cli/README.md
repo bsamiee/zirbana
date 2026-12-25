@@ -88,7 +88,7 @@ State records what the engine made, which releases an environment had and who ch
 |  [07]   | `state move --to <store>`            | Moves the state of all environments and closes the old store               |
 |  [08]   | `state share <file>`                 | Replaces the list of keys that open the state                              |
 
-Only `state repair` touches containers. None of these commands touches your data.
+`inspect`, `history` and `unlock` take `local` for the state of the current checkout. Only `state repair` touches containers. None of these commands touches your data.
 
 ### [01.5]-[BACKUPS]
 

@@ -117,7 +117,9 @@ fn a_command_without_services_starts_before_the_run_that_holds_the_checkout_has_
 fn a_command_starts_in_the_folder_of_its_app_with_the_port_the_app_serves_on(#[case] processes: &str, #[case] port: &str) -> io::Result<()> {
     let project = Project::declaring(&format!(r#"apps: [{{ id: "app:web", source: {{ node: {{ path: "./web" }} }}, processes: {{ {processes} }} }}]"#))?;
     let answer = Answer::of(project.engine(&["exec", "app:web", "--", "sh", "-c", r#"pwd -P; echo "$PORT""#]).env("PORT", "3000"))?;
+    let stated = Answer::of(project.engine(&["exec", "app:web", "--", "printenv", "PWD", "PORT"]).env("PORT", "3000").env("PWD", project.folder.path()))?;
     let folder = fs_err::canonicalize(project.path("web"))?;
-    assert_eq!(answer, Answer { status: Some(0), stdout: format!("{}\n{port}\n", folder.display()), stderr: String::new() });
+    let want = Answer { status: Some(0), stdout: format!("{}\n{port}\n", folder.display()), stderr: String::new() };
+    assert_eq!((&answer, &stated), (&want, &want));
     Ok(())
 }

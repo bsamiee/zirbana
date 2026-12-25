@@ -8,6 +8,7 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use tokio::task;
+use tokio_util::sync::CancellationToken;
 use zirbana::literal;
 use zirbana::reference::LOCAL;
 use zirbana_docker::containers::labels;
@@ -162,7 +163,7 @@ pub(crate) async fn registered(home: &Path, project: &str) -> Result<Option<Chec
 
 // --- [REMOVAL]
 
-pub(super) async fn collect(docker: Option<&Docker>, folder: &Path, bound: NonZero<usize>) -> Result<(Vec<PathBuf>, Vec<DeploymentError>), DeploymentError> {
+pub(super) async fn collect(docker: Option<&Docker>, folder: &Path, bound: NonZero<usize>, stop: &CancellationToken) -> Result<(Vec<PathBuf>, Vec<DeploymentError>), DeploymentError> {
     let recorded = entries(EngineHome::User(folder).path(Location::Directory(Directory::Checkouts))).await?;
     let recorded = recorded.into_iter().filter(|(_, metadata)| metadata.is_dir()).map(|(records, _)| records);
     let removing = stream::iter(recorded).map(async |records| match records.file_name().and_then(OsStr::to_str) {
@@ -170,7 +171,7 @@ pub(super) async fn collect(docker: Option<&Docker>, folder: &Path, bound: NonZe
         Some(name) => remove(docker, folder, &Project::new(NAMESPACE, name), &records, bound).await,
         None => Ok(None),
     });
-    let (removed, failures): (Vec<_>, Vec<_>) = removing.buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().partition_result();
+    let (removed, failures): (Vec<_>, Vec<_>) = removing.buffer_unordered(bound.get()).take_until(stop.cancelled()).collect::<Vec<_>>().await.into_iter().partition_result();
     Ok((removed.into_iter().flatten().collect(), failures))
 }
 

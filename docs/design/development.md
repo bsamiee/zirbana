@@ -73,7 +73,7 @@ Each record names the Docker engine that holds the data. When another engine is 
 zirbana exec app:api -- pnpm test
 ```
 
-`exec` runs a program of this computer in the folder of the app. The program finds the connections and settings of the app under the names the app reads, with addresses that work outside the containers.
+`exec` runs a program of this computer in the folder of the app, or in the project folder for an app made from an image. The program finds the connections and settings of the app under the names the app reads, with addresses that work outside the containers.
 
 - `exec` starts the servers the app needs, brings its databases to the declared schema and holds them until the command ends
 - When one process of the app serves, the program gets its port as `PORT`, so the server of the app runs under `exec` while no `up` holds that port

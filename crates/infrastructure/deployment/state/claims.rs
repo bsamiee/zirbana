@@ -13,7 +13,6 @@ use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::{Document, Renames};
 use zirbana::reference::{Address, LOCAL, Segment};
-use zirbana_docker::Project;
 use zirbana_provisioning::execution::Ledger;
 use zirbana_provisioning::record::Record;
 use zirbana_state::records::{Draft, Fingerprint, Revision};
@@ -24,7 +23,8 @@ use crate::DeploymentError;
 use crate::accounts::credentials::{ROOT_KEY, Secret};
 use crate::accounts::{AccountError, Accounts, Secrets};
 use crate::host::paths::{Directory, EngineHome, Location};
-use crate::host::{Host, released};
+use crate::host::{Host, Run, released};
+use crate::ownership::checkout;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -61,6 +61,8 @@ impl ClaimStore {
         Self { environments: Environment { store, root, .. }, renames: Arc::default() }
     }
 
+    pub(crate) fn local(document: &Document, host: &Host) -> Self { Self::checkout(&host.home, &checkout(&document.backend, &host.root).name).renaming(document) }
+
     pub(crate) async fn declared(document: &Document, host: &Host, held: &Secrets) -> Result<Self, DeploymentError> {
         let key = document.state.as_ref().map(|store| state_key(held, store)).transpose()?;
         Ok(Self::over(stored(document, host, held).await?, &document.backend, key).renaming(document))
@@ -96,8 +98,8 @@ impl ClaimStore {
         Ok(Claim { environment: environment.clone(), scope, outside, held, joined: Mutex::default() })
     }
 
-    pub(crate) async fn claimed<T>(&self, environment: &Name, scope: Scope, holder: &Holder, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let claim = self.open(environment, scope, holder).await?;
+    pub(crate) async fn claimed<T>(&self, run: &Run, environment: &Name, scope: Scope, holder: &Holder, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        let claim = run.bounded(async || self.open(environment, scope, holder).await.map_err(DeploymentError::from)).await?;
         let worked = Box::pin(work(&claim)).await;
         released(claim, worked).await
     }
@@ -249,8 +251,4 @@ pub(crate) fn state_key(held: &Secrets, reads: impl Display) -> Result<StateKey,
 fn named(held: &Secrets, name: &str) -> Option<SecretString> {
     let stated = |value: &SecretString| !value.expose_secret().trim().is_empty();
     held.names.get(name).cloned().filter(stated).or_else(|| env::var(name).ok().map(SecretString::from).filter(stated))
-}
-
-pub(crate) async fn local(host: &Host, project: &Project, document: &Document) -> Result<Snapshot, StateFailure> {
-    ClaimStore::checkout(&host.home, &project.name).renaming(document).read(&literal!(Name, LOCAL)).await
 }

@@ -14,11 +14,11 @@ use nonempty_collections::NEVec;
 use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 use tokio::net::UnixStream;
-use zirbana::container;
 use zirbana::daemon::Scope;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Address, Segment};
+use zirbana::reference::{Address, LOCAL, Segment};
+use zirbana::{container, literal};
 use zirbana_docker::containers::ports::published;
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Observation;
@@ -54,7 +54,7 @@ use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::Operations;
 use crate::services::postgres::schemas::SchemaInputs;
-use crate::state::{Claim, ClaimStore, Snapshot, local};
+use crate::state::{Claim, ClaimStore, Snapshot};
 use crate::worker::finish;
 use crate::{DeploymentError, Exchange};
 
@@ -183,7 +183,7 @@ impl<'run> LocalEnvironment<'run> {
     }
 
     pub(crate) async fn declared(document: &'run Document, host: &'run Host, lifetime: Lifetime, bound: NonZero<usize>) -> Result<Self, DeploymentError> {
-        let recorded = local(host, &checkout(&document.backend, &host.root), document).await?;
+        let recorded = ClaimStore::local(document, host).read(&literal!(Name, LOCAL)).await?;
         let resources = local_resources(document, &recorded.native())?;
         let daemons = located(&Machine::Local, &host.path, resources.daemons, None, bound).await?;
         Ok(Self::new(document, host, recorded, Resources { daemons, ..resources }, lifetime, bound))
@@ -227,7 +227,7 @@ impl<'run> LocalEnvironment<'run> {
     }
 
     async fn claimed<T>(&self, run: &Run, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let (_holding, claim) = run.bounded(async || checkouts::claimed(self.host, &self.project, ClaimStore::checkout(&self.host.home, &self.project.name).renaming(self.document)).await).await?;
+        let (_holding, claim) = run.bounded(async || checkouts::claimed(self.host, &self.project, ClaimStore::local(self.document, self.host)).await).await?;
         let worked = async {
             let keeping = claim.update(|state| {
                 state.keep_key(&Snapshot::fresh_key());

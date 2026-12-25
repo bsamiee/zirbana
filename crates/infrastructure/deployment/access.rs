@@ -105,6 +105,7 @@ impl<'run> Lookup<'run> {
             (_, None) => self.services(&local_resources(document, &state.native())?.instances)?,
         };
         let connections = operator.environment.map(|named| operator.connections(named));
+        let tasks = state.records.values().filter_map(|record| Attempt::latest(record)?.container).collect::<BTreeSet<_>>();
         let listed = stream::iter(machines)
             .map(async |(name, machine)| {
                 let listing = async {
@@ -112,7 +113,6 @@ impl<'run> Lookup<'run> {
                         Some((connections, machine)) => connections.docker(machine, state).await?,
                         None => operator.docker(None, state).await?,
                     };
-                    let tasks = self.tasks(name);
                     let held = docker.project_containers(&operator.project).await?;
                     Ok::<_, DeploymentError>(held.iter().filter_map(|held| self.found(held, name, &docker, &services, &tasks)).collect::<Vec<_>>())
                 };
@@ -152,11 +152,6 @@ impl<'run> Lookup<'run> {
             Ok((instance.name().clone(), Service { instance: instance.name().clone(), engine: instance.placed.engine().ok_or_else(hosted)?, account }))
         });
         described.collect()
-    }
-
-    fn tasks(&self, machine: &Name) -> BTreeSet<String> {
-        let attempts = self.state.records.iter().filter(|(address, _)| address.segments().starts_with(self.subject)).filter_map(|(_, record)| Attempt::latest(record));
-        attempts.filter(|attempt| attempt.machine.as_ref().is_none_or(|owner| owner.name() == machine)).filter_map(|attempt| attempt.container).collect()
     }
 
     fn found(&self, held: &ContainerSummary, machine: &Name, docker: &Docker, services: &BTreeMap<Name, Service>, tasks: &BTreeSet<String>) -> Option<Container> {
