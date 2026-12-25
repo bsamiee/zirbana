@@ -114,7 +114,7 @@ where
         self.is_followed(&answer).await?;
         let other = supplier.made(&(self.request)(&held), Uuid::new_v4()).await;
         assert!(!matches!(other, Ok(Some(_))), "{case} belongs to another owner too: {other:?}");
-        if replay.repeats(Duration::ZERO) || answer.is_err_and(|error| error.rejected()) {
+        if replay.repeats(Duration::ZERO) || answer.is_err_and(|error| error.is_rejected()) {
             let repeated = supplier.create((self.request)(&held), owner).await;
             let after = census(supplier).await?;
             assert!(after.len() == before.len() + 1 && (count == 0 || after == left), "{case}, sent again, answered {repeated:?} and turned {left:?} into {after:?}");
@@ -213,8 +213,8 @@ where
     fn is_told(answer: &Result<Submission, ProviderError>, is_done: bool, is_begun: bool, loss: Loss) -> bool {
         match answer {
             Ok(_) => is_done,
-            Err(error) if is_done || is_begun => !error.rejected(),
-            Err(error) => error.rejected() || !matches!(loss, Loss::Throttled | Loss::Denied),
+            Err(error) if is_done || is_begun => !error.is_rejected(),
+            Err(error) => error.is_rejected() || !matches!(loss, Loss::Throttled | Loss::Denied),
         }
     }
 

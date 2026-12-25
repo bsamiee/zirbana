@@ -265,7 +265,9 @@ impl Snapshot {
     pub(crate) fn forget(&mut self, is_declared: impl Fn(&Address) -> bool) {
         let is_protected = |address: &Address| self.protection(address).is_some();
         let proxies = self.proxies(is_protected);
-        let is_kept = |(name, held): &(&Name, &record::Instance)| held.keeps_data() || proxies.contains(*name) || [&is_declared as &dyn Fn(&Address) -> bool, &is_protected].iter().any(|keeps| keeps(&held.address(name)));
+        let is_kept = |(name, held): &(&Name, &record::Instance)| {
+            held.keeps_data() || proxies.contains(*name) || [&is_declared as &dyn Fn(&Address) -> bool, &is_protected].iter().any(|keeps| keeps(&held.address(name)))
+        };
         let kept = self.services.instances.iter().filter(is_kept).map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
         self.services.instances.retain(|name, _| kept.contains(name));
         let is_workload =
@@ -307,9 +309,7 @@ impl Snapshot {
 
     pub(crate) fn keep_key(&mut self, key: &SecretString) { _ = self.release_key.get_or_insert_with(|| key.clone()); }
 
-    pub fn fingerprint(&mut self, inputs: &impl Serialize) -> Result<Fingerprint, StateFailure> {
-        Ok(sealed(self.release_key.get_or_insert_with(Self::fresh_key), inputs)?)
-    }
+    pub fn fingerprint(&mut self, inputs: &impl Serialize) -> Result<Fingerprint, StateFailure> { Ok(sealed(self.release_key.get_or_insert_with(Self::fresh_key), inputs)?) }
 
     // --- [RELEASES]
 
@@ -401,7 +401,8 @@ impl Snapshot {
         let last = self.history().next();
         if !last.as_ref().is_some_and(is_known) {
             let (now, following) = (Timestamp::now(), last.and_then(|last| last.at.checked_add(SignedDuration::from_nanos(1)).ok()));
-            let committed = Committed { release: identity.clone(), at: following.map_or(now, |following| following.max(now)), covers: apps.keys().cloned().collect(), apps, basis: self.parts_of(covered)? };
+            let committed =
+                Committed { release: identity.clone(), at: following.map_or(now, |following| following.max(now)), covers: apps.keys().cloned().collect(), apps, basis: self.parts_of(covered)? };
             covered.iter().for_each(|holder| {
                 let held = self.releases.entry(holder.clone()).or_default();
                 let earlier = held.split_last().filter(|(latest, _)| latest.release == committed.release).map_or(&**held, |(_, earlier)| earlier);
@@ -503,6 +504,4 @@ pub(crate) fn object<E>(step: &Step<'_, Address, E>, held: &Recorded, stated: &O
     Ok(Outputs::default().with(OBJECT, held)?.with(ORIGIN, &sustained(earlier(step, ORIGIN)?, stated))?)
 }
 
-fn sustained(recorded: Option<Origin>, stated: &Origin) -> Origin {
-    recorded.filter(|origin| *stated == Origin::Create && matches!(origin, Origin::Adopt(_))).unwrap_or_else(|| stated.clone())
-}
+fn sustained(recorded: Option<Origin>, stated: &Origin) -> Origin { recorded.filter(|origin| *stated == Origin::Create && matches!(origin, Origin::Adopt(_))).unwrap_or_else(|| stated.clone()) }

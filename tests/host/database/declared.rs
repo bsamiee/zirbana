@@ -453,11 +453,13 @@ async fn a_time_without_a_zone_means_what_the_time_zone_of_the_database_makes_of
 
 #[tokio::test]
 async fn a_change_reads_every_value_in_the_formats_its_own_plan_gives_the_database() -> Result<(), Box<dyn Error>> {
-    const HELD: &str = "SELECT concat_ws(' ', to_char(due AT TIME ZONE 'UTC', 'MM-DD HH24:MI'), to_char(at AT TIME ZONE 'UTC', 'MM-DD HH24:MI'), to_char(day, 'MM-DD'), (SELECT to_char(day, 'MM-DD') FROM dated)) FROM visit WHERE at IS NOT NULL";
+    const HELD: &str = "SELECT concat_ws(' ', to_char(due AT TIME ZONE 'UTC', 'MM-DD HH24:MI'), to_char(at AT TIME ZONE 'UTC', 'MM-DD HH24:MI'), to_char(day, 'MM-DD'), (SELECT to_char(day, \
+        'MM-DD') FROM dated)) FROM visit WHERE at IS NOT NULL";
     let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
     let mut declared = Declared::new(&shared, "tests", &password);
     let first = "CREATE TABLE visit (at timestamp, day text, due timestamptz DEFAULT '2026-01-02');";
-    let second = format!("{} CREATE MATERIALIZED VIEW dated AS SELECT at::date AS day FROM visit WHERE at IS NOT NULL;", first.replace("at timestamp", "at timestamptz").replace("day text", "day date"));
+    let second =
+        format!("{} CREATE MATERIALIZED VIEW dated AS SELECT at::date AS day FROM visit WHERE at IS NOT NULL;", first.replace("at timestamp", "at timestamptz").replace("day text", "day date"));
     let [first, second] = [first, &second].map(|sql| Folder::new(sql, BTreeSet::from([HazardKind::AlterColumnType])));
     declared.reconcile(first.spec(&declared)).await?;
     let pool = shared.connected(&declared.name);
@@ -541,8 +543,7 @@ async fn a_statement_with_an_effect_no_catalog_holds_is_refused_by_its_file_befo
     };
     let expected = EFFECTS.iter().flat_map(|(path, _, effects)| effects.iter().map(|(statement, effect)| refusal(path, statement, *effect))).collect::<Vec<_>>();
     let refused = async || match declared.reconcile(whole.spec(&declared)).await {
-        Err(PostgresError::Independent(failures)) =>
-            Ok(failures.into_iter().filter_map(|failure| if let PostgresError::Database(named) = failure { Some(named) } else { None }).collect::<Vec<_>>()),
+        Err(PostgresError::Independent(failures)) => Ok(failures.into_iter().filter_map(|failure| if let PostgresError::Database(named) = failure { Some(named) } else { None }).collect::<Vec<_>>()),
         other => Err(format!("{other:?} for a folder that writes")),
     };
     assert_eq!(refused().await?, expected, "statements of the first schema");

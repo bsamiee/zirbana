@@ -175,12 +175,7 @@ async fn held_work(connection: &mut PgConnection, owner: &str) -> Result<Option<
     }
 }
 
-pub(crate) async fn awaited<'run>(
-    runtime: (&Docker, &Project),
-    declared: impl Iterator<Item = &'run Name>,
-    record: &'run Record,
-    bound: NonZero<usize>,
-) -> Result<BTreeSet<Name>, DeploymentError> {
+pub(crate) async fn awaited<'run>(runtime: (&Docker, &Project), declared: impl Iterator<Item = &'run Name>, record: &'run Record, bound: NonZero<usize>) -> Result<BTreeSet<Name>, DeploymentError> {
     let declared = declared.collect::<BTreeSet<_>>();
     let left = running(runtime, historical(record.instances.keys().filter(|name| !declared.contains(name)), record).collect()).await?;
     let (sending, silent) = observed(runtime, historical(declared, record).filter(|_| !left.is_empty()), bound).await;

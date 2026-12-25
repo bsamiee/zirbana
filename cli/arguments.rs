@@ -180,9 +180,7 @@ pub(crate) enum Internal {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn answering(text: &str) -> Result<Ready<NonZero<u16>>, Box<dyn core::error::Error + Send + Sync>> {
-    Ok(read::<Ready>(text.as_bytes())?.at(None).ok_or("its request names no port to ask")?)
-}
+fn answering(text: &str) -> Result<Ready<NonZero<u16>>, Box<dyn core::error::Error + Send + Sync>> { Ok(read::<Ready>(text.as_bytes())?.at(None).ok_or("its request names no port to ask")?) }
 
 fn body_size(text: &str) -> Result<NonZero<u32>, Box<dyn core::error::Error + Send + Sync>> {
     let Size(bytes) = text.parse()?;

@@ -2,7 +2,7 @@ use core::num::NonZero;
 
 use nonempty_collections::NEVec;
 use validated::Validated;
-use zirbana::app::process::{Ready, Lifecycle, Supervision};
+use zirbana::app::process::{Lifecycle, Ready, Supervision};
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;
 use zirbana::errors::{Refusal, Site};
@@ -35,7 +35,8 @@ pub(crate) fn daemon(stated: &Daemon, os: Os, default: Scope) -> Validated<Daemo
     let keep = Supervision { ready: keep.ready.and_then(|ready| ready.at(None)), ..keep };
     let unanswered = (keep.ready.is_none() && stated.keep.ready.is_some())
         .then(|| at.keys(&["keep", "ready"]).refuse("a daemon states no port. State the one that answers before the path, such as `:8080/health`"));
-    let unsupported = settings.into_iter().filter(|&(field, is_stated, _)| is_stated && !manager.honors(scope, field)).map(|(_, _, path)| at.keys(path).refuse(format!("{manager} cannot honor this value")));
+    let unsupported =
+        settings.into_iter().filter(|&(field, is_stated, _)| is_stated && !manager.honors(scope, field)).map(|(_, _, path)| at.keys(path).refuse(format!("{manager} cannot honor this value")));
     let refused = unsupported.chain(unanswered).collect();
     NEVec::try_from_vec(refused).map_or_else(|| Validated::Good(Daemon { keep, scope, ..stated.clone() }), Validated::Fail)
 }

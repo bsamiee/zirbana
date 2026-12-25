@@ -13,8 +13,8 @@ use uuid::Uuid;
 
 use crate::errors::{ProviderError, Refusal};
 use crate::http;
-use crate::provider::{Operation, Progress, Provider, Submission};
 use crate::kind::{Kind, Natives};
+use crate::provider::{Operation, Progress, Provider, Submission};
 use crate::resource::{Location, Lookup, Observation};
 use crate::supplier::Scope;
 

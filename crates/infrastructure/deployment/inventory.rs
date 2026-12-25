@@ -419,12 +419,7 @@ impl Inventory {
 
     // --- [OBSERVATION]
 
-    pub(crate) async fn observe(
-        planner: &Planner<'_>,
-        requested: &Intent,
-        missing: Vec<Refusal>,
-        stored: Result<Snapshot, DeploymentError>,
-    ) -> Result<(Self, Observed), DeploymentError> {
+    pub(crate) async fn observe(planner: &Planner<'_>, requested: &Intent, missing: Vec<Refusal>, stored: Result<Snapshot, DeploymentError>) -> Result<(Self, Observed), DeploymentError> {
         let Planner { operator, named, bound, .. } = planner;
         let (accounts, topology, bound, mesh) = (&operator.accounts, operator.topology(named), *bound, operator.document.network.as_ref());
         let instances = &requested.resources.instances;
@@ -466,7 +461,8 @@ impl Inventory {
         let majors = iter::zip(instances, majors).map(|(instance, major)| {
             let latest = || inventory.databases.get(instance.name()).and_then(offers::Offer::latest_major);
             let major = major.and_then(|major| match major.or_else(latest) {
-                None if hosted::managed(instance).is_some() && !inventory.unoffered.contains_key(instance.name()) => Err(unsupported_by(instance.name(), "the provider listed no available PostgreSQL major")),
+                None if hosted::managed(instance).is_some() && !inventory.unoffered.contains_key(instance.name()) =>
+                    Err(unsupported_by(instance.name(), "the provider listed no available PostgreSQL major")),
                 major => Ok(major),
             });
             inventory.settle(instance.address(), major).flatten()
@@ -519,7 +515,9 @@ impl Inventory {
                 self.peers = peers.into_iter().filter(|peer| peer.name.as_deref().is_some_and(|name| self.machines.contains_key(name))).collect();
                 let counts = self.peers.iter().filter(|peer| peer.ready).filter_map(|peer| peer.name.as_deref()).counts();
                 let counted = reached.map(|name| (name, counts.get(name.as_ref()).copied().unwrap_or_default())).filter(|(_, count)| *count != 1);
-                self.notes.extend(counted.map(|(name, count)| format!("{count} connected and approved peers of {mesh} are named {name}, where one identifies the machine. No private path uses the mesh there")));
+                self.notes.extend(
+                    counted.map(|(name, count)| format!("{count} connected and approved peers of {mesh} are named {name}, where one identifies the machine. No private path uses the mesh there")),
+                );
             }
             Err(error) if self.explains(&Subject::Backend, &error) => (),
             Err(error) => self.notes.push(format!("the peers of {mesh} were not read, so no private path uses it: {}", Report::new(&error))),
@@ -562,10 +560,10 @@ impl Inventory {
     }
 
     #[must_use]
-    pub fn partial(&self) -> bool { self.unscheduled.is_some() || self.unresolved().next().is_some() }
+    pub fn is_partial(&self) -> bool { self.unscheduled.is_some() || self.unresolved().next().is_some() }
 
     #[must_use]
-    pub(crate) fn blocked(&self) -> bool { self.unscheduled.is_some() || self.unresolved().any(|(subject, _)| subject.is_none()) }
+    pub(crate) fn is_blocked(&self) -> bool { self.unscheduled.is_some() || self.unresolved().any(|(subject, _)| subject.is_none()) }
 
     pub(crate) fn unresolved(&self) -> impl Iterator<Item = (Option<Address>, String)> {
         let scoped = |subject: &Subject| match subject {

@@ -270,11 +270,13 @@ async fn finished_work_goes_once_its_window_has_passed_and_unfinished_work_keeps
     .await?;
     until(&pool, "pg_try_advisory_xact_lock(hashtextextended('jobs.maintain', 0)) AND jobs.maintain() >= '0'").await?;
     let finished = sqlx::query_scalar::<_, i64>(
-        "SELECT (SELECT count(*) FROM jobs.job WHERE finished_at IS NOT NULL) + (SELECT count(*) FROM jobs.signal WHERE queue = 'idle') + (SELECT count(*) FROM jobs.stream_record) + (SELECT count(*) FROM jobs.outbox)",
+        "SELECT (SELECT count(*) FROM jobs.job WHERE finished_at IS NOT NULL) + (SELECT count(*) FROM jobs.signal WHERE queue = 'idle') + (SELECT count(*) FROM jobs.stream_record) + (SELECT \
+            count(*) FROM jobs.outbox)",
     );
     assert_eq!(finished.fetch_one(&pool).await?, kept, "a done and a dead job, a signal, two records and a delivered message, {beyond} past their windows");
     let unfinished = sqlx::query_as::<_, (i64, i64, i64)>(
-        "SELECT (SELECT count(*) FROM jobs.job WHERE finished_at IS NULL), (SELECT count(*) FROM jobs.workflow_step s JOIN jobs.job j ON j.id = s.job WHERE j.finished_at IS NULL), (SELECT count(*) FROM jobs.signal WHERE queue = $1)",
+        "SELECT (SELECT count(*) FROM jobs.job WHERE finished_at IS NULL), (SELECT count(*) FROM jobs.workflow_step s JOIN jobs.job j ON j.id = s.job WHERE j.finished_at IS NULL), (SELECT \
+            count(*) FROM jobs.signal WHERE queue = $1)",
     );
     assert_eq!(unfinished.bind(ORDERS).fetch_one(&pool).await?, (1, 1, 1), "the unfinished job, its step, and the signal it may still wait for");
     Ok(server.dropped(&pool).await?)

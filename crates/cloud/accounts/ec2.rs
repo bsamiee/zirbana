@@ -174,9 +174,7 @@ impl<N: Native> Natives<Regional<N>> for Account {
         self.regional(move |config| N::list(&Client::new(&config), filters.clone()))
     }
 
-    async fn fetch(&self, filter: &'static str, id: &str) -> Result<Option<Regional<N>>, ProviderError> {
-        PROVIDER.unique(id, self.rows(filter, Some(Lookup::Id(id))).try_collect::<Vec<_>>().await?)
-    }
+    async fn fetch(&self, filter: &'static str, id: &str) -> Result<Option<Regional<N>>, ProviderError> { PROVIDER.unique(id, self.rows(filter, Some(Lookup::Id(id))).try_collect::<Vec<_>>().await?) }
 
     async fn tag<T: Sync>(&self, _: &'static str, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> { self.tag_owner(found, owner).await.map(|()| None) }
 

@@ -156,11 +156,7 @@ impl Machine {
             Some(FailureDomain { provider: provider.to_string(), location: location? })
         });
         let prices = offer.into_iter().flat_map(|offer| &offer.prices);
-        Limits {
-            failure_domain: domain,
-            cost: prices.filter_map(|price| Some(Price { currency: price.currency.clone(), per_second: price.unit_rate()? })).exactly_one().ok(),
-            ..capacity
-        }
+        Limits { failure_domain: domain, cost: prices.filter_map(|price| Some(Price { currency: price.currency.clone(), per_second: price.unit_rate()? })).exactly_one().ok(), ..capacity }
     }
 
     pub(crate) fn architectures(&self) -> &[Arch] {
@@ -176,14 +172,7 @@ impl Machine {
 // --- [ASSIGNMENT]
 
 impl Inventory {
-    pub(crate) async fn assign(
-        &mut self,
-        planner: &Planner<'_>,
-        requested: &Intent,
-        state: Option<&Snapshot>,
-        reached: &BTreeMap<Name, Reached>,
-        deadline: Option<Instant>,
-    ) -> Option<Placement> {
+    pub(crate) async fn assign(&mut self, planner: &Planner<'_>, requested: &Intent, state: Option<&Snapshot>, reached: &BTreeMap<Name, Reached>, deadline: Option<Instant>) -> Option<Placement> {
         let Planner { operator, named, .. } = planner;
         let (observed, shared) = evidence(self.machines.iter().filter_map(|(name, machine)| Some((name, machine.host.as_ref()?))), &self.peers);
         let serving = requested.processes.iter().filter(|run| !run.trigger.is_task()).map(|run| &run.process);
@@ -241,7 +230,8 @@ impl Inventory {
         let ip = |address: Address| self.assets.iter().find(|(held, _)| *held == address)?.1.as_ref()?.observed.ip();
         let seen = self.machines.get(entrance.name()).zip(reached.get(entrance.name())).and_then(|(machine, reached)| {
             let reserved = reserved(named, entrance).map(ip).collect();
-            Exposure::of((named, placement), entrance, (machine.host.as_ref()?, &self.peers), (machine.server.as_ref(), reached.connection.host()), reserved).map(|exposure| (exposure, &reached.engine))
+            Exposure::of((named, placement), entrance, (machine.host.as_ref()?, &self.peers), (machine.server.as_ref(), reached.connection.host()), reserved)
+                .map(|exposure| (exposure, &reached.engine))
         });
         let Some((exposure, engine)) = seen else { return self.notes.push(format!("who reaches the routes shows once {entrance} runs and has its addresses")) };
         self.failures.extend(exposure.refusals(placement).map(|(subject, error)| error.at(subject)));
@@ -286,7 +276,12 @@ impl Inventory {
 
 fn unrouted_buckets(placement: &Placement) -> impl Iterator<Item = String> {
     let stored = placement.resources.instances.iter().filter_map(|instance| Some((instance.placed.machine()?, &instance.shares)));
-    let public = stored.flat_map(|(on, shares)| shares.iter().filter(|share| placement.selection.role(&share.owner) == Some(Role::Included) && !share.is_read() && matches!(share.kind, ShareKind::Bucket(BucketPolicy { public: true, .. }))).map(move |share| (on, share)));
+    let public = stored.flat_map(|(on, shares)| {
+        shares
+            .iter()
+            .filter(|share| placement.selection.role(&share.owner) == Some(Role::Included) && !share.is_read() && matches!(share.kind, ShareKind::Bucket(BucketPolicy { public: true, .. })))
+            .map(move |share| (on, share))
+    });
     public.map(|(on, share)| format!("{} is public, and {on} serves it on its private addresses alone, as no route leads to a bucket. Nobody on the internet reads it", share.owner))
 }
 

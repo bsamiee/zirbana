@@ -265,7 +265,7 @@ fn a_set_written_in_the_form_of_its_provider_reads_back_as_itself(#[values(Provi
             internet.written();
             let applied = async { zone.apply(&zone.plan(&stated(&zone, &[], from_ref(&set)), false).await?).await };
             match applied.await {
-                Err(error) if is_optional && error.rejected() => assert_eq!(internet.written(), 0, "{set:?} is refused before a write"),
+                Err(error) if is_optional && error.is_rejected() => assert_eq!(internet.written(), 0, "{set:?} is refused before a write"),
                 applied => {
                     applied?;
                     assert_eq!(zone.plan(&stated(&zone, from_ref(&set), from_ref(&set)), false).await?.changes(), [], "{set:?}");

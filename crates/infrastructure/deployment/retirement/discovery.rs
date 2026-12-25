@@ -159,7 +159,11 @@ impl<'definition> Inputs<'definition> {
             })
         });
         let assigned = assigned.collect::<Result<Vec<_>, _>>()?;
-        let stored = state.volumes.iter().filter(|(instance, _)| !emptied.contains(&self.operator.project.container_name(instance))).map(|(instance, on)| (changes::machine(on, None), [state.services.address(instance)]));
+        let stored = state
+            .volumes
+            .iter()
+            .filter(|(instance, _)| !emptied.contains(&self.operator.project.container_name(instance)))
+            .map(|(instance, on)| (changes::machine(on, None), [state.services.address(instance)]));
         let holding = grouped::<_, _, BTreeSet<_>>(assigned.into_iter().flatten().chain(stored));
         let allocated = state.records.iter().filter(|(address, record)| !record.is_vacant() && matches!(address.segments(), [Segment::Machine(_)]));
         let allocated = allocated.map(|(address, _)| address.clone()).collect::<BTreeSet<_>>();
@@ -240,8 +244,7 @@ impl<'definition> Inputs<'definition> {
                     Either::Right(Outcome::unavailable(Address::from(machine), shared))
                 }
             },
-            Err(DeploymentError::Account(AccountError::Provider(error))) if error.refusal() == Some(Refusal::Absent) =>
-                Either::Right(Outcome::kept(Address::from(machine), Reason::Vanished)),
+            Err(DeploymentError::Account(AccountError::Provider(error))) if error.refusal() == Some(Refusal::Absent) => Either::Right(Outcome::kept(Address::from(machine), Reason::Vanished)),
             Err(error) => Either::Right(Outcome::unavailable(Address::from(machine), error)),
         })
     }

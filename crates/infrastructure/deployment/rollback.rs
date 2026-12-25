@@ -66,6 +66,7 @@ impl fmt::Display for Rollback {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum RestoreError {
     #[error("the environment has no applied release")]
     Unapplied,
@@ -103,7 +104,7 @@ pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Hos
 
 impl Rollback {
     #[must_use]
-    pub fn partial(&self) -> bool { self.plan.as_ref().is_some_and(|plan| plan.partial()) }
+    pub fn is_partial(&self) -> bool { self.plan.as_ref().is_some_and(|plan| plan.is_partial()) }
 
     pub async fn restore(self, run: &Run, document: &Document, host: &Host) -> Result<Applied, DeploymentError> {
         let Self { backend, environment, release, basis, apps, reviewed: Kept(reviewed), .. } = self;
@@ -121,7 +122,7 @@ impl Rollback {
         }
         let proposal = Proposal::restoring(run, &document, &environment, host, &contents, &selected, Review::Direct).await?;
         let (proposal, promotion) = Box::pin(proposal.admitted(run, promotion)).await?;
-        if proposal.report().partial() { Err(DeploymentError::PartialPlan(Box::new(proposal.into_report()))) } else { Box::pin(proposal.apply(run, promotion)).await }
+        if proposal.report().is_partial() { Err(DeploymentError::PartialPlan(Box::new(proposal.into_report()))) } else { Box::pin(proposal.apply(run, promotion)).await }
     }
 }
 

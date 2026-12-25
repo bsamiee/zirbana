@@ -306,7 +306,8 @@ impl<'run> Deploying<'run> {
         }
         let change = self.inventory.managed.get(name).ok_or_else(|| PlanError::unrecorded(name))?;
         let taken = Identities::of(self.state, step).held(&address.child(Segment::Runtime))?;
-        let Shared { endpoint, databases, reconciled: Reconciled { leaves_databases, failures } } = Box::pin(share((change, taken), instance, &self.operator, self.claim, &|owner| self.includes(owner), false, self.bound)).await?;
+        let Shared { endpoint, databases, reconciled: Reconciled { leaves_databases, failures } } =
+            Box::pin(share((change, taken), instance, &self.operator, self.claim, &|owner| self.includes(owner), false, self.bound)).await?;
         self.databases.get(name).into_iter().for_each(|cell| drop(cell.set(endpoint.clone())));
         databases.into_iter().for_each(|(owner, result)| settled(&owner, result));
         DeploymentError::all(failures).map(|()| left(leaves_databases))
@@ -319,7 +320,8 @@ impl<'run> Deploying<'run> {
             _ if unclaimed.is_empty() && !leaves => Ok(()),
             (Hosting::Machine { on, .. }, _) => self.contents(on.name(), instance.name(), true, |_, _| ()).await.map(drop),
             (Hosting::Provider(_), Some(change)) if change.held.is_some() => {
-                let Shared { reconciled: Reconciled { failures, .. }, .. } = Box::pin(share((change, None), instance, &self.operator, self.claim, &|owner| self.includes(owner), true, self.bound)).await?;
+                let Shared { reconciled: Reconciled { failures, .. }, .. } =
+                    Box::pin(share((change, None), instance, &self.operator, self.claim, &|owner| self.includes(owner), true, self.bound)).await?;
                 let released = release_pools(change, &unclaimed, &self.operator.accounts).await;
                 both(DeploymentError::all(failures), released).map(drop)
             }

@@ -12,12 +12,13 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
+
 use super::resources::is_name;
 use super::{Client, PROVIDER, Resource, Revision};
 use crate::errors::{ProviderError, Refusal};
 use crate::http::stated;
-use crate::provider::{Operation, Progress, Provider, Submission};
 use crate::kind::{Kind, Natives};
+use crate::provider::{Operation, Progress, Provider, Submission};
 use crate::resource::{Location, Lookup, Observation, Owner};
 use crate::supplier::Scope;
 

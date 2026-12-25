@@ -228,12 +228,7 @@ pub(crate) fn check_hosted(root: &Site, hosted: &[HostedService]) -> Vec<Refusal
     twice.into_iter().chain(rows.flat_map(|(at, offering)| offering.check(&at))).collect()
 }
 
-pub(crate) fn check_instances<'app>(
-    root: &Site,
-    instances: &[Instance],
-    apps: impl IntoIterator<Item = &'app App>,
-    absent: impl Fn(&Id<{ Kind::App }>) -> Option<String>,
-) -> Vec<Refusal> {
+pub(crate) fn check_instances<'app>(root: &Site, instances: &[Instance], apps: impl IntoIterator<Item = &'app App>, absent: impl Fn(&Id<{ Kind::App }>) -> Option<String>) -> Vec<Refusal> {
     let homes = LazyCell::new(move || {
         let queues = apps.into_iter().flat_map(|app| {
             app.queues().map(move |(key, role, queue)| {

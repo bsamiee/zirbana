@@ -88,7 +88,12 @@ impl Delivery<'_> {
         fs_err::write(&payload, json!({ "number": number }).to_string())?;
         let mut command = self.trial.command(&self.trial.runner, &["delivery", "--json"]);
         command.env("GITHUB_EVENT_NAME", event).env("GITHUB_EVENT_PATH", payload).env("GITHUB_REF", "refs/heads/main").env("GITHUB_REPOSITORY", "acme/shop").env("GITHUB_TOKEN", TOKEN);
-        command.env("ZIRBANA_DELIVERY_ENVIRONMENT", "production").env("ZIRBANA_DELIVERY_PREVIEW", "staging").env("ZIRBANA_DELIVERY_PREVIEW_FOR", "7d").envs(self.network.iter().cloned()).env("TMPDIR", self.trial.author.path());
+        command
+            .env("ZIRBANA_DELIVERY_ENVIRONMENT", "production")
+            .env("ZIRBANA_DELIVERY_PREVIEW", "staging")
+            .env("ZIRBANA_DELIVERY_PREVIEW_FOR", "7d")
+            .envs(self.network.iter().cloned())
+            .env("TMPDIR", self.trial.author.path());
         Ok(command)
     }
 
@@ -117,7 +122,9 @@ impl Delivery<'_> {
         Ok(())
     }
 
-    async fn pages(&self, environment: &str) -> Result<Vec<String>, Box<dyn Error>> { Ok(self.served().await?.into_iter().filter(|(unit, _)| unit.starts_with(environment)).filter_map(|(_, (_, page))| page).collect()) }
+    async fn pages(&self, environment: &str) -> Result<Vec<String>, Box<dyn Error>> {
+        Ok(self.served().await?.into_iter().filter(|(unit, _)| unit.starts_with(environment)).filter_map(|(_, (_, page))| page).collect())
+    }
 
     async fn images(&self, environment: &str) -> Result<Vec<String>, Box<dyn Error>> {
         let named = format!("zirbana/{}.{environment}*/*", self.backend);
@@ -343,7 +350,8 @@ fn a_delivery_that_was_killed_is_finished_by_the_next_one() -> Result<(), Box<dy
 #[test]
 fn a_closed_preview_takes_its_protected_data_with_it_and_names_each_volume() -> Result<(), Box<dyn Error>> {
     let ready = json!({ "exec": ["/static-web-server", "--version"] });
-    let shop = json!({ "id": "app:shop", "source": { "files": { "folder": "shop" } }, "resources": { "db": { "postgres": { "protect": true } } }, "processes": { "serve": { "keep": { "ready": ready } } } });
+    let shop =
+        json!({ "id": "app:shop", "source": { "files": { "folder": "shop" } }, "resources": { "db": { "postgres": { "protect": true } } }, "processes": { "serve": { "keep": { "ready": ready } } } });
     delivering("previews-data", Some(shop), &json!({}), async |delivery| {
         committed(&delivery.hosts.repository("acme/shop"), &[("shop/index.html", "shop")], &[])?;
         delivery.delivered("push", None).await?;

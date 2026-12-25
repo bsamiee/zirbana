@@ -28,6 +28,7 @@ use zirbana::machine::{Capacity, Identity};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Kind, Segment};
 use zirbana_accounts_tests::{Answers, Bytes, Cloud, Outcome, Request, Unplugged, online};
+use zirbana_deployment::DeploymentError;
 use zirbana_deployment::development::guest::Needed;
 use zirbana_deployment::disclosure::Kept;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
@@ -37,7 +38,6 @@ use zirbana_deployment::plan::{Apps, Proposal, Target, inspect};
 use zirbana_deployment::report::local::{Effect, guest, stated};
 use zirbana_deployment::report::{self, Plan};
 use zirbana_deployment::state::ClaimStore;
-use zirbana_deployment::DeploymentError;
 use zirbana_docker::projects::plan;
 use zirbana_docker::projects::replacement::Handover;
 use zirbana_placement::PlanError;
@@ -184,7 +184,7 @@ fn a_partial_plan_advises_the_recovery_of_the_failure_that_has_one() -> Result<(
     let mut unread = Inventory::default();
     unread.failures.extend([DeploymentError::Reported("no answer".to_owned()), DeploymentError::IncompleteBackup]);
     let plan = reviewed(unread)?;
-    assert!(plan.partial(), "{plan}");
+    assert!(plan.is_partial(), "{plan}");
     assert_eq!(DeploymentError::PartialPlan(Box::new(plan)).advice().map(|advice| advice.to_string()).as_deref(), Some("backup list production"));
     Ok(())
 }
@@ -213,7 +213,8 @@ fn planned(production: &Value, peer: impl Cloud + 'static, read: impl FnOnce(&Pl
 }
 
 fn hosting(existing: Option<&str>, operators: &[&str]) -> Value {
-    let mut server = json!({ "id": "instance:main", "service": "postgres", "major": 18, "hosted": { "digitalocean.postgres": { "region": "nyc3", "size": "db-s-2vcpu-4gb", "operators": operators } } });
+    let mut server =
+        json!({ "id": "instance:main", "service": "postgres", "major": 18, "hosted": { "digitalocean.postgres": { "region": "nyc3", "size": "db-s-2vcpu-4gb", "operators": operators } } });
     server.as_object_mut().into_iter().for_each(|stated| stated.extend(existing.map(|id| ("existing".to_owned(), id.into()))));
     server
 }
@@ -267,7 +268,7 @@ fn what_a_supplier_does_not_report_holds_no_order_back() -> Outcome {
     let vps = json!({ "id": "machine:vps", "capacity": { "hostinger.vps": { "plan": "kvm-2", "dataCenter": 9, "order": { "price": "kvm-2-usd-1m", "template": 1 } } } });
     planned(&json!({ "id": "environment:production", "machines": [vps] }), Answers(hostinger), |plan, _| {
         let orders = plan.changes.iter().flat_map(|graph| graph.changes()).filter(|change| change.address.to_string() == "machine:vps").map(|change| change.action).collect::<Vec<_>>();
-        assert_eq!((plan.partial(), orders), (false, vec![Action::Create]), "{plan}");
+        assert_eq!((plan.is_partial(), orders), (false, vec![Action::Create]), "{plan}");
         assert!(plan.to_string().contains("the provider reports no account quota"), "{plan}");
         Ok(())
     })

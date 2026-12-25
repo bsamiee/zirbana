@@ -14,6 +14,7 @@ use crate::source::SourceError;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum BuildError {
     #[error(transparent)]
     Source(#[from] SourceError),

@@ -45,7 +45,8 @@ async fn a_rename_keeps_the_data_the_containers_the_route_and_the_history_of_an_
         let database = json!({ key: { "postgres": with(json!({}), &request.map_or_default(from)) } });
         let shop = with(app("shop", &database, &json!({ "serve": answering("second") })), &from("app:web"));
         let servers = serving("instance:main", "app:shop").into_iter().map(|server| with(server, &from("instance:shared"))).collect::<Vec<_>>();
-        let edge = json!({ "machines": [with(machine.named("machine:edge"), &from("machine:web"))], "ingress": { "machine": "machine:edge" }, "networks": machine.network("machine:edge"), "instances": servers });
+        let edge = json!({ "machines": [with(machine.named("machine:edge"), &from("machine:web"))], "ingress": { "machine": "machine:edge" }, "networks": machine.network("machine:edge"),
+            "instances": servers });
         machine.define(&json!([shop]), &with(with(machine.routed("app:shop/process:serve"), &placed("shop", "machine:edge")), &edge))
     };
     let services = async || -> Result<BTreeSet<String>, Box<dyn Error>> { Ok(machine.running().await?.into_iter().filter(|(unit, _)| !unit.starts_with("app.")).map(|(_, id)| id).collect()) };
@@ -151,6 +152,10 @@ async fn what_a_declared_container_keeps_in_a_volume_follows_its_rename() -> Res
     }
     declare(&[("archive", json!({})), ("store", json!({}))])?;
     machine.converge().await?;
-    assert_eq!((run("archive", "cat /data/mark").await?.as_str(), run("store", "ls /data").await?.contains("mark")), ("kept", false), "another container under the former name has a volume of its own");
+    assert_eq!(
+        (run("archive", "cat /data/mark").await?.as_str(), run("store", "ls /data").await?.contains("mark")),
+        ("kept", false),
+        "another container under the former name has a volume of its own"
+    );
     Ok(())
 }

@@ -17,6 +17,7 @@ use crate::scheduling::Resource;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum PlanError {
     #[error("{}", _0.iter().format("\n"))]
     Refused(NEVec<Refusal>),

@@ -82,20 +82,15 @@ impl dyn Compute + '_ {
             });
             let addresses = declared.addresses.iter().map(|wanted| Declaration { id: wanted.id, changes: wanted.on(&machines, provider).map(addresses::Change::Assign).into_iter().collect() });
             let (grown, assigned) = (disks.collect::<Vec<_>>(), addresses.collect::<Vec<_>>());
-            let surveyed = join(
-                OptionFuture::from(stock.disks.map(|supplier| supplier.survey(records, &grown))),
-                OptionFuture::from(stock.addresses.map(|supplier| supplier.survey(records, &assigned))),
-            );
+            let surveyed =
+                join(OptionFuture::from(stock.disks.map(|supplier| supplier.survey(records, &grown))), OptionFuture::from(stock.addresses.map(|supplier| supplier.survey(records, &assigned))));
             let (volumes, reserved) = surveyed.await;
             let volumes = volumes.map(|held| unplaced(held, declared.disks.iter().map(|(wanted, _)| wanted), &machines, provider));
             let reserved = reserved.map(|held| unplaced(held, &declared.addresses, &machines, provider));
             (machines, volumes, reserved)
         };
         let named = (unchanging(&declared.snapshots), unchanging(&declared.images));
-        let taken = join(
-            OptionFuture::from(stock.snapshots.map(|supplier| supplier.survey(records, &named.0))),
-            OptionFuture::from(stock.images.map(|supplier| supplier.survey(records, &named.1))),
-        );
+        let taken = join(OptionFuture::from(stock.snapshots.map(|supplier| supplier.survey(records, &named.0))), OptionFuture::from(stock.images.map(|supplier| supplier.survey(records, &named.1))));
         let ((machines, disks, addresses), (snapshots, images)) = join(placed, taken).await;
         Inventory { machines, disks, snapshots, images, addresses }
     }

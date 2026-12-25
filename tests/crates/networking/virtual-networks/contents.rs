@@ -94,7 +94,9 @@ fn digitalocean_network_names_all_that_is_inside() -> Outcome {
             let vpcs = served.map(|network| json!({ "vpc_uuid": network, "subnet_uuid": format!("{network}-default"), "default_gateway": false }));
             objects.stock("vpc_nat_gateways", &format!("vpc_nat_gateways/{name}"), &json!({ "id": name, "name": name, "vpcs": vpcs }));
         }
-        for (network, subnet, member) in [("shop", "shop-apps", "nat_gateway:shared-gateway"), ("shop", "shop-apps", "droplet:7"), ("shop", "shop-apps", "loadbalancer:7"), ("depot", "depot-apps", "droplet:9")] {
+        for (network, subnet, member) in
+            [("shop", "shop-apps", "nat_gateway:shared-gateway"), ("shop", "shop-apps", "droplet:7"), ("shop", "shop-apps", "loadbalancer:7"), ("depot", "depot-apps", "droplet:9")]
+        {
             objects.stock("members", &format!("vpcs/{network}/subnets/{subnet}/members/{member}"), &json!({ "name": member, "urn": format!("do:{member}") }));
         }
     });
@@ -133,14 +135,11 @@ fn azure_network_names_all_that_is_inside() -> Outcome {
         }
     });
     online(shelf, async |internet| {
-        let occupants: &[(&str, &[&str])] = &[(
-            "shop-apps",
-            &[
-                "/subscriptions/prod/resourceGroups/shop/providers/Microsoft.Network/loadBalancers/front/frontendIPConfigurations/public",
-                "/subscriptions/prod/resourceGroups/shop/providers/Microsoft.Network/networkInterfaces/spare",
-                "machine /subscriptions/prod/resourceGroups/shop/providers/Microsoft.Compute/virtualMachines/web",
-            ],
-        )];
+        let occupants: &[(&str, &[&str])] = &[("shop-apps", &[
+            "/subscriptions/prod/resourceGroups/shop/providers/Microsoft.Network/loadBalancers/front/frontendIPConfigurations/public",
+            "/subscriptions/prod/resourceGroups/shop/providers/Microsoft.Network/networkInterfaces/spare",
+            "machine /subscriptions/prod/resourceGroups/shop/providers/Microsoft.Compute/virtualMachines/web",
+        ])];
         names_all_inside(internet, &subscription()?, &["shop-apps", "shop-depot"], occupants).await
     })
 }
@@ -159,7 +158,11 @@ fn google_network_names_all_that_is_inside() -> Outcome {
             let subnet = json!({ "id": id, "name": name, "selfLink": link(&path), "region": link(&format!("regions/{region}")), "network": network, "ipCidrRange": "10.20.1.0/24" });
             objects.stock("subnetworks", &format!("compute/v1/projects/prod/{path}"), &subnet);
         }
-        for (id, zone, name, region, subnet) in [("7006", "europe-west1-b", "web", "europe-west1", "shop-apps"), ("7007", "europe-west1-c", "worker", "europe-west1", "shop-apps"), ("7008", "europe-west1-b", "stock", "europe-west1", "depot-apps")] {
+        for (id, zone, name, region, subnet) in [
+            ("7006", "europe-west1-b", "web", "europe-west1", "shop-apps"),
+            ("7007", "europe-west1-c", "worker", "europe-west1", "shop-apps"),
+            ("7008", "europe-west1-b", "stock", "europe-west1", "depot-apps"),
+        ] {
             let interface = json!({ "subnetwork": link(&format!("regions/{region}/subnetworks/{subnet}")) });
             objects.stock("instances", &format!("compute/v1/projects/prod/zones/{zone}/instances/{name}"), &json!({ "id": id, "name": name, "networkInterfaces": [interface] }));
         }

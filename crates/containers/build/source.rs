@@ -53,6 +53,7 @@ pub enum Refusal {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum SourceError {
     #[error("{}", paths.iter().format_with("; ", |(path, reason), write| write(&format_args!("`{path}` {reason}"))))]
     Refused { paths: NEVec<(BString, Refusal)> },

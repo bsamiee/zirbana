@@ -252,7 +252,8 @@ fn a_refused_role_login_repeats_no_token_in_the_log_a_command_starts_with() -> i
     let peer = answering("403 Forbidden")?;
     let project = Project::declaring(r#"state: { "aws.s3": { bucket: "studio", region: "us-west-2" } }"#)?;
     let login = format!(
-        "[default]\nrole_arn = arn:aws:iam::123456789012:role/trial\nsource_profile = base\n[profile base]\naws_access_key_id = trial\naws_secret_access_key = {MARK}source\naws_session_token = {MARK}source-session\n"
+        "[default]\nrole_arn = arn:aws:iam::123456789012:role/trial\nsource_profile = base\n[profile base]\naws_access_key_id = trial\naws_secret_access_key = {MARK}source\naws_session_token \
+            = {MARK}source-session\n"
     );
     fs_err::create_dir_all(project.home.path().join(".aws"))?;
     fs_err::write(project.home.path().join(".aws/config"), login)?;

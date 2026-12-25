@@ -11,11 +11,10 @@ use super::discovery::Inputs;
 use super::observation::Runtime;
 use super::report::Effect;
 use super::{RemovalError, in_use};
-use crate::changes;
-use crate::DeploymentError;
 use crate::record::{Instance, InstanceRecord};
 use crate::services::ServiceTarget;
 use crate::state::{Snapshot, VOLUME};
+use crate::{DeploymentError, changes};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -54,9 +53,7 @@ fn server_of<'state>(state: &'state Snapshot, owner: &Address) -> Option<&'state
 fn volume_of<'state>(state: &'state Snapshot, address: &Address) -> Option<&'state Name> { state.volumes.keys().find(|name| state.services.address(name).child(Segment::Runtime) == *address) }
 
 impl Inputs<'_> {
-    pub(super) fn is_abandoned(&self, state: &Snapshot, owner: &Address) -> bool {
-        server_of(state, owner).and_then(|name| state.volumes.get(name)).is_some_and(|on| self.has_left(on))
-    }
+    pub(super) fn is_abandoned(&self, state: &Snapshot, owner: &Address) -> bool { server_of(state, owner).and_then(|name| state.volumes.get(name)).is_some_and(|on| self.has_left(on)) }
 
     pub(super) fn server<'held>(&'held self, state: &'held Snapshot, owner: &Address) -> Option<Server<'held>> {
         let name = server_of(state, owner)?;
@@ -75,7 +72,11 @@ impl Server<'_> {
     fn shares(&self) -> impl Iterator<Item = (&Address, &str)> { self.stored.ownership.iter().flat_map(|held| &held.shares).map(|(name, owner)| (owner, name.as_str())) }
 
     fn runtime<'runtime>(&self, machines: &'runtime BTreeMap<Name, Runtime>) -> Result<Option<&'runtime Runtime>, RemovalError> {
-        self.machine.map(|name| machines.get(name).ok_or_else(|| RemovalError::refused(format!("machine:{name} holds it and was not reached. Run `destroy` once it is back, or drop it from `machines` if it is gone")))).transpose()
+        self.machine
+            .map(|name| {
+                machines.get(name).ok_or_else(|| RemovalError::refused(format!("machine:{name} holds it and was not reached. Run `destroy` once it is back, or drop it from `machines` if it is gone")))
+            })
+            .transpose()
     }
 
     pub(super) fn describe(&self, owner: &Address, data: &BTreeSet<String>, machines: &BTreeMap<Name, Runtime>) -> Result<Effect, RemovalError> {

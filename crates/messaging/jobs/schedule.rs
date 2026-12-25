@@ -55,6 +55,7 @@ pub enum DstRule {
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
+#[non_exhaustive]
 pub enum ScheduleError {
     #[error("cron expression `{expression}` is refused")]
     Expression { expression: String, source: CronError },

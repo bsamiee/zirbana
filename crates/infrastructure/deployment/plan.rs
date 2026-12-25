@@ -225,7 +225,8 @@ async fn observe<'project>(
     let planner = Planner { operator, named, apps: chosen.clone(), restored, bound: run.parallel };
     let selected = candidates.dependencies.select(&planner.selecting(), &Evidence::default())?;
     let concerns = |subject: &Subject| planner.is_whole() || works::concerns(&selected, false, named, subject);
-    let (mut inventory, mut artifacts, Observed { machines, state, majors }) =   planner.survey(&candidates, stored, missing.into_iter().filter(|refusal| concerns(&refusal.at.subject)).collect()).await?;
+    let (mut inventory, mut artifacts, Observed { machines, state, majors }) =
+        planner.survey(&candidates, stored, missing.into_iter().filter(|refusal| concerns(&refusal.at.subject)).collect()).await?;
     iter::zip(&mut candidates.resources.instances, majors).for_each(|(instance, major)| instance.placed.major = major);
     let assigned = inventory.assign(&planner, &candidates, state.as_ref(), &machines, run.deadline()).await;
     if let Some((accepted, state)) = assigned.as_ref().zip(state.as_ref()) {
@@ -242,7 +243,7 @@ async fn observe<'project>(
         inventory.undeclared = undeclared.into_iter().map(|address| (address.clone(), Stays::of(state, &address))).chain(departed).chain(awaited).collect();
     }
     let basis = state.as_ref().and_then(|state| inventory.settle(&named.id, state.basis()));
-    if let Some(accepted) = assigned.as_ref().filter(|_| !inventory.blocked()) {
+    if let Some(accepted) = assigned.as_ref().filter(|_| !inventory.is_blocked()) {
         let built = document.apps.iter().filter(|app| accepted.processes.iter().any(|placed| placed.process.app == app.id) && concerns(&Address::from(&app.id).into()));
         let failed = planner.build(&mut artifacts.builds, built.collect(), accepted, &inventory, &machines, review).await;
         inventory.failures.extend(failed);
@@ -257,7 +258,7 @@ async fn observe<'project>(
     if !plan.backup_unavailable() && plan.inventory().is_some_and(Inventory::excludes_operators) {
         return nothing(plan, Some(Opening { planner, basis }));
     }
-    match assigned.zip(plan.inventory().filter(|reviewed| !reviewed.blocked())) {
+    match assigned.zip(plan.inventory().filter(|reviewed| !reviewed.is_blocked())) {
         Some((placement, _)) => planner.propose(plan, artifacts, placement, machines, &state, review).await,
         None => nothing(plan, None),
     }
@@ -291,12 +292,7 @@ impl<'project> Planner<'project> {
         unstated.chain(instances.iter().filter_map(hosted::unsupported)).chain(declared).collect()
     }
 
-    async fn survey(
-        &self,
-        candidates: &Intent,
-        stored: Result<Snapshot, DeploymentError>,
-        missing: Vec<Refusal>,
-    ) -> Result<(Inventory, Artifacts<'project>, Observed), DeploymentError> {
+    async fn survey(&self, candidates: &Intent, stored: Result<Snapshot, DeploymentError>, missing: Vec<Refusal>) -> Result<(Inventory, Artifacts<'project>, Observed), DeploymentError> {
         let (operator, document, users) = (&self.operator, self.operator.document, self.images(candidates));
         let registry = Client::new(operator.registries());
         let applied = self.restored.and(stored.as_ref().ok()).map(|state| SchemaInputs::applied(&candidates.resources.instances, state));
@@ -380,8 +376,8 @@ impl<'project> Planner<'project> {
         let scope = if assignment.is_whole() && assignment.restored.is_some() { crate::rollback::scope(&graph) } else { scope };
         let basis = state.parts(&scope)?;
         match review {
-            Review::Execute(saved) if !plan.partial() => saved.compare(&graph, &basis, state)?,
-            Review::Capture if !plan.partial() => plan.executable = Some(Kept(Box::new(Executable::capture(&assignment, &graph, &basis, state, key.clone()).await?))),
+            Review::Execute(saved) if !plan.is_partial() => saved.compare(&graph, &basis, state)?,
+            Review::Capture if !plan.is_partial() => plan.executable = Some(Kept(Box::new(Executable::capture(&assignment, &graph, &basis, state, key.clone()).await?))),
             Review::Direct | Review::Capture | Review::Execute(_) => (),
         }
         plan.propose(selection, graph);

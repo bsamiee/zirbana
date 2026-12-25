@@ -221,10 +221,10 @@ impl Plan {
     }
 
     #[must_use]
-    pub fn partial(&self) -> bool {
+    pub fn is_partial(&self) -> bool {
         let withheld = match &self.scope {
             Scope::Local { failures, .. } => !failures.is_empty() || self.changes.iter().flat_map(|changes| changes.iter()).any(|change| change.work.get(local::BLOCKED).is_some()),
-            Scope::Named { inventory, .. } => inventory.partial(),
+            Scope::Named { inventory, .. } => inventory.is_partial(),
         };
         withheld || self.backup_unavailable() || self.unconnected().next().is_some()
     }

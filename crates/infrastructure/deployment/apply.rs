@@ -26,8 +26,8 @@ use zirbana_placement::connection::HostedEndpoint;
 use zirbana_placement::services::{Hosting, ServicePlacement};
 use zirbana_provisioning::execution::{Event, Execution, Outputs, Run as Execute, Step};
 use zirbana_provisioning::graph::{Action, Graph};
-use zirbana_service_manager::supervision::Stop;
 use zirbana_provisioning::record::Record;
+use zirbana_service_manager::supervision::Stop;
 use zirbana_state::records::Revision;
 use zirbana_state::{Scope, StateFailure};
 
@@ -174,7 +174,7 @@ pub(crate) async fn execute(
 ) -> (Execution<Address, DeploymentError>, Option<DeploymentError>) {
     let (stop, abandoned) = (CancellationToken::new(), CancellationToken::new());
     let events = |address: &Address, event: Event<'_, Address, DeploymentError>| {
-         reported(run, address, &event);
+        reported(run, address, &event);
         if matches!(event, Event::Failed(failure) if failure.is_superseded()) {
             stop.cancel();
         }
@@ -305,13 +305,12 @@ impl Deploying<'_> {
 
     async fn conclude(&self, unfinished: &BTreeSet<Address>, covered: &BTreeSet<Address>, workloads: &BTreeMap<Address, BTreeSet<String>>) -> Result<(), DeploymentError> {
         let within = Some(Duration::from(Ready::within()));
-        let listing =
-            self.hosts.iter().filter_map(|(&name, host)| Some((name, host.runtime.get()?))).map(async |(name, runtime)| {
-                match runtime.docker(within).project_containers(&self.operator.project).await {
-                    Ok(listed) => Either::Left(listed),
-                    Err(error) => Either::Right(DeploymentError::from(error).at(Segment::Machine(name.clone()))),
-                }
-            });
+        let listing = self.hosts.iter().filter_map(|(&name, host)| Some((name, host.runtime.get()?))).map(async |(name, runtime)| {
+            match runtime.docker(within).project_containers(&self.operator.project).await {
+                Ok(listed) => Either::Left(listed),
+                Err(error) => Either::Right(DeploymentError::from(error).at(Segment::Machine(name.clone()))),
+            }
+        });
         let (listed, unanswered): (Vec<_>, Vec<_>) = join_all(listing).await.into_iter().partition_map(|answer| answer);
         let running =
             listed.iter().flat_map(|containers| ssh::current(&self.operator.project, containers)).filter_map(|(name, held)| Some((name.into_owned(), held.id.clone()?))).collect::<BTreeMap<_, _>>();

@@ -164,10 +164,8 @@ pub(crate) fn readiness(engine: ServiceEngine) -> BTreeMap<NonZero<u16>, Ready<N
 
 pub(crate) fn unserved<P>(instance: &Instance<P>, engine: ServiceEngine) -> Refusal {
     let usual = interface(instance.category).engine.filter(|usual| usual.is_runnable());
-    let remedy = usual.map_or_else(
-        || "Use a provider of your own, and give the app its values as `settings`".to_owned(),
-        |usual| format!("Leave `{engine}` out of `selfHosted`, and {usual} runs in its place"),
-    );
+    let remedy = usual
+        .map_or_else(|| "Use a provider of your own, and give the app its values as `settings`".to_owned(), |usual| format!("Leave `{engine}` out of `selfHosted`, and {usual} runs in its place"));
     Site::from(instance.address()).refuse(format!("needs {engine} to supply {}, which no deployment can run. {remedy}", instance.category))
 }
 
@@ -222,7 +220,9 @@ impl<'definition> Services<'definition> {
 
     pub(crate) fn reserved_ports(&self) -> BTreeSet<NonZero<u16>> { self.entries.iter().filter(|plan| plan.is_proxy()).map(|_| traefik::ADMINISTRATION.port).collect() }
 
-    const fn target<'target>(&'target self, docker: &'target Docker, stored: InstanceRecord<'target>) -> ServiceTarget<'target> { ServiceTarget { docker, project: self.project, stored, bound: self.bound } }
+    const fn target<'target>(&'target self, docker: &'target Docker, stored: InstanceRecord<'target>) -> ServiceTarget<'target> {
+        ServiceTarget { docker, project: self.project, stored, bound: self.bound }
+    }
 
     // --- [CREDENTIALS]
 

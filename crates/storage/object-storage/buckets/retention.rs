@@ -5,9 +5,7 @@ use std::time::SystemTime;
 
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::DateTime;
-use aws_sdk_s3::types::{
-    DefaultRetention, DeleteMarkerEntry, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetention, ObjectLockRetentionMode, ObjectLockRule, ObjectVersion, Tag, Tagging,
-};
+use aws_sdk_s3::types::{DefaultRetention, DeleteMarkerEntry, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetention, ObjectLockRetentionMode, ObjectLockRule, ObjectVersion, Tag, Tagging};
 use futures::{Stream, TryStreamExt, stream};
 use itertools::Either;
 use zirbana_accounts::http::pages;
@@ -91,9 +89,7 @@ pub(super) fn enabled(retention: Option<DefaultRetention>) -> ObjectLockConfigur
 
 pub(super) fn default_retention(lock: Option<&ObjectLockConfiguration>) -> Option<&DefaultRetention> { lock?.rule()?.default_retention() }
 
-fn period(default: &DefaultRetention) -> u32 {
-    default.days().max(default.years().map(|years| years.saturating_mul(365))).and_then(|days| u32::try_from(days).ok()).unwrap_or_default()
-}
+fn period(default: &DefaultRetention) -> u32 { default.days().max(default.years().map(|years| years.saturating_mul(365))).and_then(|days| u32::try_from(days).ok()).unwrap_or_default() }
 
 impl ObjectStorage {
     pub(super) async fn object_lock(&self, bucket: &str) -> Result<Option<ObjectLockConfiguration>, ProviderError> {

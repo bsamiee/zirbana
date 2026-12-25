@@ -211,7 +211,8 @@ pub(crate) async fn share(
     serving.shares.retain(|login, _| retires || logins.contains(login));
     let stored = InstanceRecord { name, instance: &serving };
     let requests = instance.shares.iter().filter_map(|share| match &share.kind {
-        ShareKind::Database { extensions, settings, limits, .. } => Some(DatabaseRequest { is_selected: is_included(&share.owner), ..DatabaseRequest::new(share, (extensions, settings), *limits).beside(&state) }),
+        ShareKind::Database { extensions, settings, limits, .. } =>
+            Some(DatabaseRequest { is_selected: is_included(&share.owner), ..DatabaseRequest::new(share, (extensions, settings), *limits).beside(&state) }),
         _ => None,
     });
     let requests = requests.update(|desired| _ = desired.settings.entry(IDLE_IN_TRANSACTION.0.to_owned()).or_insert_with(|| IDLE_IN_TRANSACTION.1.to_owned())).collect::<Vec<_>>();
@@ -258,9 +259,7 @@ async fn close_pools(team: &Team, server: &str, databases: impl IntoIterator<Ite
     join_all(held.map(async |(holder, pool)| supplier.delete(&pool, holder).await)).await.into_iter().try_for_each(|closed| closed.map(drop))
 }
 
-fn admitted(provider: &Postgres) -> Option<BTreeSet<Source>> {
-    (!provider.operators.is_empty()).then(|| provider.operators.iter().copied().map(Source::Network).collect())
-}
+fn admitted(provider: &Postgres) -> Option<BTreeSet<Source>> { (!provider.operators.is_empty()).then(|| provider.operators.iter().copied().map(Source::Network).collect()) }
 
 pub(crate) const fn managed<Machine>(instance: &Instance<InstancePlacement<Machine>>) -> Option<&Postgres> {
     if let Hosting::Provider(HostedService::DigitaloceanPostgres(provider)) = &instance.placed.hosting { Some(provider) } else { None }
@@ -283,12 +282,7 @@ pub(crate) async fn survey(accounts: &Accounts, name: &Name, provider: &Postgres
 
 fn capacity(provider: &Postgres) -> Capacity { Capacity { size: provider.size.to_string(), nodes: None, storage_bytes: None } }
 
-pub(crate) async fn major<Machine>(
-    instance: &Instance<InstancePlacement<Machine>>,
-    named: &Environment,
-    accounts: &Accounts,
-    state: &Snapshot,
-) -> Result<Option<NonZero<u16>>, DeploymentError> {
+pub(crate) async fn major<Machine>(instance: &Instance<InstancePlacement<Machine>>, named: &Environment, accounts: &Accounts, state: &Snapshot) -> Result<Option<NonZero<u16>>, DeploymentError> {
     let (name, address) = (instance.name(), instance.address().child(Segment::Runtime));
     let prior = configuration(state, &address)?;
     let Some(provider) = managed(instance) else {

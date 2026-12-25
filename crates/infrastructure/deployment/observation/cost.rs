@@ -72,7 +72,7 @@ pub struct Account<'document> {
 
 impl Report<'_> {
     #[must_use]
-    pub fn partial(&self) -> bool {
+    pub fn is_partial(&self) -> bool {
         self.machines.iter().any(|quote| quote.evidence.as_ref().map_or(true, |offering| !offering.offer.price_warnings.is_empty()))
             || self.databases.iter().any(|quote| quote.evidence.as_ref().map_or(true, |offer| offer.prices.is_empty()))
             || self.billing.iter().flat_map(|billing| &billing.accounts).any(|account| account.evidence.as_ref().map_or(true, |statement| !statement.warnings.is_empty()))
@@ -168,9 +168,7 @@ fn supplied(environment: &Environment) -> impl Iterator<Item = (Address, &Origin
     machines.chain(environment.assets().map(|asset| (asset.address(), asset.origin()))).chain(gateways)
 }
 
-fn is_metered(address: &Address) -> bool {
-    !matches!(address.kind(), Kind::Network | Kind::Subnet | Kind::RouteTable | Kind::Forwarding | Kind::Ingress | Kind::Attachment | Kind::Route)
-}
+fn is_metered(address: &Address) -> bool { !matches!(address.kind(), Kind::Network | Kind::Subnet | Kind::RouteTable | Kind::Forwarding | Kind::Ingress | Kind::Attachment | Kind::Route) }
 
 async fn bill<'document>(accounts: &Accounts, named: &'document Environment, standing: &Environment, dates: Range<Date>, at: Timestamp, bound: NonZero<usize>) -> Billing<'document> {
     let machines = named.machines.iter().map(|machine| (&machine.id, &machine.capacity));

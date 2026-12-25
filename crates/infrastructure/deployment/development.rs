@@ -135,7 +135,7 @@ impl Session {
         let environment = run.bounded(async || LocalEnvironment::declared(document, host, Lifetime::Session, run.parallel).await).await?;
         let session = Box::pin(environment.start(run)).await?;
         let is_over = session.outcome.failures.iter().any(|failure| matches!(failure, DeploymentError::Ended { .. } | DeploymentError::Session { .. }));
-        let is_serving = session.processes.iter().any(Launch::continuous) || document.apps.is_empty() && !session.ports.is_empty();
+        let is_serving = session.processes.iter().any(Launch::is_continuous) || document.apps.is_empty() && !session.ports.is_empty();
         if session.outcome.failures.is_empty() || is_serving && !is_over {
             return Ok(session);
         }

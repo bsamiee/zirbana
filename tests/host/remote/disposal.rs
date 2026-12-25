@@ -493,7 +493,11 @@ async fn a_cache_keeps_its_login_through_a_replacement_and_leaves_nothing_behind
     let after = machine.state().await?;
     let volumes = native(&["volume", "ls", "--quiet", "--filter", &format!("name={}", first.1)], "")?;
     let left = (machine.docker.container(&unit).await?.is_some(), volumes, machine.volumes().await?, after.volumes, after.services.instances.into_keys().collect::<Vec<_>>());
-    assert_eq!(left, (false, String::new(), BTreeSet::new(), BTreeMap::new(), Vec::new()), "container, its volume, volumes of the project, machines that hold a volume, and records after the app left");
+    assert_eq!(
+        left,
+        (false, String::new(), BTreeSet::new(), BTreeMap::new(), Vec::new()),
+        "container, its volume, volumes of the project, machines that hold a volume, and records after the app left"
+    );
     Ok(())
 }
 

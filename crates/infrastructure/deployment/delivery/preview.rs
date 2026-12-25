@@ -136,7 +136,7 @@ impl State {
                 }
                 None => None,
             };
-            if applied.as_ref().is_none_or(|applied| !applied.partial()) {
+            if applied.as_ref().is_none_or(|applied| !applied.is_partial()) {
                 claim.update(|draft| Ok::<_, StateFailure>(draft.records.remove(&address))).await?;
             }
             Ok(applied)
@@ -190,7 +190,7 @@ async fn clear(run: &Run, document: &Document, host: &Host, declared: &Environme
         let closed = closed.into_iter().map(|(tunnel, result)| removed(Target::Resource(tunnel), result));
         let outcomes = outcomes.into_iter().filter(|held| !matches!(held.target, Target::Volume { .. })).chain(emptied).chain(closed);
         let applied = retirement::Applied { outcomes: outcomes.collect(), failures };
-        if !applied.partial() {
+        if !applied.is_partial() {
             let forgetting = claim.update(|held| {
                 *held = Snapshot::default();
                 Ok::<_, StateFailure>(())

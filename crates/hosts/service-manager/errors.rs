@@ -17,6 +17,7 @@ use crate::supervision::{Check, Field, Manager, Scope};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ServiceError {
     #[error("{manager} cannot run `{service}` with {field} `{}`", found.escape_debug())]
     Unsupported { service: String, field: Field, manager: Manager, found: String },

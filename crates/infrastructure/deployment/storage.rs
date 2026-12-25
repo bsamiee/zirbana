@@ -292,7 +292,9 @@ pub(crate) fn reserved<'stated>(environment: &'stated Environment, machine: &'st
     environment.assets().filter(move |asset| matches!(asset, Asset::Address(_)) && asset.attachment() == Some(machine)).map(Asset::address)
 }
 
-pub(crate) fn acquired_ip(state: &state::Snapshot, address: &reference::Address) -> Result<Option<IpAddr>, DeploymentError> { Ok(state.output::<AssetDetails>(address, OBSERVED)?.and_then(|held| held.ip())) }
+pub(crate) fn acquired_ip(state: &state::Snapshot, address: &reference::Address) -> Result<Option<IpAddr>, DeploymentError> {
+    Ok(state.output::<AssetDetails>(address, OBSERVED)?.and_then(|held| held.ip()))
+}
 
 pub(crate) fn work(asset: Asset<'_>, environment: &Environment) -> Result<Value, serde_json::Error> {
     let location = asset.machine().and_then(|id| environment.machines.iter().find(|machine| machine.id == *id)).and_then(|machine| machine.capacity.provider_scope());

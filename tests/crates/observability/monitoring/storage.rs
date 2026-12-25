@@ -248,7 +248,8 @@ async fn a_refusal_is_named_with_its_reason_though_the_store_fails_after_it() ->
     let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(folder.path().join("checks.sqlite"))).await?;
     sqlx::raw_sql("CREATE TRIGGER failing BEFORE UPDATE OF settled ON delivery BEGIN SELECT RAISE(ABORT, 'disk full'); END").execute(&mut file).await?;
     let deliveries = store.deliver("oncall", &webhook).await?;
-    assert_matches!(&*deliveries.refused, [(cart, WebhookError::Status { reason: Some(reason), .. })] if cart.rule == "availability" && reason.starts_with("evidence is too deep.") && reason.len() < 65_536);
+    assert_matches!(&*deliveries.refused, [(cart, WebhookError::Status { reason: Some(reason),
+        .. })] if cart.rule == "availability" && reason.starts_with("evidence is too deep.") && reason.len() < 65_536);
     assert_matches!(&*deliveries.failures, [(_, WebhookError::Store(_))]);
     assert_eq!(owed(&store, None).await?.len(), 1, "the next delivery asks again");
     Ok(())

@@ -29,7 +29,8 @@ pub(crate) async fn clone(url: &Url, commit: ObjectId, credential: Option<&Secre
     let host = url.host_str().unwrap_or_default();
     let login = credential.filter(|_| url.scheme() == "https").into_iter().flat_map(|credential| {
         let encoded = Zeroizing::new(STANDARD.encode(Zeroizing::new(format!("x-access-token:{}", credential.expose_secret())).as_bytes()));
-        [("extraHeader", Zeroizing::new(format!("Authorization: Basic {}", encoded.as_str()))), ("followRedirects", Zeroizing::new("false".to_owned()))].map(|(setting, value)| (format!("http.{origin}/.{setting}"), value))
+        [("extraHeader", Zeroizing::new(format!("Authorization: Basic {}", encoded.as_str()))), ("followRedirects", Zeroizing::new("false".to_owned()))]
+            .map(|(setting, value)| (format!("http.{origin}/.{setting}"), value))
     });
     let spelled = [format!("git@{host}:"), format!("ssh://git@{host}/"), format!("git://{host}/")].map(|address| (format!("url.{origin}/.insteadOf"), Zeroizing::new(address)));
     let large = [("process", "git-lfs filter-process"), ("required", "true")].map(|(setting, value)| (format!("filter.lfs.{setting}"), Zeroizing::new(value.to_owned())));
@@ -40,7 +41,8 @@ pub(crate) async fn clone(url: &Url, commit: ObjectId, credential: Option<&Secre
         caller.iter().for_each(|variable| _ = git.env_remove(variable));
         git.current_dir(checkout.path()).args(arguments).env_remove("SSH_ASKPASS").env_remove("XDG_CONFIG_HOME").env("HOME", NOWHERE).env("GIT_CONFIG_GLOBAL", NOWHERE);
         git.envs([("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_ATTR_NOSYSTEM", "1"), ("GIT_TERMINAL_PROMPT", "0"), ("GIT_ALLOW_PROTOCOL", "git:http:https")]);
-        git.env("GIT_CONFIG_COUNT", settings.len().to_string()).envs(settings.iter().enumerate().flat_map(|(index, (key, value))| [(format!("GIT_CONFIG_KEY_{index}"), key), (format!("GIT_CONFIG_VALUE_{index}"), &**value)]));
+        git.env("GIT_CONFIG_COUNT", settings.len().to_string())
+            .envs(settings.iter().enumerate().flat_map(|(index, (key, value))| [(format!("GIT_CONFIG_KEY_{index}"), key), (format!("GIT_CONFIG_VALUE_{index}"), &**value)]));
         let ended = Process::spawn(&mut git)?.output(empty()).await?;
         ended.success(|| line(iter::once(&"git").chain(arguments))).map(drop).map_err(|source| GitHubError::Clone { commit, source })
     };

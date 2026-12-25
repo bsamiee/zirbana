@@ -41,7 +41,8 @@ async fn a_release_killed_after_any_change_keeps_answering_and_the_next_apply_fi
         let during = machine.served("example.org").await?;
         assert!([&former, &next].contains(&&during), "the route answers {during:?} after the kill");
         let (state, surviving) = (machine.state().await?, machine.running().await?);
-        let recorded = state.record(&"app:web/release".parse()?).and_then(|record| record.outputs()?.values.get("release")).map(|released| released["containers"].to_string()).ok_or("no release is recorded")?;
+        let recorded =
+            state.record(&"app:web/release".parse()?).and_then(|record| record.outputs()?.values.get("release")).map(|released| released["containers"].to_string()).ok_or("no release is recorded")?;
         assert!(surviving.values().any(|id| recorded.contains(id.as_str())), "the record names {recorded}, and these run after the kill: {surviving:?}");
 
         machine.reconnect()?;

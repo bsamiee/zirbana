@@ -64,7 +64,7 @@ fn an_unknown_option_and_a_value_of_no_form_are_refused_where_they_stand() -> Re
             if seen.insert((option(place), value.is_string())) {
                 let unspoken = value.as_str().map(|text| json!(format!("{text}\0")));
                 let extended = value.as_object().filter(|_| is_record(value)).map(|fields| Value::from_iter(fields.clone().into_iter().chain([("undeclared".to_owned(), json!(1))])));
-                 iter::once(json!(-0.5)).chain(unspoken).chain(extended).try_for_each(|wrong| assert_refused_at(place, &wrong, &stated, &places))?;
+                iter::once(json!(-0.5)).chain(unspoken).chain(extended).try_for_each(|wrong| assert_refused_at(place, &wrong, &stated, &places))?;
             }
         }
     }
@@ -103,18 +103,33 @@ fn a_text_with_two_answers_is_no_document(#[case] text: &str, #[case] place: &st
 #[case::login_in_a_repository(r#""registry":"studio:hush@registry.internal/shop""#, "registry: the value is not an image repository, ")]
 #[case::password_that_breaks_an_address(r#""state":{"postgresStore":{"url":"postgresql://studio:hush/x@state.internal/studio"}}"#, "state.postgresStore.url: the value is not ")]
 #[case::secret_in_place_of_its_reference(r#""apps":[{"id":"app:web","source":{"node":{"path":"web"}},"settings":{"stripeKey":{"secret":"hush"}}}]"#, "apps[0].settings.stripeKey")]
-#[case::variable_no_process_can_hold(r#""local":{"containers":[{"id":"container:cache","image":"busybox","env":{"TOKEN":"hush\u0000"}}]}"#, "local.containers[0].env.TOKEN: the text holds a NUL character")]
-#[case::login_in_a_host(r#""environments":[{"id":"environment:live","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"deploy:hush@web"}}}]}]"#, "environments[0].machines[0].capacity.ssh.host: the value is not a host")]
-#[case::login_in_a_user(r#""environments":[{"id":"environment:live","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"web","user":"deploy:hush"}}}]}]"#, "environments[0].machines[0].capacity.ssh.user: the value is not a user name")]
+#[case::variable_no_process_can_hold(
+    r#""local":{"containers":[{"id":"container:cache","image":"busybox","env":{"TOKEN":"hush\u0000"}}]}"#,
+    "local.containers[0].env.TOKEN: the text holds a NUL character"
+)]
+#[case::login_in_a_host(
+    r#""environments":[{"id":"environment:live","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"deploy:hush@web"}}}]}]"#,
+    "environments[0].machines[0].capacity.ssh.host: the value is not a host"
+)]
+#[case::login_in_a_user(
+    r#""environments":[{"id":"environment:live","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"web","user":"deploy:hush"}}}]}]"#,
+    "environments[0].machines[0].capacity.ssh.user: the value is not a user name"
+)]
 #[case::login_in_a_folder(r#""apps":[{"id":"app:web","source":{"dotnet":{"path":"https://studio:hush@git.internal/web"}}}]"#, "apps[0].source.dotnet.path: the value is not a path")]
 #[case::credential_in_place_of_its_prefix(r#""state":{"aws.s3":{"bucket":"b","credential":"hush/7"}}"#, "state.aws.s3.credential: the value is not a variable name")]
-#[case::value_in_the_name_of_a_variable(r#""local":{"containers":[{"id":"container:cache","image":"busybox","env":{"TOKEN=hush":""}}]}"#, "local.containers[0].env: the value is not a container's variable name")]
+#[case::value_in_the_name_of_a_variable(
+    r#""local":{"containers":[{"id":"container:cache","image":"busybox","env":{"TOKEN=hush":""}}]}"#,
+    "local.containers[0].env: the value is not a container's variable name"
+)]
 #[case::value_before_a_program(r#""local":{"daemons":[{"id":"daemon:sync","command":["TOKEN=hush /srv/sync"]}]}"#, "local.daemons[0].command: the value is not a program")]
 #[case::password_of_a_probe(
     r#""local":{"containers":[{"id":"container:cache","image":"valkey","keep":{"ready":{"tcp":6379,"exec":["valkey-cli","-a","hush","ping"]}}}]}"#,
     "local.containers[0].keep.ready: the value is not `notify`, or one probe"
 )]
-#[case::query_of_a_probe(r#""local":{"containers":[{"id":"container:cache","image":"valkey","keep":{"ready":{"http":"health?token=hush"}}}]}"#, "local.containers[0].keep.ready.http: the value is not where")]
+#[case::query_of_a_probe(
+    r#""local":{"containers":[{"id":"container:cache","image":"valkey","keep":{"ready":{"http":"health?token=hush"}}}]}"#,
+    "local.containers[0].keep.ready.http: the value is not where"
+)]
 #[case::private_key_in_place_of_a_public_one(
     r#""environments":[{"id":"environment:live","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"web"}},"connection":{"host":{"hostKey":"-----BEGIN OPENSSH PRIVATE KEY-----\nhush\n"}}}]}]"#,
     "environments[0].machines[0].connection.host.hostKey: the value is not the content of an OpenSSH public key"

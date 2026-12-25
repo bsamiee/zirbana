@@ -61,7 +61,9 @@ impl Login {
     async fn authorization(&self, provider: Provider, refused: Option<&HeaderValue>) -> Result<Option<HeaderValue>, ProviderError> {
         let mut held = self.held.lock().await;
         let is_over = |grant: &Grant| grant.until.is_some_and(|until| until <= Instant::now()) || refused == Some(&grant.authorization);
-        if let Some((desk, issuer)) = &self.issuer && held.as_ref().is_none_or(is_over) {
+        if let Some((desk, issuer)) = &self.issuer
+            && held.as_ref().is_none_or(is_over)
+        {
             look(desk).transpose()?;
             let unissued = |error| match ProviderError::Unissued(Box::new(error)) {
                 error if causes(&error).any(is_unconnected) => unreached(provider, desk, error),
@@ -297,7 +299,18 @@ async fn exchange(client: &reqwest::Client, request: Request, call: Call) -> Res
 
 pub(crate) fn retry_after<'header>(text: impl Fn(&'static str) -> Option<&'header str>) -> Option<Duration> {
     let milliseconds = || ["x-amz-retry-after", "x-ms-retry-after-ms", "retry-after-ms"].into_iter().find_map(|name| text(name)?.parse().ok()).map(Duration::from_millis);
-    let seconds = || ["retry-after", "x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after", "x-ms-ratelimit-microsoft.costmanagement-tenant-retry-after", "x-ms-ratelimit-microsoft.costmanagement-client-retry-after"].into_iter().filter_map(|name| text(name)?.parse().ok()).max().map(Duration::from_secs);
+    let seconds = || {
+        [
+            "retry-after",
+            "x-ms-ratelimit-microsoft.costmanagement-qpu-retry-after",
+            "x-ms-ratelimit-microsoft.costmanagement-tenant-retry-after",
+            "x-ms-ratelimit-microsoft.costmanagement-client-retry-after",
+        ]
+        .into_iter()
+        .filter_map(|name| text(name)?.parse().ok())
+        .max()
+        .map(Duration::from_secs)
+    };
     let date = || DateTimeParser::new().parse_timestamp(text("retry-after")?).ok()?.duration_since(Timestamp::now()).try_into().ok();
     milliseconds().or_else(seconds).or_else(date).filter(|asked| !asked.is_zero())
 }

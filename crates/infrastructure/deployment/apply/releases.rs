@@ -238,7 +238,7 @@ impl<'run> Deploying<'run> {
         if run.trigger.is_task() {
             return Box::pin(self.run_task(held, &reference.process, run.on.keys().next().0, step)).await;
         }
-        let launching = run.on.iter().map(async |(on, copies)|   Box::pin(self.launch(held, run, on, *copies)).await.map_err(|error| error.at(Segment::Machine(on.name().clone()))));
+        let launching = run.on.iter().map(async |(on, copies)| Box::pin(self.launch(held, run, on, *copies)).await.map_err(|error| error.at(Segment::Machine(on.name().clone()))));
         DeploymentError::all(join_all(launching).await.into_iter().filter_map(Result::err)).map(|()| Outputs::default())
     }
 
@@ -406,9 +406,11 @@ impl<'run> Deploying<'run> {
     }
 
     async fn finish_app(&self, names: &BTreeSet<Name>, launched: &[(Name, Launch)], within: Option<Duration>) -> Result<(), DeploymentError> {
-        let finishing = self.hosts.iter().filter_map(|(&on, host)| Some((on, host.runtime.get()?))).map(async |(on, runtime)| {
-            self.apps_on(runtime, &runtime.docker(within)).finish(names, &here(launched, on)).await.map_err(|error| error.at(Segment::Machine(on.clone())))
-        });
+        let finishing = self
+            .hosts
+            .iter()
+            .filter_map(|(&on, host)| Some((on, host.runtime.get()?)))
+            .map(async |(on, runtime)| self.apps_on(runtime, &runtime.docker(within)).finish(names, &here(launched, on)).await.map_err(|error| error.at(Segment::Machine(on.clone()))));
         DeploymentError::all(join_all(finishing).await.into_iter().filter_map(Result::err))
     }
 

@@ -65,13 +65,13 @@ impl Session {
                     completion = completion.or_else(|_| signalled(signal_name));
                     output.stderr(error_message.as_bytes()).await?;
                 }
-                None if !output.any_closed() => return Ok(Err(NoExitStatus::Missing)),
+                None if !output.has_closed_stream() => return Ok(Err(NoExitStatus::Missing)),
                 Some(ChannelMsg::Close) | None => return Ok(completion),
                 Some(_) => (),
             }
             if let ControlFlow::Break(status) = unread
                 && is_printed
-                && output.any_closed()
+                && output.has_closed_stream()
             {
                 return Ok(Ok(status));
             }

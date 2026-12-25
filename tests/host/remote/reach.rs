@@ -196,7 +196,8 @@ async fn a_plan_announces_an_interruption_exactly_where_the_old_copy_stops_first
     machine.converge().await?;
     let before = machine.running().await?;
 
-    let everybody = json!({ "ingress": { "machine": "machine:web", "addresses": ["203.0.113.7"] }, "routes": [{ "target": "app:web/process:serve", "visibility": "private" }, { "target": "app:web/process:serve" }] });
+    let everybody = json!({ "ingress": { "machine": "machine:web", "addresses": ["203.0.113.7"] },
+        "routes": [{ "target": "app:web/process:serve", "visibility": "private" }, { "target": "app:web/process:serve" }] });
     machine.define(&apps("first", "64MiB"), &with(environment.clone(), &everybody))?;
     let opening = machine.plan().await?;
     assert_eq!(interruptions(&opening).get("machine:web/ingress"), Some(&"service"), "the proxy stops before it opens another port: {opening}");

@@ -170,8 +170,7 @@ impl Machine {
 
     pub(crate) fn path(&self, name: &str) -> PathBuf { self.folder.path().join(name) }
 
-    pub(crate) async fn apply(&self) -> Result<Report, Box<dyn Error>> { Report::read(&timeout(WITHIN, self.engine(&["apply", "--json", "production"]).envs(internet()).output()).await??)
-    }
+    pub(crate) async fn apply(&self) -> Result<Report, Box<dyn Error>> { Report::read(&timeout(WITHIN, self.engine(&["apply", "--json", "production"]).envs(internet()).output()).await??) }
 
     pub(crate) async fn plan(&self) -> Result<Value, Box<dyn Error>> {
         let Output { stdout, stderr, .. } = timeout(WITHIN, self.engine(&["plan", "--json", "production"]).envs(internet()).output()).await??;
@@ -240,4 +239,6 @@ pub(crate) fn unrouted(word: &str) -> Value {
 
 pub(crate) fn answering(word: &str) -> Value { with(unrouted(word), &json!({ "port": 8080 })) }
 
-fn internet() -> impl Iterator<Item = (&'static str, OsString)> { ["https_proxy", "NO_PROXY", "SSL_CERT_FILE", "NETBIRD_TOKEN", "DIGITALOCEAN_TOKEN"].into_iter().filter_map(|name| Some((name, env::var_os(name)?))) }
+fn internet() -> impl Iterator<Item = (&'static str, OsString)> {
+    ["https_proxy", "NO_PROXY", "SSL_CERT_FILE", "NETBIRD_TOKEN", "DIGITALOCEAN_TOKEN"].into_iter().filter_map(|name| Some((name, env::var_os(name)?)))
+}

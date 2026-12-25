@@ -101,7 +101,8 @@ impl Fleet {
             Ok((format!("app:a{index}/process:web").parse()?, hosts.collect::<Result<_, Failure>>()?))
         });
         let limited = self.work.iter().enumerate().filter_map(|(index, work)| Some((index, work.demand.map(|amount| u16::try_from(amount).ok().and_then(NonZero::new)), work.limit?)));
-        let compute = limited.map(|(index, [cpus, _, gpus], limit)| Ok((format!("app:a{index}/process:web").parse()?, Compute { cpus: cpus.map(Cpus::from), memory: NonZero::new(limit << 30).map(Size), gpus, .. })));
+        let compute = limited
+            .map(|(index, [cpus, _, gpus], limit)| Ok((format!("app:a{index}/process:web").parse()?, Compute { cpus: cpus.map(Cpus::from), memory: NonZero::new(limit << 30).map(Size), gpus, .. })));
         let (machines, running) = (machines.collect::<Result<_, Failure>>()?, running.collect::<Result<_, Failure>>()?);
         Ok(Evidence { machines, running, compute: compute.collect::<Result<_, Failure>>()?, ..Evidence::default() })
     }
@@ -181,7 +182,12 @@ impl Fleet {
         staying.work.iter_mut().enumerate().filter(|(at, _)| changing.contains(at)).for_each(|(_, work)| work.running.fill(0));
         let (work, on_host) = (self.work.get(index)?, |copies: usize| (0..self.hosts.len()).map(|at| if at == host { copies } else { 0 }).collect::<Vec<_>>());
         let copies = work.copies.map_or(work.on.len(), usize::from);
-        let is_reached = staying.work.iter().filter(|caller| caller.calls.contains(&index)).flat_map(|caller| caller.running.iter().positions(|count| *count > 0)).all(|from| work.on.contains(&from) && (copies > 1 || from == host));
+        let is_reached = staying
+            .work
+            .iter()
+            .filter(|caller| caller.calls.contains(&index))
+            .flat_map(|caller| caller.running.iter().positions(|count| *count > 0))
+            .all(|from| work.on.contains(&from) && (copies > 1 || from == host));
         let is_allowed = is_reached && work.on.contains(&host) && work.calls.iter().filter_map(|called| self.work.get(*called)).all(|called| called.on.contains(&host));
         (1..=work.copies.unwrap_or(1).into()).filter(|count| is_allowed && staying.overloaded(&BTreeMap::from([(index, on_host(*count))])).is_empty()).max()
     }
@@ -206,9 +212,7 @@ impl Fleet {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn capacity(held: &Limits) -> [Option<u64>; 4] {
-    [held.cpus.map(u64::from), held.memory_bytes.map(|bytes| bytes >> 30), held.gpus.map(u64::from), held.disk_bytes.map(|bytes| bytes / LOG_BYTES)]
-}
+fn capacity(held: &Limits) -> [Option<u64>; 4] { [held.cpus.map(u64::from), held.memory_bytes.map(|bytes| bytes >> 30), held.gpus.map(u64::from), held.disk_bytes.map(|bytes| bytes / LOG_BYTES)] }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -240,16 +244,7 @@ fn fleets() -> impl Strategy<Value = (Fleet, Vec<Limits>)> {
                 let running = if is_running && !is_called { running } else { vec![0; size] };
                 let limit = limit.filter(|_| running.iter().any(|held| *held > 0));
                 let on = on.iter().positions(|is_allowed| *is_allowed).collect::<Vec<_>>();
-                Work {
-                    demand,
-                    port: port.or_else(|| is_called.then_some(5000)),
-                    copies,
-                    on: if on.is_empty() { (0..size).collect() } else { on },
-                    calls: called.clone(),
-                    running,
-                    limit,
-                    is_chosen,
-                }
+                Work { demand, port: port.or_else(|| is_called.then_some(5000)), copies, on: if on.is_empty() { (0..size).collect() } else { on }, calls: called.clone(), running, limit, is_chosen }
             });
             (Fleet { hosts, logins, work: work.collect() }, later)
         })
@@ -319,7 +314,8 @@ fn newer_evidence_refuses_a_placement_on_each_overloaded_machine_with_the_amount
             Resource::Gpu => (2, 1),
             Resource::Disk => (3, LOG_BYTES),
         };
-        let amounts = |is_new: bool| changed.amounts(&placed, (host, at), is_new).into_iter().map(|(index, amount)| (format!("app:a{index}/process:web"), u128::from(amount * unit))).collect::<BTreeMap<_, _>>();
+        let amounts =
+            |is_new: bool| changed.amounts(&placed, (host, at), is_new).into_iter().map(|(index, amount)| (format!("app:a{index}/process:web"), u128::from(amount * unit))).collect::<BTreeMap<_, _>>();
         let told = [needed, held].map(|stated| stated.iter().map(|(workload, amount)| (workload.to_string(), *amount)).collect::<BTreeMap<_, _>>());
         prop_assert_eq!(told, [amounts(true), amounts(false)], "{:?}", conflict);
     }
@@ -390,7 +386,11 @@ fn a_price_that_cannot_be_compared_decides_nothing(#[case] prices: [Option<(&'st
     let chosen = |stated: [Option<(&'static str, i64)>; 2]| {
         let cost = |(currency, rate): (&str, i64)| Price { currency: currency.to_owned(), per_second: rate.into() };
         let hosts = stated.map(|price| Limits { available: true, cost: price.map(cost), ..Limits::default() });
-        let fleet = Fleet { hosts: hosts.to_vec(), logins: Vec::new(), work: vec![Work { demand: [0; 3], port: None, copies: Some(1), on: vec![0, 1], calls: Vec::new(), running: vec![0, 0], limit: None, is_chosen: true }] };
+        let fleet = Fleet {
+            hosts: hosts.to_vec(),
+            logins: Vec::new(),
+            work: vec![Work { demand: [0; 3], port: None, copies: Some(1), on: vec![0, 1], calls: Vec::new(), running: vec![0, 0], limit: None, is_chosen: true }],
+        };
         Ok::<_, Failure>(fleet.placement()?.map(|placement| fleet.placed(&placement)))
     };
     let [first, second] = prices;
@@ -401,7 +401,9 @@ fn a_price_that_cannot_be_compared_decides_nothing(#[case] prices: [Option<(&'st
 
 #[rstest]
 #[case::three_that_fit_alone_and_not_together(
-    [r#"{"cpus":3}"#; 3], "", &["app:shop/process:p0", "app:shop/process:p1", "app:shop/process:p2"], |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Capacity { resource: Resource::Cpu, needed, observed: Some(4000), .. } if needed.values().copied().collect::<Vec<_>>() == [3000, 3000])
+    [r#"{"cpus":3}"#; 3], "", &["app:shop/process:p0", "app:shop/process:p1", "app:shop/process:p2"],
+        |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Capacity { resource: Resource::Cpu, needed, observed: Some(4000),
+        .. } if needed.values().copied().collect::<Vec<_>>() == [3000, 3000])
 )]
 #[case::a_port_that_the_ingress_opens(
     [r#"{"port":80}"#, "{}", "{}"], r#","ingress":{"machine":"machine:web","addresses":["203.0.113.7"]},"zone":{"cloudflare.zone":{"id":"zone:example.com"}},"routes":[{"target":"container:search"}],

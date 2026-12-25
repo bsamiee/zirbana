@@ -188,7 +188,11 @@ fn a_subnet_outlasts_a_removal_while_somebody_else_is_in_it(#[case] members: &[&
             let supplier = Client::connect("token")?;
             let named = |found: &Value| found.get("id").and_then(Value::as_str).map(str::to_owned).ok_or("an object without an ID");
             let network = supplier.list::<Value>(["vpcs"], []).await?.first().map(named).ok_or("no network")??;
-            let subnets = async || Ok::<_, Box<dyn Error>>(supplier.list::<Value>(["vpcs", &network, "subnets"], []).await?.into_iter().filter(|subnet| subnet.get("default").and_then(Value::as_bool) != Some(true)).collect::<Vec<_>>());
+            let subnets = async || {
+                Ok::<_, Box<dyn Error>>(
+                    supplier.list::<Value>(["vpcs", &network, "subnets"], []).await?.into_iter().filter(|subnet| subnet.get("default").and_then(Value::as_bool) != Some(true)).collect::<Vec<_>>(),
+                )
+            };
             let subnet = subnets().await?.first().map(named).ok_or("no subnet")??;
             for member in members {
                 supplier.submit(Method::POST, ["vpcs", &network, "subnets", &subnet, "members"], Some(&json!({ "urn": format!("do:{member}") }))).await?;

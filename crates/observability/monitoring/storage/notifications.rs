@@ -47,6 +47,7 @@ pub struct Deliveries {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum WebhookError {
     #[error("send an alert notification")]
     Transport(#[from] reqwest::Error),

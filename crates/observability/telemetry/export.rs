@@ -126,6 +126,7 @@ pub enum Disposition {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum DeliveryError {
     #[error("invalid OTLP setting {name}")]
     Setting { name: String, source: Box<dyn Error + Send + Sync> },

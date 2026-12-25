@@ -73,7 +73,7 @@ impl<'model> Model<'model> {
     pub(super) fn candidates(&self, workload: &Address) -> impl Iterator<Item = &'model Id<{ Kind::Machine }>> { self.workloads.get(workload).into_iter().flat_map(|demand| demand.machines.keys()) }
 
     pub(super) fn reached(&self, edge: &Prerequisite, source: &Id<{ Kind::Machine }>) -> impl Iterator<Item = &'model Id<{ Kind::Machine }>> {
-        self.candidates(&edge.target).filter(move |target| source == *target || edge.private && self.paths.reachable(source, target))
+        self.candidates(&edge.target).filter(move |target| source == *target || edge.private && self.paths.is_reachable(source, target))
     }
 
     pub(super) fn placed(&self) -> impl Iterator<Item = (&'model Demand, &'model Id<{ Kind::Machine }>, usize)> {

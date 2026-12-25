@@ -126,7 +126,7 @@ impl Routes {
         self.0.get(source).and_then(|destinations| destinations.get(destination)).map_or_default(Vec::as_slice)
     }
 
-    pub(super) fn reachable(&self, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> bool { !self.between(source, destination).is_empty() }
+    pub(super) fn is_reachable(&self, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> bool { !self.between(source, destination).is_empty() }
 
     pub(super) fn selected(mut self, pairs: &BTreeSet<(&Id<{ Kind::Machine }>, &Id<{ Kind::Machine }>)>) -> Self {
         self.0.retain(|source, destinations| {

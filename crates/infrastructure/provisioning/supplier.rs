@@ -295,8 +295,8 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
                     }
                     if let Err(error) = self.send(supplier, &wanted, &mut order).await? {
                         let is_declined = error.refusal().is_some() || error.status().is_some_and(|status| matches!(status.as_u16(), 400 | 405 | 409 | 422 | 501));
-                        if !(error.rejected() && is_declined && self.insist(supplier, &mut wanted, &mut order).await?) {
-                            if error.rejected() && (is_first || replay.is_none()) {
+                        if !(error.is_rejected() && is_declined && self.insist(supplier, &mut wanted, &mut order).await?) {
+                            if error.is_rejected() && (is_first || replay.is_none()) {
                                 self.reject(supplier, Report::new(&error).to_string(), None).await?;
                             }
                             return Err(Failure::Effect(error));

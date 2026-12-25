@@ -7,8 +7,8 @@ use bollard::models::ExecConfig;
 use bollard::query_parameters::ResizeExecOptions;
 use futures::{Stream, StreamExt, TryStreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
-use zirbana_docker::containers::exec::Attached;
 use zirbana_docker::Docker;
+use zirbana_docker::containers::exec::Attached;
 use zirbana_terminal::console::{Console, OutputStreams};
 use zirbana_terminal::process::ExitStatus;
 use zirbana_terminal::raw_mode::Terminal;
@@ -42,7 +42,7 @@ async fn relay(
             }
             outcome => outcome?,
         }
-        if !is_terminal && output.any_closed() {
+        if !is_terminal && output.has_closed_stream() {
             return Ok(ControlFlow::Break(()));
         }
     }

@@ -114,7 +114,10 @@ async fn a_rollback_never_changes_a_schema() -> Result<(), Box<dyn Error>> {
     const FIRST: &str = "create table note (id int primary key);";
     const SECOND: &str = "create table note (id int primary key, body text);";
     const UNAPPLIED: &str = "create table note (id int primary key, body text, unapplied text);";
-    let app = |word: &str| json!({ "id": "app:web", "source": source(), "resources": { "db": { "postgres": { "structure": { "folder": "sql", "allow": ["drop-column"] } } } }, "processes": { "serve": { "entry": ["sh", "-c", format!("echo {word}; exec sleep infinity")] } } });
+    let app = |word: &str| {
+        json!({ "id": "app:web", "source": source(), "resources": { "db": { "postgres": { "structure": { "folder": "sql", "allow": ["drop-column"] } } } },
+        "processes": { "serve": { "entry": ["sh", "-c", format!("echo {word}; exec sleep infinity")] } } })
+    };
     Box::pin(prepared("return-schema", (json!([app("one")]), json!([]), None), async |trial| {
         let (definition, environment, folder) = (trial.author.path().join("backend.ts"), trial.environment.to_string(), trial.author.path().join("sql"));
         fs_err::create_dir(&folder)?;

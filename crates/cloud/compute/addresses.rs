@@ -4,10 +4,10 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "azure", feature = "google"))]
 use tokio::time::sleep;
-#[cfg(any(feature = "azure", feature = "google"))]
-use zirbana_accounts::{Looks, Operation, Progress, Scope};
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
 use zirbana_accounts::ProviderError;
+#[cfg(any(feature = "azure", feature = "google"))]
+use zirbana_accounts::{Looks, Operation, Progress, Scope};
 use zirbana_accounts::{Observation, Provider, Refusal, Resource, Standing, is_same};
 
 use crate::disks::{Attachment, Placement, settling};

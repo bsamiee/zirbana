@@ -12,6 +12,7 @@ use crate::platforms;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum RegistryError {
     #[error("`{image}` is no OCI image reference")]
     Reference { image: String, source: oci_spec::distribution::ParseError },

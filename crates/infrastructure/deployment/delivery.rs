@@ -81,6 +81,7 @@ pub enum Action {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ReconcileError {
     #[error(transparent)]
     GitHub(#[from] GitHubError),
@@ -332,7 +333,7 @@ impl Delivery<'_> {
             reply.send_partial(plan, |plan| {
                 let changes = plan.changes.iter().flat_map(|graph| graph.changes()).map(|change| change.address.clone()).collect();
                 match NEVec::try_from_vec(changes) {
-                    _ if plan.partial() => Some(DeploymentError::PartialPlan(Box::new(plan))),
+                    _ if plan.is_partial() => Some(DeploymentError::PartialPlan(Box::new(plan))),
                     changes => changes.map(|changes| ReconcileError::Drifted { environment: self.environment.clone(), commit: applied.source, changes }.into()),
                 }
             })

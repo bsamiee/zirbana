@@ -20,8 +20,8 @@ use zirbana::route::{Addressed, Route, Visibility};
 use zirbana_docker::Label;
 use zirbana_docker::containers::ports::{PublishedPort, publish};
 use zirbana_docker::containers::{labels, name_of};
-use zirbana_docker::projects::replacement::stops_first;
 use zirbana_docker::projects::Storage;
+use zirbana_docker::projects::replacement::stops_first;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::selection::Role;
@@ -163,7 +163,7 @@ impl<'plan> Planning<'plan> {
 
     pub(crate) fn includes_placed(&self, address: &Address) -> bool { above(address).any(|above| self.placement.selection.role(&above).is_some()) }
 
-    pub(crate) fn is_complete(&self) -> bool { self.is_whole() && self.placement.refused.is_empty() && !self.inventory.partial() }
+    pub(crate) fn is_complete(&self) -> bool { self.is_whole() && self.placement.refused.is_empty() && !self.inventory.is_partial() }
 
     fn hosts(&self) -> impl Iterator<Item = &'plan Name> + use<'plan> { self.named.machines.iter().map(|machine| machine.id.name()) }
 

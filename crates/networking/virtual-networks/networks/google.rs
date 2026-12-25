@@ -68,7 +68,7 @@ fn by_network<N: Native, T: zirbana_accounts::Resource>(project: &Project, netwo
 
 async fn together(writes: impl IntoIterator<Item = impl Future<Output = Result<Option<Operation>, ProviderError>>> + Send) -> Result<Option<Operation>, ProviderError> {
     let (sent, refused): (Vec<_>, Vec<_>) = join_all(writes).await.into_iter().partition_result();
-    match (refused.into_iter().min_by_key(ProviderError::rejected), sent.into_iter().flatten().next_back()) {
+    match (refused.into_iter().min_by_key(ProviderError::is_rejected), sent.into_iter().flatten().next_back()) {
         (None, operation) => Ok(operation),
         (Some(error), None) => Err(error),
         (Some(error), Some(_)) => Err(error.unconfirmed()),

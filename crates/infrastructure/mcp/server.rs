@@ -92,6 +92,7 @@ impl Reply for First {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum TransportError {
     #[error("could not open the MCP transport")]
     Initialize(#[source] Box<ServerInitializeError>),

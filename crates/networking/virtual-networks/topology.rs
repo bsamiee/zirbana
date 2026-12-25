@@ -179,7 +179,9 @@ where
             (Source::Read(id) | Source::Adopt(id), _) => self.supplier.find(Lookup::Id(id)).await?,
         };
         let is_unmarked = matches!(self.source, Source::Adopt(_)) && !self.supplier.marks();
-        Ok(found.map(Observation::without_released_mark).map(|found| Observation { owner: found.owner.clone().or_else(|| is_unmarked.then_some(Owner::Request(self.owner))), ..found.map(Resource::from) }))
+        Ok(found
+            .map(Observation::without_released_mark)
+            .map(|found| Observation { owner: found.owner.clone().or_else(|| is_unmarked.then_some(Owner::Request(self.owner))), ..found.map(Resource::from) }))
     }
 
     fn action(&self, goal: Goal, found: Option<&Observation<Resource>>) -> Result<Option<Action>, ProviderError> {

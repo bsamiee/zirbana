@@ -12,8 +12,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
-use zirbana::project::Document;
 use zirbana::hosting::{ResourceKind, ServiceKind};
+use zirbana::project::Document;
 use zirbana_deployment::development::Session;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::host::{Engine, Run};
@@ -206,7 +206,10 @@ async fn a_session_starts_while_the_former_one_of_its_checkout_ends() -> Result<
 #[tokio::test]
 async fn a_session_runs_the_apps_beside_one_that_asks_for_sign_in_and_gives_them_the_collector() -> Result<(), Box<dyn Error>> {
     let services = LocalServices::new("host-sign-in").await?;
-    let app = |name: &str, resources: Value| json!({ "id": format!("app:{name}"), "source": { "image": { "reference": BUSYBOX } }, "resources": resources, "processes": { "serve": { "entry": ["sleep", "600"] } } });
+    let app = |name: &str, resources: Value| {
+        json!({ "id": format!("app:{name}"), "source": { "image": { "reference": BUSYBOX } }, "resources": resources,
+        "processes": { "serve": { "entry": ["sleep", "600"] } } })
+    };
     let apps = [app("desk", json!({ "login": { "identity": {} } })), app("notes", json!({}))];
     let document = decoded(&json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": services.backend, "telemetry": { "endpoint": "http://collector.example:4318" }, "apps": apps }))?;
     let _server = session(&services.host.home).await?;
@@ -216,7 +219,10 @@ async fn a_session_runs_the_apps_beside_one_that_asks_for_sign_in_and_gives_them
     assert_eq!(running, ["app:notes/process:serve"], "{started}");
     let serving = started.processes.first().and_then(|launch| launch.id.as_deref()).ok_or("the session named no container")?;
     let env = services.docker.container(serving).await?.and_then(|held| held.config?.env).unwrap_or_default();
-    assert!(["OTEL_EXPORTER_OTLP_ENDPOINT=http://collector.example:4318", "OTEL_SERVICE_NAME=notes"].into_iter().all(|wanted| env.iter().any(|entry| entry.trim_end_matches('/') == wanted)), "{env:?}");
+    assert!(
+        ["OTEL_EXPORTER_OTLP_ENDPOINT=http://collector.example:4318", "OTEL_SERVICE_NAME=notes"].into_iter().all(|wanted| env.iter().any(|entry| entry.trim_end_matches('/') == wanted)),
+        "{env:?}"
+    );
     assert!(withheld.iter().any(|address| address == "app:desk/process:serve") && withheld.iter().all(|address| !address.starts_with("app:notes")), "{started}");
     Ok(())
 }

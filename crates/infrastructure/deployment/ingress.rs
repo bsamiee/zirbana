@@ -41,13 +41,13 @@ use crate::{DeploymentError, ownership};
 
 pub(crate) mod dns;
 pub(crate) mod edge;
+mod exposure;
 mod gateway;
 mod publication;
-mod exposure;
 
+pub use exposure::Exposure;
 pub(crate) use gateway::{Gateway, ProxyContainer, account, close};
 pub(crate) use publication::{Publication, Published, ROUTES, detach, file, live_backends, occupied, publications, retained_backends};
-pub use exposure::Exposure;
 
 // --- [VALUES] --------------------------------------------------------------------------
 

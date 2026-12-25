@@ -8,8 +8,8 @@ use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, SourceError};
 use zirbana_code_hosts::GitHubError;
 use zirbana_dns::DnsError;
-use zirbana_docker::{ConflictOwner, ConnectionError, DockerError};
 use zirbana_docker::devices::DeviceError;
+use zirbana_docker::{ConflictOwner, ConnectionError, DockerError};
 use zirbana_filesystem::DownloadError;
 use zirbana_jobs::{ErrorCode, JobsError};
 use zirbana_leases::LeaseError;
@@ -17,8 +17,8 @@ use zirbana_lima::LimaError;
 use zirbana_machine::MachineError;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::errors::Cause;
-use zirbana_provisioning::execution::Fault;
 use zirbana_postgres::statements::DescribeError;
+use zirbana_provisioning::execution::Fault;
 use zirbana_registry::RegistryError;
 use zirbana_reverse_proxy::RouteError;
 use zirbana_service_manager::ServiceError;
@@ -284,7 +284,8 @@ pub(super) fn docker(error: &DockerError) -> FailureClass {
         | DockerError::Occupied { .. }
         | DockerError::Outdated { .. }
         | DockerError::SharedNetwork { .. }
-        | DockerError::Unretainable { .. }| DockerError::UnsupportedHost { .. } => FailureClass::Refused,
+        | DockerError::Unretainable { .. }
+        | DockerError::UnsupportedHost { .. } => FailureClass::Refused,
         DockerError::Encode(_) => FailureClass::Defect,
         _ => FailureClass::Unavailable,
     }

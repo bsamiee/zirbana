@@ -365,7 +365,7 @@ impl Project {
 impl Docker {
     pub async fn predecessors(&self, project: &Project, installed: &str) -> Result<Vec<String>, DockerError> {
         let transactions = self.transactions(project).await?;
-        Ok(transactions.iter().filter(|transaction| transaction.installed(installed)).flat_map(Transaction::predecessors).map(|record| record.id.clone()).collect())
+        Ok(transactions.iter().filter(|transaction| transaction.is_installed(installed)).flat_map(Transaction::predecessors).map(|record| record.id.clone()).collect())
     }
 
     pub async fn replacements(&self, project: &Project) -> Result<BTreeSet<String>, DockerError> {
@@ -373,7 +373,7 @@ impl Docker {
     }
 
     pub async fn settle(&self, project: &Project, installed: &str, handover: Handover) -> Result<(), NEVec<DockerError>> {
-        self.settle_each(project, |transaction| transaction.installed(installed).then_some(handover)).await
+        self.settle_each(project, |transaction| transaction.is_installed(installed).then_some(handover)).await
     }
 
     pub async fn withdraw(&self, project: &Project, installed: &str) -> Result<(), NEVec<DockerError>> {

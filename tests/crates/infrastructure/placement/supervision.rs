@@ -1,9 +1,9 @@
 use core::iter;
 use core::num::NonZero;
 
+use http::uri::PathAndQuery;
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
-use http::uri::PathAndQuery;
 use zirbana::app::process::{Http, Lifecycle, Probe, Ready, Supervision};
 use zirbana::errors::Refusal;
 use zirbana_placement::PlanError;

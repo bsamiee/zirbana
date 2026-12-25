@@ -56,12 +56,7 @@ impl Unit {
 #[case::the_current_one_is_unknown(Manager::Systemd, &[Unit::Timer], None, &[])]
 #[case::a_unit_cannot_be_read(Manager::Systemd, &[Unit::Running("1.4.2"), Unit::Unreadable], Some("1.5.0"), &[])]
 #[tokio::test]
-async fn an_engine_goes_once_no_unit_can_run_it(
-    #[case] native: Manager,
-    #[case] units: &[Unit],
-    #[case] current: Option<&str>,
-    #[case] unused: &[&str],
-) -> Result<(), Box<dyn Error>> {
+async fn an_engine_goes_once_no_unit_can_run_it(#[case] native: Manager, #[case] units: &[Unit], #[case] current: Option<&str>, #[case] unused: &[&str]) -> Result<(), Box<dyn Error>> {
     let folder = tempfile::TempDir::new()?;
     let home = folder.path().join("a&b<c> d $v%1");
     let (services, engine_home) = (ServiceManager { manager: native, ..manager(Machine::Local, &home) }, EngineHome::User(&home));
@@ -87,5 +82,9 @@ fn each_folder_has_a_project_of_its_own_whose_name_a_container_can_take(#[strate
     let [first, second] = ["/work/one", "/work/two"].map(|parent| checkout(&backend, &Path::new(parent).join(&folder)).container_name("web"));
     prop_assert_eq!(&first, &checkout(&backend, &Path::new("/work/one").join(&folder)).container_name("web"));
     prop_assert_ne!(&first, &second);
-    prop_assert!(first.split('.').all(|label| (1..=63).contains(&label.len()) && label.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-')) && !label.starts_with('-') && !label.ends_with('-')), "{}", first);
+    prop_assert!(
+        first.split('.').all(|label| (1..=63).contains(&label.len()) && label.bytes().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-')) && !label.starts_with('-') && !label.ends_with('-')),
+        "{}",
+        first
+    );
 }

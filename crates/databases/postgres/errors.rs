@@ -17,6 +17,7 @@ use crate::statements::DescribeError;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum PostgresError {
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
     Independent(NEVec<Self>),

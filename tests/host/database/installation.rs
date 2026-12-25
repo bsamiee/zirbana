@@ -103,7 +103,11 @@ async fn startup_refuses_each_drift_and_reconciling_repairs_it_beside_what_the_a
         assert_eq!([schema.reconcile(&mut owner).await?, schema.reconcile(&mut owner).await?], [SchemaChange::Repaired, SchemaChange::Unchanged], "after {drift}");
         assert_eq!(objects(&server, &pool).await?.symmetric_difference(&declared).collect::<Vec<_>>(), [""; 0], "what pg_dump reads differently after {drift} was repaired");
     }
-    for (made, name) in [("CREATE INDEX by_hand ON jobs.job (enqueued_at)", "by_hand"), ("ALTER TABLE jobs.job ADD COLUMN paid int", "paid"), ("ALTER TABLE jobs.job ADD CONSTRAINT short CHECK (length(key) < 9)", "short")] {
+    for (made, name) in [
+        ("CREATE INDEX by_hand ON jobs.job (enqueued_at)", "by_hand"),
+        ("ALTER TABLE jobs.job ADD COLUMN paid int", "paid"),
+        ("ALTER TABLE jobs.job ADD CONSTRAINT short CHECK (length(key) < 9)", "short"),
+    ] {
         sqlx::raw_sql(made).execute(&mut *owner).await?;
         let refused = schema.reconcile(&mut owner).await;
         assert_matches!(&refused, Err(JobsError::Schema { source: deref!(PostgresError::Refused { subject, .. }), .. }) if subject.contains(name), "after {made}");

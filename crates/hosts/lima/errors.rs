@@ -7,6 +7,7 @@ use zirbana_terminal::process::CommandError;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum LimaError {
     #[error("Lima virtual machines run on macOS alone")]
     UnsupportedPlatform,

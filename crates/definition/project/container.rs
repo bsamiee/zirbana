@@ -21,7 +21,8 @@ use crate::schema::{builder, record};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[record]
-#[schemars(description = "Standalone Docker container with its own lifetime. Docker restarts it after every exit and at boot.", rename = "Container", bound = "K: JsonSchema + Default", transform = builder(&["id"]))]
+#[schemars(description = "Standalone Docker container with its own lifetime. Docker restarts it after every exit and at boot.", rename = "Container")]
+#[schemars(bound = "K: JsonSchema + Default", transform = builder(&["id"]))]
 #[serde(bound(deserialize = "K: Deserialize<'de> + Default, O: Default, I: Deserialize<'de>", serialize = "K: Serialize, O: Serialize, I: Serialize"))]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Container<K = Lifecycle, O = (), I = ImageReference> {

@@ -78,6 +78,7 @@ pub struct Applied {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum RemovalError {
     #[error("the environment has unfinished deployment {0}")]
     Deploying(Revision),
@@ -225,7 +226,7 @@ pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Hos
 
 impl Retirement {
     #[must_use]
-    pub fn partial(&self) -> bool { self.outcomes.iter().any(Outcome::is_unresolved) }
+    pub fn is_partial(&self) -> bool { self.outcomes.iter().any(Outcome::is_unresolved) }
 
     fn gives_up(&self) -> bool { !self.actions.is_empty() && self.actions.iter().all(|(_, effect)| matches!(effect, Effect::Abandoned(_))) }
 
@@ -322,7 +323,7 @@ impl Retirement {
         };
         let (execution, ended) = execute(run, graph, BTreeMap::new(), claim, false, pending(), async |step| removing.perform(step).await).await;
         let mut applied = removing.report(outcomes, execution, ended);
-        let is_finished = self.selection.is_whole() && !applied.partial();
+        let is_finished = self.selection.is_whole() && !applied.is_partial();
         let left = claim.state();
         let concluding = claim.update(|draft| {
             if is_finished {
@@ -340,11 +341,11 @@ impl Retirement {
 
 impl Applied {
     #[must_use]
-    pub fn partial(&self) -> bool { !self.failures.is_empty() || self.outcomes.iter().any(Outcome::is_unresolved) }
+    pub fn is_partial(&self) -> bool { !self.failures.is_empty() || self.outcomes.iter().any(Outcome::is_unresolved) }
 
     #[must_use]
     pub fn unresolved(self) -> Vec<DeploymentError> {
-        let unexplained = (self.failures.is_empty() && self.partial()).then_some(DeploymentError::Unresolved("removals"));
+        let unexplained = (self.failures.is_empty() && self.is_partial()).then_some(DeploymentError::Unresolved("removals"));
         self.failures.into_iter().chain(unexplained).collect()
     }
 }

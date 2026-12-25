@@ -27,6 +27,7 @@ pub enum NoExitStatus {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum SshError {
     #[error("`{host}` presented host key {presented}, which its host key policy does not accept")]
     HostKey { host: String, presented: Box<Fingerprint>, source: Option<Box<russh::keys::ssh_key::Error>> },

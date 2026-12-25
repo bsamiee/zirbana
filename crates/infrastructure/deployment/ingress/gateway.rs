@@ -117,13 +117,7 @@ impl<'deployment> Gateway<'deployment> {
 
     // --- [CONTAINERS]
 
-    pub(super) async fn listening(
-        &self,
-        observed: &Observation,
-        exposure: &Exposure,
-        public: Option<&Ingress>,
-        account: Option<&[u8]>,
-    ) -> Result<(String, LoadedConfiguration), DeploymentError> {
+    pub(super) async fn listening(&self, observed: &Observation, exposure: &Exposure, public: Option<&Ingress>, account: Option<&[u8]>) -> Result<(String, LoadedConfiguration), DeploymentError> {
         let proxy = Box::pin(self.container(observed, exposure, public)).await?;
         let answered = async {
             if let Some(account) = account.filter(|_| public.is_some_and(|public| public.certificates.is_some())) {
@@ -174,7 +168,7 @@ impl<'deployment> Gateway<'deployment> {
         Ok(Live { standing, effects: (interruption, DataEffect::Retained), shown: Value::Null })
     }
 
-     fn spec(&self, Exposure { public: addresses, private, .. }: &Exposure, public: Option<&Ingress>) -> ContainerSpec {
+    fn spec(&self, Exposure { public: addresses, private, .. }: &Exposure, public: Option<&Ingress>) -> ContainerSpec {
         let certificates = public.and_then(|public| public.certificates.as_ref());
         let (http, https) = (public.map(|_| Entry::Public), certificates.map(|_| Entry::Tls));
         let families = [Some(Ipv4Addr::UNSPECIFIED.into()), addresses.iter().any(IpAddr::is_ipv6).then_some(Ipv6Addr::UNSPECIFIED.into())];

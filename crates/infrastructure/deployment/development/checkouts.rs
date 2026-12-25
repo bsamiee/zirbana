@@ -52,6 +52,7 @@ pub struct CheckoutDocker {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum CheckoutError {
     #[error("checkout `{}` uses Docker daemon `{expected}`, last reached at `{}`. Start it, or select its socket with DOCKER_HOST. Found instead: {observed}", .root.display(), .socket.display())]
     Daemon { root: PathBuf, expected: String, socket: PathBuf, observed: String },

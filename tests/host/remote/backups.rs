@@ -39,14 +39,18 @@ async fn a_backup_after_one_whose_answer_was_lost_captures_the_database_again() 
     let (relayed, _relay) = wire::http_over_tcp(endpoint.trim_start_matches("http://").parse()?, &line, |method, _| *method == Method::PUT).await?;
     let define = |at: &str| {
         let kept = json!({ "s3Compatible": { "bucket": "archives", "endpoint": at, "region": "us-east-1" } });
-        machine.define(&json!([app("web", &json!({ "db": { "postgres": {} } }), &json!({ "serve": { "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } } }))]), &json!({ "backup": { "store": kept } }))
+        machine.define(
+            &json!([app("web", &json!({ "db": { "postgres": {} } }), &json!({ "serve": { "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } } }))]),
+            &json!({ "backup": { "store": kept } }),
+        )
     };
     let backup = |command: &str| {
         let mut engine = machine.engine(&["backup", command, "--json", "production"]);
         engine.envs([("S3_ACCESS_KEY_ID", KEY.id), ("S3_SECRET_ACCESS_KEY", KEY.secret)]);
         engine
     };
-    let archived = async |command: &str| -> Result<Vec<Uuid>, Box<dyn Error>> { Ok(read::<Archived>(succeeded(backup(command).output().await?)?.as_bytes())?.archives.into_iter().map(|kept| kept.id).collect()) };
+    let archived =
+        async |command: &str| -> Result<Vec<Uuid>, Box<dyn Error>> { Ok(read::<Archived>(succeeded(backup(command).output().await?)?.as_bytes())?.archives.into_iter().map(|kept| kept.id).collect()) };
     define(&format!("http://{relayed}"))?;
     machine.converge().await?;
     let ended = line.until_killed(backup("create").output()).await;

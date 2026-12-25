@@ -121,6 +121,7 @@ pub struct StoredBatch {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum StoreError {
     #[error("open observation store `{}`: {error}", path.display())]
     Open { path: PathBuf, error: sqlx::Error },

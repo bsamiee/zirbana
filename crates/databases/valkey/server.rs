@@ -26,6 +26,7 @@ pub(crate) const ADMINISTRATOR: &str = "default";
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ValkeyError {
     #[error("connection to port {port} failed: {failure}")]
     Connection { port: NonZero<u16>, failure: RedisError },

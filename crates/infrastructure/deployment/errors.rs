@@ -89,6 +89,7 @@ pub enum Cancel {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum RecordError {
     #[error("the store's record of `{instance}` holds no {field}")]
     Missing { instance: Name, field: String },
@@ -120,6 +121,7 @@ impl Error for Foreign {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum DeploymentError {
     #[error("{subject}")]
     At { subject: Subject, source: Box<Self> },
@@ -226,8 +228,7 @@ impl DeploymentError {
             Self::Repository(RepositoryError::Missing { .. } | RepositoryError::Damaged { .. } | RepositoryError::Description { .. })
             | Self::Unread(_)
             | Self::NoArchive(_)
-            | Self::IncompleteBackup =>
-                advised(Advice::of::<BackupList>),
+            | Self::IncompleteBackup => advised(Advice::of::<BackupList>),
             _ => None,
         }
     }
