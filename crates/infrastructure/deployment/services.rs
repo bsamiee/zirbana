@@ -158,7 +158,7 @@ pub(crate) fn readiness(engine: ServiceEngine) -> BTreeMap<NonZero<u16>, Ready<N
         ServiceEngine::Postgres => ports(engine).iter().map(|&port| (port, Ready::Probe { probe: Probe::Exec(docker::readiness(port)), .. })).collect(),
         ServiceEngine::Redis => BTreeMap::from([valkey::ready(Engine::Redis)]),
         ServiceEngine::Valkey => BTreeMap::from([valkey::ready(Engine::Valkey)]),
-        ServiceEngine::Seaweedfs => BTreeMap::from([seaweedfs::READY]),
+        ServiceEngine::Seaweedfs => BTreeMap::from([seaweedfs::ready()]),
         ServiceEngine::Traefik => BTreeMap::from([traefik::READY]),
         ServiceEngine::Cloudflared | ServiceEngine::Rustfs | ServiceEngine::Zitadel => BTreeMap::new(),
     }

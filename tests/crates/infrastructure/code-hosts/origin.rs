@@ -4,8 +4,7 @@ use rstest::rstest;
 use tempfile::TempDir;
 use zirbana_accounts_tests::Outcome;
 use zirbana_code_hosts::{GitHubError, origin};
-
-use crate::hosting::git;
+use zirbana_code_hosts_tests::git;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 

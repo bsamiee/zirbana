@@ -15,7 +15,7 @@ doctest = false
 bench = false
 
 [features]
-bindings = ["postgres", "dep:schemars"]
+bindings = ["postgres", "dep:schemars", "tokio-util/codec"]
 postgres = ["dep:jiff-sqlx", "dep:sqlx", "dep:sqlx-core", "dep:sqlx-postgres", "dep:zirbana-postgres"]
 resources = ["postgres", "dep:zirbana-resources"]
 time-zones = ["jiff/tzdb-bundle-always"]
@@ -23,18 +23,18 @@ time-zones = ["jiff/tzdb-bundle-always"]
 [dependencies]
 backon.workspace = true
 croner.workspace = true
-derive_more = { workspace = true, features = ["from_str"] }
-futures = { workspace = true, features = ["alloc"] }
+derive_more = { workspace = true, features = ["display", "from_str"] }
+futures = { workspace = true, features = ["std"] }
 jiff = { workspace = true, features = ["serde", "std", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 jiff-sqlx = { workspace = true, optional = true }
 md-5.workspace = true
 opentelemetry = { workspace = true, features = ["trace"] }
-schemars = { workspace = true, optional = true, features = ["derive", "raw_value", "std"] }
+schemars = { workspace = true, optional = true, features = ["derive", "raw_value", "std", "uuid1"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error.workspace = true
 serde_with.workspace = true
-sqlx = { workspace = true, optional = true, features = ["postgres"] }
+sqlx = { workspace = true, features = ["derive", "postgres"], optional = true }
 sqlx-core = { workspace = true, optional = true, features = ["_tls-rustls-aws-lc-rs"] }
 sqlx-postgres = { workspace = true, optional = true, features = ["json", "uuid"] }
 thiserror.workspace = true
@@ -42,7 +42,7 @@ tokio-util = { workspace = true, features = ["rt"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
-uuid = { workspace = true, features = ["std", "v7"] }
+uuid = { workspace = true, features = ["serde", "std", "v7"] }
 zirbana-postgres = { workspace = true, optional = true }
 zirbana-resources = { workspace = true, optional = true }
 

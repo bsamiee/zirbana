@@ -121,9 +121,7 @@ async fn arrange(machine: &Machine, home: &Path, project: &Project, wanted: Opti
 
 pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, store, schedule, databases, record, credentials }: Scheduled) -> Result<Backups, DeploymentError> {
     (!databases.is_empty()).ok_or_else(|| DeploymentError::Unsupported { target: environment.clone(), reason: "the backup schedule names no database".to_owned() })?;
-    let started = Timestamp::now();
-    let id = Builder::from_unix_timestamp_millis(started.as_millisecond().cast_unsigned(), &UnwrapErr(SysRng).random()).into_uuid();
-    let abandoned = started.saturating_sub(*schedule.every.as_ref()).map_err(std::io::Error::other)?;
+    let id = Builder::from_unix_timestamp_millis(Timestamp::now().as_millisecond().cast_unsigned(), &UnwrapErr(SysRng).random()).into_uuid();
     let archiving = async || {
         let socket = Path::new(SYSTEM_SOCKET);
         let docker = Host::socket(socket).answer().await?.ok_or_else(|| DockerError::Stopped { socket: socket.to_owned() })?;
@@ -131,7 +129,6 @@ pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, store,
         let (storage, project) = (repository(&backend, &environment, &store, &accounts).await?, project(&backend, &environment));
         let save = async |database: &Database| {
             let target = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: NonZero::<usize>::MIN };
-            storage.discard_unfinished(&database.subject(), |_, received| received < abandoned).await?;
             let (captured, file) = capture(target, &database.name).await?;
             Ok(storage.save(Capture { subject: &database.subject(), id, captured: captured.captured, description: &captured, file: file.path(), retain_until: None }).await?)
         };
