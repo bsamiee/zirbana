@@ -59,7 +59,7 @@ pub(crate) async fn opened(home: &Path, engine: &Engine, key: &LeaseKey) -> Resu
 
 pub async fn attach(home: &Path, engine: &Engine, key: &LeaseKey, stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<(), DeploymentError> {
     let (docker, owner, mut lease) = opened(home, engine, key).await?;
-    let acquire = async |asked: LeaseRequest<Request>| fixtures::lease(&docker, home, &owner, asked).await;
+    let acquire = async |asked: LeaseRequest<Request>| fixtures::lease(&docker, EngineHome::User(home), &owner, asked).await;
     let decode = |bytes: &[u8]| zirbana::decoding::read(bytes).map_err(|error| error.path().to_string());
     let (served, unreleased) =
         Exclusive { concurrency: processors(), .. }.serve(stream, key, lease.closed(), decode, acquire, async |fixture: &mut Fixture| fixture.release().await.map_err(DeploymentError::from)).await;
@@ -76,7 +76,7 @@ pub async fn attach(home: &Path, engine: &Engine, key: &LeaseKey, stream: impl A
 }
 
 pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, reaper: bool, report: impl Write, shutdown: impl Future<Output = ()>) -> Result<(), DeploymentError> {
-    let (folder, home, bound, within) = (home, EngineHome::User(home), processors(), Ready::within().into());
+    let (home, bound, within) = (EngineHome::User(home), processors(), Ready::within().into());
     let failed = |source| DeploymentError::Session { exchange: Exchange::Serve, source };
     let listening = async {
         let claim = endpoint(home, &engine.version).claim().map_err(failed)?;
@@ -91,7 +91,7 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
     let (listener, docker, identity) = listening?;
     reported.map_err(failed)?;
     let clean = async |key: &LeaseKey| {
-        let holding = settled(folder, &docker, key.as_ref()).await.unwrap_or_else(|failure| {
+        let holding = settled(home, &docker, key.as_ref()).await.unwrap_or_else(|failure| {
             tracing::warn!(%key, error = %Report::new(failure), "could not record what the session's tasks did");
             None
         });
@@ -125,7 +125,7 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
     DeploymentError::all(outcome.stop.err().map(failed).into_iter().chain(ended.err()))
 }
 
-async fn settled(home: &Path, docker: &Docker, checkout: &str) -> Result<Option<Lock>, DeploymentError> {
+async fn settled(home: EngineHome<'_>, docker: &Docker, checkout: &str) -> Result<Option<Lock>, DeploymentError> {
     let Some((holding, claim)) = reclaimed(home, checkout, &claimant("end a session", Timestamp::now())).await? else { return Ok(None) };
     let settling = async {
         if let Some(held) = &claim.state().checkout {

@@ -37,7 +37,7 @@ impl requests::Command for Exec {
             let open = lifetime.unlimited();
             let interrupted = async {
                 tokio::select! {
-                    failure = session.wait() => failure,
+                    failure = session.wait(&host.home) => failure,
                     cancel = open.cancelled() => open.ended(cancel),
                 }
             };
@@ -53,7 +53,7 @@ impl requests::Command for Exec {
             let mut lost = None;
             let interrupted = async {
                 tokio::select! {
-                    failure = session.wait() => {
+                    failure = session.wait(&host.home) => {
                         lost = Some(failure);
                         Cancel::Requested
                     }
