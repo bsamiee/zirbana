@@ -24,6 +24,7 @@ use super::daemons::{manager, scope_of, service_name};
 use crate::DeploymentError;
 use crate::host::paths::{Directory, EngineHome, Location, path_digest};
 use crate::host::{Engine, Host};
+use crate::suppliers::unsupported_by;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -160,13 +161,13 @@ pub(crate) async fn install_remote(
     let (local, cpu) = match &destination.architecture {
         Arch::Amd64 => ("x86_64", "x64"),
         Arch::ARM64 => ("aarch64", "arm64"),
-        other => return Err(DeploymentError::Unsupported { target: target.clone(), reason: format!("no engine release for {other}") }),
+        other => return Err(unsupported_by(target, format!("no engine release for {other}"))),
     };
     let portable = cfg!(all(target_os = "linux", target_env = "musl", target_feature = "crt-static")) && local == env::consts::ARCH;
     let source_build = Version::VERSION == "0.0.0" || engine.version != Version::VERSION;
     (portable || !source_build).ok_or_else(|| {
         let reason = format!("an engine built from source runs on another host as a static build alone, built with `--target {local}-unknown-linux-musl`");
-        DeploymentError::Unsupported { target: target.clone(), reason }
+        unsupported_by(target, reason)
     })?;
     let services = manager(Machine::from(connection.clone()), &destination.home);
     let machine = &services.machine;
@@ -192,7 +193,7 @@ pub(crate) async fn install_remote(
             .exactly_one()
             .ok()
             .and_then(|value| <[u8; 32]>::from_hex(value).ok());
-        digest.ok_or_else(|| DeploymentError::Unsupported { target: target.clone(), reason: format!("release v{} lists no SHA-256 digest for {asset_name}", Version::VERSION) })?
+        digest.ok_or_else(|| unsupported_by(target, format!("release v{} lists no SHA-256 digest for {asset_name}", Version::VERSION)))?
     };
     let installed = versioned(local, "linux", "musl", &expected);
     for &scope in scopes {
@@ -210,8 +211,7 @@ pub(crate) async fn install_remote(
 
 pub(crate) async fn destination(machine: &Machine, target: &Name) -> Result<Destination, DeploymentError> {
     let answered = machine.exec(shell(r#"printf '%s\n' "$HOME"; exec uname -sm"#, [""; 0]), &[], Privilege::User).await?;
-    let unsupported =
-        || DeploymentError::Unsupported { target: target.clone(), reason: format!("needs a Linux home and a released engine architecture, got {:?}", String::from_utf8_lossy(&answered)) };
+    let unsupported = || unsupported_by(target, format!("needs a Linux home and a released engine architecture, got {:?}", String::from_utf8_lossy(&answered)));
     let (home, platform) = str::from_utf8(&answered).ok().and_then(|text| text.split_once('\n')).ok_or_else(unsupported)?;
     let architecture = zirbana_machine::facts::architecture(platform.trim_ascii().strip_prefix("Linux ").ok_or_else(unsupported)?);
     let home = PathBuf::from(home);

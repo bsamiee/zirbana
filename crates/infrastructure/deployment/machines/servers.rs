@@ -19,7 +19,7 @@ use crate::accounts::{AccountError, Accounts};
 use crate::inventory::Provision;
 use crate::machines::connections::{Connections, address, login_key};
 use crate::state::{Claim, Snapshot, object};
-use crate::suppliers::obtain;
+use crate::suppliers::{obtain, unsupported_by};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -34,9 +34,7 @@ pub(crate) struct Access {
 }
 
 impl Access {
-    pub(crate) fn connected(self, target: &Name) -> Result<zirbana_ssh::Client, DeploymentError> {
-        self.connection?.ok_or_else(|| DeploymentError::Unsupported { target: target.clone(), reason: "the server is awaiting provisioning".to_owned() })
-    }
+    pub(crate) fn connected(self, target: &Name) -> Result<zirbana_ssh::Client, DeploymentError> { self.connection?.ok_or_else(|| unsupported_by(target, "the server is awaiting provisioning")) }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -108,7 +106,7 @@ fn fits(capacity: &Capacity, instance: &Observation<machines::Machine>) -> bool 
 
 fn is_running(instance: &Observation<machines::Machine>) -> bool { instance.observed.power == PowerState::Running }
 
-pub(crate) fn unsupported(machine: &Machine, reason: impl Into<String>) -> DeploymentError { DeploymentError::Unsupported { target: machine.id.name().clone(), reason: reason.into() } }
+pub(crate) fn unsupported(machine: &Machine, reason: impl Into<String>) -> DeploymentError { unsupported_by(machine.id.name(), reason) }
 
 pub(crate) fn provider_scope(capacity: &Capacity) -> Result<Value, serde_json::Error> { serde_json::to_value(capacity.provider_scope()) }
 
