@@ -123,7 +123,7 @@ impl Language {
     #[must_use]
     pub const fn file(self) -> &'static str { self.runtime().file }
 
-    async fn detect(folder: &Path) -> Result<Self, DeploymentError> {
+    pub(crate) async fn detect(folder: &Path) -> Result<Self, DeploymentError> {
         let present = async |language: Self| fs_err::tokio::try_exists(folder.join(language.file())).await.map_err(unread);
         let (typescript, python) = tokio::join!(present(Self::TypeScript), present(Self::Python));
         match both(typescript, python)? {

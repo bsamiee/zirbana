@@ -17,7 +17,7 @@ use self::access::{Connect, Exec, Logs};
 use self::backups::{BackupCreate, BackupList, BackupRemove, BackupRestore, BackupTest};
 use self::daemons::{Daemon, DaemonAction};
 use self::databases::Reindex;
-use self::development::{Config, Generate, Prune, Up};
+use self::development::{Config, Generate, Prune, Rebind, Up};
 use self::releases::{Apply, Delivery, Destroy, Plan, Repeat, Rollback};
 use self::state::{Adopt, Inspect, Move, Repair, Revisions, Settle, Share, Unlock};
 use self::telemetry::{Cost, Evaluation, Metrics, Probe, Query, ReleaseImport, Retention, Thresholds};
@@ -138,7 +138,8 @@ impl FromStr for Moment {
 
 pub async fn defined<T>(run: &Run, host: &Host, work: impl AsyncFnOnce(&Run, &Definition) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
     let definition = Definition::load(run, host).await?;
-    work(&run.within(definition.document().timeout), &definition).await.map_err(|error| definition.with_source(error))
+    let worked = run.within(definition.document().timeout).connected(async |lifetime| work(lifetime, &definition).await).await;
+    worked.map_err(|error| definition.with_source(error))
 }
 
 async fn declared<T>(lifetime: &Run, host: &Host, environment: Option<&Name>, work: impl AsyncFnOnce(&Run, &Document) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
@@ -183,10 +184,11 @@ operations! {
         "logs" Read Logs, "Read the standard output and errors of every container of an app, process or service";
     }
     requests {
-        "up" Change Up => development::up, "Run the apps and their services locally", Answers::Held;
+        "up" Change Up => development::up, "Run the apps and their services locally, and follow edits", Answers::Held;
         "config" Read Config => development::config, "Print the evaluated definition as JSON", Answers::Stated(Document::schema);
         "generate" Change Generate => development::generate, "Write each app's typed interface and list the files";
         "prune" Replace Prune => development::prune, "Remove what ended sessions, expired containers, deleted checkouts and unused engines left";
+        "rebind" Replace Rebind => development::rebind, "Give up a Docker engine that is gone, with its data, and bind the checkout to the one in use";
         "plan" Change Plan => releases::plan, "Show placement, observed resources and proposed changes without applying them";
         "apply" Replace Apply => releases::apply, "Apply the definition or a saved plan locally or on the environment's machines";
         "rollback" Change Rollback => releases::rollback, "Plan the return to an earlier release of the apps, or restore it";

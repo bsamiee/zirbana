@@ -5,6 +5,8 @@ use core::slice::from_ref;
 use core::time::Duration;
 use std::process::{Command, id};
 
+use croner::Cron;
+use jiff::{ToSpan, Zoned};
 use nonempty_collections::nev;
 use tempfile::TempDir;
 use tokio::time::{sleep, timeout};
@@ -168,7 +170,7 @@ async fn a_start_enables_a_disabled_job() -> Result<(), Box<dyn Error>> {
 #[tokio::test]
 async fn a_schedule_waits_for_its_time_and_runs_on_request() -> Result<(), Box<dyn Error>> {
     let session = Session::new()?;
-    let schedule = Schedule { timing: Timing::Calendar { patterns: nev!["7 5 3 2 *".parse()?], zone: None }, within: Duration::from_mins(1) };
+    let schedule = Schedule { timing: Timing::Calendar { patterns: nev!["7 5 29 2 *".parse()?], zone: None }, within: Duration::from_mins(1) };
     let job = Service { schedule: Some(schedule), restart: Restart::OnFailure, ..session.script("echo ran") };
     session.reconcile(from_ref(&job)).await?;
     session.ended(&job).await?;
@@ -178,5 +180,28 @@ async fn a_schedule_waits_for_its_time_and_runs_on_request() -> Result<(), Box<d
     session.services.control(&job.id, Control::Stop).await?;
     session.services.control(&job.id, Control::Start).await?;
     assert_eq!(session.logged(&job, 2).await?, ["ran"; 2]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_job_of_a_leap_day_runs_at_the_dates_its_patterns_state_alone() -> Result<(), Box<dyn Error>> {
+    let session = Session::new()?;
+    let due = Zoned::now().checked_add(75.seconds())?.with().second(0).subsec_nanosecond(0).build()?;
+    let clock = format!("{} {}", due.minute(), due.hour());
+    let (leap, today) = (format!("{clock} 29 2 *").parse::<Cron>()?, format!("{clock} {} {} *", due.day(), due.month()).parse::<Cron>()?);
+    let scheduled = |name: &str, patterns| Service {
+        id: ServiceId::new(format!("{}{name}", session.prefix), Scope::User),
+        schedule: Some(Schedule { timing: Timing::Calendar { patterns, zone: None }, within: Duration::from_mins(1) }),
+        ..session.script("echo ran")
+    };
+    let jobs = [scheduled("elsewhen", nev![leap.clone()]), scheduled("today", nev![leap, today])];
+    session.reconcile(&jobs).await?;
+    sleep(Zoned::now().duration_until(&due).try_into()?).await;
+    let [elsewhen, today] = &jobs;
+    assert_eq!(session.logged(today, 1).await?, ["ran"]);
+    session.logged(elsewhen, 0).await?;
+    session.ended(elsewhen).await?;
+    let want = vec!["ran"; usize::from((due.month(), due.day()) == (2, 29))];
+    assert_eq!(session.logged(elsewhen, 0).await?, want, "it started on {}", due.date());
     Ok(())
 }

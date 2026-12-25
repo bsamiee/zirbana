@@ -2,13 +2,14 @@ use core::iter;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
+use std::error::Report;
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 
 use backon::{ExponentialBuilder, Retryable};
 use bollard::query_parameters::ListContainersOptions;
-use futures::future::OptionFuture;
+use futures::future::{OptionFuture, join_all};
 use itertools::Either;
 use semver::Version;
 use sha2::{Digest, Sha256};
@@ -19,9 +20,9 @@ use zirbana::quantities::Size;
 use zirbana_docker::client::hosts::{SYSTEM_SOCKET, configured, desktop, rootless};
 use zirbana_docker::containers::names;
 use zirbana_docker::networks::HOST_ALIAS;
-use zirbana_docker::{ConnectionError, Daemon, Docker, DockerError, Host};
+use zirbana_docker::{ConnectionError, Daemon, Docker, DockerError, Host, Label};
 use zirbana_filesystem::locks::{Access, Lock};
-use zirbana_lima::configuration::{DEBIAN_13, Provision, SocketForward};
+use zirbana_lima::configuration::{DEBIAN_13, DEFAULT_CPUS, DEFAULT_MEMORY, Provision, SocketForward};
 use zirbana_lima::{Change, Configuration, Instance, Lima, LimaError};
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
@@ -31,10 +32,12 @@ use zirbana_service_manager::plan::Plan;
 use zirbana_service_manager::supervision::{Restart, Scope};
 use zirbana_service_manager::{Manager, Service, ServiceId, ServiceManager};
 
+use super::checkouts;
 use crate::DeploymentError;
 use crate::host::SYSTEM;
 use crate::host::paths::{Directory, EngineHome, LIMA_INSTANCE, Location};
 use crate::machines::daemons::{manager, service_name};
+use crate::ownership::{checkout, labelled};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -117,7 +120,7 @@ async fn installed(home: EngineHome<'_>) -> Result<Docker, DeploymentError> {
         };
         let installation = installation.ok_or(refused)?;
         let (release, changes) = steps(&installation);
-        prepare(&mut Machine::Local, &changes, &release, GROUP, Duration::from_mins(2)).await?;
+        prepare(&mut Machine::Local, &changes, &release, GROUP, &EngineHome::System.path(Location::DockerReceipt), Duration::from_mins(2)).await?;
         reached(home).await?.map_err(|(unreached, _)| unreached.into())
     };
     match reached(home).await? {
@@ -145,6 +148,30 @@ async fn lima(client: &crate::host::Host) -> Result<Lima, DeploymentError> {
 }
 
 fn is_managed(home: EngineHome<'_>) -> Result<bool, DockerError> { Ok(SYSTEM == Os::Macos && endpoint(home)?.is_none()) }
+
+pub(crate) fn asked(document: &Document, client: &crate::host::Host, needs: bool) -> Result<Option<zirbana::local::Docker>, DockerError> {
+    Ok((needs && is_managed(EngineHome::User(&client.home))?).then_some(document.local.docker))
+}
+
+async fn shared(document: &Document, client: &crate::host::Host) -> Result<zirbana::local::Docker, DeploymentError> {
+    let own = checkout(&document.backend, &client.root).name;
+    let others = checkouts::recorded(&client.home).await?.into_iter().filter(|(project, _)| *project != own);
+    let asked = others.map(async |(_, held)| {
+        let is_gone = held.is_gone().await.unwrap_or(false);
+        held.guest.filter(|_| !is_gone)
+    });
+    Ok(largest(&iter::chain([document.local.docker], join_all(asked).await.into_iter().flatten()).collect::<Vec<_>>()))
+}
+
+#[must_use]
+pub fn largest(asked: &[zirbana::local::Docker]) -> zirbana::local::Docker {
+    fn most<T: Copy + Ord>(asked: impl Iterator<Item = Option<T>>, default: Option<T>) -> Option<T> { asked.max_by_key(|size| (size.or(default), size.is_none())).flatten() }
+    zirbana::local::Docker {
+        cpus: most(asked.iter().map(|held| held.cpus), DEFAULT_CPUS),
+        memory: most(asked.iter().map(|held| held.memory), DEFAULT_MEMORY.map(Size)),
+        start: asked.iter().find_map(|held| held.start),
+    }
+}
 
 #[must_use]
 pub fn configuration(settings: &zirbana::local::Docker) -> Configuration {
@@ -204,15 +231,19 @@ async fn provisioned(settings: &zirbana::local::Docker, held: Option<&Instance>)
 }
 
 pub(crate) async fn needed(document: &Document, client: &crate::host::Host, needs: bool) -> Result<Needed, DeploymentError> {
-    let home = EngineHome::User(&client.home);
-    if !needs || !is_managed(home)? {
+    if !needs || !is_managed(EngineHome::User(&client.home))? {
         return Ok(Needed::default());
     }
+    missing(&shared(document, client).await?, client).await
+}
+
+async fn missing(settings: &zirbana::local::Docker, client: &crate::host::Host) -> Result<Needed, DeploymentError> {
+    let home = EngineHome::User(&client.home);
     let lima = lima(client).await?;
     lima.require_socket_room(LIMA_INSTANCE)?;
     let reading = async || match lima.instance(LIMA_INSTANCE).await? {
         None => Ok(Change::Create),
-        Some(held) => provisioned(&document.local.docker, Some(&held)).await?.change(LIMA_INSTANCE, Some(&held)),
+        Some(held) => provisioned(settings, Some(&held)).await?.change(LIMA_INSTANCE, Some(&held)),
     };
     let change = match reading.retry(waits()).when(|failure| matches!(failure, LimaError::Busy { .. })).await {
         Err(LimaError::NotInstalled { .. }) => None,
@@ -222,27 +253,33 @@ pub(crate) async fn needed(document: &Document, client: &crate::host::Host, need
 }
 
 pub(crate) async fn converge(document: &Document, client: &crate::host::Host, needs: bool, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-    let (home, settings) = (EngineHome::User(&client.home), &document.local.docker);
+    let home = EngineHome::User(&client.home);
     if !needs || !is_managed(home)? {
         return Ok(());
     }
     let _starting = Lock::acquire_async(home.path(Location::GuestLock), Access::Exclusive).await?;
     let services = manager(Machine::Local, &client.home);
     services.recover(&service_name("lima"), bound).await?;
-    let found = needed(document, client, needs).await?;
+    let settings = shared(document, client).await?;
+    let found = missing(&settings, client).await?;
     if found.needs_tools || found.change.is_some() {
         services.apply(&login(&services, None).await?, bound).await?;
         Lima::install(&home.path(Location::LimaRelease)).await?;
     }
     let change = match found {
-        Needed { needs_tools: true, change: None } => needed(document, client, needs).await?.change,
+        Needed { needs_tools: true, change: None } => missing(&settings, client).await?.change,
         Needed { change, .. } => change,
     };
     if let Some(change) = change {
         let configuration = match change {
-            Change::Create => provisioned(settings, None).await?,
-            _ => configuration(settings),
+            Change::Create => provisioned(&settings, None).await?,
+            _ => configuration(&settings),
         };
+        match restarted(home, Some(&change)).await {
+            Ok(stopped) if stopped.is_empty() => (),
+            Ok(stopped) => tracing::warn!(containers = stopped.join(", "), "the Linux guest restarts, which stops its containers"),
+            Err(unread) => tracing::warn!(error = %Report::new(unread), "the Linux guest restarts, which stops its containers, and they could not be listed"),
+        }
         lima(client).await?.apply(LIMA_INSTANCE, &configuration, &change).await?;
     }
     Ok(services.apply(&login(&services, settings.start).await?, bound).await?)
@@ -256,14 +293,18 @@ pub(crate) async fn restarted(home: EngineHome<'_>, change: Option<&Change>) -> 
         Err(refused) if refused.is_stopped() => Vec::new(),
         reached => reached?.with_request_timeout(Ready::within().into()).api().list_containers(None::<ListContainersOptions>).await?,
     };
-    Ok(listed.iter().flat_map(names).map(str::to_owned).collect())
+    let named = listed.iter().flat_map(|held| {
+        let folder = labelled(held.labels.as_ref(), Label::Folder);
+        names(held).map(move |name| folder.map_or_else(|| name.to_owned(), |folder| format!("{name} of {folder}")))
+    });
+    Ok(named.collect())
 }
 
 pub(crate) async fn agent(document: &Document, client: &crate::host::Host, needs: bool) -> Result<Plan, DeploymentError> {
     if !needs || !is_managed(EngineHome::User(&client.home))? {
         return Ok(Plan::default());
     }
-    login(&manager(Machine::Local, &client.home), document.local.docker.start).await
+    login(&manager(Machine::Local, &client.home), shared(document, client).await?.start).await
 }
 
 async fn login(services: &ServiceManager, start: Option<DockerStart>) -> Result<Plan, DeploymentError> {

@@ -12,6 +12,7 @@ use zirbana_compute::machines::Removal;
 use zirbana_docker::containers::{is_running, labels};
 use zirbana_machine::Machine;
 use zirbana_provisioning::execution::{Execution, Outputs, Step};
+use zirbana_state::StateFailure;
 
 use super::data::Cleared;
 use super::discovery::Inputs;
@@ -20,6 +21,7 @@ use super::report::{Allocation, Effect, Outcome, ProviderImpact, Reason, Settlem
 use super::{Applied, Difference, RemovalError, Retirement, Role, Selection, changed, in_use};
 use crate::DeploymentError;
 use crate::application::image::discard_unneeded;
+use crate::changes::within;
 use crate::ingress::{detach, dns};
 use crate::machines::daemons::{manager, service_prefix, supervise};
 use crate::ownership::{WorkloadLabel, labelled};
@@ -51,15 +53,27 @@ struct Member<'run> {
 impl Removing<'_> {
     pub(super) async fn perform(&self, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let address = &step.change.address;
+        let is_former = matches!(address.segments(), [Segment::Machine(name), ..] if self.inputs.former.contains(name));
+        if is_former {
+            self.expired(step).await?;
+        }
         let performed = match Role::of(address, step.change.part_of.is_some()) {
             Role::Gateway => self.close(address).await,
             Role::Workloads | Role::Services | Role::Networks => Box::pin(self.discard(step)).await,
             Role::Daemons | Role::Timer => self.stop(address).await,
             Role::Server => Box::pin(self.clear(step)).await,
+            Role::Machine if !step.change.recorded => Box::pin(self.empty(step)).await,
             Role::Share => Err(RemovalError::refused("its server still holds what nobody named").into()),
             Role::Route | Role::Zone | Role::Machine | Role::Hosted | Role::Object => return Box::pin(self.supply(step)).await,
         };
         performed.map(|()| Outputs::default())
+    }
+
+    async fn expired(&self, step: &mut Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
+        match dns::expiry(&self.suppliers.claim.state(), |_| true)? {
+            None => Ok(()),
+            Some(left) => Ok(step.idle(sleep(left)).await?),
+        }
     }
 
     // --- [REVIEW]
@@ -109,6 +123,28 @@ impl Removing<'_> {
         supervise(&manager(machine, &home), &service_prefix(self.suppliers.connections.project), None, &[], &is_included, self.bound).await
     }
 
+    async fn empty(&self, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
+        let (address, claim, state) = (&step.change.address, self.suppliers.claim, self.suppliers.state);
+        let machine = self.inputs.recorded.machines.iter().find(|machine| Address::from(&machine.id) == *address).ok_or_else(|| self.plan.stale(Difference::Observed))?;
+        let (name, effect) = (machine.id.name(), self.reviewed(address)?);
+        if let Effect::Host(reviewed) = effect {
+            let runtime = self.machines.contains_key(name).then(|| self.runtime(address)).transpose()?;
+            let host = Machine::from(self.suppliers.connections.open(machine, state.into()).await?);
+            let services = manager(host.clone(), &host.home().await?);
+            claim.admit().await?;
+            let emptying = reviewed.complete(|| self.plan.stale(Difference::Observed).into(), &services, self.suppliers.connections.project, runtime.map(|runtime| &runtime.docker), within(address) / 2, self.bound);
+            step.bounded(Box::pin(emptying)).await??;
+        }
+        let is_forgotten = matches!(effect, Effect::Abandoned(_));
+        let forgetting = claim.update(|draft| {
+            if is_forgotten || draft.volumes.values().all(|on| on != name) {
+                draft.hosts.remove(name);
+            }
+            Ok::<_, StateFailure>(())
+        });
+        Ok(forgetting.await?)
+    }
+
     // --- [CONTAINERS]
 
     fn members(&self, step: &Address) -> impl Iterator<Item = Member<'_>> {
@@ -128,7 +164,9 @@ impl Removing<'_> {
             let removing = stream::iter(&members).map(|member| self.remove(step, runtime, member, &standing)).buffer_unordered(self.bound.get());
             failures.extend(removing.collect::<Vec<_>>().await.into_iter().filter_map(Result::err));
         }
-        if let (Selection::Workloads, [Segment::Machine(name), Segment::Release], []) = (&self.plan.selection, step.change.address.segments(), failures.as_slice()) {
+        if let ([Segment::Machine(name), Segment::Release], []) = (step.change.address.segments(), failures.as_slice())
+            && (self.plan.selection.is_whole() || self.inputs.former.contains(name))
+        {
             let running = self.suppliers.state.released().filter_map(|(_, request)| Running::read(request).transpose()).collect::<Result<Vec<_>, _>>()?;
             let known = running.into_iter().filter_map(|mut held| held.images.remove(name)).collect::<Vec<_>>();
             discard_unneeded(&runtime.docker, self.suppliers.connections.project, &known, &[], true, self.bound).await?;
@@ -193,8 +231,8 @@ impl Removing<'_> {
             let unnamed = self.inputs.unnamed(self.suppliers.state, address, data, self.bound).await?;
             unnamed.map_or(Ok(()), |reason| Err(RemovalError::refused(reason)))?;
         }
-        if is_standing && let Some(left) = dns::expiry(&self.suppliers.claim.state(), |_| true)? {
-            step.idle(sleep(left)).await?;
+        if is_standing {
+            self.expired(step).await?;
         }
         Box::pin(self.suppliers.perform(step, None)).await
     }
@@ -209,6 +247,7 @@ impl Removing<'_> {
             (None, Some(needs)) => Settlement::Unavailable(format!("waits for {}", needs.iter().format(", "))),
             (None, None) if matches!(self.found.get(target), Some(Effect::Abandoned(_))) => Settlement::Forgotten,
             (None, None) if completed.contains_key(step) => match self.found.get(target) {
+                Some(Effect::Host(_)) => Settlement::Emptied,
                 Some(Effect::Object(None)) => Settlement::Absent,
                 Some(Effect::Machine(ProviderImpact { allocation: Some(Allocation { removal: Removal::TermEnd, .. }), .. })) =>
                     Settlement::Kept(Reason::Stated("its renewal is off, so it runs until its paid term ends. Its record is gone".to_owned())),

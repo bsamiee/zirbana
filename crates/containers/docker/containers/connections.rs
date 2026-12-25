@@ -87,7 +87,7 @@ impl Docker {
             Host::Ssh(connection) => {
                 let loopback = |number| SocketAddr::from((Ipv4Addr::LOCALHOST, number));
                 let forward = connection.forward_local(loopback(0), loopback(port.get()).into()).await.map_err(ConnectionError::from)?;
-                let local = forward.port();
+                let local = NonZero::new(forward.address().port()).ok_or_else(|| DockerError::missing(format!("local port of the tunnel to port {port}")))?;
                 let closing = async move {
                     if let Err(error) = forward.close().await {
                         tracing::warn!(port = %local, error = %Report::new(&error), "a forwarded port ended in failure");

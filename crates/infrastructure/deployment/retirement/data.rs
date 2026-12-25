@@ -82,6 +82,8 @@ impl Server<'_> {
             .transpose()
     }
 
+    pub(super) fn unread(&self, machines: &BTreeMap<Name, Runtime>) -> Option<&Name> { self.machine.filter(|name| self.inputs.former.contains(*name) && !machines.contains_key(*name)) }
+
     pub(super) fn describe(&self, owner: &Address, data: &BTreeSet<String>, machines: &BTreeMap<Name, Runtime>) -> Result<Effect, RemovalError> {
         if let Some(machine) = self.machine.filter(|_| self.is_abandoned) {
             return Ok(Effect::Abandoned(changes::machine(machine, None)));

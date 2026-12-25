@@ -8,8 +8,8 @@ use std::process::Stdio;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, Lines};
+use tokio::process::{Child, ChildStdout, Command};
 use tokio::time::timeout;
 use zirbana::literal;
 use zirbana::names::Name;
@@ -80,30 +80,27 @@ impl Checkout {
         let session = session(self.home.path()).await?;
         let mut child = self.engine(&["up"])?.spawn()?;
         let mut lines = BufReader::new(child.stdout.take().ok_or("up has no output")?).lines();
-        let ready = async {
-            while let Some(line) = lines.next_line().await? {
-                if let Some((address, _)) = line.split_once(" ready at ").and_then(|(_, served)| served.split_once(" (")) {
-                    return Ok::<_, Box<dyn Error>>(Some(address.parse()?));
-                }
-            }
-            Ok(None)
-        };
-        let Some(address) = timeout(Duration::from_mins(5), ready).await?? else {
+        let Some(address) = printed(&mut lines, served).await? else {
             let mut refusal = String::new();
             child.stderr.take().ok_or("up has no diagnostics")?.read_to_string(&mut refusal).await?;
             return Err(format!("up ends before its app is ready: {refusal}").into());
         };
-        Ok(Up { address, child, session })
+        Ok(Up { address, lines, child, session })
     }
 }
 
 pub(crate) struct Up {
     pub(crate) address: SocketAddr,
+    lines: Lines<BufReader<ChildStdout>>,
     child: Child,
     session: Child,
 }
 
 impl Up {
+    pub(crate) async fn printed<T>(&mut self, found: impl Fn(&str) -> Option<T>) -> Result<T, Box<dyn Error>> {
+        printed(&mut self.lines, found).await?.ok_or_else(|| "up ended before it printed what the case waits for".into())
+    }
+
     pub(crate) async fn interrupted(self) -> Result<(), Box<dyn Error>> {
         let Self { mut child, mut session, .. } = self;
         kill_process(child.id().and_then(|id| Pid::from_raw(id.cast_signed())).ok_or("up has ended")?, Signal::INT)?;
@@ -118,4 +115,20 @@ impl Up {
         let ended = timeout(Duration::from_mins(1), child.wait()).await??;
         (!ended.success()).ok_or_else(|| "up outlives the process that held its session".into())
     }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn served(line: &str) -> Option<SocketAddr> { line.split_once(" ready at ")?.1.split_once(" (")?.0.parse().ok() }
+
+async fn printed<T>(lines: &mut Lines<BufReader<ChildStdout>>, found: impl Fn(&str) -> Option<T>) -> Result<Option<T>, Box<dyn Error>> {
+    let reading = async {
+        while let Some(line) = lines.next_line().await? {
+            if let Some(value) = found(&line) {
+                return Ok::<_, io::Error>(Some(value));
+            }
+        }
+        Ok(None)
+    };
+    Ok(timeout(Duration::from_mins(5), reading).await??)
 }

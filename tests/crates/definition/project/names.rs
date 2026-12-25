@@ -152,6 +152,7 @@ fn a_text_its_grammar_admits_is_kept_as_written_and_any_other_is_refused(#[case]
 #[case::name_of_an_identity(found::<Id<{ Kind::Machine }>>, "machine:Web", "Web")]
 #[case::domain_of_a_zone(found::<ZoneId>, "zone:Example.com", "Example.com")]
 #[case::address_in_place_of_a_zone(found::<ZoneId>, "zone:192.0.2.1", "192.0.2.1")]
+#[case::cipher_with_a_domain(found::<Cipher>, "chacha20-poly1035@openssh.com", "chacha20-poly1035@openssh.com")]
 #[case::kind_of_an_identity(found::<ZoneId>, "machine:example.com", "machine:example.com")]
 fn a_refusal_names_the_part_that_is_wrong(#[case] read: fn(&str) -> Option<String>, #[case] text: &str, #[case] want: &str) {
     assert_eq!(read(text).as_deref(), Some(want), "`{text}`");

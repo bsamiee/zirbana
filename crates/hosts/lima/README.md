@@ -35,7 +35,7 @@ Lima runs the machine with Apple's virtualization framework, without `sudo`. Tha
 
 Keep the path of the second folder short. macOS limits the paths of sockets in it, and `require_socket_room` refuses one that is too long.
 
-Without sizes, a machine gets up to 4 processors, up to 4 GiB of memory and a disk of 100 GiB that takes space as it fills. It sees no folder of the Mac. Ports that its programs open are forwarded to `127.0.0.1` of the Mac, and `forwards` adds sockets.
+Without sizes, a machine gets up to 4 processors (`DEFAULT_CPUS`), up to 4 GiB of memory (`DEFAULT_MEMORY`) and a disk of 100 GiB that takes space as it fills. It sees no folder of the Mac. Ports that its programs open are forwarded to `127.0.0.1` of the Mac, and `forwards` adds sockets.
 
 ## [02]-[CHANGES]
 

@@ -48,7 +48,7 @@ pub enum SshError {
     #[error("SSH on `{host}` uses a caller-provided transport and needs a new stream")]
     CallerStream { host: String },
     #[error("`{host}` refused the SSH forward at {address}")]
-    Forward { host: String, address: SocketAddr },
+    Forward { host: String, address: Target },
     #[error("`{host}` opened no SSH channel to {address}: {}", reason.description())]
     ChannelOpen { host: String, address: Target, reason: ChannelOpenFailure },
     #[error("could not listen locally at {address} for SSH on `{host}`")]

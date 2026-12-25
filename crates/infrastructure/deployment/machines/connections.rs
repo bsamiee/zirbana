@@ -1,4 +1,6 @@
+use core::iter;
 use core::net::IpAddr;
+use core::num::NonZero;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io;
@@ -22,7 +24,7 @@ use zirbana_compute::machines::{self, PowerState};
 use zirbana_docker::Project;
 use zirbana_ssh::authentication::{Auth, agent_identities, private_key};
 use zirbana_ssh::host_keys::HostKeyPolicy;
-use zirbana_ssh::{Client, ClientConfig, SshError};
+use zirbana_ssh::{Client, ClientConfig, ConnectionGroup, SshError};
 
 use crate::DeploymentError;
 use crate::accounts::Accounts;
@@ -40,6 +42,7 @@ pub(crate) struct Connections<'environment> {
     pub(crate) environment: &'environment Environment,
     pub(crate) accounts: &'environment Accounts,
     names: &'environment BTreeMap<String, SecretString>,
+    group: ConnectionGroup,
     jumps: BTreeMap<&'environment Id<{ Kind::Machine }>, Jump<'environment>>,
 }
 
@@ -57,11 +60,12 @@ impl<'environment> Connections<'environment> {
         environment: &'environment Environment,
         accounts: &'environment Accounts,
         names: &'environment BTreeMap<String, SecretString>,
+        group: ConnectionGroup,
     ) -> Self {
         let machines = &environment.machines;
         let jumps = machines.iter().filter_map(|machine| machine.connection.jump.as_ref()).filter_map(|jump| machines.iter().find(|machine| machine.id == *jump));
         let jumps = jumps.map(|machine| (&machine.id, Jump { machine, client: Mutex::default(), attempt: Mutex::default() })).collect();
-        Self { home, project, environment, accounts, names, jumps }
+        Self { home, project, environment, accounts, names, group, jumps }
     }
 
     pub(crate) fn resuming(self, opened: impl Fn(&Name) -> Option<Client>) -> Self {
@@ -126,23 +130,25 @@ impl<'environment> Connections<'environment> {
         identities: Identities<'_>,
     ) -> Result<Client, DeploymentError> {
         let Connection { host: identity, jump, timeout, keepalive, unanswered, sessions, algorithms, .. } = &machine.connection;
-        let (trusted, basis) = match (identity, presented, identities.state.hosts.get(machine.id.name())) {
+        let (stated, basis) = match (identity, presented, identities.state.hosts.get(machine.id.name())) {
             (Some(HostIdentity::Key(key)), ..) => (HostKeyPolicy { keys: vec![public_key(machine, key.as_ref())?], .. }, "`connection.host` states"),
             (Some(HostIdentity::Authority(key)), ..) => (HostKeyPolicy { authorities: vec![public_key(machine, key.as_ref())?], .. }, "`connection.host` states"),
             (None, Some(key), _) => (HostKeyPolicy { keys: vec![key], .. }, "it presented earlier in this run, which `connection.host` replaces"),
             (None, None, Some(key)) => (HostKeyPolicy { keys: vec![public_key(machine, key)?], .. }, "an earlier run recorded, which `connection.host` replaces"),
-            (None, None, None) if matches!(machine.reach(), Reach::Created(_)) => (HostKeyPolicy { accepts_new: true, .. }, "it presented first"),
-            (None, None, None) => {
-                let files = [self.home.join(".ssh/known_hosts"), "/etc/ssh/ssh_known_hosts".into()];
-                (HostKeyPolicy { accepts_new: true, .. }.with_known_hosts(files, host.as_ref().into(), *port).await?, "`known_hosts` holds, which `connection.host` replaces")
-            }
+            (None, None, None) => (HostKeyPolicy { accepts_new: true, .. }, "`known_hosts` holds, which `connection.host` replaces"),
         };
+        let known = self.known(stated.clone(), host.as_ref(), *port).await?;
+        let is_withdrawn = iter::chain(&stated.keys, &stated.authorities).any(|key| known.revokes(key.key_data()));
+        let is_first = stated.accepts_new && !matches!(machine.reach(), Reach::Created(_));
+        let basis = if is_withdrawn { "`known_hosts` holds, as it revokes the key trusted until now" } else { basis };
+        let trusted = if is_first || is_withdrawn && identity.is_none() { known } else { HostKeyPolicy { revoked: known.revoked, ..stated } };
         let opened = ClientConfig::new(host.as_ref().into(), *port, user.as_ref().into(), self.login(machine).await?, trusted);
         let options = ClientConfig {
             timeout: Some((*timeout).into()),
             keepalive: Some(((*keepalive).into(), (*unanswered).into())),
             max_sessions: sessions.map_or(opened.max_sessions, Into::into),
             preferred: preferred(machine, algorithms)?,
+            group: Some(self.group.clone()),
             ..opened
         };
         let jump = OptionFuture::from(jump.as_ref().map(|jump| Box::pin(self.through(jump, identities)))).await.transpose().map_err(|cause| match &*cause {
@@ -153,6 +159,21 @@ impl<'environment> Connections<'environment> {
             SshError::HostKey { .. } => DeploymentError::from(error).during(format!("match the host key of `{}` with what {basis}", machine.id.name())),
             error => error.into(),
         })
+    }
+
+    async fn known(&self, stated: HostKeyPolicy, host: &str, port: NonZero<u16>) -> Result<HostKeyPolicy, SshError> {
+        stated.with_known_hosts([self.home.join(".ssh/known_hosts"), "/etc/ssh/ssh_known_hosts".into()], host.into(), port).await
+    }
+
+    pub(crate) async fn enrolled(&self, machine: &Machine, state: &Snapshot, connection: &Client) -> Result<String, DeploymentError> {
+        let presented = connection.host_key().to_openssh().map_err(|error| unsupported(machine, error.to_string()))?;
+        match state.hosts.get(machine.id.name()).filter(|recorded| machine.connection.host.is_none() && **recorded != presented) {
+            None => Ok(presented),
+            Some(recorded) => {
+                let known = self.known(HostKeyPolicy::default(), connection.host(), connection.port()).await?;
+                known.revokes(public_key(machine, recorded)?.key_data()).then_some(presented).ok_or_else(|| unsupported(machine, "SSH host identity changed after planning"))
+            }
+        }
     }
 
     async fn through(&self, jump: &Id<{ Kind::Machine }>, identities: Identities<'_>) -> Result<Client, Arc<DeploymentError>> {
@@ -224,12 +245,6 @@ fn address(policy: &ServerConnection, instance: &machines::Machine) -> Option<Ip
         Some(false) => first(&instance.public),
         None => first(&instance.public).or_else(|| first(&instance.private)),
     }
-}
-
-pub(crate) fn enrolled(machine: &Machine, state: &Snapshot, connection: &Client) -> Result<String, DeploymentError> {
-    let presented = connection.host_key().to_openssh().map_err(|error| unsupported(machine, error.to_string()))?;
-    let is_same = machine.connection.host.is_some() || state.hosts.get(machine.id.name()).is_none_or(|recorded| *recorded == presented);
-    is_same.then_some(presented).ok_or_else(|| unsupported(machine, "SSH host identity changed after planning"))
 }
 
 fn public_key(machine: &Machine, text: &str) -> Result<PublicKey, DeploymentError> {

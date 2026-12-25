@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use backon::{ConstantBuilder, Retryable};
+use futures::future::OptionFuture;
 use itertools::Itertools;
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,7 @@ pub enum Membership {
 #[strum(serialize_all = "kebab-case")]
 pub enum Change {
     Install,
+    Update,
     Start,
     AddToGroup,
     Reconnect,
@@ -97,11 +99,12 @@ impl Installation {
 
     #[must_use]
     pub fn changes(&self, minimum: &Version) -> Vec<Change> {
-        let install = !self.cli || self.release.as_ref().is_none_or(|release| release.cmp_precedence(minimum).is_lt());
+        let is_current = self.release.as_ref().map(|release| self.cli && release.cmp_precedence(minimum).is_ge());
         let refused = self.daemon != Daemon::Answering;
         let steps = [
-            (Change::Install, install),
-            (Change::Start, install || self.daemon == Daemon::Stopped),
+            (Change::Install, is_current.is_none()),
+            (Change::Update, is_current == Some(false)),
+            (Change::Start, is_current != Some(true) || self.daemon == Daemon::Stopped),
             (Change::AddToGroup, refused && self.membership == Membership::Absent),
             (Change::Reconnect, refused && self.membership != Membership::Effective),
         ];
@@ -192,7 +195,7 @@ pub struct PreparationError {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn prepare(machine: &mut Machine, changes: &[Change], minimum: &Version, group: &str, within: Duration) -> Result<(), PreparationError> {
+pub async fn prepare(machine: &mut Machine, changes: &[Change], minimum: &Version, group: &str, receipt: &Path, within: Duration) -> Result<(), PreparationError> {
     const START: &str = r"
         test ! -d /run/systemd/system || exec systemctl enable --now docker.service
         if command -v rc-service >/dev/null 2>&1; then rc-update add docker default && exec rc-service docker start; fi
@@ -203,9 +206,10 @@ pub async fn prepare(machine: &mut Machine, changes: &[Change], minimum: &Versio
     for &change in changes {
         async {
             match change {
-                Change::Install => {
+                Change::Install | Change::Update => {
+                    OptionFuture::from((change == Change::Install).then(|| machine.write(receipt, b"", 0o644, Privilege::Root))).await.transpose()?;
                     let script = INSTALLER.read().await.map_err(|source| machine.failed("fetch the Docker installer", Some(source.into())))?;
-                    machine.install_packages(r#"exec sh -s -- --version "$1""#, &minimum.to_string(), &script, within).await?;
+                    machine.change_packages(r#"exec sh -s -- --version "$1""#, &minimum.to_string(), &script, within).await?;
                 }
                 Change::Start => drop(machine.exec(shell(START, [""; 0]), &[], Privilege::Root).await?),
                 Change::AddToGroup => drop(machine.exec(shell(JOIN, [group, &machine.user().await?]), &[], Privilege::Root).await?),
@@ -217,6 +221,22 @@ pub async fn prepare(machine: &mut Machine, changes: &[Change], minimum: &Versio
         .map_err(|source| PreparationError { change, source: Box::new(source) })?;
     }
     Ok(())
+}
+
+pub async fn remove(machine: &Machine, receipt: &Path, within: Duration) -> Result<(), MachineError> {
+    const REMOVE: &str = r#"
+        set -- docker-ce docker-ce-cli containerd.io docker-compose-plugin docker-ce-rootless-extras docker-buildx-plugin docker-model-plugin docker-sbx
+        if command -v dpkg-query >/dev/null 2>&1; then
+            held=$(dpkg-query -W -f '${db:Status-Abbrev}${Package}\n' "$@" 2>/dev/null | sed -n 's/^.[^nc].//p')
+            test -z "$held" || apt-get remove -y -qq -- $held || exit
+        else
+            manager=$(command -v dnf || command -v yum) || { printf '%s\n' 'Docker needs a supported package manager to go' >&2; exit 127; }
+            held=$(rpm -q --qf '%{NAME}\n' "$@" | grep -v ' ')
+            test -z "$held" || "$manager" --setopt=exit_on_lock=True remove -y -q $held || exit
+        fi
+        exec rm -f -- /etc/apt/sources.list.d/docker.list /etc/apt/keyrings/docker.asc /etc/yum.repos.d/docker-ce.repo"#;
+    machine.change_packages(REMOVE, "", &[], within).await?;
+    machine.remove(receipt, Privilege::Root).await
 }
 
 fn certificate(host: &str) -> PathBuf { Path::new("/etc/docker/certs.d").join(host).join("ca.crt") }
