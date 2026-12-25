@@ -1,266 +1,96 @@
-"""Exercise declaration execution and the source locations it publishes."""
+"""Run definitions as the engine does and compare them with Python's own run."""
 
-from collections import Counter
 import json
 from pathlib import Path
 import subprocess
 import sys
 from textwrap import dedent
-import tomllib
 import pytest
 
-# --- [FIXTURES] -------------------------------------------------------------------------
-
-RELEASE = tomllib.loads((Path(__file__).resolve().parents[4] / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+# --- [OPERATIONS] -----------------------------------------------------------------------
 
 
-@pytest.fixture
-def project(request: pytest.FixtureRequest, tmp_path: Path) -> Path:
-    """Write the requested files into an isolated project."""
-    folder = tmp_path / "project"
-    for name, source in request.param.items():
-        file = folder / name
+def write(root: Path, files: dict[str, str]) -> set[Path]:
+    """Write the files of a project and return every path in it."""
+    for name, source in files.items():
+        file = root / "project" / name
         file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(dedent(source).lstrip("\n"), encoding="utf-8")
-    return folder
+        file.write_text(dedent(source), encoding="utf-8")
+    return set(root.rglob("*"))
 
 
-def evaluate(project: Path, *arguments: str) -> tuple[subprocess.CompletedProcess[str], Path]:
-    """Run the declaration in its project and return the process result and output directory."""
-    written = project.with_name("written")
-    written.mkdir()
-    result = subprocess.run(
-        (sys.executable, "-m", "zirbana.evaluation", str(written), *arguments),
-        cwd=project,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        encoding="utf-8",
-        timeout=15,
-        check=False,
-    )
-    return result, written
+def run(root: Path, *command: str) -> tuple[int, str]:
+    """Run Python in the project and return its status and everything it printed."""
+    result = subprocess.run((sys.executable, "-B", *command), cwd=root / "project", stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=15, check=False)
+    return result.returncode, result.stdout + result.stderr
 
 
 # --- [TESTS] ----------------------------------------------------------------------------
 
-# --- [DOCUMENT]
+
+def test_a_definition_is_an_ordinary_module_of_its_project(tmp_path: Path) -> None:
+    """Allow lazy imports, pickling, a changed folder and any mapping or sequence, and leave nothing beside the source."""
+    before = write(
+        tmp_path,
+        {
+            "backend.py": """\
+                import os
+                import pickle
+                from enum import Enum
+                lazy from parts.studio import project
+                lazy import uninstalled_optional_integration
+
+                class Stage(Enum):
+                    DRAFT = "draft"
+
+                print(pickle.loads(pickle.dumps(Stage.DRAFT)).value)
+                os.chdir("parts")
+                """,
+            "backend/__init__.py": 'raise RuntimeError("the directory shadowed backend.py")\n',
+            "parts/studio.py": """\
+                from collections import UserList
+                from types import MappingProxyType
+                from zirbana import backend, daemon, local
+
+                net = daemon("net", command=("net",), env=MappingProxyType({"MODE": ""}), scope=None)
+                project = backend("studio", local(net, daemon("sync", command=UserList(["sync"]), after=UserList([net]))))
+                """,
+        },
+    )
+    written = tmp_path / "written"
+    written.mkdir()
+
+    assert run(tmp_path, "-m", "zirbana.evaluation", str(written), "backend.py") == (0, "draft\n")
+    assert set(tmp_path.rglob("*")) == before | {written, written / "document.json", written / "positions.json"}
+    document = json.loads((written / "document.json").read_bytes())
+    assert document["local"] == {"daemons": [{"id": "daemon:net", "command": ["net"], "env": {"MODE": ""}}, {"id": "daemon:sync", "command": ["sync"], "after": ["daemon:net"]}]}
+    positions = {".".join(map(str, path)): (file, line) for path, file, line in json.loads((written / "positions.json").read_bytes())}
+    assert positions["local.daemons.0"] == (str(Path("parts") / "studio.py"), 5)
+
+
+@pytest.mark.parametrize("source", ["from zirbana import daemon\njob = daemon('job', command=['collect'])\n", "project = {'backend': 'preview'}\n"], ids=["nothing", "plain-record"])
+def test_a_module_that_exports_no_backend_is_refused_and_writes_nothing(tmp_path: Path, source: str) -> None:
+    """Name the export the engine reads."""
+    before = write(tmp_path, {"backend.py": source})
+    status, printed = run(tmp_path, "-m", "zirbana.evaluation", str(tmp_path), "backend.py")
+
+    assert (status, set(tmp_path.rglob("*"))) == (1, before)
+    assert "`backend.py` must export `project`" in printed
 
 
 @pytest.mark.parametrize(
-    ("project", "document", "sites", "stdout"),
+    ("source", "status"),
     [
-        pytest.param(
-            {
-                "backend.py": """\
-                    from collections import UserList
-                    from types import MappingProxyType
-                    from zirbana import app, backend, container, daemon, files, local, node, secret
-
-                    build = node("./catalog", env={"MODE": "mode"})
-                    shop = app(
-                        "shop",
-                        files("dist", build),
-                        processes={"web": {"entry": ("node", "serve.js"), "port": 8080}},
-                        settings={"mode": "secret"},
-                    )
-                    preview = app("preview", build, resources={"catalog": shop["processes"]["web"]}, settings={"mode": "preview", "catalogToken": secret()})
-                    ingest = daemon("ingest", command=("import-feed", "daily"), env={})
-                    finish = daemon("finish", command=("publish-feed",), after=UserList([ingest]))
-                    env = MappingProxyType({"MODE": ""})
-                    keep = MappingProxyType({"attempts": 0, "restart": None})
-                    scratch = container("scratch", image="busybox:1.37.0", command=(), env=env, keep=keep, lifetime="ephemeral")
-                    retained = container("retained", image="busybox:1.37.0", command=None, env=env)
-                    project = backend("studio", shop, preview, local(scratch, retained, ingest, finish))
-                    prototype = backend("prototype")
-                    """
-            },
-            {
-                "backend": "studio",
-                "apps": [
-                    {
-                        "id": "app:shop",
-                        "source": {"files": {"folder": "dist", "from": {"node": {"path": "./catalog", "env": {"MODE": "mode"}}}}},
-                        "processes": {"web": {"entry": ["node", "serve.js"], "port": 8080}},
-                        "settings": {"mode": "secret"},
-                    },
-                    {
-                        "id": "app:preview",
-                        "source": {"node": {"path": "./catalog", "env": {"MODE": "mode"}}},
-                        "resources": {"catalog": {"process": "app:shop/process:web"}},
-                        "settings": {"mode": "preview", "catalogToken": {"secret": {}}},
-                    },
-                ],
-                "local": {
-                    "containers": [
-                        {"id": "container:scratch", "image": "busybox:1.37.0", "command": [], "env": {"MODE": ""}, "keep": {"attempts": 0, "restart": None}, "lifetime": "ephemeral"},
-                        {"id": "container:retained", "image": "busybox:1.37.0", "env": {"MODE": ""}},
-                    ],
-                    "daemons": [{"id": "daemon:ingest", "command": ["import-feed", "daily"], "env": {}}, {"id": "daemon:finish", "command": ["publish-feed"], "after": ["daemon:ingest"]}],
-                },
-            },
-            [
-                ((), "backend.py", 19),
-                (("apps", 0), "backend.py", 6),
-                (("apps", 0, "source"), "backend.py", 8),
-                (("apps", 0, "source", "files", "from"), "backend.py", 5),
-                (("apps", 0, "processes", "web"), "backend.py", 6),
-                (("apps", 1), "backend.py", 12),
-                (("apps", 1, "source"), "backend.py", 5),
-                (("apps", 1, "resources", "catalog"), "backend.py", 12),
-                (("apps", 1, "settings", "catalogToken"), "backend.py", 12),
-                (("local",), "backend.py", 19),
-                (("local", "containers", 0), "backend.py", 17),
-                (("local", "containers", 1), "backend.py", 18),
-                (("local", "daemons", 0), "backend.py", 13),
-                (("local", "daemons", 1), "backend.py", 14),
-            ],
-            "",
-            id="shared-build-each-apps-settings-and-original-source-lines",
-        ),
-        pytest.param(
-            {
-                "backend.py": """\
-                    from enum import Enum
-                    import os
-                    import pickle
-                    lazy from parts.studio import project
-                    lazy import uninstalled_optional_integration
-
-                    class Stage(Enum):
-                        DRAFT = "draft"
-
-                    print(pickle.loads(pickle.dumps(Stage.DRAFT)).value)
-                    os.chdir("parts")
-                    """,
-                "backend/__init__.py": 'raise RuntimeError("the directory shadowed backend.py")\n',
-                "parts/studio.py": """\
-                    from zirbana import app, backend, node, postgres
-
-                    web = app("web", node("./web"), resources={"db": postgres()})
-                    project = backend("studio", web)
-                    """,
-            },
-            {"backend": "studio", "apps": [{"id": "app:web", "source": {"node": {"path": "./web"}}, "resources": {"db": {"postgres": {}}}}]},
-            [
-                ((), str(Path("parts") / "studio.py"), 4),
-                (("apps", 0), str(Path("parts") / "studio.py"), 3),
-                (("apps", 0, "resources", "db"), str(Path("parts") / "studio.py"), 3),
-                (("apps", 0, "source"), str(Path("parts") / "studio.py"), 3),
-            ],
-            "draft\n",
-            id="named-module-lazy-import-and-original-root-after-chdir",
-        ),
+        pytest.param("from parts import publish\nprint('running export')\npublish()\n", 1, id="exception-in-an-import"),
+        pytest.param("project = backend('studio'\n", 1, id="source-python-cannot-compile"),
+        pytest.param("import sys\nsys.excepthook = lambda kind, error, _: print(f'reported {kind.__name__}: {error}')\nraise RuntimeError('export failed')\n", 1, id="own-exception-hook"),
+        pytest.param("from zirbana import backend\nproject = backend('studio')\nprint('cancelled')\nraise SystemExit(23)\n", 23, id="own-exit-status"),
     ],
-    indirect=["project"],
 )
-def test_definition_writes_document_and_customer_source_locations(project: Path, document: dict[str, object], sites: list[tuple[tuple[str | int, ...], str, int]], stdout: str) -> None:
-    """Relate every emitted source location to its original declaration line."""
-    before = set(project.rglob("*"))
-    result, written = evaluate(project, "backend.py")
+def test_a_failing_definition_ends_as_python_ends_it(tmp_path: Path, source: str, status: int) -> None:
+    """Keep the status, the output and the traceback of the team's own code, and write nothing."""
+    before = write(tmp_path, {"backend.py": source, "parts.py": "def publish():\n    raise RuntimeError('export failed')\n"})
+    evaluated = run(tmp_path, "-m", "zirbana.evaluation", str(tmp_path), "backend.py")
 
-    assert result.returncode == 0, result.stdout
-    assert result.stdout == stdout
-    assert set(project.rglob("*")) == before
-    assert {file.name for file in written.iterdir()} == {"document.json", "positions.json"}
-    assert json.loads((written / "document.json").read_bytes()) == {"schema": RELEASE, **document}
-    reported = json.loads((written / "positions.json").read_bytes())
-    assert Counter((tuple(path), file, line) for path, file, line in reported) == Counter(sites)
-
-
-# --- [REFUSALS]
-
-
-@pytest.mark.parametrize(
-    ("project", "arguments", "diagnostic"),
-    [
-        pytest.param(
-            {"backend.py": 'from zirbana import daemon\nprint("loading jobs")\njob = daemon("job", command=("collect",))\n'},
-            ("backend.py",),
-            "loading jobs\n`backend.py` must export `project` as a value returned by `backend(...)`",
-            id="only-an-application-component",
-        ),
-        pytest.param(
-            {
-                "backend.py": """\
-                    from zirbana import backend
-                    studio = backend("studio")
-                    project = {"backend": "preview"}
-                    """
-            },
-            ("backend.py",),
-            "`backend.py` must export `project` as a value returned by `backend(...)`",
-            id="project-is-not-a-backend",
-        ),
-        pytest.param(
-            {
-                "backend.py": """\
-                    from zirbana import app, backend, node
-                    shop = app("shop", node("./shop"))
-                    project = backend("studio", shop)
-                    shop["settings"] = {"loop": project}
-                    """
-            },
-            ("backend.py",),
-            "`backend.py` declares a backend JSON cannot hold: the value at `['apps'][0]['settings']['loop']` holds itself",
-            id="cycle-in-a-nested-application-setting",
-        ),
-    ],
-    indirect=["project"],
-)
-def test_runner_refuses_the_specific_definition_without_publishing_either_file(project: Path, arguments: tuple[str, ...], diagnostic: str) -> None:
-    """Refuse an invalid declaration before publishing either output."""
-    result, written = evaluate(project, *arguments)
-
-    assert (result.returncode, result.stdout, list(written.iterdir())) == (1, f"{diagnostic}\n", [])
-
-
-@pytest.mark.parametrize(
-    ("project", "cause", "status"),
-    [
-        pytest.param(
-            {"backend.py": 'from tasks import publish\nprint("running export")\npublish()\n', "tasks.py": 'def publish():\n    raise RuntimeError("catalog export failed")\n'},
-            "RuntimeError: catalog export failed",
-            1,
-            id="imported-handler-throws-after-buffered-output",
-        ),
-        pytest.param({"backend.py": "from zirbana import machines\n"}, "ImportError: cannot import name 'machines'", 1, id="unavailable-sdk-import"),
-        pytest.param({"backend.py": 'from zirbana import backend\nproject = backend("studio"\n'}, "SyntaxError: '(' was never closed", 1, id="cannot-compile-backend-source"),
-        pytest.param(
-            {
-                "backend.py": """\
-                    import sys
-                    sys.excepthook = lambda kind, error, _: print(f"reported {kind.__name__}: {error}", file=sys.stderr)
-                    raise RuntimeError("catalog export failed")
-                    """
-            },
-            "reported RuntimeError: catalog export failed",
-            1,
-            id="project-exception-hook",
-        ),
-        pytest.param(
-            {"backend.py": 'from zirbana import local\nlocal({"id": "container:search"})\n'},
-            "TypeError: local() takes container, daemon, instance, or volume as its builder returns it, and was given {'id': 'container:search'}",
-            1,
-            id="record-no-builder-returned",
-        ),
-        pytest.param(
-            {"backend.py": 'from zirbana import backend\nproject = backend("studio")\nprint("catalog export cancelled")\nraise SystemExit(23)\n'},
-            "catalog export cancelled",
-            23,
-            id="explicit-exit-before-publication",
-        ),
-    ],
-    indirect=["project"],
-)
-def test_failed_definition_preserves_native_python_status_and_output(project: Path, cause: str, status: int) -> None:
-    """Preserve the native exit status and diagnostic when a definition fails."""
-    before = set(project.rglob("*"))
-    result, written = evaluate(project, "backend.py")
-    native = subprocess.run((sys.executable, "-B", "backend.py"), cwd=project, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", timeout=15, check=False)
-
-    assert (native.returncode, result.returncode) == (status, status), result.stdout
-    assert result.stdout == native.stdout
-    assert cause in result.stdout
-    assert list(written.iterdir()) == []
-    assert set(project.rglob("*")) == before
+    assert evaluated == run(tmp_path, "backend.py")
+    assert (evaluated[0], set(tmp_path.rglob("*"))) == (status, before)

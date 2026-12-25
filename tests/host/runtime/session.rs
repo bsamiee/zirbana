@@ -12,18 +12,22 @@ use bollard::query_parameters::{CreateContainerOptions, CreateImageOptions};
 use futures::TryStreamExt;
 use jsonrpsee_types::{Id, Response, ResponsePayload, TwoPointZero};
 use rustix::process::{Pid, Signal, kill_process_group};
+use serde_json::json;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::{self, Instant};
-use zirbana_deployment::host::Engine;
+use zirbana_deployment::development::Session;
 use zirbana_deployment::host::paths::{EngineHome, Location};
+use zirbana_deployment::host::{Engine, Run};
 use zirbana_deployment::ownership::{self, NAMESPACE};
 use zirbana_docker::{Docker, Label};
 use zirbana_docker_tests::Object;
+use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_leases::{Client, LeaseKey, LeaseState};
 
 use crate::support::endpoint::{docker_host, local_docker};
+use crate::support::services::{LocalServices, decoded};
 use crate::support::{home, own, removed, unique};
 
 const IMAGE: &str = "busybox@sha256:80e38f9a1b39188b8bdb28879178edb322a4402b081a9aedda1924609decd6f6";
@@ -199,4 +203,35 @@ async fn a_killed_attacher_releases_only_its_lease_and_last_disconnect_reaps_its
     };
     result?;
     Ok(status?)
+}
+
+#[tokio::test]
+async fn a_session_starts_while_the_former_session_of_its_checkout_ends() -> Result<(), Box<dyn core::error::Error>> {
+    let services = LocalServices::new("host-restart").await?;
+    let (host, project) = (&services.host, &services.project);
+    let document = decoded(&services.document(&json!({}), &json!({"containers": [{"id": "container:search", "image": IMAGE, "command": ["sleep", "600"], "lifetime": "ephemeral"}]})))?;
+    let (home, key) = (EngineHome::User(&host.home), LeaseKey::try_new(&project.name)?);
+    let mut server = crate::support::session(&host.home).await?;
+    let mut observer = Client::new(UnixStream::connect(home.path(Location::Socket { version: &host.engine.version })).await?);
+    let run = Run::new("up", host.started);
+    let search = async || Ok::<_, Box<dyn core::error::Error>>(services.docker.container(&project.container_name("search")).await?.and_then(|held| held.id));
+
+    let former = Box::pin(Session::start(&run, &document, host)).await?;
+    let replaced = search().await?.ok_or("the former session started no container")?;
+    drop(former);
+    let holding = Lock::acquire(&home.path(Location::CheckoutLock { project: &project.name }), Access::Exclusive)?;
+    lease_state(&mut observer, &key, |state| state == Some(&LeaseState::Cleaning { waiters: 0 })).await?;
+    let ending = async {
+        lease_state(&mut observer, &key, |state| state == Some(&LeaseState::Cleaning { waiters: 1 })).await?;
+        assert_eq!(search().await?.as_ref(), Some(&replaced), "an ending session removes nothing before it holds its checkout");
+        drop(holding);
+        Ok::<_, Box<dyn core::error::Error>>(())
+    };
+    let starting = Box::pin(Session::start(&run, &document, host));
+    let (session, ended) = time::timeout(2 * WAIT, async { tokio::join!(starting, ending) }).await?;
+    let (session, ()) = (session?, ended?);
+    let started = search().await?.ok_or("the next session started no container")?;
+    assert_ne!(started, replaced, "the next session starts its own container");
+    drop(session);
+    Ok(server.kill().await?)
 }

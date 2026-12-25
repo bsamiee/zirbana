@@ -9,5 +9,5 @@
     "module": "nodenext",
     "types": ["node"]
   },
-  "include": ["host/fixtures", "sdks/typescript"]
+  "include": ["crates/definition", "host/fixtures", "sdks/typescript"]
 }
