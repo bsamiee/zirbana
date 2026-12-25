@@ -175,6 +175,21 @@ async fn held_work(connection: &mut PgConnection, owner: &str) -> Result<Option<
     }
 }
 
+pub(crate) async fn awaited<'run>(
+    runtime: (&Docker, &Project),
+    declared: impl Iterator<Item = &'run Name>,
+    record: &'run Record,
+    bound: NonZero<usize>,
+) -> Result<BTreeSet<Name>, DeploymentError> {
+    let declared = declared.collect::<BTreeSet<_>>();
+    let left = running(runtime, historical(record.instances.keys().filter(|name| !declared.contains(name)), record).collect()).await?;
+    let (sending, silent) = observed(runtime, historical(declared, record).filter(|_| !left.is_empty()), bound).await;
+    let is_unread = silent.values().any(|failure| !is_gone(failure));
+    let sent = sending.values().flat_map(|work| work.queues.values()).filter(|held| held.undelivered);
+    let homes = sent.filter_map(|held| Some(home(held.destination.as_ref()?)?.instance)).collect::<BTreeSet<_>>();
+    Ok(left.into_iter().map(|(stored, _)| stored.name.clone()).filter(|name| is_unread || homes.contains(name)).collect())
+}
+
 fn home(RemoteQueue { database, .. }: &RemoteQueue) -> Option<Database> {
     let database = database.as_ref()?;
     Some(Database { instance: database.instance.parse().ok()?, name: database.name.clone() })
@@ -288,41 +303,37 @@ pub(crate) fn routes(instances: &[Instance], target: &Name) -> Result<Routes, De
 }
 
 impl Routes {
-    pub(crate) async fn retain(&mut self, runtime: (&Docker, &Project), record: &Record, bound: NonZero<usize>) -> Result<BTreeSet<Name>, DeploymentError> {
-        let left = running(runtime, historical(record.instances.keys().filter(|name| !self.instances.contains(*name)), record).collect()).await?;
-        let leaving = left.iter().map(|(stored, _)| stored.name).collect::<BTreeSet<_>>();
-        let (observed, unread) = observed(runtime, historical(&self.instances, record).chain(left), bound).await;
-        let (gone, unread): (Vec<_>, Vec<_>) = unread.into_iter().filter(|(database, _)| !leaving.contains(&database.instance)).partition(|(_, failure)| is_gone(failure));
+    pub(crate) async fn retain(&mut self, runtime: (&Docker, &Project), record: &Record, awaited: BTreeSet<Name>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+        self.instances.extend(awaited);
+        let (observed, unread) = observed(runtime, historical(&self.instances, record), bound).await;
+        let (gone, unread): (Vec<_>, Vec<_>) = unread.into_iter().partition(|(_, failure)| is_gone(failure));
         DeploymentError::all(unread.into_iter().map(|(_, failure)| failure))?;
         for (database, _) in gone.iter().filter(|(database, _)| !self.bindings.contains_key(database)) {
             tracing::warn!(%database, "A recorded database that exchanged messages is gone from its server, and what it still had to send went with it");
         }
-        let staying = observed.iter().filter(|(source, _)| !leaving.contains(&source.instance));
-        let sent = staying.clone().flat_map(|(_, work)| work.queues.values()).filter(|held| held.undelivered);
-        let awaited = sent.filter_map(|held| Some(home(held.destination.as_ref()?)?.instance)).filter(|name| leaving.contains(name)).collect();
-        for (source, work) in staying {
-        let outbound = work.queues.iter().filter(|(_, held)| held.retained).filter_map(|(queue, held)| Some((queue, held.is_publishing(), held.destination.as_ref()?))).collect::<Vec<_>>();
-        if work.local || !outbound.is_empty() {
-            let homes = self.bindings.entry(source.clone()).or_default();
-            for (queue, is_publishing, destination) in outbound {
-                match (homes.entry(queue.clone()), receiver(&observed, queue, destination)) {
-                    (Entry::Occupied(route), _) if home(destination).as_ref() == Some(route.get()) => {}
-                    (Entry::Occupied(_), _) =>
-                        return Err(DeploymentError::Unsupported {
-                            target: source.instance.clone(),
-                            reason: format!("PostgreSQL work {queue} in {} cannot use the declared destination while its earlier delivery remains unresolved", source.name),
-                        }),
-                    (Entry::Vacant(route), Some(home)) => drop(route.insert(home.clone())),
-                    (Entry::Vacant(_), None) if is_publishing =>
-                        tracing::warn!(queue, application = %destination.app, database = %source, "Messages stay in the outbox because no database here receives their queue"),
-                    (Entry::Vacant(_), None) => {}
+        for (source, work) in &observed {
+            let outbound = work.queues.iter().filter(|(_, held)| held.retained).filter_map(|(queue, held)| Some((queue, held.is_publishing(), held.destination.as_ref()?))).collect::<Vec<_>>();
+            if work.local || !outbound.is_empty() {
+                let homes = self.bindings.entry(source.clone()).or_default();
+                for (queue, is_publishing, destination) in outbound {
+                    match (homes.entry(queue.clone()), receiver(&observed, queue, destination)) {
+                        (Entry::Occupied(route), _) if home(destination).as_ref() == Some(route.get()) => {}
+                        (Entry::Occupied(_), _) =>
+                            return Err(DeploymentError::Unsupported {
+                                target: source.instance.clone(),
+                                reason: format!("PostgreSQL work {queue} in {} cannot use the declared destination while its earlier delivery remains unresolved", source.name),
+                            }),
+                        (Entry::Vacant(route), Some(home)) => drop(route.insert(home.clone())),
+                        (Entry::Vacant(_), None) if is_publishing =>
+                            tracing::warn!(queue, application = %destination.app, database = %source, "Messages stay in the outbox because no database here receives their queue"),
+                        (Entry::Vacant(_), None) => {}
+                    }
                 }
             }
         }
-    }
         let destinations = self.bindings.values().flat_map(|routes| routes.values().cloned()).collect::<BTreeSet<_>>();
         destinations.into_iter().for_each(|home| _ = self.bindings.entry(home).or_default());
-        Ok(awaited)
+        Ok(())
     }
 
     fn bound(&self, record: &Record) -> Result<Vec<Binding>, DeploymentError> {

@@ -40,7 +40,7 @@ use crate::ingress::{Publication, ROUTES, dns, edge, publications, routed};
 use crate::inventory::{Inventory, Provision, Reached, ssh};
 use crate::machines::servers;
 use crate::network::Topology;
-use crate::ownership::{WorkloadLabel, labelled, unit, units};
+use crate::ownership::{WorkloadLabel, labelled, unit};
 use crate::plan::Planner;
 use crate::release::{Contents, Running, evidence, is_resumed};
 use crate::state::{Snapshot, claimed, environment};
@@ -260,11 +260,7 @@ impl<'plan> Planning<'plan> {
     pub(crate) fn keeps(&self, address: &Address) -> bool { !self.placement.dependencies.declares(address) && self.state.protection(address).is_some() }
 
     pub(crate) fn kept_units(&self) -> &BTreeSet<String> {
-        self.kept.get_or_init(|| {
-            let project = &self.operator.project;
-            let awaited = self.inventory.awaited.iter().flat_map(|name| units(project, name));
-            self.state.kept_units(project, |address| self.placement.dependencies.declares(address)).into_iter().chain(awaited).collect()
-        })
+        self.kept.get_or_init(|| self.state.kept_units(&self.operator.project, &self.inventory.awaited, |address| self.placement.dependencies.declares(address)))
     }
 
     pub(crate) fn running_apps(&self) -> &BTreeMap<Name, BTreeSet<Name>> {

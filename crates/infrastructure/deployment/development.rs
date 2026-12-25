@@ -27,6 +27,7 @@ use zirbana_leases::{Client, LeaseKey};
 use zirbana_machine::Machine;
 use zirbana_placement::catalog::{ServiceEngine, service_memory};
 use zirbana_placement::resources::Resources;
+use zirbana_placement::services::Instance;
 use zirbana_provisioning::graph::Graph;
 use zirbana_service_manager::ServiceError;
 use zirbana_service_manager::supervision::Scope;
@@ -55,7 +56,7 @@ use crate::services::ports::Operations;
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::state::{Claim, ClaimStore, Snapshot};
 use crate::worker::finish;
-use crate::{DeploymentError, Exchange};
+use crate::{DeploymentError, Exchange, worker};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -273,11 +274,12 @@ impl<'run> LocalEnvironment<'run> {
         both(installed.map_err(translated), supervised.map_err(translated))
     }
 
-    fn disposable(&self, observed: Observation, state: &Snapshot) -> Observation {
+    async fn disposable(&self, docker: &Docker, observed: Observation, state: &Snapshot) -> Result<Observation, DeploymentError> {
         let declared = self.resources.dependencies(self.document);
-        let kept = state.kept_units(&self.project, |address| declared.declares(address));
+        let awaited = worker::awaited((docker, &self.project), self.resources.instances.iter().map(Instance::name), &state.services, self.bound).await?;
+        let kept = state.kept_units(&self.project, &awaited, |address| declared.declares(address));
         let serving = observed.containers.iter().filter(|held| name_of(held).is_some_and(|name| kept.contains(name))).filter_map(|held| held.id.clone()).collect();
-        Observation { serving, ..observed }
+        Ok(Observation { serving, ..observed })
     }
 
     async fn operations(
