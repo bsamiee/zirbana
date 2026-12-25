@@ -155,7 +155,7 @@ impl<'run> AppRelease<'run> {
 impl<'run> Deploying<'run> {
     fn app(&self, name: &Name) -> Result<&AppRelease<'run>, DeploymentError> { self.apps.get(name).ok_or_else(|| DeploymentError::Unplaced { environment: name.clone() }) }
 
-    const fn apps_on<'host>(&'host self, runtime: &'host hosts::Runtime, docker: &'host Docker) -> AppHost<'host> {
+    fn apps_on<'host>(&'host self, runtime: &'host hosts::Runtime, docker: &'host Docker) -> AppHost<'host> {
         AppHost { docker, daemon: &runtime.daemon, project: &self.operator.project, observed: &runtime.settled, bound: self.bound }
     }
 
@@ -234,7 +234,7 @@ impl<'run> Deploying<'run> {
         let replicas = (1..=copies.get()).map(NonZero::new).collect::<Vec<_>>();
         let (name, process) = app.processes().find(|(declared, _)| **declared == reference.process).ok_or_else(|| DeploymentError::Unplaced { environment: reference.process.clone() })?;
         let workload = Workload { app, name, process, mode, image, configuration: &configuration };
-        let desired = self.wanted().map(|(.., name)| name).collect();
+        let desired = self.wanted().map(|(.., unit)| unit).collect();
         let (started, failed) = self.apps_on(runtime, &runtime.docker).launch(&workload, &replicas, &desired).await?;
         let placed = started.iter().filter_map(|launch| replica(on.name(), launch)).collect::<BTreeMap<_, _>>();
         let advancing = held.advance(self.claim, |next| {
@@ -330,7 +330,7 @@ impl<'run> Deploying<'run> {
         held: Published,
         record: impl AsyncFnOnce(&Publication) -> Result<(), DeploymentError>,
     ) -> Result<Publication, DeploymentError> {
-        let engine = |name: &Name| -> Result<(&'run zirbana_docker::Docker, Option<IpAddr>), DeploymentError> {
+        let engine = |name: &Name| -> Result<(&'run Docker, Option<IpAddr>), DeploymentError> {
             let host = self.host(name)?;
             Ok((&host.ready()?.docker, self.paths(|paths| origin(paths, &host.machine.id))?))
         };

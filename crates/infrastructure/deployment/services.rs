@@ -1,8 +1,10 @@
 use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Report;
 use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
+
 use bollard::models::Volume;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
@@ -27,15 +29,15 @@ use zirbana_postgres::installation::Installation;
 use zirbana_postgres::{Server, docker};
 use zirbana_registry::PinnedImage;
 use zirbana_valkey::container::Engine;
+
 use self::containers::{Definition, ServiceContainer, ServiceInstance, specs};
 use self::ports::{Installing, Operations};
 use self::postgres::queues::{QueueRequest, roles};
 use self::postgres::schemas::{SchemaInput, SchemaInputs};
 use self::postgres::{DatabaseRequest, InstalledServer};
 use crate::containers::{ContainerHost, pinned, planned};
-use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
-use std::error::Report;
 use crate::record::{self, CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, Unrecorded, draw_credentials, draw_secrets};
+use crate::state::Claim;
 use crate::worker::{draining_receivers, exchanges};
 use crate::{DeploymentError, FailureClass, RecordError};
 
