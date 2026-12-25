@@ -33,15 +33,12 @@ impl requests::Command for Exec {
     async fn execute(self, lifetime: &Run, host: &Host, streams: Option<Streams<'_>>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
         Box::pin(defined(lifetime, host, async |run, definition| {
             let (mut command, mut session) = Box::pin(self.prepare(run, definition.document(), host)).await?;
-            let (open, is_captured, mut lost) = (lifetime.unlimited(), streams.is_some(), None);
+            let (open, is_captured) = (lifetime.unlimited(), streams.is_some());
             let interrupted = async {
                 tokio::select! {
-                    failure = session.wait(&host.home) => {
-                        lost = Some(failure);
-                        Cancel::Requested
-                    }
-                    cancel = run.interrupted(), if is_captured => cancel,
-                    cancel = open.cancelled(), if !is_captured => cancel,
+                    failure = session.wait(&host.home) => failure,
+                    cancel = run.interrupted(), if is_captured => run.ended(cancel),
+                    cancel = open.cancelled(), if !is_captured => open.ended(cancel),
                 }
             };
             let ended = match streams {
@@ -51,7 +48,7 @@ impl requests::Command for Exec {
                     captured.map_err(|source| DeploymentError::from(source).during("run the command"))
                 }
             };
-            session.finish(DeploymentError::cleaned(ended, lost.map_or(Ok(()), Err))).await
+            DeploymentError::interrupted(session.finish(ended.flatten()).await)
         }))
         .await
     }

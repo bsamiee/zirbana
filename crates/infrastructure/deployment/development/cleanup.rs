@@ -99,7 +99,10 @@ pub async fn collect(home: EngineHome<'_>, stop: &CancellationToken) -> Result<R
             Err(failure) if failure.is_stopped() => (None, None),
             Err(failure) => (None, Some(DeploymentError::from(failure))),
         };
-        let (engines, unread) = checkouts::engines(home, selected).await.map_or_else(|failure| (BTreeMap::new(), Some(failure)), |engines| (engines, None));
+        let (engines, unread) = match checkouts::engines(home, selected.clone()).await {
+            Ok(engines) => (engines, None),
+            Err(failure) => (selected.into_iter().map(|docker| (String::new(), docker)).collect(), Some(failure)),
+        };
         let dockers = engines.values().cloned().collect::<Vec<_>>();
         let (expired, sessions) = tokio::join!(expire(&dockers, home, now, bound), collect_sessions(&dockers, home, bound));
         let failures = unreachable.into_iter().chain(unread).chain(expired.err()).chain(sessions.err()).collect::<Vec<_>>();
