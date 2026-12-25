@@ -10,6 +10,7 @@ use itertools::Itertools;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::postgres::PgSslMode;
 use url::Host;
 use uuid::Uuid;
@@ -94,7 +95,7 @@ impl Change {
         let (name, address, backend) = (instance.name(), instance.address().child(Segment::Runtime), &operator.document.backend);
         let refuse = |reason: &str| unsupported_by(name, reason);
         let (provider, origin) = (managed(instance).ok_or_else(|| refuse("names no managed PostgreSQL"))?, origin(named, instance));
-        let resource = format!("db-{}", hex::encode(&hmac_sha256::Hash::hash(format!("{backend}/{}/{name}", named.id.name()).as_bytes())[..12]));
+        let resource = format!("db-{}", hex::encode(&Sha256::digest(format!("{backend}/{}/{name}", named.id.name()).as_bytes()).0[..12]));
         let major = instance.placed.major.ok_or_else(|| refuse("no supported PostgreSQL major was resolved"))?;
         let team = operator.accounts.database_account(&resource, provider)?;
         let servers: &dyn Supplier<Server> = &team;
