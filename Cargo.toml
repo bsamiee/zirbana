@@ -53,6 +53,7 @@ zirbana-mesh-networks = { path = "crates/networking/mesh-networks", version = "=
 zirbana-virtual-networks = { path = "crates/networking/virtual-networks", version = "=0.0.0" }
 zirbana-jobs = { path = "crates/messaging/jobs", version = "=0.0.0" }
 zirbana-docker-tests = { path = "tests/crates/containers/docker" }
+zirbana-faults = { path = "tests/faults" }
 zirbana-jobs-tests = { path = "tests/crates/messaging/jobs" }
 zirbana-placement-tests = { path = "tests/crates/infrastructure/placement" }
 zirbana-project-tests = { path = "tests/crates/definition/project" }
@@ -274,8 +275,10 @@ regex = { version = "1.13.2", default-features = false, features = ["std"] }
 email_address = { version = "0.3.1", default-features = false }
 hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
 hex-literal = { version = "1.1.0", default-features = false }
+hmac = { version = "0.13.0", default-features = false }
 hmac-sha256 = { version = "1.1.17", default-features = false }
 serde_jcs = { version = "1.0.0", default-features = false }
+sha1 = { version = "0.11.0", default-features = false }
 
 # --- [PROPERTY_LISTS]
 
