@@ -22,8 +22,7 @@ fn main() -> Result<(), Unset> {
 - `Unset` holds one `Fault` per variable that is missing or malformed, with the name of the variable and the `Reason`
 - `Unset` advises `zirbana exec` in its message after `read` alone
 - `Secret` derefs to `str`, prints as `<hidden>` and is built from text with `Secret::from`
-- `Option<T>` is `None` when none of the variables of `T` is set. A connection that is set in part is a fault, and an empty variable is set
-- `SOURCE` is the text of the reading types, for a generator writing them into an app without this dependency
+- `SOURCE` is the text of the reading types, for a generator writing them into an app without this dependency. Leave out its `#[macro_export]` there
 
 ## [01]-[TESTS]
 
@@ -52,30 +51,39 @@ fn main() -> Result<(), Unset> {
 
 ## [02]-[RECORDS_OF_YOUR_OWN]
 
-Implement `Value` to read a type from the variables that start with a name. Read every field before the first `?`, so the error names all faults together.
+State each field once with its type and the end of its variable's name. An error names the faults of all fields together.
 
 ```rust
-use core::time::Duration;
+use zirbana_resources::{RelationalDatabase, Resource, Secret, Unset, Value, Variables, record};
 
-use zirbana_resources::{RelationalDatabase, Secret, Value, Variables};
-
-struct Search {
-    database: RelationalDatabase,
-    token: Option<Secret>,
-    timeout: Duration,
+record! {
+    /// What the search service needs.
+    pub struct Search {
+        database: RelationalDatabase = "DATABASE",
+        token: Secret = "TOKEN",
+        /// Seconds to wait for an answer.
+        timeout: Seconds = "TIMEOUT",
+    }
 }
 
-impl Value for Search {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seconds(pub u64);
+
+impl Value for Seconds {
     fn read(variables: &mut Variables<'_>) -> Option<Self> {
-        let database = variables.property("DATABASE");
-        let token = variables.property("TOKEN");
-        let timeout = variables.at("TIMEOUT").parsed("a number of seconds", |text| text.parse().ok());
-        Some(Self { database: database?, token: token?, timeout: Duration::from_secs(timeout?) })
+        variables.parsed("a number of seconds", |text| text.parse().ok()).map(Self)
     }
+}
+
+const SEARCH: Resource<Search> = Resource::new("shop", "SEARCH");
+
+fn main() -> Result<(), Unset> {
+    println!("{} seconds", SEARCH.read()?.timeout.0);
+    Ok(())
 }
 ```
 
-`Resource::<Search>::new("shop", "SEARCH")` reads `SEARCH_DATABASE_HOST`, `SEARCH_TOKEN` and `SEARCH_TIMEOUT`. `property` reads any `Value`, and `at` with `parsed` any other type. The message of a malformed value shows the value, so read a credential as `Secret`.
+`SEARCH` reads `SEARCH_DATABASE_HOST`, `SEARCH_TOKEN` and `SEARCH_TIMEOUT`. A field takes any type with `Value`, `Debug`, `Clone` and `Eq`. The message of a malformed value shows the value, so read a credential as `Secret`.
 
 ## [03]-[POSTGRESQL_URLS]
 
