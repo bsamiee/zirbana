@@ -292,7 +292,7 @@ pub(super) async fn probe(request: Probe, run: &Run, host: &Host, reply: &mut dy
     let mut record = async |check: Check<'_>| {
         store.record_check(&check).await?;
         reply.send(&check)?;
-        Ok::<_, DeploymentError>(check.answer.failure.is_none())
+        Ok::<_, DeploymentError>(check.failure.is_none())
     };
     if watch {
         let mut checks = pin!(probe.checks());

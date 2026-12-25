@@ -40,7 +40,7 @@ async fn watch_shop(endpoint: Url, receiver: Url) -> Result<(), Box<dyn Error>> 
 - Each check opens a new connection and completes a full TLS handshake, so a renewed certificate shows on the next check
 - Checks report when the certificate they received expires
 - Requests name this package in `User-Agent` unless the caller states another, and reach loopback addresses without a proxy
-- `HttpRequest::answer_limit` ends the read of a body after 1 MiB. Set it to 0 to judge a stream by its status alone
+- `HttpRequest::answer_limit` ends the read of a body after 1 MiB. Event streams pass on their status alone, and 0 judges any other endless body the same way
 - `Probe::checks` yields one check per interval
 
 ## [02]-[OBJECTIVES]
@@ -64,7 +64,8 @@ Rule name and subject identify an alert. Subjects are a probe or a metric series
 - Alerts whose rule left the definition end with the next `record_alerts`. Without rules, all alerts of that definition end
 - `deliver` posts notifications in order with `delivery` as the `Idempotency-Key`
 - Notifications refused with HTTP 400, 413 or 422 are settled and listed in `refused`. Those in `failures` stay pending
-- Unreachable receivers and refused credentials hold back all notifications, other refusals the later ones of the same alert
+- HTTP 409 and 500 hold back the later notifications of the same alert, any other failure all of them
+- Recording an alert as not firing ends it for a subject that was retired
 - `pending` and `acknowledge` serve any other transport. Acknowledging a notification settles the earlier ones of its alert
 - `BurnRateRule` alerts on how fast an objective spends its error budget
 - `ThresholdRule` alerts on numbers that stay above or below a limit, or on their absence

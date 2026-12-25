@@ -31,7 +31,7 @@ async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 
     let query = Query { metric: Some("queue.depth".to_owned()), step: Some("5m".parse()?), ..Query::default() };
     for series in store.series(&query, now).await?.records {
-        println!("{series}: {:?}", series.samples);
+        println!("{series}");
     }
     Ok(())
 }
@@ -62,14 +62,14 @@ async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 | :-----: | :---------- | :--------------------------------------------------------------------------------- |
 |  [01]   | `batches`   | Raw batches, newest first, holding the records that match. `signal` selects one    |
 |  [02]   | `series`    | Metric series with the last value of each step, and a rate per second for counters |
-|  [03]   | `errors`    | Newest exception groups, failed spans and error logs                               |
+|  [03]   | `errors`    | Newest exception groups, failed spans and error logs, each with name and message   |
 |  [04]   | `latencies` | Requests, failures and percentiles for each route                                  |
 
 - `severity` and `contains` select log records. `contains` matches consecutive words of the body, the last one by its start
 - `series` returns the latest value when `step` is absent. Rates continue across a counter reset, which a later start time or a lower value shows
 - Histograms and summaries become the series `<name>_count` and `<name>_sum`. Naming the metric selects both
 - Error reports give the first occurrence the store holds, which can precede the period asked for, and the batch of the latest
-- Latency and error reports count a repeated span once
+- Latency and error reports count a span that is sent again once. A later report replaces an earlier one with the same start
 - `latencies` with a `baseline` deployment adds its timings and the change in p50, p95, p99 and error rate
 
 ## [03]-[FEATURES]
@@ -93,6 +93,8 @@ async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 - Exports retry what the receiver marks as retryable until their timeout, and reach loopback receivers without a proxy
 - `OtlpExporter::forward` sends OTLP protobuf on without decoding it
 - `OtlpReceiver` works on `requests` exports at once, and the others wait within `timeout`. A batch that arrived whole is stored even if its sender leaves
+- Text that is not UTF-8 is repaired. A record that cannot be read is left out, the rest of its batch is stored, and the sender hears how many were rejected and why
+- `DeliveryError::disposition` says whether a batch is refused for good, can be sent again after a delay, or waits for a change
 - `serve` finishes its writes before it returns. With `router`, your server sets the HTTP/2 windows
 - `scrape` returns the metrics it read and, for each metric, the series it refused with the reason. It limits response bytes and time
 - The labels of `target_info`, `job` and `instance` describe the resource and win over the attributes you pass

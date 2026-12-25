@@ -10795,7 +10795,6 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "backon",
- "derive_more",
  "flate2",
  "fs-err",
  "futures",
@@ -10813,6 +10812,7 @@ dependencies = [
  "proptest",
  "prost",
  "rcgen",
+ "regex",
  "reqwest",
  "rstest",
  "serde",
