@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::error::Report;
 use std::sync::Arc;
 
-use futures::future::{BoxFuture, FusedFuture, FutureExt, Shared, TryFutureExt};
+use futures::future::{BoxFuture, FutureExt, Shared, TryFutureExt};
 use futures::stream::{FuturesUnordered, StreamExt};
 use jiff::fmt::friendly::SpanPrinter;
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,7 @@ use crate::duration::PositiveDuration;
 use crate::errors::JobsError;
 use crate::job::{Cancellation, CancellationReason, Completion, Envelope, Outcome};
 use crate::schedule::Schedule;
-use crate::workflow::{Delivery, StepRequest};
+use crate::workflow::Delivery;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -104,9 +104,7 @@ impl Worker {
 
     pub async fn complete(&self, completion: Completion) -> Result<(), JobsError> { self.answered(|reply| Input::Completed(completion, reply)).await.map(drop) }
 
-    pub(crate) async fn request_step(&self, request: StepRequest) -> Recorded { self.answered(|reply| Input::StepRequested(request, reply)).await }
-
-    async fn answered(&self, input: impl FnOnce(Reply) -> Input) -> Recorded {
+    pub(crate) async fn answered(&self, input: impl FnOnce(Reply) -> Input) -> Recorded {
         let (reply, answer) = oneshot::channel();
         drop(self.inputs.send(input(reply)));
         match answer.await {
@@ -127,18 +125,18 @@ impl Worker {
         let mut stop = pin!(stop.fuse());
         let (mut handling, mut settling) = (FuturesUnordered::new(), FuturesUnordered::new());
         let mut cancellations = BTreeMap::<Uuid, watch::Sender<Option<CancellationReason>>>::new();
-        let mut failure = None;
-        let ended = loop {
+        let mut ended = Ok(());
+        loop {
             let free = slots.get().saturating_sub(u16::try_from(handling.len()).unwrap_or(u16::MAX));
             tokio::select! {
                 biased;
-                () = &mut stop, if !stop.is_terminated() => self.shutdown(),
+                () = &mut stop => self.shutdown(),
                 Some(handled) = handling.next() => {
                     let (delivery, completion): (Uuid, Option<Completion>) = handled;
                     cancellations.remove(&delivery);
                     settling.extend(completion.map(|completion| self.settle(completion)));
                 }
-                Some(()) = settling.next() => {}
+                () = settling.by_ref().collect::<()>(), if !settling.is_empty() => {}
                 polled = self.poll(free) => match polled {
                     Ok(WorkerEvent::Work(envelope)) => {
                         let (delivery, (cancel, cancelled)) = (envelope.lease.delivery, watch::channel(None));
@@ -146,24 +144,26 @@ impl Worker {
                         handling.push(self.handle(envelope, cancelled, &process).map(move |completion| (delivery, completion)));
                     }
                     Ok(WorkerEvent::Cancel(Cancellation { lease, reason })) => cancellations.get(&lease.delivery).into_iter().for_each(|cancel| _ = cancel.send_replace(Some(reason))),
-                    Ok(WorkerEvent::Shutdown) => break Ok(()),
-                    Err(error) if self.inputs.is_closed() => break Err(error),
+                    Ok(WorkerEvent::Shutdown) => break,
                     Err(error) => {
-                        failure.get_or_insert(error);
+                        ended = ended.and(Err(error));
+                        if self.inputs.is_closed() {
+                            break;
+                        }
                         self.shutdown();
                     }
                 },
             }
-        };
+        }
         drop(cancellations);
         settling.collect::<()>().await;
         handling.map(drop).collect::<()>().await;
-        failure.map_or(ended, Err)
+        ended
     }
 
     async fn handle<R: Into<Outcome>>(&self, envelope: Envelope, cancelled: watch::Receiver<Option<CancellationReason>>, process: &impl AsyncFn(&Delivery<'_>) -> R) -> Option<Completion> {
-        let delivery = Delivery { worker: self, envelope, cancelled, turn: Mutex::new(()), released: AtomicBool::new(false), cooperative: AtomicBool::new(false) };
-        let (lease, mut latest) = (delivery.envelope.lease, delivery.cancelled.clone());
+        let delivery = Delivery { worker: self, envelope, cancelled, turn: Mutex::default(), released: AtomicBool::default(), cooperative: AtomicBool::default() };
+        let lease = delivery.envelope.lease;
         let span = tracing::info_span!(
             "process work",
             otel.kind = "consumer",
@@ -176,30 +176,33 @@ impl Worker {
         if let Err(error) = delivery.envelope.continue_trace(&span) {
             tracing::trace!(error = %Report::new(&error), "Could not attach the sender's trace to the handler span");
         }
-        let mut handled = pin!(AssertUnwindSafe(async { Into::<Outcome>::into(process(&delivery).await) }).catch_unwind().map_err(|payload| panicked(&*payload)).instrument(span));
-        let ended = tokio::select! {
-            biased;
-            ended = &mut handled => Some(ended),
-            reason = delivery.reason() => {
-                let grace = if delivery.cooperative.load(Ordering::Relaxed) { self.config.grace_period.get() } else { Duration::ZERO };
-                let limit = self.config.timeout.filter(|_| reason == CancellationReason::Timeout);
-                let overrun = limit.map(|limit| format!("ran longer than {}", SpanPrinter::new().unsigned_duration_to_string(&limit.get())));
-                tokio::select! {
-                    biased;
-                    Ok(_) = latest.wait_for(|stated| *stated == Some(CancellationReason::Shutdown)) => None,
-                    ended = &mut handled => Some(ended.map(|outcome| match outcome {
-                        Outcome::Retry { delay, reason: None } => Outcome::Retry { delay, reason: overrun },
-                        stated => stated,
-                    })),
-                    () = time::sleep(grace) => overrun.map(Err),
-                }
+        let handling = AssertUnwindSafe(async { Into::<Outcome>::into(process(&delivery).await) }).catch_unwind().map_err(|payload| panicked(&*payload)).instrument(span);
+        let expiring = async {
+            delivery.reason().await;
+            let mut latest = delivery.cancelled.clone();
+            let grace = if delivery.cooperative.load(Ordering::Relaxed) { self.config.grace_period.get() } else { Duration::ZERO };
+            tokio::select! {
+                Ok(_) = latest.wait_for(|stated| *stated == Some(CancellationReason::Shutdown)) => {}
+                () = time::sleep(grace) => {}
             }
         };
-        let outcome = ended?.unwrap_or_else(|reason| {
-            tracing::error!(job = %lease.id, delivery = %lease.delivery, attempt = lease.attempt.get(), reason, "Worker handler did not finish");
-            Outcome::Retry { delay: None, reason: Some(reason) }
-        });
-        (!delivery.released.load(Ordering::Relaxed)).then(|| lease.completion(outcome))
+        let ended = tokio::select! {
+            biased;
+            ended = handling => Some(ended),
+            () = expiring => None,
+        };
+        let has_timed_out = *delivery.cancelled.borrow() == Some(CancellationReason::Timeout);
+        let overrun = self.config.timeout.filter(|_| has_timed_out).map(|limit| format!("ran longer than {}", SpanPrinter::new().unsigned_duration_to_string(&limit.get())));
+        let outcome = match (ended, overrun) {
+            (Some(Ok(Outcome::Retry { delay, reason })), overrun) => Outcome::Retry { delay, reason: reason.or(overrun) },
+            (Some(Ok(outcome)), _) => outcome,
+            (Some(Err(reason)), _) | (None, Some(reason)) => {
+                tracing::error!(job = %lease.id, delivery = %lease.delivery, attempt = lease.attempt.get(), reason, "Worker handler did not finish");
+                Outcome::Retry { delay: None, reason: Some(reason) }
+            }
+            (None, None) => return None,
+        };
+        (!delivery.released.into_inner()).then(|| lease.completion(outcome))
     }
 
     async fn settle(&self, completion: Completion) {

@@ -3,8 +3,7 @@ use core::assert_matches;
 use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
-use zirbana_registry::credentials::HostCredential;
-use zirbana_registry::{AuthConfig, Credential, Host, RegistryError};
+use zirbana_registry::{AuthConfig, Credential, Host};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -15,13 +14,13 @@ fn aladdin() -> Credential { Credential::Password("Aladdin".to_owned(), "open se
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn each_host_finds_the_credential_docker_login_wrote_for_it_in_whichever_source_can_be_read() -> Outcome<()> {
+async fn each_host_finds_the_credential_docker_login_wrote_for_it_and_none_past_a_source_nobody_can_read() -> Outcome<()> {
     const STATED: &str = r#"{"auths":{"ghcr.io":{"auth":"QWxhZGRpbjpvcGVuIHNlc2FtZQ=="},"quay.io":{}}}"#;
     let home = TempDir::new()?;
     let file = home.path().join("config.json");
     let found = async |document: &str, host: &str| {
         let config = AuthConfig { document: Some(document.into()), file: Some(file.clone()), ..AuthConfig::default() };
-        Outcome::Ok(config.find(&host.parse()?).await?.map(|held| held.credential))
+        Outcome::Ok(config.find(&host.parse()?).await?)
     };
     assert_eq!(found(STATED, "docker.io").await?, None, "no file is written yet");
     let written = json!({ "auths": {
@@ -33,7 +32,8 @@ async fn each_host_finds_the_credential_docker_login_wrote_for_it_in_whichever_s
     assert_eq!(found(STATED, "ghcr.io").await?, Some(aladdin()), "the stated document precedes the file");
     assert_eq!(found(STATED, "team.azurecr.io").await?, Some(Credential::Identity("refresh".into())));
     assert_eq!((found(STATED, "quay.io").await?, found(STATED, "registry.example").await?), (None, None), "an empty entry and no entry");
-    assert_eq!(found("no JSON", "docker.io").await?, Some(aladdin()), "Docker Hub by its legacy address, in the file beside an unreadable document");
+    assert_eq!(found(STATED, "docker.io").await?, Some(aladdin()), "Docker Hub by its legacy address");
+    assert!(found("no JSON", "docker.io").await.is_err(), "an unreadable document is reported, and the file after it is not asked");
     fs_err::write(&file, "no JSON")?;
     assert_eq!(found(STATED, "ghcr.io").await?, Some(aladdin()), "the document beside an unreadable file");
     Ok(())
@@ -46,9 +46,8 @@ async fn each_host_finds_the_credential_docker_login_wrote_for_it_in_whichever_s
 async fn a_credential_that_cannot_be_read_names_its_registry_and_no_secret(#[case] document: &str) -> Outcome<()> {
     let config = AuthConfig { document: Some(document.into()), ..AuthConfig::default() };
     let refused = config.find(&"ghcr.io".parse()?).await;
-    assert_matches!(&refused, Err(RegistryError::Credential { host, .. }) if host.to_string() == "ghcr.io", "{document}");
-    let held = HostCredential { host: Host::DOCKER_HUB, credential: aladdin() };
-    assert!(!format!("{refused:?} {held:?} {config:?}").contains("sesame"));
+    assert_matches!(&refused, Err(unread) if unread.host.to_string() == "ghcr.io", "{document}");
+    assert!(!format!("{refused:?} {:?} {config:?}", aladdin()).contains("sesame"));
     Ok(())
 }
 

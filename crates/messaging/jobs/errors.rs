@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
 use serde::Serialize;
+#[cfg(feature = "postgres")]
+use sqlx::error::DatabaseError;
 use tokio::task::JoinError;
 use uuid::Uuid;
 #[cfg(feature = "postgres")]
@@ -29,27 +31,17 @@ pub enum ErrorCode {
 #[cfg(feature = "postgres")]
 impl From<&sqlx::Error> for ErrorCode {
     fn from(source: &sqlx::Error) -> Self {
-        match source {
-            sqlx::Error::Database(error) => match error.code().as_deref().map(str::as_bytes) {
-                Some(b"JB001") => Self::LeaseExpired,
-                Some(b"JB002") => Self::UnknownQueue,
-                Some(b"JB003") => Self::InvalidArgument,
-                Some(b"JB004") => Self::NonDeterministic,
-                Some(b"JB005") => Self::WrongQueueKind,
-                Some(b"JB006") => Self::QueueRetired,
-                _ => Cause::from(source).into(),
+        match source.as_database_error().and_then(DatabaseError::code).as_deref() {
+            Some("JB001") => Self::LeaseExpired,
+            Some("JB002") => Self::UnknownQueue,
+            Some("JB003") => Self::InvalidArgument,
+            Some("JB004") => Self::NonDeterministic,
+            Some("JB005") => Self::WrongQueueKind,
+            Some("JB006") => Self::QueueRetired,
+            _ => match Cause::from(source) {
+                Cause::Unreachable | Cause::Busy => Self::Unavailable,
+                _ => Self::Refused,
             },
-            _ => Cause::from(source).into(),
-        }
-    }
-}
-
-#[cfg(feature = "postgres")]
-impl From<Cause> for ErrorCode {
-    fn from(cause: Cause) -> Self {
-        match cause {
-            Cause::Unreachable | Cause::Busy => Self::Unavailable,
-            _ => Self::Refused,
         }
     }
 }
@@ -62,12 +54,12 @@ pub enum JobsError {
     NonDeterministic { id: Uuid, recorded: Operation, met: Operation },
     #[error("job {id} completed before it read all of its recorded operations")]
     UnreadSteps { id: Uuid },
+    #[error("step `{step}` of job {id} did not finish")]
+    UnfinishedStep { id: Uuid, step: String },
     #[error("the worker task ended before answering")]
     WorkerStopped { source: Option<Arc<JoinError>> },
     #[error("the worker stopped before the store confirmed all operations ({} outstanding deliveries)", leases.len())]
     IncompleteShutdown { leases: Vec<Lease> },
-    #[error("the store returned an unexpected reply")]
-    UnexpectedReply,
     #[error("this store cannot {operation}")]
     UnsupportedOperation { operation: &'static str },
     #[error("a payload is not the JSON it stands for")]
@@ -92,7 +84,7 @@ impl JobsError {
         match self {
             Self::NonDeterministic { .. } | Self::UnreadSteps { .. } => Some(ErrorCode::NonDeterministic),
             Self::LeaseLost { .. } => Some(ErrorCode::LeaseExpired),
-            Self::UnsupportedOperation { .. } | Self::Payload { .. } => Some(ErrorCode::InvalidArgument),
+            Self::UnfinishedStep { .. } | Self::UnsupportedOperation { .. } | Self::Payload { .. } => Some(ErrorCode::InvalidArgument),
             #[cfg(feature = "postgres")]
             Self::DuplicateDestination { .. } => Some(ErrorCode::InvalidArgument),
             #[cfg(feature = "postgres")]
