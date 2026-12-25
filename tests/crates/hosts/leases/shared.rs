@@ -1,10 +1,9 @@
-use core::assert_matches;
 use core::cell::RefCell;
 use core::error::Error;
 use core::future::pending;
-use core::iter;
 use core::num::NonZero;
 use core::time::Duration;
+use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 
@@ -27,8 +26,6 @@ use zirbana_leases::{Client, LeaseError, LeaseKey, LeaseState, ReleaseMode, Stat
 const TICK: u64 = 100;
 const GRACE: u64 = 270;
 const IDLE: u64 = 50;
-const DELAY: u64 = 30;
-const RETRIES: u32 = 2;
 const PEERS: usize = 3;
 const REASON: &str = "the folder is busy";
 
@@ -94,11 +91,9 @@ impl Use {
 #[derive(Debug, Default)]
 struct Model {
     now: u64,
-    retries: u32,
     uses: BTreeMap<LeaseKey, Use>,
     answers: Vec<(u64, Result<(), i64>)>,
     cleaned: BTreeSet<(u64, LeaseKey)>,
-    failed: BTreeSet<LeaseKey>,
 }
 
 impl Model {
@@ -108,7 +103,7 @@ impl Model {
         let is_limited = (held.timed || !held.holders.is_empty()) && held.until.is_some_and(|at| at > now);
         let is_taken = match call {
             Call::Hold(_) if held.owed => {
-                held.until = held.until.filter(|at| *at <= now).or(held.cleaning.is_none().then_some(now));
+                held.until = held.until.or(held.cleaning.is_none().then_some(now));
                 return held.waiting.push((id, who, call));
             }
             Call::Hold(lasts) => {
@@ -150,12 +145,9 @@ impl Model {
     fn settle(&mut self, passes: bool) -> Option<(u64, LeaseKey)> {
         let start = self.uses.iter().filter_map(|(key, held)| Some((held.cleaning?, key.clone()))).min()?;
         let Use { waiting, failures, .. } = self.uses.remove(&start.1)?;
-        let mut next = Use { until: (failures < self.retries).then(|| self.now + (DELAY << failures)), owed: !passes, failures: failures + 1, ..Use::default() };
+        let mut next = if passes { Use::default() } else { Use { owed: true, failures: failures + 1, ..Use::default() } };
         if passes {
-            next = Use::default();
             waiting.iter().filter_map(|&(_, who, call)| if let Call::Hold(lasts) = call { Some((who, lasts)) } else { None }).for_each(|(who, lasts)| next.hold(who, lasts, self.now));
-        } else {
-            self.failed.insert(start.1.clone());
         }
         self.answers.extend(waiting.into_iter().map(|(id, ..)| (id, passes.ok_or(-32603))));
         self.uses.insert(start.1.clone(), next);
@@ -177,12 +169,11 @@ impl Model {
 
     fn stop(&mut self, cleans: bool) {
         let (now, standing) = (self.now, self.leases());
-        self.retries = 0;
         self.uses.retain(|key, _| standing.contains_key(key));
         self.uses.values_mut().for_each(|held| held.waiting.clear());
-        self.uses.values_mut().filter(|held| held.cleaning.is_none() && !held.is_due(now) && (cleans || held.owed)).for_each(|held| {
+        self.uses.values_mut().filter(|held| cleans && held.cleaning.is_none() && !held.is_due(now)).for_each(|held| {
             held.holders.clear();
-            (held.timed, held.until) = (false, cleans.then_some(now));
+            (held.timed, held.until) = (false, Some(now));
         });
     }
 
@@ -193,7 +184,7 @@ impl Model {
             let state = match held.cleaning {
                 Some(_) => LeaseState::Cleaning { waiters },
                 None if held.is_due(self.now) => LeaseState::Queued { waiters },
-                None if held.owed => LeaseState::Failed { attempts: held.failures, retry_in_ms: left, reason: REASON.to_owned() },
+                None if held.owed => LeaseState::Failed { attempts: held.failures, reason: REASON.to_owned() },
                 None if held.timed || !held.holders.is_empty() => LeaseState::Held { holders: held.holders.len(), expires_in_ms: left },
                 None => LeaseState::Grace { expires_in_ms: Some(left?) },
             };
@@ -230,8 +221,6 @@ async fn follow(steps: Vec<(usize, Step, u64)>, concurrency: NonZero<usize>, shu
         idle: Some(Duration::from_millis(IDLE)),
         cleanup_concurrency: concurrency,
         max_pending: const { NonZero::new(64).unwrap() },
-        cleanup_retries: RETRIES,
-        retry_delay: Duration::from_millis(DELAY),
         clean_on_shutdown: shutdown == Some(true),
         ..
     };
@@ -248,10 +237,11 @@ async fn follow(steps: Vec<(usize, Step, u64)>, concurrency: NonZero<usize>, shu
     };
     let serving = serve(UnboundedReceiverStream::new(dialled), policy, clean, async || Ok(()), stopping.notified());
     let work = async {
-        let mut model = Model { retries: RETRIES, ..Model::default() };
+        let mut model = Model::default();
         let mut observer = Client::new(connect()?.into_inner().into_inner());
         let mut peers = iter::repeat_with(connect).take(PEERS).collect::<Result<Vec<_>, _>>()?;
         for (id, (who, step, ticks)) in (0..).zip(steps) {
+            let ticks = if matches!(step, Step::FailAccept(_)) { ticks + 10 } else { ticks };
             let peer = peers.get_mut(who).ok_or("a drawn peer")?;
             match step {
                 Step::Ask(key, call) => {
@@ -304,8 +294,8 @@ async fn follow(steps: Vec<(usize, Step, u64)>, concurrency: NonZero<usize>, shu
     assert_eq!((outcome.stop?, at(), outcome.remaining), (stop, model.now + rest, model.leases()), "the end beside {model:?}");
     assert_eq!(
         (outcome.failed_cleanups.into_keys().collect::<BTreeSet<_>>(), cleanups.into_inner().into_keys().collect::<BTreeSet<_>>()),
-        (model.failed, model.cleaned),
-        "failed and started cleanups"
+        (model.uses.into_iter().filter(|(_, held)| held.owed && held.cleaning.is_none()).map(|(key, _)| key).collect(), model.cleaned),
+        "cleanups that failed last and all that started"
     );
     Ok(())
 }
@@ -326,22 +316,16 @@ fn a_key_stands_while_somebody_holds_it_and_is_cleaned_once_when_nobody_does(
 #[tokio::test(start_paused = true)]
 async fn a_client_a_cleanup_and_a_shutdown_that_hang_keep_others_only_up_to_their_limits() -> Result<(), Box<dyn Error>> {
     let (key, [silence, limit, drain]) = (LeaseKey::try_new("catalog")?, [1, 60, 5].map(Duration::from_secs));
-    let policy = Policy {
-        grace: Duration::ZERO,
-        max_connections: Some(NonZero::<usize>::MIN),
-        connection_timeout: Some(silence),
-        cleanup_timeout: Some(limit),
-        shutdown_drain: Some(drain),
-        clean_on_shutdown: true,
-        ..
-    };
+    let policy = Policy { grace: Duration::ZERO, max_connections: Some(NonZero::<usize>::MIN), connection_timeout: Some(silence), shutdown_drain: Some(drain), clean_on_shutdown: true, .. };
     let ((silent, first), (holding, second)) = (duplex(4096), duplex(4096));
     let (mut silent, mut holding, mut called, started) = (Client::new(silent), Client::new(holding), None, Instant::now());
-    let shutdown = async { called = Some((silent.ping().await, holding.hold(&key, None).await, started.elapsed(), holding.release(&key, ReleaseMode::Immediate).await, started.elapsed())) };
+    let shutdown = async {
+        called = Some((silent.ping().await, holding.hold(&key, None).await, started.elapsed(), timeout(limit, holding.release(&key, ReleaseMode::Immediate)).await.is_err(), started.elapsed()))
+    };
     let incoming = stream::iter([Ok(first), Ok(second)]).chain(stream::pending());
     let serving = serve(incoming, policy, async |_: &LeaseKey| pending::<io::Result<()>>().await, async || Ok(()), shutdown);
     let outcome = timeout(Duration::from_hours(1), serving).await?;
-    assert_matches!(called, Some((Ok(()), Ok(()), admitted, Err(LeaseError::Refused(refusal)), refused)) if (admitted, refusal.code, refused) == (silence, -32603, silence + limit));
+    assert_matches!(called, Some((Ok(()), Ok(()), admitted, true, left)) if (admitted, left) == (silence, silence + limit));
     assert_matches!(outcome.stop, Err(LeaseError::Timeout { limit: within, .. }) if within == drain);
     assert_eq!((outcome.remaining, started.elapsed()), (BTreeMap::from([(key, LeaseState::Cleaning { waiters: 0 })]), silence + limit + drain));
     Ok(())

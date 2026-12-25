@@ -102,6 +102,14 @@ impl RecordChange {
     }
 
     #[must_use]
+    pub const fn previous(&self) -> Option<&RecordSet> {
+        match self {
+            Self::Delete(set) | Self::Update { previous: set, .. } => Some(set),
+            Self::Create(_) => None,
+        }
+    }
+
+    #[must_use]
     pub const fn desired(&self) -> Option<&RecordSet> {
         match self {
             Self::Create(set) | Self::Update { desired: set, .. } => Some(set),
