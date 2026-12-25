@@ -86,6 +86,7 @@ Workloads outside the change keep the machines `Evidence` finds them on. They ho
 - Prices decide nothing while one is unknown or in another currency
 - `Schedule::eligibility` states for each machine how many copies of a workload fit, or what it lacks
 - `Placement::termination` is set where the solver stopped before it proved the best assignment
+- `Placement::service_memory` states the memory to configure a service with. PostgreSQL servers share what is free, with none reserved yet
 - `Placement::admit` compares a placement with newer evidence and returns its private paths
 - `Placement::dependencies` orders app starts with `waves`
 - `Placement::connections` lists the instances that each machine reaches on another machine
