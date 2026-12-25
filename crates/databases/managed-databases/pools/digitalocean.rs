@@ -13,7 +13,7 @@ use zirbana_accounts::{CONCURRENT_READS, Discovery, Lookup, Observation, Operati
 
 use super::{Pool, Request};
 use crate::servers::digitalocean::{Cluster, Credentials, PROVIDER, engine};
-use crate::servers::{Engine, Role};
+use crate::servers::{Engine, Role, Software};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -44,7 +44,7 @@ impl Native {
 #[async_trait]
 impl Supplier<Pool> for Team {
     fn list(&self) -> Discovery<'_, Pool> {
-        let clusters = self.client.rows::<Cluster>(["databases"], []).try_filter(|cluster| ready(engine(&cluster.engine) == Engine::Postgres));
+        let clusters = self.client.rows::<Cluster>(["databases"], []).try_filter(|cluster| ready(engine(&cluster.engine) == Software::Known(Engine::Postgres)));
         let pools = clusters.map_ok(async |cluster| held(self, &cluster.id).await).try_buffered(CONCURRENT_READS);
         pools.map_ok(|observed| stream::iter(observed).map(Ok)).try_flatten().boxed()
     }
@@ -59,7 +59,7 @@ impl Supplier<Pool> for Team {
 
     async fn create(&self, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let (server, name) = (&request.server.identity.id, Owner::name("pool", owner));
-        (request.server.observed.engine == Engine::Postgres).ok_or_else(|| PROVIDER.refuse(server, Refusal::Unsupported("connection pools require a PostgreSQL cluster")))?;
+        (request.server.observed.engine == Software::Known(Engine::Postgres)).ok_or_else(|| PROVIDER.refuse(server, Refusal::Unsupported("connection pools require a PostgreSQL cluster")))?;
         let body = json!({ "name": name, "mode": "transaction", "db": request.database, "user": request.user, "size": request.size });
         self.client.submit(Method::POST, ["databases", server, "pools"], Some(&body)).await.map(|()| Submission::new(format!("{server}/{name}"), None))
     }

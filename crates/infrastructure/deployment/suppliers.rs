@@ -80,8 +80,8 @@ pub(crate) async fn obtain<T: Native>(
 ) -> Result<(Recorded, Observation<T>), DeploymentError> {
     let stated = async |id| supplier.read(Lookup::Id(id)).await?.ok_or_else(|| refused(address, "was not found at its declared native identity"));
     let request = Some(step.request.id);
-    let left = if held.is_none() { step.take_left()? } else { Vec::new() };
-    let looking = left.into_iter().map(async |recorded| {
+    let taken = if held.is_none() { step.take_left()? } else { Vec::new() };
+    let looking = taken.into_iter().map(async |recorded| {
         let found = match supplier.require(&recorded).await {
             Err(error) if matches!(error.refusal(), Some(Refusal::Absent | Refusal::Replaced | Refusal::Foreign)) => None,
             found => Some(found?),
