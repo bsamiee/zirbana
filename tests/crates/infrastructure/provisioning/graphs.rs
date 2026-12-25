@@ -58,7 +58,8 @@ fn a_removal_waits_for_every_recorded_consumer_to_let_go() -> Result<(), Invalid
 #[property_test]
 fn a_selection_takes_what_it_needs_and_names_who_is_affected(#[strategy = nodes()] nodes: Vec<Node>, chosen: [bool; 10]) {
     let reached = |position: usize| {
-        let grow = |met: &BTreeSet<usize>| Some(met.iter().filter_map(|near| Some(earlier(&nodes.get(*near)?.needs, *near))).flatten().chain(met.iter().copied()).collect()).filter(|grown| grown != met);
+        let grow =
+            |met: &BTreeSet<usize>| Some(met.iter().filter_map(|near| Some(earlier(&nodes.get(*near)?.needs, *near))).flatten().chain(met.iter().copied()).collect()).filter(|grown| grown != met);
         iter::successors(Some(BTreeSet::from([position])), grow).last().unwrap_or_default()
     };
     let is_chosen = |position: usize| chosen.get(position) == Some(&true);
@@ -71,7 +72,12 @@ fn a_selection_takes_what_it_needs_and_names_who_is_affected(#[strategy = nodes(
 #[test]
 fn a_review_shows_each_change_its_order_and_the_whole_cost() -> Result<(), Invalid<Place>> {
     let charge = |amount, currency: &str| Charge { amount, currency: currency.to_owned(), per: Some("month".to_owned()) };
-    let disk = Change { cost: Some(vec![charge(Decimal::new(45, 1), "USD")]), outputs: [("id".to_owned(), Output::of::<String>())].into(), scope: Some("digitalocean".to_owned()), ..change("disk", Action::Create, Some("100 GiB")) };
+    let disk = Change {
+        cost: Some(vec![charge(Decimal::new(45, 1), "USD")]),
+        outputs: [("id".to_owned(), Output::of::<String>())].into(),
+        scope: Some("digitalocean".to_owned()),
+        ..change("disk", Action::Create, Some("100 GiB"))
+    };
     let image = Change { dependencies: ["disk"].into(), ..change("image", Action::Keep, None) };
     let server = |cost| Change { cost, dependencies: ["image"].into(), inputs: [("volume".to_owned(), Input::of::<String>("disk", "id"))].into(), ..change("server", Action::Replace, None) };
     let priced = Graph::new([server(Some(vec![charge(Decimal::from(12), "USD"), charge(Decimal::from(3), "EUR")])), image.clone(), disk.clone()], [])?;
