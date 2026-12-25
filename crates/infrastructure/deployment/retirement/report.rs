@@ -1,5 +1,7 @@
+use core::error::Error;
 use core::fmt;
 use std::collections::BTreeSet;
+use std::error::Report;
 
 use bollard::models::ContainerStateStatusEnum;
 use itertools::Itertools;
@@ -13,10 +15,11 @@ use zirbana_dns::records::RecordSet;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, derive_more::From)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Target {
     #[display("{_0}")]
+    #[from]
     Resource(Address),
     #[display("container {name} on {machine}")]
     Container { machine: Id<{ Kind::Machine }>, name: String, id: String },
@@ -65,6 +68,10 @@ pub enum Effect {
     Records(BTreeSet<RecordSet>),
     Object(Option<String>),
     Abandoned(Address),
+}
+
+impl Settlement {
+    pub(super) fn unavailable(error: impl Error) -> Self { Self::Unavailable(Report::new(error).to_string()) }
 }
 
 impl Effect {
@@ -146,6 +153,10 @@ pub struct Outcome {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Outcome {
+    pub(super) fn kept(target: impl Into<Target>, reason: Reason) -> Self { Self { target: target.into(), settlement: Settlement::Kept(reason) } }
+
+    pub(super) fn unavailable(target: impl Into<Target>, error: impl Error) -> Self { Self { target: target.into(), settlement: Settlement::unavailable(error) } }
+
     pub(super) const fn blocks_retirement(&self) -> bool {
         matches!(
             self.settlement,
