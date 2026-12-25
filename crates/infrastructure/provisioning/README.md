@@ -130,6 +130,7 @@ Requests answer a change when their action, basis, scope, work and inputs are eq
 - Pass `Graph::carries` to `Claim::require_basis` to run a saved plan again, as it accepts what the plan has already changed or tried
 - Removals leave a settled record, which shows an interrupted plan that they are done
 - When a plan is complete, drop the records that `Record::is_vacant` names
+- `Record::redacted` leaves the secrets of inputs and outputs out, for a record that people read
 
 ## [04]-[SUPPLIERS]
 
