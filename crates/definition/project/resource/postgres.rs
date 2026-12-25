@@ -45,8 +45,7 @@ impl Postgres {
     pub fn check(&self, at: &Site) -> Vec<Refusal> {
         let repeated = self.extensions.iter().map(Extension::name).duplicates();
         let repeated = repeated.map(|name| at.key("extensions").refuse(format!("`{name}` is listed more than once. State one version of it, or none")));
-        let settings = check_settings(&self.settings).map(|(name, reason)| at.keys(&["settings", name]).refuse(reason));
-        repeated.chain(settings).collect()
+        repeated.chain(check_settings(at.key("settings"), &self.settings)).collect()
     }
 }
 
@@ -157,16 +156,16 @@ impl<'de> DeserializeAs<'de, Structure> for FolderOrStructure {
 
 pub(crate) fn reserves_login(login: &str) -> bool { login == ADMINISTRATOR || login.starts_with("pg_") }
 
-pub fn check_settings(settings: &BTreeMap<String, Setting>) -> impl Iterator<Item = (&str, String)> {
+pub(crate) fn check_settings(at: Site, settings: &BTreeMap<String, Setting>) -> impl Iterator<Item = Refusal> {
     let spellings = grouped::<_, _, Vec<_>>(settings.keys().map(|name| (name.to_ascii_lowercase(), [name.as_str()])));
-    spellings.into_iter().flat_map(|(setting, names)| {
+    spellings.into_iter().flat_map(move |(setting, names)| {
         let reason = match names.as_slice() {
             _ if is_reserved(&setting) => Some("belongs to the PostgreSQL service, which the engine configures".to_owned()),
             _ if setting.split('.').any(|part| part.parse::<VariableName>().is_err()) => Some("is not the name of a setting, such as `work_mem` or `auto_explain.log_min_duration`".to_owned()),
             [_, _, ..] => Some(format!("is stated in more than one spelling. PostgreSQL ignores case, so state `{setting}` once")),
             _ => None,
         };
-        names.into_iter().filter_map(move |name| Some((name, reason.clone()?)))
+        names.into_iter().filter_map(|name| Some(at.key(name).refuse(reason.clone()?))).collect_vec()
     })
 }
 

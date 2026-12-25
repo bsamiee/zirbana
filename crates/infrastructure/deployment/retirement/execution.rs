@@ -92,8 +92,7 @@ impl Removing<'_> {
     }
 
     fn runtime(&self, step: &Address) -> Result<&Runtime, RemovalError> {
-        let name = if let [Segment::Machine(name), ..] = step.segments() { Some(name) } else { None };
-        let (runtime, reviewed) = name.and_then(|name| self.machines.get(name).zip(self.plan.engines.get(name))).ok_or_else(|| self.plan.stale(Difference::Observed))?;
+        let (runtime, reviewed) = step.root().try_as_machine_ref().and_then(|name| self.machines.get(name).zip(self.plan.engines.get(name))).ok_or_else(|| self.plan.stale(Difference::Observed))?;
         (runtime.engine == *reviewed).then_some(runtime).ok_or_else(|| self.plan.stale(Difference::Engine { expected: reviewed.clone(), actual: runtime.engine.clone() }))
     }
 

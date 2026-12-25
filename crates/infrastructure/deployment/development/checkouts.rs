@@ -25,6 +25,7 @@ use zirbana_filesystem::replacement::{Content, Placement, place};
 use zirbana_state::{Holder, Scope, StateFailure};
 
 use super::cleanup::{entries, services, vacant};
+use crate::DeploymentError;
 use super::guest;
 use crate::application::image::discard_unneeded;
 use crate::host::paths::{Directory, EngineHome, Location};
@@ -32,7 +33,6 @@ use crate::host::{Host, released};
 use crate::machines::daemons::service_prefix;
 use crate::ownership::{NAMESPACE, labelled};
 use crate::state::{Claim, ClaimStore, Snapshot};
-use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -75,10 +75,6 @@ pub enum CheckoutError {
     Identity { root: PathBuf },
     #[error("incomplete Docker volume list for `{}`. Records remain at `{}`. Repeat the command once its engine lists them all", .root.display(), .records.display())]
     Volumes { root: PathBuf, records: PathBuf },
-}
-
-impl CheckoutError {
-    pub(crate) const fn class(&self) -> FailureClass { if matches!(self, Self::Volumes { .. }) { FailureClass::Unavailable } else { FailureClass::Refused } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

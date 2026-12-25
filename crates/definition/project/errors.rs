@@ -29,6 +29,17 @@ pub struct Refusal {
     pub related: Box<[Site]>,
 }
 
+impl Refusal {
+    pub(crate) fn beside(self, related: Site) -> Self { Self { related: Box::new([related]), ..self } }
+
+    pub(crate) fn among(sites: impl IntoIterator<Item = Site>, reason: impl FnOnce(&Site) -> String) -> Option<Self> {
+        let mut related = sites.into_iter().collect::<Vec<_>>();
+        let at = related.pop()?;
+        let reason = reason(related.first()?);
+        Some(Self { related: related.into(), ..at.refuse(reason) })
+    }
+}
+
 impl From<InvalidValue> for Refusal {
     fn from(value: InvalidValue) -> Self { Site::from(Subject::Backend).refuse(value.to_string()) }
 }
@@ -57,13 +68,13 @@ impl Site {
         rows.into_iter().enumerate().map(move |(index, row)| (at.index(index), row))
     }
 
+    #[must_use]
+    pub fn refuse(self, reason: impl Into<Box<str>>) -> Refusal { Refusal { at: self, reason: reason.into(), related: Box::default() } }
+
     pub(crate) fn faults<const N: usize>(&self, faults: [(&'static [&'static str], Option<String>); N]) -> impl Iterator<Item = Refusal> + use<N> {
         let at = self.clone();
         faults.into_iter().filter_map(move |(field, reason)| Some(at.keys(field).refuse(reason?)))
     }
-
-    #[must_use]
-    pub fn refuse(self, reason: impl Into<Box<str>>) -> Refusal { Refusal { at: self, reason: reason.into(), related: Box::default() } }
 
     fn within(&self, segments: impl IntoIterator<Item = Segment>) -> Self { Self { subject: self.subject.clone(), field: self.field.join(segments) } }
 }
@@ -150,12 +161,7 @@ pub fn repeated<K: Ord>(claims: impl IntoIterator<Item = (K, Site)>, reason: imp
 
 pub(crate) fn contested<K: Ord>(claims: impl IntoIterator<Item = (K, Site)>, reason: impl Fn(&K, &Site) -> String) -> Vec<Refusal> {
     let sites = grouped::<_, _, Vec<_>>(claims.into_iter().map(|(key, site)| (key, [site])));
-    let refused = sites.into_iter().filter_map(|(key, mut related)| {
-        let at = related.pop()?;
-        let reason = reason(&key, related.first()?);
-        Some(Refusal { related: related.into(), ..at.refuse(reason) })
-    });
-    refused.collect()
+    sites.into_iter().filter_map(|(key, sites)| Refusal::among(sites, |first| reason(&key, first))).collect()
 }
 
 pub(crate) fn led(lead: &str, value: Option<impl fmt::Display>) -> impl fmt::Display { fmt::from_fn(move |out| value.iter().try_for_each(|value| write!(out, "{lead}{value}"))) }

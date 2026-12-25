@@ -269,15 +269,14 @@ impl Snapshot {
     }
 
     pub(crate) fn forget(&mut self, is_declared: impl Fn(&Address) -> bool) {
-        let is_protected = |address: &Address| self.protection(address).is_some();
-        let proxies = self.proxies(is_protected);
+        let proxies = self.proxies(|address| self.protection(address).is_some());
         let is_kept = |(name, held): &(&Name, &record::Instance)| {
-            held.keeps_data() || proxies.contains(*name) || [&is_declared as &dyn Fn(&Address) -> bool, &is_protected].iter().any(|keeps| keeps(&held.address(name)))
+            let address = held.address(name);
+            held.keeps_data() || proxies.contains(*name) || is_declared(&address) || self.protection(&address).is_some()
         };
         let kept = self.services.instances.iter().filter(is_kept).map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
         self.services.instances.retain(|name, _| kept.contains(name));
-        let is_workload =
-            |address: &Address| matches!(address.segments(), [Segment::App(_) | Segment::Bucket(_) | Segment::Container(_) | Segment::Daemon(_) | Segment::Queue(_) | Segment::Stream(_), ..]);
+        let is_workload = |address: &Address| matches!(Kind::from(address.root()), Kind::App | Kind::Bucket | Kind::Container | Kind::Daemon | Kind::Queue | Kind::Stream);
         let services = &self.services;
         self.records.retain(|address, record| record.open().is_some() || record.is_protected() || !is_workload(address) || is_declared(address) || services.stored_in(address).is_some());
     }
@@ -359,13 +358,13 @@ impl Snapshot {
         self.released.iter().flat_map(|(app, parts)| parts.iter().flat_map(|part| part.records.values()).filter_map(|record| record.standing.as_ref()).map(move |request| (app, request)))
     }
 
-    pub(crate) fn releasing(&self) -> impl Iterator<Item = &Request<Address>> {
-        self.records.iter().filter(|(address, _)| matches!(address.segments(), [Segment::App(_), Segment::Release])).flat_map(|(_, record)| record.live())
+    pub(crate) fn apps(&self) -> impl Iterator<Item = (&Name, &Record<Address>)> {
+        self.records.iter().filter(|(address, _)| address.kind() == Kind::Release).filter_map(|(address, record)| Some((address.root().try_as_app_ref()?, record)))
     }
 
-    pub(crate) fn running(&self) -> BTreeMap<Name, Uuid> {
-        self.records.iter().filter_map(|(address, record)| if let [Segment::App(name), Segment::Release] = address.segments() { Some((name.clone(), record.basis()?)) } else { None }).collect()
-    }
+    pub(crate) fn releasing(&self) -> impl Iterator<Item = &Request<Address>> { self.apps().flat_map(|(_, record)| record.live()) }
+
+    pub(crate) fn running(&self) -> BTreeMap<Name, Uuid> { self.apps().filter_map(|(name, record)| Some((name.clone(), record.basis()?))).collect() }
 
     pub(crate) fn runs_of(&self, app: &Name) -> BTreeMap<Address, String> {
         let owner = Address::from(Segment::App(app.clone()));
@@ -530,9 +529,9 @@ pub(crate) fn covered(apps: &BTreeSet<Id<{ Kind::App }>>) -> BTreeSet<Address> {
 pub(crate) fn covers(covered: &BTreeSet<Address>, address: &Address) -> bool { covered.contains(&environment()) || covered.iter().any(|holder| holder.contains(address)) }
 
 pub(crate) fn claimed(address: &Address) -> Address {
-    match address.segments() {
-        [Segment::Machine(_) | Segment::Network(_) | Segment::Zone(_), ..] | [] => address.clone(),
-        [root, ..] => root.clone().into(),
+    match address.root() {
+        Segment::Machine(_) | Segment::Network(_) | Segment::Zone(_) => address.clone(),
+        root => root.clone().into(),
     }
 }
 

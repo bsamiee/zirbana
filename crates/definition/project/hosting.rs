@@ -295,7 +295,7 @@ fn check_place(scope: &Scope<'_>, at: &Site, Place { workload, on, replicas, mem
     let process = if let Workload::Declared(address) = workload { ProcessReference::try_from(address).ok() } else { None };
     let (unknown, is_copied) = match (workload, &process) {
         (_, Some(reference)) => match scope.process(reference) {
-            Ok(found) => (None, found.is_none_or(|(_, held)| !held.run.is_task())),
+            Ok(found) => (None, found.is_none_or(|held| !held.run.is_task())),
             Err(reason) => (Some(reason), true),
         },
         (Workload::Service(_), None) => (None, false),

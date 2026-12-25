@@ -24,7 +24,7 @@ pub const LOCAL: &str = "local";
 
 macro_rules! segments {
     (named { $($named:ident($value:ty)),+ $(,)? } single { $($single:ident),+ $(,)? }) => {
-        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, strum::EnumDiscriminants)]
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, strum::EnumDiscriminants, strum::EnumTryAs)]
         #[strum_discriminants(name(Kind), derive(PartialOrd, Ord, Hash, ConstParamTy, strum::Display, strum::EnumString), strum(serialize_all = "kebab-case"))]
         pub enum Segment { $($named($value),)+ $($single),+ }
 

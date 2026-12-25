@@ -204,20 +204,17 @@ impl<Address: Clone + Debug + Display + Ord, Work> Graph<Address, Work> {
         let released = released.collect::<Result<Vec<_>, _>>()?;
         released.into_iter().for_each(|(removed, consumer)| known.get_mut(removed).into_iter().for_each(|change| _ = change.dependencies.insert(consumer.clone())));
 
+        let missing = known.iter().find_map(|(address, change)| Some((address, change.needs().into_iter().find(|needed| !known.contains_key(*needed))?)));
+        missing.map_or(Ok(()), |(address, needs)| Err(Invalid::Missing { change: address.clone(), needs: needs.clone() }))?;
+        let is_undeclared =
+            |(_, Input { producer, name, r#type }): &(&String, &Input<Address>)| known.get(producer).and_then(|made| made.outputs.get(name)).is_none_or(|output| output.r#type != *r#type);
+        let undeclared = known.iter().find_map(|(address, change)| Some((address, change.inputs.iter().find(is_undeclared)?.0)));
+        undeclared.map_or(Ok(()), |(address, input)| Err(Invalid::Undeclared { change: address.clone(), input: input.clone() }))?;
+
         let mut graph = StableDiGraph::<_, ()>::with_capacity(known.len(), 0);
         let nodes = known.into_iter().map(|(address, change)| (address, graph.add_node(change))).collect::<BTreeMap<_, _>>();
-        let edges = nodes.iter().flat_map(|(address, &node)| {
-            let needed = |needs: &Address| nodes.get(needs).copied().ok_or_else(|| Invalid::Missing { change: address.clone(), needs: needs.clone() });
-            let earlier = graph[node].after.iter().filter_map(|earlier| nodes.get(earlier)).map(move |&earlier| Ok((node, earlier)));
-            graph[node].needs().into_iter().map(move |needs| needed(needs).map(|needed| (node, needed))).chain(earlier)
-        });
-        let edges = edges.collect::<Result<Vec<_>, _>>()?;
-        graph.node_weights().try_for_each(|Change { address, inputs, .. }| {
-            let undeclared =
-                inputs.iter().find(|(_, Input { producer, name, r#type })| nodes.get(producer).and_then(|&node| graph[node].outputs.get(name)).is_none_or(|output| output.r#type != *r#type));
-            undeclared.map_or(Ok(()), |(input, _)| Err(Invalid::Undeclared { change: address.clone(), input: input.clone() }))
-        })?;
-        edges.into_iter().for_each(|(node, needed)| _ = graph.add_edge(node, needed, ()));
+        let edges = nodes.values().flat_map(|&node| graph[node].needs().into_iter().chain(&graph[node].after).filter_map(|earlier| nodes.get(earlier)).map(move |&earlier| (node, earlier)));
+        edges.collect::<Vec<_>>().into_iter().for_each(|(node, earlier)| _ = graph.add_edge(node, earlier, ()));
         let components = tarjan_scc(&graph);
         let cycles = components.iter().filter(|members| members.iter().any(|&node| members.len() > 1 || graph.contains_edge(node, node)));
         let cycles = cycles.map(|members| members.iter().map(|&node| graph[node].address.clone()).collect()).collect::<Vec<_>>();
@@ -254,7 +251,7 @@ impl<Address: Ord, Work> Graph<Address, Work> {
     }
 }
 
-impl<Address: PartialEq, Work: Serialize> Graph<Address, Work> {
+impl<Address: Clone + PartialEq, Work: Serialize> Graph<Address, Work> {
     #[must_use]
     pub fn carries(&self, address: &Address, record: &Record<Address>) -> bool {
         self.iter().find(|change| change.address == *address).is_some_and(|change| serde_json::to_value(&change.work).is_ok_and(|work| record.answer(change, &work, None).is_ok()))
@@ -266,11 +263,10 @@ impl<Address, Work> Graph<Address, Work> {
 
     #[must_use]
     pub fn cost(&self) -> Option<Vec<Charge>> {
-        let charges = self.changes().map(|change| change.cost.as_ref()).collect::<Option<Vec<_>>>()?;
-        let totals = charges.into_iter().flatten().fold(BTreeMap::<_, Decimal>::new(), |mut totals, Charge { amount, currency, per }| {
-            *totals.entry((currency, per)).or_default() += amount;
-            totals
-        });
+        let totals = self.changes().try_fold(BTreeMap::<_, Decimal>::new(), |mut totals, change| {
+            change.cost.as_ref()?.iter().for_each(|Charge { amount, currency, per }| *totals.entry((currency, per)).or_default() += amount);
+            Some(totals)
+        })?;
         Some(totals.into_iter().map(|((currency, per), amount)| Charge { amount, currency: currency.clone(), per: per.clone() }).collect())
     }
 }

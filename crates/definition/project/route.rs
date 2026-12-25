@@ -228,7 +228,7 @@ fn check_routes(scope: &Scope<'_>) -> Vec<Refusal> {
     let unanswered = |target: &Target| {
         let address = target.declared()?;
         match (ProcessReference::try_from(address), address.segments()) {
-            (Ok(ProcessReference { app, process }), _) => scope.app(&app).map_or_else(Some, |app| app?.unserved(&process)),
+            (Ok(ProcessReference { app, process }), _) => scope.app(&app).map_or_else(Some, |app| app?.served(&process).err()),
             (Err(_), [Segment::Container(name)]) => scope.absent(address.clone()).or_else(|| (!ported.contains(name)).then(|| format!("`{address}` states no `port`"))),
             (Err(_), _) => Some(format!("a route reaches a process, a container or `identity`, and `{address}` is none of them")),
         }

@@ -25,8 +25,6 @@ use zirbana_compute::machines;
 use zirbana_compute::quotas::Quota;
 use zirbana_costs::prices::Price;
 use zirbana_dns::zones::Zone;
-use zirbana_docker::Project;
-use zirbana_machine::docker::Registries;
 use zirbana_managed_databases::offers;
 use zirbana_mesh_networks::peers::Peer;
 use zirbana_object_storage::buckets::Bucket;
@@ -260,8 +258,7 @@ impl fmt::Display for Inventory {
             machine.services.iter().try_for_each(|(instance, change)| writeln!(f, "  service {instance} {change}"))
         })?;
         self.assets.iter().try_for_each(|(asset, found)| match found {
-            Some(Observation { identity, ready: true, .. }) => writeln!(f, "{asset} at {} is ready", identity.id),
-            Some(Observation { identity, .. }) => writeln!(f, "{asset} at {} is pending", identity.id),
+            Some(Observation { identity, ready, .. }) => writeln!(f, "{asset} at {} is {}", identity.id, if *ready { "ready" } else { "pending" }),
             None => {
                 write!(f, "{asset} is absent")?;
                 self.quotas.get(asset).into_iter().flatten().try_for_each(|quota| write!(f, ", {quota}"))?;
@@ -288,11 +285,7 @@ impl fmt::Display for Inventory {
         self.holdings.iter().try_for_each(|held| write!(f, "{held}"))?;
         self.overlay.iter().try_for_each(|overlay| writeln!(f, "access: {overlay}"))?;
         self.peers.iter().try_for_each(|peer| {
-            let connected = match peer.observed.connected {
-                Some(true) => "connected",
-                Some(false) => "disconnected",
-                None => "unknown",
-            };
+            let connected = peer.observed.connected.map_or("unknown", |is_connected| if is_connected { "connected" } else { "disconnected" });
             writeln!(f, "  candidate {} [{}] ({connected}): {}", peer.name.as_deref().unwrap_or_default(), peer.identity.id, peer.observed.addresses.iter().format(", "))
         })?;
         self.renamed.iter().try_for_each(|(former, current)| writeln!(f, "rename {former} to {current}, with everything recorded below it"))?;
@@ -428,16 +421,16 @@ impl Inventory {
     }
 
     pub(crate) fn narrow(&mut self, concerns: impl Fn(&Subject) -> bool) {
-        let is_ours = |name: &Name| self.instances.get(name).is_none_or(|address| concerns(&address.clone().into()));
+        let is_ours = |address: &Address| concerns(&address.clone().into());
         self.failures.retain(|failure| causes(failure).into_iter().any(|(subject, _)| subject.is_none_or(&concerns)));
         self.missing.retain(|refusal| concerns(&refusal.at.subject));
-        self.assets.retain(|(address, _)| concerns(&address.clone().into()));
-        self.quotas.retain(|address, _| concerns(&address.clone().into()));
-        self.disks.retain(|name, _| concerns(&Segment::Disk(name.clone()).into()));
-        self.databases.retain(|name, _| is_ours(name));
-        self.unoffered.retain(|name, _| is_ours(name));
-        self.buckets.retain(|evidence| concerns(&evidence.owner.clone().into()));
-        self.outside = self.machines.keys().filter(|name| !concerns(&Segment::Machine((*name).clone()).into())).cloned().collect();
+        self.assets.retain(|(address, _)| is_ours(address));
+        self.quotas.retain(|address, _| is_ours(address));
+        self.disks.retain(|name, _| is_ours(&Segment::Disk(name.clone()).into()));
+        self.databases.retain(|name, _| self.instances.get(name).is_none_or(is_ours));
+        self.unoffered.retain(|name, _| self.instances.get(name).is_none_or(is_ours));
+        self.buckets.retain(|evidence| is_ours(&evidence.owner));
+        self.outside = self.machines.keys().filter(|name| !is_ours(&Segment::Machine((*name).clone()).into())).cloned().collect();
     }
 
     // --- [OBSERVATION]
@@ -461,9 +454,8 @@ impl Inventory {
         };
         let observing = async {
             let (held, connections) = (stored.as_ref().ok(), operator.connections(named));
-            let (hosts, registries) = (named.machines.iter().filter(|machine| machine.reach() != Reach::Priced), registries(operator.document));
-            let seeing =
-                held.map(|held| each(hosts, bound, async |machine| (machine.id.name().clone(), observe_machine(&operator.project, requested, &connections, machine, held, &registries, bound).await)));
+            let hosts = named.machines.iter().filter(|machine| machine.reach() != Reach::Priced);
+            let seeing = held.map(|held| each(hosts, bound, async |machine| (machine.id.name().clone(), observe_machine(planner, requested, &connections, machine, held).await)));
             tokio::join!(
                 OptionFuture::from(seeing),
                 topology.observe(held.unwrap_or(&unrecorded), bound),
@@ -530,12 +522,12 @@ impl Inventory {
         Ok((inventory, Observed { machines, state, majors }))
     }
 
-    fn admit(&mut self, name: Name, seen: Result<Seen, DeploymentError>) -> Option<(Name, Reached)> {
+    fn admit(&mut self, name: Name, seen: Result<Access<(ssh::Observation, Reached)>, DeploymentError>) -> Option<(Name, Reached)> {
         let at = Address::from(Segment::Machine(name.clone()));
-        let Seen { server, provision, reached } = self.settle(at.clone(), seen)?;
-        let (host, reached) = self.settle(at, reached).flatten().unzip();
+        let Access { instance, connection, provision } = self.settle(at.clone(), seen)?;
+        let (host, reached) = self.settle(at, connection).flatten().unzip();
         let machine = self.machines.get_mut(&name)?;
-        (machine.server, machine.provision, machine.host) = (server, provision, host);
+        (machine.server, machine.provision, machine.host) = (instance, provision, host);
         Some((name, reached?))
     }
 
@@ -619,30 +611,23 @@ pub(crate) struct Observed {
     pub majors: Vec<Option<NonZero<u16>>>,
 }
 
-struct Seen {
-    server: Option<Observation<machines::Machine>>,
-    provision: Option<Provision>,
-    reached: Result<Option<(ssh::Observation, Reached)>, DeploymentError>,
-}
-
 async fn observe_machine(
-    project: &Project,
+    planner: &Planner<'_>,
     requested: &Intent,
     connections: &Connections<'_>,
     machine: &zirbana::machine::Machine,
     state: &Snapshot,
-    registries: &Registries,
-    bound: NonZero<usize>,
-) -> Result<Seen, DeploymentError> {
+) -> Result<Access<(ssh::Observation, Reached)>, DeploymentError> {
     let Access { instance, connection, provision } = servers::observe(connections, machine, state).await?;
+    let (project, registries) = (&planner.operator.project, registries(planner.operator.document));
     let reached = async {
         let Some(connection) = connection? else { return Ok(None) };
         let here = requested.processes.iter().filter(|run| run.on.machines.contains(&machine.id));
         let workloads = ssh::GpuWorkloads::from_runs(project, here.map(|run| (run, if let Replicas::Count(count) = run.on.replicas { count.into() } else { NonZero::<usize>::MIN })));
-        let (host, engine) = Box::pin(ssh::observe(&connection, project, &workloads, registries, bound)).await?;
+        let (host, engine) = Box::pin(ssh::observe(&connection, project, &workloads, &registries, planner.bound)).await?;
         Ok(Some((host, Reached { connection, engine })))
     };
-    Ok(Seen { server: instance, provision, reached: reached.await })
+    Ok(Access { instance, connection: reached.await, provision })
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------

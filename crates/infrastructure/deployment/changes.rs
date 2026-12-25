@@ -19,7 +19,6 @@ use zirbana::quantities::{self, Size};
 use zirbana::reference::{Address, Kind, Origin, Segment};
 use zirbana_accounts::Recorded;
 use zirbana_costs::prices::{self, Measure, Period, Price};
-use zirbana_docker::projects::Storage;
 use zirbana_placement::catalog::{Generated, Routing, interface};
 use zirbana_placement::dependencies::{Dependencies, Relation};
 use zirbana_placement::resources::Run;
@@ -41,8 +40,6 @@ const PROTECT: &str = "protect";
 pub(crate) const EDGES: &str = "edges";
 
 const BESIDE: [&str; 4] = ["id", "env", "aliases", PROTECT];
-
-const LIVE: [&str; 2] = ["cpus", "memory"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -85,79 +82,11 @@ impl Wanted {
     pub(crate) const fn is_leaving(&self) -> bool { matches!(self.goal, Goal::Withdrawn | Goal::Step(Action::Remove)) }
 }
 
-// --- [KINDS]
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Evidence {
-    Containers,
-    Record,
-    Observation,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Nature {
-    pub within: Option<Duration> = None,
-    pub evidence: Evidence = Evidence::Observation,
-    is_unpriced: bool = false,
-    made: DataEffect = DataEffect::None,
-    changed: (Interruption, DataEffect) = (Interruption::None, DataEffect::Retained),
-}
-
-pub(crate) fn nature(address: &Address, work: &Value) -> Nature {
-    let minutes = |count| Some(Duration::from_mins(count));
-    let states = |field: &str| work.get(field).is_some_and(|value| !value.is_null());
-    let retaining = |interruption| (interruption, DataEffect::Retained);
-    let [reconnecting, untouched] = [Interruption::Connections, Interruption::None].map(|interruption| (interruption, DataEffect::None));
-    match address.segments() {
-        [Segment::Machine(_)] => Nature { within: minutes(15), changed: retaining(Interruption::Service), .. },
-        [Segment::Machine(_), Segment::Runtime] => Nature { within: minutes(15), changed: retaining(Interruption::Unknown), .. },
-        [Segment::Machine(_), Segment::Services | Segment::Daemons] => Nature { changed: retaining(Interruption::Unknown), .. },
-        [Segment::Zone(_), Segment::Tunnel, Segment::Runtime] => Nature { within: minutes(15), .. },
-        [Segment::Network(_), Segment::Ingress, Segment::Release] => Nature { within: minutes(5), changed: reconnecting, .. },
-        [Segment::Network(_), Segment::Ingress] | [.., Segment::RouteTable | Segment::Forwarding | Segment::Tunnel] => Nature { within: minutes(5), .. },
-        [Segment::Network(_), Segment::Subnet(_), Segment::Gateway] => Nature { within: minutes(15), is_unpriced: true, changed: untouched, .. },
-        [Segment::Address(_), Segment::Attachment] => Nature { within: minutes(10), changed: reconnecting, .. },
-        [Segment::Network(_), ..] | [.., Segment::Attachment] => Nature { within: minutes(10), .. },
-        [Segment::Disk(_)] => Nature { within: minutes(10), is_unpriced: true, changed: untouched, .. },
-        [Segment::Address(_)] => Nature { within: minutes(5), is_unpriced: true, changed: untouched, .. },
-        [Segment::Snapshot(_) | Segment::Image(_)] => Nature { within: minutes(60), is_unpriced: true, made: DataEffect::Copied, changed: (Interruption::None, DataEffect::Copied), .. },
-        [Segment::Instance(_), Segment::Runtime] =>
-            Nature { within: minutes(45), evidence: Evidence::Containers, changed: retaining(if states("provider") { Interruption::Connections } else { Interruption::Service }), .. },
-        [Segment::Instance(_)] | [Segment::Instance(_), Segment::Backup] => Nature { within: minutes(45), evidence: Evidence::Record, .. },
-        [Segment::Daemon(_)] | [Segment::Machine(_), Segment::Daemon(_)] | [Segment::App(_) | Segment::Machine(_), Segment::Release] =>
-            Nature { evidence: Evidence::Record, changed: retaining(Interruption::Service), .. },
-        [Segment::App(_), Segment::Process(_)] | [Segment::Container(_)] => Nature { evidence: Evidence::Containers, changed: retaining(Interruption::Connections), .. },
-        [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Machine(_), Segment::Ingress, Segment::Release] => Nature { evidence: Evidence::Record, changed: reconnecting, .. },
-        [.., Segment::Database(_)] => {
-            let may_drop = work.pointer("/structure/allow").and_then(Value::as_array).is_some_and(|allowed| !allowed.is_empty());
-            Nature { evidence: Evidence::Record, changed: (Interruption::Unknown, if may_drop { DataEffect::Unknown } else { DataEffect::Retained }), .. }
-        }
-        [Segment::Route(_)] => Nature { within: minutes(15), evidence: Evidence::Record, .. },
-        [Segment::App(_) | Segment::Instance(_) | Segment::Queue(_) | Segment::Stream(_), ..] | [Segment::Machine(_), Segment::Ingress] => Nature { evidence: Evidence::Record, .. },
-        _ => Nature { .. },
-    }
-}
-
 // --- [IDENTITIES]
 
 pub(crate) fn made() -> BTreeMap<String, Output> { [(OBJECT.to_owned(), Output::of::<Recorded>())].into() }
 
 pub(crate) fn taken(from: &Address) -> (String, Input<Address>) { (from.to_string(), Input::of::<Recorded>(from.clone(), OBJECT)) }
-
-fn is_identified(address: &Address) -> bool {
-    matches!(address.kind(), Kind::Machine | Kind::Runtime | Kind::Disk | Kind::Snapshot | Kind::Address | Kind::Image | Kind::Network | Kind::Subnet | Kind::Gateway | Kind::Zone | Kind::Tunnel)
-}
-
-fn takes(of: &Address, on: &Address) -> bool {
-    matches!(
-        (of.kind(), on.kind()),
-        (Kind::Machine, Kind::Network | Kind::Subnet)
-            | (Kind::Runtime | Kind::Forwarding | Kind::RouteTable, Kind::Machine)
-            | (Kind::Disk | Kind::Snapshot | Kind::Attachment, _)
-            | (Kind::Runtime, Kind::Tunnel)
-            | (Kind::Instance, Kind::Runtime)
-    )
-}
 
 // --- [OBSERVATIONS]
 
@@ -180,14 +109,18 @@ impl Live {
     pub(crate) const fn ordered(shown: Value) -> Self { Self { standing: Standing::Absent, effects: (Interruption::None, DataEffect::None), shown } }
 
     pub(crate) fn unread(reason: &str) -> Self { Self { standing: Standing::Unread, effects: (Interruption::Unknown, DataEffect::Unknown), shown: json!({ "unresolved": reason }) } }
-
-    pub(crate) fn removing(containers: &BTreeMap<&str, Storage<'_>>) -> Result<Self, serde_json::Error> {
-        let data = if containers.values().all(|storage| storage.removed.is_empty()) { DataEffect::Retained } else { DataEffect::Deleted };
-        Ok(Self { standing: Standing::Same, effects: (Interruption::Service, data), shown: serde_json::to_value(containers)? })
-    }
 }
 
-pub(crate) fn within(address: &Address) -> Duration { nature(address, &Value::Null).within.unwrap_or_default() }
+pub(crate) fn within(address: &Address) -> Duration {
+    Duration::from_mins(match address.segments() {
+        [Segment::Network(_), Segment::Ingress, ..] | [.., Segment::RouteTable | Segment::Forwarding | Segment::Tunnel] | [Segment::Address(_)] => 5,
+        [Segment::Machine(_) | Segment::Route(_)] | [Segment::Machine(_) | Segment::Zone(_), .., Segment::Runtime] | [.., Segment::Gateway] => 15,
+        [Segment::Network(_), ..] | [.., Segment::Attachment] | [Segment::Disk(_)] => 10,
+        [Segment::Instance(_)] | [Segment::Instance(_), Segment::Runtime | Segment::Backup] => 45,
+        [Segment::Snapshot(_) | Segment::Image(_)] => 60,
+        _ => 0,
+    })
+}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -217,25 +150,38 @@ impl Limits {
 fn is_tighter<Limit: Ord>(held: Option<Limit>, stated: Option<Limit>) -> bool { stated.is_some_and(|stated| held.is_none_or(|held| stated < held)) }
 
 fn effects(change: &Change<Address, Value>, held: Option<&Value>, (live, stops): (Option<&Live>, bool), prices: Option<&[Price]>) -> (Interruption, DataEffect, Option<Vec<Charge>>) {
-    let nature = nature(&change.address, &change.work);
-    let cost = prices.map_or_else(|| (!nature.is_unpriced).then(Vec::new), charges);
-    let retained = held.and_then(|held| Limits::of(&change.address, held)).or_else(|| matches!(origin(&change.work), Some(Origin::Adopt(_))).then(Limits::default));
-    let is_shortened = Limits::of(&change.address, &change.work).zip(retained).is_some_and(|(stated, earlier)| stated.deletes_beyond(&earlier));
+    let (address, work) = (&change.address, &change.work);
+    let (interrupts, alters) = match address.segments() {
+        [Segment::Machine(_)] | [.., Segment::Daemon(_)] | [Segment::App(_) | Segment::Machine(_), Segment::Release] => (Interruption::Service, DataEffect::Retained),
+        [Segment::Instance(_), Segment::Runtime] if work.get("provider").is_none_or(Value::is_null) => (Interruption::Service, DataEffect::Retained),
+        [Segment::Instance(_), Segment::Runtime] | [Segment::App(_), Segment::Process(_)] | [Segment::Container(_)] => (Interruption::Connections, DataEffect::Retained),
+        [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [_, Segment::Ingress, Segment::Release] | [Segment::Address(_), Segment::Attachment] =>
+            (Interruption::Connections, DataEffect::None),
+        [.., Segment::Database(_)] if work.pointer("/structure/allow").and_then(Value::as_array).is_some_and(|allowed| !allowed.is_empty()) => (Interruption::Unknown, DataEffect::Unknown),
+        [Segment::Machine(_), Segment::Runtime | Segment::Services | Segment::Daemons] | [.., Segment::Database(_)] => (Interruption::Unknown, DataEffect::Retained),
+        [.., Segment::Gateway] | [Segment::Disk(_) | Segment::Address(_)] => (Interruption::None, DataEffect::None),
+        [Segment::Snapshot(_) | Segment::Image(_)] => (Interruption::None, DataEffect::Copied),
+        _ => (Interruption::None, DataEffect::Retained),
+    };
+    let is_unpriced = matches!(address.kind(), Kind::Gateway | Kind::Disk | Kind::Address | Kind::Snapshot | Kind::Image);
+    let cost = prices.map_or_else(|| (!is_unpriced).then(Vec::new), charges);
+    let retained = held.and_then(|held| Limits::of(address, held)).or_else(|| matches!(origin(work), Some(Origin::Adopt(_))).then(Limits::default));
+    let is_shortened = Limits::of(address, work).zip(retained).is_some_and(|(stated, earlier)| stated.deletes_beyond(&earlier));
     match (change.action, &change.reason) {
         (Action::Keep | Action::Check | Action::Read, _) => (Interruption::None, DataEffect::None, Some(Vec::new())),
         (_, Reason::Declared(fields)) if fields.iter().eq([PROTECT]) || fields.iter().eq([EDGES]) => (Interruption::None, DataEffect::None, Some(Vec::new())),
         (_, Reason::Declared(fields))
-            if change.address.kind() == Kind::Process && fields.iter().all(|field| LIVE.contains(&field.as_str()) && change.work.get(field).is_some_and(|limit| !limit.is_null())) =>
+            if address.kind() == Kind::Process && fields.iter().all(|field| matches!(field.as_str(), "cpus" | "memory") && work.get(field).is_some_and(|limit| !limit.is_null())) =>
             (Interruption::None, DataEffect::None, cost),
         (Action::Adopt, Reason::Adopted(_)) => {
             let (interruption, data) = live.map_or((Interruption::None, DataEffect::Retained), |seen| seen.effects);
             (interruption.max(Interruption::Connections), data, cost)
         }
-        _ if is_shortened => (live.map_or(nature.changed.0, |seen| seen.effects.0), DataEffect::Deleted, cost),
+        _ if is_shortened => (live.map_or(interrupts, |seen| seen.effects.0), DataEffect::Deleted, cost),
         _ if let Some(Live { effects: (interruption, data), .. }) = live => (*interruption, *data, cost),
-        (Action::Run, _) if change.address.kind() == Kind::Process => (Interruption::None, DataEffect::Unknown, cost),
-        (Action::Create | Action::Adopt | Action::Run, _) | (_, Reason::Missing) => (Interruption::None, nature.made, cost),
-        _ => (if stops { Interruption::Service } else { nature.changed.0 }, nature.changed.1, cost),
+        (Action::Run, _) if address.kind() == Kind::Process => (Interruption::None, DataEffect::Unknown, cost),
+        (Action::Create | Action::Adopt | Action::Run, _) | (_, Reason::Missing) => (Interruption::None, if alters == DataEffect::Copied { alters } else { DataEffect::None }, cost),
+        _ => (if stops { Interruption::Service } else { interrupts }, alters, cost),
     }
 }
 
@@ -297,8 +243,15 @@ impl Decisions<'_> {
         });
         let decided = decided.collect::<BTreeMap<_, _>>();
         let changes = decided.iter().map(|(address, change)| {
-            let producers = change.dependencies.iter().filter(|on| takes(address, on) && decided.get(*on).is_some_and(|made| made.outputs.contains_key(OBJECT)));
-            let inputs = producers.map(taken).collect();
+            let is_taken = |on: &&Address| match (address.kind(), on.kind()) {
+                (Kind::Disk | Kind::Snapshot | Kind::Attachment, _)
+                | (Kind::Machine, Kind::Network | Kind::Subnet)
+                | (Kind::Runtime | Kind::Forwarding | Kind::RouteTable, Kind::Machine)
+                | (Kind::Runtime, Kind::Tunnel)
+                | (Kind::Instance, Kind::Runtime) => decided.get(*on).is_some_and(|made| made.outputs.contains_key(OBJECT)),
+                _ => false,
+            };
+            let inputs = change.dependencies.iter().filter(is_taken).map(taken).collect();
             let is_reconciled = matches!(wanted.get(*address), Some(Wanted { goal: Goal::Workload | Goal::Recorded | Goal::Supplied(_), .. }));
             let change = self.settled(Change { inputs, ..change.clone() }, self.renewal(&decided, address), is_reconciled, stays(address));
             let held = self.state.record(address).and_then(|record| record.standing.as_ref()).map(|request| &request.work);
@@ -346,14 +299,14 @@ impl Decisions<'_> {
         let sent = open.filter(|open| is_recorded && *goal != Goal::Withdrawn && open.receipt.is_some()).map(|open| open.work.clone());
         let planned = change(self.state, address.clone(), action, sent.unwrap_or(work));
         let recorded = is_recorded || !is_step && planned.action != Action::Check;
-        let machine = address.segments().iter().find_map(|segment| if let Segment::Machine(name) = segment { Some(name.to_string()) } else { None });
-        let is_made = matches!(goal, Goal::Supplied(_)) && planned.action != Action::Remove && is_identified(address);
+        let has_object = !matches!(address.kind(), Kind::Ingress | Kind::RouteTable | Kind::Peering | Kind::Forwarding | Kind::Attachment);
+        let is_made = matches!(goal, Goal::Supplied(_)) && planned.action != Action::Remove && has_object;
         Change {
             reason: if open.is_some() && !is_step { Reason::Unfinished } else { reason },
             recorded,
             basis: planned.basis.filter(|_| recorded),
             protected: protected && !is_step && *goal != Goal::Withdrawn,
-            scope: machine.filter(|_| is_step),
+            scope: address.root().try_as_machine_ref().filter(|_| is_step).map(ToString::to_string),
             part_of: part_of.clone(),
             outputs: is_made.then(made).unwrap_or_default(),
             ..planned
@@ -386,7 +339,7 @@ impl Decisions<'_> {
         let renewing = match address.segments() {
             [Segment::App(_), Segment::Process(_)] => created(address),
             [owner @ (Segment::App(_) | Segment::Container(_)), Segment::Ingress] =>
-                needed(address).find(|change| change.address.segments().first() == Some(owner) && (change.action.is_change() || created(&change.address).is_some())),
+                needed(address).find(|change| change.address.root() == owner && (change.action.is_change() || created(&change.address).is_some())),
             [.., Segment::Database(_)] | [Segment::Machine(_), Segment::Daemon(_)] if is_unread(address) => {
                 let used = &decided.get(decided.get(address)?.part_of.as_ref()?)?.dependencies;
                 decided.values().find(|change| change.action.is_change() && [Some(&change.address), change.part_of.as_ref()].into_iter().flatten().any(|part| used.contains(part)))
@@ -403,7 +356,7 @@ pub(crate) fn change(state: &Snapshot, address: Address, action: Action, work: V
     let open = record.and_then(Record::open);
     let is_replaced = action == Action::Remove && is_released(&address);
     let action = open.filter(|request| request.receipt.is_some() && !is_replaced).map_or(action, |request| request.action);
-    let within = nature(&address, &work).within.and_then(|within| SignedDuration::try_from(within).ok());
+    let within = SignedDuration::try_from(within(&address)).ok().filter(SignedDuration::is_positive);
     let reason = match (open, action) {
         (Some(_), _) => Reason::Unfinished,
         (None, Action::Remove) => Reason::Undeclared,
@@ -542,7 +495,7 @@ pub(crate) fn protected(document: &Document, environment: Option<&Environment>) 
 
 pub(crate) fn above(address: &Address) -> impl Iterator<Item = Address> + use<> { iter::successors(Some(address.clone()), Address::parent) }
 
-pub(crate) fn machine(name: &Name, part: Option<Segment>) -> Address { part.into_iter().fold(Segment::Machine(name.clone()).into(), |address: Address, part| address.child(part)) }
+pub(crate) fn machine(name: &Name, part: Option<Segment>) -> Address { Address::from(Segment::Machine(name.clone())).join(part) }
 
 pub(crate) const fn acquisition(origin: &Origin) -> Action {
     match origin {

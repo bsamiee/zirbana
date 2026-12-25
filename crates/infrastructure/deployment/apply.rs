@@ -314,7 +314,7 @@ impl Deploying<'_> {
         let held = workloads.iter().filter(|(address, units)| self.claim.writes(address) && is_answered(units));
         let held = held.map(|(address, units)| Ok((address, serde_json::to_value(units.iter().filter_map(|unit| running.get_key_value(unit)).collect::<BTreeMap<_, _>>())?)));
         let held = held.collect::<Result<Vec<_>, serde_json::Error>>()?;
-        let is_released = unfinished.iter().all(|address| !self.apps.is_empty() && !matches!(address.segments(), [Segment::App(_), ..]));
+        let is_released = unfinished.iter().all(|address| !self.apps.is_empty() && !matches!(address.root(), Segment::App(_)));
         let engines = self.hosts.iter().map(|(&name, host)| (name, host.runtime.get().map(|runtime| (runtime.docker(within), &runtime.daemon.platform)))).collect();
         let (recorded, builds) = (self.claim.state(), &self.deployment.artifacts.builds);
         let needed = OptionFuture::from(is_released.then(|| Box::pin(needed(&recorded, builds, &engines, self.bound)))).await.transpose()?;

@@ -148,10 +148,7 @@ disclosing! {
 }
 
 impl Disclose for Record<Address> {
-    fn disclosed(self) -> Self {
-        let Self { standing, left, latest } = self.redacted();
-        Self { standing: standing.disclosed(), left: left.disclosed(), latest: latest.disclosed() }
-    }
+    fn disclosed(self) -> Self { self.map(|request| request.redacted().disclosed()) }
 }
 
 impl Disclose for Graph<Address, Value> {
