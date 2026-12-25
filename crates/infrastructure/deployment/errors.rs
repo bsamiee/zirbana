@@ -55,8 +55,8 @@ use crate::network::connectivity::PathError;
 use crate::report::{Plan, Scope};
 use crate::requests::Advice;
 use crate::requests::backups::BackupList;
-use crate::requests::releases::{self, Destroy, Rollback};
-use crate::requests::state::{Inspect, Repair};
+use crate::requests::releases::{self, Destroy};
+use crate::requests::state::{Inspect, Repair, Revisions};
 use crate::retirement::RemovalError;
 use crate::rollback::RestoreError;
 
@@ -203,20 +203,20 @@ impl DeploymentError {
     #[must_use]
     pub fn advice(&self) -> Option<Advice> { self.advice_within(None) }
 
-    fn advice_within(&self, environment: Option<&Name>) -> Option<Advice> {
-        let named = |environment: &str| environment.parse::<Name>().ok();
-        let advised = |advice: fn(Name) -> Advice| environment.cloned().map(advice);
+    fn advice_within(&self, outer: Option<&Name>) -> Option<Advice> {
+        let named = |text: &str| text.parse::<Name>().ok();
+        let advised = |advice: fn(Name) -> Advice| outer.cloned().map(advice);
         match self {
             Self::At { subject: Subject::Declared(address), source } if let [Segment::Environment(name)] = address.segments() => source.advice_within(Some(name)),
-            Self::At { source, .. } | Self::During { source, .. } | Self::QueryFiles { source, .. } => source.advice_within(environment),
-            Self::Shared(source) => source.advice_within(environment),
-            Self::Failed(failures) => failures.iter().find_map(|failure| failure.advice_within(environment)),
-            Self::Cleanup { failure, cleanup } => failure.advice_within(environment).or_else(|| cleanup.advice_within(environment)),
-            Self::PartialPlan(plan) => plan.inventory()?.failures.iter().find_map(|failure| failure.advice_within(Some(environment.unwrap_or(&plan.environment)))),
+            Self::At { source, .. } | Self::During { source, .. } | Self::QueryFiles { source, .. } => source.advice_within(outer),
+            Self::Shared(source) => source.advice_within(outer),
+            Self::Failed(failures) => failures.iter().find_map(|failure| failure.advice_within(outer)),
+            Self::Cleanup { failure, cleanup } => failure.advice_within(outer).or_else(|| cleanup.advice_within(outer)),
+            Self::PartialPlan(plan) => plan.inventory()?.failures.iter().find_map(|failure| failure.advice_within(Some(&plan.environment))),
             Self::Store(StateFailure::Held { environment, .. }) => named(environment).map(Advice::of::<Inspect>),
             Self::Store(StateFailure::Changed { environment, .. }) => named(environment).map(Advice::of::<releases::Plan>),
             Self::Stale { environment, .. } => Some(Advice::of::<releases::Plan>(environment.clone())),
-            Self::Foreign(foreign) if let Some(RestoreError::Changed(environment)) = foreign.downcast_ref() => Some(Advice::of::<Rollback>(environment.clone())),
+            Self::Foreign(foreign) if let Some(RestoreError::Changed(environment)) = foreign.downcast_ref() => Some(Advice::of::<Revisions>(environment.clone())),
             Self::Change(ChangeError { fault: Fault::Stale, .. }) => advised(Advice::of::<releases::Plan>),
             Self::Change(ChangeError { fault: Fault::Open, .. }) => advised(Advice::of::<Repair>),
             Self::Change(ChangeError { fault: Fault::Unresolved(_), .. }) | Self::Retirement(RemovalError::Deploying(_)) => advised(Advice::of::<Inspect>),

@@ -7,8 +7,7 @@ use nonempty_collections::nebts;
 use rstest::rstest;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
-use zirbana::literal;
-use zirbana::reference::{Address, Segment};
+use zirbana::reference::Address;
 use zirbana_deployment::development::guest::Needed;
 use zirbana_deployment::inventory::Inventory;
 use zirbana_deployment::report::local::{Effect, guest, stated};
@@ -133,7 +132,7 @@ fn a_plan_shows_neither_a_credential_nor_the_value_of_a_setting() -> Result<(), 
 #[test]
 fn a_partial_plan_advises_the_recovery_of_the_failure_that_has_one() -> Result<(), Box<dyn Error>> {
     let mut unread = Inventory::default();
-    unread.failures.extend([DeploymentError::Reported("no answer".to_owned()), DeploymentError::IncompleteBackup.at(Segment::Environment(literal!(Name, "production")))]);
+    unread.failures.extend([DeploymentError::Reported("no answer".to_owned()), DeploymentError::IncompleteBackup]);
     let plan = reviewed(unread)?;
     assert!(plan.partial(), "{plan}");
     assert_eq!(DeploymentError::PartialPlan(Box::new(plan)).advice().map(|advice| advice.to_string()).as_deref(), Some("backup list production"));

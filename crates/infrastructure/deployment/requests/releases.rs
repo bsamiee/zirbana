@@ -189,8 +189,7 @@ pub(super) async fn destroy(Destroy { environment, workloads, delete, review }: 
 }
 
 pub(super) async fn deliver(Delivery { action, settings }: Delivery, run: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-    let environment = settings.environment.clone();
-    delivery::deliver(run, host, settings, action, reply).await.map_err(|error| error.within(environment))
+    delivery::deliver(run, host, settings, action, reply).await
 }
 
 impl Review {

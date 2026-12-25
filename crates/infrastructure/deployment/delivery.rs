@@ -296,7 +296,7 @@ impl Delivery<'_> {
             let proposal = Proposal::prepare(&prepared.run, prepared.definition.document(), &self.environment, &Apps::new(), &prepared.host).await?;
             deployed(Box::pin(proposal.apply(&prepared.run, Some(Promotion { source: Some(source), expected: Some(state.basis) }))).await, reply)
         };
-        Box::pin(applied).await.map_err(|error| prepared.definition.with_source(error))
+        Box::pin(applied).await.map_err(|error| prepared.definition.with_source(error).within(Some(self.environment.clone())))
     }
 
     async fn reconcile(&self, number: NonZero<u64>, reply: &mut dyn Reply) -> Result<(), DeploymentError> {

@@ -40,7 +40,7 @@ fn unsettled(fault: Fault) -> DeploymentError { ChangeError { address: Segment::
 #[case::order_of_a_former_definition(unsettled(Fault::Open), "state repair production")]
 #[case::plan_of_an_older_state(unsettled(Fault::Stale), "plan production")]
 #[case::removal_of_an_older_state(RemovalError::Drift.into(), "destroy production")]
-#[case::rollback_of_an_older_state(RestoreError::Changed(literal!(Name, "production")).into(), "rollback production")]
+#[case::rollback_of_an_older_state(RestoreError::Changed(literal!(Name, "production")).into(), "state history production")]
 #[case::archive(DeploymentError::IncompleteBackup, "backup list production")]
 fn the_command_a_failure_advises_runs_as_printed(#[case] failure: DeploymentError, #[case] command: &str) -> Result<(), Box<dyn Error>> {
     let advised = failure.at(Segment::Environment(literal!(Name, "production"))).advice().ok_or("no advice")?.to_string();
