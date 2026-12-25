@@ -33,7 +33,6 @@ manager = [
     "dep:croner",
     "dep:fs-err",
     "dep:futures",
-    "dep:hmac-sha256",
     "dep:http",
     "dep:http-body-util",
     "dep:hyper",
@@ -44,6 +43,7 @@ manager = [
     "dep:rustix",
     "dep:serde_json",
     "dep:serde_with",
+    "dep:sha2",
     "dep:strum",
     "dep:thiserror",
     "dep:tokio",
@@ -65,7 +65,6 @@ croner = { workspace = true, optional = true }
 derive_more = { workspace = true, features = ["display"] }
 fs-err = { workspace = true, optional = true }
 futures = { workspace = true, features = ["alloc"], optional = true }
-hmac-sha256 = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, features = ["client", "http1"], optional = true }
@@ -80,6 +79,7 @@ schemars = { workspace = true, features = ["derive", "std"], optional = true }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
 serde_with = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 strum = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"], optional = true }

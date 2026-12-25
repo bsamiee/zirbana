@@ -73,11 +73,10 @@ zirbana-accounts.workspace = true
 zirbana-costs.workspace = true
 
 [dev-dependencies]
-axum = { workspace = true, features = ["http1", "tokio"] }
 google-cloud-gax.workspace = true
 rstest.workspace = true
 serde_path_to_error.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 zirbana-accounts-tests.workspace = true
 zirbana-docker-tests.workspace = true
