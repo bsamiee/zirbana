@@ -616,7 +616,7 @@ async fn an_interrupted_release_resumes_from_another_checkout_on_the_database_it
             let [user, host, program, command] = ["1000", "laptop", "zirbana", "apply"].map(str::to_owned);
             let claim = trial.store.open(&trial.environment, Scope::everything(), &Holder { user, host, program, command, started: Timestamp::now() }).await?;
             let created = "app:web/database:db".parse::<Address>()?;
-            let forgotten = claim.update(|state| Ok::<_, StateFailure>(state.records.remove(&created))).await;
+            let forgotten = claim.update(|held| Ok::<_, StateFailure>(held.records.remove(&created))).await;
             claim.release().await?;
             assert!(forgotten?.is_some(), "the killed run had recorded its database");
         }
