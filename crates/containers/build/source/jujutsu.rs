@@ -1,13 +1,15 @@
+use core::iter;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use gix::ObjectId;
 use gix::bstr::{BString, ByteSlice};
 use gix::index::entry::Flags;
+use tokio::io::empty;
 use tokio::process::Command;
 use zirbana_filesystem::existing;
+use zirbana_terminal::process::{Process, line};
 
 use crate::source::{Captured, Refusal, SourceError, bare, git};
 
@@ -61,8 +63,7 @@ fn workspace(folder: &Path) -> Result<Option<&Path>, SourceError> {
 
 async fn ask(root: &Path, arguments: &[&str]) -> Result<Vec<u8>, SourceError> {
     let mut command = Command::new("jj");
-    command.arg("--repository").arg(root).args(arguments).stdin(Stdio::null()).kill_on_drop(true);
-    let line = format!("{:?}", command.as_std());
-    let output = command.output().await.map_err(|source| SourceError::Start { command: line.clone(), source })?;
-    if output.status.success() { Ok(output.stdout) } else { Err(SourceError::Ended { command: line, status: output.status, stderr: String::from_utf8_lossy_owned(output.stderr) }) }
+    command.arg("--repository").arg(root).args(arguments);
+    let name = line(iter::once(command.as_std().get_program()).chain(command.as_std().get_args()));
+    Process::spawn(&mut command, name, SourceError::from, SourceError::from)?.success(empty()).await
 }
