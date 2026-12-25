@@ -10629,6 +10629,7 @@ dependencies = [
  "shlex",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-io-timeout",
  "tokio-util",
  "tracing",
  "zirbana-terminal",
@@ -10741,6 +10742,7 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "derive_more",
+ "fs-err",
  "futures",
  "proptest",
  "rlimit",
@@ -10750,6 +10752,7 @@ dependencies = [
  "shlex",
  "sysexits",
  "sysinfo",
+ "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",

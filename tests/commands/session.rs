@@ -129,7 +129,7 @@ fn a_second_server_reports_ownership_and_leaves_the_first_reachable() -> io::Res
     let lock = located(home.path(), |version| Location::SessionLock { version })?;
     let response = receive(&mut second.stdout.as_slice())?;
     assert_eq!(ExitCode::try_from(second.status), Ok(ExitCode::TempFail), "{stderr}");
-    assert!(stderr.contains("not a socket") && stderr.contains(&socket.display().to_string()), "{stderr}");
+    assert!(stderr.contains("another lease server holds") && stderr.contains(&lock.display().to_string()), "{stderr}");
     let cause = format!("the session process failed during serving: another lease server holds `{}`", lock.display());
     assert_eq!(response, json!({"jsonrpc":"2.0", "id":null, "error":{"code":-32603, "message":cause}}), "startup refusal");
     let mut connection = connected(home.path())?;
