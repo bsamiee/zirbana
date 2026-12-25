@@ -9,6 +9,7 @@ use itertools::Itertools;
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_with::DeserializeFromStr;
+use sha2::{Digest, Sha256};
 use strum::VariantArray;
 use url::{Position, Url};
 
@@ -92,7 +93,7 @@ impl Name {
             let name = Self::try_new(format!("{prefix}-{end}"))?;
             suffix.map_or(Ok(()), |suffix| Self::check(&format!("{name}-{suffix}"))).map(|()| name)
         };
-        named(claim).or_else(|_| named(&hex::encode(&hmac_sha256::Hash::hash(claim.as_bytes())[..16])))
+        named(claim).or_else(|_| named(&hex::encode(&Sha256::digest(claim.as_bytes()).0[..16])))
     }
 }
 

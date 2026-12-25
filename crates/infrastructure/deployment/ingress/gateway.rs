@@ -3,14 +3,14 @@ use core::num::NonZero;
 use std::collections::{BTreeSet, HashMap};
 
 use async_trait::async_trait;
-use bollard::models::{
-    ContainerCreateBody, ContainerInspectResponse, EndpointSettings, ExecConfig, HostConfig, Mount, MountType, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum, VolumeCreateRequest,
-};
+use bollard::models::{ContainerCreateBody, ContainerInspectResponse, ExecConfig, HostConfig, Mount, MountType, VolumeCreateRequest};
 use futures::future::OptionFuture;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana::route::{Acme, Ingress};
 use zirbana_docker::containers::exec::Limits;
+use zirbana_docker::containers::health::{Check, Probe};
+use zirbana_docker::containers::ports::{PublishedPort, publish};
 use zirbana_docker::containers::{is_running, labels, name_of, ports};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::replacement::{Handover, Retention};
@@ -154,13 +154,8 @@ impl<'deployment> Gateway<'deployment> {
         let (http, https) = ((!public.is_empty()).then_some(Entry::Public), certificates.map(|_| Entry::Tls));
         let ports = [(Some(Entry::Private), private), (http, &public), (https, &public)]
             .into_iter()
-            .filter_map(|(entry, addresses)| Some((entry?.port().to_string(), addresses)))
-            .filter(|(_, addresses)| !addresses.is_empty())
-            .map(|(port, addresses)| {
-                let bindings = addresses.iter().map(|host| PortBinding { host_ip: Some(host.to_string()), host_port: Some(port.clone()) }).collect();
-                (format!("{port}/tcp"), Some(bindings))
-            })
-            .collect::<HashMap<_, _>>();
+            .filter_map(|(entry, addresses)| Some((NonZero::new(entry?.port())?, addresses)))
+            .flat_map(|(port, addresses)| addresses.iter().map(move |&address| PublishedPort::tcp(port, address, Some(port))));
         let directory = certificates.and_then(|account| account.directory.as_ref()).map(|directory| directory.as_ref().to_string());
         let startup = Startup {
             administration: ADMINISTRATION,
@@ -171,25 +166,21 @@ impl<'deployment> Gateway<'deployment> {
         };
         let body = ContainerCreateBody {
             cmd: Some(core::iter::once("traefik".to_owned()).chain(startup.arguments()).collect()),
-            exposed_ports: Some(ports.keys().cloned().collect()),
             host_config: Some(HostConfig {
                 mounts: Some(vec![Mount { typ: Some(MountType::VOLUME), source: Some(volume), target: Some(DIRECTORY.to_owned()), ..Mount::default() }]),
-                port_bindings: Some(ports),
+                port_bindings: Some(publish(ports)),
                 ..HostConfig::default()
             }),
             ..ContainerCreateBody::default()
         };
-        self.converge(observed, &self.name, ServiceEngine::Traefik, body).await
+        self.converge(observed, &self.name, ServiceEngine::Traefik, Probe { check: Some(Check::Command(startup.healthcheck())), within: LOADS_WITHIN }, body).await
     }
 
-    pub(super) async fn converge(&self, observed: &Observation, name: &str, engine: ServiceEngine, mut body: ContainerCreateBody) -> Result<String, DeploymentError> {
-        let host = body.host_config.get_or_insert_default();
-        host.network_mode = Some(self.bridge.clone());
-        host.restart_policy = Some(RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), ..RestartPolicy::default() });
-        body.networking_config = Some(NetworkingConfig { endpoints_config: Some(HashMap::from([(self.bridge.clone(), EndpointSettings::default())])) });
-        body.labels = Some(HashMap::from([(NAMESPACE.key(WorkloadLabel::Ingress), name.to_owned()), (NAMESPACE.key(Label::Manager), "ingress".to_owned())]));
+    pub(super) async fn converge(&self, observed: &Observation, name: &str, engine: ServiceEngine, probe: Probe, body: ContainerCreateBody) -> Result<String, DeploymentError> {
+        let labels = Some(HashMap::from([(NAMESPACE.key(WorkloadLabel::Ingress), name.to_owned()), (NAMESPACE.key(Label::Manager), "ingress".to_owned())]));
         let retention = if name == self.name { Retention::Keep } else { Retention::Remove };
-        let spec = ContainerSpec { project: self.project.clone(), name: name.to_owned(), identity: name.to_owned(), image: pinned(engine.image()), body, retention, .. };
+        let service = ContainerSpec::service(self.project, name, pinned(engine.image()), &[], ContainerCreateBody { labels, ..body });
+        let spec = ContainerSpec { name: name.to_owned(), probe, retention, ..service };
         Ok(self.docker.converge_from(&spec, observed).await?)
     }
 

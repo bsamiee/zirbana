@@ -98,8 +98,6 @@ Workloads outside the change keep the machines `Evidence` finds them on. They ho
 - PostgreSQL, SeaweedFS and Traefik that already run reserve at most what other running workloads leave
 - An amount left out of `Limits` was not read. It refuses the `cpus`, `memory` and `gpus` a definition states
 - Log space and the memory of services are estimates of the engine, and an amount that was not read accepts them
-- An amount left out of `Limits` was not read. It refuses the `cpus`, `memory` and `gpus` a definition states
-- Log space and the memory of services are estimates of the engine, and an amount that was not read accepts them
 - `Ingress::machine` keeps port 80 for public routes, and port 443 when `Ingress::certificates` is stated
 - Changed apps have to reach what they call, and stay reachable for their callers
 - Servers that pass messages between their databases need one machine, because an outbox relay reaches only the databases beside it

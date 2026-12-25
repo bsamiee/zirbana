@@ -22,6 +22,7 @@ use crate::plan::{Apps, Proposal};
 use crate::release::{Contents, Running, without_apps};
 use crate::report::Plan;
 use crate::rollout::{Applied, Promotion};
+use crate::services::postgres::schemas::applied;
 use crate::state::{Snapshot, claimed, environment};
 use crate::{DeploymentError, FailureClass};
 
@@ -89,17 +90,11 @@ impl From<RestoreError> for DeploymentError {
 pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Host, requested: Option<Uuid>) -> Result<Rollback, DeploymentError> {
     let state = recorded(run, document, environment, host).await?;
     let (release, chosen) = chosen(&state, requested)?;
-    let (running, (restored, contents)) = (state.running(), declared(document, environment, &state, &chosen)?);
+    let running = state.running();
     let apps = running.keys().chain(chosen.keys()).map(|app| (app.clone(), Restored { from: running.get(app).copied(), to: chosen.get(app).copied() })).collect();
     let selected = selected(&state, release, &apps)?;
+    let (restored, contents) = declared(document, environment, &state, (&chosen, &selected))?;
     let proposal = Proposal::restoring(run, &restored, environment, host, &contents, &selected).await?;
-    let moved =
-        contents.iter().map(|(app, (earlier, _))| (Address::from(Segment::App(app.clone())), earlier)).filter(|(id, _)| selected.is_empty() || selected.iter().any(|app| Address::from(app) == *id));
-    let changed = moved.into_iter().find_map(|(id, earlier)| {
-        let current = proposal.report().schemas().iter().filter(|schema| id.contains(&schema.owner)).collect::<Vec<_>>();
-        earlier.schemas.iter().find(|schema| !current.contains(schema)).or_else(|| current.into_iter().find(|schema| !earlier.schemas.contains(schema))).map(|schema| schema.owner.clone())
-    });
-    changed.map_or(Ok(()), |owner| Err(RestoreError::Schema(Box::new(owner))))?;
     let basis = proposal.basis().cloned().unwrap_or_default();
     Ok(Rollback { backend: document.backend.clone(), environment: environment.clone(), release, basis, apps, plan: Some(Box::new(proposal.into_report())) })
 }
@@ -114,7 +109,7 @@ impl Rollback {
         let state = recorded(run, document, &self.environment, host).await?;
         let selected = selected(&state, self.release, &self.apps)?;
         let chosen = self.apps.iter().filter_map(|(name, app)| Some((name.clone(), app.to?))).collect();
-        let (document, contents) = declared(document, &self.environment, &state, &chosen)?;
+        let (document, contents) = declared(document, &self.environment, &state, (&chosen, &selected))?;
         let source = self.release.and_then(|revision| state.history().find(|committed| committed.release.revision == revision)?.release.source);
         let proposal = Proposal::restoring(run, &document, &self.environment, host, &contents, &selected).await?;
         if proposal.report().partial() {
@@ -170,7 +165,9 @@ fn requests(state: &Snapshot) -> impl Iterator<Item = (&Name, &Request<Address>)
 
 // --- [DEFINITION]
 
-fn declared(document: &Document, environment: &Name, state: &Snapshot, chosen: &BTreeMap<Name, Uuid>) -> Result<(Document, BTreeMap<Name, (Contents, Running)>), DeploymentError> {
+fn declared(document: &Document, environment: &Name, state: &Snapshot, (chosen, selected): (&BTreeMap<Name, Uuid>, &Apps)) -> Result<(Document, BTreeMap<Name, (Contents, Running)>), DeploymentError> {
+    let is_held = |address: &Address| state.record(address).is_some_and(|record| record.standing.is_some());
+    let is_moving = |app: &Name| selected.is_empty() || selected.iter().any(|moved| moved.name() == app);
     let held = chosen.iter().map(|(app, id)| {
         let (_, request) = requests(state).find(|(held, request)| *held == app && request.id == *id).ok_or(RestoreError::Unknown(*id))?;
         let (contents, running) = (Contents::read(request)?, Running::read(request)?.ok_or(RestoreError::Unknown(*id))?);
@@ -181,6 +178,10 @@ fn declared(document: &Document, environment: &Name, state: &Snapshot, chosen: &
             (is_later && matches!(attempt.purpose, Purpose::Release(identity) if identity != contents.identity)).then(|| address.clone())
         };
         state.records.iter().find_map(ran_since).map_or(Ok(()), |address| Err(RestoreError::UnresolvedEffects(Box::new(address))))?;
+        let databases = contents.app.resources.keys().filter(|_| is_moving(app)).filter_map(|key| contents.app.address(key));
+        let earlier = |owner: &Address| contents.schemas.iter().find(|schema| schema.owner == *owner).map(|schema| schema.digest.as_str());
+        let changed = databases.filter(|address| address.kind() == Kind::Database && is_held(address)).find(|owner| earlier(owner) != applied(state, owner));
+        changed.map_or(Ok(()), |owner| Err(RestoreError::Schema(Box::new(owner))))?;
         Ok((app.clone(), (contents, running)))
     });
     let held = held.collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
@@ -199,7 +200,7 @@ fn declared(document: &Document, environment: &Name, state: &Snapshot, chosen: &
     let mut project = restored.compile()?.into_document();
     let requested = project.apps.iter().filter(|app| held.contains_key(app.id.name())).flat_map(|app| app.resources.iter().map(|(key, request)| (request, request.address(&app.id, key))));
     let mut stored = requested.filter(|(request, address)| address.kind() != Kind::Cache && request.options().is_some() && request.queue_role() != Some(Role::Sender));
-    let unrecorded = stored.find(|(_, address)| state.record(address).is_none_or(|record| record.standing.is_none()));
+    let unrecorded = stored.find(|(_, address)| !is_held(address));
     unrecorded.map_or(Ok(()), |(_, address)| Err(RestoreError::Unrecorded(Box::new(address))))?;
     project.apps = project.apps.iter().map(|app| governed(app, document, state)).collect();
     Ok((project, held))

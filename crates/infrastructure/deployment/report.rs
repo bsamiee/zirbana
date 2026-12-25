@@ -243,8 +243,6 @@ impl Plan {
         }
     }
 
-    pub(crate) fn schemas(&self) -> &[Schema] { if let Scope::Named { schemas, .. } = &self.scope { schemas } else { &[] } }
-
     pub(crate) fn propose(&mut self, selected: Selection, proposed: Graph<Address, Value>) {
         if let Scope::Named { selection, .. } = &mut self.scope {
             *selection = selected;

@@ -6,13 +6,15 @@ use proptest::collection::vec;
 use proptest::prelude::{Just, ProptestConfig, Strategy, TestCaseError, any, prop_assert_eq};
 use proptest::property_test;
 use proptest::sample::select;
+use rstest::rstest;
 use zirbana::app::App;
 use zirbana::errors::grouped;
 use zirbana::hosting::{ResourceKind, ServiceKind, Workload};
-use zirbana::names::Name;
+use zirbana::names::{Key, Name};
 use zirbana::reference::{Address, Kind, ProcessReference};
 use zirbana::resource::Request;
-use zirbana::resource::queue::Role as QueueRole;
+use zirbana::resource::postgres::Postgres;
+use zirbana::resource::queue::{Queue, Role as QueueRole};
 use zirbana_placement::PlanError;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::errors::PlacementConflict;
@@ -21,8 +23,9 @@ use zirbana_placement::scheduling::Evidence;
 use zirbana_placement::selection::{Change, Role};
 use zirbana_placement::services::{Instance, NativeNames};
 use zirbana_placement_tests::{Backend, backends, changed, deployed, observed, solved};
+use zirbana_project_tests::decode;
 
-use crate::Failure;
+use crate::{Failure, app, backend};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -39,14 +42,6 @@ struct Standing {
     existing: BTreeSet<Address>,
     changing: BTreeSet<Address>,
     evidence: Evidence,
-}
-
-struct Outcome {
-    running: BTreeSet<Address>,
-    existing: BTreeSet<Address>,
-    changing: BTreeSet<Address>,
-    evidence: Evidence,
-    after: Placement,
 }
 
 impl Release {
@@ -84,14 +79,13 @@ impl Release {
         changed(&self.backend.document, &self.backend.environment, Change { chosen: Some(nebts![self.chosen.clone()]), .. }, standing.evidence.clone())
     }
 
-    fn applied(&self) -> Result<Outcome, TestCaseError> {
+    fn applied(&self) -> Result<(Standing, Placement), TestCaseError> {
         let standing = self.deployed()?;
         if !self.fits(&standing)? {
             return Err(TestCaseError::reject("what the change needs on one machine already runs on several"));
         }
         let after = self.apply(&standing)?;
-        let Standing { running, existing, changing, evidence } = standing;
-        Ok(Outcome { running, existing, changing, evidence, after })
+        Ok((standing, after))
     }
 
     fn fits(&self, Standing { running, changing, evidence, .. }: &Standing) -> Result<bool, Failure> {
@@ -134,10 +128,6 @@ impl Release {
     fn apps(&self, named: &BTreeSet<Address>) -> impl Iterator<Item = &App> { self.backend.document.apps.iter().filter(|app| named.contains(&Address::from(&app.id))) }
 }
 
-impl Outcome {
-    fn is_included(&self, address: &Address) -> bool { self.after.selection.role(address) == Some(Role::Included) }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn releases() -> impl Strategy<Value = Release> {
@@ -145,6 +135,27 @@ fn releases() -> impl Strategy<Value = Release> {
         let apps = drawn.document.apps.iter().map(|app| Address::from(&app.id)).collect::<Vec<_>>();
         let earlier = vec((select(apps.clone()), 0..drawn.environment.machines.len()), 0..=apps.len());
         (Just(drawn), earlier, select(apps), any::<bool>()).prop_map(|(backend, earlier, chosen, lists_resources)| Release { backend, earlier, chosen, lists_resources })
+    })
+}
+
+fn arrivals() -> impl Strategy<Value = Release> {
+    releases().prop_flat_map(|release| {
+        let (machines, apps) = (release.backend.environment.machines.len(), release.backend.document.apps.len());
+        (Just(release), vec(0..machines, apps)).prop_map(|(mut release, machines)| {
+            if let Some((last, others)) = release.backend.document.apps.split_last_mut() {
+                let web = |app: &App| Some((Key::try_new(app.id.name().to_string()).ok()?, Request::Process(ProcessReference { app: app.id.clone(), process: "web".parse().ok()? })));
+                let received = others.iter().flat_map(|app| app.resources.iter()).find(|(_, request)| request.queue_role() == Some(QueueRole::Receiver));
+                let sent = received.into_iter().filter_map(|(key, request)| {
+                    let (Request::Receive(receive), database) = (request, Key::try_new("db").ok()?) else { return None };
+                    let queue = Queue { database: Some(database.clone()), ..receive.queue.clone() };
+                    Some([(database, Request::Postgres(Postgres { .. })), (key.clone(), Request::Queue(queue))])
+                });
+                last.resources.extend(others.iter().filter_map(web).chain(sent.flatten()));
+                release.earlier = others.iter().map(|app| Address::from(&app.id)).zip(machines).collect();
+                release.chosen = Address::from(&last.id);
+            }
+            release
+        })
     })
 }
 
@@ -193,6 +204,8 @@ fn uses(app: &App, placement: &Placement) -> Result<BTreeSet<Address>, Failure> 
     Ok(&reached | &helping)
 }
 
+fn is_included(placement: &Placement, address: &Address) -> bool { placement.selection.role(address) == Some(Role::Included) }
+
 fn hosts(placement: &Placement) -> BTreeMap<Address, BTreeMap<Name, usize>> {
     grouped(placement.allocations().map(|allocation| (allocation.workload.clone(), [(allocation.machine.name().clone(), allocation.copies)])))
 }
@@ -200,64 +213,101 @@ fn hosts(placement: &Placement) -> BTreeMap<Address, BTreeMap<Name, usize>> {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[property_test(config = ProptestConfig::with_cases(64))]
+fn a_change_is_refused_exactly_when_what_it_needs_on_one_machine_already_runs_on_several(#[strategy = arrivals()] release: Release) {
+    let standing = release.deployed()?;
+    let is_placed = match release.apply(&standing) {
+        Err(PlanError::Conflicts(_)) => false,
+        placement => placement?.refused.is_empty(),
+    };
+    prop_assert_eq!(is_placed, release.fits(&standing)?, "{} beside {:?} on {:?}", release.chosen, standing.running, standing.evidence.running);
+}
+
+#[rstest]
+#[case::on_the_machine_of_the_receiver("box", None)]
+#[case::on_another_machine("far", Some("instance:main-app-blog-mail"))]
+fn an_app_joins_a_running_server_only_where_its_messages_can_be_delivered(#[case] server: &str, #[case] unreachable: Option<&str>) -> Result<(), Failure> {
+    let apps = [
+        app("api", r#""db":{"postgres":{}}"#),
+        app("blog", r#""mail":{"receive":{"queue":{"name":"mail"}}}"#),
+        app("shop", r#""db":{"postgres":{}},"mail":{"queue":{"name":"mail"}}"#),
+    ];
+    let place = format!(r#""place":[{{"workload":"app:blog/process:web","on":"machine:box"}},{{"workload":"instance:primary","on":"machine:{server}"}}]"#);
+    let instances = r#""instances":[{"service":"postgres","id":"instance:primary","serves":["app:api","app:shop"]}]"#;
+    let network = r#""networks":[{"id":"network:office","blocks":["10.30.0.0/16"],"subnets":[{"cidr":"10.30.1.0/24","machines":["machine:box","machine:far"]}]}]"#;
+    let document = decode(&backend("", &["box", "far"], &apps, &format!(",{instances},{place},{network}")))?;
+    let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
+    let apply = |app: &str, evidence| Ok::<_, Failure>(changed(&document, environment, Change { chosen: Some(nebts![app.parse()?]), .. }, evidence));
+    let mut steered = observed(environment);
+    steered.machines.iter_mut().filter(|(name, _)| name.as_ref() == "far").for_each(|(_, limits)| limits.incompatible = "instance:main-app-blog-mail".parse().into_iter().collect());
+    let evidence = deployed(&apply("app:blog", steered)??, observed(environment));
+    let evidence = deployed(&apply("app:api", evidence)??, observed(environment));
+    let refused = match apply("app:shop", evidence)? {
+        Err(PlanError::Conflicts(conflicts)) => conflicts.into_iter().find_map(|conflict| if let PlacementConflict::Unreachable { destination, .. } = conflict { Some(destination) } else { None }),
+        placement => placement.map(|_| None)?,
+    };
+    assert_eq!(refused.as_deref(), unreachable, "the server of the shop is on {server}, the queue on box");
+    Ok(())
+}
+
+#[property_test(config = ProptestConfig::with_cases(64))]
 fn a_change_deploys_every_process_of_the_chosen_app_and_of_each_absent_app_it_calls(#[strategy = releases()] release: Release) {
-    let outcome = release.applied()?;
-    let processes = release.apps(&outcome.changing).flat_map(|app| app.processes().map(move |(name, _)| ProcessReference { app: app.id.clone(), process: name.clone() }));
+    let (standing, after) = release.applied()?;
+    let processes = release.apps(&standing.changing).flat_map(|app| app.processes().map(move |(name, _)| ProcessReference { app: app.id.clone(), process: name.clone() }));
     let processes = processes.map(|process| Address::from(&process)).collect::<BTreeSet<_>>();
-    let selected = outcome.after.selection.0.keys().filter(|address| matches!(address.kind(), Kind::App | Kind::Process) && outcome.is_included(address));
-    prop_assert_eq!(selected.cloned().collect::<BTreeSet<_>>(), &outcome.changing | &processes, "for {}\n{}", release.chosen, outcome.after.selection);
-    let placed = hosts(&outcome.after);
+    let selected = after.selection.0.keys().filter(|address| matches!(address.kind(), Kind::App | Kind::Process) && is_included(&after, address));
+    prop_assert_eq!(selected.cloned().collect::<BTreeSet<_>>(), &standing.changing | &processes, "for {}\n{}", release.chosen, after.selection);
+    let placed = hosts(&after);
     prop_assert_eq!(processes.iter().filter(|process| !placed.contains_key(*process)).collect::<Vec<_>>(), Vec::<&Address>::new(), "processes without a machine");
 }
 
 #[property_test(config = ProptestConfig::with_cases(64))]
 fn a_change_includes_the_resources_that_are_absent_or_that_no_other_app_holds(#[strategy = releases()] release: Release) {
-    let outcome = release.applied()?;
-    for held in release.apps(&(&outcome.running | &outcome.changing)).flat_map(holds) {
+    let (standing, after) = release.applied()?;
+    for held in release.apps(&(&standing.running | &standing.changing)).flat_map(holds) {
         let holders = release.backend.document.apps.iter().filter(|app| holds(app).any(|other| other == held)).map(|app| Address::from(&app.id)).collect::<BTreeSet<_>>();
-        let joins = !outcome.existing.contains(&held) || holders.is_subset(&outcome.changing);
-        prop_assert_eq!(outcome.is_included(&held), joins, "{} held by {:?}\n{}", held, holders, outcome.after.selection);
+        let joins = !standing.existing.contains(&held) || holders.is_subset(&standing.changing);
+        prop_assert_eq!(is_included(&after, &held), joins, "{} held by {:?}\n{}", held, holders, after.selection);
     }
 }
 
 #[property_test(config = ProptestConfig::with_cases(64))]
 fn whatever_a_changing_app_uses_exists_or_is_created_with_it(#[strategy = releases()] release: Release) {
-    let outcome = release.applied()?;
-    prop_assert_eq!(&outcome.after.refused, &BTreeMap::new());
-    for app in release.apps(&outcome.changing) {
-        let is_ready = |address: &Address| outcome.is_included(address) || outcome.existing.contains(address) && outcome.after.selection.role(address) == Some(Role::Required);
-        let missing = uses(app, &outcome.after)?.into_iter().filter(|address| !is_ready(address)).collect::<Vec<_>>();
-        prop_assert_eq!(missing, Vec::new(), "used by {}\n{}", app.id, outcome.after.selection);
+    let (standing, after) = release.applied()?;
+    prop_assert_eq!(&after.refused, &BTreeMap::new());
+    for app in release.apps(&standing.changing) {
+        let is_ready = |address: &Address| is_included(&after, address) || standing.existing.contains(address) && after.selection.role(address) == Some(Role::Required);
+        let missing = uses(app, &after)?.into_iter().filter(|address| !is_ready(address)).collect::<Vec<_>>();
+        prop_assert_eq!(missing, Vec::new(), "used by {}\n{}", app.id, after.selection);
     }
 }
 
 #[property_test(config = ProptestConfig::with_cases(64))]
 fn a_relay_or_storage_proxy_is_included_exactly_with_a_share_or_instance_it_serves(#[strategy = releases()] release: Release) {
-    let outcome = release.applied()?;
-    for (helper, served) in grouped::<_, _, BTreeSet<_>>(helpers(&outcome.after)?.into_iter().map(|(served, helper)| (helper, [served]))) {
-        prop_assert_eq!(outcome.is_included(&helper), served.iter().any(|address| outcome.is_included(address)), "{} serves {:?}\n{}", helper, served, outcome.after.selection);
+    let (_, after) = release.applied()?;
+    for (helper, served) in grouped::<_, _, BTreeSet<_>>(helpers(&after)?.into_iter().map(|(served, helper)| (helper, [served]))) {
+        prop_assert_eq!(is_included(&after, &helper), served.iter().any(|address| is_included(&after, address)), "{} serves {:?}\n{}", helper, served, after.selection);
     }
 }
 
 #[property_test(config = ProptestConfig::with_cases(64))]
 fn a_running_app_is_affected_exactly_when_it_uses_something_the_change_or_its_server_includes(#[strategy = releases()] release: Release) {
-    let outcome = release.applied()?;
-    let shared = outcome.after.resources.instances.iter().filter(|instance| instance.shares.iter().any(|share| outcome.is_included(&share.owner)));
+    let (standing, after) = release.applied()?;
+    let shared = after.resources.instances.iter().filter(|instance| instance.shares.iter().any(|share| is_included(&after, &share.owner)));
     let servers = shared.map(Instance::address).collect::<BTreeSet<_>>();
-    for app in release.apps(&(&outcome.running - &outcome.changing)) {
-        let is_touched = uses(app, &outcome.after)?.iter().any(|used| outcome.is_included(used) || servers.contains(used));
-        prop_assert_eq!(outcome.after.selection.role(&Address::from(&app.id)), is_touched.then_some(Role::Affected), "{}\n{}", app.id, outcome.after.selection);
+    for app in release.apps(&(&standing.running - &standing.changing)) {
+        let is_touched = uses(app, &after)?.iter().any(|used| is_included(&after, used) || servers.contains(used));
+        prop_assert_eq!(after.selection.role(&Address::from(&app.id)), is_touched.then_some(Role::Affected), "{}\n{}", app.id, after.selection);
     }
 }
 
 #[property_test(config = ProptestConfig::with_cases(64))]
 fn a_change_starts_moves_and_stops_nothing_outside_it(#[strategy = releases()] release: Release) {
-    let outcome = release.applied()?;
-    let [after, before] = [hosts(&outcome.after), outcome.evidence.running.clone()].map(|mut workloads| {
-        workloads.retain(|workload, _| !outcome.is_included(workload));
+    let (standing, after) = release.applied()?;
+    let [left, before] = [hosts(&after), standing.evidence.running.clone()].map(|mut workloads| {
+        workloads.retain(|workload, _| !is_included(&after, workload));
         workloads
     });
-    prop_assert_eq!(after, before, "beside {:?}", outcome.changing);
+    prop_assert_eq!(left, before, "beside {:?}", standing.changing);
 }
 
 #[property_test(config = ProptestConfig::with_cases(64))]

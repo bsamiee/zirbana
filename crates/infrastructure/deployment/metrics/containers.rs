@@ -9,6 +9,7 @@ use serde::{Serialize, Serializer};
 use serde_with::{DisplayFromStr, serde_as, skip_serializing_none};
 use zirbana::reference::ProcessReference;
 use zirbana_docker::statistics::ContainerUsage;
+use zirbana_docker::containers::names;
 use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
@@ -118,7 +119,7 @@ impl fmt::Display for ContainerSamples {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn read(docker: &Docker, container: ContainerSummary, pools: &BTreeMap<String, ServiceTarget<'_>>, sampling: &Sampling) -> (Option<(String, ContainerSample)>, Vec<SampleFailure>) {
-    let names = container.names.iter().flatten().map(|raw| raw.trim_start_matches('/')).collect::<Vec<_>>();
+    let names = names(&container).collect::<Vec<_>>();
     let pool = names.iter().find_map(|name| pools.get(*name).map(|target| (*name, *target)));
     let name = pool.map(|(name, _)| name).or_else(|| names.first().copied()).map(str::to_owned);
     let Some(id) = container.id.as_ref().filter(|id| !id.is_empty()) else {

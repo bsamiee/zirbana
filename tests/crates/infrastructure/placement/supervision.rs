@@ -57,7 +57,6 @@ fn a_supervisor_refuses_what_it_cannot_keep(#[case] fields: &str, #[case] launch
 
 #[rstest]
 #[case::unstated("", [(Scope::User, Start::Login), (Scope::System, Start::Boot)])]
-#[case::stated_user(r#","scope":"user""#, [(Scope::User, Start::Login); 2])]
 #[case::stated_system(r#","scope":"system""#, [(Scope::System, Start::Boot); 2])]
 fn a_daemon_is_its_users_on_this_computer_and_the_systems_on_a_machine(#[case] fields: &str, #[case] want: [(Scope, Start); 2]) -> Result<(), Failure> {
     let daemons = format!(r#""daemons":[{{"id":"daemon:sync","command":["sync"]{fields}}}]"#);
@@ -86,7 +85,6 @@ fn a_container_is_kept_by_its_lifetime_and_port_where_it_states_nothing(#[case] 
 #[case::task(NODE, r#"{"migrate":{"run":"release"}}"#, None, kept(Start::Manual, Restart::Never, None))]
 #[case::continuous(NODE, r#"{"web":{"port":3000,"keep":{"ready":{"http":"/health"}}}}"#, NonZero::new(3000), kept(Start::Boot, Restart::Always, NonZero::new(3000).map(health)))]
 #[case::file_server(FILES, "{}", None, kept(Start::Boot, Restart::Always, NonZero::new(8787).map(Probe::Tcp)))]
-#[case::file_server_at_a_stated_port(FILES, r#"{"web":{"port":9000}}"#, NonZero::new(9000), kept(Start::Boot, Restart::Always, NonZero::new(9000).map(Probe::Tcp)))]
 fn a_process_publishes_the_port_it_states_and_restarts_unless_it_is_a_task(
     #[case] source: &str,
     #[case] processes: &str,

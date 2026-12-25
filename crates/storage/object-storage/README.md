@@ -52,7 +52,7 @@ B2 refuses a write over a newer revision, so both parts stay there.
 - Custom domains of R2 keep a bucket public, so the plan refuses a private one until they are disabled
 - Turning `public` on opens the public access block of the bucket, and turning it off closes the block before the policy goes
 - `append_only` holds all versions until they expire, for at most 36,500 days, or 3,000 on B2. Existing versions get the same hold
-- Uploads that began before the lock escape it. The change names the key and is complete once such an upload ends
+- Uploads that began before the lock escape it. The change holds all versions, names the key and is complete once a run finds no such upload
 - Unlocking ends the default retention `append_only` set and removes replaced versions a day after their hold ends. A lock of others stays
 - Expiry also removes replaced versions and aborts unfinished multipart uploads
 - Expiry rules of others stay, and the shortest one applies. B2 rules have no name, so the bucket info records which one is ours
@@ -63,7 +63,6 @@ B2 refuses a write over a newer revision, so both parts stay there.
 
 - `list_objects` streams the objects under a prefix, and `head_object` reads one
 - `delete_object` deletes one object or version, and an object that is gone is no failure
-- `delete_objects` returns each failure with its objects, and goes one by one where a store has no batches
 - `Refusal::State` marks an object that a lock rule of R2 keeps. Other stores answer 403 for a held version, so read its hold with `head_object`
 - `retain_until` holds one version until a time. It extends a shorter hold and keeps a longer one
 - `s3` returns the client of the SDK for every other call, such as signed requests
