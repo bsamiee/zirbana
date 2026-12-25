@@ -102,7 +102,9 @@ Writers read, change and maintain tables, so they can refresh a materialized vie
 
 ## [05]-[DECLARED_SCHEMAS]
 
-`Declaration` holds a folder of SQL. Planning runs the folder on a temporary server that matches the live database, reads both catalogs and compares every object. It then gives that server the live schema, replays the statements and reads the locks PostgreSQL took.
+`DatabaseSpec::schema` takes a `schema::Desired`. `Declared` applies a folder of SQL. `Applied` names the digest of a schema applied before and keeps it, and planning refuses a database that holds another one.
+
+`Declaration` holds that folder. Planning runs the folder on a temporary server that matches the live database, reads both catalogs and compares every object. It then gives that server the live schema, replays the statements and reads the locks PostgreSQL took.
 
 - Changes that need no scan run in one transaction. Indexes build concurrently, and constraints on existing tables validate after it
 - After an interruption, the next plan reads the catalog and finishes the rest, including an invalid index

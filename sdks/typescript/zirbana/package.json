@@ -22,7 +22,7 @@
     "./launcher.ts"
   ],
   "imports": {
-    "#/*": "./*.ts",
+    "#*": "./*.ts",
     "#manifest": "./package.json"
   },
   "engines": {

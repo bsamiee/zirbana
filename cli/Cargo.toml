@@ -49,6 +49,7 @@ zirbana-telemetry = { workspace = true, features = ["export", "viewer"] }
 zirbana-terminal = { workspace = true, features = ["program"] }
 
 [dev-dependencies]
+async-trait.workspace = true
 aws-sdk-iam = { workspace = true, features = ["behavior-version-latest"] }
 aws-sdk-s3 = { workspace = true, features = ["behavior-version-latest"] }
 aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
