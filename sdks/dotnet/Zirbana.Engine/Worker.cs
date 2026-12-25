@@ -1,5 +1,8 @@
+using System.Buffers;
 using System.Diagnostics;
+using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
@@ -25,9 +28,15 @@ public sealed record Outcome
 
     internal string Json { get; }
 
-    public static Outcome Retry(TimeSpan? delay = null, string? reason = null) => new(new JsonObject { ["retry"] = new JsonObject { ["delay"] = Duration(delay), ["reason"] = reason } });
+    public static Outcome Retry(TimeSpan? delay = null, string? reason = null) => new(new JsonObject { ["retry"] = Explained(new() { ["delay"] = Duration(delay) }, reason) });
 
-    public static Outcome Failed(string? reason = null) => new(new JsonObject { ["failed"] = new JsonObject { ["reason"] = reason } });
+    public static Outcome Failed(string? reason = null) => new(new JsonObject { ["failed"] = Explained([], reason) });
+
+    private static JsonObject Explained(JsonObject stated, string? reason)
+    {
+        if (reason is not null) stated["reason"] = reason;
+        return stated;
+    }
 
     internal static JsonNode? Duration(TimeSpan? stated, [CallerArgumentExpression(nameof(stated))] string? name = null)
     {
@@ -110,7 +119,7 @@ public sealed partial class Engine
         try
         {
             using CancellationTokenRegistration drain = stopping.Register(() => requests.Writer.TryWrite("shutdown"));
-            while (await child.StandardOutput.ReadLineAsync(CancellationToken.None).ConfigureAwait(false) is { } read)
+            await foreach (string read in LinesAsync(child.StandardOutput.BaseStream).ConfigureAwait(false))
             {
                 line = read;
                 drained = line is "\"shutdown\"";
@@ -167,6 +176,23 @@ public sealed partial class Engine
             unreadable);
     }
 
+    private static async IAsyncEnumerable<string> LinesAsync(Stream output)
+    {
+        PipeReader reader = PipeReader.Create(output);
+        for (ReadResult read = default; !read.IsCompleted;)
+        {
+            read = await reader.ReadAsync(CancellationToken.None).ConfigureAwait(false);
+            ReadOnlySequence<byte> rest = read.Buffer;
+            while (rest.PositionOf((byte)'\n') is { } end)
+            {
+                yield return Encoding.UTF8.GetString(rest.Slice(0, end));
+                rest = rest.Slice(rest.GetPosition(1, end));
+            }
+
+            reader.AdvanceTo(rest.Start, rest.End);
+        }
+    }
+
     private static async Task SendAsync(Stream input, ChannelReader<JsonNode> requests)
     {
         using (input)
@@ -191,6 +217,11 @@ public sealed partial class Engine
         try
         {
             outcome = (await handler(job, cancelled).ConfigureAwait(false)).Json;
+            if (cancelled.IsCancellationRequested && outcome == Outcome.Completed.Json) outcome = Outcome.Retry().Json;
+        }
+        catch (OperationCanceledException) when (cancelled.IsCancellationRequested)
+        {
+            outcome = Outcome.Retry().Json;
         }
         catch (Exception error)
         {

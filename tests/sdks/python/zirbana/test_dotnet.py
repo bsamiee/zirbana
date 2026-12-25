@@ -1,18 +1,21 @@
-"""Lease databases and run queue handlers from C# against a scripted engine."""
+"""Lease databases and run queue handlers from C#, by the exchanges every language shares and against a scripted engine."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 from textwrap import dedent
-from typing import Any
+from typing import Any, Final
 import pytest
 
 # --- [VALUES] ---------------------------------------------------------------------------
 
 ROOT = Path(__file__).resolve().parents[4]
+CONTRACT: Final[Mapping[str, Any]] = json.loads((ROOT / "tests/sdks/jobs.json").read_text(encoding="utf-8"))
+PLAYED: Final = [row for row in (*CONTRACT["served"], *CONTRACT["faulted"], *CONTRACT["asked"]) if not re.search(r'"(step|sleep|wait)"', json.dumps(row))]
 
 PROJECT = f"""\
 <Project Sdk="Microsoft.NET.Sdk">
@@ -36,6 +39,58 @@ try
         await using Fixture fixture = await engine.FixtureAsync(database, dedicated: true);
         seen.Add(fixture.Connection.Database);
     }
+    else if (args[1] == "contract")
+    {
+        using JsonDocument contract = JsonDocument.Parse(File.ReadAllText(args[2]));
+        (JsonElement outcomes, string failure) = (contract.RootElement.GetProperty("outcomes"), contract.RootElement.GetProperty("failure").GetString()!);
+        (JsonElement source, JsonElement worker) = (contract.RootElement.GetProperty("opening").GetProperty("source"), contract.RootElement.GetProperty("opening").GetProperty("worker"));
+        JsonElement retry = worker.GetProperty("retry");
+        QueueReceiverConnection queue = new("postgres", source.GetProperty("url").GetString()!, source.GetProperty("pool_url").GetString()!, source.GetProperty("name").GetString()!, false);
+        using CancellationTokenSource stop = new();
+        WorkerOptions options = new()
+        {
+            Slots = contract.RootElement.GetProperty("opening").GetProperty("slots").GetUInt16(),
+            Timeout = Span(worker.GetProperty("timeout")),
+            Retry = new(retry.GetProperty("attempts").GetInt32(), Span(retry.GetProperty("initial")), Span(retry.GetProperty("cap"))),
+            Version = worker.GetProperty("version").GetString(),
+            Failed = (job, error) => { lock (seen) seen.Add($"{job.Id} {error.Message}"); },
+        };
+        await new Engine { Directory = args[0], Executable = "node" }.WorkAsync(queue, async (job, cancelled) =>
+        {
+            foreach (JsonElement word in job.Payload[job.Attempt - 1].EnumerateArray())
+            {
+                if (word.ValueKind is JsonValueKind.Object)
+                {
+                    JsonElement stated = outcomes.GetProperty(word.GetProperty("answers").GetString()!);
+                    return stated.TryGetProperty("retry", out JsonElement again)
+                        ? Outcome.Retry(Span(again.GetProperty("delay")))
+                        : Outcome.Failed(stated.GetProperty("failed").TryGetProperty("reason", out JsonElement reason) ? reason.GetString() : null);
+                }
+
+                switch (word.GetString())
+                {
+                    case "stop": stop.Cancel(); break;
+                    case "fail": throw new IOException(failure);
+                    case var held and ("hold" or "absorb"):
+                        try
+                        {
+                            await Task.Delay(Timeout.Infinite, cancelled);
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            lock (seen) seen.Add("cancelled");
+                            if (held == "hold") throw;
+                        }
+
+                        break;
+                    case var unknown: throw new InvalidDataException(unknown);
+                }
+            }
+
+            return Outcome.Completed;
+        }, options, stop.Token);
+        static TimeSpan Span(JsonElement text) => TimeSpan.FromMicroseconds(long.Parse(text.GetString()!.AsSpan()[..^2]));
+    }
     else
     {
         QueueReceiverConnection queue = new("postgres", "postgresql://direct", "postgresql://pool", "receipts", false);
@@ -44,7 +99,7 @@ try
         SafeWaitHandle? kept = null;
         WorkerOptions options = new()
         {
-            Slots = (ushort)(args[1] == "work" ? 5 : 1),
+            Slots = (ushort)(args[1] == "work" ? 4 : 1),
             Timeout = TimeSpan.FromMinutes(2),
             Failed = (job, error) =>
             {
@@ -59,9 +114,7 @@ try
                 case "stop": stop.Cancel(); stopped.SetResult(); return Outcome.Completed;
                 case "ignore": await stopped.Task; return Outcome.Completed;
                 case "throw": throw new InvalidDataException("no such order");
-                case "reject": return Outcome.Failed("paid twice");
                 case "keep": kept = cancelled.WaitHandle.SafeWaitHandle; return Outcome.Completed;
-                case "delay": return Outcome.Retry(TimeSpan.FromMilliseconds(1.5));
                 default: await Task.Delay(Timeout.Infinite, cancelled); return Outcome.Completed;
             }
         }, options, stop.Token);
@@ -150,49 +203,34 @@ def test_a_leased_database_is_given_back_however_its_scope_ends(exchange: Callab
     assert received == [{"jsonrpc": "2.0", "id": 1, "method": "fixture", "params": request}, "closed"]
 
 
-def test_every_delivery_is_settled_once_with_the_outcome_of_its_handler(exchange: Callable[[str, str], tuple[list[str], list[Any]]]) -> None:
-    """Return, throw, reject, delay and outlast a deadline side by side, then drain and leave nothing open."""
-    seen, received = exchange(
-        "work",
-        """\
-        read()
-        for token in ("throw", "reject", "delay", "wait", "keep"):
-            deliver(token)
-        for _ in range(4):
-            read()
-        emit({"cancel": {"id": "wait", "delivery": "wait", "attempt": 1, "reason": "timeout"}})
-        read()
-        deliver("stop")
-        read()
-        read()
-        emit("shutdown")
-        read()
-        """,
-    )
+@pytest.mark.parametrize("row", [pytest.param(row, id=row["name"]) for row in PLAYED])
+def test_the_worker_keeps_the_contract(client: Path, tmp_path: Path, row: Mapping[str, Any]) -> None:
+    """Follow the words of each payload, one list for each attempt."""
+    (tmp_path / "internal").write_bytes((ROOT / "tests/sdks/engine.js").read_bytes())
+    (tmp_path / "work").write_text(json.dumps(row), encoding="utf-8")
+    raised = {"retry": {"delay": None, "reason": f"System.IO.IOException: {CONTRACT['failure']}"}}
+    outcomes = CONTRACT["outcomes"] | {"failed": raised}
 
-    opening, *settled, closed = received
-    assert opening == {"source": {"url": "postgresql://direct", "pool_url": "postgresql://pool", "name": "receipts"}, "slots": 5, "worker": {"timeout": "120000000us", "retry": {"jitter": False}}}
-    assert closed == "closed"
-    assert "shutdown" in settled
-    outcomes = {line["complete"]["delivery"]: line["complete"]["outcome"] for line in settled if line != "shutdown"}
-    assert outcomes == {
-        "throw": {"retry": {"delay": None, "reason": "System.IO.InvalidDataException: no such order"}},
-        "reject": {"failed": {"reason": "paid twice"}},
-        "delay": {"retry": {"delay": "1500us", "reason": None}},
-        "wait": {"retry": {"delay": None, "reason": "System.Threading.Tasks.TaskCanceledException: A task was canceled."}},
-        "keep": "completed",
-        "stop": "completed",
-    }
-    assert len(settled) == len(outcomes) + 1
-    assert sorted(seen) == ["throw InvalidDataException", "wait TaskCanceledException"]
+    def told(turn: list[Any]) -> list[str]:
+        settled = [{"complete": {**answer, "outcome": outcomes[answer["outcome"]]}} if "outcome" in answer else answer for answer in turn]
+        return sorted(json.dumps(answer, sort_keys=True) for answer in settled)
+
+    printed = subprocess.run(("dotnet", client, tmp_path, "contract", ROOT / "tests/sdks/jobs.json"), stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=40).stdout
+    seen = json.loads(printed)
+    answers = [json.loads(line) for line in (tmp_path / "answers").read_text(encoding="utf-8").splitlines()]
+
+    failures = [answer["id"] for turn in row["turns"] for answer in turn["worker"] if "outcome" in answer and answer["outcome"] == "failed"]
+    assert seen[: len(seen) - row.get("fails", False)] == [*(f"{job} {CONTRACT['failure']}" for job in failures), *("cancelled" for _ in row.get("reasons", []))]
+    assert seen[-1:] == [text for text in seen[-1:] if text.startswith("EngineException") == row.get("fails", False)]
+    assert f"status {row.get('status') or 0}" in seen[-1] or "fails" not in row
+    assert [told(turn) for turn in answers] == [told(turn) for turn in ([CONTRACT["opening"]], *(turn["worker"] for turn in row["turns"])) if turn]
 
 
-def test_an_engine_that_dies_ends_its_handlers_and_reports_its_status(exchange: Callable[[str, str], tuple[list[str], list[Any]]]) -> None:
-    """Leave a handler waiting for a cancellation that no engine can send any more."""
-    seen, _ = exchange("work", 'read()\ndeliver("wait")\nos._exit(75)\n')
+def test_a_settled_job_leaves_no_wait_handle_open(exchange: Callable[[str, str], tuple[list[str], list[Any]]]) -> None:
+    """Read the wait handle of a handler's token, and look at it once the worker has ended."""
+    seen, _ = exchange("work", 'read()\ndeliver("keep")\nread()\ndeliver("stop")\nread()\nread()\nemit("shutdown")\nread()\n')
 
-    assert seen[0] == "wait TaskCanceledException"
-    assert "status 75" in seen[1]
+    assert seen == []
 
 
 def test_an_error_nobody_can_report_ends_the_worker(exchange: Callable[[str, str], tuple[list[str], list[Any]]]) -> None:
@@ -268,7 +306,7 @@ def test_a_line_the_worker_cannot_read_ends_it_and_is_shown(exchange: Callable[[
         """,
     )
 
-    assert seen[0] == "wait TaskCanceledException"
-    assert seen[1].startswith("EngineException")
-    assert line in seen[1]
+    (failure,) = seen
+    assert failure.startswith("EngineException")
+    assert line in failure
     assert received[-1] == "closed"
