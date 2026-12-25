@@ -346,7 +346,7 @@ pub(crate) async fn share(
         let (named, databases) = (Mutex::new(BTreeMap::new()), Mutex::new(Vec::new()));
         let pooled = async |request: &DatabaseRequest<'_>, connections: Option<u64>| {
             let Some(team) = &pooling else { return Ok(()) };
-            let (pools, database, user) = (team as &dyn Supplier<Pool>, request.share.native_name.as_str(), &request.roles.writer);
+            let (pools, database, user) = (team as &dyn Supplier<Pool>, request.share.object(), &request.roles.writer);
             let size = connections.and_then(|connections| NonZero::new(u32::try_from(connections).ok()?)).ok_or_else(|| unsupported_by(name, "invalid pool size"))?;
             let (holder, record) = pool(&opened.server.identity.id, user);
             match pools.recorded(&record).await? {
