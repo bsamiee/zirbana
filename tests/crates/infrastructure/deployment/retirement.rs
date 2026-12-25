@@ -165,7 +165,7 @@ impl Account {
         let [snapshots, disks] = [true, false].map(|is_snapshot| stated.iter().filter(|address| address.starts_with("snapshot:") == is_snapshot).map(row).collect::<Value>());
         let web = json!({
             "id": "machine:web",
-            "capacity": {"incus.machine": {"endpoint": {"unix": self.checkout.host.home.join("incus.sock")}, "project": "studio", "image": "debian/13", "pool": "fast"}},
+            "capacity": {"incus.machine": {"endpoint": {"unix": self.checkout.host.home.join("incus.sock")}, "project": "studio", "pool": "fast", "launch": {"image": "debian/13"}}},
             "connection": {"identity": {"sshAgent": {"socket": self.checkout.host.home.join("agent.sock")}}},
         });
         let production = json!({"id": "environment:production", "machines": [web], "disks": disks, "snapshots": snapshots});
