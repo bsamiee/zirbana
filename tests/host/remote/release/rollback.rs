@@ -1,4 +1,5 @@
 use core::error::Error;
+use core::iter;
 use std::collections::BTreeMap;
 
 use serde_json::json;
@@ -29,18 +30,18 @@ async fn an_app_returns_to_a_release_unless_one_of_its_own_tasks_ran_since() -> 
         Version { api: "b", migration: Some("echo later"), is_killed: true, returns: &[("web", 2, false), ("web", 3, true)] },
     ];
     let serve = |word: &str| json!({ "entry": ["sh", "-c", format!("echo {word}; exec sleep infinity")] });
-    let apps = |index: usize| {
-        let Version { api, migration, .. } = &versions[index];
+    let apps = |index: usize, Version { api, migration, .. }: &Version| {
         let task = migration.map(|script| ("migrate".to_owned(), json!({ "entry": ["sh", "-c", script], "run": "release" })));
-        let processes = [("serve".to_owned(), serve(&index.to_string()))].into_iter().chain(task).collect::<serde_json::Map<_, _>>();
+        let processes = iter::once(("serve".to_owned(), serve(&index.to_string()))).chain(task).collect::<serde_json::Map<_, _>>();
         json!([{ "id": "app:web", "source": source(), "processes": processes }, { "id": "app:api", "source": source(), "processes": { "serve": serve(api) } }])
     };
-    Box::pin(prepared("return-tasks", (apps(0), json!([]), None), async |trial| {
+    let first = versions.first().map(|version| apps(0, version)).ok_or("no version")?;
+    Box::pin(prepared("return-tasks", (first.clone(), json!([]), None), async |trial| {
         let (definition, environment) = (trial.author.path().join("backend.ts"), trial.environment.to_string());
         let declared = fs_err::read_to_string(&definition)?;
         let (mut releases, mut wrong) = (Vec::<BTreeMap<&str, String>>::new(), Vec::new());
         for (index, version) in versions.iter().enumerate() {
-            fs_err::write(&definition, declared.replace(&apps(0).to_string(), &apps(index).to_string()))?;
+            fs_err::write(&definition, declared.replace(&first.to_string(), &apps(index, version).to_string()))?;
             if version.is_killed {
                 trial.machine.written();
                 trial.machine.holding.send_replace(creates_application);
@@ -55,7 +56,7 @@ async fn an_app_returns_to_a_release_unless_one_of_its_own_tasks_ran_since() -> 
             let release = |app: &'static str| Some((app, state.record(&format!("app:{app}/release").parse().ok()?)?.standing.as_ref()?.id.to_string()));
             releases.push(["web", "api"].into_iter().filter_map(release).collect());
             for &(app, to, is_allowed) in version.returns {
-                let to_release = releases[to].get(app).ok_or_else(|| format!("{app} has no release in version {to}"))?;
+                let to_release = releases.get(to).and_then(|held| held.get(app)).ok_or_else(|| format!("{app} has no release in version {to}"))?;
                 let planned = timeout(WITHIN, trial.command(&trial.author, &["rollback", &environment, "--to", to_release]).output()).await??;
                 let refused = String::from_utf8_lossy(&planned.stderr).contains("ran a task after that release");
                 if (planned.status.success(), refused) != (is_allowed, !is_allowed) {

@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use zirbana::decoding::read;
 
 use super::engine;
 
@@ -28,7 +29,7 @@ fn a_seed_that_cannot_run_is_refused_in_the_plan() -> Result<(), Box<dyn Error>>
     });
     fs_err::write(root.path().join("backend.ts"), format!("export default {definition};\n"))?;
     let output = engine(home.path()).current_dir(&root).args(["plan", "--json", "production"]).output()?;
-    let report = serde_json::from_slice::<Value>(&output.stdout).map_err(|error| format!("{error}: {}", String::from_utf8_lossy(&output.stderr)))?;
+    let report = read::<Value>(&output.stdout).map_err(|error| format!("{error}: {}", String::from_utf8_lossy(&output.stderr)))?;
     let texts = report.to_string();
     let refusals = texts.split('"').filter(|text| text.contains("app:shop/process:fill") && text.contains("seed")).collect::<BTreeSet<_>>();
     assert!(!refusals.is_empty(), "{report:#}");
