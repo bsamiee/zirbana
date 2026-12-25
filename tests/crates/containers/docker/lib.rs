@@ -2,4 +2,4 @@ mod reaper;
 mod servers;
 
 pub use reaper::{Object, docker, named, own};
-pub use servers::{cloud, registry};
+pub use servers::{Store, cloud, registry, store};

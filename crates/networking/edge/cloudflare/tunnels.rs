@@ -1,20 +1,22 @@
-use core::cmp::Reverse;
 use core::ops::Deref;
 use core::time::Duration;
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use backon::{ExponentialBuilder, Retryable};
+use futures::lock::Mutex;
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use reqwest::{Method, RequestBuilder};
 use secrecy::SecretString;
-use serde::{Deserialize, Serialize};
+use serde::de::IgnoredAny;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
-use url::Url;
+use tokio::time::Instant;
+use url::{Position, Url};
 use uuid::Uuid;
 use zirbana_accounts::cloudflare::Client;
-use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Recorded, Refusal, Replay, Resource, Scope, Submission, Supplier};
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Recorded, Refusal, Replay, Resource, Scope, Standing, Submission, Supplier};
 
 use super::PROVIDER;
 use crate::tunnels::{hostname, service};
@@ -26,21 +28,19 @@ const MANAGED: &str = "cloudflare";
 
 const CONCURRENT_READS: usize = 8;
 
+static WRITING: Mutex<()> = Mutex::new(());
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct Tunnels {
     client: Client,
-    id: Uuid,
     account: String,
 }
 
 impl Tunnels {
     #[must_use]
-    pub fn new(client: Client, account: Uuid) -> Self { Self { client, id: account, account: account.simple().to_string() } }
-
-    #[must_use]
-    pub const fn id(&self) -> Uuid { self.id }
+    pub fn new(client: Client, account: Uuid) -> Self { Self { client, account: account.simple().to_string() } }
 
     pub async fn connect(client: Client) -> Result<Self, ProviderError> {
         #[derive(Deserialize)]
@@ -64,33 +64,57 @@ impl Tunnels {
         &self,
         held: &Recorded,
         routes: &BTreeMap<String, Option<Url>>,
-        request: Uuid,
-        run: impl AsyncFnOnce(Connector) -> Result<(), E>,
         within: Duration,
+        run: impl AsyncFnOnce(Connector) -> Result<(), E>,
     ) -> Result<Observation<Tunnel>, E>
     where
         E: From<ProviderError>,
     {
-        self.change(held, routes, request).await?;
+        let started = Instant::now();
+        self.change(held, routes, Uuid::nil()).await?;
         let token = self.client.read::<String>(self.request(Method::GET, &[&held.identity.id, "token"])?).await?;
         let arguments = ["tunnel", "--no-autoupdate", "run"].map(str::to_owned).into();
         run(Connector { arguments, environment: BTreeMap::from([("TUNNEL_TOKEN".to_owned(), SecretString::from(token))]) }).await?;
-        let connected = async || {
-            let found = self.require(held).await?;
-            let is_healthy = found.observed.status == Status::Healthy;
-            is_healthy.then_some(found).ok_or_else(|| PROVIDER.refuse(&held.identity.id, Refusal::State("no healthy connector serves it")).unconfirmed())
+        let waits = ExponentialBuilder::default().with_jitter().without_max_times().with_max_delay(Duration::from_secs(5));
+        let left = |wait: Duration| wait.min(within.saturating_sub(started.elapsed()));
+        Ok((|| self.served(held, routes)).retry(waits).when(|error| !error.rejected()).adjust(|_, wait| wait.map(left).filter(|wait| !wait.is_zero())).await?)
+    }
+
+    async fn served(&self, held: &Recorded, routes: &BTreeMap<String, Option<Url>>) -> Result<Observation<Tunnel>, ProviderError> {
+        let id = &held.identity.id;
+        let found = self.require(held).await?;
+        let served = match Tunnel::compare(&found, routes, PROVIDER) {
+            Standing::Settled => {
+                let replicas = self.client.read::<Vec<Replica>>(self.request(Method::GET, &[id, "connections"])?).await?;
+                let connected = replicas.into_iter().filter(Replica::is_connected);
+                let (current, behind) = connected.partition::<Vec<_>, _>(|replica| found.revision == Some(replica.version().to_string()));
+                match (current.as_slice(), behind.as_slice()) {
+                    ([_, ..], []) => Ok(found),
+                    ([], []) => Err(PROVIDER.refuse(id, Refusal::State("no connector is connected to it"))),
+                    (_, behind) => {
+                        let behind = behind.iter().format_with(", ", |replica, line| line(&format_args!("{} (configuration {})", replica.id, replica.version())));
+                        Err(PROVIDER.refuse(format_args!("tunnel {id} with connector {behind}"), Refusal::State("the connector does not run its current routes")))
+                    }
+                }
+            }
+            _ => {
+                self.change(held, routes, Uuid::nil()).await?;
+                Err(PROVIDER.refuse(id, Refusal::State("other changes keep replacing its routes")))
+            }
         };
-        let waits = ExponentialBuilder::default().with_jitter().without_max_times().with_max_delay(Duration::from_secs(5)).with_total_delay(Some(within));
-        Ok(connected.retry(waits).when(|error| !error.rejected()).await?)
+        served.map_err(ProviderError::unconfirmed)
     }
 
     fn request(&self, method: Method, path: &[&str]) -> Result<RequestBuilder, ProviderError> {
         self.client.request(method, ["accounts", &self.account, "cfd_tunnel"].into_iter().chain(path.iter().copied()))
     }
 
+    async fn native(&self, id: &str) -> Result<Option<Native>, ProviderError> {
+        Ok(self.client.find::<Native>(["accounts", &self.account, "cfd_tunnel", id]).await?.filter(|found| found.deleted_at.is_none()))
+    }
+
     async fn natives(&self, name: Option<&str>) -> Result<Vec<Native>, ProviderError> {
-        let query = [("is_deleted", Some("false")), ("name", name)].into_iter().filter_map(|(field, value)| Some((field, value?))).collect::<Vec<_>>();
-        self.client.list(|| Ok(self.request(Method::GET, &[])?.query(&query))).await
+        self.client.list(|| Ok(self.request(Method::GET, &[])?.query(&[("is_deleted", Some("false")), ("name", name)]))).await
     }
 
     async fn configuration(&self, id: &str) -> Result<Versioned, ProviderError> { self.client.read(self.request(Method::GET, &[id, "configurations"])?).await }
@@ -100,7 +124,10 @@ impl Tunnels {
         let is_managed = config_src.map_or(remote_config == Some(true), |source| source == MANAGED);
         let held = if is_managed { Some(self.configuration(&id).await?) } else { None };
         let revision = held.as_ref().map(|held| held.version.to_string());
-        let routes = held.map(|held| held.config.unwrap_or_default().ingress.into_iter().filter(Ingress::matches_every_path).filter_map(|route| Some((route.host()?, route.service))).collect());
+        let routes = held.map(|held| {
+            let rules = held.config.unwrap_or_default().ingress;
+            rules.iter().filter_map(|rule| Some((rule.hostname.clone()?, reached(&rules, rule.hostname.as_deref()?)?.1.service.clone()))).collect()
+        });
         let tunnel = Tunnel { status, hostname: format!("{id}.cfargotunnel.com"), routes };
         let owner = Owner::named("tunnel", &name);
         Ok(Observation { name: Some(name), revision, ..Observation::new(&id, &id, owner, true, tunnel) })
@@ -129,7 +156,7 @@ impl Supplier<Tunnel> for Tunnels {
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Tunnel>>, ProviderError> {
         let found = match lookup {
-            Lookup::Id(id) => self.client.find::<Native>(["accounts", &self.account, "cfd_tunnel", id]).await?.filter(|found| found.deleted_at.is_none()),
+            Lookup::Id(id) => self.native(id).await?,
             Lookup::Owner(owner) => {
                 let name = Owner::name("tunnel", owner);
                 PROVIDER.unique(lookup, self.natives(Some(&name)).await?.into_iter().filter(|found| found.name == name))?
@@ -153,18 +180,29 @@ impl Supplier<Tunnel> for Tunnels {
 
     async fn apply(&self, found: &Observation<Tunnel>, change: &<Tunnel as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &found.identity.id;
+        let wanted = change.iter().map(|(host, origin)| Ok((hostname(host)?, origin.as_ref().map(connectable).transpose()?))).collect::<Result<BTreeMap<_, _>, ProviderError>>()?;
+        let _writing = WRITING.lock().await;
         let held = self.configuration(id).await?;
+        let expected = held.config.is_some().then_some(held.version + 1);
         let Configuration { ingress, settings } = held.config.unwrap_or_default();
-        let config = Configuration { ingress: routed(id, ingress, change)?, settings };
-        let written = self.client.write::<Versioned>(self.request(Method::PUT, &[id, "configurations"])?.json(&json!({ "config": config }))).await?;
-        let is_next = written.version <= held.version + 1;
-        is_next.then_some(None).ok_or_else(|| PROVIDER.refuse(id, Refusal::State("another change was written at the same time and its routes are lost. Apply it again")).unconfirmed())
+        let next = Configuration { ingress: closed(wanted.into_iter().fold(ingress, routed)), settings };
+        let written = self.client.write::<Versioned>(self.request(Method::PUT, &[id, "configurations"])?.json(&json!({ "config": next }))).await?;
+        let is_next = expected.is_none_or(|expected| written.version <= expected);
+        let replaced = "it holds this change, which replaced another one written at the same moment. Apply the other one again";
+        is_next.then_some(None).ok_or_else(|| PROVIDER.refuse(id, Refusal::State(replaced)).unconfirmed())
     }
 
     async fn delete(&self, found: &Observation<Tunnel>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let path = ["accounts", &self.account, "cfd_tunnel", &found.identity.id];
-        self.client.delete(path.into_iter().chain(["connections"])).await?;
-        self.client.delete(path).await.map(|()| None)
+        let id = &found.identity.id;
+        let path = ["accounts", &self.account, "cfd_tunnel", id];
+        let deleting = async {
+            self.client.delete(path.into_iter().chain(["connections"])).await?;
+            self.client.delete(path).await
+        };
+        match deleting.await {
+            Err(_) if matches!(self.native(id).await, Ok(None)) => Ok(None),
+            deleted => deleted.map(|()| None),
+        }
     }
 }
 
@@ -181,7 +219,7 @@ struct Native {
 
 #[derive(Deserialize)]
 struct Versioned {
-    version: u64,
+    version: i64,
     config: Option<Configuration>,
 }
 
@@ -195,40 +233,69 @@ struct Configuration {
 
 #[derive(Deserialize, Serialize)]
 struct Ingress {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "pattern", skip_serializing_if = "Option::is_none")]
     hostname: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
     service: String,
     #[serde(flatten)]
     options: Map<String, Value>,
 }
 
 impl Ingress {
-    fn host(&self) -> Option<String> { self.hostname.as_deref().map(hostname) }
+    fn matches_every_path(&self) -> bool { self.path.as_deref().is_none_or(str::is_empty) }
 
-    fn matches_every_path(&self) -> bool { self.options.get("path").is_none_or(Value::is_null) }
+    fn is_for(&self, host: &str) -> bool { self.hostname.as_deref() == Some(host) }
 
-    fn is_fallback(&self) -> bool { self.hostname.as_deref().is_none_or(|name| name.starts_with("*.")) }
+    fn is_broader(&self, host: &str) -> bool { self.hostname.as_deref().is_none_or(|held| held != host && held.strip_prefix('*').is_some_and(|suffix| host.ends_with(suffix))) }
+
+    fn answers(&self, host: &str) -> bool { self.matches_every_path() && (self.is_for(host) || self.is_broader(host)) }
+}
+
+#[derive(Deserialize)]
+struct Replica {
+    id: String,
+    config_version: Option<i64>,
+    conns: Option<Vec<IgnoredAny>>,
+}
+
+impl Replica {
+    fn is_connected(&self) -> bool { self.conns.as_ref().is_some_and(|connections| !connections.is_empty()) }
+
+    fn version(&self) -> i64 { self.config_version.unwrap_or_default() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn routed(tunnel: &str, held: Vec<Ingress>, change: &BTreeMap<String, Option<Url>>) -> Result<Vec<Ingress>, ProviderError> {
-    let wanted = change.iter().map(|(host, origin)| (hostname(host), origin.as_ref().map(service))).collect::<BTreeMap<_, _>>();
-    let present = held.iter().filter(|route| route.matches_every_path()).filter_map(Ingress::host).filter(|host| wanted.contains_key(host)).counts();
-    let twice = present.iter().find(|(_, count)| **count > 1);
-    twice.map_or(Ok(()), |(host, _)| Err(PROVIDER.refuse(format_args!("{host} in tunnel {tunnel}"), Refusal::State("the tunnel routes the hostname more than once"))))?;
-    let kept = held.into_iter().filter_map(|route| match route.host().filter(|_| route.matches_every_path()).and_then(|host| wanted.get(&host)) {
-        Some(origin) => origin.clone().map(|service| Ingress { service, ..route }),
-        None => Some(route),
-    });
-    let added = wanted.iter().filter(|(host, _)| !present.contains_key(*host));
-    let added = added.filter_map(|(host, origin)| Some(Ingress { hostname: Some(host.clone()), service: origin.clone()?, options: Map::new() }));
-    let (wildcards, exact) = added.partition::<Vec<_>, _>(Ingress::is_fallback);
-    let mut routes = kept.collect::<Vec<_>>();
-    let tail = routes.split_off(routes.iter().position(Ingress::is_fallback).unwrap_or(routes.len()));
-    let answers = tail.last().is_some_and(|route| route.hostname.is_none() && route.matches_every_path());
-    let last = (!answers).then(|| Ingress { hostname: None, service: "http_status:404".to_owned(), options: Map::new() });
-    let breadth = |route: &Ingress| Reverse(route.hostname.as_ref().map(String::len));
-    let fallbacks = tail.into_iter().merge_by(wildcards.into_iter().sorted_by_key(breadth), |earlier, new| breadth(earlier) <= breadth(new));
-    Ok(routes.into_iter().chain(exact).chain(fallbacks).chain(last).collect())
+fn pattern<'wire, D>(value: D) -> Result<Option<String>, D::Error>
+where D: Deserializer<'wire> {
+    let name = Option::<String>::deserialize(value)?.filter(|name| !matches!(name.as_str(), "" | "*"));
+    Ok(name.map(|name| hostname(&name).unwrap_or(name)))
+}
+
+fn connectable(origin: &Url) -> Result<String, ProviderError> {
+    match (origin.scheme(), &origin[Position::BeforePath..]) {
+        ("unix" | "unix+tls", _) => Ok(service(origin)),
+        (_, "" | "/") if origin.has_host() => Ok(service(origin)),
+        _ => Err(PROVIDER.refuse(origin, "an origin is a scheme, a host and a port. The path of the request is passed on")),
+    }
+}
+
+fn reached<'rule>(rules: &'rule [Ingress], host: &str) -> Option<(usize, &'rule Ingress)> { rules.iter().enumerate().find(|(_, rule)| rule.answers(host)).filter(|(_, rule)| rule.is_for(host)) }
+
+fn routed(mut rules: Vec<Ingress>, (host, service): (String, Option<String>)) -> Vec<Ingress> {
+    let is_wildcard = host.starts_with('*');
+    let place = reached(&rules, &host).map(|(place, _)| place);
+    let place = place.or_else(|| rules.iter().position(|rule| rule.is_broader(&host) && (rule.matches_every_path() || !is_wildcard))).unwrap_or(rules.len());
+    let replaced = rules.extract_if(place.., |rule| rule.is_for(&host) && rule.matches_every_path()).collect::<Vec<_>>();
+    let options = replaced.into_iter().next().map_or_default(|rule| rule.options);
+    let route = service.map(|service| Ingress { hostname: Some(host), path: None, service, options });
+    rules.splice(place..place, route).for_each(drop);
+    rules
+}
+
+fn closed(rules: Vec<Ingress>) -> Vec<Ingress> {
+    let is_closed = rules.last().is_some_and(|rule| rule.hostname.is_none() && rule.matches_every_path());
+    let last = (!is_closed).then(|| Ingress { hostname: None, path: None, service: "http_status:404".to_owned(), options: Map::new() });
+    rules.into_iter().chain(last).collect()
 }

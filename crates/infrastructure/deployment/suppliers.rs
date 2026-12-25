@@ -3,13 +3,12 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
-use zirbana::errors::Subject;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::route::Ingress;
 use zirbana_accounts::{Lookup, Observation, Recorded, Supplier};
 use zirbana_docker::{Docker, Project};
-use zirbana_provisioning::execution::{Execution, Failure, Outputs, Run, Step};
+use zirbana_provisioning::execution::{Execution, Outputs, Run, Step};
 use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::supplier::Native;
 
@@ -135,10 +134,4 @@ impl Suppliers<'_> {
     }
 }
 
-pub(crate) fn failed(Execution { failed, .. }: Execution<Address, DeploymentError>) -> Result<(), DeploymentError> {
-    let failures = failed.into_iter().map(|(address, failure)| match failure {
-        Failure::Change(error) => DeploymentError::from(error),
-        Failure::Effect(error) => error.at(Subject::from(address)),
-    });
-    DeploymentError::all(failures)
-}
+pub(crate) fn failed(Execution { failed, .. }: Execution<Address, DeploymentError>) -> Result<(), DeploymentError> { DeploymentError::all(failed.into_iter().map(|(address, error)| error.at(address))) }

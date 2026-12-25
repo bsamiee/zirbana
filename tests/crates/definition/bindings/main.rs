@@ -171,7 +171,7 @@ fn a_type_checker_refuses_each_misuse_and_nothing_else(#[values(Language::TypeSc
     "`['apps'][0]['resources']['jobs']['queue']['database']` holds a request its app declares as db and copy"
 )]
 #[case::record_no_builder_returned(
-    "export default backend('studio', { id: 'app:api' }, app('web', node('web')));",
+    "export default backend('studio', postgres() as never, app('web', node('web')));",
     "project = backend('studio', {'id': 'app:api'}, app('web', node('web')))",
     "backend() takes app, environment, local, or telemetry as its builder returns it"
 )]
