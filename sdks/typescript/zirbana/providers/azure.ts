@@ -107,7 +107,7 @@ function virtualNetwork(subscription: string, resourceGroup: string, region: str
     };
 };
 function virtualNetwork(...stated: unknown[]): unknown {
-    return build({"builder":"azure.virtualNetwork","kind":"NetworkProvider","tag":"azure.virtualNetwork","arguments":["subscription","resourceGroup","region"]}, stated);
+    return build({"arguments":["subscription","resourceGroup","region"],"builder":"azure.virtualNetwork","kind":"NetworkProvider","tag":"azure.virtualNetwork"}, stated);
 }
 
 /**
@@ -119,7 +119,7 @@ function blob(account: string, container: string, options?: Pick<Blob, "credenti
     readonly "azure.blob": Blob;
 };
 function blob(...stated: unknown[]): unknown {
-    return build({"builder":"azure.blob","kind":"Store","tag":"azure.blob","arguments":["account","container"]}, stated);
+    return build({"arguments":["account","container"],"builder":"azure.blob","kind":"Store","tag":"azure.blob"}, stated);
 }
 
 /**
@@ -139,7 +139,7 @@ function dns(domain: string, options: Pick<Zone,
     readonly "azure.dns": Zone;
 };
 function dns(...stated: unknown[]): unknown {
-    return build({"builder":"azure.dns","kind":"Zone","tag":"azure.dns","arguments":["id"],"identity":["id","zone"]}, stated);
+    return build({"arguments":["id"],"builder":"azure.dns","identity":["id","zone"],"kind":"Zone","tag":"azure.dns"}, stated);
 }
 
 export const azure = { virtualMachine, flexibleServer, virtualNetwork, blob, dns };

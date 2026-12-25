@@ -7,12 +7,12 @@ mod recovery;
 
 use std::collections::BTreeSet;
 
+use async_trait::async_trait;
 use proptest::bool::weighted;
 use proptest::collection::vec;
 use proptest::prelude::{Strategy, any};
 use proptest::sample::Index;
 use serde::Serialize;
-use async_trait::async_trait;
 use uuid::Uuid;
 use zirbana_accounts::{Discovery, Observation, Operation, Progress, Provider, ProviderError, Refusal, Replay, Resource, Scope, Standing, Submission, Supplier};
 use zirbana_provisioning::execution::{ChangeError, Failure};

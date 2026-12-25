@@ -19,7 +19,7 @@ function network(endpoint: string, options?: {
     };
 };
 function network(...stated: unknown[]): unknown {
-    return build({"builder":"netbird.network","kind":"Mesh","tag":"netbird.network","arguments":["endpoint"]}, stated);
+    return build({"arguments":["endpoint"],"builder":"netbird.network","kind":"Mesh","tag":"netbird.network"}, stated);
 }
 
 export const netbird = { network };

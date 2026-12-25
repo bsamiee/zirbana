@@ -223,10 +223,7 @@ fn preferred(machine: &Machine, Algorithms { key_exchange, host_key, cipher, mac
     fn named<T: AsRef<str> + Clone>(machine: &Machine, stated: &[impl AsRef<str>], library: Cow<'static, [T]>, read: impl Fn(&str) -> Option<T>) -> Result<Cow<'static, [T]>, DeploymentError> {
         match stated {
             [] => Ok(library),
-            stated => {
-                let chosen = stated.iter().map(|name| read(name.as_ref()).ok_or_else(|| unsupported(machine, format!("no SSH algorithm of its kind is named `{}`", name.as_ref()))));
-                chosen.chain(library.iter().filter(|marker| read((*marker).as_ref()).is_none()).cloned().map(Ok)).collect()
-            }
+            stated => stated.iter().map(|name| read(name.as_ref()).ok_or_else(|| unsupported(machine, format!("no SSH algorithm of its kind is named `{}`", name.as_ref())))).collect(),
         }
     }
     let library = Preferred::DEFAULT;

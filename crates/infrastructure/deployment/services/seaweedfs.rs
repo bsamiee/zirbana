@@ -12,7 +12,7 @@ use zirbana_accounts::{Lookup, Provider, Refusal, Supplier};
 use zirbana_object_storage::AccessKey;
 use zirbana_object_storage::buckets::{Bucket, BucketSpec};
 use zirbana_object_storage::seaweedfs::{Grant, Server, Tenancy, healthcheck};
-use zirbana_placement::catalog::{Generated, REGION};
+use zirbana_placement::catalog::{Generated, REGION, ServiceEngine, ports};
 use zirbana_placement::services::{BucketPolicy, ShareKind};
 
 use super::containers::ServiceContainer;
@@ -21,7 +21,7 @@ use crate::DeploymentError;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const PORT: NonZero<u16> = NonZero::new(8333).unwrap();
+const PORT: NonZero<u16> = *ports(ServiceEngine::Seaweedfs).first().unwrap();
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

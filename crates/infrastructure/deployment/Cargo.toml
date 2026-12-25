@@ -22,7 +22,6 @@ path = "../../../tests/crates/infrastructure/deployment/main.rs"
 async-trait.workspace = true
 aws-types.workspace = true
 backon.workspace = true
-base64.workspace = true
 bollard.workspace = true
 bytesize.workspace = true
 erased-serde.workspace = true
