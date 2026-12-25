@@ -96,13 +96,12 @@ fn departures() -> impl Strategy<Value = Release> {
 }
 
 fn reachable(placement: Result<Placement, PlanError>) -> Result<Placement, TestCaseError> {
-    let runs_elsewhere = |destination: &str| destination.parse::<Address>().is_ok();
-    let is_apart = |conflict: &PlacementConflict| match conflict {
-        PlacementConflict::Unreachable { destination, .. } => runs_elsewhere(destination),
-        conflict => matches!(conflict, PlacementConflict::Count { .. }),
-    };
+    let is_apart = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Unreachable { destination, .. } if destination.parse::<Address>().is_ok());
+    let follows = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Count { .. } | PlacementConflict::Joint(_));
     match placement {
-        Err(PlanError::Conflicts(conflicts)) if conflicts.iter().all(is_apart) => Err(TestCaseError::reject("what the changed app needs beside it already runs on different machines")),
+        Err(PlanError::Conflicts(conflicts)) if conflicts.iter().any(is_apart) && conflicts.iter().all(|conflict| is_apart(conflict) || follows(conflict)) => {
+            Err(TestCaseError::reject("what the changed app needs beside it already runs on different machines"))
+        }
         placement => Ok(placement?),
     }
 }
