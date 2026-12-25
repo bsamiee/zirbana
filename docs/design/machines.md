@@ -151,7 +151,9 @@ export const production = environment('production', web, retireMachine(former, d
 
 Run `apply` first, which moves the apps. `destroy production` then shows the removal, and `destroy production --apply` runs it.
 
-- `storage` is `retain` unless you state `delete`. DigitalOcean and Incus cannot keep a boot disk, and refuse `retain`
+- `storage` is `retain` unless you state `delete`. Servers that cannot keep their boot disk refuse `retain`: DigitalOcean, Incus, and ephemeral ones of EC2 and Azure
+- `destroy` names each disk that goes with the server
+- Azure servers with an ephemeral boot disk, and EC2 servers on instance store or Spot, are deleted as they run. Their provider cannot stop them
 - With `delete`, detach declared disks first. It is refused while a service has data on the server
 - Retirement is refused while an app still runs on the server
 - Hostinger servers cannot be retired. Turn off their renewal at Hostinger. They run until their term ends

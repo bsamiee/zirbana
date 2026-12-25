@@ -17,11 +17,11 @@ use zirbana_provisioning::record::Record;
 use super::data::holds_data;
 use super::discovery::Inputs;
 use super::observation::Runtime;
-use super::report::{Effect, Outcome, ProviderImpact, Reason, Settlement, Target};
+use super::report::{Effect, Outcome, ProviderImpact, Reason, Settlement, Standing, Target};
 use super::{RemovalError, in_use, protected};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
-use crate::accounts::compute::{AssetDetails, deletes_boot_disk, is_ordered, provider};
+use crate::accounts::compute::{AssetDetails, is_ordered, provider};
 use crate::ingress::{dns, edge};
 use crate::machines::servers::{SCOPE, provider_scope, standing};
 use crate::network::{ADOPTED, Topology};
@@ -239,12 +239,15 @@ pub(super) async fn retirable(request: &Retirement, accounts: &Accounts, state: 
     if let Some(instance) = &standing {
         (!serves(state, machine)? && !crate::ingress::occupied(state, machine)?).ok_or_else(in_use)?;
         match storage {
-            StorageDisposition::Retain if deletes_boot_disk(capacity) => Err(RemovalError::refused("the provider deletes the root disk when retiring this machine")),
+            StorageDisposition::Retain if instance.observed.disks.iter().any(|disk| disk.id.is_none()) => Err(RemovalError::refused("the provider deletes the disk it boots from with it. State `delete` to retire it")),
             StorageDisposition::Delete if !volumes.is_empty() => Err(RemovalError::refused(format!("retirement would erase durable storage for {}", volumes.iter().join(", ")))),
             _ => account.machines().owns(instance, target.owner).ok_or_else(unmatched),
         }?;
     }
-    Ok(ProviderImpact { provider, id: target.identity.id, immutable_id: target.identity.immutable, storage: *storage, volumes, power: standing.map(|instance| instance.observed.power) })
+    let is_deleted = *storage == StorageDisposition::Delete;
+    let standing = standing.map(|found| found.observed);
+    let standing = standing.map(|found| Standing { power: found.power, is_removed_running: found.is_removed_running, deletes: found.disks.into_iter().filter(|_| is_deleted).collect() });
+    Ok(ProviderImpact { provider, id: target.identity.id, immutable_id: target.identity.immutable, storage: *storage, volumes, standing })
 }
 
 pub(super) fn is_retired(request: &Retirement, state: &Snapshot) -> bool { state.record(&(&request.machine).into()).is_some_and(|record| record.removed().is_some()) }

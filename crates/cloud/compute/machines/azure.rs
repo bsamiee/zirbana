@@ -243,7 +243,8 @@ impl Kind<Subscription> for Machine {
 
     async fn observe(subscription: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
         let machine = native.decode::<VirtualMachine>()?;
-        let (disks, interfaces) = (machine.disks().collect(), machine.interfaces());
+        let (disks, interfaces) = (machine.disks().collect::<Vec<_>>(), machine.interfaces());
+        let is_removed_running = disks.iter().any(|disk| disk.id.is_none());
         let VirtualMachine { vm_id, provisioning_state, hardware_profile, instance_view, addresses: listed, .. } = machine;
         let (size, view) = (hardware_profile.size.ok_or_else(|| native.incomplete())?, instance_view.unwrap_or_default());
         let reached = async {
@@ -267,7 +268,7 @@ impl Kind<Subscription> for Machine {
         let hardware = sku.as_ref().map_or_else(Hardware::unknown, ResourceSku::hardware);
         let vcpus = hardware_profile.details.get("vCPUsAvailable").and_then(|count| u32::try_from(count.as_u64()?).ok()).filter(|&count| count > 0).or(hardware.vcpus);
         let label = native.tag("Name").filter(|name| !name.is_empty()).map(str::to_owned);
-        let observed = Self { state: view.power().to_owned(), power, size, hardware: Hardware { vcpus, ..hardware }, disks, interfaces, public, private };
+        let observed = Self { state: view.power().to_owned(), power, size, hardware: Hardware { vcpus, ..hardware }, disks, interfaces, public, private, is_removed_running };
         let found = native.observe(vm_id, provisioning_state.as_ref(), observed)?;
         let failure = found.failure.map(|ended| view.failure().map_or(ended, str::to_owned));
         Ok(Observation { name: label.or(found.name), ready: found.ready && power.is_settled(), failure, ..found })

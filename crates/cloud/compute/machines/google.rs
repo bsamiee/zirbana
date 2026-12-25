@@ -148,6 +148,7 @@ impl Kind<Project> for Machine {
             interfaces: interfaces.iter().filter_map(|held| Some(NetworkInterface { id: held.name.clone()?, primary: held.name.as_deref() == Some("nic0") })).collect(),
             public: addresses(public)?,
             private: addresses(private)?,
+            is_removed_running: false,
         };
         let found = native.observation(power.is_settled(), observed)?;
         Ok(Observation { name: native.description.filter(|text| !text.is_empty()).or(found.name), ..found })

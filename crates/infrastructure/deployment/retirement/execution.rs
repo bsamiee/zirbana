@@ -187,7 +187,7 @@ impl Removing<'_> {
 
     async fn supply(&self, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let address = &step.change.address;
-        let is_powered = matches!(self.reviewed(address)?, Effect::Machine(found) if found.power.is_some());
+        let is_powered = matches!(self.reviewed(address)?, Effect::Machine(found) if found.standing.is_some());
         (!(self.is_blocked && is_powered)).ok_or_else(in_use)?;
         if let Selection::Obsolete { data } = &self.plan.selection {
             let state = self.suppliers.claim.state();

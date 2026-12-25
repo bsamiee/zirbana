@@ -8,7 +8,7 @@ use zirbana::machine::StorageDisposition;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind};
 use zirbana_accounts::Provider;
-use zirbana_compute::machines::PowerState;
+use zirbana_compute::machines::{MachineDisk, PowerState};
 use zirbana_dns::records::RecordSet;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -41,7 +41,14 @@ pub struct ProviderImpact {
     pub immutable_id: String,
     pub storage: StorageDisposition,
     pub volumes: BTreeSet<Name>,
-    pub power: Option<PowerState>,
+    pub standing: Option<Standing>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Standing {
+    pub power: PowerState,
+    pub is_removed_running: bool,
+    pub deletes: Vec<MachineDisk>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,7 +66,7 @@ impl Effect {
     pub(super) fn is_confirmed(&self, found: &Self) -> bool {
         match (self, found) {
             (Self::Records(reviewed), Self::Records(found)) => found.is_subset(reviewed),
-            (Self::Machine(reviewed), Self::Machine(found)) => *found == ProviderImpact { power: found.power.and(reviewed.power), ..reviewed.clone() },
+            (Self::Machine(reviewed), Self::Machine(found)) => *found == ProviderImpact { standing: found.standing.as_ref().and(reviewed.standing.clone()), ..reviewed.clone() },
             (Self::Object(_), Self::Object(None)) => true,
             (Self::Network { before }, Self::Network { before: left }) => left.is_subset(before),
             (Self::Container { owner, stage, status, before }, Self::Container { owner: held, stage: level, status: now, before: left }) =>
@@ -171,12 +178,14 @@ impl fmt::Display for Effect {
             }
             Self::Network { .. } => out.write_str("remove it"),
             Self::Units => out.write_str("stop and remove what the supervisor runs for it"),
-            Self::Machine(ProviderImpact { provider, id, storage, power, .. }) => {
-                let storage = match storage {
-                    StorageDisposition::Retain => "retain its disks",
-                    StorageDisposition::Delete => "delete its disks",
-                };
-                write!(out, "retire {provider} instance {id} ({}) and {storage}", power.map_or_else(|| "absent".to_owned(), |power| power.to_string()))
+            Self::Machine(ProviderImpact { provider, id, standing: None, .. }) => write!(out, "forget {provider} instance {id}, which its provider no longer holds"),
+            Self::Machine(ProviderImpact { provider, id, standing: Some(Standing { power, is_removed_running, deletes }), .. }) => {
+                let stop = if *is_removed_running { "delete it as it runs" } else { "stop it, delete it" };
+                write!(out, "retire {provider} instance {id} ({power}): {stop}, and ")?;
+                match deletes.as_slice() {
+                    [] => out.write_str("keep its disks"),
+                    disks => write!(out, "delete {}", disks.iter().map(|disk| disk.id.as_deref().unwrap_or("the disk it boots from")).format(", ")),
+                }
             }
             Self::Records(records) if records.is_empty() => out.write_str("forget it, as its zone holds no record of it"),
             Self::Records(records) => write!(out, "withdraw {}", records.iter().map(RecordSet::key).format(", ")),

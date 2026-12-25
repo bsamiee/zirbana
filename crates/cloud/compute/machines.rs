@@ -42,6 +42,7 @@ pub struct Machine {
     pub interfaces: Vec<NetworkInterface>,
     pub public: Vec<IpAddr>,
     pub private: Vec<IpAddr>,
+    pub is_removed_running: bool,
 }
 
 impl Resource for Machine {
@@ -76,6 +77,7 @@ impl Resource for Machine {
             PowerState::Deleting | PowerState::Stopping => Standing::Underway,
             PowerState::Stopped if is_busy(found) => Standing::Underway,
             PowerState::Stopped => Standing::Differs,
+            PowerState::Starting | PowerState::Running | PowerState::Halted | PowerState::Suspended if found.observed.is_removed_running => Standing::Differs,
             PowerState::Unknown if found.failure.is_some() => Standing::Differs,
             _ => Standing::Refused(Refusal::State("it must be stopped first")),
         }
@@ -112,7 +114,7 @@ impl PowerState {
     pub const fn is_settled(self) -> bool { matches!(self, Self::Running | Self::Halted | Self::Stopped | Self::Suspended) }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineDisk {
     pub id: Option<String>,
     pub interface: Option<String>,

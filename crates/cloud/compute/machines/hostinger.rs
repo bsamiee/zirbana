@@ -392,6 +392,7 @@ impl Account {
             interfaces: Vec::new(),
             public: server.ipv4.into_iter().chain(server.ipv6).flatten().filter_map(|interface| interface.address).unique().collect(),
             private: Vec::new(),
+            is_removed_running: false,
         };
         let location = Location { region: server.data_center_id.map(|center| center.to_string()), zone: None };
         Ok(Observation { name: server.hostname, location, failure, ..Observation::new(id.clone(), id, owner, ready, observed) })

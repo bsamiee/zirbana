@@ -6,14 +6,15 @@ use async_trait::async_trait;
 use aws_sdk_ec2::Client;
 use aws_sdk_ec2::types::{
     self, AttributeValue, BlockDeviceMapping, DeviceType, EbsBlockDevice, EbsInstanceBlockDeviceSpecification, HttpTokensState, InstanceBlockDeviceMappingSpecification,
-    InstanceMetadataOptionsRequest, InstanceNetworkInterfaceSpecification, InstanceStateName, Placement, ResourceType, TagSpecification, VolumeType,
+    InstanceLifecycleType, InstanceMetadataOptionsRequest, InstanceNetworkInterfaceSpecification, InstanceStateName, Placement, ResourceType, TagSpecification, VolumeType,
 };
 use aws_smithy_types::base64;
+use futures::future::OptionFuture;
 use itertools::{Either, Itertools};
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, read_error, write_error};
-use zirbana_accounts::ec2::{Regional, made, owner_tags, tag};
-use zirbana_accounts::{Kind, Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission};
+use zirbana_accounts::ec2::{Regional, filter, made, owner_tags, tag};
+use zirbana_accounts::{Kind, Location, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request};
 use crate::disks::{DiskKind, check_exclusive};
@@ -80,6 +81,7 @@ impl Kind<Account> for Machine {
         let vcpus = instance.cpu_options().and_then(|options| u32::try_from(options.core_count()?.checked_mul(options.threads_per_core()?)?).ok()).filter(|&cpus| cpus > 0);
         let architectures = instance.architecture().map_or(specification.architectures, |arch| vec![architecture(arch.as_str())]);
         let (public, private) = addresses(instance)?;
+        let is_removed_running = ephemeral.is_some() || instance.instance_lifecycle() == Some(&InstanceLifecycleType::Spot);
         let observed = Self {
             state: state.as_str().to_owned(),
             power,
@@ -89,6 +91,7 @@ impl Kind<Account> for Machine {
             interfaces: interfaces.collect(),
             public,
             private,
+            is_removed_running,
         };
         let found = native.observation(power.is_settled(), observed)?;
         Ok(Observation {
@@ -171,6 +174,19 @@ impl Kind<Account> for Machine {
     }
 
     async fn check_removal(account: &Account, found: &Observation<Self>) -> Result<(), ProviderError> { check_exclusive(account, found, None).await }
+
+    async fn delete(account: &Account, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        OptionFuture::from(found.observed.is_removed_running.then(|| cancel_spot_request(account, found))).await.transpose()?;
+        Natives::<<Self as Kind<Account>>::Native>::erase(account, <Self as Kind<Account>>::ENDPOINT, found, request).await
+    }
+}
+
+async fn cancel_spot_request(account: &Account, found: &Observation<Machine>) -> Result<(), ProviderError> {
+    let read = Client::new(&account.at(&found.location)).describe_spot_instance_requests().filters(filter("instance-id", &found.identity.id)).send();
+    let orders = read.await.map_err(read_error("read the Spot request of the instance"))?.spot_instance_requests.unwrap_or_default();
+    let orders = orders.into_iter().filter_map(|order| order.spot_instance_request_id).collect::<Vec<_>>();
+    let cancelled = (!orders.is_empty()).then(|| account.writer(&found.location).cancel_spot_instance_requests().set_spot_instance_request_ids(Some(orders)).send());
+    OptionFuture::from(cancelled).await.transpose().map(drop).map_err(write_error("cancel the Spot request, which orders another instance for a terminated one"))
 }
 
 pub(crate) fn zone(account: &Account) -> (Option<String>, Option<String>) {

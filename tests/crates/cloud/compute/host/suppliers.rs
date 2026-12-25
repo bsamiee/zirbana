@@ -1,7 +1,7 @@
 use core::num::NonZero;
 
 use aws_sdk_ec2::Client;
-use aws_sdk_ec2::types::{DomainType, Placement};
+use aws_sdk_ec2::types::{DomainType, Placement, RequestSpotLaunchSpecification, SpotInstanceState, SpotInstanceType};
 use rstest::rstest;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, Credential, connect};
@@ -107,5 +107,26 @@ fn a_machine_and_its_disk_are_changed_and_retired_across_a_cut_at_any_write() ->
             Ok(held)
         };
         converges(internet, launched, retired, left).await
+    })
+}
+
+#[test]
+fn a_spot_machine_is_removed_as_it_runs_and_its_order_buys_no_other() -> Outcome {
+    online(Moto::ec2(cloud()?), async |internet| {
+        let (account, client, image) = &opened(internet).await?;
+        let (machines, owner): (&dyn Supplier<Machine>, _) = (account, Uuid::new_v4());
+        let wanted = RequestSpotLaunchSpecification::builder().image_id(image).instance_type("t3.micro".into()).build();
+        client.request_spot_instances().r#type(SpotInstanceType::Persistent).launch_specification(wanted).send().await?;
+        let open = async || {
+            let orders = client.describe_spot_instance_requests().send().await?.spot_instance_requests.unwrap_or_default();
+            Outcome::Ok(orders.into_iter().filter(|order| order.state != Some(SpotInstanceState::Cancelled)).filter_map(|order| order.instance_id).collect::<Vec<_>>())
+        };
+        let id = open().await?.pop().ok_or("the order launched nothing")?;
+        let found = machines.read(Lookup::Id(&id)).await?.ok_or("the instance is gone")?;
+        let machine = Recorded { identity: found.identity, owner: Some(owner) };
+        machines.adopt(&machine).await?;
+        machines.remove(&machine, Uuid::new_v4()).await?;
+        assert_eq!((machines.read(Lookup::Id(&id)).await?, open().await?), (None, Vec::new()), "the running machine and the request that would replace it");
+        Ok(())
     })
 }

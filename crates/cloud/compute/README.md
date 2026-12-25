@@ -105,7 +105,7 @@ Boot disks take a size and kind on AWS, Azure and Google Cloud, and a size on In
 
 `Power::Off` asks the guest to stop, and `Power::Cut` does not wait for it. A cut can lose what the guest has not written. On AWS and Google Cloud, any stop erases the local SSDs of the machine. `Detach` does not look into the guest either, so unmount the disk there first. After `Grow`, extend the partition and filesystem in the guest.
 
-To retire a machine, send `Power::Off` until it is `Stopped`, choose what happens to its disks, and call `remove`. Machines that run are refused, and so are disks and addresses still in use. One that failed to start is removed as it is.
+To retire a machine, send `Power::Off` until it is `Stopped`, choose what happens to its disks, and call `remove`. Machines that run are refused, and so are disks and addresses still in use. One that failed to start is removed as it is. So is one with `Machine::is_removed_running`, which its provider can only delete: an Azure machine with an ephemeral boot disk, and an EC2 machine that boots from instance store or is a Spot one.
 
 `Change::Retain` makes that choice. Without it, the boot disk stays on AWS, Azure and Google Cloud and costs money until you remove it. On DigitalOcean, Hostinger and Incus it is deleted with the machine. Disks you attached stay everywhere. `Retain` refuses to delete a disk with another owner or on another machine, and to keep the boot disk on Incus. Google Cloud changes one disk with each call. Repeat it until `compare` answers `Settled`.
 
@@ -166,6 +166,7 @@ pub async fn review(account: &dyn Compute, records: &Records, machine: &str, siz
 AWS:
 - New boot disks and volumes are encrypted, and new instances accept version 2 of the metadata service alone
 - Without `Launch::public_ip`, the subnet decides whether an instance gets a public address
+- Removing a Spot machine cancels its request first, which would order another one otherwise
 - Removed images leave their snapshots, which are billed until you remove them too
 
 Azure:

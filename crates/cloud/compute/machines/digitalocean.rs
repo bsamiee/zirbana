@@ -98,6 +98,7 @@ impl Kind<Team> for Machine {
             interfaces: Vec::new(),
             public: addresses("public"),
             private: addresses("private"),
+            is_removed_running: false,
         };
         let (id, owner) = (droplet.id.to_string(), marked(droplet.tags.iter().flatten()));
         let location = Location { region: Some(droplet.region.slug), zone: None };
