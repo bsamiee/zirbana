@@ -43,6 +43,8 @@ const OBJECTS: [&str; 4] = ["disk:data", "disk:ledger", "disk:restored", "snapsh
 
 const VOLUMES: &str = "/1.0/storage-pools/fast/volumes/custom?project=studio";
 
+const OPERATION: &str = "6916c8a6-9b7d-4abd-90b3-aedfec7ec7da";
+
 const ELSEWHERE: Uuid = uuid!("9ef941d1-8d13-4a98-94b7-4e58ea3c86bb");
 
 const ORIGINAL: Uuid = uuid!("6d1f0c52-93b7-4e08-a5c4-27e81b90d3f6");
@@ -53,6 +55,7 @@ const ORIGINAL: Uuid = uuid!("6d1f0c52-93b7-4e08-a5c4-27e81b90d3f6");
 
 #[derive(Debug, Clone, Copy)]
 enum Answer {
+    Failed,
     Forbidden,
     NoRoute,
     Replaced,
@@ -61,6 +64,7 @@ enum Answer {
 impl Answer {
     fn response(self) -> Option<Response> {
         match self {
+            Self::Failed => Some(json!({"metadata": {"id": OPERATION, "status_code": 400, "err": "No space left on device"}}).to_string().into_response()),
             Self::Forbidden => Some(StatusCode::FORBIDDEN.into_response()),
             Self::NoRoute => Some((StatusCode::NOT_FOUND, "{}").into_response()),
             Self::Replaced => None,
@@ -274,6 +278,19 @@ async fn a_removal_deletes_what_was_named_and_nothing_else(#[case] ledger: Ledge
         let sent = account.peer().removed.iter().cloned().sorted().collect::<Vec<_>>();
         assert_eq!((reported, sent, held.collect()), (gone, removed.iter().cloned().sorted().collect(), kept.clone()), "after {named:?} was named");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_removal_deletes_the_disk_that_a_failed_order_left() -> Outcome {
+    let (ledger, plain, address) = (Ledger { owner: None, origin: "existing" }, BTreeMap::new(), "disk:restored");
+    let account = Account::open(ledger).await?;
+    account.peer().answers = BTreeMap::from([(format!("operations/{OPERATION}"), Answer::Failed)]);
+    account.apply(&account.document(&[address], "", ledger)?, Some(address)).await?;
+    let named = BTreeSet::from([address.to_owned()]);
+    let gone = account.destroy(&emptied(Vec::new())?, &named, [&plain, &plain]).await?;
+    let is_recorded = account.checkout.state().await?.record(&address.parse()?).is_some_and(|record| record.standing.is_some());
+    assert_eq!((gone, account.peer().removed.len(), is_recorded), (Some(named), 1, false));
     Ok(())
 }
 
