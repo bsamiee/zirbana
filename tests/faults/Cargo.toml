@@ -1,0 +1,24 @@
+[package]
+name = "zirbana-faults"
+version.workspace = true
+edition.workspace = true
+description = "Faults at each effect, await and request of a run"
+publish = false
+
+[lib]
+path    = "lib.rs"
+test    = false
+doctest = false
+bench   = false
+
+[dependencies]
+derive_more = { workspace = true, features = ["display", "error"] }
+futures = { workspace = true, features = ["std"] }
+hyper = { workspace = true, features = ["client", "http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+proptest.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt"] }
+tokio-util = { workspace = true, features = ["rt"] }
+
+[lints]
+workspace = true

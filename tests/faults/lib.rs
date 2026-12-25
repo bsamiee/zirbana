@@ -1,0 +1,113 @@
+use core::fmt::Debug;
+use core::future::{pending, poll_fn};
+use core::pin::{Pin, pin};
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::task::Poll;
+use std::sync::Arc;
+
+use futures::FutureExt;
+use futures::future::{LocalBoxFuture, join_all, maybe_done};
+use proptest::sample::Index;
+use tokio::task::yield_now;
+use tokio_util::sync::CancellationToken;
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+pub mod wire;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    Unsent,
+    Unanswered,
+    KilledBefore,
+    KilledAfter,
+}
+
+#[derive(Debug, derive_more::Display)]
+#[display("{fault:?} at effect {at}")]
+pub struct Line {
+    fault: Fault,
+    at: usize,
+    calls: AtomicUsize,
+    killed: CancellationToken,
+}
+
+#[derive(Debug, derive_more::Display, derive_more::Error)]
+#[display("{line}: {source}")]
+pub struct Broken<E> {
+    pub line: Arc<Line>,
+    pub source: E,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Line {
+    #[must_use]
+    pub fn new(fault: Fault, at: usize) -> Self { Self { fault, at, calls: AtomicUsize::new(0), killed: CancellationToken::new() } }
+
+    #[must_use]
+    pub fn intact() -> Self { Self::new(Fault::Unsent, usize::MAX) }
+
+    pub async fn call<T, E>(&self, effect: impl Future<Output = Result<T, E>>, lost: impl FnOnce() -> E) -> Result<T, E> {
+        yield_now().await;
+        let call = self.calls.fetch_add(1, Ordering::Relaxed);
+        let is_killing = matches!(self.fault, Fault::KilledBefore | Fault::KilledAfter);
+        if call < self.at || (call > self.at && !is_killing) {
+            let answer = effect.await;
+            yield_now().await;
+            return answer;
+        }
+        if call == self.at && matches!(self.fault, Fault::Unanswered | Fault::KilledAfter) {
+            drop(effect.await);
+        }
+        if is_killing {
+            self.killed.cancel();
+            pending::<()>().await;
+        }
+        Err(lost())
+    }
+
+    pub async fn until_killed<T>(&self, work: impl Future<Output = T>) -> Option<T> { self.killed.run_until_cancelled(work).await }
+}
+
+pub async fn sweep<E>(fault: Fault, width: usize, run: impl AsyncFn(&Arc<Line>) -> Result<(), E>) -> Result<usize, Broken<E>> {
+    let cut = async |at| {
+        let line = Arc::new(Line::new(fault, at));
+        run(&line).await.map_err(|source| Broken { line: Arc::clone(&line), source })?;
+        Ok(line.calls.load(Ordering::Relaxed) > at)
+    };
+    let mut met = 0;
+    loop {
+        let points = join_all((met..met + width).map(cut)).await.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let reached = points.into_iter().filter(|is_met| *is_met).count();
+        met += reached;
+        if reached < width {
+            assert_ne!(met, 0, "the work performs no effect on this line");
+            return Ok(met);
+        }
+    }
+}
+
+pub async fn abandoned<T>(polls: usize, work: impl Future<Output = T>) -> Option<T> {
+    let (mut work, mut left) = (pin!(work), polls);
+    poll_fn(|context| match (work.as_mut().poll(context), left.checked_sub(1)) {
+        (Poll::Ready(answer), _) => Poll::Ready(Some(answer)),
+        (Poll::Pending, None) => Poll::Ready(None),
+        (Poll::Pending, Some(fewer)) => {
+            left = fewer;
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+pub async fn interleaved<T>(order: &[Index], actors: impl IntoIterator<Item = LocalBoxFuture<'_, T>>) -> Vec<T> {
+    let mut actors = actors.into_iter().map(maybe_done).collect::<Vec<_>>();
+    for next in order {
+        poll_fn(|context| Poll::Ready(next.get_mut(&mut actors).poll_unpin(context).is_ready())).await;
+    }
+    join_all(&mut actors).await;
+    actors.iter_mut().filter_map(|actor| Pin::new(actor).take_output()).collect()
+}

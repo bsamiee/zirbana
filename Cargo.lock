@@ -3803,7 +3803,6 @@ checksum = "71217a07f20b48b4938c14203b77b610f8a7fa6762c3f75394a10c5f31e5aee0"
 dependencies = [
  "aho-corasick",
  "bstr",
- "log",
  "regex-automata",
  "regex-syntax",
 ]
@@ -4688,12 +4687,9 @@ version = "1.49.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b67d3d2e287e4b86c10b3f3b641033d1f89b74bdb39d05f34952e2b9a6fe21cd"
 dependencies = [
- "globset",
  "once_cell",
- "serde",
  "similar",
  "tempfile",
- "walkdir 2.5.1",
 ]
 
 [[package]]
@@ -6251,10 +6247,23 @@ dependencies = [
  "chacha20",
  "core_detect",
  "num-traits",
+ "proptest-macro",
  "rand 0.10.5",
  "rand_xorshift",
  "regex-syntax",
  "unarray",
+]
+
+[[package]]
+name = "proptest-macro"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e99782ea31698c2206c6887c1220d2f594b291c26cb9ec5b6d7cf175320bc212"
+dependencies = [
+ "convert_case 0.11.0",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -10015,6 +10024,19 @@ dependencies = [
  "url",
  "uuid",
  "zirbana-accounts",
+]
+
+[[package]]
+name = "zirbana-faults"
+version = "0.0.0"
+dependencies = [
+ "derive_more",
+ "futures",
+ "hyper",
+ "hyper-util",
+ "proptest",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
