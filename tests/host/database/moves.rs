@@ -322,6 +322,27 @@ async fn a_recorded_database_that_was_dropped_by_hand_is_named_by_the_next_comma
 }
 
 #[tokio::test]
+async fn a_server_that_leaves_with_its_queue_runs_until_it_has_the_uploads_sent_to_it() -> Result<(), Box<dyn Error>> {
+    let case = LocalServices::new("host-awaited").await?;
+    let receiving = json!({"db": postgres(), "inbox": {"receive": {"queue": uploads(), "database": "db"}}});
+    case.apply(json!({"api": {"db": postgres(), "uploads": {"queue": uploads()}}, "media": receiving}), json!({})).await?;
+    let held = case.recorded().await?;
+    let on = |database: &str| held.iter().find(|(_, server)| server.shares.contains_key(database)).ok_or("a server without a record");
+    let ((_, sender), (name, home)) = (on("api_db")?, on("media_db")?);
+    let (api, media, unit) = (Database::open(sender, "api_db")?, Database::open(home, "media_db")?, case.project.container_name(name));
+    let left = async || -> Result<bool, Box<dyn Error>> {
+        case.apply(json!({"api": {"db": postgres()}}), json!({})).await?;
+        Ok(case.docker.container(&unit).await?.is_some())
+    };
+    api.send(UPLOADS, 1).await?;
+    assert!(left().await?, "api_db still holds an upload for the server");
+    api.relay(&media, UPLOADS).await?;
+    assert_eq!(handled(&media.worker(UPLOADS), 1).await?, [1], "the upload sent before the server left the definition");
+    assert!(!left().await?, "nothing is on its way to the server any more");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_home_on_another_server_keeps_room_for_the_relay_of_a_sender_that_was_withdrawn() -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-servers").await?;
     let apps = |sends: bool| {

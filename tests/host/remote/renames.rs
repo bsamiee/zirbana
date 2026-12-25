@@ -45,7 +45,8 @@ async fn a_rename_keeps_the_data_the_containers_the_route_and_the_history_of_an_
         let database = json!({ key: { "postgres": with(json!({}), &request.map_or_default(from)) } });
         let shop = with(app("shop", &database, &json!({ "serve": answering("second") })), &from("app:web"));
         let servers = serving("instance:main", "app:shop").into_iter().map(|server| with(server, &from("instance:shared"))).collect::<Vec<_>>();
-        let edge = json!({ "machines": [with(machine.named("machine:edge"), &from("machine:web"))], "ingress": { "machine": "machine:edge" }, "networks": machine.network("machine:edge"), "instances": servers });
+        let edge = json!({ "machines": [with(machine.named("machine:edge"), &from("machine:web"))], "ingress": { "machine": "machine:edge" }, "networks": machine.network("machine:edge"),
+            "instances": servers });
         machine.define(&json!([shop]), &with(with(machine.routed("app:shop/process:serve"), &placed("shop", "machine:edge")), &edge))
     };
     let services = async || -> Result<BTreeSet<String>, Box<dyn Error>> { Ok(machine.running().await?.into_iter().filter(|(unit, _)| !unit.starts_with("app.")).map(|(_, id)| id).collect()) };
@@ -105,7 +106,7 @@ async fn what_an_app_keeps_in_a_volume_follows_its_rename_and_holds_it_to_its_ma
 }
 
 #[tokio::test]
-async fn a_machine_never_takes_the_name_of_a_former_one_whose_volumes_are_recorded() -> Result<(), Box<dyn Error>> {
+async fn a_copy_keeps_its_volume_when_its_machine_takes_the_name_of_a_former_one() -> Result<(), Box<dyn Error>> {
     let machine = Machine::start("volume-machine").await?;
     let on = |name: &str, aliases: Value| json!({ "machines": [with(machine.named(name), &aliases)], "place": [copies("shop", name, 1)] });
     machine.define(&json!([keeping("web", &json!({}))]), &json!({ "place": [copies("web", "machine:web", 1)] }))?;
@@ -120,9 +121,7 @@ async fn a_machine_never_takes_the_name_of_a_former_one_whose_volumes_are_record
     let kept = marks(&machine, "shop", 1).await?;
     assert_ne!(kept, former, "a copy on another machine starts with a volume of its own");
     machine.define(&shop, &on("machine:web", json!({ "aliases": ["machine:edge"] })))?;
-    let Output { status, stderr, .. } = machine.engine(&["apply", "production"]).output().await?;
-    let reason = String::from_utf8_lossy(&stderr);
-    assert!(!status.success() && reason.contains("machine:web already holds state"), "{status}: {reason}");
+    machine.converge().await?;
     assert_eq!(marks(&machine, "shop", 1).await?, kept, "the copy stays on its volume");
     Ok(())
 }
@@ -153,6 +152,10 @@ async fn what_a_declared_container_keeps_in_a_volume_follows_its_rename() -> Res
     }
     declare(&[("archive", json!({})), ("store", json!({}))])?;
     machine.converge().await?;
-    assert_eq!((run("archive", "cat /data/mark").await?.as_str(), run("store", "ls /data").await?.contains("mark")), ("kept", false), "another container under the former name has a volume of its own");
+    assert_eq!(
+        (run("archive", "cat /data/mark").await?.as_str(), run("store", "ls /data").await?.contains("mark")),
+        ("kept", false),
+        "another container under the former name has a volume of its own"
+    );
     Ok(())
 }

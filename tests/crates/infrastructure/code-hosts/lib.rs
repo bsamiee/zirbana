@@ -67,7 +67,9 @@ impl CodeHosts {
             ["repositories", id, "git", "ref", "heads", branch @ ..] => id.parse().ok().and_then(renamed).and_then(|name| reference(&self.repository(name), &branch.join("/"))),
             ["repositories", _, "pulls", number] if self.state().spent.is_some_and(|spent| number.parse() == Ok(spent)) => {
                 let mut limited = reply(StatusCode::FORBIDDEN, json!({ "message": "API rate limit exceeded for installation ID 1." }).to_string());
-                limited.headers_mut().extend([("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "1798172769")].map(|(name, value)| (HeaderName::from_static(name), HeaderValue::from_static(value))));
+                limited
+                    .headers_mut()
+                    .extend([("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "1798172769")].map(|(name, value)| (HeaderName::from_static(name), HeaderValue::from_static(value))));
                 return limited;
             }
             ["repositories", _, "pulls", number] => number.parse().ok().and_then(|number: u64| {
@@ -99,7 +101,8 @@ impl CodeHosts {
         serving.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?.write_all(request.body()).await?;
         let mut answered = Bytes::from(serving.wait_with_output().await?.stdout);
         let end = answered.array_windows().position(|end| end == b"\r\n\r\n").ok_or(io::ErrorKind::UnexpectedEof)?;
-        let fields = String::from_utf8_lossy(&answered.split_to(end)).lines().filter_map(|line| line.split_once(": ").map(|(name, value)| (name.to_owned(), value.to_owned()))).collect::<BTreeMap<_, _>>();
+        let fields =
+            String::from_utf8_lossy(&answered.split_to(end)).lines().filter_map(|line| line.split_once(": ").map(|(name, value)| (name.to_owned(), value.to_owned()))).collect::<BTreeMap<_, _>>();
         let status = fields.get("Status").and_then(|status| status.get(..3)?.parse().ok()).unwrap_or(StatusCode::OK);
         let mut answer = reply(status, answered.slice(4..));
         answer.headers_mut().extend(fields.get("Content-Type").and_then(|kind| Some((CONTENT_TYPE, kind.parse().ok()?))));

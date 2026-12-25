@@ -121,7 +121,8 @@ pub(crate) fn nature(address: &Address, work: &Value) -> Nature {
         [Segment::Disk(_)] => Nature { within: minutes(10), is_unpriced: true, changed: untouched, .. },
         [Segment::Address(_)] => Nature { within: minutes(5), is_unpriced: true, changed: untouched, .. },
         [Segment::Snapshot(_) | Segment::Image(_)] => Nature { within: minutes(60), is_unpriced: true, made: DataEffect::Copied, changed: (Interruption::None, DataEffect::Copied), .. },
-        [Segment::Instance(_), Segment::Runtime] => Nature { within: minutes(45), evidence: Evidence::Containers, changed: retaining(if states("provider") { Interruption::Connections } else { Interruption::Service }), .. },
+        [Segment::Instance(_), Segment::Runtime] =>
+            Nature { within: minutes(45), evidence: Evidence::Containers, changed: retaining(if states("provider") { Interruption::Connections } else { Interruption::Service }), .. },
         [Segment::Instance(_)] => Nature { within: minutes(45), evidence: Evidence::Record, .. },
         [Segment::Daemon(_)] | [Segment::Machine(_), Segment::Daemon(_)] | [Segment::App(_) | Segment::Machine(_), Segment::Release] =>
             Nature { evidence: Evidence::Record, changed: retaining(Interruption::Service), .. },
@@ -224,7 +225,8 @@ fn effects(change: &Change<Address, Value>, held: Option<&Value>, (live, stops):
     match (change.action, &change.reason) {
         (Action::Keep | Action::Check | Action::Read, _) => (Interruption::None, DataEffect::None, Some(Vec::new())),
         (_, Reason::Declared(fields)) if fields.iter().eq([PROTECT]) || fields.iter().eq([EDGES]) => (Interruption::None, DataEffect::None, Some(Vec::new())),
-        (_, Reason::Declared(fields)) if change.address.kind() == Kind::Process && fields.iter().all(|field| LIVE.contains(&field.as_str()) && change.work.get(field).is_some_and(|limit| !limit.is_null())) =>
+        (_, Reason::Declared(fields))
+            if change.address.kind() == Kind::Process && fields.iter().all(|field| LIVE.contains(&field.as_str()) && change.work.get(field).is_some_and(|limit| !limit.is_null())) =>
             (Interruption::None, DataEffect::None, cost),
         (Action::Adopt, Reason::Adopted(_)) => {
             let (interruption, data) = live.map_or((Interruption::None, DataEffect::Retained), |seen| seen.effects);
@@ -529,7 +531,8 @@ impl Protections {
 
     pub(crate) fn of(&self, address: &Address) -> Option<bool> {
         let is_declared_apart = |held: &Address| {
-            held.segments().len() == 1 || matches!(held.kind(), Kind::Database | Kind::Cache | Kind::Kv | Kind::Bucket | Kind::Queue | Kind::Stream | Kind::Identity | Kind::Subnet | Kind::Gateway | Kind::Tunnel)
+            held.segments().len() == 1
+                || matches!(held.kind(), Kind::Database | Kind::Cache | Kind::Kv | Kind::Bucket | Kind::Queue | Kind::Stream | Kind::Identity | Kind::Subnet | Kind::Gateway | Kind::Tunnel)
         };
         let is_protected = self.protected().any(|held| held.contains(address));
         if is_protected { Some(true) } else { self.0.get(&above(address).find(is_declared_apart)?).copied() }

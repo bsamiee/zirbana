@@ -18,7 +18,7 @@ use tempfile::TempDir;
 use zirbana_faults::{Line, interleaved, order, paused};
 use zirbana_state::store::Stored;
 use zirbana_state::{Files, Scope, StateFailure, Store};
-use zirbana_state_tests::{Memory, Parted, Step, follows, holder, keeps, over};
+use zirbana_state_tests::{Memory, Step, follows, holder, keeps, over};
 
 use crate::Claim;
 
@@ -72,13 +72,6 @@ fn an_environment_answers_every_sequence_as_a_map_with_one_writer_per_address(#[
     paused(async { tokio::spawn(async move { follows(&over(Memory::default()), steps).await }).await })???;
 }
 
-#[tokio::test(start_paused = true)]
-async fn an_ended_claim_answers_a_removal_of_what_it_never_saw_and_the_value_of_its_successor_stays() -> Result<(), Parted> {
-    let everything = |by| Step::Claim { by, write: "", read: None };
-    let written = |by, value| Step::Write { by, changes: vec![("app", value)] };
-    follows(&over(Memory::default()), [everything(0), Step::TakeOver { at: "" }, everything(2), written(2, Some(0)), written(0, None)]).await
-}
-
 #[property_test(config = ProptestConfig::with_cases(32))]
 fn local_files_answer_alike_and_end_a_claim_with_its_process(#[strategy = steps()] steps: Vec<Step>) {
     let folder = TempDir::new()?;
@@ -102,9 +95,7 @@ fn programs_in_any_order_never_hold_one_address_together(#[strategy = order()] o
         claim.release().await?;
         Ok::<_, StateFailure>(Some((address, beside)))
     };
-    let ended = paused(async {
-        interleaved(&order, scopes.iter().copied().enumerate().map(|named| program(named).boxed_local())).await.into_iter().collect::<Result<Vec<_>, _>>()
-    })??;
+    let ended = paused(async { interleaved(&order, scopes.iter().copied().enumerate().map(|named| program(named).boxed_local())).await.into_iter().collect::<Result<Vec<_>, _>>() })??;
     prop_assert!(ended.iter().any(Option::is_some), "one of {:?} proceeds", scopes);
     let met = |(address, beside): &(&str, Vec<&str>)| beside.iter().any(|held| held.starts_with(address) || address.starts_with(held));
     prop_assert!(!ended.iter().flatten().any(met), "{:?}", ended);

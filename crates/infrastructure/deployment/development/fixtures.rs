@@ -75,7 +75,7 @@ async fn database(docker: &Docker, home: EngineHome<'_>, owner: &Owner, postgres
     let project = Project::new(NAMESPACE, format!("fixture.{}.{scope}", owner.session)).owned_by(owner.clone());
     let lock = lock(home, &owner.engine, &owner.session);
     let isolation = match isolation {
-        Isolation::Shared if !requested.dedicated() => docker::Isolation::Shared { lock: &lock },
+        Isolation::Shared if !requested.is_dedicated() => docker::Isolation::Shared { lock: &lock },
         _ => docker::Isolation::Exclusive,
     };
     let (extensions, settings) = (requested_extensions(&postgres.extensions), written(&postgres.settings));
@@ -91,7 +91,7 @@ async fn database(docker: &Docker, home: EngineHome<'_>, owner: &Owner, postgres
     Ok(Box::pin(Fixture::lease(docker, &project, &installed.configuration(), &declared, isolation)).await?)
 }
 
- fn values(fixture: &Fixture) -> Result<BTreeMap<String, String>, DeploymentError> {
+fn values(fixture: &Fixture) -> Result<BTreeMap<String, String>, DeploymentError> {
     let category = ServiceKind::Resource(ResourceKind::Postgres);
     let ports = [(PORT, fixture.ports.server), (pgbouncer::PORT, fixture.ports.pooler)].into();
     let (login, reader) = (fixture.database.as_str(), engine_role(&fixture.database, EngineRole::Reader));

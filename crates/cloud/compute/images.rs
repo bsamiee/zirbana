@@ -1,9 +1,9 @@
 use jiff::Timestamp;
 use oci_spec::image::Arch;
 use serde::{Deserialize, Serialize};
+use zirbana_accounts::{Fixed, Observation, Provider, Resource, Standing};
 #[cfg(any(feature = "aws", feature = "digitalocean", feature = "google", feature = "incus"))]
 use zirbana_accounts::{ProviderError, Refusal};
-use zirbana_accounts::{Fixed, Observation, Provider, Resource, Standing};
 
 use crate::machines::Machine;
 #[cfg(any(feature = "aws", feature = "digitalocean", feature = "google", feature = "incus"))]

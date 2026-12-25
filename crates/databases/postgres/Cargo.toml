@@ -86,7 +86,7 @@ walkdir = { workspace = true, optional = true }
 zirbana-docker = { workspace = true, optional = true }
 zirbana-filesystem = { workspace = true, optional = true }
 zirbana-registry = { workspace = true, optional = true }
-zirbana-telemetry = { workspace = true, optional = true }
+zirbana-telemetry = { workspace = true, features = ["signals"], optional = true }
 zirbana-terminal = { workspace = true, optional = true }
 
 [dev-dependencies]

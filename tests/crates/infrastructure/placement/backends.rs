@@ -24,11 +24,11 @@ use zirbana::network::{Subnet, Vpc};
 use zirbana::project::Document;
 use zirbana::provider::{DnsZone, Zone, cloudflare};
 use zirbana::reference::{Address, Id, Kind, Origin, ResourceOptions};
+use zirbana::resource::Request;
 use zirbana::resource::bucket::Bucket;
 use zirbana::resource::postgres::Postgres;
 use zirbana::resource::queue::{Queue, Receive};
 use zirbana::resource::stream::Stream;
-use zirbana::resource::Request;
 use zirbana::route::{Ingress, Route, Target};
 use zirbana_placement::scheduling::Evidence;
 use zirbana_service_manager::supervision::Logs;
@@ -169,14 +169,18 @@ fn environment(members: &[Member], stated: &Surroundings) -> Result<Environment,
         let host = Host::try_new(format!("{}.example.net", id.name()))?;
         Ok(Machine { id: id.clone(), capacity: Capacity::Ssh(Ssh { host, .. }), .. })
     });
-    let declared = [("primary", ResourceKind::Postgres), ("fast", ResourceKind::Cache), ("store", ResourceKind::Bucket)].into_iter().zip(&stated.servers).filter_map(|(server, apps)| Some((server, apps.as_ref()?)));
+    let declared = [("primary", ResourceKind::Postgres), ("fast", ResourceKind::Cache), ("store", ResourceKind::Bucket)]
+        .into_iter()
+        .zip(&stated.servers)
+        .filter_map(|(server, apps)| Some((server, apps.as_ref()?)));
     let instances = declared.map(|((name, service), apps)| {
         let serves = apps.iter().map(|app| format!("app:{app}").parse::<Address>()).collect::<Result<Vec<_>, _>>()?;
         Ok(Instance { service, id: Id::parse_name(name)?, serves: NEVec::try_from_vec(serves), .. })
     });
     let instances = instances.collect::<Result<Vec<_>, InvalidValue>>()?;
     let copied = members.iter().map(|member| Ok(Place { workload: Workload::Declared(web(member)?), replicas: Replicas::Count(member.copies), .. }));
-    let pinned = instances.iter().zip(ids.last()).filter(|_| has(Part::PinnedServers)).map(|(instance, machine)| Ok(Place { workload: Workload::from(&instance.id), on: Some(nev![machine.clone()]), .. }));
+    let pinned =
+        instances.iter().zip(ids.last()).filter(|_| has(Part::PinnedServers)).map(|(instance, machine)| Ok(Place { workload: Workload::from(&instance.id), on: Some(nev![machine.clone()]), .. }));
     let place = copied.chain(pinned).collect::<Result<_, InvalidValue>>()?;
     let routes = members.iter().enumerate().map(|(index, member)| {
         let subdomain = (index > 0).then(|| Domain::try_new(member.name)).transpose()?;

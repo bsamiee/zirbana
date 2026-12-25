@@ -75,7 +75,7 @@ Addresses can be any ordered type that prints and serializes, and values any typ
 
 Claims protect the values and nothing outside the store. Call `require_current` right before an effect you cannot repeat, which makes a late effect unlikely and not impossible.
 
-An `update` that changes nothing succeeds even after the claim ended. When you act on what you read inside it, call `require_current` on the draft.
+An `update` that changes nothing writes nothing, and fails too once the claim ended.
 
 After `StateFailure::Store`, the value may be stored or not. Repeat the call until it succeeds.
 

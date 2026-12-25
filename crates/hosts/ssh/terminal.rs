@@ -1,7 +1,9 @@
 use core::iter;
+use core::ops::ControlFlow;
 use std::borrow::Cow;
 use std::ffi::OsString;
 
+use nix::sys::signal::Signal;
 use russh::Pty;
 use rustix::termios::{InputModes, LocalModes, OutputModes, SpecialCodeIndex, Winsize};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -40,7 +42,7 @@ impl Client {
         session.request("request the interactive process", NoExitStatus::Refused, starting).await?;
         let ended = console.interact(
             write.make_writer(),
-            async |output| session.relay(output).await.map_err(failed)?.map_err(|reason| session.unended(label, reason, &[])),
+            async |output| session.relay(output, ControlFlow::Break(ExitStatus::Signalled(Signal::SIGPIPE as i32))).await.map_err(failed)?.map_err(|reason| session.unended(label, reason, &[])),
             async |window| {
                 let [cols, rows, width, height] = dimensions(window);
                 drop(write.window_change(cols, rows, width, height).await);

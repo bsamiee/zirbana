@@ -115,8 +115,10 @@ fn a_disk_moves_within_its_zone_and_a_snapshot_within_its_region(#[case] from: P
 #[case::by_the_network(json!([]), &[22], &[80])]
 #[case::by_its_own_groups(json!(["sg-1"]), &[], &[])]
 fn a_network_opens_ports_for_the_machines_its_rules_reach(#[case] groups: Value, #[case] logins: &[u16], #[case] public: &[u16]) -> Result<(), Failure> {
-    let web = json!({ "id": "machine:web", "capacity": { "aws.ec2": { "region": "us-east-1", "instanceType": "t3.small", "launch": { "ami": "ami-1", "securityGroups": groups } } }, "connection": { "user": "ubuntu" } });
-    let network = json!({ "id": "network:main", "provider": { "aws.vpc": { "region": "us-east-1" } }, "blocks": ["10.0.0.0/16"], "operators": ["203.0.113.7/32"], "subnets": [{ "cidr": "10.0.0.0/24", "location": "us-east-1a", "machines": ["machine:web"] }] });
+    let web = json!({ "id": "machine:web", "capacity": { "aws.ec2": { "region": "us-east-1", "instanceType": "t3.small", "launch": { "ami": "ami-1", "securityGroups": groups } } },
+        "connection": { "user": "ubuntu" } });
+    let network = json!({ "id": "network:main", "provider": { "aws.vpc": { "region": "us-east-1" } }, "blocks": ["10.0.0.0/16"], "operators": ["203.0.113.7/32"],
+        "subnets": [{ "cidr": "10.0.0.0/24", "location": "us-east-1a", "machines": ["machine:web"] }] });
     let document = decode(&production(&format!(r#""machines":[{web}],"networks":[{network}],"ingress":{{"machine":"machine:web"}}"#)))?;
     let environment = document.environments.first().ok_or("the environment")?;
     let vpc = environment.networks.first().ok_or("the network")?;

@@ -26,9 +26,9 @@ use zirbana::errors::InvalidValue;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana_deployment::continuity::{Database, Recovery};
-use zirbana_accounts::{Provider, ProviderError};
 use zirbana::reference::{Address, Segment};
+use zirbana_accounts::{Provider, ProviderError};
+use zirbana_deployment::continuity::{Database, Recovery};
 use zirbana_deployment::record::{CredentialKind, CredentialRequest, Instance, Record, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
 use zirbana_deployment::{Cancel, DeploymentError, FailureClass, RecordError, site_configuration};
 use zirbana_docker::containers::ports;
@@ -42,7 +42,6 @@ use zirbana_state::StateFailure;
 mod accounts;
 mod environments;
 mod incus;
-mod operators;
 mod ownership;
 mod peering;
 mod provisioning;
@@ -282,7 +281,11 @@ fn a_docker_group_nobody_joined_yet_is_known_wherever_it_stopped_the_run() -> Re
     let neighbor = || DeploymentError::Unresolved("a neighbor");
     let stopped = DeploymentError::Ended { command: "up", cancel: Cancel::Requested };
     let beside = |other, failure: DeploymentError| DeploymentError::all([other, failure.at(machine.clone()).during("start the services")]).is_err_and(|failed| failed.needs_group());
-    assert_eq!([beside(neighbor(), DeploymentError::Regroup), beside(neighbor(), neighbor()), beside(stopped, DeploymentError::Regroup)], [true, false, false], "a run somebody stopped starts no other");
+    assert_eq!(
+        [beside(neighbor(), DeploymentError::Regroup), beside(neighbor(), neighbor()), beside(stopped, DeploymentError::Regroup)],
+        [true, false, false],
+        "a run somebody stopped starts no other"
+    );
     Ok(())
 }
 

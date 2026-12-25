@@ -164,10 +164,8 @@ pub(crate) fn readiness(engine: ServiceEngine) -> BTreeMap<NonZero<u16>, Ready<N
 
 pub(crate) fn unserved<P>(instance: &Instance<P>, engine: ServiceEngine) -> Refusal {
     let usual = interface(instance.category).engine.filter(|usual| usual.is_runnable());
-    let remedy = usual.map_or_else(
-        || "Use a provider of your own, and give the app its values as `settings`".to_owned(),
-        |usual| format!("Leave `{engine}` out of `selfHosted`, and {usual} runs in its place"),
-    );
+    let remedy = usual
+        .map_or_else(|| "Use a provider of your own, and give the app its values as `settings`".to_owned(), |usual| format!("Leave `{engine}` out of `selfHosted`, and {usual} runs in its place"));
     Site::from(instance.address()).refuse(format!("needs {engine} to supply {}, which no deployment can run. {remedy}", instance.category))
 }
 
@@ -216,13 +214,15 @@ impl<'definition> Services<'definition> {
 
     pub(crate) fn names(&self) -> impl Iterator<Item = &Name> { self.entries.iter().map(|plan| plan.source.name()) }
 
-    pub(crate) fn volumes(&self) -> impl Iterator<Item = &Name> { self.entries.iter().filter(|plan| plan.requirements.volume.is_some()).map(|plan| plan.source.name()) }
+    pub(crate) fn volumes(&self) -> impl Iterator<Item = &Name> { self.entries.iter().filter(|plan| interface(plan.source.category).keeps_data).map(|plan| plan.source.name()) }
 
     pub(crate) fn ports(&self) -> impl Iterator<Item = (&Name, NonZero<u16>)> { self.entries.iter().flat_map(|plan| ports(plan.source.placed).iter().map(|&port| (plan.source.name(), port))) }
 
     pub(crate) fn reserved_ports(&self) -> BTreeSet<NonZero<u16>> { self.entries.iter().filter(|plan| plan.is_proxy()).map(|_| traefik::ADMINISTRATION.port).collect() }
 
-    const fn target<'target>(&'target self, docker: &'target Docker, stored: InstanceRecord<'target>) -> ServiceTarget<'target> { ServiceTarget { docker, project: self.project, stored, bound: self.bound } }
+    const fn target<'target>(&'target self, docker: &'target Docker, stored: InstanceRecord<'target>) -> ServiceTarget<'target> {
+        ServiceTarget { docker, project: self.project, stored, bound: self.bound }
+    }
 
     // --- [CREDENTIALS]
 
@@ -235,7 +235,7 @@ impl<'definition> Services<'definition> {
     fn drawn(&self, plan: &ServicePlan<'_>, record: &Record, observed: &Observation) -> Result<Record, DeploymentError> {
         let (instance, former) = (plan.source.name(), zirbana_placement::catalog::instance(plan.source.category));
         let (unit, displaced) = (self.project.container_name(instance), self.project.container_name(&former));
-        let volume = plan.requirements.volume.map(|_| unit.as_str());
+        let volume = interface(plan.source.category).keeps_data.then_some(unit.as_str());
         let find = |name: &str| observed.volumes.iter().find(|held| held.name == name);
         let (standing, known) = (volume.and_then(find), record.instances.get_key_value(instance));
         let is_displaced = volume.is_some() && former != *instance && !record.instances.contains_key(&former) && find(&displaced).is_some();
@@ -278,7 +278,7 @@ impl<'definition> Services<'definition> {
                 (server.image.clone(), Definition::Specified(containers), Some((server, installation)))
             }
         };
-        Ok((postgres, ServiceInstance { name: name.clone(), image, category: source.category, engine: source.placed, volume: plan.requirements.volume, containers, ports: &stored.instance.ports }))
+        Ok((postgres, ServiceInstance { name: name.clone(), image, category: source.category, engine: source.placed, containers, ports: &stored.instance.ports }))
     }
 
     pub(crate) async fn changes(
@@ -312,7 +312,7 @@ impl<'definition> Services<'definition> {
         let owned = owned.flat_map(|(spec, owner)| [(spec.image.reference.clone(), owner.clone()), (spec.name.clone(), owner)]);
         let containers = host.declared.iter().map(|container| (self.project.container_name(container.id.name()), Address::from(&container.id)));
         let units = owned.chain(containers).collect();
-        let stateful = services.into_iter().filter(|(service, _)| service.requirements.volume.is_some());
+        let stateful = services.into_iter().filter(|(service, _)| interface(service.source.category).keeps_data);
         Ok(Operations {
             plan,
             instances: stateful.map(|(service, postgres)| (service.source.address(), Installing { name: service.source.name().clone(), postgres })).collect(),

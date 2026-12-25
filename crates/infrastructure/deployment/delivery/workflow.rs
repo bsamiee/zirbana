@@ -25,7 +25,7 @@ impl Workflow<'_> {
         let triggers = [
             Some(("push", json!({ "branches": [pattern] }))),
             Some(("workflow_dispatch", json!({}))),
-            preview.map(|_| ("pull_request_target", json!({ "branches": [pattern], "types": ["opened", "reopened", "synchronize", "closed"] }))),
+            preview.map(|_| ("pull_request_target", json!({ "branches": [pattern], "types": ["opened", "reopened", "synchronize", "edited", "closed"] }))),
             schedule.map(|cron| ("schedule", json!([{ "cron": cron }]))),
         ]
         .into_iter()
@@ -48,6 +48,7 @@ impl Workflow<'_> {
             "concurrency": { "group": format!("zirbana-delivery-{environment}"), "queue": "max" },
             "jobs": {
                 "deliver": {
+                    "if": "github.event.action != 'edited' || github.event.changes.base",
                     "runs-on": runner,
                     "steps": [{
                         "name": format!("Reconcile {environment}"),

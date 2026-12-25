@@ -168,21 +168,23 @@ impl Inputs<'_> {
     // --- [OBJECTS]
 
     async fn look(&self, state: &Snapshot, target: &Address) -> Result<Result<Option<String>, Reason>, DeploymentError> {
+        let held = state.removable(target)?;
         match target.segments() {
-            [Segment::Disk(_) | Segment::Snapshot(_) | Segment::Address(_) | Segment::Image(_)] => self.asset(state, target).await,
-            [Segment::Instance(_), Segment::Runtime] => Ok(Ok(crate::hosted::find(&self.accounts, state, target).await?.map(|found| found.identity.id))),
+            [Segment::Disk(_) | Segment::Snapshot(_) | Segment::Address(_) | Segment::Image(_)] => self.asset(state, target, held).await,
+            [Segment::Instance(_), Segment::Runtime] => Ok(Ok(crate::hosted::find(&self.accounts, state, target, held).await?.map(|found| found.identity.id))),
             [Segment::Zone(_)] => Ok(Ok(dns::held(&self.accounts, state, target).await?.map(|(zone, _)| zone.zone().observed.to_string()))),
-            [Segment::Zone(_), Segment::Tunnel] => Ok(Ok(edge::find(&self.recorded, &self.accounts, state, target).await?)),
+            [Segment::Zone(_), Segment::Tunnel] => Ok(Ok(edge::find(&self.recorded, &self.accounts, target, held).await?)),
             _ => Ok(Ok(self.topology().find(state, target).await?)),
         }
     }
 
-    async fn asset(&self, state: &Snapshot, target: &Address) -> Result<Result<Option<String>, Reason>, DeploymentError> {
-        let found = AssetWork::open(target, &self.recorded, &self.accounts, state.into()).await?.look().await?;
+    async fn asset(&self, state: &Snapshot, target: &Address, held: Option<Recorded>) -> Result<Result<Option<String>, Reason>, DeploymentError> {
+        let work = AssetWork::open(target, &self.recorded, &self.accounts, state.into()).await?;
+        let found = OptionFuture::from(held.as_ref().map(|held| work.recorded(held))).await.transpose()?.flatten();
         let retiring = self.named.retire_machines.iter().map(|request| Ok(provider(&request.capacity).zip(state.held(&(&request.machine).into())?)));
         let retiring = retiring.filter_map(Result::transpose).collect::<Result<Vec<_>, DeploymentError>>()?;
         let described = found.map(|found| {
-            let stays = |machine: &str| !retiring.iter().any(|(supplier, held)| is_same(*supplier, &held.identity.id, machine));
+            let stays = |machine: &str| !retiring.iter().any(|(supplier, retired)| is_same(*supplier, &retired.identity.id, machine));
             match (&found.observed, found.observed.attachments().iter().find(|attached| stays(&attached.machine))) {
                 (AssetDetails::Address(_), _) if found.owner.is_none() && found.identity.id == found.identity.immutable =>
                     Err(Reason::Stated("the provider cannot identify this address reservation for release".to_owned())),
@@ -204,6 +206,7 @@ impl Inputs<'_> {
                 crate::hosted::others(target, &known, &self.accounts, state, bound).await?
             }
             [Segment::Network(name)] => self.topology().others(state, target, name).await?,
+            [Segment::Network(name), Segment::Subnet(_)] => self.topology().occupants(state, target, name, &self.named.retire_machines).await?,
             [Segment::Zone(_)] => dns::others(&self.accounts, state, target).await?,
             _ => BTreeSet::new(),
         };
@@ -263,8 +266,10 @@ fn serves(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> Result<bool, Dep
 
 fn owned(Retirement { machine, capacity, provider_id, .. }: &Retirement, state: &Snapshot) -> Result<Recorded, DeploymentError> {
     let address = Address::from(machine);
-    let held = state.held(&address)?.filter(|held| held.owner.is_some() && held.identity.id == provider_id.as_ref()).ok_or_else(unmatched)?;
-    let is_here = state.output::<Value>(&address, SCOPE)? == Some(provider_scope(capacity)?);
+    let held = state.removable(&address)?.filter(|held| held.owner.is_some() && held.identity.id == provider_id.as_ref()).ok_or_else(unmatched)?;
+    let ordered = state.record(&address).and_then(|record| record.standing.as_ref()?.work.get("capacity")).map(serde_path_to_error::deserialize).transpose()?;
+    let scope = state.output::<Value>(&address, SCOPE)?.or(ordered.as_ref().map(provider_scope).transpose()?);
+    let is_here = scope == Some(provider_scope(capacity)?);
     Ok(is_here.then_some(held).ok_or_else(unmatched)?)
 }
 

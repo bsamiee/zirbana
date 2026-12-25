@@ -78,7 +78,7 @@ impl Executable {
         let named = environment(document, &self.environment)?;
         let observed = run.observing(async || Box::pin(observe(run, document, named, (&self.apps, restored), host, Review::Execute(self))).await).await?;
         match observed {
-            Proposal { plan, deployment: Some(deployment), .. } if !plan.partial() => Box::pin(crate::apply::apply(run, plan, deployment, promotion)).await,
+            Proposal { plan, deployment: Some(deployment), .. } if !plan.is_partial() => Box::pin(crate::apply::apply(run, plan, deployment, promotion)).await,
             Proposal { plan, .. } => Err(DeploymentError::PartialPlan(Box::new(plan))),
         }
     }

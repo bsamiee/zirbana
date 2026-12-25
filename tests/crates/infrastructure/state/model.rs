@@ -114,6 +114,7 @@ pub async fn keeps(environment: &Environment) -> Result<(), Parted> {
         written(1, "app/website", Some(2)),
         written(1, "db", Some(3)),
         Step::TakeOver { at: "app/web" },
+        written(0, "app/web", Some(1)),
         written(0, "app/web", Some(4)),
         Step::Claim { by: 2, write: "app/web", read: None },
         written(2, "app/web/process", Some(5)),
@@ -140,19 +141,18 @@ pub async fn follows(environment: &Environment, steps: impl IntoIterator<Item = 
                         model.claims.push(Claimed { write, read, standing: Standing::Live });
                         open.insert(by, (user, claim));
                     }
-                    Err(StateFailure::Held { holder, address, .. }) if rivals.contains(&holder.user) && [Some(write), read].into_iter().flatten().any(|ours| is_within(ours, address.as_deref().unwrap_or_default())) => (),
+                    Err(StateFailure::Held { holder, address, .. })
+                        if rivals.contains(&holder.user) && [Some(write), read].into_iter().flatten().any(|ours| is_within(ours, address.as_deref().unwrap_or_default())) =>
+                        (),
                     answer => return Err(format!("{step:?} answered {answer:?} beside {model:?}").into()),
                 }
             }
             Step::Write { by, changes } =>
                 if let Some((user, claim)) = open.get(by) {
-                    let before = values(&claim.state());
                     let answer = claim.update(|draft| changes.iter().try_for_each(|(address, value)| draft.set((*address).to_owned(), *value))).await;
                     let drafted = model.claims.get(*user).map(|held| (held.drafted(&model.state, changes), held.standing));
-                    let is_empty = model.claims.get(*user).and_then(|held| held.drafted(&before, changes)).as_ref() == Some(&before);
                     match (answer, drafted) {
                         (Ok(()), Some((Some(next), Standing::Live))) => model.state = next,
-                        (Ok(()), Some((_, Standing::Ended))) if is_empty => (),
                         (Err(StateFailure::Conflict { .. }), Some((None, Standing::Live))) | (Err(StateFailure::Conflict { .. } | StateFailure::Ended { .. }), Some((_, Standing::Ended))) => (),
                         (answer, _) => return Err(format!("{step:?} answered {answer:?} beside {model:?}").into()),
                     }

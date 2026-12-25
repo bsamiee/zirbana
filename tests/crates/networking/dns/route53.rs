@@ -7,9 +7,9 @@ use zirbana_accounts::Location;
 use zirbana_accounts::aws::{Account, Credential, connect};
 use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts_tests::{Answers, Bytes, Internet, Outcome, Request, census, online};
-use zirbana_dns::{Publication, ZoneClient};
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::zones::Zone;
+use zirbana_dns::{Publication, ZoneClient};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -39,7 +39,9 @@ async fn account(internet: &Internet) -> Account {
     Account::new(&config.into_builder().endpoint_url(&internet.address).build(), Location::default())
 }
 
-fn stated(zone: &ZoneClient, held: &RecordSet, desired: RecordSet) -> Publication { Publication { previous: vec![held.clone()], ..Publication::new(zone.zone().clone(), Uuid::from_u128(4), vec![desired]) } }
+fn stated(zone: &ZoneClient, held: &RecordSet, desired: RecordSet) -> Publication {
+    Publication { previous: vec![held.clone()], ..Publication::new(zone.zone().clone(), Uuid::from_u128(4), vec![desired]) }
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

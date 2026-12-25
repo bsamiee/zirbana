@@ -87,6 +87,7 @@ When a running container fails its probe later, the next plan reports it and lea
 - Files outside volumes go with the old container
 - Named volumes stay until you call `remove_volume` or remove their session
 - Paths that an image declares as volumes get named volumes, which the next version finds again
+- Containers that return find their volumes too, unless another one mounts them
 - In containers of a session, with a deadline or with `AutoRemove`, these volumes are anonymous and go with the container
 - `Observation::storage` says which volumes a removal keeps
 - Old containers with `AutoRemove` go when they stop. A copy takes their place if the new version fails, unless a warning says that Docker refused it
@@ -103,7 +104,7 @@ When your process is killed during a replacement, the next plan completes it or 
 
 `Project::owned_by` labels all objects of a project with a session. `Docker::reaper` starts a container that removes them once your process ends, is killed or drops the `Reaper`. After a restart of Docker, or when `Reaper::lost` returns, call `remove_scope`.
 
-`Lifetime::labels` give a container a deadline. Nothing removes it by itself: call `remove_expired` on a schedule.
+`Lifetime::labels` give a container a deadline. Nothing removes it by itself: call `Sweep::remove_expired` on a schedule. State every engine whose containers keep a record in `Sweep::deadlines`, as it forgets the record of a container that none of them has.
 
 ## [06]-[REQUIREMENTS]
 

@@ -64,8 +64,8 @@ impl Sources {
         });
         let linking = packages.flat_map(Path::ancestors).unique().map(async |directory| {
             let (folder, installed) = (view_root.join(directory), canonical_root.join(directory).join("node_modules"));
-            let is_installed = fs_err::tokio::canonicalize(&folder).await.is_ok_and(|target| target.starts_with(view_root))
-                && fs_err::tokio::metadata(&installed).await.is_ok_and(|held| held.is_dir());
+            let is_installed =
+                fs_err::tokio::canonicalize(&folder).await.is_ok_and(|target| target.starts_with(view_root)) && fs_err::tokio::metadata(&installed).await.is_ok_and(|held| held.is_dir());
             match OptionFuture::from(is_installed.then(|| fs_err::tokio::symlink(&installed, folder.join("node_modules")))).await.transpose() {
                 Err(present) if present.kind() == ErrorKind::AlreadyExists => Ok(()),
                 linked => linked.map(drop),
@@ -364,11 +364,9 @@ pub(crate) async fn image((docker, daemon): (&Docker, &Daemon), host: &Host, (pr
     Ok(docker.acquire(&image, Some(platform)).await?.into())
 }
 
-pub(crate) fn built(project: &Project) -> String { format!("{NAMESPACE}/{}/*", project.name) }
-
 fn local(project: &Project, app: &Name) -> Reference { Reference::with_tag(zirbana_registry::Host::DOCKER_HUB.to_string(), format!("{NAMESPACE}/{}/{app}", project.name), String::new()) }
 
-pub(crate) fn built_app(project: &Project, image: &str) -> Option<Name> {
+fn built_app(project: &Project, image: &str) -> Option<Name> {
     let image = image.parse::<Reference>().ok()?;
     image.repository().strip_prefix(&format!("{NAMESPACE}/{}/", project.name))?.parse().ok()
 }
@@ -381,7 +379,7 @@ pub(crate) async fn discard_unneeded(docker: &Docker, project: &Project, known: 
         None => is_pulled(held, image) && is_one_of(held, known),
     };
     let pruned = docker.prune_images(None, |held, image| !is_ours(held, image) || is_one_of(held, needed), bound).await?;
-    tracing::info!(project = project.name, images = pruned.len(), "removed what no release needs");
+    tracing::info!(project = project.name, images = pruned.len(), "removed what no release or session needs");
     Ok(())
 }
 

@@ -64,7 +64,9 @@ impl Exposure {
         Some(refused(self.machine.name(), format!("the route {} {reason}", address.fqdn)))
     }
 
-    pub(crate) fn refusals(&self, placement: &Placement) -> impl Iterator<Item = (Subject, DeploymentError)> { placement.routes.iter().filter_map(|route| Some((claimed(route.route.target.declared()?).into(), self.refusal(route)?))) }
+    pub(crate) fn refusals(&self, placement: &Placement) -> impl Iterator<Item = (Subject, DeploymentError)> {
+        placement.routes.iter().filter_map(|route| Some((claimed(route.route.target.declared()?).into(), self.refusal(route)?)))
+    }
 }
 
 impl fmt::Display for Exposure {

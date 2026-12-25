@@ -15,6 +15,7 @@ pub struct Refusal {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum LeaseError {
     #[error("lease key {value:?} is empty or contains a control character")]
     InvalidKey { value: String },

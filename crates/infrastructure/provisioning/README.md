@@ -144,6 +144,7 @@ Your program reads the record of each address and states one `Change`:
 - It stands as wanted -> `Keep`
 - It stands and differs -> `Update`, `Replace` or `Remove`. `Step::standing` returns its recorded outputs, the ID among them
 - Order failed and left an object -> `Record::basis` is set and `Record::outputs` is empty. Remove or replace the object, as it can cost money
+- Order failed beside an object that stands -> `Record::left` holds it. `Step::abandoned` finds its object, and `Step::remove` takes it off the record
 
 State `basis` in each case. `Create` for something that stands orders a second one, which the library cannot notice.
 

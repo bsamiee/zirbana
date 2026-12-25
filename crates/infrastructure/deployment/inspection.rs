@@ -64,7 +64,7 @@ impl fmt::Display for Inspection {
         revisions.iter().try_for_each(|committed| writeln!(out, "Committed revision {committed}"))?;
         for (address, record) in &contents.records {
             record.standing.iter().filter(|_| address.kind() == Kind::Release).try_for_each(|request| writeln!(out, "{address} is {} since {}", request.id, request.at))?;
-            contents.held(address).ok().flatten().iter().try_for_each(|held| writeln!(out, "{address} is {}", held.identity.id))?;
+            contents.removable(address).ok().flatten().iter().try_for_each(|held| writeln!(out, "{address} is {}", held.identity.id))?;
             record.open().iter().try_for_each(|request| {
                 let state = if request.receipt.is_some() { "sent" } else { "not sent" };
                 writeln!(out, "{address} has request {} to {} it since {}, {state}", request.id, request.action, request.at)

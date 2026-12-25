@@ -1,13 +1,13 @@
 use core::future::ready;
+use core::num::NonZero;
 use core::time::Duration;
 use std::time::SystemTime;
 
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::DateTime;
-use aws_sdk_s3::types::{
-    DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetention, ObjectLockRetentionMode, ObjectLockRule, Tag, Tagging,
-};
-use futures::{TryStreamExt, stream};
+use aws_sdk_s3::types::{DefaultRetention, DeleteMarkerEntry, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetention, ObjectLockRetentionMode, ObjectLockRule, ObjectVersion, Tag, Tagging};
+use futures::{Stream, TryStreamExt, stream};
+use itertools::Either;
 use zirbana_accounts::http::pages;
 use zirbana_accounts::{Provider, ProviderError, Refusal, present};
 
@@ -23,6 +23,8 @@ const RETAINED_DAYS: &str = "object-lock-retained-days";
 const UPLOADS_UNTIL: &str = "object-lock-uploads-until";
 
 const CONCURRENT_HOLDS: usize = 64;
+
+const LIST_VERSIONS: &str = "list the bucket's object versions";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -87,9 +89,7 @@ pub(super) fn enabled(retention: Option<DefaultRetention>) -> ObjectLockConfigur
 
 pub(super) fn default_retention(lock: Option<&ObjectLockConfiguration>) -> Option<&DefaultRetention> { lock?.rule()?.default_retention() }
 
-fn period(default: &DefaultRetention) -> u32 {
-    default.days().max(default.years().map(|years| years.saturating_mul(365))).and_then(|days| u32::try_from(days).ok()).unwrap_or_default()
-}
+fn period(default: &DefaultRetention) -> u32 { default.days().max(default.years().map(|years| years.saturating_mul(365))).and_then(|days| u32::try_from(days).ok()).unwrap_or_default() }
 
 impl ObjectStorage {
     pub(super) async fn object_lock(&self, bucket: &str) -> Result<Option<ObjectLockConfiguration>, ProviderError> {
@@ -169,20 +169,41 @@ impl ObjectStorage {
         uploads.try_filter(|(_, begun)| ready(until.is_none_or(|until| *begun <= until))).try_collect().await
     }
 
-    async fn hold_versions(&self, bucket: &str, days: u32) -> Result<(), ProviderError> {
-        const LIST: &str = "list the bucket's object versions";
-        let period = Duration::from_hours(24 * u64::from(days));
-        let listed = pages(self.provider, (None::<String>, None::<String>), async |(key, version)| {
-            let request = self.s3.list_object_versions().bucket(bucket).set_key_marker(key).set_version_id_marker(version);
-            let page = request.send().await.map_err(self.read_error(LIST))?;
-            let marker = page.next_key_marker.filter(|marker| !marker.is_empty()).map(|marker| (Some(marker), page.next_version_id_marker));
-            Ok((page.versions.unwrap_or_default(), self.next(LIST, page.is_truncated, marker)))
+    fn versions<'storage>(&'storage self, bucket: &str) -> impl Stream<Item = Result<Either<ObjectVersion, DeleteMarkerEntry>, ProviderError>> + use<'storage> {
+        let request = self.s3.list_object_versions().bucket(bucket);
+        let listed = pages(self.provider, (None::<String>, None::<String>), move |(key, version)| {
+            let answer = request.clone().set_key_marker(key).set_version_id_marker(version).send();
+            async move {
+                let page = answer.await.map_err(self.read_error(LIST_VERSIONS))?;
+                let marker = page.next_key_marker.filter(|marker| !marker.is_empty()).map(|marker| (Some(marker), page.next_version_id_marker));
+                let listed = page.versions.into_iter().flatten().map(Either::Left).chain(page.delete_markers.into_iter().flatten().map(Either::Right));
+                Ok((listed.collect::<Vec<_>>(), self.next(LIST_VERSIONS, page.is_truncated, marker)))
+            }
         });
-        let versions = listed.map_ok(|versions| stream::iter(versions.into_iter().map(Ok))).try_flatten();
-        let held = versions.map_ok(async |version| {
+        listed.map_ok(|listed| stream::iter(listed.into_iter().map(Ok))).try_flatten()
+    }
+
+    pub async fn empty(&self, bucket: &str) -> Result<(), ProviderError> {
+        let ended = self.abort_uploads(bucket, "", |_, _| true, const { NonZero::new(CONCURRENT_HOLDS).unwrap() }).await?;
+        ended.into_iter().next().map_or(Ok(()), |(_, error)| Err(error))?;
+        let deleting = self.versions(bucket).map_ok(async |listed| {
+            let (key, version) = listed.either(|version| (version.key, version.version_id), |marker| (marker.key, marker.version_id));
+            let key = key.ok_or_else(|| ProviderError::incomplete(self.provider, format_args!("an object version of {bucket}")))?;
+            let request = self.s3.delete_object().bucket(bucket).key(&key).set_version_id(version.filter(|id| !id.is_empty()));
+            match request.bypass_governance_retention(true).send().await {
+                Err(error) if is_gone(&error) => Ok(()),
+                answer => answer.map(drop).map_err(|error| self.write_error("delete an object version")(named(&key, error))),
+            }
+        });
+        deleting.try_buffer_unordered(CONCURRENT_HOLDS).try_collect().await
+    }
+
+    async fn hold_versions(&self, bucket: &str, days: u32) -> Result<(), ProviderError> {
+        let period = Duration::from_hours(24 * u64::from(days));
+        let held = self.versions(bucket).try_filter_map(async |version| Ok(version.left())).map_ok(async |version| {
             let named = version.key().zip(version.version_id().filter(|id| !id.is_empty())).zip(version.last_modified());
             let ((key, id), written) = named.ok_or_else(|| ProviderError::incomplete(self.provider, format_args!("an object version of {bucket}")))?;
-            let written = SystemTime::try_from(*written).map_err(ProviderError::sdk(self.provider, LIST))?;
+            let written = SystemTime::try_from(*written).map_err(ProviderError::sdk(self.provider, LIST_VERSIONS))?;
             match self.retain_until(bucket, key, id, (written + period).into(), &ObjectLockRetentionMode::Governance).await {
                 Err(error) if error.refusal() == Some(Refusal::Absent) => Ok(()),
                 retained => retained,

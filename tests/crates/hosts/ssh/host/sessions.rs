@@ -18,7 +18,7 @@ use russh::keys::ssh_key::certificate::{Builder, CertType};
 use russh::keys::{Algorithm, PrivateKey};
 use rustix::process::Signal;
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, copy, empty, repeat};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, copy, duplex, empty, repeat, sink};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
@@ -131,6 +131,24 @@ async fn a_command_keeps_its_words_its_streams_and_its_end(#[case] ending: &str,
     assert_eq!(CommandOutput { status: attached?, stdout, stderr }, want, "attached to a console");
     let Err(SshError::Command { host, source: CommandError { status: ended, diagnostic, .. } }) = checked else { return Err(format!("the command passed: {checked:?}").into()) };
     assert_eq!((host.as_str(), ended, diagnostic.as_str()), (client.host(), status, "diagnostic"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_attached_command_ends_when_the_reader_of_its_output_leaves() -> Result<(), Box<dyn Error>> {
+    let (container, client) = Container::start().await?;
+    let (mut reader, output) = duplex(64);
+    let words = [OsString::from("yes")];
+    let attaching = client.attach(Some(&words), Console::new(empty(), output, sink(), None), "dumb");
+    let reading = async move {
+        let printed = read::<2>(&mut reader).await;
+        drop(reader);
+        printed
+    };
+    let (ended, printed) = timeout(DEADLINE, async { tokio::join!(attaching, reading) }).await?;
+    assert_eq!((ended?, printed?), (ExitStatus::Signalled(Signal::PIPE.as_raw()), *b"y\n"));
+    client.disconnect().await;
+    assert!(container.exec(&["pgrep", "--exact", "yes"]).is_err(), "nothing of the command runs");
     Ok(())
 }
 

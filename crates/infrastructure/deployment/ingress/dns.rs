@@ -21,12 +21,12 @@ use zirbana_dns::zones::{Zone, ZoneClient};
 use zirbana_docker::{Docker, Project};
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_provisioning::graph::{Action, DataEffect, Interruption};
-use zirbana_provisioning::record::Record;
+use zirbana_provisioning::record::{Record, Request};
 
 use super::edge;
 use crate::accounts::{AccountError, Accounts};
 use crate::changes::{Live, Standing, within};
-use crate::state::{Snapshot, object};
+use crate::state::{Claim, Snapshot, object};
 use crate::storage::refused;
 use crate::suppliers::obtain;
 use crate::{DeploymentError, ownership};
@@ -112,6 +112,25 @@ pub(crate) async fn confirm(accounts: &Accounts, step: &Step<'_, Address, Deploy
     Ok(Published { publication: confirmed, ..sent }.outputs()?)
 }
 
+pub(crate) async fn close(accounts: &Accounts, claim: &Claim, address: &Address, order: &Request<Address>) -> Result<(), DeploymentError> {
+    let sent = order.receipt.as_ref().map(serde_path_to_error::deserialize::<_, Published>).transpose()?;
+    let finishing = sent.map(async |begun| {
+        let Some(zone) = opened(accounts, &begun.declared, begun.account.as_deref()).await? else { return Ok(None) };
+        let plan = zone.plan(&begun.publication, true).await?;
+        if !plan.is_begun() {
+            return Ok(None);
+        }
+        zone.apply(&plan).await?;
+        Ok::<_, DeploymentError>(Some(Published { publication: begun.publication.settled(Timestamp::now()), ..begun }.outputs()?))
+    });
+    let finished = OptionFuture::from(finishing).await.transpose()?.flatten();
+    let closing = claim.record(address, |record| match finished {
+        Some(outputs) => record.complete(outputs),
+        None => record.reject("the publication was never sent".to_owned()),
+    });
+    Ok(closing.await?)
+}
+
 pub(super) fn standing(state: &Snapshot, address: &Address) -> Result<Option<Vec<RecordSet>>, DeploymentError> {
     Ok(state.output::<Published>(address, PUBLISHED)?.map(|held| held.publication.desired))
 }
@@ -131,7 +150,7 @@ pub(crate) fn drifted(state: &Snapshot, host: &Domain, origins: Option<&BTreeSet
 
 pub(crate) fn leaves(state: &Snapshot, host: &Domain, is_proxied: bool) -> Result<bool, DeploymentError> {
     let record = state.record(&Segment::Route(host.clone()).into());
-    let sent = record.and_then(|record| record.open()?.receipt.as_ref()).map(serde_path_to_error::deserialize::<_, Published>).transpose()?;
+    let sent = record.and_then(|known| known.open()?.receipt.as_ref()).map(serde_path_to_error::deserialize::<_, Published>).transpose()?;
     Ok(recorded(record.and_then(Record::outputs))?.iter().chain(&sent).any(|held| held.leaves(is_proxied)))
 }
 
@@ -146,8 +165,8 @@ fn recorded(outputs: Option<&Outputs>) -> Result<Option<Published>, DeploymentEr
 }
 
 pub(crate) async fn leave(project: &Project, accounts: &Accounts, state: &Snapshot, host: &Domain) -> Result<(), DeploymentError> {
-    let held = state.output::<Published>(&Segment::Route(host.clone()).into(), PUBLISHED)?;
-    let Some(held) = held.filter(|held| !held.publication.desired.iter().any(RecordSet::is_proxied)) else { return Ok(()) };
+    let address = Segment::Route(host.clone()).into();
+    let Some(held) = state.output::<Published>(&address, PUBLISHED)?.filter(|held| !held.publication.desired.iter().any(RecordSet::is_proxied)) else { return Ok(()) };
     match opened(accounts, &held.declared, held.account.as_deref()).await? {
         Some(zone) => leave_edge((project, accounts), &zone, &held.declared, host, state).await,
         None => Ok(()),
@@ -158,7 +177,7 @@ pub(crate) fn settle(state: &mut Snapshot, host: &Domain) -> Result<(), Deployme
     let address = Segment::Route(host.clone()).into();
     let settled = state.output::<Published>(&address, PUBLISHED)?.map(|held| serde_json::to_value(Published { is_moving: false, ..held })).transpose()?;
     let outputs = state.records.get_mut(&address).and_then(Record::outputs_mut);
-    outputs.zip(settled).into_iter().for_each(|(outputs, settled)| drop(outputs.values.insert(PUBLISHED.to_owned(), settled)));
+    outputs.zip(settled).into_iter().for_each(|(kept, value)| drop(kept.values.insert(PUBLISHED.to_owned(), value)));
     Ok(())
 }
 

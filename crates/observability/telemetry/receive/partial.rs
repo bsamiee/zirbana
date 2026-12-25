@@ -9,7 +9,8 @@ use regex::{Captures, Regex};
 use serde_json::{Value, json};
 
 use super::excerpt;
-use crate::signals::{Batch, Protocol, Signal, read_json};
+use crate::protocol::Protocol;
+use crate::signals::{Batch, Signal, read_json};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

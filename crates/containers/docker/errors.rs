@@ -82,6 +82,7 @@ impl From<SshError> for ConnectionError {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum DockerError {
     #[error(transparent)]
     Engine(Error),

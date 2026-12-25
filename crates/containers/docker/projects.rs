@@ -83,6 +83,7 @@ pub enum Label {
     Session,
     Engine,
     Folder,
+    Path,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]

@@ -8,6 +8,7 @@ use bollard::models::{ContainerInspectResponse, ContainerSummary};
 use bollard::query_parameters::RemoveContainerOptions;
 use futures::future;
 use futures::future::OptionFuture;
+use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use nonempty_collections::NEVec;
 use serde::{Deserialize, Serialize};
@@ -93,6 +94,7 @@ impl Deadline {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Sweep<'sweep> {
+    pub engines: &'sweep [Docker],
     pub namespace: &'sweep Namespace,
     pub home: &'sweep str,
     pub deadlines: &'sweep Path,
@@ -104,12 +106,32 @@ pub struct Sweep<'sweep> {
 
 // --- [CONTAINERS]
 
-impl Docker {
-    pub async fn remove_expired(&self, sweep: Sweep<'_>) -> Result<(), NEVec<DockerError>> {
-        let (helpers, expired) = future::join(self.remove_ended_helpers(&sweep), self.sweep_deadlines(&sweep)).await;
-        all(helpers.err().into_iter().chain(expired.err()).flatten().collect())
+impl Sweep<'_> {
+    pub async fn remove_expired(&self) -> Result<(), NEVec<DockerError>> {
+        let helpers = future::join_all(self.engines.iter().map(|engine| engine.remove_ended_helpers(self)));
+        let (helpers, expired) = future::join(helpers, self.sweep_deadlines()).await;
+        all(helpers.into_iter().chain([expired]).filter_map(Result::err).flatten().collect())
     }
 
+    async fn sweep_deadlines(&self) -> Result<(), NEVec<DockerError>> {
+        let &Self { engines, namespace, home, deadlines, now, bound } = self;
+        let recorded = recorded(deadlines).await?;
+        let listing = engines.iter().map(async |engine| Ok::<_, DockerError>((engine, engine.containers(filters("label", vec![namespace.key(Label::Time)])).await?)));
+        let (listed, unread): (Vec<_>, Vec<_>) = future::join_all(listing).await.into_iter().partition_result();
+        let is_swept_here = |held: &&ContainerSummary| {
+            let labels = held.labels.as_ref();
+            namespace.value(labels, Label::Session).is_none() || namespace.value(labels, Label::Home) == Some(home)
+        };
+        let ids = listed.iter().flat_map(|(_, held)| held).filter_map(|held| held.id.as_deref()).collect::<BTreeSet<_>>();
+        let expiring = listed.iter().flat_map(|(engine, held)| held.iter().filter(is_swept_here).map(move |container| engine.expire(self, container)));
+        let is_every_engine_listed = !listed.is_empty() && unread.is_empty();
+        let absent = recorded.iter().filter(|id| is_every_engine_listed && !ids.contains(id.as_str())).map(|id| release(deadlines.join(id), now));
+        let (expired, released) = future::join(each(expiring.collect(), bound), each(absent.collect(), bound)).await;
+        all(unread.into_iter().chain(expired.err().into_iter().chain(released.err()).flatten()).collect())
+    }
+}
+
+impl Docker {
     async fn remove_ended_helpers(&self, sweep: &Sweep<'_>) -> Result<(), NEVec<DockerError>> {
         let helpers = self.project_containers(&Project::helper(sweep.namespace.clone())).await?;
         let remove_unless_running = async |helper: &ContainerSummary| {
@@ -120,21 +142,6 @@ impl Docker {
             }
         };
         each(helpers.iter().map(remove_unless_running).collect(), sweep.bound).await.map(drop)
-    }
-
-    async fn sweep_deadlines(&self, sweep: &Sweep<'_>) -> Result<(), NEVec<DockerError>> {
-        let &Sweep { namespace, home, deadlines, now, bound } = sweep;
-        let recorded = recorded(deadlines).await?;
-        let listed = self.containers(filters("label", vec![namespace.key(Label::Time)])).await?;
-        let is_swept_here = |held: &&ContainerSummary| {
-            let labels = held.labels.as_ref();
-            namespace.value(labels, Label::Session).is_none() || namespace.value(labels, Label::Home) == Some(home)
-        };
-        let ids = listed.iter().filter_map(|held| held.id.as_deref()).collect::<BTreeSet<_>>();
-        let expiring = listed.iter().filter(is_swept_here).map(|container| self.expire(sweep, container));
-        let absent = recorded.iter().filter(|id| !ids.contains(id.as_str())).map(|id| release(deadlines.join(id), now));
-        let (expired, released) = future::join(each(expiring.collect(), bound), each(absent.collect(), bound)).await;
-        all(expired.err().into_iter().chain(released.err()).flatten().collect())
     }
 
     async fn expire(&self, &Sweep { namespace, deadlines, now, .. }: &Sweep<'_>, container: &ContainerSummary) -> Result<(), DockerError> {

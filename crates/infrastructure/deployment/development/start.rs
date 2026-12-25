@@ -15,17 +15,17 @@ use zirbana::app::process::{Process, Trigger};
 use zirbana::app::source::Source;
 use zirbana::names::Name;
 use zirbana::reference::{Address, ProcessReference, Segment};
-use zirbana_docker::images::Image;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
 use zirbana_machine::Machine;
+use zirbana_placement::services::Instance;
 use zirbana_provisioning::execution::{Execution, Outputs, Step};
 
 use super::{Lifetime, LocalEnvironment, Session, cleanup, durable, guest};
 use crate::DeploymentError;
 use crate::application::configuration::{self, Configuration, inherited};
 use crate::application::container::{Mode, Workload, gpu_request, process_name};
-use crate::application::image::{Runnable, Sources, built, built_app, image};
+use crate::application::image::{Runnable, Sources, discard_unneeded, image};
 use crate::application::process::Launch;
 use crate::application::task::{Purpose, Task, data_identity, data_shares, settle_interrupted};
 use crate::application::{AppHost, application, launching};
@@ -39,7 +39,7 @@ use crate::services::Services;
 use crate::services::ports::{settle, start};
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::state::{Claim, sealed};
-use crate::worker::routes;
+use crate::worker::{awaited, routes};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -219,7 +219,7 @@ impl<'run> Starting<'run> {
                 Some(_) => docker.observe_project(project, *bound).await?,
             };
             let state = self.claim.state();
-            let disposable = self.environment.disposable(observed, &state);
+            let disposable = self.environment.disposable(docker, observed, &state).await?;
             let (record, replaced, operations) = self.environment.operations(services, docker, daemon, disposable, state.services.clone(), taken).await?;
             let drawn = services.names().filter(|name| owners.is_none_or(|owners| owners.contains(&services.address(name))));
             let drawn = drawn.filter_map(|name| Some((name.clone(), record.instances.get(name)?.clone()))).collect::<Vec<_>>();
@@ -247,7 +247,9 @@ impl<'run> Starting<'run> {
     async fn relay(&self) -> Result<(), DeploymentError> {
         let LocalEnvironment { document, resources, project, bound, .. } = self.environment;
         let (state, mut relay) = (self.claim.state(), routes(&resources.instances, &document.backend)?);
-        relay.retain((&self.engine()?.docker, project), &state.services, *bound).await?;
+        let runtime = (&self.engine()?.docker, project);
+        let expecting = awaited(runtime, resources.instances.iter().map(Instance::name), &state.services, *bound).await?;
+        relay.retain(runtime, &state.services, expecting, *bound).await?;
         let started = relay.start(&state.services).await?;
         self.session.lock().relays = Kept(Some(started));
         Ok(())
@@ -327,11 +329,8 @@ impl<'run> Starting<'run> {
             }
             Lifetime::Session | Lifetime::Command => {
                 let retired = self.retire(|owner| self.apps.values().all(|held| held.app.names().all(|known| known != owner))).await;
-                let is_current =
-                    |held: &Image, app: &Name| self.apps.get(app).is_some_and(|current| current.acquired.get().is_none_or(|Acquired { image, .. }| held.has_digest(&image.reference.digest)));
-                let is_needed = |held: &Image, image: &str| built_app(&self.project, image).is_none_or(|app| is_current(held, &app));
-                let pruned = self.engine()?.docker.prune_images(Some(&built(&self.project)), is_needed, *bound).await;
-                DeploymentError::cleaned(retired, pruned.map(drop).map_err(DeploymentError::from))
+                let needed = self.apps.values().filter_map(|held| Some(held.acquired.get()?.image.reference.digest.clone())).collect::<Vec<_>>();
+                DeploymentError::cleaned(retired, discard_unneeded(&self.engine()?.docker, &self.project, &[], &needed, true, *bound).await)
             }
         }
     }

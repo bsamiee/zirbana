@@ -29,7 +29,8 @@ use tonic::{Code, Status};
 use tonic_types::StatusExt;
 
 use crate::http::{EncodedMessage, read_body};
-use crate::signals::{Batch, Protocol, Signal, decode_json, read, read_json};
+use crate::protocol::Protocol;
+use crate::signals::{Batch, Signal, decode_json, read, read_json};
 #[cfg(feature = "storage")]
 use crate::storage::StoreError;
 
@@ -125,6 +126,7 @@ pub enum Disposition {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum DeliveryError {
     #[error("invalid OTLP setting {name}")]
     Setting { name: String, source: Box<dyn Error + Send + Sync> },

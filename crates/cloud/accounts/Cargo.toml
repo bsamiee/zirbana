@@ -34,7 +34,7 @@ google-dns = ["dep:google-cloud-dns-v1", "google"]
 google-sql = ["dep:google-cloud-sql-v1", "google"]
 hostinger = ["derive_more/deref", "dep:rust_decimal"]
 incus = []
-object-store = ["dep:object_store"]
+object-store = ["dep:object_store", "object_store/reqwest"]
 
 [dependencies]
 aws-config = { workspace = true, features = ["default-https-client"], optional = true }

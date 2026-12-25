@@ -9509,6 +9509,7 @@ dependencies = [
  "url",
  "zirbana-postgres",
  "zirbana-service-manager",
+ "zirbana-telemetry",
 ]
 
 [[package]]
@@ -10849,6 +10850,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rstest",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "serde_path_to_error",

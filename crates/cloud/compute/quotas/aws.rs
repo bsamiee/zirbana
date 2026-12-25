@@ -41,8 +41,7 @@ impl Allowance for Account {
         let counted = ON_DEMAND.into_iter().find(|(_, families)| families.contains(&family(size)));
         let (code, families) = counted.ok_or_else(|| PROVIDER.refuse(size, Refusal::Unsupported("no On-Demand quota is known for its family")))?;
         let kinds = Filter::builder().name("instance-type").set_values(Some(families.iter().map(|family| format!("{family}*")).collect())).build();
-        let (quota, launches, reserved, spec) =
-            join4(applied(self, code), running(&client, kinds.clone()), capacity_reservations(&client, vec![kinds]), instance_type(self, region, size)).await;
+        let (quota, launches, reserved, spec) = join4(applied(self, code), running(&client, kinds.clone()), capacity_reservations(&client, vec![kinds]), instance_type(self, region, size)).await;
         let ((quota, account), launches, reserved) = (quota?, launches?, reserved?);
         let spec = spec?.ok_or_else(|| PROVIDER.refuse(size, Refusal::Unsupported("the region lists no such instance type")))?;
         let unreserved = launches.iter().flat_map(types::Reservation::instances).filter(|held| held.instance_lifecycle().is_none() && held.capacity_reservation_id().is_none());

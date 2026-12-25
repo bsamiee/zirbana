@@ -38,9 +38,12 @@ fn reading(name: &str, r#type: fn(Place, String) -> Input<Place>) -> [Change<Pla
 #[case::a_need_nobody_changes(vec![needing("server", Action::Create, &["disk"])], &[], Invalid::Missing { change: "server", needs: "disk" })]
 #[case::an_output_nobody_declares(reading("name", Input::of::<String>).into(), &[], Invalid::Undeclared { change: "server", input: "disk".to_owned() })]
 #[case::an_output_of_another_type(reading("id", Input::of::<u32>).into(), &[], Invalid::Undeclared { change: "server", input: "disk".to_owned() })]
-#[case::removal_under_a_consumer_who_stays(vec![needing("disk", Action::Remove, &[])], &[("disk", standing(&[], false)), ("server", standing(&["disk"], false))], Invalid::Stranded { removed: "disk", consumer: "server" })]
-#[case::removal_under_a_consumer_who_still_needs_it(vec![needing("disk", Action::Remove, &[]), needing("server", Action::Update, &["disk"])], &[("server", standing(&["disk"], false))], Invalid::Stranded { removed: "disk", consumer: "server" })]
-#[case::a_circle(vec![needing("disk", Action::Run, &["server"]), needing("server", Action::Run, &["disk"]), needing("zone", Action::Run, &["zone"])], &[], Invalid::Cycles(vec![["disk", "server"].into(), ["zone"].into()]))]
+#[case::removal_under_a_consumer_who_stays(vec![needing("disk", Action::Remove, &[])], &[("disk", standing(&[], false)), ("server", standing(&["disk"], false))],
+    Invalid::Stranded { removed: "disk", consumer: "server" })]
+#[case::removal_under_a_consumer_who_still_needs_it(vec![needing("disk", Action::Remove, &[]), needing("server", Action::Update, &["disk"])], &[("server", standing(&["disk"], false))],
+    Invalid::Stranded { removed: "disk", consumer: "server" })]
+#[case::a_circle(vec![needing("disk", Action::Run, &["server"]), needing("server", Action::Run, &["disk"]), needing("zone", Action::Run, &["zone"])], &[],
+    Invalid::Cycles(vec![["disk", "server"].into(), ["zone"].into()]))]
 fn a_graph_nobody_could_run_is_refused_by_its_reason(#[case] changes: Vec<Change<Place>>, #[case] records: &[(Place, Record<Place>)], #[case] refusal: Invalid<Place>) {
     assert_eq!(Graph::new(changes, records.iter().map(|(address, record)| (address, record))), Err(refusal));
 }

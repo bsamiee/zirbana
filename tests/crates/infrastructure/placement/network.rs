@@ -157,7 +157,8 @@ fn a_server_on_another_machine_is_reached_over_a_path_that_also_leads_back(
     "subnets":[{"cidr":"10.30.1.0/24","machines":["machine:web"]},{"cidr":"fd00:30:0:1::/64","machines":["machine:box"]}]}"#, .. })]
 #[case::unavailable_gateway(Topology { networks: ROUTED, unavailable: &["hub"], .. })]
 #[case::unavailable_gateway_on_the_way_back(Topology { networks: ROUTED_BACK, unavailable: &["hub"], .. })]
-#[case::a_way_there_in_one_network_and_back_in_another(Topology { networks: ONE_WAY_EACH, addresses: r#"{"web":["10.30.1.17","10.40.1.17"],"box":["10.30.2.18","10.40.2.18"]}"#, unavailable: &["hub"], .. })]
+#[case::a_way_there_in_one_network_and_back_in_another(Topology { networks: ONE_WAY_EACH, addresses: r#"{"web":["10.30.1.17","10.40.1.17"],"box":["10.30.2.18","10.40.2.18"]}"#,
+    unavailable: &["hub"], .. })]
 #[case::overlay_addresses_without_a_declared_tailnet(Topology { overlay: PEERS, .. })]
 #[case::server_outside_the_declared_tailnet(Topology { mesh: TAILNET, overlay: r#"{"web":["100.100.0.17"]}"#, .. })]
 #[case::server_address_outside_its_subnet(Topology { networks: OFFICE, addresses: r#"{"box":["10.30.9.18"]}"#, .. })]

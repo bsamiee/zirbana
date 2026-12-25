@@ -11,11 +11,10 @@ use super::discovery::Inputs;
 use super::observation::Runtime;
 use super::report::Effect;
 use super::{RemovalError, in_use};
-use crate::changes;
-use crate::DeploymentError;
 use crate::record::{Instance, InstanceRecord};
 use crate::services::ServiceTarget;
 use crate::state::{Snapshot, VOLUME};
+use crate::{DeploymentError, changes};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -45,18 +44,16 @@ pub(crate) fn holds_data(state: &Snapshot, address: &Address) -> bool {
     match address.segments() {
         [Segment::Disk(_) | Segment::Snapshot(_) | Segment::Image(_)] => true,
         [Segment::Instance(_), Segment::Runtime] if crate::hosted::is_managed(state, address) => true,
-        _ => state.services.home(address).is_some() || volume_of(state, address).is_some_and(is_emptied),
+        _ => state.services.stored_in(address).is_some() || volume_of(state, address).is_some_and(is_emptied),
     }
 }
 
-fn server_of<'state>(state: &'state Snapshot, owner: &Address) -> Option<&'state Name> { state.services.home(owner).map_or_else(|| volume_of(state, owner), |(name, _)| Some(name)) }
+fn server_of<'state>(state: &'state Snapshot, owner: &Address) -> Option<&'state Name> { state.services.stored_in(owner).or_else(|| volume_of(state, owner)) }
 
 fn volume_of<'state>(state: &'state Snapshot, address: &Address) -> Option<&'state Name> { state.volumes.keys().find(|name| state.services.address(name).child(Segment::Runtime) == *address) }
 
 impl Inputs<'_> {
-    pub(super) fn is_abandoned(&self, state: &Snapshot, owner: &Address) -> bool {
-        server_of(state, owner).and_then(|name| state.volumes.get(name)).is_some_and(|on| self.has_left(on))
-    }
+    pub(super) fn is_abandoned(&self, state: &Snapshot, owner: &Address) -> bool { server_of(state, owner).and_then(|name| state.volumes.get(name)).is_some_and(|on| self.has_left(on)) }
 
     pub(super) fn server<'held>(&'held self, state: &'held Snapshot, owner: &Address) -> Option<Server<'held>> {
         let name = server_of(state, owner)?;
@@ -75,7 +72,11 @@ impl Server<'_> {
     fn shares(&self) -> impl Iterator<Item = (&Address, &str)> { self.stored.ownership.iter().flat_map(|held| &held.shares).map(|(name, owner)| (owner, name.as_str())) }
 
     fn runtime<'runtime>(&self, machines: &'runtime BTreeMap<Name, Runtime>) -> Result<Option<&'runtime Runtime>, RemovalError> {
-        self.machine.map(|name| machines.get(name).ok_or_else(|| RemovalError::refused(format!("machine:{name} holds it and was not reached. Run `destroy` once it is back, or drop it from `machines` if it is gone")))).transpose()
+        self.machine
+            .map(|name| {
+                machines.get(name).ok_or_else(|| RemovalError::refused(format!("machine:{name} holds it and was not reached. Run `destroy` once it is back, or drop it from `machines` if it is gone")))
+            })
+            .transpose()
     }
 
     pub(super) fn describe(&self, owner: &Address, data: &BTreeSet<String>, machines: &BTreeMap<Name, Runtime>) -> Result<Effect, RemovalError> {
@@ -85,7 +86,8 @@ impl Server<'_> {
         let (volume, is_last) = (self.inputs.operator.project.container_name(self.name), self.shares().all(|(share, _)| data.contains(&share.to_string())));
         let leaving = self.runtime(machines)?.filter(|_| self.is_leaving);
         let is_missing = leaving.is_some_and(|runtime| runtime.view.lacks_volume(&volume));
-        let held = self.shares().find(|(share, _)| *share == owner).map(|(_, name)| format!("{name} of {}", self.address));
+        let is_bucket = matches!(owner.segments(), [.., Segment::Bucket(_)]);
+        let held = self.shares().find(|(share, _)| *share == owner).map(|(_, name)| format!("{name} of {}{}", self.address, if is_bucket { " with every object, locked ones too" } else { "" }));
         Ok(Effect::Object((!is_missing).then(|| match held {
             Some(held) if self.is_leaving && is_last => format!("{held}, and volume {volume} once nothing else is on it"),
             Some(held) => held,

@@ -207,7 +207,10 @@ fn mostly<Drawn: Strategy>(drawn: Drawn) -> impl Strategy<Value = Option<Drawn::
 fn rule(id: &str, prefix: &str) -> LifecycleRuleBuilder { LifecycleRule::builder().id(id).status(ExpirationStatus::Enabled).filter(LifecycleRuleFilter::builder().prefix(prefix).build()) }
 
 fn policies() -> impl Strategy<Value = Option<Value>> {
-    let statement = |sid: &str, effect: &str, principal: Value, prefix: &str| json!({ "Sid": sid, "Effect": effect, "Principal": principal, "Action": "s3:GetObject", "Resource": format!("arn:aws:s3:::files/{prefix}*") });
+    let statement = |sid: &str, effect: &str, principal: Value, prefix: &str| {
+        json!({ "Sid": sid, "Effect": effect, "Principal": principal, "Action": "s3:GetObject",
+        "Resource": format!("arn:aws:s3:::files/{prefix}*") })
+    };
     let owned = [statement("PublicRead", "Allow", json!("*"), ""), statement("PublicRead", "Allow", json!("*"), "old/")];
     let private = statement("Analytics", "Allow", json!({ "AWS": "arn:aws:iam::111122223333:role/analytics" }), "a/");
     let anonymous = [statement("ForeignRead", "Allow", json!({ "AWS": ["*"] }), "b/"), statement("ForeignDenial", "Deny", json!("*"), "c/")];

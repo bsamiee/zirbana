@@ -25,11 +25,11 @@ const shop = app('shop', dotnet('./Shop/Shop.csproj'), {
 export default backend('studio', shop);
 ```
 
-`zirbana generate` writes `Shop/zirbana/Zirbana.g.cs` with the class `Resources` in the root namespace of the project. With Npgsql installed, this is a whole `Program.cs`:
+`zirbana generate` writes `Shop/zirbana/Zirbana.g.cs` with the class `Resources` in the namespace `Zirbana.ShopApp`, named after the app `shop`. With Npgsql installed, this is a whole `Program.cs`:
 
 ```csharp
 using Npgsql;
-using Shop;
+using Zirbana.ShopApp;
 
 await using NpgsqlDataSource source = NpgsqlDataSource.Create(Resources.Db.Read().PoolConnectionString);
 await using NpgsqlCommand command = source.CreateCommand("SELECT current_database()");
@@ -55,8 +55,8 @@ Pass the connection with the open transaction to `SendAsync`. Its rows and the j
 
 ```csharp
 using Npgsql;
-using Shop;
 using Zirbana;
+using Zirbana.ShopApp;
 
 await using NpgsqlDataSource source = NpgsqlDataSource.Create(Resources.Db.Read().PoolConnectionString);
 await using NpgsqlConnection connection = await source.OpenConnectionAsync();

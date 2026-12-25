@@ -57,9 +57,9 @@ impl ClassifyRetry for ThrottledAlone {
 }
 
 #[derive(Debug)]
-struct Unechoed(SharedHttpConnector);
+struct Redacting(SharedHttpConnector);
 
-impl HttpConnector for Unechoed {
+impl HttpConnector for Redacting {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
         let token = request.headers().get("x-amz-security-token").map(str::to_owned);
         let answered = self.0.call(request);
@@ -87,7 +87,7 @@ pub fn http_client() -> SharedHttpClient {
     };
     let shared = || {
         let pooled = Builder::new().build_with_connector_fn(connector);
-        http_client_fn(move |settings, components| SharedHttpConnector::new(Unechoed(pooled.http_connector(settings, components))))
+        http_client_fn(move |settings, components| SharedHttpConnector::new(Redacting(pooled.http_connector(settings, components))))
     };
     CLIENT.get_or_init(shared).clone()
 }
@@ -109,7 +109,10 @@ pub fn status(code: &str) -> Option<StatusCode> {
 
 pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
     let failure = cause.downcast_ref()?;
-    Some(Answer::unissued(matches!(failure, CredentialsError::CredentialsNotLoaded(_) | CredentialsError::InvalidConfiguration(_) | CredentialsError::NonRecoverable(_) | CredentialsError::SourceExpired(_))))
+    Some(Answer::unissued(matches!(
+        failure,
+        CredentialsError::CredentialsNotLoaded(_) | CredentialsError::InvalidConfiguration(_) | CredentialsError::NonRecoverable(_) | CredentialsError::SourceExpired(_)
+    )))
 }
 
 pub fn read_error<E>(provider: Provider, operation: &'static str) -> impl Fn(SdkError<E, HttpResponse>) -> ProviderError

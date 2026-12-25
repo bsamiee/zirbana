@@ -527,8 +527,8 @@ impl Docker {
             Change::CreateVolume(request) => Ok(vec![self.ensure_volume(&project.namespace, *request).await?.name]),
             Change::Install(members) => match members.as_ref().as_slice() {
                 [Member { spec, predecessor: None, .. }] if spec.uploads.is_empty() => {
-                    let (body, declared) = self.container_body(spec).await?;
-                    let id = self.create_named(spec, &spec.name, inherit_storage(spec, body, &declared, &[])?).await?;
+                    let (body, storage) = self.container_body(spec).await?;
+                    let id = self.create_named(spec, &spec.name, inherit_storage(spec, body, &storage, &[])?).await?;
                     self.start(spec, &id).await?;
                     Ok(vec![id])
                 }

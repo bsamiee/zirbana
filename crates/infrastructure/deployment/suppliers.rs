@@ -75,7 +75,7 @@ pub(crate) async fn obtain<T: Native>(
     let request = Some(step.request.id);
     let stated = async |id| supplier.read(Lookup::Id(id)).await?.ok_or_else(|| refused(address, "was not found at its declared native identity"));
     let recorded = async |found: Observation<T>, owner| Ok::<_, DeploymentError>((supplier.record(found.identity.clone(), owner).await?, found));
-    let left = step.abandoned(supplier).await?.filter(|(_, left)| T::removal(left) != Standing::Settled).map(|(former, left)| {
+    let left = step.abandoned(supplier).await?.into_iter().find(|(_, left)| T::removal(left) != Standing::Settled).map(|(former, left)| {
         let is_stated = origin.id().is_none_or(|id| [&left.identity.id, &left.identity.immutable].into_iter().any(|native| is_same(supplier.provider(), native, id)));
         match left.failure.clone().or_else(|| (!is_stated).then(|| "the declaration names another object".to_owned())) {
             None => Ok((left, Some(former))),
@@ -110,6 +110,7 @@ impl Suppliers<'_> {
         let Connections { project, environment, accounts, .. } = *self.connections;
         let topology = Topology { backend: self.backend, environment, accounts };
         let (address, action, state) = (&step.change.address, step.change.action, self.state);
+        let leaving = || state.removable(address)?.ok_or_else(|| refused(address, "has no recorded native identity"));
         match (address.segments(), action) {
             (_, Action::Remove) if state.is_borrowed(address) => Ok(Outputs::default()),
             ([Segment::Network(network), Segment::Ingress, Segment::Release], _) => Box::pin(topology.close(network, self.ingress, step, state)).await,
@@ -118,27 +119,26 @@ impl Suppliers<'_> {
             ([asset @ (Segment::Disk(_) | Segment::Snapshot(_) | Segment::Address(_) | Segment::Image(_)), part @ ..], _) => {
                 let asset = AssetWork::open(&asset.clone().into(), environment, accounts, Identities::of(state, step)).await?;
                 match (part, action) {
-                    ([], Action::Remove) => Box::pin(asset.remove(step)).await,
+                    ([], Action::Remove) => Box::pin(asset.remove(&leaving()?, step)).await,
                     ([], _) => Box::pin(asset.acquire(step)).await,
                     (_, Action::Remove) => Box::pin(asset.detach(step)).await,
                     (..) => Box::pin(asset.attach(step)).await,
                 }
             }
             ([Segment::Machine(_)], Action::Remove) => {
-                let held = state.held(address)?.ok_or_else(|| refused(address, "has no recorded native identity"))?;
                 let request = serde_path_to_error::deserialize(&step.request.work)?;
-                Box::pin(servers::retire(accounts, &request, &held, step)).await
+                Box::pin(servers::retire(accounts, &request, &leaving()?, step)).await
             }
             ([Segment::Machine(name)], _) => {
                 let machine = environment.machines.iter().find(|machine| machine.id.name() == name).ok_or_else(|| refused(address, "has no recorded declaration"))?;
                 Box::pin(servers::converge(self.connections, machine, &topology, step, state)).await
             }
             ([Segment::Machine(name), Segment::Forwarding], _) => Box::pin(topology.forward(&name.clone().try_into()?, login, step, state)).await,
-            ([Segment::Instance(_), Segment::Runtime], Action::Remove) => Box::pin(hosted::remove(accounts, step, state)).await,
+            ([Segment::Instance(_), Segment::Runtime], Action::Remove) => Box::pin(hosted::remove(accounts, &leaving()?, step, state)).await,
             ([Segment::Instance(_), Segment::Runtime], _) => Box::pin(hosted::acquire(accounts, step, state)).await,
             ([Segment::Zone(_)], Action::Remove) => Box::pin(dns::release(accounts, step, state)).await,
             ([Segment::Zone(_)], _) => Box::pin(dns::acquire(accounts, step, state)).await,
-            ([Segment::Zone(_), Segment::Tunnel], Action::Remove) => Box::pin(edge::remove((environment, project), accounts, self.dockers.values(), step, state)).await,
+            ([Segment::Zone(_), Segment::Tunnel], Action::Remove) => Box::pin(edge::remove((environment, project), accounts, self.dockers.values(), &leaving()?, step)).await,
             ([Segment::Zone(_), Segment::Tunnel], _) => Box::pin(edge::create(environment, accounts, step, state)).await,
             ([Segment::Route(_)], Action::Remove) => Box::pin(dns::withdraw(project, accounts, |machine| self.dockers.get(machine), step, state)).await,
             ([Segment::Route(_)], _) => Box::pin(dns::confirm(accounts, step)).await,

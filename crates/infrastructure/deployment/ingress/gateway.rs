@@ -137,7 +137,7 @@ impl<'deployment> Gateway<'deployment> {
     ) -> Result<(String, LoadedConfiguration), DeploymentError> {
         let standing = self.held(observed).filter(|held| keeps && is_running(held)).and_then(|held| held.id.clone());
         let proxy = match standing {
-            Some(standing) => standing,
+            Some(running) => running,
             None => Box::pin(self.container(observed, exposure, public)).await?,
         };
         let answered = async {
@@ -189,7 +189,7 @@ impl<'deployment> Gateway<'deployment> {
         Ok(Live { standing, effects: (interruption, DataEffect::Retained), shown: Value::Null })
     }
 
-     fn spec(&self, Exposure { public: addresses, private, .. }: &Exposure, public: Option<&Ingress>) -> ContainerSpec {
+    fn spec(&self, Exposure { public: addresses, private, .. }: &Exposure, public: Option<&Ingress>) -> ContainerSpec {
         let certificates = public.and_then(|public| public.certificates.as_ref());
         let (http, https) = (public.map(|_| Entry::Public), certificates.map(|_| Entry::Tls));
         let families = [Some(Ipv4Addr::UNSPECIFIED.into()), addresses.iter().any(IpAddr::is_ipv6).then_some(Ipv6Addr::UNSPECIFIED.into())];

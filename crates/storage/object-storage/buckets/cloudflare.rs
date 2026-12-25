@@ -73,7 +73,8 @@ impl Buckets {
             None => Some((host, Jurisdiction::Default)),
             Some((account, restricted)) => Some((account.to_owned(), Jurisdiction::deserialize(IntoDeserializer::<value::Error>::into_deserializer(restricted)).ok()?)),
         });
-        let (account, jurisdiction) = named.ok_or_else(|| PROVIDER.refuse(endpoint, Refusal::Invalid("an R2 endpoint is `https://<account>.r2.cloudflarestorage.com`, with the jurisdiction after the account")))?;
+        let (account, jurisdiction) =
+            named.ok_or_else(|| PROVIDER.refuse(endpoint, Refusal::Invalid("an R2 endpoint is `https://<account>.r2.cloudflarestorage.com`, with the jurisdiction after the account")))?;
         Self::open(Account { client, id: Some(account) }, jurisdiction, key).await
     }
 }

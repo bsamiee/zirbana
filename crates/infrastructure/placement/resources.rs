@@ -4,7 +4,7 @@ use nonempty_collections::{NEBTreeMap, NEVec};
 use serde::Serialize;
 use validated::Validated;
 use zirbana::app::App;
-use zirbana::app::process::{Cpus, Process, Lifecycle, Supervision, Trigger};
+use zirbana::app::process::{Cpus, Lifecycle, Process, Supervision, Trigger};
 use zirbana::app::source::Source;
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;

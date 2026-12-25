@@ -102,7 +102,8 @@ impl<'declared> From<&'declared network::Provider> for Place<'declared> {
     fn from(provider: &'declared network::Provider) -> Self {
         match provider {
             network::Provider::Aws(network::Region { region, .. }) => Self::Aws { region, zone: None },
-            network::Provider::Azure(network::ResourceGroup { subscription, resource_group, region, .. }) => Self::Azure { subscription, group: Some(resource_group), region: Some(region), zone: None },
+            network::Provider::Azure(network::ResourceGroup { subscription, resource_group, region, .. }) =>
+                Self::Azure { subscription, group: Some(resource_group), region: Some(region), zone: None },
             network::Provider::Digitalocean(network::Region { region, .. }) => Self::Digitalocean { region: Some(region) },
             network::Provider::Google(network::CloudProject { project, .. }) => Self::Google { project, region: None, zone: None },
         }

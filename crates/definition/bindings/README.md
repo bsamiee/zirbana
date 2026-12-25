@@ -67,4 +67,4 @@ Builders are named after the tag of their variant, or else after their definitio
 - `null` is refused, and `schemars` writes it for every `Option`. Mark an `Option<String>` with `#[schemars(default, with = "String")]`
 - `allOf`, maps of any value, and fields beside variants or a map are refused. `#[serde(flatten)]` can make those
 
-Nothing refuses a bad name, and the generated file then does not parse. Start every name with a letter, and spell definitions as identifiers. Do not name a builder or a field taken by position with a reserved word of JavaScript, such as `delete`.
+Names with a digit first get an underscore before them, as in `_2fa`. A variant `delete` has the builder `delete_` in TypeScript, where the word is reserved. Fields that become one parameter are refused, such as `max-size` beside `max_size`. Spell definitions as identifiers. Nothing refuses another name there, and the generated file does not parse.

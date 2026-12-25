@@ -164,12 +164,22 @@ impl Outcome {
             self.settlement,
             Settlement::Unavailable(_)
                 | Settlement::Kept(
-                    Reason::Ingress | Reason::Transition | Reason::Unidentified | Reason::AutoRemove | Reason::Attached(_) | Reason::Holding(_) | Reason::Moving(_) | Reason::Unretired(_) | Reason::Ordered
+                    Reason::Ingress
+                        | Reason::Transition
+                        | Reason::Unidentified
+                        | Reason::AutoRemove
+                        | Reason::Attached(_)
+                        | Reason::Holding(_)
+                        | Reason::Moving(_)
+                        | Reason::Unretired(_)
+                        | Reason::Ordered
                 )
         )
     }
 
-    pub(super) const fn is_unresolved(&self) -> bool { matches!(self.settlement, Settlement::Kept(Reason::Unnamed(_))) || self.blocks_retirement() && !matches!(self.settlement, Settlement::Kept(Reason::Moving(_))) }
+    pub(super) const fn is_unresolved(&self) -> bool {
+        matches!(self.settlement, Settlement::Kept(Reason::Unnamed(_))) || self.blocks_retirement() && !matches!(self.settlement, Settlement::Kept(Reason::Moving(_)))
+    }
 
     pub(super) fn blocks_provider(&self, retiring: &BTreeSet<Address>) -> bool {
         let is_retiring = matches!(&self.target, Target::Resource(address) if retiring.contains(address));

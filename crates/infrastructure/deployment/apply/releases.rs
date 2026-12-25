@@ -83,8 +83,9 @@ impl<'run> AppRelease<'run> {
             (Some(_), Some(_)) => Action::Update,
         };
         let standing = standing.unwrap_or_default();
-        let running = Mutex::new(running.unwrap_or_else(|| standing.clone()));
-        let on = assignment.placement.processes.iter().filter(|run| run.process.app.name() == name).flat_map(|run| run.on.keys().into_iter().map(|on| on.name().clone()));
+        let on = assignment.placement.processes.iter().filter(|run| run.process.app.name() == name).flat_map(|run| run.on.keys().into_iter().map(|on| on.name().clone())).collect::<BTreeSet<_>>();
+        let stored = standing.volumes.iter().filter(|(point, _)| on.contains(&point.replica.machine)).map(|(point, volume)| (point.clone(), volume.clone())).collect();
+        let running = Mutex::new(running.unwrap_or_else(|| Running { volumes: stored, ..standing.clone() }));
         Ok(Self {
             app,
             address,
@@ -99,7 +100,7 @@ impl<'run> AppRelease<'run> {
             standing,
             running,
             runnable: OnceCell::new(),
-            configurations: on.map(|host| (host, OnceCell::new())).collect(),
+            configurations: on.into_iter().map(|host| (host, OnceCell::new())).collect(),
         })
     }
 
@@ -238,7 +239,7 @@ impl<'run> Deploying<'run> {
         if run.trigger.is_task() {
             return Box::pin(self.run_task(held, &reference.process, run.on.keys().next().0, step)).await;
         }
-        let launching = run.on.iter().map(async |(on, copies)|   Box::pin(self.launch(held, run, on, *copies)).await.map_err(|error| error.at(Segment::Machine(on.name().clone()))));
+        let launching = run.on.iter().map(async |(on, copies)| Box::pin(self.launch(held, run, on, *copies)).await.map_err(|error| error.at(Segment::Machine(on.name().clone()))));
         DeploymentError::all(join_all(launching).await.into_iter().filter_map(Result::err)).map(|()| Outputs::default())
     }
 
@@ -253,7 +254,7 @@ impl<'run> Deploying<'run> {
             volume_name(&self.operator.project, &point, &recorded).map(|volume| (point, volume))
         });
         let mounted = mounted.collect::<Result<BTreeMap<_, _>, _>>()?;
-        let own = recorded.into_iter().filter(|(point, _)| point.replica.process.app == app.id).chain(mounted.clone());
+        let own = recorded.into_iter().filter(|(point, _)| point.replica.process.app == app.id && point.replica.machine == *on.name()).chain(mounted.clone());
         held.advance(self.claim, |next| next.volumes.extend(own)).await?;
         let running = Runtime { machine: on.name(), published: *published, origin, devices: &runtime.devices, release: self.release.revision, volumes: &mounted };
         let mode = Mode::Release(&running);
@@ -318,7 +319,7 @@ impl<'run> Deploying<'run> {
         let left = self.leaving()?.into_iter().filter(|_| has_moved).filter_map(|earlier| self.host(&earlier).ok()?.runtime.get());
         let accounts = stream::iter(left).then(async |former| ingress::account(&former.docker, &self.operator.project).await).try_filter_map(async |held| Ok::<_, DeploymentError>(held));
         let account = pin!(accounts).try_next().await?;
-        drop(self.ingress.set(self.entered(host, &host.ready()?.settled, account.as_deref()).await?));
+        drop(self.ingress.set(Box::pin(self.entered(host, &host.ready()?.settled, account.as_deref())).await?));
         Ok(())
     }
 
@@ -336,18 +337,18 @@ impl<'run> Deploying<'run> {
             return ingress::close(&host.ready()?.docker, &self.operator.project, self.bound).await.map(|()| Outputs::default());
         }
         let former = ingress::former(&self.placement, &self.claim.state())?;
-        outlast(step, dns::expiry(&self.claim.state(), |address| matches!(address.segments(), [Segment::Route(host)] if former.contains(host)))?).await?;
+        outlast(step, dns::expiry(&self.claim.state(), |address| matches!(address.segments(), [Segment::Route(named)] if former.contains(named)))?).await?;
         step.bounded(Box::pin(self.leave_entrances(host, &former))).await?.map(|()| Outputs::default())
     }
 
     async fn leave_entrances(&self, host: &Host<'run>, former: &BTreeSet<&Domain>) -> Result<(), DeploymentError> {
-        let (docker, project, state) = (&host.ready()?.docker, &self.operator.project, self.claim.state());
-        let leaving = join_all(former.iter().map(async |host| dns::leave(project, &self.operator.accounts, &state, host).await)).await;
+        let (docker, project, before) = (&host.ready()?.docker, &self.operator.project, self.claim.state());
+        let leaving = join_all(former.iter().map(async |named| Box::pin(dns::leave(project, &self.operator.accounts, &before, named)).await)).await;
         DeploymentError::all(leaving.into_iter().filter_map(Result::err))?;
-        self.claim.update(|state| former.iter().try_for_each(|host| dns::settle(state, host))).await?;
+        self.claim.update(|state| former.iter().try_for_each(|named| dns::settle(state, named))).await?;
         let observed = launching(docker.observe_project(project, self.bound).await?, BTreeSet::new());
-        let entrance = self.entered(host, &observed, None).await?;
-        let publishing = routed(&self.placement).into_keys().map(async |owner| self.publish_again(&entrance, &owner).await);
+        let entrance = Box::pin(self.entered(host, &observed, None)).await?;
+        let publishing = routed(&self.placement).into_keys().map(async |owner| Box::pin(self.publish_again(&entrance, &owner)).await);
         DeploymentError::all(join_all(publishing).await.into_iter().filter_map(Result::err))
     }
 
@@ -355,16 +356,16 @@ impl<'run> Deploying<'run> {
     where 'run: 'seen {
         if let [Segment::App(name)] = owner.segments() {
             let standing = self.app(name)?.running.lock().await.routes.clone();
-            return self.publish_app(entrance, name, Published { standing, open: None }).await;
+            return Box::pin(self.publish_app(entrance, name, Published { standing, open: None })).await;
         }
         let address = owner.child(Segment::Ingress);
         let held = Published { standing: self.claim.state().output(&address, ROUTES)?, open: None };
         let record = async |publication: &Publication| {
             let routes = serde_json::to_value(publication)?;
-            let recording = self.claim.record(&address, |held| held.outputs_mut().map(|outputs| outputs.values.insert(ROUTES.to_owned(), routes)));
+            let recording = self.claim.record(&address, |known| known.outputs_mut().map(|outputs| outputs.values.insert(ROUTES.to_owned(), routes)));
             Ok::<_, DeploymentError>(recording.await.map(drop)?)
         };
-        self.publish(entrance, owner, &[], held, record).await.map(drop)
+        Box::pin(self.publish(entrance, owner, &[], held, record)).await.map(drop)
     }
 
     fn entrance(&self) -> Result<&Ingress<'run>, DeploymentError> {
@@ -377,7 +378,7 @@ impl<'run> Deploying<'run> {
         self.entrance()?.connect(&tunnel, &held, &self.operator.accounts, step.remaining()?).await
     }
 
-    pub(super) async fn route_app(&self, name: &Name) -> Result<(), DeploymentError> { self.publish_app(self.entrance()?, name, self.app(name)?.published().await).await }
+    pub(super) async fn route_app(&self, name: &Name) -> Result<(), DeploymentError> { Box::pin(self.publish_app(self.entrance()?, name, self.app(name)?.published().await)).await }
 
     async fn publish_app<'seen>(&self, entrance: &Ingress<'seen>, name: &Name, published: Published) -> Result<(), DeploymentError>
     where 'run: 'seen {
@@ -443,9 +444,11 @@ impl<'run> Deploying<'run> {
     }
 
     async fn finish_app(&self, names: &BTreeSet<Name>, launched: &[(Name, Launch)], within: Option<Duration>) -> Result<(), DeploymentError> {
-        let finishing = self.hosts.iter().filter_map(|(&on, host)| Some((on, host.runtime.get()?))).map(async |(on, runtime)| {
-            self.apps_on(runtime, &runtime.docker(within)).finish(names, &here(launched, on)).await.map_err(|error| error.at(Segment::Machine(on.clone())))
-        });
+        let finishing = self
+            .hosts
+            .iter()
+            .filter_map(|(&on, host)| Some((on, host.runtime.get()?)))
+            .map(async |(on, runtime)| self.apps_on(runtime, &runtime.docker(within)).finish(names, &here(launched, on)).await.map_err(|error| error.at(Segment::Machine(on.clone()))));
         DeploymentError::all(join_all(finishing).await.into_iter().filter_map(Result::err))
     }
 
@@ -478,7 +481,7 @@ impl<'run> Deploying<'run> {
 }
 
 pub(super) async fn outlast(step: &mut Step<'_, Address, DeploymentError>, remaining: Option<Duration>) -> Result<(), DeploymentError> {
-    Ok(OptionFuture::from(remaining.map(|remaining| step.idle(sleep(remaining)))).await.transpose().map(drop)?)
+    Ok(OptionFuture::from(remaining.map(|left| step.idle(sleep(left)))).await.transpose().map(drop)?)
 }
 
 fn here<'run>(launched: &'run [(Name, Launch)], on: &Name) -> Vec<&'run Launch> { launched.iter().filter(|(held, _)| held == on).map(|(_, launch)| launch).collect() }

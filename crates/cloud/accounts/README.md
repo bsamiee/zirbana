@@ -171,5 +171,5 @@ Certificates take no tag at DigitalOcean, so the name holds the owner and `MARKS
 - `Provider` is a closed list. Another company needs a new variant in this package
 - One login can reach more than one account. For an account type of your own, write `Scope::reaches` then
 - Run work that looks once in `look_once`. A host that never answered then fails each later request at once
-- Build an AWS or S3 client of your own on `aws_sdk::http_client`, which keeps your session token out of errors and logs
+- Build a client of the AWS SDK on `aws_sdk::http_client`, and one of `object_store` on `object_store::RedactingConnector`. Both keep your session token out of errors and logs
 - For a request that no kind covers, `http::Client` sends JSON to any endpoint of these providers

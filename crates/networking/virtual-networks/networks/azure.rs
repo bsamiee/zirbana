@@ -3,18 +3,19 @@ use std::collections::BTreeSet;
 use async_trait::async_trait;
 use azure_core::http::Method;
 use azure_core::http::poller::PollerStatus;
+use futures::future::join_all;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, stream};
 use ipnet::IpNet;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{NETWORK_API, Reference, Resource as Native, ResourceType, Revision, Subscription, is_pending};
+use zirbana_accounts::azure::{NETWORK_API, NETWORK_INTERFACES, Reference, Resource as Native, ResourceType, Revision, Subscription, VIRTUAL_MACHINES, is_pending};
 use zirbana_accounts::http::stated;
-use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission, Supplier};
+use zirbana_accounts::{Identity, Kind, Lookup, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission, Supplier};
 
 use super::{Networks, looped, named, named_owner};
-use crate::resources::{Connection, Network, Peering, Protocol, Segment, State, Subnet};
+use crate::resources::{Connection, Network, Occupant, Peering, Protocol, Segment, State, Subnet};
 use crate::topology::{NetworkSpec, Source};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -64,6 +65,10 @@ struct NativeSubnet {
     #[serde(default)]
     address_prefixes: BTreeSet<IpNet>,
     network_security_group: Option<Reference>,
+    #[serde(default)]
+    ip_configurations: Vec<Reference>,
+    #[serde(default)]
+    private_endpoints: Vec<Reference>,
 }
 
 impl NativeSubnet {
@@ -97,6 +102,7 @@ impl NativePeering {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+#[async_trait]
 impl Networks for Subscription {
     fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
         let is_ranged = spec.source != Source::Create || spec.prefixes.iter().any(|range| range.addr().is_ipv4());
@@ -109,6 +115,19 @@ impl Networks for Subscription {
             unfiltered.map(|rule| PROVIDER.refuse(rule, Refusal::Unsupported("a network security group filters no ICMPv6"))),
         ];
         faults.into_iter().flatten().next().map_or(Ok(()), Err)
+    }
+
+    async fn occupants(&self, _: &str, subnet: &str) -> Result<Vec<Occupant>, ProviderError> {
+        let Some(found) = self.fetch(SUBNETS, subnet).await? else { return Ok(Vec::new()) };
+        let NativeSubnet { ip_configurations, private_endpoints, .. } = found.decode()?;
+        let users = ip_configurations.into_iter().chain(private_endpoints).filter_map(|held| held.id);
+        join_all(users.map(async |user| match user.split_once("/ipConfigurations/") {
+            Some((interface, _)) => occupant(self, interface).await,
+            None => Ok(Occupant::Other(user)),
+        }))
+        .await
+        .into_iter()
+        .collect()
     }
 }
 
@@ -252,6 +271,13 @@ async fn refer(account: &Subscription, kind: ResourceType, holder: &str, subnet:
 }
 
 // --- [OBSERVATIONS]
+
+async fn occupant(account: &Subscription, interface: &str) -> Result<Occupant, ProviderError> {
+    let stated = |native: Option<Native<Value>>, pointer: &str| Some(native?.properties?.pointer(pointer)?.as_str()?.to_owned());
+    let Some(id) = stated(account.fetch(NETWORK_INTERFACES, interface).await?, "/virtualMachine/id") else { return Ok(Occupant::Other(interface.to_owned())) };
+    let immutable = stated(account.fetch(VIRTUAL_MACHINES, &id).await?, "/vmId");
+    Ok(immutable.map_or_else(|| Occupant::Other(id.clone()), |immutable| Occupant::Machine(Identity { id: id.clone(), immutable })))
+}
 
 fn observed<T>(native: Native<Value>, observed: T) -> Result<Observation<T>, ProviderError> {
     let Provisioned { provisioning_state, resource_guid } = native.decode()?;

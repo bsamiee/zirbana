@@ -73,6 +73,7 @@ Each supplier is a feature, and none is on by default.
 
 - Cloud SQL leaves `postgres` without a password when you state none. Set one before you connect
 - Azure takes no `sources` in the order. Send `Change::Admit` once the server is ready
+- Every supplier runs PostgreSQL, and DigitalOcean runs Valkey too. A server of any other engine can be read and changed, and not ordered
 - `Request::network` puts a server on a private network. At Azure, such a server has no firewall
 
 `offers::Catalog::offer` returns price, versions and storage of a size before you order it. What the supplier leaves out is in `notes`, and `doubts` says why it can refuse the order. Cloud SQL states no price.

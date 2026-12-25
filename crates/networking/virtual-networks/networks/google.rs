@@ -1,3 +1,4 @@
+use core::future::ready;
 use std::collections::BTreeSet;
 use std::error::Report;
 
@@ -7,7 +8,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use google_cloud_compute_v1::model::network_peering::State as PeeringState;
 use google_cloud_compute_v1::model::networks::{AddPeeringRequest, RemovePeeringRequest};
 use google_cloud_compute_v1::model::subnetwork::State as SubnetworkState;
-use google_cloud_compute_v1::model::{self, NetworkPeering, NetworksAddPeeringRequest, NetworksRemovePeeringRequest, Subnetwork};
+use google_cloud_compute_v1::model::{self, Instance, NetworkPeering, NetworksAddPeeringRequest, NetworksRemovePeeringRequest, Subnetwork};
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Mutation, Native, Path, described, last, region_of, resource_path};
@@ -15,7 +16,7 @@ use zirbana_accounts::google::Project;
 use zirbana_accounts::{Discovery, Kind, Natives, Observation, Operation, Provider, ProviderError, Refusal, Submission, Supplier, present};
 
 use super::{NAME, Networks, Reach, looped, named, named_owner, uncontended};
-use crate::resources::{Connection, Network, Peering, Segment, State, Subnet};
+use crate::resources::{Connection, Network, Occupant, Peering, Segment, State, Subnet};
 use crate::topology::{NetworkSpec, Source};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -29,6 +30,7 @@ const PROVIDER: Provider = Provider::Google;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+#[async_trait]
 impl Networks for Project {
     fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
         let made = || spec.subnets.iter().filter(|(_, subnet)| subnet.source == Source::Create);
@@ -42,6 +44,12 @@ impl Networks for Project {
     }
 
     fn admits(&self) -> Reach { Reach::Nothing }
+
+    async fn occupants(&self, _: &str, subnet: &str) -> Result<Vec<Occupant>, ProviderError> {
+        let is_inside = |native: &Instance| native.network_interfaces.iter().any(|held| held.subnetwork.as_deref().is_some_and(|link| resource_path(link) == subnet));
+        let machines = Instance::list(self, None).try_filter(|native| ready(is_inside(native)));
+        machines.and_then(async |native| Ok(Occupant::Machine(native.observation(true, ())?.identity))).try_collect().await
+    }
 }
 
 fn linked(link: Option<&str>) -> String { link.map_or_default(resource_path).to_owned() }
@@ -60,7 +68,7 @@ fn by_network<N: Native, T: zirbana_accounts::Resource>(project: &Project, netwo
 
 async fn together(writes: impl IntoIterator<Item = impl Future<Output = Result<Option<Operation>, ProviderError>>> + Send) -> Result<Option<Operation>, ProviderError> {
     let (sent, refused): (Vec<_>, Vec<_>) = join_all(writes).await.into_iter().partition_result();
-    match (refused.into_iter().min_by_key(ProviderError::rejected), sent.into_iter().flatten().next_back()) {
+    match (refused.into_iter().min_by_key(ProviderError::is_rejected), sent.into_iter().flatten().next_back()) {
         (None, operation) => Ok(operation),
         (Some(error), None) => Err(error),
         (Some(error), Some(_)) => Err(error.unconfirmed()),

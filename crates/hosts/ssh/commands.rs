@@ -1,4 +1,5 @@
 use core::mem::DropGuard;
+use core::ops::ControlFlow;
 use core::time::Duration;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -40,10 +41,16 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) async fn relay(&mut self, output: &mut OutputStreams<impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>) -> Result<Result<ExitStatus, NoExitStatus>, TerminalError> {
+    pub(crate) async fn relay(
+        &mut self,
+        output: &mut OutputStreams<impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>,
+        unread: ControlFlow<ExitStatus>,
+    ) -> Result<Result<ExitStatus, NoExitStatus>, TerminalError> {
         let mut completion = Err(NoExitStatus::Missing);
         loop {
-            match self.read.wait().await {
+            let message = self.read.wait().await;
+            let is_printed = matches!(message, Some(ChannelMsg::Data { .. } | ChannelMsg::ExtendedData { .. }));
+            match message {
                 Some(ChannelMsg::Data { data }) => output.stdout(&data).await?,
                 Some(ChannelMsg::ExtendedData { data, ext: 1 }) => output.stderr(&data).await?,
                 Some(ChannelMsg::Eof) => output.close_stdout(),
@@ -58,9 +65,15 @@ impl Session {
                     completion = completion.or_else(|_| signalled(signal_name));
                     output.stderr(error_message.as_bytes()).await?;
                 }
-                None if !output.any_closed() => return Ok(Err(NoExitStatus::Missing)),
+                None if !output.has_closed_stream() => return Ok(Err(NoExitStatus::Missing)),
                 Some(ChannelMsg::Close) | None => return Ok(completion),
                 Some(_) => (),
+            }
+            if let ControlFlow::Break(status) = unread
+                && is_printed
+                && output.has_closed_stream()
+            {
+                return Ok(Ok(status));
             }
         }
     }
@@ -80,7 +93,7 @@ impl Session {
         if self.is_running {
             drop(self.write.signal(Sig::TERM).await);
             drop(self.write.eof().await);
-            drop(timeout(GRACE, self.relay(&mut OutputStreams::new(sink(), sink()))).await);
+            drop(timeout(GRACE, self.relay(&mut OutputStreams::new(sink(), sink()), ControlFlow::Continue(()))).await);
         }
         drop(self.write.close().await);
         drop(self.connection.ping().await);
@@ -131,7 +144,7 @@ fn process(mut session: DropGuard<Session, fn(Session)>, command: String) -> Pro
     let (host, name) = (session.connection.host().to_owned(), command.clone());
     let ending = async move {
         let mut stderr = Capture::default();
-        let relayed = session.relay(&mut OutputStreams::new(sink, &mut stderr)).await;
+        let relayed = session.relay(&mut OutputStreams::new(sink, &mut stderr), ControlFlow::Continue(())).await;
         match relayed.map_err(|source| SshError::ShellIo { host: session.connection.host().to_owned(), source })? {
             Ok(status) => Ok((status, stderr)),
             Err(reason) => Err(session.unended(name, reason, &Vec::<u8>::from(stderr.finish()))),

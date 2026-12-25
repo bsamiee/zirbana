@@ -41,6 +41,7 @@ pub struct Position {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum DescribeError {
     #[error("PostgreSQL refused `{name}`{}: {}", .position.map_or_else(String::new, |at| format!(" at line {}, column {}", at.line, at.column)), stated(error))]
     Rejected { name: String, position: Option<Position>, error: Box<PgDatabaseError> },

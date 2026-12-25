@@ -14,7 +14,7 @@ use zirbana_accounts::{
     Declaration, Holder, Identity, Location, Lookup, Observation, Owner, Provider, ProviderError, Recorded, Records, Refusal, Resource, Standing, Supplier, aws, azure, digitalocean, google,
 };
 use zirbana_accounts_tests::{Bytes, Cloud, Objects, Outcome, Reply, Request, Shelf, bought, census, google_key, keeps_the_contract, online, reply, swept};
-use zirbana_managed_databases::servers::{Change, Engine, Login, Role, Server, Source, State};
+use zirbana_managed_databases::servers::{Change, Engine, Login, Role, Server, Software, Source, State};
 
 use crate::laws::{Order, REMOVAL, capacity, changes_what_is_stated_alone, leaves_one_copy};
 
@@ -71,7 +71,7 @@ fn team() -> Result<digitalocean::Team, ProviderError> { Ok(digitalocean::Team::
 
 fn held(failure: Option<&str>, state: Option<State>) -> Observation<Server> {
     let (capacity, sources) = (Some(capacity("large", Some(2), Some(100))), Some([Source::SecurityGroup("sg-1".to_owned())].into()));
-    let server = Server { engine: Engine::Postgres, version: None, capacity, state, role: Role::Primary, zone: None, network: None, sources, endpoints: Vec::new(), connection_name: None };
+    let server = Server { engine: Engine::Postgres.into(), version: None, capacity, state, role: Role::Primary, zone: None, network: None, sources, endpoints: Vec::new(), connection_name: None };
     Observation { failure: failure.map(str::to_owned), ..Observation::new("orders", "orders", None, false, server) }
 }
 
@@ -182,7 +182,7 @@ fn a_survey_tells_the_servers_of_a_project_from_every_other() -> Outcome {
         let survey = servers.survey(&Records { requests: [owner].into(), ..Records::default() }, &[Declaration { id: &id, changes: vec![Change::Resize(&larger)] }]).await;
         let found = survey.resources.iter().map(|held| (held.found.observed.engine.clone(), held.holder.clone(), held.declared.clone())).collect::<Vec<_>>();
         let resized = vec![("owner", Standing::Settled), ("capacity", Standing::Differs)];
-        assert_eq!(found, [(Engine::Postgres, Holder::Project, resized), (Engine::Other("mysql".to_owned()), Holder::Nobody, Vec::new())]);
+        assert_eq!(found, [(Engine::Postgres.into(), Holder::Project, resized), (Software::Other("mysql".to_owned()), Holder::Nobody, Vec::new())]);
         let observed = serde_json::to_value(&survey.resources.first().ok_or("nothing was surveyed")?.found.observed)?;
         assert!(Server::MANAGED.iter().all(|field| observed.get(field).is_some()), "{observed}");
         Ok(())

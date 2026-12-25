@@ -94,7 +94,7 @@ Rules of others are never changed. `Firewall`, which `observe` returns, holds th
 
 ## [05]-[REMOVAL]
 
-Remove the machines first, as suppliers refuse to delete a network in use. Then drop the network from the declaration and pass the former one as `previous`. A network that holds a subnet, peering or gateway of somebody else is refused with their names.
+Remove the machines first, as suppliers refuse to delete a network in use. Then drop the network from the declaration and pass the former one as `previous`. A network that holds a subnet, peering or gateway of somebody else is refused with their names. `occupants` lists who is in one subnet, yours too: machines, NAT gateways and anything else by its ID. At Google Cloud it lists machines alone.
 
 To keep a network and stop managing it, leave it out of `previous` too. To replace a subnet by another over the same addresses, drop the old one in one run and declare the new one in the next.
 

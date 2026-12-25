@@ -75,15 +75,17 @@ impl AppHost<'_> {
         let Self { docker, project, observed, .. } = self;
         let found = observed.listed.iter().filter(|held| names(held).any(|name| units.contains(name))).filter_map(|held| held.id.as_deref()).collect::<BTreeSet<_>>();
         let made = launched.iter().filter_map(|launch| launch.id.as_deref()).filter(|id| !found.contains(id)).map(|id| (id, is_serving));
-        let withdrawn = join_all(made.chain(found.iter().map(|&id| (id, false))).map(async |(id, leaves)| {
-            if leaves { docker.withdraw(project, id).await } else { docker.settle(project, id, Handover::RollBack).await }
-        }));
+        let withdrawn = join_all(made.chain(found.iter().map(|&id| (id, false))).map(
+            async |(id, leaves)| {
+                if leaves { docker.withdraw(project, id).await } else { docker.settle(project, id, Handover::RollBack).await }
+            },
+        ));
         DeploymentError::all(withdrawn.await.into_iter().filter_map(Result::err).map(DeploymentError::from))
     }
 
     pub(crate) async fn retire<'held>(self, launched: &[&Launch], containers: impl IntoIterator<Item = &'held ContainerSummary>, retains: bool) -> Result<(), DeploymentError> {
         let Self { docker, project, bound, .. } = self;
-        let wanted = launched.iter().filter(|launch| launch.continuous()).map(|launch| launch.name.as_str()).collect::<BTreeSet<_>>();
+        let wanted = launched.iter().filter(|launch| launch.is_continuous()).map(|launch| launch.name.as_str()).collect::<BTreeSet<_>>();
         let owner = project.labels();
         let is_obsolete = |held: &&ContainerSummary| {
             let labels = held.labels.as_ref();

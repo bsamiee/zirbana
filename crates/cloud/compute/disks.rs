@@ -11,9 +11,9 @@ use zirbana_accounts::{Fixed, Identity, Observation, Provider, Refusal, Resource
 #[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "incus"))]
 use zirbana_accounts::{Lookup, Recorded, Supplier};
 
-use crate::machines::{Machine, MachineDisk};
 #[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "incus"))]
 use crate::machines::{DiskDisposition, DiskRetention};
+use crate::machines::{Machine, MachineDisk};
 
 // --- [MODULES] -------------------------------------------------------------------------
 

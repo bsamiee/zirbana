@@ -1,5 +1,6 @@
 use core::error::Error;
 use core::pin::pin;
+use core::slice;
 use core::time::Duration;
 use std::error::Report;
 use std::io::Write;
@@ -23,8 +24,9 @@ use zirbana_leases::server::{Exclusive, Policy, report_ready};
 use zirbana_leases::{Client, LeaseError, LeaseKey, LeaseRequest};
 use zirbana_postgres::docker::Fixture;
 
+use crate::application::image::discard_unneeded;
 use crate::application::task::settle_interrupted;
-use crate::development::checkouts::{discard_images, reclaimed};
+use crate::development::checkouts::reclaimed;
 use crate::development::{cleanup, fixtures, guest};
 use crate::host::paths::{Directory, EngineHome, Location, SESSION_NAME};
 use crate::host::{Engine, claimant, processors, released};
@@ -59,8 +61,8 @@ pub async fn attach(home: &Path, engine: &Engine, key: &LeaseKey, stream: impl A
     let (docker, owner, mut lease) = opened(home, engine, key).await?;
     let acquire = async |asked: LeaseRequest<Request>| fixtures::lease(&docker, home, &owner, asked).await;
     let decode = |bytes: &[u8]| zirbana::decoding::read(bytes).map_err(|error| error.path().to_string());
-    let (served, unreleased) = Exclusive { concurrency: processors(), .. }
-        .serve(stream, key, lease.closed(), decode, acquire, async |fixture: &mut Fixture| fixture.release().await.map_err(DeploymentError::from)).await;
+    let (served, unreleased) =
+        Exclusive { concurrency: processors(), .. }.serve(stream, key, lease.closed(), decode, acquire, async |fixture: &mut Fixture| fixture.release().await.map_err(DeploymentError::from)).await;
     let ended = served.map_err(|source| {
         let exchange = match source {
             LeaseError::LeaseLost(_) => Exchange::Hold,
@@ -79,7 +81,7 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
     let listening = async {
         let claim = endpoint(home, &engine.version).claim().map_err(failed)?;
         let (identity, docker) = (home_identity(home)?, guest::connect(home).await?);
-        let (emptied, collected) = tokio::join!(docker.remove_scope(removable(&identity, engine, None), bound), cleanup::collect_sessions(Some(&docker), home, bound));
+        let (emptied, collected) = tokio::join!(docker.remove_scope(removable(&identity, engine, None), bound), cleanup::collect_sessions(slice::from_ref(&docker), home, bound));
         emptied?;
         collected.unwrap_or_else(|failure| tracing::warn!(error = %Report::new(failure), "could not remove the objects of other engines' ended sessions"));
         Ok::<_, DeploymentError>((claim.bind().map_err(failed)?, docker, identity))
@@ -94,8 +96,8 @@ pub async fn serve(home: &Path, engine: &Engine, due: Duration, idle: Duration, 
             None
         });
         docker.remove_scope(removable(&identity, engine, Some(key.as_ref())), bound).await?;
-        if let Some(holding) = holding {
-            let discarded = discard_images(&docker, &Project::new(NAMESPACE, key.as_ref()), &holding, bound).await.map_err(DeploymentError::from);
+        if let Some(_holding) = holding {
+            let discarded = discard_unneeded(&docker, &Project::new(NAMESPACE, key.as_ref()), &[], &[], true, bound).await;
             discarded.unwrap_or_else(|failure| tracing::warn!(%key, error = %Report::new(failure), "could not remove the session's images, which stay until `prune`"));
         }
         existing(fs_err::tokio::remove_file(fixtures::lock(home, &engine.version, key.as_ref())).await)?;
@@ -135,6 +137,4 @@ async fn settled(home: &Path, docker: &Docker, checkout: &str) -> Result<Option<
     released(claim, settling).await.map(|()| Some(holding))
 }
 
-fn removable<'scope>(home: &'scope str, engine: &'scope Engine, session: Option<&'scope str>) -> Scope<'scope> {
-    Scope { namespace: const { &NAMESPACE }, home, engine: &engine.version, session }
-}
+fn removable<'scope>(home: &'scope str, engine: &'scope Engine, session: Option<&'scope str>) -> Scope<'scope> { Scope { namespace: const { &NAMESPACE }, home, engine: &engine.version, session } }

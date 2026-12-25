@@ -287,7 +287,7 @@ pub(crate) async fn sequence(names: Vec<Vec<impl Future<Output = Result<Option<O
     let answers = names.into_iter().map(|requests| gather(stream::iter(requests).buffered(1))).collect_vec();
     let (made, failures): (Vec<_>, Vec<_>) = stream::iter(answers).buffered(CONCURRENT_NAMES).unzip().await;
     let made = made.concat();
-    match failures.into_iter().flatten().min_by_key(ProviderError::rejected) {
+    match failures.into_iter().flatten().min_by_key(ProviderError::is_rejected) {
         Some(source) if made.is_empty() => Err(source.into()),
         Some(source) => Err(DnsError::Partial { standing: Vec::new(), operations: made.into_iter().flatten().collect(), source: Box::new(source.into()) }),
         None => Ok(made.into_iter().flatten().collect()),

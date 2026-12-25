@@ -13,10 +13,10 @@ use serde_with::{NoneAsEmptyString, serde_as};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Answer, Endpoint, Team, network_tag};
 use zirbana_accounts::http::stated;
-use zirbana_accounts::{CONCURRENT_READS, Discovery, Kind, Location, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier, present};
+use zirbana_accounts::{CONCURRENT_READS, Discovery, Identity, Kind, Location, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier, present};
 
 use super::{Networks, Reach, named, named_owner, uncontended};
-use crate::resources::{Connection, NatGateway, Network, Peering, Placement, Segment, State, Subnet, TimeoutSeconds, Translation};
+use crate::resources::{Connection, NatGateway, Network, Occupant, Peering, Placement, Segment, State, Subnet, TimeoutSeconds, Translation};
 use crate::topology::{NetworkSpec, Source};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -28,8 +28,13 @@ mod routes;
 
 const PROVIDER: Provider = Provider::Digitalocean;
 
+const DROPLET: &str = "do:droplet";
+
+const NAT_GATEWAY: &str = "do:nat_gateway";
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+#[async_trait]
 impl Networks for Team {
     fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
         let is_placed = made(spec).all(|range| is_private(&range)) && (spec.source != Source::Create || default_range(spec).is_some());
@@ -46,6 +51,21 @@ impl Networks for Team {
     fn nat_gateways(&self) -> Option<&dyn Supplier<NatGateway>> { Some(self) }
 
     fn admits(&self) -> Reach { Reach::Nothing }
+
+    async fn occupants(&self, network: &str, subnet: &str) -> Result<Vec<Occupant>, ProviderError> {
+        #[derive(Deserialize)]
+        struct Member {
+            urn: String,
+        }
+
+        let members = present(self.client.list::<Member>(["vpcs", network, "subnets", subnet, "members"], []).await)?;
+        let occupant = |Member { urn }| match urn.rsplit_once(':') {
+            Some((DROPLET, id)) => Occupant::Machine(Identity { id: id.to_owned(), immutable: id.to_owned() }),
+            Some((NAT_GATEWAY, id)) => Occupant::NatGateway(id.to_owned()),
+            _ => Occupant::Other(urn),
+        };
+        Ok(members.into_iter().flatten().map(occupant).collect())
+    }
 }
 
 // --- [NETWORKS]

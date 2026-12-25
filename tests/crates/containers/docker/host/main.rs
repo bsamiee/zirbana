@@ -3,6 +3,7 @@
 use core::error::Error;
 use core::fmt::Debug;
 use core::num::NonZero;
+use core::slice;
 use core::time::Duration;
 use std::collections::HashMap;
 use std::io;
@@ -108,7 +109,7 @@ fn changes(engine: &Docker, project: &Project, actions: &[&str]) -> impl Stream<
 }
 
 async fn remove_expired(engine: &Docker, project: &Project, deadlines: &Path, now: Timestamp) -> Result<(), NEVec<DockerError>> {
-    engine.remove_expired(Sweep { namespace: &project.namespace, home: "ours", deadlines, now, bound: BOUND }).await
+    Sweep { engines: slice::from_ref(engine), namespace: &project.namespace, home: "ours", deadlines, now, bound: BOUND }.remove_expired().await
 }
 
 // --- [CONTAINERS]
@@ -133,7 +134,7 @@ fn orders() -> Upload { Upload { path: STORED.to_owned(), bytes: ORDERS.to_vec()
 
 async fn planned(engine: &Docker, spec: &ContainerSpec) -> Outcome<Change> {
     let observed = engine.observe_project(&spec.project, BOUND).await.map_err(shown)?;
-    let mut steps = Plan::new(&spec.project, core::slice::from_ref(spec), &[], &observed)?.steps;
+    let mut steps = Plan::new(&spec.project, slice::from_ref(spec), &[], &observed)?.steps;
     steps.pop().map(|step| step.change).ok_or_else(|| "the plan leaves its container out".into())
 }
 

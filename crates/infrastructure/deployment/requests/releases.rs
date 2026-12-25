@@ -55,7 +55,8 @@ pub struct Apply {
     #[command(flatten)]
     #[serde(flatten)]
     pub selected: Selected,
-    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath, help = "Apply the plan that `plan`, `rollback`, `destroy` or `backup remove` saved to this file. A stopped deployment or removal continues")]
+    #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]
+    #[arg(help = "Apply the plan that `plan`, `rollback`, `destroy` or `backup remove` saved to this file. A stopped deployment or removal continues")]
     pub plan: Option<PathBuf>,
     #[arg(long, help = "Maximum concurrent operations of a deployment. Defaults to the controller's available processors")]
     pub parallel: Option<NonZero<usize>>,
@@ -135,17 +136,15 @@ pub(super) struct SavedFile(PathBuf);
 
 pub(super) async fn plan(Plan { environment, selected, out }: Plan, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     let out = match (&environment, out) {
-        (Target::Local, Some(_)) => Err(DeploymentError::Unsupported {
-            target: literal!(Name, LOCAL),
-            reason: "local plans run from their own checkout. Save the plan of a named environment".to_owned(),
-        }),
+        (Target::Local, Some(_)) =>
+            Err(DeploymentError::Unsupported { target: literal!(Name, LOCAL), reason: "local plans run from their own checkout. Save the plan of a named environment".to_owned() }),
         (_, out) => SavedFile::vacant(host, out).await,
     }?;
     declared(lifetime, host, environment.name(), async |run, document| {
         let plan = crate::plan::inspect(run, document, &environment, &selected.apps.into_iter().collect(), host, out.is_some()).await?;
         let sent = reply.send(&plan);
         let written = match (out, plan) {
-            (_, plan) if plan.partial() => Err(DeploymentError::PartialPlan(Box::new(plan))),
+            (_, plan) if plan.is_partial() => Err(DeploymentError::PartialPlan(Box::new(plan))),
             (None, _) => Ok(()),
             (Some(file), report::Plan { executable: Some(Kept(executable)), .. }) => Saved::Deployment(executable).write(file, run, document, host).await,
             (Some(_), report::Plan { environment: target, .. }) => Err(DeploymentError::Unsupported {
@@ -181,7 +180,7 @@ pub(super) async fn rollback(Rollback { environment, to, review: Review { apply,
     let out = SavedFile::vacant(host, out).await?;
     declared(lifetime, host, Some(&environment), async |run, document| {
         let plan = rollback::plan(run, document, &environment, host, to).await?;
-        let unresolved = plan.partial().then_some(DeploymentError::Unresolved("rollback observations"));
+        let unresolved = plan.is_partial().then_some(DeploymentError::Unresolved("rollback observations"));
         let out = out.filter(|_| unresolved.is_none());
         Box::pin(reviewed((apply, out), plan, unresolved, run, document, host, reply)).await
     })
@@ -197,7 +196,7 @@ pub(super) async fn destroy(Destroy { environment, workloads, delete, review: Re
     let out = SavedFile::vacant(host, out).await?;
     declared(lifetime, host, Some(&environment), async |run, document| {
         let plan = run.bounded(async || crate::retirement::plan(run, document, &environment, host, selection).await).await?;
-        let unresolved = plan.partial().then_some(DeploymentError::Unresolved("removal observations"));
+        let unresolved = plan.is_partial().then_some(DeploymentError::Unresolved("removal observations"));
         Box::pin(reviewed((apply, out), plan, unresolved, run, document, host, reply)).await
     })
     .await
@@ -250,7 +249,7 @@ impl Saved {
     }
 
     async fn apply(self, run: &Run, document: &Document, host: &Host, parallel: Option<NonZero<usize>>, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-         match self {
+        match self {
             Self::Sealed { environment, contents } => {
                 let plain = inspection::unsealed(run, document, host, &environment, &contents).await?;
                 Box::pin(zirbana::decoding::read::<Self>(plain.expose_secret())?.apply(run, document, host, parallel, reply)).await

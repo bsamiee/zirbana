@@ -231,15 +231,17 @@ impl Connect {
 }
 
 impl Destination {
-    async fn attach(self, command: &[OsString], console: Console<impl AsyncRead, impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>) -> Result<ExitStatus, DeploymentError> {
+    async fn attach(self, run: &Run, command: &[OsString], console: Console<impl AsyncRead, impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>) -> Result<ExitStatus, DeploymentError> {
         match self {
             Self::Machine(connection) => {
                 let terminal = std::env::var("TERM").unwrap_or_else(|_| "dumb".to_owned());
-                Ok(connection.attach((!command.is_empty()).then_some(command), console, &terminal).await?)
+                let attended = run.bounded(async || Ok(connection.attach((!command.is_empty()).then_some(command), console, &terminal).await?)).await;
+                connection.disconnect().await;
+                attended
             }
             Self::Container(container) => {
                 let (docker, id, execution) = *container;
-                terminal::attached(&docker, &id, execution, console).await
+                terminal::attached(run, &docker, &id, execution, console).await
             }
         }
     }
@@ -250,7 +252,7 @@ impl Command for Connect {
     async fn attach(self, lifetime: &Run, host: &Host) -> Result<ExitStatus, DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let destination = self.destination(run, definition.document(), host).await?;
-            lifetime.unlimited().bounded(async || destination.attach(&self.command, Console::stdio()?).await).await
+            destination.attach(&lifetime.unlimited(), &self.command, Console::stdio()?).await
         })
         .await
     }
@@ -259,7 +261,7 @@ impl Command for Connect {
         defined(lifetime, host, async |run, definition| {
             let destination = self.destination(run, definition.document(), host).await?;
             let console = Console::new(self.stdin.as_deref().unwrap_or_default().as_bytes(), stdout, stderr, None);
-            match run.bounded(async || destination.attach(&self.command, console).await).await {
+            match destination.attach(run, &self.command, console).await {
                 Err(DeploymentError::Ended { cancel, .. }) => Ok(Err(cancel)),
                 ended => ended.map(Ok),
             }

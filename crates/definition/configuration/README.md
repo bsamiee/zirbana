@@ -56,6 +56,8 @@ Importing the file reads nothing. Each call reads the variables of that moment, 
 
 Declare each credential as a secret. Records and errors show the value of any other setting, and can end in a log.
 
+C# files declare everything in a namespace of their own, so no name of the project conflicts with theirs. The app `shop` states `using Zirbana.ShopApp;`.
+
 Generated files need no package, except for SQL queries. To pass a Rust or C# connection to another library, make the app depend on [`zirbana-resources`](../resources/README.md) or [`Zirbana`](../../../sdks/dotnet/Zirbana/README.md), and the file uses their types. In Cargo this has to be a normal dependency, not optional, renamed or for one platform. In .NET, every target framework needs it.
 
 ## [04]-[SQL_QUERIES]

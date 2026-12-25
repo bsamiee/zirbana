@@ -120,7 +120,7 @@ impl LocalEnvironment<'_> {
             Ok::<_, DeploymentError>((runtime, engine.zip(observed), missing))
         };
         let (planned, reached, inputs) = tokio::join!(self.supervision(state), Box::pin(observing), self.schemas());
-        let ((install, Supervised { live: daemons, leaving, failures: overridden }), (runtime, engine, missing)) = both(planned, reached)?;
+        let ((install, Supervised { live: daemons, leaving, failures: overridden, .. }), (runtime, engine, missing)) = both(planned, reached)?;
         let is_docker_used = self.needs_docker() || !runtime.is_empty() || engine.as_ref().is_some_and(|(_, observed)| self.owns_objects(observed));
         let is_unseen = withholds && engine.is_none() && runtime.is_empty() && self.has_started(state);
         let unseen = is_unseen.then(|| (here(Some(Segment::Runtime)), DeploymentError::Unresolved("Docker containers")));
@@ -131,7 +131,7 @@ impl LocalEnvironment<'_> {
         let (contained, unplanned, (databases, unanswered)) = match engine.as_ref().filter(|_| is_docker_used) {
             None => (Vec::new(), Vec::new(), self.databases(state, &inputs.0, None).await),
             Some(((docker, daemon), observed)) => {
-                let (mut record, disposable) = (state.services.clone(), self.disposable(observed.clone(), state));
+                let (mut record, disposable) = (state.services.clone(), self.disposable(docker, observed.clone(), state).await?);
                 record.forget_lost(project, observed);
                 let (_, _, operations) = self.operations(&services, docker, daemon, disposable, record, &services.reserved_ports()).await?;
                 let read = self.databases(state, &inputs.0, Some((docker, observed, &operations))).await;

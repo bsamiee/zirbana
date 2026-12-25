@@ -92,8 +92,8 @@ pub(super) async fn connected(
     Ok(declared.iter().map(|&(host, _, Edge::Tunnel(cloudflare::Tunnel { cache, .. }))| (host.clone(), entrance(*cache))).collect())
 }
 
-pub(crate) async fn find(named: &Environment, accounts: &Accounts, state: &Snapshot, address: &Address) -> Result<Option<String>, DeploymentError> {
-    let Some(held) = state.held(address)? else { return Ok(None) };
+pub(crate) async fn find(named: &Environment, accounts: &Accounts, address: &Address, held: Option<Recorded>) -> Result<Option<String>, DeploymentError> {
+    let Some(held) = held else { return Ok(None) };
     Ok(client(named, accounts, address).await?.recorded(&held).await?.map(|found| found.identity.id))
 }
 
@@ -101,15 +101,14 @@ pub(crate) async fn remove<'docker>(
     (named, project): (&Environment, &Project),
     accounts: &Accounts,
     dockers: impl IntoIterator<Item = &'docker Docker>,
+    held: &Recorded,
     step: &mut Step<'_, Address, DeploymentError>,
-    state: &Snapshot,
 ) -> Result<Outputs, DeploymentError> {
     let address = &step.change.address;
-    let held = state.held(address)?.ok_or_else(|| refused(address, "has no recorded native identity"))?;
     let connector = connector_name(&proxy_name(project), &held.identity.id);
     let stopped = join_all(dockers.into_iter().map(|docker| docker.stop_and_remove(&connector))).await;
     DeploymentError::all(stopped.into_iter().filter_map(Result::err).map(DeploymentError::from))?;
-    step.remove(&*client(named, accounts, address).await?, &held).await?;
+    step.remove(&*client(named, accounts, address).await?, held).await?;
     Ok(Outputs::default())
 }
 

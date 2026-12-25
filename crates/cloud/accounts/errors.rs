@@ -34,6 +34,7 @@ pub enum Refusal {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ProviderError {
     #[error(transparent)]
     Unconfirmed(Box<Self>),
@@ -84,7 +85,7 @@ impl ProviderError {
     pub fn unread(location: impl fmt::Display) -> impl Fn(Self) -> Self { move |source| Self::Unread { location: location.to_string(), source: Box::new(source) } }
 
     #[must_use]
-    pub const fn rejected(&self) -> bool { !matches!(self, Self::Unconfirmed(_)) }
+    pub const fn is_rejected(&self) -> bool { !matches!(self, Self::Unconfirmed(_)) }
 
     #[must_use]
     pub fn unconfirmed(self) -> Self {

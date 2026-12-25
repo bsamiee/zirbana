@@ -112,7 +112,7 @@ impl Installation {
     pub const fn is_spatial(&self) -> bool { self.spatial }
 
     #[must_use]
-    pub const fn dedicated(&self) -> bool { !self.databases.is_empty() }
+    pub const fn is_dedicated(&self) -> bool { !self.databases.is_empty() }
 
     pub fn preserving(mut self, previous: Option<&Self>) -> Result<Self, InvalidSettings> {
         self.spatial |= previous.is_none_or(|installed| installed.spatial);

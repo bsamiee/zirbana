@@ -42,13 +42,13 @@ use crate::{DeploymentError, ownership};
 
 pub(crate) mod dns;
 pub(crate) mod edge;
+mod exposure;
 mod gateway;
 mod publication;
-mod exposure;
 
+pub use exposure::Exposure;
 pub(crate) use gateway::{Gateway, ProxyContainer, account, close};
 pub(crate) use publication::{Publication, Published, ROUTES, detach, file, live_backends, occupied, publications, retained_backends};
-pub use exposure::Exposure;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -281,13 +281,13 @@ impl<'deployment> Ingress<'deployment> {
         }
         let (serving, hosts) = (serving(self.gateway.docker, container), BTreeSet::from([host.to_string()]));
         if *is_certified && dns::leaves(state, host, false)? {
-            let early = serving.certify(RESOLVER, &hosts, step.remaining()? / 8).await;
+            let early = Box::pin(serving.certify(RESOLVER, &hosts, step.remaining()? / 8)).await;
             early.map_or_else(|error| tracing::warn!(%host, %error, "no certificate came through the tunnel, so another is ordered once the records lead here"), drop);
         }
         let ttl = self.environment.ingress.as_ref().and_then(|entry| entry.ttl);
         let published = names.publish(dns::addresses(host, &exposure.public, ttl)?, step, state).await?;
         if *is_certified {
-            let certified = serving.certify(RESOLVER, &hosts, step.remaining()? / 2).await;
+            let certified = Box::pin(serving.certify(RESOLVER, &hosts, step.remaining()? / 2)).await;
             if let Err(error) = certified {
                 let earlier = dns::standing(state, &step.change.address)?.filter(|records| !records.is_empty());
                 let returned = OptionFuture::from(earlier.map(|records| names.publish(records, step, state))).await.transpose();
@@ -309,7 +309,7 @@ fn configured(routes: &[&Addressed], upstreams: &BTreeMap<&Address, Upstream>, f
         };
         let former = former.get(&address.fqdn).filter(|_| route.visibility == Visibility::Public).into_iter().flatten().copied();
         let (path, response_timeout) = (route.path.as_ref().map(AsRef::as_ref), route.timeout.map(Duration::from));
-        Some(iter::once(entry).chain(former).map(move |entry| Route { host: address.fqdn.as_ref(), path, listener: entry.listener(), backends: &upstream.endpoints, response_timeout }))
+        Some(iter::once(entry).chain(former).map(move |through| Route { host: address.fqdn.as_ref(), path, listener: through.listener(), backends: &upstream.endpoints, response_timeout }))
     });
     Ok(Routes::new(routes.flatten())?)
 }

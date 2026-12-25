@@ -9,7 +9,6 @@ use serde::Deserialize;
 use zirbana_filesystem::existing;
 
 use super::{GeneratedFile, Library, Target, Workspace};
-use crate::csharp;
 use crate::errors::{ProjectError, refused, unread};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -27,11 +26,11 @@ struct Evaluation {
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
 struct Properties {
-    root_namespace: String,
-    target_framework: String,
-    target_frameworks: String,
+    #[serde(rename = "TargetFramework")]
+    framework: String,
+    #[serde(rename = "TargetFrameworks")]
+    frameworks: String,
 }
 
 #[derive(Deserialize)]
@@ -78,31 +77,26 @@ struct CompileGlob {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn locate(workspace: &Workspace<'_>, project: &Path) -> Result<GeneratedFile, ProjectError> {
-    let is_file = fs_err::tokio::metadata(project).await.map_err(unread(project))?.is_file();
-    let stem = project.file_stem().and_then(|stem| stem.to_str()).filter(|_| is_file && project.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("csproj")));
-    let stem = stem.ok_or_else(|| refused(project, "is no C# project file. Name the `.csproj` itself"))?;
+    let is_project = fs_err::tokio::metadata(project).await.map_err(unread(project))?.is_file() && project.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("csproj"));
+    is_project.then_some(()).ok_or_else(|| refused(project, "is no C# project file. Name the `.csproj` itself"))?;
     let folder = project.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let path = folder.join(FILE);
     let actual = existing(fs_err::tokio::canonicalize(&path).await).map_err(unread(&path))?;
 
     let evaluated = evaluate(workspace, folder, project, None).await?;
-    let frameworks = evaluated.properties.target_frameworks.split(';').map(str::trim).filter(|name| !name.is_empty() && evaluated.properties.target_framework.trim().is_empty());
+    let frameworks = evaluated.properties.frameworks.split(';').map(str::trim).filter(|name| !name.is_empty() && evaluated.properties.framework.trim().is_empty());
     let evaluations = join_all(frameworks.unique().map(|name| evaluate(workspace, folder, project, Some(name)))).await;
-    let mut targets = Vec::new();
+    let mut libraries = Vec::new();
     for evaluation in evaluations.is_empty().then_some(Ok(evaluated)).into_iter().chain(evaluations) {
         let evaluation = evaluation?;
         compiles(&evaluation, folder, &path, actual.as_deref())
             .await
             .then_some(())
-            .ok_or_else(|| refused(project, format_args!("excludes `{}` from C# compilation for {}", path.display(), evaluation.properties.target_framework)))?;
-        let root = evaluation.properties.root_namespace.trim();
-        targets.push((csharp::namespace(if root.is_empty() { stem } else { root }), evaluation.items.library()));
+            .ok_or_else(|| refused(project, format_args!("excludes `{}` from C# compilation for {}", path.display(), evaluation.properties.framework)))?;
+        libraries.push(evaluation.items.library());
     }
-    let library = if targets.iter().all(|(_, library)| *library == Library::Referenced) { Library::Referenced } else { Library::Embedded };
-    match targets.iter().map(|(namespace, _)| namespace).all_equal_value() {
-        Ok(namespace) => Ok(GeneratedFile { path, target: Target::CSharp { namespace: namespace.clone(), library } }),
-        Err(_) => Err(refused(project, format_args!("produces different root namespaces: {}", targets.iter().map(|(namespace, _)| namespace).format(", ")))),
-    }
+    let library = if libraries.iter().all(|library| *library == Library::Referenced) { Library::Referenced } else { Library::Embedded };
+    Ok(GeneratedFile { path, target: Target::CSharp { library } })
 }
 
 async fn evaluate(workspace: &Workspace<'_>, folder: &Path, project: &Path, framework: Option<&str>) -> Result<Evaluation, ProjectError> {
@@ -116,7 +110,7 @@ async fn evaluate(workspace: &Workspace<'_>, folder: &Path, project: &Path, fram
             "-nologo",
             "-nodeReuse:false",
             "-verbosity:quiet",
-            "-getProperty:RootNamespace,TargetFramework,TargetFrameworks",
+            "-getProperty:TargetFramework,TargetFrameworks",
             "-p:MSBuildProvideItemGlobs=Compile",
             "-getItem:Compile,MSBuildItemGlob,PackageReference,ProjectReference",
         ])

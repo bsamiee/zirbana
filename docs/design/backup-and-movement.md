@@ -131,7 +131,7 @@ When the disk itself is lost, [give the old volume up](machines.md#07-loss) and 
 
 ## [06]-[MOVES]
 
-Servers with a volume stay on their machine, those of databases, buckets, key-value stores and caches alike. Placement keeps them there, and `plan` refuses a `place` rule, an `instance` or a `hosted` supplier that would put their data elsewhere.
+Servers with a volume stay on their machine, those of databases, buckets and key-value stores alike. Placement keeps them there, and `plan` refuses a `place` rule, an `instance` or a `hosted` supplier that would put their data elsewhere.
 
 To move data, copy it out, take the app out of the definition, apply and delete the data with `destroy --delete`. Then put the app back in its new place, apply and copy the data in. The app is offline from before the copy until the end. For a database on a machine, that is `backup create` and the recovery above. For a bucket, use an S3 client, which leaves versions and locks behind. No operation of a deployment loads a copied key-value store, so your app has to write those keys again.
 

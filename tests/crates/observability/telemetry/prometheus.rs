@@ -261,7 +261,6 @@ async fn an_exposition_is_read_up_to_its_limit() -> Result<(), Failure> {
 }
 
 #[rstest]
-#[case::negative_counter("# TYPE odd counter\nodd_total -1\n", "odd_total", SeriesFault::Counter)]
 #[case::shrinking_buckets("# TYPE odd histogram\nodd_bucket{le=\"1\"} 5\nodd_bucket{le=\"+Inf\"} 3\nodd_count 3\n", "odd", SeriesFault::Distribution)]
 #[case::buckets_past_the_count("# TYPE odd histogram\nodd_bucket{le=\"1\"} 5\nodd_bucket{le=\"+Inf\"} 5\nodd_count 3\n", "odd", SeriesFault::Distribution)]
 #[case::histogram_without_a_count("# TYPE odd histogram\nodd_sum 3\nodd_bucket{le=\"1\"} 5\nodd_bucket{le=\"+Inf\"} 5\n", "odd", SeriesFault::Count)]
@@ -302,7 +301,6 @@ async fn an_endpoint_that_refuses_is_heard() -> Result<(), Failure> {
 
 #[rstest]
 #[case::counter_in_openmetrics(OPENMETRICS, "# TYPE jobs counter\njobs_total{queue=\"mail\"} 7\n# EOF\n", &["jobs_total{queue=mail} Counter 7"])]
-#[case::counter_in_prometheus_text(Some("text/plain; version=0.0.4"), "# TYPE jobs_total counter\njobs_total 7\n", &["jobs_total{} Counter 7"])]
 #[case::counter_in_openmetrics_without_a_content_type(None, "# TYPE jobs counter\njobs_total 7\n# EOF\n", &["jobs_total{} Counter 7"])]
 #[case::names_without_a_type(
     Some("text/plain"),

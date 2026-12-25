@@ -78,7 +78,7 @@ Expiry covers objects that already exist. If you add or shorten it, the older on
 
 Policy statement `PublicRead`, lifecycle rule `expiration` and R2 lock rule `retention` belong to this package, which replaces them. All others stay. If programs change one bucket at the same moment, a rule can be lost although each reports success. Do not delete the tags `owning-request` and `object-lock-*`, by which the package knows its bucket and its lock.
 
-`remove` and `delete_bucket` refuse a bucket that holds objects or versions. `delete_bucket` does not ask who made the bucket.
+`remove` and `delete_bucket` refuse a bucket that holds objects or versions. `delete_bucket` does not ask who made the bucket. `empty` deletes everything in a bucket before that, also what a hold in governance mode protects, which needs `s3:BypassGovernanceRetention` on S3. Holds in compliance mode refuse it.
 
 ### [03.1]-[LOCK]
 

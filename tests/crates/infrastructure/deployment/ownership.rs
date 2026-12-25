@@ -86,7 +86,7 @@ fn record(state: &mut Snapshot, address: &str, protected: bool, (work, outputs):
     let outputs = Outputs { values: outputs.iter().map(|(name, value)| ((*name).to_owned(), value.clone())).collect(), ..Outputs::default() };
     let (inputs, dependencies, outcome) = (Outputs::default(), BTreeSet::new(), Some(Ok(outputs)));
     let standing = Request { id, at, action: Action::Create, work, inputs, dependencies, scope: None, protected, basis: None, receipt: None, outcome, ended: Some(at) };
-    state.records.insert(address.parse()?, Record { standing: Some(standing), latest: None });
+    state.records.insert(address.parse()?, Record { standing: Some(standing), latest: None, .. });
     Ok(())
 }
 
@@ -122,6 +122,18 @@ async fn a_zone_the_environment_uses_is_never_offered_for_deletion(#[case] origi
     assert!(matches!(&named, Err(DeploymentError::Destination { name, .. }) if name == ZONE), "{named:?}");
     let planned = studio.apply(&project).await?;
     assert!(!planned.contains("undeclared"), "{planned}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_public_route_left_out_stays_recorded_and_each_plan_names_it() -> Result<(), Box<dyn Error>> {
+    const ROUTE: &str = "route:shop.example.com";
+    let studio = Studio::holding(|state| record(state, ROUTE, false, (json!({ "zone": ZONE }), &[]))).await?;
+    let project = declaring(&json!([]), json!({}))?;
+    for attempt in ["first", "second"] {
+        let planned = studio.apply(&project).await?;
+        assert!(studio.state().await?.record(&ROUTE.parse()?).is_some() && planned.contains(&format!("undeclared: {ROUTE}")), "the {attempt} apply: {planned}");
+    }
     Ok(())
 }
 

@@ -34,6 +34,7 @@ pub(crate) struct ServiceContainer {
     pub(super) command: NEVec<String>,
     pub(super) env: Vec<(&'static str, SecretString)> = Vec::new(),
     pub(super) uploads: Vec<Upload> = Vec::new(),
+    pub(super) volume: Option<&'static str> = None,
     pub(super) port: NonZero<u16>,
     pub(super) ready: Ready<NonZero<u16>>,
 }
@@ -50,7 +51,6 @@ pub(crate) struct ServiceInstance<'record> {
     pub(super) image: PinnedImage,
     pub(super) category: ServiceKind,
     pub(super) engine: ServiceEngine,
-    pub(super) volume: Option<&'static str>,
     pub(super) containers: Definition,
     pub(super) ports: &'record BTreeMap<NonZero<u16>, NonZero<u16>>,
 }
@@ -106,7 +106,7 @@ pub(super) fn specs(
     let shared = project.network().name;
     let assembled = instances.into_iter().map(|instance| {
         let is_proxied = instance.is_proxied();
-        let ServiceInstance { name, image, category, engine, volume, containers, ports } = instance;
+        let ServiceInstance { name, image, category, engine, containers, ports } = instance;
         let unit = project.container_name(&name);
         let (auto_remove, owned) = match lifetime {
             ServiceLifetime::Session { owner, durable } if !durable.contains(&unit) => (Some(true), project.clone().owned_by(owner.clone())),
@@ -128,7 +128,7 @@ pub(super) fn specs(
                 return labelled.collect::<Result<Vec<_>, DeploymentError>>();
             }
         };
-        let ServiceContainer { command, env, uploads, port, ready } = container;
+        let ServiceContainer { command, env, uploads, volume, port, ready } = container;
         let is_proxy = category == ServiceKind::ReverseProxy;
         let networks = match (is_proxy, is_proxied) {
             (true, _) => NEVec::from((shared.clone(), fronts.iter().map(|(front, ..)| project.container_name(front)).unique().collect())),
@@ -138,7 +138,7 @@ pub(super) fn specs(
         let direct = ports.get(&port).filter(|_| !is_proxy && !is_proxied).map(|&listen| (port, listen));
         let bound = direct.into_iter().chain(fronts.iter().filter(|_| is_proxy).map(|&(_, listen, _)| (listen, listen)));
         let bindings = publish(bound.map(|(inside, listen)| PublishedPort::tcp(inside, Ipv4Addr::LOCALHOST.into(), Some(listen))));
-        let mount = volume.map(|target| vec![Mount { target: Some(target.to_owned()), typ: Some(MountType::VOLUME), source: Some(unit), ..Mount::default() }]);
+        let mount = volume.map(|target| vec![Mount { target: Some(target.to_owned()), typ: Some(MountType::VOLUME), source: interface(category).keeps_data.then_some(unit), ..Mount::default() }]);
         let body = ContainerCreateBody {
             env: Some(env.iter().map(|(variable, value)| format!("{variable}={}", value.expose_secret())).collect()),
             exposed_ports: (!bindings.is_empty()).then(|| bindings.keys().cloned().sorted().collect()),

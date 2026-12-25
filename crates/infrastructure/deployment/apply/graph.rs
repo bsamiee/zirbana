@@ -20,8 +20,8 @@ use zirbana::route::{Addressed, Route, Visibility};
 use zirbana_docker::Label;
 use zirbana_docker::containers::ports::{PublishedPort, publish};
 use zirbana_docker::containers::{labels, name_of};
-use zirbana_docker::projects::replacement::stops_first;
 use zirbana_docker::projects::Storage;
+use zirbana_docker::projects::replacement::stops_first;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::selection::Role;
@@ -97,9 +97,9 @@ impl<'plan> Planning<'plan> {
         let is_scoped = |root: &Segment| !matches!(root, Segment::Environment(_));
         let unresolved = self.inventory.unresolved().filter_map(|(subject, reason)| Some((subject.filter(|subject| subject.segments().first().is_none_or(is_scoped))?, [reason])));
         let removing = relations.unclaimed.iter().map(|(name, left)| Ok((machine(name, Some(Segment::Release)), Live::removing(left)?)));
-        let left = Live { standing: Standing::Same, effects: (Interruption::None, DataEffect::None), shown: json!({ "hostnames": relations.former }) };
-        let left = relations.entered().map(|entered| Ok((entered, left)));
-        let live = self.inventory.live.iter().map(|(address, live)| Ok((address.clone(), live.clone()))).chain(removing).chain(left).collect::<Result<_, serde_json::Error>>()?;
+        let closing = Live { standing: Standing::Same, effects: (Interruption::None, DataEffect::None), shown: json!({ "hostnames": relations.former }) };
+        let closing = relations.entered().map(|entered| Ok((entered, closing)));
+        let live = self.inventory.live.iter().map(|(address, live)| Ok((address.clone(), live.clone()))).chain(removing).chain(closing).collect::<Result<_, serde_json::Error>>()?;
         let decisions = Decisions {
             state: self.state,
             standing: self.standing(),
@@ -165,7 +165,7 @@ impl<'plan> Planning<'plan> {
 
     pub(crate) fn includes_placed(&self, address: &Address) -> bool { above(address).any(|above| self.placement.selection.role(&above).is_some()) }
 
-    pub(crate) fn is_complete(&self) -> bool { self.is_whole() && self.placement.refused.is_empty() && !self.inventory.partial() }
+    pub(crate) fn is_complete(&self) -> bool { self.is_whole() && self.placement.refused.is_empty() && !self.inventory.is_partial() }
 
     fn hosts(&self) -> impl Iterator<Item = &'plan Name> + use<'plan> { self.named.machines.iter().map(|machine| machine.id.name()) }
 
@@ -261,7 +261,9 @@ impl<'plan> Planning<'plan> {
 
     pub(crate) fn keeps(&self, address: &Address) -> bool { !self.placement.dependencies.declares(address) && self.state.protection(address).is_some() }
 
-    pub(crate) fn kept_units(&self) -> &BTreeSet<String> { self.kept.get_or_init(|| self.state.kept_units(&self.operator.project, |address| self.placement.dependencies.declares(address))) }
+    pub(crate) fn kept_units(&self) -> &BTreeSet<String> {
+        self.kept.get_or_init(|| self.state.kept_units(&self.operator.project, &self.inventory.awaited, |address| self.placement.dependencies.declares(address)))
+    }
 
     pub(crate) fn running_apps(&self) -> &BTreeMap<Name, BTreeSet<Name>> {
         let observed = self.machines.iter().filter_map(|(on, reached)| Some((on, &reached.engine.as_ref()?.2.listed)));
@@ -493,8 +495,11 @@ impl<'plan> Relations<'plan> {
         });
         let unused = planning.hosts().map(|name| Wanted::step(machine(name, Some(Segment::Artifacts)), Action::Check));
         let kept = deployed.chain(unused).collect::<Vec<_>>();
+        let created = planning.topology.provided().filter(|network| network.origin == Origin::Create);
+        let closing = created.map(|network| Wanted::step(Address::from(&network.id).child(Segment::Ingress).child(Segment::Release), Action::Check));
         if !planning.is_complete() {
-            return kept;
+            let refused = planning.inventory.unresolved().filter_map(|(subject, _)| subject).collect::<BTreeSet<_>>();
+            return kept.into_iter().chain(closing.filter(|step| refused.contains(&step.address))).collect();
         }
         let retained = planning.published.iter().flat_map(|(_, held)| held.backends.keys()).collect::<BTreeSet<_>>();
         let has_routes = self.routes.keys().chain(&self.withdrawn).any(|owner| owner.kind() == Kind::Container);
@@ -508,11 +513,9 @@ impl<'plan> Relations<'plan> {
             let action = if self.unclaimed.contains_key(name) { Action::Remove } else { Action::Check };
             (action == Action::Remove || has_routes || retained.contains(name)).then(|| Wanted::step(machine(name, Some(Segment::Release)), action))
         });
-        let networks = planning.topology.provided().filter(|network| network.origin == Origin::Create);
-        let networks = networks.map(|network| Wanted::step(Address::from(&network.id).child(Segment::Ingress).child(Segment::Release), Action::Check));
-        let left = self.leaving.iter().map(|left| machine(left, Some(Segment::Ingress)).child(Segment::Release));
-        let entrances = left.chain(self.entered()).map(|left| Wanted::step(left, Action::Remove));
-        kept.into_iter().chain(removed).chain(shares).chain(hosts).chain(networks).chain(entrances).collect()
+        let entrances = self.leaving.iter().map(|left| machine(left, Some(Segment::Ingress)).child(Segment::Release));
+        let entrances = entrances.chain(self.entered()).map(|closing| Wanted::step(closing, Action::Remove));
+        kept.into_iter().chain(removed).chain(shares).chain(hosts).chain(closing).chain(entrances).collect()
     }
 
     // --- [ORDER]

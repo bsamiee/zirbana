@@ -1,10 +1,12 @@
 using System.Globalization;
 using System.Reflection;
 using System.Text.Json;
+using Zirbana;
+using Zirbana.ServerApp;
 
 foreach (string app in args)
 {
-    Type resources = Assembly.GetExecutingAssembly().GetType($"_3d.my_api.event.{app}.Resources", throwOnError: true)!;
+    Type resources = Assembly.GetExecutingAssembly().GetType($"Zirbana.{app}App.Resources", throwOnError: true, ignoreCase: true)!;
     Func<string, string?>? source = app == "server" ? null : name => Environment.GetEnvironmentVariable($"{app}/{name}");
     Report(app, "whole", "", () => resources.GetMethod("Load")!.Invoke(null, [source])!);
     foreach (FieldInfo entry in resources.GetFields())
@@ -42,6 +44,29 @@ static void Report(string app, string form, string entry, Func<object> read)
 
 static void Print(params string[] cells) => Console.Write(string.Join('\x1F', cells) + '\x1E');
 
+static class Typed
+{
+    internal static (string, int, bool, long, Secret, IJobReceiver) Read(ResourceValues found) =>
+        (found.Db.Host, found.Db.Port, found.Db.Tls, found.Retries, found.Login.ClientSecret, found.Inbox);
+}
+
+class Resource<T>;
+
+namespace _3d.my_api.System
+{
+    enum Clock;
+}
+
+namespace _3d.my_api.Zirbana
+{
+    enum Client;
+}
+
+namespace _3d.my_api.@event.server.Resources
+{
+    enum Messages;
+}
+
 namespace _3d.my_api.@event.server
 {
     enum Connections;
@@ -50,15 +75,11 @@ namespace _3d.my_api.@event.server
 
     enum Fault;
 
+    enum RelationalDatabaseConnection;
+
     enum Secret;
 
     enum Uri;
 
     enum Variables;
-
-    static class Typed
-    {
-        internal static (string, int, bool, long, Zirbana.Secret, IJobReceiver) Read(ResourceValues found) =>
-            (found.Db.Host, found.Db.Port, found.Db.Tls, found.Retries, found.Login.ClientSecret, found.Inbox);
-    }
 }

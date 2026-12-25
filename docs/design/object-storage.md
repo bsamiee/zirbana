@@ -38,8 +38,8 @@ Buckets outlast their declaration. The next `apply` stops a server that no decla
 
 `zirbana destroy production --apply --delete app:shop/bucket:documents` deletes the data:
 - When nothing else is on the server, the whole volume goes, locked objects included
-- When the server holds other data, SeaweedFS refuses a bucket with objects in it. Empty it before you take it out of the definition
-- Locked buckets on such a server cannot be deleted before their last hold ends
+- When the server holds other data, the bucket goes with every object, version and unfinished upload in it, and the rest stays
+- Neither a lock nor its remaining days prevent that. The plan of `destroy` names the bucket and says that locked objects go too
 
 ## [03]-[NOT_BUILT]
 

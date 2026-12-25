@@ -36,9 +36,9 @@ impl DnsError {
     pub(crate) fn unsupported(key: &RecordKey) -> Self { Self::refused(key, "the provider does not support the record set") }
 
     #[must_use]
-    pub const fn rejected(&self) -> bool {
+    pub const fn is_rejected(&self) -> bool {
         match self {
-            Self::Provider(source) => source.rejected(),
+            Self::Provider(source) => source.is_rejected(),
             Self::Protocol { .. } | Self::Refused { .. } => true,
             Self::Stale(_) | Self::Unconfirmed { .. } | Self::Partial { .. } => false,
         }

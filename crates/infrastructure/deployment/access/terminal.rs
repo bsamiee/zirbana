@@ -1,3 +1,4 @@
+use core::ops::ControlFlow;
 use core::pin::pin;
 use std::error::Report;
 
@@ -6,34 +7,28 @@ use bollard::models::ExecConfig;
 use bollard::query_parameters::ResizeExecOptions;
 use futures::{Stream, StreamExt, TryStreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
-use zirbana_docker::containers::exec::Attached;
 use zirbana_docker::Docker;
+use zirbana_docker::containers::exec::Attached;
 use zirbana_terminal::console::{Console, OutputStreams};
 use zirbana_terminal::process::ExitStatus;
 use zirbana_terminal::raw_mode::Terminal;
 
 use crate::DeploymentError;
+use crate::host::Run;
+use crate::ownership::NAMESPACE;
 use crate::requests::Streams;
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy)]
-enum Mode {
-    Logs,
-    Exec { tty: bool },
-}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn print(messages: impl Stream<Item = Result<LogOutput, DeploymentError>>, Streams { stdout, stderr }: Streams<'_>) -> Result<(), DeploymentError> {
-    relay(messages, &mut OutputStreams::new(stdout, stderr), Mode::Logs).await
+    relay(messages, &mut OutputStreams::new(stdout, stderr), false).await.map(drop)
 }
 
 async fn relay(
     messages: impl Stream<Item = Result<LogOutput, DeploymentError>>,
     output: &mut OutputStreams<impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>,
-    mode: Mode,
-) -> Result<(), DeploymentError> {
+    is_terminal: bool,
+) -> Result<ControlFlow<()>, DeploymentError> {
     let mut messages = pin!(messages);
     while let Some(frame) = messages.next().await {
         let written = match frame? {
@@ -42,23 +37,20 @@ async fn relay(
             LogOutput::StdIn { message: _ } => continue,
         };
         match written {
-            Err(error) if matches!(mode, Mode::Exec { tty: true }) => {
+            Err(error) if is_terminal => {
                 tracing::error!(error = %Report::new(error), "could not write Docker exec output");
             }
             outcome => outcome?,
         }
-        let is_closed = match mode {
-            Mode::Logs => output.any_closed(),
-            Mode::Exec { tty } => !tty && output.all_closed(),
-        };
-        if is_closed {
-            break;
+        if !is_terminal && output.has_closed_stream() {
+            return Ok(ControlFlow::Break(()));
         }
     }
-    Ok(())
+    Ok(ControlFlow::Continue(()))
 }
 
 pub(super) async fn attached(
+    run: &Run,
     docker: &Docker,
     container: &str,
     execution: ExecConfig,
@@ -72,11 +64,11 @@ pub(super) async fn attached(
         (entries, None) => entries,
     };
     let config = ExecConfig { tty: Some(tty), attach_stdin: Some(true), console_size: size.map(|window| vec![usize::from(window.ws_row), usize::from(window.ws_col)]), env, ..execution };
-    let Attached { id, input, output } = docker.attach_exec(container, config).await?;
-    console
-        .interact(
+    let Attached { id, input, output } = run.bounded(async || Ok::<_, DeploymentError>(docker.attach_exec(container, config).await?)).await?;
+    let attending = run.bounded(async || {
+        let relaying = console.interact(
             input,
-            async |streams| relay(output.map_err(DeploymentError::from), streams, Mode::Exec { tty }).await,
+            async |streams| relay(output.map_err(DeploymentError::from), streams, tty).await,
             async |window| {
                 let options = ResizeExecOptions { w: window.ws_col.into(), h: window.ws_row.into() };
                 if let Err(error) = docker.api().resize_exec(&id, options).await {
@@ -85,7 +77,21 @@ pub(super) async fn attached(
                 Ok(())
             },
             DeploymentError::from,
-        )
-        .await?;
-    Ok(ExitStatus::Exited(docker.exit_status(&id).await?))
+        );
+        let status = match relaying.await? {
+            ControlFlow::Continue(()) => docker.exit_status(&id).await?,
+            ControlFlow::Break(()) => docker.end_exec(const { &NAMESPACE }, &id).await?,
+        };
+        Ok::<_, DeploymentError>(ExitStatus::Exited(status))
+    });
+    match attending.await {
+        Err(left) => {
+            let ended = tokio::select! {
+                ended = docker.end_exec(const { &NAMESPACE }, &id) => ended.map(drop).map_err(DeploymentError::from),
+                () = run.signalled() => Ok(()),
+            };
+            DeploymentError::cleaned(Err(left), ended)
+        }
+        attended => attended,
+    }
 }

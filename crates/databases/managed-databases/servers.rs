@@ -31,7 +31,7 @@ mod google;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Server {
-    pub engine: Engine,
+    pub engine: Software,
     pub version: Option<String>,
     pub capacity: Option<Capacity>,
     pub state: Option<State>,
@@ -47,9 +47,9 @@ pub struct Server {
 
 impl Server {
     #[must_use]
-    pub fn runs(&self, engine: &Engine, version: Option<&str>) -> bool {
+    pub fn runs(&self, engine: Engine, version: Option<&str>) -> bool {
         let is_within = |actual: &str, line: &str| actual == line || actual.strip_prefix(line).is_some_and(|rest| rest.starts_with(['.', '_']));
-        self.engine == *engine && version.is_none_or(|version| self.version.as_deref().is_some_and(|actual| is_within(actual, version)))
+        self.engine == Software::Known(engine) && version.is_none_or(|version| self.version.as_deref().is_some_and(|actual| is_within(actual, version)))
     }
 }
 
@@ -102,14 +102,19 @@ impl States {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, derive_more::From)]
+#[serde(untagged)]
+pub enum Software {
+    Known(Engine),
+    Other(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
 pub enum Engine {
     #[display("PostgreSQL")]
     Postgres,
     Valkey,
-    #[serde(untagged)]
-    Other(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,7 +262,7 @@ pub struct Backup {
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
 fn check_engine(request: &Request<'_>, provider: Provider) -> Result<(), ProviderError> {
-    (request.engine == Engine::Postgres).ok_or_else(|| provider.refuse(&request.engine, Refusal::Unsupported("the provider runs PostgreSQL alone")))
+    (request.engine == Engine::Postgres).ok_or_else(|| provider.refuse(request.engine, Refusal::Unsupported("the provider runs PostgreSQL alone")))
 }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
