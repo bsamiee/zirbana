@@ -84,7 +84,7 @@ If the program is cut between requests, the earlier ones stay in place. New reco
 
 After an error the library reads the records again, so a change whose reply was lost still succeeds.
 
-- `DnsError::Partial`: some changes are in place. Plan again with `resumed`
+- `DnsError::Partial`: some changes are in place, and `standing` names those it knows of. Plan again with `resumed`
 - `DnsError::Unconfirmed`: the time ended before all name servers agreed, and the records stay. Plan again with `resumed`, or repeat `confirm`
 - `DnsError::Stale`: somebody else wrote at the same time. Plan again with `resumed`, and read the changes before you send them
 - Any other error: `rejected` is true if nothing was written. Otherwise plan again with `resumed`
