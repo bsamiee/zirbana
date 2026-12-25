@@ -90,9 +90,7 @@ impl Store for QueueConsumer {
         Ok(Occurrence { last: last.map(jiff_sqlx::Timestamp::to_jiff), clock: clock.to_jiff() })
     }
 
-    async fn record_step(&self, request: StepRequest) -> Recorded {
-        self.postgres.ask_until_answered(async |connection| self.postgres.schema().record_step(connection, &request).await).await
-    }
+    async fn record_step(&self, request: StepRequest) -> Recorded { self.postgres.ask_until_answered(async |connection| self.postgres.schema().record_step(connection, &request).await).await }
 }
 
 fn limit(config: &WorkerConfig) -> Duration { (config.lease.get() / 4).clamp(RESPONSE_LIMIT, REQUEST_LIMIT) }

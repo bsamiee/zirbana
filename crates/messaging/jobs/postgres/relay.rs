@@ -226,9 +226,9 @@ impl OutboxRelay {
         *connected = Some(Instant::now());
         let (mut upkeep, mut answers) = (Instant::now(), None::<String>);
         loop {
-            let settling = sqlx::query_as::<_, (Vec<String>, Option<Box<RawValue>>)>(self.schema.sql(
-                "SELECT conflicts, (SELECT batch FROM jobs.read_outbox($1::json) batch WHERE batch->'rows'->0 IS NOT NULL) FROM jobs.acknowledge($2::json)",
-            ));
+            let settling = sqlx::query_as::<_, (Vec<String>, Option<Box<RawValue>>)>(
+                self.schema.sql("SELECT conflicts, (SELECT batch FROM jobs.read_outbox($1::json) batch WHERE batch->'rows'->0 IS NOT NULL) FROM jobs.acknowledge($2::json)"),
+            );
             let (conflicts, batch) = bounded(settling.bind(local.get()).bind(answers.take()).fetch_one(&mut source)).await.map_err(Interruption::Source)?;
             (!conflicts.is_empty()).then(|| tracing::error!(database = address(&self.options), ?conflicts, "Outbox messages conflict with earlier receipts or were refused"));
             let idle = match batch {

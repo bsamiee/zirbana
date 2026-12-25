@@ -83,9 +83,7 @@ impl Delivery<'_> {
     #[must_use]
     pub const fn envelope(&self) -> &Envelope { &self.envelope }
 
-    pub(crate) async fn reason(&self) -> CancellationReason {
-        self.cancelled.clone().wait_for(Option::is_some).await.ok().and_then(|reason| *reason).unwrap_or(CancellationReason::Lost)
-    }
+    pub(crate) async fn reason(&self) -> CancellationReason { self.cancelled.clone().wait_for(Option::is_some).await.ok().and_then(|reason| *reason).unwrap_or(CancellationReason::Lost) }
 
     pub async fn cancelled(&self) -> CancellationReason {
         self.cooperative.store(true, Ordering::Relaxed);

@@ -15,7 +15,7 @@ doctest = false
 bench = false
 
 [features]
-bindings = ["postgres", "dep:schemars", "tokio-util/codec"]
+bindings = ["postgres", "dep:schemars", "tokio/io-util"]
 postgres = ["dep:backon", "dep:jiff-sqlx", "dep:sqlx", "dep:sqlx-core", "dep:sqlx-postgres", "dep:zirbana-postgres"]
 resources = ["postgres", "dep:zirbana-resources"]
 time-zones = ["jiff/tzdb-bundle-always"]

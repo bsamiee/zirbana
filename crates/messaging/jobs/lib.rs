@@ -18,8 +18,7 @@ mod workflow;
 pub use duration::{DurationError, PositiveDuration};
 pub use errors::{ErrorCode, JobsError, StepError};
 pub use job::{
-    Cancellation, CancellationReason, Completion, DeadLetter, DeadLetterCause, DeadLetterFilter, Envelope, GroupChange, InitialPosition, JobStatus, Lease, NewJob, Outcome, Replay,
-    StreamOrigin,
+    Cancellation, CancellationReason, Completion, DeadLetter, DeadLetterCause, DeadLetterFilter, Envelope, GroupChange, InitialPosition, JobStatus, Lease, NewJob, Outcome, Replay, StreamOrigin,
 };
 pub use memory::MemoryQueue;
 #[cfg(feature = "postgres")]

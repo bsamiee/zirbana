@@ -5,7 +5,7 @@ use tokio::task::yield_now;
 use tokio::time::error::Elapsed;
 use tokio::time::{self, timeout};
 use uuid::Uuid;
-use zirbana_jobs::{DeadLetter, Envelope, JobStatus, JobsError, Lease, MemoryQueue, NewJob, Replay, ScheduleError, Worker, WorkerConfig, WorkerEvent};
+use zirbana_jobs::{DeadLetter, Envelope, GroupChange, JobStatus, JobsError, Lease, MemoryQueue, NewJob, Replay, ScheduleError, Worker, WorkerConfig, WorkerEvent};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -39,7 +39,7 @@ pub trait Store {
 
     fn complete(&self, _: &Lease) -> impl Future<Output = Option<Result<bool, JobsError>>> { ready(None) }
 
-    fn move_group(&self, _: Option<u64>) -> impl Future<Output = Result<bool, JobsError>> { ready(Ok(false)) }
+    fn move_group(&self, _: Option<u64>) -> impl Future<Output = Result<GroupChange, JobsError>> { ready(Ok(GroupChange::Absent)) }
 
     fn status(&self, _: Uuid) -> impl Future<Output = Result<Option<JobStatus>, JobsError>> { ready(Ok(None)) }
 

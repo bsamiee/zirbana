@@ -5,10 +5,14 @@ use core::pin::pin;
 use core::sync::atomic::Ordering;
 use core::time::Duration;
 use std::collections::BTreeMap;
+use std::env;
 use std::error::Report;
 use std::io::{Error, ErrorKind};
+use std::path::PathBuf;
 
 use futures::stream::{self, StreamExt};
+use md5::{Digest, Md5};
+use schemars::schema_for;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
@@ -31,6 +35,7 @@ use crate::workflow::Delivery;
 #[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorkerOptions {
+    pub protocol: String,
     pub source: Source,
     #[serde(default)]
     pub worker: WorkerConfig,
@@ -93,6 +98,11 @@ pub enum Request {
 }
 
 #[derive(Deserialize)]
+struct Spoken {
+    protocol: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct Addressed {
     delivery: Uuid,
 }
@@ -120,11 +130,21 @@ pub enum ServeError {
         #[from]
         source: Error,
     },
+    #[error("the client speaks worker protocol {}, and the engine at {} speaks {}. Install the same version of both", client.as_deref().unwrap_or("none"), engine.display(), protocol())]
+    Protocol { client: Option<String>, engine: PathBuf },
     #[error(transparent)]
     Worker(#[from] JobsError),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[must_use]
+pub fn protocol() -> String {
+    let mut messages = schema_for!((WorkerOptions, Request, Response)).to_value();
+    messages.sort_all_objects();
+    let [first, second, third, fourth, ..] = <[u8; 16]>::from(Md5::digest(messages.to_string()));
+    format!("{:08x}", u32::from_be_bytes([first, second, third, fourth]))
+}
 
 pub async fn serve(input: impl AsyncRead + Unpin, output: impl AsyncWrite + Unpin, stopped: impl Future<Output = ()>) -> Result<(), ServeError> {
     let (mut requests, mut stopped) = (BufReader::new(input).lines(), pin!(stopped));
@@ -132,9 +152,9 @@ pub async fn serve(input: impl AsyncRead + Unpin, output: impl AsyncWrite + Unpi
     let options = tokio::select! {
         biased;
         () = &mut stopped => None,
-        line = requests.next_line() => Some(decoded::<WorkerOptions>(&line?.ok_or_else(|| Error::from(ErrorKind::UnexpectedEof))?)?),
+        line = requests.next_line() => Some(opening(&line?.ok_or_else(|| Error::from(ErrorKind::UnexpectedEof))?)?),
     };
-    let Some(WorkerOptions { source, worker: config, slots }) = options else {
+    let Some(WorkerOptions { source, worker: config, slots, .. }) = options else {
         drop(lines);
         return write(output, outgoing).await;
     };
@@ -171,6 +191,14 @@ pub async fn serve(input: impl AsyncRead + Unpin, output: impl AsyncWrite + Unpi
         }
     };
     finished.map_err(ServeError::from).and(ended)
+}
+
+fn opening(line: &str) -> Result<WorkerOptions, ServeError> {
+    let Spoken { protocol: client } = decoded(line)?;
+    match client {
+        Some(spoken) if spoken == protocol() => Ok(decoded(line)?),
+        client => Err(ServeError::Protocol { client, engine: env::current_exe().unwrap_or_default() }),
+    }
 }
 
 async fn read(
