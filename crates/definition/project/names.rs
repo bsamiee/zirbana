@@ -108,7 +108,6 @@ impl Key {
             "Deconstruct",
             "EqualityContract",
             "Equals",
-            "Finalize",
             "GetHashCode",
             "GetType",
             "Load",

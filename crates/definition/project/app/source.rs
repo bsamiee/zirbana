@@ -151,7 +151,7 @@ impl Base {
 #[record]
 #[schemars(description = "Build settings for a project of the repository.")]
 pub struct Package {
-    #[schemars(description = "Package folder, or a .NET project file, relative to the repository root.")]
+    #[schemars(description = "Path of the project relative to the repository root.")]
     pub path: Folder,
     #[schemars(description = "Custom build command run after installing dependencies. Replaces the default build command.", with = "Option<Vec<String>>", length(min = 1))]
     pub build: Option<NEVec<String>> = None,

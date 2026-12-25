@@ -350,7 +350,7 @@ impl<'machine> ProviderLocation<'machine> {
 // --- [RETIREMENT]
 
 #[record]
-#[schemars(rename = "RetireMachine", transform = builder(&["machine", "capacity", "providerId"]))]
+#[schemars(rename = "RetireMachine", description = "Server to remove from its provider account, declared where its machine was.", transform = builder(&["machine", "capacity", "providerId"]))]
 pub struct Retirement {
     pub machine: Id<{ Kind::Machine }>,
     #[schemars(description = "Account and location of the server to retire.")]

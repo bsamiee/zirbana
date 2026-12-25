@@ -5,7 +5,7 @@ use crate::schema::{builder, record, words};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[record]
-#[schemars(transform = builder(&["endpoint"]))]
+#[schemars(description = "OpenTelemetry collector that receives the metrics, logs and traces of every app.", transform = builder(&["endpoint"]))]
 pub struct Telemetry {
     #[schemars(description = "Collector base URL. HTTP exporters append the path for each signal.")]
     pub endpoint: Endpoint,
@@ -24,7 +24,7 @@ pub struct Telemetry {
 }
 
 #[record]
-#[schemars(rename = "Otlp", transform = builder(&["endpoint"]))]
+#[schemars(rename = "Otlp", description = "OTLP endpoint that receives one signal in place of the collector.", transform = builder(&["endpoint"]))]
 pub struct Exporter {
     #[schemars(description = "Exact endpoint for this signal, including its complete path for OTLP over HTTP.")]
     pub endpoint: Endpoint,

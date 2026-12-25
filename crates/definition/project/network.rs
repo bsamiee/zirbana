@@ -75,7 +75,7 @@ impl Vpc {
 }
 
 #[record]
-#[schemars(transform = builder(&["cidr"]))]
+#[schemars(description = "Address range of a network, with the machines and routes in it.", transform = builder(&["cidr"]))]
 pub struct Subnet {
     #[schemars(description = "Range of the subnet inside a block of its network. New subnets take `/16` to `/28` at AWS and DigitalOcean, and up to `/29` at Azure and Google Cloud.")]
     pub cidr: IpNet,
@@ -93,7 +93,7 @@ pub struct Subnet {
 }
 
 #[record]
-#[schemars(transform = builder(&["to", "via"]))]
+#[schemars(description = "Range of addresses that a subnet reaches through a machine of its network.", transform = builder(&["to", "via"]))]
 pub struct StaticRoute {
     pub to: IpNet,
     #[schemars(description = "The next hop. AWS, Azure, and Google use a machine in a separate subnet of this network. DigitalOcean uses a machine attached to the source subnet.")]
@@ -101,7 +101,7 @@ pub struct StaticRoute {
 }
 
 #[record]
-#[schemars(transform = builder(&[]))]
+#[schemars(description = "Gateway through which the machines of a DigitalOcean subnet reach the internet.", transform = builder(&[]))]
 pub struct Nat {
     #[schemars(description = "DigitalOcean NAT gateway size. Required when creating a gateway.")]
     pub size: Option<NonZero<u64>> = None,
@@ -119,18 +119,18 @@ pub struct Nat {
 #[schemars(rename = "NetworkProvider", description = "Cloud provider, account, and location of the private network.")]
 pub enum Provider {
     #[serde(rename = "aws.vpc")]
-    #[schemars(transform = builder(&["region"]))]
+    #[schemars(description = "Amazon VPC in one region.", transform = builder(&["region"]))]
     Aws(Region),
     #[from]
     #[serde(rename = "azure.virtualNetwork")]
-    #[schemars(transform = builder(&["subscription", "resourceGroup", "region"]))]
+    #[schemars(description = "Azure virtual network in one region of a resource group.", transform = builder(&["subscription", "resourceGroup", "region"]))]
     Azure(ResourceGroup),
     #[serde(rename = "digitalocean.vpc")]
-    #[schemars(transform = builder(&["region"]))]
+    #[schemars(description = "DigitalOcean VPC network in one region.", transform = builder(&["region"]))]
     Digitalocean(Region),
     #[from]
     #[serde(rename = "google.vpc")]
-    #[schemars(transform = builder(&["project"]))]
+    #[schemars(description = "Google Cloud VPC network of a project. Each of its subnets states a region.", transform = builder(&["project"]))]
     Google(CloudProject),
 }
 
@@ -224,11 +224,11 @@ impl Provider {
 #[schemars(description = "Private connectivity over an existing overlay network.")]
 pub enum Mesh {
     #[serde(rename = "tailscale.tailnet")]
-    #[schemars(transform = builder(&["tailnet"]))]
+    #[schemars(description = "Tailscale network that already connects the machines.", transform = builder(&["tailnet"]))]
     #[display("Tailscale {}", _0.tailnet)]
     Tailscale(Tailnet),
     #[serde(rename = "netbird.network")]
-    #[schemars(transform = builder(&["endpoint"]))]
+    #[schemars(description = "NetBird network that already connects the machines.", transform = builder(&["endpoint"]))]
     #[display("NetBird {}", _0.endpoint.as_ref().origin().ascii_serialization())]
     Netbird(Netbird),
 }

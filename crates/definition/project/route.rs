@@ -113,7 +113,7 @@ pub enum Edge {
 // --- [INGRESS]
 
 #[record]
-#[schemars(transform = builder(&["machine"]))]
+#[schemars(description = "Machine that receives the requests for every route, and the addresses that DNS records lead to.", transform = builder(&["machine"]))]
 pub struct Ingress {
     #[schemars(description = "The machine holding the stable route endpoint.")]
     pub machine: Id<{ Kind::Machine }>,
@@ -141,7 +141,7 @@ impl fmt::Display for Ingress {
 }
 
 #[record]
-#[schemars(transform = builder(&["email"]))]
+#[schemars(description = "ACME account that orders the TLS certificates of public routes.", transform = builder(&["email"]))]
 pub struct Acme {
     #[schemars(description = "Contact address for the ACME account.")]
     pub email: Email,

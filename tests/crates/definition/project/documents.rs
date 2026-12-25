@@ -80,6 +80,11 @@ fn a_text_with_two_answers_or_another_schema_is_no_document(#[case] text: &str, 
 #[case::address_in_place_of_a_store(r#""state":"postgresql://studio:hush@state.internal/studio""#, "state: unknown word, expected one of `aws.s3`, ")]
 #[case::option_twice(r#""local":{"postgres":{"jit":true,"jit":false}}"#, "local.postgres: duplicate key `jit`")]
 #[case::text_with_nul(r#""registry":"hush\u0000""#, "registry: the text holds a NUL character")]
+#[case::login_in_a_repository(r#""registry":"studio:hush@registry.internal/shop""#, "registry: the value is not an image repository, ")]
+#[case::password_that_breaks_an_address(r#""state":{"postgresStore":{"url":"postgresql://studio:hush/x@state.internal/studio"}}"#, "state.postgresStore.url: the value is not ")]
+#[case::secret_in_place_of_its_reference(r#""apps":[{"id":"app:web","source":{"node":{"path":"web"}},"settings":{"stripeKey":{"secret":"hush"}}}]"#, "apps[0].settings.stripeKey")]
+#[case::variable_no_process_can_hold(r#""local":{"containers":[{"id":"container:cache","image":"busybox","env":{"TOKEN":"hush\u0000"}}]}"#, "local.containers[0].env.TOKEN: the text holds a NUL character")]
+#[case::login_in_a_host(r#""environments":[{"id":"environment:live","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"deploy:hush@web"}}}]}]"#, "environments[0].machines[0].capacity.ssh.host: the value is not a host")]
 fn a_malformed_value_is_refused_by_its_place_and_what_to_write(#[case] stated: &str, #[case] want: &str) {
     let text = format!(r#"{{"schema":"{}","backend":"tools",{stated}}}"#, Version::VERSION);
     let refusal = Document::decode(text.as_bytes()).map_or_else(|error| error.to_string(), |_| String::new());
