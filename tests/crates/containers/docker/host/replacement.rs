@@ -25,7 +25,7 @@ use zirbana_docker::projects::replacement::{Handover, Retention};
 use zirbana_docker::{ConflictOwner, ContainerSpec, Docker, DockerError, Project};
 use zirbana_faults::{Fault, Line};
 
-use crate::{BOUND, ENDING, ORDERS, Outcome, PORT, STORED, at_each_write, changes, check, cut, echoed, echoing, engine, orders, port, project, refusal, shown, stated};
+use crate::{BOUND, ENDING, ORDERS, Outcome, PORT, STORED, at_each_write, changes, check, cut, echoed, echoing, engine, orders, port, project, refusal, shown, stated, until_killed};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -99,7 +99,7 @@ impl Trial {
             self.engine.upload(&self.project.container_name("store"), &[orders()]).await?;
         }
         let (docker, _wire) = cut(self.home.path(), line)?;
-        drop(line.until_killed(self.converge(&docker, "second")).await);
+        drop(until_killed(line, self.converge(&docker, "second")).await?);
         if line.lives() {
             docker.finished().await;
         }
@@ -165,7 +165,7 @@ async fn a_run_waits_for_the_replacement_an_earlier_one_was_dropped_from() -> Ou
         let trial = Trial::new(IN_TURN)?;
         trial.converge(&trial.engine, "first").await?;
         let (docker, _wire) = cut(trial.home.path(), line)?;
-        drop(line.until_killed(trial.converge(&docker, "second")).await);
+        drop(until_killed(line, trial.converge(&docker, "second")).await?);
         let web = trial.project.container_name("web");
         let (observed, replaced, predecessors) =
             tokio::join!(trial.engine.observe_project(&trial.project, BOUND), trial.engine.replacements(&trial.project), trial.engine.predecessors(&trial.project, &web));
@@ -191,7 +191,7 @@ async fn a_kept_predecessor_stays_until_its_handover_ends_as_asked_though_it_is_
         let listed = trial.engine.project_containers(&trial.project).await?;
         assert_eq!(listed.into_iter().filter(|held| trial.project.runs_currently(held)).filter_map(|held| held.id).collect::<Vec<_>>(), [second], "a predecessor is not the current version");
         let (docker, _wire) = cut(trial.home.path(), line)?;
-        drop(line.until_killed(docker.settle(&trial.project, &web, handover)).await);
+        drop(until_killed(line, docker.settle(&trial.project, &web, handover)).await?);
         trial.engine.settle(&trial.project, &web, handover).await.map_err(shown)?;
         if handover == Handover::Archive {
             trial.engine.launch(&first).await?;
