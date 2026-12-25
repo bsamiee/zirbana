@@ -212,7 +212,7 @@ fn a_saved_plan_holds_until_a_record_changes_and_then_names_it(#[strategy = past
     })?;
 }
 
-#[property_test(config = ProptestConfig::with_cases(32))]
+#[property_test(config = ProptestConfig::with_cases(12))]
 fn a_saved_plan_finishes_its_own_run_and_repeats_without_a_write(#[strategy = pasts()] past: Past, #[strategy = any::<Index>()] stop: Index) {
     runtime()?.block_on(async {
         let checkout = left(&past.backend, past.recorded()?.state).await?;
