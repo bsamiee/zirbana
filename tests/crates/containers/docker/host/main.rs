@@ -49,7 +49,7 @@ fn project(purpose: &str) -> Outcome<Project> {
 
 fn cut(folder: &Path, line: &Arc<Line>) -> Outcome<(Docker, AbortOnDropHandle<io::Result<()>>)> {
     let socket = folder.join(Uuid::new_v4().simple().to_string());
-    let wire = wire::http(&socket, Path::new(SYSTEM_SOCKET), line, |method| !matches!(*method, Method::GET | Method::HEAD))?;
+    let wire = wire::http(&socket, Path::new(SYSTEM_SOCKET), line, |method, _| !matches!(*method, Method::GET | Method::HEAD))?;
     Ok((Docker::connect(Host::socket(&socket))?, wire))
 }
 

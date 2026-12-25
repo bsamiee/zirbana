@@ -21,10 +21,9 @@ use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_leases::{Client, LeaseError, LeaseKey, LeaseState};
 use zirbana_registry::PinnedImage;
 
-use super::BUSYBOX;
 use crate::support::endpoint::{docker_host, local_docker};
 use crate::support::services::{LocalServices, decoded};
-use crate::support::{ENGINE, home, own, session, unique};
+use crate::support::{BUSYBOX, ENGINE, home, own, session, unique};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 

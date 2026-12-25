@@ -15,6 +15,11 @@ doctest = false
 bench = false
 
 [[test]]
+name = "contents"
+path = "../../../tests/crates/networking/dns/contents.rs"
+required-features = ["azure", "cloudflare", "digitalocean", "google"]
+
+[[test]]
 name = "host"
 path = "../../../tests/crates/networking/dns/host/main.rs"
 test = false
