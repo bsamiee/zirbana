@@ -50,7 +50,6 @@ pub(super) struct Model<'model> {
     pub(super) workloads: &'model Workloads,
     pub(super) evidence: &'model Evidence,
     pub(super) paths: &'model Routes,
-    pub(super) provisional: bool,
 }
 
 impl<'model> Model<'model> {
@@ -60,10 +59,9 @@ impl<'model> Model<'model> {
 
     pub(super) fn quotas(&self) -> impl Iterator<Item = &'model Quota> { self.evidence.quotas.iter().sorted_by_key(|quota| (&quota.scope, &quota.name)) }
 
-    pub(super) fn available(&self, machine: &Id<{ Kind::Machine }>, limits: &Limits, resource: Resource) -> Option<u64> {
-        let pending = self.provisional && resource == Resource::Disk && limits.disk_bytes.is_none() && self.evidence.pending_disk.contains(machine.name());
-        let held = || u64::try_from(required(self.neighbors(machine), resource)).unwrap_or(u64::MAX);
-        (!pending).then(|| limits.capacity(resource).unwrap_or_default().saturating_sub(held()))
+    pub(super) fn available(&self, machine: &Id<{ Kind::Machine }>, limits: &Limits, resource: Resource) -> u64 {
+        let held = u64::try_from(required(limits, self.neighbors(machine), resource)).unwrap_or(u64::MAX);
+        limits.capacity(resource).unwrap_or_default().saturating_sub(held)
     }
 
     pub(super) fn reaches(&self, edge: &'model Prerequisite) -> impl Iterator<Item = (&'model Id<{ Kind::Machine }>, Vec<&'model Id<{ Kind::Machine }>>)> {
@@ -79,8 +77,8 @@ impl<'model> Model<'model> {
         let limits = self.evidence.machines.get(machine.name());
         let resources = Resource::VARIANTS.iter().filter_map(move |&resource| {
             let limits = limits?;
-            let short = self.available(machine, limits, resource).is_some_and(|available| required(demands.iter().copied(), resource) > u128::from(available));
-            let (needed, held) = short.then(|| (amounts(demands.iter().copied(), resource), amounts(self.neighbors(machine), resource)))?;
+            let is_short = required(limits, demands.iter().copied(), resource) > self.available(machine, limits, resource).into();
+            let (needed, held) = is_short.then(|| (amounts(limits, demands.iter().copied(), resource), amounts(limits, self.neighbors(machine), resource)))?;
             Some(PlacementConflict::Capacity { machine: machine.name().clone(), resource, needed, held, observed: limits.capacity(resource) })
         });
         let ports = grouped::<_, _, Vec<_>>(demands.iter().flat_map(|&(demand, _)| demand.ports.iter().map(move |&port| (port, [&demand.workload]))));
@@ -139,7 +137,7 @@ impl<'model> Model<'model> {
 
     fn eligible(&self, demand: &'model Demand, machine: &'model Id<{ Kind::Machine }>, copies: &RangeInclusive<usize>) -> Result<RangeInclusive<usize>, PlacementConflict> {
         let limits = self.suitable(demand, machine)?;
-        let fits = Resource::VARIANTS.iter().filter_map(|&resource| self.available(machine, limits, resource)?.checked_div(demand.compute.amount(resource)));
+        let fits = Resource::VARIANTS.iter().filter_map(|&resource| self.available(machine, limits, resource).checked_div(demand.amount(limits, resource)));
         let most = fits.min().map_or(*copies.end(), |fits| usize::try_from(fits).unwrap_or(usize::MAX).min(*copies.end()));
         self.unreachable(demand, machine).chain(self.overcommitted([(demand, machine, (*copies.start()).max(1))])).next().map_or_else(|| Ok(*copies.start()..=most), Err)
     }
@@ -183,11 +181,11 @@ impl<'model> Model<'model> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn required<'demand>(placed: impl IntoIterator<Item = (&'demand Demand, usize)>, resource: Resource) -> u128 {
-    placed.into_iter().map(|(demand, copies)| u128::from(demand.compute.amount(resource)) * copies as u128).sum()
+fn required<'demand>(limits: &Limits, placed: impl IntoIterator<Item = (&'demand Demand, usize)>, resource: Resource) -> u128 {
+    placed.into_iter().map(|(demand, copies)| u128::from(demand.amount(limits, resource)) * copies as u128).sum()
 }
 
-fn amounts<'demand>(placed: impl IntoIterator<Item = (&'demand Demand, usize)>, resource: Resource) -> BTreeMap<Address, u128> {
-    let amounts = placed.into_iter().map(|(demand, copies)| (demand.workload.clone(), required([(demand, copies)], resource)));
+fn amounts<'demand>(limits: &Limits, placed: impl IntoIterator<Item = (&'demand Demand, usize)>, resource: Resource) -> BTreeMap<Address, u128> {
+    let amounts = placed.into_iter().map(|(demand, copies)| (demand.workload.clone(), required(limits, [(demand, copies)], resource)));
     amounts.filter(|(_, amount)| *amount > 0).collect()
 }

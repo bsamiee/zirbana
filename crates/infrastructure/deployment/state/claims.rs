@@ -2,7 +2,8 @@ use core::error::Error;
 use core::fmt::Display;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::nonpoison::Mutex;
+use std::sync::Arc;
 
 use futures::future::{BoxFuture, OptionFuture};
 use object_store::path::Path;
@@ -164,7 +165,7 @@ impl Claim {
     pub fn state(&self) -> Arc<Snapshot> { self.joined(&self.held.state()) }
 
     fn joined(&self, held: &zirbana_state::Snapshot<Address, Snapshot>) -> Arc<Snapshot> {
-        let mut current = self.joined.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut current = self.joined.lock();
         let known = current.as_ref().filter(|(version, _)| *version == held.version()).map(|(_, state)| Arc::clone(state));
         known.unwrap_or_else(|| Arc::clone(&current.insert((held.version(), Arc::new(joined(self.outside.clone(), held, |_| true)))).1))
     }
