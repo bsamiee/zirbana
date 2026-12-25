@@ -182,7 +182,7 @@ async fn a_queue_moves_once_no_home_holds_its_work_and_each_send_is_handled_once
     for receiver in [ARCHIVE, MEDIA] {
         place(&case, Some(receiver)).await?;
     }
-    let held = case.stored(ServiceKind::RelationalDatabase).await?;
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
     let backend = Backend { case, api: Database::open(&held, "api_db")?, media: Database::open(&held, "media_db")?, archive: Database::open(&held, "archive_db")? };
     let Backend { api, media, archive, .. } = &backend;
     let mut server = PgConnection::connect_with(&endpoints(&held)?.options("postgres")?).await?;
@@ -247,7 +247,7 @@ async fn an_app_whose_queue_is_withdrawn_keeps_its_access_until_the_last_job_is_
         Value::from_iter(kept.into_iter().chain(draft.map(|resources| ("draft", resources))))
     };
     let withdraw = || case.apply(apps(None), shared(ResourceKind::Postgres, &[]));
-    let held = case.stored(ServiceKind::RelationalDatabase).await?;
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
     let (api, media, stream) = (Database::open(&held, "api_db")?, Database::open(&held, "media_db")?, Database::open(&held, EVENTS)?);
     let relays = async || sqlx::query_as::<_, (String, i32)>("SELECT rolname::text, rolconnlimit FROM pg_roles WHERE rolcanlogin AND rolname LIKE '%\\_mover' ORDER BY 1").fetch_all(&api.admin).await;
     let limits = relays().await?;
@@ -316,7 +316,7 @@ async fn an_upgrade_refused_at_a_grant_leaves_the_former_definition_serving_and_
     let case = LocalServices::new("host-upgrade").await?;
     let deploy = || case.apply(json!({"media": {"inbox": {"receive": {"queue": uploads()}}}, "notify": {"uploads": {"queue": uploads()}}}), shared(ResourceKind::Postgres, &[]));
     deploy().await?;
-    let held = case.stored(ServiceKind::RelationalDatabase).await?;
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
     let inbox = Database::open(&held, INBOX)?;
     let mut producer = login(endpoints(&held)?.server, PRODUCER, credential(&held, PRODUCER, Generated::Password)?, INBOX).await?;
 

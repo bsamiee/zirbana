@@ -11,7 +11,7 @@ use zirbana::errors::Site;
 use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Origin, Segment};
-use zirbana::resource::postgres::{Extension, Limits, Setting};
+use zirbana::resource::postgres::{Extension, Limits, Percent, Setting};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::{EngineRole, engine_role, image, parameters};
 use zirbana_placement::services::{self as placed, Share, ShareKind};
@@ -107,7 +107,7 @@ impl<'request> DatabaseRequest<'request> {
             replicas: *replicas,
             surge: *surge,
             reserved_connections: *reserved_connections,
-            temp_file_percent: *temp_file_percent,
+            temp_file_percent: temp_file_percent.map(Percent::get),
         }
     }
 }

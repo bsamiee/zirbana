@@ -95,7 +95,7 @@ impl SchemaInputs {
                 })
             })
             .collect::<Vec<_>>();
-        let folders = requested.iter().map(|&(_, _, sql)| sql.folder.as_path()).collect::<BTreeSet<_>>();
+        let folders = requested.iter().map(|&(_, _, sql)| &*sql.folder).collect::<BTreeSet<_>>();
         let (files, failed): (BTreeMap<_, _>, Vec<_>) = stream::iter(folders)
             .map(async |folder| read(&root.join(folder)).await.map(|files| (folder, Arc::new(files))).map_err(|error| (folder, Arc::new(error))))
             .buffered(bound.get())
@@ -105,11 +105,11 @@ impl SchemaInputs {
             .partition_result();
         let users = requested.clone();
         let inputs = requested.into_iter().filter_map(|(instance, owner, sql)| {
-            let files = Arc::clone(files.get(sql.folder.as_path())?);
+            let files = Arc::clone(files.get(&*sql.folder)?);
             Some((instance.clone(), [(owner.clone(), SchemaInput::Captured(Arc::new(CapturedSchema::new(files, sql))))]))
         });
         let failed = failed.into_iter().flat_map(|(folder, error)| {
-            let owners = users.iter().filter(move |(_, _, sql)| sql.folder.as_path() == folder);
+            let owners = users.iter().filter(move |(_, _, sql)| &*sql.folder == folder);
             owners.map(move |(_, owner, _)| ((*owner).clone(), Arc::clone(&error).into()))
         });
         (Self(zirbana::errors::grouped(inputs)), failed.collect())

@@ -1,3 +1,4 @@
+
 mod guest;
 
 use core::error::Error;
@@ -46,7 +47,7 @@ fn specified(fields: &str, now: Timestamp, observed: &[ContainerInspectResponse]
 #[case::shortened_since_it_was_made(TWO_DAYS, SEARCH, &[], Some(("held", 5)), Some(5))]
 #[case::a_record_of_another_container(TWO_DAYS, SEARCH, &[], Some(("other", 5)), Some(18))]
 #[case::a_label_that_holds_no_time(TWO_DAYS, SEARCH, &[("zirbana.deadline", "soon")], None, Some(48))]
-#[case::another_policy(r#","lifetime":{"expiring":{"time":"2d","renew":"activity"}}"#, SEARCH, &[], None, Some(48))]
+#[case::another_policy(r#","lifetime":{"expiring":{"time":"2d","renew":true}}"#, SEARCH, &[], None, Some(48))]
 #[case::another_name(TWO_DAYS, "zirbana.tools.local.other", &[], None, Some(48))]
 #[case::another_project(TWO_DAYS, SEARCH, &[("zirbana.project", "shop.local")], None, Some(48))]
 #[case::a_container_that_stays(r#","command":["sleep","300"]"#, SEARCH, &[], Some(("held", 5)), None)]
