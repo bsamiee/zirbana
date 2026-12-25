@@ -1,4 +1,3 @@
-#![cfg_attr(feature = "layout", feature(normalize_lexically))]
 #![feature(nonpoison_mutex, sync_nonpoison)]
 
 mod client;
@@ -16,7 +15,8 @@ mod transfer;
 pub use client::{Client, InspectedImage, PinnedImage};
 pub use credentials::{AuthConfig, Credential, Host};
 pub use errors::RegistryError;
-pub use index::{Variant, sha256};
+pub use index::{Variant, canonical_digest, decode, sha256};
 #[cfg(feature = "layout")]
 pub use layout::Layout;
-pub use oci_client::client::{ClientConfig, ClientProtocol};
+pub use oci_client::client::{Certificate, CertificateEncoding, ClientConfig, ClientProtocol};
+pub use repository::{digested, tagged};

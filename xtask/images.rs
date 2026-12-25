@@ -7,7 +7,7 @@ use cargo_metadata::Metadata;
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
 use oci_spec::distribution::Reference;
-use toml_edit::DocumentMut;
+use toml_edit::{DocumentMut, Value};
 use zirbana_registry::{AuthConfig, Client, PinnedImage};
 
 use crate::files;
@@ -37,10 +37,17 @@ pub(crate) async fn pin(workspace: &Metadata, keys: &[String]) -> Result<(), Box
             catalog.iter_mut().map(move |(key, row)| (index, file, key, row))
         })
         .filter(|(_, _, key, _)| selected.is_empty() || selected.contains(key.get()))
-        .map(|(index, path, key, row)| {
+        .flat_map(|(index, path, key, row)| {
+            let settings = match row.as_value_mut() {
+                Some(Value::Array(releases)) => releases.iter_mut().map(Some).collect(),
+                setting => vec![setting],
+            };
+            settings.into_iter().map(move |setting| (index, path, key.get().to_owned(), setting))
+        })
+        .map(|(index, path, key, setting)| {
             let file = path.display();
             let missing = || format!("{file}: image `{key}` needs an OCI reference");
-            let setting = row.as_value_mut().ok_or_else(missing)?;
+            let setting = setting.ok_or_else(missing)?;
             let source = setting.as_str().ok_or_else(missing)?;
             let parsed = source.parse::<Reference>().map_err(|error| format!("{file}: image `{key}`: {error}"))?;
             let tagged = source.split_once('@').map_or(source, |(head, _)| head);
