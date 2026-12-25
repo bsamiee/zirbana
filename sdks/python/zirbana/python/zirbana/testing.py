@@ -1,6 +1,6 @@
 """Use isolated databases described by a request or by generated application resources."""
 
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import AbstractContextManager, contextmanager, suppress
 import json
 from pathlib import Path
@@ -18,8 +18,7 @@ class _Fixture[Resource](Protocol):
     @property
     def request(self) -> Mapping[str, object]: ...
 
-    @property
-    def read(self) -> Callable[[Mapping[str, str]], Resource]: ...
+    def read(self, values: Mapping[str, str], /) -> Resource: ...
 
 
 class FixtureError(RuntimeError):
@@ -61,8 +60,8 @@ def _ask(child: Popen[bytes], method: str, **params: object) -> Any:
     match next((reply for reply in map(json.loads, child.stdout or ()) if reply["id"] != 0), None):
         case None:
             raise CalledProcessError(child.wait(), child.args)
-        case {"error": {"code": code, "message": message, **details}}:
-            raise FixtureError(code, message, details.get("data"))
+        case {"error": error}:
+            raise FixtureError(**error)
         case reply:
             return reply["result"]
 
@@ -75,9 +74,8 @@ def fixture[Resource](source: _Fixture[Resource], *, engine: Engine | None = Non
 def fixture(source: Postgres | _Fixture[object], *, engine: Engine | None = None, instance: Literal["shared", "own"] = "shared") -> Generator[object]:
     """Lease a fresh database and release it on scope exit. A failure ends the engine that holds the lease, which releases it and leaves the failure to the caller."""
     engine = engine or Engine()
-    folder = Path(engine.directory or ".").absolute()
     request, read = (serialize(source)[0], fixtures.database.read) if isinstance(source, Postgres) else (source.request, source.read)
-    idle = _idle.setdefault((engine.executable, folder, frozendict(engine.environment)), [])
+    idle = _idle.setdefault((engine.executable, Path(engine.directory or ".").absolute(), frozendict(engine.environment)), [])
     child = _resumed(idle) or engine.start("internal", "hold", stdin=PIPE, stdout=PIPE)
     try:
         lease = _ask(child, "fixture", request=request, instance=instance)
