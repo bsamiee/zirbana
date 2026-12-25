@@ -51,16 +51,6 @@ impl fmt::Display for PrivatePath {
     }
 }
 
-impl PrivatePath {
-    #[must_use]
-    pub fn accepts_source(&self, address: IpAddr) -> bool { accepts(self.source, address) }
-
-    #[must_use]
-    pub fn address(&self, addresses: impl IntoIterator<Item = IpAddr>) -> Option<IpAddr> {
-        addresses.into_iter().filter(|&address| accepts(self.destination, address)).min_by_key(|&address| (Some(address) != self.observed, address))
-    }
-}
-
 struct End<'run> {
     machine: &'run Id<{ Kind::Machine }>,
     subnet: Option<(&'run Vpc, &'run Subnet)>,
@@ -77,7 +67,7 @@ impl<'run> Attachments<'run> {
     fn new(document: &Document, environment: &'run Environment, evidence: &'run Evidence, provisional: bool) -> Self {
         let ends = environment.machines.iter().map(|Machine { id: machine, .. }| {
             let listed = evidence.addresses.get(machine.name());
-            let pending = provisional && listed.is_none() && evidence.pending_network.contains(machine.name());
+            let pending = provisional && listed.is_none() && evidence.allocating.contains(machine.name());
             let subnets = environment.subnets_for(machine).flat_map(|(network, subnet)| {
                 let held = listed.into_iter().flatten().copied().filter(move |&address| accepts(subnet.cidr, address)).map(Some);
                 held.chain(pending.then_some(None)).map(move |address| End { machine, subnet: Some((network, subnet)), range: subnet.cidr, address })

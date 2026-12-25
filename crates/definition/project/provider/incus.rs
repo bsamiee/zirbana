@@ -60,7 +60,7 @@ pub enum Endpoint {
 }
 
 text! {
-    SocketPath("the path of a Unix socket such as `/var/lib/incus/unix.socket`, from `/`", r"/[^\x00]+");
+    SocketPath(withheld "the path of a Unix socket such as `/var/lib/incus/unix.socket`, from `/`", r"/[^\x00]+");
 }
 
 impl Deref for SocketPath {

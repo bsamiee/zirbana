@@ -174,7 +174,7 @@ impl LocalEnvironment<'_> {
                 (Some((_, observed, _)), _) if observed.volumes.iter().all(|volume| volume.name != unit) => Reached::New,
                 (Some(_), _) => Reached::Silent("its server does not run"),
             };
-            let reviewed = Review::of(instance, inputs, is_compatible, |_| true, server).await;
+            let reviewed = Review::of(instance, (inputs, state), is_compatible, |_| true, server).await;
             reviewed.unwrap_or_else(|error| Review { failures: vec![(instance.address(), error)], ..Review::default() })
         });
         let read = join_all(read).await.into_iter().map(|Review { live, failures, .. }| (live, failures));

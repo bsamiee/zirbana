@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
+use crate::decoding::variables;
 use crate::errors::{InvalidValue, Refusal, Site};
 use crate::names::{Folder, VariableName, text};
 use crate::schema::{builder, record};
@@ -158,6 +159,7 @@ pub struct Package {
     #[schemars(description = "Cache directories relative to the repository root, preserved between builds.")]
     pub cache: Vec<Folder> = Vec::new(),
     #[schemars(description = "Build environment. Every environment deploys the same build, so state values that differ between them as app settings.")]
+    #[serde(deserialize_with = "variables")]
     pub env: BTreeMap<VariableName, String> = BTreeMap::new(),
 }
 
@@ -171,7 +173,7 @@ pub struct Crate {
 }
 
 text! {
-    BinaryName("a Cargo binary, such as `worker`: ASCII letters, digits, `_` and `-`, with no `-` first", "[A-Za-z0-9_][A-Za-z0-9_-]*");
+    BinaryName(named "a Cargo binary, such as `worker`: ASCII letters, digits, `_` and `-`, with no `-` first", "[A-Za-z0-9_][A-Za-z0-9_-]*");
 }
 
 #[record]

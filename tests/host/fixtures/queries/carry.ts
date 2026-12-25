@@ -57,6 +57,13 @@ const write = async (client: ISql) => {
 };
 await sql.begin(async (transaction) => {
     await write(transaction);
+    const [whole] = await queries.db.writeSample(transaction, 3, 'whole', null, null, null, 10n, null, null, null, null, null, null, null, null, null);
+    assert.equal(whole?.price, '10.00');
     await transaction.rollback();
 });
 assert.deepEqual(await write(sql), expected);
+
+for (const prepare of [true, true, false]) {
+    await using pooled = postgres(process.env['POOL_URL']!, { transform: postgres.camel, prepare, max: 1 });
+    for (const _ of [1, 2]) assert.equal((await queries.db.import(pooled)).length, 2, `through the pooler where the client prepares: ${prepare}`);
+}

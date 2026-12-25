@@ -115,17 +115,16 @@ Definitions accept these choices, and a deployment does not carry them out. `pla
 |  [06]   | `existing` of a Cloudflare tunnel                            | Engine writes its routes. Use `adopt`           | Environment      |
 |  [07]   | `selfHosted: ['rustfs']` with a bucket                       | Machines run SeaweedFS                          | Apps that use it |
 |  [08]   | `major` of an instance on a machine                          | One version is pinned, 19 for PostgreSQL        | Environment      |
-|  [09]   | Route without `ingress`, stated or from `zone`               | No machine is chosen to answer                  | Environment      |
-|  [10]   | `logs` of a daemon, `after` between scopes                   | `systemd` has neither                           | Environment      |
-|  [11]   | `aws.rds`, `azure.flexibleServer`, `google.cloudSql`         | Prices only                                     | Apps that use it |
-|  [12]   | `objectStorage` of AWS and Cloudflare, `digitalocean.spaces` | No bucket is created                            | Apps that use it |
-|  [13]   | `digitalocean.postgres` with `structure`, queue or stream    | Plain databases only                            | Apps that use it |
-|  [14]   | New `digitalocean.postgres` server with extensions           | Its extensions are unknown before the order     | Apps that use it |
-|  [15]   | Machine without image, `order`, `existing` or `adopt`        | Prices only                                     | What runs there  |
-|  [16]   | `staticRoute` in a `vpc` without `provider`                  | Needs a cloud network                           | That network     |
-|  [17]   | Private route, ingress machine in no `vpc` subnet            | Nothing listens, and the plan does not say so   | Nothing          |
-|  [18]   | Backups of buckets, `kv` and hosted databases                | Left out, and the plan lists them               | Nothing          |
-|  [19]   | `retireMachine` of a Hostinger server                        | Cancel it at Hostinger                          | Its removal      |
+|  [09]   | `logs` of a daemon                                           | `systemd` has no such limit                     | Environment      |
+|  [10]   | `aws.rds`, `azure.flexibleServer`, `google.cloudSql`         | Prices only                                     | Apps that use it |
+|  [11]   | `objectStorage` of AWS and Cloudflare, `digitalocean.spaces` | No bucket is created                            | Apps that use it |
+|  [12]   | `digitalocean.postgres` with `structure`, queue or stream    | Plain databases only                            | Apps that use it |
+|  [13]   | New `digitalocean.postgres` server with extensions           | Its extensions are unknown before the order     | Apps that use it |
+|  [14]   | Machine without image, `order`, `existing` or `adopt`        | Prices only                                     | What runs there  |
+|  [15]   | `staticRoute` in a `vpc` without `provider`                  | Needs a cloud network                           | That network     |
+|  [16]   | Private route, ingress machine in no `vpc` subnet            | Nothing listens, and the plan does not say so   | Nothing          |
+|  [17]   | Backups of buckets, `kv` and hosted databases                | Left out, and the plan lists them               | Nothing          |
+|  [18]   | `retireMachine` of a Hostinger server                        | Cancel it at Hostinger                          | Its removal      |
 
 On a Mac, `up` refuses the daemon settings `launchd` lacks: `attempts`, `ready: 'notify'`, a stop signal other than `TERM`, `after`, and limits of `memory` and `cpus`.
 

@@ -7,7 +7,7 @@ use zirbana::hosting::{self, ResourceKind, SelfHostedService, ServiceKind, Workl
 use zirbana::project::Document;
 use zirbana::reference::Address;
 
-use super::names::derived;
+use super::names::server;
 use super::requests::{RequestedShare, connection_copies, requested};
 use super::{Hosting, Instance, InstancePlacement, NativeNames, hosted_service};
 use crate::catalog::{ServiceEngine, engines, interface, major};
@@ -73,7 +73,7 @@ fn selected<'definition>(requests: Vec<RequestedShare>, declared: &'definition [
     });
     let mut shared = grouped::<_, _, Vec<_>>(shared);
     let alone = alone.into_iter().map(|(kind, share)| {
-        let name = native.instances.get(&share.owner).cloned().unwrap_or_else(|| derived(kind.server(), &share.owner));
+        let name = native.instances.get(&share.owner).cloned().unwrap_or_else(|| server(kind.server(), &share.owner));
         Instance { name, declared: None, category: kind.server(), shares: vec![share], placed: Selected { kind, stated: None } }
     });
     let named = declared.iter().map(|instance| {

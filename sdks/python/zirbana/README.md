@@ -1,52 +1,78 @@
 # [ZIRBANA]
 
-Declare a backend in Python, run it on a laptop, deploy it to Linux machines and test against its real services. The wheel holds the engine for your platform.
-
-From a Python project, point uv at the SDK in a Zirbana checkout. The `postgres` extra installs Psycopg for sending jobs.
+`zirbana` lets a team declare its backend in Python: the apps, the PostgreSQL databases, caches, buckets and queues they need, and the Linux machines that run them. `zirbana up` starts that definition on a laptop, and `zirbana apply` deploys it over SSH. Apps also use this package to send and handle jobs, and tests to get a real PostgreSQL database.
 
 ```sh
-uv add --editable '/path/to/zirbana/sdks/python/zirbana[postgres]'
+uv add zirbana
 ```
 
-Python 3.15 or later runs the definition. Services run in Docker containers, on macOS or Linux.
+- Python 3.15 or later, on Linux (x64, arm64) or a Mac with Apple silicon
+- Docker for everything that runs on your computer. [Without one](../../../docs/design/development.md#06-docker), Zirbana installs it
+- [Engine](#06-engine), a native program which the wheel contains and which provides the `zirbana` command
+- Psycopg to send jobs, which `uv add 'zirbana[postgres]'` installs
+
+No version is on PyPI before the first release. Until then, [install the package from a checkout](#061-checkout).
 
 ## [01]-[DECLARE]
 
-Write `backend.py` in your project directory. Export the backend as `project`.
+Write `backend.py` in the folder of your project. `project` is the backend, here with one app and its database.
 
 ```python
-from zirbana import app, backend, node, postgres
+from zirbana import app, backend, environment, machine, postgres, python, ssh
 
-project = backend(
-    "studio",
-    app(
-        "portfolio",
-        node("./apps/portfolio", env={"BUILD_PROFILE": "release"}),
-        resources={"db": postgres(extensions=["pg_trgm"])},
-        settings={"log_level": "info"},
-        processes={"web": {"entry": ["node", "server.ts"], "port": 8080}},
-    ),
+shop = app(
+    "shop",
+    python("./shop"),
+    resources={"db": postgres()},
+    processes={"web": {"entry": ["python", "-m", "shop"], "port": 8080}},
 )
+host = machine("web", ssh(host="203.0.113.7"))
+
+project = backend("studio", shop, environment("production", host))
 ```
+
+In `shop/shop/__main__.py`, the app reads its connection from a module that Zirbana generates:
+
+```python
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import os
+import psycopg
+from shop.app_resources import get_db
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        with psycopg.connect(get_db().pool_url) as db:
+            name = db.info.dbname
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(name.encode())
+
+
+HTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler).serve_forever()
+```
+
+`shop` is a uv project that depends on `psycopg[binary]`, and `uv.lock` stands in its folder or above. Start everything, and ask the app from a second terminal:
 
 ```sh
 uv run zirbana up
+curl http://127.0.0.1:8080/
 ```
 
-Each builder returns a value of its own class, which other builders take: `app()` an `App`, `aws.ec2()` an `aws.Ec2`. Write options without a builder as a dict. Providers have a module each, such as `from zirbana import aws`.
+It answers `shop_db`. [Deployment](../../../README.md#03-deploy) to the machine takes its SSH key and `uv run zirbana apply production`.
 
-- Pass an app where it is referred to, or one of its processes as `portfolio.processes["web"]`
-- Use text, numbers and booleans for plain settings and `secret()` for settings supplied by the environment's secret store
-- Values in `env` are text in the image of every environment. State secrets and values that differ as settings
-- A mistake in the definition names the line of the argument or key at fault
+Suppliers have a module each, such as `from zirbana import aws`. [Shape](../../../docs/SHAPE.md) explains the whole definition.
 
 ## [02]-[APP_ACCESS]
 
-For a Python app, `zirbana generate` writes `app_resources/__init__.py` inside the app package. With `postgres(queries="./queries")`, generation needs Docker and writes a callable for each SQL file. In a package named `shop` with `search.sql`, import `get_db` and `queries` with `from shop.app_resources import get_db, queries`, then execute `cursor.execute(*queries.db.search(term))` on a Psycopg `RawCursor` or await it on an `AsyncRawCursor`.
+`zirbana generate` writes `app_resources/__init__.py` into the package of each app, and `up` does so before it starts them. The module imports nothing from this package, so an app needs `zirbana` among its own dependencies only to send or handle jobs.
+
+- Readers such as `get_db()` name every variable that is missing. `uv run zirbana exec app:shop -- <command>` runs a program with all of them
+- With `postgres(queries="./queries")`, `cursor.execute(*queries.db.search(term))` runs `search.sql` on a Psycopg `RawCursor`
 
 ## [03]-[JOBS]
 
-Send a job in the transaction that records the change. On an `AsyncConnection`, await `send` and `signal`. For [named queries](../../../docs/design/postgresql.md) in that transaction, open a `RawCursor` on the same connection.
+Pass the connection with the open transaction to `send`. Its rows and the job commit together, or neither does.
 
 ```python
 from datetime import timedelta
@@ -54,65 +80,75 @@ import psycopg
 from shop.app_resources import get_db, get_receipts
 from zirbana.jobs import send
 
-with psycopg.connect(get_db().pool_url) as db:
-    db.execute("INSERT INTO orders (id) VALUES (%s)", ("A-1",))
-    send(db, get_receipts(), {"order": "A-1"}, key="A-1", delay=timedelta(minutes=5))
+
+def place_order(order: str) -> None:
+    with psycopg.connect(get_db().pool_url) as db:
+        db.execute("INSERT INTO orders (id) VALUES (%s)", (order,))
+        send(db, get_receipts(), {"order": order}, delay=timedelta(minutes=5))
 ```
 
-Jobs run [at least once](../../../crates/messaging/jobs/README.md). Write each handler so that it can run again for the same job, after a retry, a lost worker or an upgrade of the engine. `job.id` is the same on every attempt, so use it to name an outside effect, and record a result with `job.step`.
+On an `AsyncConnection`, await `send` and `signal`. If the connection is lost during the commit, look for the row before you repeat the transaction. When it is there, the job is too.
 
-`work` runs a handler for each job. Here `next_number` and `deliver` are async functions of the app.
+`work` runs an async handler for each job of a queue the app receives, up to `slots` at once. Here `deliver` is a function of the app.
 
 ```python
 import asyncio
 from datetime import timedelta
 from mail.app_resources import get_receipts
-from zirbana.jobs import Failed, Job, work
+from mail.delivery import deliver
+from zirbana.jobs import Job, work
 
 
-async def handle(job: Job) -> Failed | None:
-    number = await job.step("number", next_number)
-    try:
-        await job.wait("paid", timeout=timedelta(days=3))
-    except TimeoutError:
-        return Failed("nobody paid")
-    await job.step("mail", lambda: deliver(job.payload, number))
-    return None
+async def handle(job: Job) -> None:
+    await deliver(job.payload, idempotency_key=job.id)
 
 
 asyncio.run(work(get_receipts(), handle, slots=10, handler_timeout=timedelta(minutes=2)))
 ```
 
-- Return nothing to complete a job, `Retry(delay, reason)` to repeat it and `Failed(reason)` to keep it as a dead letter. An exception repeats it
-- `job.step` records a result once, as JSON holds it. Later attempts read it back, so keep steps, sleeps and waits in one order
-- No attempt passes a step that raised. Return `Failed` or `Retry` after catching its error
-- `job.sleep` and `job.wait` suspend the job, free its slot and cancel this attempt
-- `signal(db, get_receipts(), "paid", payload)` answers a wait, before or after the job reaches it
-- `schedules=[{"cron": "0 4 * * * [Europe/Vienna]", "name": "nightly"}]` sends a job at each time
-- SIGTERM drains the worker and leaves handlers their `grace`. Pass an `asyncio.Event` as `shutdown` to drain it yourself, or outside the main thread
-- Cancelling `work` once drains it. Cancelling again kills the engine and waits for handler cleanup
-- `subscribe(get_events(), "mailer", handle, position="end")` reads a stream. Workers of one name share its records, and each name gets all of them
+Jobs run at least once. When a worker dies after the mail left and before the database recorded it, the job runs again. `job.id` is the same on every attempt, so pass it to an outside service as its idempotency key. [Jobs and streams](../../../docs/design/jobs-and-streams.md) covers retries, workflows, schedules and streams, and what a change of a handler does to open jobs.
+
+- Handlers that return nothing complete their job. An exception repeats it after a wait, with the error as its reason
+- Return `Retry(timedelta(minutes=10))` to choose the wait, or `Failed(reason)` to keep the job as a dead letter without another attempt
+- Handlers are cancelled when `handler_timeout` passed, a shutdown ran out of time or another worker took the job. The job runs again, even if the handler completes
+- State a `handler_timeout`. Without one, a handler that hangs keeps its slot forever
+- After SIGTERM, running handlers have 8 seconds to finish, which `grace` changes. A second one ends the process
+- Pass an `asyncio.Event` as `shutdown` to start this shutdown yourself. Outside the main thread, or beside a SIGTERM handler of your own, `work` needs it
+- Cancelling `work` starts the same shutdown. Cancelling it again kills the engine and waits for the cleanup of the handlers
+- `work` returns after that shutdown. It raises when the database refuses it or its engine ends, so let the process exit and start again
+- `job.step(name, effect)` takes an async function and returns what JSON keeps of the result, so a tuple comes back as a list
+- Attempts cannot complete after a step whose effect raised. If you catch its error, return `Failed` or `Retry`
+- `job.wait(name, timeout=...)` returns the payload of the signal and raises `TimeoutError` without one
+- When the program uses OpenTelemetry, a handler runs in the trace of its sender
 
 ## [04]-[TEST]
 
-`fixture` starts a real PostgreSQL database for one synchronous scope and releases it at scope exit.
+`fixture` creates a PostgreSQL database for one scope and deletes it at the end of the scope. It works in every test runner.
 
 ```python
 import psycopg
-from shop.app_resources import fixtures
+from zirbana import postgres
 from zirbana.testing import fixture
 
-with fixture(fixtures.db) as db, psycopg.connect(db.pool_url) as connection:
-    database = connection.info.dbname
+
+def test_finds_a_similar_word() -> None:
+    with fixture(postgres(extensions=["pg_trgm"])) as db, psycopg.connect(db.pool_url) as connection:
+        assert connection.execute("SELECT similarity('guest', 'guests') > 0.5").fetchone() == (True,)
 ```
 
-- Pass a generated fixture from `<package>.app_resources`, or a request such as `postgres(extensions=["pg_trgm"])`, and run from the project root
-- Fixtures of a test run share one server, each with its own database. Pass `instance="own"` for a dedicated server
-- `FixtureError` holds the engine's refusal, with its `code` and `data`. A failing test keeps its own error
-- Pass `engine=Engine(directory="/srv/studio")` when tests start outside the project root
-- From a source checkout, `zirbana` on `PATH` runs. An installed package without its engine raises `FileNotFoundError`
+For the tables, extensions and settings of an app, pass `fixtures.db` from its `app_resources` in place of `postgres(...)`.
+
+Fixtures of one test process share a server, each with its own database. The server holds its data in memory with `fsync` off, so no fixture can test a crash. [Development](../../../docs/design/development.md#05-fixtures) lists what a fixture contains.
+
+- Fixtures hold no rows and no queue, so `send` fails in them. Run such a test under `uv run zirbana exec app:shop -- <command>`
+- `instance="own"` starts a server for one fixture, to count connections or change logins
+- `FixtureError` holds the reason of the engine when it refuses a fixture, with its `code` and `data`
+- Tests that start outside the project pass `engine=Engine(directory="/srv/studio")`
+- `fixture` blocks while the database starts, also in an async test
 
 ## [05]-[OPERATE]
+
+`Engine` runs any [command](../../../cli/README.md) from a program.
 
 ```python
 import json
@@ -124,6 +160,30 @@ plan.check_returncode()
 print(json.loads(plan.stdout))
 ```
 
-- `run` returns a `CompletedProcess` with both output streams as bytes. Past `timeout` seconds it asks the engine to stop and waits for it
-- `start` returns a `Popen` for logs and interactive commands. `await engine.start_async(...)` returns an `asyncio.subprocess.Process`
-- `environment` adds variables to this process's own, and `executable` selects another engine
+- `run` returns both output streams as bytes and the [exit status](../../../cli/README.md#03-results), also of a command that failed
+- Past `timeout` seconds, `run` asks the engine to stop, waits until it has and raises `TimeoutExpired` with what it wrote
+- Repeat an `apply` that was stopped. It [continues with what is missing](../../../cli/README.md#041-apply_stopped)
+- `start` returns a `Popen` on the program's own streams, for `logs --follow` and commands that need a terminal. `start_async` returns an `asyncio` process
+- `environment` adds variables to those of the program
+- `Engine` runs `backend.py` with the Python of the program, as it puts the folder of that interpreter first on `PATH`
+
+## [06]-[ENGINE]
+
+`work`, `fixture` and `Engine` all start the engine. They take the first of these:
+1. `executable` of the `Engine`, as a path or a name on `PATH`
+2. `zirbana` as the installed wheel recorded it, in the `bin` folder of the environment
+3. `bin/zirbana` in the target of `pip install --target`
+
+Without one, `Engine()` raises `FileNotFoundError`. It does not look for `zirbana` on `PATH` by itself.
+
+Package and engine have one version. The engine refuses a definition of another version, and a worker when the protocol between the two differs. A worker runs the engine from the environment of its own image, so update `zirbana` in the project and in each app that handles jobs together.
+
+### [06.1]-[CHECKOUT]
+
+Install the package from the checkout. This compiles the engine, so run it in the [shell of the repository](../../../README.md#02-run), which has Rust.
+
+```sh
+uv add --editable '/path/to/zirbana/sdks/python/zirbana[postgres]'
+```
+
+Images cannot hold a package from a folder outside the project. Run a worker on your computer instead, with `uv run zirbana exec app:mail -- python -m mail`.

@@ -26,7 +26,9 @@ const KEY: &str = "[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*";
 // --- [TYPES] ---------------------------------------------------------------------------
 
 macro_rules! text {
-    ($($name:ident($expected:literal $(, $pattern:expr $(, $longest:literal)?)?) $(where $held:expr)?;)+) => {$(
+    (@named($expected:literal, $text:ident)) => { $crate::errors::InvalidValue::new($expected, $text) };
+    (@withheld($expected:literal, $text:ident)) => { $crate::errors::InvalidValue::withheld($expected) };
+    ($($name:ident($found:ident $expected:literal $(, $pattern:expr $(, $longest:literal)?)?) $(where $held:expr)?;)+) => {$(
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde_with::DeserializeFromStr, serde_with::SerializeDisplay, derive_more::AsRef, derive_more::Display)]
         #[as_ref(str)]
         pub struct $name(String);
@@ -42,7 +44,7 @@ macro_rules! text {
                     static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| $crate::names::pattern($pattern));
                 )?
                 let held = true $(&& PATTERN.is_match(text) $(&& text.len() <= $longest)?)? $(&& ($held)(text))?;
-                held.ok_or_else(|| $crate::errors::InvalidValue::new($expected, text))
+                held.ok_or_else(|| $crate::names::text!(@$found($expected, text)))
             }
         }
 
@@ -71,20 +73,20 @@ macro_rules! text {
 pub(crate) use text;
 
 text! {
-    Name("a name such as `shop-api`: a lowercase letter, then lowercase letters, digits and single hyphens between them, at most 63 characters", NAME, 63);
-    Domain("a domain such as `shop.example.com`: lowercase letters, digits and inner hyphens between its dots, at most 63 characters each, with no port, path or final dot", &domain(), 253);
-    Host("a host: an IP address, or a lowercase name such as `web.example.com`, with no port and no brackets")
+    Name(named "a name such as `shop-api`: a lowercase letter, then lowercase letters, digits and single hyphens between them, at most 63 characters", NAME, 63);
+    Domain(named "a domain such as `shop.example.com`: lowercase letters, digits and inner hyphens between its dots, at most 63 characters each, with no port, path or final dot", &domain(), 253);
+    Host(withheld "a host: an IP address, or a lowercase name such as `web.example.com`, with no port and no brackets")
         where |host: &str| host.parse::<IpAddr>().is_ok() || Domain::check(host).is_ok() && !host.rsplit('.').next().is_some_and(is_number);
-    UserName("a user name such as `deploy`: no `:` or `/`, no space at either end, and no number alone", r"[^\x00-\x1F\x7F:/]+")
+    UserName(withheld "a user name such as `deploy`: no `:` or `/`, no space at either end, and no number alone", r"[^\x00-\x1F\x7F:/]+")
         where |name: &str| !matches!(name, "." | "..") && name.trim_matches(' ') == name && !is_number(name.strip_prefix('-').unwrap_or(name));
-    Key("a key such as `mainDb` or `main_db`: an ASCII letter, then ASCII letters, digits and single underscores between them", KEY);
-    Label("a name such as `shop-api`, or a key such as `mainDb`", &format!("{NAME}|{KEY}"));
-    Platform("a platform such as `linux/amd64` or `linux/arm64/v8`, in lowercase", "[a-z0-9]+(?:/[a-z0-9]+){1,2}")
+    Key(named "a key such as `mainDb` or `main_db`: an ASCII letter, then ASCII letters, digits and single underscores between them", KEY);
+    Label(named "a name such as `shop-api`, or a key such as `mainDb`", &format!("{NAME}|{KEY}"));
+    Platform(named "a platform such as `linux/amd64` or `linux/arm64/v8`, in lowercase", "[a-z0-9]+(?:/[a-z0-9]+){1,2}")
         where |platform: &str| platform.split('/').all(|part| part.parse::<Kind>().is_err());
-    VariableName("a variable name such as `LOG_LEVEL`: ASCII letters, digits and `_`, with no digit first", "[A-Za-z_][A-Za-z0-9_]*");
-    ContainerVariable("a container's variable name such as `LOG_LEVEL`: any text without `=` and NUL", r"[^=\x00]+");
-    Folder("a path such as `./apps/web`: relative, with no `..` and no NUL")
-        where |path: &str| !path.contains('\0') && Path::new(path).components().all(|component| matches!(component, Component::Normal(_) | Component::CurDir));
+    VariableName(withheld "a variable name such as `LOG_LEVEL`: ASCII letters, digits and `_`, with no digit first", "[A-Za-z_][A-Za-z0-9_]*");
+    ContainerVariable(withheld "a container's variable name such as `LOG_LEVEL`: any text without `=` and NUL", r"[^=\x00]+");
+    Folder(withheld "a path such as `./apps/web`: relative, with no `..`, `://` or NUL")
+        where |path: &str| !path.contains('\0') && !path.contains("://") && Path::new(path).components().all(|component| matches!(component, Component::Normal(_) | Component::CurDir));
 }
 
 impl Name {

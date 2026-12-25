@@ -331,7 +331,7 @@ type Restart = Literal["never", "on-failure", "always"]
 """Restart policy after a daemon exits."""
 
 
-type SchemaRisk = Literal["drop-schema", "drop-table", "drop-column", "drop-sequence", "drop-type", "alter-column-type", "restart-sequence"]
+type SchemaRisk = Literal["drop-schema", "drop-table", "drop-column", "drop-sequence", "drop-type", "alter-column-type", "restart-sequence", "expose-rows"]
 
 
 type Scope = Literal["user", "system"]

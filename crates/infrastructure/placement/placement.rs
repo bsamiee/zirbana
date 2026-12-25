@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use microlp::TerminationReason;
-use nonempty_collections::{NEBTreeMap, NEBTreeSet, NEVec};
+use nonempty_collections::{NEBTreeSet, NEVec};
 use validated::Validated;
 use zirbana::app::App;
 use zirbana::container::Container;
@@ -31,9 +31,18 @@ use crate::supervision::{container, daemon};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Placement<Machines = Id<{ Kind::Machine }>, Processes = NEBTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>> {
-    pub resources: Resources<Machines, InstancePlacement<Machines>>,
-    pub processes: Vec<Run<Processes>>,
+pub struct Intent {
+    pub resources: Resources<Candidates, InstancePlacement<Candidates>>,
+    pub processes: Vec<Run<Candidates>>,
+    pub routes: Vec<Addressed>,
+    pub ingress: Option<Id<{ Kind::Machine }>>,
+    pub dependencies: Dependencies,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    pub resources: Resources<Id<{ Kind::Machine }>, InstancePlacement>,
+    pub processes: Vec<Run>,
     pub routes: Vec<Addressed>,
     pub ingress: Option<Id<{ Kind::Machine }>>,
     pub dependencies: Dependencies,
@@ -101,7 +110,7 @@ impl Candidates {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn placed(document: &Document, environment: &Environment, native: &NativeNames) -> Result<Placement<Candidates, Candidates>, NEVec<Refusal>> {
+pub fn placed(document: &Document, environment: &Environment, native: &NativeNames) -> Result<Intent, NEVec<Refusal>> {
     let here = document.apps.iter().filter(|app| environment.runs(&app.id)).collect_vec();
     let on = |workload: Workload| candidates(environment, &workload, environment.place.iter().find(|row| row.workload == workload));
     let containers = environment.containers.iter().map(|stated| on((&stated.id).into()).map(|on| Container { on, ..container(stated) }));
@@ -132,8 +141,7 @@ pub fn placed(document: &Document, environment: &Environment, native: &NativeNam
         let entered = ingress.as_ref().map(|machine| Link::new(route.clone(), Relation::RunsOn, machine));
         routed.route.target.declared().map(|answering| Link::new(answering.clone(), Relation::Configures, route)).into_iter().chain(entered)
     }));
-    let (selection, paths, workloads) = (Selection::default(), Routes::default(), Workloads::default());
-    Ok(Placement { resources, processes, routes, ingress, dependencies, selection, refused: BTreeMap::new(), choices: BTreeMap::new(), paths, termination: None, workloads })
+    Ok(Intent { resources, processes, routes, ingress, dependencies })
 }
 
 pub(crate) fn candidates(environment: &Environment, workload: &impl core::fmt::Display, row: Option<&Place>) -> Result<Candidates, Refusal> {

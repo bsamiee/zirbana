@@ -11,6 +11,7 @@ use zirbana::app::App;
 use zirbana::errors::grouped;
 use zirbana::hosting::{ResourceKind, ServiceKind, Workload};
 use zirbana::names::{Key, Name};
+use zirbana::project::Document;
 use zirbana::reference::{Address, Kind, ProcessReference};
 use zirbana::resource::Request;
 use zirbana::resource::postgres::Postgres;
@@ -212,6 +213,18 @@ fn hosts(placement: &Placement) -> BTreeMap<Address, BTreeMap<Name, usize>> {
     grouped(placement.allocations().map(|allocation| (allocation.workload.clone(), [(allocation.machine.name().clone(), allocation.copies)])))
 }
 
+fn choosing(document: &Document, chosen: &str, evidence: Evidence) -> Result<Result<Placement, PlanError>, Failure> {
+    let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
+    Ok(changed(document, environment, Change { chosen: Some(nebts![chosen.parse()?]), .. }, evidence))
+}
+
+fn unreached(outcome: Result<Placement, PlanError>) -> Result<Option<String>, Failure> {
+    match outcome {
+        Err(PlanError::Conflicts(conflicts)) => Ok(conflicts.into_iter().find_map(|conflict| if let PlacementConflict::Unreachable { destination, .. } = conflict { Some(destination) } else { None })),
+        placement => Ok(placement.map(|_| None)?),
+    }
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[property_test(config = ProptestConfig::with_cases(64))]
@@ -225,25 +238,41 @@ fn a_change_is_refused_exactly_when_what_it_needs_on_one_machine_already_runs_on
 }
 
 #[rstest]
-#[case::on_the_machine_of_the_receiver("box", None)]
-#[case::on_another_machine("far", Some("instance:main-app-blog-mail"))]
-fn an_app_joins_a_running_server_only_where_its_messages_can_be_delivered(#[case] server: &str, #[case] unreachable: Option<&str>) -> Result<(), Failure> {
-    let apps = [app("api", r#""db":{"postgres":{}}"#), app("blog", r#""mail":{"receive":{"queue":{"name":"mail"}}}"#), app("shop", r#""db":{"postgres":{}},"mail":{"queue":{"name":"mail"}}"#)];
+#[case::on_the_machine_of_the_receiver("box", &["app:api"], None)]
+#[case::on_another_machine("far", &["app:api"], Some("instance:main-app-blog-mail"))]
+#[case::on_another_machine_where_its_database_runs_already("far", &["app:api", "app:shop"], Some("instance:main-app-blog-mail"))]
+fn an_app_joins_a_running_server_only_where_its_messages_can_be_delivered(#[case] server: &str, #[case] earlier: &[&str], #[case] unreachable: Option<&str>) -> Result<(), Failure> {
     let place = format!(r#""place":[{{"workload":"app:blog/process:web","on":"machine:box"}},{{"workload":"instance:primary","on":"machine:{server}"}}]"#);
     let instances = r#""instances":[{"service":"postgres","id":"instance:primary","serves":["app:api","app:shop"]}]"#;
     let network = r#""networks":[{"id":"network:office","blocks":["10.30.0.0/16"],"subnets":[{"cidr":"10.30.1.0/24","machines":["machine:box","machine:far"]}]}]"#;
-    let document = decode(&backend("", &["box", "far"], &apps, &format!(",{instances},{place},{network}")))?;
-    let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
-    let apply = |app: &str, evidence| Ok::<_, Failure>(changed(&document, environment, Change { chosen: Some(nebts![app.parse()?]), .. }, evidence));
-    let mut steered = observed(environment);
-    steered.machines.iter_mut().filter(|(name, _)| name.as_ref() == "far").for_each(|(_, limits)| limits.incompatible = "instance:main-app-blog-mail".parse().into_iter().collect());
-    let evidence = deployed(&apply("app:blog", steered)??, observed(environment));
-    let evidence = deployed(&apply("app:api", evidence)??, observed(environment));
-    let refused = match apply("app:shop", evidence)? {
-        Err(PlanError::Conflicts(conflicts)) => conflicts.into_iter().find_map(|conflict| if let PlacementConflict::Unreachable { destination, .. } = conflict { Some(destination) } else { None }),
-        placement => placement.map(|_| None)?,
+    let stated = |shop: &str| {
+        let apps = [app("api", r#""db":{"postgres":{}}"#), app("blog", r#""mail":{"receive":{"queue":{"name":"mail"}}}"#), app("shop", shop)];
+        decode(&backend("", &["box", "far"], &apps, &format!(",{instances},{place},{network}")))
     };
-    assert_eq!(refused.as_deref(), unreachable, "the server of the shop is on {server}, the queue on box");
+    let (silent, sending) = (stated(r#""db":{"postgres":{}}"#)?, stated(r#""db":{"postgres":{}},"mail":{"queue":{"name":"mail"}}"#)?);
+    let machines = observed(silent.environments.first().ok_or(Failure::Missing("environment"))?);
+    let mut steered = machines.clone();
+    steered.machines.iter_mut().filter(|(name, _)| name.as_ref() == "far").for_each(|(_, limits)| limits.incompatible = "instance:main-app-blog-mail".parse().into_iter().collect());
+    let before = deployed(&choosing(&silent, "app:blog", steered)??, machines.clone());
+    let before = earlier.iter().try_fold(before, |evidence, app| Ok::<_, Failure>(deployed(&choosing(&silent, app, evidence)??, machines.clone())))?;
+    assert_eq!(unreached(choosing(&sending, "app:shop", before)?)?.as_deref(), unreachable, "the server of the shop is on {server}, the queue on box, and {earlier:?} ran before");
+    Ok(())
+}
+
+#[rstest]
+#[case::with_its_app("app:shop")]
+#[case::alone("route:example.com")]
+fn a_route_is_refused_to_a_running_process_that_the_ingress_cannot_reach(#[case] chosen: &str) -> Result<(), Failure> {
+    let stated = |entry: &str| {
+        let place = r#","place":[{"workload":"app:shop/process:web","on":"machine:box"}]"#;
+        let shop = r#"{"id":"app:shop","source":{"node":{"path":"shop"}},"processes":{"web":{"port":3000}}}"#.to_owned();
+        decode(&backend("", &["box", "web"], &[shop], &format!("{place}{entry}")))
+    };
+    let entry = r#","ingress":{"machine":"machine:web","addresses":["203.0.113.7"]},"zone":{"cloudflare.zone":{"id":"zone:example.com"}},"routes":[{"target":"app:shop/process:web"}]"#;
+    let (closed, open) = (stated("")?, stated(entry)?);
+    let machines = observed(closed.environments.first().ok_or(Failure::Missing("environment"))?);
+    let before = deployed(&choosing(&closed, "app:shop", machines.clone())??, machines);
+    assert_eq!(unreached(choosing(&open, chosen, before)?)?.as_deref(), Some("machine:web"), "{chosen} with the shop on box and the ingress on web");
     Ok(())
 }
 

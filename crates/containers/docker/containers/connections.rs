@@ -20,6 +20,7 @@ use tokio::time::timeout;
 use crate::client::{Docker, Host};
 use crate::containers::exec::Limits;
 use crate::containers::helpers::{HelperContainer, IMAGES};
+use crate::containers::ports::served;
 use crate::containers::{is_running, labels};
 use crate::errors::{DockerError, decode};
 use crate::projects::{Label, Namespace, Project};
@@ -117,13 +118,23 @@ impl Docker {
 
     pub(crate) async fn drain_and_stop(&self, project: &Project, container: &str) -> Result<(), DockerError> {
         if let Some(held) = self.container(container).await?.filter(is_running) {
-            if let Err(error) = self.withdraw_aliases(&held).await {
-                tracing::warn!(container, error = %Report::new(&error), "a leaving container could not give up its aliases");
-            }
-            let stated = project.namespace.value(labels(&held), Label::Drain).and_then(|stated| stated.parse().ok());
-            let within = stated.map_or(Duration::ZERO, Duration::from_millis);
-            if let Err(error) = self.wait_idle(&project.namespace, container, within).await {
-                tracing::warn!(container, error = %Report::new(&error), "could not watch the connections of a leaving container");
+            let withdrawing = async || {
+                self.withdraw_aliases(&held).await.unwrap_or_else(|error| tracing::warn!(container, error = %Report::new(&error), "a leaving container could not give up its aliases"));
+            };
+            let draining = async || {
+                let stated = project.namespace.value(labels(&held), Label::Drain).and_then(|stated| stated.parse().ok());
+                let watched = self.wait_idle(&project.namespace, container, stated.map_or(Duration::ZERO, Duration::from_millis)).await;
+                watched.unwrap_or_else(|error| tracing::warn!(container, error = %Report::new(&error), "could not watch the connections of a leaving container"));
+            };
+            match served(&held).next() {
+                None => {
+                    withdrawing().await;
+                    draining().await;
+                }
+                Some(_) => {
+                    draining().await;
+                    withdrawing().await;
+                }
             }
         }
         self.stop(container).await

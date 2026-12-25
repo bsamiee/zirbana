@@ -333,8 +333,8 @@ impl TryFrom<NativeIdentity> for Origin {
             (None, None) => Ok(Self::Create),
             (Some(id), None) if !id.is_empty() => Ok(Self::Existing(id)),
             (None, Some(id)) if !id.is_empty() => Ok(Self::Adopt(id)),
-            (Some(read), Some(taken)) => Err(InvalidValue::new("one native ID, as `existing` to read the object or as `adopt` to take it over", format!("existing: {read}, adopt: {taken}"))),
-            (Some(id), None) | (None, Some(id)) => Err(InvalidValue::new("the native ID of an existing object", id)),
+            (Some(_), Some(_)) => Err(InvalidValue::withheld("one native ID, as `existing` to read the object or as `adopt` to take it over")),
+            (Some(_), None) | (None, Some(_)) => Err(InvalidValue::withheld("the native ID of an existing object")),
         }
     }
 }

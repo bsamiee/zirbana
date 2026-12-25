@@ -127,7 +127,7 @@ fn each_operation_requests_only_the_inputs_of_its_owners(
     let placement = solved(&document, environment, observed(environment))?;
     let expected = want()?;
     let expected = |operation| expected.iter().filter(|requirement| requirement.first <= operation).map(|requirement| (requirement.value.clone(), requirement.owner.clone())).collect();
-    let actual = [Scope::Access, Scope::Backup, Scope::deploy(&placement)].map(|scope| required(&document, environment, scope));
+    let actual = [Scope::Access, Scope::Backup, Scope::deploy(&placement.resources.instances)].map(|scope| required(&document, environment, scope));
     assert_eq!(actual, [Operation::Access, Operation::Backup, Operation::Deploy].map(expected), "{text}");
     variables
         .map(|(expected_vars, supplied)| -> Result<(), InvalidValue> {

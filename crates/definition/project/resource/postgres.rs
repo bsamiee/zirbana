@@ -76,8 +76,8 @@ impl TryFrom<u8> for Percent {
 }
 
 text! {
-    ExtensionName("the name of an extension such as `vector` or `uuid-ossp`: at most 63 characters, with no `/` and single hyphens between other characters", EXTENSION, 63);
-    ExtensionVersion("the version of an extension such as `0.8.1`: any text with no `/` and single hyphens between other characters", EXTENSION);
+    ExtensionName(named "the name of an extension such as `vector` or `uuid-ossp`: at most 63 characters, with no `/` and single hyphens between other characters", EXTENSION, 63);
+    ExtensionVersion(named "the version of an extension such as `0.8.1`: any text with no `/` and single hyphens between other characters", EXTENSION);
 }
 
 #[record(PartialOrd, Ord, derive_more::Display, derive_more::From)]
@@ -106,13 +106,16 @@ impl Extension {
     }
 }
 
-#[record(PartialOrd, Ord, derive_more::Display, derive_more::From)]
+#[record(PartialOrd, Ord, strum::IntoStaticStr, derive_more::Display, derive_more::From)]
 #[schemars(rename = "SettingValue", description = "Text, a whole number or a boolean.")]
 #[serde(untagged, expecting = "expected text, a whole number or a boolean. Write a fraction as text, such as `\"1.1\"`")]
 pub enum Setting {
     #[from(&str, String)]
+    #[strum(serialize = "text")]
     Text(String),
+    #[strum(serialize = "a whole number")]
     Integer(i64),
+    #[strum(serialize = "a boolean")]
     Boolean(bool),
 }
 
@@ -123,7 +126,7 @@ pub struct Structure {
     pub folder: Folder,
     #[schemars(description = "Kinds of potentially destructive changes permitted when reconciling this database.")]
     pub allow: BTreeSet<SchemaRisk> = BTreeSet::new(),
-    #[schemars(description = "Maximum wait to acquire a statement lock before retrying. Defaults to 3 seconds.")]
+    #[schemars(description = "Longest wait of one statement for a lock that blocks the app. Defaults to 3 seconds.")]
     #[serde(default = "lock_timeout")]
     pub lock_timeout: Duration,
 }
@@ -154,6 +157,7 @@ pub enum SchemaRisk {
     DropType,
     AlterColumnType,
     RestartSequence,
+    ExposeRows,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

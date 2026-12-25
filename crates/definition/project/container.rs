@@ -10,6 +10,7 @@ use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use crate::app::process::Lifecycle;
 use crate::app::source::referenced;
+use crate::decoding::variables;
 use crate::errors::{InvalidValue, Refusal, Site};
 use crate::names::ContainerVariable;
 use crate::quantities::{Duration, Size};
@@ -29,7 +30,7 @@ pub struct Container<K = Lifecycle, O = (), I = ImageReference> {
     #[schemars(description = "Command arguments replacing the image's default command. The image entry point still runs.", with = "Option<Vec<String>>", length(min = 1))]
     pub command: Option<NEVec<String>> = None,
     #[schemars(description = "Environment variables passed to the container.")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "variables")]
     pub env: BTreeMap<ContainerVariable, String> = BTreeMap::new(),
     #[schemars(description = "Container removal policy. Defaults to `stable`.")]
     #[serde(default)]

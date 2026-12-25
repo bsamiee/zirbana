@@ -111,7 +111,7 @@ fn a_name_is_accepted_up_to_what_its_reader_takes(#[case] longest: usize, #[case
 #[case::two_logins_for_one_existing_database(
     &[app("blog", DB), app("shop", DB)],
     r#","instances":[{"service":"postgres","id":"instance:shared"}],"overrides":[{"app":"app:blog","resources":{"db":{"existing":"ledger"}}},{"app":"app:shop","resources":{"db":{"existing":"ledger"}}}]"#,
-    &["`app:shop/database:db` <- `app:blog/database:db`"]
+    &[]
 )]
 #[case::a_schema_owner_and_a_database_of_one_server(
     &[app("shop", r#""db":{"postgres":{}},"db_owner":{"postgres":{}}"#)],
@@ -124,6 +124,7 @@ fn a_name_is_accepted_up_to_what_its_reader_takes(#[case] longest: usize, #[case
     &["`app:shop/database:db` <- `app:blog/database:db`"]
 )]
 #[case::a_database_whose_name_clients_read_differently_in_a_url(&[app("shop", r#""db":{"postgres":{}}"#)], r#","overrides":[{"app":"app:shop","resources":{"db":{"existing":"a/b"}}}]"#, &["`app:shop/database:db`"])]
+#[case::a_database_whose_name_the_pooler_answers_itself(&[app("shop", DB)], r#","overrides":[{"app":"app:shop","resources":{"db":{"existing":"pgbouncer"}}}]"#, &["`app:shop/database:db`"])]
 #[case::a_database_whose_name_every_client_decodes(&[app("shop", r#""db":{"postgres":{}}"#)], r#","overrides":[{"app":"app:shop","resources":{"db":{"existing":"50% é b"}}}]"#, &[])]
 #[case::long_names_no_server_reads(&[app("shop", &format!(r#""db":{{"postgres":{{}}}},"{}":{{"cache":{{}}}},"{}":{{"queue":{{}}}}"#, "c".repeat(90), "q".repeat(90)))], "", &[])]
 #[case::a_bucket_of_two_letters(&[app("shop", r#""files":{"bucket":{"name":"cv"}}"#)], "", &["`bucket:cv`"])]

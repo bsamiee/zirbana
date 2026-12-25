@@ -23,7 +23,7 @@ use zirbana::machine::Reach;
 use zirbana::names::Name;
 use zirbana::project::{Declaration, Document};
 use zirbana::reference::{Address, Id, Kind, LOCAL, Origin, Segment};
-use zirbana_placement::placement::{Candidates, Placement, placed};
+use zirbana_placement::placement::{Intent, Placement, placed};
 use zirbana_placement::resources::{Resources, resolved};
 use zirbana_placement::scheduling::Evidence;
 use zirbana_placement::selection::Change;
@@ -169,7 +169,7 @@ pub(crate) fn environment<'document>(document: &'document Document, name: &Name)
     })
 }
 
-pub(crate) fn placement(document: &Document, named: &Environment, native: &NativeNames) -> Result<Placement<Candidates, Candidates>, DeploymentError> {
+pub(crate) fn placement(document: &Document, named: &Environment, native: &NativeNames) -> Result<Intent, DeploymentError> {
     placed(document, named, native).map_err(|refusals| DeploymentError::Refused { refusals, environment: Some(named.id.name().clone()) })
 }
 
@@ -210,7 +210,7 @@ async fn observe<'project>(
     host: &'project Host,
     review: Review<'_>,
 ) -> Result<Proposal<'project>, DeploymentError> {
-    let mut operator = Operator::open(run, document, Some(named), host, Scope::deploy(&placement(document, named, &NativeNames::default())?)).await?;
+    let mut operator = Operator::open(run, document, Some(named), host, Scope::deploy(&placement(document, named, &NativeNames::default())?.resources.instances)).await?;
     let (stored, missing) = (operator.state().await, core::mem::take(&mut operator.missing));
     let mut candidates = placement(document, named, &stored.as_ref().ok().map_or_default(Snapshot::native))?;
     let planner = Planner { operator, named, apps: chosen.clone(), bound: run.parallel };
@@ -259,7 +259,7 @@ impl<'project> Planner<'project> {
 
     // --- [EVIDENCE]
 
-    pub(crate) fn images<'placed>(&'placed self, candidates: &'placed Placement<Candidates, Candidates>) -> Vec<(Address, &'placed Reference)> {
+    pub(crate) fn images<'placed>(&'placed self, candidates: &'placed Intent) -> Vec<(Address, &'placed Reference)> {
         let runs = candidates.processes.iter().map(|run| (&run.process.app, Address::from(&run.process)));
         let runs = runs.filter_map(|(id, process)| match &self.operator.document.apps.iter().find(|app| app.id == *id)?.source {
             Source::Image(image) => Some((process, &image.reference.reference)),
@@ -268,7 +268,7 @@ impl<'project> Planner<'project> {
         runs.chain(candidates.resources.containers.iter().map(|container| (Address::from(&container.id), container.image.as_ref()))).collect()
     }
 
-    fn unavailable(&self, candidates: &Placement<Candidates, Candidates>) -> Vec<Refusal> {
+    fn unavailable(&self, candidates: &Intent) -> Vec<Refusal> {
         let instances = &candidates.resources.instances;
         let hosted = instances.iter().filter(|instance| instance.placed.provider().is_some()).map(Instance::address).collect();
         let declared = self.operator.document.declarations(Some(self.named)).into_iter().filter_map(|declaration| {
@@ -282,7 +282,7 @@ impl<'project> Planner<'project> {
 
     async fn survey(
         &self,
-        candidates: &Placement<Candidates, Candidates>,
+        candidates: &Intent,
         stored: Result<Snapshot, DeploymentError>,
         missing: Vec<Refusal>,
         review: Review<'_>,
@@ -312,7 +312,7 @@ impl<'project> Planner<'project> {
         inventory.failures.extend(unread_schemas.into_iter().map(|(share, error)| error.at(share)).chain(unresolved).chain(unavailable));
         inventory.platforms = platforms;
         let (repository, project) = (document.registry(self.named).map(AsRef::as_ref), operator.project.clone());
-        let builds = Builds { registry, repository, backend: &document.backend, project, sources: None, planned: BTreeMap::new(), restored: BTreeMap::new() };
+        let builds = Builds { registry, repository, project, sources: None, planned: BTreeMap::new(), restored: BTreeMap::new() };
         Ok((inventory, Artifacts { builds, images, schemas }, observed))
     }
 

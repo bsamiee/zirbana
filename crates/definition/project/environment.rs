@@ -305,7 +305,7 @@ fn check_override(at: &Site, Override { app, settings, resources }: &Override, f
     let settings = settings.iter().filter_map(|(key, value)| {
         let reason = match found.settings.get(key) {
             Some(Setting::Plain(default)) if discriminant(default) == discriminant(value) => found.unreadable(value)?.to_owned(),
-            Some(Setting::Plain(default)) => format!("`{app}` states `{key}` as `{default}`, and its generated reader expects that type of value"),
+            Some(Setting::Plain(default)) => format!("`{app}` states `{key}` as {}, and its generated reader expects that type of value", <&str>::from(default)),
             Some(Setting::Secret {}) => format!("`{key}` is a secret, whose value the secret store holds"),
             None => format!("`{app}` has no setting `{key}`"),
         };

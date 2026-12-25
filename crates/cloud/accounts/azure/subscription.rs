@@ -1,16 +1,20 @@
+use core::future::ready;
+
 use async_trait::async_trait;
 use azure_core::http::poller::PollerStatus;
 use azure_core::http::{Method, Url};
+use backon::{ExponentialBuilder, Retryable};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::Itertools;
+use reqwest::StatusCode;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use uuid::Uuid;
-
 use super::resources::is_name;
 use super::{Client, PROVIDER, Resource, Revision};
-use crate::errors::ProviderError;
+use crate::errors::{ProviderError, Refusal};
 use crate::http::stated;
 use crate::provider::{Operation, Progress, Provider, Submission};
 use crate::kind::{Kind, Natives};
@@ -80,6 +84,18 @@ impl Subscription {
         let url = self.url(T::ENDPOINT, &found.identity.id)?;
         self.client.change(Method::Patch, &url, found.revision.as_deref().map(Revision::Match), request, Some(&stated(body))).await
     }
+
+    pub async fn edit<P>(&self, kind: ResourceType, id: &str, attempt: Uuid, change: impl Fn(&mut Resource<P>) -> Result<(), ProviderError> + Send + Sync) -> Result<Option<Operation>, ProviderError>
+    where P: DeserializeOwned + Serialize + Send {
+        let url = self.url(kind, id)?;
+        let send = async || {
+            let mut native = self.client.resource::<P>(&url).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
+            let etag = native.etag.clone().ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
+            change(&mut native)?;
+            self.client.change(Method::Put, &url, Some(Revision::Match(&etag)), attempt, Some(&stated(json!(native)))).await
+        };
+        send.retry(ExponentialBuilder::default().with_jitter()).when(|error| error.status() == Some(StatusCode::PRECONDITION_FAILED)).await
+    }
 }
 
 #[async_trait]
@@ -99,7 +115,7 @@ impl Resource<Value> {
     pub fn observe<T>(self, immutable: Option<String>, state: Option<&PollerStatus>, observed: T) -> Result<Observation<T>, ProviderError> {
         let (id, immutable) = self.id.clone().zip(immutable).ok_or_else(|| self.incomplete())?;
         let owner = self.owner();
-        let location = Location { region: self.location, zone: self.zones.into_iter().flatten().next() };
+        let location = Location { region: self.location, zone: self.zones.into_iter().flatten().exactly_one().ok() };
         Ok(Observation { name: self.name, location, revision: self.etag, failure: failure(state), ..Observation::new(id, immutable, owner, state == Some(&PollerStatus::Succeeded), observed) })
     }
 }
@@ -123,7 +139,10 @@ pub fn failure(state: Option<&PollerStatus>) -> Option<String> {
 impl Natives<Resource<Value>> for Subscription {
     type Endpoint = ResourceType;
 
-    fn rows(&self, endpoint: ResourceType, _: Option<Lookup<'_>>) -> BoxStream<'_, Result<Resource<Value>, ProviderError>> { self.resources(endpoint) }
+    fn rows(&self, endpoint: ResourceType, lookup: Option<Lookup<'_>>) -> BoxStream<'_, Result<Resource<Value>, ProviderError>> {
+        let wanted = lookup.and_then(|lookup| if let Lookup::Owner(owner) = lookup { Some(Owner::Request(owner)) } else { None });
+        self.resources(endpoint).try_filter(move |found| ready(wanted.is_none() || found.owner() == wanted)).boxed()
+    }
 
     async fn fetch(&self, endpoint: ResourceType, id: &str) -> Result<Option<Resource<Value>>, ProviderError> {
         let url = self.url(endpoint, id)?;

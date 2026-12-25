@@ -57,6 +57,7 @@ Docker access to a machine is access to everything on it. When the engine signs 
 
 App secrets are not in the state. It holds a keyed digest of them, which shows a change. Saved plans hold the digest and its key, so their reader can test a guess. Long random values withstand that, a short password does not.
 
+- An agent with the tools `exec` or `connect` reads every credential those commands print
 - Programs under `exec` inherit your shell, including `DOPPLER_TOKEN` and `ZIRBANA_ROOT_KEY`. The engine removes the `ZIRBANA_APP_` variables alone
 - `zirbana logs` prints what an app wrote, unchanged
 - Previews of a pull request run its code with the secret config of the environment they copy. Give that environment test credentials

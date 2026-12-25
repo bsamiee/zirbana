@@ -146,7 +146,7 @@ class MachineConnection(TypedDict):
     unanswered: NotRequired[int]
     """Consecutive unanswered keepalives before disconnecting. Defaults to 3."""
     user: NotRequired[str]
-    """Login on a provider's server. Defaults to `root`. AWS, Azure and Google need the login their image or launch supplies."""
+    """Login on a provider's server. Defaults to `root`. AWS needs it stated. Azure, DigitalOcean and Google need one other than `root`, which Hostinger creates only by a post-install script."""
 
 
 class Origin(TypedDict):
@@ -244,7 +244,7 @@ class Structure(TypedDict):
     folder: str
     """SQL directory relative to the application source."""
     lockTimeout: NotRequired[zirbana.Duration]
-    """Maximum wait to acquire a statement lock before retrying. Defaults to 3 seconds."""
+    """Longest wait of one statement for a lock that blocks the app. Defaults to 3 seconds."""
 
 
 class Supervision(TypedDict):

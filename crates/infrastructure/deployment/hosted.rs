@@ -29,8 +29,8 @@ use zirbana_placement::catalog::Generated;
 use zirbana_placement::connection::{HostedEndpoint, NamedPool, PostgresPool, Tls};
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ShareKind};
-use zirbana_postgres::Endpoints;
 use zirbana_postgres::installation::IDLE_IN_TRANSACTION;
+use zirbana_postgres::{Endpoints, connection};
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::Record;
@@ -187,6 +187,7 @@ pub(crate) struct Shared {
 
 pub(crate) async fn share(
     change: &Change,
+    taken: Option<Recorded>,
     instance: &Instance<InstancePlacement>,
     Operator { document, accounts, .. }: &Operator<'_>,
     claim: &Claim,
@@ -195,7 +196,7 @@ pub(crate) async fn share(
 ) -> Result<Shared, DeploymentError> {
     let (name, address) = (instance.name(), instance.address().child(Segment::Runtime));
     unsupported(instance).map_or(Ok(()), |refused| Err(unsupported_by(name, refused.reason)))?;
-    let held = claim.state().held(&address)?.ok_or_else(|| refused(&address, "has no recorded native identity"))?;
+    let held = taken.or_else(|| change.held.clone()).ok_or_else(|| refused(&address, "has no recorded native identity"))?;
     let team = change.configuration.account(accounts).await?;
     let (cluster, owner, pools) = (change.configuration.recorded(&team, &address, &held).await?, change.configuration.holder(&held), &team as &dyn Supplier<Pool>);
     let access = team.connection(&cluster, false).await?;
@@ -210,14 +211,14 @@ pub(crate) async fn share(
     let state = claim.state();
     let stored = state.services.stored(name)?;
     let requests = instance.shares.iter().filter_map(|share| match &share.kind {
-        ShareKind::Database { extensions, settings, limits, .. } => Some(DatabaseRequest { is_selected: is_included(&share.owner), ..DatabaseRequest::new(share, (extensions, settings), *limits) }),
+        ShareKind::Database { extensions, settings, limits, .. } => Some(DatabaseRequest { is_selected: is_included(&share.owner), ..DatabaseRequest::new(share, (extensions, settings), *limits).beside(&state) }),
         _ => None,
     });
     let requests = requests.update(|desired| _ = desired.settings.entry(IDLE_IN_TRANSACTION.0.to_owned()).or_insert_with(|| IDLE_IN_TRANSACTION.1.to_owned())).collect::<Vec<_>>();
     let open = pools::held(&team, &cluster.identity.id).await?;
     let (named, databases) = (Mutex::new(BTreeMap::new()), Mutex::new(Vec::new()));
-    let pooled = async |database: &str, connections: Option<u64>| {
-        let user = &requests.iter().find(|request| request.native_name == database).ok_or_else(|| unsupported_by(name, format!("declares no database {database}")))?.roles.writer;
+    let pooled = async |request: &DatabaseRequest<'_>, connections: Option<u64>| {
+        let (database, user) = (request.native_name, &request.roles.writer);
         let size = connections.and_then(|connections| NonZero::new(u32::try_from(connections).ok()?)).ok_or_else(|| unsupported_by(name, "invalid pool size"))?;
         let holder = Uuid::new_v5(&owner, user.as_bytes());
         let changed = match open.iter().find(|pool| pool.is_owned_by(holder)) {
@@ -229,7 +230,7 @@ pub(crate) async fn share(
         let public = pool.endpoints.iter().find(|endpoint| endpoint.private != Some(true)).ok_or_else(|| unsupported_by(name, "the pool has no public endpoint"))?;
         let (at, listening) = endpoint(name, public)?;
         Endpoints { host: &public.host, server: listening, ..endpoints }.verify_login(user, stored.credential(user, Generated::Password)?, &pool.connection_name).await?;
-        named.lock().insert(database.to_owned(), BTreeMap::from([(user.clone(), NamedPool { host: at, port: listening, database: pool.connection_name })]));
+        named.lock().entry(database.to_owned()).or_insert_with(BTreeMap::new).insert(user.clone(), NamedPool { host: at, port: listening, database: pool.connection_name });
         Ok(())
     };
     let created = async |made: &BTreeSet<&Address>| intend_seeds(document, made, claim).await;
@@ -241,12 +242,12 @@ pub(crate) async fn share(
 
 pub(crate) fn unclaimed(instance: &Instance<InstancePlacement>, state: &Snapshot) -> BTreeSet<String> {
     let recorded = state.services.instances.get(instance.name()).map_or_default(|record| postgres::recorded_roles(&[], record));
-    recorded.into_keys().filter(|database| !instance.shares.iter().any(|share| share.native_name == *database)).collect()
+    recorded.into_iter().map(|(database, _)| database).filter(|database| !instance.shares.iter().any(|share| share.native_name == *database)).collect()
 }
 
-pub(crate) async fn release_pools(change: &Change, address: &Address, unclaimed: &BTreeSet<String>, accounts: &Accounts, state: &Snapshot) -> Result<(), DeploymentError> {
-    let Some(held) = state.held(&address.child(Segment::Runtime))? else { return Ok(()) };
-    let (identity, owner) = (&held.identity, change.configuration.holder(&held));
+pub(crate) async fn release_pools(change: &Change, unclaimed: &BTreeSet<String>, accounts: &Accounts) -> Result<(), DeploymentError> {
+    let Some(held) = &change.held else { return Ok(()) };
+    let (identity, owner) = (&held.identity, change.configuration.holder(held));
     let team = change.configuration.account(accounts).await?;
     let pools: &dyn Supplier<Pool> = &team;
     for pool in pools::held(&team, &identity.id).await? {
@@ -371,8 +372,7 @@ fn administered<'access>(name: &Name, access: &'access Connection) -> Result<End
     Ok(Endpoints {
         host: &access.endpoint.host,
         server: endpoint(name, &access.endpoint)?.1,
-        ssl_mode: PgSslMode::Require,
-        authority: access.authority.as_deref(),
+        tls: access.authority.as_deref().map_or(connection::Tls::Mode(PgSslMode::Require), |authority| connection::Tls::Verified { authority }),
         administrator: &administrator.user,
         superuser: false,
         password: &administrator.password,

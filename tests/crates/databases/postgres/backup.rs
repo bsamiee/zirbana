@@ -15,18 +15,18 @@ use zirbana_postgres::backup::Inventory;
 )]
 #[case::lost_data(
     json!({
-        "large_objects": {"count": 7, "pages": 10}, "locale": {"collation": "C", "icu_rules": null}, "sequences": {"public.behind": [39, true], "public.repeats": [8, false]},
+        "large_objects": {"count": 7, "bytes": 10}, "locale": {"collation": "C", "icu_rules": null}, "sequences": {"public.behind": [39, true], "public.repeats": [8, false]},
         "relations": {"audit.changes": 40, "public.stray": 0}
     }),
     true,
     &[
-        "large object pages", "database setting collation", "position of sequence public.behind", "position of sequence public.missing", "position of sequence public.repeats",
+        "large object bytes", "database setting collation", "position of sequence public.behind", "position of sequence public.missing", "position of sequence public.repeats",
         "rows of audit.changes", "rows of public.events", "rows of public.stray"
     ]
 )]
 fn a_restore_is_refused_for_lost_data_and_reports_what_its_server_changed(#[case] changes: Value, #[case] is_refused: bool, #[case] objects: &[&str]) -> Result<(), Box<dyn core::error::Error>> {
     let source = json!({
-        "large_objects": {"count": 7, "pages": 11}, "locale": {"collation": "en_US", "icu_rules": null}, "views": {"audit.daily": true}, "subscriptions": {"upstream": "slot"},
+        "large_objects": {"count": 7, "bytes": 11}, "locale": {"collation": "en_US", "icu_rules": null}, "views": {"audit.daily": true}, "subscriptions": {"upstream": "slot"},
         "sequences": {"public.behind": [40, true], "public.missing": [3, true], "public.repeats": [8, true]},
         "relations": {"audit.changes": 41, "public.events": 23}, "extensions": {"citext": ["1.6", "a1"]}
     });

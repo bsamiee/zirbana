@@ -584,7 +584,7 @@ export type MachineConnection = {
     readonly timeout?: Duration;
     /** Consecutive unanswered keepalives before disconnecting. Defaults to 3. */
     readonly unanswered?: number;
-    /** Login on a provider's server. Defaults to `root`. AWS, Azure and Google need the login their image or launch supplies. */
+    /** Login on a provider's server. Defaults to `root`. AWS needs it stated. Azure, DigitalOcean and Google need one other than `root`, which Hostinger creates only by a post-install script. */
     readonly user?: string;
 };
 
@@ -944,7 +944,7 @@ export type S3Compatible = {
     readonly region: string;
 };
 
-export type SchemaRisk = "drop-schema" | "drop-table" | "drop-column" | "drop-sequence" | "drop-type" | "alter-column-type" | "restart-sequence";
+export type SchemaRisk = "drop-schema" | "drop-table" | "drop-column" | "drop-sequence" | "drop-type" | "alter-column-type" | "restart-sequence" | "expose-rows";
 
 /** User or system service manager scope. */
 export type Scope = "user" | "system";
@@ -1085,7 +1085,7 @@ export type Structure = {
     readonly allow?: ReadonlyArray<SchemaRisk>;
     /** SQL directory relative to the application source. */
     readonly folder: string;
-    /** Maximum wait to acquire a statement lock before retrying. Defaults to 3 seconds. */
+    /** Longest wait of one statement for a lock that blocks the app. Defaults to 3 seconds. */
     readonly lockTimeout?: Duration;
 };
 

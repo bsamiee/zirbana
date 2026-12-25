@@ -18,6 +18,7 @@ app:api/process:web ready at 127.0.0.1:8080 (sha256:…)
 - Checkouts that declare the same process `port` cannot serve at once. `up` reports the taken port and starts the other processes
 - Each `secret()` comes from the shell that runs `up`, `stripeKey` of `app:shop` from `ZIRBANA_APP_SHOP__STRIPE_KEY`
 - Containers reach a program on this computer as `host.docker.internal`
+- Agents call the `up` tool of `zirbana mcp`, which answers with the addresses and holds the session until its server ends
 - `up` shows no logs, which `zirbana logs app:api --follow` does. The collector in `telemetry` of the backend gets the signals of processes and tasks
 
 `up` does not watch files. After an edit, run it again in a second terminal. It builds what changed, brings the databases to the declared schema and replaces the processes that differ. When the build fails, the old processes keep running as long as the first terminal does. `up` refuses a schema change that loses data unless [`structure.allow`](postgresql.md#03-declarative_schema) permits it, as in a deployment.
@@ -50,7 +51,7 @@ zirbana up
 
 Deleting only the volume does not work. The record remembers it, and `up` refuses to put an empty server in place of missing data.
 
-To remove a whole checkout, end its sessions, delete the folder and run `zirbana prune` elsewhere. That removes its containers and daemons, and its images unless another checkout has the same backend. It prints the names of the volumes and leaves them. Delete them with `docker volume rm`, and the next `prune` forgets the checkout. Every `up` prunes as well, so deleting a folder ends its services at the next `up` anywhere.
+To remove a whole checkout, end its sessions, delete the folder and run `zirbana prune` elsewhere. That removes its containers, daemons and images. It prints the names of the volumes and leaves them. Delete them with `docker volume rm`, and the next `prune` forgets the checkout. Every `up` prunes as well, so deleting a folder ends its services at the next `up` anywhere.
 
 To empty a checkout and keep the folder, end its sessions and delete containers, volumes and record together. The record holds the passwords, without which a volume left behind cannot be opened.
 
@@ -107,8 +108,17 @@ Local environments run on this computer. If `DOCKER_HOST` or the Docker context 
 - Linux uses the selected socket, then rootless Docker, then `/var/run/docker.sock`. If none answers, Zirbana installs or starts Docker with `sudo`
 - Macs use the selected socket, then Docker Desktop. If neither exists, Zirbana creates a Linux virtual machine in `~/.zirbana/lima`
 - Once that virtual machine exists, it is used before Docker Desktop. Its ports are forwarded to the Mac
+- It needs macOS 13, or 15.5 on an Intel Mac
 - It starts on first use and keeps running. `local({ docker: { start: 'login' } })` starts it at sign-in
 - Set its size with `cpus` and `memory` in the same place. A change restarts it and stops the containers in it, which `plan` names first
+- Sizes that Lima refuses change nothing, and the machine keeps running
+- Commands can fail while it starts or stops. Repeat them
+
+If the virtual machine hangs, end it as a power loss would. Its disk stays, and the next command starts it again:
+
+```sh
+LIMA_HOME=~/.zirbana/lima ~/.zirbana/tools/lima/bin/limactl stop --force zirbana
+```
 
 One background process for each user and engine version removes ended sessions and writes to `~/.zirbana/logs/session.log`. If it is killed, a container called the reaper removes them at once, and each `up` ends with a failure. The reaper holds the Docker socket as root, has no network and removes only objects with a session label of this user. Set `ZIRBANA_REAPER=false` before the first session to run without it. Objects of a killed process then stay until the next session or `zirbana prune`. [Leases](../../crates/hosts/leases/README.md) is the library behind it.
 

@@ -150,7 +150,7 @@ pub struct Acme {
 }
 
 text! {
-    Email("an email address such as `ops@example.com`, with no name before it")
+    Email(named "an email address such as `ops@example.com`, with no name before it")
         where |address: &str| EmailAddress::parse_with_options(address, Options::default().without_display_text()).is_ok();
 }
 

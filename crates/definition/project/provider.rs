@@ -5,7 +5,7 @@ use serde_with::{DeserializeFromStr, SerializeDisplay};
 use url::Url;
 
 use crate::errors::InvalidValue;
-use crate::names::{Endpoint, VariableName, text};
+use crate::names::{Endpoint, VariableName, public, text};
 use crate::reference::{Origin, ResourceOptions, ZoneId};
 use crate::schema::{builder, record};
 
@@ -24,7 +24,7 @@ pub mod incus;
 
 text! {
     ProviderName(
-        "a name or ID as the provider writes it, such as `eu-west-1`: not empty, with no space at either end",
+        withheld "a name or ID as the provider writes it, such as `eu-west-1`: not empty, with no space at either end",
         r"[^\s\x00-\x1F\x7F](?:[^\x00-\x1F\x7F]*[^\s\x00-\x1F\x7F])?"
     );
 }
@@ -69,7 +69,7 @@ pub enum Store {
     Compatible(CompatibleBucket),
     #[serde(rename = "postgresStore")]
     #[schemars(description = "Existing PostgreSQL database for remote state. The engine keeps it in the table `state_records`.", transform = builder(&["url"]))]
-    #[display("PostgreSQL database `{}`", _0.url)]
+    #[display("PostgreSQL database `{}`", public(_0.url.as_ref()))]
     #[from]
     Postgres(PostgresStore),
 }
@@ -200,7 +200,7 @@ impl core::str::FromStr for DatabaseUrl {
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         const EXPECTED: &str = "a PostgreSQL URI such as `postgresql://zirbana@state.internal/deployments`, with its password in the variable `PGPASSWORD`";
         let url = Self(Url::parse(text).map_err(|reason| InvalidValue::withheld(format!("{EXPECTED} ({reason})")))?);
-        let is_open = url.0.password().is_none() && url.0.query_pairs().all(|(name, _)| !matches!(&*name, "password" | "sslpassword"));
+        let is_open = url.0.password().is_none() && url.0.query_pairs().all(|(name, _)| !["pass", "secret", "scram"].iter().any(|word| name.to_ascii_lowercase().contains(word)));
         let is_located = matches!(url.0.scheme(), "postgres" | "postgresql") && url.0.has_host() && !url.database().is_empty();
         (is_open && is_located).then_some(url).ok_or_else(|| InvalidValue::withheld(EXPECTED))
     }
