@@ -335,15 +335,13 @@ impl Server<'_> {
         let (plan, refusals) = spec.plan(observed, self.concurrency);
         let mut failures = by_database(refusals.into_iter().map(|refusal| (refusal.database.clone(), refusal.into())).chain(unread));
         let ServerPlan { roles, databases: planned, pooler_limits } = plan.without(spec, |database| failures.contains_key(database));
-        let comparing = stream::iter(planned).map(async |(database, changes)| {
-            let compared = Box::pin(self.compared_changes(&database, changes, observed)).await;
-            (database, compared)
+        let comparing = stream::iter(planned).map(async |(database, changes)| match Box::pin(self.compared_changes(&database, changes, observed)).await {
+            Ok(changes) => Ok((database, changes)),
+            Err(failure) => Err((database, failure)),
         });
-        let compared = comparing.buffered(self.concurrency.get()).collect::<Vec<_>>().await.into_iter();
-        let (databases, uncompared): (BTreeMap<_, _>, Vec<_>) = compared.filter(|(_, compared)| !compared.as_ref().is_ok_and(Vec::is_empty)).partition_map(|(database, compared)| match compared {
-            Ok(changes) => Either::Left((database, changes)),
-            Err(failure) => Either::Right((database, failure)),
-        });
+        let compared = comparing.buffered(self.concurrency.get()).collect::<Vec<_>>().await;
+        let (mut databases, uncompared): (BTreeMap<String, Vec<DatabaseChange>>, Vec<_>) = compared.into_iter().partition_result();
+        databases.retain(|_, changes| !changes.is_empty());
         failures.extend(uncompared);
         (ServerPlan { roles, databases, pooler_limits }.without(spec, |database| failures.contains_key(database)), failures)
     }
@@ -560,13 +558,7 @@ impl Server<'_> {
         settled: impl AsyncFn(&str, Result<(), E>),
     ) -> Vec<E> {
         let password = |role: &str| credential(role).ok_or_else(|| PostgresError::refused(format_args!("role `{role}`"), "has no recorded password"));
-        let limiting = OptionFuture::from(plan.pooler_limits.as_ref().map(async |limits| {
-            #[cfg(feature = "docker")]
-            if let Some(container) = self.endpoints.container {
-                container.write_limits(limits).await?;
-            }
-            self.endpoints.reload_pooler(limits).await
-        }));
+        let limiting = OptionFuture::from(plan.pooler_limits.as_ref().map(|limits| self.endpoints.limit_pooler(limits)));
         let (unprepared, limited) = tokio::join!(self.apply_roles(&plan.roles, &password), limiting);
         let is_retired = |role: &str| plan.roles.get(role).is_some_and(|steps| steps.contains(&RoleChange::Disable));
         let unready = unprepared.iter().map(|(role, _)| *role).filter(|role| !is_retired(role)).collect::<BTreeSet<_>>();
@@ -666,7 +658,9 @@ impl Server<'_> {
             DatabaseChange::GrantAccess { roles } => self.reconcile_privileges(connection, roles, Reach::Access).await?,
             DatabaseChange::Configure { settings } => self.configure(connection, database, async |session| database_settings::apply(session, database, settings).await).await?,
             DatabaseChange::SetTempFileLimit { roles, kibibytes } => {
-                self.configure(connection, database, async |session| Ok(database_settings::limit_temp_files(session, database, roles, *kibibytes).await?)).await?;
+                let limit = kibibytes.map_or_else(|| "RESET temp_file_limit".to_owned(), |limit| format!("SET temp_file_limit = {limit}"));
+                let limited = roles.iter().map(|role| format!("ALTER ROLE {} IN DATABASE {} {limit}", identifier(role), identifier(database))).join("; ");
+                self.configure(connection, database, async |session| Ok(execute(session, limited).await?)).await?;
             }
             DatabaseChange::ApplySchema(_) => (),
         }

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tempfile::NamedTempFile;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::OnceCell;
 use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::errors::Site;
@@ -248,7 +249,7 @@ struct Archives<'project> {
     operator: Operator<'project>,
     named: &'project Environment,
     store: &'project Store,
-    repository: Repository,
+    repository: OnceCell<Repository>,
 }
 
 impl<'project> Archives<'project> {
@@ -256,12 +257,16 @@ impl<'project> Archives<'project> {
         let named = crate::plan::environment(document, environment)?;
         let store = &named.backup.as_ref().ok_or_else(|| Site::from(&named.id).refuse("declares no backup destination"))?.store;
         let operator = Operator::open(run, document, Some(named), host, Scope::Backup).await?;
-        let repository = run.bounded(async || repository(&document.backend, environment, store, &operator.accounts).await).await?;
-        Ok(Self { operator, named, store, repository })
+        Ok(Self { operator, named, store, repository: OnceCell::new() })
+    }
+
+    async fn repository(&self) -> Result<&Repository, DeploymentError> {
+        let Self { operator, named, store, .. } = self;
+        self.repository.get_or_try_init(async || repository(&operator.document.backend, named.id.name(), store, &operator.accounts).await).await
     }
 
     async fn record(&self, run: &Run, database: &Database, owner: &Address, claim: &Claim) -> Result<Archive, DeploymentError> {
-        let Self { operator, repository, .. } = self;
+        let (operator, repository) = (&self.operator, self.repository().await?);
         let (subject, state, address) = (database.subject(), claim.state(), &owner.child(Segment::Backup));
         let earlier = state.record(address).and_then(Record::open);
         let settling = earlier.map(|earlier| settle((&operator.document.backend, self.named.id.name()), &operator.accounts, claim, address, earlier));
@@ -286,14 +291,12 @@ pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &H
     let owners = requested.map(|(database, share)| (database, &share.owner)).collect::<BTreeMap<_, _>>();
     let uncovered = || DeploymentError::from(Site::from(&archives.named.id).key("backup").refuse("covers no PostgreSQL database or key-value store on a machine"));
     (!owners.is_empty()).ok_or_else(|| selected.map_or_else(uncovered, Database::unmanaged))?;
+    run.bounded(async || archives.repository().await.map(drop)).await?;
     let excluded = selected.map_or_else(|| Coverage::of(&instances).excluded, |_| BTreeSet::new());
     let servers = owners.keys().map(|database| claimed(&state.services.address(&database.instance)));
     let scope = zirbana_state::Scope::write(owners.values()).reading(servers);
     let saving = archives.operator.claimed(run, scope, format!("backup create {environment}"), async |claim| {
-        let save = async |database: &Database| {
-            let owner = owners.get(database).copied().ok_or_else(|| database.unmanaged())?;
-            run.bounded(async || Box::pin(archives.record(run, database, owner, claim)).await).await
-        };
+        let save = async |database: &Database| run.bounded(async || Box::pin(archives.record(run, database, owners[database], claim)).await).await;
         let (saved, failures) = each(run, owners.keys(), save).await?;
         Ok(Backups { archives: saved, failures, excluded, ..Backups::default() })
     });
@@ -339,9 +342,9 @@ pub(crate) async fn settle((backend, environment): (&Name, &Name), accounts: &Ac
 fn stored(storage: &Repository, subject: &Subject, id: Uuid) -> Result<Outputs, serde_json::Error> { Outputs::default().with("archive", &storage.key(subject, id)) }
 
 pub async fn backups(run: &Run, document: &Document, environment: &Name, host: &Host, selected: Option<&Database>) -> Result<Backups, DeploymentError> {
-    let Archives { repository, .. } = Archives::open(run, document, environment, host).await?;
+    let archives = Archives::open(run, document, environment, host).await?;
     run.bounded(async || {
-        let (archives, unread) = repository.list(selected.map(Database::subject).as_ref(), run.parallel).await?;
+        let (archives, unread) = archives.repository().await?.list(selected.map(Database::subject).as_ref(), run.parallel).await?;
         Ok(Backups { archives, unread, ..Backups::default() })
     })
     .await
@@ -355,9 +358,9 @@ async fn repository(backend: &Name, environment: &Name, store: &Store, accounts:
 // --- [RECOVERY]
 
 pub async fn verify(run: &Run, document: &Document, environment: &Name, host: &Host, database: &Database, archive: ArchiveId, machine: Option<&Name>) -> Result<Recovery, DeploymentError> {
-    let Archives { operator, repository, .. } = Archives::open(run, document, environment, host).await?;
+    let archives = Archives::open(run, document, environment, host).await?;
     run.bounded(async || {
-        let subject = database.subject();
+        let (operator, repository, subject) = (&archives.operator, archives.repository().await?, database.subject());
         let finding = async {
             match archive {
                 ArchiveId::Exact(id) => Ok(repository.find(&subject, id).await?.ok_or_else(|| RepositoryError::Missing { subject: subject.clone(), id })?),

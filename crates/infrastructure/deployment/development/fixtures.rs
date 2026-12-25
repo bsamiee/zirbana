@@ -34,7 +34,7 @@ use crate::host::Host;
 use crate::host::paths::{Directory, EngineHome, Location, path_digest};
 use crate::ownership::NAMESPACE;
 use crate::services::postgres::schemas::CapturedSchema;
-use crate::services::postgres::{self, InstalledServer, RESERVED_SCHEMAS, requested_extensions, written};
+use crate::services::postgres::{self, RESERVED_SCHEMAS, requested_extensions, written};
 use crate::{DeploymentError, Exchange};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -69,7 +69,7 @@ async fn database(docker: &Docker, home: EngineHome<'_>, owner: &Owner, postgres
     let name = instance(ServiceKind::Resource(ResourceKind::Postgres));
     let invalid = postgres::invalid(&name);
     let requested = installation([(DATABASE, &postgres.extensions)]).map_err(&invalid)?;
-    let installed = InstalledServer::new(&requested, &BTreeMap::new(), None).map_err(invalid)?;
+    let configuration = postgres::configuration(&requested, &BTreeMap::new(), None).map_err(invalid)?;
     let scope = Fingerprint::of(&(&owner.home, &owner.engine))?;
     let project = Project::new(NAMESPACE, format!("fixture.{}.{scope}", owner.session)).owned_by(owner.clone());
     let lock = lock(home, &owner.engine, &owner.session);
@@ -87,7 +87,7 @@ async fn database(docker: &Docker, home: EngineHome<'_>, owner: &Owner, postgres
         reserved_connections: postgres.limits.reserved_connections,
         temp_file_percent: postgres.limits.temp_file_percent.map(Percent::get),
     };
-    Ok(Box::pin(Fixture::lease(docker, &project, &installed.configuration(), &declared, isolation)).await?)
+    Ok(Box::pin(Fixture::lease(docker, &project, &configuration, &declared, isolation)).await?)
 }
 
 fn values(fixture: &Fixture) -> Result<BTreeMap<String, String>, DeploymentError> {

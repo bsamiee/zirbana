@@ -85,8 +85,8 @@ async fn resolved(
     let mut found = rows.into_iter().map(|Row { database, change, refusal }| (database, refusal.map_or(Ok(change), Err))).into_group_map();
     let outcomes = requested.keys().map(|&database| {
         let (changes, refused): (Vec<_>, Vec<_>) = found.remove(database).into_iter().flatten().partition_result();
-        let refusal = || (database.to_owned(), PostgresError::refused(format_args!("database `{database}`"), refused.iter().format(", ")));
-        refused.is_empty().ok_or_else(refusal).map(|()| (database.to_owned(), changes))
+        let supplied = PostgresError::unless(format_args!("database `{database}`"), refused);
+        supplied.map(|()| (database.to_owned(), changes)).map_err(|refusal| (database.to_owned(), refusal))
     });
     Ok(outcomes.collect())
 }

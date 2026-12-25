@@ -154,7 +154,7 @@ impl Library {
     }
 
     async fn lease(&self, declared: &FixtureDatabase<'_>, isolation: docker::Isolation<'_>) -> Result<Fixture, PostgresError> {
-        Box::pin(Fixture::lease(&self.docker, &self.project, &Configuration { image: &self.image, .. }, declared, isolation)).await
+        Box::pin(Fixture::lease(&self.docker, &self.project, &Configuration { image: self.image.clone(), .. }, declared, isolation)).await
     }
 }
 

@@ -47,11 +47,12 @@ struct Basis {
 impl Server<'_> {
     async fn basis(&self, database: &str) -> Result<Basis, PostgresError> {
         let container = self.container()?;
+        let unit = container.unit();
         let reading = self.endpoints.with_session(database, async |connection| {
             Ok((Catalog::read(&mut *connection, self.reserved_schemas, None).await?, Replica::read(&mut *connection).await?, configuration::stated(connection).await?))
         });
-        let (held, image) = tokio::join!(reading, container.image());
-        let ((live, replica, settings), image) = (held?, image?);
+        let (held, image) = tokio::join!(reading, container.docker.image_of(&unit));
+        let ((live, replica, settings), image) = (held?, image?.id.to_string());
         let around = serde_json::json!([Catalog::QUERY, EFFECTS, self.reserved_schemas, image, settings, replica.create, replica.prepare]);
         let digest = digest(iter::once(around.to_string()).chain(live.compared()));
         Ok(Basis { live, replica, settings, image, digest })

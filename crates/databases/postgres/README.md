@@ -39,7 +39,7 @@ async fn operate(image: &str, password: &SecretString, logins: [&SecretString; 3
     let container = Some(Container { docker: &docker, project: &project, name: "main" });
     let endpoints = Endpoints { server: NonZero::new(5432).unwrap(), pooler: NonZero::new(6432), password, container, .. };
     let server = Server { endpoints, owner: "platform", concurrency: NonZero::new(4).unwrap(), .. };
-    server.run(&Configuration { image: &image, memory: NonZero::new(8 << 30), .. }).await?;
+    server.run(&Configuration { image, memory: NonZero::new(8 << 30), .. }).await?;
 
     let (roles, files, allowed_hazards) = (RoleNames::derived("orders"), read(folder).await?, BTreeSet::new());
     let credentials = [&roles.writer, &roles.reader, &roles.owner].into_iter().cloned().zip(logins).collect::<BTreeMap<_, _>>();
@@ -116,7 +116,7 @@ use zirbana_registry::PinnedImage;
 
 async fn types_of_a_query(docker: &Docker, project: &Project, image: &PinnedImage, lock: &Path) -> Result<Vec<(String, Description)>, PostgresError> {
     let orders = FixtureDatabase { name: "orders", .. };
-    let mut fixture = Fixture::lease(docker, project, &Configuration { image, .. }, &orders, Isolation::Shared { lock }).await?;
+    let mut fixture = Fixture::lease(docker, project, &Configuration { image: image.clone(), .. }, &orders, Isolation::Shared { lock }).await?;
     let queries = BTreeMap::from([("clock".to_owned(), "SELECT now() AS at".to_owned())]);
     let described = fixture.describe(queries).await;
     fixture.release().await?;
