@@ -214,7 +214,7 @@ fn a_process_changes_alone_while_its_app_runs_and_brings_an_absent_app_whole(#[s
     let web = format!("{}/process:web", release.chosen).parse::<Address>()?;
     let included = |chosen: &Address, evidence| {
         let after = changed(document, environment, Change { chosen: Some(nebts![chosen.clone()]), .. }, evidence)?;
-        Ok::<_, PlanError>(after.selection.0.into_iter().filter(|(_, member)| member.role == Role::Included).map(|(address, _)| address).collect::<BTreeSet<_>>())
+        Ok::<_, PlanError>(after.selection.0.into_iter().filter(|(address, member)| member.role == Role::Included && address.kind() != Kind::Route).map(|(address, _)| address).collect::<BTreeSet<_>>())
     };
     let running = deployed(&solved(document, environment, observed(environment))?, observed(environment));
     prop_assert_eq!(included(&web, running)?, BTreeSet::from([web.clone()]), "while everything runs");

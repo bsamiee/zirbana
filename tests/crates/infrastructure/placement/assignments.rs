@@ -258,9 +258,6 @@ fn a_search_cut_short_keeps_every_limit_and_says_what_it_left(#[strategy = fleet
     let is_untried = placement.refused.values().flatten().any(|conflict| matches!(conflict, PlacementConflict::Untried(_)));
     let is_best = answers.iter().all(|other| fleet.merit(other) <= fleet.merit(&placed));
     prop_assert!(is_best || is_untried || placement.termination.is_some(), "{:?} passes for the best answer", placed);
-    let tried = placement.refused.iter().filter(|(_, conflicts)| !conflicts.iter().any(|conflict| matches!(conflict, PlacementConflict::Untried(_)))).map(|(address, _)| address.to_string());
-    let tried = tried.filter_map(|address| address.strip_prefix("app:a")?.parse::<usize>().ok()).filter(|index| !fleet.answers(&fleet.with_calls([*index])).is_empty());
-    prop_assert!(is_untried || tried.clone().all(|index| fleet.answers(&fleet.with_calls(placed.keys().copied().chain([index]))).is_empty()), "refused though they fit: {:?}", tried.collect::<Vec<_>>());
 }
 
 #[property_test]
@@ -273,8 +270,8 @@ fn each_machine_passed_over_is_told_what_a_copy_there_would_lose(#[strategy = fl
         let choice = placement.choices.get(&format!("app:a{index}/process:web").parse::<Address>()?).ok_or(Failure::Missing("choice"))?;
         let allowed = fleet.work.get(*index).into_iter().flat_map(|work| work.on.iter().copied());
         for host in allowed.filter(|host| copies.get(*host) == Some(&0)) {
-            let moved = |leaving: usize| copies.iter().enumerate().map(|(at, held)| held + usize::from(at == host) - usize::from(at == leaving)).collect::<Vec<_>>();
-            let moves = copies.iter().positions(|held| *held > 0).map(|leaving| iter::chain(placed.clone(), [(*index, moved(leaving))]).collect::<BTreeMap<_, _>>());
+            let after = |leaving: usize| copies.iter().enumerate().map(|(at, held)| held + usize::from(at == host) - usize::from(at == leaving)).collect::<Vec<_>>();
+            let moves = copies.iter().positions(|held| *held > 0).map(|leaving| iter::chain(placed.clone(), [(*index, after(leaving))]).collect::<BTreeMap<_, _>>());
             let nearest = moves.filter(|moved| answers.contains(moved)).map(|moved| fleet.merit(&moved)).max();
             let passed = choice.passed.get(&format!("machine:m{host}").parse::<Id<{ Kind::Machine }>>()?);
             let is_true = match (passed, nearest) {

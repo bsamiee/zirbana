@@ -35,6 +35,9 @@ const ROUTED_BACK: &str = r#"{"id":"network:office","blocks":["10.30.0.0/16"],"s
 const WHOLE_BLOCK: &str = r#"{"id":"network:office","blocks":["10.30.0.0/16"],"subnets":[
     {"cidr":"10.30.1.0/24","machines":["machine:web","machine:hub"],"routes":[{"to":"10.30.0.0/16","via":"machine:hub"}]},{"cidr":"10.30.2.0/24","machines":["machine:box"]}]}"#;
 
+const SUPPLIED_BLOCK: &str = r#"{"id":"network:office","blocks":["10.30.0.0/16"],"provider":{"digitalocean.vpc":{"region":"fra1"}},"subnets":[
+    {"cidr":"10.30.1.0/24","machines":["machine:web","machine:hub"],"routes":[{"to":"10.30.0.0/16","via":"machine:hub"}]},{"cidr":"10.30.2.0/24","machines":["machine:box"]}]}"#;
+
 const ONE_WAY_EACH: &str = r#"{"id":"network:office","blocks":["10.30.0.0/16"],"subnets":[{"cidr":"10.30.1.0/24","machines":["machine:web"]},
     {"cidr":"10.30.2.0/24","machines":["machine:box","machine:hub"],"routes":[{"to":"10.30.1.0/24","via":"machine:hub"}]}]},
     {"id":"network:lab","blocks":["10.40.0.0/16"],"subnets":[{"cidr":"10.40.2.0/24","machines":["machine:box"]},
@@ -107,6 +110,9 @@ fn conflicts<T>(outcome: Result<T, PlanError>) -> Result<Vec<PlacementConflict>,
 #[case::gateway_for_the_whole_block_of_an_own_network(
     Topology { networks: WHOLE_BLOCK, addresses: r#"{"web":["10.30.1.17"],"box":["10.30.2.18"]}"#, .. }, "10.30.2.18", "10.30.1.17",
     || Ok([Some(PathKind::Gateway { machine: "machine:hub".parse()? }), None])
+)]
+#[case::no_gateway_for_a_block_that_digitalocean_routes_itself(
+    Topology { networks: SUPPLIED_BLOCK, addresses: r#"{"web":["10.30.1.17"],"box":["10.30.2.18"]}"#, .. }, "10.30.2.18", "10.30.1.17", || Ok([None, None])
 )]
 #[case::gateway_on_the_way_back(
     Topology { networks: ROUTED_BACK, addresses: r#"{"web":["10.30.1.17"],"box":["10.30.2.18"]}"#, .. }, "10.30.2.18", "10.30.1.17",
