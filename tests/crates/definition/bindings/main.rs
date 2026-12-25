@@ -279,19 +279,32 @@ fn a_schema_whose_builders_would_lose_a_field_is_refused_at_each_place(#[case] s
 #[rstest]
 #[case::typescript(zirbana_bindings::Language::TYPESCRIPT, "sdks/typescript/zirbana", &["values.ts", "package.json"], &[
     "node", "--input-type=module", "-e",
-    "import { backend } from './definition.ts'; console.log(JSON.stringify(backend(5, { 'read-only': true, window: { from: 'a', 'max-age': 1 }, rest: {} })));",
+    "import { backend, delete_, none } from './definition.ts';
+console.log(JSON.stringify(backend(5, { '2fa': true, 'read-only': true, window: { from: 'a', 'max-age': 1 }, rest: {}, rules: [delete_('a'), none('b')] })));",
 ])]
 #[case::python(zirbana_bindings::Language::PYTHON, "sdks/python/zirbana", &["python/zirbana/_values.py", "python/zirbana/_lists.py"], &[
     "python3", "-B", "-c",
-    "import json; from zirbana import Rest, Window, backend; print(json.dumps(backend(5, read_only=True, window=Window({'from': 'a', 'max-age': 1}), rest=Rest())._record))",
+    "import json; from zirbana import Rest, Window, backend, delete, none
+stated = backend(5, _2fa=True, read_only=True, window=Window({'from': 'a', 'max-age': 1}), rest=Rest(), rules=[delete('a'), none('b')])
+print(json.dumps(stated, default=lambda held: {held._tag: held._record} if held._tag else held._record))",
 ])]
 fn a_field_reaches_the_record_under_any_name(#[case] language: zirbana_bindings::Language, #[case] sdk: &str, #[case] runtime: &[&str], #[case] program: &[&str]) -> Result<(), Failure> {
+    let rule = |tag: &str| {
+        let payload = json!({ "properties": { "in": { "type": "string" } }, "required": ["in"] });
+        json!({ "x-builder": { "builder": ["in"] }, "properties": { tag: payload }, "required": [tag] })
+    };
     let schema = schemars::Schema::try_from(json!({
         "title": "Backend",
         "x-builder": { "builder": ["max-size"] },
-        "properties": { "max-size": { "type": "integer" }, "read-only": { "type": "boolean" }, "rest": { "$ref": "#/$defs/Rest" }, "window": { "$ref": "#/$defs/Window" } },
+        "properties": {
+            "2fa": { "type": "boolean" }, "max-size": { "type": "integer" }, "read-only": { "type": "boolean" }, "rest": { "$ref": "#/$defs/Rest" },
+            "rules": { "items": { "$ref": "#/$defs/Rule" } }, "window": { "$ref": "#/$defs/Window" }
+        },
         "required": ["max-size"],
-        "$defs": { "Rest": { "type": "object" }, "Window": { "properties": { "from": { "enum": ["a", "b"] }, "max-age": { "type": "integer" } }, "required": ["from"] } }
+        "$defs": {
+            "Rest": { "type": "object" }, "Rule": { "anyOf": [rule("delete"), rule("none")] },
+            "Window": { "properties": { "from": { "enum": ["a", "b"] }, "max-age": { "type": "integer" } }, "required": ["from"] }
+        }
     }))?;
     let project = TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?;
     let rendered = Bindings::compile(&schema).map_err(|errors| errors.first().to_string())?.render(language, "zirbana", "1.0.0").into_iter().map(|file| (file.path, file.source));
@@ -304,6 +317,8 @@ fn a_field_reaches_the_record_under_any_name(#[case] language: zirbana_bindings:
     })?;
     let output = Command::new(program.first().ok_or("a program has a runtime")?).args(program.iter().skip(1)).env("PYTHONPATH", "python").current_dir(project.path()).output()?;
     let record = zirbana::decoding::read::<Value>(&output.stdout).ok();
-    assert_eq!(record, Some(json!({ "max-size": 5, "read-only": true, "window": { "from": "a", "max-age": 1 }, "rest": {} })), "{}", printed(&output));
+    let rules = json!([{ "delete": { "in": "a" } }, { "none": { "in": "b" } }]);
+    let wanted = json!({ "2fa": true, "max-size": 5, "read-only": true, "window": { "from": "a", "max-age": 1 }, "rest": {}, "rules": rules });
+    assert_eq!(record, Some(wanted), "{}", printed(&output));
     Ok(())
 }
