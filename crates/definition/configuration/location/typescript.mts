@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { argv, cwd, stdout } from "node:process";
-import type { API, Diagnostic, Snapshot } from "typescript/sync";
+import type { Diagnostic } from "typescript/sync";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -17,7 +17,7 @@ type Reply = { Placed: string } | { Refused: { project: string; reason: string }
 interface Project {
     config: string;
     rootDir: string;
-    files: readonly string[];
+    composite: boolean;
     folders: readonly string[];
     references: readonly string[];
 }
@@ -31,126 +31,137 @@ class Refusal extends Error {
     }
 }
 
-class Compiler implements Disposable {
-    readonly #typescript: typeof import("typescript/sync") & typeof import("typescript/fs");
-    readonly #api: API;
-    readonly #projects = new Map<string, Project>();
-    readonly #offered = new Map<string, string>();
-    #snapshot: Snapshot | undefined;
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-    constructor(entry: string) {
-        const load = createRequire(entry);
-        this.#typescript = { ...load("typescript/sync"), ...load("typescript/fs") };
-        this.#api = new this.#typescript.API({ cwd: cwd() });
-    }
-
-    [Symbol.dispose](): void { this.#api.close(); }
-
-    #read(config: string): Project {
-        const accept = (faults: readonly Diagnostic[]) => {
-            if (faults.length > 0) throw new Refusal(config, `is refused by TypeScript: ${this.#typescript.formatDiagnostics(faults, this.#api).trimEnd()}`);
-        };
-        const { error } = this.#api.readConfigFile(config);
-        accept(error === undefined ? [] : [error]);
-        const { errors, fileNames, options: { rootDir = "/" }, projectReferences = [], raw } = this.#api.parseConfigFile(config);
-        accept(errors.filter(({ code }) => code !== 18003));
-        const patterns = (raw as { include?: readonly string[] | null } | undefined)?.include ?? [];
-        return {
-            config,
-            rootDir,
-            files: fileNames,
-            folders: [
-                rootDir,
-                ...["", ...patterns].map(pattern => resolve(dirname(config), pattern.replace("${configDir}", ".").replace(/[^/]*[*?].*/u, ""))),
-                ...fileNames.map(name => dirname(name)),
-            ],
-            references: projectReferences.map(({ path }) => path.endsWith(".json") ? path : join(path, "tsconfig.json")),
-        };
-    }
-
-    projects(configs: readonly string[]): ReadonlySet<Project> {
-        const project = (config: string) => this.#projects.getOrInsertComputed(config, () => this.#read(config));
-        const found = new Set(configs.map(project));
-        for (const { references } of found) references.forEach(config => found.add(project(config)));
-        return found;
-    }
-
-    offer(files: Iterable<string>): void {
-        for (const file of files) this.#offered.set(file, "export {};");
-    }
-
-    files({ config }: Project): readonly string[] {
-        this.#snapshot ??= this.#api.createSnapshot({
-            openProjects: [...this.#projects.keys()],
-            fileSystem: this.#typescript.createFileSystemLayer([...this.#offered], {
-                removedPaths: [...this.#projects.values()].flatMap(({ files }) => files.filter(file => !file.endsWith(".json"))),
-            }),
-        });
-        return this.#snapshot.getConfiguredProject(config)?.parsedCommandLine.fileNames ?? [];
+function attempt<T>(run: () => T, otherwise: (error: unknown) => T): T {
+    try {
+        return run();
+    } catch (error) {
+        return otherwise(error);
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 function lineage(folder: string, path: string): readonly string[] {
     const names = relative(folder, path).split("/").filter(name => name !== "");
     return names[0] === ".." ? [] : [folder, ...names.map((_, depth) => join(folder, ...names.slice(0, depth + 1)))];
 }
 
-function place({ folder, file, configs }: App, compiler: Compiler): () => string {
-    const stated = compiler.projects(configs.filter(config => !basename(config, ".json").includes(".")));
-    const projects = [...stated.union(compiler.projects(configs))];
-    const roots = [folder, ...projects.flatMap(({ folders }) => folders)].flatMap(path => lineage(folder, path));
-    const offered = new Map(roots.map(root => [join(root, file), root]));
-    compiler.offer(offered.keys());
-    return () => {
-        const compiled = new Map(projects.map(project => [project, new Set(compiler.files(project).flatMap(name => offered.get(name) ?? []))]));
-        const candidates = (project: Project, held: ReadonlySet<string>) => [...held].map(root => {
-            const sharing = projects.filter(other => other === project || compiled.get(other)?.has(root) === true);
-            const excluding = sharing.find(({ rootDir }) => lineage(rootDir, root).length === 0);
-            return { project, root, excluding, shared: sharing.length, nesting: lineage(folder, root).filter(parent => held.has(parent)).length };
-        }).toSorted((left, right) => left.nesting - right.nesting || right.shared - left.shared);
-        const tiers = [[...stated], projects.filter(project => !stated.has(project))].flatMap(group => [
-            group.flatMap(project => candidates(project, compiled.get(project) ?? new Set())),
-            group.flatMap(project => candidates(project, new Set(project.files.map(name => dirname(name)).filter(root => lineage(folder, root).length > 0)))),
-        ]);
-        const open = tiers.map(tier => tier.filter(({ excluding }) => excluding === undefined)).find(tier => tier.length > 0) ?? [];
-        const [first] = open;
-        if (first === undefined) {
-            const { root, excluding } = tiers.flat()[0] ?? { root: folder, excluding: undefined };
-            throw excluding === undefined
-                ? new Refusal(projects[0]?.config ?? folder, `does not compile the generated file \`${join(root, file)}\``)
-                : new Refusal(excluding.config, `sets rootDir \`${excluding.rootDir}\`, which holds no \`${join(root, file)}\``);
-        }
-        const firsts = [...Map.groupBy(open, ({ project }) => project).values()].flatMap(([choice]) => choice ?? []);
-        if (!stated.has(first.project) && firsts.some(({ root }) => root !== first.root)) {
-            const configs = firsts.map(({ project }) => project.config).join(", ");
-            throw new Refusal(folder, `has several projects that could compile \`${file}\`: ${configs}. Reference them in a \`tsconfig.json\`, where the first one takes it`);
-        }
-        return first.root;
+function installed(folder: string, workspace: string): string {
+    const { resolve: find } = createRequire(join(workspace, "package.json"));
+    const paths = [folder, workspace];
+    return attempt(() => find("typescript/sync", { paths }), () => {
+        const held = attempt(() => (JSON.parse(readFileSync(find("typescript/package.json", { paths }), "utf8")) as { version: string }).version, () => "none");
+        throw new Error(`7.1 or later must be installed in the app or its workspace, and ${held} is`);
+    });
+}
+
+function entries(offered: ReadonlyMap<string, readonly string[]>, folder: string) {
+    const { files = [], directories = [] } = Object.groupBy(offered.get(folder) ?? [], path => offered.has(path) ? "directories" : "files");
+    return { files: files.map(path => basename(path)), directories: directories.map(path => basename(path)), symlinks: undefined };
+}
+
+function compiler(entry: string) {
+    const load = createRequire(entry);
+    const { API, formatDiagnostics } = load("typescript/sync") as typeof import("typescript/sync");
+    const { serverFS } = load("typescript/fs") as typeof import("typescript/fs");
+    const read = new Map<string, Project>();
+    let offered: ReadonlyMap<string, readonly string[]> | undefined;
+
+    const api = new API({
+        cwd: cwd(),
+        fs: {
+            directoryExists: serverFS.useOS,
+            fileExists: serverFS.useOS,
+            getAccessibleEntries: folder => offered === undefined ? serverFS.useOS : entries(offered, folder),
+            readFile: serverFS.useOS,
+            realpath: serverFS.useOS,
+            removeFile: serverFS.useOS,
+            stat: serverFS.useOS,
+            writeFile: serverFS.useOS,
+        },
+    });
+    const parsed = (config: string, files?: Iterable<string>) => {
+        offered = files && Map.groupBy(new Set([...files].flatMap(file => lineage("/", file).slice(1))), path => dirname(path));
+        return api.parseConfigFile(config);
+    };
+    const project = (config: string) => read.getOrInsertComputed(config, () => {
+        const accept = (faults: readonly Diagnostic[]) => {
+            if (faults.length > 0) throw new Refusal(config, `is refused by TypeScript: ${formatDiagnostics(faults, api).trimEnd()}`);
+        };
+        const { error } = api.readConfigFile(config);
+        accept(error === undefined ? [] : [error]);
+        const { errors, options: { composite = false, rootDir = "/" }, projectReferences = [], raw } = parsed(config, []);
+        accept(errors.filter(({ code }) => code !== 18002 && code !== 18003));
+        const { include } = (raw ?? {}) as { include?: readonly string[] | null };
+        return {
+            config,
+            rootDir,
+            composite,
+            folders: [rootDir, ...(include ?? []).map(pattern => resolve(dirname(config), pattern.replace("${configDir}", ".").replace(/[^/]*[*?].*/u, "")))],
+            references: projectReferences.map(({ path }) => path.endsWith(".json") ? path : join(path, "tsconfig.json")),
+        };
+    });
+    return {
+        project,
+        sources: ({ config }: Project): readonly string[] => [...new Set(parsed(config).fileNames.map(name => dirname(name)))],
+        including({ config }: Project, file: string, folders: readonly string[]): readonly string[] {
+            const wanted = new Map(folders.map(folder => [join(folder, file), folder]));
+            return parsed(config, wanted.keys()).fileNames.flatMap(name => wanted.get(name) ?? []);
+        },
+        [Symbol.dispose](): void { api.close(); },
     };
 }
 
-function attempt<T>(run: () => T, otherwise: (reply: Reply) => T): T {
-    try {
-        return run();
-    } catch (error) {
-        return otherwise(error instanceof Refusal
-            ? { Refused: { project: error.project, reason: error.message } }
-            : { Unavailable: error instanceof Error ? error.message : String(error) });
+function* projects(configs: readonly string[], project: (config: string) => Project): Generator<Project, void> {
+    const found = new Set(configs);
+    for (const config of found) {
+        yield project(config);
+        for (const reference of project(config).references) found.add(reference);
     }
+}
+
+function place({ folder, file, configs }: App, { project, sources, including }: ReturnType<typeof compiler>): string {
+    const own = configs.map(config => project(config));
+    const main = configs.filter(config => !basename(config, ".json").includes("."));
+    const within = (paths: readonly string[]) => paths.flatMap(path => lineage(folder, path));
+    const answers = new Map<Project, readonly string[]>();
+    const included = (known: Project) => answers.getOrInsertComputed(known, () => {
+        const stated = including(known, file, [folder, ...within([...own, known].flatMap(({ folders }) => folders))]);
+        return stated.length > 0 ? stated : including(known, file, within(sources(known)));
+    });
+    const beside = (known: Project) => sources(known).filter(source => lineage(folder, source).length > 0);
+    const allows = ({ rootDir }: Project, root: string) => lineage(rootDir, root).length > 0;
+    const importers = (root: string) => own.filter(known => allows(known, root) && (!known.composite || included(known).includes(root))).length;
+    const choices = (stated: readonly string[], roots: (known: Project) => readonly string[]) => projects(stated, project).flatMap(known => {
+        const [root] = roots(known).filter(candidate => allows(known, candidate)).toSorted((left, right) => importers(right) - importers(left));
+        return root === undefined ? [] : [{ config: known.config, root }];
+    });
+
+    const [taken] = [included, beside].values().flatMap(roots => choices(main, roots));
+    if (taken !== undefined) return taken.root;
+    const variants = [included, beside].values().map(roots => choices(configs, roots).toArray()).find(({ length }) => length > 0) ?? [];
+    const [choice, other] = new Set(variants.map(({ root }) => root));
+    if (other !== undefined) {
+        const names = variants.map(({ config }) => config).join(", ");
+        throw new Refusal(folder, `has several projects that could compile \`${file}\`: ${names}. Reference them in a \`tsconfig.json\`, where the first one takes it`);
+    }
+    if (choice !== undefined || configs.every(config => dirname(config) !== folder)) return choice ?? folder;
+    const outside = projects(configs, project).find(known => included(known).length > 0);
+    throw outside === undefined
+        ? new Refusal([...main, ...configs][0] ?? folder, `does not compile the generated file \`${join(folder, file)}\``)
+        : new Refusal(outside.config, `sets rootDir \`${outside.rootDir}\`, which holds no \`${join(folder, file)}\``);
 }
 
 // --- [ENTRY_POINTS] --------------------------------------------------------------------
 
 using session = new DisposableStack();
-const compilers = new Map<string, Compiler>();
-const [, root = cwd()] = argv;
+const compilers = new Map<string, ReturnType<typeof compiler>>();
+const [, workspace = cwd()] = argv;
 const apps = JSON.parse(readFileSync(0, "utf8")) as readonly App[];
-const pending = apps.map(app => attempt<() => Reply>(() => {
-    const folder = resolve(app.folder);
-    const entry = attempt(() => createRequire(join(root, "package.json")).resolve("typescript/sync", { paths: [folder, root] }), () => { throw new Error("TypeScript 7 is installed neither in the app nor in its workspace"); });
-    const placed = place({ ...app, folder }, compilers.getOrInsertComputed(entry, () => session.use(new Compiler(entry))));
-    return () => ({ Placed: placed() });
-}, reply => () => reply));
-stdout.write(JSON.stringify(pending.map(run => attempt(run, reply => reply))));
+const replies = apps.map(app => attempt<Reply>(() => {
+    const entry = installed(app.folder, workspace);
+    return { Placed: place(app, compilers.getOrInsertComputed(entry, () => session.use(compiler(entry)))) };
+}, error => error instanceof Refusal
+    ? { Refused: { project: error.project, reason: error.message } }
+    : { Unavailable: error instanceof Error ? error.message : String(error) }));
+stdout.write(JSON.stringify(replies));

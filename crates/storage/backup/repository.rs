@@ -2,10 +2,9 @@ use core::cmp::Reverse;
 use core::num::NonZero;
 use core::slice;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Seek};
+use std::io::{self, Seek};
 use std::sync::Arc;
 
-use aws_lc_rs::digest::{Context, SHA256};
 use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
 use jiff::Timestamp;
@@ -115,15 +114,8 @@ impl Repository {
 
 async fn digest(mut file: File) -> io::Result<String> {
     let hashed = spawn_blocking(move || {
-        let mut hash = Context::new(&SHA256);
         file.rewind()?;
-        let mut contents = BufReader::with_capacity(1024 * 1024, file);
-        while let read @ [_, ..] = contents.fill_buf()? {
-            hash.update(read);
-            let count = read.len();
-            contents.consume(count);
-        }
-        Ok(hex::encode(hash.finish()))
+        zirbana_filesystem::digest(file).map(hex::encode)
     });
-    hashed.await.map_err(io::Error::other)?
+    hashed.await?
 }
