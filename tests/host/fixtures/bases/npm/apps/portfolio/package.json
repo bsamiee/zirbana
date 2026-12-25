@@ -1,0 +1,1 @@
+{ "name": "portfolio", "version": "1.0.0", "files": ["dist"], "scripts": { "build": "node build.js" }, "dependencies": { "@studio/ui": "1.0.0" } }

@@ -10,7 +10,7 @@ use itertools::{Itertools, iproduct};
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Mutation, Native, Path, described, resource_path};
 use zirbana_accounts::google::Project;
-use zirbana_accounts::{Discovery, Observation, Operation, Owner, Progress, ProviderError, Supplier};
+use zirbana_accounts::{Discovery, Observation, Operation, Owner, ProviderError, Supplier};
 
 use super::PROVIDER;
 use crate::networks::{named, part_name};
@@ -34,7 +34,7 @@ impl Supplier<Firewall> for Project {
 
     fn marks(&self) -> bool { false }
 
-    async fn apply(&self, found: &Observation<Firewall>, wanted: &Perimeter<'_>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn apply(&self, found: &Observation<Firewall>, wanted: &Perimeter<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (network, held) = (found.identity.id.as_str(), &found.observed);
         let owner = found.owning_request().ok_or_else(|| PROVIDER.refuse(network, "its rules need an owner"))?;
         let native = |sources: Vec<String>, allowed: Allowed| model::Firewall::new().set_description(owner).set_network(network).set_source_ranges(sources).set_allowed([allowed]);
@@ -43,8 +43,8 @@ impl Supplier<Firewall> for Project {
             let covered = held.subnets.iter().flatten().chain(wanted.subnets.keys()).map(|range| range.trunc().to_string()).unique().collect();
             let (path, body) = (Path { place: "", name: &name }, native(covered, Allowed::new().set_ip_protocol("all")));
             return match model::Firewall::read(self, path).await? {
-                Some(_) => UpdateRequest::new().set_firewall(&name).set_body(body.set_name(&name)).submit(self, attempt).await,
-                None => body.insert(path).submit(self, attempt).await,
+                Some(_) => UpdateRequest::new().set_firewall(&name).set_body(body.set_name(&name)).submit(self).await,
+                None => body.insert(path).submit(self).await,
             }
             .map(Some);
         }
@@ -55,30 +55,28 @@ impl Supplier<Firewall> for Project {
                 let ports = (ports != Ports::ALL && matches!(protocol, Protocol::Tcp | Protocol::Udp)).then(|| format!("{}-{}", ports.first, ports.last));
                 let allowed = Allowed::new().set_ip_protocol(if protocol == Protocol::Any { "all".to_owned() } else { protocol.to_string() }).set_ports(ports);
                 let name = part_name(owner, opened);
-                native(vec![source.to_string()], allowed).insert(Path { place: "", name: &name }).submit(self, Uuid::new_v5(&attempt, name.as_bytes())).await.map(Some)
+                native(vec![source.to_string()], allowed).insert(Path { place: "", name: &name }).submit(self).await.map(Some)
             }
-            (None, Some(closed)) => close(self, &part_name(owner, closed), attempt).await.map(Some),
+            (None, Some(closed)) => close(self, &part_name(owner, closed)).await.map(Some),
             (None, None) => Ok(None),
         }
     }
 
-    async fn delete(&self, found: &Observation<Firewall>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn delete(&self, found: &Observation<Firewall>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let held = within(self, &found.identity.id).await?;
         match held.iter().find(|rule| found.owner.is_some() && described(rule.description.as_deref()) == found.owner).and_then(|rule| rule.name.as_deref()) {
-            Some(name) => close(self, name, request).await.map(Some),
+            Some(name) => close(self, name).await.map(Some),
             None => Ok(None),
         }
     }
-
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
 
 async fn within(account: &Project, network: &str) -> Result<Vec<model::Firewall>, ProviderError> {
     model::Firewall::list(account, None).try_filter(|rule| core::future::ready(network_of(rule) == network)).try_collect().await
 }
 
-async fn close(account: &Project, name: &str, attempt: Uuid) -> Result<Operation, ProviderError> {
-    model::Firewall::delete(Path { place: "", name }).submit(account, Uuid::new_v5(&attempt, name.as_bytes())).await
+async fn close(account: &Project, name: &str) -> Result<Operation, ProviderError> {
+    model::Firewall::delete(Path { place: "", name }).submit(account).await
 }
 
 fn firewall(network: &str, rules: &[model::Firewall], asked: Option<Uuid>) -> Observation<Firewall> {

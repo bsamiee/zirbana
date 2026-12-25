@@ -10,8 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{COMPUTE_API, NETWORK_API, NetworkInterface, Resource, ResourceType, Subscription};
-use zirbana_accounts::rest::{Kind, Rest};
-use zirbana_accounts::{Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission};
+use zirbana_accounts::{Kind, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission};
 
 use super::{Change, DiskDisposition, DiskRetention, Machine, MachineDisk, NetworkAttachment, Power, PowerState, Request};
 use crate::addresses::azure::{PUBLIC_ADDRESSES, PublicIp};
@@ -152,6 +151,8 @@ struct InstanceStatus {
 
 #[async_trait]
 impl Kind<Subscription> for Machine {
+    type Native = Resource<Value>;
+
     const ENDPOINT: ResourceType = VIRTUAL_MACHINES;
 
     async fn observe(subscription: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
@@ -236,7 +237,7 @@ impl Kind<Subscription> for Machine {
         }
     }
 
-    async fn delete(subscription: &Subscription, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn check_removal(subscription: &Subscription, found: &Observation<Self>) -> Result<(), ProviderError> {
         check_exclusive(subscription, found, None).await?;
         let attached = virtual_machine(subscription, &found.identity.id).await?.network_profile.network_interfaces.into_iter();
         let deleted = attached.filter(|held| held.properties.as_ref().is_some_and(|settings| settings.delete_option == Some(DeleteOption::Delete))).filter_map(|held| held.id);
@@ -244,8 +245,7 @@ impl Kind<Subscription> for Machine {
             let mark = native_interface(subscription, &id).await?.tag(Owner::KEY).map(|mark| Owner::from(mark.to_owned()));
             (mark == found.owner).ok_or_else(|| PROVIDER.refuse(&id, Refusal::Foreign))
         });
-        join_all(checks).await.into_iter().collect::<Result<(), _>>()?;
-        subscription.erase(<Self as Kind<Subscription>>::ENDPOINT, &found.identity.id, found.revision.as_deref(), request).await
+        join_all(checks).await.into_iter().collect()
     }
 }
 
