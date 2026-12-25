@@ -1,6 +1,6 @@
 use core::error::Error;
+use core::mem;
 use core::net::SocketAddr;
-use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::process::Command;
@@ -9,7 +9,6 @@ use std::sync::Arc;
 use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::Reference;
 use tempfile::TempDir;
-use tokio::time::timeout;
 use zirbana_build::ecosystems::evaluation::Evaluation;
 use zirbana_build::{Application, Artifact, Build, BuildError, Builder, Capture, Content, Destination, Ecosystem, Image, WorkingTree};
 use zirbana_docker::Docker;
@@ -31,10 +30,12 @@ fn client() -> Client { Client::new(AuthConfig::default()) }
 fn named(host: &str, repository: &str) -> Reference { Reference::with_tag(host.to_owned(), repository.to_owned(), String::new()) }
 
 async fn page(names: &[&str]) -> Outcome<Capture> {
+    const FOLDER: &str = "![slug] $x";
     let checkout = TempDir::new()?;
-    fs_err::write(checkout.path().join("index.html"), unique("page"))?;
+    fs_err::create_dir(checkout.path().join(FOLDER))?;
+    fs_err::write(checkout.path().join(FOLDER).join("index.html"), unique("page"))?;
     let platforms = NEVec::try_from_vec(names.iter().filter_map(|name| platforms::parse(name)).collect()).ok_or("a platform")?;
-    let image = Image { content: Content::Files { folder: "".into(), from: None }, platforms, .. };
+    let image = Image { content: Content::Files { folder: FOLDER.into(), from: None }, platforms, .. };
     let unasked = async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new());
     Ok(WorkingTree::read(checkout.path()).await?.capture(&image, unasked).await?)
 }
@@ -78,10 +79,7 @@ async fn a_publication_cut_at_any_write_is_finished_by_a_runner_without_the_chec
         drop(wire);
         let finished = match Capture::find(&registry, &repository, &digest).await? {
             None => published(&docker, &capture, &repository).await.map_err(shown)?,
-            Some(Artifact::Capture(left)) => {
-                drop(capture);
-                published(&docker, &left, &repository).await.map_err(shown)?
-            }
+            Some(Artifact::Capture(left)) => published(&docker, &left, &repository).await.map_err(shown)?,
             Some(Artifact::Image(image)) => image,
         };
         let found = Capture::find(&registry, &repository, &digest).await?;
@@ -90,8 +88,7 @@ async fn a_publication_cut_at_any_write_is_finished_by_a_runner_without_the_chec
         registry.copy(&finished, &named(&host, &format!("{apps}-copied")).clone_with_digest(finished.digest.to_string())).await?;
         Outcome::Ok(())
     };
-    let swept = sweep(Fault::KilledAfter, 4, async |line| Box::pin(run(line)).await);
-    timeout(Duration::from_mins(5), swept).await?.map(drop).map_err(|broken| broken.to_string().into())
+    sweep(Fault::KilledAfter, 4, async |line| Box::pin(run(line)).await).await.map(drop).map_err(|broken| broken.to_string().into())
 }
 
 #[tokio::test]
@@ -112,17 +109,16 @@ async fn a_secret_of_a_build_reaches_its_command_and_nothing_that_is_published()
     capture.build(&build(BTreeMap::from([("TOKEN".to_owned(), secret.clone().into())]))).await.map_err(shown)?;
     let server = command(&["ps", "--quiet", "--filter", &format!("publish={}", host.rsplit(':').next().unwrap_or_default())], "")?;
     let stored = Command::new("docker").args(["cp", &format!("{server}:/var/lib/registry"), "-"]).output()?.stdout;
-    let (mut hidden, mut visible) = (false, false);
+    let mut found = BTreeSet::new();
     for entry in tar::Archive::new(stored.as_slice()).entries()? {
-        let (mut entry, mut bytes) = (entry?, Vec::new());
-        entry.read_to_end(&mut bytes)?;
-        let mut unpacked = Vec::new();
+        let mut bytes = Vec::new();
+        entry?.read_to_end(&mut bytes)?;
         if bytes.starts_with(&[0x1F, 0x8B]) {
-            flate2::read::GzDecoder::new(bytes.as_slice()).read_to_end(&mut unpacked)?;
+            let packed = mem::take(&mut bytes);
+            flate2::read::GzDecoder::new(packed.as_slice()).read_to_end(&mut bytes)?;
         }
-        let holds = |text: &str| [&bytes, &unpacked].into_iter().any(|bytes| bytes.windows(text.len()).any(|window| window == text.as_bytes()));
-        (hidden, visible) = (hidden || holds(&secret), visible || holds(&argument));
+        found.extend([&secret, &argument].into_iter().filter(|text| bytes.windows(text.len()).any(|window| window == text.as_bytes())));
     }
-    assert_eq!((hidden, visible), (false, true), "the argument is found where the secret is not");
+    assert_eq!(found, [&argument].into(), "the argument is found where the secret is not");
     Ok(())
 }

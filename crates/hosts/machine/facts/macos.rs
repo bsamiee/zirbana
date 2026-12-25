@@ -53,7 +53,7 @@ pub(super) fn observe(machine: &Machine) -> Host {
             disks: disks.and_then(|disks| {
                 let activity = disks.iter().map(|disk| {
                     let usage = disk.usage();
-                    (disk.name().display().to_string(), DiskActivity { reads: None, read_bytes: usage.total_read_bytes, writes: None, written_bytes: usage.total_written_bytes })
+                    (disk.name().display().to_string(), DiskActivity { number: None, reads: None, read_bytes: usage.total_read_bytes, writes: None, written_bytes: usage.total_written_bytes })
                 });
                 Ok(activity.collect())
             }),
@@ -64,7 +64,7 @@ pub(super) fn observe(machine: &Machine) -> Host {
                     device: disk.name().display().to_string(),
                     kind: disk.file_system().display().to_string(),
                     mount: disk.mount_point().to_owned(),
-                    options: if disk.is_read_only() { "ro" } else { "rw" }.to_owned(),
+                    read_only: disk.is_read_only(),
                     capacity_bytes: disk.total_space(),
                     free_bytes: disk.available_space(),
                     available_bytes: disk.available_space(),

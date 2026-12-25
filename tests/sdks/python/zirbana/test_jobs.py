@@ -1,273 +1,253 @@
-"""Exercise delivery, cancellation and shutdown through the worker's standard streams."""
+"""Hold the worker to the exchanges every language shares, and to the cancellation and signals of its own program."""
 
 import asyncio
-from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, nullcontext, suppress
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
+from datetime import timedelta
 import json
 import os
 from pathlib import Path
-from selectors import DefaultSelector, SelectorKey
-import sys
-from textwrap import dedent
-from typing import ClassVar, Literal, override
+import signal
+from typing import Any, ClassVar, Final, Literal, Never
 import pytest
 from zirbana.engine import Engine
-from zirbana.jobs import Job, work
+from zirbana.jobs import Failed, Job, PROTOCOL, Retry, subscribe, work
 
 # --- [FIXTURES] -------------------------------------------------------------------------
 
+SDKS: Final = Path(__file__).parents[2]
+CONTRACT: Final[Mapping[str, Any]] = json.loads((SDKS / "jobs.json").read_text(encoding="utf-8"))
+OUTCOMES: Final = {**CONTRACT["outcomes"], "failed": {"retry": {"delay": None, "reason": f"ConnectionRefusedError: {CONTRACT['failure']}"}}}
+DELIVERED: Final = {"work": {"id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": None}}
 
-@dataclass(frozen=True, slots=True)
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class Receiver:
     """A PostgreSQL queue with receiver access."""
 
-    store: str = "postgres"
-    name: str = "receipts"
+    name: str
+    url: str
+    pool_url: str
     role: ClassVar[Literal["receiver"]] = "receiver"
-    url: str = "postgresql://worker@db.example:5432/studio"
-    pool_url: str = "postgresql://worker@pool.example:6432/studio"
 
 
-class IdleSelector(DefaultSelector):
-    """Set an event once the loop has no callback or input left to serve."""
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Stream:
+    """A stream of the app that reads it."""
 
-    idle: asyncio.Event | None = None
-
-    @override
-    def select(self, timeout: float | None = None) -> list[tuple[SelectorKey, int]]:
-        """Poll while an event waits for the loop to become idle."""
-        ready = super().select(timeout if self.idle is None else 0)
-        if self.idle is not None and timeout is None and not ready:
-            self.idle.set()
-            self.idle = None
-        return ready
+    name: str
+    url: str
+    pool_url: str
+    app: str = "media"
 
 
-@pytest.fixture
-def peer(tmp_path: Path) -> Iterator[Callable[[str], Engine]]:
-    """Run a script as the engine after it reads the worker options, and fail the test if only an alarm ended it."""
-    expired = tmp_path / "expired"
-
-    def scripted(script: str) -> Engine:
-        executable = tmp_path / "engine"
-        prelude = dedent(f"""\
-            #!{sys.executable}
-            import json
-            import os
-            import signal
-            import sys
+def span(text: str) -> timedelta:
+    """Read a duration as the protocol writes it."""
+    return timedelta(microseconds=int(text.removesuffix("us")))
 
 
-            def expire(*_):
-                open({str(expired)!r}, "x").close()
-                os._exit(1)
+def scripted(folder: Path, **exchange: object) -> Engine:
+    """Return an engine that plays an exchange and notes its process and the answers to each of its turns."""
+    note = "import { writeFileSync } from 'node:fs';\nwriteFileSync('pid', String(process.pid));\n"
+    (folder / "internal").write_text(note + (SDKS / "engine.js").read_text(encoding="utf-8"), encoding="utf-8")
+    (folder / "work").write_text(json.dumps(exchange), encoding="utf-8")
+    return Engine(directory=folder, executable="node")
 
 
-            def emit(event):
-                print(json.dumps(event), flush=True)
+def answers(folder: Path) -> list[list[Any]]:
+    """Return what the engine noted, the opening line first."""
+    return [json.loads(line) for line in (folder / "answers").read_text(encoding="utf-8").splitlines()]
 
 
-            def deliver(token):
-                emit({{"work": {{"id": "7", "delivery": token, "attempt": 1, "enqueued": "2026-12-23T08:00:00Z", "headers": {{}}, "payload": os.getpid()}}}})
+def process(folder: Path) -> int:
+    """Return the process the engine ran in."""
+    return int((folder / "pid").read_text(encoding="utf-8"))
 
 
-            def cancel(token, reason):
-                emit({{"cancel": {{"id": "7", "delivery": token, "attempt": 1, "reason": reason}}}})
+def await_exit(folder: Path) -> None:
+    """Block the loop until the engine has exited, and leave it unreaped."""
+    with suppress(ChildProcessError):
+        os.waitid(os.P_PID, process(folder), os.WEXITED | os.WNOWAIT)
 
 
-            signal.signal(signal.SIGALRM, expire)
-            signal.alarm(10)
-            sys.stdin.readline()
-            """)
-        executable.write_text(prelude + dedent(script), encoding="utf-8")
-        executable.chmod(0o755)
-        return Engine(directory=tmp_path, executable=executable)
-
-    yield scripted
-    assert not expired.exists(), "The worker left the engine running"
+async def working(engine: Engine, handler: Callable[[Job], Awaitable[Retry | Failed | None]], shutdown: asyncio.Event | None = None) -> None:
+    """Run a worker as the opening line of the contract states it."""
+    opening = CONTRACT["opening"]
+    settings, retry = opening["worker"], opening["worker"]["retry"]
+    await work(
+        Receiver(**opening["source"]),
+        handler,
+        engine=engine,
+        shutdown=shutdown,
+        slots=opening["slots"],
+        handler_timeout=span(settings["timeout"]),
+        retry={**retry, "initial": span(retry["initial"]), "cap": span(retry["cap"])},
+        version=settings["version"],
+    )
 
 
 # --- [TESTS] ----------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("ending", "outcome"),
-    [
-        pytest.param('emit("shutdown")', nullcontext(), id="acknowledged"),
-        pytest.param('emit("shutdown"); sys.exit(75)', pytest.raises(RuntimeError, match="75"), id="failed-after-acknowledgement"),
-        pytest.param("", pytest.raises(RuntimeError, match="status 0"), id="missing-acknowledgement"),
-        pytest.param("sys.exit(75)", pytest.raises(RuntimeError, match="75"), id="failed"),
-    ],
-)
-def test_engine_exit_decides_the_outcome_after_refused_writes(peer: Callable[[str], Engine], ending: str, outcome: AbstractContextManager[object]) -> None:
-    """Close the input inside a completion larger than a pipe, before the worker requests shutdown."""
-    engine = peer(f"""\
-        deliver("a" * 2**20)
-        assert os.read(0, 11) == b'{{"complete"'
-        os.close(0)
-        cancel("a", "late")
-        {ending}
-        """)
-    shutdown = asyncio.Event()
-
-    async def handler(_: Job) -> None:
-        task = asyncio.current_task()
-        assert task is not None
-        task.add_done_callback(lambda _: shutdown.set())
-        await asyncio.sleep(0)
-
-    with outcome:
-        asyncio.run(work(Receiver(), handler, engine=engine, shutdown=shutdown))
-
-
-@pytest.mark.parametrize(
-    ("requests", "reply"), [pytest.param(2, "", id="same-turn"), pytest.param(1, 'cancel("a", "drain")', id="during-drain"), pytest.param(1, 'emit("shutdown")', id="after-acknowledgement")]
-)
-def test_second_cancellation_stops_an_engine_that_ignores_shutdown(peer: Callable[[str], Engine], requests: int, reply: str) -> None:
-    """Cancel on entry and again from cleanup, which starts once the peer answers the first request."""
-    engine = peer(f"""\
-        deliver("a")
-        sys.stdin.readline()
-        {reply}
-        signal.pause()
-        """)
-    pids: list[object] = []
-
-    async def handler(job: Job) -> None:
-        pids.append(job.payload)
-        for _ in range(requests):
-            worker.cancel()
-        try:
-            await asyncio.sleep(10)
-        finally:
-            worker.cancel()
-
-    with asyncio.Runner() as runner:
-        worker = runner.get_loop().create_task(work(Receiver(), handler, engine=engine))
-        with pytest.raises(asyncio.CancelledError) as cancelled:
-            runner.get_loop().run_until_complete(worker)
-        assert cancelled.value.__cause__ is None
-        (pid,) = pids
-        assert isinstance(pid, int)
-        with pytest.raises(ChildProcessError):
-            os.waitpid(pid, os.WNOHANG)
-
-
-def test_repeated_cancellation_waits_for_cleanup_and_keeps_the_engine_failure(peer: Callable[[str], Engine]) -> None:
-    """Hold cleanup until the engine has exited and the worker has nothing else to do."""
-    engine = peer("""\
-        deliver("a")
-        sys.stdin.readline()
-        cancel("a", "timeout")
-        emit("shutdown")
-        sys.exit(75)
-        """)
-    selector = IdleSelector()
-    cleaned: list[str] = []
-
-    def interrupt(pid: object) -> asyncio.Event:
-        """Cancel the worker while its engine has exited but remains unreaped."""
-        assert isinstance(pid, int)
-        with suppress(ChildProcessError):
-            os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
-        worker.cancel()
-        selector.idle = asyncio.Event()
-        return selector.idle
-
-    async def handler(job: Job) -> None:
-        worker.cancel()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            await interrupt(job.payload).wait()
-            cleaned.append(job.delivery)
-
-    with asyncio.Runner(loop_factory=lambda: asyncio.SelectorEventLoop(selector)) as runner:
-        worker = runner.get_loop().create_task(work(Receiver(), handler, engine=engine))
-        with pytest.raises(asyncio.CancelledError) as cancelled:
-            runner.get_loop().run_until_complete(worker)
-        assert cleaned == ["a"]
-        failure = cancelled.value.__cause__
-        assert isinstance(failure, RuntimeError)
-        assert "75" in str(failure)
-
-
 @pytest.mark.parametrize("factory", [pytest.param(None, id="scheduled"), pytest.param(asyncio.eager_task_factory, id="eager")])
-def test_failed_and_cancelled_deliveries_retry_before_the_next_one_completes(
-    peer: Callable[[str], Engine], tmp_path: Path, caplog: pytest.LogCaptureFixture, factory: Callable[..., asyncio.Task[None]] | None
-) -> None:
-    """Reuse the job ID across deliveries and cancel each superseded token beside the live one. Eager handlers can finish before their task is returned."""
-    engine = peer("""\
-        with open("received", "w", encoding="utf-8") as received:
-            deliver("raises")
-            received.write(sys.stdin.readline())
-            deliver("propagates")
-            cancel("raises", "stale")
-            cancel("propagates", "timeout")
-            received.write(sys.stdin.readline())
-            deliver("suppresses")
-            cancel("propagates", "stale")
-            cancel("suppresses", "timeout")
-            received.write(sys.stdin.readline())
-            deliver("completes")
-            received.write(sys.stdin.readline())
-        emit("shutdown")
-        """)
-    failure = ConnectionRefusedError("ledger")
-    cancellations: list[tuple[str, str]] = []
+@pytest.mark.parametrize("row", [pytest.param(row, id=row["name"]) for row in (*CONTRACT["served"], *CONTRACT["faulted"], *CONTRACT["asked"])])
+def test_the_worker_keeps_the_contract(tmp_path: Path, caplog: pytest.LogCaptureFixture, row: Mapping[str, Any], factory: Callable[..., asyncio.Task[None]] | None) -> None:
+    """Follow the words of each payload, one list for each attempt."""
+    shutdown = asyncio.Event()
+    raised: list[Exception] = []
+    observed: dict[str, list[object]] = {"reasons": [], "effects": [], "results": []}
 
-    async def handler(job: Job) -> None:
-        match job.delivery:
-            case "raises":
-                raise failure
-            case "completes":
-                return
-            case delivery:
+    def fail() -> Never:
+        raised.append(ConnectionRefusedError(CONTRACT["failure"]))
+        raise raised[-1]
+
+    async def follow(word: object, job: Job) -> Retry | Failed | None:
+        match word:
+            case "stop":
+                shutdown.set()
+            case "fail":
+                fail()
+            case "hold" | "absorb":
                 try:
                     await asyncio.Event().wait()
                 except asyncio.CancelledError as cancelled:
-                    cancellations.append((delivery, str(cancelled)))
-                    if delivery == "propagates":
+                    observed["reasons"].append(str(cancelled))
+                    if word == "hold":
                         raise
+            case {"step": str(name), **effect}:
 
-    with asyncio.Runner() as runner:
+                async def run() -> object:
+                    observed["effects"].append(name)
+                    await asyncio.sleep(0)
+                    return fail() if "fails" in effect else effect["returns"]
+
+                try:
+                    observed["results"].append(await job.step(name, run))
+                except asyncio.CancelledError as cancelled:
+                    observed["reasons"].append(str(cancelled))
+                    raise
+            case {"sleep": str(duration)}:
+                await job.sleep(span(duration))
+            case {"wait": str(name), "timeout": str(timeout)}:
+                try:
+                    observed["results"].append({"signal": await job.wait(name, timeout=span(timeout))})
+                except TimeoutError:
+                    observed["results"].append("timeout")
+            case {"answers": "postponed"}:
+                return Retry(span(CONTRACT["outcomes"]["postponed"]["retry"]["delay"]))
+            case {"answers": str(answer)}:
+                return Failed(**CONTRACT["outcomes"][answer]["failed"])
+            case _:
+                pytest.fail(f"The contract holds an unknown word {word}")
+        return None
+
+    async def handler(job: Job) -> Retry | Failed | None:
+        payload: Any = job.payload
+        for word in payload[job.attempt - 1]:
+            if outcome := await follow(word, job):
+                return outcome
+        return None
+
+    def told(turn: list[Any]) -> list[str]:
+        settled = [{"complete": {**answer, "outcome": OUTCOMES[answer["outcome"]]}} if "outcome" in answer else answer for answer in turn]
+        return sorted(json.dumps(answer, sort_keys=True) for answer in settled)
+
+    with asyncio.Runner() as runner, pytest.raises(RuntimeError, match="Last read") if "fails" in row else nullcontext():
         runner.get_loop().set_task_factory(factory)
-        runner.run(work(Receiver(), handler, engine=engine))
+        runner.run(working(scripted(tmp_path, **row), handler, shutdown))
 
-    assert cancellations == [("propagates", "timeout"), ("suppresses", "timeout")]
-    assert [record.exc_info and record.exc_info[1] for record in caplog.records if record.name == work.__module__] == [failure]
-    retry = {"retry": {"delay": None}}
-    assert [json.loads(line) for line in (tmp_path / "received").read_text(encoding="utf-8").splitlines()] == [
-        {"complete": {"id": "7", "delivery": "raises", "outcome": {"retry": {"delay": None, "reason": "ConnectionRefusedError: ledger"}}}},
-        {"complete": {"id": "7", "delivery": "propagates", "outcome": retry}},
-        {"complete": {"id": "7", "delivery": "suppresses", "outcome": retry}},
-        {"complete": {"id": "7", "delivery": "completes", "outcome": "completed"}},
-    ]
+    assert observed == {name: row.get(name, []) for name in observed}
+    assert [record.exc_info[1] for record in caplog.records if record.name == work.__module__ and isinstance(record.exc_info, tuple)] == raised
+    assert list(map(told, answers(tmp_path))) == [told(turn) for turn in ([{"protocol": PROTOCOL, **CONTRACT["opening"]}], *(turn["worker"] for turn in row["turns"])) if turn]
+    with pytest.raises(ChildProcessError):
+        os.waitpid(process(tmp_path), os.WNOHANG)
 
 
-@pytest.mark.parametrize("event", [pytest.param("emit(None)", id="null"), pytest.param("sys.stdout.write('\"shutdown\"'); sys.stdout.flush()", id="unterminated-acknowledgement")])
-def test_protocol_failure_settles_the_active_delivery_and_stops_the_engine(peer: Callable[[str], Engine], event: str) -> None:
-    """Keep the peer running after a bad message so that the worker must end it."""
-    engine = peer(f"""\
-        deliver("a")
-        {event}
-        os.close(1)
-        signal.pause()
-        """)
-    settled: list[object] = []
+@pytest.mark.parametrize(
+    ("requests", "reply", "status"),
+    [
+        pytest.param(2, [], None, id="same-turn"),
+        pytest.param(1, [{"cancel": {"delivery": "a1", "reason": "shutdown"}}], None, id="during-drain"),
+        pytest.param(1, ["shutdown"], None, id="after-acknowledgement"),
+        pytest.param(1, [{"cancel": {"delivery": "a1", "reason": "timeout"}}, "shutdown"], 75, id="after-exit"),
+    ],
+)
+def test_a_second_cancellation_stops_the_engine_waits_for_cleanup_and_keeps_an_earlier_failure(tmp_path: Path, requests: int, reply: list[object], status: int | None) -> None:
+    """Cancel on entry and again from cleanup, which starts once the engine answers the first request."""
+    engine = scripted(tmp_path, turns=[{"engine": [DELIVERED], "worker": ["shutdown"]}, {"engine": reply, "worker": []}], status=status)
+    cleaned: list[str] = []
 
     async def handler(job: Job) -> None:
+        for _ in range(requests):
+            worker.cancel()
         try:
-            await asyncio.sleep(10)
-        except asyncio.CancelledError:
-            settled.append(job.payload)
-            raise
+            await asyncio.Event().wait()
+        finally:
+            if status is not None:
+                await_exit(tmp_path)
+            worker.cancel()
+            for _ in range(100):
+                await asyncio.sleep(0)
+            cleaned.append(job.delivery)
 
     with asyncio.Runner() as runner:
-        with pytest.raises(RuntimeError, match="Last read"):
-            runner.run(work(Receiver(), handler, engine=engine))
-        (pid,) = settled
-        assert isinstance(pid, int)
-        with pytest.raises(ChildProcessError):
-            os.waitpid(pid, os.WNOHANG)
+        worker = runner.get_loop().create_task(working(engine, handler))
+        with pytest.raises(asyncio.CancelledError) as cancelled:
+            runner.get_loop().run_until_complete(worker)
+    assert cleaned == ["a1"]
+    assert ("None" if status is None else f"status {status}") in str(cancelled.value.__cause__)
+    with pytest.raises(ChildProcessError):
+        os.waitpid(process(tmp_path), os.WNOHANG)
+
+
+def test_the_first_sigterm_drains_and_leaves_the_second_to_the_program(tmp_path: Path) -> None:
+    """Raise the signal in a handler, which then finishes its job."""
+    engine = scripted(tmp_path, turns=[{"engine": [DELIVERED], "worker": ["shutdown", None]}, {"engine": ["shutdown"], "worker": []}])
+    left: list[object] = []
+
+    async def handler(_: Job) -> None:
+        signal.raise_signal(signal.SIGTERM)
+        await asyncio.sleep(0.1)
+        left.append(signal.getsignal(signal.SIGTERM))
+
+    asyncio.run(working(engine, handler))
+
+    assert left == [signal.SIG_DFL]
+    assert [len(turn) for turn in answers(tmp_path)] == [1, 2]
+
+
+@pytest.mark.parametrize(("outcome", "sent"), [pytest.param(None, OUTCOMES["failed"], id="completes"), pytest.param(Failed(), OUTCOMES["rejected"], id="fails")])
+def test_a_handler_that_catches_a_failed_step_can_fail_its_job_and_not_complete_it(tmp_path: Path, outcome: Failed | None, sent: object) -> None:
+    """Return from a handler as if the step had passed."""
+    turns = [{"engine": [DELIVERED], "worker": [None]}, {"engine": [{"recorded": {"delivery": "a1"}}], "worker": [None]}, {"engine": ["shutdown"], "worker": []}]
+
+    async def charge() -> None:
+        await asyncio.sleep(0)
+        raise ConnectionRefusedError(CONTRACT["failure"])
+
+    async def handler(job: Job) -> Failed | None:
+        with suppress(ConnectionRefusedError):
+            await job.step("charge", charge)
+        return outcome
+
+    asyncio.run(working(scripted(tmp_path, turns=turns), handler, asyncio.Event()))
+
+    assert answers(tmp_path)[-1] == [{"complete": {"id": "a", "delivery": "a1", "outcome": sent}}]
+
+
+@pytest.mark.parametrize(("position", "sent"), [(12, {"at": 12}), ("end", "end")])
+def test_a_consumer_reads_a_stream_with_the_group_of_its_app(tmp_path: Path, position: int | Literal["end"], sent: object) -> None:
+    """Hand a record to its handler with its position, and print it without its payload and headers."""
+    record = {"work": {**DELIVERED["work"], "position": 12, "payload": {"card": "4242"}}}
+    engine = scripted(tmp_path, turns=[{"engine": [record], "worker": [None]}, {"engine": ["shutdown"], "worker": []}])
+    read: list[object] = []
+
+    async def handler(job: Job) -> None:
+        await asyncio.sleep(0)
+        read.extend((job.position, job.payload, "4242" in repr(job)))
+
+    asyncio.run(subscribe(Stream(**CONTRACT["opening"]["source"]), "thumbnails", handler, position=position, engine=engine, shutdown=asyncio.Event()))
+
+    assert read == [12, {"card": "4242"}, False]
+    assert answers(tmp_path)[0][0]["source"]["group"] == {"name": "media/thumbnails", "from": sent}

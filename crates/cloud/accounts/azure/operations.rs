@@ -57,8 +57,7 @@ pub(super) fn started(method: Method, response: &Response) -> Result<Option<Oper
 
 impl Client {
     pub async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
-        let url = Url::parse(&operation.receipt::<String>(PROVIDER)?).map_err(ProviderError::sdk(PROVIDER, "address the Azure operation"))?;
-        let Some(response) = present(self.read(url).await)? else { return Ok(Progress::Expired) };
+        let Some(response) = present(self.read(&operation.receipt::<String>(PROVIDER)?).await)? else { return Ok(Progress::Expired) };
         let report = Report::of(&response)?;
         Ok(match report.state() {
             Some(state @ (PollerStatus::Failed | PollerStatus::Canceled)) => Progress::Failed { reason: format!("it ended as {state:?}: {}", report.error) },

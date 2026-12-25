@@ -69,7 +69,7 @@ impl fmt::Display for Host {
                     let used = held.capacity_bytes.saturating_sub(held.free_bytes);
                     used.saturating_mul(100) / used.saturating_add(held.available_bytes).max(1)
                 };
-                filesystems.iter().filter(|held| !held.is_read_only()).max_by_key(used).map_or(Ok(()), |fullest| write!(out, " · {} {}% full", fullest.mount.display(), used(&fullest)))
+                filesystems.iter().filter(|held| !held.read_only).max_by_key(used).map_or(Ok(()), |fullest| write!(out, " · {} {}% full", fullest.mount.display(), used(&fullest)))
             }
             Err(error) => write!(out, " · filesystems unknown ({})", Report::new(error)),
         }
@@ -126,9 +126,11 @@ pub struct Activity {
     pub filesystems: Fact<Vec<Filesystem>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiskActivity {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub number: Option<String>,
     pub reads: Option<u64>,
     pub read_bytes: u64,
     pub writes: Option<u64>,
@@ -172,10 +174,8 @@ pub fn architecture(machine: &str) -> Arch {
         "x86_64" => Arch::Amd64,
         "i386" | "i486" | "i586" | "i686" => Arch::i386,
         "aarch64" => Arch::ARM64,
-        "aarch64_be" => Arch::ARM64be,
         "loongarch64" => Arch::LoongArch64,
         arm if arm.starts_with("armv") && arm.ends_with('l') => Arch::ARM,
-        arm if arm == "armbe" || (arm.starts_with("armv") && arm.ends_with('b')) => Arch::ARMbe,
         native => Arch::from(native),
     }
 }

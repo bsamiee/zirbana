@@ -90,7 +90,7 @@ function vpc(region: string, options?: {
     };
 };
 function vpc(...stated: unknown[]): unknown {
-    return build({"builder":"aws.vpc","kind":"NetworkProvider","tag":"aws.vpc","arguments":["region"]}, stated);
+    return build({"arguments":["region"],"builder":"aws.vpc","kind":"NetworkProvider","tag":"aws.vpc"}, stated);
 }
 
 /** An existing Amazon S3 bucket. */
@@ -98,7 +98,7 @@ function s3(bucket: string, options?: Pick<S3, "credential" | "region">): {
     readonly "aws.s3": S3;
 };
 function s3(...stated: unknown[]): unknown {
-    return build({"builder":"aws.s3","kind":"Store","tag":"aws.s3","arguments":["bucket"]}, stated);
+    return build({"arguments":["bucket"],"builder":"aws.s3","kind":"Store","tag":"aws.s3"}, stated);
 }
 
 /**
@@ -117,7 +117,7 @@ function route53(domain: string, options?: Pick<Zone,
     readonly "aws.route53": Zone;
 };
 function route53(...stated: unknown[]): unknown {
-    return build({"builder":"aws.route53","kind":"Zone","tag":"aws.route53","arguments":["id"],"identity":["id","zone"]}, stated);
+    return build({"arguments":["id"],"builder":"aws.route53","identity":["id","zone"],"kind":"Zone","tag":"aws.route53"}, stated);
 }
 
 export const aws = { ec2, rds, objectStorage, vpc, s3, route53 };
