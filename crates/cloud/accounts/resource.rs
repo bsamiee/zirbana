@@ -42,7 +42,7 @@ impl Owner {
     }
 
     #[must_use]
-    pub fn inscribed(text: &str) -> Option<Self> { Self::among(text.split_whitespace().filter_map(|word| word.split_once('='))).or_else(|| text.trim().parse().ok().map(Self::Request)) }
+    pub fn inscribed(text: &str) -> Option<Self> { Self::among(text.split_whitespace().filter_map(|word| word.split_once('='))) }
 
     #[must_use]
     pub fn inscribe(text: Option<&str>, request: Uuid) -> String {
@@ -152,8 +152,8 @@ impl<T> Observation<T> {
 pub fn is_same(provider: Provider, left: &str, right: &str) -> bool {
     match provider {
         Provider::Azure => {
-            let folded = |text: &str| text.bytes().filter(|byte| *byte != b' ').map(|byte| byte.to_ascii_lowercase()).collect::<Vec<_>>();
-            folded(left) == folded(right)
+            let [left, right] = [left, right].map(|text| text.bytes().filter(|byte| *byte != b' ').map(|byte| byte.to_ascii_lowercase()));
+            left.eq(right)
         }
         _ => left == right,
     }
