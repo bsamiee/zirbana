@@ -44,7 +44,7 @@ impl Exclusive {
         key: &LeaseKey,
         lost: impl Future<Output = LeaseError>,
         decode: impl Fn(&[u8]) -> Result<LeaseRequest<R>, String>,
-        acquire: impl AsyncFn(LeaseRequest<R>, CancellationToken) -> Result<(L, V), E>,
+        acquire: impl AsyncFn(LeaseRequest<R>) -> Result<(L, V), E>,
         release: impl AsyncFn(&mut L) -> Result<(), E>,
     ) -> ExclusiveOutcome<L, E>
     where
@@ -52,7 +52,7 @@ impl Exclusive {
         V: Serialize,
         E: core::error::Error,
     {
-        let requests = Requests::new(self.frame_limit, self.max_pending, true);
+        let requests = Requests::new(self.frame_limit, self.max_pending);
         let slots = || Semaphore::new(self.concurrency.get());
         let provider = Provider { acquire, release, acquiring: slots(), releasing: slots(), closed: &requests.closed };
         let (accepted, accepting) = mpsc::unbounded_channel();
@@ -118,17 +118,17 @@ struct Provider<'server, A, D> {
 impl<A, D> Provider<'_, A, D> {
     async fn keep<R, L, V, E>(&self, Allocation { handle, request, call, answer, mut returns }: Allocation<R>) -> Option<(Handle, L, E)>
     where
-        A: AsyncFn(LeaseRequest<R>, CancellationToken) -> Result<(L, V), E>,
+        A: AsyncFn(LeaseRequest<R>) -> Result<(L, V), E>,
         D: AsyncFn(&mut L) -> Result<(), E>,
         V: Serialize,
         E: core::error::Error,
     {
         let ttl = request.ttl_ms.map_or(Duration::MAX, |ttl| Duration::from_millis(ttl.get()));
-        let acquired = {
-            let _slot = call.cancelled.run_until_cancelled(self.acquiring.acquire()).await?;
-            (self.acquire)(request, call.cancelled.clone()).await
+        let acquired = async {
+            let _slot = self.acquiring.acquire().await;
+            (self.acquire)(request).await
         };
-        let (granted, resource) = match acquired {
+        let (granted, resource) = match call.cancelled.run_until_cancelled(acquired).await? {
             Ok((resource, values)) => (call.success(&Lease { handle, values }), Some(resource)),
             Err(error) => (Err(failure(handle, Method::Fixture, &error)), None),
         };

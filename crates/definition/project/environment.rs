@@ -9,7 +9,7 @@ use crate::app::process::Process;
 use crate::app::source::ImageRepository;
 use crate::app::{App, Setting};
 use crate::container::{Container, Volume};
-use crate::daemon::{Daemon, OUTBOX_RELAY};
+use crate::daemon::{BACKUP, Daemon, OUTBOX_RELAY};
 use crate::errors::{Refusal, Site, grouped, listed, repeated};
 use crate::hosting::{HostedService, Instance, Place, SelfHostedService, Workload};
 use crate::machine::assets::{self, Asset, Disk, DiskSnapshot, Image, ReservedAddress};
@@ -372,8 +372,14 @@ pub(crate) fn check_workloads(root: &Site, containers: &[Container], daemons: &[
 }
 
 fn check_reserved(Scope { environment, site, .. }: &Scope<'_>) -> impl Iterator<Item = Refusal> {
-    let relays = site.rows("daemons", &environment.daemons).filter(|(_, daemon)| daemon.id.name().as_ref() == OUTBOX_RELAY);
-    relays.map(|(at, daemon)| at.key("id").refuse(format!("the engine installs a `{}` of its own to deliver PostgreSQL messages. Choose another name", daemon.id)))
+    site.rows("daemons", &environment.daemons).filter_map(|(at, daemon)| {
+        let purpose = match daemon.id.name().as_ref() {
+            BACKUP => Some("archive databases on a schedule"),
+            OUTBOX_RELAY => Some("deliver PostgreSQL messages"),
+            _ => None,
+        }?;
+        Some(at.key("id").refuse(format!("the engine installs a `{}` of its own to {purpose}. Choose another name", daemon.id)))
+    })
 }
 
 // --- [MACHINES]

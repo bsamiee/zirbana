@@ -3,7 +3,7 @@ use std::io::{self, ErrorKind};
 use bollard::errors::Error;
 use http::StatusCode;
 use serde::Serialize;
-use zirbana_accounts::{ProviderError, Refusal};
+use zirbana_accounts::{ProviderError, Refusal, object_store};
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, SourceError};
 use zirbana_code_hosts::GitHubError;
@@ -232,9 +232,8 @@ pub(super) fn delivery(error: &ReconcileError) -> FailureClass {
 
 pub(super) fn state(error: &StateFailure) -> FailureClass {
     match error {
-        StateFailure::Store(object_store::Error::PermissionDenied { .. } | object_store::Error::Unauthenticated { .. }) | StateFailure::Key(KeyFault::Missing | KeyFault::Excluded) => FailureClass::Forbidden,
-        StateFailure::Store(object_store::Error::Generic { source, .. }) => source.downcast_ref::<object_store::RetryError>().and_then(object_store::RetryError::status).into(),
-        StateFailure::Store(_) => FailureClass::Unavailable,
+        StateFailure::Store(error) => object_store::status(error).into(),
+        StateFailure::Key(KeyFault::Missing | KeyFault::Excluded) => FailureClass::Forbidden,
         StateFailure::Encode(_) | StateFailure::Sealing(_) => FailureClass::Defect,
         StateFailure::Held { .. } | StateFailure::Ended { .. } | StateFailure::Changed { .. } | StateFailure::Arriving { .. } => FailureClass::Retry,
         _ => FailureClass::Refused,
@@ -275,7 +274,7 @@ pub(super) fn docker(error: &DockerError) -> FailureClass {
         DockerError::Unreachable(ConnectionError::Socket { source, .. }) if !error.is_stopped() => source.as_ref().into(),
         DockerError::Unreachable(ConnectionError::Ssh(source)) => ssh(source),
         DockerError::Registry(source) => registry(source),
-        DockerError::ImageChanged { .. } | DockerError::InputChanged { .. } | DockerError::PortAllocated { .. } | DockerError::TimedOut { .. } => FailureClass::Retry,
+        DockerError::Fenced(_) | DockerError::ImageChanged { .. } | DockerError::InputChanged { .. } | DockerError::PortAllocated { .. } | DockerError::TimedOut { .. } => FailureClass::Retry,
         DockerError::Conflict(_)
         | DockerError::Exited { .. }
         | DockerError::ImageStore { .. }

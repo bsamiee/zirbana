@@ -48,7 +48,7 @@ impl Boundary {
         let owner = gateways.chain(rules.iter().filter(|rule| rule.traffic.is_some()).filter_map(|rule| rule.mark)).find(|mark| asked.is_none_or(|asked| asked == *mark));
         let ranges = self.subnets.iter().flat_map(|subnet| held_ranges(subnet).filter_map(|range| range.parse::<IpNet>().ok()).map(move |range| (subnet, range)));
         let subnets = ranges.filter(|(subnet, range)| self.covers(subnet, *range, private)).map(|(_, range)| range);
-        Observation::new(&self.network, &self.id, owner.map(Owner::Request), true, Firewall::new(owner, Some(subnets.collect()), rules))
+        Observation::new(&self.network, &self.id, owner.map(Owner::Request), true, Firewall::new(owner, Some(subnets.collect()), rules, []))
     }
 
     fn missing_exits(&self, wanted: &Perimeter<'_>) -> Result<BTreeMap<(IpNet, Option<&str>), &RouteTable>, ProviderError> {
@@ -201,13 +201,7 @@ fn rules(native: &IpPermission, group: &str) -> Vec<NativeRule> {
     let (first, last) = (native.from_port().unwrap_or(-1), native.to_port().unwrap_or(-1));
     let ports = if (first, last) == (-1, -1) { Some(Ports::ALL) } else { first.try_into().ok().zip(last.try_into().ok()).map(|(first, last)| Ports { first, last }) };
     let protocol = ports.and_then(|ports| Protocol::read(name, ports)?.pop());
-    let read = |mark: Option<Uuid>, source: &str, rule: Option<IngressRule>| NativeRule {
-        mark,
-        precedence: 0,
-        denies: false,
-        traffic: rule.map(|rule| vec![rule]),
-        text: format!("{name} {first}-{last} from {source}"),
-    };
+    let read = |mark, source: &str, rule: Option<IngressRule>| NativeRule { mark, traffic: rule.map(|rule| BTreeSet::from([rule])), text: format!("{name} {first}-{last} from {source}"), .. };
     let rule = |source: &str| {
         let range = source.parse::<IpNet>().ok()?;
         protocol.filter(|protocol| *protocol != Protocol::Icmp || name == icmp(range)).map(|protocol| IngressRule { protocol, source: range })
