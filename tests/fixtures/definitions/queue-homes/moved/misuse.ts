@@ -1,11 +1,11 @@
 import { app, backend, container, daemon, environment, instance, node, override, place, postgres, queue, receive, route, type Supervision } from 'zirbana';
 import { bills, host, store } from './parts.ts';
 
-const crm = app('crm', node('crm'), { resources: { db: postgres() }, processes: { web: { port: 3000 } }, settings: { region: 'eu', limit: 3 } });
+const crm = app('crm', node('crm'), { resources: { db: postgres() }, processes: { web: { port: 3000 } }, settings: { region: 'eu', limit: 3, beta: false } });
 
 export const accepted = [
     environment('staging', { label: 'staging' }, host, route(crm.processes.web)),
-    override(crm, { settings: { region: 'us', limit: 4 }, resources: { db: { existing: 'crm' } } }),
+    override(crm, { settings: { region: 'us', limit: 4, beta: true }, resources: { db: { existing: 'crm' } } }),
     daemon('sync', { command: ['sync'], after: [daemon('net', { command: ['net'] })] }),
 ];
 
