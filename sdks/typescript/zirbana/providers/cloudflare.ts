@@ -2,14 +2,14 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build } from "#/values";
+import { build } from "#values";
 
 /** Publish the route through a Cloudflare tunnel. */
 export type Tunnel = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
-    readonly aliases?: ReadonlyArray<import("#/definition").Address>;
+    readonly aliases?: ReadonlyArray<import("#definition").Address>;
     /** Enable Cloudflare caching where the origin's response permits it. */
     readonly cache?: boolean;
     /** Credential prefix for the account managing this tunnel. */
@@ -26,7 +26,7 @@ export type Zone = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
-    readonly aliases?: ReadonlyArray<import("#/definition").Address>;
+    readonly aliases?: ReadonlyArray<import("#definition").Address>;
     readonly credential?: string;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
@@ -57,8 +57,8 @@ function objectStorage(...stated: unknown[]): unknown {
  *
  * @param bucket Provider-assigned bucket name.
  */
-function r2(bucket: string, options?: Pick<import("#/definition").AccountBucket, "credential">): {
-    readonly "cloudflare.r2": import("#/definition").AccountBucket;
+function r2(bucket: string, options?: Pick<import("#definition").AccountBucket, "credential">): {
+    readonly "cloudflare.r2": import("#definition").AccountBucket;
 };
 function r2(...stated: unknown[]): unknown {
     return build({"builder":"cloudflare.r2","kind":"Store","tag":"cloudflare.r2","arguments":["bucket"]}, stated);

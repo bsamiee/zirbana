@@ -42,7 +42,9 @@ tokio = { workspace = true, features = ["rt"], optional = true }
 walkdir.workspace = true
 
 [dev-dependencies]
+futures.workspace = true
 proptest.workspace = true
+rstest.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "time"] }
 zirbana-faults.workspace = true
 
