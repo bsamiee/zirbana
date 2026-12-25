@@ -64,7 +64,6 @@ Each store is a `Supplier<Bucket>` of [`zirbana-accounts`](../../cloud/accounts/
 - Without an owner mark, nobody can tell who made a bucket. After a lost reply, `made` and a repeated `create` are then refused
 - Read such a bucket with `Lookup::Id`, decide whether it is yours, and call `change` with its identity
 - R2 and B2 have their object operations in the field `storage`
-- `ObjectStorage::from` takes a finished SDK client, and `configured` changes timeouts, retries or checksums of any store
 
 ## [03]-[SETTINGS]
 
@@ -81,7 +80,7 @@ Settings are written one after another. If one fails, the earlier ones stay, and
 
 Everything else on the bucket stays. The package takes these names for its own and replaces what it finds under them: policy statement `PublicRead`, lifecycle rule `expiration` and R2 lock rule `retention`. Keep the tags `owning-request` and `object-lock-*`, which are bucket info on B2 beside `expiration-rule`. Without them the package no longer knows its bucket or its lock.
 
-S3 and R2 cannot refuse a write to a policy, a lifecycle or a lock that changed in the meantime. The package reads again after its write and repeats it once if its part is missing. Programs that change one bucket at the same moment can still lose a rule while both report success. B2 refuses the later write, and the package merges it again.
+S3 and R2 cannot refuse a write to a policy, a lifecycle or a lock that changed in the meantime. The package reads again after its write and repeats it once if its part is missing. Programs that change one bucket at the same moment can still lose a rule while both report success.
 
 ### [03.1]-[EXPIRY]
 
@@ -89,7 +88,6 @@ S3 and R2 cannot refuse a write to a policy, a lifecycle or a lock that changed 
 
 - In a bucket with versions, which every B2 bucket is, the object is hidden first and deleted after the same time again
 - Replaced versions go after that time as well, and uploads that stay unfinished go after seven days
-- When other rules cover the same objects, the shortest one applies
 
 ### [03.2]-[LOCK]
 
