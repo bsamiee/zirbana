@@ -1,7 +1,8 @@
 use core::error::Error;
 use core::num::NonZero;
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Write};
+use std::thread;
 
 use rstest::rstest;
 use tempfile::TempDir;
@@ -52,5 +53,24 @@ async fn rotation_keeps_the_newest_logs_of_each_installed_service_and_of_a_named
     logs.unwrap_or_default().rotate(&folder.join("session"))?;
     let sizes = fs_err::read_dir(folder)?.map(|entry| entry.and_then(|file| Ok((file.file_name(), file.metadata()?.len()))));
     assert_eq!(sizes.collect::<io::Result<BTreeMap<_, _>>>()?, kept.iter().map(|&(name, length)| (name.into(), length)).collect());
+    Ok(())
+}
+
+#[test]
+fn a_rotation_under_a_running_writer_keeps_its_lines_in_order() -> Result<(), Box<dyn Error>> {
+    const LINES: usize = 100_000;
+    let folder = TempDir::new()?;
+    let log = folder.path().join("access.log");
+    let limits = Logs { max_size: const { NonZero::new(1 << 16).unwrap() }, max_files: NonZero::<u32>::MAX };
+    let mut live = fs_err::OpenOptions::new().create(true).append(true).open(&log)?;
+    let writer = thread::spawn(move || (0..LINES).try_for_each(|line| live.write_all(format!("{line:07}\n").as_bytes())));
+    while !writer.is_finished() {
+        limits.rotate(&log)?;
+    }
+    writer.join().map_err(|_| "the writer panicked")??;
+    let archives = (1..fs_err::read_dir(folder.path())?.count()).rev().map(|generation| log.with_added_extension(generation.to_string()));
+    let stored = archives.chain([log.clone()]).map(fs_err::read_to_string).collect::<io::Result<String>>()?;
+    let lines = stored.lines().map(str::parse::<usize>).collect::<Result<Vec<_>, _>>()?;
+    assert!(lines.is_sorted_by(|line, next| line < next) && lines.len() > LINES / 2, "{} of {LINES} lines are left", lines.len());
     Ok(())
 }

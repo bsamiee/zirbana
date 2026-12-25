@@ -105,7 +105,7 @@ impl Host<'_> {
     async fn relay(&self, services: &ServiceManager, architecture: &Arch, instances: &[Instance]) -> Result<Option<Service>, DeploymentError> {
         let Self { planner: Planner { operator, bound, .. }, state, id, reached, checksums, .. } = self;
         let (mut relays, record) = (worker::routes(instances, id.name())?, &state.services);
-        let Some((docker, ..)) = reached.engine.as_ref().filter(|_| relays.needs_engine(record)) else { return Ok(None) };
+        let Some((docker, ..)) = reached.engine.as_ref().filter(|_| instances.iter().any(|instance| worker::exchanges(instance, record))) else { return Ok(None) };
         relays.retain((docker, &operator.project), record, *bound).await?;
         let version = released(&services.machine, id.name(), architecture, &operator.host.engine, checksums).await?.version;
         Ok(relays.daemon(record, &version)?.map(|daemon| service(&service_prefix(&operator.project), &daemon, &services.home, &operator.host.root)))
