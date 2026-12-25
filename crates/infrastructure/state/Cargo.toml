@@ -30,7 +30,6 @@ derive_more = { workspace = true, features = ["debug", "deref", "display"] }
 fs-err.workspace = true
 futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
-hmac-sha256.workspace = true
 http.workspace = true
 itertools = { workspace = true, features = ["use_alloc"] }
 jiff = { workspace = true, features = ["serde", "std"] }
@@ -42,6 +41,7 @@ serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 serde_path_to_error.workspace = true
 serde_with = { workspace = true, features = ["base64", "hex"] }
+sha2.workspace = true
 sqlx = { workspace = true, features = ["postgres"], optional = true }
 sqlx-core = { workspace = true, optional = true, features = ["_tls-rustls-aws-lc-rs"] }
 sqlx-postgres = { workspace = true, optional = true, features = ["uuid"] }
