@@ -1,6 +1,7 @@
 use core::assert_matches;
 use core::error::Error;
-use std::collections::{BTreeMap, HashMap};
+use core::net::SocketAddr;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,17 +12,24 @@ use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::serve::Listener;
 use axum::{Json, Router};
 use futures::TryStreamExt;
 use oci_spec::distribution::Reference;
-use oci_spec::image::{ConfigBuilder, Digest, MediaType};
+use oci_spec::image::{Arch, ConfigBuilder, Digest, MediaType, Os, Platform};
+use rcgen::generate_simple_self_signed;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
+use tokio_rustls::rustls::ServerConfig;
+use tokio_rustls::rustls::crypto::aws_lc_rs;
+use tokio_rustls::rustls::pki_types::PrivateKeyDer;
+use tokio_rustls::server::TlsStream;
 use tokio_util::task::AbortOnDropHandle;
 use zirbana_registry::layout::{Kind, Layer};
-use zirbana_registry::{AuthConfig, Client, Layout, PinnedImage, RegistryError, platforms, sha256};
+use zirbana_registry::{AuthConfig, Client, Connection, Layout, PinnedImage, RegistryError, platforms, sha256};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -43,6 +51,27 @@ struct Peer {
 
 impl Peer {
     fn image(&self, digest: &Digest) -> Result<PinnedImage, RegistryError> { PinnedImage::parse(&format!("{}/apps@{digest}", self.host)) }
+}
+
+struct Encrypted {
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+}
+
+impl Listener for Encrypted {
+    type Addr = SocketAddr;
+    type Io = TlsStream<TcpStream>;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (socket, caller) = Listener::accept(&mut self.listener).await;
+            if let Ok(stream) = self.acceptor.accept(socket).await {
+                return (stream, caller);
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> { self.listener.local_addr() }
 }
 
 async fn token(headers: HeaderMap) -> Json<Value> {
@@ -75,10 +104,12 @@ fn address(id: &str) -> PathBuf { PathBuf::from("blobs").join(id.replace(':', "/
 
 fn login(host: &str, account: &str) -> String { json!({ "auths": { host: { "auth": account } } }).to_string() }
 
-async fn image(names: &[&str]) -> Outcome<(Digest, Entries)> {
+async fn image(names: &[&str]) -> Outcome<(Digest, Entries)> { packed(names.iter().filter_map(|name| platforms::parse(name))).await }
+
+async fn packed(platforms: impl IntoIterator<Item = Platform>) -> Outcome<(Digest, Entries)> {
     let labels = (0..16).map(|index| (format!("label.{index}"), index.to_string())).collect::<HashMap<_, _>>();
     let config = ConfigBuilder::default().labels(labels).build()?;
-    let kinds = names.iter().filter_map(|name| platforms::parse(name)).map(|platform| (Kind::Image(platform, Box::new(config.clone())), |_: &mut Layer<'_>| Ok(())));
+    let kinds = platforms.into_iter().map(|platform| (Kind::Image(platform, Box::new(config.clone())), |_: &mut Layer<'_>| Ok(())));
     let layout = Layout::pack(kinds).await?;
     let archive = layout.archive()?.try_collect::<Vec<_>>().await?.concat();
     let mut packed = tar::Archive::new(archive.as_slice());
@@ -168,6 +199,31 @@ async fn a_reference_that_cannot_be_read_leaves_the_answers_of_the_others() -> O
     Ok(())
 }
 
+#[rstest]
+#[case::http_as_stated(false, |_| Some(Connection::Http), true)]
+#[case::http_unstated(false, |_| None, false)]
+#[case::certificate_of_the_stated_authority(true, |own| Some(Connection::Authority(own)), true)]
+#[case::certificate_of_an_unstated_authority(true, |_| None, false)]
+#[case::certificate_where_http_is_stated(true, |_| Some(Connection::Http), false)]
+#[tokio::test]
+async fn a_registry_off_loopback_answers_over_the_connection_stated_for_it_alone(#[case] is_encrypted: bool, #[case] stated: fn(String) -> Option<Connection>, #[case] answers: bool) -> Outcome<()> {
+    const ADDRESS: &str = "0.0.0.0";
+    let (digest, held) = image(&["linux/arm64"]).await?;
+    let blob = async move |Path((_, id)): Path<(String, String)>| ([(CONTENT_TYPE, MediaType::ImageManifest.to_string())], held.get(&address(&id)).cloned().unwrap_or_default());
+    let routes = Router::new().route("/v2/", get(async || StatusCode::OK)).route("/v2/apps/{kind}/{id}", get(blob));
+    let (listener, own) = (TcpListener::bind((ADDRESS, 0)).await?, generate_simple_self_signed([ADDRESS.to_owned()])?);
+    let host = format!("{ADDRESS}:{}", listener.local_addr()?.port());
+    let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider())).with_safe_default_protocol_versions()?.with_no_client_auth();
+    let config = config.with_single_cert(vec![own.cert.der().clone()], PrivateKeyDer::try_from(own.signing_key.serialize_der())?)?;
+    let encrypted = Encrypted { listener, acceptor: TlsAcceptor::from(Arc::new(config)) };
+    let _serving = AbortOnDropHandle::new(tokio::spawn(async move { if is_encrypted { axum::serve(encrypted, routes).await } else { axum::serve(encrypted.listener, routes).await } }));
+    let connections = stated(own.cert.pem()).map(|connection| Ok::<_, Box<dyn Error>>((host.parse()?, connection))).transpose()?;
+    let client = Client::new(AuthConfig::default()).with_connections(connections.into_iter().collect());
+    let served = pulled(&client, &PinnedImage::parse(&format!("{host}/apps@{digest}"))?).await;
+    assert_eq!(served.is_ok(), answers, "{served:?}");
+    Ok(())
+}
+
 // --- [CONTENT]
 
 #[tokio::test]
@@ -192,10 +248,20 @@ async fn content_that_is_not_what_its_digest_names_is_refused_wherever_it_is_rea
 }
 
 #[tokio::test]
-async fn equal_images_have_one_digest_in_any_order_and_two_of_one_platform_are_refused() -> Outcome<()> {
+async fn equal_images_have_one_digest_in_any_order_and_two_of_one_platform_and_system_version_are_refused() -> Outcome<()> {
     assert_eq!(image(&["linux/amd64", "linux/arm64"]).await?.0, image(&["linux/arm64", "linux/amd64"]).await?.0);
     let repeated = image(&["linux/arm64", "linux/arm64/v8"]).await.map_err(<dyn Error>::downcast::<RegistryError>);
     assert!(matches!(&repeated, Err(Ok(refused)) if matches!(**refused, RegistryError::Platform { .. })), "{repeated:?}");
+    let versions = ["10.0.20348.2700", "10.0.26100.1742"].map(|version| Some(version.to_owned()));
+    let windows = versions.clone().map(|version| {
+        let mut platform = platforms::new(Os::Windows, Arch::Amd64, None);
+        platform.set_os_version(version);
+        platform
+    });
+    let (_, entries) = packed(windows).await?;
+    let read = Layout::read(archived(&entries)?).await?;
+    assert_eq!(read.variants().iter().map(|held| held.platform.os_version().clone()).collect::<BTreeSet<_>>(), BTreeSet::from(versions), "one architecture of Windows in two versions");
+    assert!(entries.values().any(|bytes| bytes.windows(12).any(|key| key == br#""os.version""#)), "the index spells the key as the image specification does");
     Ok(())
 }
 

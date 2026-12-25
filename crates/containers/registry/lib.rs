@@ -12,7 +12,7 @@ mod repository;
 mod server;
 mod transfer;
 
-pub use client::{Client, PinnedImage};
+pub use client::{Client, Connection, PinnedImage};
 pub use credentials::{AuthConfig, Credential, Host};
 pub use errors::RegistryError;
 pub use index::{Variant, canonical_digest, decode, sha256};

@@ -9,7 +9,7 @@ from zirbana._values import Children, Declaration, build, copied, linked, sole
 import zirbana._values
 
 lazy from zirbana import aws, azure, backblaze, cloudflare, digitalocean, doppler, github, google, hostinger, incus, netbird, tailscale
-lazy from zirbana._records import BackupSchedule, DiskPlacementResourceGroup, DiskPlacementStoragePool, DiskSlotDevice, DiskSlotLun, Docker, ExtensionNameVersion, HostIdentityHostAuthority, HostIdentityHostKey, Lifecycle, Limits, Logs, MachineConnection, Origin, PostgresLimits, Process, ProcessRunSeed, ReadyExec, ReadyHttp, ReadyTcp, RequestProcess, SshAlgorithms, Stop, Structure, Supervision
+lazy from zirbana._records import BackupSchedule, DiskPlacementResourceGroup, DiskPlacementStoragePool, DiskSlotDevice, DiskSlotLun, Docker, ExtensionNameVersion, HostIdentityHostAuthority, HostIdentityHostKey, Lifecycle, Limits, Logs, MachineConnection, Origin, PostgresLimits, Process, ProcessRunSeed, ReadyExec, ReadyHttp, ReadyTcp, RegistryConnectionAuthority, RequestProcess, SshAlgorithms, Stop, Structure, Supervision
 lazy from typing import Literal
 lazy from zirbana._lists import ListOf
 
@@ -100,6 +100,8 @@ __all__ = [
     "ReadyHttp",
     "ReadyTcp",
     "Receive",
+    "RegistryConnection",
+    "RegistryConnectionAuthority",
     "Replicas",
     "Request",
     "RequestProcess",
@@ -320,6 +322,10 @@ type Ready = Literal["notify"] | ReadyHttp | ReadyTcp | ReadyExec
 """When a started workload counts as ready: on the word of systemd's notify protocol, or once a probe answers."""
 
 
+type RegistryConnection = Literal["http"] | RegistryConnectionAuthority
+"""How the engine and the Docker of each machine connect to an image registry."""
+
+
 type Replicas = Literal["each"] | int
 """Number of copies, or `each` for one on every eligible machine."""
 
@@ -477,6 +483,7 @@ def backend(
     delivery: Delivery | None = None,
     hosted: ListOf[HostedService] | None = None,
     network: Mesh | None = None,
+    registries: Mapping[str, RegistryConnection] | None = None,
     registry: ImageRepository | None = None,
     state: Store | None = None,
     timeout: Duration | None = None,
@@ -488,6 +495,7 @@ def backend(
         delivery: How a code host promotes revisions and manages previews for this backend.
         hosted: Default hosted services by resource category. Named environments can override individual categories.
         network: Private connectivity shared across machines and CI.
+        registries: Registries that need another connection than HTTPS with a publicly trusted certificate, by the host that images name. `apply` sets up the Docker of each machine for them.
         registry: Repository that receives images built from this definition and the source of each, such as `ghcr.io/acme/shop`. An environment can name its own.
         state: Existing dedicated store for remote state. A bucket must support conditional object writes and be separate from the backup bucket.
         timeout: Maximum duration of an engine operation, measured from command start. Omit to use the caller's deadlines and cancellation.
@@ -499,6 +507,7 @@ def backend(
             "delivery": delivery,
             "hosted": hosted,
             "network": network,
+            "registries": registries,
             "registry": registry,
             "state": state,
             "timeout": timeout,
@@ -539,6 +548,8 @@ def node(
     build: ListOf[str] | None = None,
     cache: ListOf[str] | None = None,
     env: Mapping[str, str] | None = None,
+    include_workspace_root: bool | None = None,
+    secrets: ListOf[str] | None = None,
 ) -> Node:
     """A package folder of a Node project locked by pnpm, npm, Yarn or Bun. A process without an `entry` runs `npm start`.
 
@@ -547,8 +558,21 @@ def node(
         build: Custom build command run after installing dependencies. Replaces the default build command.
         cache: Cache directories relative to the repository root, preserved between builds.
         env: Build environment. Every environment deploys the same build, so state values that differ between them as app settings.
+        include_workspace_root: Install the dependencies of a pnpm workspace's root too, for a build that runs tools declared there. npm, Yarn and Bun always install them.
+        secrets: Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets.
     """
-    return zirbana._values.build(Node, {"path": path, "build": build, "cache": cache, "env": env}, tag="node")
+    return zirbana._values.build(
+        Node,
+        {
+            "path": path,
+            "build": build,
+            "cache": cache,
+            "env": env,
+            "includeWorkspaceRoot": include_workspace_root,
+            "secrets": secrets,
+        },
+        tag="node",
+    )
 
 
 class Python(Declaration):
@@ -564,6 +588,7 @@ def python(
     build: ListOf[str] | None = None,
     cache: ListOf[str] | None = None,
     env: Mapping[str, str] | None = None,
+    secrets: ListOf[str] | None = None,
 ) -> Python:
     """A project folder of a uv workspace. Each process states its `entry`.
 
@@ -572,8 +597,13 @@ def python(
         build: Custom build command run after installing dependencies. Replaces the default build command.
         cache: Cache directories relative to the repository root, preserved between builds.
         env: Build environment. Every environment deploys the same build, so state values that differ between them as app settings.
+        secrets: Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets.
     """
-    return zirbana._values.build(Python, {"path": path, "build": build, "cache": cache, "env": env}, tag="python")
+    return zirbana._values.build(
+        Python,
+        {"path": path, "build": build, "cache": cache, "env": env, "secrets": secrets},
+        tag="python",
+    )
 
 
 class Dotnet(Declaration):
@@ -589,6 +619,7 @@ def dotnet(
     build: ListOf[str] | None = None,
     cache: ListOf[str] | None = None,
     env: Mapping[str, str] | None = None,
+    secrets: ListOf[str] | None = None,
 ) -> Dotnet:
     """A .NET project file. A process without an `entry` runs the executable named after the file, unless `build` replaces the build.
 
@@ -597,8 +628,13 @@ def dotnet(
         build: Custom build command run after installing dependencies. Replaces the default build command.
         cache: Cache directories relative to the repository root, preserved between builds.
         env: Build environment. Every environment deploys the same build, so state values that differ between them as app settings.
+        secrets: Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets.
     """
-    return zirbana._values.build(Dotnet, {"path": path, "build": build, "cache": cache, "env": env}, tag="dotnet")
+    return zirbana._values.build(
+        Dotnet,
+        {"path": path, "build": build, "cache": cache, "env": env, "secrets": secrets},
+        tag="dotnet",
+    )
 
 
 class Rust(Declaration):
@@ -615,6 +651,7 @@ def rust(
     build: ListOf[str] | None = None,
     cache: ListOf[str] | None = None,
     env: Mapping[str, str] | None = None,
+    secrets: ListOf[str] | None = None,
 ) -> Rust:
     """A crate folder of a Cargo workspace. A process without an `entry` runs `bin`, unless `build` replaces the build.
 
@@ -624,10 +661,11 @@ def rust(
         build: Custom build command run after installing dependencies. Replaces the default build command.
         cache: Cache directories relative to the repository root, preserved between builds.
         env: Build environment. Every environment deploys the same build, so state values that differ between them as app settings.
+        secrets: Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets.
     """
     return zirbana._values.build(
         Rust,
-        {"path": path, "bin": bin, "build": build, "cache": cache, "env": env},
+        {"path": path, "bin": bin, "build": build, "cache": cache, "env": env, "secrets": secrets},
         tag="rust",
     )
 

@@ -31,6 +31,7 @@ __all__ = [
     "ReadyExec",
     "ReadyHttp",
     "ReadyTcp",
+    "RegistryConnectionAuthority",
     "RequestProcess",
     "SshAlgorithms",
     "Stop",
@@ -211,6 +212,12 @@ class ReadyTcp(TypedDict):
 
     tcp: int
     within: NotRequired[zirbana.Duration]
+
+
+class RegistryConnectionAuthority(TypedDict):
+    """HTTPS with a certificate of the authority in this PEM file, stated by its content."""
+
+    authority: str
 
 
 class RequestProcess(TypedDict):

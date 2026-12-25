@@ -12,4 +12,5 @@ mod typescript;
 mod variables;
 
 pub use errors::ProjectError;
+pub use files::Written;
 pub use location::{GeneratedFile, Library, SourceTree, Target, Toolchain};

@@ -1,4 +1,5 @@
 use core::cmp::Ordering;
+use core::iter;
 use std::io;
 
 use bytes::Bytes;
@@ -10,12 +11,18 @@ use oci_client::manifest::{IMAGE_CONFIG_MEDIA_TYPE, IMAGE_DOCKER_CONFIG_MEDIA_TY
 use oci_spec::image::{Descriptor, Digest, ImageIndex, ImageManifest, MediaType, Platform, Sha256Digest};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_path_to_error::Track;
 use sha2::Sha256;
 use sha2::digest::{FixedOutput, Update};
 
 use crate::errors::RegistryError;
 use crate::platforms;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const FIELDS: [&str; 2] = ["os_version", "os_features"];
+const KEYS: [&str; 2] = ["os.version", "os.features"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -35,7 +42,7 @@ pub(crate) struct Document {
 
 impl Document {
     pub(crate) fn new(manifest: Manifest) -> Result<Self, RegistryError> {
-        let bytes = serde_jcs::to_vec(&manifest).map_err(io::Error::from)?;
+        let bytes = serde_json::to_value(&manifest).and_then(|document| serde_jcs::to_vec(&respelled(document, FIELDS, KEYS))).map_err(io::Error::from)?;
         Ok(Self { digest: sha256(&bytes), bytes: bytes.into(), manifest })
     }
 
@@ -46,8 +53,8 @@ impl Document {
     }
 
     pub(crate) fn decode(digest: Digest, bytes: Bytes) -> Result<Self, RegistryError> {
-        let subject = digest.as_ref();
-        let manifest = decode_document(subject, &bytes).map(Manifest::Index).or_else(|_| decode_document(subject, &bytes).map(Manifest::Image))?;
+        let (subject, document) = (digest.as_ref(), respelled(decode_document(digest.as_ref(), &bytes)?, KEYS, FIELDS));
+        let manifest = typed(subject, &document).map(Manifest::Index).or_else(|_| typed(subject, &document).map(Manifest::Image))?;
         Ok(Self { digest, bytes, manifest })
     }
 
@@ -91,7 +98,8 @@ pub(crate) fn variants<'read>(source: &'read impl Content, document: &'read Docu
     async move {
         let found = match &document.manifest {
             Manifest::Image(image) if image.artifact_type().is_none() && matches!(image.config().media_type().as_ref(), IMAGE_CONFIG_MEDIA_TYPE | IMAGE_DOCKER_CONFIG_MEDIA_TYPE) => {
-                vec![Variant { platform: source.json(image.config()).await?, manifest: document.digest.clone() }]
+                let configuration = respelled(source.json(image.config()).await?, KEYS, FIELDS);
+                vec![Variant { platform: typed(image.config().digest().as_ref(), &configuration)?, manifest: document.digest.clone() }]
             }
             Manifest::Image(_) => Vec::new(),
             Manifest::Index(index) => {
@@ -146,6 +154,22 @@ pub fn decode<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, serde_pat
 
 pub(crate) fn decode_document<T: DeserializeOwned>(subject: &str, bytes: &[u8]) -> Result<T, RegistryError> {
     decode(bytes).map_err(|source| RegistryError::Decode { subject: subject.to_owned(), source })
+}
+
+fn typed<'de, T: Deserialize<'de>>(subject: &str, document: &'de Value) -> Result<T, RegistryError> {
+    serde_path_to_error::deserialize(document).map_err(|source| RegistryError::Decode { subject: subject.to_owned(), source })
+}
+
+fn respelled(mut document: Value, from: [&str; 2], to: [&str; 2]) -> Value {
+    let platforms = match document.get_mut("manifests").and_then(Value::as_array_mut) {
+        Some(entries) => entries.iter_mut().filter_map(|entry| entry.get_mut("platform")).collect(),
+        None => vec![&mut document],
+    };
+    for platform in platforms.into_iter().filter_map(Value::as_object_mut) {
+        let moved = iter::zip(from, to).filter_map(|(from, to)| Some((to.to_owned(), platform.remove(from)?))).collect::<Vec<_>>();
+        platform.extend(moved);
+    }
+    document
 }
 
 pub fn canonical_digest(value: &impl Serialize) -> serde_json::Result<Digest> { serde_jcs::to_vec(value).map(|bytes| sha256(&bytes)) }

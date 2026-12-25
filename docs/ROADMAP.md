@@ -78,12 +78,11 @@ Done when a second developer runs `up` and a clean runner runs `apply` from the 
 
 Media pipeline needs `ffmpeg`, AI product needs native libraries, and companies with internal packages need a token during installation. Each has to build outside Zirbana.
 
-Works: Node with four package managers, Python with uv, .NET, Rust, static files and images by digest (`containers/build/ecosystems`), from the exact working tree and with one digest for equal inputs.
+Works: Node with four package managers, Python with uv, .NET, Rust, static files and images by digest (`containers/build/ecosystems`), from the exact working tree and with one digest for equal inputs. `secrets` of a source names the token of a private package registry, which install and build steps read and which stays out of image, definition and provenance.
 
-Within reach: `Application.secrets` mounts a secret into install and build steps and keeps it out of image, definition and provenance. `Application.images` replaces the base images. Neither has a field in the definition. `Builder::solve` accepts any Dockerfile.
+Within reach: `Application.images` replaces the base images and has no field in the definition. `Builder::solve` accepts any Dockerfile.
 
 Missing:
-- Build secrets, taken from the [secret sources](#013-secret_sources)
 - System packages, base images and a team's own Dockerfile as a source
 - Python projects locked by pip or Poetry
 - Faults in the folder of one app that hold back that app alone. They fail the plan of every app that needs a build
@@ -371,7 +370,6 @@ Within reach: `Server::dump`, `Server::recover` and `copy_dataset` copy a live d
 Missing:
 - Addresses per checkout and app, apart from the port a program listens on
 - Data of one checkout in another
-- Removal of generated files of an app that is gone
 
 Done when a second checkout of the example serves beside the first in one browser, with a copy of its data.
 
@@ -402,6 +400,7 @@ Within reach: `Project::from_json` compiles a document from any program, and no 
 Missing:
 - Definitions in C# and Rust, and a document as input for programs that create tenants or cells
 - Named queries in Rust and .NET
+- Every query of an app with a repeated column or a clashing row type, named by one run of `generate`
 - Message types on a queue, checked by sender and receiver
 - Shared connection types for TypeScript and Python libraries
 
@@ -537,7 +536,6 @@ Within reach: `Build.cache` in `containers/build` reads and writes a cache in th
 Missing:
 - Builders apart from the serving machines: another machine, this computer or an address
 - Cache beside the declared `registry`
-- Registries on a company network, with a certificate of its own authority
 - Images kept in the registry while a release needs them, and removed afterwards
 - Copies into the registry of another environment
 

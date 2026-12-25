@@ -60,16 +60,21 @@ impl Progress<'_> {
 
     fn finish(mut self, answer: Result<Response<SolveResponse>, Status>) -> Result<SolveResponse, BuildError> {
         const SHOWN: usize = 64 * 1024;
+        const EXIT: &str = "exit code: ";
         match answer {
             Ok(answer) => {
                 self.failed.iter().for_each(|step| tracing::warn!(build = self.name, step = %step.name, error = %step.error, "BuildKit finished the build without this step"));
                 Ok(answer.into_inner())
             }
             Err(status) => {
-                let step = self.failed.into_iter().rev().find(|step| status.message().contains(&step.error));
-                let output = step.as_ref().and_then(|step| self.output.remove(&step.digest)).unwrap_or_default();
-                let end = output.get(output.len().saturating_sub(SHOWN)..).unwrap_or_default();
-                Err(BuildError::Solve { name: self.name.to_owned(), step: step.map(|step| step.name), output: String::from_utf8_lossy(end).trim().into(), status: Box::new(status) })
+                let failed = self.failed.into_iter().rev().find(|step| status.message().contains(&step.error));
+                let printed = failed.as_ref().and_then(|step| self.output.remove(&step.digest)).unwrap_or_default();
+                let (name, output) = (self.name.to_owned(), String::from_utf8_lossy(printed.get(printed.len().saturating_sub(SHOWN)..).unwrap_or_default()).trim().into());
+                let exited = |step: &Vertex| step.error.rsplit_once(EXIT)?.1.trim().parse().ok();
+                Err(match failed {
+                    Some(step) if let Some(code) = exited(&step) => BuildError::Command { name, step: step.name, code, output },
+                    failed => BuildError::Solve { name, step: failed.map(|step| step.name), output, status: Box::new(status) },
+                })
             }
         }
     }

@@ -212,7 +212,7 @@ impl<'run> Deploying<'run> {
         let acquired = join_all(groups.into_values().filter_map(NEVec::try_from_vec).map(async |group| {
             let image = match declared {
                 Some(image) => image.clone(),
-                None => Box::pin(self.deployment.artifacts.builds.image(app, &group)).await?,
+                None => Box::pin(self.deployment.artifacts.builds.image(app, &group, &self.operator.held.names)).await?,
             };
             let acquiring = stream::iter(&group).map(async |engine| {
                 let on = engine.machine.name();

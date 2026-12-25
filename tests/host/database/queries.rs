@@ -206,7 +206,7 @@ async fn a_generation_that_fails_for_one_app_changes_the_file_of_none() -> Resul
         let run = Run::new("generate", Timestamp::now());
         let writing = defined(&run, host, async |_, definition| {
             let document = definition.document();
-            Box::pin(configuration::write(&document.backend, &document.apps, host, processors())).await
+            Box::pin(configuration::write(document, &document.apps, host, processors())).await
         });
         Box::pin(writing).await
     };

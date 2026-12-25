@@ -12,14 +12,14 @@ use proptest::prelude::{Just, Strategy, any};
 use proptest::sample::subsequence;
 use zirbana::app::App;
 use zirbana::app::process::{Lifecycle, Process, Supervision, Trigger};
-use zirbana::app::source::{Base, Package, Source};
+use zirbana::app::source::{Base, Source};
 use zirbana::container::Container;
 use zirbana::daemon::{CommandLine, Daemon};
 use zirbana::environment::Environment;
 use zirbana::errors::InvalidValue;
 use zirbana::hosting::{HostedService, Instance, Place, Replicas, ResourceKind, Workload};
 use zirbana::machine::{Capacity, Machine, Ssh};
-use zirbana::names::{Domain, Folder, Host, Key, Name};
+use zirbana::names::{Domain, Host, Key, Name};
 use zirbana::network::{Subnet, Vpc};
 use zirbana::project::Document;
 use zirbana::provider::{DnsZone, Zone, cloudflare};
@@ -151,7 +151,7 @@ fn app(index: usize, member: &Member, receiver: Option<usize>) -> Result<App, In
     let called = calls.iter().map(|&key| Ok((Key::try_new(key)?, Request::Process(format!("app:{key}/process:web").parse()?))));
     let web = Process { port: u16::try_from(3000 + index).ok().and_then(NonZero::new), ..Process::default() };
     let tasks = tasks.iter().map(|&task| Ok((Name::try_new(task)?, Process { run: if task == "migrate" { Trigger::Release } else { Trigger::Continuous }, ..Process::default() })));
-    let source = Source::Base(Base::Node(Package { path: Folder::try_new(format!("apps/{name}"))?, .. }));
+    let source = Source::Base(Base::Node(format!("apps/{name}").parse()?));
     Ok(App {
         id: Id::parse_name(name)?,
         source,

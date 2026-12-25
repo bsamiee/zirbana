@@ -26,7 +26,7 @@ impl<'schema> Sampler<'schema> {
             (.., Some("object"), _) => {
                 let patterned = node.get("patternProperties").and_then(|patterns| patterns.as_object()?.values().next());
                 let rows = patterned.or_else(|| node.get("additionalProperties").filter(|item| item.is_object())).map_or_default(each);
-                let rows = rows.into_iter().enumerate().map(|(index, row)| (format!("k{index}"), row)).collect::<Map<_, _>>();
+                let rows = rows.into_iter().enumerate().map(|(index, row)| (format!("k{index}{}", if name == "registries" { ":5000" } else { "" }), row)).collect::<Map<_, _>>();
                 if self.together || rows.is_empty() { vec![Value::Object(rows)] } else { rows.into_iter().map(|row| Value::from_iter([row])).collect() }
             }
             (.., Some("array"), _) => node.get("items").into_iter().flat_map(each).map(|item| json!([item])).collect(),
@@ -70,7 +70,7 @@ pub fn definition<'schema>(schema: &'schema Value, node: &'schema Value) -> Opti
 pub fn forms(node: &Value) -> Option<&Vec<Value>> { ["anyOf", "oneOf"].into_iter().find_map(|keyword| node.get(keyword)?.as_array()) }
 
 #[must_use]
-pub fn is_entry(key: &str) -> bool { key.strip_prefix('k').is_some_and(|index| index.parse::<usize>().is_ok()) }
+pub fn is_entry(key: &str) -> bool { key.trim_end_matches(":5000").strip_prefix('k').is_some_and(|index| index.parse::<usize>().is_ok()) }
 
 fn text(node: &Value, name: &str) -> String {
     let word = name.to_ascii_lowercase();
@@ -90,6 +90,7 @@ fn text(node: &Value, name: &str) -> String {
         "path" if node.get("description").and_then(Value::as_str).is_some_and(|description| description.starts_with("URL path")) => "/orders",
         "reference" => "ghcr.io/acme/shop@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
         "ImageRepository" => "ghcr.io/acme/shop",
+        "authority" => "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
         "github.Cron" => "0 3 * * 1",
         "github.Repository" => "acme/shop",
         "email" => "ops@example.com",

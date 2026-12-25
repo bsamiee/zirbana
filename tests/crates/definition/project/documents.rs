@@ -116,6 +116,10 @@ fn a_text_with_two_answers_is_no_document(#[case] text: &str, #[case] place: &st
     "environments[0].machines[0].capacity.ssh.user: the value is not a user name"
 )]
 #[case::login_in_a_folder(r#""apps":[{"id":"app:web","source":{"dotnet":{"path":"https://studio:hush@git.internal/web"}}}]"#, "apps[0].source.dotnet.path: the value is not a path")]
+#[case::value_beside_the_name_of_a_build_secret(
+    r#""apps":[{"id":"app:web","source":{"python":{"path":"web","secrets":["TOKEN=hush"]}}}]"#,
+    "apps[0].source.python.secrets[0]: the value is not a variable name"
+)]
 #[case::credential_in_place_of_its_prefix(r#""state":{"aws.s3":{"bucket":"b","credential":"hush/7"}}"#, "state.aws.s3.credential: the value is not a variable name")]
 #[case::value_in_the_name_of_a_variable(
     r#""local":{"containers":[{"id":"container:cache","image":"busybox","env":{"TOKEN=hush":""}}]}"#,

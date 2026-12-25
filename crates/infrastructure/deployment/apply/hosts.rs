@@ -41,7 +41,7 @@ use crate::inventory::{Provision, Reached, demand, ssh};
 use crate::machines::bootstrap::{Destination, destination, install_remote};
 use crate::machines::connections::enrolled;
 use crate::machines::daemons::{located, manager, service, service_prefix, supervise};
-use crate::machines::{Target, servers};
+use crate::machines::{Target, allow_registries, registries, servers};
 use crate::network::connectivity::{Connectivity, Paths};
 use crate::ownership::units;
 use crate::record::assign_ports;
@@ -161,16 +161,18 @@ impl<'run> Deploying<'run> {
         }
         let workloads = GpuWorkloads::from_runs(project, self.placement.runs_on(id).filter(|(placed, _)| placed.gpus.is_some()));
         let standing = host.standing.filter(|planned| !planned.connection.is_closed()).and_then(|planned| planned.engine.as_ref());
+        let declared = registries(self.operator.document);
         let (connection, (docker, daemon, observed), facts) = match standing {
             Some(engine) => (connection, engine.clone(), None),
             None => {
                 let (connection, docker, daemon) = crate::machines::engine(connection, within(&changes::machine(name, Some(Segment::Runtime))) / 2).await?;
-                let (facts, engine) = Box::pin(ssh::observe(&connection, project, &workloads, self.bound)).await?;
+                let (facts, engine) = Box::pin(ssh::observe(&connection, project, &workloads, &declared, self.bound)).await?;
                 self.admits(name, &facts)?;
                 let (_, _, observed) = engine.ok_or_else(|| servers::unsupported(host.machine, "Docker stopped answering during preparation"))?;
                 (connection, (docker, daemon, observed), Some(facts))
             }
         };
+        allow_registries(&connection, &declared).await?;
         let docker = self.claim.fenced(docker);
         for (address, publication) in self.unfinished()?.into_iter().filter(|(_, publication)| publication.gateway == *id) {
             match Gateway::new(&docker, project, id).restore(&publication).await {

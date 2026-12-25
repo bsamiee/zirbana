@@ -5,6 +5,7 @@
 ```rust
 #![feature(default_field_values)]
 
+use core::slice;
 use std::path::Path;
 
 use zirbana::App;
@@ -19,8 +20,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let file = file?;
         files.push((app.id.name(), file.path, file.target.render(app)));
     }
-    let written = tree.write(files).await.map_err(|(app, error)| format!("app `{app}`: {error}"))?;
-    written.iter().for_each(|path| println!("{}", path.display()));
+    let written = tree.write(slice::from_ref(&web), files).await.map_err(|(_, error)| error)?;
+    written.files.iter().for_each(|path| println!("{}", path.display()));
     Ok(())
 }
 ```
@@ -42,6 +43,10 @@ These programs have to be installed:
 `write` replaces a file it wrote before, with any change somebody made in it. In a folder that holds other code of the app, it returns `Taken` and writes no file at all. If a later file fails, earlier ones are already new, so repeat the call.
 
 `write` also adds a `.gitignore`, which keeps the file out of the repository. Delete it to check the file in, and it stays deleted.
+
+`write` records the path and digest of each file in `.zirbana/generated.json` under `root`, also out of the repository. Pass every app of the definition with the files you write now, as a recorded file goes once its app is gone, is an image or has its file elsewhere. Files of the other apps stay.
+
+`Written::removed` lists the files that went. `Written::kept` lists a file whose text somebody changed, and a folder that holds other files. They stay, and the record forgets them. After an error, call `write` again to finish the removal. Runs that write in one `root` at once wait for each other.
 
 ## [03]-[GENERATED_CODE]
 

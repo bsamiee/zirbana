@@ -78,6 +78,8 @@ export type Backend = {
     readonly local?: Local;
     /** Private connectivity shared across machines and CI. */
     readonly network?: Mesh;
+    /** Registries that need another connection than HTTPS with a publicly trusted certificate, by the host that images name. `apply` sets up the Docker of each machine for them. */
+    readonly registries?: { readonly [key: string]: RegistryConnection };
     /** Repository that receives images built from this definition and the source of each, such as `ghcr.io/acme/shop`. An environment can name its own. */
     readonly registry?: ImageRepository;
     /** Definition schema version emitted by the SDK. */
@@ -111,7 +113,7 @@ export type { Backups };
 
 /** Source project built with its language toolchain and package manager. */
 export type Base = {
-    readonly node: Package;
+    readonly node: NodePackage;
 } | {
     readonly python: Package;
 } | {
@@ -202,6 +204,8 @@ export type Crate = {
     readonly env?: { readonly [key: string]: string };
     /** Path of the project relative to the repository root. */
     readonly path: string;
+    /** Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets. */
+    readonly secrets?: ReadonlyArray<string>;
 };
 
 /** Native service managed by launchd on macOS or systemd on Linux. */
@@ -666,6 +670,22 @@ export type NetworkProvider = {
     };
 };
 
+/** Build settings for a Node package. */
+export type NodePackage = {
+    /** Custom build command run after installing dependencies. Replaces the default build command. */
+    readonly build?: readonly [string, ...ReadonlyArray<string>];
+    /** Cache directories relative to the repository root, preserved between builds. */
+    readonly cache?: ReadonlyArray<string>;
+    /** Build environment. Every environment deploys the same build, so state values that differ between them as app settings. */
+    readonly env?: { readonly [key: string]: string };
+    /** Install the dependencies of a pnpm workspace's root too, for a build that runs tools declared there. npm, Yarn and Bun always install them. */
+    readonly includeWorkspaceRoot?: boolean;
+    /** Path of the project relative to the repository root. */
+    readonly path: string;
+    /** Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets. */
+    readonly secrets?: ReadonlyArray<string>;
+};
+
 /** Regional hosted object storage configuration for app buckets. */
 export type ObjectStorage = {
     /** Credential variable prefix for the provider account. */
@@ -712,6 +732,8 @@ export type Package = {
     readonly env?: { readonly [key: string]: string };
     /** Path of the project relative to the repository root. */
     readonly path: string;
+    /** Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets. */
+    readonly secrets?: ReadonlyArray<string>;
 };
 
 /** Placement rule for a workload or service instance, including its eligible machines, replica count and process size. */
@@ -838,6 +860,11 @@ export type ReceivedQueue = {
     readonly protect?: boolean;
     /** Retention of completed and dead-letter jobs. Defaults to 7 days. */
     readonly retention?: Duration;
+};
+
+/** How the engine and the Docker of each machine connect to an image registry. */
+export type RegistryConnection = "http" | {
+    readonly authority: string;
 };
 
 /** Number of copies, or `each` for one on every eligible machine. */
@@ -1250,6 +1277,7 @@ export type BackendOptions = Pick<Backend,
     | "delivery"
     | "hosted"
     | "network"
+    | "registries"
     | "registry"
     | "state"
     | "timeout"
@@ -1286,8 +1314,14 @@ export function backups(...stated: unknown[]): unknown {
  *
  * @param path Path of the project relative to the repository root.
  */
-export function node(path: string, options?: Pick<Package, "build" | "cache" | "env">): {
-    readonly node: Package;
+export function node(path: string, options?: Pick<NodePackage,
+    | "build"
+    | "cache"
+    | "env"
+    | "includeWorkspaceRoot"
+    | "secrets"
+>): {
+    readonly node: NodePackage;
 };
 export function node(...stated: unknown[]): unknown {
     return build({"arguments":["path"],"builder":"node","kind":"Base","tag":"node"}, stated);
@@ -1298,7 +1332,12 @@ export function node(...stated: unknown[]): unknown {
  *
  * @param path Path of the project relative to the repository root.
  */
-export function python(path: string, options?: Pick<Package, "build" | "cache" | "env">): {
+export function python(path: string, options?: Pick<Package,
+    | "build"
+    | "cache"
+    | "env"
+    | "secrets"
+>): {
     readonly python: Package;
 };
 export function python(...stated: unknown[]): unknown {
@@ -1310,7 +1349,12 @@ export function python(...stated: unknown[]): unknown {
  *
  * @param path Path of the project relative to the repository root.
  */
-export function dotnet(path: string, options?: Pick<Package, "build" | "cache" | "env">): {
+export function dotnet(path: string, options?: Pick<Package,
+    | "build"
+    | "cache"
+    | "env"
+    | "secrets"
+>): {
     readonly dotnet: Package;
 };
 export function dotnet(...stated: unknown[]): unknown {
@@ -1327,6 +1371,7 @@ export function rust(path: string, options?: Pick<Crate,
     | "build"
     | "cache"
     | "env"
+    | "secrets"
 >): {
     readonly rust: Crate;
 };

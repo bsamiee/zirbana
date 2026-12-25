@@ -72,6 +72,8 @@ Without `processes`, an app runs one process named `web` with that command and, 
 
 `node('./shop', { env: { MODE: 'standard' } })` sets a variable during the build. Its value stands in the image, which all environments share, so state secrets and values that differ between environments as settings.
 
+`node('./shop', { secrets: ['NPM_TOKEN'] })` gives the build a token for a private package registry. The definition holds the name, and the value comes from the same place as that of a `secret()`, under this name. In a pnpm monorepo, `includeWorkspaceRoot: true` installs the tools of the root for the [build](design/builds.md) too.
+
 ### [01.2]-[ENVIRONMENTS]
 
 Environments hold machines, instances, routes, containers, daemons, disks, networks, telemetry and backups in any order, and one object with options. Each runs all apps unless `apps` lists some.
