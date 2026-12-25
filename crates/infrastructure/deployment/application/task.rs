@@ -172,12 +172,17 @@ impl Task<'_> {
         step.submit(&attempt).await?;
         let limit = self.process.timeout.map(Duration::from);
         let missing = || DockerError::Missing { subject: unique.clone() };
+        let created = ContainerState { status: Some(ContainerStateStatusEnum::CREATED), ..ContainerState::default() };
         let (id, state) = match docker.container(attempt.container.as_deref().unwrap_or(&unique)).await? {
-            Some(found) if project.owns(labels(&found)) && labelled(labels(&found), Label::Name) == Some(&unique) && spec.compare(&found)?.differences.is_empty() =>
-                (found.id.ok_or_else(missing)?, found.state.ok_or_else(missing)?),
-            Some(found) => return Err(DockerError::from(Conflict { name: unique, owner: ConflictOwner::Container(found.id) }).into()),
+            Some(found) if !project.owns(labels(&found)) || labelled(labels(&found), Label::Name) != Some(&unique) =>
+                return Err(DockerError::from(Conflict { name: unique, owner: ConflictOwner::Container(found.id) }).into()),
+            Some(found) if found.state.as_ref().and_then(|state| state.status) == created.status && !spec.compare(&found)?.differences.is_empty() => {
+                docker.remove(&unique).await?;
+                (docker.create(&spec).await?, created)
+            }
+            Some(found) => (found.id.ok_or_else(missing)?, found.state.ok_or_else(missing)?),
             None if attempt.container.is_some() => return Err(lost(address)),
-            None => (docker.create(&spec).await?, ContainerState { status: Some(ContainerStateStatusEnum::CREATED), ..ContainerState::default() }),
+            None => (docker.create(&spec).await?, created),
         };
         (attempt.container, attempt.ran) = (Some(id.clone()), Some(unique));
         step.submit(&attempt).await?;

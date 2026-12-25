@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Report;
 use std::path::PathBuf;
 
-use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HostConfig, HostConfigLogConfig, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum};
+use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HostConfig, HostConfigLogConfig, NetworkingConfig};
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
@@ -83,7 +83,6 @@ pub(crate) fn spec<I>(
 ) -> Result<ContainerSpec, DeploymentError> {
     let Container { id, image: _, command, env, lifetime: _, keep, port, logs, on: (), origin: _, options: _ } = container;
     let Lifecycle { ready, stop: Stop { signal, within: stop } } = keep;
-    let name = project.container_name(id.name());
     let probe = match ready {
         None => zirbana_docker::containers::health::Probe { port: *port, .. },
         Some(Ready::Probe { probe, within }) => zirbana_docker::containers::health::Probe { check: Some(check(probe)), within: (*within).into(), .. },
@@ -97,8 +96,6 @@ pub(crate) fn spec<I>(
     };
     let is_replaced = |entry: &str| gateway.is_some() && entry.split_once(':').is_some_and(|(alias, _)| alias == HOST_ALIAS);
     let hosts = host.extra_hosts.take().into_iter().flatten().filter(|entry| !is_replaced(entry)).chain(gateway.clone()).collect::<Vec<_>>();
-    let restart = if host.auto_remove == Some(true) { RestartPolicyNameEnum::NO } else { RestartPolicyNameEnum::UNLESS_STOPPED };
-    let restart_policy = host.restart_policy.take().or(Some(RestartPolicy { name: Some(restart), ..RestartPolicy::default() }));
     let endpoint = |network: &String| (network.clone(), EndpointSettings { aliases: Some(vec![id.name().to_string()]), ..EndpointSettings::default() });
     let body = ContainerCreateBody {
         env: (!env.is_empty()).then_some(env),
@@ -107,7 +104,6 @@ pub(crate) fn spec<I>(
         stop_timeout: base.stop_timeout.or(Some(stop.seconds())),
         networking_config: Some(NetworkingConfig { endpoints_config: Some(networks.iter().map(endpoint).collect()) }),
         host_config: Some(HostConfig {
-            restart_policy,
             log_config: Some(log_limits(*logs)),
             network_mode: Some(networks.first().clone()),
             extra_hosts: (!hosts.is_empty()).then_some(hosts),
@@ -115,7 +111,7 @@ pub(crate) fn spec<I>(
         }),
         ..base
     };
-    Ok(ContainerSpec { project: project.clone(), name, identity: id.to_string(), image: image.clone(), body, probe, drain: (*stop).into(), .. })
+    Ok(ContainerSpec { identity: id.to_string(), probe, drain: (*stop).into(), ..ContainerSpec::service(project, id.name().as_ref(), image.clone(), &[], body) })
 }
 
 pub fn expiry(lifetime: Lifetime) -> Result<Option<zirbana_docker::expiry::Lifetime>, DockerError> {
@@ -127,7 +123,7 @@ pub fn expiry(lifetime: Lifetime) -> Result<Option<zirbana_docker::expiry::Lifet
 
 pub(crate) async fn planned(
     project: &Project,
-    ContainerHost { files, docker, daemon, declared: containers, ingress, private: _, lifetime: _ }: &ContainerHost<'_>,
+    ContainerHost { files, docker, daemon, declared: containers, ingress, .. }: &ContainerHost<'_>,
     parts: &[NEVec<ContainerSpec>],
     observed: &Observation,
     images: impl Fn(&Reference) -> Result<PinnedImage, DeploymentError>,

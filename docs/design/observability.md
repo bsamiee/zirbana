@@ -83,11 +83,11 @@ export const production = environment(
 );
 ```
 
-App containers use this address, and so does the computer where you run a command with `--otlp`. Both must reach it. Changing it replaces the containers of every app with the next `apply`.
+App containers use this address, and so does the computer where you run a command with `--otlp`. Both must reach it. Changing it replaces the containers of every app except `files` with the next `apply`, and runs no task again.
 
 ### [03.1]-[APP_SIGNALS]
 
-Processes and tasks of every app receive endpoint and protocol in the standard `OTEL_EXPORTER_OTLP_*` variables, the app name in `OTEL_SERVICE_NAME` and these attributes in `OTEL_RESOURCE_ATTRIBUTES`. An OpenTelemetry SDK in the app has to read them, since Zirbana adds none.
+Processes and tasks receive endpoint and protocol in the standard `OTEL_EXPORTER_OTLP_*` variables, the app name in `OTEL_SERVICE_NAME` and these attributes in `OTEL_RESOURCE_ATTRIBUTES`. An OpenTelemetry SDK in the app has to read them, since Zirbana adds none. The file server of `files` sends no signals and gets none of these variables.
 
 | [INDEX] | [ATTRIBUTE]                   | [VALUE]                                          |
 | :-----: | :---------------------------- | :----------------------------------------------- |
@@ -102,7 +102,7 @@ Processes and tasks of every app receive endpoint and protocol in the standard `
 
 `metrics` gives the samples of an app container the first six and adds `container.id`, so both join in your collector. Other containers have their container name as `service.name`, and machines have none. Releases that leave a container unchanged also leave its `service.version`.
 
-- `zirbana up` passes the collector of the backend, with `local` as environment and without machine or release. Tasks state neither of the two either
+- `zirbana up` passes the collector of the backend, with `local` as environment and without machine or release. Tasks never state either
 - `zirbana exec` passes the same collector and the first four attributes
 - Without a declared collector, processes receive no endpoint. Most SDKs then send to their own container, where nothing listens
 - App settings arrive as `ZIRBANA_<KEY>`, so they cannot replace an `OTEL_*` variable or add one

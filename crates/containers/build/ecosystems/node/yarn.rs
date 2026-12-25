@@ -116,7 +116,7 @@ pub(super) fn read(project: Project<'_>) -> Result<BuildInputs, EcosystemError> 
         install: Some("yarn install --immutable --mode=skip-build".to_owned()),
         prepare: Some(format!("yarn workspaces focus {focused}")),
         stores: &["/root/.yarn/berry"],
-        build: project.application.custom().or_else(|| Some(format!("yarn workspaces foreach --recursive --topological-dev --from {application} run build"))),
+        build: project.application.custom().unwrap_or_else(|| format!("yarn workspaces foreach --recursive --topological-dev --from {application} run build")),
         package: Some(format!("yarn workspaces focus --production {application}")),
         output: in_repository(folder),
         runtime: project.in_place(),

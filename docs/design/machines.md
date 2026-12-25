@@ -157,7 +157,7 @@ In the supplier's console, find what the engine ordered by its [mark](providers.
 
 ## [09]-[NOT_BUILT]
 
-`scheduling: 'cluster'` is refused. Autoscaling and failover between regions do not exist. Whoever builds them follows these decisions:
+Workloads run on Docker Engine alone. Autoscaling and failover between regions do not exist. Whoever builds them follows these decisions:
 - K3s runs without its own ingress and registry, as routes and images must work the same on Docker and on a cluster
 - Daemons stay units of a declared machine and never become pods, as they need its host
 - One owner decides the number of copies, as a release must not reset what an autoscaler chose

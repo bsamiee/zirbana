@@ -30,8 +30,9 @@ export default backend('shop', api, environment('production', host, place(api.pr
 |  [04]   | `keep.stop.signal` | Signal of image or `TERM`  | First signal when a copy has to stop                   |
 |  [05]   | `keep.stop.within` | 10 seconds                 | Time for connections to end, and again for the program |
 |  [06]   | `run`              | `continuous`               | `release` and `{ seed: 'db' }` make it a task          |
-|  [07]   | `memory`, `cpus`   | No limit                   | Limit of each copy, which placement reserves           |
-|  [08]   | `gpus`             | None                       | GPUs of each copy                                      |
+|  [07]   | `timeout`          | No limit                   | Time a task may run before it is killed and has failed |
+|  [08]   | `memory`, `cpus`   | No limit                   | Limit of each copy, which placement reserves           |
+|  [09]   | `gpus`             | None                       | GPUs of each copy                                      |
 
 One copy runs unless `place` states `replicas`. `replicas: 'each'` runs one copy on every machine the rule allows. Tasks always run as one.
 
@@ -90,7 +91,7 @@ Tasks run in the new image, after the [schema](postgresql.md#03-declarative_sche
 
 `seed` tasks run once, after Zirbana created the database they name. A database under `existing` or `adopt` is never seeded, nor is one that was there before the seed was declared. If a database is deleted and created again, the seed runs again.
 
-Tasks have no time limit. When you stop `apply`, or its `--timeout` ends it, the task runs on in its container.
+State `timeout` for a task that can hang, as there is no limit without it. When you stop `apply`, or its `--timeout` ends it, the task runs on in its container, and its own limit still counts from its start.
 
 | [INDEX] | [EARLIER_TASK]        | [NEXT_APPLY]                                             |
 | :-----: | :-------------------- | :------------------------------------------------------- |

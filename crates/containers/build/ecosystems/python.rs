@@ -107,15 +107,19 @@ fn steps(application: &Application, workspace: &Workspace<'_>, installed: bool) 
         "ENV PYC_INVALIDATION_MODE=UNCHECKED_HASH UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_NO_INSTALLER_METADATA=1 UV_PROJECT_ENVIRONMENT={VENV} UV_PYTHON_CACHE_DIR={STORE}/python \
          UV_PYTHON_INSTALL_DIR={PYTHON} UV_PYTHON_PREFERENCE=only-managed"
     );
-    let groups = if application.command.is_some() { "" } else { " --no-dev" };
     let compiled = if installed { String::new() } else { format!(" && {{ python -I -m compileall -qq --invalidation-mode unchecked-hash {project} || :; }}") };
+    let sync = format!("uv sync --project {project} --locked --no-editable --no-dev{compiled}");
+    let (groups, build, package) = match application.custom() {
+        Some(build) => ("", build, Some(sync)),
+        None => (" --no-dev", sync, None),
+    };
     let runtime = [copy("build", PYTHON, PYTHON), copy("build", VENV, VENV), path.clone()].into_iter().chain((!installed).then(|| packaged(&output))).join("\n");
     Ok(Steps {
         prelude: Some(format!("{environment}\n{path}")),
         install: Some(format!("uv sync --project {project} --frozen --no-install-local{groups} && uv python install --no-bin $(cd {PYTHON} && echo *.*.*)")),
         stores: &[STORE],
-        build: application.custom(),
-        package: Some(format!("uv sync --project {project} --locked --no-editable --no-dev{compiled}")),
+        build,
+        package,
         output,
         runtime,
         ..

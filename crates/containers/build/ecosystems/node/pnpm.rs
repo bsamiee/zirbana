@@ -154,7 +154,7 @@ fn steps(project: &Project<'_>, release: &Version, injected: bool) -> Result<Ste
         install: Some(format!("pnpm fetch{fetched} --prefer-offline --store-dir {STORE}")),
         prepare: Some(format!("pnpm install{selected} --prefer-offline --frozen-lockfile --store-dir {STORE}")),
         stores: &[STORE],
-        build: project.application.custom().or_else(|| Some(format!("pnpm --filter {closure} run --if-present build"))),
+        build: project.application.custom().unwrap_or_else(|| format!("pnpm --filter {closure} run --if-present build")),
         package: Some(format!("{package} --prefer-offline --store-dir {STORE}")),
         output: in_repository(folder),
         runtime,

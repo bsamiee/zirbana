@@ -169,7 +169,7 @@ fn steps(application: &Application, workspace: &Workspace<'_>, aot: bool) -> Res
         prelude: Some("ENV NUGET_SCRATCH=/root/.nuget/scratch".to_owned()),
         install: Some(format!("dotnet restore {member} -a $TARGETARCH{}", if custom { "" } else { " -p:SelfContained=true -p:Configuration=Release" })),
         stores: &["/root/.nuget"],
-        build: application.custom().or_else(|| Some(format!("dotnet publish {member} -a $TARGETARCH --self-contained -o {OUT}"))),
+        build: application.custom().unwrap_or_else(|| format!("dotnet publish {member} -a $TARGETARCH --self-contained -o {OUT}")),
         output,
         runtime,
         ..

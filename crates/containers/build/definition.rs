@@ -94,7 +94,7 @@ pub(crate) struct Steps {
     pub(crate) prepare: Option<String> = None,
     pub(crate) stores: &'static [&'static str] = &[],
     pub(crate) outputs: &'static [&'static str] = &[],
-    pub(crate) build: Option<String> = None,
+    pub(crate) build: String,
     pub(crate) package: Option<String> = None,
     pub(crate) output: String,
     pub(crate) runtime: String,
@@ -144,8 +144,8 @@ impl Recipe {
                     Some(copy(CONTEXT, "/", &in_repository(""))),
                     steps.prepare.map(|step| run(&step, &[])),
                     (!application.arguments.is_empty()).then(|| format!("ARG {}", application.arguments.keys().format(" "))),
-                    steps.build.as_ref().or(package.as_ref()).map(|step| targets.into_iter().chain([run(step, &outputs)]).join("\n")),
-                    steps.build.as_ref().and(package).map(|step| run(&step, &[])),
+                    Some(targets.into_iter().chain([run(&steps.build, &outputs)]).join("\n")),
+                    package.map(|step| run(&step, &[])),
                     Some(last),
                 ];
                 let dockerfile = format!("{}\n", instructions.into_iter().flatten().format("\n"));

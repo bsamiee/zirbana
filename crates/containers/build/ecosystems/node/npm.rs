@@ -80,7 +80,7 @@ fn steps(project: &Project<'_>, graph: &Graph, sources: &BTreeSet<String>) -> Re
         install: Some(format!("npm ci --prefer-offline --no-audit --no-fund --ignore-scripts --include-workspace-root{selected}")),
         prepare: Some(r#"npm rebuild && for script in preinstall install postinstall prepublish prepare; do npm run --if-present "$script" || exit; done"#.to_owned()),
         stores: &["/root/.npm"],
-        build: project.application.custom().or(Some(build)),
+        build: project.application.custom().unwrap_or(build),
         package: Some(format!("npm prune --omit=dev --ignore-scripts --no-audit --no-fund --include-workspace-root{selected}")),
         output: in_repository(&project.workspace.folder),
         runtime: project.in_place(),

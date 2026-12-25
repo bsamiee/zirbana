@@ -103,7 +103,7 @@ pub(super) fn read(project: Project<'_>) -> Result<BuildInputs, EcosystemError> 
         prelude: Some(format!("{} && node {PROGRAM}/install.js", project.installed("bun", &release))),
         prepare: Some(format!("bun install --frozen-lockfile --filter ./{selected}")),
         stores: &["/root/.bun/install/cache"],
-        build: project.application.custom().or_else(|| Some(format!("bun run --if-present{selected} build"))),
+        build: project.application.custom().unwrap_or_else(|| format!("bun run --if-present{selected} build")),
         package: Some(package),
         output: in_repository(&project.workspace.folder),
         runtime: format!("{}\n{}", copy("build", &format!("{PROGRAM}/bin/bun.exe"), "/usr/local/bin/bun"), project.in_place()),

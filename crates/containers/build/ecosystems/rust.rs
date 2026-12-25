@@ -87,7 +87,7 @@ cp /tmp/sources "$CARGO_BUILD_BUILD_DIR/sources""#;
         install: pinned.then(|| "rustup toolchain install".to_owned()),
         stores: &[HOME],
         outputs: &[TARGET],
-        build: Some(exec_form(["sh", "-ec", INCREMENTAL, "sh"].into_iter().chain(words))),
+        build: exec_form(["sh", "-ec", INCREMENTAL, "sh"].into_iter().chain(words)),
         output: folder.to_owned(),
         runtime,
         ..
