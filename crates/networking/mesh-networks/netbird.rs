@@ -1,12 +1,11 @@
 use core::net::IpAddr;
 
 use async_trait::async_trait;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryFutureExt, stream};
 use jiff::Timestamp;
 use reqwest::{Method, Url};
 use serde::Deserialize;
 use serde_json::json;
-use serde_with::{NoneAsEmptyString, serde_as};
 use uuid::Uuid;
 use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Provider, ProviderError, Scope, Supplier, http};
 
@@ -33,7 +32,7 @@ impl Client {
     fn observe(Native { id, name, ip, ipv6, connected, approval_required, disapproval_reason, groups }: Native) -> Observation<Peer> {
         let groups = groups.unwrap_or_default().into_iter().map(|group| group.id).collect();
         let peer = Peer { addresses: ipv6.into_iter().chain([ip]).collect(), groups, connected: Some(connected), approved: !approval_required, expires: None, routes: None };
-        Observation { name: Some(name), failure: disapproval_reason, ..Observation::new(&id, &id, None, connected && peer.approved, peer) }
+        Observation { name: Some(name), failure: disapproval_reason.filter(|reason| !reason.is_empty()), ..Observation::new(&id, &id, None, connected && peer.approved, peer) }
     }
 }
 
@@ -47,8 +46,8 @@ impl Scope for Client {
 #[async_trait]
 impl Supplier<Peer> for Client {
     fn list(&self) -> Discovery<'_, Peer> {
-        let listed = stream::once(self.api.get::<Vec<Native>>(["peers"], &[]));
-        listed.map_ok(|peers| stream::iter(peers.into_iter().map(|peer| Ok(Self::observe(peer))))).try_flatten().boxed()
+        let listed = self.api.get::<Vec<Native>>(["peers"], &[]);
+        listed.map_ok(|peers| stream::iter(peers.into_iter().map(Self::observe).map(Ok))).try_flatten_stream().boxed()
     }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<Peer>>, ProviderError> {
@@ -83,20 +82,14 @@ impl Peers for Client {
     async fn revoke_key(&self, id: &str) -> Result<(), ProviderError> { self.api.delete(["setup-keys", id]).await }
 }
 
-#[serde_as]
 #[derive(Deserialize)]
 struct Native {
     id: String,
     name: String,
     ip: IpAddr,
-    #[serde(default)]
-    #[serde_as(as = "NoneAsEmptyString")]
     ipv6: Option<IpAddr>,
     connected: bool,
-    #[serde(default)]
     approval_required: bool,
-    #[serde(default)]
-    #[serde_as(as = "NoneAsEmptyString")]
     disapproval_reason: Option<String>,
     groups: Option<Vec<Group>>,
 }
