@@ -4,9 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use itertools::{Either, Itertools};
 use microlp::SolveOptions;
 use oci_spec::image::Arch;
+use rust_decimal::Decimal;
 use serde::Deserialize;
 use tokio::time::Instant;
+use zirbana::app::process::Cpus;
 use zirbana::errors::grouped;
+use zirbana::machine::Reach;
 use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
@@ -15,7 +18,7 @@ use zirbana_compute::offers::{self, Availability, LocationKind, Storage};
 use zirbana_docker::containers::{is_running, labels};
 use zirbana_mesh_networks::peers::Peer;
 use zirbana_placement::PlanError;
-use zirbana_placement::placement::{Candidates, Placement};
+use zirbana_placement::placement::{Intent, Placement};
 use zirbana_placement::scheduling::{Allocation, Compute, Evidence, FailureDomain, Limits, Price, Quota};
 use zirbana_placement::selection::Role;
 
@@ -91,7 +94,7 @@ fn compute(reached: &BTreeMap<Name, Reached>) -> BTreeMap<Address, Compute> {
         let devices = limits.device_requests.iter().flatten().flat_map(|request| request.device_ids.iter().flatten()).count();
         let positive = |value: Option<i64>| value.and_then(|value| NonZero::new(u64::try_from(value).ok()?));
         let compute = Compute {
-            cpus: positive(limits.nano_cpus).and_then(|nanos| NonZero::new(u16::try_from(nanos.get().div_ceil(1_000_000_000)).ok()?)),
+            cpus: positive(limits.nano_cpus).and_then(|nanos| Cpus::from_thousandths(u32::try_from(nanos.get().div_ceil(1_000_000)).ok()?)),
             memory: positive(limits.memory).map(Size),
             gpus: u16::try_from(devices).ok().and_then(NonZero::new),
             ..
@@ -115,7 +118,7 @@ impl Machine {
                 Limits {
                     available: match (self.provision, server) {
                         (Some(Provision::Allocate | Provision::Resize), _) => is_sold,
-                        (None, None) => is_sold && offer.is_some() && !declared.uses_ssh(),
+                        (None, None) => is_sold && offer.is_some() && declared.reach() == Reach::Priced,
                         _ => true,
                     },
                     cpus: known().find_map(|held| held.vcpus),
@@ -163,7 +166,7 @@ impl Inventory {
     pub(crate) async fn assign(
         &mut self,
         planner: &Planner<'_>,
-        requested: &Placement<Candidates, Candidates>,
+        requested: &Intent,
         state: Option<&Snapshot>,
         reached: &BTreeMap<Name, Reached>,
         deadline: Option<Instant>,
@@ -192,7 +195,6 @@ impl Inventory {
             running: grouped(observed.running.into_iter().chain(standing)),
             compute: compute(reached),
             addresses: private.filter(|(_, held)| !held.is_empty()).chain(observed.addresses).collect(),
-            pending_network: starting.clone(),
             overlay_addresses: observed.overlay_addresses,
             allocating: starting,
             quotas,
@@ -251,7 +253,7 @@ fn demand(Allocation { workload, copies, compute, .. }: &Allocation<'_>) -> Dema
         containers: counted(kind == Kind::Container),
         services: counted(kind == Kind::Instance),
         daemons: counted(kind == Kind::Daemon),
-        cpus: cpus.map_or(0, |count| u128::from(count.get()) * copies),
+        cpus: cpus.map_or(Decimal::ZERO, |count| zirbana_placement::errors::cpus(u128::from(count.thousandths().get()) * copies)),
         memory_bytes: memory.map_or(0, |Size(bytes)| u128::from(bytes.get()) * copies),
         gpus: gpus.map_or(0, |count| u128::from(count.get()) * copies),
         unspecified_cpu: counted(cpus.is_none()),

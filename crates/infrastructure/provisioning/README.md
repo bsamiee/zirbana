@@ -91,7 +91,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let stop = CancellationToken::new();
     let interrupted = stop.clone();
     tokio::spawn(async move { tokio::signal::ctrl_c().await.map(|()| interrupted.cancel()) });
-    let run: Run<'_, String, Failed> = Run { limit: NonZero::<usize>::MIN, stop, records: (&claim).into(), .. };
+    let run: Run<'_, String, Failed> = Run { limit: NonZero::<usize>::MIN, stop, records: Some(&claim), .. };
     let execution = graph.execute(&run, async |step, work| match work {
         Work::Disk { bytes } => {
             let made = step.create(disks, disks::Request { bytes, kind: None, snapshot: None }).await?;
@@ -154,7 +154,7 @@ Your program decides what changes. It reads the [record](../state/README.md) of 
 
 Interruption, data and cost show as `unknown` until you state them, and one unknown price makes the total unknown.
 
-`Graph::new` refuses a graph that cannot run as it stands: a missing producer, an output of another type, a circle, or removal and replacement of something recorded as `protected`. Records name who uses an object. A removal waits for the changes that let go of the object, and is refused as `Stranded` when somebody keeps using it.
+`Graph::new` refuses to remove or replace something recorded as `protected`. Records name who uses an object. A removal waits for the changes that let go of the object, and is refused as `Stranded` when somebody keeps using it.
 
 To run part of a graph, call `select`. It adds what the chosen changes need and names the others they can affect.
 
@@ -166,7 +166,7 @@ State does not show what somebody changed at the supplier. When you make the pla
 
 ## [03]-[RUNS]
 
-Changes start once those they need are complete. When one fails, only the changes that need it are withheld. All others go on, and nothing is undone. `Execution` returns the completed changes with their outputs, the failed ones with their errors, and the withheld ones with what they waited for. An empty list there means that the run stopped before their turn.
+Changes start once those they need are complete. When one fails, only the changes that need it are withheld. All others go on, and nothing is undone. `Execution` names what each withheld change waited for. An empty list there means that the run stopped before its turn.
 
 A change can also follow another one through `after` without needing it. `Step::earlier` returns an output of that one, or nothing if it did not complete. The record does not keep the value, so a resumed change reads it again.
 
@@ -196,8 +196,6 @@ Cancel `Run::stop` to end a run. No further change starts, waiting ends, and cal
 
 With `Run::settles`, a run asks suppliers about recorded orders and sends nothing. Use it to find out what became of them after a crash.
 
-Await `execute` where you called it, or in a `LocalSet`, because its future can borrow what `tokio::spawn` would have to own.
-
 ## [04]-[SUPPLIERS]
 
 `create`, `adopt`, `change` and `remove` of `Step` work with each `Supplier<T>` of [`zirbana-accounts`](../../cloud/accounts/README.md). They return when the object is ready, has the wanted state or is gone.
@@ -226,7 +224,7 @@ What the supplier itself refuses arrives as `Failure::Effect` with its `Provider
 
 If a `Replace` is `Rejected` while the old object stands, its order stays open. Delete the object it left at the supplier, then decide with `None`.
 
-`Unresolved` comes only from suppliers that would make a second object. [Lost replies](../../../docs/design/providers.md#04-lost_replies) lists them. Run once more first, as every run looks for the object again. If it still does not show, search the console of the supplier for the ID in the message and record what you found:
+`Unresolved` comes only from suppliers that would make a second object. [Lost replies](../../../docs/design/providers.md#04-lost_replies) lists them. Run once more first, as every run looks for the object again. Lists of a supplier can lag, so an object counts as missing five minutes after the last sign of it. If it still does not show, search the console of the supplier for the ID in the message and record what you found:
 
 ```rust
 use std::error::Error;

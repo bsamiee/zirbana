@@ -1,0 +1,345 @@
+use core::error::Error;
+use core::iter;
+use core::pin::pin;
+use std::collections::BTreeSet;
+use std::io;
+use std::process::Output;
+use std::sync::Arc;
+use std::sync::nonpoison::Mutex;
+
+use hyper::Method;
+use rstest::rstest;
+use secrecy::SecretString;
+use serde_json::{Value, json};
+use tokio::process::Command;
+use zirbana::hosting::{ResourceKind, ServiceKind};
+use zirbana_docker_tests::{Store, docker as native, store};
+use zirbana_faults::{Broken, Fault, Line, sweep};
+use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
+use zirbana_placement::catalog::{ServiceEngine, requirements};
+use zirbana_postgres::server::PORT;
+
+use crate::database::server::{login, sqlstate};
+use crate::support::machine::{Machine, app, with};
+use crate::support::services::recorded_port;
+use crate::support::succeeded;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const DATABASES: &str = "SELECT datname::text FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres' ORDER BY datname";
+
+const ALONE: &str = r#"exec postgres --single -D "$PGDATA" postgres"#;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Postgres,
+    Bucket,
+    Kv,
+}
+
+impl Kind {
+    const fn request(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Postgres => ("postgres", "database"),
+            Self::Bucket => ("bucket", "bucket"),
+            Self::Kv => ("kv", "kv"),
+        }
+    }
+
+    const fn adding_by_hand(self) -> &'static str {
+        match self {
+            Self::Postgres => "psql -U postgres -c 'CREATE DATABASE ledger'",
+            Self::Bucket => "echo 's3.bucket.create -name ledger' | weed shell",
+            Self::Kv => "valkey-cli SET ledger:entry 1",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Beside {
+    Nothing,
+    AnotherApp,
+    MadeByHand,
+    MadeBeforeAKill,
+    MadeSinceItStopped,
+    Unreadable,
+    Replaced,
+}
+
+impl Beside {
+    const fn is_refused(self) -> bool { matches!(self, Self::Unreadable | Self::Replaced) }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn holding(name: &str, resources: &Value) -> Value { app(name, resources, &json!({ "serve": { "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } } })) }
+
+fn sharing(service: &str, id: &str, apps: &[Value]) -> Value { json!({ "service": service, "id": id, "serves": apps.iter().map(|app| &app["id"]).collect::<Vec<_>>() }) }
+
+fn removal(machine: &Machine, data: &[&str]) -> Command {
+    let named = data.iter().flat_map(|address| ["--delete", address]);
+    machine.engine(&["destroy", "production", "--apply"].into_iter().chain(named).collect::<Vec<_>>())
+}
+
+fn printed(Output { status, stdout, stderr }: &Output) -> String { format!("{status}\n{}{}", String::from_utf8_lossy(stdout), String::from_utf8_lossy(stderr)) }
+
+fn on_its_volume(unit: &str, script: &str, input: &str) -> Result<String, Box<dyn Error>> {
+    let (engine, category) = (ServiceEngine::Postgres, ServiceKind::Resource(ResourceKind::Postgres));
+    let folder = requirements(category, engine).and_then(|held| held.volume).ok_or("PostgreSQL keeps no volume")?;
+    let (volume, image) = (format!("--volume={unit}:{folder}"), engine.image().to_string());
+    Ok(native(&["run", "--rm", "--interactive", "--user=postgres", "--entrypoint=sh", &volume, &image, "-ec", script], input)?)
+}
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [PROTECTION]
+
+#[rstest]
+#[case::on_a_server_of_its_own(&[])]
+#[case::on_a_server_it_shares(&["blog"])]
+#[tokio::test]
+async fn a_protected_database_outlasts_its_app_and_a_backup_until_an_apply_lifts_its_protection(#[case] neighbors: &[&str]) -> Result<(), Box<dyn Error>> {
+    const DATA: [&str; 1] = ["app:web/database:db"];
+    const KEY: AccessKey<'static> = AccessKey { id: "archive", secret: "archive-secret", session_token: None };
+    let machine = Machine::start("protected").await?;
+    let declare = |web: Option<bool>, environment: &Value| {
+        let web = web.map(|protect| holding("web", &json!({ "db": { "postgres": { "protect": protect } } })));
+        let apps = web.into_iter().chain(neighbors.iter().map(|name| holding(name, &json!({ "db": { "postgres": {} } })))).collect::<Vec<_>>();
+        let servers = neighbors.first().map(|_| sharing("postgres", "instance:rows", &apps)).into_iter().collect::<Vec<_>>();
+        machine.define(&json!(apps), &with(json!({ "instances": servers }), environment))
+    };
+    let deploy = async |web: Option<bool>| -> Result<(), Box<dyn Error>> {
+        declare(web, &json!({}))?;
+        machine.converge().await
+    };
+    let rows = async || -> Result<Vec<String>, Box<dyn Error>> { Ok(sqlx::query_scalar("SELECT word FROM kept").fetch_all(&mut machine.postgres("web_db").await?).await?) };
+
+    deploy(Some(false)).await?;
+    sqlx::query("CREATE TABLE kept AS SELECT 'kept' AS word").execute(&mut machine.postgres("web_db").await?).await?;
+    deploy(Some(true)).await?;
+
+    let endpoint = store(Store::Seaweedfs, KEY.id, KEY.secret)?;
+    ObjectStorage::compatible(&endpoint, "us-east-1", KEY, AddressingStyle::Path).s3().create_bucket().bucket("archives").send().await?;
+    declare(Some(true), &json!({ "backup": { "store": { "s3Compatible": { "bucket": "archives", "endpoint": endpoint, "region": "us-east-1" } } } }))?;
+    succeeded(machine.engine(&["backup", "create", "production"]).envs([("S3_ACCESS_KEY_ID", KEY.id), ("S3_SECRET_ACCESS_KEY", KEY.secret)]).output().await?)?;
+    deploy(Some(true)).await?;
+
+    deploy(None).await?;
+    let refused = removal(&machine, &DATA).output().await?;
+    assert_eq!((refused.status.success(), machine.volumes().await?.len()), (false, 1), "{}", printed(&refused));
+
+    deploy(Some(false)).await?;
+    assert_eq!(rows().await?, ["kept"], "the app returns to its rows");
+    deploy(None).await?;
+    succeeded(removal(&machine, &DATA).output().await?)?;
+    let left: Vec<String> = match machine.volumes().await?.len() {
+        0 => Vec::new(),
+        _ => sqlx::query_scalar(DATABASES).fetch_all(&mut machine.postgres("postgres").await?).await?,
+    };
+    assert_eq!(left, neighbors.iter().map(|name| format!("{name}_db")).collect::<Vec<_>>(), "it goes, and nothing of a neighbor");
+    Ok(())
+}
+
+// --- [CONTENT]
+
+#[rstest]
+#[case::with_databases(&[
+    (Kind::Postgres, Beside::Nothing),
+    (Kind::Postgres, Beside::AnotherApp),
+    (Kind::Postgres, Beside::MadeByHand),
+    (Kind::Postgres, Beside::MadeBeforeAKill),
+    (Kind::Postgres, Beside::MadeSinceItStopped),
+])]
+#[case::with_buckets_and_keys(&[(Kind::Bucket, Beside::Nothing), (Kind::Bucket, Beside::MadeByHand), (Kind::Kv, Beside::Nothing), (Kind::Kv, Beside::MadeByHand)])]
+#[case::that_cannot_say_what_it_holds(&[(Kind::Postgres, Beside::Unreadable), (Kind::Postgres, Beside::Replaced)])]
+#[tokio::test]
+async fn what_was_named_goes_and_the_volume_of_a_server_only_with_the_last_of_its_content(#[case] servers: &[(Kind, Beside)]) -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("disposed").await?;
+    let (apps, instances): (Vec<_>, Vec<_>) = servers
+        .iter()
+        .enumerate()
+        .map(|(index, &(kind, beside))| {
+            let (service, _) = kind.request();
+            let users = iter::chain([format!("web{index}")], (beside == Beside::AnotherApp).then(|| format!("blog{index}")));
+            let apps = users.map(|name| holding(&name, &json!({ "held": { service: {} } }))).collect::<Vec<_>>();
+            let instance = sharing(service, &format!("instance:s{index}"), &apps);
+            (apps, instance)
+        })
+        .unzip();
+    let named = servers.iter().enumerate().map(|(index, (kind, _))| format!("app:web{index}/{}:held", kind.request().1)).collect::<Vec<_>>();
+    let units = (0..servers.len()).map(|index| machine.project.container_name(format_args!("s{index}"))).collect::<Vec<_>>();
+
+    machine.define(&json!(apps.concat()), &json!({ "instances": instances }))?;
+    machine.converge().await?;
+    for (unit, (kind, _)) in iter::zip(&units, servers).filter(|(_, (_, beside))| matches!(beside, Beside::MadeByHand | Beside::MadeBeforeAKill)) {
+        native(&["exec", unit, "sh", "-ec", kind.adding_by_hand()], "")?;
+    }
+    for (unit, _) in iter::zip(&units, servers).filter(|(_, (_, beside))| *beside == Beside::MadeBeforeAKill) {
+        native(&["kill", unit], "")?;
+    }
+    machine.define(&json!([]), &json!({}))?;
+    machine.converge().await?;
+    let unnamed = removal(&machine, &[]).output().await?;
+    assert_eq!((unnamed.status.success(), machine.volumes().await?), (true, units.iter().cloned().collect()), "nobody named any data: {}", printed(&unnamed));
+
+    for (unit, (_, beside)) in iter::zip(&units, servers) {
+        match beside {
+            Beside::Nothing | Beside::AnotherApp | Beside::MadeByHand | Beside::MadeBeforeAKill => (),
+            Beside::MadeSinceItStopped => drop(on_its_volume(unit, ALONE, "CREATE DATABASE ledger\n")?),
+            Beside::Unreadable => drop(on_its_volume(unit, r#"mv "$PGDATA/global/pg_control" "$PGDATA/pg_control""#, "")?),
+            Beside::Replaced => ["rm", "create"].into_iter().try_for_each(|change| native(&["volume", change, unit], "").map(drop))?,
+        }
+    }
+    let observed = async || -> Result<Vec<(Kind, Beside, bool, bool)>, Box<dyn Error>> {
+        let (volumes, state) = (machine.volumes().await?, machine.state().await?);
+        let held = iter::zip(iter::zip(&units, &named), servers).map(|((unit, share), &(kind, beside))| {
+            let is_recorded = state.record(&share.parse()?).is_some_and(|record| record.standing.is_some());
+            Ok::<_, Box<dyn Error>>((kind, beside, volumes.contains(unit), is_recorded))
+        });
+        held.collect()
+    };
+
+    let shares = named.iter().map(String::as_str).collect::<Vec<_>>();
+    let wanted = servers.iter().map(|&(kind, beside)| (kind, beside, beside != Beside::Nothing, beside.is_refused())).collect::<Vec<_>>();
+    for attempt in ["first", "repeated"] {
+        let output = removal(&machine, &shares).output().await?;
+        let is_whole = !servers.iter().any(|(_, beside)| beside.is_refused());
+        assert_eq!((output.status.success(), observed().await?), (is_whole, wanted.clone()), "volumes and records after the {attempt} removal: {}", printed(&output));
+    }
+    for (index, (unit, (kind, beside))) in iter::zip(&units, servers).enumerate() {
+        let kept = match (kind, beside) {
+            (Kind::Postgres, Beside::AnotherApp) => format!("blog{index}_held"),
+            (Kind::Postgres, Beside::MadeByHand | Beside::MadeBeforeAKill | Beside::MadeSinceItStopped) => "ledger".to_owned(),
+            _ => continue,
+        };
+        let listed = on_its_volume(unit, ALONE, &format!("{DATABASES}\n"))?;
+        let left = listed.lines().filter_map(|line| Some(line.split_once("datname = \"")?.1.split_once('"')?.0)).collect::<Vec<_>>();
+        assert_eq!(left, [kept], "databases beside {beside:?}: {listed}");
+    }
+
+    let mut reports = Vec::new();
+    for (index, share) in shares.iter().enumerate() {
+        reports.push(printed(&removal(&machine, &[share, &format!("instance:s{index}/runtime")]).output().await?));
+    }
+    let stays = iter::zip(&units, servers).filter(|(_, (_, beside))| matches!(beside, Beside::AnotherApp | Beside::Replaced)).map(|(unit, _)| unit.clone());
+    assert_eq!(machine.volumes().await?, stays.collect::<BTreeSet<_>>(), "a server named as a whole goes, unless an app has data on it or the volume is another one: {reports:#?}");
+    Ok(())
+}
+
+// --- [INTERRUPTION]
+
+#[tokio::test]
+async fn a_removal_killed_after_any_deletion_is_finished_by_the_same_command_and_its_app_can_return() -> Result<(), Broken<Box<dyn Error>>> {
+    const DATA: [&str; 2] = ["app:web/database:db", "app:web/kv:keys"];
+    let web = json!([holding("web", &json!({ "db": { "postgres": {} }, "keys": { "kv": {} } }))]);
+    let deploy = async |machine: &Machine, apps: &Value| -> Result<(), Box<dyn Error>> {
+        machine.define(apps, &json!({}))?;
+        machine.converge().await
+    };
+    let idle = Mutex::new(Vec::<Machine>::new());
+    sweep(Fault::KilledAfter, 3, async |line: &Arc<Line>| {
+        let held = idle.lock().pop();
+        let machine = match held {
+            Some(machine) => machine,
+            None => {
+                let machine = Machine::start("removal").await?;
+                deploy(&machine, &web).await?;
+                machine
+            }
+        };
+        let volumes = machine.volumes().await?;
+        assert_eq!(volumes.len(), DATA.len(), "each request has a server of its own: {volumes:?}");
+        deploy(&machine, &json!([])).await?;
+
+        machine.through(line, |method, _| *method == Method::DELETE)?;
+        drop(line.until_killed(removal(&machine, &DATA).output()).await);
+        machine.reconnect()?;
+        succeeded(removal(&machine, &DATA).output().await?)?;
+        assert_eq!(machine.volumes().await?, BTreeSet::new());
+
+        deploy(&machine, &web).await?;
+        assert_eq!(machine.volumes().await?, volumes, "the app has both servers again");
+        idle.lock().push(machine);
+        Ok(())
+    })
+    .await
+    .map(drop)
+}
+
+// --- [ADOPTION]
+
+#[tokio::test]
+async fn an_app_reads_a_database_made_elsewhere_and_then_takes_it_over_with_its_rows() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("adopted").await?;
+    let declare = |names: &[&str], origin: Option<&str>| {
+        let source = json!({ "source": { "image": { "reference": ServiceEngine::Postgres.image().to_string() } } });
+        let apps = names.iter().map(|name| with(holding(name, &json!({ "db": { "postgres": {} } })), &source)).collect::<Vec<_>>();
+        let overrides = origin.map(|origin| json!({ "app": "app:web", "resources": { "db": { origin: "ledger" } } })).into_iter().collect::<Vec<_>>();
+        machine.define(&json!(apps), &json!({ "instances": [sharing("postgres", "instance:rows", &apps)], "overrides": overrides }))
+    };
+    let asked = |sql: &str| -> io::Result<String> {
+        let command = r#"exec psql "$ZIRBANA_DB_URL" -X --quiet --no-align --tuples-only --set=ON_ERROR_STOP=1 --set=VERBOSITY=sqlstate --command "$1""#;
+        native(&["exec", &machine.project.container_name("app.web.serve.1"), "sh", "-c", command, "sh", sql], "")
+    };
+    let owners = async || -> Result<(String, String), Box<dyn Error>> {
+        let owners = "SELECT pg_get_userbyid(datdba)::text, tableowner::text FROM pg_database CROSS JOIN pg_tables WHERE datname = current_database() AND tablename = 'entry'";
+        Ok(sqlx::query_as(owners).fetch_one(&mut machine.postgres("ledger").await?).await?)
+    };
+    let logins = async || -> Result<(Option<String>, bool), Box<dyn Error>> {
+        let state = machine.state().await?;
+        let server = state.services.instances.values().next().ok_or("no server is recorded")?;
+        let former = sqlstate(login(recorded_port(server, PORT)?, "ledger", &SecretString::from("before"), "ledger").await)?;
+        let is_open = "SELECT EXISTS (SELECT FROM pg_roles WHERE rolname = 'web_db' AND rolcanlogin)";
+        Ok((former, sqlx::query_scalar(is_open).fetch_one(&mut machine.postgres("postgres").await?).await?))
+    };
+    let warns = async || -> Result<bool, Box<dyn Error>> { Ok(succeeded(machine.engine(&["plan", "production"]).output().await?)?.contains("login `ledger` a new password")) };
+
+    declare(&["blog"], None)?;
+    machine.converge().await?;
+    let mut server = machine.postgres("postgres").await?;
+    for statement in ["CREATE ROLE ledger LOGIN PASSWORD 'before'", "CREATE DATABASE ledger OWNER ledger"] {
+        sqlx::query(statement).execute(&mut server).await?;
+    }
+    sqlx::raw_sql("CREATE TABLE entry (n int); INSERT INTO entry VALUES (1)").execute(&mut machine.postgres("ledger").await?).await?;
+
+    declare(&["blog", "web"], Some("existing"))?;
+    machine.converge().await?;
+    asked("INSERT INTO entry VALUES (2)")?;
+    let refused = asked("CREATE TABLE mine (n int)").err().map_or_default(|error| error.to_string());
+    assert!(refused.contains("42501"), "`existing` gives the app the rows and nothing to define: {refused}");
+    assert_eq!((owners().await?, logins().await?), (("ledger".to_owned(), "postgres".to_owned()), (None, true)), "`existing` leaves the database and its login to their owner");
+
+    declare(&["blog", "web"], Some("adopt"))?;
+    assert!(warns().await?, "the plan says that others lose the login");
+    machine.converge().await?;
+    assert!(!warns().await?, "the login keeps its password from then on");
+    asked("ALTER TABLE entry ADD COLUMN at timestamptz")?;
+    assert_eq!((owners().await?, logins().await?), (("ledger".to_owned(), "ledger".to_owned()), (Some("28P01".to_owned()), false)), "the former password and the app's earlier login are closed");
+
+    declare(&["blog", "web"], None)?;
+    machine.converge().await?;
+    assert_eq!(asked("SELECT array_agg(n ORDER BY n) FROM entry")?, "{1,2}", "the app keeps the database once `adopt` is gone");
+    let databases: Vec<String> = sqlx::query_scalar(DATABASES).fetch_all(&mut machine.postgres("postgres").await?).await?;
+    assert_eq!(databases, ["blog_db", "ledger"]);
+    Ok(())
+}
+
+// --- [SILENCE]
+
+#[tokio::test]
+async fn a_docker_that_stops_answering_after_the_release_leaves_the_result_of_the_run() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("silent").await?;
+    machine.define(&json!([holding("web", &json!({}))]), &json!({}))?;
+    let line = Arc::new(Line::new(Fault::KilledBefore, 0));
+    machine.through(&line, |method, uri| *method == Method::GET && uri.path().ends_with("/images/json"))?;
+    let mut applying = pin!(machine.apply());
+    let ended = line.until_killed(&mut applying).await;
+    assert!(ended.is_none(), "the run ends before it lists the images no release needs: {ended:?}");
+
+    machine.disconnect()?;
+    let report = applying.await?;
+    assert_eq!((&report.released, report.failures.is_empty()), (&BTreeSet::from(["web".to_owned()]), false), "{report:?}");
+    Ok(())
+}

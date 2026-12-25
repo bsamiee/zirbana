@@ -11,11 +11,11 @@ use zirbana::errors::Site;
 use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Origin, Segment};
-use zirbana::resource::postgres::{Extension, Limits, Setting};
+use zirbana::resource::postgres::{Extension, Limits, Percent, Setting};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::{EngineRole, engine_role, image, parameters};
 use zirbana_placement::services::{self as placed, Share, ShareKind};
-use zirbana_postgres::databases::{Acquisition, ChangeTarget, DatabaseRefusal, SchemaState, ServerPlan, ServerSpec};
+use zirbana_postgres::databases::{Acquisition, ChangeTarget, DatabaseRefusal, Effect, SchemaState, ServerPlan, ServerSpec};
 use zirbana_postgres::docker::{Configuration, Container};
 use zirbana_postgres::installation::{Installation, InvalidSettings};
 use zirbana_postgres::roles::RoleNames;
@@ -32,6 +32,7 @@ use super::ServiceTarget;
 use crate::changes::{Live, Standing};
 use crate::containers::pinned;
 use crate::record::{Instance, InstanceRecord};
+use crate::state::Snapshot;
 use crate::{DeploymentError, RecordError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -57,6 +58,7 @@ pub(crate) struct DatabaseRequest<'request> {
     pub(crate) settings: BTreeMap<String, String>,
     pub(crate) limits: Limits,
     pub(crate) replicas: usize,
+    pub(crate) surge: usize,
     pub(crate) is_selected: bool,
     pub(crate) schema: Option<&'request SchemaInput>,
     pub(crate) queues: &'request QueueRequest,
@@ -80,14 +82,20 @@ impl<'request> DatabaseRequest<'request> {
             settings,
             limits,
             replicas: share.replicas,
+            surge: share.replicas,
             is_selected: true,
             schema: None,
             queues: NO_QUEUES,
         }
     }
 
+    pub(crate) fn beside(self, state: &Snapshot) -> Self {
+        let standing = state.record(self.owner).and_then(|record| record.standing.as_ref()?.work.get("replicas")?.as_u64());
+        Self { surge: self.surge.max(standing.and_then(|copies| copies.try_into().ok()).unwrap_or_default()), ..self }
+    }
+
     pub(crate) fn spec(&self) -> DatabaseSpec<'_> {
-        let Self { native_name, acquisition, roles, extensions, settings, limits: Limits { reserved_connections, temp_file_percent }, replicas, schema, .. } = self;
+        let Self { native_name, acquisition, roles, extensions, settings, limits: Limits { reserved_connections, temp_file_percent }, replicas, surge, schema, .. } = self;
         DatabaseSpec {
             name: native_name,
             acquisition: *acquisition,
@@ -96,8 +104,9 @@ impl<'request> DatabaseRequest<'request> {
             settings,
             schema: schema.map(SchemaInput::desired),
             replicas: *replicas,
+            surge: *surge,
             reserved_connections: *reserved_connections,
-            temp_file_percent: *temp_file_percent,
+            temp_file_percent: temp_file_percent.map(Percent::get),
         }
     }
 }
@@ -147,7 +156,7 @@ pub(crate) fn endpoints(stored: InstanceRecord<'_>) -> Result<Endpoints<'_>, Rec
     Ok(Endpoints { server: stored.port(PORT)?, pooler: Some(stored.port(pgbouncer::PORT)?), password: stored.secret(Generated::Password)?, .. })
 }
 
-pub(crate) fn recorded_roles(desired: &[DatabaseRequest<'_>], record: &Instance) -> BTreeMap<String, RoleNames> {
+pub(crate) fn recorded_roles(desired: &[DatabaseRequest<'_>], record: &Instance) -> Vec<(String, RoleNames)> {
     let logins = desired.iter().map(|request| request.roles.writer.as_str()).chain(record.shares.keys().map(String::as_str)).collect::<BTreeSet<_>>();
     let generated = logins.iter().flat_map(|name| EngineRole::VARIANTS.iter().map(move |&role| engine_role(name, role))).collect::<BTreeSet<_>>();
     let database = |login: &str| desired.iter().find(|request| request.roles.writer == login).map_or(login, |request| request.native_name).to_owned();
@@ -167,6 +176,14 @@ fn refused(failure: PostgresError, instance: &Name, owner: Option<&Address>) -> 
         PostgresError::Database(refusal @ DatabaseRefusal::SchemaChanged { .. }) => at("structure").refuse(refusal.to_string()).into(),
         PostgresError::Database(DatabaseRefusal::SchemaFile { path, .. }) =>
             at("structure").refuse(format!("`{}` is no `.sql` file at the top of the folder, and nothing else runs", path.display())).into(),
+        PostgresError::Database(DatabaseRefusal::SchemaStatement { path, statement, effect, .. }) => {
+            let instead = match effect {
+                Effect::Rows => "changes rows, where a schema has none. Run it from a process whose `run` is `release` or `seed`",
+                Effect::Privileges => "changes privileges, where the roles of the database get theirs from Zirbana",
+                Effect::Settings => "changes settings, where those of the database stand in its `settings`",
+            };
+            at("structure").refuse(format!("`{statement}` in `{}` {instead}", path.display())).into()
+        }
         failure => failure.into(),
     }
 }
@@ -189,11 +206,17 @@ pub(crate) enum Reached<'target> {
 }
 
 impl Review {
-    pub(crate) async fn of<P>(instance: &placed::Instance<P>, inputs: &SchemaInputs, is_compatible: bool, includes: impl Fn(&Address) -> bool, reached: Reached<'_>) -> Result<Self, DeploymentError> {
+    pub(crate) async fn of<P>(
+        instance: &placed::Instance<P>,
+        (inputs, state): (&SchemaInputs, &Snapshot),
+        is_compatible: bool,
+        includes: impl Fn(&Address) -> bool,
+        reached: Reached<'_>,
+    ) -> Result<Self, DeploymentError> {
         let databases = instance.shares.iter().filter(|share| includes(&share.owner)).filter_map(|share| match &share.kind {
             ShareKind::Database { structure, extensions, settings, limits, .. } => {
                 let schema = structure.as_ref().map_or(Some(None), |structure| inputs.get(instance.name(), &share.owner, structure).map(Some))?;
-                Some((DatabaseRequest::new(share, (extensions, settings), *limits), schema))
+                Some((DatabaseRequest::new(share, (extensions, settings), *limits).beside(state), schema))
             }
             ShareKind::Bucket(_) | ShareKind::Identity(_) | ShareKind::Prefix => None,
         });
@@ -222,7 +245,8 @@ async fn review(target: ServiceTarget<'_>, requests: &[DatabaseRequest<'_>]) -> 
     let (observed, unread) = server.observe(&spec, &passwords(stored.instance)).await?;
     let (plan, failed) = server.plan(&spec, &observed, unread).await;
     let read = requests.iter().filter(|request| !failed.contains_key(request.native_name));
-    let live = read.map(|request| (request.owner.clone(), request.live(&plan, &observed))).collect();
+    let unserved = spec.unserved_copies(&observed, server.concurrency);
+    let live = read.map(|request| (request.owner.clone(), request.live(&plan, &observed, &unserved))).collect();
     let failures = failed.into_iter().filter_map(|(database, failure)| {
         let owner = owner(requests, &database)?;
         Some((owner.clone(), refused(failure, stored.name, Some(owner))))
@@ -233,8 +257,12 @@ async fn review(target: ServiceTarget<'_>, requests: &[DatabaseRequest<'_>]) -> 
 impl DatabaseRequest<'_> {
     fn absent(&self) -> Live { Live { standing: Standing::Absent, effects: (Interruption::None, DataEffect::None), shown: self.schema.map_or(Value::Null, SchemaInput::first) } }
 
-    fn live(&self, plan: &ServerPlan, observed: &LiveState) -> Live {
-        let changes = plan.changes.iter().filter(|change| change.target() == ChangeTarget::Database(self.native_name)).collect::<Vec<_>>();
+    fn live(&self, plan: &ServerPlan, observed: &LiveState, unserved: &BTreeMap<&str, u64>) -> Live {
+        let concerns = |change: &DatabaseChange| match change {
+            DatabaseChange::GrantAccess { roles, .. } => *roles == self.roles,
+            _ => self.acquisition != Acquisition::Read,
+        };
+        let changes = plan.changes.iter().filter(|change| change.target() == ChangeTarget::Database(self.native_name) && concerns(change)).collect::<Vec<_>>();
         if changes.iter().any(|change| matches!(change, DatabaseChange::CreateDatabase { .. })) {
             return self.absent();
         }
@@ -260,7 +288,7 @@ impl DatabaseRequest<'_> {
                 let Comparison { changes: planned, locks, .. } = compared.as_ref();
                 let interruption = locks.as_ref().map_or(Interruption::Unknown, |locks| locks.iter().map(waiting).max().unwrap_or(Interruption::None));
                 let is_rewritten = locks.iter().flatten().any(|lock| lock.work == Work::Rewrite);
-                let losses = planned.hazards.iter().map(|hazard| !matches!(hazard.kind, HazardKind::AlterColumnType | HazardKind::RestartSequence)).max();
+                let losses = planned.hazards.iter().filter(|hazard| hazard.kind != HazardKind::ExposeRows).map(|hazard| !matches!(hazard.kind, HazardKind::AlterColumnType | HazardKind::RestartSequence)).max();
                 let data = match losses {
                     Some(true) => DataEffect::Deleted,
                     Some(false) => DataEffect::Rewritten,
@@ -278,16 +306,20 @@ impl DatabaseRequest<'_> {
                 (Some(SchemaState::Pending), Some(Ok(compared))) => compared.changes.hazards.is_empty(),
                 _ => false,
             };
-        Live {
-            standing: Standing::Differs(differs.map(str::to_owned).collect()),
-            effects: (if is_upgraded { Interruption::Unknown } else { interruption }, data),
-            shown: match compared {
-                None => Value::Null,
-                Some(Ok(compared)) if compared.changes.is_empty() => Value::Null,
-                Some(_) if is_first => self.schema.map_or(Value::Null, SchemaInput::first),
-                Some(_) => json!({ "schema": schema }),
-            },
-        }
+        let schema = match compared {
+            None => Value::Null,
+            Some(Ok(compared)) if compared.changes.is_empty() => Value::Null,
+            Some(_) if is_first => self.schema.map_or(Value::Null, SchemaInput::first),
+            Some(_) => json!({ "schema": schema }),
+        };
+        let crowded = self.roles.runtime().into_iter().filter_map(|login| Some(format!("{} new copies find no direct connection as `{login}`", unserved.get(login)?))).collect::<Vec<_>>();
+        let crowded = (!crowded.is_empty()).then(|| ("release".to_owned(), json!(crowded)));
+        let shown = match (schema, crowded) {
+            (schema, None) => schema,
+            (Value::Object(schema), crowded) => schema.into_iter().chain(crowded).collect(),
+            (_, crowded) => crowded.into_iter().collect(),
+        };
+        Live { standing: Standing::Differs(differs.map(str::to_owned).collect()), effects: (if is_upgraded { Interruption::Unknown } else { interruption }, data), shown }
     }
 }
 
@@ -299,7 +331,7 @@ pub(crate) async fn reconcile(
     desired: &[DatabaseRequest<'_>],
     draining: Option<&BTreeSet<String>>,
     created: impl AsyncFnOnce(&BTreeSet<&Address>) -> Result<(), DeploymentError>,
-    opened: impl AsyncFn(&str, Option<u64>) -> Result<(), DeploymentError>,
+    opened: impl AsyncFn(&DatabaseRequest<'_>, Option<u64>) -> Result<(), DeploymentError>,
     settled: impl Fn(&Address, Result<(), DeploymentError>),
 ) -> Result<Vec<DeploymentError>, DeploymentError> {
     let databases = desired.iter().map(DatabaseRequest::spec).collect::<Vec<_>>();
@@ -311,7 +343,8 @@ pub(crate) async fn reconcile(
     let spec = ServerSpec { logins: &logins, ..spec };
     let (plan, unplanned) = server.plan(&spec, &observed, unread).await;
     let unplanned = unplanned.into_iter().map(|(database, failure)| (refused(failure, stored.name, owner(desired, &database)), database)).map(|(failure, database)| (database, failure));
-    let unselected = desired.iter().filter(|request| !request.is_selected).map(|request| request.native_name).collect::<BTreeSet<_>>();
+    let selected = desired.iter().filter(|request| request.is_selected).map(|request| request.native_name).collect::<BTreeSet<_>>();
+    let unselected = desired.iter().map(|request| request.native_name).filter(|database| !selected.contains(database)).collect::<BTreeSet<_>>();
     let failed = unreviewed.into_iter().map(|(database, failure)| (database.to_owned(), failure)).chain(unplanned);
     let failed = failed.filter(|(database, _)| !unselected.contains(database.as_str())).collect::<BTreeMap<_, _>>();
     let plan = plan.without(&spec, |database| failed.contains_key(database)).of(&spec, |database| !unselected.contains(database));
@@ -320,9 +353,16 @@ pub(crate) async fn reconcile(
     let known = desired.iter().map(|request| request.native_name).chain(work.keys().copied());
     let ready = known.filter(|database| !(failed.contains_key(*database) || unselected.contains(database))).collect::<BTreeSet<_>>();
     let undeclared = Mutex::new(Vec::new());
-    let finish = |database: &str, result: Result<(), DeploymentError>| match owner(desired, database) {
-        Some(owner) => settled(owner, result),
-        None => undeclared.lock().extend(result.err()),
+    let finish = |database: &str, result: Result<(), DeploymentError>| {
+        let mut sharing = desired.iter().filter(|request| request.is_selected && request.native_name == database).map(|request| request.owner);
+        match sharing.next() {
+            Some(first) => {
+                let unfinished = |_: &DeploymentError| DeploymentError::Resource { address: Box::new(first.clone()), reason: format!("did not finish, and both use database `{database}`") };
+                sharing.for_each(|owner| settled(owner, result.as_ref().copied().map_err(unfinished)));
+                settled(first, result);
+            }
+            None => undeclared.lock().extend(result.err()),
+        }
     };
     failed.into_iter().for_each(|(database, failure)| finish(&database, Err(failure)));
     let pooled = spec.pooled_connections(&observed, server.concurrency);
@@ -330,7 +370,10 @@ pub(crate) async fn reconcile(
         if let Some(queued) = work.get(database) {
             queues::apply(server, database, queued, is_ready).await?;
         }
-        opened(database, pooled.get(database).copied()).await
+        for request in desired.iter().filter(|request| request.native_name == database) {
+            opened(request, pooled.get(request.roles.writer.as_str()).copied()).await?;
+        }
+        Ok(())
     };
     let left = server.apply(&plan, &ready, &|role| stored.instance.share_secret(role, Generated::Password), attached, async |database: &str, result| finish(database, result)).await;
     Ok(left.into_iter().chain(undeclared.into_inner()).collect())
