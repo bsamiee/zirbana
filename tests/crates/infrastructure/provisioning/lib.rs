@@ -1,0 +1,136 @@
+use core::time::Duration;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use async_trait::async_trait;
+use futures::future::OptionFuture;
+use futures::{StreamExt, TryStreamExt, stream};
+use serde_json::json;
+use tokio::time::{Instant, sleep};
+use uuid::Uuid;
+use zirbana_accounts::{Discovery, Observation, Operation, Owner, Progress, Provider, ProviderError, Recorded, Refusal, Replay, Resource, Scope, Submission, Supplier};
+use zirbana_faults::Line;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(derive_more::Debug)]
+#[debug("Cloud")]
+pub struct Cloud<T: Resource> {
+    pub replay: Replay,
+    pub replies: Duration,
+    pub finishes: Duration,
+    made: fn(&T::Request<'_>) -> T,
+    changed: fn(&T, &T::Change<'_>) -> T,
+    held: Arc<Mutex<Held<T>>>,
+    line: Arc<Line>,
+}
+
+struct Held<T> {
+    objects: BTreeMap<String, (Observation<T>, Instant)>,
+    sent: Vec<Instant>,
+    unreadable: Option<Refusal>,
+    fate: Option<Progress>,
+}
+
+impl<T: Resource + Clone> Clone for Cloud<T> {
+    fn clone(&self) -> Self { Self { held: Arc::clone(&self.held), line: Arc::clone(&self.line), ..*self } }
+}
+
+impl<T: Resource + Clone> Cloud<T> {
+    #[must_use]
+    pub fn new(replay: Replay, made: fn(&T::Request<'_>) -> T, changed: fn(&T, &T::Change<'_>) -> T) -> Self {
+        let held = Held { objects: BTreeMap::new(), sent: Vec::new(), unreadable: None, fate: None };
+        Self { replay, replies: Duration::ZERO, finishes: Duration::ZERO, made, changed, held: Arc::new(Mutex::new(held)), line: Arc::new(Line::intact()) }
+    }
+
+    #[must_use]
+    pub fn behind(&self, line: &Arc<Line>) -> Self { Self { line: Arc::clone(line), ..self.clone() } }
+
+    #[must_use]
+    pub fn objects(&self) -> Vec<Observation<T>> { self.held().objects.values().map(|(found, finished)| Observation { ready: found.failure.is_none() && Instant::now() >= *finished, ..found.clone() }).collect() }
+
+    #[must_use]
+    pub fn sent(&self) -> Vec<Instant> { self.held().sent.clone() }
+
+    pub fn refuse_reads(&self, refusal: impl Into<Option<Refusal>>) { self.held().unreadable = refusal.into(); }
+
+    pub fn end_operations(&self, fate: impl Into<Option<Progress>>) { self.held().fate = fate.into(); }
+
+    pub fn alter(&self, id: &str, change: impl FnOnce(&mut Observation<T>)) { self.held().objects.get_mut(id).map_or((), |(found, _)| change(found)); }
+
+    pub fn place(&self, observed: T, owner: Option<Owner>) -> Recorded {
+        let mut held = self.held();
+        let id = format!("object-{}", held.objects.len() + 1);
+        let found = Observation::new(id.clone(), format!("{id}-first"), owner, true, observed);
+        let recorded = Recorded { identity: found.identity.clone(), owner: found.owning_request() };
+        held.objects.insert(id, (found, Instant::now()));
+        recorded
+    }
+
+    fn held(&self) -> MutexGuard<'_, Held<T>> { self.held.lock().unwrap_or_else(PoisonError::into_inner) }
+
+    async fn send<U: Send>(&self, effect: impl FnOnce() -> U + Send) -> Result<(U, Option<Operation>), ProviderError> {
+        let order = {
+            let mut held = self.held();
+            held.sent.push(Instant::now());
+            (held.fate.is_some() || !self.finishes.is_zero()).then(|| Operation::new(self.provider(), json!(held.sent.len() - 1)))
+        };
+        let sending = async {
+            let done = effect();
+            OptionFuture::from((!self.replies.is_zero()).then(|| sleep(self.replies))).await;
+            Ok((done, order))
+        };
+        self.line.call(sending, || lost().unconfirmed()).await
+    }
+}
+
+#[async_trait]
+impl<T: Resource + Clone> Scope for Cloud<T> {
+    fn provider(&self) -> Provider { Provider::Digitalocean }
+
+    async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(None) }
+}
+
+#[async_trait]
+impl<T: Resource + Clone> Supplier<T> for Cloud<T> {
+    fn list(&self) -> Discovery<'_, T> {
+        let listing = self.line.call(async { self.held().unreadable.map_or(Ok(()), |refusal| Err(self.provider().refuse("the listing", refusal))).map(|()| self.objects()) }, lost);
+        stream::once(listing).map_ok(|found| stream::iter(found.into_iter().map(Ok))).try_flatten().boxed()
+    }
+
+    fn replay(&self) -> Replay { self.replay }
+
+    async fn create(&self, request: T::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let order = || {
+            let known = self.objects().into_iter().find(|found| found.is_owned_by(owner) && !matches!(self.replay, Replay::Mark | Replay::Never));
+            let id = known.map_or_else(|| self.place((self.made)(&request), Some(Owner::Request(owner))).identity.id, |found| found.identity.id);
+            self.held().objects.get_mut(&id).into_iter().for_each(|(_, finished)| *finished = Instant::now() + self.replies + self.finishes);
+            id
+        };
+        self.send(order).await.map(|(id, operation)| Submission::new(id, operation))
+    }
+
+    async fn mark(&self, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.send(|| self.alter(&found.identity.id, |held| held.owner = Some(Owner::Request(owner)))).await.map(|((), operation)| operation)
+    }
+
+    async fn apply(&self, found: &Observation<T>, change: &T::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        self.send(|| self.alter(&found.identity.id, |held| held.observed = (self.changed)(&held.observed, change))).await.map(|((), operation)| operation)
+    }
+
+    async fn delete(&self, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.send(|| drop(self.held().objects.remove(&found.identity.id))).await.map(|((), operation)| operation) }
+
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
+        let asking = async {
+            let order = operation.receipt::<usize>(self.provider())?;
+            let held = self.held();
+            let left = held.sent.get(order).map_or(Duration::ZERO, |sent| (*sent + self.replies + self.finishes).saturating_duration_since(Instant::now()));
+            Ok(held.fate.clone().unwrap_or(if left.is_zero() { Progress::Finished } else { Progress::Pending { after: Some(left) } }))
+        };
+        self.line.call(asking, lost).await
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn lost() -> ProviderError { Provider::Digitalocean.refuse("the request", "its reply was lost") }

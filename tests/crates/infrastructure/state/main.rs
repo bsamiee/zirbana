@@ -1,28 +1,27 @@
-#![feature(default_field_values)]
-
-use std::sync::Arc;
-
-use jiff::Timestamp;
-use object_store::memory::InMemory;
-use object_store::path::Path;
-use zirbana_state::{Environment, Holder, Store};
-
 mod claims;
 mod readers;
 mod records;
-mod stores;
+mod recovery;
 mod transfers;
+
+use core::time::Duration;
+use std::io;
+
+use tokio::runtime::Builder;
+use zirbana_state::{Environment, StateFailure};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const LEASE: Duration = Duration::from_secs(60);
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-pub(crate) type Claim = zirbana_state::Claim<String, String>;
+type Claim = zirbana_state::Claim<String, String>;
 
-pub(crate) type Snapshot = zirbana_state::Snapshot<String, String>;
+type Snapshot = zirbana_state::Snapshot<String, String>;
 
-pub(crate) fn holder(user: &str) -> Holder { Holder { user: user.into(), host: "runner".into(), program: "deployer 1.0".into(), command: "apply production".into(), started: Timestamp::UNIX_EPOCH } }
+fn held(state: &Snapshot) -> Vec<(&str, &str)> { state.iter().map(|(address, value)| (address.as_str(), value.as_str())).collect() }
 
-pub(crate) fn over(store: impl Store + 'static) -> Environment { Environment { store: Arc::new(store), root: Path::from("shop/production"), .. } }
+fn drawn<T>(work: impl Future<Output = T>) -> io::Result<T> { Ok(Builder::new_current_thread().enable_time().start_paused(true).build()?.block_on(work)) }
 
-pub(crate) fn environment() -> Environment { over(InMemory::new()) }
-
-pub(crate) fn held(state: &Snapshot) -> Vec<(&str, &str)> { state.iter().map(|(address, value)| (address.as_str(), value.as_str())).collect() }
+async fn objects(environment: &Environment) -> Result<usize, StateFailure> { Ok(environment.store.list(&environment.root).await?.len()) }

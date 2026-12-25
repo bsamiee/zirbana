@@ -27,7 +27,8 @@ use zirbana_deployment::state::ClaimStore;
 use zirbana_docker::Docker;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_registry::PinnedImage;
-use zirbana_state::{Claim, Environment, Files, Holder, Postgres, Scope, StateFailure, StateKey, Store};
+use zirbana_state::{Environment, Files, Postgres, Scope, StateFailure, StateKey, Store};
+use zirbana_state_tests::{holder, keeps};
 
 use crate::support::container::published;
 use crate::support::endpoint::local_docker;
@@ -78,23 +79,10 @@ async fn azure(docker: &Docker) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> 
     Ok(Arc::new(builder.with_endpoint(endpoint).with_allow_http(true).build()?))
 }
 
-fn holder(user: &str) -> Holder { Holder { user: user.into(), host: "runner".into(), program: "trial".into(), command: "apply production".into(), started: Timestamp::UNIX_EPOCH } }
-
 pub(crate) async fn keeps_state(store: impl Store + 'static, backend: &str) -> Result<(), Box<dyn Error>> {
     let key = Arc::new(StateKey::generate().expose_secret().parse::<StateKey>()?);
     let environment = Environment { store: Arc::new(store), root: Path::from(backend).join("production"), key: Some(key), .. };
-    let opened = async |user: &str| environment.claim::<String, String>(Scope::everything(), &holder(user)).await;
-    let first: Claim<String, String> = opened("ann").await?;
-    first.set("web".to_owned(), Some("w1".to_owned())).await?;
-    assert_matches!(opened("bob").await, Err(StateFailure::Held { holder, .. }) if holder.user == "ann");
-    environment.take_over(&Scope::everything()).await?;
-    assert_matches!(first.set("web".to_owned(), Some("late".to_owned())).await, Err(StateFailure::Ended { .. }), "a claim taken over writes nothing");
-    let second = opened("bob").await?;
-    second.set("api".to_owned(), Some("a1".to_owned())).await?;
-    second.release().await?;
-    let held = environment.inspect::<String, String>().await?.state;
-    assert_eq!(held.iter().map(|(address, value)| (address.as_str(), value.as_str())).collect::<Vec<_>>(), [("api", "a1"), ("web", "w1")], "both holders' values remain");
-    Ok(())
+    Ok(keeps(&environment).await?)
 }
 
 pub(crate) async fn keeps_archives(store: Arc<dyn ObjectStore>, provider: Provider, backend: &str) -> Result<(), Box<dyn Error>> {

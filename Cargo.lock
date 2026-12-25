@@ -9731,6 +9731,7 @@ dependencies = [
  "zirbana-ssh",
  "zirbana-ssh-tests",
  "zirbana-state",
+ "zirbana-state-tests",
  "zirbana-telemetry",
  "zirbana-terminal",
  "zirbana-valkey",
@@ -10465,6 +10466,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "zirbana-provisioning-tests"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "derive_more",
+ "futures",
+ "insta",
+ "itertools 0.16.0",
+ "jiff 1.1.1",
+ "proptest",
+ "rstest",
+ "rust_decimal",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-util",
+ "uuid",
+ "zirbana-accounts",
+ "zirbana-faults",
+ "zirbana-provisioning",
+ "zirbana-state",
+ "zirbana-state-tests",
+]
+
+[[package]]
 name = "zirbana-registry"
 version = "0.0.0"
 dependencies = [
@@ -10633,12 +10661,30 @@ dependencies = [
  "sqlx",
  "sqlx-core",
  "sqlx-postgres",
- "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "uuid",
  "walkdir 3.1.1",
  "zirbana-filesystem",
+]
+
+[[package]]
+name = "zirbana-state-tests"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "derive_more",
+ "futures",
+ "jiff 1.1.1",
+ "object_store",
+ "proptest",
+ "rstest",
+ "secrecy",
+ "tempfile",
+ "tokio",
+ "zirbana-faults",
+ "zirbana-state",
 ]
 
 [[package]]

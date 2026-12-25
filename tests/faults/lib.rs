@@ -21,6 +21,8 @@ pub mod wire;
 pub enum Fault {
     Unsent,
     Unanswered,
+    DroppedBefore,
+    DroppedAfter,
     KilledBefore,
     KilledAfter,
 }
@@ -50,19 +52,22 @@ impl Line {
     #[must_use]
     pub fn intact() -> Self { Self::new(Fault::Unsent, usize::MAX) }
 
+    #[must_use]
+    pub fn calls(&self) -> usize { self.calls.load(Ordering::Relaxed) }
+
     pub async fn call<T, E>(&self, effect: impl Future<Output = Result<T, E>>, lost: impl FnOnce() -> E) -> Result<T, E> {
         yield_now().await;
         let call = self.calls.fetch_add(1, Ordering::Relaxed);
-        let is_killing = matches!(self.fault, Fault::KilledBefore | Fault::KilledAfter);
-        if call < self.at || (call > self.at && !is_killing) {
+        let is_dead = call > self.at && matches!(self.fault, Fault::KilledBefore | Fault::KilledAfter);
+        if call != self.at && !is_dead {
             let answer = effect.await;
             yield_now().await;
             return answer;
         }
-        if call == self.at && matches!(self.fault, Fault::Unanswered | Fault::KilledAfter) {
+        if !is_dead && matches!(self.fault, Fault::Unanswered | Fault::DroppedAfter | Fault::KilledAfter) {
             drop(effect.await);
         }
-        if is_killing {
+        if !matches!(self.fault, Fault::Unsent | Fault::Unanswered) {
             self.killed.cancel();
             pending::<()>().await;
         }
@@ -70,13 +75,22 @@ impl Line {
     }
 
     pub async fn until_killed<T>(&self, work: impl Future<Output = T>) -> Option<T> { self.killed.run_until_cancelled(work).await }
+
+    pub async fn once<T>(&self, work: impl Future<Output = T>) -> Option<T> { if self.killed.is_cancelled() { Some(work.await) } else { self.until_killed(work).await } }
+
+    pub async fn repeated<T, E>(&self, mut work: impl AsyncFnMut() -> Result<T, E>) -> Result<T, E> {
+        match self.once(work()).await {
+            Some(Ok(done)) => Ok(done),
+            Some(Err(_)) | None => work().await,
+        }
+    }
 }
 
 pub async fn sweep<E>(fault: Fault, width: usize, run: impl AsyncFn(&Arc<Line>) -> Result<(), E>) -> Result<usize, Broken<E>> {
     let cut = async |at| {
         let line = Arc::new(Line::new(fault, at));
         run(&line).await.map_err(|source| Broken { line: Arc::clone(&line), source })?;
-        Ok(line.calls.load(Ordering::Relaxed) > at)
+        Ok(line.calls() > at)
     };
     let mut met = 0;
     loop {
