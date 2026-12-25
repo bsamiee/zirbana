@@ -367,7 +367,7 @@ impl<'project> Planner<'project> {
         state: &Snapshot,
         review: Review<'_>,
     ) -> Result<Proposal<'project>, DeploymentError> {
-        let evidence = plan.inventory().ok_or_else(|| DeploymentError::Unplaced { environment: self.named.id.name().clone() })?;
+        let evidence = plan.inventory().ok_or_else(|| DeploymentError::Unplanned { name: self.named.id.name().clone() })?;
         let key = state.key().or_else(|| review.saved()?.key.clone()).unwrap_or_else(Snapshot::fresh_key);
         let works = works::read(&self, &placement, evidence, &artifacts, state, &key).await?;
         let (contents, selection) = (self.contents(&placement, &artifacts, state, &key)?, placement.selection.clone());

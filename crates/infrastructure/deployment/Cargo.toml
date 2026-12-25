@@ -51,7 +51,7 @@ rust_decimal.workspace = true
 schemars = { workspace = true, features = ["derive", "std", "url2", "uuid1"] }
 secrecy = { workspace = true, features = ["serde"] }
 semver.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_with.workspace = true
@@ -103,10 +103,12 @@ zirbana-compute = { workspace = true, features = ["aws", "azure", "digitalocean"
 
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "tokio"] }
+futures = { workspace = true, features = ["executor"] }
 proptest.workspace = true
 rand = { workspace = true, features = ["std_rng"] }
 rstest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+zirbana-accounts-tests.workspace = true
 zirbana-placement-tests.workspace = true
 
 [lints]

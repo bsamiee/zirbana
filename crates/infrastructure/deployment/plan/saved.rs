@@ -101,7 +101,7 @@ impl Executable {
             Progress::Unstarted => {
                 let stated = [live, &self.graph].map(|graph| graph.iter().map(|change| (&change.address, (change.action, &change.reason, &change.work, change.basis, &change.observed))));
                 let [now, reviewed] = stated.map(Iterator::collect::<BTreeMap<_, _>>);
-                differing(&now, &reviewed).next().copied().or_else(|| differing(current, &self.basis).next()).cloned()
+                differing(&now, &reviewed, PartialEq::eq).next().copied().or_else(|| differing(current, &self.basis, PartialEq::eq).next()).cloned()
             }
             Progress::Pending => {
                 let is_reviewed = |now: &Change<Address, Value>| self.graph.iter().any(|saved| saved.address == now.address && is_left(now, saved));
@@ -111,7 +111,7 @@ impl Executable {
             }
             Progress::Applied(release) => {
                 let left = state.parts_of(&covered(&self.apps))?;
-                live.changes().next().map(|now| &now.address).or_else(|| differing(&release.basis, &left).next()).cloned()
+                live.changes().next().map(|now| &now.address).or_else(|| differing(&release.basis, &left, PartialEq::eq).next()).cloned()
             }
         };
         changed.map_or(Ok(()), |address| {

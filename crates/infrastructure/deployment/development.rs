@@ -19,7 +19,7 @@ use zirbana::daemon::Scope;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Segment};
-use zirbana_docker::containers::ports::published;
+use zirbana_docker::containers::ports::{self, published};
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Daemon, Docker, DockerError, Label, Owner, Project};
@@ -193,7 +193,7 @@ impl<'run> LocalEnvironment<'run> {
     pub(crate) async fn apply(&self, run: &Run) -> Result<Applied, DeploymentError> {
         self.claimed(run, async |claim| {
             let mut plan = run.bounded(async || self.planned(&claim.state(), false).await).await?;
-            let graph = plan.graph.take().map(|Kept(graph)| graph).ok_or_else(|| DeploymentError::Unplaced { environment: plan.environment.clone() })?;
+            let graph = plan.graph.take().map(|Kept(graph)| graph).ok_or_else(|| DeploymentError::Unplanned { name: plan.environment.clone() })?;
             let declared = graph.iter().map(|change| change.address.clone()).chain(self.document.apps.iter().map(|app| Address::from(&app.id))).collect::<BTreeSet<_>>();
             let forgetting = claim.update(|state| {
                 state.guard(&protected(self.document, None), |_| true);
@@ -276,8 +276,8 @@ impl<'run> LocalEnvironment<'run> {
     fn disposable(&self, observed: Observation, state: &Snapshot) -> Observation {
         let declared = self.resources.dependencies(self.document);
         let kept = state.kept_units(&self.project, |address| declared.declares(address));
-        let containers = observed.containers.into_iter().filter(|held| name_of(held).is_none_or(|name| !kept.contains(name)));
-        Observation { containers: containers.collect(), ..observed }
+        let serving = observed.containers.iter().filter(|held| name_of(held).is_some_and(|name| kept.contains(name))).filter_map(|held| held.id.clone()).collect();
+        Observation { serving, ..observed }
     }
 
     async fn operations(
@@ -295,7 +295,11 @@ impl<'run> LocalEnvironment<'run> {
         let (placed, misplaced) = previous.place(resources.instances.iter().map(|instance| (instance, instance.placed)));
         let (drawn, undrawn) = services.credentials(placed, &observed);
         let unusable = misplaced.into_iter().map(|(address, error)| (address, error.into())).chain(undrawn).unique_by(|(address, _)| address.clone()).collect();
-        let (record, replaced) = assign_ports(drawn, services.ports(), &published(&observed.containers), refused)?;
+        let reserve = async |port: Option<NonZero<u16>>| match port {
+            Some(port) => ports::reserve(port).map(|held| held.map(|held| (port, held))),
+            None => ports::unused(&BTreeSet::new()).next().transpose(),
+        };
+        let (record, replaced, _) = assign_ports(drawn, services.ports(), &published(&observed.containers), refused, reserve).await?;
         let durable = observed.containers.iter().filter(|container| labelled(labels(container), WorkloadLabel::ServiceEngine).is_some() && labelled(labels(container), Label::Session).is_none());
         let durable = durable.filter_map(name_of).map(str::to_owned).collect();
         let (retain_others, lifetime) = match lifetime {

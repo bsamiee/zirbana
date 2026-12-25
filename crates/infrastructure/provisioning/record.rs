@@ -10,7 +10,7 @@ use crate::graph::{Action, Change, Reason};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, bound(deserialize = "Address: Ord + Deserialize<'de>"))]
 pub struct Request<Address> {
     pub id: Uuid,
@@ -27,7 +27,7 @@ pub struct Request<Address> {
     pub ended: Option<Timestamp>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, bound(deserialize = "Address: Ord + Deserialize<'de>"))]
 pub struct Record<Address> {
     pub standing: Option<Request<Address>>,
@@ -72,7 +72,7 @@ impl<Address> Record<Address> {
     pub fn intend(&mut self, action: Action, work: Value, receipt: Value) -> Uuid
     where Address: Ord {
         let open = self.latest.take_if(|open| open.outcome.is_none() && (open.action, &open.work) == (action, &work));
-        let request = Request { receipt: Some(receipt), ..open.unwrap_or_else(|| Request::opened(action, work, self.basis())) };
+        let request = Request { receipt: Some(receipt), ..open.unwrap_or_else(|| Request { protected: self.is_protected(), ..Request::opened(action, work, self.basis()) }) };
         self.latest.insert(request).id
     }
 
@@ -98,11 +98,13 @@ impl<Address> Record<Address> {
                 && inputs.is_none_or(|inputs| change.inputs.is_empty() || request.inputs == *inputs)
                 && request.outcome.as_ref().is_none_or(|outcome| outcome.is_ok() && request.protected == change.protected)
         };
-        let sent = self.latest.as_ref().filter(|request| request.outcome.is_none() && request.receipt.is_some()).map(|request| request.id);
-        match self.latest.iter().chain(&self.standing).find(is_answer) {
-            None if sent.is_some() => Err((sent, Fault::Open)),
-            None if self.basis() != change.basis => Err((None, Fault::Stale)),
-            answer => Ok(answer),
+        match self.open() {
+            Some(sent) if is_answer(&sent) => Ok(Some(sent)),
+            Some(sent) => Err((Some(sent.id), Fault::Open)),
+            None => match self.requests().find(is_answer) {
+                None if self.basis() != change.basis => Err((None, Fault::Stale)),
+                answer => Ok(answer),
+            },
         }
     }
 }

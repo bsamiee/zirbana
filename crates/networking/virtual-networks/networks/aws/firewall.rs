@@ -15,7 +15,7 @@ use zirbana_accounts::{Discovery, Location, Observation, Operation, Owner, Provi
 use super::routes::{destination, is_associated, is_exit, is_internet, is_main, route_at, write};
 use super::{PROVIDER, held_ranges, missing};
 use crate::networks::each;
-use crate::resources::{Firewall, INTERNET, IngressRule, NextHop, Perimeter, Ports, Protocol};
+use crate::resources::{Firewall, INTERNET, IngressRule, NativeRule, NextHop, Perimeter, Ports, Protocol};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -45,7 +45,7 @@ impl Boundary {
     fn observe(&self, asked: Option<Uuid>, private: &BTreeSet<IpNet>) -> Observation<Firewall> {
         let rules = self.group.ip_permissions().iter().flat_map(|permission| rules(permission, &self.id)).collect_vec();
         let gateways = self.gateways.iter().filter(|gateway| asked.is_some() || !gateway.attachments().is_empty()).filter_map(marked);
-        let owner = gateways.chain(rules.iter().filter(|(_, rule)| rule.is_ok()).filter_map(|(mark, _)| *mark)).find(|mark| asked.is_none_or(|asked| asked == *mark));
+        let owner = gateways.chain(rules.iter().filter(|rule| rule.traffic.is_some()).filter_map(|rule| rule.mark)).find(|mark| asked.is_none_or(|asked| asked == *mark));
         let ranges = self.subnets.iter().flat_map(|subnet| held_ranges(subnet).filter_map(|range| range.parse::<IpNet>().ok()).map(move |range| (subnet, range)));
         let subnets = ranges.filter(|(subnet, range)| self.covers(subnet, *range, private)).map(|(_, range)| range);
         Observation::new(&self.network, &self.id, owner.map(Owner::Request), true, Firewall::new(owner, Some(subnets.collect()), rules))
@@ -78,7 +78,10 @@ impl Supplier<Firewall> for Account {
     }
 
     async fn recover(&self, wanted: &Perimeter<'_>, owner: Uuid) -> Result<Option<Observation<Firewall>>, ProviderError> {
-        Ok(boundaries(&Client::new(self.config()), Some(wanted.network)).await?.first().map(|boundary| boundary.observe(Some(owner), &wanted.private)))
+        Ok(boundaries(&Client::new(self.config()), Some(wanted.network)).await?.first().map(|boundary| {
+            let failure = boundary.missing_exits(wanted).err().map(|refused| refused.to_string());
+            Observation { failure, ..boundary.observe(Some(owner), &wanted.private) }
+        }))
     }
 
     fn replay(&self) -> Replay { Replay::Mark }
@@ -193,12 +196,18 @@ async fn revoke(client: &Client, group: &str, rules: &BTreeSet<IngressRule>) -> 
     OptionFuture::from(closed).await.transpose().map(drop).map_err(write_error("revoke the ingress rules"))
 }
 
-fn rules(native: &IpPermission, group: &str) -> Vec<(Option<Uuid>, Result<Option<IngressRule>, String>)> {
+fn rules(native: &IpPermission, group: &str) -> Vec<NativeRule> {
     let name = native.ip_protocol().unwrap_or_default();
     let (first, last) = (native.from_port().unwrap_or(-1), native.to_port().unwrap_or(-1));
     let ports = if (first, last) == (-1, -1) { Some(Ports::ALL) } else { first.try_into().ok().zip(last.try_into().ok()).map(|(first, last)| Ports { first, last }) };
     let protocol = ports.and_then(|ports| Protocol::read(name, ports)?.pop());
-    let text = |source: &str| format!("{name} {first}-{last} from {source}");
+    let read = |mark: Option<Uuid>, source: &str, rule: Option<IngressRule>| NativeRule {
+        mark,
+        precedence: 0,
+        denies: false,
+        traffic: rule.map(|rule| vec![rule]),
+        text: format!("{name} {first}-{last} from {source}"),
+    };
     let rule = |source: &str| {
         let range = source.parse::<IpNet>().ok()?;
         protocol.filter(|protocol| *protocol != Protocol::Icmp || name == icmp(range)).map(|protocol| IngressRule { protocol, source: range })
@@ -207,11 +216,11 @@ fn rules(native: &IpPermission, group: &str) -> Vec<(Option<Uuid>, Result<Option
     let ipv6 = native.ipv6_ranges().iter().map(|range| (range.cidr_ipv6(), range.description()));
     let ranges = ipv4.chain(ipv6).map(|(source, description)| {
         let source = source.unwrap_or_default();
-        (description.and_then(|held| held.parse().ok()), rule(source).map(Some).ok_or_else(|| text(source)))
+        read(description.and_then(|held| held.parse().ok()), source, rule(source))
     });
     let lists = native.prefix_list_ids().iter().filter_map(|list| list.prefix_list_id());
     let groups = native.user_id_group_pairs().iter().filter_map(|pair| pair.group_id()).filter(|held| *held != group);
-    ranges.chain(lists.chain(groups).map(|source| (None, Err(text(source))))).collect()
+    ranges.chain(lists.chain(groups).map(|source| read(None, source, None))).collect()
 }
 
 fn permissions(rules: &BTreeSet<IngressRule>, owner: Option<Uuid>) -> Option<Vec<IpPermission>> {
