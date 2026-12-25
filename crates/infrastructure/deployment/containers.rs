@@ -165,7 +165,7 @@ pub(crate) async fn planned(
     let specified = |container: &Container<_>| {
         let mut row = declared(project, container, daemon.gateway, &images(container.image.as_ref())?, now, (&observed.containers, &deadlines))?;
         let routed = ingress.filter(|routed| routed.containers.contains(&container.id));
-        if routed.is_some() || handed.iter().any(|held| *held == container.id || container.options.aliases.contains(&held.into())) {
+        if routed.is_some() || handed.iter().any(|serving| *serving == container.id || container.options.aliases.contains(&serving.into())) {
             row.retention = Retention::KeepRunning;
         }
         if let (Some(address), Some(port)) = (routed.and_then(|routed| routed.origin), container.port) {

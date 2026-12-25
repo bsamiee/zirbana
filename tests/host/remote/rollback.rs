@@ -34,7 +34,7 @@ async fn a_rollback_returns_the_changed_app_alone_and_the_next_one_returns_it_fo
 #[tokio::test]
 async fn a_rollback_goes_on_with_the_target_of_an_interrupted_one(#[case] interrupted: &[&str], #[case] is_chosen: bool, #[case] returned: [&str; 2]) -> Result<(), Box<dyn Error>> {
     let (machine, line) = (Machine::start("resumed").await?, Arc::new(Line::new(Fault::KilledAfter, 0)));
-    let define = |word: &str| machine.define(&json!([app("web", &json!({}), &json!({ "serve": answering(word) }))]), &routed("app:web/process:serve"));
+    let define = |word: &str| machine.define(&json!([app("web", &json!({}), &json!({ "serve": answering(word) }))]), &machine.routed("app:web/process:serve"));
     define("first")?;
     machine.converge().await?;
     let first = machine.state().await?.record(&"app:web/release".parse()?).and_then(Record::basis).ok_or("the first release is not recorded")?.to_string();
