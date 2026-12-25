@@ -10280,6 +10280,7 @@ version = "0.0.0"
 dependencies = [
  "atomic-write-file",
  "backon",
+ "digest-io",
  "flate2",
  "fs-err",
  "futures",

@@ -12,7 +12,7 @@ use fs_err::os::unix::fs::{chown, symlink};
 use rustix::fs::{Access, AtFlags, CWD, RenameFlags, accessat, renameat_with};
 use tempfile::NamedTempFile;
 
-use crate::{directories, existing};
+use crate::existing;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -42,17 +42,9 @@ pub fn replace(file: &Path, mode: u32, source: impl Read) -> io::Result<()> {
 
 pub fn create(file: &Path, mode: u32, source: impl Read) -> io::Result<()> { write(beside(file)?, file, mode, source) }
 
-pub fn stage(file: &Path, mode: u32) -> io::Result<AtomicWriteFile> {
-    let file = path::absolute(file)?;
-    directories::create(parent(&file))?;
-    unix::OpenOptionsExt::preserve_mode(&mut AtomicWriteFile::options(), false).mode(mode).open(&file)
-}
+pub fn stage(file: &Path, mode: u32) -> io::Result<AtomicWriteFile> { unix::OpenOptionsExt::preserve_mode(&mut AtomicWriteFile::options(), false).mode(mode).open(prepared(file)?) }
 
-pub(crate) fn beside(file: &Path) -> io::Result<NamedTempFile> {
-    let file = path::absolute(file)?;
-    directories::create(parent(&file))?;
-    NamedTempFile::new_in(parent(&file))
-}
+pub(crate) fn beside(file: &Path) -> io::Result<NamedTempFile> { NamedTempFile::new_in(parent(&prepared(file)?)) }
 
 fn write(mut staged: NamedTempFile, file: &Path, mode: u32, mut source: impl Read) -> io::Result<()> {
     io::copy(&mut source, &mut staged).map_err(unreplaced(file))?;
@@ -62,7 +54,7 @@ fn write(mut staged: NamedTempFile, file: &Path, mode: u32, mut source: impl Rea
 pub(crate) fn commit(staged: NamedTempFile, file: &Path, mode: u32) -> io::Result<()> {
     let written = staged.as_file().set_permissions(Permissions::from_mode(mode)).and_then(|()| staged.as_file().sync_all());
     written.and_then(|()| Ok(staged.persist(file)?)).map_err(unreplaced(file))?;
-    directories::sync(parent(&path::absolute(file)?))
+    sync(parent(&path::absolute(file)?))
 }
 
 // --- [ENTRIES]
@@ -84,7 +76,7 @@ pub fn place(placements: impl IntoIterator<Item = Placement>) -> io::Result<()> 
             Some((_, at)) => {
                 clear(&at)?;
                 fill(&at, content, &batch)?;
-                existing(directories::sync(parent(&at)))?;
+                existing(sync(parent(&at)))?;
             }
             None => {
                 match (existing(fs_err::symlink_metadata(&path))?, &content) {
@@ -104,19 +96,19 @@ pub fn place(placements: impl IntoIterator<Item = Placement>) -> io::Result<()> 
     let found = staged.iter().map(|(beside, path)| Ok((beside, path, existing(fs_err::symlink_metadata(beside))?))).collect::<io::Result<Vec<_>>>()?;
     found.chunk_by(|(_, left, _), (_, right, _)| parent(left) == parent(right)).try_for_each(|folder| {
         folder.iter().try_for_each(|(beside, path, held)| swap(beside, path, held.as_ref(), || Ok(mem::take(&mut *disposable))).map(|()| disposable.clear()))?;
-        folder.first().map_or(Ok(()), |(_, path, _)| existing(directories::sync(parent(path))).map(drop))
+        folder.first().map_or(Ok(()), |(_, path, _)| existing(sync(parent(path))).map(drop))
     })?;
     staged.iter().map(|(beside, _)| clear(beside)).fold(Ok(()), Result::and)
 }
 
 pub(crate) fn swap<T>(beside: &Path, path: &Path, staged: Option<&Metadata>, before_deletion: impl FnOnce() -> io::Result<T>) -> io::Result<()> {
     let delete = |refused: io::Error| match refused.kind() {
-        ErrorKind::CrossesDevices | ErrorKind::InvalidInput | ErrorKind::Unsupported => before_deletion().and_then(|_| directories::sync(parent(path))).and_then(|()| clear(path)),
+        ErrorKind::CrossesDevices | ErrorKind::InvalidInput | ErrorKind::Unsupported => before_deletion().and_then(|_| sync(parent(path))).and_then(|()| clear(path)),
         _ => Err(refused),
     };
     match (staged, existing(fs_err::symlink_metadata(path))?) {
         (None, Some(held)) if held.is_dir() => fs_err::rename(path, beside).or_else(delete),
-        (None, held) => held.map_or(Ok(()), |_| fs_err::remove_file(path)),
+        (None, _) => clear(path),
         (Some(staged), Some(held)) if staged.is_dir() || held.is_dir() => {
             let exchanged = renameat_with(CWD, beside, CWD, path, RenameFlags::EXCHANGE).map_err(unreplaced(path));
             exchanged.or_else(|refused| delete(refused).and_then(|()| fs_err::rename(beside, path)))
@@ -126,7 +118,7 @@ pub(crate) fn swap<T>(beside: &Path, path: &Path, staged: Option<&Metadata>, bef
 }
 
 fn fill(at: &Path, content: Content, batch: &str) -> io::Result<()> {
-    (content != Content::Absent).then(|| directories::create(parent(at))).transpose()?;
+    (content != Content::Absent).then(|| prepared(at)).transpose()?;
     match content {
         Content::Absent => Ok(()),
         Content::File { bytes, mode } => {
@@ -156,7 +148,7 @@ fn duplicate(source: &Path, held: &Metadata, at: &Path, batch: &str) -> io::Resu
     }
     give(at, held)?;
     fs_err::set_permissions(at, held.permissions())?;
-    directories::sync(at)
+    sync(at)
 }
 
 fn give(at: &Path, held: &Metadata) -> io::Result<()> {
@@ -174,7 +166,21 @@ pub(crate) fn clear(path: &Path) -> io::Result<()> {
     }
 }
 
-// --- [PATHS]
+// --- [FOLDERS]
+
+pub fn create_folder(folder: &Path) -> io::Result<()> {
+    let folder = path::absolute(folder)?;
+    let missing = folder.ancestors().take_while(|held| !fs_err::exists(held).unwrap_or(false)).count();
+    fs_err::create_dir_all(&folder)?;
+    folder.ancestors().skip(1).take(missing).try_for_each(sync)
+}
+
+pub(crate) fn prepared(file: &Path) -> io::Result<PathBuf> {
+    let file = path::absolute(file)?;
+    create_folder(parent(&file)).map(|()| file)
+}
+
+pub(crate) fn sync(folder: &Path) -> io::Result<()> { fs_err::File::open(folder)?.sync_all() }
 
 pub(crate) fn parent(path: &Path) -> &Path { path.parent().unwrap_or(path) }
 
