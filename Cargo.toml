@@ -297,7 +297,6 @@ zbus_systemd = { version = "0.26201.0", default-features = false }
 proptest  = { version = "1.12.0", default-features = false, features = ["std"] }
 rstest    = { version = "0.29.1", default-features = false }
 temp-env  = { version = "0.3.6", default-features = false }
-tiny_http = { version = "0.12.0", default-features = false }
 
 # --- [TEXT]
 

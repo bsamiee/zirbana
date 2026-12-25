@@ -7,7 +7,7 @@ use serde::Serialize;
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::helpers::HelperContainer;
-use zirbana_docker::{Docker, Namespace};
+use zirbana_docker::{Docker, DockerError, Namespace};
 use zirbana_filesystem::Cache;
 use zirbana_registry::{Client, PinnedImage, canonical_digest, sha256};
 
@@ -62,7 +62,7 @@ impl Evaluator {
         let evaluated = HelperContainer::start(docker, &self.namespace, body, Some(platform)).await?.scoped(async |container| {
             let uploads = files.into_iter().map(|(path, content)| Upload { path: in_repository(path), bytes: content.to_vec().into(), mode: 0o644, .. });
             docker.upload(container.id(), &uploads.collect::<Vec<_>>()).await?;
-            container.run(command, Limits { within: Duration::MAX, bytes: usize::MAX }).await?.success(container.id(), invocation)
+            container.run(command, Limits { within: Duration::MAX, bytes: usize::MAX }).await?.success(|| invocation).map_err(DockerError::exited(container.id()))
         });
         Ok(evaluated.await?)
     }

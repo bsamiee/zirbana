@@ -1,5 +1,4 @@
 use core::num::NonZero;
-use core::time::Duration;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -116,8 +115,7 @@ pub(crate) async fn describe(
         let produce = async || {
             let (docker, owner, _) = holding.get_or_try_init(hold).await?;
             let mut fixture = database(docker, home, owner, &postgres, schema.as_ref(), Isolation::Shared).await?;
-            let lock_timeout = postgres.structure.as_ref().map_or(Duration::from_secs(3), |structure| structure.lock_timeout.into());
-            let described = fixture.describe(statements, lock_timeout).await.map_err(DeploymentError::from);
+            let described = fixture.describe(statements).await.map_err(DeploymentError::from);
             let described = DeploymentError::cleaned(described, fixture.release().await.map_err(DeploymentError::from))?;
             Ok::<_, DeploymentError>(serde_json::to_vec(&described)?)
         };
