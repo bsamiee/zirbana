@@ -1,16 +1,26 @@
 use std::collections::BTreeSet;
 
-use genco::Tokens;
 use genco::lang::Lang;
+use genco::{Tokens, quote};
+use serde_json::{Value, json};
+use strum::VariantArray;
 use zirbana::app::App;
 use zirbana::app::source::Source;
 use zirbana::names::{Key, Name, VariableName};
 use zirbana::resource::Request;
 use zirbana::resource::connection::{Encoding, Interface, Property};
 
+use crate::location::Library;
+
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const SIGNATURE: &str = "written by `zirbana generate`";
+
+pub(crate) const LIBRARY: &str = "Written by `cargo xtask generate` from `crates/definition/project/resource/connection.rs`. Change that file in place of this one.";
+
+pub(crate) const WHOLE: &str = "Every resource and setting at once. An error names each variable that is missing or malformed.";
+
+pub(crate) const FIXTURES: &str = "Databases a test starts with `fixture` of the Zirbana SDK.";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -21,12 +31,14 @@ pub(crate) struct Record {
 }
 
 impl Record {
+    pub(crate) fn shared() -> impl Iterator<Item = Self> { Interface::VARIANTS.iter().map(|&interface| Self { interface, is_public: false }) }
+
     pub(crate) fn fields(self) -> impl Iterator<Item = Field> {
         let fields = self.interface.properties().iter().map(move |&property| Field { property, encoding: self.interface.encoding(property), doc: self.interface.describe(property) });
         fields.filter(move |field| !(self.is_public && field.encoding == Encoding::Secret))
     }
 
-    pub(crate) fn is_shared(self) -> bool { self.fields().count() == self.interface.properties().len() }
+    fn is_shared(self) -> bool { self.fields().count() == self.interface.properties().len() }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -42,12 +54,21 @@ pub(crate) enum Typed {
     Record(Record),
 }
 
+impl Typed {
+    pub(crate) fn name(self, scalar: fn(Encoding) -> &'static str) -> String {
+        match self {
+            Self::Value(encoding) => scalar(encoding).to_owned(),
+            Self::Record(record) => record.interface.to_string(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Entry<'app> {
     pub(crate) key: &'app Key,
     pub(crate) variable: VariableName,
     pub(crate) typed: Typed,
-    pub(crate) fixture: Option<Request>,
+    pub(crate) fixture: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -64,7 +85,7 @@ impl<'app> From<&'app App> for Variables<'app> {
         let record = |interface| Record { interface, is_public: browser };
         let connections = app.connections().map(|(key, connection)| {
             let fixture = match connection.request {
-                Request::Postgres(postgres) if !browser => Some(Request::Postgres(app.fixture(postgres))),
+                Request::Postgres(postgres) if !browser => Some(json!(Request::Postgres(app.fixture(postgres)))),
                 _ => None,
             };
             Entry { key, variable: connection.variable, typed: Typed::Record(record(connection.interface)), fixture }
@@ -76,9 +97,30 @@ impl<'app> From<&'app App> for Variables<'app> {
 
 impl Variables<'_> {
     pub(crate) fn heading(&self) -> String { format!("Resources of app `{}`, {SIGNATURE}. Change the app's definition in place of this file.", self.app) }
+
+    pub(crate) fn description(&self) -> String { format!("Resources and settings of app `{}`.", self.app) }
+
+    pub(crate) fn shared_and_own(&self, library: Library) -> (Vec<Record>, Vec<Record>) { self.records.iter().copied().partition(|record| library == Library::Referenced && record.is_shared()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn literal<L: Lang>(value: &Value, key: fn(&str) -> String, scalar: fn(&Value) -> String) -> Tokens<L> {
+    match value {
+        Value::Object(fields) if !fields.is_empty() => quote! {
+            {
+                $(for (name, held) in fields => $(key(name)): $(literal::<L>(held, key, scalar)),$['\r'])
+            }
+        },
+        Value::Array(items) => quote!([$(for item in items join (, ) => $(literal::<L>(item, key, scalar)))]),
+        _ => quote!($(scalar(value))),
+    }
+}
+
+pub(crate) fn passage<'text, L: Lang>(lines: impl IntoIterator<Item = &'text str>) -> Tokens<L> {
+    let lines = lines.into_iter().filter(|line| !line.starts_with("// ---"));
+    quote!($(for line in lines => $(if line.is_empty() { $['\n'] } else { $line$['\r'] })))
+}
 
 #[expect(clippy::expect_used, reason = "Balanced tokens format into an in-memory string")]
 pub(crate) fn formatted<L>(tokens: &Tokens<L>) -> String

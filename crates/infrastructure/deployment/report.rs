@@ -6,7 +6,6 @@ use std::error::Report;
 use bollard::models::{ContainerStateStatusEnum, HealthStatusEnum};
 use itertools::Itertools;
 use oci_spec::image::Digest;
-use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 use serde_with::{DisplayFromStr, SerializeAs, serde_as};
@@ -16,22 +15,23 @@ use zirbana::app::source::Source;
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;
 use zirbana::environment::{Backups, Environment, Scheduling};
-use zirbana::route::Addressed;
 use zirbana::errors::grouped;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, ProcessReference};
+use zirbana::route::Addressed;
 use zirbana_docker::projects::Observation;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Routing, ServiceEngine, interface, major, ports};
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::placement::{Candidates, Placement};
-use zirbana_placement::postgres::{EngineRole, POOLER, engine_role};
+use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::resources::{Resources, Run};
 use zirbana_placement::scheduling::Choice;
 use zirbana_placement::selection::Selection;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ServicePlacement, Share, ShareKind};
+use zirbana_postgres::pgbouncer;
 use zirbana_provisioning::graph::Graph;
 use zirbana_registry::PinnedImage;
 use zirbana_state::records::Fingerprint;
@@ -61,16 +61,7 @@ impl<E: Error> SerializeAs<E> for ErrorReport {
 pub(crate) struct Outcome;
 
 impl<T: Serialize, E: Error> SerializeAs<Result<T, E>> for Outcome {
-    fn serialize_as<S: Serializer>(outcome: &Result<T, E>, serializer: S) -> Result<S::Ok, S::Error> {
-        match outcome {
-            Ok(value) => value.serialize(serializer),
-            Err(error) => {
-                let mut failure = serializer.serialize_map(Some(1))?;
-                failure.serialize_entry("error", &format_args!("{}", Report::new(error)))?;
-                failure.end()
-            }
-        }
-    }
+    fn serialize_as<S: Serializer>(outcome: &Result<T, E>, serializer: S) -> Result<S::Ok, S::Error> { zirbana_machine::facts::outcome(outcome, serializer) }
 }
 
 #[derive(Debug, Serialize)]
@@ -391,7 +382,7 @@ fn application<P>(app: &App, runs: Vec<Run<BTreeMap<Id<{ Kind::Machine }>, NonZe
 fn service<P: Clone>(instance: &Instance<P>, placed: InstancePlacement<Option<Id<{ Kind::Machine }>>>, local: bool, proxy: Option<&Name>) -> Service {
     let (name, engine) = (instance.name(), placed.engine());
     let proxied = interface(instance.category).routing == Routing::Proxied;
-    let host = |index| if (engine, index) == (Some(ServiceEngine::Postgres), 1) { format!("{name}-{POOLER}") } else { name.to_string() };
+    let host = |index| if (engine, index) == (Some(ServiceEngine::Postgres), 1) { format!("{name}-{}", pgbouncer::NAME) } else { name.to_string() };
     let bridge = engine.filter(|_| local && !proxied).into_iter().flat_map(ports).enumerate().map(|(index, &port)| (port, host(index))).collect();
     let roles = instance.shares.iter().filter(|_| engine == Some(ServiceEngine::Postgres)).map(|share| (share.native_name.clone(), roles(share))).collect();
     let major = placed.major.or_else(|| engine.map(major));

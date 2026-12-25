@@ -14,7 +14,7 @@ use zirbana_accounts::Recorded;
 use zirbana_docker::containers::is_running;
 use zirbana_docker::{Docker, Project};
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::postgres::POOLER;
+use zirbana_postgres::pgbouncer;
 use zirbana_provisioning::graph::Action;
 
 use super::discovery::Inputs;
@@ -263,7 +263,7 @@ impl<'state> Stored<'state> {
     pub(super) async fn dispose(&self, state: &Snapshot, (project, accounts): (&Project, &Accounts), machines: &BTreeMap<Name, Runtime>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
         let Some(docker) = self.docker(machines)? else { return crate::hosted::dispose(&state.services.address(self.instance), self.name, accounts, state, bound).await };
         if self.is_leaving {
-            docker.stop_and_remove(&unit(project, self.instance, Some(POOLER))?).await?;
+            docker.stop_and_remove(&unit(project, self.instance, Some(pgbouncer::NAME))?).await?;
             let arrived = self.others(state, project, machines, bound).await?;
             arrived.is_empty().ok_or_else(|| RemovalError::refused(format!("it also holds {}, which nobody named", arrived.iter().join(", "))))?;
             docker.stop_and_remove(&unit(project, self.instance, None)?).await?;
