@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_with::{MapSkipError, OneOrMany, serde_as};
 
 use crate::definition::{Steps, cache_mount, copy, escaped, gather};
-use crate::ecosystems::{Application, BaseImages, BuildInputs, EcosystemError, IMAGES, Workspace, decode, in_repository, join, join_within, reachable_from, releases};
+use crate::ecosystems::{Application, BaseImages, BuildInputs, EcosystemError, IMAGES, Workspace, decode, in_repository, join, join_within, reachable_from, releases, uncontested};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -35,9 +35,10 @@ pub enum PackageManager {
 }
 
 impl PackageManager {
-    pub fn of(folder: &Path) -> io::Result<Option<Self>> {
-        let present = LOCKS.into_iter().map(|lockfile| Ok(fs_err::exists(folder.join(lockfile))?.then(|| Self::writing(lockfile))));
-        { present }.find_map(Result::transpose).transpose()
+    pub fn of(folder: &Path) -> Result<Option<Self>, EcosystemError> {
+        let present = LOCKS.into_iter().map(|lockfile| Ok(fs_err::exists(folder.join(lockfile))?.then_some((lockfile, Self::writing(lockfile)))));
+        let present = present.filter_map(Result::transpose).collect::<io::Result<Vec<_>>>().map_err(EcosystemError::malformed(folder.display().to_string()))?;
+        Ok(uncontested(folder, present.into_iter())?.map(|(_, manager)| manager))
     }
 
     fn writing(lockfile: &str) -> Self {

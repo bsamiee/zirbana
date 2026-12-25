@@ -236,6 +236,11 @@ async fn a_crate_is_built_from_what_cargo_links_and_its_files_load_alone_with_ev
     &[],
     |refused: &EcosystemError| matches!(refused, EcosystemError::Unlocked { folder, .. } if folder == Path::new("apps/portfolio"))
 )]
+#[case::lockfiles_of_two_package_managers(
+    "web/apps/portfolio",
+    &[("yarn.lock", "")],
+    |refused: &EcosystemError| matches!(refused, EcosystemError::Contested { folder, lockfiles } if folder == Path::new("web") && *lockfiles == ["pnpm-lock.yaml", "yarn.lock"])
+)]
 #[case::node_range_no_pin_admits(
     "web/apps/portfolio",
     &[("apps/portfolio/package.json", r#"{ "engines": { "node": ">=1000" } }"#)],
