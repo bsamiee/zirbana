@@ -1,145 +1,100 @@
 use core::error::Error;
-use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
 
+use itertools::Itertools;
 use serde_json::Value;
+use zirbana_machine::Machine;
 use zirbana_machine::commands::{Privilege, shell};
+use zirbana_machine::facts::Host;
 use zirbana_machine::facts::storage::Filesystem;
-use zirbana_machine::facts::{Activity, Host};
-use zirbana_machine::{Machine, MachineError};
 use zirbana_ssh_tests::Container;
 use zirbana_terminal::process::ExitStatus;
-
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn counts(host: Host) -> Result<BTreeMap<String, u128>, Arc<MachineError>> {
-    let hundredths = |seconds: f64| Duration::from_secs_f64(seconds + 0.005).as_millis() / 10;
-    let Activity { uptime_seconds, cpu_seconds, disks, interfaces, .. } = host.activity;
-    let mut counts = BTreeMap::from([("uptime".to_owned(), hundredths(uptime_seconds.0?))]);
-    counts.extend(cpu_seconds.0?.into_iter().map(|(mode, spent)| (mode.to_owned(), hundredths(spent))));
-    counts.extend(disks.0?.into_iter().flat_map(|(name, disk)| {
-        let stated = [("reads", disk.reads), ("read_bytes", Some(disk.read_bytes)), ("writes", disk.writes), ("written_bytes", Some(disk.written_bytes))];
-        stated.map(|(count, value)| (format!("{name}/{count}"), u128::from(value.unwrap_or_default())))
-    }));
-    counts.extend(interfaces.0?.into_iter().flat_map(|(name, link)| {
-        let stated = [("rx_bytes", link.received_bytes), ("rx_errors", link.receive_errors), ("tx_bytes", link.sent_bytes), ("tx_errors", link.send_errors)];
-        stated.map(|(count, value)| (format!("{name}/{count}"), u128::from(value)))
-    }));
-    for (resource, pressure) in host.pressure {
-        let stalled = pressure.0?;
-        counts.extend([("some", Some(stalled.some)), ("full", stalled.full)].into_iter().filter_map(|(scope, record)| Some((format!("{resource}/{scope}"), u128::from(record?.total)))));
-    }
-    Ok(counts)
-}
-
-fn unread(host: &Host) -> serde_json::Result<BTreeSet<String>> {
-    let report = serde_json::to_value(host)?;
-    let facts = ["", "/activity", "/pressure"].into_iter().flat_map(|group| {
-        let held = report.pointer(group).and_then(Value::as_object).into_iter().flatten();
-        held.map(move |(name, fact)| (format!("{group}/{name}"), fact))
-    });
-    Ok(facts.filter(|(_, fact)| fact.get("error").is_some()).map(|(name, _)| name).collect())
-}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn a_host_reports_what_its_kernel_states_and_counts_at_that_moment() -> Result<(), Box<dyn Error>> {
-    const STATED: &str = r#"
-        . /etc/os-release
-        printf '%s\n' "$(uname -r)" "$(dpkg --print-architecture)" "$ID $VERSION_ID" "$(cat /proc/sys/kernel/random/boot_id)" "$(getconf _NPROCESSORS_ONLN)"
-        echo "$(($(getconf _PHYS_PAGES) * $(getconf PAGE_SIZE)))""#;
-    const COUNTED: &str = r#"
-        read -r up _ </proc/uptime; echo "uptime ${up%.*}${up#*.}"
-        read -r _ user nice system _ </proc/stat; printf 'user %s\nnice %s\nsystem %s\n' "$user" "$nice" "$system"
-        for link in /sys/class/net/*/; do
-            name=${link%/}
-            for count in rx_bytes rx_errors tx_bytes tx_errors; do echo "${name##*/}/$count $(cat "$link/statistics/$count")"; done
+    const FREEZE: &str = "cat /proc/meminfo >/srv/meminfo && mount --bind /srv/meminfo /proc/meminfo";
+    const STATED: &str = r#". /etc/os-release
+        echo "/kernel $(uname -r)"; echo "/architecture $(dpkg --print-architecture)"; echo "/bootId $(cat /proc/sys/kernel/random/boot_id)"
+        echo "/distribution/id $ID"; echo "/distribution/version $VERSION_ID"; echo "/cpus $(getconf _NPROCESSORS_ONLN)"
+        while read -r field size _; do
+            case $field in MemTotal:) echo "/memory/totalBytes $((size * 1024))";; MemAvailable:) echo "/memory/availableBytes $((size * 1024))";; esac
+        done </proc/meminfo
+        awk '{print "/activity/uptimeSeconds", $1}' /proc/uptime
+        awk 'NR == 1 {printf "%s/user %.2f\n%s/nice %.2f\n%s/system %.2f\n", at, $2 / 100, at, $3 / 100, at, $4 / 100}' at=/activity/cpuSeconds /proc/stat
+        for scope in cpu/some memory/some memory/full io/some io/full; do sed -n "s|^${scope#*/} .*total=|/pressure/$scope/total |p" "/proc/pressure/${scope%/*}"; done
+        for link in /sys/class/net/*/statistics; do
+            name=${link%/*} name=/activity/interfaces/${name##*/}
+            echo "$name/receivedBytes $(cat "$link/rx_bytes")"; echo "$name/receiveErrors $(cat "$link/rx_errors")"
+            echo "$name/sentBytes $(cat "$link/tx_bytes")"; echo "$name/sendErrors $(cat "$link/tx_errors")"
         done
         for disk in /sys/class/block/*; do
-            read -r reads _ read _ writes _ written _ <"$disk/stat"
-            name=${disk##*/}
-            printf '%s\n' "$name/reads $reads" "$name/read_bytes $((read * 512))" "$name/writes $writes" "$name/written_bytes $((written * 512))"
-        done
-        for scope in cpu/some memory/some memory/full io/some io/full; do sed -n "s|^${scope#*/} .*total=|$scope |p" "/proc/pressure/${scope%/*}"; done"#;
+            awk '$1 + $5 {printf "%s/reads %.0f\n%s/readBytes %.0f\n%s/writes %.0f\n%s/writtenBytes %.0f\n", at, $1, at, $3 * 512, at, $5, at, $7 * 512}' "at=/activity/disks/${disk##*/}" "$disk/stat"
+        done"#;
+    const ROUNDING: f64 = 0.006;
     let (_container, client) = Container::start().await?;
     let machine = Machine::from(client);
-    let counted = async || {
-        let printed = String::from_utf8(machine.exec(shell(COUNTED, [""; 0]), &[], Privilege::User).await?)?;
-        let lines = printed.lines().map(|line| {
-            let (name, count) = line.rsplit_once(' ').ok_or("a line without a count")?;
-            Ok((name.to_owned(), count.parse::<u128>()?))
-        });
-        lines.collect::<Result<BTreeMap<_, _>, Box<dyn Error>>>()
-    };
-    let stated = String::from_utf8(machine.exec(shell(STATED, [""; 0]), &[], Privilege::User).await?)?;
-    let before = counted().await?;
-    let host = Host::observe(&machine).await?;
-    let after = counted().await?;
-
-    let distribution = host.distribution.0.clone()?;
-    let named = [distribution.id, distribution.version].map(Option::unwrap_or_default).join(" ");
-    let (boot, cpus, memory) = (host.boot_id.0.clone()?, host.cpus.0.clone()?, host.memory.0.clone()?);
-    assert_eq!(format!("{}\n{}\n{named}\n{boot}\n{cpus}\n{}\n", host.kernel, host.architecture, memory.total), stated);
+    machine.exec(shell(FREEZE, [""; 0]), &[], Privilege::Root).await?;
+    let stated = async || Ok::<_, Box<dyn Error>>(String::from_utf8(machine.exec(shell(STATED, [""; 0]), &[], Privilege::User).await?)?);
+    let (before, host, after) = (stated().await?, Host::observe(&machine).await?, stated().await?);
+    let report = serde_json::to_value(&host)?;
+    let strays = before.lines().filter(|line| {
+        let (fact, earlier) = line.split_once(' ').unwrap_or_default();
+        let later = after.lines().find_map(|line| line.strip_prefix(fact)?.strip_prefix(' ')).unwrap_or_default();
+        !match (report.pointer(fact), earlier.parse::<f64>(), later.parse::<f64>()) {
+            (Some(Value::Number(read)), Ok(low), Ok(high)) => read.as_f64().is_some_and(|read| (low - ROUNDING..=high + ROUNDING).contains(&read)),
+            (Some(Value::String(read)), ..) => read == earlier,
+            _ => false,
+        }
+    });
+    assert_eq!(strays.collect::<Vec<_>>(), [""; 0], "each fact lies between\n{before}\nand\n{after}\nin {report:#}");
+    assert!(before.contains("/sentBytes ") && before.contains("/writtenBytes "), "the kernel counts traffic: {before}");
+    let filesystems = host.activity.filesystems.0?;
     let root = Filesystem::observe(&machine, Path::new("/")).await?;
-    let capacity = host.activity.filesystems.0.clone()?.into_iter().find(|filesystem| filesystem.mount == Path::new("/")).map(|filesystem| filesystem.capacity_bytes);
-    assert_eq!(capacity, Some(root.capacity_bytes));
-
-    let found = counts(host)?;
-    assert!(before.keys().any(|name| name.ends_with("/tx_bytes")), "the kernel counts the traffic of an interface: {before:?}");
-    let count = |held: &BTreeMap<String, u128>, name: &str| held.get(name).copied().unwrap_or_default();
-    let around = before.iter().map(|(name, &earlier)| (name, earlier, count(&found, name), count(&after, name)));
-    let strays = around.filter(|&(_, earlier, read, later)| !(earlier..=later).contains(&read)).collect::<Vec<_>>();
-    assert!(strays.is_empty(), "each count lies between the one before and the one after: {strays:?}");
+    assert_eq!(filesystems.iter().find(|held| held.mount == Path::new("/")).map(|held| held.capacity_bytes), Some(root.capacity_bytes));
+    assert_eq!(filesystems.iter().map(|held| &held.device).filter(|device| device.starts_with("/dev/")).duplicates().collect::<Vec<_>>(), [""; 0], "a disk counts once: {filesystems:?}");
     Ok(())
 }
 
 #[tokio::test]
 async fn a_source_that_cannot_be_read_takes_its_own_facts_alone() -> Result<(), Box<dyn Error>> {
-    const SOURCES: [(&str, &str, &[&str]); 14] = [
-        ("closed", "/usr/lib/os-release", &["/distribution"]),
-        ("closed", "/proc/sys/kernel/random/boot_id", &["/bootId"]),
-        ("closed", "/proc/stat", &["/cpus", "/activity/cpuSeconds"]),
-        ("closed", "/proc/meminfo", &["/memory"]),
-        ("closed", "/proc/loadavg", &["/load"]),
-        ("closed", "/proc/pressure/cpu", &["/pressure/cpu"]),
-        ("closed", "/proc/pressure/memory", &["/pressure/memory"]),
-        ("closed", "/proc/pressure/io", &["/pressure/io"]),
-        ("closed", "/proc/uptime", &["/activity/uptimeSeconds"]),
-        ("closed", "/proc/diskstats", &["/activity/disks"]),
-        ("closed", "/usr/bin/df", &["/activity/filesystems"]),
-        ("garbled", "/proc/sys/kernel/random/boot_id", &["/bootId"]),
-        ("garbled", "/proc/meminfo", &["/memory"]),
-        ("garbled", "/proc/pressure/io", &["/pressure/io"]),
+    const SOURCES: [(&str, &[&str]); 9] = [
+        ("/usr/lib/os-release", &["/distribution"]),
+        ("/proc/sys/kernel/random/boot_id", &["/bootId"]),
+        ("/proc/stat", &["/cpus", "/activity/cpuSeconds"]),
+        ("/proc/meminfo", &["/memory"]),
+        ("/proc/loadavg", &["/load"]),
+        ("/proc/pressure/io", &["/pressure/io"]),
+        ("/proc/uptime", &["/activity/uptimeSeconds"]),
+        ("/proc/diskstats", &["/activity/disks"]),
+        ("/usr/bin/stat", &["/activity/filesystems"]),
     ];
     let (_container, client) = Container::start().await?;
     let machine = Machine::from(client);
-    machine.exec(shell("install -m 000 /dev/null /srv/closed && echo garbled >/srv/garbled", [""; 0]), &[], Privilege::Root).await?;
-    assert_eq!(unread(&Host::observe(&machine).await?)?, BTreeSet::new(), "a whole host states every fact");
-    for (content, source, want) in SOURCES {
-        machine.exec(["mount", "--bind", &format!("/srv/{content}"), source], &[], Privilege::Root).await?;
-        let lost = unread(&Host::observe(&machine).await?)?;
+    machine.exec(shell("install -m 000 /dev/null /srv/closed", [""; 0]), &[], Privilege::Root).await?;
+    for (source, want) in [("/srv/closed", [].as_slice())].into_iter().chain(SOURCES) {
+        machine.exec(["mount", "--bind", "/srv/closed", source], &[], Privilege::Root).await?;
+        let report = serde_json::to_value(Host::observe(&machine).await?)?;
         machine.exec(["umount", source], &[], Privilege::Root).await?;
-        assert_eq!(lost, want.iter().copied().map(str::to_owned).collect::<BTreeSet<_>>(), "{content} `{source}`");
+        let lost = SOURCES.iter().flat_map(|(_, facts)| *facts).copied().filter(|fact| report.pointer(&format!("{fact}/error")).is_some());
+        assert_eq!(lost.collect::<Vec<_>>(), want, "without `{source}`: {report:#}");
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn a_filesystem_has_writable_bytes_exactly_when_it_takes_one() -> Result<(), Box<dyn Error>> {
+async fn a_filesystem_has_writable_bytes_exactly_when_the_topmost_mount_takes_one() -> Result<(), Box<dyn Error>> {
     let (_container, client) = Container::start().await?;
     let machine = Machine::from(client);
-    machine.exec(["mkdir", "/srv/small"], &[], Privilege::Root).await?;
-    for (options, is_writable) in [("size=64k", true), ("size=64k,ro", false), ("size=64k,nr_inodes=1", false)] {
-        machine.exec(["mount", "-t", "tmpfs", "-o", options, "small", "/srv/small"], &[], Privilege::Root).await?;
-        let filesystem = Filesystem::observe(&machine, Path::new("/srv/small")).await?;
-        let written = machine.run(shell("echo byte >/srv/small/file", [""; 0]), &[], Privilege::Root).await?.status == ExitStatus::Exited(0);
-        machine.exec(["umount", "/srv/small"], &[], Privilege::Root).await?;
+    let folder = "/srv/two words";
+    machine.exec(["mkdir", folder], &[], Privilege::Root).await?;
+    for (source, options, is_writable) in [("free", "size=64k", true), ("closed", "size=64k,ro", false), ("full", "size=64k,nr_inodes=1", false), ("again", "size=64k", true)] {
+        machine.exec(["mount", "-t", "tmpfs", "-o", options, source, folder], &[], Privilege::Root).await?;
+        let filesystem = Filesystem::observe(&machine, Path::new(folder)).await?;
+        let written = machine.run(shell(r#"echo byte >"$1/file""#, [folder]), &[], Privilege::Root).await?.status == ExitStatus::Exited(0);
         let stated = filesystem.writable_bytes().is_some_and(|bytes| bytes > 0);
-        assert_eq!((filesystem.capacity_bytes, stated, written), (65_536, is_writable, is_writable), "{options}: {filesystem:?}");
-        assert_eq!(filesystem.mount.0?.source, "small");
+        assert_eq!((filesystem.capacity_bytes, stated, written, filesystem.mount.0?.source.as_str()), (65_536, is_writable, is_writable, source));
     }
     Ok(())
 }

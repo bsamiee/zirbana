@@ -1,105 +1,168 @@
+use core::assert_matches;
+use std::collections::BTreeMap;
+use std::fs::Permissions;
 use std::io::{self, ErrorKind, Read};
 use std::os::unix::fs::PermissionsExt;
+use std::panic::resume_unwind;
 use std::path::Path;
+use std::thread;
 
 use proptest::arbitrary::any;
 use proptest::collection::{btree_map, vec};
 use proptest::sample::select;
 use proptest::strategy::{Just, Strategy};
 use proptest::test_runner::Config;
-use proptest::{option, prop_assert_eq, prop_oneof, property_test};
+use proptest::{prop_assert_eq, prop_oneof, property_test};
 use tempfile::TempDir;
-use zirbana_filesystem::{replace, replacement};
-
-use crate::fixtures::{Tree, watched};
+use zirbana_filesystem::replacement::{self, Content, Placement, Taken, place, publish, replace};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-struct Source<'case> {
-    file: &'case Path,
-    before: &'case Tree,
-    rest: &'case [u8],
-    is_cut: bool,
+const PATHS: [&str; 5] = ["one", "two", "box", "box/one", "box/two"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Tree {
+    Leaf(Content),
+    Folder(u32, BTreeMap<String, Self>),
 }
 
-impl Read for Source<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        assert_eq!(Tree::at(self.file)?, *self.before, "what stands there while its replacement arrives");
-        if self.is_cut && self.rest.is_empty() { Err(ErrorKind::ConnectionReset.into()) } else { self.rest.read(buffer) }
+pub(super) fn plant(folder: &Path, held: &BTreeMap<String, Tree>) -> io::Result<()> {
+    held.iter().try_for_each(|(name, tree)| match (folder.join(name), tree) {
+        (path, Tree::Leaf(content)) => place([Placement { path, content: content.clone() }]),
+        (path, Tree::Folder(mode, nested)) => {
+            fs_err::create_dir(&path)?;
+            plant(&path, nested)?;
+            fs_err::set_permissions(path, Permissions::from_mode(*mode))
+        }
+    })
+}
+
+pub(super) fn entries(folder: &Path) -> io::Result<BTreeMap<String, Tree>> {
+    let read = |entry: fs_err::DirEntry| {
+        let (path, held) = (entry.path(), entry.metadata()?);
+        let mode = held.permissions().mode() & 0o7777;
+        let tree = match held.file_type() {
+            kind if kind.is_dir() => Tree::Folder(mode, entries(&path)?),
+            kind if kind.is_symlink() => Tree::Leaf(Content::Link(fs_err::read_link(path)?)),
+            _ => Tree::Leaf(Content::File { bytes: fs_err::read(path)?, mode }),
+        };
+        Ok((entry.file_name().display().to_string(), tree))
+    };
+    fs_err::read_dir(folder)?.map(|entry| entry.and_then(read)).collect()
+}
+
+pub(super) fn watched<T: Send>(work: impl FnOnce() -> T + Send, read: impl Fn() -> io::Result<()>) -> io::Result<T> {
+    thread::scope(|scope| {
+        let working = scope.spawn(work);
+        while !working.is_finished() {
+            read()?;
+        }
+        Ok(working.join().unwrap_or_else(|panic| resume_unwind(panic)))
+    })
+}
+
+fn leaf() -> impl Strategy<Value = Content> {
+    let file = (select(vec![0o400, 0o600, 0o666, 0o755]), vec(any::<u8>(), 0..4)).prop_map(|(mode, bytes)| Content::File { bytes, mode });
+    prop_oneof![4 => file, 1 => Just(Content::Link("nowhere".into()))]
+}
+
+fn folder(entry: impl Strategy<Value = Tree>) -> impl Strategy<Value = (u32, BTreeMap<String, Tree>)> {
+    (select(vec![0o700, 0o777]), btree_map(select(vec!["one", "two"]).prop_map(str::to_owned), entry, 0..3))
+}
+
+fn found(held: &BTreeMap<String, Tree>, path: &str) -> Option<Tree> {
+    match path.split_once('/').map(|(outer, inner)| (held.get(outer), inner)) {
+        None => held.get(path).cloned(),
+        Some((Some(Tree::Folder(_, nested)), inner)) => nested.get(inner).cloned(),
+        Some(_) => None,
     }
 }
 
-fn file() -> impl Strategy<Value = (u32, Vec<u8>)> { (select(vec![0o400, 0o600, 0o644, 0o666, 0o755]), vec(any::<u8>(), 0..24)) }
-
-fn tree() -> impl Strategy<Value = Tree> {
-    let leaf = prop_oneof![file().prop_map(|(mode, bytes)| Tree::File(mode, bytes)), select(vec!["a", "../nowhere", "/etc"]).prop_map(|target| Tree::Link(target.into()))];
-    let held = leaf.prop_recursive(2, 8, 3, |inner| {
-        let entries = btree_map("[a-c]".prop_map(Into::into), inner, 0..3);
-        (select(vec![0o700, 0o755, 0o777]), entries).prop_map(|(mode, entries)| Tree::Folder(mode, entries))
-    });
-    prop_oneof![1 => Just(Tree::Absent), 5 => held]
+fn placed(before: &BTreeMap<String, Tree>, made: u32, batch: &[(&str, Content)]) -> Option<BTreeMap<String, Tree>> {
+    batch.iter().try_fold(before.clone(), |mut held, (path, content)| {
+        let (stated, is_leaf) = match content {
+            Content::Absent => (None, false),
+            Content::Copy(source) => (found(before, source.to_str()?), false),
+            leaf => (Some(Tree::Leaf(leaf.clone())), true),
+        };
+        let (outer, inner) = path.split_once('/').map_or((*path, None), |(outer, inner)| (outer, Some(inner)));
+        let next = match (inner, held.remove(outer), stated) {
+            (Some(".."), ..) => return None,
+            (None, Some(Tree::Folder(..)), _) if is_leaf => return None,
+            (None, _, stated) => stated,
+            (Some(inner), Some(Tree::Folder(mode, mut nested)), stated) => {
+                nested.remove(inner);
+                nested.extend(stated.map(|tree| (inner.to_owned(), tree)));
+                Some(Tree::Folder(mode, nested))
+            }
+            (Some(_), kept, None) => kept,
+            (Some(inner), None, Some(tree)) => Some(Tree::Folder(made, BTreeMap::from([(inner.to_owned(), tree)]))),
+            (Some(_), Some(Tree::Leaf(_)), Some(_)) => return None,
+        };
+        held.extend(next.map(|tree| (outer.to_owned(), tree)));
+        Some(held)
+    })
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[property_test]
-fn a_file_is_replaced_whole_with_its_mode_or_stays_as_it_was(
-    #[strategy = option::of(file())] earlier: Option<(u32, Vec<u8>)>,
-    #[strategy = file()] later: (u32, Vec<u8>),
-    is_cut: bool,
-    is_callers: bool,
+#[property_test(config = Config::with_cases(512))]
+fn a_batch_reads_what_was_there_and_is_placed_in_order_or_not_at_all(
+    #[strategy = folder(leaf().prop_map(Tree::Leaf))] nested: (u32, BTreeMap<String, Tree>),
+    #[strategy = folder(prop_oneof![leaf().prop_map(Tree::Leaf), folder(leaf().prop_map(Tree::Leaf)).prop_map(|(mode, held)| Tree::Folder(mode, held))])] beside: (u32, BTreeMap<String, Tree>),
+    #[strategy = Just([PATHS.as_slice(), &["box/.."]].concat()).prop_shuffle()] paths: Vec<&'static str>,
+    #[strategy = vec(prop_oneof![Just(Content::Absent), leaf(), select(PATHS.to_vec()).prop_map(|path| Content::Copy(path.into()))], 1..5)] contents: Vec<Content>,
 ) {
-    let folder = TempDir::new()?;
-    let keys = folder.path().join("keys");
-    let file = keys.join("app.key");
-    let before = earlier.map_or(Tree::Absent, |(mode, bytes)| Tree::File(mode, bytes));
-    before.plant(&file)?;
-    let (mode, bytes) = later;
-    let source = Source { file: &file, before: &before, rest: &bytes, is_cut };
-    let placed = if is_callers { replacement::create(&file, mode, source) } else { replace(&file, mode, source) };
-    let want = if is_cut { before } else { Tree::File(mode, bytes) };
-    let entries = usize::from(want != Tree::Absent);
-    prop_assert_eq!((placed.is_ok(), Tree::at(&file)?, fs_err::read_dir(keys)?.count()), (!is_cut, want, entries), "{:?}", placed);
+    let home = TempDir::new()?;
+    let root = home.path().join("root");
+    fs_err::create_dir(&root)?;
+    let made = fs_err::metadata(&root)?.permissions().mode() & 0o7777;
+    let before = beside.1.into_iter().chain([("box".to_owned(), Tree::Folder(nested.0, nested.1))]).collect::<BTreeMap<_, _>>();
+    plant(&root, &before)?;
+    let batch = paths.into_iter().zip(contents).collect::<Vec<_>>();
+    let got = place(batch.iter().map(|(path, content)| Placement {
+        path: root.join(path),
+        content: match content {
+            Content::Copy(source) => Content::Copy(root.join(source)),
+            stated => stated.clone(),
+        },
+    }));
+    let want = placed(&before, made, &batch);
+    prop_assert_eq!((got.is_ok(), entries(&root)?), (want.is_some(), want.unwrap_or(before)), "{:?}", got);
 }
 
 #[test]
-fn a_reader_in_a_loop_finds_each_version_whole_with_its_mode_and_the_link_beside_it() -> io::Result<()> {
+fn a_reader_finds_every_version_whole_with_its_mode_by_each_way_to_place_it() -> io::Result<()> {
     let folder = TempDir::new()?;
-    let [file, name] = ["state", "current"].map(|name| folder.path().join(name));
+    let at = |name: &str| folder.path().join(name);
     let version = |turn: u8| (if turn.is_multiple_of(2) { 0o600 } else { 0o666 }, vec![turn; 1 + 64 * usize::from(turn)]);
-    let place = |turn: u8| {
-        let (mode, bytes) = version(turn);
-        replace(&file, mode, bytes.as_slice())?;
-        replacement::link(Path::new(&turn.to_string()), &name)
+    let publishing = |turn: u8, taken| {
+        let ((mode, bytes), staged) = (version(turn), TempDir::new_in(folder.path())?);
+        replace(&staged.path().join("file"), mode, bytes.as_slice())?;
+        publish(staged, &at("published"), taken)
     };
-    place(0)?;
-    watched(
-        || (1..=200).try_for_each(place),
-        || {
-            let mut opened = fs_err::File::open(&file)?;
-            let mode = opened.metadata()?.permissions().mode() & 0o777;
-            let mut bytes = Vec::new();
-            opened.read_to_end(&mut bytes)?;
+    let placing = |turn: u8| {
+        let (mode, bytes) = version(turn);
+        replace(&at("replaced"), mode, bytes.as_slice())?;
+        let cut = bytes.as_slice().take(1).chain(fs_err::File::open(folder.path())?);
+        assert_matches!(replace(&at("replaced"), mode, cut), Err(refused) if refused.kind() == ErrorKind::IsADirectory);
+        replacement::create(&at("created"), mode, bytes.as_slice())?;
+        place([Placement { path: at("placed"), content: Content::File { bytes, mode } }])?;
+        publishing(turn, Taken::Exchange)
+    };
+    let read = || {
+        ["replaced", "created", "placed", "published/file"].iter().try_for_each(|name| {
+            let (mut file, mut bytes) = (fs_err::File::open(at(name))?, Vec::new());
+            let mode = file.metadata()?.permissions().mode() & 0o7777;
+            file.read_to_end(&mut bytes)?;
             let turn = bytes.first().copied().unwrap_or_default();
-            assert_eq!((mode, bytes), version(turn), "a reader finds a part of version {turn}");
-            fs_err::read_link(&name).map(drop)
-        },
-    )?
-}
-
-#[property_test(config = Config::with_cases(96))]
-fn a_copy_is_its_source_whatever_stood_there_and_outlives_it(#[strategy = tree()] source: Tree, #[strategy = tree()] former: Tree) {
-    let folder = TempDir::new()?;
-    let [live, kept] = ["live", "undo/kept"].map(|path| folder.path().join(path));
-    let held = || Ok::<_, io::Error>([Tree::at(&live)?, Tree::at(&kept)?]);
-    source.plant(&live)?;
-    former.plant(&kept)?;
-    replacement::copy(&live, &kept)?;
-    prop_assert_eq!(held()?, [source.clone(), source.clone()]);
-    replacement::remove(&live)?;
-    prop_assert_eq!(held()?, [Tree::Absent, source.clone()]);
-    replacement::copy(&kept, &live)?;
-    replacement::remove(&kept)?;
-    replacement::remove(&kept)?;
-    prop_assert_eq!(held()?, [source, Tree::Absent]);
+            assert_eq!((mode, bytes), version(turn), "a part of version {turn} is {name}");
+            Ok(())
+        })
+    };
+    placing(0)?;
+    watched(|| (1..=200).try_for_each(placing), read)??;
+    publishing(1, Taken::Keep)?;
+    assert_eq!((fs_err::read(at("published/file"))?, entries(folder.path())?.len()), (version(200).1, 4), "a kept folder stays, and nothing staged does");
+    Ok(())
 }

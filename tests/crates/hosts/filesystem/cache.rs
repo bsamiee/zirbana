@@ -1,12 +1,8 @@
-use core::error::Error;
 use core::sync::atomic::{AtomicU8, Ordering};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{OsStr, OsString};
 use std::io::{self, ErrorKind};
-use std::path::Path;
 
 use futures::future::join_all;
-use jiff::Timestamp;
 use proptest::bool::weighted;
 use proptest::collection::vec;
 use proptest::sample::select;
@@ -18,22 +14,23 @@ use tokio::runtime::Builder;
 use tokio::task::yield_now;
 use zirbana_faults::abandoned;
 use zirbana_filesystem::Cache;
-use zirbana_filesystem::cache::{Entry, prune};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Step {
     Read { owner: &'static str, purpose: &'static str, key: &'static str, is_failing: bool },
+    Retain(&'static str, Vec<&'static str>),
     ComeOrGo(&'static str),
     Prune,
 }
 
 fn step() -> impl Strategy<Value = Step> {
-    let owner = || select(vec!["ann", "ben"]);
-    let read = (owner(), select(vec!["image", "schema"]), select(vec!["one", "two", "three"]), weighted(0.2));
+    let (owner, purpose) = (|| select(vec!["ann", "ben"]), || select(vec!["image", "../owner", ""]));
+    let read = (owner(), purpose(), select(vec!["one", "a/b", ".."]), weighted(0.2));
     prop_oneof![
         5 => read.prop_map(|(owner, purpose, key, is_failing)| Step::Read { owner, purpose, key, is_failing }),
+        1 => (owner(), vec(purpose(), 0..3)).prop_map(|(owner, stated)| Step::Retain(owner, stated)),
         2 => owner().prop_map(Step::ComeOrGo),
         2 => Just(Step::Prune),
     ]
@@ -50,14 +47,18 @@ fn an_entry_is_produced_once_and_stands_until_no_folder_there_needs_it(#[strateg
         for (turn, step) in steps.into_iter().enumerate() {
             match step {
                 Step::Read { owner, purpose, key, is_failing } => {
-                    let fresh = (!is_failing).then(|| format!("{key} of turn {turn}").into_bytes()).ok_or(ErrorKind::QuotaExceeded);
+                    let fresh = if is_failing { Err(ErrorKind::QuotaExceeded) } else { Ok(turn.to_string().into_bytes()) };
                     let want = stored.get(key).cloned().map_or_else(|| fresh.clone(), Ok);
                     let got = Cache::new(at("answers"), at(owner)).get_or_insert(key, purpose, async || fresh.map_err(io::Error::from)).await;
-                    prop_assert_eq!(got.map_err(|failure| failure.kind()), want.clone(), "{:?} of turn {}", step, turn);
+                    prop_assert_eq!(got.map_err(|failure| failure.kind()), want.clone(), "`{}` at turn {}", key, turn);
                     if let Ok(held) = want {
                         stored.insert(key, held);
                         needed.insert((owner, purpose), key);
                     }
+                }
+                Step::Retain(owner, stated) => {
+                    Cache::new(at("answers"), at(owner)).retain(&stated).await?;
+                    needed.retain(|(who, purpose), _| *who != owner || stated.contains(purpose));
                 }
                 Step::ComeOrGo(owner) if present.remove(owner) => fs_err::remove_dir(at(owner))?,
                 Step::ComeOrGo(owner) => {
@@ -79,10 +80,10 @@ fn an_entry_is_produced_once_and_stands_until_no_folder_there_needs_it(#[strateg
 #[tokio::test]
 async fn callers_of_one_key_share_one_production_whenever_another_caller_leaves() -> io::Result<()> {
     let folder = TempDir::new()?;
+    let cache = Cache::new(folder.path().join("answers"), folder.path().to_owned());
     for polls in 0.. {
         let (key, productions) = (polls.to_string(), AtomicU8::new(0));
-        let read = async |caller: usize| {
-            let cache = Cache::new(folder.path().join("answers"), folder.path().join(caller.to_string()));
+        let read = async |_| {
             let produce = async || {
                 yield_now().await;
                 Ok::<_, io::Error>(vec![productions.fetch_add(1, Ordering::Relaxed)])
@@ -102,16 +103,13 @@ async fn callers_of_one_key_share_one_production_whenever_another_caller_leaves(
 async fn an_entry_a_folder_needs_outlives_the_prunes_beside_its_reads() -> io::Result<()> {
     let folder = TempDir::new()?;
     let answers = folder.path().join("answers");
+    let cache = Cache::new(answers.clone(), folder.path().to_owned());
+    let read = async |key: &str, purpose: &str, fresh: u32| cache.get_or_insert(key, purpose, async || Ok::<_, io::Error>(fresh.to_string().into_bytes())).await;
     let reading = async {
-        for turn in 0..200_u32 {
-            let passing = turn.to_string();
-            for (owner, want) in [("steady", "0"), (passing.as_str(), passing.as_str())] {
-                let place = folder.path().join(owner);
-                fs_err::create_dir_all(&place)?;
-                let got = Cache::new(answers.clone(), place).get_or_insert(owner, "image", async || Ok::<_, io::Error>(turn.to_string().into_bytes())).await?;
-                assert_eq!(got, want.as_bytes(), "{owner} at turn {turn}");
-            }
-            fs_err::remove_dir(folder.path().join(passing))?;
+        for turn in 0..200 {
+            let key = format!("turn {turn}");
+            let got = [read("steady", "schema", turn).await?, read(&key, "image", turn).await?, read(&key, "image", turn + 1).await?];
+            assert_eq!(got, [0, turn, turn].map(|produced| produced.to_string().into_bytes()));
         }
         Ok(())
     };
@@ -124,40 +122,4 @@ async fn an_entry_a_folder_needs_outlives_the_prunes_beside_its_reads() -> io::R
         read = reading => read,
         ended = pruning => ended,
     }
-}
-
-#[tokio::test]
-async fn a_purpose_of_any_name_ends_with_its_folder() -> io::Result<()> {
-    let folder = TempDir::new()?;
-    let [answers, owner] = ["answers", "checkout"].map(|name| folder.path().join(name));
-    fs_err::create_dir(&owner)?;
-    let read = Cache::new(answers.clone(), owner.clone()).get_or_insert("key", "owner", async || Ok::<_, io::Error>(b"answer".to_vec())).await?;
-    let removed = Cache::prune(answers.clone()).await?;
-    fs_err::remove_dir(owner)?;
-    assert_eq!((read.as_slice(), removed, Cache::prune(answers).await?), (b"answer".as_slice(), 0, 1));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_folder_loses_what_is_orphaned_or_older_than_the_limit_and_nothing_else() -> Result<(), Box<dyn Error>> {
-    let folder = TempDir::new()?;
-    let [earlier, oldest] = [Timestamp::from_second(999)?, Timestamp::from_second(1_000)?];
-    for (class, modified) in [("orphaned", oldest), ("aged", earlier), ("aging", oldest), ("needed", earlier), ("unreadable", earlier)] {
-        let [file, nested] = ["file", "folder"].map(|kind| folder.path().join(class).with_extension(kind));
-        fs_err::write(&file, class)?;
-        fs_err::create_dir(&nested)?;
-        fs_err::write(nested.join("child"), class)?;
-        [file, nested].iter().try_for_each(|path| fs_err::File::open(path)?.set_modified(modified.into()))?;
-    }
-    let classify = |path: &Path, _| match path.file_stem().and_then(OsStr::to_str) {
-        Some("orphaned") => Ok(Some(Entry::Orphaned)),
-        Some("aged" | "aging") => Ok(Some(Entry::Aging)),
-        Some("needed") => Ok(None),
-        _ => Err(io::Error::from(ErrorKind::PermissionDenied)),
-    };
-    let (removed, failures) = prune(folder.path().to_owned(), oldest, classify).await?;
-    let left = fs_err::read_dir(folder.path())?.map(|entry| entry.map(|entry| entry.file_name())).collect::<io::Result<BTreeSet<_>>>()?;
-    let want = ["aging.file", "aging.folder", "needed.file", "needed.folder", "unreadable.file", "unreadable.folder"].map(OsString::from);
-    assert_eq!((removed, failures.len(), left), (4, 2, want.into()));
-    Ok(())
 }

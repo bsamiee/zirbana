@@ -2,175 +2,173 @@ use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use futures::StreamExt;
-use hmac_sha256::Hash;
 use itertools::iproduct;
-use tempfile::TempDir;
+use proptest::collection::vec;
+use proptest::prelude::*;
+use proptest::sample::select;
+use proptest::strategy::ValueTree;
+use proptest::test_runner::TestRunner;
+use tempfile::{NamedTempFile, TempDir};
 use tokio::time::timeout;
 use zirbana_faults::abandoned;
 use zirbana_machine::commands::{Privilege, shell};
-use zirbana_machine::files::{Content, Entry, Placement};
+use zirbana_machine::files::{Content, Placement};
 use zirbana_machine::{Machine, MachineError};
 use zirbana_ssh::{Client, ClientConfig};
 use zirbana_ssh_tests::Container;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const OWNERS: [(Privilege, &str); 2] = [(Privilege::User, "trial"), (Privilege::Root, "root")];
+const LOGINS: [Privilege; 2] = [Privilege::User, Privilege::Root];
 
-const FOLDER: &str = "/srv/new 'folder' $draft";
+fn file(bytes: Vec<u8>, mode: u32) -> Content { Content::File { bytes, mode } }
 
-async fn earlier(machine: &Machine, owner: &str) -> Result<(), MachineError> {
-    const EARLIER: &str = r#"PATH=/usr/bin
-        rm -rf -- "$1" && install -d -o "$2" -- "$1" && cd "$1" && printf earlier >unit && chmod 640 unit && chown "$2" unit"#;
-    machine.exec(shell(EARLIER, [FOLDER, owner]), &[], Privilege::Root).await.map(drop)
+fn batches() -> impl Strategy<Value = Vec<(&'static str, Content)>> {
+    const PATHS: [&str; 9] = ["unit", "link", "box", "box/other", "box/new", "new/er/file", "unit/under", "doomed", r"-it's $HOME \ x"];
+    let copy = select(vec!["kept", "kept/file", "never"]).prop_map(|source| Content::Copy(source.into()));
+    let written = (vec(any::<u8>(), 0..200), select(vec![0o600, 0o755, 0o4711])).prop_map(|(bytes, mode)| file(bytes, mode));
+    vec((select(PATHS.to_vec()), prop_oneof![Just(Content::Absent), written, Just(Content::Link("else where".into())), copy]), 1..5)
 }
 
-async fn held(machine: &Machine) -> Result<Vec<u8>, MachineError> {
-    const HELD: &str = r#"PATH=/usr/bin; cd "$1" && find . -mindepth 1 -printf '%P %m\n' | sort && cat unit"#;
-    machine.exec(shell(HELD, [FOLDER]), &[], Privilege::Root).await
+async fn placed(machine: &Machine, root: &Path, batch: &[(&str, Content)], privilege: Privilege) -> Result<(bool, String), MachineError> {
+    const TREE: &str = r#"set -e; umask 022; PATH=$(echo "$PATH" | sed 's|/usr/local/bin:||')
+        mkdir -p "$1/box" "$1/kept/deep"; cd "$1"; printf earlier >unit; chmod 640 unit; ln -sfn 'else where' link
+        printf out >box/other; printf in >kept/file; ln -f kept/file kept/same; printf doomed >doomed"#;
+    machine.exec(shell(TREE, [root]), &[], privilege).await?;
+    let placements = batch.iter().map(|(path, content)| {
+        let content = if let Content::Copy(source) = content { Content::Copy(root.join(source)) } else { content.clone() };
+        Placement { path: root.join(path), content }
+    });
+    let is_placed = machine.place(placements.collect(), privilege).await.is_ok();
+    Ok((is_placed, listed(machine, root, privilege).await?))
+}
+
+async fn listed(machine: &Machine, root: &Path, privilege: Privilege) -> Result<String, MachineError> {
+    const LISTED: &str = r#"PATH=$(echo "$PATH" | sed 's|/usr/local/bin:||'); cd "$1" && find . -mindepth 1 | sort | while IFS= read -r path; do
+            if test -L "$path"; then echo "$path is $(readlink "$path")"; elif test -d "$path"; then echo "$path"
+            else echo "$path $(ls -ld "$path" | cut -c1-10) $(base64 <"$path" | tr -d "\n")"; fi
+        done"#;
+    machine.exec(shell(LISTED, [root]), &[], privilege).await.map(String::from_utf8_lossy_owned)
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_placement_cut_at_any_step_leaves_each_file_whole() -> Result<(), Box<dyn Error>> {
-    const STEPS: &str = r#"PATH=/usr/bin
-        mkdir -m 777 /srv/steps && cd /srv/steps && touch cut taken && chmod 666 cut taken
+async fn a_batch_over_ssh_ends_and_reads_back_as_the_same_batch_does_here() -> Result<(), Box<dyn Error>> {
+    let (_container, client) = Container::start().await?;
+    let (here, there, home) = (Machine::Local, Machine::from(client), TempDir::new_in("/tmp")?);
+    let drawn = vec(batches(), 64).new_tree(&mut TestRunner::deterministic()).map_err(|reason| reason.to_string())?.current();
+    for ((case, batch), privilege) in iproduct!(drawn.iter().enumerate(), LOGINS) {
+        let root = home.path().join(format!("{case} {privilege:?}"));
+        let (want, got) = (placed(&here, &root, batch, Privilege::User).await?, placed(&there, &root, batch, privilege).await?);
+        assert_eq!(got, want, "{privilege:?} placing {batch:?}");
+        let (inner, programs) = (root.join("box"), batch.iter().map(|(path, _)| root.join(path)).collect::<Vec<_>>());
+        let read = async |machine: &Machine, login| {
+            let programs = machine.digests(programs.iter().map(PathBuf::as_path), true, login).await?;
+            Ok::<_, MachineError>((machine.read_folders([root.as_path(), &inner], "", login).await?, programs))
+        };
+        assert_eq!(read(&there, privilege).await?, read(&here, Privilege::User).await?, "{privilege:?} reading {batch:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_copy_over_ssh_of_what_a_path_holds_already_succeeds_as_it_does_here() -> Result<(), Box<dyn Error>> {
+    let (_container, client) = Container::start().await?;
+    let (there, home) = (Machine::from(client), TempDir::new_in("/tmp")?);
+    for (path, source) in [("kept/same", "kept/file"), ("unit", "unit"), ("kept/deep/in", "kept")] {
+        let (root, batch) = (home.path().join(path.replace('/', " ")), [(path, Content::Copy(source.into()))]);
+        assert_eq!(placed(&there, &root, &batch, Privilege::User).await?, placed(&Machine::Local, &root, &batch, Privilege::User).await?, "`{path}` takes `{source}`");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_batch_cut_at_any_step_leaves_its_first_paths_whole_and_the_others_as_they_were() -> Result<(), Box<dyn Error>> {
+    const STEPS: &str = r#"mkdir -m 777 /srv/steps && cd /srv/steps && touch cut taken && chmod 666 cut taken
         printf '%s\n' '#!/bin/sh' 'printf . >>/srv/steps/taken' 'test "$(/usr/bin/stat -c %s /srv/steps/taken)" != "$(/usr/bin/cat /srv/steps/cut)" || exit 1' 'exec "/usr/bin/${0##*/}" "$@"' >step
         chmod 755 step
-        for program in $(dpkg -L coreutils | sed -n 's|^/usr/bin/||p'); do ln -s /srv/steps/step "/usr/sbin/$program"; done"#;
+        for program in $(dpkg -L coreutils findutils | sed -n 's|^/usr/bin/||p' | grep -vx rm); do ln -s /srv/steps/step "/usr/local/bin/$program"; done"#;
     let (_container, client) = Container::start().await?;
-    let machine = Machine::from(client);
-    machine.exec(shell(STEPS, [""; 0]), &[], Privilege::Root).await?;
-    let at = |name: &str| Path::new(FOLDER).join(name);
-    let unit = |name: &str| Placement { path: at(name), content: Content::File { bytes: b"later".to_vec(), mode: 0o604 } };
-    let batch = [unit("unit"), Placement { path: at("link"), content: Content::Link("else where".into()) }, Placement { path: at("gone"), content: Content::Absent }];
-    let single: &[&[u8]] = &[b"unit 640\nearlier", b"unit 604\nlater"];
-    let joint: &[&[u8]] = &[b"unit 640\nearlier", b"unit 604\nlater", b"link 777\nunit 604\nlater"];
-    let failing = async |cut: usize| machine.exec(["sh", "-c", r#": >/srv/steps/taken; echo "$1" >/srv/steps/cut"#, "sh", &cut.to_string()], &[], Privilege::User).await;
-    for ((privilege, owner), is_batch) in iproduct!(OWNERS, [false, true]) {
-        let states = if is_batch { joint } else { single };
+    let (there, home) = (Machine::from(client), TempDir::new_in("/tmp")?);
+    let batch = [("unit", file(b"later".into(), 0o604)), ("link", Content::Link("there".into())), ("box", Content::Copy("kept".into())), ("doomed", Content::Absent)];
+    let mut stages = Vec::new();
+    for end in 0..=batch.len() {
+        stages.push(placed(&Machine::Local, &home.path().join(end.to_string()), &batch.iter().take(end).cloned().collect::<Vec<_>>(), Privilege::User).await?.1);
+    }
+    there.exec(shell(STEPS, [""; 0]), &[], Privilege::Root).await?;
+    for privilege in LOGINS {
         for cut in 1.. {
-            earlier(&machine, owner).await?;
-            failing(cut).await?;
-            let outcome = if is_batch { machine.place(batch.to_vec(), privilege).await } else { machine.write(&at("unit"), b"later", 0o604, privilege).await };
-            let taken = String::from_utf8(machine.exec(["/usr/bin/stat", "-c", "%s", "/srv/steps/taken"], &[], Privilege::User).await?)?.trim_end().parse::<usize>()?;
-            let found = held(&machine).await?;
-            assert!(states.contains(&found.as_slice()), "{privilege:?} cut at step {cut} left `{}`", found.escape_ascii());
-            if outcome.is_ok() {
-                assert_eq!(states.last(), Some(&found.as_slice()), "{privilege:?} passed when cut at step {cut}");
-            }
+            there.exec(["sh", "-c", r#": >/srv/steps/taken; echo "$1" >/srv/steps/cut"#, "sh", &cut.to_string()], &[], Privilege::User).await?;
+            let (is_placed, found) = placed(&there, &home.path().join(format!("{privilege:?} {cut}")), &batch, privilege).await?;
+            let taken = there.exec(["/usr/bin/cat", "/srv/steps/taken"], &[], Privilege::User).await?.len();
+            let reached = stages.iter().position(|stage| *stage == found);
+            assert!(if is_placed { reached == Some(batch.len()) } else { reached.is_some() && taken >= cut }, "{privilege:?}, cut at step {cut} of {taken}, placed: {is_placed}, left\n{found}");
             if taken < cut {
-                assert_ne!(taken, 0, "the placement takes no step that is cut");
-                outcome?;
+                assert!(cut > batch.len(), "the script ran {taken} steps past the ones that are cut");
                 break;
             }
         }
-        earlier(&machine, owner).await?;
-        failing(0).await?;
-        let refused = machine.place(vec![unit("unit"), unit("unit/beneath")], privilege).await;
-        assert_matches!(refused, Err(MachineError::Command { .. }), "a file holds no other file");
-        assert_eq!(held(&machine).await?, b"unit 640\nearlier", "a batch with a file that has no place changes nothing");
     }
     Ok(())
 }
 
 #[tokio::test]
 async fn a_write_whose_caller_or_connection_goes_leaves_the_file_whole() -> Result<(), Box<dyn Error>> {
-    const SEVER: &str = r#"PATH=/usr/bin
-        staged() { find "$1" -mindepth 1 ! -name unit -size +0 | grep -q .; }
-        echo watching
-        until staged "$1"; do :; done
-        kill -KILL "$2"
-        while staged "$1"; do sleep 0.01; done"#;
+    const STAGED: &str = r#"cd "$1"; until find . -path './.*/unit' -size +0 | grep -q .; do sleep 0.01; done; echo staged
+        while find . -mindepth 1 -name '.*' | grep -q .; do sleep 0.01; done"#;
     let (container, client) = Container::start().await?;
-    let observer = Machine::from(client);
-    let path = Path::new(FOLDER).join("unit");
-    let (short, long) = (vec![b'n'; 200_000], vec![b'n'; 32 << 20]);
+    let (observer, home, endless) = (Machine::from(client), TempDir::new_in("/tmp")?, NamedTempFile::new()?);
+    endless.as_file().set_len(1 << 40)?;
     let work = async {
-        for (privilege, owner) in OWNERS {
-            let writer = Machine::from(Client::open(ClientConfig { max_sessions: Some(NonZero::<usize>::MIN), ..container.options.clone() }).await?);
+        for privilege in LOGINS {
+            let client = Client::open(ClientConfig { max_sessions: Some(NonZero::<usize>::MIN), ..container.options.clone() }).await?;
+            let (writer, root) = (Machine::from(client.clone()), home.path().join(format!("{privilege:?}")));
+            let (path, bytes) = (root.join("unit"), vec![b'n'; 200_000]);
+            let (_, later) = placed(&Machine::Local, &root, &[("unit", file(bytes.clone(), 0o604))], Privilege::User).await?;
+            let (_, earlier) = placed(&writer, &root, &[], privilege).await?;
             for polls in 0.. {
-                earlier(&writer, owner).await?;
-                let is_done = abandoned(polls, writer.write(&path, &short, 0o604, privilege)).await.transpose()?.is_some();
-                let found = held(&writer).await?;
-                let is_whole = found == b"unit 640\nearlier" || found.strip_prefix(b"unit 604\n") == Some(short.as_slice());
-                assert!(is_whole, "{privilege:?} dropped after {polls} polls left {} bytes: `{}`", found.len(), found.iter().take(80).copied().collect::<Vec<_>>().escape_ascii());
+                placed(&writer, &root, &[], privilege).await?;
+                let is_done = abandoned(polls, writer.write(&path, &bytes, 0o604, privilege)).await.transpose()?.is_some();
+                let found = listed(&writer, &root, privilege).await?;
+                assert!(found == later || (found == earlier && !is_done), "{privilege:?}, dropped after {polls} polls, left {} bytes of listing", found.len());
                 if is_done {
                     break;
                 }
             }
-
-            earlier(&observer, owner).await?;
-            let connection = String::from_utf8(writer.exec(["sh", "-c", "echo $PPID"], &[], Privilege::User).await?)?;
-            let mut severing = observer.lines(shell(SEVER, [FOLDER, connection.trim_end()]), Privilege::Root).await?;
-            assert_eq!(severing.next().await.transpose()?.as_deref(), Some(b"watching".as_slice()));
-            let lost = writer.write(&path, &long, 0o604, privilege).await;
+            placed(&writer, &root, &[], privilege).await?;
+            let mut staged = observer.lines(shell(STAGED, [&root]), Privilege::Root).await?;
+            let leaving = async {
+                let seen = staged.next().await.transpose();
+                client.disconnect().await;
+                seen
+            };
+            let (lost, seen) = tokio::join!(writer.upload(endless.path(), &path, 0o604, privilege), leaving);
+            assert_eq!(seen?.as_deref(), Some(b"staged".as_slice()));
             assert_matches!(lost, Err(failure) if failure.is_connection_lost());
-            assert_eq!(severing.next().await.transpose()?, None, "the staged file goes with its connection");
-            assert_eq!(held(&observer).await?, b"unit 640\nearlier", "{privilege:?} placed a file that came in part");
+            assert_eq!((staged.next().await.transpose()?, listed(&observer, &root, Privilege::Root).await?), (None, earlier), "{privilege:?} placed a file that came in part");
         }
         Ok::<_, Box<dyn Error>>(())
     };
-    timeout(Duration::from_secs(120), work).await?
+    timeout(Duration::from_secs(150), work).await?
 }
 
 #[tokio::test]
-async fn a_write_replaces_the_name_it_was_given_and_nothing_behind_it() -> Result<(), Box<dyn Error>> {
-    const HELD: &str = r#"
-        mkdir -p "$1/kept" && cd "$1" && printf inside >kept/file && printf target >target && ln -s target link
-        printf earlier >unit && ln unit generation && printf doomed >doomed"#;
+async fn a_login_tells_a_file_it_may_not_see_from_an_absent_one() -> Result<(), Box<dyn Error>> {
     let (_container, client) = Container::start().await?;
-    let source = tempfile::NamedTempFile::new()?;
-    fs_err::write(&source, b"later \0\xFF\n")?;
-    for (machine, privilege) in [(Machine::Local, Privilege::User), (Machine::from(client.clone()), Privilege::User), (Machine::from(client), Privilege::Root)] {
-        let folder = TempDir::new_in("/tmp")?;
-        let at = |name: &str| folder.path().join(name);
-        machine.exec(shell(HELD, [folder.path()]), &[], privilege).await?;
-        machine.upload(source.path(), &at("unit"), 0o604, privilege).await?;
-        machine.write(&at("link"), b"later", 0o604, privilege).await?;
-        let copies = [("copied", "kept"), ("doomed", "never")].map(|(name, from)| Placement { path: at(name), content: Content::Copy(at(from)) });
-        machine.place(copies.into(), privilege).await?;
-        let refused = [machine.write(&at("kept"), b"later", 0o604, privilege).await, machine.link(Path::new("target"), &at("kept"), privilege).await];
-        assert_matches!(refused, [Err(_), Err(_)], "a folder stays where a file was to go");
-        let listed = machine.read_folders([folder.path(), &at("kept"), &at("copied")], "", privilege).await?;
-        let want = [("copied/file", "inside"), ("generation", "earlier"), ("kept/file", "inside"), ("link", "later"), ("target", "target"), ("unit", "later \0\u{FFFD}\n")];
-        let read = listed.into_iter().map(|(path, entry)| match entry {
-            Entry::File(bytes) => (path, String::from_utf8_lossy_owned(bytes)),
-            Entry::Link(target) => (path, format!("link to {}", target.display())),
-        });
-        assert_eq!(read.collect::<BTreeMap<_, _>>(), BTreeMap::from(want.map(|(name, text)| (at(name), text.to_owned()))), "{machine:?} as {privilege:?}");
-        let stated = String::from_utf8(machine.exec(["find".as_ref(), folder.path().as_os_str(), "-perm".as_ref(), "604".as_ref()], &[], privilege).await?)?;
-        assert_eq!(stated.lines().map(PathBuf::from).collect::<BTreeSet<_>>(), BTreeSet::from(["link", "unit"].map(at)), "{machine:?} as {privilege:?}");
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_login_reads_files_of_root_through_root_alone_and_tells_a_hidden_file_from_an_absent_one() -> Result<(), Box<dyn Error>> {
-    let (_container, client) = Container::start().await?;
-    let machine = Machine::from(client);
-    let folder = Path::new("/etc/example files");
-    let (key, link, never) = (folder.join("app.key"), folder.join("app.link"), folder.join("app.never"));
-    let placed = [
-        Placement { path: key.clone(), content: Content::File { bytes: b"\0\xFFkey\n".to_vec(), mode: 0o600 } },
-        Placement { path: link.clone(), content: Content::Link(PathBuf::from("app.key")) },
-        Placement { path: folder.join("other"), content: Content::File { bytes: Vec::new(), mode: 0o600 } },
-    ];
-    machine.place(placed.into(), Privilege::Root).await?;
-    machine.exec([Path::new("chmod"), Path::new("700"), folder], &[], Privilege::Root).await?;
-    let entry = Entry::File(b"\0\xFFkey\n".to_vec());
-    assert_eq!(machine.read_folders([folder], "app.", Privilege::Root).await?, BTreeMap::from([(key.clone(), entry), (link, Entry::Link(PathBuf::from("app.key")))]));
-    assert_eq!(machine.read_all([key.as_path(), &never], Privilege::Root).await?, BTreeMap::from([(key.clone(), b"\0\xFFkey\n".to_vec())]));
-    assert_eq!(machine.digests([key.as_path(), &never], false, Privilege::Root).await?, BTreeMap::from([(key.clone(), Hash::hash(b"\0\xFFkey\n"))]));
+    let (machine, folder) = (Machine::from(client), Path::new("/etc/closed"));
+    let [key, never] = ["app.key", "app.never"].map(|name| folder.join(name));
+    machine.write(&key, b"key", 0o600, Privilege::Root).await?;
+    machine.exec(["chmod", "700", "/etc/closed"], &[], Privilege::Root).await?;
     for hidden in [&key, &never] {
         assert_matches!(machine.read(hidden, Privilege::User).await, Err(MachineError::Io(denied)) if denied.kind() == ErrorKind::PermissionDenied);
     }
+    assert_eq!(machine.read_all([key.as_path(), &never], Privilege::Root).await?, BTreeMap::from([(key.clone(), b"key".to_vec())]));
     machine.remove(folder, Privilege::Root).await?;
     assert_eq!(machine.read(&key, Privilege::User).await?, None);
     Ok(())

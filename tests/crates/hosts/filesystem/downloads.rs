@@ -1,13 +1,15 @@
 use core::assert_matches;
 use core::error::Error;
+use core::future::pending;
+use std::collections::BTreeMap;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use hmac_sha256::Hash;
-use reqwest::{Client, StatusCode};
+use reqwest::StatusCode;
 use rstest::rstest;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -16,11 +18,47 @@ use tokio::runtime::Builder;
 use tokio::task::spawn_blocking;
 use zirbana_faults::abandoned;
 use zirbana_filesystem::downloads::Artifact;
-use zirbana_filesystem::{Download, DownloadError, replacement};
+use zirbana_filesystem::replacement::{Content, Placement, place};
+use zirbana_filesystem::{Download, DownloadError};
 
-use crate::fixtures::{Tree, watched};
+use crate::replacement::{Tree, entries, plant, watched};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct Answer {
+    bytes: Vec<u8>,
+    then_silent: bool,
+}
+
+impl Answer {
+    fn new(status: &str, body: &[u8]) -> Self {
+        let head = format!("HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n", body.len());
+        Self { bytes: [head.as_bytes(), body].concat(), then_silent: false }
+    }
+
+    fn cut(&self, length: usize, then_silent: bool) -> Self { Self { bytes: self.bytes.iter().copied().take(length).collect(), then_silent } }
+}
+
+async fn served<T>(answers: &[Answer], caller: impl AsyncFnOnce(&str) -> T) -> io::Result<T> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let url = format!("http://{}/release", listener.local_addr()?);
+    let serving = async {
+        for Answer { bytes, then_silent } in answers.iter().cycle() {
+            let (mut peer, _) = listener.accept().await?;
+            drop(peer.read(&mut [0; 1024]).await);
+            drop(peer.write_all(bytes).await);
+            if *then_silent {
+                drop(tokio::spawn(async move { peer.read_to_end(&mut Vec::new()).await }));
+            }
+        }
+        pending().await
+    };
+    tokio::select! {
+        ended = serving => ended,
+        called = caller(&url) => Ok(called),
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 enum Form {
@@ -29,173 +67,113 @@ enum Form {
 }
 
 impl Form {
-    fn packed(self, program: &str) -> io::Result<Vec<u8>> {
+    const fn program(self) -> &'static str {
+        match self {
+            Self::Executable => "tool",
+            Self::Archive => "tool/bin/tool",
+        }
+    }
+
+    fn body(self, program: &str) -> io::Result<Vec<u8>> {
         match self {
             Self::Executable => Ok(program.into()),
-            Self::Archive => {
-                let bin = Tree::folder([("tool", Tree::Link("../lib/tool".into()))]);
-                archive(&Tree::folder([("bin", bin), ("lib", Tree::folder([("tool", Tree::File(0o755, program.into()))]))]))
-            }
-        }
-    }
-}
-
-struct Installation {
-    form: Form,
-    path: PathBuf,
-    folder: TempDir,
-    client: Client,
-}
-
-impl Installation {
-    fn new(form: Form) -> io::Result<Self> {
-        let folder = TempDir::new()?;
-        Ok(Self { form, path: folder.path().join("tool"), folder, client: Client::new() })
-    }
-
-    fn program(&self) -> PathBuf {
-        match self.form {
-            Form::Executable => self.path.clone(),
-            Form::Archive => self.path.join("bin/tool"),
+            Self::Archive => archive(Content::File { bytes: program.into(), mode: 0o755 }),
         }
     }
 
-    fn tree(&self) -> io::Result<Tree> { Tree::at(self.folder.path()) }
-
-    async fn fetch(&self, url: &str, body: &[u8]) -> Result<(), DownloadError> {
-        let artifact = match self.form {
-            Form::Executable => Artifact::Executable(&self.path),
-            Form::Archive => Artifact::Archive { root: &self.path, executable: Path::new("bin/tool") },
+    async fn install(self, folder: &Path, url: &str, body: &[u8]) -> Result<(), DownloadError> {
+        let path = folder.join("tool");
+        let artifact = match self {
+            Self::Executable => Artifact::Executable(&path),
+            Self::Archive => Artifact::Archive { root: &path, executable: Path::new("bin/tool") },
         };
-        Download { url, sha256: Hash::hash(body) }.install(&self.client, artifact).await
+        Download { url, sha256: Hash::hash(body) }.install(artifact).await
     }
 
-    async fn install(&self, body: &[u8], answer: &[u8]) -> Result<Tree, DownloadError> {
-        served(answer, async |url| self.fetch(url, body).await).await??;
-        Ok(self.tree()?)
-    }
+    async fn fetch(self, folder: &Path, body: &[u8]) -> Result<(), DownloadError> { served(&[Answer::new("200 OK", body)], async |url| self.install(folder, url, body).await).await? }
 }
 
-fn archive(held: &Tree) -> io::Result<Vec<u8>> {
+fn archive(program: Content) -> io::Result<Vec<u8>> {
     let folder = TempDir::new()?;
-    held.plant(folder.path())?;
+    plant(folder.path(), &BTreeMap::from([("bin/tool".to_owned(), Tree::Leaf(program)), ("licence".to_owned(), Tree::Leaf(Content::Link("bin".into())))]))?;
     let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
     builder.follow_symlinks(false);
     builder.append_dir_all("", folder.path())?;
     builder.into_inner()?.finish()
 }
 
-fn answer(status: &str, body: &[u8]) -> Vec<u8> { [format!("HTTP/1.1 {status}\r\nconnection: close\r\ncontent-length: {}\r\n\r\n", body.len()).as_bytes(), body].concat() }
-
-async fn served<T>(answer: &[u8], caller: impl AsyncFnOnce(&str) -> T) -> io::Result<T> {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let url = format!("http://{}/release", listener.local_addr()?);
-    let serving = async {
-        loop {
-            let (mut peer, _) = listener.accept().await?;
-            drop(peer.read(&mut [0; 1024]).await);
-            drop(peer.write_all(answer).await);
-        }
-    };
-    tokio::select! {
-        ended = serving => ended,
-        called = caller(&url) => Ok(called),
-    }
-}
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::stops_anywhere(
-    |body: &[u8]| {
-        let whole = answer("200 OK", body);
-        (0..whole.len()).map(|length| whole.iter().copied().take(length).collect::<Vec<_>>()).collect::<Vec<_>>()
-    },
-    |refused: &DownloadError| matches!(refused, DownloadError::Request { .. })
-)]
-#[case::sends_other_bytes(|_: &[u8]| vec![answer("200 OK", b"other")], |refused: &DownloadError| matches!(refused, DownloadError::Digest { found, .. } if *found == Hash::hash(b"other")))]
-#[case::refuses(
-    |_: &[u8]| vec![answer("404 Not Found", b"withdrawn")],
-    |refused: &DownloadError| matches!(refused, DownloadError::Status { status: StatusCode::NOT_FOUND, body, .. } if body == "withdrawn")
-)]
-#[tokio::test]
-async fn an_installation_stays_as_it_was_when_the_server(
-    #[values(Form::Executable, Form::Archive)] form: Form,
-    #[case] answers: fn(&[u8]) -> Vec<Vec<u8>>,
-    #[case] is_named: fn(&DownloadError) -> bool,
-) -> Result<(), Box<dyn Error>> {
-    let place = Installation::new(form)?;
-    let [old, new] = [form.packed("old")?, form.packed("new")?];
-    let before = place.install(&old, &answer("200 OK", &old)).await?;
-    for sent in answers(&new) {
-        let refused = place.install(&new, &sent).await.err().ok_or("the new program was installed")?;
-        assert!(is_named(&refused), "{refused:?} after {} bytes", sent.len());
-        assert_eq!(place.tree()?, before, "after {} bytes", sent.len());
+#[tokio::test(start_paused = true)]
+async fn an_installation_stays_as_it_was_until_a_server_sent_the_new_one_whole(#[values(Form::Executable, Form::Archive)] form: Form) -> Result<(), Box<dyn Error>> {
+    let folder = TempDir::new()?;
+    let [old, new] = [form.body("old")?, form.body("new")?];
+    form.fetch(folder.path(), &old).await?;
+    let before = entries(folder.path())?;
+    let whole = Answer::new("200 OK", &new);
+    let refused = async |answer: Answer| {
+        let ended = served(&[answer], async |url| form.install(folder.path(), url, &new).await).await?;
+        Ok::<_, io::Error>((ended.err(), entries(folder.path())? == before))
+    };
+    for (length, then_silent) in (0..whole.bytes.len()).flat_map(|length| [(length, false), (length, true)]) {
+        assert_matches!(refused(whole.cut(length, then_silent)).await?, (Some(DownloadError::Request { .. }), true), "after {length} bytes, silent: {then_silent}");
     }
+    assert_matches!(refused(Answer::new("200 OK", b"other")).await?, (Some(DownloadError::Digest { found, .. }), true) if found == Hash::hash(b"other"));
+    assert_matches!(refused(Answer::new("404 Not Found", b"withdrawn")).await?, (Some(DownloadError::Status { status: StatusCode::NOT_FOUND, body, .. }), true) if body == "withdrawn");
+    let recovering = [whole.cut(9, false), whole.cut(40, true), Answer::new("503 Service Unavailable", b""), whole];
+    served(&recovering, async |url| form.install(folder.path(), url, &new).await).await??;
+    assert_eq!(fs_err::read(folder.path().join(form.program()))?, b"new");
     Ok(())
 }
 
 #[rstest]
-#[case::missing(Tree::Absent)]
-#[case::one_nobody_may_run(Tree::File(0o644, b"new".to_vec()))]
-#[case::a_folder(Tree::folder([]))]
-#[case::a_link_that_leaves_it(Tree::Link("/bin/sh".into()))]
+#[case::is_missing(Content::Absent)]
+#[case::may_not_run(Content::File { bytes: b"new".to_vec(), mode: 0o644 })]
+#[case::is_a_link_elsewhere(Content::Link("/bin/sh".into()))]
 #[tokio::test]
-async fn an_archive_is_refused_whose_program_is(#[case] program: Tree) -> Result<(), Box<dyn Error>> {
-    let place = Installation::new(Form::Archive)?;
-    let [old, new] = [Form::Archive.packed("old")?, archive(&Tree::folder([("bin", Tree::folder([("tool", program)]))]))?];
-    let before = place.install(&old, &answer("200 OK", &old)).await?;
-    assert_matches!(place.install(&new, &answer("200 OK", &new)).await, Err(DownloadError::MissingExecutable { executable, .. }) if executable == Path::new("bin/tool"));
-    assert_eq!(place.tree()?, before);
+async fn an_installation_is_refused_or_fetched_again_only_when_its_program(#[case] program: Content) -> Result<(), Box<dyn Error>> {
+    for form in [Form::Executable, Form::Archive] {
+        let (folder, body) = (TempDir::new()?, form.body("new")?);
+        form.fetch(folder.path(), &body).await?;
+        let installed = entries(folder.path())?;
+        form.install(folder.path(), "no address", &body).await?;
+        place([Placement { path: folder.path().join(form.program()), content: program.clone() }])?;
+        form.fetch(folder.path(), &body).await?;
+        assert_eq!(entries(folder.path())?, installed, "{form:?}");
+    }
+    let (folder, broken) = (TempDir::new()?, archive(program)?);
+    place([Placement { path: folder.path().join("tool.staged/left"), content: Content::File { bytes: b"by a killed installer".to_vec(), mode: 0o644 } }])?;
+    assert_matches!(Form::Archive.fetch(folder.path(), &broken).await, Err(DownloadError::MissingExecutable { executable, .. }) if executable == Path::new("bin/tool"));
+    assert_eq!(entries(folder.path())?.into_keys().collect::<Vec<_>>(), ["tool.lock"]);
     Ok(())
 }
 
 #[rstest]
-#[case::is_missing(Tree::Absent)]
-#[case::may_not_run(Tree::File(0o644, b"new".to_vec()))]
-#[case::is_a_link_elsewhere(Tree::Link("/bin/sh".into()))]
-#[tokio::test]
-async fn an_installation_is_fetched_again_only_once_its_program(#[values(Form::Executable, Form::Archive)] form: Form, #[case] damage: Tree) -> Result<(), Box<dyn Error>> {
-    let place = Installation::new(form)?;
-    let new = form.packed("new")?;
-    let installed = place.install(&new, &answer("200 OK", &new)).await?;
-    place.fetch("no address", &new).await?;
-    replacement::remove(&place.program())?;
-    damage.plant(&place.program())?;
-    assert_eq!(place.install(&new, &answer("200 OK", &new)).await?, installed);
-    Ok(())
-}
-
-#[rstest]
-fn a_program_stands_whole_while_its_installation_is_dropped_at_each_await(#[values(Form::Executable, Form::Archive)] form: Form) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let place = Installation::new(form)?;
+fn a_program_stands_whole_while_one_of_two_installers_leaves_at_each_await(#[values(Form::Executable, Form::Archive)] form: Form) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let folder = TempDir::new()?;
     let runtime = Builder::new_current_thread().enable_all().max_blocking_threads(1).build()?;
-    let [old, new] = [form.packed("old")?, form.packed("new")?];
-    let [old_answer, new_answer] = [&old, &new].map(|body| answer("200 OK", body));
-    let after = runtime.block_on(place.install(&new, &new_answer))?;
-    let before = runtime.block_on(place.install(&old, &old_answer))?;
-    let dropping = async || {
+    let [old, new] = [form.body("old")?, form.body("new")?];
+    runtime.block_on(form.fetch(folder.path(), &new))?;
+    let after = entries(folder.path())?;
+    let leaving = async || {
         for polls in 0.. {
-            let ended = served(&new_answer, async |url| abandoned(polls, place.fetch(url, &new)).await).await?.transpose()?;
+            form.fetch(folder.path(), &old).await?;
+            let (left, stayed) = tokio::join!(abandoned(polls, form.fetch(folder.path(), &new)), form.fetch(folder.path(), &new));
+            stayed?;
             spawn_blocking(|| ()).await?;
-            let held = place.tree()?;
-            assert!(held == after || (ended.is_none() && held == before), "dropped after {polls} polls: {held:?}");
-            assert_eq!(place.install(&new, &new_answer).await?, after, "repeated after {polls} polls");
-            assert_eq!(place.install(&old, &old_answer).await?, before, "replaced after {polls} polls");
-            if ended.is_some() {
+            assert_eq!(entries(folder.path())?, after, "one left after {polls} polls");
+            if left.transpose()?.is_some() {
                 break;
             }
         }
         Ok::<_, Box<dyn Error + Send + Sync>>(())
     };
-    watched(
-        || runtime.block_on(dropping()),
-        || {
-            let program = fs_err::File::open(place.program())?;
-            let mode = program.metadata()?.permissions().mode() & 0o777;
-            let text = io::read_to_string(program)?;
-            assert!(mode == 0o755 && ["old", "new"].contains(&text.as_str()), "a reader finds `{text}` with mode {mode:o}");
-            Ok(())
-        },
-    )?
+    let read = || {
+        let program = fs_err::File::open(folder.path().join(form.program()))?;
+        let (mode, text) = (program.metadata()?.permissions().mode() & 0o7777, io::read_to_string(program)?);
+        assert!(mode == 0o755 && ["old", "new"].contains(&text.as_str()), "a reader finds `{text}` with mode {mode:o}");
+        Ok(())
+    };
+    watched(|| runtime.block_on(leaving()), read)?
 }

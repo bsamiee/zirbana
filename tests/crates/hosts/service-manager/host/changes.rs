@@ -81,7 +81,8 @@ async fn whatever_was_applied_leaves_nothing_to_change() -> Result<(), Box<dyn E
 
     services.reconcile(PREFIX, &[], PARALLEL).await.map_err(first)?;
     let left = services.observe(PREFIX, &[]).await.map_err(first)?;
-    assert_eq!((left.files, left.services), (BTreeMap::new(), BTreeMap::new()), "withdrawn services leave nothing");
+    let files = left.files.into_keys().filter(|path| path.extension().is_none_or(|kind| kind != "lock")).collect::<Vec<_>>();
+    assert_eq!((files, left.services), (Vec::new(), BTreeMap::new()), "withdrawn services leave nothing but the lock of their owner");
     assert_eq!(container.exec(&["ls", "/var/lib/systemd/linger"])?, "", "no login setting changed");
     Ok(())
 }

@@ -3,5 +3,5 @@
 mod commands;
 mod docker;
 mod facts;
-mod files;
-mod locks;
+#[cfg(feature = "opentelemetry")]
+mod statistics;

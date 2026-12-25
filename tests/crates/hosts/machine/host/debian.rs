@@ -2,11 +2,13 @@ use core::assert_matches;
 use core::error::Error;
 use core::time::Duration;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use futures::StreamExt;
+use hmac_sha256::Hash;
 use rstest::rstest;
 use tokio::time::timeout;
+use zirbana_filesystem::Download;
 use zirbana_machine::commands::{Privilege, shell};
 use zirbana_machine::docker::{Installation, Membership};
 use zirbana_machine::facts::network::{Interface, Route};
@@ -35,14 +37,25 @@ async fn a_dropped_command_ends_there_with_every_process_it_started(#[case] priv
 }
 
 #[tokio::test]
-async fn a_bare_host_takes_a_package_and_a_kernel_setting() -> Result<(), Box<dyn Error>> {
+async fn a_bare_host_takes_a_package_a_program_and_a_kernel_setting() -> Result<(), Box<dyn Error>> {
+    const EARLIER: &str = "printf later >/srv/program; printf earlier >/usr/local/bin/program; chmod 700 /usr/local/bin/program";
     let (_container, client) = Container::start().await?;
-    let machine = Machine::from(client);
-    assert_matches!(Installation::observe(&machine, "docker").await?, Installation { release: None, reachable: false, cli: false, service_active: false, membership: Membership::Absent });
+    let (machine, patience) = (Machine::from(client), Duration::from_mins(2));
+    assert_eq!(Installation::observe(&machine, "docker").await?, Installation { release: None, reachable: false, cli: false, service_active: false, membership: Membership::Absent });
 
-    let patience = Duration::from_mins(2);
-    machine.ensure_program("tree", "tree", patience).await?;
-    assert_eq!(machine.find_programs("/usr/local/bin:/usr/bin".as_ref(), ["tree"], Privilege::User).await?, BTreeMap::from([("tree".to_owned(), PathBuf::from("/usr/bin/tree"))]));
+    machine.ensure_program("curl", "curl", patience).await?;
+    machine.exec(shell(EARLIER, [""; 0]), &[], Privilege::Root).await?;
+    let path = Path::new("/usr/local/bin/program");
+    let held = async || machine.exec(["sh", "-c", "stat -c %a $0 && cat $0 && ls -A /usr/local/bin", "/usr/local/bin/program"], &[], Privilege::Root).await;
+    for (url, body, want) in [
+        ("file:///srv/program", b"other", "700\nearlierprogram\n"),
+        ("file:///srv/never", b"later", "700\nearlierprogram\n"),
+        ("file:///srv/program", b"later", "755\nlaterprogram\n"),
+        ("file:///srv/never", b"later", "755\nlaterprogram\n"),
+    ] {
+        let installed = machine.install(&Download { url, sha256: Hash::hash(body) }, path, Privilege::Root).await;
+        assert_eq!((String::from_utf8(held().await?)?.as_str(), installed.is_ok()), (want, want.starts_with("755")), "`{url}`: {installed:?}");
+    }
 
     machine.ensure_program("ip", "iproute2", patience).await?;
     let interfaces = Interface::observe(&machine).await?;
@@ -52,9 +65,9 @@ async fn a_bare_host_takes_a_package_and_a_kernel_setting() -> Result<(), Box<dy
     assert!(!BlockDevice::observe(&machine).await?.is_empty(), "a privileged container lists the disks of its host");
 
     let settings = BTreeMap::from([("net.ipv4.ip_forward", "1".to_owned()), ("net.ipv4.ping_group_range", "0 100".to_owned())]);
-    assert!(sysctl::reconcile(&machine, "example", &settings).await?);
-    assert!(!sysctl::reconcile(&machine, "example", &settings).await?, "a second run changes nothing");
-    assert!(sysctl::reconcile(&machine, "example", &BTreeMap::new()).await?);
-    assert_eq!(machine.read(Path::new("/etc/sysctl.d/example.conf"), Privilege::Root).await?, None);
+    for (wanted, is_changed) in [(&settings, true), (&settings, false), (&BTreeMap::new(), true), (&BTreeMap::new(), false)] {
+        assert_eq!(sysctl::reconcile(&machine, "example", wanted).await?, is_changed, "{wanted:?}");
+        assert_eq!((sysctl::matches(&machine, wanted).await?, machine.read(Path::new("/etc/sysctl.d/example.conf"), Privilege::Root).await?.is_some()), (true, !wanted.is_empty()));
+    }
     Ok(())
 }
