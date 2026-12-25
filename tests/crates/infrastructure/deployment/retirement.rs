@@ -57,6 +57,7 @@ const ORIGINAL: Uuid = uuid!("6d1f0c52-93b7-4e08-a5c4-27e81b90d3f6");
 enum Unknown {
     Forbidden,
     NoRoute,
+    Garbled,
     Silent,
 }
 
@@ -65,6 +66,7 @@ impl IntoResponse for Unknown {
         match self {
             Self::Forbidden => StatusCode::FORBIDDEN.into_response(),
             Self::NoRoute => (StatusCode::NOT_FOUND, "{}").into_response(),
+            Self::Garbled => "<html>".into_response(),
             Self::Silent => Body::from_stream(stream::iter([Err::<Bytes, _>(io::Error::from(io::ErrorKind::ConnectionReset))])).into_response(),
         }
     }
@@ -78,16 +80,10 @@ enum Answer {
     Replaced,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct Loss {
-    has_receipt: bool,
-    then: Answer,
-}
-
 #[derive(Debug, Default)]
 struct Incus {
     answers: BTreeMap<String, Answer>,
-    loss: Option<Loss>,
+    loss: Option<(bool, Answer)>,
     removed: Vec<String>,
 }
 
@@ -105,7 +101,7 @@ impl Incus {
             (&Method::GET, _) if is_expired => Some((StatusCode::NOT_FOUND, json!({"type": "error", "error_code": 404, "error": "Not Found"}).to_string()).into_response()),
             (&Method::DELETE, _) => {
                 self.removed.push(path.to_owned());
-                let Loss { has_receipt, then } = self.loss?;
+                let (has_receipt, then) = self.loss?;
                 self.answers.insert(path.to_owned(), then);
                 let accepted = json!({"metadata": {"id": ORIGINAL, "status_code": 103, "err": ""}}).to_string();
                 Some((StatusCode::ACCEPTED, if has_receipt { accepted.into_response() } else { Unknown::Silent.into_response() }).into_response())
@@ -161,11 +157,11 @@ struct Ledger {
     is_adopted: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct Stated {
     declared: Vec<Object>,
-    protected: Vec<Object>,
-    renamed: Vec<Object>,
+    protected: Vec<Object> = Vec::new(),
+    renamed: Vec<Object> = Vec::new(),
 }
 
 impl Stated {
@@ -201,13 +197,13 @@ impl Stated {
 
 // --- [MODEL]
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 struct Round {
     stated: Stated,
     is_applied: bool,
-    named: Vec<Object>,
-    answers: BTreeMap<Object, Answer>,
-    is_late: bool,
+    named: Vec<Object> = Vec::new(),
+    answers: BTreeMap<Object, Answer> = BTreeMap::new(),
+    is_late: bool = false,
 }
 
 #[derive(Debug)]
@@ -288,8 +284,11 @@ impl Account {
 
     async fn apply(&self, document: &Document, refused: Option<Object>) -> Outcome {
         let Checkout { environment, host, .. } = &self.checkout;
+        let t0 = std::time::Instant::now();
         let proposal = Proposal::prepare(&Run::new("plan", Timestamp::now()), document, environment, &BTreeSet::new(), host).await?;
+        eprintln!("T prepare {}", t0.elapsed().as_millis()); let t0 = std::time::Instant::now();
         let failures = Box::pin(proposal.apply(&Run::new("apply", Timestamp::now()), None)).await?.outcome.failures;
+        eprintln!("T apply {}", t0.elapsed().as_millis());
         let failed = failures.iter().map(|failure| match failure {
             DeploymentError::At { subject: Subject::Declared(address), .. } => address.to_string(),
             DeploymentError::Change(error) => error.address.to_string(),
@@ -304,12 +303,15 @@ impl Account {
     async fn destroy(&self, document: &Document, data: &BTreeSet<String>, answers: [&BTreeMap<String, Answer>; 2]) -> Result<Option<BTreeSet<String>>, DeploymentError> {
         let (Checkout { environment, host, .. }, [reviewed, applied], run) = (&self.checkout, answers, Run::new("destroy", Timestamp::now()));
         self.peer().answers.clone_from(reviewed);
+        let t0 = std::time::Instant::now();
         let planned = Box::pin(plan(&run, document, environment, host, Selection::Obsolete { data: data.clone() })).await;
+        eprintln!("T plan {} {:?}", t0.elapsed().as_millis(), reviewed.values().collect::<Vec<_>>()); let t0 = std::time::Instant::now();
         self.peer().answers.clone_from(applied);
         let settled = match planned {
             Ok(planned) => Box::pin(planned.apply(&run, document, host)).await,
             Err(error) => Err(error),
         };
+        eprintln!("T destroy {} {:?}", t0.elapsed().as_millis(), applied.values().collect::<Vec<_>>());
         self.peer().answers.clear();
         match settled {
             Err(DeploymentError::Destination { .. }) => Ok(None),
@@ -343,7 +345,7 @@ fn native(state: &Snapshot, address: &str) -> Outcome<String> {
 fn ledgers() -> impl Strategy<Value = Ledger> { (option::of(Just(ELSEWHERE)), any::<bool>()).prop_map(|(owner, is_adopted)| Ledger { owner, is_adopted }) }
 
 fn answers() -> impl Strategy<Value = BTreeMap<Object, Answer>> {
-    let unknown = || select(vec![Unknown::Forbidden, Unknown::NoRoute, Unknown::Silent]);
+    let unknown = || select(vec![Unknown::Forbidden, Unknown::NoRoute, Unknown::Garbled]);
     let answer = prop_oneof![Just(Answer::Holds), unknown().prop_map(Answer::Unlisted), unknown().prop_map(Answer::Unread), Just(Answer::Replaced)];
     uniform4(option::weighted(0.3, answer)).prop_map(|drawn| {
         let answered = Object::ALL.into_iter().zip(drawn).filter_map(|(object, said)| Some((object, said?)));
@@ -361,13 +363,13 @@ fn rounds() -> impl Strategy<Value = Vec<Round>> {
         let stated = (Just(declared), protected, some(0)).prop_map(|(declared, protected, renamed)| Stated { declared, protected, renamed });
         (stated, any::<bool>(), named, answers(), any::<bool>()).prop_map(|(stated, is_applied, named, answers, is_late)| Round { stated, is_applied, named, answers, is_late })
     });
-    vec(round, 1..6)
+    let first = Round { stated: Stated { declared: Object::ALL.to_vec(), .. }, is_applied: true, .. };
+    vec(round, 1..6).prop_map(move |later| iter::once(first.clone()).chain(later).collect())
 }
 
 async fn follows(ledger: Ledger, rounds: &[Round]) -> Outcome {
     let (account, mut model, healthy) = (Account::open(ledger).await?, Model::default(), BTreeMap::new());
-    let first = Round { stated: Stated { declared: Object::ALL.to_vec(), ..Stated::default() }, is_applied: true, ..Round::default() };
-    for round in iter::once(&first).chain(rounds) {
+    for round in rounds {
         let document = round.stated.document(&account.checkout.host.home, ledger)?;
         if round.is_applied {
             account.apply(&document, model.apply(&round.stated, ledger)).await?;
@@ -431,7 +433,7 @@ async fn an_unconfirmed_deletion_stays_one_request_until_its_object_is_known_to_
         Ok::<_, serde_json::Error>(())
     });
     recording.await??;
-    let stated = Stated { declared: target.into_iter().chain([Object::Source]).collect(), ..Stated::default() };
+    let stated = Stated { declared: target.into_iter().chain([Object::Source]).collect(), .. };
     account.apply(&stated.document(&account.checkout.host.home, ledger)?, None).await?;
     let owned = account.checkout.state().await?;
     let address = target.map_or_else(|| "machine:worker".to_owned(), |object| object.name().to_owned());
@@ -439,7 +441,7 @@ async fn an_unconfirmed_deletion_stays_one_request_until_its_object_is_known_to_
     let production = Environment { retire_machines: if target.is_none() { retired } else { Vec::new() }, ..Environment::new(Id::parse_name("production")?) };
     let document = Document { environments: vec![production], ..Document::new(literal!(Name, "tools")) };
     let (plain, hidden) = (BTreeMap::new(), BTreeMap::from([(path.clone(), unknown)]));
-    account.peer().loss = Some(Loss { has_receipt, then: unknown });
+    account.peer().loss = Some((has_receipt, unknown));
     let first = account.destroy(&document, &data, [&plain, &plain]).await?;
     assert_eq!((first, account.peer().removed.as_slice()), (Some(BTreeSet::new()), [path.clone()].as_slice()), "{address} was asked to go and nobody knows whether it did");
     let pending = account.checkout.state().await?;

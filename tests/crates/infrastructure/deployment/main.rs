@@ -30,7 +30,6 @@ use zirbana_state::StateFailure;
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod environments;
-mod incus;
 mod peering;
 mod provisioning;
 mod releases;

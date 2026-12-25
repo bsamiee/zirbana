@@ -116,7 +116,7 @@ impl Supplier {
         let is_hidden = self.held().hidden.is_some_and(|part| path.contains(part));
         match path.rsplit_once("/actions/") {
             _ if is_hidden => reply(StatusCode::FORBIDDEN, "{}"),
-            Some(_) => completed(),
+            Some((_, action)) => completed(action),
             None => self.shelf.answer(request).await,
         }
     }
@@ -133,7 +133,7 @@ impl Supplier {
         self.held().sent.push(format!("{verb} {kind}"));
         match effect(&stated) {
             _ if is_joined => reply(StatusCode::FORBIDDEN, "{}"),
-            Some(effect) if self.edit(&place, &effect).await => completed(),
+            Some(effect) if self.edit(&place, &effect).await => completed("1"),
             Some(_) => reply(StatusCode::NOT_FOUND, "{}"),
             None => self.shelf.answer(request).await,
         }
@@ -180,7 +180,7 @@ fn versioned(mut answer: Reply, version: u64, modified: &Timestamp) -> Reply {
     answer
 }
 
-fn completed() -> Reply { reply(StatusCode::CREATED, json!({ "action": { "id": 1, "status": "completed" } }).to_string()) }
+fn completed(action: &str) -> Reply { reply(StatusCode::CREATED, format!(r#"{{"action":{{"id":{action},"status":"completed"}}}}"#)) }
 
 fn effect(stated: &Value) -> Option<Value> {
     let (droplet, size) = (at(stated, "/droplet_id"), at(stated, "/size"));
@@ -228,7 +228,7 @@ fn digitalocean() -> Shelf {
             let sold = json!({ "slug": size, "available": true, "regions": ["fra1"], "vcpus": 1, "memory": 1024, "disk": 25, "architecture": "x86_64" });
             objects.stock("sizes", &format!("sizes/{size}"), &sold);
         }
-        objects.publish("droplets", &json!({ "status": "off" }));
+        objects.publish("reserved_ips", &json!({ "region": { "slug": "fra1" } }));
         objects.stock("regions", "regions/fra1", &json!({ "slug": "fra1", "available": true, "sizes": ["s-1vcpu-1gb", "s-2vcpu-2gb"] }));
         objects.stock("limits", "account/resource_limits", &json!([{ "resource": "droplet_count", "limit": 25 }]));
     })

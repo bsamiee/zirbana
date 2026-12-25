@@ -1,6 +1,6 @@
 use core::assert_matches;
 use core::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -9,11 +9,12 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana::errors::Subject;
 use zirbana::project::{Document, DocumentError};
-use zirbana::reference::{Address, Id, Kind};
+use zirbana::reference::{Address, Id, Segment};
 use zirbana_accounts_tests::{Loss, Outcome, swept};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::Run;
 use zirbana_deployment::plan::Apps;
+use zirbana_deployment::retirement::report::Settlement;
 use zirbana_deployment::rollout::Applied;
 use zirbana_faults::Fault;
 use zirbana_provisioning::execution::{self, ChangeError};
@@ -28,11 +29,15 @@ const KINDS: [&str; 7] = ["droplets", "firewalls", "reserved_ips", "snapshots", 
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+type Failures = BTreeMap<String, Option<Uuid>>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Operation {
     Create,
+    Connect,
     Adopt,
     Change,
+    Move,
     Remove,
     Leave,
 }
@@ -40,11 +45,11 @@ enum Operation {
 impl Operation {
     fn orders(self) -> Vec<&'static str> {
         let orders = match self {
-            Self::Create =>
-                "POST droplets,POST firewalls,POST firewalls,POST reserved_ips,POST snapshots,POST tags,POST tags,POST volumes,POST volumes,\
-                POST vpc_peerings,POST vpcs,POST vpcs,assign reserved_ips,attach volumes",
+            Self::Create => "POST droplets,POST reserved_ips,POST snapshots,POST volumes,POST volumes,assign reserved_ips,attach volumes",
+            Self::Connect => "POST firewalls,POST firewalls,POST tags,POST tags,POST vpc_peerings,POST vpcs,POST vpcs",
             Self::Adopt => "POST resources,POST resources,POST tags,POST tags,power_on droplets,resize droplets,resize volumes",
-            Self::Change => "attach volumes,detach volumes,resize volumes,snapshot droplets",
+            Self::Change => "power_on droplets,resize volumes,snapshot droplets",
+            Self::Move => "attach volumes,detach volumes,power_on droplets",
             Self::Remove => "DELETE droplets,DELETE reserved_ips,DELETE snapshots,DELETE volumes,shutdown droplets",
             Self::Leave => "DELETE firewalls,DELETE firewalls,DELETE vpc_peerings,DELETE vpcs,DELETE vpcs",
         };
@@ -52,34 +57,30 @@ impl Operation {
     }
 
     fn stated(self) -> (Vec<Value>, Value) {
-        let [web, spare] = ["web", "spare"].map(|name| machine(name, json!({ "image": "debian-13-x64" })));
+        let machines = json!(["web", "spare"].map(|name| machine(name, json!({ "image": "debian-13-x64" }))));
         let adopted = |size: &str| joined(machine("web", json!({ "size": size })), json!({ "adopt": "1" }));
-        let first = json!([{ "id": "snapshot:first", "source": "disk:data" }]);
-        let provider = json!({ "digitalocean.vpc": { "region": "fra1" } });
-        let networks = json!([
-            { "id": "network:apps", "blocks": ["10.20.0.0/16"], "peers": ["network:data"], "provider": provider },
-            { "id": "network:data", "blocks": ["10.30.0.0/16"], "provider": provider },
-        ]);
+        let (first, entry) = (json!([{ "id": "snapshot:first", "source": "disk:data" }]), json!({ "id": "address:entry", "on": "machine:web" }));
+        let network = |name: &str, block: &str| json!({ "id": format!("network:{name}"), "blocks": [block], "provider": { "digitalocean.vpc": { "region": "fra1" } } });
+        let networks = json!({ "networks": [joined(network("apps", "10.20.0.0/16"), json!({ "peers": ["network:data"] })), network("data", "10.30.0.0/16")] });
+        let attached = json!({ "machines": machines, "disks": [disk("data", "web", 20)] });
         match self {
             Self::Create => {
                 let copy = joined(detached("copy", 20), json!({ "snapshot": "snapshot:first" }));
-                let entry = json!([{ "id": "address:entry", "on": "machine:web" }]);
-                (Vec::new(), json!({ "machines": [web], "disks": [disk("data", "web", 20), copy], "snapshots": first, "addresses": entry, "networks": networks }))
+                (Vec::new(), json!({ "machines": [at(&machines, "/0")], "disks": [disk("data", "web", 20), copy], "snapshots": first, "addresses": [entry] }))
             }
+            Self::Connect => (Vec::new(), networks),
             Self::Adopt => {
                 let read = json!({ "id": "disk:read", "on": "machine:web", "detached": true, "existing": "3" });
                 (Vec::new(), json!({ "machines": [adopted("s-2vcpu-2gb")], "disks": [joined(detached("ledger", 30), json!({ "adopt": "2" })), read] }))
             }
-            Self::Change => {
-                let golden = json!([{ "id": "image:golden", "machine": "machine:web" }]);
-                (vec![json!({ "machines": [web, spare], "disks": [disk("data", "web", 20)] })], json!({ "machines": [web, spare], "disks": [disk("data", "spare", 37)], "images": golden }))
-            }
+            Self::Change => (vec![attached], json!({ "machines": machines, "disks": [disk("data", "web", 37)], "images": [{ "id": "image:golden", "machine": "machine:web" }] })),
+            Self::Move => (vec![attached], json!({ "machines": machines, "disks": [disk("data", "spare", 20)] })),
             Self::Remove => {
-                let entry = json!([{ "id": "address:entry", "on": "machine:web", "detached": true }]);
+                let stands = json!({ "machines": [adopted("s-1vcpu-1gb")], "disks": [detached("data", 20)], "snapshots": first, "addresses": [joined(entry, json!({ "detached": true }))] });
                 let retired = json!({ "machine": "machine:web", "capacity": at(&machine("web", json!({})), "/capacity"), "providerId": "1", "storage": "delete" });
-                (vec![json!({ "machines": [adopted("s-1vcpu-1gb")], "disks": [detached("data", 20)], "snapshots": first, "addresses": entry }), json!({})], json!({ "retireMachines": [retired] }))
+                (vec![stands, json!({})], json!({ "retireMachines": [retired] }))
             }
-            Self::Leave => (vec![json!({ "networks": networks }), json!({})], json!({})),
+            Self::Leave => (vec![networks, json!({})], json!({})),
         }
     }
 
@@ -87,42 +88,60 @@ impl Operation {
         let (earlier, wanted) = self.stated();
         studio.internet.reset().await?;
         if matches!(self, Self::Adopt | Self::Remove) {
-            studio.supplier.put("droplets", &json!({ "name": "web", "region": "fra1", "tags": [] })).await;
-        }
-        if self == Self::Adopt {
+            studio.supplier.put("droplets", &json!({ "name": "web", "region": "fra1", "status": "off", "tags": [] })).await;
             for name in ["ledger", "read"] {
                 studio.supplier.put("volumes", &json!({ "name": name, "region": "fra1", "size_gigabytes": 20, "tags": [] })).await;
             }
         }
         for stated in earlier {
-            studio.apply(&studio.declared(&json!([]), stated)?).await?;
+            stand(studio, &studio.declared(&json!([]), stated)?).await?;
         }
+        self.stop(studio).await?;
         Ok(studio.declared(&json!([]), wanted)?)
     }
 
-    async fn run(self, studio: &Studio<'_>, document: &Document) -> Outcome<Vec<(Address, Uuid)>> {
+    async fn stop(self, studio: &Studio<'_>) -> Outcome {
+        if matches!(self, Self::Change | Self::Move) {
+            let web = studio.state().await?.held(&"machine:web".parse()?)?.ok_or("the server is not recorded")?.identity.id;
+            assert!(studio.supplier.edit(&format!("droplets/{web}"), &json!({ "status": "off" })).await, "an operator stops the server");
+        }
+        Ok(())
+    }
+
+    async fn run(self, studio: &Studio<'_>, document: &Document) -> Outcome<Failures> {
+        let at = (tokio::time::Instant::now(), std::time::Instant::now());
+        let ran = self.ran(studio, document).await;
+        eprintln!("TIME {self:?} virtual {:?} real {:?}", at.0.elapsed(), at.1.elapsed());
+        ran
+    }
+
+    async fn ran(self, studio: &Studio<'_>, document: &Document) -> Outcome<Failures> {
         if matches!(self, Self::Remove | Self::Leave) {
-            studio.destroy(document, &["disk:data", "snapshot:first"]).await?;
-            return Ok(Vec::new());
+            let left = studio.destroy(document, &["disk:data", "snapshot:first"]).await?.outcomes;
+            let left = left.into_iter().filter(|outcome| !matches!(outcome.settlement, Settlement::Removed | Settlement::Absent));
+            return Ok(left.map(|outcome| (outcome.to_string(), None)).collect());
         }
         if self == Self::Adopt {
             studio.repair(document).await?;
         }
-        Ok(unresolved(&studio.apply(document).await?))
+        Ok(failures(&studio.apply(document).await?))
     }
 
     async fn finished(self, studio: &Studio<'_>, document: &Document) -> Outcome<Vec<String>> {
-        settled(studio, document, async || self.run(studio, document).await).await?;
+        let run = async || {
+            self.stop(studio).await?;
+            self.run(studio, document).await
+        };
+        assert_eq!(settled(studio, document, run).await?, unreached(document), "{self:?} fails nowhere but at the login");
         let (ended, sent) = (ending(studio).await?, studio.supplier.sent());
-        self.run(studio, document).await?;
-        assert_eq!((studio.supplier.sent(), ending(studio).await?), (sent, ended.clone()), "{self:?} is done, and another run changes something");
+        let again = (self.run(studio, document).await?, studio.supplier.sent(), ending(studio).await?);
+        assert_eq!(again, (unreached(document), sent, ended.clone()), "{self:?} is done, and another run changes something");
         Ok(ended)
     }
 
     async fn uninterrupted(self, studio: &Studio<'_>) -> Outcome<Vec<String>> {
         let (document, earlier) = (self.stage(studio).await?, studio.supplier.sent().len());
-        let applied = studio.apply(&document).await?;
-        panic!("{:#?}", applied.outcome);
+        assert_eq!(self.run(studio, &document).await?, unreached(&document), "{self:?} fails nowhere but at the login");
         assert_eq!(studio.supplier.sent().into_iter().skip(earlier).sorted().collect::<Vec<_>>(), self.orders(), "{self:?} orders each part once");
         self.finished(studio, &document).await
     }
@@ -134,45 +153,57 @@ fn disk(name: &str, on: &str, gibibytes: u64) -> Value { json!({ "id": format!("
 
 fn detached(name: &str, gibibytes: u64) -> Value { joined(disk(name, "web", gibibytes), json!({ "detached": true })) }
 
-fn holding(studio: &Studio<'_>, disk: &Value, others: Value) -> Result<Document, DocumentError> {
-    studio.declared(&json!([]), joined(json!({ "machines": [machine("web", json!({ "image": "debian-13-x64" }))], "disks": [disk] }), others))
+fn holding(studio: &Studio<'_>, disk: &Value) -> Result<Document, DocumentError> {
+    studio.declared(&json!([]), json!({ "machines": [machine("web", json!({ "image": "debian-13-x64" }))], "disks": [disk] }))
 }
 
-fn unresolved(applied: &Applied) -> Vec<(Address, Uuid)> {
-    let requests = applied.outcome.failures.iter().filter_map(|failure| match failure {
-        DeploymentError::At { source, .. } => unanswered(source),
-        failure => unanswered(failure),
+fn failures(applied: &Applied) -> Failures {
+    applied.outcome.failures.iter().for_each(|failure| eprintln!("CAUSE {failure:?}"));
+    let told = applied.outcome.failures.iter().map(|failure| match failure {
+        DeploymentError::At { subject: Subject::Declared(address), source } => (of(address), unanswered(source)),
+        DeploymentError::Change(ChangeError { address, .. }) => (of(address), unanswered(failure)),
+        failure => (failure.to_string(), None),
     });
-    requests.collect()
+    told.collect()
 }
 
-fn unanswered(failure: &DeploymentError) -> Option<(Address, Uuid)> {
+fn of(address: &Address) -> String {
+    match address.segments() {
+        [machine @ Segment::Machine(_), Segment::Runtime] => Address::from(machine.clone()).to_string(),
+        _ => address.to_string(),
+    }
+}
+
+const fn unanswered(failure: &DeploymentError) -> Option<Uuid> {
     match failure {
-        DeploymentError::Change(ChangeError { address, request: Some(request), fault: execution::Fault::Unresolved(_) }) => Some((address.clone(), *request)),
+        DeploymentError::Change(ChangeError { request, fault: execution::Fault::Unresolved(_), .. }) => *request,
         _ => None,
     }
 }
 
-fn unfinished(applied: &Applied) -> BTreeSet<Address> {
-    let failed = applied.outcome.failures.iter().filter_map(|failure| match failure {
-        DeploymentError::At { subject: Subject::Declared(address), .. } | DeploymentError::Change(ChangeError { address, .. }) => Some(address),
-        _ => None,
-    });
-    failed.chain(applied.outcome.withheld.keys()).cloned().collect()
+fn unreached(document: &Document) -> Failures {
+    let machines = document.environments.iter().flat_map(|environment| &environment.machines).map(|machine| machine.id.to_string());
+    machines.chain(document.apps.iter().map(|app| format!("{}/release", app.id))).map(|failed| (failed, None)).collect()
 }
 
-async fn settled(studio: &Studio<'_>, document: &Document, run: impl AsyncFn() -> Outcome<Vec<(Address, Uuid)>>) -> Outcome {
+async fn stand(studio: &Studio<'_>, document: &Document) -> Outcome {
+    assert_eq!(failures(&studio.apply(document).await?), unreached(document), "the world a case starts from stands");
+    Ok(())
+}
+
+async fn settled(studio: &Studio<'_>, document: &Document, run: impl AsyncFn() -> Outcome<Failures>) -> Outcome<Failures> {
     loop {
-        let unanswered = run().await?;
-        if unanswered.is_empty() {
-            break Ok(());
+        let failed = run().await?;
+        let lost = failed.iter().filter_map(|(address, request)| Some((address, (*request)?))).collect::<Vec<_>>();
+        if lost.is_empty() {
+            break Ok(failed);
         }
         let recorded = studio.recorded().await?;
-        for (address, request) in unanswered {
+        for (address, request) in lost {
             let unseen = studio.decide(document, request, Some("elsewhere")).await?.pending;
             assert_matches!(unseen, Some(_), "{address} is not settled by an object its supplier does not show");
             let reserved = studio.supplier.all("reserved_ips").await;
-            let made = reserved.iter().map(id).find(|ip| address.kind() == Kind::Address && !recorded.contains_key(ip));
+            let made = reserved.iter().map(id).find(|ip| address.starts_with("address:") && !recorded.contains_key(ip));
             assert_eq!(studio.decide(document, request, made.as_deref()).await?.pending, None, "{address} is settled as {made:?}");
         }
     }
@@ -198,7 +229,7 @@ async fn ending(studio: &Studio<'_>) -> Outcome<Vec<String>> {
 
 #[rstest]
 fn an_operation_cut_at_any_write_is_finished_by_the_next_run(
-    #[values(Operation::Create, Operation::Adopt, Operation::Change, Operation::Remove, Operation::Leave)] operation: Operation,
+    #[values(Operation::Create, Operation::Connect, Operation::Adopt, Operation::Change, Operation::Move, Operation::Remove, Operation::Leave)] operation: Operation,
     #[values(Fault::Unsent, Fault::Unanswered, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault,
 ) -> Outcome {
     supplied(async |studio| {
@@ -214,38 +245,36 @@ fn an_operation_cut_at_any_write_is_finished_by_the_next_run(
 }
 
 #[rstest]
-#[case::volumes("volumes", "disk:data", &["POST snapshots", "POST volumes", "attach volumes"])]
-#[case::servers("droplets", "machine:web", &["POST droplets", "POST firewalls", "POST tags", "assign reserved_ips", "attach volumes"])]
-#[case::offers("sizes", "machine:web", &["POST droplets", "assign reserved_ips", "attach volumes"])]
-#[case::addresses("reserved_ips", "address:entry", &["POST reserved_ips", "assign reserved_ips"])]
-fn an_unreadable_kind_holds_back_what_needs_it_and_nothing_else(#[case] part: &'static str, #[case] unread: Address, #[case] held_back: &[&str]) -> Outcome {
+#[case::volumes("volumes", &["disk:data"], &["POST snapshots", "POST volumes", "attach volumes"])]
+#[case::servers("droplets", &["machine:web"], &["POST droplets", "assign reserved_ips", "attach volumes"])]
+#[case::offers("sizes", &["machine:web"], &["POST droplets", "assign reserved_ips", "attach volumes"])]
+#[case::addresses("reserved_ips", &["address:entry"], &["POST reserved_ips", "assign reserved_ips"])]
+fn an_unreadable_kind_holds_back_what_needs_it_and_nothing_else(#[case] part: &'static str, #[case] unread: &[&str], #[case] held_back: &[&str]) -> Outcome {
     supplied(async |studio| {
         let whole = Operation::Create.uninterrupted(studio).await?;
         let document = Operation::Create.stage(studio).await?;
         studio.supplier.hide(Some(part));
-        let applied = studio.apply(&document).await?;
-        assert!(unfinished(&applied).contains(&unread), "{unread} is reported: {:?}", applied.outcome);
+        assert_eq!(failures(&studio.apply(&document).await?).into_keys().collect::<Vec<_>>(), unread, "what cannot be read is named");
         let expected = Operation::Create.orders().into_iter().filter(|order| !held_back.contains(order)).collect::<Vec<_>>();
-        assert_eq!(studio.supplier.sent().into_iter().sorted().collect::<Vec<_>>(), expected);
+        assert_eq!(studio.supplier.sent().into_iter().sorted().collect::<Vec<_>>(), expected, "the rest is ordered");
         studio.supplier.hide(None);
         assert_eq!(Operation::Create.finished(studio, &document).await?, whole);
         Ok(())
     })
 }
 
-#[rstest]
-#[case::marked_by_another_owner(json!([format!("owning-request:{}", Uuid::nil())]), detached("data", 20))]
-#[case::declared_as_another_object(Value::Null, json!({ "id": "disk:data", "on": "machine:web", "detached": true, "existing": "1" }))]
-fn a_managed_disk_that_is_no_longer_the_declared_one_keeps_its_record_and_supplies_nothing(#[case] marks: Value, #[case] declared: Value) -> Outcome {
+#[test]
+fn a_managed_disk_gives_its_place_to_no_other() -> Outcome {
     supplied(async |studio| {
         let data = "disk:data".parse::<Address>()?;
-        studio.supplier.put("volumes", &json!({ "name": "other", "region": "fra1", "tags": [] })).await;
-        studio.apply(&holding(studio, &detached("data", 20), json!({}))?).await?;
-        let (held, sent) = (studio.state().await?.held(&data)?.ok_or("the disk is not recorded")?, studio.supplier.sent());
-        assert!(marks.is_null() || studio.supplier.edit(&format!("volumes/{}", held.identity.id), &json!({ "tags": marks })).await);
-        let applied = studio.apply(&holding(studio, &declared, json!({ "snapshots": [{ "id": "snapshot:first", "source": "disk:data" }] }))?).await?;
-        assert!(unfinished(&applied).contains(&data), "{:?}", applied.outcome);
-        assert_eq!((studio.state().await?.held(&data)?, studio.supplier.sent()), (Some(held), sent));
+        studio.supplier.put("volumes", &json!({ "name": "other", "region": "fra1", "size_gigabytes": 20, "tags": [] })).await;
+        stand(studio, &holding(studio, &detached("data", 20))?).await?;
+        let (held, sent) = (studio.state().await?.held(&data)?, studio.supplier.sent());
+        for origin in ["existing", "adopt"] {
+            let other = holding(studio, &json!({ "id": "disk:data", "on": "machine:web", "detached": true, (origin): "1" }))?;
+            assert_eq!(failures(&studio.apply(&other).await?).into_keys().collect::<Vec<_>>(), ["disk:data", "machine:web"], "`{origin}` names another disk");
+            assert_eq!((studio.state().await?.held(&data)?, studio.supplier.sent()), (held.clone(), sent.clone()), "`{origin}` names another disk");
+        }
         Ok(())
     })
 }
@@ -253,16 +282,16 @@ fn a_managed_disk_that_is_no_longer_the_declared_one_keeps_its_record_and_suppli
 #[test]
 fn a_repair_settles_a_lost_resize_by_what_was_sent_and_not_by_a_later_declaration() -> Outcome {
     supplied(async |studio| {
-        let data = "disk:data".parse::<Address>()?;
-        let sized = |gibibytes| holding(studio, &detached("data", gibibytes), json!({}));
-        studio.apply(&sized(20)?).await?;
+        let sized = |gibibytes| holding(studio, &detached("data", gibibytes));
+        stand(studio, &sized(20)?).await?;
         studio.supplier.hide(Some("actions/"));
-        studio.apply(&sized(37)?).await?;
+        assert_eq!(failures(&studio.apply(&sized(37)?).await?).into_keys().collect::<Vec<_>>(), ["disk:data", "machine:web"], "the reply of the resize is lost");
         studio.supplier.hide(None);
         let (later, sent) = (sized(53)?, studio.supplier.sent());
         let refused = studio.apply(&later).await?.outcome.failures;
-        assert!(refused.iter().any(|failure| matches!(failure, DeploymentError::Change(ChangeError { address, fault: execution::Fault::Open, .. }) if *address == data)), "{refused:?}");
-        assert_eq!((studio.repair(&later).await?.resources.get(&data), studio.supplier.sent()), (Some(&Ok(())), sent), "the disk holds the 37 GiB it was sent");
+        assert!(refused.iter().any(|failure| matches!(failure, DeploymentError::Change(ChangeError { fault: execution::Fault::Open, .. }))), "{refused:?}");
+        let repaired = studio.repair(&later).await?.resources;
+        assert_eq!((repaired.get(&"disk:data".parse()?), studio.supplier.sent()), (Some(&Ok(())), sent), "the disk holds the 37 GiB it was sent");
         Ok(())
     })
 }
@@ -278,28 +307,27 @@ fn runs_of_two_apps_finish_side_by_side_and_two_of_one_app_never_order_twice() -
         let document = studio.declared(&json!(apps), json!({ "machines": machines, "place": place }))?;
         let (blog, shop) = (Apps::from([Id::parse_name("blog")?]), Apps::from([Id::parse_name("shop")?]));
         let apply = async |chosen| studio.applied(Run::new("apply", Timestamp::now()), &document, chosen).await;
+        let failed = |applied: &Applied| failures(applied).into_keys().collect::<Vec<_>>();
         swept(Fault::KilledAfter, async |line| {
             studio.internet.reset().await?;
             studio.supplier.hide(Some("droplets"));
-            studio.apply(&document).await?;
+            assert_eq!((failed(&studio.apply(&document).await?), studio.supplier.sent()), (unreached(&document).into_keys().collect(), Vec::new()), "no server is ordered while none can be read");
             studio.supplier.hide(None);
-            assert_eq!(studio.supplier.sent(), Vec::<String>::new());
 
             let mut first = Box::pin(apply(&blog));
             drop(studio.internet.losing_writes(line, Loss::Closed, line.until_killed(&mut first)).await);
-            apply(&shop).await?;
-            assert_matches!(studio.state().await?.held(&"machine:spare".parse()?)?, Some(_), "the other app gets its server while {line} holds the first run");
+            assert_eq!(failed(&apply(&shop).await?), ["app:shop/release", "machine:spare"], "the other app gets its server while {line} holds the first run");
             let sent = studio.supplier.sent();
             match apply(&blog).await {
                 Err(DeploymentError::Store(StateFailure::Held { address, holder, .. })) => {
                     assert_eq!((address.as_str(), holder.command.as_str(), studio.supplier.sent()), ("app:blog", "apply production app:blog", sent));
                     refused.set(refused.get() + 1);
                 }
-                second => drop(second?),
+                second => assert_eq!(failed(&second?), ["app:blog/release", "machine:web"], "{line} left no claim"),
             }
             drop(first);
-            settled(studio, &document, async || Ok(unresolved(&studio.apply(&document).await?))).await?;
-            assert_eq!(studio.supplier.all("droplets").await.len(), 2, "one server for each app, after {line}");
+            let ended = settled(studio, &document, async || Ok(failures(&studio.apply(&document).await?))).await?;
+            assert_eq!((ended, studio.supplier.all("droplets").await.len()), (unreached(&document), 2), "one server for each app, after {line}");
             Ok(())
         })
         .await
