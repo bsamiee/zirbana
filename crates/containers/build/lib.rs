@@ -1,4 +1,4 @@
-#![feature(default_field_values, impl_trait_in_assoc_type, normalize_lexically)]
+#![feature(default_field_values, error_reporter, impl_trait_in_assoc_type, normalize_lexically)]
 
 mod buildkit;
 mod capture;

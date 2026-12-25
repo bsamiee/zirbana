@@ -746,7 +746,7 @@ def backups(store: Store, /, *, schedule: BackupSchedule | None = None) -> Backu
 
 
 class Node(Declaration):
-    """A package folder of a pnpm workspace."""
+    """A package folder of a Node project locked by pnpm, npm, Yarn or Bun."""
 
     __slots__ = ()
 
@@ -759,7 +759,7 @@ def node(
     cache: ListOf[str] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> Node:
-    """A package folder of a pnpm workspace.
+    """A package folder of a Node project locked by pnpm, npm, Yarn or Bun.
 
     Args:
         path: Package folder, or a .NET project file, relative to the repository root.
