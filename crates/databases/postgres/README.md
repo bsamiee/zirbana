@@ -91,7 +91,7 @@ Archives hold rows, large objects, planner statistics, extensions, settings and 
 - It refuses a role that exists with another comment than at capture, as the data would go to somebody else's login
 - Missing roles are created without a password. `reconcile` with the same owner sets the passwords. Existing roles stay as they are
 - Subscriptions are left out. `VerifiedRestore::changed` lists them, extensions of another version and materialized views that could not be refreshed
-- Databases with `pg_cron` are built as `contrib_regression`, the one other name that extension accepts. The next `recover` drops what an interruption left
+- Databases with `pg_cron` are built as `contrib_regression`, the one other name it accepts. The next `recover` drops what an interruption left
 
 ### [02.2]-[SWITCH]
 
