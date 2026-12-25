@@ -1,7 +1,9 @@
 use core::time::Duration;
 
 use jiff::{Span, SpanRelativeTo};
-use serde::{Deserialize, Serialize};
+use serde::de::Error;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_with::DeserializeAs;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -31,24 +33,19 @@ impl PositiveDuration {
 impl TryFrom<Span> for PositiveDuration {
     type Error = DurationError;
 
-    fn try_from(span: Span) -> Result<Self, Self::Error> {
-        match span.to_duration(SpanRelativeTo::days_are_24_hours()) {
-            Err(_calendar) => Err(DurationError::Calendar(span)),
-            Ok(length) if !length.is_positive() => Err(DurationError::NotPositive(span)),
-            Ok(length) if length.unsigned_abs() > Self::MAX.0 => Err(DurationError::Unbounded(span)),
-            Ok(length) => Self::new(length.unsigned_abs()).ok_or(DurationError::PartialMicrosecond(span)),
-        }
-    }
+    fn try_from(span: Span) -> Result<Self, Self::Error> { fixed(span).ok().and_then(Self::new).ok_or(DurationError(span)) }
 }
 
 #[derive(Debug, Clone, Copy, thiserror::Error)]
-pub enum DurationError {
-    #[error("`{0:#}` has no fixed length, because it counts months or years")]
-    Calendar(Span),
-    #[error("`{0:#}` is not above zero")]
-    NotPositive(Span),
-    #[error("`{0:#}` holds a part of a microsecond")]
-    PartialMicrosecond(Span),
-    #[error("`{0:#}` is longer than a thousand years")]
-    Unbounded(Span),
+#[error("`{0:#}` is not a span of time above zero in whole microseconds, up to a thousand years and with no month or year")]
+pub struct DurationError(pub Span);
+
+pub(crate) struct FixedLength;
+
+impl<'de> DeserializeAs<'de, Duration> for FixedLength {
+    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> { fixed(Span::deserialize(deserializer)?).map_err(D::Error::custom) }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn fixed(span: Span) -> Result<Duration, jiff::Error> { span.to_duration(SpanRelativeTo::days_are_24_hours()).and_then(Duration::try_from) }
