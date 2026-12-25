@@ -274,7 +274,10 @@ impl Halves {
 impl Wake for Halves {
     fn wake(self: Arc<Self>) { self.wake_by_ref(); }
 
-    fn wake_by_ref(self: &Arc<Self>) { self.0.lock().iter().for_each(Waker::wake_by_ref); }
+    fn wake_by_ref(self: &Arc<Self>) {
+        let halves = self.0.lock().clone();
+        halves.iter().for_each(Waker::wake_by_ref);
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

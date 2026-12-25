@@ -7,7 +7,7 @@ use microlp::{SolveOptions, TerminationReason};
 use nonempty_collections::NEVec;
 use strum::VariantArray;
 use zirbana::errors::grouped;
-use zirbana::reference::{Id, Kind};
+use zirbana::reference::{Address, Id, Kind};
 
 use super::evidence::{Evidence, Limits, Quota, Resource};
 use super::solver::{Program, Search};
@@ -78,10 +78,10 @@ impl<'model> Model<'model> {
     pub(super) fn crowded(&self, machine: &'model Id<{ Kind::Machine }>, demands: &[(&'model Demand, usize)]) -> impl Iterator<Item = PlacementConflict> {
         let limits = self.evidence.machines.get(machine.name());
         let resources = Resource::VARIANTS.iter().filter_map(move |&resource| {
-            let (needed, limits) = (required(demands.iter().copied(), resource), limits?);
-            let held = || required(self.neighbors(machine), resource);
-            let short = self.available(machine, limits, resource).is_some_and(|available| needed > u128::from(available));
-            short.then(|| PlacementConflict::Capacity { machine: machine.name().clone(), resource, required: needed, held: held(), observed: limits.capacity(resource) })
+            let limits = limits?;
+            let short = self.available(machine, limits, resource).is_some_and(|available| required(demands.iter().copied(), resource) > u128::from(available));
+            let (needed, held) = short.then(|| (amounts(demands.iter().copied(), resource), amounts(self.neighbors(machine), resource)))?;
+            Some(PlacementConflict::Capacity { machine: machine.name().clone(), resource, needed, held, observed: limits.capacity(resource) })
         });
         let ports = grouped::<_, _, Vec<_>>(demands.iter().flat_map(|&(demand, _)| demand.ports.iter().map(move |&port| (port, [&demand.workload]))));
         let occupied = ports.into_iter().filter_map(move |(port, claims)| {
@@ -185,4 +185,9 @@ impl<'model> Model<'model> {
 
 fn required<'demand>(placed: impl IntoIterator<Item = (&'demand Demand, usize)>, resource: Resource) -> u128 {
     placed.into_iter().map(|(demand, copies)| u128::from(demand.compute.amount(resource)) * copies as u128).sum()
+}
+
+fn amounts<'demand>(placed: impl IntoIterator<Item = (&'demand Demand, usize)>, resource: Resource) -> BTreeMap<Address, u128> {
+    let amounts = placed.into_iter().map(|(demand, copies)| (demand.workload.clone(), required([(demand, copies)], resource)));
+    amounts.filter(|(_, amount)| *amount > 0).collect()
 }

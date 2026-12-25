@@ -226,14 +226,14 @@ impl Deploying<'_> {
             [Segment::App(_), Segment::Process(_)] => return Box::pin(self.run_process(&ProcessReference::try_from(address)?, step)).await,
             [Segment::App(name), Segment::Release] => return Box::pin(self.release_app(name, step)).await,
             [container @ Segment::Container(_), Segment::Ingress] => return Box::pin(self.publish_container(&container.clone().into(), step)).await,
-            [Segment::Machine(name), Segment::Ingress] if step.change.action == Action::Remove => return Box::pin(self.leave_gateway(name, step)).await,
+            [Segment::Machine(name), Segment::Ingress, Segment::Release] => return Box::pin(self.leave_gateway(name, step)).await,
             [Segment::Machine(name), Segment::Release] => return Box::pin(self.finish_containers(name, step)).await,
             [Segment::Machine(name), Segment::Runtime] => step.bounded(Box::pin(self.prepare(name))).await?,
             [Segment::Machine(name), Segment::Services] => step.bounded(Box::pin(self.serve(name, step))).await?,
             [Segment::Machine(name), Segment::Daemons] => step.bounded(Box::pin(self.supervise(name))).await?,
             [Segment::Machine(name), Segment::Artifacts] => step.bounded(Box::pin(self.discard(name))).await?,
             [Segment::Machine(name), Segment::Ingress] => step.bounded(Box::pin(self.open_gateway(name))).await?,
-            [Segment::Zone(_), Segment::Tunnel, Segment::Runtime] => step.bounded(self.connect_tunnel(address)).await?,
+            [Segment::Zone(_), Segment::Tunnel, Segment::Runtime] => step.bounded(self.connect_tunnel(address, step.remaining()?)).await?,
             [Segment::Instance(_)] => step.bounded(self.database(address, step)).await?,
             [Segment::Instance(_), Segment::Release] => step.bounded(Box::pin(self.release_shares(address))).await?,
             [Segment::App(name), Segment::Artifacts] => step.bounded(self.acquire(name)).await?,
@@ -253,14 +253,7 @@ impl Deploying<'_> {
             _ => None,
         };
         let login = OptionFuture::from(gateway.map(|host| self.login(host))).await.transpose()?;
-        let suppliers = Suppliers {
-            topology: self.topology,
-            connections: &self.connections,
-            project: &self.operator.project,
-            ingress: self.named.public_ingress(&self.placement.routes),
-            claim: self.claim,
-            dockers: &BTreeMap::new(),
-        };
+        let suppliers = Suppliers { backend: self.topology.backend, connections: &self.connections, claim: self.claim, ingress: self.named.public_ingress(&self.placement.routes), .. };
         Box::pin(suppliers.perform(step, login)).await
     }
 

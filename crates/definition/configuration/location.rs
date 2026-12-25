@@ -4,16 +4,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Command;
 
 use futures::future::{OptionFuture, join_all};
 use itertools::Itertools;
 use serde::de::DeserializeOwned;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::{OnceCell, Semaphore};
 use tokio::task::spawn_blocking;
 use zirbana::app::App;
 use zirbana::app::source::{Base, Files, Package, Source};
+use zirbana::decoding::read;
+use zirbana_terminal::process::{CommandOutput, ExitStatus, Process};
 
 use crate::errors::{ProjectError, refused, unread};
 use crate::variables::Variables;
@@ -46,7 +47,7 @@ impl SourceTree<'_> {
         let located = join_all(apps.iter().map(|app| &app.source).map(async |source| {
             let file = match (source.base(), source) {
                 (Some(Base::Node(package)), _) => scripts.get_or_init(|| typescript::locate(workspace, folders.clone())).await.get(&at(package)).cloned().unwrap_or(Ok(None)),
-                (Some(Base::Python(package)), _) => python::locate(&at(package)).await,
+                (Some(Base::Python(package)), _) => python::locate(at(package)).await,
                 (Some(Base::Rust(krate)), _) => cargo::locate(workspace, &at(&krate.package), krate.bin.as_deref()).await,
                 (Some(Base::Dotnet(package)), _) => dotnet::locate(workspace, &at(package)).await,
                 (None, Source::Files(Files { folder, .. })) => Ok(Some(typescript::script(&workspace.root.join(&**folder), true))),
@@ -59,6 +60,8 @@ impl SourceTree<'_> {
         let files = iter::zip(apps, located).filter_map(|(app, located)| {
             let file = located.transpose()?.and_then(|file| match *holders.entry(file.path.clone()).or_insert(app.id.name()) {
                 holder if holder == app.id.name() => Ok(file),
+                holder if matches!(file.target, Target::Rust { .. }) =>
+                    Err(refused(&file.path, format_args!("belongs to app `{holder}` too. Give each binary a folder of its own, as in `src/bin/<name>/main.rs`"))),
                 holder => Err(ProjectError::Taken { target: file.path, holder: format!("app `{holder}`") }),
             });
             Some((app, file.map_err(|error| error.within(&workspace.root))))
@@ -85,19 +88,15 @@ impl Workspace<'_> {
         let unavailable = |reason: String| ProjectError::Unavailable { tool, project: project.into(), reason };
         let _permit = self.slots.acquire().await.map_err(|error| unread(project)(io::Error::other(error)))?;
         let mut command = tokio::process::Command::from(command);
-        command.kill_on_drop(true).envs(self.toolchain.path.map(|path| ("PATH", path))).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|source| match source.kind() {
-            ErrorKind::NotFound => unavailable(source.to_string()),
+        command.envs(self.toolchain.path.map(|path| ("PATH", path)));
+        let process = Process::spawn(&mut command).map_err(|source| match source.kind() {
+            ErrorKind::NotFound => unavailable(format!("{source}. Install `{}`, or add its folder to the search path", command.as_std().get_program().display())),
             _ => unread(project)(source),
         })?;
-        let stdin = child.stdin.take();
-        let write = async move { OptionFuture::from(stdin.map(async |mut pipe| pipe.write_all(input).await)).await.transpose() };
-        let (output, written) = tokio::join!(child.wait_with_output(), write);
-        let Output { status, stdout, stderr } = output.map_err(unread(project))?;
+        let CommandOutput { status, stdout, stderr } = process.output(input).await.map_err(unread(project))?;
         let printed = || [&stdout, &stderr].map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned()).into_iter().filter(|text| !text.is_empty()).format("\n").to_string();
-        status.success().then_some(()).ok_or_else(|| refused(project, format_args!("is refused by {tool}, which exited with {status}: {}", printed())))?;
-        written.map_err(unread(project))?;
-        serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(&stdout)).map_err(|source| unavailable(format!("its answer has another form: {source}")))
+        (status == ExitStatus::Exited(0)).ok_or_else(|| refused(project, format_args!("is refused by {tool}, which {status}: {}", printed())))?;
+        read(&stdout).map_err(|source| unavailable(format!("its answer has another form: {source}")))
     }
 }
 
@@ -143,13 +142,6 @@ pub struct Toolchain<'root> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) fn present<T>(found: io::Result<T>) -> io::Result<Option<T>> {
-    match found {
-        Err(absent) if matches!(absent.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
-        found => found.map(Some),
-    }
-}
 
 fn real(path: &Path) -> io::Result<PathBuf> {
     match (fs_err::canonicalize(path), path.parent(), path.file_name()) {

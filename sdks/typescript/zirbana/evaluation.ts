@@ -1,92 +1,90 @@
 import { writeFileSync } from 'node:fs';
-import { setSourceMapsSupport } from 'node:module';
-import { join, relative, resolve } from 'node:path';
+import { findSourceMap, setSourceMapsSupport } from 'node:module';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { setInterval } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { format } from 'node:util';
-import { authored, type Declaration, declared, isRecord, mapped, shown } from '#/values';
+import { type Declaration, declared, home, isRecord, mapped, shown } from '#/values';
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-interface Note {
-    readonly path: ReadonlyArray<string | number>;
-    readonly site: Declaration['site'];
-    readonly holds?: string;
-}
+type Site = readonly [file: string, line: number];
 
-interface Place extends Omit<Note, 'holds'> {
-    readonly above: ReadonlyArray<unknown>;
-    readonly collections: ReadonlyArray<unknown>;
-}
-
-interface Written {
-    readonly value: unknown;
-    readonly notes: ReadonlyArray<Note>;
-}
+type Written = { readonly value?: unknown; readonly refused?: string | undefined };
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-// --- [DOCUMENT]
+// --- [AUTHORSHIP]
 
-const references = (value: unknown, { above, collections }: Place): ReadonlyArray<string> | undefined => {
-    const declaration = declared(value);
-    const tables = collections.values().map((rows) => Object.entries(rows as object));
-    return (
-        declaration === undefined || collections.includes(above.at(-1)) ? undefined
-        : declaration.reference !== undefined ? [declaration.reference]
-        : tables.find((rows) => rows.some(([, row]) => declared(row)?.kind === declaration.kind))?.filter(([, row]) => row === value).map(([key]) => key)
-    );
+const isScript = (file: string): boolean => file.startsWith('file:') || isAbsolute(file);
+
+const called = (declaration: Declaration | undefined): Site | undefined => {
+    const { prepareStackTrace } = Error;
+    Error.prepareStackTrace = (_call, [_build, _builder, ...callers]) => callers.find((caller) => isScript(`${caller.getFileName()}`));
+    const caller = declaration?.call?.stack as NodeJS.CallSite | string | undefined;
+    Error.prepareStackTrace = prepareStackTrace;
+    if (typeof caller !== 'object') return undefined;
+    const [script, line, column] = [`${caller.getFileName()}`, Number(caller.getLineNumber()), Number(caller.getColumnNumber())];
+    const { fileName = script, lineNumber = line } = { ...findSourceMap(script)?.findOrigin(line, column) };
+    return [relative(process.cwd(), fileName.startsWith('file:') ? fileURLToPath(fileName) : fileName), lineNumber];
 };
 
-const isScalar = (value: unknown): boolean =>
-    value === null || typeof value === 'string' || typeof value === 'boolean' || (typeof value === 'number' && Math.abs(value) <= Number.MAX_SAFE_INTEGER);
+const located = (site: Site | undefined): string => (site ? `${site.join(':')}: ` : '');
 
-const write = (given: unknown, place: Place): Written => {
-    const { path, above, collections, site } = place;
-    const keys = references(given, place);
-    const encoded = given as { readonly toJSON?: unknown } | null | undefined;
-    const value: unknown = keys?.length === 1 ? keys[0] : typeof encoded?.toJSON === 'function' ? encoded.toJSON() ?? given : given;
-    const holds =
-        keys?.length === 0 ? 'a request its app declares under no key'
-        : keys !== undefined && keys.length > 1 ? `a request its app declares as ${keys.join(' and ')} (state one of these keys)`
-        : above.includes(value) ? 'itself'
-        : isScalar(value) || Array.isArray(value) || isRecord(value) ? undefined
-        : shown(value);
-    if (holds !== undefined || isScalar(value)) return { value, notes: holds === undefined ? [] : [{ path, site, holds }] };
-    const declaration = declared(value);
-    const owned = (declaration?.collections ?? []).map((field) => (value as { readonly [field: string]: unknown })[field]).filter((rows) => rows !== undefined);
-    const within = { above: [...above, value], collections: [...owned, ...collections], site: declaration?.site ?? site };
-    const rows = mapped(value, (row, step) => write(row, { ...within, path: [...path, step] })) as { readonly [step: string]: Written };
-    return {
-        value: mapped(rows, (row) => (row as Written).value),
-        notes: [...(declaration?.site === undefined ? [] : [{ path, site: declaration.site }]), ...Object.values(rows).flatMap((row) => row.notes)],
+// --- [DOCUMENT]
+
+const referred = (given: unknown, above: ReadonlyArray<unknown>): Written | undefined => {
+    const { kind, reference } = declared(given) ?? {};
+    const rows = (holder: unknown): unknown => declared(holder)?.rows?.get(kind);
+    if (kind === undefined || rows(above.at(-2)) === above.at(-1)) return undefined;
+    if (reference !== undefined) return { value: reference };
+    const holder = above.findLast((each) => isRecord(rows(each)));
+    const keys = Object.entries(rows(holder) ?? {}).filter(([, row]) => row === given).map(([key]) => key);
+    const refused = `${shown(given)}, which ${shown(holder)} declares ${keys.length === 0 ? 'under no key' : `as ${keys.join(' and ')}. State one of these keys`}`;
+    return holder === undefined ? undefined : keys.length === 1 ? { value: keys[0] } : { refused };
+};
+
+const encoded = (given: unknown, above: ReadonlyArray<unknown>): Written => {
+    const toJSON = (given as { readonly toJSON?: unknown } | null | undefined)?.toJSON;
+    const value: unknown = typeof toJSON === 'function' ? Reflect.apply(toJSON, given, []) ?? given : given;
+    const isHeld =
+        typeof value === 'number' ? Math.abs(value) <= Number.MAX_SAFE_INTEGER
+        : typeof value === 'string' ? value.isWellFormed()
+        : value === null || typeof value === 'boolean' || Array.isArray(value) || isRecord(value);
+    return { value, refused: above.includes(value) ? 'itself' : isHeld ? undefined : `${shown(value)}${typeof value === 'string' ? ', which is no Unicode text' : ''}` };
+};
+
+const serialized = (backend: unknown) => {
+    const positions: [path: ReadonlyArray<string | number>, ...Site][] = [];
+    const refusals: string[] = [];
+    const walk = (given: unknown, path: ReadonlyArray<string | number>, above: ReadonlyArray<unknown>, site?: Site): unknown => {
+        const { value, refused } = referred(given, above) ?? encoded(given, above);
+        const place = path.map((step) => (typeof step === 'number' ? `[${step}]` : `.${step}`)).join('').slice(1);
+        const own = called(declared(value));
+        if (own !== undefined) positions.push([path, ...own]);
+        if (refused === undefined) return mapped(value, (row, key) => walk(row, [...path, key], [...above, value], own ?? site));
+        return refusals.push(`a backend JSON cannot hold: ${located(site)}the value at \`${place}\` holds ${refused}`);
     };
+    return { document: walk(backend, [], []), positions, refusals };
 };
 
 // --- [PROCESS]
 
 const evaluate = async (folder: string, definition: string): Promise<ReadonlyArray<string>> => {
-    const root = process.cwd();
     const exported = await import(pathToFileURL(resolve(definition)).href) as { readonly [name: string]: unknown };
-    const backend = 'module.exports' in exported ? undefined : exported['default'];
-    const { kind, site } = declared(backend) ?? { kind: 'backend' };
-    const position = ([file, line]: NonNullable<Note['site']>) => [relative(root, file), line] as const;
-    const written = (site: Note['site']) => (site === undefined ? '' : `, written at ${position(site).join(':')}`);
-    const { value, notes } = write(backend, { path: [], above: [], collections: [], site: undefined });
-    const refusals =
-        !isRecord(backend) ? ['no backend: it has no default export, or one JSON cannot hold']
-        : kind !== 'backend' ? [`no backend: its default export is ${shown(backend)}${written(site)}`]
-        : notes.filter(({ holds }) => holds !== undefined).map(({ path, site, holds }) =>
-            `a backend JSON cannot hold: the value at \`${path.map((step) => JSON.stringify([step])).join('')}\` holds ${holds}${written(site)}`);
-    if (refusals.length === 0) {
-        writeFileSync(join(folder, 'document.json'), JSON.stringify(value), { flag: 'wx' });
-        writeFileSync(join(folder, 'positions.json'), JSON.stringify(notes.flatMap(({ path, site }) => (site ? [[path, ...position(site)]] : []))), { flag: 'wx' });
-    }
-    return refusals.map((refusal) => `\`${definition}\` declares ${refusal}`);
+    const { default: backend } = exported;
+    const declaration = declared(backend);
+    const { refusals, ...written } = serialized(backend);
+    const refused =
+        !('default' in exported) || 'module.exports' in exported ? ['no backend: it has no default export']
+        : !isRecord(backend) || (declaration?.kind ?? 'backend') !== 'backend' ? [`no backend: ${located(called(declaration))}its default export is ${shown(backend)}`]
+        : refusals;
+    if (refused.length === 0) for (const [name, content] of Object.entries(written)) writeFileSync(join(folder, `${name}.json`), JSON.stringify(content), { flag: 'wx' });
+    return refused.map((refusal) => `\`${definition}\` declares ${refusal}`);
 };
 
 const drained = async (): Promise<void> => {
-    for await (const _ of setInterval(1)) if (new Set(process.getActiveResourcesInfo()).isDisjointFrom(new Set(['SimpleWriteWrap', 'FSReqCallback']))) return;
+    for await (const _ of setInterval(1)) if (!process.getActiveResourcesInfo().some((request) => request === 'SimpleWriteWrap' || request.startsWith('FSReq'))) return;
 };
 
 // --- [ENTRY_POINTS] --------------------------------------------------------------------
@@ -94,16 +92,20 @@ const drained = async (): Promise<void> => {
 const [folder, definition] = process.argv.slice(-2) as [string, string];
 const faults: unknown[] = [];
 const { promise: stopped, resolve: stop } = Promise.withResolvers<ReadonlyArray<unknown>>();
-process.on('uncaughtException', (fault, origin) => {
-    faults.push(fault);
-    if (origin === 'unhandledRejection') process.exitCode = 1;
-    stop([]);
-});
-process.once('beforeExit', () => { stop([`\`${definition}\` awaits a promise that nothing settles`]); });
+const { prepareStackTrace } = Error;
+Error.prepareStackTrace = (error, trace) => {
+    const { [home]: builders = new URL('.', import.meta.url).href } = error as { readonly [home]?: string };
+    const authored = trace.filter((frame) => isScript(`${frame.getFileName()}`) && !`${frame.getFileName()}`.startsWith(builders));
+    return prepareStackTrace(error, authored.length > 0 ? authored : trace.slice(0, 1)) as string;
+};
 setSourceMapsSupport(true);
+process.on('uncaughtException', (fault) => { stop([]); faults.push(fault); });
+process.once('beforeExit', () => { stop([`\`${definition}\` awaits a promise that nothing settles`]); });
 faults.push(...await Promise.race([evaluate(folder, definition).catch((fault: unknown) => [fault]), stopped]));
-if (faults.length > 0) process.exitCode = 1;
 await drained();
-process.stderr.write(faults.map((fault) => `${authored(format(fault))}\n`).join(''));
-await drained();
+if (faults.length > 0) {
+    process.exitCode = 1;
+    process.stderr.write(faults.map((fault) => `${format(fault)}\n`).join(''));
+    await drained();
+}
 process.exit();

@@ -16,10 +16,9 @@ bench   = false
 
 [features]
 state = ["dep:zirbana-state"]
-suppliers = ["dep:backon", "dep:zirbana-accounts"]
+suppliers = ["dep:zirbana-accounts"]
 
 [dependencies]
-backon = { workspace = true, optional = true }
 derive_more = { workspace = true, features = ["debug", "deref", "display", "into_iterator"] }
 futures = { workspace = true, features = ["std"] }
 itertools = { workspace = true, features = ["use_std"] }

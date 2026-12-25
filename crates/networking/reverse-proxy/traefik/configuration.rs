@@ -20,9 +20,9 @@ const RESERVED: &[u8] = b":/?#[]@!$&'()*+,;=%";
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Serialize, Deserialize)]
-struct Document {
+struct Document<R> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    http: Option<Routes>,
+    http: Option<R>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,18 +135,28 @@ impl TryFrom<String> for Timeout {
 impl Routes {
     pub fn read(file: &[u8]) -> Result<Self, RouteError> {
         let document = str::from_utf8(file).map_err(toml::de::Error::custom)?.replace(TEMPLATED_BRACES, BRACES);
-        Ok(toml::from_str::<Document>(&document)?.http.unwrap_or_default())
+        Ok(toml::from_str::<Document<Self>>(&document)?.http.unwrap_or_default())
     }
 
     pub fn render(&self) -> Result<Vec<u8>, RouteError> {
-        let document = toml::to_string(&Document { http: (*self != Self::default()).then(|| self.clone()) })?;
+        let document = toml::to_string(&Document { http: Some(self).filter(|routes| **routes != Self::default()) })?;
         Ok(document.replace(BRACES, TEMPLATED_BRACES).into_bytes())
     }
 }
 
 // --- [RULES]
 
-pub(super) fn literal(value: &[u8]) -> String { format!("\"{}\"", value.escape_ascii()).replace(r"\'", "'") }
+fn literal(value: &[u8]) -> String { format!("\"{}\"", value.escape_ascii()).replace(r"\'", "'") }
+
+pub(super) fn host_name(host: &str) -> String {
+    match url::Host::parse(host) {
+        Ok(url::Host::Ipv6(address)) => address.to_string(),
+        Ok(host) => host.to_string(),
+        Err(_) => host.to_owned(),
+    }
+}
+
+pub(super) fn host_rule(host: &str) -> String { format!("Host({})", literal(host_name(host).as_bytes())) }
 
 pub(super) fn routing_path(path: &str) -> Vec<u8> {
     let (first, escaped) = path.split_once('%').map_or((path, None), |(first, escaped)| (first, Some(escaped)));

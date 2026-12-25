@@ -98,6 +98,24 @@ async fn a_partial_linux_report_retains_independent_capacity_and_network_observa
 
 #[cfg(feature = "opentelemetry")]
 #[tokio::test]
+async fn host_counters_state_the_boot_they_count_from() -> Result<(), Box<dyn Error>> {
+    with_host(linux, async |client| {
+        let observed = "2026-12-23T10:00:00Z".parse::<jiff::Timestamp>()?;
+        let host = Host::observe(&Machine::from(client)).await?;
+        let sums = host.metrics(observed).filter_map(|metric| match metric.data {
+            Some(Data::Sum(sum)) => Some(sum),
+            _ => None,
+        });
+        let booted = u64::try_from(observed.as_nanosecond())? - 4_210_570_000_000;
+        let starts = sums.flat_map(|sum| sum.data_points.into_iter().map(move |point| (sum.is_monotonic, point.start_time_unix_nano))).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(starts.into_iter().collect::<Vec<_>>(), [(false, 0), (true, booted)], "a restart between two samples shows in the start, and a level has none");
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(feature = "opentelemetry")]
+#[tokio::test]
 async fn host_metrics_carry_the_names_units_and_states_dashboards_read() -> Result<(), Box<dyn Error>> {
     with_host(linux, async |client| {
         let host = Host::observe(&Machine::from(client)).await?;

@@ -39,11 +39,13 @@ pub(crate) struct Operator<'project> {
 
 impl<'project> Operator<'project> {
     pub(crate) async fn open(run: &Run, document: &'project Document, environment: Option<&'project Environment>, host: &'project Host, scope: Scope<'_>) -> Result<Self, DeploymentError> {
+        let is_planned = matches!(scope, Scope::Deploy(_));
         run.bounded(async || {
-            let (project, (held, missing, native)) = match environment {
+            let (project, (mut held, missing, native)) = match environment {
                 Some(named) => (project(&document.backend, named.id.name()), load_inputs(document, named, required(document, named, scope), host).await),
                 None => (checkout(&document.backend, &host.root), (Secrets::default(), Vec::new(), false)),
             };
+            held.unread.take_if(|_| !is_planned).map_or(Ok(()), Err)?;
             let accounts = Accounts::new(&held.names, native);
             Ok(Self { document, environment, host, project, held, missing, accounts })
         })
@@ -92,7 +94,7 @@ impl<'project> Operator<'project> {
 impl Connections<'_> {
     pub(crate) async fn client(&self, machine: &Machine, state: &Snapshot) -> Result<zirbana_ssh::Client, DeploymentError> {
         machine.uses_ssh().ok_or_else(|| servers::unsupported(machine, format!("{} has no SSH transport", machine.capacity)))?;
-        servers::observe(self, machine, state).await?.connected(machine.id.name())
+        self.open(machine, state).await
     }
 
     pub(crate) async fn docker(&self, machine: &Machine, state: &Snapshot) -> Result<Docker, DeploymentError> { Ok(Docker::connect(zirbana_docker::Host::from(&self.client(machine, state).await?))?) }

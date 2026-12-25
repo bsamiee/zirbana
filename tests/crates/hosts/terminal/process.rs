@@ -6,9 +6,11 @@ use std::io;
 
 use rstest::rstest;
 use rustix::process::{Pid, test_kill_process_group};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, duplex, sink, split};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, duplex, split};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
+use tokio::sync::mpsc::unbounded_channel;
+use tokio::task::yield_now;
 use tokio::time::{sleep, timeout};
 use zirbana_terminal::capture::Capture;
 use zirbana_terminal::process::{CommandError, ExitStatus, Group, Process, line};
@@ -79,18 +81,20 @@ async fn a_failed_command_ends_its_stream_in_failure_only_for_a(#[case] is_check
 }
 
 #[tokio::test]
-async fn a_reader_receives_what_arrives_after_another_task_wrote() -> Result<(), Box<dyn Error>> {
-    let ((output, mut peer), (answer, answered)) = (duplex(64), tokio::sync::oneshot::channel::<u8>());
+async fn a_reader_hears_a_program_that_answers_while_another_task_writes_to_it() -> Result<(), Box<dyn Error>> {
+    let ((output, mut sink), (answers, mut answered)) = (duplex(64), unbounded_channel::<u8>());
     let ending = async move {
-        peer.write_u8(answered.await.map_err(io::Error::other)?).await?;
+        while let Some(answer) = answered.recv().await {
+            sink.write_u8(answer).await?;
+        }
         Ok((ExitStatus::Exited(0), Capture::default()))
     };
-    let (mut read, mut write) = split(Process::new("bridge".to_owned(), sink(), output, ending, io::Error::other));
+    let (mut read, mut write) = split(Process::new("bridge".to_owned(), tokio::io::sink(), output, ending, io::Error::other));
     let reading = tokio::spawn(async move { read.read_u8().await });
-    tokio::task::yield_now().await;
-    write.write_all(b"call").await?;
-    answer.send(7).map_err(|_| "the process has gone")?;
-    assert_eq!(timeout(Duration::from_secs(5), reading).await???, 7);
+    yield_now().await;
+    write.write_all(b"question").await?;
+    answers.send(b'!')?;
+    assert_eq!(timeout(Duration::from_secs(5), reading).await???, b'!');
     Ok(())
 }
 

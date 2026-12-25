@@ -50,7 +50,7 @@ async fn a_credential_that_cannot_be_read_names_its_registry_and_no_secret(#[cas
 
 #[rstest]
 #[case::scheme("https://ghcr.io")]
-#[case::upper_case("GHCR.io")]
+#[case::port_that_is_no_number("ghcr.io:https")]
 #[case::port_no_server_has("ghcr.io:0")]
 fn text_that_is_no_registry_host_is_refused(#[case] text: &str) {
     assert!(text.parse::<Host>().is_err(), "{text}");

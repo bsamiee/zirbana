@@ -6,9 +6,9 @@ use google_cloud_compute_v1::model::instance::Status;
 use google_cloud_compute_v1::model::{self, AccessConfig, AttachedDisk, AttachedDiskInitializeParams, InstancesSetMachineTypeRequest, Metadata, access_config, attached_disk, instances, metadata};
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{Kind, Mutation, Native, Path, current, last, marks};
+use zirbana_accounts::compute_engine::{Mutation, Native, Path, current, last, marks, zone_of};
 use zirbana_accounts::google::Project;
-use zirbana_accounts::{Observation, Operation, Provider, ProviderError};
+use zirbana_accounts::{Kind, Observation, Operation, Owner, Provider, ProviderError, Submission};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request};
 use crate::disks::check_exclusive;
@@ -22,7 +22,7 @@ pub(crate) const PROVIDER: Provider = Provider::Google;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     pub image: String,
     pub network: Option<String>,
@@ -34,13 +34,13 @@ pub struct Launch {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Kind for Machine {
+impl Kind<Project> for Machine {
     type Native = model::Instance;
 
-    const PREFIX: &'static str = "vm";
+    const ENDPOINT: &'static str = "vm";
 
-    async fn body(_: &Project, zone: &str, request: Request<'_>, owner: Uuid) -> Result<model::Instance, ProviderError> {
-        let launch = request.launch::<Launch>(PROVIDER)?;
+    async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let (launch, zone) = (request.launch::<Launch>(PROVIDER)?, zone_of(project, &project.location)?);
         let network = request.joins(PROVIDER, launch.network.as_deref(), |held| &held.network)?;
         let subnetwork = request.joins(PROVIDER, launch.subnetwork.as_deref(), |held| &held.subnet)?;
         (network.is_some() || subnetwork.is_some()).ok_or_else(|| PROVIDER.refuse(request.name, "an instance needs a network, a subnetwork or a prepared network"))?;
@@ -57,43 +57,43 @@ impl Kind for Machine {
             .set_or_clear_provisioned_iops(iops)
             .set_or_clear_provisioned_throughput(throughput);
         let metadata = [("ssh-keys", format!("{}:{}", launch.user, request.public_key)), ("block-project-ssh-keys", "TRUE".to_owned())];
-        Ok(model::Instance::new()
+        let instance = model::Instance::new()
             .set_description(request.name)
             .set_machine_type(format!("zones/{zone}/machineTypes/{}", request.size.name(PROVIDER)?))
             .set_can_ip_forward(request.network.is_some_and(|held| held.ip_forwarding))
             .set_labels(marks(owner))
             .set_metadata(Metadata::new().set_items(metadata.map(|(key, value)| metadata::Items::new().set_key(key).set_value(value))))
             .set_disks([AttachedDisk::new().set_boot(true).set_auto_delete(false).set_initialize_params(boot)])
-            .set_network_interfaces([interface]))
+            .set_network_interfaces([interface]);
+        project.insert(Owner::name(<Self as Kind<Project>>::ENDPOINT, owner), instance).await
     }
 
-    async fn apply(project: &Project, Path { place, name }: Path<'_>, found: &Observation<Self>, change: &Change<'_>, request: Uuid) -> Result<Operation, ProviderError> {
+    async fn apply(project: &Project, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let Path { place, name } = model::Instance::at(project, found)?;
         match change {
-            Change::Power(Power::On) => instances::StartRequest::new().set_zone(place).set_instance(name).submit(project, request).await,
+            Change::Power(Power::On) => instances::StartRequest::new().set_zone(place).set_instance(name).submit(project).await,
             Change::Power(stop) => {
                 let (_, held) = current::<model::Instance, _>(project, found).await?;
                 let scratch = held.disks.iter().any(|disk| disk.r#type == Some(attached_disk::Type::Scratch));
                 let call = instances::StopRequest::new().set_zone(place).set_instance(name).set_no_graceful_shutdown(*stop == Power::Cut);
-                call.set_or_clear_discard_local_ssd(scratch.then_some(false)).submit(project, request).await
+                call.set_or_clear_discard_local_ssd(scratch.then_some(false)).submit(project).await
             }
             Change::Resize(size) => {
                 let body = InstancesSetMachineTypeRequest::new().set_machine_type(format!("zones/{place}/machineTypes/{}", size.name(PROVIDER)?));
-                instances::SetMachineTypeRequest::new().set_zone(place).set_instance(name).set_body(body).submit(project, request).await
+                instances::SetMachineTypeRequest::new().set_zone(place).set_instance(name).set_body(body).submit(project).await
             }
             Change::Retain(disposition) => {
                 check_exclusive(project, found, Some(*disposition)).await?;
                 let disk = found.observed.disks.iter().find(|disk| disk.retention != disposition.for_disk(disk));
                 let (device, wanted) = disk.and_then(|disk| Some((disk.interface.as_deref()?, disposition.for_disk(disk)))).ok_or_else(|| ProviderError::incomplete(PROVIDER, name))?;
                 let call = instances::SetDiskAutoDeleteRequest::new().set_zone(place).set_instance(name).set_device_name(device).set_auto_delete(wanted == DiskRetention::Delete);
-                call.submit(project, Uuid::new_v5(&request, device.as_bytes())).await
+                call.submit(project).await
             }
         }
+        .map(Some)
     }
 
-    async fn delete(project: &Project, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        check_exclusive(project, found, None).await?;
-        model::Instance::delete(model::Instance::path(project, &found.location, &found.identity.id)?).submit(project, request).await.map(Some)
-    }
+    async fn check_removal(project: &Project, found: &Observation<Self>) -> Result<(), ProviderError> { check_exclusive(project, found, None).await }
 
     async fn observe(project: &Project, native: model::Instance) -> Result<Observation<Self>, ProviderError> {
         let base = native.observation(false, ())?;
