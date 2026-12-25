@@ -26,7 +26,9 @@ async fn succeeds(machine: &Machine, arguments: &[&str]) -> Result<(), Box<dyn E
 
 fn waits_for_a_task(_: &Method, uri: &Uri) -> bool { uri.path().ends_with("/wait") }
 
-fn creates_a_candidate(_: &Method, uri: &Uri) -> bool { uri.path().ends_with("/containers/create") && uri.query().is_some_and(|query| query.contains(".incoming.") && query.contains(".app.web.serve.")) }
+fn creates_a_candidate(_: &Method, uri: &Uri) -> bool {
+    uri.path().ends_with("/containers/create") && uri.query().is_some_and(|query| query.contains(".incoming.") && query.contains(".app.web.serve."))
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

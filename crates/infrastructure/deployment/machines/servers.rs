@@ -156,7 +156,15 @@ pub(crate) async fn converge(
         let launch = launch.ok_or_else(|| unsupported(machine, "state the image a new server launches from, or the ID of an existing one as `existing` or `adopt`"))?;
         let public = login_key(&connections.login(machine).await?).to_openssh().map_err(|error| unsupported(machine, error.to_string()))?;
         let label = format!("{}.{}", machine.id.name(), connections.project);
-        let request = machines::Request { name: &label, size: &size, boot: BootDisk::default(), network: attachment.as_ref(), public_key: &public, port: Some(login.port).filter(|port| *port != Ssh::default_port()), launch: &launch };
+        let request = machines::Request {
+            name: &label,
+            size: &size,
+            boot: BootDisk::default(),
+            network: attachment.as_ref(),
+            public_key: &public,
+            port: Some(login.port).filter(|port| *port != Ssh::default_port()),
+            launch: &launch,
+        };
         Ok(ordering.create(machines, request).await?)
     };
     let (held, found) = obtain(machines, &machine.origin, held, step, create).await?;

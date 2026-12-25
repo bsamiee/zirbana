@@ -19,7 +19,7 @@ use zirbana_accounts::Refusal;
 use zirbana_accounts::Standing;
 use zirbana_accounts::{Discovery, Observation, ProviderError, Supplier};
 
-use crate::resources::{Firewall, IpForwarding, NatGateway, Network, Peering, Resource, RouteTable, Subnet};
+use crate::resources::{Firewall, IpForwarding, NatGateway, Network, Occupant, Peering, Resource, RouteTable, Subnet};
 use crate::topology::NetworkSpec;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -57,7 +57,7 @@ pub trait Networks: Supplier<Network> + Supplier<Subnet> + Supplier<Firewall> + 
 
     fn admits(&self) -> Reach { Reach::Peers }
 
-    async fn occupants(&self, network: &str, subnet: &str) -> Result<BTreeSet<String>, ProviderError>;
+    async fn occupants(&self, network: &str, subnet: &str) -> Result<Vec<Occupant>, ProviderError>;
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -114,7 +114,7 @@ fn each(is_begun: bool, writes: impl IntoIterator<Item = impl Future<Output = Re
     async move {
         let (done, refused): (Vec<()>, Vec<_>) = written.await.into_iter().partition_result();
         let has_begun = is_begun || !done.is_empty();
-        let refused = refused.into_iter().min_by_key(ProviderError::rejected);
+        let refused = refused.into_iter().min_by_key(ProviderError::is_rejected);
         refused.map_or(Ok(has_begun), |error| Err(if has_begun { error.unconfirmed() } else { error }))
     }
 }

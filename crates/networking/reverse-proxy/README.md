@@ -1,10 +1,10 @@
 # [REVERSE_PROXY]
 
-`zirbana-reverse-proxy` moves the traffic of a running Traefik proxy from old backends to new ones without losing a request. It proves that Traefik loaded the new routes, tells you when the old backends can stop, and returns to the previous routes if the new ones do not load.
+`zirbana-reverse-proxy` moves the traffic of a running Traefik proxy from old backends to new ones without losing a request. It waits until Traefik runs the new routes, says when the old backends can stop, and returns to the previous routes if the new ones do not load.
 
-[Handover](../../../docs/design/processes.md#03-handover) in a Zirbana project uses it for each new version of an app.
+It starts neither Traefik nor your backends, and sends no request through a route to test it. [Handover](../../../docs/design/processes.md#03-handover) describes what a Zirbana deployment does with it.
 
-## [01]-[USE]
+## [01]-[MOVE_TRAFFIC]
 
 ```toml
 [dependencies]
@@ -16,7 +16,7 @@ tokio = { version = "1", features = ["macros", "process", "rt", "time"] }
 zirbana-reverse-proxy = "0.0.0"
 ```
 
-This program moves `orders.example.com` to the address you pass it. Traefik runs in a container `traefik`, with the folder `/srv/traefik` of the host as its routes.
+The package needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml). This program moves `orders.example.com` to the address you pass it. Traefik runs in a container `traefik` and reads its routes from the folder `/srv/traefik` of the host.
 
 ```rust
 use core::error::Error;
@@ -112,52 +112,45 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-`prepare` notes the previous routes and the backends that lose traffic. `hand_over` writes `orders.toml` into the folder, waits up to 30 seconds until Traefik runs these routes, and then up to 5 minutes until the old backends hold no connection.
+Wait until the new backend answers before you call `release`, and make sure that Traefik can reach it. Otherwise visitors get 502.
 
-Traefik has to be able to reach the backend, and the backend has to answer before you call `release`. The library proves that Traefik runs the routes and sends no request through them.
+`hand_over` writes `orders.toml`, waits up to 30 seconds until Traefik runs it, and then up to 5 minutes until the old backends hold no connection.
 
-## [02]-[TRAFFIC]
+## [02]-[OLD_BACKENDS]
 
-- New requests go to the new backends as soon as Traefik loads the file. Until then the old ones serve
-- Open requests, downloads and WebSockets stay at the backend they started on, for as long as it runs
-- Kept connections from Traefik to an old backend close after one idle second
-- If a backend refuses connections, visitors get 502. Backends of one route share requests evenly, and one that is down keeps its share
-- If a backend accepts and never answers, visitors wait without a limit. With `response_timeout` they get 504 after that time
+New requests go to the new backends as soon as Traefik loads the file. Open requests, downloads and WebSockets stay at their old backend for as long as it runs, and stopping it cuts them.
 
-Drains that run out of time return no error. `Drain::connected` names the old backends that still hold connections, and stopping one cuts them. A WebSocket can last for hours, so decide yourself how long you wait. `Drain::routed` names backends another file still sends requests to. Leave these running.
+A drain that runs out of time is no error. Read the returned `Drain` before you stop anything:
+- `connected` names old backends with open connections. A WebSocket can last for hours, so decide how long you wait
+- `routed` names backends that another file still sends requests to. Leave them running
 
-## [03]-[INTERRUPTIONS]
+## [03]-[FAILURES]
 
-Store the `Switch` before you call `hand_over` or `switch`, as the program above does. After a crash, pass it to `prepare` again. Without it the new routes look like the previous ones, there is no way back, and nobody knows which old backends still run.
+Store the `Switch` of `prepare` before you call `hand_over`, as the program does. After any interruption, run the program again, also with another backend. Without the stored `Switch` there is no way back to the previous routes, and nobody knows which old backends still run.
 
-| [INDEX] | [CRASH]                    | [TRAFFIC]    | [NEXT_RUN]                                    |
-| :-----: | :------------------------- | :----------- | :-------------------------------------------- |
-|  [01]   | Before the file is written | Old backends | Switches and drains                           |
-|  [02]   | After it is written        | New backends | Writes the same file, drains the old backends |
-|  [03]   | During the drain           | New backends | Drains again                                  |
+When a hostname changes its entry point, visitors can already use the new one before a failure. Put the result of `previous.entered_as(&routes)` in `previous` of the `Switch`, and the old backends come back at both entry points.
 
-You can pass another backend in the next run. `previous` stays what it was before the first run, and `retired` holds the backends of both runs.
+`HandOverError` says where traffic goes:
 
-`HandOverError` says where traffic goes after a failure:
-- `Returned`: Traefik did not load the new routes, and the previous ones serve again. `drain` says whether the new backends can stop
-- `Unrestored`: the previous routes did not return. Stop no backend, repair what `restoring` names and call `restore` with the stored `Switch`
-- `Unobserved`: the new routes serve, but the connections could not be read. Run it again, or keep the old backends
+| [INDEX] | [ERROR]      | [TRAFFIC]                             | [NEXT]                                                              |
+| :-----: | :----------- | :------------------------------------ | :------------------------------------------------------------------ |
+|  [01]   | `Returned`   | Previous backends                     | Read in `drain` whether the new ones can stop                       |
+|  [02]   | `Unrestored` | Unknown                               | Stop no backend, repair what `restoring` names, then call `restore` |
+|  [03]   | `Unobserved` | New backends, old connections unknown | Run it again, or keep the old ones                                  |
 
-To decide each step yourself, call `switch`, `restore` and `drain`. If `switch` fails, its file stays, so call `restore`. While one file in the folder is invalid, Traefik keeps its whole earlier configuration, and changes to other files have no effect either.
-
-`switch` fails at once if Traefik refuses a route, and holds its reason in `RouteError::Unloaded`. It waits to the end of its time if a file in the folder is invalid, or if another file states the same route.
+One invalid file in the folder keeps Traefik from loading any change, in other files too. If you call `switch` and `drain` yourself, call `restore` after a failed `switch`, as its file stays.
 
 ## [04]-[ROUTES]
 
-Each file changes as a whole. Give hostnames that you release separately their own file. Empty `Routes` remove the file.
+- Files change as a whole, so give each hostname that you release separately its own. Empty `Routes` remove the file
+- `/api` matches `/api` and `/api/users` and not `/apis`. Longer paths win, and the backend receives the path unchanged
+- `*.example.com` covers one label. A route that names the full host wins over it
+- Backends are IP addresses with a port and speak plain HTTP. Requests are spread evenly, and a backend that is down keeps its share
+- Without `response_timeout`, visitors wait forever for a backend that accepts and never answers. With it they get 504
 
-- Longer paths win, and `/api` matches `/api` and `/api/users` but not `/apis`. Backends receive the path unchanged
-- `*.example.com` covers one label, and routes that name the host in full win over it
-- Backends are IP addresses with a port and speak plain HTTP
+`Proxy::install` writes any other Traefik configuration. Servers you name there by hostname are not drained.
 
-`Proxy::install` writes any other file of routers, services and middlewares from `traefik::configuration`. Servers that you state there by name are not drained, as connections show addresses alone.
-
-## [05]-[PROXY]
+## [05]-[TRAEFIK]
 
 Start Traefik with the arguments of `Startup`. The tests of this package run on Traefik 3.8.3.
 
@@ -177,21 +170,20 @@ pub fn arguments(administration: NonZero<u16>) -> Vec<String> {
 }
 ```
 
-Mount the folder of `directory` at `routes`, here `/srv/traefik` at `/routes`, and keep it. It holds the routes, which Traefik loads again when it restarts, and the certificates in `acme.json`.
+Mount the folder of `Proxy::directory` at `routes`, here `/srv/traefik` at `/routes`, and keep it. It holds the routes and, in `acme.json`, the certificates.
 
-`Host` gives the library access to the proxy. Implement it for the place where Traefik runs:
-- `write` replaces the file in one step, as Traefik also loads half of a file, and an empty one removes its routes
-- Write beside it under a name that does not end in `.toml`, `.yaml` or `.yml`, and rename. Deleting an absent file succeeds
-- `get` asks from inside the network of the proxy, as its administration listens on `127.0.0.1` there and has no password
-- `peers` returns every TCP connection of the proxy that stands or is being opened. An address you leave out counts as drained
-- Answers have 30 seconds each, however short your wait is, so it can end that much later. Lost ones are asked for again
+`Host` gives the library access to the place where Traefik runs. If you write your own, a mistake in it can cut visitors off:
+- `write` must replace the file in one step, as Traefik also loads half of a file. Deleting an absent file must succeed
+- To do so, write beside it under a name that does not end in `.toml`, `.yaml` or `.yml`, and rename
+- `get` must ask from inside the network of the proxy, as the administration listens on `127.0.0.1` there. It has no password, so do not publish it
+- `peers` must return every TCP connection of the proxy, also those being opened. A backend you leave out counts as drained
 
 ## [06]-[CERTIFICATES]
 
-HTTPS routes order no certificate. Without one, Traefik serves a self-signed certificate of its own. Point DNS at the proxy, open port 80 to the internet and call `Proxy::certify` with the name of the resolver, the hostnames and a time limit. It orders what no valid certificate covers, and repeats a failed order after 20 seconds at least and 12 minutes at most, to stay within the limits of the certificate authority. When the time ends, `RouteError::Uncertified` holds what the authority said. 15 minutes leave time for four orders. Traefik renews the certificates itself.
+HTTPS routes order no certificate, and without one Traefik serves a self-signed one. Point DNS at the proxy, open port 80 to the internet, and call `Proxy::certify` with the name of the resolver, the hostnames and a time limit, for example 15 minutes. Traefik renews the certificates itself.
 
+- If the time ends, `RouteError::Uncertified` holds what the certificate authority said
+- When your program is killed during an order, its file stays until the next `certify` for the same names
+- Orders go over HTTP, so there are no wildcard certificates
+- Every entry point answers the authority, so a hostname behind a tunnel can get its certificate before you change its record
 - `Resolver` redirects every request on its `http` entry point to HTTPS. Give plain HTTP routes another entry point
-- Orders are proven over HTTP, which gives no wildcard certificates
-- If your program is killed during an order, its file stays. The next `certify` for the same names deletes it
-- `Proxy::certificates` looks once and returns `None` if one hostname is not covered
-- It judges the certificate Traefik serves for the hostname. An expired one of the exact name hides a valid wildcard

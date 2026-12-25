@@ -2,6 +2,8 @@ mod backups;
 mod builds;
 mod daemons;
 mod disposal;
+#[cfg(target_os = "linux")]
+mod entrances;
 mod interruption;
 mod journey;
 mod managed;
@@ -14,6 +16,6 @@ mod renames;
 mod repair;
 mod rollback;
 mod saved;
-mod tasks;
 #[cfg(target_os = "linux")]
 mod takeover;
+mod tasks;

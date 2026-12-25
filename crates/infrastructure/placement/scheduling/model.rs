@@ -6,7 +6,7 @@ use itertools::{Either, Itertools};
 use microlp::{SolveOptions, TerminationReason};
 use nonempty_collections::NEVec;
 use strum::VariantArray;
-use zirbana::errors::grouped;
+use zirbana::errors::{Site, grouped};
 use zirbana::reference::{Address, Id, Kind};
 
 use super::evidence::{Evidence, Limits, Price, Resource};
@@ -50,6 +50,7 @@ pub(super) struct Model<'model> {
     pub(super) workloads: &'model Workloads,
     pub(super) evidence: &'model Evidence,
     pub(super) paths: &'model Routes,
+    pub(super) ports: &'model BTreeMap<(Id<{ Kind::Machine }>, NonZero<u16>), Site>,
 }
 
 impl<'model> Model<'model> {
@@ -72,7 +73,7 @@ impl<'model> Model<'model> {
     pub(super) fn candidates(&self, workload: &Address) -> impl Iterator<Item = &'model Id<{ Kind::Machine }>> { self.workloads.get(workload).into_iter().flat_map(|demand| demand.machines.keys()) }
 
     pub(super) fn reached(&self, edge: &Prerequisite, source: &Id<{ Kind::Machine }>) -> impl Iterator<Item = &'model Id<{ Kind::Machine }>> {
-        self.candidates(&edge.target).filter(move |target| source == *target || edge.private && self.paths.reachable(source, target))
+        self.candidates(&edge.target).filter(move |target| source == *target || edge.private && self.paths.is_reachable(source, target))
     }
 
     pub(super) fn placed(&self) -> impl Iterator<Item = (&'model Demand, &'model Id<{ Kind::Machine }>, usize)> {
@@ -88,11 +89,12 @@ impl<'model> Model<'model> {
             held: amounts(limits, self.neighbors(machine), resource),
             observed: limits.capacity(resource),
         });
-        let ports = grouped::<_, _, Vec<_>>(demands.iter().flat_map(|&(demand, _)| demand.ports.iter().map(move |&port| (port, [&demand.workload]))));
+        let stated = |demand: &Demand| Site::from(demand.workload.clone()).key("port");
+        let ports = grouped::<_, _, Vec<_>>(demands.iter().flat_map(|&(demand, _)| demand.ports.iter().map(move |&port| (port, [stated(demand)]))));
         let occupied = ports.into_iter().filter_map(move |(port, claims)| {
-            let held = self.neighbors(machine).filter(|(demand, _)| demand.ports.contains(&port)).map(|(demand, _)| &demand.workload);
-            let workloads = NEVec::try_from_vec(claims.into_iter().chain(held).cloned().collect())?;
-            (workloads.len() > NonZero::<usize>::MIN).then(|| PlacementConflict::Port { machine: machine.name().clone(), port, workloads })
+            let held = self.neighbors(machine).filter(|(demand, _)| demand.ports.contains(&port)).map(|(demand, _)| stated(demand));
+            let claims = NEVec::try_from_vec(claims.into_iter().chain(held).chain(self.ports.get(&(machine.clone(), port)).cloned()).collect())?;
+            (claims.len() > NonZero::<usize>::MIN).then(|| PlacementConflict::Port { machine: machine.name().clone(), port, claims })
         });
         resources.chain(occupied)
     }

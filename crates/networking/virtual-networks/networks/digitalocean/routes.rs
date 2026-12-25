@@ -11,15 +11,9 @@ use uuid::Uuid;
 use zirbana_accounts::digitalocean::Team;
 use zirbana_accounts::{CONCURRENT_READS, Discovery, Observation, Operation, Owner, ProviderError, Refusal, Submission, Supplier, present};
 
-use super::PROVIDER;
+use super::{DROPLET, NAT_GATEWAY, PROVIDER};
 use crate::networks::{each, held};
 use crate::resources::{Forwarder, IpForwarding, NextHop, Route, RouteTable, Routing, Subnet};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const DROPLET: &str = "do:droplet";
-
-const NAT_GATEWAY: &str = "do:nat_gateway";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

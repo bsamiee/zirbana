@@ -270,11 +270,13 @@ async fn finished_work_goes_once_its_window_has_passed_and_unfinished_work_keeps
     .await?;
     until(&pool, "pg_try_advisory_xact_lock(hashtextextended('jobs.maintain', 0)) AND jobs.maintain() >= '0'").await?;
     let finished = sqlx::query_scalar::<_, i64>(
-        "SELECT (SELECT count(*) FROM jobs.job WHERE finished_at IS NOT NULL) + (SELECT count(*) FROM jobs.signal WHERE queue = 'idle') + (SELECT count(*) FROM jobs.stream_record) + (SELECT count(*) FROM jobs.outbox)",
+        "SELECT (SELECT count(*) FROM jobs.job WHERE finished_at IS NOT NULL) + (SELECT count(*) FROM jobs.signal WHERE queue = 'idle') + (SELECT count(*) FROM jobs.stream_record) + (SELECT \
+            count(*) FROM jobs.outbox)",
     );
     assert_eq!(finished.fetch_one(&pool).await?, kept, "a done and a dead job, a signal, two records and a delivered message, {beyond} past their windows");
     let unfinished = sqlx::query_as::<_, (i64, i64, i64)>(
-        "SELECT (SELECT count(*) FROM jobs.job WHERE finished_at IS NULL), (SELECT count(*) FROM jobs.workflow_step s JOIN jobs.job j ON j.id = s.job WHERE j.finished_at IS NULL), (SELECT count(*) FROM jobs.signal WHERE queue = $1)",
+        "SELECT (SELECT count(*) FROM jobs.job WHERE finished_at IS NULL), (SELECT count(*) FROM jobs.workflow_step s JOIN jobs.job j ON j.id = s.job WHERE j.finished_at IS NULL), (SELECT \
+            count(*) FROM jobs.signal WHERE queue = $1)",
     );
     assert_eq!(unfinished.bind(ORDERS).fetch_one(&pool).await?, (1, 1, 1), "the unfinished job, its step, and the signal it may still wait for");
     Ok(server.dropped(&pool).await?)
@@ -305,6 +307,29 @@ async fn a_stream_past_its_size_drops_its_oldest_records_and_tells_the_reader_ho
     let groups = schema.statistics(&pool).await?.consumer_groups;
     let dropped = groups.iter().map(|group| group.dropped).sum::<u64>();
     assert_eq!((dropped, positions), (10, (1..10).chain(20..25).collect()), "the records the group never read, and the positions it read after its first");
+    Ok(server.dropped(&pool).await?)
+}
+
+#[tokio::test]
+async fn a_group_has_nothing_left_to_read_once_its_records_expired_though_a_dump_holds_their_tables() -> Result<(), Box<dyn Error>> {
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let stored = |name, partition_size| stream(name, StreamStorage { partition_size, max_bytes: None });
+    let pool = installed(&server, "dumped", &[stored("events", const { NonZero::new(100).unwrap() }), stored("other", const { NonZero::new(10).unwrap() })]).await?;
+    let job = NewJob::new(&1)?;
+    schema.send_batch(&pool, [("events", 5), ("other", 10)].into_iter().flat_map(|(name, records)| core::iter::repeat_n((name, &job), records))).await?;
+    schema.maintain(&pool).await?;
+    sqlx::query("UPDATE jobs.stream_record SET sent_at = sent_at - interval '1 year'").execute(&pool).await?;
+    let mut dump = pool.begin().await?;
+    sqlx::query("LOCK TABLE jobs.stream_record IN ACCESS SHARE MODE").execute(&mut *dump).await?;
+    schema.maintain(&pool).await?;
+    let reader = Postgres::new(pool.clone(), Schema::default()).stream("events".to_owned(), "mail".to_owned(), zirbana_jobs::InitialPosition::Start, WorkerConfig::default());
+    tokio::select! {
+        early = work(&reader) => return Err(format!("{early:?} though every record expired").into()),
+        opened = until(&pool, "EXISTS (SELECT FROM jobs.consumer_group)") => opened?,
+    }
+    let groups = schema.statistics(&pool).await?.consumer_groups;
+    assert_eq!(groups.iter().map(|group| (group.lag, group.dropped)).collect::<Vec<_>>(), [(0, 0)], "what the group still has to read, and what it counts as dropped");
+    dump.rollback().await?;
     Ok(server.dropped(&pool).await?)
 }
 

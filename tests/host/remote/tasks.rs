@@ -151,7 +151,10 @@ async fn a_task_of_an_app_that_moved_ends_where_it_started_before_the_next_relea
     web.reconnect()?;
 
     let entered = Arc::new(Line::intact());
-    edge.through(&entered, |method, uri| *method == Method::POST && ["/containers/create", "/wait"].iter().any(|call| uri.path().ends_with(call)))?;
+    edge.through(&entered, |method, uri| {
+        let is_removal = uri.query().is_some_and(|query| query.contains("condition=removed"));
+        *method == Method::POST && !is_removal && ["/containers/create", "/wait"].iter().any(|call| uri.path().ends_with(call))
+    })?;
     define("true", "machine:edge")?;
     let (report, changes) = web.changes(async { Report::read(&applying().output().await?) }).await?;
     assert_eq!((report.released.contains("web"), report.failures), (true, Vec::new()));

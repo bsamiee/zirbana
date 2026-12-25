@@ -67,7 +67,7 @@ Without `addresses` of `ingress`, the records get every public address, IPv4 and
 
 Requests are spread evenly over the copies of a process. No visitor is bound to one copy, and no share of the traffic can be set. Copies that stopped answering keep their share, and a [restarted copy](processes.md#06-restarts_and_reboots) can need an `apply`.
 
-Proxies are replaced when their public ports, their `acme` settings or the Traefik version of the engine change. Old and new one need the same ports and files, so the old one stops first. Every route of the environment is down until the new one answers, and `plan` prints `interruption: service` for the ingress of the machine. Adding the first public or private route or the first `acme` causes it.
+Proxies are replaced when their public ports, their `acme` settings or the Traefik version of the engine change. Old and new one need the same ports and files, so the old one stops first. Every route of the environment is down until the new one answers, and `plan` prints `interruption: service` for the ingress of the machine. Adding the first direct or private route or the first `acme` causes it, and so does moving the last direct route to a [tunnel](#05-tunnels).
 
 ## [05]-[TUNNELS]
 
@@ -81,7 +81,13 @@ route(shop.processes.web, { edge: cloudflare.tunnel({ cache: true }) })
 - `cache: true` caches what `Cache-Control` of the app permits. Responses without that header are not cached
 - Apps see `X-Forwarded-Proto: http`. Redirects to HTTPS on that value never end. `CF-Connecting-IP` holds the visitor's address
 
-Changing a hostname between tunnel and direct route interrupts it. Its former entrance closes in the same `apply`, and visitors whose resolver holds the old answer get no response until its TTL has passed. `plan` prints `interruption: service` for the hostname. Lower `ttl` in an earlier `apply` and wait for the old one to pass.
+When a hostname changes between tunnel and direct route, both entrances serve until no resolver holds the old answer. That takes the former `ttl` after a direct route and five minutes after a tunnel. `apply` waits for it and then closes the former entrance. Visitors notice nothing, and `plan` prints `interruption: none` for the hostname.
+
+- If `apply` is interrupted, both entrances stay open, and the next one waits for the rest of the time
+- `apply` for chosen apps leaves both open. The next one for the whole environment closes the former
+- With `acme`, the certificate is ordered through the tunnel before the DNS record changes
+- If an access policy at Cloudflare stops that order, another follows the change, and visitors see a browser warning until it is done
+- When the first direct route opens the public ports or the last one closes them, the [proxy is replaced](#04-new_versions)
 
 ## [06]-[MOVES_AND_REMOVAL]
 
@@ -93,6 +99,7 @@ After you remove a route, the next `apply` takes its hostname from the proxy. Th
 
 ## [07]-[NOT_BUILT]
 
+- Plans refuse a tunnel hostname that Cloudflare's certificate does not cover. The free one covers one label below the zone, and deeper names fail in the browser
 - Certificates the engine orders are proven over DNS. That works for wildcards, for private routes and before a hostname leads to the ingress
 - Zones that change their supplier keep their records at both until the TTL of the old delegation has passed, as resolvers still ask there
 - Request limits and web filters state per route whether requests pass or stop when the counter or filter fails. Neither is right for every route

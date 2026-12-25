@@ -125,7 +125,10 @@ fn a_program_with_a_key_stores_nothing_in_the_clear_beside_one_without_and_a_mov
 
 #[rstest]
 #[tokio::test(start_paused = true)]
-async fn a_plain_environment_moves_to_the_readers_beside_its_destination(#[values(true, false)] has_key: bool, #[values(Fault::Unanswered, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault) -> Result<(), Box<dyn Error>> {
+async fn a_plain_environment_moves_to_the_readers_beside_its_destination(
+    #[values(true, false)] has_key: bool,
+    #[values(Fault::Unanswered, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault,
+) -> Result<(), Box<dyn Error>> {
     let (ann, bob) = (key()?, key()?);
     let both = both(&ann, &bob)?;
     sweep(fault, 1, async |line| {

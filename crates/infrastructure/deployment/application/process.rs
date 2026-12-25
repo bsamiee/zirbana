@@ -48,7 +48,7 @@ impl Launch {
     }
 
     #[must_use]
-    pub const fn continuous(&self) -> bool { matches!(self.outcome, Outcome::Ready { .. }) }
+    pub const fn is_continuous(&self) -> bool { matches!(self.outcome, Outcome::Ready { .. }) }
 
     #[must_use]
     pub const fn endpoint(&self) -> Option<SocketAddr> {

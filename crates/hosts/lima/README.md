@@ -33,32 +33,28 @@ Lima runs the machine with Apple's virtualization framework, without `sudo`. Tha
 |  [02]   | Second argument of `Lima::new`  | Machines with their disks and SSH key, apart from those in `~/.lima`         |
 |  [03]   | `~/Library/Caches/lima`         | Downloaded images. `remove` leaves them                                      |
 
-Lima connects through sockets below the second folder, and macOS limits the length of their path. `require_socket_room` refuses a folder that is too deep before anything is created.
+Keep the path of the second folder short. macOS limits the paths of sockets in it, and `require_socket_room` refuses one that is too long.
 
 Without sizes, a machine gets up to 4 processors, up to 4 GiB of memory and a disk of 100 GiB that takes space as it fills. It sees no folder of the Mac. Ports that its programs open are forwarded to `127.0.0.1` of the Mac, and `forwards` adds sockets.
 
 ## [02]-[CHANGES]
 
-`Configuration::change` compares the configuration with the machine and changes nothing. Show its answer before you call `apply`, because `Change::Restart` shuts the machine down with everything in it, whatever the setting. It also stands for a `lima.yaml` that was written after the machine started, by hand or by an interrupted `apply`.
+`Configuration::change` compares the configuration with the machine and changes nothing. Show its answer before you call `apply`, because `Change::Restart` shuts the machine down with everything in it, whatever the setting.
 
 - Processors or memory you leave out return to Lima's default. A disk you leave out keeps its size
-- Lima checks the settings before it stops the machine. When it refuses them, the machine runs on as it was
-- When the machine does not start with new settings, it keeps them. Correct the configuration and apply again
 - Larger disks grow at the next start, and smaller ones are refused
-- Another image counts only until the first one is copied, which repairs a failed download. Later, create another machine
-- `Provision` scripts run at every start, so write them to run more than once. Lima reports the machine as started also when a script failed
-- Settings that are no field of `Configuration` stay as they are in the machine's `lima.yaml`
+- When the machine does not start with new settings, it keeps them. Correct the configuration and apply again
+- Another image has no effect on a machine that has its disk. Create another machine for it
+- `Provision` scripts run at every start, so write them to run more than once. Lima does not report a script that failed
 
-`stop` and `restart` act on the machine by name. `remove` deletes it with its disk, also while it runs, and nothing brings the data back.
+`remove` deletes the machine with its disk, also while it runs, and nothing brings the data back.
 
 Neither Lima nor `apply` takes a lock, and concurrent first starts can replace the disk of a machine that has booted. When more than one process manages the machine, hold a [lock](../filesystem/README.md#03-locks) from `instance` to the end of `apply`.
 
 ## [03]-[INTERRUPTIONS]
 
-Lima waits 10 minutes for a machine to start and 6 for it to stop. Downloads of images have no limit. Drop the future to stop waiting. The machine is a process of its own and goes on with its start or stop, and a restart can end after the stop. Call `instance`, `change` and `apply` again for the rest.
+Lima waits 10 minutes for a machine to start and 6 for it to stop. Downloads of images have no limit. Drop the future to stop waiting. The machine goes on with its start or stop, and a restart can end after the stop. Call `instance`, `change` and `apply` again for the rest.
 
-| [INDEX] | [OBSERVED]          | [CAUSE]                                  | [NEXT_STEP]                                       |
-| :-----: | :------------------ | :--------------------------------------- | :------------------------------------------------ |
-|  [01]   | `LimaError::Busy`   | Machine starts, stops or does not answer | Observe again. `limactl stop --force` if it hangs |
-|  [02]   | `LimaError::Decode` | Damaged `lima.yaml`                      | Correct the file. `remove` also deletes the data  |
-|  [03]   | `Status::Outdated`  | Settings changed after the start         | Call `apply`, which restarts the machine          |
+- If `LimaError::Busy` stays, the machine hangs. `limactl stop --force` ends it without a shutdown of the guest
+- Set `LIMA_HOME` to the folder of your machines before you call `limactl` yourself
+- After `LimaError::Decode`, correct the damaged `lima.yaml`. `remove` would also delete the data

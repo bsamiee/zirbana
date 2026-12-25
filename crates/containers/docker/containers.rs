@@ -11,6 +11,7 @@ use core::num::NonZero;
 use core::time::Duration;
 use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 
 use bollard::container::StartContainerResult;
 use bollard::errors::Error;
@@ -24,6 +25,7 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use secrecy::ExposeSecret;
 use serde::Serialize;
+use uuid::Uuid;
 use zirbana_registry::{PinnedImage, canonical_digest, sha256};
 
 use self::comparison::{fields, inherited, variable};
@@ -34,7 +36,7 @@ use crate::client::Docker;
 use crate::errors::{Conflict, ConflictOwner, DockerError, found};
 use crate::projects::plan::Resource;
 use crate::projects::replacement::Retention;
-use crate::projects::{Label, Project, warn};
+use crate::projects::{Label, Project, filters, warn};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -146,17 +148,6 @@ impl ContainerSpec {
         let expires = self.project.namespace.value(self.body.labels.as_ref(), Label::Time).is_some();
         self.project.owner.is_some() || expires || auto_removes(self.body.host_config.as_ref())
     }
-
-    pub(crate) fn storage(&self, target: &str) -> Mount {
-        let digest = sha256(format!("{}:{target}", self.identity).as_bytes());
-        Mount {
-            typ: Some(MountType::VOLUME),
-            source: Some(self.project.container_name(format_args!("{:.12}", digest.digest()))),
-            target: Some(target.to_owned()),
-            volume_options: Some(MountVolumeOptions { labels: Some(self.project.volume_labels(&self.identity)), ..MountVolumeOptions::default() }),
-            ..Mount::default()
-        }
-    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -175,7 +166,7 @@ impl Docker {
         self.create_named(spec, &spec.name, body).await
     }
 
-    pub(crate) async fn container_body(&self, spec: &ContainerSpec) -> Result<(ContainerCreateBody, Vec<String>), DockerError> {
+    pub(crate) async fn container_body(&self, spec: &ContainerSpec) -> Result<(ContainerCreateBody, Vec<Mount>), DockerError> {
         let image = self.acquire(&spec.image, None).await?;
         let (id, config, request) = (image.id.to_string(), image.config.unwrap_or_default(), spec.request());
         let check = spec.probe.asked([&request.healthcheck, &config.healthcheck].into_iter().flatten(), config.shell.as_deref());
@@ -187,7 +178,27 @@ impl Docker {
             None => entry,
         };
         let env = request.env.map(|env| env.into_iter().map(recorded).collect());
-        Ok((ContainerCreateBody { image: Some(id), labels: Some(labels), env, ..request }, config.volumes.unwrap_or_default()))
+        let paths = iter::chain(config.volumes.into_iter().flatten(), request.volumes.iter().flatten().cloned()).unique_by(|path| Path::new(path).to_owned()).collect();
+        let storage = self.storage(spec, paths).await?;
+        Ok((ContainerCreateBody { image: Some(id), labels: Some(labels), env, ..request }, storage))
+    }
+
+    async fn storage(&self, spec: &ContainerSpec, paths: Vec<String>) -> Result<Vec<Mount>, DockerError> {
+        let ContainerSpec { project, identity, .. } = spec;
+        if spec.is_temporary() || paths.is_empty() {
+            return Ok(paths.into_iter().map(|path| Mount { typ: Some(MountType::VOLUME), target: Some(path), ..Mount::default() }).collect());
+        }
+        let made = project.volume_labels(identity);
+        let own = filters("label", made.iter().map(|(key, value)| format!("{key}={value}")).collect());
+        let free = self.volumes(own.into_iter().chain(filters("dangling", vec!["true".to_owned()])).collect()).await?;
+        let earlier = project.stored(identity, &free);
+        let mounted = paths.into_iter().map(|path| {
+            let source = earlier.get(Path::new(&path)).map_or_else(|| project.container_name(Uuid::new_v4().simple()), |held| held.name.clone());
+            let labels = made.clone().into_iter().chain(project.namespace.keyed([(Label::Path, &path)])).collect();
+            let volume_options = Some(MountVolumeOptions { labels: Some(labels), ..MountVolumeOptions::default() });
+            Mount { typ: Some(MountType::VOLUME), source: Some(source), target: Some(path), volume_options, ..Mount::default() }
+        });
+        Ok(mounted.collect())
     }
 
     pub(crate) async fn create_named(&self, spec: &ContainerSpec, name: &str, body: ContainerCreateBody) -> Result<String, DockerError> {

@@ -20,14 +20,13 @@ use zirbana::project::{Document, Project, Version};
 use zirbana::reference::{Address, Segment};
 use zirbana_accounts::digitalocean::Client;
 use zirbana_accounts_tests::{Shelf, connected};
-use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::observation::import_releases;
 use zirbana_deployment::plan::{Apps, Executable, Target, inspect};
 use zirbana_deployment::retirement::{self, RemovalError, Selection, report};
-use zirbana_deployment::rollback;
 use zirbana_deployment::rollout::{Outcome, apply};
 use zirbana_deployment::state::{DeploymentIdentity, Snapshot};
+use zirbana_deployment::{DeploymentError, rollback};
 use zirbana_placement_tests::Backend;
 use zirbana_provisioning::execution::{self, Outputs};
 use zirbana_provisioning::graph::{Action, Graph};
@@ -299,9 +298,8 @@ fn a_saved_plan_finishes_its_own_run_repeats_without_a_write_and_names_a_later_c
         let identity = DeploymentIdentity { revision, fingerprint: Fingerprint::of(&begun)?, source: None, restores: None };
         checkout.update(|state| state.begin_release(&identity, &BTreeSet::from([Segment::Release.into()]))).await??;
         let claim = checkout.store.open(&checkout.environment, Scope::everything(), &holder()).await?;
-        let partial = part
-            .execute(&execution::Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(&claim), .. }, async |_, _| Ok::<_, DeploymentError>(Outputs::default()))
-            .await;
+        let partial =
+            part.execute(&execution::Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(&claim), .. }, async |_, _| Ok::<_, DeploymentError>(Outputs::default())).await;
         prop_assert!(partial.failed.is_empty(), "{:?}", partial.failed);
         claim.release().await?;
 
@@ -338,10 +336,10 @@ fn a_saved_removal_holds_through_the_release_of_an_app_beside_it(#[strategy = pa
         let beside = settled.after(&past.backend, &Step::Apply { chosen: chosen.clone(), changed: chosen.clone(), unfinished: Vec::new() })?;
         checkout.update(|state| *state = beside.state).await?;
         let removed = Box::pin(saved.apply(&run, document, host)).await?;
-        prop_assert!(!removed.partial(), "beside a release of {:?}: {}", chosen, removed);
+        prop_assert!(!removed.is_partial(), "beside a release of {:?}: {}", chosen, removed);
         let left = checkout.state().await?.basis()?;
         let repeated = Box::pin(saved.apply(&run, document, host)).await?;
-        prop_assert!(!repeated.partial(), "a finished removal repeats: {}", repeated);
+        prop_assert!(!repeated.is_partial(), "a finished removal repeats: {}", repeated);
         prop_assert_eq!(checkout.state().await?.basis()?, left, "a finished removal repeats without a write");
         Ok::<_, TestCaseError>(())
     })?;
@@ -377,7 +375,8 @@ fn a_rollback_opens_ssh_to_its_operators_while_the_state_it_was_planned_on_holds
         checkout.update(|state| is_changed.then(|| replace(state, &beside))).await?;
         let restored = Box::pin(planned.restore(&run, document, host)).await;
         let is_attempted = matches!(restored, Err(DeploymentError::PartialPlan(_)));
-        assert_eq!((before, opened().await?, is_attempted), (1, usize::from(!is_changed), !is_changed), "the server answers no login in either case: {restored:?}");
+        assert!(before > 0, "`apply` opens SSH to the operators");
+        assert_eq!((opened().await?, is_attempted), (if is_changed { 0 } else { before }, !is_changed), "the server answers no login in either case: {restored:?}");
         Ok::<_, Box<dyn Error>>(())
     };
     connected(shelf, |_, runtime| temp_env::with_var("DIGITALOCEAN_TOKEN", Some("token"), || runtime.block_on(returning())))

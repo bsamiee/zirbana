@@ -17,7 +17,7 @@ use tokio::time::timeout;
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, online, reply};
 use zirbana_docker_tests::docker as native;
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_postgres::server::PORT;
+use zirbana_postgres::installation::PORT;
 
 use crate::database::settings::Own;
 use crate::support::Report;
@@ -74,7 +74,7 @@ impl Cloud for Digitalocean {
             ("DELETE", ["databases", CLUSTER, "pools", name]) => pools.remove(*name).map(|_| json!({})),
             _ => None,
         };
-        answer.map_or_else(|| reply(StatusCode::NOT_FOUND, "{}"), |held| reply(StatusCode::OK, held.to_string()))
+        answer.map_or_else(|| reply(StatusCode::NOT_FOUND, "{}"), |found| reply(StatusCode::OK, found.to_string()))
     }
 
     fn is_near(&self) -> bool { false }
@@ -108,7 +108,11 @@ async fn applied(machine: &Machine, trusted: &OsStr) -> Outcome {
     let both = machine.path("authorities.pem");
     fs_err::write(&both, [fs_err::read(trusted)?, fs_err::read(authorities())?].concat())?;
     let mut command = machine.engine(&["apply", "--json", "production"]);
-    command.envs(env::var_os("HTTPS_PROXY").map(|proxy| ("HTTPS_PROXY", proxy))).env("NO_PROXY", "public.ecr.aws,cloudfront.net").env("SSL_CERT_FILE", &both).env("DIGITALOCEAN_TOKEN", "token");
+    command
+        .envs(env::var_os("HTTPS_PROXY").map(|proxy| ("HTTPS_PROXY", proxy)))
+        .env("NO_PROXY", "public.ecr.aws,cloudfront.net,ghcr.io,githubusercontent.com")
+        .env("SSL_CERT_FILE", &both)
+        .env("DIGITALOCEAN_TOKEN", "token");
     Report::read(&timeout(WITHIN, command.output()).await??)?.whole()
 }
 
@@ -134,7 +138,8 @@ fn an_app_given_a_database_of_its_own_on_a_managed_cluster_leaves_the_one_it_rea
         let entering = async |readers: &[&str]| -> Result<Vec<String>, Box<dyn Error>> {
             let apps = ["shop", "desk"].map(|name| app(name, &json!({ "db": { "postgres": {} } }), &json!({ "serve": { "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } } })));
             let overrides = readers.iter().map(|name| json!({ "app": format!("app:{name}"), "resources": { "db": { "existing": "ledger" } } })).collect::<Vec<_>>();
-            let cluster = json!({ "service": "postgres", "id": "instance:rows", "serves": ["app:shop", "app:desk"], "existing": CLUSTER, "hosted": { "digitalocean.postgres": { "region": "nyc3", "size": SIZE } } });
+            let cluster = json!({ "service": "postgres", "id": "instance:rows", "serves": ["app:shop", "app:desk"], "existing": CLUSTER,
+                "hosted": { "digitalocean.postgres": { "region": "nyc3", "size": SIZE } } });
             machine.define(&json!(apps), &json!({ "instances": [cluster], "overrides": overrides }))?;
             applied(&machine, &trusted).await?;
             let logins = "SELECT rolname::text FROM pg_roles WHERE rolname IN ('shop_db', 'desk_db') AND has_database_privilege(rolname, 'ledger', 'CONNECT') ORDER BY 1";

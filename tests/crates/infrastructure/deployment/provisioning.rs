@@ -282,7 +282,7 @@ async fn only_the_recovered_disk_releases_its_snapshot() -> Result<(), Box<dyn E
 
     studio.peer().volume = disk.visible(CREATED + SignedDuration::from_secs(1));
     let changed = studio.apply(&studio.project).await?;
-    assert!(changed.plan.partial(), "the plan names the disk with another identity");
+    assert!(changed.plan.is_partial(), "the plan names the disk with another identity");
     assert_matches!(refusal(Ok(changed), &studio.disk)?, DeploymentError::Reported(_));
     assert_eq!(studio.peer().writes.len(), 2, "the replacement cannot supply the requested snapshot");
 
@@ -381,7 +381,7 @@ async fn a_disk_made_elsewhere_is_read_then_adopted_and_never_removed_unnamed() 
     studio.peer().writes.clear();
 
     let moved = studio.apply(&declaring(Some(json!({"existing": "fast/other"})))?).await?;
-    assert!(moved.plan.partial(), "another ID is refused while the environment manages the first disk: {}", moved.plan);
+    assert!(moved.plan.is_partial(), "another ID is refused while the environment manages the first disk: {}", moved.plan);
     unconfirmed(studio.apply(&read).await, &studio.disk)?;
     let released = studio.peer().writes.iter().map(|(_, _, body)| zirbana::decoding::read::<Marked>(body).map(|marked| marked.config.owner)).collect::<Result<Vec<_>, _>>()?;
     assert_eq!((owner().await?, released), (Some(request.id), vec![Uuid::nil()]), "`existing` on the same disk takes the mark off first");

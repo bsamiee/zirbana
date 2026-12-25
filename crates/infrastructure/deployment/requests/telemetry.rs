@@ -304,7 +304,7 @@ pub(super) async fn cost(Cost { environment, billed }: Cost, lifetime: &Run, hos
     let dates = billed.map(|BillingPeriod { from, until }| from..until);
     declared(lifetime, host, Some(&environment), async |run, document| {
         let costs = run.observing(async || observation::cost::read(run, document, &environment, host, dates).await).await?;
-        reply.send_partial(costs, |costs| costs.partial().then_some(DeploymentError::Unresolved("cost observations")))
+        reply.send_partial(costs, |costs| costs.is_partial().then_some(DeploymentError::Unresolved("cost observations")))
     })
     .await
 }

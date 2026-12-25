@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::{self, Write as _};
 use std::net::TcpListener;
-use std::sync::nonpoison::{Mutex, MutexGuard};
 use std::sync::Arc;
+use std::sync::nonpoison::{Mutex, MutexGuard};
 use std::thread;
 
 use async_trait::async_trait;

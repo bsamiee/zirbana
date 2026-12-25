@@ -6,6 +6,7 @@ use std::sync::Arc;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, thiserror::Error)]
+#[non_exhaustive]
 pub enum ProjectError {
     #[error("`{}` {reason}", project.display())]
     Refused { project: PathBuf, reason: String },

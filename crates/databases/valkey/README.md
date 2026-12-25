@@ -1,6 +1,6 @@
 # [VALKEY]
 
-`zirbana-valkey` runs a Valkey or Redis server in Docker, gives each user its own keys and channels, changes passwords without a failed login, and copies the data of a live server. [Caches and key-value stores](../../../docs/design/caches-and-key-value.md) describes what a deployment does with it, and what a crash loses.
+`zirbana-valkey` runs a Valkey or Redis server in Docker, gives each user its own keys and channels, changes passwords without a failed login, and copies the data of a live server. It also reads the statistics of a server. [Caches and key-value stores](../../../docs/design/caches-and-key-value.md) describes what a deployment does with it, and what a crash loses.
 
 ```toml
 [dependencies]
@@ -46,7 +46,7 @@ async fn run_carts(image: &str, administrator: &SecretString, former: &SecretStr
 }
 ```
 
-`image` names an official Valkey or Redis image with its digest, such as `ghcr.io/valkey-io/valkey:9.2.1@sha256:…`. The feature `docker` adds the module `container`. Users, copies and statistics work without it, on Valkey and on Redis 7 or later.
+`image` names an official Valkey or Redis image with its digest, such as `ghcr.io/valkey-io/valkey:9.2.1@sha256:…`. The feature `docker` adds the module `container`. Everything else works without it, on Valkey and on Redis 7 or later.
 
 ## [01]-[SERVER]
 
@@ -55,34 +55,28 @@ async fn run_carts(image: &str, administrator: &SecretString, former: &SecretStr
 |  [01]   | `Cache`   | Evicts least recently used keys  | Users, until the container is removed      |
 |  [02]   | `Durable` | Refuses writes, reads still work | Users and every write, flushed each second |
 
-- Without `max_memory`, nothing limits the server
-- `PORT` and `key_prefix` are there without the default feature `client`, which brings everything else and the connection to a server
-- `container` mounts a volume for either. The one of a cache has no name, so it goes with its container. Reconcile the users again when you replaced that container yourself
-- `Server::connect` opens a port of this computer without TLS. Its timeout bounds the connection and each answer
-- For another host or TLS, open a `MultiplexedConnection` of the `redis` crate as the user `default` and pass it to `Server::from`
+- Without `max_memory`, the server can take all memory of its host
+- When you replace the container of a cache yourself, its users are gone. Reconcile them again
+- `PORT` and `key_prefix` are there without the default feature `client`, which brings everything else
+- `Server::connect` opens a port of this computer without TLS. Elsewhere, pass a connection of the `redis` crate to `Server::from`
 
 ## [02]-[USERS]
 
-Users reach keys and channels that begin with their name and a colon, such as `cart:42`, and nothing of another user. Commands that read or write without naming a key, such as `SCAN` and `FLUSHALL`, are refused.
+Users reach keys and channels that begin with their name and a colon, such as `cart:42`, and nothing of another user. `key_prefix` returns that beginning, also for names with special characters. Commands that read or write without naming a key, such as `SCAN` and `FLUSHALL`, are refused.
 
-`key_prefix` returns that beginning for any name. It percent-encodes each character of the name except ASCII letters, digits, `-`, `.`, `_` and `~`. So the user `shop:cart` has the keys under `shop%3Acart:`, which `shop` cannot reach.
+`Server::reconcile` changes the users you name and leaves every other one alone. It can be repeated. An empty list of passwords removes a user and keeps its keys. `Server::clear` removes the user with its keys. Before you remove a server, `Server::other_data` names prefixes that belong to none of the users you list.
 
-`Server::reconcile` changes the users you name and leaves every other one alone. An empty list of passwords removes a user and keeps its keys. Repeat the call after a lost reply. It compares first, and returns a user altered by hand to its rights.
+To change a password, pass the former and the next one, restart the clients, then pass the next one alone. That last call ends every session of the user, so clients have to reconnect.
 
-- For another password, pass the former and the next one, restart the clients, then pass the next one alone
-- Dropping a password ends every session of that user, those with the next password too. Clients have to reconnect
-- Administrators sign in as `default`, with passwords changed in the same way. Converge the container with the next one before you drop the former
-- Otherwise the former password is valid again after each restart, as the container brings its own
-- Changes the server accepted stay when another one is refused
-- `ACL SAVE` among the failures means that the changes hold until the server restarts
+Administrators sign in as `default`, and their password changes in the same way. Before you drop the former one, converge the container with the next one. Otherwise the former password is valid again after each restart.
 
-`Server::clear` removes a user, ends its sessions and deletes every key under its prefix. Repeat it after an interruption. Before you remove a server, `Server::other_data` names up to eight prefixes that belong to none of the users you list.
+When `ACL SAVE` is among the failures, the changes are lost at the next restart. Call `reconcile` again.
 
 ## [03]-[COPIES]
 
-`copy_dataset` writes all keys of one moment with their expirations, while clients go on writing. It needs the password of `default` and a connection nobody else uses, over TLS if you open it so. When it fails, delete the file, as it holds a part. The copy holds no users.
+`copy_dataset` writes all keys of one moment with their expirations, while clients go on writing. When it fails, delete the file, as it holds only a part. The copy holds no users.
 
-To restore, start a new durable server with that file in place:
+To restore, start a new server with that file in place:
 
 ```rust
 #![feature(default_field_values)]
@@ -103,13 +97,8 @@ async fn restore(docker: &Docker, project: &Project, config: &ServerConfig<'_>, 
 }
 ```
 
-- Use `Storage::Durable`. A cache never reads the file
-- Use a new name. A server whose volume holds data ignores the file, so its keys stay as they are
+- Use `Storage::Durable` and a new name. A cache never reads the file, and neither does a server whose volume holds data
+- Reconcile the users, then point the clients at the new server. Writes since the copy stay on the old one
 - Uploads hold the whole copy in memory
-- Restores are tested within one engine and version. A Valkey copy is not meant for Redis, nor a copy for an older server
-- Servers of this package have database 0 alone, and refuse to start from a copy with keys in another one
-- Reconcile the users afterwards. Then point the clients at the new server, as writes since the copy stay on the old one
-
-## [04]-[STATISTICS]
-
-`Server::statistics` reads every field of `INFO` and the number of keys, and `ServerSample::from_info` does so from text you fetched. The feature `opentelemetry` turns a sample into metrics.
+- Restore with the same engine, in the same or a later version. Only the same version is tested
+- Servers of this package have database 0 alone, and do not start from a copy with keys in another one

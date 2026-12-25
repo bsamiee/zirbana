@@ -43,7 +43,7 @@ impl Publication {
 
     #[must_use]
     pub fn settled(self, at: Timestamp) -> Self {
-        let replaced = self.previous.iter().filter(|set| !set.is_proxied() && !self.desired.contains(set));
+        let replaced = self.previous.iter().filter(|set| !self.desired.contains(set));
         let expiring = replaced.map(|records| Cached { records: records.clone(), until: at + records.ttl().lifetime() });
         let cached = self.cached.into_iter().filter(|held| held.until > at).chain(expiring).collect();
         Self { previous: self.desired.clone(), cached, ..self }
@@ -51,7 +51,13 @@ impl Publication {
 
     #[must_use]
     pub fn cached_until(&self) -> Option<Timestamp> {
-        let is_desired = |held: &RecordSet| self.desired.iter().any(|new| new.key() == held.key() && !new.is_proxied() && held.values().is_subset(new.values()));
+        let is_desired = |held: &RecordSet| {
+            self.desired.iter().any(|new| match (held.is_proxied(), new.is_proxied()) {
+                (true, true) => new.key().name == held.key().name,
+                (false, false) => new.key() == held.key() && held.values().is_subset(new.values()),
+                _ => false,
+            })
+        };
         self.cached.iter().filter(|held| !is_desired(&held.records)).map(|held| held.until).max()
     }
 

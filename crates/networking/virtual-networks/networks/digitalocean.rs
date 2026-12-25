@@ -13,10 +13,10 @@ use serde_with::{NoneAsEmptyString, serde_as};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Answer, Endpoint, Team, network_tag};
 use zirbana_accounts::http::stated;
-use zirbana_accounts::{CONCURRENT_READS, Discovery, Kind, Location, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier, present};
+use zirbana_accounts::{CONCURRENT_READS, Discovery, Identity, Kind, Location, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier, present};
 
 use super::{Networks, Reach, named, named_owner, uncontended};
-use crate::resources::{Connection, NatGateway, Network, Peering, Placement, Segment, State, Subnet, TimeoutSeconds, Translation};
+use crate::resources::{Connection, NatGateway, Network, Occupant, Peering, Placement, Segment, State, Subnet, TimeoutSeconds, Translation};
 use crate::topology::{NetworkSpec, Source};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -27,6 +27,10 @@ mod routes;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Digitalocean;
+
+const DROPLET: &str = "do:droplet";
+
+const NAT_GATEWAY: &str = "do:nat_gateway";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -48,14 +52,19 @@ impl Networks for Team {
 
     fn admits(&self) -> Reach { Reach::Nothing }
 
-    async fn occupants(&self, network: &str, subnet: &str) -> Result<BTreeSet<String>, ProviderError> {
+    async fn occupants(&self, network: &str, subnet: &str) -> Result<Vec<Occupant>, ProviderError> {
         #[derive(Deserialize)]
         struct Member {
             urn: String,
         }
 
         let members = present(self.client.list::<Member>(["vpcs", network, "subnets", subnet, "members"], []).await)?;
-        Ok(members.into_iter().flatten().map(|member| member.urn).collect())
+        let occupant = |Member { urn }| match urn.rsplit_once(':') {
+            Some((DROPLET, id)) => Occupant::Machine(Identity { id: id.to_owned(), immutable: id.to_owned() }),
+            Some((NAT_GATEWAY, id)) => Occupant::NatGateway(id.to_owned()),
+            _ => Occupant::Other(urn),
+        };
+        Ok(members.into_iter().flatten().map(occupant).collect())
     }
 }
 

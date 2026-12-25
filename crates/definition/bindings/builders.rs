@@ -18,6 +18,8 @@ use crate::{python, typescript};
 #[derive(Debug, Clone, Copy)]
 pub struct Language {
     pub header: &'static str,
+    pub(crate) name: &'static str,
+    pub(crate) parameters: fn(&Builder<'_>) -> Vec<String>,
     pub(crate) files: fn(Site<'_, '_>) -> Vec<(PathBuf, String)>,
 }
 
@@ -160,9 +162,15 @@ impl<'description> Bindings<'description> {
         let (builders, unbuilt): (Vec<_>, Vec<_>) = making.map(|(shape, made)| stated.builder(shape, made)).partition_result();
         let read = Self { builders, ..stated };
         let repeated = read.builders.iter().duplicates_by(|built| (built.module, &built.name)).map(|built| refused(built.shape, format!("makes a second builder `{}`", built.name)));
+        let alike = read.builders.iter().flat_map(|built| {
+            [Language::TYPESCRIPT, Language::PYTHON].into_iter().flat_map(move |language| {
+                let names = (language.parameters)(built).into_iter().duplicates();
+                names.map(move |name| refused(built.tag.unwrap_or(built.shape), format!("gives two parameters the name `{name}` in {}", language.name)))
+            })
+        });
         let nodes = read.shapes.iter().flat_map(|(&at, shape)| shape.nested().map(move |node| (at, node)));
         let unresolved = nodes.filter_map(|(at, node)| Some(refused(at, format!("refers to `{}`, which nothing declares", read.unresolved(node)?))));
-        NEVec::try_from_vec(unbuilt.into_iter().chain(repeated).chain(unresolved).collect()).map_or(Ok(read), Err)
+        NEVec::try_from_vec(unbuilt.into_iter().chain(repeated).chain(alike).chain(unresolved).collect()).map_or(Ok(read), Err)
     }
 
     #[must_use]

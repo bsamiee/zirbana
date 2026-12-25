@@ -20,8 +20,8 @@ use prost::Message;
 use serde::de::DeserializeOwned;
 use serde::ser::Error as _;
 use serde::{Deserialize, Serialize};
-#[cfg(any(feature = "export", feature = "receive"))]
-use strum::VariantArray;
+
+use crate::protocol::Protocol;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -142,34 +142,6 @@ impl ServiceIdentity {
             (HOST_NAME, host),
         ];
         stated.into_iter().filter_map(|(key, value)| Some(opentelemetry::KeyValue::new(key, value.clone()?)))
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, strum::Display, strum::EnumString, strum::VariantArray)]
-#[strum(ascii_case_insensitive)]
-pub enum Protocol {
-    #[strum(serialize = "grpc")]
-    Grpc,
-    #[default]
-    #[strum(serialize = "http/protobuf")]
-    HttpProtobuf,
-    #[strum(serialize = "http/json")]
-    HttpJson,
-}
-
-#[cfg(any(feature = "export", feature = "receive"))]
-impl Protocol {
-    pub(crate) const fn content_type(self) -> &'static str {
-        match self {
-            Self::Grpc => "application/grpc",
-            Self::HttpProtobuf => "application/x-protobuf",
-            Self::HttpJson => "application/json",
-        }
-    }
-
-    pub(crate) fn from_content_type(value: &str) -> Option<Self> {
-        let media = value.split([';', '+']).next()?.trim();
-        Self::VARIANTS.iter().copied().find(|protocol| media.eq_ignore_ascii_case(protocol.content_type()))
     }
 }
 

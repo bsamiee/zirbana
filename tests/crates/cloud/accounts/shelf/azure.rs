@@ -112,7 +112,8 @@ fn delegated(objects: &mut Objects, place: &str, zone: Value) -> Value {
     let servers = at(&zone, "/properties/nameServers").as_array().into_iter().flatten().map(|server| json!({ "nsdname": server })).collect_vec();
     for (kind, properties) in [("NS", json!({ "TTL": 172_800, "NSRecords": servers })), ("SOA", json!({ "TTL": 3_600 }))] {
         let id = format!("{}/{kind}/@", text(&zone, "/id"));
-        objects.hold(placed(&format!("{place}/{kind}/@")), json!({ "id": id, "name": "@", "type": format!("Microsoft.Network/dnsZones/{kind}"), "etag": at(&zone, "/etag"), "properties": properties }));
+        objects
+            .hold(placed(&format!("{place}/{kind}/@")), json!({ "id": id, "name": "@", "type": format!("Microsoft.Network/dnsZones/{kind}"), "etag": at(&zone, "/etag"), "properties": properties }));
     }
     zone
 }

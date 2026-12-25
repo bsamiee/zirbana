@@ -64,8 +64,8 @@ impl Sources {
         });
         let linking = packages.flat_map(Path::ancestors).unique().map(async |directory| {
             let (folder, installed) = (view_root.join(directory), canonical_root.join(directory).join("node_modules"));
-            let is_installed = fs_err::tokio::canonicalize(&folder).await.is_ok_and(|target| target.starts_with(view_root))
-                && fs_err::tokio::metadata(&installed).await.is_ok_and(|held| held.is_dir());
+            let is_installed =
+                fs_err::tokio::canonicalize(&folder).await.is_ok_and(|target| target.starts_with(view_root)) && fs_err::tokio::metadata(&installed).await.is_ok_and(|held| held.is_dir());
             match OptionFuture::from(is_installed.then(|| fs_err::tokio::symlink(&installed, folder.join("node_modules")))).await.transpose() {
                 Err(present) if present.kind() == ErrorKind::AlreadyExists => Ok(()),
                 linked => linked.map(drop),

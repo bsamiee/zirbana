@@ -29,7 +29,15 @@ impl Server {
     fn new(size: &str, launch: impl Into<Launch>) -> Self { Self { size: Size::Named(size.to_owned()), launch: launch.into(), network: None } }
 
     fn request(&self) -> machines::Request<'_> {
-        machines::Request { name: "web", size: &self.size, boot: BootDisk::default(), network: self.network.as_ref(), public_key: "ssh-ed25519 AAAA web", port: NonZero::new(2222), launch: &self.launch }
+        machines::Request {
+            name: "web",
+            size: &self.size,
+            boot: BootDisk::default(),
+            network: self.network.as_ref(),
+            public_key: "ssh-ed25519 AAAA web",
+            port: NonZero::new(2222),
+            launch: &self.launch,
+        }
     }
 }
 
@@ -159,10 +167,15 @@ fn hostinger_keeps_the_contract() -> Outcome {
     });
     online(shelf, async |internet| {
         let account = machines::hostinger::Account::new(hostinger::Client::connect("token")?, NonZero::new(521));
-        let launch = machines::hostinger::Launch { price: "hostingercom-vps-kvm2-usd-1m".to_owned(), template: const { NonZero::new(6523).unwrap() }, payment_method: None, post_install_script: NonZero::new(1) };
+        let launch = machines::hostinger::Launch {
+            price: "hostingercom-vps-kvm2-usd-1m".to_owned(),
+            template: const { NonZero::new(6523).unwrap() },
+            payment_method: None,
+            post_install_script: NonZero::new(1),
+        };
         let server = &Server::new("hostingercom-vps-kvm2", launch.clone());
         let unset = Server::new("hostingercom-vps-kvm2", machines::hostinger::Launch { post_install_script: None, ..launch });
-        assert!((&account as &dyn Supplier<Machine>).create(unset.request(), Uuid::new_v4()).await.is_err_and(|refused| refused.rejected()), "no script sets the port");
+        assert!((&account as &dyn Supplier<Machine>).create(unset.request(), Uuid::new_v4()).await.is_err_and(|refused| refused.is_rejected()), "no script sets the port");
         keeps_the_contract::<Machine, _>(internet, &account, async || Ok(server), |server| server.request()).await
     })
 }
@@ -191,7 +204,12 @@ fn a_paid_machine_whose_setup_failed_waits_for_a_person_and_is_no_new_order() ->
     let shelf = Shelf::hostinger(|objects| objects.publish("virtual-machines", &json!({ "state": "error" })));
     online(shelf, async |_| {
         let account = &machines::hostinger::Account::new(hostinger::Client::connect("token")?, NonZero::new(521));
-        let launch = machines::hostinger::Launch { price: "hostingercom-vps-kvm2-usd-1m".to_owned(), template: const { NonZero::new(6523).unwrap() }, payment_method: None, post_install_script: NonZero::new(1) };
+        let launch = machines::hostinger::Launch {
+            price: "hostingercom-vps-kvm2-usd-1m".to_owned(),
+            template: const { NonZero::new(6523).unwrap() },
+            payment_method: None,
+            post_install_script: NonZero::new(1),
+        };
         let (server, owner) = (Server::new("hostingercom-vps-kvm2", launch), Uuid::new_v4());
         let machines: &dyn Supplier<Machine> = account;
         let operation = machines.create(server.request(), owner).await?.operation.ok_or("the purchase names no order")?;

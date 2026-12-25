@@ -40,9 +40,7 @@ impl Record {
 
     pub(crate) fn address(&self, name: &Name) -> Address { self.instances.get(name).map_or_else(|| Segment::Instance(name.clone()).into(), |held| held.address(name)) }
 
-    fn durable(&self) -> impl Iterator<Item = (&Name, &Ownership)> {
-        self.instances.iter().filter_map(|(name, held)| Some((name, held.ownership.as_deref().filter(|held| held.keeps_data())?)))
-    }
+    fn durable(&self) -> impl Iterator<Item = (&Name, &Ownership)> { self.instances.iter().filter_map(|(name, held)| Some((name, held.ownership.as_deref().filter(|held| held.keeps_data())?))) }
 
     pub(crate) fn home(&self, owner: &Address) -> Option<(&Name, &str)> {
         self.instances.iter().find_map(|(name, held)| Some((name, held.ownership.as_deref()?.shares.iter().find(|(_, share)| *share == owner)?.0.as_str())))

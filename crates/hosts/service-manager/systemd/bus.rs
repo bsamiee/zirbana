@@ -143,7 +143,7 @@ impl Unit {
         }
     }
 
-    fn finished(&self) -> bool {
+    fn is_finished(&self) -> bool {
         let is_stopped = |ended| (self.inactive_exit_timestamp_monotonic..ended).contains(&self.active_exit_timestamp_monotonic);
         let ended = self.exec_main_exit_timestamp_monotonic.is_some_and(|ended| ended > 0 && !is_stopped(ended));
         ended && self.active() == ActiveState::Inactive && self.result.as_deref() == Some("success")
@@ -158,7 +158,7 @@ impl From<Unit> for ServiceStatus {
             since: instant(unit.inactive_exit_timestamp),
             enabled: unit.enabled(),
             restarts: unit.restarts,
-            finished: unit.finished(),
+            finished: unit.is_finished(),
             needs_reload: unit.need_daemon_reload,
             masked: unit.load_state == "masked",
             next: unit.next_elapse.and_then(instant),

@@ -164,6 +164,16 @@ impl Environment {
         ingress.filter(is_reached).map(Ingress::ports).into_iter().flatten()
     }
 
+    pub fn reserved_ports<'route>(&self, routes: impl IntoIterator<Item = &'route Addressed>) -> impl Iterator<Item = ((Id<{ Kind::Machine }>, NonZero<u16>), Site)> {
+        let entrance = Site::from(&self.id).key("ingress");
+        let entered = self.public_ingress(routes).into_iter().flat_map(|ingress| ingress.ports().filter_map(NonZero::new).map(move |port| (ingress.machine.clone(), port)));
+        let logins = self.machines.iter().filter_map(|machine| match machine.reach() {
+            Reach::Created(login) | Reach::Found(login) => Some(((machine.id.clone(), login.port), Site::from(&machine.id).keys(&["connection", "port"]))),
+            Reach::Direct(..) | Reach::Priced => None,
+        });
+        entered.map(move |claim| (claim, entrance.clone())).chain(logins)
+    }
+
     pub fn public_ssh<'environment>(&'environment self, network: &'environment Vpc) -> impl Iterator<Item = (&'environment Machine, NonZero<u16>)> {
         self.members(network).filter(|machine| machine.capacity.security_groups().is_empty()).filter_map(|machine| match machine.reach() {
             Reach::Created(login) | Reach::Found(login) if login.private != Some(true) => Some((machine, login.port)),
@@ -392,11 +402,13 @@ fn check_reserved(Scope { environment, site, .. }: &Scope<'_>) -> impl Iterator<
 // --- [MACHINES]
 
 fn check_machines(scope: &Scope<'_>) -> Vec<Refusal> {
-    let Scope { environment, site, .. } = scope;
+    let Scope { environment, site, routes, .. } = scope;
     let machines = site.rows("machines", &environment.machines).flat_map(|(at, machine)| machine.check(&at, scope));
+    let reserved = environment.reserved_ports(routes.iter().map(|(_, route)| route)).collect::<BTreeSet<_>>();
+    let shared = repeated(reserved, |(machine, port)| format!("public routes enter `{machine}` on TCP port {port}. Use another port for SSH"));
     let ingress = environment.ingress.as_ref().map(|ingress| (site.keys(&["ingress", "machine"]), &ingress.machine));
     let unlocated = ingress.into_iter().filter_map(|(at, machine)| Some(at.refuse(scope.absent(machine)?)));
-    machines.chain(check_jumps(scope)).chain(unlocated).collect()
+    machines.chain(check_jumps(scope)).chain(unlocated).chain(shared).collect()
 }
 
 fn check_retirements(scope: &Scope<'_>) -> Vec<Refusal> {

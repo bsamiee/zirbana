@@ -39,7 +39,8 @@ use tonic_types::{BadRequest, StatusExt};
 
 use self::partial::{Partial, received, reply};
 use crate::http::EncodedMessage;
-use crate::signals::{Protocol, Signal, read};
+use crate::protocol::Protocol;
+use crate::signals::{Signal, read};
 use crate::storage::{Query, QueryKind, QueryResult, StoreError, TelemetryStore};
 
 // --- [MODULES] -------------------------------------------------------------------------

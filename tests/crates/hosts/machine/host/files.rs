@@ -1,4 +1,3 @@
-
 use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
@@ -161,7 +160,8 @@ async fn a_write_whose_caller_or_connection_goes_leaves_the_file_whole() -> Resu
         writer.write(&path, b"earlier", 0o604, privilege).await?;
         let mut cleaning = observer.lines(shell(SLOW, &roots), Privilege::Root).await?;
         tokio::select! {
-            ended = async { sleep(Duration::from_millis(300)).await; writer.write(&path, &bytes, 0o604, privilege).await } => return Err(format!("the write ended before its caller left: {ended:?}").into()),
+            ended = async { sleep(Duration::from_millis(300)).await; writer.write(&path, &bytes, 0o604,
+                privilege).await } => return Err(format!("the write ended before its caller left: {ended:?}").into()),
             placed = cleaning.next() => assert_eq!(placed.transpose()?.as_deref(), Some(b"placed".as_slice())),
         }
         assert_eq!(listed(&writer, &roots, privilege).await?, later, "{privilege:?} left what it staged");

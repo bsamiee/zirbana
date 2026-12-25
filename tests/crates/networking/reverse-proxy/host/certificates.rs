@@ -22,13 +22,13 @@ const NEXT: &str = "blog.example.test";
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_new_host_gets_its_certificate_once_its_name_leads_here() -> Outcome {
+async fn a_new_host_gets_its_certificate_once_its_name_leads_to_any_entry_point() -> Outcome {
     let network = network()?;
     let (_, names) = beside(&network, &[NAMES, "-defaultIPv4", "", "-defaultIPv6", ""])?;
     let options = ["--network-alias", "pebble", "--volume", "/test/certs", "--env", "PEBBLE_VA_NOSLEEP=1", "--env", "PEBBLE_WFE_NONCEREJECT=0"];
     let (authority, _) = beside(&network, &[&options[..], &[AUTHORITY, "-strict", "-dnsserver", &format!("{names}:8053")]].concat())?;
     let resolver = Resolver { name: "public", email: "team@example.test", directory: Some("https://pebble:14000/dir"), http: "web", https: "tls" };
-    let entry_points = [EntryPoint { name: "web", port: 5002, .. }, EntryPoint { name: "tls", port: 443, .. }];
+    let entry_points = [EntryPoint { name: "web", port: 80, .. }, EntryPoint { name: "tunnel", port: 5002, .. }, EntryPoint { name: "tls", port: 443, .. }];
     let startup = Startup { administration: ADMINISTRATION, routes: DIRECTORY, entry_points: &entry_points, ping: None, resolver: Some(resolver) };
     let trusted = "--certificatesResolvers.public.acme.caCertificates=/test/certs/pebble.minica.pem".to_owned();
     let proxy = started(&network, &["--volumes-from", &authority], startup.arguments().chain([trusted])).await?;

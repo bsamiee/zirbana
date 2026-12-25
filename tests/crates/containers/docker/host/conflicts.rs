@@ -50,7 +50,8 @@ async fn what_a_session_of_the_same_project_holds_names_that_session() -> Outcom
     engine.converge(&web(&project.clone().owned_by(owner.clone()))?).await.map_err(shown)?;
     for next in [project.clone(), project.clone().owned_by(Owner { engine: "1.5.0".to_owned(), ..owner.clone() })] {
         let refused = refusal(engine.converge(&web(&next)?).await)?;
-        assert_matches!(&refused, DockerError::Conflict(conflicts) if conflicts.iter().all(|conflict| conflict.owner == ConflictOwner::Session(owner.clone())) && conflicts.len().get() == 3, "{refused}");
+        assert_matches!(&refused, DockerError::Conflict(conflicts) if conflicts.iter().all(|conflict| conflict.owner == ConflictOwner::Session(owner.clone())) && conflicts.len().get() == 3,
+            "{refused}");
     }
     Ok(())
 }

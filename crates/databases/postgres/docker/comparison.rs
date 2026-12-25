@@ -145,12 +145,11 @@ impl Server<'_> {
 impl Changes {
     async fn rehearse(&self, session: Session<'_>) -> Result<Vec<Lock>, PostgresError> {
         const HELD: &str = "SELECT pg_catalog.pg_stat_force_next_flush(), coalesce(jsonb_agg(jsonb_build_object('oid', c.oid, 'name', c.oid::regclass, 'filenode', c.relfilenode)), '[]') AS held
-            FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'm', 'v') AND n.nspname <> 'information_schema' AND NOT starts_with(n.nspname, 'pg_') \\gset";
+            FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE c.relkind IN ('r', 'p', 'm', 'v') AND n.nspname <> 'information_schema' AND NOT starts_with(n.nspname, 'pg_') \\gset";
         const LOCKS: &str = include_str!("../schema/locks.sql");
         let alone = |statement: &String| {
-            format!(
-                "{HELD}\n\\set ON_ERROR_STOP 0\nBEGIN;\n{statement};\n\\if :ERROR\nROLLBACK;\n\\set ON_ERROR_STOP 1\n{statement};\n\\else\n\\set ON_ERROR_STOP 1\n{LOCKS};\nCOMMIT;\n\\endif\n"
-            )
+            format!("{HELD}\n\\set ON_ERROR_STOP 0\nBEGIN;\n{statement};\n\\if :ERROR\nROLLBACK;\n\\set ON_ERROR_STOP 1\n{statement};\n\\else\n\\set ON_ERROR_STOP 1\n{LOCKS};\nCOMMIT;\n\\endif\n")
         };
         let together = (!self.together.is_empty()).then(|| format!("{HELD}\nBEGIN;\n{};\n{LOCKS};\nCOMMIT;\n", self.together.join(";\n")));
         let script = self.before.iter().map(alone).chain(together).chain(self.online.iter().map(|online| alone(&online.statement))).join("");

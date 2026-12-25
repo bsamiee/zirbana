@@ -3,6 +3,7 @@ use core::iter;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use rpds::{RedBlackTreeMapSync, VectorSync};

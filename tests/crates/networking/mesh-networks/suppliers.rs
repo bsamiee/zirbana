@@ -1,5 +1,4 @@
 #![feature(nonpoison_mutex, sync_nonpoison)]
-
 #![cfg(target_os = "linux")]
 
 use core::time::Duration;
@@ -24,7 +23,8 @@ fn answer(request: &Request<Bytes>) -> Option<Value> {
     let name = format!("web-{}", Uuid::nil().simple());
     let key = |id: &str| json!({ "id": id, "name": name, "description": name, "keyType": "auth", "expires": "2027-01-01T00:00:00Z", "valid": true });
     let routes = json!(["10.0.0.0/16"]);
-    let device = json!({ "id": "92960230385", "nodeId": "n292kg92CNTRL", "hostname": "pangolin", "addresses": ["100.87.74.78"], "connectedToControl": true, "enabledRoutes": routes, "advertisedRoutes": routes });
+    let device = json!({ "id": "92960230385", "nodeId": "n292kg92CNTRL", "hostname": "pangolin", "addresses": ["100.87.74.78"], "connectedToControl": true, "enabledRoutes": routes,
+        "advertisedRoutes": routes });
     match request.uri().path() {
         "/api/peers" => Some(json!([peer])),
         "/api/peers/chacbco6lnnbn6cg5s90" => Some(peer),
@@ -62,7 +62,7 @@ async fn keeps_its_peers(internet: &Internet, peers: &dyn Peers, id: &str) -> Ou
                 ]
             };
             let answers = internet.losing_writes(line, loss, work).await;
-            let is_hidden = answers.iter().any(|(answer, written)| *written > 0 && answer.as_ref().is_err_and(ProviderError::rejected));
+            let is_hidden = answers.iter().any(|(answer, written)| *written > 0 && answer.as_ref().is_err_and(ProviderError::is_rejected));
             assert!(!is_hidden, "{line} {loss}: a write that reached the control plane counts as refused: {answers:?}");
             Ok(())
         })

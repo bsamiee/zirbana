@@ -1,6 +1,6 @@
 # [RESOURCES]
 
-`zirbana-resources` reads the connections of a program from environment variables into types that a library can accept, such as a PostgreSQL database or a bucket. One error names every variable that is missing or malformed. It has no dependencies and builds on stable Rust.
+`zirbana-resources` reads the connections of a program from environment variables into types that a library can accept, such as a PostgreSQL database or a bucket. One error names every variable that is missing or malformed. It opens no connection, has no dependencies and builds on stable Rust.
 
 ```rust
 use zirbana_resources::{RelationalDatabase, Resource, Unset};
@@ -16,40 +16,17 @@ fn main() -> Result<(), Unset> {
 }
 ```
 
-`DB` reads `ZIRBANA_DB_HOST`, `ZIRBANA_DB_PORT` and the other fields of its type. The first argument is the name of the program in the error. In a Zirbana project, `zirbana generate` writes these constants for each app. When the app depends on this crate, they use its types, so the app can pass them to its libraries. [SHAPE](../../../docs/SHAPE.md#03-app_access) says when to use `url`, `pool_url` or `read_url`.
+`DB` reads `ZIRBANA_DB_HOST`, `ZIRBANA_DB_PORT` and the other fields of its type. The first argument is the name of the program in the error.
+
+In a Zirbana project, `zirbana generate` writes these constants for each app that depends on this crate. [SHAPE](../../../docs/SHAPE.md#03-app_access) says when to use `url`, `pool_url` or `read_url`.
 
 - `read` looks at the environment each time you call it and keeps nothing
-- Ports, whole numbers and flags have one spelling. `080`, `+80` and `True` are malformed, and an empty text is a value
-- `Secret` derefs to `str` for a driver, prints `<hidden>` with `{:?}` and has no `Display`. Its memory is not erased
+- `read_from` takes the variables from a function, such as a map in a test: `DB.read_from(|name| values.get(name))`
+- Ports, whole numbers and flags have one spelling, so `080`, `+80` and `True` are malformed. An empty text is a value
 
-After `read`, the message of `Unset` advises to start the program with `zirbana exec`. Outside of a Zirbana project, call `read_from(|name| std::env::var_os(name))`, which leaves this out.
+After `read`, the error advises to start the program with `zirbana exec`. Outside of a Zirbana project, call `read_from(|name| std::env::var_os(name))`, which leaves this out.
 
-## [01]-[TESTS]
-
-Functions that accept a connection take one from a map as well, without a change to the environment of the process.
-
-```rust
-use std::collections::HashMap;
-
-use zirbana_resources::{Process, Resource, Unset};
-
-const SEARCH: Resource<Process> = Resource::new("shop", "ZIRBANA_SEARCH");
-
-fn health(search: &Process) -> String { format!("{}/health", search.url) }
-
-fn main() -> Result<(), Unset> {
-    let values = HashMap::from([
-        ("ZIRBANA_SEARCH_HOST", "localhost"),
-        ("ZIRBANA_SEARCH_PORT", "9200"),
-        ("ZIRBANA_SEARCH_URL", "http://localhost:9200"),
-    ]);
-    let search = SEARCH.read_from(|name| values.get(name))?;
-    assert_eq!(health(&search), "http://localhost:9200/health");
-    Ok(())
-}
-```
-
-## [02]-[RECORDS_OF_YOUR_OWN]
+## [01]-[RECORDS_OF_YOUR_OWN]
 
 State each field once with its type and the end of its variable's name.
 
@@ -83,4 +60,6 @@ fn main() -> Result<(), Unset> {
 }
 ```
 
-`SEARCH` reads `SEARCH_DATABASE_HOST`, `SEARCH_TOKEN` and `SEARCH_TIMEOUT`. Import `Value` and `Variables` beside `record`, as the macro names them. A field takes any type with `Value`, `Debug`, `Clone` and `Eq`, and every field is required. The message of a malformed value shows that value, so read a credential as `Secret`.
+`SEARCH` reads `SEARCH_DATABASE_HOST`, `SEARCH_TOKEN` and `SEARCH_TIMEOUT`. Import `Value` and `Variables` beside `record`, as the macro names them. Every field is required.
+
+Read each credential as `Secret`, which prints as `<hidden>` with `{:?}`. Values of other types appear in logs, and in the error when they are malformed. `Secret` derefs to `str` for a driver, and its memory is not erased.

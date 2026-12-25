@@ -32,6 +32,7 @@ pub enum Artifact<'path> {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum DownloadError {
     #[error("could not download `{url}`")]
     Request { url: String, source: reqwest::Error },

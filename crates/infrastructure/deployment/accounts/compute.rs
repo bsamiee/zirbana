@@ -77,11 +77,7 @@ impl Accounts {
         let (quotas, uncounted): (Vec<_>, Vec<_>) = quotas.unwrap_or_else(|error| vec![Err(error)]).into_iter().partition_result();
         let (reservations, unreserved) = reservations.map_or_else(|error| (Vec::new(), Some(unread("reservations", &error))), |held| (held, None));
         let offer = offer?;
-        Ok(Some(Offering {
-            offer: Offer { notes: offer.notes.into_iter().chain(uncounted.iter().map(|error| unread("quotas", error))).chain(unreserved).collect(), ..offer },
-            quotas,
-            reservations,
-        }))
+        Ok(Some(Offering { offer: Offer { notes: offer.notes.into_iter().chain(uncounted.iter().map(|error| unread("quotas", error))).chain(unreserved).collect(), ..offer }, quotas, reservations }))
     }
 }
 
@@ -105,7 +101,15 @@ pub(crate) fn launch(capacity: &Capacity, login: &ServerConnection) -> Option<La
         Capacity::Ssh(_) => return None,
         Capacity::Aws(spec) => {
             let aws::Launch { ami, subnet, security_groups, ssh_key, public_ip } = spec.launch.as_ref()?;
-            machines::aws::Launch { image: ami.to_string(), subnet: text(subnet), security_groups: texts(security_groups), ssh_key: text(ssh_key), public_ip: public_ip.or((login.private == Some(false)).then_some(true)), user }.into()
+            machines::aws::Launch {
+                image: ami.to_string(),
+                subnet: text(subnet),
+                security_groups: texts(security_groups),
+                ssh_key: text(ssh_key),
+                public_ip: public_ip.or((login.private == Some(false)).then_some(true)),
+                user,
+            }
+            .into()
         }
         Capacity::Azure(spec) => {
             let azure::Launch { image, network_interface } = spec.launch.as_ref()?;

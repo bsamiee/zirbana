@@ -1,6 +1,6 @@
 # [ZIRBANA_BINDINGS]
 
-`zirbana-bindings` turns a JSON Schema into typed builder functions for TypeScript and Python. A program calls them to write a record of that schema, and its type checker refuses a wrong one. One extra keyword, `x-builder`, says which records get a function and what their fields refer to. `Annotation` of [`zirbana`](../project/README.md) writes it from a `schemars` attribute. The crate needs a nightly Rust toolchain.
+`zirbana-bindings` turns a JSON Schema into typed builder functions for TypeScript and Python. A program calls them to write a record of that schema, and its type checker refuses a wrong one. The keyword `x-builder` in the schema says which records get a function. `Annotation` of [`zirbana`](../project/README.md) writes it from a `schemars` attribute. The crate needs a nightly Rust toolchain.
 
 ```rust
 use std::error::Error;
@@ -38,11 +38,11 @@ Python then calls `server("web", ports=[80])`, and TypeScript `server('web', { p
 |  [01]   | Builders and types              | `definition.ts`         | `python/<package>/__init__.py` and `_records.py` |
 |  [02]   | Those of a module such as `aws` | `providers/<module>.ts` | `python/<package>/<module>.py`                   |
 
-Generated code calls a small runtime that `render` does not return. Copy it from the SDKs, for TypeScript [`values.ts`](../../../sdks/typescript/zirbana/values.ts), and for Python [`_values.py`](../../../sdks/python/zirbana/python/zirbana/_values.py) and [`_lists.py`](../../../sdks/python/zirbana/python/zirbana/_lists.py). TypeScript imports it as `#values`, so your `package.json` needs `"imports": { "#*": "./*.ts" }`. Python has to be 3.15 or later.
+Generated code does not run without a small runtime, which you copy from the SDKs. Python has to be 3.15 or later.
+- TypeScript: [`values.ts`](../../../sdks/typescript/zirbana/values.ts), and `"imports": { "#*": "./*.ts" }` in your `package.json`
+- Python: `_values.py` and `_lists.py` of its [package](../../../sdks/python/zirbana/python/zirbana)
 
-- When a module leaves the schema, `render` no longer returns its file. Delete the old one, which starts with `Language::header`
-- Builders are named after the tag of their variant, or else after their definition. A dot makes a module, so `aws.ec2` is `ec2` in `aws`
-- Fields that hold what one other builder returns take it beside the arguments, as `environment` takes `machine(...)`
+When a module leaves the schema, delete its old file yourself. Generated files start with `Language::header`.
 
 ## [02]-[ANNOTATIONS]
 
@@ -57,13 +57,14 @@ Generated code calls a small runtime that `render` does not return. Copy it from
 |  [07]   | `Copied`     | Definition            | Takes what that builder returns and copies its fields                                       |
 |  [08]   | `Version`    | Text                  | Is written as the version given to `render`, and callers do not pass it                     |
 
+Builders are named after the tag of their variant, or else after their definition. A dot makes a module, so `aws.ec2` is `ec2` in `aws`.
+
 ## [03]-[SCHEMAS]
 
-`Bindings::compile` reads draft 2020-12 with a `title` at its root and definitions under `$defs`. It stops at the first keyword it cannot read. All other faults come together, each with its place in the schema.
+`Bindings::compile` reads draft 2020-12 with a `title` at its root and definitions under `$defs`. It returns its faults with their places in the schema.
 
-- Types come from `type`, `$ref`, `const` and `enum` of text, `anyOf`, `oneOf`, `items`, `properties`, `patternProperties` and `additionalProperties`
 - Limits such as `pattern`, `minimum` and `uniqueItems` do not reach the types. Whoever reads the record has to enforce them
 - `null` is refused, and `schemars` writes it for every `Option`. Mark an `Option<String>` with `#[schemars(default, with = "String")]`
-- Refused as well are `allOf`, maps of any value, and fields beside variants or a map, as `#[serde(flatten)]` can make them
+- `allOf`, maps of any value, and fields beside variants or a map are refused. `#[serde(flatten)]` can make those
 
-Fields keep their names, such as `max-size` or `from`. Python functions take them as `max_size` and `from_`. Names with a digit first get an underscore before them, as in `_2fa`. A variant `delete` has the builder `delete_` in TypeScript, where the word is reserved. Spell definitions as identifiers. Nothing refuses another name there, and the generated file does not parse.
+Names with a digit first get an underscore before them, as in `_2fa`. A variant `delete` has the builder `delete_` in TypeScript, where the word is reserved. Fields that become one parameter are refused, such as `max-size` beside `max_size`. Spell definitions as identifiers. Nothing refuses another name there, and the generated file does not parse.

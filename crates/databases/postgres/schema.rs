@@ -104,8 +104,8 @@ pub(crate) fn digest(pieces: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Stri
 impl Catalog {
     pub(crate) const QUERY: &str = include_str!("schema/catalog.sql");
 
-    pub(crate) const SETTINGS: &str =
-        "SET LOCAL search_path = ''; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; SET LOCAL intervalstyle = 'postgres'; SET LOCAL bytea_output = 'hex'; SET LOCAL extra_float_digits = 1";
+    pub(crate) const SETTINGS: &str = "SET LOCAL search_path = ''; SET LOCAL timezone = 'UTC'; SET LOCAL datestyle = 'ISO, MDY'; SET LOCAL intervalstyle = 'postgres'; \
+        SET LOCAL bytea_output = 'hex'; SET LOCAL extra_float_digits = 1";
 
     pub(crate) async fn read(connection: &mut PgConnection, reserved_schemas: &[&str], schema: Option<&str>) -> Result<Self, sqlx::Error> {
         let mut transaction = connection.begin().await?;
@@ -139,7 +139,8 @@ impl Server<'_> {
             *compared = match self.compare(database, &roles.owner, files, allowed_hazards, Some((pending, known))).await {
                 Ok(None) => return Ok(None),
                 Ok(Some(found)) => Some(Ok(Box::new(found))),
-                Err(failure) if is_early && !matches!(failure, PostgresError::Hazards { .. } | PostgresError::Database(_) | PostgresError::Independent(_)) => Some(Err(Report::new(failure).to_string())),
+                Err(failure) if is_early && !matches!(failure, PostgresError::Hazards { .. } | PostgresError::Database(_) | PostgresError::Independent(_)) =>
+                    Some(Err(Report::new(failure).to_string())),
                 Err(failure) => return Err(failure),
             };
         }

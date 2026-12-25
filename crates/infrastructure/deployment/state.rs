@@ -18,7 +18,7 @@ use zirbana_accounts::Recorded;
 use zirbana_code_hosts::Commit;
 use zirbana_docker::Project;
 use zirbana_placement::services::{NativeNames, reverse_proxy};
-use zirbana_provisioning::execution::{Exposed, Outputs, Step};
+use zirbana_provisioning::execution::{ChangeError, Exposed, Outputs, Step};
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Scope, StateFailure};
@@ -141,7 +141,17 @@ impl Snapshot {
 
     pub fn held(&self, address: &Address) -> Result<Option<Recorded>, DeploymentError> { self.output(address, OBJECT) }
 
+    pub(crate) fn removable(&self, address: &Address) -> Result<Option<Recorded>, DeploymentError> {
+        let left = |order: &Request<Address>| order.object().map_err(|fault| DeploymentError::from(ChangeError { address: address.clone(), request: Some(order.id), fault }));
+        match self.held(address)? {
+            None => Ok(self.record(address).and_then(|record| record.standing.as_ref()).map(left).transpose()?.flatten()),
+            held => Ok(held),
+        }
+    }
+
     pub(crate) fn is_adopted(&self, address: &Address) -> Result<bool, DeploymentError> { Ok(matches!(self.output(address, ORIGIN)?, Some(Origin::Adopt(_)))) }
+
+    pub(crate) fn is_default(&self, address: &Address) -> Result<bool, DeploymentError> { Ok(self.output(address, DEFAULT)?.unwrap_or_default()) }
 
     pub(crate) fn origin(&self, address: &Address, stated: &Origin) -> Result<Origin, DeploymentError> { Ok(sustained(self.output(address, ORIGIN)?, stated)) }
 
@@ -228,11 +238,11 @@ impl Snapshot {
         fronted.map(|name| reverse_proxy(self.volumes.get(name), |engine| engine).name).collect()
     }
 
-    pub(crate) fn kept_units(&self, project: &Project, is_declared: impl Fn(&Address) -> bool) -> BTreeSet<String> {
+    pub(crate) fn kept_units(&self, project: &Project, awaited: &BTreeSet<Name>, is_declared: impl Fn(&Address) -> bool) -> BTreeSet<String> {
         let is_kept = |address: &Address| !is_declared(address) && self.protection(address).is_some();
         let containers = self.records.keys().filter(|address| is_kept(address)).filter_map(|address| if let [Segment::Container(name)] = address.segments() { Some(name.clone()) } else { None });
         let proxies = self.proxies(is_kept).into_iter().filter(|proxy| !is_declared(&Segment::Instance(proxy.clone()).into()));
-        let instances = self.services.instances.keys().filter(|name| is_kept(&self.services.address(name)));
+        let instances = self.services.instances.keys().filter(|&name| awaited.contains(name) || is_kept(&self.services.address(name)));
         let units = instances.flat_map(|name| units(project, name));
         containers.chain(proxies).map(|name| project.container_name(name)).chain(units).collect()
     }
@@ -257,7 +267,9 @@ impl Snapshot {
     pub(crate) fn forget(&mut self, is_declared: impl Fn(&Address) -> bool) {
         let is_protected = |address: &Address| self.protection(address).is_some();
         let proxies = self.proxies(is_protected);
-        let is_kept = |(name, held): &(&Name, &record::Instance)| held.keeps_data() || proxies.contains(*name) || [&is_declared as &dyn Fn(&Address) -> bool, &is_protected].iter().any(|keeps| keeps(&held.address(name)));
+        let is_kept = |(name, held): &(&Name, &record::Instance)| {
+            held.keeps_data() || proxies.contains(*name) || [&is_declared as &dyn Fn(&Address) -> bool, &is_protected].iter().any(|keeps| keeps(&held.address(name)))
+        };
         let kept = self.services.instances.iter().filter(is_kept).map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
         self.services.instances.retain(|name, _| kept.contains(name));
         let is_workload =
@@ -299,9 +311,7 @@ impl Snapshot {
 
     pub(crate) fn keep_key(&mut self, key: &SecretString) { _ = self.release_key.get_or_insert_with(|| key.clone()); }
 
-    pub fn fingerprint(&mut self, inputs: &impl Serialize) -> Result<Fingerprint, StateFailure> {
-        Ok(sealed(self.release_key.get_or_insert_with(Self::fresh_key), inputs)?)
-    }
+    pub fn fingerprint(&mut self, inputs: &impl Serialize) -> Result<Fingerprint, StateFailure> { Ok(sealed(self.release_key.get_or_insert_with(Self::fresh_key), inputs)?) }
 
     // --- [RELEASES]
 
@@ -393,7 +403,8 @@ impl Snapshot {
         let last = self.history().next();
         if !last.as_ref().is_some_and(is_known) {
             let (now, following) = (Timestamp::now(), last.and_then(|last| last.at.checked_add(SignedDuration::from_nanos(1)).ok()));
-            let committed = Committed { release: identity.clone(), at: following.map_or(now, |following| following.max(now)), covers: apps.keys().cloned().collect(), apps, basis: self.parts_of(covered)? };
+            let committed =
+                Committed { release: identity.clone(), at: following.map_or(now, |following| following.max(now)), covers: apps.keys().cloned().collect(), apps, basis: self.parts_of(covered)? };
             covered.iter().for_each(|holder| {
                 let held = self.releases.entry(holder.clone()).or_default();
                 let earlier = held.split_last().filter(|(latest, _)| latest.release == committed.release).map_or(&**held, |(_, earlier)| earlier);
@@ -495,6 +506,4 @@ pub(crate) fn object<E>(step: &Step<'_, Address, E>, held: &Recorded, stated: &O
     Ok(Outputs::default().with(OBJECT, held)?.with(ORIGIN, &sustained(earlier(step, ORIGIN)?, stated))?)
 }
 
-fn sustained(recorded: Option<Origin>, stated: &Origin) -> Origin {
-    recorded.filter(|origin| *stated == Origin::Create && matches!(origin, Origin::Adopt(_))).unwrap_or_else(|| stated.clone())
-}
+fn sustained(recorded: Option<Origin>, stated: &Origin) -> Origin { recorded.filter(|origin| *stated == Origin::Create && matches!(origin, Origin::Adopt(_))).unwrap_or_else(|| stated.clone()) }

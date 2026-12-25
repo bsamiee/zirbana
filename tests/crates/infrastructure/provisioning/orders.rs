@@ -100,7 +100,7 @@ async fn ordered(claim: &Held, cloud: &Cloud, wanted: Change<String, Act>, held:
     let fault = match failed.pop_first().map(|(_, failure)| failure) {
         None => return Ok(if completed.is_empty() { Answer::Withheld } else { Answer::Done }),
         Some(Failed::Change(error) | Failed::Supplier(Failure::Change(error))) => error.fault,
-        Some(Failed::Supplier(Failure::Effect(error))) => return Ok(error.refusal().filter(|_| error.rejected()).map_or(Answer::Lost, Answer::Refused)),
+        Some(Failed::Supplier(Failure::Effect(error))) => return Ok(error.refusal().filter(|_| error.is_rejected()).map_or(Answer::Lost, Answer::Refused)),
         Some(other) => return Err(other),
     };
     match fault {
@@ -153,10 +153,13 @@ async fn the_next_plan_continues_replaces_or_respects_the_last_order(
 #[case::an_order_that_waits_for_somebody_stays_open(Act::Create(1), |cloud: &Cloud| { cloud.end_operations(Progress::Awaiting("a signature".to_owned()), false); None }, Answer::Unfinished, 1, false)]
 #[case::an_object_stands_when_a_later_call_of_its_change_is_refused(Act::CreateThenResize, |_: &Cloud| None, Answer::Refused(Refusal::State("it changes its size while it is stopped")), 1, true)]
 #[case::adoption_marks_what_nobody_owns(Act::Adopt, |cloud: &Cloud| Some(cloud.place(Server::made(1), None)), Answer::Done, 1, true)]
-#[case::an_adopted_object_stands_when_a_later_call_of_its_change_is_refused(Act::AdoptThenResize, |cloud: &Cloud| Some(cloud.place(Server::made(1), None)), Answer::Refused(Refusal::State("it changes its size while it is stopped")), 1, true)]
+#[case::an_adopted_object_stands_when_a_later_call_of_its_change_is_refused(Act::AdoptThenResize, |cloud: &Cloud| Some(cloud.place(Server::made(1), None)),
+    Answer::Refused(Refusal::State("it changes its size while it is stopped")), 1, true)]
 #[case::adoption_leaves_what_another_owns(Act::Adopt, |cloud: &Cloud| Some(placed(cloud)), Answer::Refused(Refusal::Foreign), 0, false)]
-#[case::a_change_leaves_what_took_the_place_of_its_object(Act::Resize, |cloud: &Cloud| { let held = placed(cloud); cloud.alter(&held.identity.id, |found| found.identity.immutable.push('2')); Some(held) }, Answer::Refused(Refusal::Replaced), 0, false)]
-#[case::a_change_leaves_what_another_took_over(Act::Resize, |cloud: &Cloud| { let held = placed(cloud); cloud.alter(&held.identity.id, |found| found.owner = Some(Owner::Request(Uuid::nil()))); Some(held) }, Answer::Refused(Refusal::Foreign), 0, false)]
+#[case::a_change_leaves_what_took_the_place_of_its_object(Act::Resize, |cloud: &Cloud| { let held = placed(cloud); cloud.alter(&held.identity.id,
+    |found| found.identity.immutable.push('2')); Some(held) }, Answer::Refused(Refusal::Replaced), 0, false)]
+#[case::a_change_leaves_what_another_took_over(Act::Resize, |cloud: &Cloud| { let held = placed(cloud); cloud.alter(&held.identity.id,
+    |found| found.owner = Some(Owner::Request(Uuid::nil()))); Some(held) }, Answer::Refused(Refusal::Foreign), 0, false)]
 #[tokio::test(start_paused = true)]
 async fn a_change_ends_as_its_supplier_answers_and_records_what_stands(
     #[case] act: Act,
@@ -193,7 +196,7 @@ async fn a_failed_replacement_stays_on_record_until_removed_and_a_corrected_plan
         ordered(&former, &cloud, wanted(Act::Create(1)), None, false).await?;
         let basis = record(&former).basis();
         former.release().await?;
-        let replacing = |next| Change { action: Action::Replace, basis, ..wanted(next) };
+        let replacing = |with| Change { action: Action::Replace, basis, ..wanted(with) };
         cloud.end_operations(if matches!(act, Act::Create(_)) { Progress::Failed { reason: "no capacity".to_owned() } } else { Progress::Finished }, true);
         let cut = async { ordered(&over(memory.behind(line)).claim(Scope::everything(), &holder("ann")).await?, &cloud.behind(line), replacing(act), None, false).await };
         drop(line.until_killed(cut).await);
@@ -228,7 +231,8 @@ async fn nothing_is_sent_to_an_object_that_changed_since_the_review() -> Result<
 
 #[rstest]
 #[case::after_half_the_time_when_the_first_does_nothing(|held: &Server, change: &Alteration| Ok(if matches!(change, Alteration::Stop) { held.clone() } else { held.changed(*change) }), 60..120)]
-#[case::at_once_when_the_first_is_refused(|held: &Server, change: &Alteration| if matches!(change, Alteration::Stop) { Err(Refusal::State("no agent answers")) } else { Ok(held.changed(*change)) }, 0..1)]
+#[case::at_once_when_the_first_is_refused(|held: &Server, change: &Alteration| if matches!(change, Alteration::Stop) { Err(Refusal::State("no agent answers")) } else { Ok(held.changed(*change)) },
+    0..1)]
 #[tokio::test(start_paused = true)]
 async fn the_stronger_form_of_a_change_goes_out_once(#[case] changed: fn(&Server, &Alteration) -> Result<Server, Refusal>, #[case] seconds: Range<u64>) -> Result<(), Failed> {
     let (claim, cloud, began) = (claimed().await?, Cloud::new(Replay::Name, Server::made, changed), Instant::now());

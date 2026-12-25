@@ -101,7 +101,8 @@ fn a_name_is_accepted_up_to_what_its_reader_takes(#[case] longest: usize, #[case
 
 #[rstest]
 #[case::servers_after_folding_separators(&[app("shop", r#""api_db":{"cache":{}}"#), app("shop-api", r#""db":{"cache":{}}"#)], "", &["`app:shop-api/cache:db` <- `app:shop/cache:api_db`"])]
-#[case::a_pooler_and_a_server(&[], r#","instances":[{"service":"postgres","id":"instance:ledger"},{"service":"cache","id":"instance:ledger-pgbouncer"}]"#, &["`instance:ledger-pgbouncer` <- `instance:ledger`"])]
+#[case::a_pooler_and_a_server(&[], r#","instances":[{"service":"postgres","id":"instance:ledger"},{"service":"cache","id":"instance:ledger-pgbouncer"}]"#,
+    &["`instance:ledger-pgbouncer` <- `instance:ledger`"])]
 #[case::a_pooler_of_a_supplier(
     &[],
     r#","instances":[{"service":"postgres","id":"instance:ledger","hosted":{"aws.rds":{"region":"eu-west-1","class":"db.t4g.medium"}}},{"service":"cache","id":"instance:ledger-pgbouncer"}]"#,
@@ -110,7 +111,8 @@ fn a_name_is_accepted_up_to_what_its_reader_takes(#[case] longest: usize, #[case
 #[case::a_schema_owner_and_a_database_of_another_server(&[app("shop", r#""db":{"postgres":{}},"db_owner":{"postgres":{}}"#)], "", &[])]
 #[case::two_logins_for_one_existing_database(
     &[app("blog", DB), app("shop", DB)],
-    r#","instances":[{"service":"postgres","id":"instance:shared"}],"overrides":[{"app":"app:blog","resources":{"db":{"existing":"ledger"}}},{"app":"app:shop","resources":{"db":{"existing":"ledger"}}}]"#,
+    r#","instances":[{"service":"postgres","id":"instance:shared"}],"overrides":[{"app":"app:blog","resources":{"db":{"existing":"ledger"}}},{"app":"app:shop",
+        "resources":{"db":{"existing":"ledger"}}}]"#,
     &[]
 )]
 #[case::a_schema_owner_and_a_database_of_one_server(
@@ -120,10 +122,12 @@ fn a_name_is_accepted_up_to_what_its_reader_takes(#[case] longest: usize, #[case
 )]
 #[case::a_login_and_an_adopted_database_of_its_name(
     &[app("blog", DB), app("shop", DB)],
-    r#","instances":[{"service":"postgres","id":"instance:shared"}],"overrides":[{"app":"app:blog","resources":{"db":{"existing":"ledger"}}},{"app":"app:shop","resources":{"db":{"adopt":"blog_db"}}}]"#,
+    r#","instances":[{"service":"postgres","id":"instance:shared"}],"overrides":[{"app":"app:blog","resources":{"db":{"existing":"ledger"}}},{"app":"app:shop",
+        "resources":{"db":{"adopt":"blog_db"}}}]"#,
     &["`app:shop/database:db` <- `app:blog/database:db`"]
 )]
-#[case::a_database_whose_name_clients_read_differently_in_a_url(&[app("shop", r#""db":{"postgres":{}}"#)], r#","overrides":[{"app":"app:shop","resources":{"db":{"existing":"a/b"}}}]"#, &["`app:shop/database:db`"])]
+#[case::a_database_whose_name_clients_read_differently_in_a_url(&[app("shop", r#""db":{"postgres":{}}"#)], r#","overrides":[{"app":"app:shop","resources":{"db":{"existing":"a/b"}}}]"#,
+    &["`app:shop/database:db`"])]
 #[case::a_database_whose_name_the_pooler_answers_itself(&[app("shop", DB)], r#","overrides":[{"app":"app:shop","resources":{"db":{"existing":"pgbouncer"}}}]"#, &["`app:shop/database:db`"])]
 #[case::a_database_whose_name_every_client_decodes(&[app("shop", r#""db":{"postgres":{}}"#)], r#","overrides":[{"app":"app:shop","resources":{"db":{"existing":"50% é b"}}}]"#, &[])]
 #[case::long_names_no_server_reads(&[app("shop", &format!(r#""db":{{"postgres":{{}}}},"{}":{{"cache":{{}}}},"{}":{{"queue":{{}}}}"#, "c".repeat(90), "q".repeat(90)))], "", &[])]

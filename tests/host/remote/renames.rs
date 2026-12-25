@@ -23,6 +23,14 @@ fn keeping(name: &str, stated: &Value) -> Value {
     with(with(app(name, &json!({}), &json!({ "serve": serve })), &image), stated)
 }
 
+fn storing(containers: &[(&str, Value)]) -> Value {
+    let stated = containers.iter().map(|(name, options)| {
+        let store = json!({ "id": format!("container:{name}"), "image": ServiceEngine::Seaweedfs.image().to_string(), "command": ["master"], "keep": { "stop": { "within": "1s" } } });
+        with(store, options)
+    });
+    json!({ "containers": stated.collect::<Vec<_>>() })
+}
+
 async fn marks(machine: &Machine, name: &str, replicas: usize) -> Result<Vec<String>, Box<dyn Error>> {
     let reading = (1..=replicas).map(async |replica| {
         let (unit, command) = (machine.project.container_name(format_args!("app.{name}.serve.{replica}")), ["cat", "/data/mark"].map(str::to_owned));
@@ -45,7 +53,8 @@ async fn a_rename_keeps_the_data_the_containers_the_route_and_the_history_of_an_
         let database = json!({ key: { "postgres": with(json!({}), &request.map_or_default(from)) } });
         let shop = with(app("shop", &database, &json!({ "serve": answering("second") })), &from("app:web"));
         let servers = serving("instance:main", "app:shop").into_iter().map(|server| with(server, &from("instance:shared"))).collect::<Vec<_>>();
-        let edge = json!({ "machines": [with(machine.named("machine:edge"), &from("machine:web"))], "ingress": { "machine": "machine:edge" }, "instances": servers });
+        let edge = json!({ "machines": [with(machine.named("machine:edge"), &from("machine:web"))], "ingress": { "machine": "machine:edge" }, "networks": machine.network("machine:edge"),
+            "instances": servers });
         machine.define(&json!([shop]), &with(with(machine.routed("app:shop/process:serve"), &placed("shop", "machine:edge")), &edge))
     };
     let services = async || -> Result<BTreeSet<String>, Box<dyn Error>> { Ok(machine.running().await?.into_iter().filter(|(unit, _)| !unit.starts_with("app.")).map(|(_, id)| id).collect()) };
@@ -105,7 +114,7 @@ async fn what_an_app_keeps_in_a_volume_follows_its_rename_and_holds_it_to_its_ma
 }
 
 #[tokio::test]
-async fn a_machine_never_takes_the_name_of_a_former_one_whose_volumes_are_recorded() -> Result<(), Box<dyn Error>> {
+async fn a_copy_keeps_its_volume_when_its_machine_takes_the_name_of_a_former_one() -> Result<(), Box<dyn Error>> {
     let machine = Machine::start("volume-machine").await?;
     let on = |name: &str, aliases: Value| json!({ "machines": [with(machine.named(name), &aliases)], "place": [copies("shop", name, 1)] });
     machine.define(&json!([keeping("web", &json!({}))]), &json!({ "place": [copies("web", "machine:web", 1)] }))?;
@@ -120,9 +129,7 @@ async fn a_machine_never_takes_the_name_of_a_former_one_whose_volumes_are_record
     let kept = marks(&machine, "shop", 1).await?;
     assert_ne!(kept, former, "a copy on another machine starts with a volume of its own");
     machine.define(&shop, &on("machine:web", json!({ "aliases": ["machine:edge"] })))?;
-    let Output { status, stderr, .. } = machine.engine(&["apply", "production"]).output().await?;
-    let reason = String::from_utf8_lossy(&stderr);
-    assert!(!status.success() && reason.contains("machine:web already holds state"), "{status}: {reason}");
+    machine.converge().await?;
     assert_eq!(marks(&machine, "shop", 1).await?, kept, "the copy stays on its volume");
     Ok(())
 }
@@ -130,13 +137,7 @@ async fn a_machine_never_takes_the_name_of_a_former_one_whose_volumes_are_record
 #[tokio::test]
 async fn what_a_declared_container_keeps_in_a_volume_follows_its_rename() -> Result<(), Box<dyn Error>> {
     let machine = Machine::start("container-volume").await?;
-    let declare = |containers: &[(&str, Value)]| {
-        let stated = containers.iter().map(|(name, options)| {
-            let store = json!({ "id": format!("container:{name}"), "image": ServiceEngine::Seaweedfs.image().to_string(), "command": ["master"], "keep": { "stop": { "within": "1s" } } });
-            with(store, options)
-        });
-        machine.define(&json!([]), &json!({ "containers": stated.collect::<Vec<_>>() }))
-    };
+    let declare = |containers: &[(&str, Value)]| machine.define(&json!([]), &storing(containers));
     let run = async |name: &str, script: &str| -> Result<String, Box<dyn Error>> {
         let command = ExecConfig { cmd: Some(["sh", "-c", script].map(str::to_owned).into()), ..ExecConfig::default() };
         Ok(String::from_utf8(machine.docker.output(&machine.project.container_name(name), command).await?)?)
@@ -153,6 +154,32 @@ async fn what_a_declared_container_keeps_in_a_volume_follows_its_rename() -> Res
     }
     declare(&[("archive", json!({})), ("store", json!({}))])?;
     machine.converge().await?;
-    assert_eq!((run("archive", "cat /data/mark").await?.as_str(), run("store", "ls /data").await?.contains("mark")), ("kept", false), "another container under the former name has a volume of its own");
+    assert_eq!(
+        (run("archive", "cat /data/mark").await?.as_str(), run("store", "ls /data").await?.contains("mark")),
+        ("kept", false),
+        "another container under the former name has a volume of its own"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_plan_names_the_volume_that_a_container_under_a_former_name_finds() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("container-return").await?;
+    let declare = |containers: &[(&str, Value)]| machine.define(&json!([]), &storing(containers));
+    declare(&[("store", json!({}))])?;
+    machine.converge().await?;
+    declare(&[("archive", json!({ "aliases": ["container:store"] }))])?;
+    machine.converge().await?;
+    let mounts = machine.docker.container(&machine.project.container_name("archive")).await?.and_then(|held| held.mounts).unwrap_or_default();
+    let volumes = mounts.into_iter().filter_map(|mount| mount.name).collect::<Vec<_>>();
+    assert_ne!(volumes, Vec::<String>::new(), "the image declares a volume");
+    declare(&[])?;
+    machine.converge().await?;
+
+    declare(&[("store", json!({}))])?;
+    let Output { stdout, stderr, .. } = machine.engine(&["plan", "production"]).output().await?;
+    let (printed, failed) = (String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
+    let is_told = |volume: &String| printed.lines().any(|line| line.contains("container:store") && line.contains(volume.as_str()));
+    assert!(volumes.iter().all(is_told), "{volumes:?}: {printed}{failed}");
     Ok(())
 }

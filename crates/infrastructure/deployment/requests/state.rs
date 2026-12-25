@@ -117,7 +117,7 @@ pub(super) async fn history(Revisions { environment, limit }: Revisions, lifetim
 pub(super) async fn repair(Repair { environment, machine }: Repair, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     declared(lifetime, host, Some(&environment), async |run, document| {
         let repaired = Box::pin(inspection::repair(run, document, host, &environment, machine.as_ref().map(Id::name))).await?;
-        reply.send_partial(repaired, |repaired| repaired.partial().then_some(DeploymentError::Unresolved("state recovery operations")))
+        reply.send_partial(repaired, |repaired| repaired.is_partial().then_some(DeploymentError::Unresolved("state recovery operations")))
     })
     .await
 }

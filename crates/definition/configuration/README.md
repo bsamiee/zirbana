@@ -1,6 +1,6 @@
 # [ZIRBANA_CONFIGURATION]
 
-`zirbana-configuration` writes the file through which an app reads its environment variables, typed and in its own language: TypeScript, JavaScript, Python, C# or Rust. It finds the folder where the compiler or interpreter of the app takes such a file, renders it from an `App` of [`zirbana`](../project/README.md) and replaces it safely. The crate needs a nightly Rust toolchain and a Tokio runtime with I/O enabled.
+`zirbana-configuration` writes a source file through which an app reads its environment variables with types, in TypeScript, JavaScript, Python, C# or Rust. It takes the variables from an `App` of [`zirbana`](../project/README.md) and finds the folder where the compiler or interpreter of the app expects the file.
 
 ```rust
 #![feature(default_field_values)]
@@ -25,48 +25,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Code in `web` then imports `getDb` from `zirbana/resources.ts`. [App access](../../../docs/design/definition.md#06-app_access) lists the file and folder of each language.
+Code in `web` then imports `getDb` from `zirbana/resources.ts`. [App access](../../../docs/design/definition.md#06-app_access) lists the file and folder of each language. The crate needs a nightly Rust toolchain and a Tokio runtime with I/O enabled.
 
-## [01]-[LOCATING]
+## [01]-[SOURCES]
 
-`SourceTree::locate` answers for each app on its own, so one fault hides no other file. It leaves out an app that is an image. An app without a folder or project file at its path gets an error that names the path.
+`locate` runs the tools of the app to find its folder. It returns one result for each app, so a fault in one leaves the others alone. Apps that are images are left out.
 
-| [INDEX] | [SOURCE]           | [DECIDES]                                                        | [NEEDS]                          |
-| :-----: | :----------------- | :--------------------------------------------------------------- | :------------------------------- |
-|  [01]   | Node with a config | Files that `tsconfig.json` or `jsconfig.json` compiles           | Node 26, TypeScript 7.1 or later |
-|  [02]   | Node without one   | Folder of the app                                                | Nothing                          |
-|  [03]   | Python             | `pyproject.toml` and the packages on disk                        | Nothing                          |
-|  [04]   | C#                 | Compile items of each target framework                           | `dotnet`                         |
-|  [05]   | Rust               | Binary in `bin` or `default-run`, else library, else only binary | `cargo`                          |
+These programs have to be installed:
+- Node 26 and TypeScript 7.1 or later, for Node apps with a `tsconfig.json` or `jsconfig.json`
+- `dotnet` for C# apps, and `cargo` for Rust apps
 
-`Toolchain::path` replaces `PATH` for these programs. `compiler_root` names a folder with TypeScript for apps that have none, by default the root. `bound` limits how many programs run at once, by default to the number of processors.
+`Toolchain::path` replaces `PATH` for them. `compiler_root` names a folder with TypeScript for apps that have none.
 
 ## [02]-[WRITING]
 
-`SourceTree::write` looks at every folder before it writes. When one holds code of the app, it returns `Taken` and has written nothing. It then replaces each file whole, so no program reads half of one. When a later file fails, earlier ones are already new. Correct the cause and repeat the call.
+`write` replaces a file it wrote before, with any change somebody made in it. In a folder that holds other code of the app, it returns `Taken` and writes no file at all. If a later file fails, earlier ones are already new, so repeat the call.
 
-- Files that would not change are left alone, and so is their modification time
-- `.gitignore` beside the file keeps it out of the repository. Delete it to check the file in. It returns only when the file is gone too
+`write` also adds a `.gitignore`, which keeps the file out of the repository. Delete it to check the file in, and it stays deleted.
 
 ## [03]-[GENERATED_CODE]
 
-Importing the file reads no variable. Each read takes them as they are at that moment and names all that are missing or malformed in one error.
+| [INDEX] | [LANGUAGE]             | [ONE_RESOURCE]         | [ALL]                         |
+| :-----: | :--------------------- | :--------------------- | :---------------------------- |
+|  [01]   | TypeScript, JavaScript | `getDb()`              | `resources()`                 |
+|  [02]   | Python                 | `get_db()`             | `resources()`                 |
+|  [03]   | Rust                   | `resources::DB.read()` | `resources::RESOURCES.read()` |
+|  [04]   | C#                     | `Resources.Db.Read()`  | `Resources.Load()`            |
 
-- Values have one spelling. `true` and `false` are the only flags, and `+80` or `080` is no port. An empty text counts as a value
-- Errors show a malformed value, but never one declared as a secret or password
-- TypeScript, JavaScript and Python files use no package, unless they hold queries
-- Rust and C# files hold connection types of their own, unless the app depends on a library with them
+Importing the file reads nothing. Each call reads the variables of that moment, and its error names all that are missing or malformed. Read all of them at the start of a process that must not run with a part. Rust apps declare `mod resources;` in the root file of their target.
 
-To pass a connection to another library, both have to use the same types. Add [`zirbana-resources`](../resources/README.md) to a Rust app, or [`Zirbana`](../../../sdks/dotnet/Zirbana/README.md) to a C# app. `locate` sees that dependency and puts the choice into `Target` as `Library`. In Cargo it has to be a normal dependency that is not optional, renamed or limited to a platform. In .NET, every target framework needs the reference.
+Declare each credential as a secret. Records and errors show the value of any other setting, and can end in a log.
 
-Node and Python apps call `getDb()` and `get_db()`. Rust apps declare `mod resources;` in the root file of their target and call `resources::DB.read()`. C# files declare everything in a namespace of their own, so no name of the project conflicts with theirs. The app `shop` states `using Zirbana.ShopApp;` and calls `Resources.Db.Read()`.
+C# files declare everything in a namespace of their own, so no name of the project conflicts with theirs. The app `shop` states `using Zirbana.ShopApp;`.
 
-`resources()`, `resources::RESOURCES.read()` and `Resources.Load()` read everything the app declares. Call them at the start of a process that must not run with a part of its values. Each reader also takes another source than the environment, such as `read_from` in Rust, or `Resources.Db.Read(name => configuration[name])` in ASP.NET Core.
+Generated files need no package, except for SQL queries. To pass a Rust or C# connection to another library, make the app depend on [`zirbana-resources`](../resources/README.md) or [`Zirbana`](../../../sdks/dotnet/Zirbana/README.md), and the file uses their types. In Cargo this has to be a normal dependency, not optional, renamed or for one platform. In .NET, every target framework needs it.
 
 ## [04]-[SQL_QUERIES]
 
-With the `postgres` feature, `Target::render_with_queries` adds a typed function for each SQL statement of a Node or Python app. A `Query` holds the key of the database, the statement and its [description](../../databases/postgres/README.md#06-statement_description), which a real PostgreSQL server supplies. The functions work with [Postgres.js and Psycopg](../../../docs/SHAPE.md#03-app_access).
-
-- Node reads `int8`, `numeric` and `money` as text, since a `number` cannot hold them all
-- Every argument accepts `null`, as PostgreSQL does not say which ones can be
-- Pass the queries of one database one after another, and name each one as an identifier
+With the `postgres` feature, `Target::render_with_queries` adds a typed function for each SQL statement of a Node or Python app. It takes the statement and its [description](../../databases/postgres/README.md#051-statement_description), which a real PostgreSQL server supplies. The functions work with [Postgres.js and Psycopg](../../../docs/SHAPE.md#03-app_access). Rust and C# apps cannot have queries.

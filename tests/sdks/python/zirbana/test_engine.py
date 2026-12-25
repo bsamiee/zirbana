@@ -160,6 +160,8 @@ def call(tmp_path_factory: pytest.TempPathFactory) -> Callable[..., tuple[int, s
                 (folder / "bin/zirbana").chmod(0o755)
             case "typescript":
                 shutil.copytree(ROOT / "sdks/typescript/zirbana", folder / "sdk", ignore=shutil.ignore_patterns("node_modules"))
+                manifest = folder / "sdk/package.json"
+                manifest.write_text(json.dumps({**json.loads(manifest.read_text(encoding="utf-8")), "version": "0.0.0"}), encoding="utf-8")
                 package = subprocess.check_output(("node", "-p", "`node_modules/@zirbana/cli-${process.platform}-${process.arch}`"), encoding="utf-8")
                 engine = folder / package.strip() / "zirbana"
                 engine.parent.mkdir(parents=True)

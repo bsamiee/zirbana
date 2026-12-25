@@ -31,10 +31,7 @@ fn hazards() -> impl Strategy<Value = BTreeSet<HazardKind>> { btree_set(select(v
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[property_test]
-fn a_digest_changes_with_the_sql_and_with_nothing_else(
-    #[strategy = [folder(), folder()]] folders: [Files; 2],
-    #[strategy = [hazards(), hazards()]] allowances: [BTreeSet<HazardKind>; 2],
-) {
+fn a_digest_changes_with_the_sql_and_with_nothing_else(#[strategy = [folder(), folder()]] folders: [Files; 2], #[strategy = [hazards(), hazards()]] allowances: [BTreeSet<HazardKind>; 2]) {
     let ([files, others], [allowed, other_allowed]) = (&folders, &allowances);
     let (first, second) = (Declaration { files, allowed_hazards: allowed, .. }, Declaration { files: others, allowed_hazards: other_allowed, .. });
     let [sql, other_sql] = folders.each_ref().map(|held| held.iter().filter(|(path, _)| *path != Path::new(NOTES)).collect::<Vec<_>>());

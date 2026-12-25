@@ -36,6 +36,7 @@ use crate::supervision::{Check, Scope};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum CheckError {
     #[error("the service's process ended")]
     ProcessEnded,

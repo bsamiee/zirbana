@@ -17,9 +17,9 @@ use semver::Version;
 use serde::Serialize;
 use tokio::task;
 use tokio_util::sync::CancellationToken;
+use zirbana_docker::Docker;
 use zirbana_docker::expiry::Sweep;
 use zirbana_docker::projects::removal::Scope;
-use zirbana_docker::Docker;
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_filesystem::{Cache, existing};
 use zirbana_machine::Machine;
@@ -140,7 +140,7 @@ pub(super) async fn collect_sessions(engines: &[Docker], home: EngineHome<'_>, b
     let ending = versions.map(async |version| match sessions::endpoint(home, version).try_reclaim() {
         Ok(Some(_locks)) => {
             let scope = Scope { namespace: &NAMESPACE, home: &identity, engine: version, session: None };
-            let emptied = join_all(held.iter().filter(|(_, versions)| versions.contains(version)).map(|(docker, _)| docker.remove_scope(scope, bound))).await;
+            let emptied = join_all(held.iter().filter(|(_, running)| running.contains(version)).map(|(docker, _)| docker.remove_scope(scope, bound))).await;
             DeploymentError::all(emptied.into_iter().filter_map(Result::err).map(DeploymentError::from))
         }
         Ok(None) => Ok(()),

@@ -26,8 +26,8 @@ use zirbana_placement::connection::HostedEndpoint;
 use zirbana_placement::services::{Hosting, ServicePlacement};
 use zirbana_provisioning::execution::{Event, Execution, Outputs, Run as Execute, Step};
 use zirbana_provisioning::graph::{Action, Graph};
-use zirbana_service_manager::supervision::Stop;
 use zirbana_provisioning::record::Record;
+use zirbana_service_manager::supervision::Stop;
 use zirbana_state::records::Revision;
 use zirbana_state::{Scope, StateFailure};
 
@@ -174,7 +174,7 @@ pub(crate) async fn execute(
 ) -> (Execution<Address, DeploymentError>, Option<DeploymentError>) {
     let (stop, abandoned) = (CancellationToken::new(), CancellationToken::new());
     let events = |address: &Address, event: Event<'_, Address, DeploymentError>| {
-         reported(run, address, &event);
+        reported(run, address, &event);
         if matches!(event, Event::Failed(failure) if failure.is_superseded()) {
             stop.cancel();
         }
@@ -253,7 +253,7 @@ impl Deploying<'_> {
             [Segment::Instance(_)] => step.bounded(self.database(address, step)).await?,
             [Segment::Instance(_), Segment::Release] => step.bounded(Box::pin(self.release_shares(address))).await?,
             [Segment::App(name), Segment::Artifacts] => step.bounded(self.acquire(name)).await?,
-            [Segment::App(name), Segment::Ingress] => step.bounded(Box::pin(self.publish_app(name))).await?,
+            [Segment::App(name), Segment::Ingress] => step.bounded(Box::pin(self.route_app(name))).await?,
             [Segment::Network(_), ..] => return self.supply(step).await,
             _ if step.change.part_of.is_none() && step.change.recorded => return self.supply(step).await,
             _ => Ok(()),
@@ -305,13 +305,12 @@ impl Deploying<'_> {
 
     async fn conclude(&self, unfinished: &BTreeSet<Address>, covered: &BTreeSet<Address>, workloads: &BTreeMap<Address, BTreeSet<String>>) -> Result<(), DeploymentError> {
         let within = Some(Duration::from(Ready::within()));
-        let listing =
-            self.hosts.iter().filter_map(|(&name, host)| Some((name, host.runtime.get()?))).map(async |(name, runtime)| {
-                match runtime.docker(within).project_containers(&self.operator.project).await {
-                    Ok(listed) => Either::Left(listed),
-                    Err(error) => Either::Right(DeploymentError::from(error).at(Segment::Machine(name.clone()))),
-                }
-            });
+        let listing = self.hosts.iter().filter_map(|(&name, host)| Some((name, host.runtime.get()?))).map(async |(name, runtime)| {
+            match runtime.docker(within).project_containers(&self.operator.project).await {
+                Ok(listed) => Either::Left(listed),
+                Err(error) => Either::Right(DeploymentError::from(error).at(Segment::Machine(name.clone()))),
+            }
+        });
         let (listed, unanswered): (Vec<_>, Vec<_>) = join_all(listing).await.into_iter().partition_map(|answer| answer);
         let running =
             listed.iter().flat_map(|containers| ssh::current(&self.operator.project, containers)).filter_map(|(name, held)| Some((name.into_owned(), held.id.clone()?))).collect::<BTreeMap<_, _>>();
@@ -322,7 +321,7 @@ impl Deploying<'_> {
         let is_released = unfinished.iter().all(|address| !self.apps.is_empty() && !matches!(address.segments(), [Segment::App(_), ..]));
         let concluding = self.claim.update(|state| {
             for (address, containers) in held {
-                let outcome = state.records.get_mut(address).and_then(|record| record.standing.as_mut()?.outcome.as_mut()?.as_mut().ok());
+                let outcome = state.records.get_mut(address).and_then(Record::outputs_mut);
                 outcome.into_iter().for_each(|outputs| drop(outputs.values.insert(CONTAINERS.to_owned(), containers.clone())));
             }
             if unfinished.is_empty() && self.is_complete() {

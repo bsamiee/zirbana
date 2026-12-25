@@ -14,33 +14,33 @@ use zirbana::errors::grouped;
 use zirbana::hosting::ServiceKind;
 use zirbana::machine::Capacity;
 use zirbana::machine::assets::Asset;
-use zirbana::names::Name;
+use zirbana::names::{Domain, Name};
 use zirbana::reference::{Address, Id, Kind, Origin, ResourceOptions, Segment};
 use zirbana::route::{Addressed, Route, Visibility};
 use zirbana_docker::Label;
 use zirbana_docker::containers::ports::{PublishedPort, publish};
 use zirbana_docker::containers::{labels, name_of};
-use zirbana_docker::projects::replacement::stops_first;
 use zirbana_docker::projects::Storage;
+use zirbana_docker::projects::replacement::stops_first;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::selection::Role;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement};
 use zirbana_postgres::pgbouncer;
-use zirbana_provisioning::graph::{Action, Change, Graph, Reason};
+use zirbana_provisioning::graph::{Action, Change, DataEffect, Graph, Interruption, Reason};
 use zirbana_state::Scope;
 
 use crate::DeploymentError;
 use crate::application::application;
 use crate::application::container::process_name;
 use crate::application::task::{TaskRun, data_shares};
-use crate::changes::{Decisions, Evidence, Goal, Live, Order, Wanted, above, acquisition, apps, contents, daemons, machine, nature, protected, services, stated};
+use crate::changes::{Decisions, EDGES, Evidence, Goal, Live, Order, Standing, Wanted, above, acquisition, apps, contents, daemons, machine, nature, protected, services, stated};
 use crate::hosted::unclaimed;
 use crate::ingress::{Publication, ROUTES, dns, edge, publications, routed};
 use crate::inventory::{Inventory, Provision, Reached, ssh};
 use crate::machines::servers;
 use crate::network::Topology;
-use crate::ownership::{WorkloadLabel, labelled, unit, units};
+use crate::ownership::{WorkloadLabel, labelled, unit};
 use crate::plan::Planner;
 use crate::release::{Contents, Running, evidence, is_resumed};
 use crate::state::{Snapshot, claimed, environment};
@@ -97,7 +97,9 @@ impl<'plan> Planning<'plan> {
         let is_scoped = |root: &Segment| !matches!(root, Segment::Environment(_));
         let unresolved = self.inventory.unresolved().filter_map(|(subject, reason)| Some((subject.filter(|subject| subject.segments().first().is_none_or(is_scoped))?, [reason])));
         let removing = relations.unclaimed.iter().map(|(name, left)| Ok((machine(name, Some(Segment::Release)), Live::removing(left)?)));
-        let live = self.inventory.live.iter().map(|(address, live)| Ok((address.clone(), live.clone()))).chain(removing).collect::<Result<_, serde_json::Error>>()?;
+        let closing = Live { standing: Standing::Same, effects: (Interruption::None, DataEffect::None), shown: json!({ "hostnames": relations.former }) };
+        let closing = relations.entered().map(|entered| Ok((entered, closing)));
+        let live = self.inventory.live.iter().map(|(address, live)| Ok((address.clone(), live.clone()))).chain(removing).chain(closing).collect::<Result<_, serde_json::Error>>()?;
         let decisions = Decisions {
             state: self.state,
             standing: self.standing(),
@@ -163,7 +165,7 @@ impl<'plan> Planning<'plan> {
 
     pub(crate) fn includes_placed(&self, address: &Address) -> bool { above(address).any(|above| self.placement.selection.role(&above).is_some()) }
 
-    pub(crate) fn is_complete(&self) -> bool { self.is_whole() && self.placement.refused.is_empty() && !self.inventory.partial() }
+    pub(crate) fn is_complete(&self) -> bool { self.is_whole() && self.placement.refused.is_empty() && !self.inventory.is_partial() }
 
     fn hosts(&self) -> impl Iterator<Item = &'plan Name> + use<'plan> { self.named.machines.iter().map(|machine| machine.id.name()) }
 
@@ -260,11 +262,7 @@ impl<'plan> Planning<'plan> {
     pub(crate) fn keeps(&self, address: &Address) -> bool { !self.placement.dependencies.declares(address) && self.state.protection(address).is_some() }
 
     pub(crate) fn kept_units(&self) -> &BTreeSet<String> {
-        self.kept.get_or_init(|| {
-            let project = &self.operator.project;
-            let awaited = self.inventory.awaited.iter().flat_map(|name| units(project, name));
-            self.state.kept_units(project, |address| self.placement.dependencies.declares(address)).into_iter().chain(awaited).collect()
-        })
+        self.kept.get_or_init(|| self.state.kept_units(&self.operator.project, &self.inventory.awaited, |address| self.placement.dependencies.declares(address)))
     }
 
     pub(crate) fn running_apps(&self) -> &BTreeMap<Name, BTreeSet<Name>> {
@@ -421,6 +419,7 @@ struct Relations<'plan> {
     started: BTreeMap<Address, Name>,
     restoring: BTreeSet<Name>,
     leaving: BTreeSet<Name>,
+    former: BTreeSet<&'plan Domain>,
     unclaimed: BTreeMap<&'plan Name, BTreeMap<&'plan str, Storage<'plan>>>,
 }
 
@@ -447,11 +446,17 @@ impl<'plan> Relations<'plan> {
             started: open.filter_map(|(task, record)| Some((task.clone(), TaskRun::latest(record)?.machine?.name().clone()))).collect(),
             restoring: planning.unfinished()?.into_iter().map(|(_, publication)| publication.gateway.name().clone()).collect(),
             leaving: planning.leaving()?,
+            former: crate::ingress::former(&planning.placement, planning.state)?,
             unclaimed: planning.hosts().map(|name| (name, planning.unclaimed(name))).filter(|(_, left)| !left.is_empty()).collect(),
         })
     }
 
     // --- [DECLARATIONS]
+
+    fn entered(&self) -> Option<Address> {
+        let gateway = self.planning.gateway.as_ref().filter(|_| !self.former.is_empty())?;
+        Some(machine(gateway.name(), Some(Segment::Ingress)).child(Segment::Release))
+    }
 
     fn traffic(&self) -> Result<Vec<Wanted>, DeploymentError> {
         let Self { planning, routes: owners, withdrawn, .. } = self;
@@ -464,7 +469,8 @@ impl<'plan> Relations<'plan> {
             [held, Ok(Wanted::step(tunnel.child(Segment::Runtime), Action::Check))]
         });
         let publications = owners.iter().flat_map(|(owner, routes)| {
-            let stated = routes.iter().map(|route| (route.address.fqdn.to_string(), Route { options: ResourceOptions::default(), ..route.route.clone() })).collect::<Vec<_>>();
+            let stated = routes.iter().map(|route| (route.address.fqdn.to_string(), Route { options: ResourceOptions::default(), edge: None, ..route.route.clone() })).collect::<Vec<_>>();
+            let edges = routes.iter().filter_map(|route| Some((route.address.fqdn.to_string(), route.route.edge.as_ref()?))).collect::<BTreeMap<_, _>>();
             let goal = if owner.kind() == Kind::Container { Goal::Recorded } else { Goal::Workload };
             let hosts = routes.iter().filter(|route| route.route.visibility == Visibility::Public).map(|route| {
                 let zone = Address::from(route.address.zone.id());
@@ -474,7 +480,7 @@ impl<'plan> Relations<'plan> {
                 let work = json!({ "zone": zone, "edge": route.route.edge, "machine": machine, "addresses": addresses, "ttl": ttl });
                 Wanted::new(Segment::Route(route.address.fqdn.clone()).into(), Goal::Recorded, work).needing(tunnel.into_iter().chain([zone, owner.child(Segment::Ingress)]))
             });
-            hosts.chain([Wanted::new(owner.child(Segment::Ingress), goal, json!({ "routes": stated }))]).collect::<Vec<_>>()
+            hosts.chain([Wanted::new(owner.child(Segment::Ingress), goal, json!({ "routes": stated, EDGES: edges }))]).collect::<Vec<_>>()
         });
         let left = withdrawn.iter().map(|owner| Wanted::new(owner.child(Segment::Ingress), if owner.kind() == Kind::Container { Goal::Withdrawn } else { Goal::Step(Action::Remove) }, Value::Null));
         let proxy = serde_json::to_value(&named.ingress).map(|work| Wanted::new(machine(gateway.name(), Some(Segment::Ingress)), Goal::Workload, work));
@@ -489,8 +495,11 @@ impl<'plan> Relations<'plan> {
         });
         let unused = planning.hosts().map(|name| Wanted::step(machine(name, Some(Segment::Artifacts)), Action::Check));
         let kept = deployed.chain(unused).collect::<Vec<_>>();
+        let created = planning.topology.provided().filter(|network| network.origin == Origin::Create);
+        let closing = created.map(|network| Wanted::step(Address::from(&network.id).child(Segment::Ingress).child(Segment::Release), Action::Check));
         if !planning.is_complete() {
-            return kept;
+            let refused = planning.inventory.unresolved().filter_map(|(subject, _)| subject).collect::<BTreeSet<_>>();
+            return kept.into_iter().chain(closing.filter(|step| refused.contains(&step.address))).collect();
         }
         let retained = planning.published.iter().flat_map(|(_, held)| held.backends.keys()).collect::<BTreeSet<_>>();
         let has_routes = self.routes.keys().chain(&self.withdrawn).any(|owner| owner.kind() == Kind::Container);
@@ -504,10 +513,9 @@ impl<'plan> Relations<'plan> {
             let action = if self.unclaimed.contains_key(name) { Action::Remove } else { Action::Check };
             (action == Action::Remove || has_routes || retained.contains(name)).then(|| Wanted::step(machine(name, Some(Segment::Release)), action))
         });
-        let networks = planning.topology.provided().filter(|network| network.origin == Origin::Create);
-        let networks = networks.map(|network| Wanted::step(Address::from(&network.id).child(Segment::Ingress).child(Segment::Release), Action::Check));
-        let entrances = self.leaving.iter().map(|left| Wanted::step(machine(left, Some(Segment::Ingress)).child(Segment::Release), Action::Remove));
-        kept.into_iter().chain(removed).chain(shares).chain(hosts).chain(networks).chain(entrances).collect()
+        let entrances = self.leaving.iter().map(|left| machine(left, Some(Segment::Ingress)).child(Segment::Release));
+        let entrances = entrances.chain(self.entered()).map(|entrance| Wanted::step(entrance, Action::Remove));
+        kept.into_iter().chain(removed).chain(shares).chain(hosts).chain(closing).chain(entrances).collect()
     }
 
     // --- [ORDER]
@@ -600,6 +608,7 @@ impl<'plan> Relations<'plan> {
                 [Segment::Zone(_), Segment::Tunnel, Segment::Runtime] | [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Machine(_), Segment::Ingress, Segment::Release],
                 [Segment::Machine(_), Segment::Ingress],
             )
+            | ([Segment::Network(_), Segment::Ingress, Segment::Release], [Segment::Machine(_), Segment::Ingress, Segment::Release])
             | ([Segment::Network(_) | Segment::Machine(_), Segment::Ingress, Segment::Release], [Segment::App(_) | Segment::Container(_), Segment::Ingress] | [Segment::Route(_)]) =>
                 Some(Order::Needs),
             _ => None,

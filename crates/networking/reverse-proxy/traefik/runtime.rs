@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use super::FILE_PROVIDER;
 use super::configuration::{LoadBalancer, Middleware, Router, Routes, Server, Service, host_rule};
+use super::{FILE_PROVIDER, INTERNAL};
 use crate::routes::RouteError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -56,8 +56,8 @@ impl LoadedConfiguration {
     #[must_use]
     pub fn routes_host(&self, entry_point: &str, host: &str) -> bool {
         let rule = host_rule(host);
-        let active = self.routers.iter().filter(|(id, router)| id.ends_with(FILE_PROVIDER) && router.error.is_empty());
-        active.filter_map(|(_, router)| router.stated.as_ref()).any(|router| router.entry_points.contains(entry_point) && router.rule.starts_with(&rule))
+        let active = self.routers.iter().filter(|(id, router)| id.ends_with(FILE_PROVIDER) && router.error.is_empty()).filter_map(|(_, router)| router.stated.as_ref());
+        active.filter(|router| !router.service.ends_with(INTERNAL)).any(|router| router.entry_points.contains(entry_point) && router.rule.starts_with(&rule))
     }
 
     #[must_use]

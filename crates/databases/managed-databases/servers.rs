@@ -86,14 +86,14 @@ pub enum State {
     Native(String),
 }
 
-#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean"))]
+#[cfg(any(feature = "aws", feature = "azure"))]
 struct States {
     ready: &'static [&'static str],
     ended: &'static [&'static str],
     deleting: &'static [&'static str],
 }
 
-#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean"))]
+#[cfg(any(feature = "aws", feature = "azure"))]
 impl States {
     fn read(&self, status: Option<&str>) -> (Option<State>, bool, Option<String>) {
         let is_among = |states: &[&str]| status.is_some_and(|status| states.contains(&status));

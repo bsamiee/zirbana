@@ -46,10 +46,7 @@ fn held(session: &Project) -> io::Result<BTreeSet<String>> {
 #[case::of_one_session(Remover::Reaper, Some("one"))]
 #[case::of_every_session(Remover::Caller, None)]
 #[tokio::test]
-async fn a_scope_ends_with_what_its_sessions_hold_and_leaves_what_no_session_holds(
-    #[case] remover: Remover,
-    #[case] session: Option<&str>,
-) -> Outcome<()> {
+async fn a_scope_ends_with_what_its_sessions_hold_and_leaves_what_no_session_holds(#[case] remover: Remover, #[case] session: Option<&str>) -> Outcome<()> {
     let (engine, shop) = (engine()?, project("scopes")?);
     let [of_home, of_engine] = [(Label::Home, "home"), (Label::Engine, "engine")].map(|(label, value)| format!("--label={}={value}", shop.namespace.key(label)));
     own(None, &[Object::Labelled(&shop.namespace.key(Label::Home), "home")])?;

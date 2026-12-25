@@ -77,7 +77,7 @@ async fn a_bucket_cut_at_any_request_is_made_changed_and_removed_once_beside_ano
 
         let buckets: &dyn Supplier<Bucket> = &whole;
         let stranger = buckets.create((&name, spec), other).await;
-        assert!(stranger.is_err_and(|error| error.rejected()), "the bucket of another request is not made again");
+        assert!(stranger.is_err_and(|error| error.is_rejected()), "the bucket of another request is not made again");
         assert_eq!(buckets.read(Lookup::Owner(owner)).await?.map(|found| found.identity).as_ref(), Some(&held.identity), "one bucket holds the mark");
         buckets.remove(&held, owner).await?;
         buckets.remove(&held, owner).await?;

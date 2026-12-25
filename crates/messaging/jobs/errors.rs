@@ -47,6 +47,7 @@ impl From<&sqlx::Error> for ErrorCode {
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
+#[non_exhaustive]
 pub enum JobsError {
     #[error("delivery {delivery} of {id} holds no lease of this worker")]
     LeaseLost { id: Uuid, delivery: Uuid },
@@ -108,6 +109,7 @@ impl From<serde_path_to_error::Error<serde_json::Error>> for JobsError {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum StepError<E> {
     #[error(transparent)]
     Worker(#[from] JobsError),

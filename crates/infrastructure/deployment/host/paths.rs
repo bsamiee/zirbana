@@ -1,7 +1,7 @@
-use zirbana_service_manager::supervision::Scope;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
+use zirbana_service_manager::supervision::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------
 

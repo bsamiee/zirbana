@@ -8,15 +8,14 @@ dotnet add package Zirbana.Engine
 
 - .NET 11 or later, on Linux (x64, arm64) or a Mac with Apple silicon
 - Docker for tests. [Without one](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#06-docker), Zirbana installs it
-- [Engine](#04-engine), a native program which the package contains
-- Definition in `backend.ts` or `backend.py`, whose [npm](https://github.com/bsamiee/zirbana/blob/main/sdks/typescript/zirbana/README.md) or [PyPI](https://github.com/bsamiee/zirbana/blob/main/sdks/python/zirbana/README.md) package has the `zirbana` command
-- [`Zirbana`](https://github.com/bsamiee/zirbana/blob/main/sdks/dotnet/Zirbana/README.md), which comes with this package, for connections and `SendAsync`
+
+[`Zirbana`](https://github.com/bsamiee/zirbana/blob/main/sdks/dotnet/Zirbana/README.md) comes with this package. It reads connections and sends jobs. The definition is in [TypeScript](https://github.com/bsamiee/zirbana/blob/main/sdks/typescript/zirbana/README.md) or [Python](https://github.com/bsamiee/zirbana/blob/main/sdks/python/zirbana/README.md), whose package has the `zirbana` command.
 
 No version is on NuGet before the first release. Until then, [reference a checkout](#041-checkout).
 
-## [01]-[WORK]
+## [01]-[JOBS]
 
-`WorkAsync` runs a handler for each job of a queue the app receives, up to `Slots` at once. This `Program.cs` of a worker project handles the queue `receipts` of the app `mail`:
+`WorkAsync` runs a handler for each job of a queue the app receives. This `Program.cs` of a worker project handles the queue `receipts` of the app `mail`:
 
 ```csharp
 using System.Text.Json;
@@ -44,21 +43,24 @@ internal sealed class Receipts(Engine engine, ILogger<Receipts> logger) : Backgr
 }
 ```
 
-Jobs run at least once. `job.Id` is the same on every attempt, so pass it to an outside service as its idempotency key. [Jobs and streams](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md) covers retries and dead letters. C# has none of its steps, sleeps, waits, schedules and stream readers.
+Jobs run at least once, and attempts of one job can overlap. `job.Id` is the same on every attempt, so pass it to an outside service as its idempotency key.
 
-- Handlers that return nothing complete their job. An exception repeats it after a wait, with the error as its reason
-- Return `Outcome.Retry(delay)` to choose the wait, or `Outcome.Failed(reason)` to keep the job as a dead letter without another attempt
-- Handlers that can return one of these return `Outcome.Completed` for a job that is done
-- `cancelled` fires when the `Timeout` passed, a shutdown ran out of time or another worker took the job. The job runs again, even if the handler completes
-- When `stopping` is cancelled, running handlers have 8 seconds to finish, which `GracePeriod` changes. `WorkAsync` then returns
-- Hosts wait 30 seconds for that. For a longer `GracePeriod`, raise `HostOptions.ShutdownTimeout` with it
-- `WorkAsync` throws `EngineException` when the database refuses it or its engine ends, which stops the host. Its container then starts again
-- Failed attempts are written to standard error. Set `Failed` to call your logger. If `Failed` throws, the worker ends
-- Add the `ActivitySource` named `Zirbana` to OpenTelemetry for one span per attempt, in the trace of the sender
+- Throw to repeat a job after a wait, and return `Outcome.Failed(reason)` to give up
+- After 5 failed attempts, which can take only 15 seconds, a job is a dead letter. Set `Retry` to survive longer outages
+- Queues delete their dead letters after 7 days, unless `retention` states otherwise
+- State a `Timeout`. Without one, a handler that hangs keeps its job and slot forever
+- Pass `cancelled` on. Handlers that ignore it run on beside the next attempt
+- After SIGTERM, handlers have 8 seconds to finish, or the time in `GracePeriod`. Jobs that did not finish run again
+- For a `GracePeriod` above 30 seconds, raise `HostOptions.ShutdownTimeout` with it
+- `WorkAsync` throws when its database refuses it or its engine ends, which stops the host. Its container starts again
+- Set `Failed` to call your logger for a failed attempt. The worker ends if `Failed` throws
+- Add the `ActivitySource` named `Zirbana` to OpenTelemetry for one span per attempt
+
+[Jobs and streams](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md) explains queues. This package has none of the workflows, schedules and streams described there.
 
 ## [02]-[TEST]
 
-`FixtureAsync` creates a PostgreSQL database for one scope and deletes it at the end of the scope. It works in every test runner. The app references `Zirbana`, and the test project the app and `Zirbana.Engine`.
+`FixtureAsync` creates a PostgreSQL database for one scope and deletes it at the end of the scope. The test project references the app and this package, and the app references `Zirbana`.
 
 ```csharp
 using Npgsql;
@@ -71,25 +73,14 @@ await using NpgsqlCommand command = source.CreateCommand("SELECT count(*) FROM o
 Console.WriteLine(await command.ExecuteScalarAsync());
 ```
 
-The database has the tables, extensions and settings of `Resources.Db`. Without an app, state the request yourself:
+This database has the tables, extensions and settings of `Resources.Db`. [Development](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#05-fixtures) lists what a fixture contains and what it cannot test.
 
-```csharp
-using Zirbana;
-
-Resource<RelationalDatabaseConnection> search = new("tests", "ZIRBANA_DB", RelationalDatabaseConnection.Read, """{"postgres":{"extensions":["pg_trgm"]}}""");
-await using Fixture db = await new Engine().FixtureAsync(search);
-Console.WriteLine(db.Connection.Database);
-```
-
-[Development](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#05-fixtures) lists what a fixture contains and what it cannot test.
-
-- Fixtures hold no rows and no queue, so `SendAsync` fails in them. Run such a test under `zirbana exec app:shop -- <command>`
+- Fixtures hold no rows and no queue. Test jobs and other services under `zirbana exec app:shop -- <command>`
 - `dedicated: true` starts a server for one fixture, to count connections or change logins
-- `EngineException` holds the reason of the engine when it refuses a fixture
 - `Variables` holds the connection under the names the app reads. Pass it to `AddInMemoryCollection` or a child process to test the whole app
-- Tests find the project from their output folder, once `zirbana generate` ran there. Elsewhere, set `Directory` of the `Engine`
+- Tests find the project once `zirbana generate` ran there. Tests outside of it set `Directory` of the `Engine`
 
-## [03]-[OPERATE]
+## [03]-[COMMANDS]
 
 `Engine` runs any [command](https://github.com/bsamiee/zirbana/blob/main/cli/README.md) from a program.
 
@@ -105,25 +96,19 @@ using JsonDocument document = JsonDocument.Parse(plan.StandardOutput);
 Console.WriteLine(document.RootElement);
 ```
 
-- `RunAsync` returns both output streams and the [exit status](https://github.com/bsamiee/zirbana/blob/main/cli/README.md#03-results), also of a command that failed
-- When its token is cancelled, `RunAsync` asks the engine to stop, waits until it has and throws with what it wrote to standard error
-- Repeat an `apply` that was stopped. It [continues with what is missing](https://github.com/bsamiee/zirbana/blob/main/cli/README.md#041-apply_stopped)
-- `Command` returns a `ProcessStartInfo`, for `logs --follow` and commands that need a terminal. Start it with `Process.Start`
-- `Environment` adds variables to those of the program
+- `RunAsync` does not throw when a command fails, so look at its [exit status](https://github.com/bsamiee/zirbana/blob/main/cli/README.md#03-results)
+- `Command` returns a `ProcessStartInfo` for `Process.Start`, for `logs --follow` and commands that need a terminal
+
+When you stop an `apply`, a part of its changes is made. [Repeat it](https://github.com/bsamiee/zirbana/blob/main/cli/README.md#041-apply_stopped) for the rest.
 
 ## [04]-[ENGINE]
 
-`WorkAsync`, `FixtureAsync`, `RunAsync` and `Command` all start the engine. They take the first of these:
-1. `Executable` of the `Engine`, as a path or a name on `PATH`
-2. `zirbana` from the package, among the native files of the app
-3. `zirbana` beside the app
+Commands, workers and fixtures run in the engine, a native program. The package contains it. `Executable` of an `Engine` names another one.
 
-Without one, they throw `FileNotFoundException`.
+- Deploy the output of `dotnet publish`. `dotnet build` copies the engine of the build computer alone, which does not run on another platform
+- In a Dockerfile of your own with another `USER`, copy the app with `COPY --chmod=a+rX`. NuGet lets only the owner run the engine
 
-- `dotnet build` copies the engine of the build computer alone. Deploy the output of `dotnet publish`, with that of each platform or of its `--runtime`
-- NuGet makes the engine executable for its owner alone. In a Dockerfile of your own with another `USER`, copy the app with `COPY --chmod=a+rX`
-
-Package and engine have one version. The engine refuses a definition of another version, and a worker when the protocol between the two differs. A worker runs the engine in its own image, so update this package together with the npm or PyPI package of the definition.
+Update this package together with the npm or PyPI package of the definition. The engine refuses a definition of another version, and a worker whose protocol differs.
 
 ### [04.1]-[CHECKOUT]
 

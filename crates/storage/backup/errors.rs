@@ -10,6 +10,7 @@ use crate::archives::{Archive, Subject, Unread};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum RepositoryError {
     #[error("the archive for `{subject}` ({id}) is missing")]
     Missing { subject: Subject, id: Uuid },

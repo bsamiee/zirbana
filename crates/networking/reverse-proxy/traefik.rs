@@ -22,6 +22,8 @@ pub use self::proxy::{Host, Proxy};
 
 const FILE_PROVIDER: &str = "@file";
 
+const INTERNAL: &str = "@internal";
+
 const LONGEST_PATH: usize = 1 << 20;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -84,6 +86,17 @@ impl Routes {
             held.transports.insert(transport_id, transport);
             Ok(held)
         })
+    }
+
+    #[must_use]
+    pub fn entered_as(mut self, next: &Self) -> Self {
+        let entering = next.routers.iter().filter(|(id, _)| !self.routers.contains_key(*id)).filter_map(|(id, router)| {
+            let standing = self.routers.values().find(|standing| standing.rule == router.rule)?;
+            Some((id.clone(), Router { service: standing.service.clone(), ..router.clone() }))
+        });
+        let entering = entering.collect::<Vec<_>>();
+        self.routers.extend(entering);
+        self
     }
 
     pub fn with_upstreams(mut self, addresses: &BTreeMap<SocketAddr, SocketAddr>) -> Result<Self, RouteError> {

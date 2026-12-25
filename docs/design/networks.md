@@ -46,11 +46,11 @@ Machines with `connection: { private: true }` or without a public address need n
 
 Rules cover the network and not single machines. While ports 80 and 443 are open for the proxy, another program that listens on one of them on any machine there is open too.
 
-New rules open before the engine prepares a machine. Old ones close at the end of an `apply` for the whole environment that read and finished everything. After a failed `apply`, or one for chosen apps, they stay open.
+New rules open before the engine prepares a machine. Old ones close at the end of an `apply` for the whole environment that read and finished everything, once no resolver holds a DNS answer that needs them. After a failed `apply`, or one for chosen apps, they stay open.
 
 Rules somebody else made are never closed. `plan` lists each one, and says when one opens SSH to more than `operators`. Rules that deny, or that it cannot read, are printed with `It can change who reaches SSH`. When a denial shuts out a stated rule as a whole, `plan` reports the network as refused and names that denial. Delete such rules at the supplier.
 
-Old rules stay open when closing them would shut out the address this run logs in from. The plan names the address, and `apply` ends with a failure until `operators` admits it or somebody applies from an address that it does. A new network gives no login to compare. If you leave yourself out there, the first `apply` cannot log in. State the right range and run `apply` again, which first opens SSH through the supplier's API and then connects.
+Old rules stay open when closing them would shut out the address this run logs in from. The plan names the address. `apply` opens the new rules and releases the apps, removes nothing, and ends with a failure until `operators` admits the address or somebody applies from one that it does. A new network gives no login to compare. If you leave yourself out there, the first `apply` cannot log in. State the right range and run `apply` again, which first opens SSH through the supplier's API and then connects.
 
 EC2 machines with `securityGroups` are guarded by those groups alone. Zirbana neither changes nor reads them, and neither `operators` nor the ports of the proxy have an effect there. `plan` names each such machine with its groups. Networks under `existing` or `adopt` keep their firewall as it is, so open the ports for SSH and the proxy yourself.
 
@@ -84,10 +84,11 @@ Apps reach databases and other services on another machine, and the proxy reache
 - Subnets with another range are new subnets. The former one stays with its machines
 - Dropped `peers` and `staticRoute` entries are removed by the next `apply` for the whole environment
 - Networks, subnets and NAT gateways that leave the definition stay, and cost money, until `zirbana destroy production --apply`
-- `destroy` keeps a subnet and its routes while something in it that the engine did not make still runs, and names it. At Google Cloud it sees machines alone
+- `destroy` keeps a subnet, its routes and its network while somebody else has something in it, and names that. At Google Cloud it sees machines alone
 
 ## [06]-[NOT_BUILT]
 
+- Machines keep forwarding while a route table that left the definition leads to them. Today the next `apply` ends it, and what still stands in that subnet loses its way out
 - Firewall rules on a host go in Docker's `DOCKER-USER` chain. Rules elsewhere do not see traffic to published ports
 - With plain WireGuard, each machine makes its own key pair, and the engine receives the public key alone. State that leaks then opens no tunnel
 - Machines stay in the old mesh until every connection uses the new one, as the engine can otherwise lose its own way to them

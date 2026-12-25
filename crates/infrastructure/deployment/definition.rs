@@ -64,6 +64,7 @@ impl Definition {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum DefinitionError {
     #[error("this directory holds no definition, `{}` or `{}`", Language::TypeScript.file(), Language::Python.file())]
     Missing,

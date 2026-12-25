@@ -23,7 +23,7 @@ cargo check --workspace --config 'resolver.feature-unification="package"'
 - Give each input, error and associated type a path a caller can name. Depend directly on a package whose types appear in the public contract
 - Use the smallest scope that includes the readers of an item. Keep fields private when a write must preserve a relationship between them
 - Use distinct types for incompatible identities. `Id<const KIND: Kind>` separates app and machine IDs, and shares parsing and representation
-- Use `#[non_exhaustive]` for a public enum that can grow, such as `Provider`
+- Use `#[non_exhaustive]` for a public enum that can grow, such as `Provider` or an error. Leave it off where a caller has to handle each case, as with `DocumentError`
 - Keep an unknown wire value when a provider can add cases, as `Software::Other(String)` of `managed-databases` does
 - Use `default_field_values` for defaults in Rust initializers, and keep them equal to the defaults in the document schema
 - Use `type_changing_struct_update` when a change of one field changes the type, as in `Observation::map`

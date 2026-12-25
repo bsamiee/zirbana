@@ -58,6 +58,7 @@ pub struct Scrape {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ScrapeError {
     #[error("request Prometheus exposition")]
     Http(#[from] reqwest::Error),
@@ -72,6 +73,7 @@ pub enum ScrapeError {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum FamilyError {
     #[error("decode a Prometheus metric family")]
     Syntax(#[from] ParseError),

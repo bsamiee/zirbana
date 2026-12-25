@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Report;
 use std::io;
 use std::sync::Arc;
 use std::sync::nonpoison::{Mutex, MutexGuard};
@@ -21,7 +22,8 @@ use zirbana::errors::Subject;
 use zirbana::literal;
 use zirbana::machine::Retirement;
 use zirbana::project::{Document, DocumentError, Project};
-use zirbana::reference::{Address, Id};
+use zirbana::quantities::Size;
+use zirbana::reference::{Address, Id, Origin};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Request, Shelf};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::Run;
@@ -80,11 +82,12 @@ struct Ledger {
 struct Incus {
     answers: BTreeMap<String, Answer>,
     loss: Option<(bool, Answer)>,
+    is_full: bool,
     removed: Vec<String>,
 }
 
 impl Incus {
-    fn said(&mut self, method: &Method, uri: &Uri) -> Option<Response> {
+    fn said(&mut self, method: &Method, uri: &Uri, body: &[u8]) -> Option<Response> {
         let path = uri.path().trim_start_matches("/1.0/");
         let answer = self.answers.get(path).copied();
         let is_expired = self.loss.is_some() && (path.starts_with("operations/") || answer.is_none() && self.removed.iter().any(|removed| removed == path));
@@ -92,6 +95,8 @@ impl Incus {
             _ if uri.query().is_none_or(|query| query.split('&').all(|pair| pair != "project=studio")) => Answer::Forbidden.response(),
             (&Method::GET, Some(answer)) => answer.response(),
             (&Method::GET, None) if is_expired => Some((StatusCode::NOT_FOUND, json!({"type": "error", "error_code": 404, "error": "Not Found"}).to_string()).into_response()),
+            (&Method::PUT, _) if self.is_full && !String::from_utf8_lossy(body).contains("20GiB") =>
+                Some((StatusCode::BAD_REQUEST, json!({"type": "error", "error_code": 400, "error": "No space left on device"}).to_string()).into_response()),
             (&Method::DELETE, _) => {
                 self.removed.push(path.to_owned());
                 let (has_receipt, then) = self.loss?;
@@ -144,7 +149,7 @@ impl Account {
         let incus = Arc::<Mutex<Incus>>::default();
         let peer = Arc::clone(&incus);
         let router = Router::new().fallback(async move |method: Method, uri: Uri, body: Bytes| {
-            let said = peer.lock().said(&method, &uri);
+            let said = peer.lock().said(&method, &uri, &body);
             let mut request = Request::new(body);
             (*request.method_mut(), *request.uri_mut()) = (method, uri.clone());
             match said {
@@ -197,7 +202,7 @@ impl Account {
         Ok(retired)
     }
 
-    async fn apply(&self, document: &Document, refused: Option<&str>) -> Outcome {
+    async fn apply(&self, document: &Document, refused: Option<&str>) -> Outcome<String> {
         let Checkout { environment, host, .. } = &self.checkout;
         let proposal = Proposal::prepare(&Run::new("plan", Timestamp::now()), document, environment, &BTreeSet::new(), host).await?;
         let failures = Box::pin(proposal.apply(&Run::new("apply", Timestamp::now()), None)).await?.outcome.failures;
@@ -208,7 +213,8 @@ impl Account {
         });
         assert_eq!(failed.collect::<BTreeSet<_>>(), refused.into_iter().chain(["machine:web"]).map(str::to_owned).collect(), "{failures:#?}");
         let whole = BTreeSet::from(["release".parse::<Address>()?]);
-        Ok(self.checkout.update(|state| state.commit_release(&whole).map(drop)).await??)
+        self.checkout.update(|state| state.commit_release(&whole).map(drop)).await??;
+        Ok(failures.iter().map(Report::new).join("\n"))
     }
 
     async fn destroy(&self, document: &Document, data: &BTreeSet<String>, answers: [&BTreeMap<String, Answer>; 2]) -> Result<Option<BTreeSet<String>>, DeploymentError> {
@@ -301,6 +307,48 @@ async fn a_removal_deletes_the_disk_that_a_failed_order_left() -> Outcome {
     let gone = account.destroy(&emptied(Vec::new())?, &named, [&plain, &plain]).await?;
     let is_recorded = account.checkout.state().await?.record(&address.parse()?).is_some_and(|record| record.standing.is_some());
     assert_eq!((gone, account.peer().removed.len(), is_recorded), (Some(named), 1, false));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_disk_whose_adoption_failed_stays_until_it_is_named() -> Outcome {
+    let (ledger, plain, address) = (Ledger { owner: None, origin: "adopt" }, BTreeMap::new(), "disk:ledger");
+    let (account, size) = (Account::open(ledger).await?, "30GiB".parse::<Size>()?);
+    let mut growing = account.document(&[address], "", ledger)?;
+    growing.environments.iter_mut().flat_map(|environment| &mut environment.disks).for_each(|disk| disk.size = Some(size));
+    account.peer().is_full = true;
+    account.apply(&growing, Some(address)).await?;
+
+    let (dropped, Checkout { environment, host, .. }) = (emptied(Vec::new())?, &account.checkout);
+    let planned = Box::pin(plan(&Run::new("destroy", Timestamp::now()), &dropped, environment, host, Selection::Obsolete { data: BTreeSet::new() })).await?;
+    let told = planned.outcomes.iter().find(|outcome| outcome.target.to_string() == address).map(|outcome| &outcome.settlement);
+    assert!(matches!(told, Some(Settlement::Kept(_))), "{told:?}");
+    let unnamed = account.destroy(&dropped, &BTreeSet::new(), [&plain, &plain]).await?;
+    assert_eq!((unnamed, account.peer().removed.len()), (Some(BTreeSet::new()), 0));
+    let named = BTreeSet::from([address.to_owned()]);
+    assert_eq!((account.destroy(&dropped, &named, [&plain, &plain]).await?, account.peer().removed.len()), (Some(named), 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_disk_whose_copy_failed_is_never_used_before_somebody_adopts_it() -> Outcome {
+    let (ledger, address) = (Ledger { owner: None, origin: "existing" }, "disk:restored");
+    let account = Account::open(ledger).await?;
+    account.apply(&account.document(&["disk:data", "snapshot:daily"], "", ledger)?, None).await?;
+    let restoring = account.document(&["disk:data", "snapshot:daily", address], "", ledger)?;
+    account.peer().answers = BTreeMap::from([(format!("operations/{OPERATION}"), Answer::Failed)]);
+    account.apply(&restoring, Some(address)).await?;
+    let order = account.checkout.state().await?.record(&address.parse()?).and_then(Record::basis).ok_or("the failed order is not recorded")?;
+    let volume = format!("fast/volume-{}", order.simple());
+
+    account.peer().answers.clear();
+    let told = account.apply(&restoring, Some(address)).await?;
+    assert!(told.contains(&volume) && told.contains("No space left on device"), "{told}");
+    let mut adopting = restoring;
+    for disk in adopting.environments.iter_mut().flat_map(|environment| &mut environment.disks).filter(|disk| disk.id.to_string() == address) {
+        (disk.origin, disk.snapshot) = (Origin::Adopt(volume.clone()), None);
+    }
+    account.apply(&adopting, None).await?;
     Ok(())
 }
 

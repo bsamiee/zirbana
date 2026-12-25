@@ -134,7 +134,7 @@ fn orders() -> Upload { Upload { path: STORED.to_owned(), bytes: ORDERS.to_vec()
 
 async fn planned(engine: &Docker, spec: &ContainerSpec) -> Outcome<Change> {
     let observed = engine.observe_project(&spec.project, BOUND).await.map_err(shown)?;
-    let mut steps = Plan::new(&spec.project, core::slice::from_ref(spec), &[], &observed)?.steps;
+    let mut steps = Plan::new(&spec.project, slice::from_ref(spec), &[], &observed)?.steps;
     steps.pop().map(|step| step.change).ok_or_else(|| "the plan leaves its container out".into())
 }
 

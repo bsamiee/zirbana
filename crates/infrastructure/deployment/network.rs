@@ -12,11 +12,12 @@ use serde_json::Value;
 use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::errors::grouped;
+use zirbana::machine::Retirement;
 use zirbana::names::Name;
 use zirbana::network::{INTERNET, Subnet, Vpc};
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::route::Ingress;
-use zirbana_accounts::{Lookup, Recorded, Supplier};
+use zirbana_accounts::{Lookup, Recorded, Supplier, is_same};
 use zirbana_compute::machines::NetworkAttachment;
 use zirbana_machine::sysctl::{self, forwarding_key};
 use zirbana_provisioning::execution::{Outputs, Step};
@@ -24,11 +25,12 @@ use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::Record;
 use zirbana_virtual_networks::Networks;
 use zirbana_virtual_networks::group::{Goal, Group, Members};
-use zirbana_virtual_networks::resources::{IngressRule, Machine};
+use zirbana_virtual_networks::resources::{IngressRule, Machine, Occupant};
 use zirbana_virtual_networks::topology::{self, NatSpec, NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec};
 
 use self::internet_access::InternetAccess;
 use crate::accounts::Accounts;
+use crate::accounts::compute::provider;
 use crate::accounts::providers::Place;
 use crate::state::{DEFAULT, Snapshot, object};
 use crate::storage::refused;
@@ -304,7 +306,7 @@ impl<'deployment> Topology<'deployment> {
         let is_default = match &found {
             _ if *stated != Origin::Create => false,
             Some((_, is_default)) => *is_default,
-            None => state.output(address, DEFAULT)?.unwrap_or_default(),
+            None => state.is_default(address)?,
         };
         let acquisition = if let Some((identity, false)) = found.as_ref().filter(|_| is_new) { &Origin::Adopt(identity.id.clone()) } else { stated };
         let native_identity = match found {
@@ -321,7 +323,7 @@ impl<'deployment> Topology<'deployment> {
     // --- [REMOVAL]
 
     pub(crate) async fn find(&self, state: &Snapshot, address: &Address) -> Result<Option<String>, DeploymentError> {
-        let (native, held) = (self.open(state.into(), |_| BTreeSet::new()).await?, state.held(address)?);
+        let (native, held) = (self.open(state.into(), |_| BTreeSet::new()).await?, state.removable(address)?);
         let group = self.group(&native, address, Goal::Absent)?;
         let supplier = &group as &dyn Supplier<Members>;
         let found = match held {
@@ -331,24 +333,36 @@ impl<'deployment> Topology<'deployment> {
         Ok(found.map(|found| found.identity.id))
     }
 
-    pub(crate) async fn occupants(&self, state: &Snapshot, address: &Address, name: &Name) -> Result<BTreeSet<String>, DeploymentError> {
-        let Some((network, subnet)) = state.held(&Segment::Network(name.clone()).into())?.zip(state.held(address)?) else { return Ok(BTreeSet::new()) };
-        let known = state.records.keys().map(|held| Ok(state.held(held)?.map(|held| held.identity.id))).filter_map(Result::transpose).collect::<Result<Vec<_>, DeploymentError>>()?;
-        let client = self.clients(Some(state)).await.into_iter().find(|(declared, _)| declared.id.name() == name).ok_or_else(|| refused(address, "has no recorded declaration"))?.1?;
-        let is_known = |found: &String| known.iter().any(|id| found.eq_ignore_ascii_case(id) || found.rsplit([':', '/']).next() == Some(id));
-        Ok(client.occupants(&network.identity.id, &subnet.identity.id).await?.into_iter().filter(|found| !is_known(found)).collect())
+    async fn client(&self, state: &Snapshot, address: &Address, name: &Name) -> Result<Arc<dyn Networks>, DeploymentError> {
+        self.clients(Some(state)).await.into_iter().find(|(declared, _)| declared.id.name() == name).ok_or_else(|| refused(address, "has no recorded declaration"))?.1
     }
 
-    pub(crate) async fn others(&self, state: &Snapshot, address: &Address, name: &Name) -> Result<BTreeSet<String>, DeploymentError> {
+    pub(crate) async fn occupants(&self, state: &Snapshot, address: &Address, name: &Name, retiring: &[Retirement]) -> Result<BTreeSet<String>, DeploymentError> {
+        let Some((outer, subnet)) = state.held(&Segment::Network(name.clone()).into())?.zip(state.held(address)?) else { return Ok(BTreeSet::new()) };
+        let client = self.client(state, address, name).await?;
+        let recorded = |addresses: Vec<Address>| addresses.iter().filter_map(|held| state.held(held).transpose()).collect::<Result<Vec<_>, DeploymentError>>();
+        let machines = recorded(retiring.iter().filter(|request| provider(&request.capacity) == Some(client.provider())).map(|request| (&request.machine).into()).collect())?;
+        let gateways = recorded(state.standing().filter(|held| matches!(held.segments(), [Segment::Network(network), _, Segment::Gateway] if network == name)).cloned().collect())?;
+        let leaves = |occupant: &Occupant| match occupant {
+            Occupant::Machine(found) => machines.iter().any(|held| is_same(client.provider(), &held.identity.immutable, &found.immutable)),
+            Occupant::NatGateway(id) => gateways.iter().any(|held| held.identity.id == *id),
+            Occupant::Other(_) => false,
+        };
+        Ok(client.occupants(&outer.identity.id, &subnet.identity.id).await?.into_iter().filter(|occupant| !leaves(occupant)).map(|occupant| occupant.to_string()).collect())
+    }
+
+    pub(crate) async fn others(&self, state: &Snapshot, address: &Address, name: &Name, retiring: &[Retirement]) -> Result<BTreeSet<String>, DeploymentError> {
         let Some(network) = state.held(address)? else { return Ok(BTreeSet::new()) };
         let known = state.records.keys().filter(|held| matches!(held.segments(), [Segment::Network(_), ..]));
         let known = known.map(|held| Ok(state.held(held)?.map(|held| held.identity.id))).collect::<Result<BTreeSet<_>, DeploymentError>>()?;
         let peerings = state.standing().filter(|held| held.kind() == Kind::Peering).flat_map(parts_of);
         let peerings = self.open(state.into(), |_| BTreeSet::new()).await?.observe(peerings).await?;
         let known = known.into_iter().chain(peerings.values().map(|found| Some(found.identity.id.clone()))).collect::<BTreeSet<_>>();
-        let client = self.clients(Some(state)).await.into_iter().find(|(declared, _)| declared.id.name() == name).ok_or_else(|| refused(address, "has no recorded declaration"))?.1?;
-        let inside = client.contents(&network.identity.id).await?.into_iter().map(|found| found.identity.id);
-        Ok(inside.filter(|id| !known.contains(&Some(id.clone()))).collect())
+        let inside = self.client(state, address, name).await?.contents(&network.identity.id).await?.into_iter().map(|found| found.identity.id);
+        let subnets = state.standing().filter(|held| matches!(held.segments(), [Segment::Network(parent), Segment::Subnet(_)] if parent == name));
+        let defaults = subnets.map(|subnet| Ok(state.is_default(subnet)?.then_some(subnet))).filter_map(Result::transpose).collect::<Result<Vec<_>, DeploymentError>>()?;
+        let occupants = join_all(defaults.into_iter().map(|subnet| self.occupants(state, subnet, name, retiring))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
+        Ok(inside.filter(|id| !known.contains(&Some(id.clone()))).chain(occupants.into_iter().flatten()).collect())
     }
 
     pub(crate) async fn retire(&self, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
@@ -358,7 +372,7 @@ impl<'deployment> Topology<'deployment> {
     async fn remove(&self, native: &topology::Topology, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
         let address = &step.change.address;
         let group = self.group(native, address, Goal::Absent)?;
-        step.remove(&group as &dyn Supplier<Members>, &group.recorded(state.held(address)?, step.request.id)).await?;
+        step.remove(&group as &dyn Supplier<Members>, &group.recorded(state.removable(address)?, step.request.id)).await?;
         Ok(Outputs::default())
     }
 

@@ -12,8 +12,8 @@ use azure_core::error::{Error, ErrorKind};
 use azure_core::http::{ClientOptions, Method, StatusCode, Url};
 use azure_core::time::OffsetDateTime;
 use azure_identity::{
-    ClientAssertionCredentialOptions, ClientSecretCredential, ClientSecretCredentialOptions, DeveloperToolsCredential, ManagedIdentityCredential, ManagedIdentityCredentialOptions,
-    UserAssignedId, WorkloadIdentityCredential, WorkloadIdentityCredentialOptions,
+    ClientAssertionCredentialOptions, ClientSecretCredential, ClientSecretCredentialOptions, DeveloperToolsCredential, ManagedIdentityCredential, ManagedIdentityCredentialOptions, UserAssignedId,
+    WorkloadIdentityCredential, WorkloadIdentityCredentialOptions,
 };
 use backon::{ExponentialBuilder, Retryable};
 use futures::{Stream, TryStreamExt, stream};

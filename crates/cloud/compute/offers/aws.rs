@@ -106,11 +106,12 @@ fn price_region<'zones>(zones: &'zones [AvailabilityZone], name: &str) -> Result
 // --- [SPECIFICATIONS]
 
 pub(crate) async fn instance_type(account: &Account, region: &str, name: &str) -> Result<Option<InstanceTypeInfo>, ProviderError> {
-    account.cached(&format!("{region}/{name}"), async || {
-        let client = Client::new(&account.at(&zirbana_accounts::Location { region: Some(region.to_owned()), zone: None }));
-        Ok(instance_types(&client, vec![name.into()]).await?.into_values().next())
-    })
-    .await
+    account
+        .cached(&format!("{region}/{name}"), async || {
+            let client = Client::new(&account.at(&zirbana_accounts::Location { region: Some(region.to_owned()), zone: None }));
+            Ok(instance_types(&client, vec![name.into()]).await?.into_values().next())
+        })
+        .await
 }
 
 pub(crate) async fn instance_types(client: &Client, names: Vec<InstanceType>) -> Result<BTreeMap<String, InstanceTypeInfo>, ProviderError> {

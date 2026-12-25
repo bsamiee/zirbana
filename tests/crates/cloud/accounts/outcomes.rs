@@ -78,7 +78,7 @@ impl Issuer for Desk {
 async fn a_change_is_rejected_only_when_it_cannot_have_taken_effect(#[case] reply: &str, #[case] rejected: bool) -> Result<(), Box<dyn Error>> {
     let (client, served) = serve(vec![answer(reply, "{}")])?;
     let written = client.write::<Value>(Method::POST, ["droplets"], &json!({ "name": "web-1" })).await;
-    assert_eq!(written.err().as_ref().map(ProviderError::rejected), Some(rejected));
+    assert_eq!(written.err().as_ref().map(ProviderError::is_rejected), Some(rejected));
     assert_eq!(served.join().map_err(|_| "the server stopped")??, 1, "a change is sent once");
     Ok(())
 }
@@ -87,9 +87,9 @@ async fn a_change_is_rejected_only_when_it_cannot_have_taken_effect(#[case] repl
 async fn a_change_no_server_received_is_rejected() -> Result<(), Box<dyn Error>> {
     let closed = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
     let written = client(closed)?.delete(["droplets", "1"]).await;
-    assert_eq!(written.err().as_ref().map(ProviderError::rejected), Some(true));
+    assert_eq!(written.err().as_ref().map(ProviderError::is_rejected), Some(true));
     let unbuilt = Client::hosted(Provider::Netbird, "http://netbird.lan:33073/api/")?.write::<Value>(Method::POST, ["setup-keys"], &json!({})).await;
-    assert_eq!(unbuilt.err().as_ref().map(ProviderError::rejected), Some(true));
+    assert_eq!(unbuilt.err().as_ref().map(ProviderError::is_rejected), Some(true));
     Ok(())
 }
 
@@ -100,7 +100,7 @@ async fn one_work_asks_a_provider_that_never_answered_once() -> Result<(), Box<d
     let (first, at) = look_once(async {
         let (first, at) = (look().await?, Instant::now());
         let again = [look().await?, client.delete(["droplets", "1"]).await.err().ok_or("the change was sent")?];
-        assert_eq!(again.map(|error| (error.to_string(), error.rejected())), [(); 2].map(|()| (first.to_string(), true)));
+        assert_eq!(again.map(|error| (error.to_string(), error.is_rejected())), [(); 2].map(|()| (first.to_string(), true)));
         Ok::<_, Box<dyn Error>>((first, at))
     })
     .await?;
@@ -127,7 +127,7 @@ async fn cloudflare_says_why_it_refuses_a_deletion_as_it_does_for_a_write() -> R
     let written = client.write::<Value>(client.request(Method::PUT, ["zones", "1"])?).await.map(drop);
     for refused in [written, client.delete(["zones", "1"]).await] {
         let told = refused.err().ok_or("the change counts as made")?;
-        assert!(told.rejected() && told.to_string().ends_with("answered 403 Forbidden: 10000: Authentication error"), "{told}");
+        assert!(told.is_rejected() && told.to_string().ends_with("answered 403 Forbidden: 10000: Authentication error"), "{told}");
     }
     Ok(())
 }
@@ -169,21 +169,25 @@ async fn an_aws_write_is_rejected_only_when_it_cannot_have_taken_effect() -> Res
     ];
     for (source, rejected, status) in failures {
         let failure = write_error(Provider::Aws, "launch the instance")(source);
-        assert_eq!((failure.rejected(), failure.status().as_ref().map(StatusCode::as_u16)), (rejected, status), "{failure}");
+        assert_eq!((failure.is_rejected(), failure.status().as_ref().map(StatusCode::as_u16)), (rejected, status), "{failure}");
     }
     Ok(())
 }
 
 #[rstest]
 #[case::over_the_rate_of_an_older_service(limited(r#"{"error":{"code":403,"message":"Rate Limit Exceeded","errors":[{"domain":"usageLimits","reason":"rateLimitExceeded"}]}}"#), Some(429), true)]
-#[case::over_the_operations_it_may_run(limited(r#"{"error":{"code":403,"message":"Rate Limit Exceeded","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"CONCURRENT_OPERATIONS_QUOTA_EXCEEDED"}]}}"#), Some(429), true)]
+#[case::over_the_operations_it_may_run(
+    limited(r#"{"error":{"code":403,"message":"Rate Limit Exceeded","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"CONCURRENT_OPERATIONS_QUOTA_EXCEEDED"}]}}"#),
+    Some(429),
+    true
+)]
 #[case::without_the_permission(limited(r#"{"error":{"code":403,"message":"Required permission","errors":[{"domain":"global","reason":"forbidden"}]}}"#), Some(403), true)]
 #[case::unanswered(error::Error::timeout("no answer within a minute"), None, false)]
 #[case::failed_inside(error::Error::exhausted(error::Error::http(503, HeaderMap::new(), Bytes::new())), Some(503), false)]
 #[case::without_a_credential(error::Error::authentication(error::CredentialsError::from_msg(false, "invalid_grant")), Some(401), true)]
 fn a_google_write_keeps_what_the_last_answer_said(#[case] source: error::Error, #[case] status: Option<u16>, #[case] rejected: bool) {
     let failure = google::write_error("insert the instance")(source);
-    assert_eq!((failure.status().as_ref().map(StatusCode::as_u16), failure.rejected()), (status, rejected), "{failure}");
+    assert_eq!((failure.status().as_ref().map(StatusCode::as_u16), failure.is_rejected()), (status, rejected), "{failure}");
 }
 
 #[rstest]
@@ -199,7 +203,7 @@ fn an_object_store_keeps_what_its_credential_was_told(#[case] source: Box<dyn Er
 fn a_google_write_throttled_to_the_end_says_when_to_ask_again() {
     let throttled = error::Error::http(429, HeaderMap::from_iter([(RETRY_AFTER, 7.into())]), Bytes::new());
     let failure = google::write_error("insert the instance")(error::Error::exhausted(throttled));
-    assert_eq!((failure.status(), failure.rejected(), failure.retry_after()), (Some(StatusCode::TOO_MANY_REQUESTS), true, Some(Duration::from_secs(7))));
+    assert_eq!((failure.status(), failure.is_rejected(), failure.retry_after()), (Some(StatusCode::TOO_MANY_REQUESTS), true, Some(Duration::from_secs(7))));
 }
 
 #[rstest]
@@ -213,7 +217,7 @@ async fn a_credential_is_issued_again_only_when_it_ended(#[case] answers: &[&str
     let desk = Arc::new(Desk::default());
     let signed = client.issued(Arc::clone(&desk) as Arc<dyn Issuer>);
     for _ in 0..3 {
-        signed.submit(Method::POST, ["devices"], Some(&json!({}))).await.err().filter(|error| !error.rejected()).map_or(Ok(()), Err)?;
+        signed.submit(Method::POST, ["devices"], Some(&json!({}))).await.err().filter(|error| !error.is_rejected()).map_or(Ok(()), Err)?;
         advance(between).await;
     }
     assert_eq!((served.join().map_err(|_| "the server stopped")??, desk.0.load(Ordering::Relaxed)), (answers.len(), issued));
@@ -240,7 +244,7 @@ async fn an_issuer_nobody_reaches_is_asked_once_and_closes_the_provider_to_no_ot
     look_once(async {
         let read = signed.get::<Value>(["droplets"], &[]).await.err().ok_or("nobody issued a credential")?;
         let removed = signed.delete(["droplets", "1"]).await.err().ok_or("the change was sent")?;
-        assert_eq!((read.to_string(), read.rejected(), removed.rejected()), (removed.to_string(), true, true));
+        assert_eq!((read.to_string(), read.is_rejected(), removed.is_rejected()), (removed.to_string(), true, true));
         assert_eq!(client.get::<Value>(["droplets", "7"], &[]).await?, json!({ "id": 7 }));
         Ok::<_, Box<dyn Error>>(())
     })
@@ -268,7 +272,7 @@ async fn a_token_endpoint_says_nothing_about_the_resource(#[case] reply: &str, #
     let signed = client.issued(Arc::new(Office(office)));
     let removed = signed.delete(["devices", "1"]).await.err().ok_or("the device counts as removed")?;
     let found = signed.find::<Value>(["devices", "1"]).await.err().ok_or("the device counts as absent")?;
-    assert_eq!([&removed, &found].map(|error| (error.status().as_ref().map(StatusCode::as_u16), error.rejected())), [(status, true); 2], "nothing was sent to the device");
+    assert_eq!([&removed, &found].map(|error| (error.status().as_ref().map(StatusCode::as_u16), error.is_rejected())), [(status, true); 2], "nothing was sent to the device");
     assert_eq!((issued.join().map_err(|_| "the server stopped")??, served.join().map_err(|_| "the server stopped")??), (2, 0));
     Ok(())
 }

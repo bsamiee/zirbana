@@ -11,14 +11,14 @@ use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
-use zirbana::app::process::{Ready, Lifecycle};
+use zirbana::app::process::{Lifecycle, Ready};
 use zirbana::app::source::ImageDigest;
 use zirbana::container::{Container, Lifetime};
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_docker::containers::files::Upload;
-use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::containers::ports::{ContainerPort, PublishedPort, publish};
+use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::expiry::{Deadline, ended_lifetime};
 use zirbana_docker::networks::HOST_ALIAS;
 use zirbana_docker::projects::Observation;
@@ -105,12 +105,7 @@ pub(crate) fn spec<I>(
         stop_signal: signal.map(|signal| format!("SIG{signal}")).or(base.stop_signal),
         stop_timeout: base.stop_timeout.or(Some(stop.seconds())),
         networking_config: Some(NetworkingConfig { endpoints_config: Some(networks.iter().map(endpoint).collect()) }),
-        host_config: Some(HostConfig {
-            log_config: Some(log_limits(*logs)),
-            network_mode: Some(networks.first().clone()),
-            extra_hosts: (!hosts.is_empty()).then_some(hosts),
-            ..host
-        }),
+        host_config: Some(HostConfig { log_config: Some(log_limits(*logs)), network_mode: Some(networks.first().clone()), extra_hosts: (!hosts.is_empty()).then_some(hosts), ..host }),
         ..base
     };
     Ok(ContainerSpec { identity: id.to_string(), probe, drain: (*stop).into(), ..ContainerSpec::service(project, id.name().as_ref(), image.clone(), &[], body) })

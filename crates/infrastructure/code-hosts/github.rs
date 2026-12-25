@@ -73,6 +73,7 @@ pub struct GitHub {
 }
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum GitHubError {
     #[error(transparent)]
     Git(#[from] gix::Error),

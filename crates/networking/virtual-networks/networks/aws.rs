@@ -12,10 +12,10 @@ use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, write_error};
 use zirbana_accounts::ec2::{Native, Regional, filter, made, owner_tags};
-use zirbana_accounts::{Kind, Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission};
+use zirbana_accounts::{Identity, Kind, Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
 use super::{Networks, Reach, each, looped};
-use crate::resources::{Connection, Network, Peering, Segment, State, Subnet};
+use crate::resources::{Connection, Network, Occupant, Peering, Segment, State, Subnet};
 use crate::topology::{NetworkSpec, Source};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -48,14 +48,15 @@ impl Networks for Account {
 
     fn admits(&self) -> Reach { Reach::Network }
 
-    async fn occupants(&self, _: &str, subnet: &str) -> Result<BTreeSet<String>, ProviderError> {
-        let interfaces = types::NetworkInterface::list(&Client::new(self.config()), Some(vec![filter("subnet-id", subnet)])).try_collect::<Vec<_>>().await?;
-        let served = interfaces.iter().filter_map(|held| {
+    async fn occupants(&self, _: &str, subnet: &str) -> Result<Vec<Occupant>, ProviderError> {
+        let interfaces = types::NetworkInterface::list(&Client::new(self.config()), Some(vec![filter("subnet-id", subnet)]));
+        let occupants = interfaces.and_then(async |held| {
+            let id = held.network_interface_id().ok_or_else(|| missing("a network interface"))?;
             let machine = held.attachment().and_then(|attached| attached.instance_id());
-            let gateway = held.description().and_then(|text| text.split_whitespace().find(|word| word.starts_with("nat-")));
-            Some(machine.or(gateway).or(held.network_interface_id())?.to_owned())
+            let described = held.description().filter(|text| !text.is_empty()).map_or_else(|| id.to_owned(), |text| format!("{id} ({text})"));
+            Ok(machine.map_or(Occupant::Other(described), |machine| Occupant::Machine(Identity { id: machine.to_owned(), immutable: machine.to_owned() })))
         });
-        Ok(served.collect())
+        occupants.try_collect().await
     }
 }
 

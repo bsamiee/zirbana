@@ -61,8 +61,8 @@ pub async fn attach(home: &Path, engine: &Engine, key: &LeaseKey, stream: impl A
     let (docker, owner, mut lease) = opened(home, engine, key).await?;
     let acquire = async |asked: LeaseRequest<Request>| fixtures::lease(&docker, home, &owner, asked).await;
     let decode = |bytes: &[u8]| zirbana::decoding::read(bytes).map_err(|error| error.path().to_string());
-    let (served, unreleased) = Exclusive { concurrency: processors(), .. }
-        .serve(stream, key, lease.closed(), decode, acquire, async |fixture: &mut Fixture| fixture.release().await.map_err(DeploymentError::from)).await;
+    let (served, unreleased) =
+        Exclusive { concurrency: processors(), .. }.serve(stream, key, lease.closed(), decode, acquire, async |fixture: &mut Fixture| fixture.release().await.map_err(DeploymentError::from)).await;
     let ended = served.map_err(|source| {
         let exchange = match source {
             LeaseError::LeaseLost(_) => Exchange::Hold,
@@ -137,6 +137,4 @@ async fn settled(home: &Path, docker: &Docker, checkout: &str) -> Result<Option<
     released(claim, settling).await.map(|()| Some(holding))
 }
 
-fn removable<'scope>(home: &'scope str, engine: &'scope Engine, session: Option<&'scope str>) -> Scope<'scope> {
-    Scope { namespace: const { &NAMESPACE }, home, engine: &engine.version, session }
-}
+fn removable<'scope>(home: &'scope str, engine: &'scope Engine, session: Option<&'scope str>) -> Scope<'scope> { Scope { namespace: const { &NAMESPACE }, home, engine: &engine.version, session } }

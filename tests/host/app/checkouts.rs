@@ -162,7 +162,8 @@ async fn prune_takes_the_image_of_a_gone_checkout_and_leaves_the_one_another_hom
     let (first, second) = tokio::join!(built(&gone, "first"), built(&other, "second"));
     let images = [first?, second?];
     let held = async || {
-        let listed = async |name: &String| docker.api().list_images(Some(ListImagesOptions { filters: Some([("reference".to_owned(), vec![name.clone()])].into()), ..ListImagesOptions::default() })).await;
+        let listed =
+            async |name: &String| docker.api().list_images(Some(ListImagesOptions { filters: Some([("reference".to_owned(), vec![name.clone()])].into()), ..ListImagesOptions::default() })).await;
         let [of_gone, of_other] = &images;
         let (left, kept) = tokio::join!(listed(of_gone), listed(of_other));
         Ok::<_, Box<dyn Error>>([left?.len(), kept?.len()])

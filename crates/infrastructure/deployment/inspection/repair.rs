@@ -92,7 +92,7 @@ pub struct RepairReport {
 
 impl RepairReport {
     #[must_use]
-    pub fn partial(&self) -> bool { self.machine.is_none() && self.pending.is_some() || self.resources.values().any(Result::is_err) }
+    pub fn is_partial(&self) -> bool { self.machine.is_none() && self.pending.is_some() || self.resources.values().any(Result::is_err) }
 }
 
 impl fmt::Display for RepairReport {

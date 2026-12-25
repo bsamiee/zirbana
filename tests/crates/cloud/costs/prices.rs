@@ -62,7 +62,8 @@ fn azure(request: &Request<Bytes>) -> Option<Value> {
     ];
     let rows = listed.map(|(service, sku, size, since, unit, tier, price)| {
         json!({
-            "serviceName": service, "productName": service, "skuName": sku, "meterName": sku, "armSkuName": size, "skuId": sku, "meterId": sku, "armRegionName": "westeurope", "priceType": "Consumption",
+            "serviceName": service, "productName": service, "skuName": sku, "meterName": sku, "armSkuName": size, "skuId": sku, "meterId": sku, "armRegionName": "westeurope",
+                "priceType": "Consumption",
             "effectiveStartDate": since, "currencyCode": "USD", "unitOfMeasure": unit, "tierMinimumUnits": tier, "retailPrice": price,
         })
     });
@@ -94,7 +95,10 @@ fn digitalocean(request: &Request<Bytes>) -> Option<Value> {
         "container-registry" => page(json!([sku("1-CN-0DOCR-PSTRT", "", json!([price("ITEM_PER_HOUR", "0", "0.00")]))]), ""),
         "droplet-backups" => page(json!([sku("1-DR-DROPL-0BKUP", "", json!([price("PERCENTAGE_PER_ITEM", "5", "0.00")]))]), ""),
         "secrets-manager" => {
-            let tier = |limit: &str, count: &str, rate: &str| json!({ "currency": "USD", "unit": "ITEM_PER_SECOND", "rate": rate, "monthly_cap": "0.40", "price_attributes": [{ "name": limit, "value": count, "unit": "ITEM" }] });
+            let tier = |limit: &str, count: &str, rate: &str| {
+                json!({ "currency": "USD", "unit": "ITEM_PER_SECOND", "rate": rate, "monthly_cap": "0.40",
+                "price_attributes": [{ "name": limit, "value": count, "unit": "ITEM" }] })
+            };
             page(json!([sku("1-DO-SMANG-SG001", "", json!([tier("min", "26", "0.000000165344"), tier("max", "25", "0")]))]), "")
         }
         _ => None,

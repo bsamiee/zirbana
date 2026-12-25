@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use futures::future::OptionFuture;
 use itertools::{Either, Itertools};
 use oci_spec::image::Arch;
 use serde_json::{Value, json};
@@ -100,18 +101,21 @@ impl Host<'_> {
             _ => None,
         });
         let instances = here.collect::<Vec<_>>();
-        let (relay, awaited) = self.relay(&services, &architecture, &instances).await.map_or_else(|error| (Err(error), BTreeSet::new()), |(relay, awaited)| (Ok(relay), awaited));
+        let project = &self.planner.operator.project;
+        let asking = reached.engine.as_ref().map(|(docker, ..)| worker::awaited((docker, project), instances.iter().map(Instance::name), &self.state.services, self.planner.bound));
+        let awaited = OptionFuture::from(asking).await.transpose()?.unwrap_or_default();
+        let relay = self.relay(&services, &architecture, &instances, &awaited).await;
         let archive = schedule::service(&self.planner.operator, self.planner.named, &instances, &self.state.services);
         Ok(Supervised { awaited, ..self.daemons(&services, [(literal!(Name, OUTBOX_RELAY), relay), (literal!(Name, BACKUP), archive)]).await? })
     }
 
-    async fn relay(&self, services: &ServiceManager, architecture: &Arch, instances: &[Instance]) -> Result<(Option<Service>, BTreeSet<Name>), DeploymentError> {
+    async fn relay(&self, services: &ServiceManager, architecture: &Arch, instances: &[Instance], awaited: &BTreeSet<Name>) -> Result<Option<Service>, DeploymentError> {
         let Self { planner: Planner { operator, bound, .. }, state, id, reached, checksums, .. } = self;
         let (mut relays, record) = (worker::routes(instances, id.name())?, &state.services);
-        let Some((docker, ..)) = reached.engine.as_ref().filter(|_| instances.iter().any(|instance| worker::exchanges(instance, record))) else { return Ok((None, BTreeSet::new())) };
-        let awaited = relays.retain((docker, &operator.project), record, *bound).await?;
+        let Some((docker, ..)) = reached.engine.as_ref().filter(|_| instances.iter().any(|instance| worker::exchanges(instance, record))) else { return Ok(None) };
+        relays.retain((docker, &operator.project), record, awaited.clone(), *bound).await?;
         let version = released(&services.machine, id.name(), architecture, &operator.host.engine, checksums).await?.version;
-        Ok((relays.daemon(record, &version)?.map(|daemon| service(&service_prefix(&operator.project), &daemon, &services.home, &operator.host.root)), awaited))
+        Ok(relays.daemon(record, &version)?.map(|daemon| service(&service_prefix(&operator.project), &daemon, &services.home, &operator.host.root)))
     }
 
     async fn daemons(&self, services: &ServiceManager, duties: [(Name, Result<Option<Service>, DeploymentError>); 2]) -> Result<Supervised, DeploymentError> {
