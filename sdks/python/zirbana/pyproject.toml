@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "zirbana"
 description = "Declare and operate a backend from Python"
-keywords = ["containers", "deployment", "infrastructure", "postgresql"]
+keywords = ["containers", "deployment", "infrastructure", "postgresql", "testing"]
 classifiers = ["Operating System :: MacOS", "Operating System :: POSIX :: Linux", "Programming Language :: Python :: 3.15", "Typing :: Typed"]
 license = "MIT"
 readme = "README.md"
@@ -13,13 +13,15 @@ requires-python = ">=3.15"
 dynamic = ["version"]
 
 [project.optional-dependencies]
-postgres = ["psycopg>=3.3.11,<4"]
+postgres = ["psycopg>=3.3.6"]
 
 [project.urls]
+Changelog = "https://github.com/bsamiee/zirbana/releases"
+Issues = "https://github.com/bsamiee/zirbana/issues"
 Repository = "https://github.com/bsamiee/zirbana"
 
 [dependency-groups]
-dev = ["psycopg[binary]==3.3.11", "pytest>=9.2.0"]
+dev = ["psycopg[binary]>=3.3.11", "pytest>=9.2.0"]
 
 [tool.uv]
 cache-keys = [
@@ -30,12 +32,11 @@ cache-keys = [
     { file = "../../../Cargo.lock" },
     { file = "../../../rust-toolchain.toml" },
     { file = "../../../.cargo/config.toml" },
-    { file = "../../../crates/**/*.{rs,toml,sql,mts,html,cs}" },
-    { file = "../../../cli/**/*.{rs,toml}" },
+    { file = "../../../crates/**/*" },
+    { file = "../../../cli/**/*" },
 ]
 
 [tool.maturin]
-bindings = "bin"
 profile = "dist"
 editable-profile = "dev"
 locked = true

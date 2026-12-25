@@ -280,7 +280,7 @@ fn a_failing_definition_drains_its_full_diagnostic_stream(#[case] source: &str, 
         "project = backend(\"tools\", local(container(\"a\", image=\"busybox:1.37.0\", keep={\"attempts\": float(\"nan\")})))\n",
     ))],
     ExitCode::DataErr,
-    &["`backend.py` declares a backend JSON cannot hold: ", "Out of range float values", FAILED_PYTHON],
+    &["`backend.py` declares a backend JSON cannot hold: backend.py:3: ", "`local.containers[0].keep.attempts` holds nan", FAILED_PYTHON],
 )]
 fn definition_at_fault_exits_its_status_and_names_the_fault(#[case] files: &[(&str, &str)], #[case] status: ExitCode, #[case] named: &[&str]) -> io::Result<()> {
     let root = folder(files)?;
@@ -447,12 +447,12 @@ fn stdout_the_engine_cannot_write_exits_unavailable() -> io::Result<()> {
 }
 
 #[test]
-fn report_on_a_closed_stderr_exits_by_its_io_error() -> io::Result<()> {
+fn a_report_that_nobody_reads_keeps_the_status_of_its_failure() -> io::Result<()> {
     let (reader, writer) = io::pipe()?;
     drop(reader);
     let root = folder(&[])?;
     let output = engine(root.path(), &["config"]).stderr(writer).output()?;
-    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::TempFail), b"".as_slice()), "status of a broken pipe, and an empty stdout");
+    assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice()), (Ok(ExitCode::DataErr), b"".as_slice()));
     Ok(())
 }
 

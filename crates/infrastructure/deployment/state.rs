@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_with::{DisplayFromStr, MapPreventDuplicates, SerializeAs, serde_as, skip_serializing_none};
 use uuid::Uuid;
 use zirbana::environment::Environment;
-use zirbana::machine::Asset;
+use zirbana::machine::assets::Asset;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::route::Route;
@@ -40,6 +40,8 @@ pub(crate) use claims::{local, state_key};
 pub(crate) const OBJECT: &str = "object";
 
 pub(crate) const ORIGIN: &str = "origin";
+
+pub(crate) const VOLUME: &str = "volume";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -180,7 +182,7 @@ impl Snapshot {
 
     pub(crate) fn protection(&self, address: &Address) -> Option<&Address> {
         let holds = |held: &Address| address.contains(held) || self.services.home(held).is_some_and(|(instance, _)| self.services.address(instance).contains(address));
-        self.records.iter().filter(|(_, record)| is_protected(record)).map(|(held, _)| held).find(|held| holds(held))
+        self.records.iter().filter(|(_, record)| record.is_protected()).map(|(held, _)| held).find(|held| holds(held))
     }
 
     pub(crate) fn proxies(&self, is_kept: impl Fn(&Address) -> bool) -> BTreeSet<Name> {
@@ -197,11 +199,28 @@ impl Snapshot {
         containers.chain(proxies).map(|name| project.container_name(name)).chain(units).collect()
     }
 
+    pub(crate) fn vacate(&mut self, address: &Address, record: Record<Address>) {
+        self.records.retain(|held, _| !address.contains(held));
+        self.hosts.retain(|machine, _| *address != Segment::Machine(machine.clone()).into());
+        let share = self.services.home(address).map(|(instance, share)| (instance.clone(), share.to_owned()));
+        share.into_iter().for_each(|(instance, share)| self.services.instances.get_mut(&instance).into_iter().for_each(|held| held.release(&share)));
+        let volume = record.removed().and_then(|outputs| outputs.values.get(VOLUME)?.as_str());
+        let is_gone = |name: &Name, held: &record::Instance| match self.volumes.get(name) {
+            Some(_) => volume == Some(name.as_ref()) && !held.is_shared(),
+            None => *address == held.address(name).child(Segment::Runtime),
+        };
+        let gone = self.services.instances.iter().filter(|(name, held)| is_gone(name, held)).map(|(name, held)| (name.clone(), held.address(name))).collect::<BTreeMap<_, _>>();
+        self.records.retain(|held, _| !gone.values().any(|instance| instance.contains(held)));
+        self.volumes.retain(|name, _| !gone.contains_key(name));
+        self.services.instances.retain(|name, _| !gone.contains_key(name));
+        self.records.insert(address.clone(), record);
+    }
+
     pub(crate) fn forget(&mut self, is_declared: impl Fn(&Address) -> bool) {
         let is_workload =
             |address: &Address| matches!(address.segments(), [Segment::App(_) | Segment::Bucket(_) | Segment::Container(_) | Segment::Daemon(_) | Segment::Queue(_) | Segment::Stream(_), ..]);
         let services = &self.services;
-        self.records.retain(|address, record| record.open().is_some() || is_protected(record) || !is_workload(address) || is_declared(address) || services.home(address).is_some());
+        self.records.retain(|address, record| record.open().is_some() || record.is_protected() || !is_workload(address) || is_declared(address) || services.home(address).is_some());
     }
 
     pub(crate) fn prune(&mut self, is_settled: impl Fn(&Address) -> bool) {
@@ -247,7 +266,7 @@ impl Snapshot {
     pub(crate) fn released(&self) -> impl Iterator<Item = (&Address, &Request<Address>)> { self.released.iter().flat_map(|(app, released)| released.iter().map(move |request| (app, request))) }
 
     pub(crate) fn releasing(&self) -> impl Iterator<Item = &Request<Address>> {
-        self.records.iter().filter(|(address, _)| matches!(address.segments(), [Segment::App(_), Segment::Release])).flat_map(|(_, record)| record.standing.iter().chain(record.open()))
+        self.records.iter().filter(|(address, _)| matches!(address.segments(), [Segment::App(_), Segment::Release])).flat_map(|(_, record)| record.live())
     }
 
     pub(crate) fn running(&self) -> BTreeMap<Name, Uuid> {
@@ -333,8 +352,6 @@ impl Snapshot {
         self.moving.extend(moving);
     }
 }
-
-fn is_protected(record: &Record<Address>) -> bool { record.standing.as_ref().is_some_and(|request| request.protected) }
 
 pub(crate) fn environment() -> Address { Segment::Release.into() }
 

@@ -39,7 +39,7 @@ impl Entrance {
     pub(super) fn record(&self, host: &Domain) -> Result<RecordSet, DeploymentError> { Ok(RecordSet::parse(host.as_ref(), "CNAME", Ttl::Automatic, [self.hostname.as_str()])?.proxied()?) }
 
     pub(super) async fn cache(&self, host: &Domain, owner: Uuid) -> Result<(), DeploymentError> {
-        Ok(if self.caches { self.cache_rules.respect_origin(host.as_ref(), owner).await.map(drop) } else { self.cache_rules.withdraw(host.as_ref(), owner).await }?)
+        Ok(if self.caches { self.cache_rules.respect_origin(host.as_ref(), owner).await } else { self.cache_rules.withdraw(host.as_ref(), owner).await }?)
     }
 }
 
@@ -83,7 +83,7 @@ pub(super) async fn connected(
     };
     let Some(&(_, zone, Edge::Tunnel(tunnel))) = declared.first() else { return Ok(Vec::new()) };
     let (tunnels, cache_rules) = accounts.edge(zone, tunnel).await?;
-    let served = Box::pin(tunnels.serve(held, &origins, Uuid::new_v4(), connect, within)).await?;
+    let served = Box::pin(tunnels.serve(held, &origins, within, connect)).await?;
     let entrance = |caches| Entrance { hostname: served.observed.hostname.clone(), cache_rules: cache_rules.clone(), caches };
     Ok(declared.iter().map(|&(host, _, Edge::Tunnel(cloudflare::Tunnel { cache, .. }))| (host.clone(), entrance(*cache))).collect())
 }

@@ -43,4 +43,4 @@ function delivery(...stated: unknown[]): unknown {
     return build({"builder":"github.delivery","kind":"Delivery","tag":"github.delivery","arguments":["production"]}, stated);
 }
 
-export const github: { readonly delivery: typeof delivery } = { delivery };
+export const github = { delivery };

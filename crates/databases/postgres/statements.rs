@@ -38,8 +38,8 @@ pub struct Position {
 pub enum DescribeError {
     #[error("PostgreSQL refused `{name}`{}: {} (SQLSTATE {})", .position.map_or_else(String::new, |at| format!(" at line {}, column {}", at.line, at.column)), .error.message(), .error.code())]
     Rejected { name: String, position: Option<Position>, error: Box<PgDatabaseError> },
-    #[error("could not describe PostgreSQL statement `{name}`")]
-    Unavailable { name: String, source: Box<sqlx::Error> },
+    #[error("could not describe PostgreSQL statement `{name}`: {error}")]
+    Unavailable { name: String, error: Box<sqlx::Error> },
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -52,7 +52,7 @@ pub async fn describe(connection: &mut PgConnection, name: &str, sql: impl SqlSa
 
 impl DescribeError {
     fn new(name: &str, sql: &str, source: sqlx::Error) -> Self {
-        let unavailable = |error| Self::Unavailable { name: name.to_owned(), source: Box::new(error) };
+        let unavailable = |error| Self::Unavailable { name: name.to_owned(), error: Box::new(error) };
         let sqlx::Error::Database(database) = source else { return unavailable(source) };
         match database.try_downcast::<PgDatabaseError>() {
             Ok(error) => {

@@ -7,20 +7,20 @@ use std::error::Error;
 use std::path::Path;
 
 use jiff::Timestamp;
-use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use zirbana_telemetry::export::{Destination, Destinations};
 use zirbana_telemetry::metrics::{Instrument, Series, number};
 use zirbana_telemetry::signals::resource_metrics;
 use zirbana_telemetry::storage::Query;
-use zirbana_telemetry::{Batch, OtlpExporter, TelemetryStore};
+use zirbana_telemetry::{Batch, OtlpExporter, ServiceIdentity, TelemetryStore};
 
 async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
     let store = TelemetryStore::new(Path::new("observations.sqlite3"));
     let now = Timestamp::now();
     let series = Series { time: now, start: None, name: "queue.depth", unit: "{job}" };
     let metrics = series.reading(number(depth), Instrument::Gauge).into_iter().collect();
-    let resource = resource_metrics([KeyValue::new("service.name", "shop")], metrics);
+    let service = ServiceIdentity { instance: Some("orders.1".to_owned()), ..ServiceIdentity::new("shop", "production", "orders") };
+    let resource = resource_metrics(service.attributes(), metrics);
     let batch = Batch::Metrics(ExportMetricsServiceRequest { resource_metrics: vec![resource] });
     store.record(&batch, now, None, &["collector"]).await?;
 
@@ -81,6 +81,9 @@ async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 |  [04]   | `viewer`     | Page over the store at `/`                                                                          |
 |  [05]   | `prometheus` | `prometheus::scrape` for Prometheus and OpenMetrics endpoints                                       |
 
+- `ServiceIdentity` says who produced a signal. `attributes` states it on a resource, so that metrics, logs and spans with the same identity join
+- `signals::resource_attributes` writes attributes for `OTEL_RESOURCE_ATTRIBUTES`, which passes an identity to another process
+- `signals::log_record` builds a log record with its severity as number and text
 - `signals::Batch` holds one signal in OTLP protobuf or JSON. `metrics` builds series and reads points as numbers
 - `OtlpExporter::new` takes endpoint and protocol from `Destinations`, else from `OTEL_EXPORTER_OTLP_*`
 - Headers, compression, timeout and certificates come from those variables where they are set

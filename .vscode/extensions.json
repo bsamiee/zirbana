@@ -1,0 +1,17 @@
+{
+    "recommendations": [
+        "astral-sh.ty",
+        "charliermarsh.ruff",
+        "jnoortheen.nix-ide",
+        "ms-dotnettools.csharp",
+        "oxc.oxc-vscode",
+        "redhat.vscode-yaml",
+        "rust-lang.rust-analyzer",
+        "tombi-toml.tombi",
+        "typescriptteam.native-preview"
+    ],
+    "unwantedRecommendations": [
+        "ms-python.vscode-pylance",
+        "tamasfe.even-better-toml"
+    ]
+}
