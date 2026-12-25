@@ -32,15 +32,15 @@ Credentials come from the environment of the server. Many clients start a server
 
 ## [01]-[TOOLS]
 
-Tools are named after commands, with hyphens for spaces, as in `state-repair`. `prune` and `telemetry serve` have none, and `logs` cannot follow. Options have the names of the CLI in camel case, and `apps: ["app:shop"]` selects apps of `plan` and `apply`.
+Tools are named after commands, with hyphens for spaces, as in `state-repair`. `telemetry serve` has none, `logs` cannot follow, and `down` ends what `up` holds. Options have the names of the CLI in camel case, and `apps: ["app:shop"]` selects apps of `plan` and `apply`.
 
 Each tool carries a hint, by which a client can decide whether to ask you:
 
-| [INDEX] | [HINT]      | [TOOLS]                                                                                                                      |
-| :-----: | :---------- | :--------------------------------------------------------------------------------------------------------------------------- |
-|  [01]   | Read-only   | `config`, `plan`, `rollback`, `destroy`, `backup-remove`, `logs`, `cost`, and those that list, inspect or query              |
-|  [02]   | Destructive | `apply`, `delivery`, `connect`, `exec`, `daemon-restart`, `state-unlock`, `state-move`, `state-share`, `telemetry-retention` |
-|  [03]   | Neither     | All others, such as `up`, `generate`, `state-repair` and `backup-create`                                                     |
+| [INDEX] | [HINT]      | [TOOLS]                                                                                                                               |
+| :-----: | :---------- | :------------------------------------------------------------------------------------------------------------------------------------ |
+|  [01]   | Read-only   | `config`, `plan`, `rollback`, `destroy`, `backup-remove`, `logs`, `cost`, and those that list, inspect or query                       |
+|  [02]   | Destructive | `apply`, `delivery`, `connect`, `exec`, `daemon-restart`, `prune`, `state-unlock`, `state-move`, `state-share`, `telemetry-retention` |
+|  [03]   | Neither     | All others, such as `up`, `down`, `generate`, `state-repair` and `backup-create`                                                      |
 
 `rollback`, `destroy` and `backup-remove` only plan here, and refuse `apply: true`. To carry one out, the agent saves its plan with `out: "rollback.json"` and passes that file to `apply` as `plan`, without `environment` or `apps`. Your client can ask you at that call. `plan` saves in the same way, and passing its file again resumes an unfinished deployment.
 
@@ -59,14 +59,14 @@ Operations end with their client. When the agent cancels a call or closes the co
 `up` answers with the ports and addresses once the apps run, and the server holds the [session](../../../docs/design/development.md#01-sessions) from then on:
 - Call `up` again after a change to the code or the definition. `within` limits the start alone
 - Read `failures` and `withheld` in its answer. The call counts as a success as long as one app serves
-- No tool ends a session, and local `apply` is refused while it runs the same services. Stop the server to end it
-- When a session ends on its own, as after a restart of Docker, only the log of the server says so. Call `up` again
+- Sessions last until `down`, the next `up` for the folder or the end of the server. Call `down` before a local `apply`
+- `zirbana://sessions` holds the ports of each session. When one ends on its own, as after a restart of Docker, it holds the failure
 
 Clients that support tasks get one for each tool that is not read-only, and can do other work meanwhile. The server keeps the result until it stops. If the call states `within`, it keeps the result for that time, at least five minutes. When a result is lost, `state-inspect` shows what happened.
 
 ## [03]-[ANSWERS]
 
-Failures are results with `isError`, or failed tasks with the same fields under `data`. Wrong arguments give a message alone.
+Failures are results with `isError`, or failed tasks with the same fields under `data`. Wrong arguments give a message alone, which names the argument.
 
 - `message` holds the error with its causes, and `positions` the lines of the definition at fault
 - `class` is `refused`, `forbidden`, `retry`, `unavailable` or `defect`. After `refused`, the same call fails again until somebody corrects something
@@ -77,4 +77,4 @@ Agents tend to follow `next`. It names `state-unlock` also while another run is 
 
 `exec`, `connect` and `logs` return exit code or signal and both streams. Streams over 512 KiB keep their first and last 256 KiB, and `omittedBytes` counts the rest.
 
-Resources describe the project of the server: `zirbana://schema` holds the JSON Schema of definitions, and `zirbana://document` the evaluated one. For another folder, call `config` with `directory`.
+Resources describe the project of the server: `zirbana://schema` holds the JSON Schema of definitions, and `zirbana://document` the evaluated one. `zirbana://sessions` lists what `up` holds in every folder. For another folder, call `config` with `directory`.

@@ -53,6 +53,7 @@ const REQUESTS: [(&str, &[&str]); 32] = [
     ("logs", &["app:shop", "production"]),
     ("metrics", &["production", "--retain", "--otlp"]),
     ("plan", &["production", "--out", "plan.json"]),
+    ("prune", &[]),
     ("rollback", &["production", "--out", "rollback.json"]),
     ("state adopt", &["production", "machine:web"]),
     ("state history", &["production"]),
@@ -127,7 +128,7 @@ fn declared(peer: SocketAddr, state: &Value) -> Value {
             "instances": [{ "id": "instance:main", "service": "postgres", "serves": ["app:shop"] }],
             "daemons": [{ "id": "daemon:sync", "command": ["/bin/sh", "-c", "exit"], "env": { "TOKEN": format!("{MARK}daemon") } }],
             "backup": { "store": store("archives") },
-            "prometheus": [{ "endpoint": format!("http://trial:{MARK}scrape@{peer}/metrics"), "service": "web" }]
+            "prometheus": [{ "endpoint": format!("http://trial:{MARK}scrape@{peer}/metrics?token={MARK}scrape-query"), "service": "web" }]
         }]
     });
     if let Some(members) = document.as_object_mut().filter(|_| state.as_bool() == Some(true)) {
@@ -234,7 +235,7 @@ fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case]
 fn every_tool_is_asked_with_secrets() -> io::Result<()> {
     let listed = Client::start(&Project::declaring("")?)?.request("tools/list", &json!({}))?;
     let tools = listed.pointer("/result/tools").and_then(Value::as_array).into_iter().flatten().filter_map(|tool| tool.get("name")?.as_str());
-    assert_eq!(tools.map(str::to_owned).collect::<BTreeSet<_>>(), REQUESTS.map(|(name, _)| name.replace(' ', "-")).into());
+    assert_eq!(tools.map(str::to_owned).collect::<BTreeSet<_>>(), REQUESTS.map(|(name, _)| name).into_iter().chain(["down"]).map(|name| name.replace(' ', "-")).collect());
     Ok(())
 }
 

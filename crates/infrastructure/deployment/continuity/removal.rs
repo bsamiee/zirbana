@@ -17,6 +17,7 @@ use super::{Database, destination, storage};
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
 use crate::changes::origin;
+use crate::disclosure::Withheld;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
 use crate::retirement::{RemovalError, protected};
@@ -29,7 +30,7 @@ use crate::state::Snapshot;
 pub struct Removal {
     backend: Name,
     pub(crate) environment: Name,
-    store: Store,
+    store: Withheld<Store>,
     database: Database,
     archive: Uuid,
     version: Option<String>,
@@ -79,7 +80,7 @@ impl Removal {
     pub async fn apply(self, run: &Run, document: &Document, host: &Host) -> Result<Removed, DeploymentError> {
         let Self { backend, environment, store, database, archive, version, .. } = &self;
         let named = crate::plan::environment(document, environment)?;
-        let is_declared = (&document.backend, destination(named)?) == (backend, store);
+        let is_declared = (&document.backend, &Withheld::from(destination(named)?.clone())) == (backend, store);
         is_declared.ok_or_else(|| refused(database, *archive, "the definition names another backend or backup store than its plan. Plan its removal again"))?;
         let operator = Operator::open(run, document, Some(named), host, Scope::Backup).await?;
         let state = run.bounded(async || operator.state().await).await?;
@@ -109,7 +110,7 @@ async fn planned(operator: &Operator<'_>, named: &Environment, storage: &Reposit
     };
     let planned = stored.map(|(version, bytes, hold, captured)| {
         kept(state, database, hold, Timestamp::now()).map_or(Ok(()), |reason| Err(refused(database, archive, reason)))?;
-        let (backend, environment, store) = (operator.document.backend.clone(), named.id.name().clone(), destination(named)?.clone());
+        let (backend, environment, store) = (operator.document.backend.clone(), named.id.name().clone(), destination(named)?.clone().into());
         Ok(Removal { backend, environment, store, database: database.clone(), archive, version, bytes, captured })
     });
     planned.transpose()

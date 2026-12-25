@@ -60,17 +60,13 @@ pub enum ArchiveId {
     Latest,
 }
 
-impl ArchiveId {
-    pub(crate) const LATEST: &'static str = "latest";
-}
-
 impl FromStr for ArchiveId {
-    type Err = uuid::Error;
+    type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         match text {
-            Self::LATEST => Ok(Self::Latest),
-            _ => text.parse().map(Self::Exact),
+            "latest" => Ok(Self::Latest),
+            _ => text.parse().map(Self::Exact).map_err(|_| "expected the UUID of an archive, or latest"),
         }
     }
 }
@@ -117,7 +113,7 @@ pub(super) async fn test(request: BackupTest, lifetime: &Run, host: &Host, reply
             .await,
         _ => Err(DeploymentError::Destination {
             name: "backup source".to_owned(),
-            reason: "select a live database request or name the deployed environment, PostgreSQL service and database for an archive".to_owned(),
+            reason: "state the address of a live database alone, or a named environment with the PostgreSQL service and database of an archive".to_owned(),
         }),
     }
 }
@@ -125,7 +121,7 @@ pub(super) async fn test(request: BackupTest, lifetime: &Run, host: &Host, reply
 pub(super) async fn remove(BackupRemove { environment, instance, database, archive, review }: BackupRemove, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     declared(lifetime, host, Some(&environment), async |run, document| {
         let plan = removal::plan(run, document, &environment, host, &Database { instance, name: database }, archive).await?;
-        Box::pin(review.complete(plan.into(), None, run, document, host, reply)).await
+        Box::pin(review.complete(plan, None, run, document, host, reply)).await
     })
     .await
 }

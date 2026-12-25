@@ -80,7 +80,9 @@ To review now and apply elsewhere, call `inspect` with `true` and serialize `Pla
 
 Stop a run through its `Run`: with a signal, `within`, or the token of `with_cancellation`. It then [ends in order](../../../docs/design/releases.md#03-interruption). If you drop its future, it leaves what a killed process leaves.
 
-`requests` has these operations as commands with arguments, description and printable answer. The command line and the [MCP server](../mcp/README.md) read them from `requests::each`. Implement `Visitor` and `Reply` to offer them in another way. `up` answers once its apps run, and its future ends with the session. `tokio::spawn` cannot take the future of `Request::answer`, as it stays on its thread.
+`Plan::changes` leaves out logins and variables, which `Plan::graph` holds for `apply`. Neither the graph nor `Plan::executable` is in the JSON.
+
+`requests` has these operations as commands with arguments, description and `Printable` answer. Put a value that can hold a secret into `Withheld`, which removes it, or `Kept`, which leaves the value out. The command line and the [MCP server](../mcp/README.md) read them from `requests::each`. Implement `Visitor` and `Reply` to offer them in another way. `up` answers once its apps run, and its future ends with the session. `tokio::spawn` cannot take the future of `Request::answer`, as it stays on its thread.
 
 ## [02]-[LOCAL_APPLY]
 
