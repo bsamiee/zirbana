@@ -1,148 +1,200 @@
+use core::error::Error;
 use core::net::SocketAddr;
-use std::collections::BTreeSet;
-use std::io::{self, BufRead, BufReader, Write};
-use std::net::TcpListener;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::thread;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::OnceLock;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use itertools::Itertools;
 use rstest::rstest;
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
+use tempfile::NamedTempFile;
+use walkdir::WalkDir;
+use zirbana::reference::LOCAL;
+use zirbana_deployment::state::Snapshot;
+use zirbana_provisioning::execution::Outputs;
+use zirbana_provisioning::graph::Action;
 use zirbana_state::StateKey;
 
 use super::mcp::Client;
-use super::{Answer, Project};
+use super::{Project, answering};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const MARK: &str = "confidential-";
+
+const PROBED: [&str; 8] = ["--name", "cart", "--location", "office", "--namespace", "tools", "--environment", "production"];
+
+const REQUESTS: [(&str, &[&str]); 30] = [
+    ("apply", &["production"]),
+    ("backup create", &["production"]),
+    ("backup list", &["production"]),
+    ("backup test", &["production", "main", "shop_db"]),
+    ("config", &[]),
+    ("connect", &["machine:web", "production"]),
+    ("cost", &["production"]),
+    ("daemon restart", &["daemon:sync", "production"]),
+    ("daemon status", &["daemon:sync", "production"]),
+    ("delivery", &["--repository", "trial/shop", "--environment", "production"]),
+    ("destroy", &["production", "--workloads", "--out", "destroy.json"]),
+    ("exec", &["app:web", "--", "printenv", "ZIRBANA_STRIPE_KEY"]),
+    ("generate", &[]),
+    ("logs", &["app:shop", "production"]),
+    ("metrics", &["production", "--retain", "--otlp"]),
+    ("plan", &["production", "--out", "plan.json"]),
+    ("rollback", &["production", "--out", "rollback.json"]),
+    ("state adopt", &["production", "machine:web"]),
+    ("state history", &["production"]),
+    ("state inspect", &["production"]),
+    ("state move", &["--to", r#"{"postgresStore":{"url":"postgresql://trial@127.0.0.1:1/state"}}"#]),
+    ("state repair", &["production"]),
+    ("state settle", &["production", "0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55", "--absent"]),
+    ("state share", &["readers.txt"]),
+    ("state unlock", &["production"]),
+    ("telemetry probe", &["http://trial:confidential-password@127.0.0.1:1/?token=confidential-query", "--header", "authorization:confidential-header"]),
+    ("telemetry query", &[]),
+    ("telemetry releases", &["production", "--otlp"]),
+    ("telemetry retention", &[]),
+    ("telemetry slo", &["--target", "0.9", "--alert", "fast=0.02:5m:1h", "--webhook", "http://127.0.0.1:1/confidential-webhook"]),
+];
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const MARK: &str = "hunter2";
+fn login() -> String { STANDARD.encode(format!("trial:{MARK}registry")) }
 
-const PROBE: [&str; 8] = ["--name", "cart", "--location", "office", "--namespace", "tools", "--environment", "production"];
-
-const REQUESTS: [(&str, &[&str]); 28] = [
-    ("apply", &["apply", "production"]),
-    ("backup create", &["backup", "create", "production"]),
-    ("backup list", &["backup", "list", "production"]),
-    ("backup test", &["backup", "test", "production", "main", "web_db"]),
-    ("config", &["config"]),
-    ("connect", &["connect", "machine:web", "production"]),
-    ("cost", &["cost", "production"]),
-    ("daemon restart", &["daemon", "restart", "daemon:sync", "production"]),
-    ("daemon status", &["daemon", "status", "daemon:sync", "production"]),
-    ("delivery", &["delivery"]),
-    ("destroy", &["destroy", "production", "--workloads", "--out", "destroy.json"]),
-    ("exec", &["exec", "app:site", "--", "true"]),
-    ("generate", &["generate"]),
-    ("logs", &["logs", "app:web", "production"]),
-    ("metrics", &["metrics", "production"]),
-    ("plan", &["plan", "production", "--out", "plan.json"]),
-    ("rollback", &["rollback", "production", "--out", "rollback.json"]),
-    ("state adopt", &["state", "adopt", "production", "machine:web"]),
-    ("state history", &["state", "history", "production"]),
-    ("state inspect", &["state", "inspect", "production"]),
-    ("state move", &["state", "move", "--to", "local"]),
-    ("state repair", &["state", "repair", "production"]),
-    ("state settle", &["state", "settle", "production", "0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55", "--absent"]),
-    ("state share", &["state", "share", "readers.txt"]),
-    ("state unlock", &["state", "unlock", "production"]),
-    ("telemetry query", &["telemetry", "query"]),
-    ("telemetry releases", &["telemetry", "releases", "production", "--otlp"]),
-    ("telemetry retention", &["telemetry", "retention"]),
-];
-
-fn echoing() -> io::Result<SocketAddr> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    let address = listener.local_addr()?;
-    thread::spawn(move || {
-        listener.incoming().flatten().try_for_each(|mut asked| {
-            let head = BufReader::new(&asked).lines().take_while(|line| line.as_ref().is_ok_and(|line| !line.is_empty())).collect::<io::Result<Vec<_>>>()?.join("\n");
-            write!(asked, "HTTP/1.1 403 Forbidden\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{head}", head.len())
-        })
-    });
-    Ok(address)
+fn root_key() -> &'static str {
+    static KEY: OnceLock<String> = OnceLock::new();
+    KEY.get_or_init(|| StateKey::generate().expose_secret().trim().to_owned())
 }
 
-fn backend(address: SocketAddr, state: &str) -> io::Result<Project> {
-    let store = format!(r#"{{ "s3Compatible": {{ bucket: "studio", endpoint: "http://{address}", region: "here" }} }}"#);
-    Project::declaring(&format!(
-        r#"{} apps: [
-            {{ id: "app:web", source: {{ node: {{ path: "./web" }} }}, resources: {{ db: {{ postgres: {{}} }} }}, settings: {{ stripeKey: {{ secret: {{}} }} }} }},
-            {{ id: "app:site", source: {{ node: {{ path: "./site" }} }}, settings: {{ stripeKey: {{ secret: {{}} }} }} }},
+fn marked(bytes: &[u8]) -> BTreeSet<String> {
+    let text = String::from_utf8_lossy(bytes).replace(&login(), &format!("{MARK}registry")).replace(root_key(), &format!("{MARK}root-key"));
+    text.split(MARK).skip(1).map(|rest| rest.chars().take_while(|letter| matches!(letter, 'a'..='z' | '-')).collect()).collect()
+}
+
+fn declared(peer: SocketAddr, state: &Value) -> Value {
+    let store = |bucket: &str| json!({ "s3Compatible": { "bucket": bucket, "endpoint": format!("http://{peer}"), "region": "here" } });
+    let image = |name: &str| format!("{peer}/{name}@sha256:{}", "0".repeat(64));
+    let container = |place: &str| json!({ "id": "container:cache", "image": image("cache"), "env": { "TOKEN": format!("{MARK}{place}") } });
+    let machines = [
+        ("web", json!({ "ssh": { "host": "127.0.0.1", "port": 1 } })),
+        ("aws", json!({ "aws.ec2": { "region": "us-west-2", "instanceType": "c8g.large" } })),
+        ("edge", json!({ "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "nyc3" } })),
+        ("google", json!({ "google.compute": { "project": "trial", "zone": "us-west1-a", "machineType": "e2-small" } })),
+        ("vps", json!({ "hostinger.vps": { "plan": "KVM 2" } })),
+    ];
+    let mut document = json!({
+        "network": { "tailscale.tailnet": { "tailnet": "example.org" } },
+        "telemetry": { "endpoint": format!("http://trial:{MARK}collector@{peer}") },
+        "apps": [
+            { "id": "app:web", "source": { "node": { "path": "./web" } }, "settings": { "stripeKey": { "secret": {} } }, "processes": { "web": { "entry": ["node", "server.ts"] } } },
+            { "id": "app:shop", "source": { "image": { "reference": image("shop") } }, "processes": { "serve": { "entry": ["serve"] } }, "resources": { "db": { "postgres": {} } } }
         ],
-        environments: [{{
-            id: "environment:production", backup: {{ store: {store} }}, daemons: [{{ id: "daemon:sync", command: ["/bin/sync"] }}],
-            instances: [{{ id: "instance:main", service: "postgres", serves: ["app:web"] }}],
-            machines: [{{ id: "machine:web", capacity: {{ ssh: {{ host: "127.0.0.1", port: 1 }} }} }}],
-            place: ["app:web/process:web", "app:site/process:web", "instance:main", "daemon:sync"].map(workload => ({{ workload, on: "machine:web" }})),
-        }}]"#,
-        state.replace("<store>", &store),
-    ))
-}
-
-fn files(folder: &Path) -> io::Result<Vec<PathBuf>> {
-    let entries = fs_err::read_dir(folder)?.map(|entry| {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() { files(&entry.path()) } else { Ok(vec![entry.path()]) }
+        "local": { "containers": [container("local-container")] },
+        "environments": [{
+            "id": "environment:production",
+            "machines": machines.map(|(name, capacity)| json!({ "id": format!("machine:{name}"), "capacity": capacity })),
+            "containers": [container("container")],
+            "instances": [{ "id": "instance:main", "service": "postgres", "serves": ["app:shop"] }],
+            "daemons": [{ "id": "daemon:sync", "command": ["/bin/sh", "-c", "exit"], "env": { "TOKEN": format!("{MARK}daemon") } }],
+            "backup": { "store": store("archives") },
+            "prometheus": [{ "endpoint": format!("http://{peer}/metrics"), "service": "web" }]
+        }]
     });
-    entries.collect::<io::Result<Vec<_>>>().map(|found| found.into_iter().flatten().collect())
+    if let Some(members) = document.as_object_mut().filter(|_| state.as_bool() == Some(true)) {
+        members.insert("state".to_owned(), store("state"));
+    }
+    document
 }
 
-fn revealed(bytes: &[u8], secrets: &[&str]) -> Option<String> {
-    let at = secrets.iter().find_map(|secret| bytes.windows(secret.len()).position(|held| held == secret.as_bytes()))?;
-    Some(String::from_utf8_lossy(bytes.get(at.saturating_sub(200)..bytes.len().min(at + 40))?).into_owned())
+fn supplied(peer: SocketAddr) -> impl Iterator<Item = (&'static str, String)> {
+    let address = format!("http://{peer}");
+    let plain = [("AWS_ACCESS_KEY_ID", "trial"), ("S3_ACCESS_KEY_ID", "trial"), ("HTTPS_PROXY", "http://127.0.0.1:1"), ("ZIRBANA_LOG", "trace")].map(|(name, value)| (name, value.to_owned()));
+    let addresses = ["AWS_ENDPOINT_URL", "GITHUB_API_URL", "OTEL_EXPORTER_OTLP_ENDPOINT"].map(|name| (name, address.clone()));
+    let secrets = [
+        ("AWS_SECRET_ACCESS_KEY", "aws"),
+        ("DIGITALOCEAN_TOKEN", "digitalocean\n"),
+        ("GITHUB_TOKEN", "github"),
+        ("HOSTINGER_API_TOKEN", "hostinger\n"),
+        ("PGPASSWORD", "store"),
+        ("S3_SECRET_ACCESS_KEY", "archives"),
+        ("TAILSCALE_API_KEY", "tailscale\n"),
+        ("ZIRBANA_APP_WEB__STRIPE_KEY", "stripe"),
+        ("ZIRBANA_MACHINE_WEB_KEY", "machine"),
+    ];
+    let secrets = secrets.map(|(name, place)| (name, format!("{MARK}{place}")));
+    let account = json!({ "type": "service_account", "project_id": "trial", "client_email": "trial@example.com", "private_key_id": "trial", "private_key": format!("{MARK}google") });
+    let documents = [("DOCKER_AUTH_CONFIG", json!({ "auths": { peer.to_string(): { "auth": login() } } })), ("GOOGLE_SERVICE_ACCOUNT_JSON", account)];
+    let documents = documents.map(|(name, document)| (name, document.to_string()));
+    plain.into_iter().chain(addresses).chain(secrets).chain(documents).chain([("OTEL_EXPORTER_OTLP_HEADERS", format!("authorization={MARK}exporter")), ("ZIRBANA_ROOT_KEY", root_key().to_owned())])
+}
+
+fn recorded(state: &mut Snapshot) -> Result<(), Box<dyn Error>> {
+    let shares = json!({ "shop_db": { "login": { "password": format!("{MARK}login") } } });
+    let server = json!({ "secrets": { "password": format!("{MARK}administrator") }, "ports": {}, "shares": shares });
+    *state = serde_path_to_error::deserialize(json!({ "release_key": format!("{MARK}release-key"), "services": { "instances": { "main": server } } }))?;
+    let database = state.records.entry("app:shop/database:db".parse()?).or_default();
+    database.intend(Action::Create, json!({ "name": "shop_db" }), Value::Null);
+    database.complete(Outputs::default());
+    Ok(())
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[test]
-fn every_request_is_asked_with_secrets() -> io::Result<()> {
-    let project = Project::declaring("")?;
-    let listed = Client::start(&project)?.request("tools/list", &json!({}))?;
-    let tools = listed.pointer("/result/tools").and_then(Value::as_array).into_iter().flatten().filter_map(|tool| tool.get("name")?.as_str());
-    let asked = REQUESTS.map(|(name, _)| name).into_iter().chain(["telemetry probe", "telemetry slo"]).map(|name| name.replace(' ', "-"));
-    assert_eq!(tools.map(str::to_owned).collect::<BTreeSet<_>>(), asked.collect());
-    Ok(())
-}
-
 #[rstest]
-#[case::local("")]
-#[case::shared("state: <store>,")]
-fn no_request_writes_a_secret_it_was_given(#[case] state: &str) -> io::Result<()> {
-    let address = echoing()?;
-    let root = StateKey::generate();
-    let root = root.expose_secret();
-    let environment = ["ZIRBANA_APP_WEB__STRIPE_KEY", "ZIRBANA_APP_SITE__STRIPE_KEY", "ZIRBANA_MACHINE_WEB_KEY", "S3_SECRET_ACCESS_KEY", "PGPASSWORD", "GITHUB_TOKEN"];
-    let registry = json!({ "auths": { "registry.example": { "username": "team", "password": MARK } } }).to_string();
-    let running = REQUESTS.map(|(name, arguments)| {
-        let project = backend(address, state)?;
-        fs_err::write(project.path("readers.txt"), root)?;
-        let mut command = project.engine(arguments);
-        command.args(["-vvvv", "--timeout", "20s"]).envs(environment.map(|variable| (variable, MARK))).env("S3_ACCESS_KEY_ID", "team").env("ZIRBANA_ROOT_KEY", root);
-        command.env("DOCKER_AUTH_CONFIG", &registry).env("OTEL_EXPORTER_OTLP_ENDPOINT", format!("http://{address}")).env("OTEL_EXPORTER_OTLP_HEADERS", format!("authorization={MARK}"));
-        let written = [tempfile::NamedTempFile::new()?, tempfile::NamedTempFile::new()?];
-        let engine = command.stdout(Stdio::from(written[0].reopen()?)).stderr(Stdio::from(written[1].reopen()?)).spawn()?;
-        Ok::<_, io::Error>((name, project, written, engine))
+#[case::files_of_this_computer(false)]
+#[case::shared_store(true)]
+fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case] is_shared: bool) -> Result<(), Box<dyn Error>> {
+    let peer = answering("403 Forbidden")?;
+    let document = declared(peer, &is_shared.into());
+    let reports = REQUESTS.into_iter().filter(|(name, _)| !["config", "connect", "exec", "logs"].contains(name)).map(|asked| (asked, Some("--json")));
+    let started = REQUESTS.into_iter().map(|asked| (asked, None)).chain(reports).map(|((name, arguments), form)| {
+        let project = Project::declaring(&format!("...{document}"))?;
+        fs_err::write(project.path("readers.txt"), format!("{MARK}reader"))?;
+        if !is_shared {
+            project.record("production", recorded)?;
+            project.record(LOCAL, recorded)?;
+        }
+        let written = NamedTempFile::new()?;
+        let mut command = project.engine(&name.split(' ').collect::<Vec<_>>());
+        command.args(form).args(PROBED.iter().filter(|_| ["telemetry probe", "telemetry slo"].contains(&name))).args(arguments).envs(supplied(peer)).env("ZIRBANA_TIMEOUT", "20s");
+        let output = written.reopen()?;
+        let engine = command.stdout(output.try_clone()?).stderr(output).spawn()?;
+        Ok::<_, Box<dyn Error>>((name, project, written, engine))
     });
-    let found = running.into_iter().map(|running| {
+    let started = started.collect::<Vec<_>>();
+    let stated = marked(document.to_string().as_bytes());
+    let mut leaks = BTreeMap::new();
+    for running in started {
         let (name, project, written, mut engine) = running?;
-        engine.wait()?;
-        fs_err::remove_file(project.path("readers.txt"))?;
-        let saved = [files(project.folder.path())?, files(project.home.path())?, written.iter().map(|file| file.path().to_owned()).collect()].concat();
-        let read = saved.into_iter().map(|path| Ok(revealed(&fs_err::read(&path)?, &[MARK, root.trim()]).map(|text| (name, path, text))));
-        read.collect::<io::Result<Vec<_>>>()
-    });
-    let found = found.collect::<io::Result<Vec<_>>>()?.into_iter().flatten().flatten().collect::<Vec<_>>();
-    assert_eq!(found, []);
+        assert_ne!(engine.wait()?.code(), Some(64), "`{name}` was asked as nobody can ask it: {}", fs_err::read_to_string(written.path())?);
+        let asked = match name {
+            "config" => stated.clone(),
+            "exec" => BTreeSet::from(["stripe".to_owned()]),
+            _ => BTreeSet::new(),
+        };
+        let printed = marked(&fs_err::read(written.path())?).symmetric_difference(&asked).cloned().collect::<BTreeSet<_>>();
+        let files = [&project.folder, &project.home].into_iter().flat_map(WalkDir::new).filter_ok(|entry| entry.file_type().is_file()).map(|entry| {
+            let path = entry?.into_path();
+            let is_private = fs_err::metadata(&path)?.permissions().mode() % 0o100 == 0;
+            let is_kept = (is_private && path.starts_with(&project.home)) || ["backend.ts", "readers.txt"].iter().any(|file| path.ends_with(file));
+            Ok::<_, Box<dyn Error>>((path.clone(), if is_kept { BTreeSet::new() } else { marked(&fs_err::read(&path)?) }))
+        });
+        let exposed = files.collect::<Result<BTreeMap<_, _>, _>>()?.into_values().flatten();
+        leaks.entry(name).or_insert_with(BTreeSet::new).extend(printed.into_iter().chain(exposed));
+    }
+    leaks.retain(|_, places| !places.is_empty());
+    assert_eq!(leaks, BTreeMap::new(), "each request with the places whose secret it printed or saved");
     Ok(())
 }
 
-#[rstest]
-#[case::sent_header(&["telemetry", "probe", "http://team:hunter2@127.0.0.1:1/?token=hunter2", "--header", "Authorization: Bearer hunter2", "-vvvv"])]
-#[case::webhook(&["telemetry", "slo", "--target", "0.9", "--alert", "fast=0.02:5m:1h", "--webhook", "http://127.0.0.1:1/hunter2", "-vvvv"])]
-fn a_secret_in_an_argument_is_never_printed_back(#[case] arguments: &[&str]) -> io::Result<()> {
-    let project = Project::declaring("")?;
-    let answer = Answer::of(project.engine(arguments).args(PROBE.into_iter().filter(|_| arguments.first() == Some(&"telemetry"))))?;
-    assert_eq!([&answer.stdout, &answer.stderr].map(|text| revealed(text.as_bytes(), &[MARK])), [None, None]);
+#[test]
+fn every_tool_is_asked_with_secrets() -> io::Result<()> {
+    let listed = Client::start(&Project::declaring("")?)?.request("tools/list", &json!({}))?;
+    let tools = listed.pointer("/result/tools").and_then(Value::as_array).into_iter().flatten().filter_map(|tool| tool.get("name")?.as_str());
+    assert_eq!(tools.map(str::to_owned).collect::<BTreeSet<_>>(), REQUESTS.map(|(name, _)| name.replace(' ', "-")).into());
     Ok(())
 }

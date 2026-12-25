@@ -7,7 +7,7 @@
   :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
   body { max-width: 70rem; margin: 2rem auto; padding: 0 1rem; }
   form { display: flex; flex-wrap: wrap; align-items: end; gap: .7rem; }
-  label { display: grid; gap: .2rem; }
+  label:not([hidden]) { display: grid; gap: .2rem; }
   input, select, button { font: inherit; }
   section { margin-block: 1rem; }
   details { border-block-end: 1px solid GrayText; padding-block: .55rem; }
@@ -16,127 +16,125 @@
 </style>
 <h1>Telemetry</h1>
 <form>
-  <label>View <select name="view">
-    <option value="services">Service timings</option>
-    <option value="compare">Compare deployments</option>
-    <option value="errors">Errors</option>
-    <option value="traces">Traces</option>
-    <option value="logs">Logs</option>
-    <option value="series">Metric series</option>
-    <option value="metrics">Metrics</option>
-    <option value="all">All signals</option>
+  <label>View <select id="view">
+    <option value="services" data-report="services">Service timings</option>
+    <option value="compare" data-report="services">Compare deployments</option>
+    <option value="errors" data-report="errors">Errors</option>
+    <option value="traces" data-report="batches" data-signal="traces">Traces</option>
+    <option value="logs" data-report="batches" data-signal="logs">Logs</option>
+    <option value="series" data-report="series">Metric series</option>
+    <option value="metrics" data-report="batches" data-signal="metrics">Metrics</option>
+    <option value="all" data-report="batches">All signals</option>
   </select></label>
-  <label>From <input name="since" type="datetime-local"></label>
-  <label>Through <input name="until" type="datetime-local"></label>
+  <label>From <input name="since" type="datetime-local" step="1"></label>
+  <label>Through <input name="until" type="datetime-local" step="1"></label>
   <label>Namespace <input name="namespace"></label>
   <label>Environment <input name="environment"></label>
   <label>Service <input name="service"></label>
   <label>Host <input name="host"></label>
   <label>Deployment <input name="deployment"></label>
-  <label hidden>Baseline deployment <input name="baseline"></label>
-  <label>Trace <input name="trace"></label>
-  <label>Severity <select name="severity">
+  <label data-views="compare">Baseline deployment <input name="baseline" required></label>
+  <label data-views="services compare errors traces logs metrics all">Trace <input name="trace"></label>
+  <label data-views="errors logs all">Severity <select name="severity">
     <option value="">Any</option>
+    <option value="debug">Debug and above</option>
     <option value="info">Info and above</option>
     <option value="warn">Warn and above</option>
     <option value="error">Error and above</option>
+    <option value="fatal">Fatal</option>
   </select></label>
-  <label>Log text <input name="contains"></label>
-  <label>Metric <input name="metric"></label>
-  <label>Step <input name="step" placeholder="5m"></label>
+  <label data-views="errors logs all">Log text <input name="contains"></label>
+  <label data-views="series metrics all">Metric <input name="metric"></label>
+  <label data-views="series">Step <input name="step" placeholder="5m"></label>
   <button>Apply filters</button>
 </form>
 <p role="status"></p>
 <section aria-label="Results"></section>
 <button type="button" hidden>Earlier batches</button>
 <script type="module">
-  const form = document.querySelector('form');
-  const status = document.querySelector('[role="status"]');
-  const results = document.querySelector('section');
-  const earlier = document.querySelector('button[hidden]');
-  const control = name => form.elements.namedItem(name);
-  let request, page;
+  const [form] = document.forms;
+  const [status, results, earlier] = ['[role="status"]', 'section', 'button[hidden]'].map(name => document.querySelector(name));
+  const { view, deployment, trace } = form.elements;
+  let request, page, query;
 
-  function element(tag, content) {
+  const ms = nanos => `${(nanos / 1e6).toLocaleString(undefined, { maximumFractionDigits: 3 })} ms`;
+  const signed = (value, text) => `${value > 0 ? '+' : ''}${text}`;
+  const timing = side => side ? `${side.failed} of ${side.requests} requests failed, p50 ${ms(side.p50_ns)}, p95 ${ms(side.p95_ns)}, p99 ${ms(side.p99_ns)}` : 'no requests';
+  const titles = {
+    batches: ({ sequence, batch, received }) => [`#${sequence}`, batch.signal, received],
+    errors: ({ service, kind, message, span, log, evidence, last }) =>
+      [service, kind ?? span?.name ?? (log?.eventName || log?.body?.stringValue), message, evidence.replace('_', ' '), last],
+    series: ({ name, unit, resource, attributes, samples }) => {
+      const { at, value, rate } = samples.at(-1);
+      const labels = Object.entries(attributes).map(([key, held]) => `${key}=${held}`);
+      return [resource['service.name'], name, ...labels, `${value ?? 'no value'} ${unit}`, rate != null && `${rate.toPrecision(4)} per second`, at];
+    },
+    services: ({ namespace, service, kind, method, route, deployment, version, latency, baseline, change }) => [
+      [namespace, service ?? 'Unknown service', method, route ?? kind].filter(Boolean).join(' '), deployment, version, timing(latency),
+      query.has('baseline') && `baseline ${timing(baseline)}`,
+      change && `p95 ${signed(change.p95_ns, ms(change.p95_ns))}, error rate ${signed(change.error_rate, (100 * change.error_rate).toFixed(2))} points`,
+    ],
+  };
+
+  function element(tag, content, ...children) {
     const node = document.createElement(tag);
-    node.textContent = content;
+    node.append(content, ...children);
     return node;
   }
 
-  function row(record) {
-    const detail = document.createElement('details');
-    const { service, batch, sequence, received, latency, last, latest_trace } = record;
-    const subject = [record.namespace, service, record.method, record.route].filter(Boolean).join(' ');
-    const traces = record.traces ?? (latest_trace ? [latest_trace] : []);
-    const ms = nanos => (nanos / 1e6).toLocaleString(undefined, { maximumFractionDigits: 3 });
-    const evidence = record.span ? 'failed span' : record.log ? 'error log' : 'exception';
-    const sample = record.samples?.at(-1);
-    const p95 = side => side ? `p95 ${ms(side.p95_ns)} ms` : 'no requests';
-    const title = batch ? `#${sequence} · ${batch.signal} · ${received}`
-      : last ? [record.kind ?? record.span?.name ?? record.log?.eventName, last, evidence].filter(Boolean).join(' · ')
-      : sample ? [record.name, ...Object.entries(record.attributes).map(([name, value]) => `${name}=${value}`), `${sample.value ?? 'no value'} ${record.unit}`, sample.at].join(' · ')
-      : record.baseline || !latency ? `${subject || 'Unknown service'} · ${p95(latency)} · baseline ${p95(record.baseline)}`
-      : `${subject || 'Unknown service'} · ${latency.requests} requests · ${latency.failed} failed · ${p95(latency)}`;
-    detail.append(element('summary', title), element('pre', JSON.stringify(batch?.data ?? record, null, 2)));
-    for (const trace of traces) {
-      const open = element('button', `Open trace ${trace.slice(0, 8)}`);
-      open.type = 'button';
+  function row(report, record) {
+    const traces = record.traces ?? [record.latest_trace].filter(Boolean);
+    return element('details', element('summary', titles[report](record).filter(Boolean).join(' · ')), element('pre', JSON.stringify(record.batch?.data ?? record, null, 2)), ...traces.map(id => {
+      const open = element('button', `Open trace ${id.slice(0, 8)}`);
       open.onclick = () => {
-        control('view').value = 'all';
-        for (const name of ['service', 'host', 'deployment', 'baseline', 'severity', 'contains', 'metric']) control(name).value = '';
-        control('trace').value = trace;
-        load();
+        for (const control of form.querySelectorAll('[name]:not([type])')) control.value = '';
+        [view.value, trace.value] = ['all', id];
+        apply();
       };
-      detail.append(open);
-    }
-    return detail;
+      return open;
+    }));
   }
 
-  async function load(cursor) {
-    request?.abort();
-    const pending = new AbortController();
-    request = pending;
+  function show(state, ...rows) {
+    status.textContent = state;
+    results.replaceChildren(...rows);
+  }
+
+  async function load() {
+    const { report } = view.selectedOptions[0].dataset;
+    const { signal } = request = new AbortController();
     status.textContent = 'Loading…';
-    earlier.hidden = true;
-    const values = new FormData(form);
-    const view = values.get('view');
-    values.delete('view');
-    control('baseline').closest('label').hidden = view !== 'compare';
-    if (view === 'compare' && (!values.get('baseline').trim() || !values.get('deployment').trim())) {
-      results.replaceChildren();
-      status.textContent = 'Enter the deployment and baseline IDs.';
-      return;
-    }
-    if (view !== 'compare') values.delete('baseline');
-    const report = { compare: 'services', services: 'services', errors: 'errors', series: 'series' }[view] ?? 'batches';
-    for (const name of { batches: ['step'], series: ['trace', 'severity', 'contains'] }[report] ?? ['metric', 'step']) values.delete(name);
-    if (report === 'batches' && view !== 'all') values.set('signal', view);
-    const query = new URLSearchParams();
-    for (const [name, value] of values) {
-      if (value.trim()) query.set(name, ['since', 'until'].includes(name) ? new Date(value).toISOString() : value.trim());
-    }
-    if (cursor != null) {
-      for (const field of ['since', 'until', 'before']) query.set(field, page[field]);
-    }
     try {
-      const response = await fetch(`query/${report}?${query}`, { signal: pending.signal });
+      const response = await fetch(`query/${report}?${query}`, { signal });
       if (!response.ok) throw new Error(await response.text());
-      const loaded = await response.json();
-      if (pending.signal.aborted) return;
-      page = loaded;
-      const rows = page.records.map(row);
-      results.replaceChildren(...(rows.length ? rows : [element('p', 'No records matched.')]));
-      status.textContent = `${page.since} · ${page.until}${page.omitted ? ` · ${page.omitted} further records omitted` : ''}`;
+      page = await response.json();
+      const rows = page.records.map(record => row(report, record));
+      show(`${page.since} · ${page.until}${page.omitted ? ` · ${page.omitted} further records omitted` : ''}`, ...(rows.length ? rows : [element('p', 'No records matched.')]));
       earlier.hidden = page.before == null;
     } catch (error) {
-      if (pending.signal.aborted) return;
-      results.replaceChildren();
-      status.textContent = error.message;
+      if (!signal.aborted) show(error.message);
     }
   }
 
-  form.onsubmit = event => { event.preventDefault(); load(); };
-  control('view').onchange = () => load();
-  earlier.onclick = () => load(page.before);
-  load();
+  function apply() {
+    request?.abort();
+    earlier.hidden = true;
+    for (const label of form.querySelectorAll('[data-views]')) label.hidden = label.control.disabled = !label.dataset.views.split(' ').includes(view.value);
+    deployment.required = view.value === 'compare';
+    if (!form.checkValidity()) return show('Enter the deployment and baseline IDs.');
+    const { signal = '' } = view.selectedOptions[0].dataset;
+    const stated = [...new FormData(form), ['signal', signal]].map(([name, value]) => [name, value.trim()]).filter(([, value]) => value);
+    query = new URLSearchParams(stated.map(([name, value]) => [name, ['since', 'until'].includes(name) ? new Date(value).toISOString() : value]));
+    load();
+  }
+
+  form.noValidate = true;
+  form.onsubmit = event => { event.preventDefault(); apply(); };
+  view.onchange = apply;
+  earlier.onclick = () => {
+    for (const field of ['since', 'until', 'before']) query.set(field, page[field]);
+    earlier.hidden = true;
+    load();
+  };
+  apply();
 </script>
