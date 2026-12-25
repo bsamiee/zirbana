@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Report;
 
 use async_trait::async_trait;
 use bytesize::{GIB, MIB};
@@ -58,7 +59,7 @@ impl Catalog for Team {
         let regions = regions.map(|regions| regions.into_iter().map(|region| (region.slug.clone(), region)).collect::<BTreeMap<_, _>>());
         let offers = sizes?.into_iter().filter(|listed| name.is_none_or(|name| listed.slug == name)).map(|listed| {
             let (prices, price_warnings) = listing.quote(&listed.slug, |product| listed.is_priced_by(product));
-            let (prices, price_warnings) = if prices.is_empty() { (listed.prices(), listing.failure.iter().map(ToString::to_string).collect()) } else { (prices, price_warnings) };
+            let (prices, price_warnings) = if prices.is_empty() { (listed.prices(), listing.failure.iter().map(|error| Report::new(error).to_string()).collect()) } else { (prices, price_warnings) };
             Offer { prices, price_warnings, ..listed.offer(regions.as_ref(), self.location().region.as_ref(), is_locked) }
         });
         Ok(offers.collect())
@@ -123,7 +124,7 @@ impl Size {
             },
             storage: self.disk.checked_mul(GIB).filter(|&bytes| bytes > 0).map(Storage::Included),
             locations: locations.collect(),
-            warnings: catalog.err().map(ToString::to_string).into_iter().collect(),
+            warnings: catalog.err().map(|error| Report::new(error).to_string()).into_iter().collect(),
             ..
         }
     }

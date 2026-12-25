@@ -102,7 +102,7 @@ async fn an_id_stands_for_its_first_contents_and_takes_a_later_lock() -> Result<
     }
     removed.extend(repository.retain(&orders, one, one).await?);
     assert_eq!(removed.len(), 3, "both archives without a lock go, and the third once its lock has ended");
-    let kept = repository.list(Some(&orders), one).await?;
+    let (kept, _) = repository.list(Some(&orders), one).await?;
     assert_eq!(kept.iter().map(|archive| archive.id).collect::<Vec<_>>(), [newest.id, id], "the locked archive outlives its turn");
     let left = match repository.remove(&kept, one).await {
         Err(RepositoryError::Unremoved { left, .. }) => left.into_iter().map(|(_, archive, refused)| (archive, matches!(refused.refusal(), Some(Refusal::State(_))))).collect(),

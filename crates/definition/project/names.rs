@@ -4,6 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 use heck::{AsShoutySnakeCase, AsSnakeCase, AsUpperCamelCase};
 use nutype::nutype;
+use sha2::{Digest, Sha256};
 use strum::VariantArray;
 
 use crate::errors::InvalidValue;
@@ -76,7 +77,7 @@ impl Name {
     pub fn derived(prefix: &Self, claim: &str, suffix: Option<&str>) -> Result<Self, InvalidValue> {
         let ends = |name: Self| suffix.map_or(Ok(()), |suffix| Self::check(&format!("{name}-{suffix}"))).map(|()| name);
         let spelled = Self::try_new(format!("{prefix}-{claim}")).and_then(ends);
-        spelled.or_else(|_| Self::try_new(format!("{prefix}-{}", hex::encode(&hmac_sha256::Hash::hash(claim.as_bytes())[..16]))).and_then(ends))
+        spelled.or_else(|_| Self::try_new(format!("{prefix}-{}", hex::encode(&Sha256::digest(claim.as_bytes()).0[..16]))).and_then(ends))
     }
 }
 

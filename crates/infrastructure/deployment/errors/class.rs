@@ -5,8 +5,8 @@ use serde::Serialize;
 use zirbana_accounts::{ProviderError, Refusal};
 use zirbana_build::{BuildError, SourceError};
 use zirbana_code_hosts::GitHubError;
-use zirbana_docker::{ConnectionError, DockerError};
 use zirbana_docker::devices::DeviceError;
+use zirbana_docker::{ConnectionError, DockerError};
 use zirbana_jobs::{ErrorCode, JobsError};
 use zirbana_lima::LimaError;
 use zirbana_machine::MachineError;
@@ -144,12 +144,10 @@ pub(super) fn export(error: &DeliveryError) -> FailureClass {
     }
 }
 
-pub(super) fn removal(error: &RemovalError) -> FailureClass {
+pub(super) const fn removal(error: &RemovalError) -> FailureClass {
     match error {
-        RemovalError::ProviderPending | RemovalError::Drift | RemovalError::DifferentEngine { .. } => FailureClass::Retry,
-        RemovalError::Account(source) => account(source),
-        RemovalError::Docker(source) => docker(source),
-        _ => FailureClass::Refused,
+        RemovalError::Drift | RemovalError::DifferentEngine { .. } => FailureClass::Retry,
+        RemovalError::Deploying(_) | RemovalError::Refused(_) => FailureClass::Refused,
     }
 }
 
