@@ -90,7 +90,7 @@ async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString
     if let Err(unready) = DeploymentError::all(core::mem::take(&mut session.outcome.failures)) {
         return session.finish(Err(unready)).await;
     }
-    let shares = match Bindings::new(instances).connect(document, app, &crate::services::serving(&session.record), Access::Loopback, &BTreeMap::new()) {
+    let shares = match Bindings::new(instances).connect(document, app, &crate::services::serving(&session.record.0), Access::Loopback, &BTreeMap::new()) {
         Ok(shares) => shares,
         Err(errors) => return session.finish(Err(errors.into())).await,
     };

@@ -19,6 +19,7 @@ use super::{Reply, declared};
 use crate::DeploymentError;
 use crate::accounts::requirements;
 use crate::development::checkouts::locked;
+use crate::disclosure::Kept;
 use crate::host::{Host, Run};
 use crate::machines::daemons::{manager, service_prefix};
 use crate::operator::Operator;
@@ -66,7 +67,7 @@ struct Installation {
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<ServiceStatus>,
     #[serde(skip)]
-    services: ServiceManager,
+    services: Kept<ServiceManager>,
     #[serde(skip)]
     id: ServiceId,
 }
@@ -165,7 +166,7 @@ async fn installed(machine: Option<&Name>, services: &ServiceManager, name: &str
                 let units = [first, second].into_iter().chain(units).map(|unit| unit.display().to_string()).join(", ");
                 Err(DeploymentError::Destination { name: id.to_string(), reason: format!("it has several files, at {units}") })
             }
-            (unit, _) => Ok(unit.map(|unit| Installation { machine: machine.cloned(), scope, supervisor: services.manager, unit, status: None, services: services.clone(), id })),
+            (unit, _) => Ok(unit.map(|unit| Installation { machine: machine.cloned(), scope, supervisor: services.manager, unit, status: None, services: Kept(services.clone()), id })),
         }
     };
     let found = join_all([Scope::User, Scope::System].map(discover)).await;
@@ -176,7 +177,7 @@ impl Installation {
     fn place(&self) -> &str { self.machine.as_ref().map_or("this machine", AsRef::as_ref) }
 
     async fn operated(self, action: DaemonAction) -> Result<Self, DeploymentError> {
-        let Self { services, id, unit, .. } = &self;
+        let Self { services: Kept(services), id, unit, .. } = &self;
         let operating = async {
             let status = services.status(id.scope, &id.name).await?.unwrap_or_default();
             match (&status.fragment, action) {

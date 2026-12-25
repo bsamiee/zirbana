@@ -35,6 +35,7 @@ use self::start::Starting;
 use crate::application::process::Launch;
 use crate::apply::execute;
 use crate::containers::{ContainerHost, resolve_images};
+use crate::disclosure::Kept;
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run, released};
 use crate::machines::bootstrap::{Installation, installations};
@@ -83,9 +84,9 @@ pub(crate) struct LocalEnvironment<'run> {
 #[derive(Default, Serialize)]
 pub struct Session {
     #[serde(skip)]
-    held: Option<Client<UnixStream>>,
+    held: Kept<Option<Client<UnixStream>>>,
     #[serde(skip)]
-    relays: Option<RelayGroup<String>>,
+    relays: Kept<Option<RelayGroup<String>>>,
     #[serde(skip)]
     home: PathBuf,
     pub files: Vec<PathBuf>,
@@ -94,7 +95,7 @@ pub struct Session {
     #[serde(serialize_with = "relocated")]
     pub moved: BTreeMap<(Name, NonZero<u16>), NonZero<u16>>,
     #[serde(skip)]
-    pub(crate) record: Record,
+    pub(crate) record: Kept<Record>,
     #[serde(flatten)]
     pub outcome: Outcome,
 }
@@ -140,7 +141,7 @@ impl Session {
     }
 
     pub async fn wait(&mut self) -> DeploymentError {
-        let Self { held, home, .. } = self;
+        let Self { held: Kept(held), home, .. } = self;
         let ending = async {
             match held {
                 Some(lease) => DeploymentError::Session { exchange: Exchange::Hold, source: lease.closed().await },
@@ -164,7 +165,7 @@ impl Session {
 
     pub(crate) async fn finish<T>(self, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         let result = DeploymentError::cleaned(result, DeploymentError::all(self.outcome.failures));
-        match self.relays {
+        match self.relays.0 {
             Some(relays) => finish(relays, result).await,
             None => result,
         }

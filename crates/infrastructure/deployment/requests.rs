@@ -20,6 +20,7 @@ use self::development::{Config, Generate, Up};
 use self::releases::{Apply, Delivery, Destroy, Plan, Rollback};
 use self::state::{Adopt, Inspect, Move, Repair, Revisions, Settle, Share, Unlock};
 use self::telemetry::{Cost, Metrics, Objective, Probe, Query, ReleaseImport, Retention};
+use crate::disclosure::Printable;
 use crate::host::{Host, Run};
 use crate::{Cancel, Definition, DeploymentError, Recovery};
 
@@ -90,9 +91,9 @@ pub trait Visitor {
     fn command<C: Command>(&mut self);
 }
 
-pub trait Answer: erased_serde::Serialize + Display {}
+pub trait Answer: erased_serde::Serialize + Display + Printable {}
 
-impl<T: Serialize + Display> Answer for T {}
+impl<T: Serialize + Display + Printable> Answer for T {}
 
 erased_serde::serialize_trait_object!(Answer);
 

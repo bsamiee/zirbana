@@ -40,6 +40,7 @@ use self::local::observed;
 use crate::accounts::credentials::app_variable;
 use crate::application::image::Builds;
 use crate::continuity::Coverage;
+use crate::disclosure::{Kept, Withheld};
 use crate::inventory::Inventory;
 use crate::services::postgres::queues;
 use crate::services::postgres::schemas::SchemaInputs;
@@ -76,15 +77,15 @@ impl<T: Serialize, E: Error> SerializeAs<Result<T, E>> for Outcome {
 #[derive(Debug, Serialize)]
 pub struct Plan {
     pub backend: Name,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub executable: Option<Box<crate::plan::Executable>>,
+    #[serde(skip)]
+    pub executable: Option<Kept<Box<crate::plan::Executable>>>,
     pub environment: Name,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changes: Option<Graph<Address, Value>>,
     pub applications: BTreeMap<Name, Application>,
     pub instances: BTreeMap<Name, Service>,
-    pub containers: Vec<Container<Supervision<Start, Restart, NonZero<u16>>, Option<Id<{ Kind::Machine }>>>>,
-    pub daemons: Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, zirbana::daemon::Scope, Option<Id<{ Kind::Machine }>>>>,
+    pub containers: Vec<Withheld<Container<Supervision<Start, Restart, NonZero<u16>>, Option<Id<{ Kind::Machine }>>>>>,
+    pub daemons: Vec<Withheld<Daemon<Supervision<Start, Restart, NonZero<u16>>, zirbana::daemon::Scope, Option<Id<{ Kind::Machine }>>>>>,
     #[serde(flatten)]
     pub scope: Scope,
 }
@@ -110,7 +111,7 @@ pub enum Scope {
         #[serde(rename = "privatePaths")]
         private_paths: Box<zirbana_placement::network::Routes>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        backup: Option<Box<Backups>>,
+        backup: Option<Box<Withheld<Backups>>>,
         #[serde(rename = "backupCoverage", skip_serializing_if = "Option::is_none")]
         backup_coverage: Option<Coverage>,
         routes: Vec<Addressed>,
@@ -306,7 +307,7 @@ impl Plan {
             private_paths: Box::new(placement.paths.clone()),
             basis: None,
             schemas: Vec::new(),
-            backup: environment.backup.clone().map(Box::new),
+            backup: environment.backup.clone().map(|backups| Box::new(backups.into())),
             backup_coverage: environment.backup.as_ref().map(|_| Coverage::of(&placement.resources.instances)),
         };
         let runs = placement.processes.iter().map(|run| Run { on: copies(&run.on), ..run.clone() });
@@ -333,8 +334,8 @@ impl Plan {
         let applications = document.apps.iter().filter_map(|app| Some((app.id.name().clone(), application(app, runs.remove(&app.id)?, &bindings, environment)))).collect();
         let proxy = resources.instances.iter().find(|instance| instance.category == ServiceKind::ReverseProxy).filter(|_| environment.is_none()).map(Instance::name);
         let instances = resources.instances.iter().map(|instance| (instance.name().clone(), service(instance, placed(&instance.placed), environment.is_none(), proxy)));
-        let containers = resources.containers.iter().map(|container| Container { on: machine(&container.on), env: withheld(&container.env), ..container.clone() });
-        let daemons = resources.daemons.iter().map(|daemon| Daemon { on: machine(&daemon.on), env: withheld(&daemon.env), ..daemon.clone() });
+        let containers = resources.containers.iter().map(|container| Container { on: machine(&container.on), ..container.clone() }.into());
+        let daemons = resources.daemons.iter().map(|daemon| Daemon { on: machine(&daemon.on), ..daemon.clone() }.into());
         Self {
             backend: document.backend.clone(),
             executable: None,
@@ -403,8 +404,6 @@ fn service<P: Clone>(instance: &Instance<P>, placed: InstancePlacement<Option<Id
         roles,
     }
 }
-
-fn withheld<K: Clone + Ord>(env: &BTreeMap<K, String>) -> BTreeMap<K, String> { env.keys().map(|name| (name.clone(), "<withheld>".to_owned())).collect() }
 
 fn roles(share: &Share) -> BTreeMap<&'static str, Vec<String>> {
     let name = &share.native_name;

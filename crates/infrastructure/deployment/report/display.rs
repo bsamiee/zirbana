@@ -36,13 +36,15 @@ impl fmt::Display for Plan {
         writeln!(f, "Desired topology")?;
         self.applications.iter().try_for_each(|(name, app)| write!(f, "app {name} {app}"))?;
         self.instances.iter().try_for_each(|(name, service)| write!(f, "instance {name} {service}"))?;
-        self.containers.iter().try_for_each(|Container { id, image, on, port, keep, .. }| {
+        self.containers.iter().try_for_each(|container| {
+            let Container { id, image, on, port, keep, .. } = &**container;
             write!(f, "{id} from {image}")?;
             on.iter().try_for_each(|on| write!(f, " on {}", on.name()))?;
             port.iter().try_for_each(|port| write!(f, " at port {port}"))?;
             writeln!(f, " ({keep})")
         })?;
-        self.daemons.iter().try_for_each(|Daemon { id, scope, on, after, limits: Limits { memory, cpus, files }, keep, .. }| {
+        self.daemons.iter().try_for_each(|daemon| {
+            let Daemon { id, scope, on, after, limits: Limits { memory, cpus, files }, keep, .. } = &**daemon;
             write!(f, "{id} in {scope} scope")?;
             on.iter().try_for_each(|on| write!(f, " on {}", on.name()))?;
             if !after.is_empty() {

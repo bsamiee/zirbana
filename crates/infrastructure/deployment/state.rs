@@ -103,7 +103,7 @@ pub struct Snapshot {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     releases: BTreeMap<Address, Vec<Committed>>,
     #[serde_as(serialize_as = "Option<Exposed>")]
-    release_key: Option<SecretString>,
+    pub(crate) release_key: Option<SecretString>,
     #[serde(skip)]
     released: BTreeMap<Address, Vec<Request<Address>>>,
     #[serde(skip)]
@@ -171,11 +171,6 @@ impl Snapshot {
             zone: current.zone.clone().or_else(|| prior.zone.clone().filter(|zone| live(&zone.id().into()))),
             ..Environment::new(current.id.clone())
         }
-    }
-
-    pub(crate) fn redacted(self) -> Self {
-        let instances = self.services.instances.into_iter().map(|(name, held)| (name, record::Instance { secrets: BTreeMap::new(), shares: BTreeMap::new(), ..held })).collect();
-        Self { services: record::Record { instances }, release_key: None, ..self }
     }
 
     // --- [PROTECTION]

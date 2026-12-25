@@ -15,6 +15,7 @@ use zirbana::reference::{Id, Kind, LOCAL};
 use zirbana_state::Readers;
 
 use super::{Answer, Reply, declared};
+use crate::disclosure::Kept;
 use crate::host::{Host, Run};
 use crate::plan::{Executable, Target};
 use crate::retirement::{Retirement, Selection};
@@ -128,7 +129,7 @@ pub(super) async fn plan(Plan { environment, selected, out }: Plan, lifetime: &R
         reply.send_partial(plan, |plan| match (out, plan) {
             (_, plan) if plan.partial() => Some(DeploymentError::PartialPlan(Box::new(plan))),
             (None, _) => None,
-            (Some(path), report::Plan { executable: Some(executable), .. }) => readers.and_then(|readers| Saved::Deployment(executable).write(host, &path, readers.as_ref())).err(),
+            (Some(path), report::Plan { executable: Some(Kept(executable)), .. }) => readers.and_then(|readers| Saved::Deployment(executable).write(host, &path, readers.as_ref())).err(),
             (Some(_), report::Plan { environment: target, .. }) =>
                 Some(DeploymentError::Unsupported { target, reason: "local plans run from their own checkout. Save the plan of a named environment".into() }),
         })

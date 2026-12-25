@@ -20,6 +20,7 @@ use zirbana_state::{Holder, Readers, Scope};
 use crate::DeploymentError;
 use crate::accounts::credentials::{DOPPLER_TOKEN, ROOT_KEY, Secret};
 use crate::accounts::{AccountError, Secrets};
+use crate::disclosure::Withheld;
 use crate::host::{Host, Run};
 use crate::state::{ClaimStore, Committed, DeploymentIdentity, OBJECT, Snapshot, state_key};
 
@@ -47,7 +48,7 @@ pub struct StateRecord {
     pub revisions: Vec<Committed>,
     pub pending: Option<DeploymentIdentity>,
     pub applied: Option<DeploymentIdentity>,
-    pub contents: Snapshot,
+    pub contents: Withheld<Snapshot>,
 }
 
 impl fmt::Display for Inspection {
@@ -162,7 +163,7 @@ pub async fn inspect(run: &Run, document: &Document, host: &Host, environment: &
         let (state, holders) = storage.inspect(environment).await?;
         let recorded = state.map(|state| {
             let (basis, revisions, pending, applied) = (state.basis()?, state.history().collect(), state.pending().cloned(), state.applied().cloned());
-            Ok::<_, DeploymentError>(Box::new(StateRecord { basis, revisions, pending, applied, contents: state.redacted() }))
+            Ok::<_, DeploymentError>(Box::new(StateRecord { basis, revisions, pending, applied, contents: state.into() }))
         });
         Ok(Inspection { backend: document.backend.clone(), environment: environment.clone(), readers, holders, state: recorded.transpose()? })
     })

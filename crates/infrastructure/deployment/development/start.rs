@@ -32,6 +32,7 @@ use crate::application::process::Launch;
 use crate::application::seeds::{Contents, database_identity};
 use crate::application::task::{Task, settle_interrupted};
 use crate::application::{AppHost, application, launching};
+use crate::disclosure::Kept;
 use crate::errors::both;
 use crate::host::paths::EngineHome;
 use crate::machines::bootstrap::install_local;
@@ -132,7 +133,7 @@ impl<'run> Starting<'run> {
         });
         let mut launched = session.processes;
         launched.sort_by(|left, right| left.reference.app.cmp(&right.reference.app));
-        Session { held: self.lease.map(tokio::sync::Mutex::into_inner), processes: released.chain(launched).collect(), ports, record, outcome: Outcome::unfinished(failed, withheld, ended), ..session }
+        Session { held: Kept(self.lease.map(tokio::sync::Mutex::into_inner)), processes: released.chain(launched).collect(), ports, record: Kept(record), outcome: Outcome::unfinished(failed, withheld, ended), ..session }
     }
 
     fn app(&self, name: &Name) -> Result<&(&'run App, OnceCell<Runnable>), DeploymentError> { self.images.get(name).ok_or_else(|| missing(name)) }
@@ -223,7 +224,7 @@ impl<'run> Starting<'run> {
         let mut relay = routes(&resources.instances, &document.backend)?;
         relay.retain((&self.engine()?.docker, project), &record, *bound).await?;
         let started = relay.start(&record).await?;
-        self.session.lock().relays = Some(started);
+        self.session.lock().relays = Kept(Some(started));
         Ok(())
     }
 

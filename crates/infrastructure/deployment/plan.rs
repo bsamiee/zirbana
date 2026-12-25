@@ -33,6 +33,7 @@ use crate::accounts::requirements::Scope;
 use crate::application::image::Builds;
 use crate::apply::graph::{Assignment, Planning, Proposed};
 use crate::development::{Lifetime, LocalEnvironment};
+use crate::disclosure::Kept;
 use crate::host::{Host, Run, SYSTEM};
 use crate::inventory::{Inventory, Reached, Stays, inventory, unread};
 use crate::machines::servers::Access;
@@ -362,7 +363,7 @@ impl<'project> Planner<'project> {
         let basis = state.parts(&scope)?;
         reviewed.map_or(Ok(()), |saved| saved.compare(&graph, &basis, state))?;
         if review.is_kept() && !plan.partial() {
-            plan.executable = Some(Box::new(Executable::capture(&assignment, &graph, &basis, &key).await?));
+            plan.executable = Some(Kept(Box::new(Executable::capture(&assignment, &graph, &basis, &key).await?)));
         }
         plan.propose(selection, graph);
         Ok(Proposal { plan, deployment: Some(Deployment { assignment, artifacts, scope, basis, key, refusals }), opening: None, restored: None })

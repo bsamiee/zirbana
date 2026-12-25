@@ -33,6 +33,7 @@ use zirbana_telemetry::{Batch, ServiceIdentity};
 use self::containers::{ContainerSamples, SampleFailure};
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
+use crate::disclosure::Withheld;
 use crate::host::{Host, Run};
 use crate::observation::APPLICATION;
 use crate::operator::Operator;
@@ -83,7 +84,7 @@ impl HostSample {
 #[derive(Debug, Serialize)]
 struct EndpointSample {
     service: Name,
-    endpoint: Endpoint,
+    endpoint: Withheld<Endpoint>,
     #[serde_as(serialize_as = "Outcome")]
     outcome: Result<Batch, Arc<ScrapeError>>,
     #[serde_as(serialize_as = "Vec<ErrorReport>")]
@@ -269,7 +270,7 @@ async fn endpoints(document: &Document, environment: &Environment, sampling: &Sa
             scrape(client.as_ref().map_err(Arc::clone)?, target.endpoint.as_ref(), remaining, limit, resource).await.map_err(Arc::new)
         };
         let (outcome, refused) = scraped.await.map_or_else(|error| (Err(error), Vec::new()), |Scrape { batch, refused }| (Ok(batch), refused));
-        EndpointSample { service: target.service.clone(), endpoint: target.endpoint.clone(), outcome, refused }
+        EndpointSample { service: target.service.clone(), endpoint: target.endpoint.clone().into(), outcome, refused }
     });
     scraping.buffered(sampling.parallel.get()).collect().await
 }
