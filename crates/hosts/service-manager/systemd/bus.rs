@@ -8,6 +8,7 @@ use std::os::fd::{BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
+use backon::{ExponentialBuilder, Retryable};
 use futures::future::OptionFuture;
 use futures::{FutureExt, StreamExt, future, stream};
 use jiff::Timestamp;
@@ -179,16 +180,20 @@ impl Bus {
             else elevation="sudo -n"; fi
             printf p
             exec $elevation systemd-stdio-bridge --bus-path="unix:path=$socket""#;
-        let mut bridge = machine.hold(shell(BRIDGE, [scope.to_string()]), privilege).await?.fail_on_exit_status();
-        let route = bridge.read_u8().await?;
-        let builder = Builder::socket(Bridge(bridge));
-        let routed = match route {
-            b'o' => return Ok(None),
-            b'p' => builder.p2p(),
-            _ => builder,
+        let opening = async || {
+            let mut bridge = machine.hold(shell(BRIDGE, [scope.to_string()]), privilege).await?.fail_on_exit_status();
+            let route = bridge.read_u8().await?;
+            let builder = Builder::socket(Bridge(bridge));
+            let routed = match route {
+                b'o' => return Ok(None),
+                b'p' => builder.p2p(),
+                _ => builder,
+            };
+            let connecting = async { ManagerProxy::builder(&routed.build().await?).cache_properties(CacheProperties::No).build().await };
+            connecting.await.map(Some).map_err(failed("answer its message interface"))
         };
-        let connecting = async { ManagerProxy::builder(&routed.build().await?).cache_properties(CacheProperties::No).build().await };
-        let manager = connecting.await.map_err(failed("answer its message interface"))?;
+        let reloading = ExponentialBuilder::default().with_min_delay(Duration::from_millis(100)).with_max_times(5);
+        let Some(manager) = opening.retry(reloading).when(|error| matches!(error, ServiceError::Bus { .. })).await? else { return Ok(None) };
         let searched = manager.unit_path().await.map_err(failed("name the folders it reads units from"))?;
         Ok(searched.iter().any(|read| Path::new(read) == folder).then_some(Self { manager, scope }))
     }
