@@ -249,7 +249,7 @@ async fn serving<'environment>(
     authority: &Observation<Zone>,
 ) -> Result<(&'environment DnsZone, ZoneClient), DeploymentError> {
     let mut failure = None;
-    for zone in declared(environment).filter(|zone| zone.id().domain.as_ref().eq_ignore_ascii_case(&authority.observed.domain)).sorted().dedup() {
+    for zone in declared(environment).filter(|zone| zone.id().domain().as_ref().eq_ignore_ascii_case(&authority.observed.domain)).sorted().dedup() {
         match accounts.zone_client(zone).await {
             Ok(bound) if bound.is(authority) => return Ok((zone, bound)),
             Ok(_) => {}

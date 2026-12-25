@@ -9,6 +9,16 @@
                 { "id": "machine:buy", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1", "launch": { "image": "ubuntu-26-04-x64" } } } },
                 { "id": "machine:nowhere", "capacity": { "refused": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "launch": { "image": "ubuntu-26-04-x64" } } } } },
                 { "id": "machine:kept", "existing": "481516234", "capacity": { "refused": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1", "launch": { "image": "ubuntu-26-04-x64" } } } } },
+                {
+                    "id": "machine:unpaired",
+                    "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1", "launch": { "image": "ubuntu-26-04-x64", "subnet": { "refused": "subnet-1" } } } }
+                },
+                { "id": "machine:paired", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1", "launch": { "image": "ubuntu-26-04-x64", "vpc": "vpc-1", "subnet": "subnet-1" } } } },
+                {
+                    "id": "machine:joined",
+                    "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1", "launch": { "image": "ubuntu-26-04-x64", "subnet": "subnet-1" } } },
+                    "connection": { "private": true }
+                },
                 { "id": "machine:own", "capacity": { "ssh": { "host": "own.internal" } } },
                 { "id": "machine:issued", "adopt": "1", "capacity": { "refused": { "ssh": { "host": "issued.internal" } } } },
                 { "id": "machine:login", "capacity": { "ssh": { "host": "login.internal" } }, "connection": { "refused": { "port": 2222 } } },
@@ -46,8 +56,15 @@
                 },
                 { "id": "machine:west", "capacity": { "aws.ec2": { "region": "us-west-2", "zone": "us-west-2a", "instanceType": "t3.small" } } }
             ],
+            "retireMachines": [
+                { "machine": "machine:stopped", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } }, "providerId": "1", "storage": "delete" },
+                { "refused": { "machine": "machine:wiped", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } }, "providerId": "2" } },
+                { "machine": "machine:billed", "capacity": { "refused": { "hostinger.vps": { "plan": "KVM 2" } } }, "providerId": "3", "storage": "delete" },
+                { "machine": "machine:spare", "capacity": { "aws.ec2": { "region": "us-east-1", "instanceType": "t3.small" } }, "providerId": "i-1" }
+            ],
             "networks": [
                 { "id": "network:main", "provider": { "aws.vpc": { "region": "us-east-1" } }, "blocks": ["10.0.0.0/16"], "subnets": [{ "cidr": "10.0.0.0/24", "location": "us-east-1a", "machines": ["machine:member"] }] },
+                { "id": "network:hosted", "existing": "vpc-1", "provider": { "digitalocean.vpc": { "region": "fra1" } }, "blocks": ["10.2.0.0/16"], "subnets": [{ "cidr": "10.2.0.0/24", "existing": "subnet-1", "machines": ["machine:joined"] }] },
                 { "id": "network:own", "blocks": ["10.1.0.0/16"], "subnets": [{ "cidr": "10.1.0.0/24", "machines": ["machine:guest"] }] }
             ],
             "disks": [
@@ -57,6 +74,9 @@
                 { "id": "disk:lost", "on": { "refused": "machine:ghost" }, "size": "10 GB" },
                 { "id": "disk:ssh", "on": { "refused": "machine:own" }, "size": "10 GB" },
                 { "id": "disk:slot", "on": "machine:buy", "size": "10 GB", "slot": { "refused": { "lun": 1 } }, "placement": { "refused": { "resourceGroup": "studio" } } },
+                { "id": "disk:first", "on": "machine:azure", "size": "10 GB", "slot": { "related": { "lun": 1 } } },
+                { "id": "disk:second", "on": "machine:azure", "size": "10 GB", "slot": { "refused": { "lun": 1 } } },
+                { "id": "disk:aside", "on": "machine:azure", "size": "10 GB", "slot": { "lun": 1 }, "detached": true },
                 { "id": "disk:copy", "on": "machine:east", "size": "10 GB", "snapshot": "snapshot:before" },
                 { "id": "disk:afar", "on": "machine:west", "size": "10 GB", "snapshot": { "refused": "snapshot:before" } },
                 { "id": "disk:absent", "on": "machine:east", "size": "10 GB", "snapshot": { "refused": "snapshot:ghost" } },
@@ -65,6 +85,7 @@
             ],
             "snapshots": [
                 { "id": "snapshot:before", "source": "disk:data" },
+                { "id": "snapshot:strayed", "source": "disk:data", "credential": { "refused": "OTHER" } },
                 { "id": "snapshot:hen", "source": { "refused": "disk:egg" } },
                 { "id": "snapshot:whole", "source": { "refused": "machine:east" } },
                 { "id": "snapshot:read", "source": "machine:east", "existing": "snap-1" }

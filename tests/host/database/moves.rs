@@ -88,7 +88,7 @@ impl Queues {
     async fn new() -> Result<Self, Box<dyn Error>> {
         let case = LocalServices::new("host-queue-move").await?;
         place(&case, Some(("media", "db"))).await?;
-        let held = case.stored(ServiceKind::RelationalDatabase).await?;
+        let held = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
         let open = |database| Database::open(&held, database);
         let (source, media, spare, archive) = (open("api_db")?, open("media_db")?, open("media_spare")?, open("archive_db")?);
         Ok(Self { case, held, source, media, spare, archive })
@@ -162,7 +162,7 @@ async fn a_cross_database_send_follows_the_source_commit_and_recovers_a_blocked_
         "notify":{"uploads":{"queue":uploads()}}
     });
     case.apply(apps, shared(ResourceKind::Postgres, &[])).await?;
-    let held = case.stored(ServiceKind::RelationalDatabase).await?;
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
     let (source, home, log) = (Database::open(&held, "api_db")?, Database::open(&held, "media_inbox")?, Database::open(&held, "api_events")?);
     sqlx::query("CREATE TABLE upload (id int PRIMARY KEY)").execute(&source.app).await?;
     let mut together = source.app.begin().await?;

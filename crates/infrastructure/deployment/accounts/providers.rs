@@ -103,10 +103,10 @@ impl<'declared> Place<'declared> {
 impl<'declared> From<&'declared network::Provider> for Place<'declared> {
     fn from(provider: &'declared network::Provider) -> Self {
         match provider {
-            network::Provider::Aws { region, .. } => Self::Aws { region, zone: None },
-            network::Provider::Azure { subscription, resource_group, region, .. } => Self::Azure { subscription, group: Some(resource_group.clone()), region: Some(region), zone: None },
-            network::Provider::Digitalocean { region, .. } => Self::Digitalocean { region: Some(region) },
-            network::Provider::Google { project, .. } => Self::Google { project, region: None, zone: None },
+            network::Provider::Aws(network::Region { region, .. }) => Self::Aws { region, zone: None },
+            network::Provider::Azure(network::ResourceGroup { subscription, resource_group, region, .. }) => Self::Azure { subscription, group: Some(resource_group.to_string()), region: Some(region), zone: None },
+            network::Provider::Digitalocean(network::Region { region, .. }) => Self::Digitalocean { region: Some(region) },
+            network::Provider::Google(network::CloudProject { project, .. }) => Self::Google { project, region: None, zone: None },
         }
     }
 }
@@ -202,8 +202,8 @@ impl Accounts {
     pub(crate) async fn mesh_peers(&self, mesh: &network::Mesh) -> Result<Vec<Observation<Peer>>, AccountError> {
         let account = self.scope(mesh.credential_scope());
         let peers: Arc<dyn Supplier<Peer>> = match mesh {
-            network::Mesh::Netbird { endpoint, .. } => Arc::new(netbird::Client::connect(endpoint.as_ref().clone(), account.token(NETBIRD, mesh)?)?),
-            network::Mesh::Tailscale { tailnet, .. } => Arc::new(account.tailscale(mesh)?.tailnet(tailnet)),
+            network::Mesh::Netbird(network::Netbird { endpoint, .. }) => Arc::new(netbird::Client::connect(endpoint.as_ref().clone(), account.token(NETBIRD, mesh)?)?),
+            network::Mesh::Tailscale(network::Tailnet { tailnet, .. }) => Arc::new(account.tailscale(mesh)?.tailnet(tailnet)),
         };
         Ok(peers.discover().try_collect().await?)
     }
@@ -222,7 +222,7 @@ impl Accounts {
     // --- [ZONES]
 
     pub(crate) async fn zone_client(&self, zone: &DnsZone) -> Result<ZoneClient, AccountError> {
-        let (account, domain, id) = (self.scope(zone.credential_scope()), zone.id().domain.as_ref(), zone.managed().and_then(|(origin, _)| origin.id()));
+        let (account, domain, id) = (self.scope(zone.credential_scope()), zone.id().domain().as_ref(), zone.managed().and_then(|(origin, _)| origin.id()));
         let provider: Result<Arc<dyn ZoneProvider>, _> = match (zone, Place::of_zone(zone)) {
             (DnsZone::Cloudflare(place), _) => Ok(Arc::new(zones::Zones { client: account.cloudflare(zone.id())?, account: place.at.account.clone() })),
             (_, Some(place)) => offered!(account.at(place, zone.id()).await?, [Aws, Azure, Digitalocean, Google], held => Ok(held), "DNS zones"),

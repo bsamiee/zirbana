@@ -6,7 +6,7 @@ use jiff::Timestamp;
 use opentelemetry::KeyValue;
 use zirbana::app::source::{Base, Source};
 use zirbana::names::Name;
-use zirbana::network::Endpoint;
+use zirbana::names::Endpoint;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
 use zirbana::telemetry::{OtlpProtocol, Telemetry};

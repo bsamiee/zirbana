@@ -50,7 +50,7 @@ async fn a_withdrawn_receiver_finishes_a_job_still_waiting_at_its_source_then_lo
     let serving = json!({"api":sender, "media":receiver});
     let apply = |apps| case.apply(apps, shared(ResourceKind::Postgres, &[]));
     apply(serving).await?;
-    let held = case.stored(ServiceKind::RelationalDatabase).await?;
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
     let app = |name| pool(&held, name, name);
     let (api, media, log, outbox) = (app("api_db")?, app("media_db")?, app("media_log")?, mover(&held, "api_db")?);
     let upload = send(&api, "uploads").await?;
@@ -85,7 +85,7 @@ async fn a_publisher_finishes_its_retired_queue_and_its_events_keep_arriving() -
     let serving = json!({"media":requests});
     let retire = || case.apply(retired.clone(), shared(ResourceKind::Postgres, &[]));
     case.apply(serving, shared(ResourceKind::Postgres, &[])).await?;
-    let held = case.stored(ServiceKind::RelationalDatabase).await?;
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
     let (media, outbox, stream) = (pool(&held, "media_db", "media_db")?, mover(&held, "media_db")?, mover(&held, "media_events")?);
     let first = send(&media, "media_jobs").await?;
     let running = leased(&media, "media_jobs", "10 min").await?;

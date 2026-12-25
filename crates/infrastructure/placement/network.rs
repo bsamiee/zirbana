@@ -171,9 +171,9 @@ fn accepts(range: IpNet, address: IpAddr) -> bool { range.contains(&address) && 
 
 fn gateway<'run>(network: &'run Vpc, near: &'run Subnet, far: &Subnet, destination: IpNet) -> Option<&'run Id<{ Kind::Machine }>> {
     let local = match &network.provider {
-        Some(Provider::Google { .. }) => None,
-        Some(Provider::Digitalocean { .. }) => Some(&far.cidr),
-        None | Some(Provider::Aws { .. } | Provider::Azure { .. }) => network.blocks.iter().find(|block| block.contains(&far.cidr)),
+        Some(Provider::Google(_)) => None,
+        Some(Provider::Digitalocean(_)) => Some(&far.cidr),
+        None | Some(Provider::Aws(_) | Provider::Azure(_)) => network.blocks.iter().find(|block| block.contains(&far.cidr)),
     }?;
     let overriding = near.routes.iter().filter(|route| route.to.contains(&destination) && route.to.prefix_len() >= local.prefix_len());
     overriding.max_by_key(|route| route.to.prefix_len()).map(|route| &route.via)

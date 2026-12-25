@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 use zirbana::app::source::ImageDigest;
-use zirbana::hosting::{SelfHostedService, ServiceKind};
+use zirbana::hosting::{ResourceKind, SelfHostedService, ServiceKind};
 use zirbana::names::Name;
 use zirbana::quantities::Size;
 
@@ -50,23 +50,23 @@ impl ServiceEngine {
     const fn offering(self) -> Offering {
         match self {
             Self::Postgres => Offering {
-                serves: &[ServiceKind::RelationalDatabase],
+                serves: &[ServiceKind::Resource(ResourceKind::Postgres)],
                 ports: &[PORT, POOLER_PORT],
                 requirements: Some(Requirements { secrets: &[Generated::Password], volume: Some("/var/lib/postgresql") }),
             },
             Self::Valkey | Self::Redis => Offering {
-                serves: &[ServiceKind::Cache, ServiceKind::KeyValue],
+                serves: &[ServiceKind::Resource(ResourceKind::Cache), ServiceKind::Resource(ResourceKind::Kv)],
                 ports: const { &[NonZero::new(6379).unwrap()] },
                 requirements: Some(Requirements { secrets: &[Generated::Password], volume: Some("/data") }),
             },
             Self::Seaweedfs => Offering {
-                serves: &[ServiceKind::ObjectStorage],
+                serves: &[ServiceKind::Resource(ResourceKind::Bucket)],
                 ports: const { &[NonZero::new(8333).unwrap()] },
                 requirements: Some(Requirements { secrets: &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey], volume: Some("/data") }),
             },
             Self::Traefik => Offering { serves: &[ServiceKind::ReverseProxy], requirements: Some(Requirements { .. }), .. },
-            Self::Rustfs => Offering { serves: &[ServiceKind::ObjectStorage], .. },
-            Self::Zitadel => Offering { serves: &[ServiceKind::Identity], .. },
+            Self::Rustfs => Offering { serves: &[ServiceKind::Resource(ResourceKind::Bucket)], .. },
+            Self::Zitadel => Offering { serves: &[ServiceKind::Resource(ResourceKind::Identity)], .. },
             Self::Cloudflared => Offering { serves: &[], .. },
         }
     }
@@ -121,10 +121,10 @@ pub fn engines(selected: SelfHostedService) -> impl Iterator<Item = (ServiceKind
 #[must_use]
 pub fn interface(category: ServiceKind) -> Interface {
     match category {
-        ServiceKind::RelationalDatabase | ServiceKind::Queue | ServiceKind::Stream => Interface { engine: Some(ServiceEngine::Postgres), lengths: 1..=longest_name(), .. },
-        ServiceKind::ObjectStorage => Interface { engine: Some(ServiceEngine::Seaweedfs), lengths: 3..=63, separator: '-', routing: Routing::Proxied },
-        ServiceKind::Cache | ServiceKind::KeyValue => Interface { engine: Some(ServiceEngine::Valkey), .. },
-        ServiceKind::Identity => Interface { engine: Some(ServiceEngine::Zitadel), .. },
+        ServiceKind::Resource(ResourceKind::Postgres) | ServiceKind::Queue | ServiceKind::Resource(ResourceKind::Stream) => Interface { engine: Some(ServiceEngine::Postgres), lengths: 1..=longest_name(), .. },
+        ServiceKind::Resource(ResourceKind::Bucket) => Interface { engine: Some(ServiceEngine::Seaweedfs), lengths: 3..=63, separator: '-', routing: Routing::Proxied },
+        ServiceKind::Resource(ResourceKind::Cache) | ServiceKind::Resource(ResourceKind::Kv) => Interface { engine: Some(ServiceEngine::Valkey), .. },
+        ServiceKind::Resource(ResourceKind::Identity) => Interface { engine: Some(ServiceEngine::Zitadel), .. },
         ServiceKind::ReverseProxy => Interface { engine: Some(ServiceEngine::Traefik), .. },
         ServiceKind::Process | ServiceKind::SecretStore => Interface { .. },
     }
@@ -143,7 +143,7 @@ pub fn major(engine: ServiceEngine) -> NonZero<u16> {
 #[must_use]
 #[expect(clippy::expect_used, reason = "`main` and each category's kebab-case word are lowercase words joined by one `-`, all `Name` admits")]
 pub fn instance(category: ServiceKind) -> Name {
-    let word = if category == ServiceKind::RelationalDatabase { "main".to_owned() } else { category.to_string() };
+    let word = if category == ServiceKind::Resource(ResourceKind::Postgres) { "main".to_owned() } else { category.to_string() };
     Name::try_new(word).expect("a category's word")
 }
 
@@ -156,8 +156,8 @@ pub fn requirements(category: ServiceKind, engine: ServiceEngine) -> Option<Requ
 #[must_use]
 pub const fn memory_limit(category: ServiceKind) -> Option<Size> {
     match category {
-        ServiceKind::Cache => Some(Size(const { NonZero::new(512 << 20).unwrap() })),
-        ServiceKind::KeyValue => Some(Size(const { NonZero::new(1 << 30).unwrap() })),
+        ServiceKind::Resource(ResourceKind::Cache) => Some(Size(const { NonZero::new(512 << 20).unwrap() })),
+        ServiceKind::Resource(ResourceKind::Kv) => Some(Size(const { NonZero::new(1 << 30).unwrap() })),
         _ => None,
     }
 }

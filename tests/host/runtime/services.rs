@@ -83,7 +83,7 @@ async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[case] engine
     let grant = async |apps: &[&str]| case.apply(apps.iter().map(|app| ((*app).to_owned(), json!({"cache": { "cache": {} }}))).collect(), shared(ResourceKind::Cache, selection.as_slice())).await;
     let both = ["portfolio", "shop"];
     grant(&both).await?;
-    let held = case.stored(ServiceKind::Cache).await?;
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Cache)).await?;
     let port = recorded_port(&held, REDIS)?;
     let password = credential(&held, owner, Generated::Password)?;
     let peer_password = credential(&held, peer, Generated::Password)?;
@@ -130,8 +130,8 @@ async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[case] engine
     let program = format!("{engine}-cli");
     let auth = if engine == ServiceEngine::Redis { "REDISCLI_AUTH" } else { "VALKEYCLI_AUTH" };
     let probe = [program.as_str(), "-e", "ping"];
-    assert_matches!(command(&case, ServiceKind::Cache, &probe, Some(vec![format!("{auth}=wrong")])).await, Err(DockerError::Exited { status: 1, stderr, .. }) if stderr.contains("WRONGPASS"));
-    assert_eq!(str::from_utf8(&command(&case, ServiceKind::Cache, &probe, None).await?)?.trim(), "PONG");
+    assert_matches!(command(&case, ServiceKind::Resource(ResourceKind::Cache), &probe, Some(vec![format!("{auth}=wrong")])).await, Err(DockerError::Exited { status: 1, stderr, .. }) if stderr.contains("WRONGPASS"));
+    assert_eq!(str::from_utf8(&command(&case, ServiceKind::Resource(ResourceKind::Cache), &probe, None).await?)?.trim(), "PONG");
     if engine == ServiceEngine::Redis {
         let mut administrator = login(port, "default", admin).await?;
         for (command, arguments) in [
@@ -154,7 +154,7 @@ async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[case] engine
         assert!(redis::cmd("BF.ADD").arg((&bloom, "item")).query_async::<bool>(&mut user).await?);
         assert!(redis::cmd("BF.EXISTS").arg((&bloom, "item")).query_async::<bool>(&mut user).await?);
     }
-    let restart = async || restarted(&case, ServiceKind::Cache, engine, port, admin).await;
+    let restart = async || restarted(&case, ServiceKind::Resource(ResourceKind::Cache), engine, port, admin).await;
     restart().await?;
     assert!(logged(port, owner, password).await?, "the native ACL file restores the grant after restart");
     let mut default = login(port, "default", admin).await?;
@@ -174,7 +174,7 @@ async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[case] engine
     assert_eq!((logged(port, owner, &edited).await?, logged(port, owner, password).await?), (false, true));
 
     let acl = config.get("aclfile").ok_or_else(|| io::Error::other("the server returned no ACL file"))?;
-    let acl_file = async || command(&case, ServiceKind::Cache, &["cat", acl], None).await;
+    let acl_file = async || command(&case, ServiceKind::Resource(ResourceKind::Cache), &["cat", acl], None).await;
     let logins_on_disk = |contents: Vec<u8>| {
         let contents = String::from_utf8(contents)?;
         Ok::<_, Box<dyn Error>>(contents.lines().filter_map(|line| Some(line.strip_prefix("user ")?.split_once(' ')?.0.to_owned())).collect::<BTreeSet<_>>())
@@ -190,10 +190,10 @@ async fn cache_grants_survive_a_failed_sibling_and_acl_save_retry(#[case] engine
 
     let persisted = acl_file().await?;
     let directory = Path::new(acl).parent().and_then(Path::to_str).ok_or_else(|| io::Error::other("the ACL file has no parent directory"))?;
-    let mode = command(&case, ServiceKind::Cache, &["stat", "-c", "%a", directory], None).await?;
-    command(&case, ServiceKind::Cache, &["chmod", "a-w", directory], None).await?;
+    let mode = command(&case, ServiceKind::Resource(ResourceKind::Cache), &["stat", "-c", "%a", directory], None).await?;
+    command(&case, ServiceKind::Resource(ResourceKind::Cache), &["chmod", "a-w", directory], None).await?;
     let unsaved = deployment_failure(grant(&["portfolio"]).await);
-    command(&case, ServiceKind::Cache, &["chmod", str::from_utf8(&mode)?.trim(), directory], None).await?;
+    command(&case, ServiceKind::Resource(ResourceKind::Cache), &["chmod", str::from_utf8(&mode)?.trim(), directory], None).await?;
     assert_matches!(
         unsaved,
         Some(DeploymentError::At { subject: Subject::Declared(instance), source })
@@ -222,11 +222,11 @@ async fn durable_storage_preserves_writes_and_logins_after_restart_and_recreatio
     let key = format!("{user}:lock");
     let apply = async || case.apply(json!({"portfolio": {"sessions": { "kv": {} }}}), shared(ResourceKind::Kv, selection.as_slice())).await;
     apply().await?;
-    let held = case.stored(ServiceKind::KeyValue).await?;
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Kv)).await?;
     let port = recorded_port(&held, REDIS)?;
     let password = credential(&held, user, Generated::Password)?;
     let admin = secret(&held, Generated::Password)?;
-    let container = case.container(ServiceKind::KeyValue);
+    let container = case.container(ServiceKind::Resource(ResourceKind::Kv));
     let inspect = async || {
         let observed = case.docker.api().inspect_container(&container, None).await?;
         let volume = observed.mounts.into_iter().flatten().find(|mount| mount.destination.as_deref() == Some("/data")).and_then(|mount| mount.name).ok_or("Docker shows no volume at /data")?;
@@ -242,7 +242,7 @@ async fn durable_storage_preserves_writes_and_logins_after_restart_and_recreatio
     };
     acknowledge(&mut writer, "held").await?;
     drop(writer);
-    restarted(&case, ServiceKind::KeyValue, engine, port, admin).await?;
+    restarted(&case, ServiceKind::Resource(ResourceKind::Kv), engine, port, admin).await?;
     assert_eq!(inspect().await?, previous);
     let mut after = login(port, user, password).await?;
     assert_eq!(redis::cmd("GET").arg(&key).query_async::<String>(&mut after).await?, "held");
@@ -250,7 +250,7 @@ async fn durable_storage_preserves_writes_and_logins_after_restart_and_recreatio
     drop(after);
     case.docker.remove(&container).await?;
     apply().await?;
-    let again = case.stored(ServiceKind::KeyValue).await?;
+    let again = case.stored(ServiceKind::Resource(ResourceKind::Kv)).await?;
     let replacement = inspect().await?;
     assert_ne!(replacement.0, previous.0);
     assert_eq!((recorded_port(&again, REDIS)?, replacement.1), (port, previous.1), "recreating the instance retains its port and data volume");
@@ -291,7 +291,7 @@ async fn a_bucket_key_can_only_use_its_own_objects_and_can_reactivate_without_lo
         case.apply(resources.into_iter().filter_map(|(app, resources)| Some((app.to_owned(), resources?))).collect(), shared(ResourceKind::Bucket, &[])).await
     };
     apply(Some(json!({"lock": true}))).await?;
-    let held = case.stored(ServiceKind::ObjectStorage).await?;
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Bucket)).await?;
     let endpoint = format!("http://127.0.0.1:{}", recorded_port(&held, S3)?);
     let key = credential(&held, owner, Generated::AccessKeyId)?;
     let peer_key = credential(&held, peer, Generated::AccessKeyId)?;

@@ -2,9 +2,7 @@
 
 use core::cell::LazyCell;
 use core::num::NonZero;
-use std::collections::BTreeMap;
 
-use itertools::Itertools;
 use nonempty_collections::NEVec;
 
 use crate::app::App;
@@ -274,32 +272,31 @@ pub(crate) fn check(scope: &Scope<'_>) -> Vec<Refusal> {
         let offering = hosted.as_ref().filter(|offering| offering.serves() != ServiceKind::from(*service).server())?;
         Some(at.key("hosted").refuse(format!("{offering} supplies `{}`, and `{id}` serves `{service}`", offering.serves())))
     });
-    let hosted = environment.instances.iter().filter_map(|instance| Some((Address::from(&instance.id), instance.hosted.as_ref()?))).collect::<BTreeMap<_, _>>();
     let places = root.rows("place", &environment.place);
-    let placed = places.clone().flat_map(|(at, row @ Place { workload, on, replicas, .. })| {
-        let is_process = matches!(workload, Workload::Declared(address) if matches!(address.segments(), [Segment::App(_), Segment::Process(_)]));
-        let (copyable, offering) = match workload {
-            Workload::Service(_) => (Ok(false), None),
-            Workload::Declared(address) => match address.segments() {
-                [Segment::App(_), Segment::Process(_)] => {
-                    let found = ProcessReference::try_from(address).map_err(|invalid| invalid.to_string()).and_then(|reference| scope.process(&reference));
-                    (found.map(|found| found.is_none_or(|(_, process)| !process.run.is_task())), None)
-                }
-                [Segment::Container(_) | Segment::Daemon(_) | Segment::Instance(_)] => (scope.absent(address.clone()).map_or(Ok(false), Err), hosted.get(address)),
-                _ => (Err(format!("`{address}` is no process, container, daemon or instance")), None),
-            },
-        };
-        let sizes = [row.memory.map(|_| "memory"), row.cpus.map(|_| "cpus"), row.gpus.map(|_| "gpus")].into_iter().flatten().filter(|_| copyable.is_ok() && !is_process);
-        let sizes = sizes.map(|field| at.key(field).refuse(format!("a rule sizes the process of an app alone, and {workload} is none"))).collect_vec();
-        let refused = match copyable {
-            Err(reason) => Some(at.key("workload").refuse(reason)),
-            Ok(false) if *replicas != Replicas::default() => Some(at.key("replicas").refuse(format!("{workload} runs once. A process that runs continuously can have copies"))),
-            Ok(_) => None,
-        };
-        let supplied = on.as_ref().and(offering).map(|offering| at.key("on").refuse(format!("{offering} runs {workload}, so no machine does. Leave out `on`, or `hosted` of the instance")));
-        let unlocated = on.iter().flatten().filter_map(|machine| Some(at.key("on").refuse(format!("{}, so {workload} cannot run there", scope.absent(machine)?))));
-        refused.into_iter().chain(sizes).chain(supplied).chain(unlocated).chain(listed(&at.key("on"), on.iter().flatten())).collect_vec()
-    });
-    let twice = repeated(places.map(|(at, place)| (&place.workload, at)), |workload| format!("another rule already places {workload}"));
-    instances.into_iter().chain(mismatched).chain(placed).chain(twice).collect()
+    let twice = repeated(places.clone().map(|(at, place)| (&place.workload, at)), |workload| format!("another rule already places {workload}"));
+    instances.into_iter().chain(mismatched).chain(places.flat_map(|(at, place)| check_place(scope, &at, place))).chain(twice).collect()
+}
+
+fn check_place(scope: &Scope<'_>, at: &Site, Place { workload, on, replicas, memory, cpus, gpus }: &Place) -> Vec<Refusal> {
+    let process = if let Workload::Declared(address) = workload { ProcessReference::try_from(address).ok() } else { None };
+    let (unknown, is_copied) = match (workload, &process) {
+        (_, Some(reference)) => match scope.process(reference) {
+            Ok(found) => (None, found.is_none_or(|(_, held)| !held.run.is_task())),
+            Err(reason) => (Some(reason), true),
+        },
+        (Workload::Service(_), None) => (None, false),
+        (Workload::Declared(address), None) => match address.segments() {
+            [Segment::Container(_) | Segment::Daemon(_) | Segment::Instance(_)] => (scope.absent(address.clone()), false),
+            _ => (Some(format!("`{address}` is no process, container, daemon or instance")), false),
+        },
+    };
+    let is_known = unknown.is_none();
+    let copies = (is_known && !is_copied && *replicas != Replicas::default()).then(|| ("replicas", format!("{workload} runs once. A process that runs continuously can have copies")));
+    let sizes = [memory.map(|_| "memory"), cpus.map(|_| "cpus"), gpus.map(|_| "gpus")].into_iter().flatten().filter(|_| is_known && process.is_none());
+    let sizes = sizes.map(|field| (field, format!("a rule sizes the process of an app alone, and {workload} is none")));
+    let offering = on.as_ref().and_then(|_| scope.environment.instances.iter().find(|instance| Workload::from(&instance.id) == *workload)?.hosted.as_ref());
+    let supplied = offering.map(|held| ("on", format!("{held} runs {workload}, so no machine does. Leave out `on`, or `hosted` of the instance")));
+    let unlocated = on.iter().flatten().filter_map(|machine| Some(("on", format!("{}, so {workload} cannot run there", scope.absent(machine)?))));
+    let refused = unknown.map(|reason| ("workload", reason)).into_iter().chain(copies).chain(sizes).chain(supplied).chain(unlocated);
+    refused.map(|(field, reason)| at.key(field).refuse(reason)).chain(listed(&at.key("on"), on.iter().flatten())).collect()
 }

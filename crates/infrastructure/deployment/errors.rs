@@ -16,7 +16,7 @@ use zirbana::errors::{InvalidValue, Refusal, Subject};
 use zirbana::names::{Key, Name};
 use zirbana::project::DocumentError;
 use zirbana::quantities::Duration;
-use zirbana::reference::{Address, Kind, Segment, reserved};
+use zirbana::reference::{Address, Kind, Segment};
 use zirbana_accounts::ProviderError;
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, EcosystemError, SourceError};

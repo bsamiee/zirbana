@@ -69,7 +69,7 @@ async fn shared_postgres_preserves_data_and_repairs_only_the_affected_share() ->
     fs_err::write(sql.join("README.md"), "not a SQL declaration")?;
     let both = async |allow: &[&str]| case.apply(json!({"portfolio": portfolio(allow), "shop": shop()}), shared(ResourceKind::Postgres, &[])).await;
     both(&[]).await?;
-    let held = case.stored(ServiceKind::RelationalDatabase).await?;
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
     let address = endpoints(&held)?;
     let pooler = address.pooler.ok_or("no pooler port")?;
     let secret = password(&held, PORTFOLIO)?;
@@ -213,7 +213,7 @@ async fn a_failed_declaration_leaves_no_tables_and_the_same_database_accepts_the
         Some(DeploymentError::At { subject: Subject::Declared(owner), source: deref!(DeploymentError::Postgres(PostgresError::Docker(deref!(DockerError::Exited { command, status: 3, stderr, .. })))) })
             if owner.to_string() == "app:blog/database:db" && command == "psql" && stderr.contains("type \"nonexistent_type\" does not exist")
     );
-    let held = case.stored(ServiceKind::RelationalDatabase).await?;
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
     let address = endpoints(&held)?;
     let mut before = login(address.server, "postgres", address.password, BLOG).await?;
     let catalog = "SELECT oid::text, to_regclass('half') IS NOT NULL, to_regclass('unresolvable') IS NOT NULL FROM pg_database WHERE datname = current_database()";

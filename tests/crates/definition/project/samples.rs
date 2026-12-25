@@ -99,6 +99,14 @@ fn text(node: &Value, name: &str) -> String {
         "cwd" => "/srv/shop",
         "endpoint" => "https://endpoint.example.com/v1",
         "unix" => "/run/incus.socket",
+        "key" | "hostKey" | "hostAuthority" if node.get("pattern").is_some_and(|pattern| pattern.as_str().is_some_and(|pattern| pattern.contains("AAAA"))) =>
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti ops@example.com",
+        "hostKey" => "ssh-ed25519",
+        "certificate" => "ssh-ed25519-cert-v01@openssh.com AAAAIHNz ops",
+        "keyExchange" => "curve25519-sha256",
+        "cipher" => "aes256-ctr",
+        "mac" => "hmac-sha2-256",
+        "compression" => "zlib",
         _ => match node.get("format").and_then(Value::as_str) {
             Some("uri") => return format!("https://{word}.example.com/v1"),
             Some("ip" | "ipv4") => "192.0.2.7",

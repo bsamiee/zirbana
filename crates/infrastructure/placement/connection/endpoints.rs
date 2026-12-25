@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use url::Host;
 use validated::Validated;
-use zirbana::hosting::ServiceKind;
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::names::Name;
 
 use super::Credential;
@@ -113,7 +113,7 @@ pub(super) fn endpoint<'target>(
         port,
         pool: pooler.map(|(pooled, listens)| PostgresPool::Shared { host: pooled, port: listens }),
         reader: None,
-        region: (category == ServiceKind::ObjectStorage).then(|| REGION.to_owned()),
+        region: (category == ServiceKind::Resource(ResourceKind::Bucket)).then(|| REGION.to_owned()),
         tls: Tls::Disabled,
     });
     endpoint.ok().map(Cow::Owned).map_err(|missing| PlanError::unpublished(instance, missing.as_ref().as_slice()))

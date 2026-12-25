@@ -99,7 +99,7 @@ fn allocated(machine: &Machine, state: &Snapshot) -> Result<Option<Recorded>, De
 async fn compute(accounts: &Accounts, machine: &Machine) -> Result<Account, AccountError> { accounts.compute(&machine.capacity, machine.origin.id()).await }
 
 fn launches(machine: &Machine) -> Result<(), DeploymentError> {
-    machine.capacity.launches().ok_or_else(|| unsupported(machine, "state the image a new server launches from, or the ID of an existing one as `existing` or `adopt`"))
+    matches!(machine.reach(), Reach::Created(_)).ok_or_else(|| unsupported(machine, "state the image a new server launches from, or the ID of an existing one as `existing` or `adopt`"))
 }
 
 fn fits(capacity: &Capacity, instance: &Observation<machines::Machine>) -> bool { size(capacity).zip(provider(capacity)).is_some_and(|(size, provider)| size.matches(&instance.observed, provider)) }
@@ -113,7 +113,7 @@ pub(crate) fn provider_scope(capacity: &Capacity) -> Result<Value, serde_json::E
 // --- [LIFECYCLE]
 
 pub(crate) fn work(machine: &Machine) -> Result<Value, serde_json::Error> {
-    let login = machine.server_connection().map(|login| (login.user, login.private));
+    let login = login(machine).ok().map(|login| (login.user, login.private));
     Ok(serde_json::json!({ "capacity": serde_json::to_value(&machine.capacity)?, "origin": serde_json::to_value(&machine.origin)?, "login": serde_json::to_value(login)? }))
 }
 
@@ -134,7 +134,7 @@ pub(crate) async fn converge(
         launches(machine)?;
         let public = login_key(&connections.login(machine).await?).to_openssh().map_err(|error| unsupported(machine, error.to_string()))?;
         let label = format!("{}.{}", machine.id.name(), connections.project);
-        let launch = size(&machine.capacity).zip(machine.server_connection().and_then(|login| launch(&machine.capacity, &login)));
+        let launch = size(&machine.capacity).zip(launch(&machine.capacity, &login(machine)?));
         let (size, launch) = launch.ok_or_else(|| unsupported(machine, "there is no server creation request"))?;
         let request = machines::Request { name: &label, size: &size, boot: BootDisk::default(), network: attachment, public_key: &public, launch: &launch };
         Ok(ordering.create(machines, request).await?)
@@ -191,7 +191,7 @@ async fn answered<T>(read: impl AsyncFn() -> Result<T, BootError>) -> Result<T, 
 }
 
 pub(crate) async fn first_login(connections: &Connections<'_>, machine: &Machine, state: &Snapshot) -> Result<zirbana_ssh::Client, DeploymentError> {
-    let policy = machine.server_connection().ok_or_else(|| unsupported(machine, "the provider server has no SSH connection policy"))?;
+    let policy = login(machine)?;
     let held = allocated(machine, state)?.ok_or_else(|| unsupported(machine, "the server is awaiting provisioning"))?;
     let Identity { id, .. } = &held.identity;
     let addressed = answered(async || {
@@ -211,7 +211,7 @@ pub(crate) async fn first_login(connections: &Connections<'_>, machine: &Machine
 }
 
 pub(crate) async fn initialized(machine: &Machine, connection: zirbana_ssh::Client, state: &Snapshot, within: Duration) -> Result<zirbana_ssh::Client, DeploymentError> {
-    if !machine.capacity.launches() || state.hosts.contains_key(machine.id.name()) {
+    if !matches!(machine.reach(), Reach::Created(_)) || state.hosts.contains_key(machine.id.name()) {
         return Ok(connection);
     }
     let mut host = zirbana_machine::Machine::from(connection);

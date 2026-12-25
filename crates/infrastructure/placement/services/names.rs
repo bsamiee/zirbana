@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use itertools::Itertools;
 use zirbana::errors::{InvalidValue, Refusal, Site, Subject, repeated};
-use zirbana::hosting::{HostedService, ServiceKind};
+use zirbana::hosting::{HostedService, ResourceKind, ServiceKind};
 use zirbana::names::Name;
 use zirbana::provider::aws;
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
@@ -45,9 +45,9 @@ fn spelled(owner: &Address, separator: &str) -> String { owner.segments().iter()
 #[must_use]
 pub fn resource_name(owner: &Address, category: ServiceKind) -> String { spelled(owner, &interface(category).separator.to_string()) }
 
-pub(crate) fn sender_role(sender: &Address) -> String { resource_name(sender, ServiceKind::RelationalDatabase) }
+pub(crate) fn sender_role(sender: &Address) -> String { resource_name(sender, ServiceKind::Resource(ResourceKind::Postgres)) }
 
-fn companion(category: ServiceKind) -> Option<&'static str> { (category == ServiceKind::RelationalDatabase).then_some(POOLER) }
+fn companion(category: ServiceKind) -> Option<&'static str> { (category == ServiceKind::Resource(ResourceKind::Postgres)).then_some(POOLER) }
 
 pub(super) fn derived(category: ServiceKind, owner: Option<&Address>) -> Result<Name, InvalidValue> {
     let service = instance(category);
@@ -71,7 +71,7 @@ pub(crate) fn collisions<P: ServicePlacement>(instances: &[Instance<P>], within:
     let (services, long): (Vec<_>, Vec<_>) = services.partition_result();
     let shares = instances.iter().flat_map(|instance| {
         let server = instance.name();
-        let scope = match instance.placed.provider().filter(|_| instance.category == ServiceKind::ObjectStorage) {
+        let scope = match instance.placed.provider().filter(|_| instance.category == ServiceKind::Resource(ResourceKind::Bucket)) {
             Some(HostedService::AwsObjectStorage(_)) => "Amazon S3".to_owned(),
             Some(HostedService::DigitaloceanSpaces(spaces)) => format!("DigitalOcean Spaces in {}", spaces.region),
             Some(offering) => offering.to_string(),

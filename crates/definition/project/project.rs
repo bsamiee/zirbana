@@ -7,6 +7,7 @@ use nonempty_collections::NEVec;
 use petgraph::algo::tarjan_scc;
 use petgraph::graphmap::{DiGraphMap, NodeTrait};
 use schemars::generate::SchemaSettings;
+use schemars::transform::RecursiveTransform;
 use serde_json::Value;
 use serde_with::{DeserializeFromStr, SerializeDisplay};
 
@@ -25,7 +26,7 @@ use crate::quantities::Duration;
 use crate::reference::{Address, Kind, Origin, ResourceOptions, Segment};
 use crate::resource::Request;
 use crate::resource::postgres::check_settings;
-use crate::schema::{Annotation, OmitNull, builder, record};
+use crate::schema::{Annotation, omit_null, builder, record};
 use crate::telemetry::Telemetry;
 use crate::{app, environment, hosting, local};
 
@@ -135,7 +136,7 @@ impl Document {
     pub fn write_json(&self, destination: impl std::io::Write) -> serde_json::Result<()> { serde_json::to_writer(destination, self) }
 
     #[must_use]
-    pub fn schema() -> schemars::Schema { SchemaSettings::draft2020_12().with_transform(OmitNull).into_generator().into_root_schema_for::<Self>() }
+    pub fn schema() -> schemars::Schema { SchemaSettings::draft2020_12().with_transform(RecursiveTransform(omit_null)).into_generator().into_root_schema_for::<Self>() }
 }
 
 #[derive(Debug)]
@@ -185,7 +186,7 @@ impl Renames {
     }
 
     #[must_use]
-    pub fn is_empty(&self) -> bool { self.0.is_empty() }
+    pub const fn is_empty(&self) -> bool { self.0.is_empty() }
 
     #[must_use]
     pub fn current(&self, recorded: &Address) -> Address {
@@ -309,7 +310,7 @@ fn check_aliases(declarations: &[Declaration<'_>]) -> Vec<Refusal> {
 }
 
 fn misnamed(address: &Address, former: &Address) -> Option<String> {
-    let form = |address: &Address| match address.segments() {
+    let form = |held: &Address| match held.segments() {
         [Segment::App(_), shared @ (Segment::Bucket(_) | Segment::Queue(_))] => vec![Kind::from(shared)],
         segments => segments.iter().map(Kind::from).collect(),
     };

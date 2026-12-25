@@ -366,14 +366,14 @@ fn check_machines(scope: &Scope<'_>) -> Vec<Refusal> {
 
 fn check_retirements(scope: &Scope<'_>) -> Vec<Refusal> {
     let Scope { environment, site, .. } = scope;
-    let retired = site.rows("retireMachines", &environment.retire_machines).filter_map(|(at, retirement @ Retirement { machine, .. })| match scope.absent(machine) {
+    let refused = site.rows("retireMachines", &environment.retire_machines).filter_map(|(at, retirement @ Retirement { machine, .. })| match scope.absent(machine) {
         None => {
             let reason = format!("`{machine}` is still declared. Remove it from `machines` to retire it");
             Some(Refusal { related: Box::new([Site::from(machine)]), ..at.key("machine").refuse(reason) })
         }
         Some(_) => retirement.check(&at),
     });
-    retired.chain(listed(&site.key("retireMachines"), environment.retire_machines.iter().map(|retired| &retired.machine))).collect()
+    refused.chain(listed(&site.key("retireMachines"), environment.retire_machines.iter().map(|retirement| &retirement.machine))).collect()
 }
 
 // --- [ADDRESSES]

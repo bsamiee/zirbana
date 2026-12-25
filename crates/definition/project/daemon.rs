@@ -85,7 +85,7 @@ impl Daemon {
     }
 
     pub(crate) fn check(&self, at: &Site) -> impl Iterator<Item = Refusal> + use<> {
-        let refuse = |at: Site, reason: &str| at.refuse(format!("`{}` {reason}", self.id));
+        let refuse = |field: Site, reason: &str| field.refuse(format!("`{}` {reason}", self.id));
         let scope = self.scope_at(at);
         let started = match (scope, self.keep.start) {
             (Scope::User, Some(Start::Boot)) => Some("starts at `boot`, where the `user` scope starts at `login`. State `scope` as `system`, or omit `start`"),

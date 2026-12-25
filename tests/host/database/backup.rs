@@ -30,8 +30,8 @@ const KEY: AccessKey<'static> = AccessKey { id: "archive", secret: "archive-secr
 async fn a_timer_archives_with_nothing_but_its_variable_and_keeps_the_stated_copies() -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-archive").await?;
     case.apply(json!({"docs": {"db": {"postgres": {}}}}), shared(ResourceKind::Postgres, &[])).await?;
-    let held = case.stored(ServiceKind::RelationalDatabase).await?;
-    let name = zirbana_placement::catalog::instance(ServiceKind::RelationalDatabase);
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
+    let name = zirbana_placement::catalog::instance(ServiceKind::Resource(ResourceKind::Postgres));
 
     let image = ServiceEngine::Seaweedfs.image();
     let image = PinnedImage::new(&image.reference, image.digest.clone(), None);
@@ -84,7 +84,7 @@ async fn a_database_restores_with_its_rows_in_a_disposable_server_that_leaves_wi
     let case = LocalServices::new("host-restore").await?;
     let document = case.document(&json!({"docs": {"db": {"postgres": {}}}}), &shared(ResourceKind::Postgres, &[]));
     case.apply_document(&document).await?;
-    let held = case.stored(ServiceKind::RelationalDatabase).await?;
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
     let mut session = PgConnection::connect_with(&endpoints(&held)?.options("docs_db")?).await?;
     sqlx::raw_sql("CREATE TABLE public.note (id int PRIMARY KEY); INSERT INTO public.note SELECT generate_series(1, 37)").execute(&mut session).await?;
     session.close().await?;

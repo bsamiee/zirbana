@@ -5,6 +5,7 @@ use nonempty_collections::NEVec;
 use rstest::rstest;
 use zirbana::App;
 use zirbana::errors::Site;
+use zirbana::machine::{Reach, ServerConnection};
 use zirbana::names::{Key, Name};
 use zirbana::project::Document;
 use zirbana::reference::Address;
@@ -57,26 +58,30 @@ fn a_zone_is_served_when_the_engine_adopts_it_or_a_route_in_it_is_public(#[case]
 }
 
 #[rstest]
-#[case::reached_over_ssh(r#""capacity":{"ssh":{"host":"a.internal"}}"#, true, None)]
-#[case::priced(r#""capacity":{"digitalocean.droplet":{"size":"s"}}"#, false, None)]
-#[case::bought(r#""capacity":{"digitalocean.droplet":{"size":"s","region":"r","launch":{"image":"i"}}}"#, true, Some(("root", 22, false)))]
-#[case::found(r#""existing":"1","capacity":{"digitalocean.droplet":{"size":"s"}},"connection":{"user":"deploy","port":2222,"private":true}"#, true, Some(("deploy", 2222, true)))]
+#[case::reached_over_ssh(r#""capacity":{"ssh":{"host":"a.internal"}}"#, "direct root:22 None")]
+#[case::priced(r#""capacity":{"digitalocean.droplet":{"size":"s"}}"#, "priced")]
+#[case::bought(r#""capacity":{"digitalocean.droplet":{"size":"s","region":"r","launch":{"image":"i"}}}"#, "created root:22 Some(false)")]
+#[case::found(r#""existing":"1","capacity":{"digitalocean.droplet":{"size":"s"}},"connection":{"user":"deploy","port":2222,"private":true}"#, "found deploy:2222 Some(true)")]
 #[case::bought_without_a_public_address(
     r#""capacity":{"google.compute":{"project":"p","zone":"z","machineType":"m","launch":{"image":"i","subnetwork":"n"}}},"connection":{"user":"deploy"}"#,
-    true,
-    Some(("deploy", 22, true))
+    "created deploy:22 Some(true)"
 )]
 #[case::bought_with_a_public_address(
     r#""capacity":{"google.compute":{"project":"p","zone":"z","machineType":"m","launch":{"image":"i","subnetwork":"n","externalIp":true}}},"connection":{"user":"deploy"}"#,
-    true,
-    Some(("deploy", 22, false))
+    "created deploy:22 Some(false)"
 )]
-#[case::found_at_whatever_address_it_has(r#""existing":"1","capacity":{"google.compute":{"project":"p","zone":"z","machineType":"m"}}"#, true, Some(("root", 22, false)))]
-fn a_server_is_reached_as_its_offering_and_origin_say(#[case] stated: &str, #[case] reached: bool, #[case] login: Option<(&str, u16, bool)>) -> Result<(), Failure> {
+#[case::found_at_whatever_address_it_has(r#""existing":"1","capacity":{"google.compute":{"project":"p","zone":"z","machineType":"m"}}"#, "found root:22 None")]
+fn a_server_is_reached_as_its_offering_and_origin_say(#[case] stated: &str, #[case] want: &str) -> Result<(), Failure> {
     let document = production(&format!(r#""machines":[{{"id":"machine:web",{stated}}}]"#))?;
     let machine = document.environments.iter().flat_map(|environment| &environment.machines).next().ok_or("the machine")?;
-    let connection = machine.server_connection();
-    assert_eq!((machine.uses_ssh(), connection.as_ref().map(|held| (held.user.as_ref(), held.port.get(), held.private))), (reached, login));
+    let written = |way: &str, ServerConnection { user, port, private }: ServerConnection| format!("{way} {user}:{port} {private:?}");
+    let reached = match machine.reach() {
+        Reach::Direct(_, login) => written("direct", login),
+        Reach::Created(login) => written("created", login),
+        Reach::Found(login) => written("found", login),
+        Reach::Priced => "priced".to_owned(),
+    };
+    assert_eq!(reached, want);
     Ok(())
 }
 
@@ -150,8 +155,8 @@ fn a_disk_moves_within_its_zone_and_a_snapshot_within_its_region(#[case] from: &
     let assets = r#""disks":[{"id":"disk:data","on":"machine:from","size":"1GB"}],"snapshots":[{"id":"snapshot:copy","source":"disk:data"}]"#;
     let document = production(&format!(r#""machines":[{{"id":"machine:from","capacity":{from}}},{{"id":"machine:to","capacity":{to}}}],{assets}"#))?;
     let environment = document.environments.first().ok_or("the environment")?;
-    let [source, target] = environment.machines.as_array().ok_or("two machines")?.each_ref().map(|machine| machine.capacity.provider_scope().map(|scope| scope.location));
-    let (source, target) = source.zip(target).ok_or("two provider locations")?;
+    let [source, target] = environment.machines.as_array().ok_or("two machines")?.each_ref().map(|machine| machine.capacity.provider_scope());
+    let (source, target) = source.zip(target).ok_or("two provider scopes")?;
     let compatible = |held, wanted| environment.assets().map(|asset| asset.compatible_with(held, wanted)).collect_vec();
     assert_eq!([compatible(source, target), compatible(target, source)], [want.to_vec(), want.to_vec()], "a disk, then a snapshot, in both directions");
     Ok(())

@@ -88,8 +88,8 @@ text! {
 
 impl Name {
     pub fn derived(prefix: &Self, claim: &str, suffix: Option<&str>) -> Result<Self, InvalidValue> {
-        let named = |claim: &str| {
-            let name = Self::try_new(format!("{prefix}-{claim}"))?;
+        let named = |end: &str| {
+            let name = Self::try_new(format!("{prefix}-{end}"))?;
             suffix.map_or(Ok(()), |suffix| Self::check(&format!("{name}-{suffix}"))).map(|()| name)
         };
         named(claim).or_else(|_| named(&hex::encode(&hmac_sha256::Hash::hash(claim.as_bytes())[..16])))

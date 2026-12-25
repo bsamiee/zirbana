@@ -136,6 +136,7 @@ pub enum Provider {
 
 #[record]
 #[schemars(inline)]
+#[expect(clippy::struct_field_names, reason = "Each field is the option a team writes")]
 pub struct Region {
     pub region: ProviderName,
     pub credential: Option<VariableName> = None,
@@ -143,6 +144,7 @@ pub struct Region {
 
 #[record]
 #[schemars(inline)]
+#[expect(clippy::struct_field_names, reason = "Each field is the option a team writes")]
 pub struct ResourceGroup {
     pub subscription: ProviderName,
     pub resource_group: ProviderName,
@@ -233,6 +235,7 @@ pub enum Mesh {
 
 #[record]
 #[schemars(inline)]
+#[expect(clippy::struct_field_names, reason = "Each field is the option a team writes")]
 pub struct Tailnet {
     pub tailnet: ProviderName,
     pub credential: Option<VariableName> = None,
@@ -300,10 +303,10 @@ pub fn check_operators(root: &Site, environment: &Environment, ingress: Option<&
     refused.collect()
 }
 
-fn check_network(network: &Vpc, at: &Site) -> Vec<Refusal> {
-    let blocks = at.rows("blocks", &network.blocks);
+fn check_network(network: &Vpc, root: &Site) -> Vec<Refusal> {
+    let blocks = root.rows("blocks", &network.blocks);
     let native = iter::once(&network.origin).chain(network.subnets.iter().map(|subnet| &subnet.origin)).any(|origin| origin.id().is_some());
-    let unowned = (network.provider.is_none() && native).then(|| at.key("provider").refuse("a native ID needs the provider that issued it"));
+    let unowned = (network.provider.is_none() && native).then(|| root.key("provider").refuse("a native ID needs the provider that issued it"));
     let unfit = match &network.provider {
         Some(provider @ Provider::Aws(_)) if network.origin == Origin::Create => {
             let assigned = |block: &IpNet| block.addr().is_ipv6().then(|| format!("AWS creates a VPC of IPv4 blocks alone, and `{block}` is IPv6"));
@@ -315,16 +318,16 @@ fn check_network(network: &Vpc, at: &Site) -> Vec<Refusal> {
         }
         _ => Vec::new(),
     };
-    let spelled = at.rows("operators", &network.operators).chain(blocks.clone()).filter_map(canonical);
+    let spelled = root.rows("operators", &network.operators).chain(blocks.clone()).filter_map(canonical);
     spelled.chain(unowned).chain(unfit).chain(overlapping(blocks)).collect()
 }
 
-fn check_subnet(scope: &Scope<'_>, network: &Vpc, subnet: &Subnet, at: &Site) -> Vec<Refusal> {
+fn check_subnet(scope: &Scope<'_>, network: &Vpc, subnet: &Subnet, root: &Site) -> Vec<Refusal> {
     let Subnet { cidr, machines, location, origin, .. } = subnet;
     let provider = network.provider.as_ref();
-    let outside = network.blocks.iter().all(|block| !block.contains(cidr)).then(|| at.key("cidr").refuse(format!("`{cidr}` is outside the blocks of `{}`", network.id)));
-    let unfit = provider.filter(|_| *origin == Origin::Create).and_then(|provider| provider.unfit(cidr)).map(|reason| at.key("cidr").refuse(reason));
-    let misplaced = provider.and_then(|provider| provider.misplaced(subnet)).map(|reason| at.key("location").refuse(reason));
+    let outside = network.blocks.iter().all(|block| !block.contains(cidr)).then(|| root.key("cidr").refuse(format!("`{cidr}` is outside the blocks of `{}`", network.id)));
+    let unfit = provider.filter(|_| *origin == Origin::Create).and_then(|provider| provider.unfit(cidr)).map(|reason| root.key("cidr").refuse(reason));
+    let misplaced = provider.and_then(|provider| provider.misplaced(subnet)).map(|reason| root.key("location").refuse(reason));
     let apart = |id: &Id<{ Kind::Machine }>| {
         let (provider, capacity) = (provider?, &scope.machine(id)?.capacity);
         let foreign = (!provider.hosts(capacity)).then(|| format!("`{id}` is at another provider, account or region than `{}`", network.id));
@@ -334,14 +337,14 @@ fn check_subnet(scope: &Scope<'_>, network: &Vpc, subnet: &Subnet, at: &Site) ->
         };
         foreign.or_else(zoned)
     };
-    let members = at.rows("machines", machines).filter_map(|(at, id)| Some(at.refuse(scope.absent(id).or_else(|| apart(id))?)));
-    let single = [canonical((at.key("cidr"), cidr)), outside, unfit, misplaced];
-    let routes = check_routes(scope.environment, network, subnet, at);
-    single.into_iter().flatten().chain(members).chain(listed(&at.key("machines"), machines)).chain(routes).chain(check_nat(network, subnet, at)).collect()
+    let members = root.rows("machines", machines).filter_map(|(at, id)| Some(at.refuse(scope.absent(id).or_else(|| apart(id))?)));
+    let single = [canonical((root.key("cidr"), cidr)), outside, unfit, misplaced];
+    let routes = check_routes(scope.environment, network, subnet, root);
+    single.into_iter().flatten().chain(members).chain(listed(&root.key("machines"), machines)).chain(routes).chain(check_nat(network, subnet, root)).collect()
 }
 
-fn check_routes(environment: &Environment, network: &Vpc, Subnet { cidr, machines, routes, .. }: &Subnet, at: &Site) -> Vec<Refusal> {
-    let rows = at.rows("routes", routes);
+fn check_routes(environment: &Environment, network: &Vpc, Subnet { cidr, machines, routes, .. }: &Subnet, root: &Site) -> Vec<Refusal> {
+    let rows = root.rows("routes", routes);
     let twice = repeated(rows.clone().map(|(at, route)| (route.to.trunc(), at)), |to| format!("`{to}` is routed already"));
     let taken = |to: IpNet| match &network.provider {
         _ if to.addr().is_ipv4() != cidr.addr().is_ipv4() => Some(format!("`{to}` has another address family than `{cidr}`")),
@@ -372,8 +375,8 @@ fn check_routes(environment: &Environment, network: &Vpc, Subnet { cidr, machine
     refused.chain(twice).collect()
 }
 
-fn check_nat(network: &Vpc, Subnet { routes, nat, .. }: &Subnet, at: &Site) -> Vec<Refusal> {
-    let at = at.key("nat");
+fn check_nat(network: &Vpc, Subnet { routes, nat, .. }: &Subnet, root: &Site) -> Vec<Refusal> {
+    let at = root.key("nat");
     match (&network.provider, nat) {
         (_, None) => Vec::new(),
         (Some(Provider::Digitalocean(_)), Some(Nat { size, origin, .. })) => {
@@ -387,8 +390,8 @@ fn check_nat(network: &Vpc, Subnet { routes, nat, .. }: &Subnet, at: &Site) -> V
 }
 
 fn check_members(scope: &Scope<'_>) -> Vec<Refusal> {
-    let members = scope.site.rows("networks", &scope.environment.networks).flat_map(|(at, network)| {
-        let machines = at.rows("subnets", &network.subnets).flat_map(|(at, subnet)| at.rows("machines", &subnet.machines).unique_by(|&(_, id)| id));
+    let members = scope.site.rows("networks", &scope.environment.networks).flat_map(|(within, network)| {
+        let machines = within.rows("subnets", &network.subnets).flat_map(|(within, subnet)| within.rows("machines", &subnet.machines).unique_by(|&(_, id)| id));
         let is_hosted = |id: &Id<{ Kind::Machine }>| network.provider.as_ref().zip(scope.machine(id)).is_some_and(|(provider, machine)| provider.hosts(&machine.capacity));
         machines.filter(|&(_, id)| is_hosted(id)).map(|(at, id)| (id, at)).collect_vec()
     });

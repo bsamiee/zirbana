@@ -117,7 +117,7 @@ impl Machine {
             || {
                 let hardware = [server.filter(|_| !is_resized).map(|server| &server.observed.hardware), offered.map(|offer| &offer.hardware)];
                 let known = || hardware.into_iter().flatten();
-                let is_expected = !matches!(declaration.capacity, Capacity::Ssh(_)) && (self.provision.is_some() || server.is_some() || !declaration.uses_ssh() && offered.is_some());
+                let is_expected = !matches!(declaration.capacity, Capacity::Ssh(_)) && (self.provision.is_some() || server.is_some() || declaration.reach() == Reach::Priced && offered.is_some());
                 let needs_offer = matches!(self.provision, Some(Provision::Allocate | Provision::Resize)) || self.provision.is_none() && server.is_none();
                 let disk = matches!(self.provision, Some(Provision::Allocate | Provision::Initialize)).then(|| if let Some(Storage::Included(bytes)) = offered?.storage { Some(bytes) } else { None });
                 Limits {

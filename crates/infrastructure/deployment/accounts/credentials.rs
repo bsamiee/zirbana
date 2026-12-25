@@ -145,7 +145,7 @@ impl From<&HostedService> for Secret {
 }
 
 impl From<&Mesh> for Secret {
-    fn from(mesh: &Mesh) -> Self { Self::credential(mesh.credential_scope(), if matches!(mesh, Mesh::Netbird { .. }) { NETBIRD } else { TAILSCALE }) }
+    fn from(mesh: &Mesh) -> Self { Self::credential(mesh.credential_scope(), if matches!(mesh, Mesh::Netbird(_)) { NETBIRD } else { TAILSCALE }) }
 }
 
 impl From<&Provider> for Secret {

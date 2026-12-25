@@ -44,7 +44,7 @@ impl Kept {
 
     fn serving<P: ServicePlacement>(&self, instances: &[Instance<P>]) -> BTreeMap<Name, Serving<'_>> {
         let serving = instances.iter().filter_map(|instance| {
-            let credential = |secret| if instance.category == ServiceKind::ObjectStorage { Credential::Key { id: secret, secret } } else { Credential::Password(secret) };
+            let credential = |secret| if instance.category == ServiceKind::Resource(ResourceKind::Bucket) { Credential::Key { id: secret, secret } } else { Credential::Password(secret) };
             let credentials = self.secrets.get(&instance.name)?.iter().map(|(login, secret)| (login.as_str(), credential(secret))).collect();
             let endpoint = if instance.placed.engine().is_some() { ServiceEndpoint::Machine(&self.ports) } else { ServiceEndpoint::Hosted(&self.objects) };
             Some((instance.name.clone(), Serving { endpoint, credentials }))

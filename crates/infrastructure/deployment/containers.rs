@@ -120,7 +120,7 @@ pub(crate) fn spec<I>(
 
 pub fn expiry(lifetime: Lifetime) -> Result<Option<zirbana_docker::expiry::Lifetime>, DockerError> {
     match lifetime {
-        Lifetime::Expiring { time, renew } => zirbana_docker::expiry::Lifetime::new(*time.as_ref(), renew.is_some()).map(Some),
+        Lifetime::Expiring { time, renew } => zirbana_docker::expiry::Lifetime::new(*time.as_ref(), *renew).map(Some),
         Lifetime::Ephemeral | Lifetime::Stable => Ok(None),
     }
 }

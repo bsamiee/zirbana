@@ -7,7 +7,7 @@ use secrecy::{ExposeSecret, SecretString};
 use zirbana::app::{App, Setting};
 use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Site, Subject};
-use zirbana::hosting::{HostedService, ServiceKind};
+use zirbana::hosting::{HostedService, ResourceKind, ServiceKind};
 use zirbana::literal;
 use zirbana::machine::Identity;
 use zirbana::names::Name;
@@ -70,7 +70,7 @@ impl<'placement> Scope<'placement> {
 #[must_use]
 pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>) -> BTreeSet<(Secret, Subject)> {
     let machines = environment.machines.iter().flat_map(|machine| {
-        let login = (machine.uses_ssh() && !matches!(machine.connection.identity, Some(Identity::Agent { .. }))).then(|| Secret::Named(machine_variable(&machine.id)));
+        let login = (machine.reach() != Reach::Priced && !matches!(machine.connection.identity, Some(Identity::Agent { .. }))).then(|| Secret::Named(machine_variable(&machine.id)));
         iter::chain(Secret::of_capacity(&machine.capacity, None), login).map(move |secret| (secret, Subject::from(&machine.id)))
     });
     let retired = environment.retire_machines.iter().filter_map(|retired| Some((Secret::of_capacity(&retired.capacity, None)?, Subject::from(&retired.machine))));
@@ -92,7 +92,7 @@ pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>
     match scope {
         Scope::Access | Scope::Backup => return wanted,
         Scope::Repair => {
-            let relational = ServiceKind::RelationalDatabase;
+            let relational = ServiceKind::Resource(ResourceKind::Postgres);
             let overrides = environment.instances.iter().filter_map(|instance| instance.hosted.as_ref()).filter(|provider| provider.serves() == relational);
             wanted.extend(hosted_service(document, environment, relational).into_iter().chain(overrides).map(|provider| (Secret::from(provider), Subject::from(&environment.id))));
         }

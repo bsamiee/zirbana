@@ -10,6 +10,7 @@ use zirbana::app::source::{BinaryName, ImageDigest, ImageRepository};
 use zirbana::container::ImageReference;
 use zirbana::daemon::{Program, WorkingDirectory};
 use zirbana::errors::InvalidValue;
+use zirbana::machine::{Certificate, Cipher, Compression, HostKeyAlgorithm, KeyExchange, Mac, PublicKey};
 use zirbana::names::{ContainerVariable, Domain, Endpoint, Folder, Host, HttpsEndpoint, Key, Name, Platform, UserName, VariableName};
 use zirbana::provider::github::{Branch, Repository};
 use zirbana::provider::incus::SocketPath;
@@ -44,7 +45,7 @@ const PARTS: &[&str] = &[
 
 fn kept<T: FromStr + Display>(text: &str) -> Option<String> { text.parse::<T>().ok().map(|value| value.to_string()) }
 
-fn found<T: FromStr<Err = InvalidValue>>(text: &str) -> Option<String> { text.parse::<T>().err().map(|invalid| invalid.found) }
+fn found<T: FromStr<Err = InvalidValue>>(text: &str) -> Option<String> { text.parse::<T>().err().and_then(|invalid| invalid.found) }
 
 fn micros(text: &str) -> Option<u128> { text.parse::<Duration>().ok().map(|span| core::time::Duration::from(span).as_micros()) }
 
@@ -79,6 +80,21 @@ fn bytes(text: &str) -> Option<u128> { text.parse::<Size>().ok().map(|Size(bytes
 )]
 #[case::binary(kept::<BinaryName>, &["worker", "my-app_2"], &["", "-worker", "bin/worker", "my app"])]
 #[case::provider_name(kept::<ProviderName>, &["KVM 2", "projects/debian-cloud/global/images/family/debian-13"], &["", " ", "eu-west-1 ", "eu-\nwest-1"])]
+#[case::public_key(
+    kept::<PublicKey>,
+    &["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti ops@example.com\n", "sk-ssh-ed25519@openssh.com AAAAGnNr"],
+    &["", "ssh-ed25519", "AAAAC3NzaC1lZDI1NTE5", "/home/ops/.ssh/id_ed25519.pub", "ssh-ed25519-cert-v01@openssh.com AAAAIHNz", "ssh-ed25519 AAAAC3Nz\nssh-ed25519 AAAAC3Nz"]
+)]
+#[case::certificate(kept::<Certificate>, &["ssh-ed25519-cert-v01@openssh.com AAAAIHNz ops"], &["", "ssh-ed25519 AAAAC3Nz", "id_ed25519-cert.pub"])]
+#[case::key_exchange(
+    kept::<KeyExchange>,
+    &["mlkem768x25519-sha256", "curve25519-sha256@libssh.org", "ecdh-sha2-nistp521", "diffie-hellman-group-exchange-sha256", "diffie-hellman-group1-sha1", "diffie-hellman-group18-sha512"],
+    &["", "none", "curve25519", "ext-info-c", "kex-strict-c-v00@openssh.com", "diffie-hellman-group1-sha256"]
+)]
+#[case::host_key(kept::<HostKeyAlgorithm>, &["ssh-ed25519", "rsa-sha2-512", "ssh-mldsa87-p384"], &["", "ssh-dss", "ed25519", "x@y"])]
+#[case::cipher(kept::<Cipher>, &["chacha20-poly1305@openssh.com", "aes128-gcm@openssh.com", "aes192-cbc"], &["", "none", "clear", "aes256", "aes192-gcm@openssh.com"])]
+#[case::mac(kept::<Mac>, &["hmac-sha1", "hmac-sha2-512-etm@openssh.com"], &["", "none", "hmac-md5", "hmac-sha2-256-etm"])]
+#[case::compression(kept::<Compression>, &["none", "zlib", "zlib@openssh.com"], &["", "gzip"])]
 #[case::socket(kept::<SocketPath>, &["/run/incus/unix.socket"], &["", "/", "incus.socket", "/run/\0"])]
 #[case::database_url(
     kept::<DatabaseUrl>,

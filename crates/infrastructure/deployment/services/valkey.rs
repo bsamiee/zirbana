@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use itertools::Itertools;
 use secrecy::SecretString;
 use zirbana::app::process::{Probe, Ready};
-use zirbana::hosting::ServiceKind;
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::quantities::Size;
 use zirbana_placement::catalog::Generated;
 use zirbana_valkey::Server;
@@ -20,7 +20,7 @@ pub(super) fn ready(engine: Engine) -> (NonZero<u16>, Ready<NonZero<u16>>) { (PO
 
 pub(super) fn container(engine: Engine, category: ServiceKind, memory: Option<Size>, secrets: &BTreeMap<Generated, SecretString>) -> ServiceContainer {
     let password = &secrets[&Generated::Password];
-    let storage = if category == ServiceKind::KeyValue { Storage::Durable } else { Storage::Cache };
+    let storage = if category == ServiceKind::Resource(ResourceKind::Kv) { Storage::Durable } else { Storage::Cache };
     let server = ServerConfig { engine, storage, max_memory: memory.map(|Size(bytes)| bytes), administrator: password };
     let (port, ready) = ready(engine);
     ServiceContainer { command: server.command(), env: vec![(Engine::PASSWORD_VARIABLE, password.clone())], uploads: vec![server.users()], port, ready }

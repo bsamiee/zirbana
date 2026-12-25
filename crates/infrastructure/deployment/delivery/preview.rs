@@ -6,7 +6,6 @@ use hmac_sha256::Hash;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use zirbana::environment::Scheduling;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Segment};
@@ -134,8 +133,7 @@ fn scope(document: &mut Document, production: &Name, Active { template, preview,
     let original = crate::plan::environment(document, template)?;
     let placement = crate::plan::placement(document, original, &NativeNames::default())?;
     let is_zoned = || original.ingress.is_some() && original.routes.iter().all(|route| route.zone.as_ref().is_none_or(|zone| Some(zone) == original.zone.as_ref()));
-    let is_isolated = original.scheduling == Scheduling::Machine
-        && original.machines.iter().all(|machine| machine.uses_ssh() && !machine.capacity.launches())
+    let is_isolated = original.machines.iter().all(|machine| matches!(machine.reach(), Reach::Direct(..) | Reach::Found(_)))
         && original.assets().next().is_none()
         && original.retire_machines.is_empty()
         && original.networks.is_empty()

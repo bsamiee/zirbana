@@ -62,9 +62,9 @@ impl FromStr for Repository {
             .unwrap_or(value)
             .split_once('/')
             .filter(|(owner, name)| [owner, name].into_iter().all(spelled))
-            .ok_or_else(|| match value.contains('@') {
-                true => InvalidValue::withheld("a GitHub repository such as `acme/shop`, with no login or token"),
-                false => InvalidValue::new("a GitHub repository such as `acme/shop`", value),
+            .ok_or_else(|| {
+                let expected = "a GitHub repository such as `acme/shop`, with no login or token";
+                if value.contains('@') { InvalidValue::withheld(expected) } else { InvalidValue::new(expected, value) }
             })?;
         Ok(Self { owner: owner.to_owned(), name: name.to_owned() })
     }

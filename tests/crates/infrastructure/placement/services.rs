@@ -7,7 +7,7 @@ use proptest::property_test;
 use rstest::rstest;
 use zirbana::app::App;
 use zirbana::environment::Environment;
-use zirbana::hosting::{HostedService, Replicas, ServiceKind, Workload};
+use zirbana::hosting::{HostedService, Replicas, ResourceKind, ServiceKind, Workload};
 use zirbana::project::Document;
 use zirbana::provider::{aws, digitalocean};
 use zirbana::reference::Address;
@@ -130,7 +130,7 @@ fn messages_stay_with_their_receiver_and_each_copy_that_connects_is_counted(#[st
 fn each_machine_that_stores_buckets_runs_one_proxy_and_no_other_does(#[strategy = backends()] backend: Backend) {
     let instances = solved(&backend.document, &backend.environment, observed(&backend.environment))?.resources.instances;
     let on = |category| instances.iter().filter(move |instance| instance.category == category).filter_map(|instance| instance.placed.machine());
-    let storing = on(ServiceKind::ObjectStorage).collect::<BTreeSet<_>>();
+    let storing = on(ServiceKind::Resource(ResourceKind::Bucket)).collect::<BTreeSet<_>>();
     prop_assert_eq!(on(ServiceKind::ReverseProxy).sorted().collect::<Vec<_>>(), storing.into_iter().collect::<Vec<_>>());
 }
 

@@ -12,7 +12,7 @@ use serde::Deserialize;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool, Row};
 use tokio::time::timeout;
-use zirbana::hosting::ServiceKind;
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::reference::Kind;
 use zirbana_deployment::host::{Host, Run};
 use zirbana_deployment::plan::Target;
@@ -80,7 +80,7 @@ impl Backend {
     async fn declare(&self, apps: &[(&str, &str)]) -> Result<(), Box<dyn Error>> {
         let apps = apps.iter().format_with(",\n", |(app, resources), out| out(&format_args!("app('{app}', node('./{app}'), {{ resources: {{ {resources} }} }})")));
         let backend = &self.services.backend;
-        let postgres = instance(ServiceKind::RelationalDatabase);
+        let postgres = instance(ServiceKind::Resource(ResourceKind::Postgres));
         let source = format!(
             "import {{ app, backend, instance, local, node, postgres, queue, receive }} from 'zirbana';
 export default backend('{backend}', {apps}, local(instance('postgres', '{postgres}')));"
@@ -170,7 +170,7 @@ process.stdout.write(JSON.stringify(Object.fromEntries(entries)));"
     }
 
     async fn administrator(&self, request: &str) -> Result<PgPool, Box<dyn Error>> {
-        let held = self.services.stored(ServiceKind::RelationalDatabase).await?;
+        let held = self.services.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
         let address = endpoints(&held)?;
         Ok(PgPoolOptions::new().max_connections(1).connect_with(options(address.server, "postgres", address.password, &role(request))).await?)
     }
@@ -203,7 +203,7 @@ async fn direct_queue_listeners_keep_their_session_when_pooled_transactions_chan
     let apps = [("shop", "basket: queue('uploads')"), ("media", "inbox: receive(queue('uploads'))"), ("api", "db: postgres(), outgoing: queue('uploads'), tasks: queue()")];
     let mut backend = Backend::new("host-queue-sessions", &apps).await?;
     backend.project(&apps).await?;
-    let held = backend.services.stored(ServiceKind::RelationalDatabase).await?;
+    let held = backend.services.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
     let address = endpoints(&held)?;
     let observed = async |client: &mut PgConnection| {
         let row = sqlx::raw_sql("SELECT pg_backend_pid(), EXISTS(SELECT FROM pg_listening_channels() channel WHERE channel = 'ready')").fetch_one(client).await?;

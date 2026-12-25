@@ -6,7 +6,7 @@ use crate::environment::Scope;
 use crate::errors::{Refusal, Site, led};
 use crate::names::{Host, UserName, VariableName, text};
 use crate::project::cycles;
-use crate::provider::{aws, azure, digitalocean, google, hostinger, incus};
+use crate::provider::{ProviderName, aws, azure, digitalocean, google, hostinger, incus};
 use crate::quantities::Duration;
 use crate::reference::{Id, Kind, Origin, ResourceOptions};
 use crate::schema::{builder, record, words};
@@ -34,14 +34,13 @@ pub struct Machine {
 impl Machine {
     #[must_use]
     pub fn reach(&self) -> Reach<'_> {
-        let Connection { user, port, private, .. } = &self.connection;
-        let login = |user: &Option<UserName>, port, private| ServerConnection { user: user.clone().unwrap_or_default(), port, private };
-        let server = |private| login(user, port.unwrap_or(Ssh::default_port()), private);
+        let login = |user: &Option<UserName>, port: Option<NonZero<u16>>| ServerConnection { user: user.clone().unwrap_or_default(), port: port.unwrap_or(Ssh::default_port()), private: None };
+        let server = |private| ServerConnection { private, ..login(&self.connection.user, self.connection.port) };
         match (&self.capacity, &self.origin) {
-            (Capacity::Ssh(Ssh { host, user, port }), _) => Reach::Direct(host, login(user, port.unwrap_or(Ssh::default_port()), None)),
-            (_, Origin::Existing(_) | Origin::Adopt(_)) => Reach::Found(server(*private)),
+            (Capacity::Ssh(Ssh { host, user, port }), _) => Reach::Direct(host, login(user, *port)),
+            (_, Origin::Existing(_) | Origin::Adopt(_)) => Reach::Found(server(self.connection.private)),
             (capacity, Origin::Create) => match capacity.offering().filter(|offering| offering.launches) {
-                Some(offering) => Reach::Created(server(private.or(Some(offering.private)))),
+                Some(offering) => Reach::Created(server(self.connection.private.or(Some(offering.private)))),
                 None => Reach::Priced,
             },
         }
@@ -59,7 +58,7 @@ impl Machine {
         let lacking = created.and_then(|offering| offering.lacks).map(|lacks| format!("`{id}` needs {lacks} to launch in"));
         let loose = created.filter(|offering| offering.unattached && !is_attached());
         let loose = loose.map(|_| format!("`{id}` has no network to launch in. State one in `launch`, or list `{id}` in a subnet of a network at its provider"));
-        let unpaired = matches!(capacity, Capacity::Digitalocean(digitalocean::Droplet { launch: Some(digitalocean::Launch { subnet: Some(_), vpc: None, .. }), .. }));
+        let unpaired = created.is_some() && matches!(capacity, Capacity::Digitalocean(digitalocean::Droplet { launch: Some(digitalocean::Launch { subnet: Some(_), vpc: None, .. }), .. }));
         let unpaired = (unpaired && !is_attached()).then(|| format!("`{id}` states a subnet without the VPC that holds it. State `vpc` beside it"));
         let doubled = (is_direct && (user.is_some() || port.is_some() || private.is_some()))
             .then(|| format!("`{id}` is reached over SSH. State its `user` and `port` in `ssh`, and drop `private`, which is for a provider's server"));
@@ -188,7 +187,10 @@ text! {
     );
     KeyExchange(
         "an SSH key exchange such as `mlkem768x25519-sha256`, `curve25519-sha256`, `ecdh-sha2-nistp256` or `diffie-hellman-group16-sha512`",
-        r"mlkem768(?:x25519|nistp256)-sha256|mlkem1024nistp384-sha384|curve25519-sha256(?:@libssh\.org)?|ecdh-sha2-nistp(?:256|384|521)|diffie-hellman-group(?:-exchange-sha(?:1|256)|1-sha1|14-sha(?:1|256)|1[5-8]-sha512)"
+        concat!(
+            r"mlkem768(?:x25519|nistp256)-sha256|mlkem1024nistp384-sha384|curve25519-sha256(?:@libssh\.org)?|ecdh-sha2-nistp(?:256|384|521)",
+            "|diffie-hellman-group(?:-exchange-sha(?:1|256)|1-sha1|14-sha(?:1|256)|1[5-8]-sha512)"
+        )
     );
     HostKeyAlgorithm(
         "an SSH host key algorithm such as `ssh-ed25519`, `ecdsa-sha2-nistp256` or `rsa-sha2-512`",
@@ -354,7 +356,7 @@ pub struct Retirement {
     #[schemars(description = "Account and location of the server to retire.")]
     pub capacity: Capacity,
     #[schemars(description = "Provider-assigned ID of the server to retire. The environment must already manage it.")]
-    pub provider_id: String,
+    pub provider_id: ProviderName,
     #[schemars(description = "What becomes of its disks. DigitalOcean and Incus delete the root disk with the server, so state `delete` there.")]
     pub storage: StorageDisposition = StorageDisposition::Retain,
 }

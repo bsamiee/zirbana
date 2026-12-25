@@ -6,7 +6,7 @@ use proptest::property_test;
 use proptest::sample::{select, subsequence};
 use zirbana::app::App;
 use zirbana::errors::grouped;
-use zirbana::hosting::ServiceKind;
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::reference::Address;
 use zirbana::resource::Request;
 use zirbana::resource::queue::Role as QueueRole;
@@ -117,7 +117,7 @@ fn helpers(app: &App, placement: &Placement) -> Result<BTreeSet<ServiceKind>, Fa
     let bindings = Bindings::new(&placement.resources.instances);
     let served = app.resources.keys().map(|key| bindings.get(app, key)).collect::<Result<Vec<_>, _>>()?.into_iter().flatten();
     let served = served.filter_map(|binding| if let Binding::Service(service) = binding { Some(service) } else { None }).filter(|service| service.instance.placed.engine().is_some());
-    let served = served.filter(|service| service.instance.category == ServiceKind::ObjectStorage || service.share.kind.messages().next().is_some());
+    let served = served.filter(|service| service.instance.category == ServiceKind::Resource(ResourceKind::Bucket) || service.share.kind.messages().next().is_some());
     Ok(served.map(|service| service.instance.category).collect())
 }
 
@@ -204,13 +204,13 @@ fn an_app_can_go_unless_another_calls_it_or_sends_to_its_queue(#[strategy = rele
 fn a_removal_takes_the_processes_and_caches_of_its_app_and_nothing_else(#[strategy = releases()] release: Release) {
     let (before, Ok(after)) = release.removed()? else { return Ok(()) };
     let is_own = |address: &Address| release.chosen.contains(address);
-    let caches = before.resources.instances.iter().filter(|instance| instance.category == ServiceKind::Cache && instance.declared.is_none() && instance.shares.iter().all(|share| is_own(&share.owner)));
+    let caches = before.resources.instances.iter().filter(|instance| instance.category == ServiceKind::Resource(ResourceKind::Cache) && instance.declared.is_none() && instance.shares.iter().all(|share| is_own(&share.owner)));
     let caches = caches.map(Instance::address).collect::<BTreeSet<_>>();
     let mut kept = hosts(&before);
     kept.retain(|workload, _| !is_own(workload) && !caches.contains(workload));
     prop_assert_eq!(hosts(&after), kept, "workloads after {} is gone", release.chosen);
     let stored = |placement: &Placement| {
-        let instances = placement.resources.instances.iter().filter(|instance| instance.category != ServiceKind::Cache);
+        let instances = placement.resources.instances.iter().filter(|instance| instance.category != ServiceKind::Resource(ResourceKind::Cache));
         instances.flat_map(|instance| instance.shares.iter().map(|share| (instance.address(), share.owner.clone()))).collect::<BTreeSet<_>>()
     };
     prop_assert_eq!(stored(&after), stored(&before), "data after {} is gone", release.chosen);

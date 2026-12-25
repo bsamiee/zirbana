@@ -12,7 +12,7 @@ use oci_spec::image::Arch;
 use serde::Serialize;
 use serde_with::{DisplayFromStr, serde_as};
 use zirbana::errors::{Refusal, Subject};
-use zirbana::hosting::{HostedService, Replicas, ServiceKind};
+use zirbana::hosting::{HostedService, Replicas, ResourceKind, ServiceKind};
 use zirbana::names::Name;
 use zirbana::network::Vpc;
 use zirbana::reference::{Address, Kind, Origin, Segment};
@@ -243,7 +243,7 @@ pub(crate) async fn inventory(Planner { operator, named, bound, .. }: &Planner<'
         let policies = instance.shares.iter().filter_map(|share| if let ShareKind::Bucket(policy) = &share.kind { Some((share, policy)) } else { None });
         policies.map(move |(share, policy)| (share, offering, policy))
     });
-    let relational = hosted.filter(|(instance, _)| instance.category == ServiceKind::RelationalDatabase);
+    let relational = hosted.filter(|(instance, _)| instance.category == ServiceKind::Resource(ResourceKind::Postgres));
     let is_ordered = |machine: &&zirbana::machine::Machine| !matches!(machine.origin, Origin::Existing(_));
     let capacities = named.machines.iter().filter(is_ordered).map(|machine| &machine.capacity).collect::<BTreeSet<_>>();
     let (capacities, zones, access, offers, buckets) = tokio::join!(

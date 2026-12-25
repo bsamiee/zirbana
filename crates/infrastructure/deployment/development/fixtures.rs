@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use futures::future::OptionFuture;
 use secrecy::SecretString;
-use zirbana::hosting::ServiceKind;
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::resource::Request;
 use zirbana::resource::connection::Property;
 use zirbana::resource::postgres::Postgres;
@@ -38,7 +38,7 @@ pub(crate) async fn lease(docker: &Docker, home: EngineHome<'_>, owner: &project
         Request::Postgres(postgres) => postgres,
         other => return Err(DeploymentError::Unsupported { target: instance(other.into()), reason: format!("this engine makes no fixture of a {} yet", ServiceKind::from(other)) }),
     };
-    let name = instance(ServiceKind::RelationalDatabase);
+    let name = instance(ServiceKind::Resource(ResourceKind::Postgres));
     let invalid = postgres::invalid(&name);
     let files = OptionFuture::from(postgres.structure.as_ref().map(async |structure| read(&root.join(&*structure.folder)).await.map(|files| SchemaInput::new(Arc::new(files), structure))))
         .await
@@ -65,7 +65,7 @@ pub(crate) async fn lease(docker: &Docker, home: EngineHome<'_>, owner: &project
 }
 
 pub(crate) fn connection(fixture: &Fixture) -> Result<Vec<(Property, SecretString)>, DeploymentError> {
-    let category = ServiceKind::RelationalDatabase;
+    let category = ServiceKind::Resource(ResourceKind::Postgres);
     let ports = [(PORT, fixture.ports.server), (POOLER_PORT, fixture.ports.pooler)].into();
     let connection = Connection::Database { native_name: &fixture.database, login: &fixture.database, password: &fixture.password, reader: &fixture.reader_password };
     Ok(outputs(connection, category, &instance(category), ServiceEngine::Postgres, &ports)?)

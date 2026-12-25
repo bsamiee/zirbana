@@ -168,7 +168,7 @@ impl Ready {
         Some(Ready::Probe { probe, within })
     }
 
-    pub(crate) fn unanswered(&self, port: Option<NonZero<u16>>) -> Option<&'static str> {
+    pub(crate) const fn unanswered(&self, port: Option<NonZero<u16>>) -> Option<&'static str> {
         match (self, port) {
             (Self::Notify, _) => Some("runs in a container, where nothing reads `notify`. State a probe of `http`, `tcp` or `exec`"),
             (Self::Probe { probe: Probe::Http(Http { port: None, .. }), .. }, None) => Some("listens on no stated port to ask. State its `port`, or one before the path as in `:8080/health`"),

@@ -131,7 +131,7 @@ impl Base {
         }
     }
 
-    fn check(&self, at: &Site) -> Vec<Refusal> {
+    fn check(&self, root: &Site) -> Vec<Refusal> {
         const ENGINE: [&str; 4] = ["BUILDPLATFORM", "SOURCE_DATE_EPOCH", "TARGETARCH", "TARGETPLATFORM"];
         let Package { path, cache, env, .. } = self.package();
         let plain = |folder: &Folder| folder.components().filter(|&part| part != Component::CurDir).collect::<PathBuf>();
@@ -139,11 +139,11 @@ impl Base {
 
         let is_project = path.extension().and_then(OsStr::to_str).is_some_and(|extension| extension.ends_with("proj"));
         let unbuildable = matches!(self, Self::Dotnet(_)) && !is_project;
-        let unbuildable = unbuildable.then(|| at.key("path").refuse(format!("`{path}` is not a project file, such as `api/Api.csproj`")));
-        let hiding = at.rows("cache", cache).filter(|(_, kept)| source.starts_with(plain(kept)));
+        let unbuildable = unbuildable.then(|| root.key("path").refuse(format!("`{path}` is not a project file, such as `api/Api.csproj`")));
+        let hiding = root.rows("cache", cache).filter(|(_, kept)| source.starts_with(plain(kept)));
         let hiding = hiding.map(|(at, kept)| at.refuse(format!("a cache at `{kept}` hides the source at `{path}`. Name a folder the build writes")));
         let owned = env.keys().filter(|name| ENGINE.contains(&name.as_ref()));
-        let owned = owned.map(|name| at.key("env").key(name).refuse(format!("the engine sets `{name}` in every build")));
+        let owned = owned.map(|name| root.key("env").key(name).refuse(format!("the engine sets `{name}` in every build")));
         unbuildable.into_iter().chain(hiding).chain(owned).collect()
     }
 }

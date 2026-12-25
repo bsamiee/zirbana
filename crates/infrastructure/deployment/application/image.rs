@@ -52,7 +52,7 @@ impl Sources {
         let view = working.checkout(apps.iter().filter_map(|app| app.source.base()).map(ecosystem).collect()).await?;
         let [view_root, canonical_root] = &[fs_err::tokio::canonicalize(view.path()).await?, fs_err::tokio::canonicalize(&host.root).await?];
         let packages = apps.iter().filter_map(|app| match app.source.base() {
-            Some(Base::Node(package)) => Some(package.path.as_path()),
+            Some(Base::Node(package)) => Some(&*package.path),
             _ => None,
         });
         for directory in packages.flat_map(Path::ancestors).unique() {

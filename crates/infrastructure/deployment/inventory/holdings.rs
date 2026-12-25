@@ -164,7 +164,7 @@ impl<'plan> Surveying<'plan> {
         let zones: &dyn Supplier<Zone> = bound.managed()?;
         let held = zones.survey(records, &[Declaration { id, changes: Vec::new() }]).await;
         let conflicts = conflicts(Kind::Zone, Some(&held), &[stated]);
-        Ok(Some((Holdings { account: zone.id().domain.to_string(), held: Held::Zones(held) }, conflicts)))
+        Ok(Some((Holdings { account: zone.id().domain().to_string(), held: Held::Zones(held) }, conflicts)))
     }
 }
 
