@@ -1,0 +1,81 @@
+{
+    "schema": "<version>",
+    "backend": "studio",
+    "apps": [{ "id": "app:site", "source": { "files": { "folder": "public" } } }],
+    "environments": [
+        {
+            "id": "environment:production",
+            "zone": { "cloudflare.zone": { "id": "zone:example.org" } },
+            "ingress": { "machine": "machine:web", "certificates": { "email": "ops@example.org" } },
+            "machines": [
+                { "id": "machine:web", "existing": "1", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": 2222 } },
+                { "id": "machine:admin", "existing": "2", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": { "refused": 80 } } },
+                { "id": "machine:ops", "existing": "3", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": { "refused": 443 } } },
+                { "id": "machine:inner", "existing": "4", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": 80, "private": true } },
+                { "id": "machine:other", "existing": "5", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": 443 } },
+                { "id": "machine:open", "existing": "6", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } } }
+            ],
+            "networks": [
+                {
+                    "id": "network:main",
+                    "provider": { "digitalocean.vpc": { "region": "sfo3" } },
+                    "blocks": ["10.20.0.0/16"],
+                    "operators": ["0.0.0.0/1", "::/0", { "refused": "192.0.2.7/24" }],
+                    "subnets": [{ "cidr": "10.20.0.0/24", "machines": ["machine:web", "machine:inner"] }, { "cidr": "10.20.1.0/24", "machines": ["machine:admin", "machine:ops"] }]
+                },
+                {
+                    "id": "network:separate",
+                    "provider": { "digitalocean.vpc": { "region": "sfo3" } },
+                    "blocks": ["10.30.0.0/16"],
+                    "operators": ["192.0.2.0/24"],
+                    "subnets": [{ "cidr": "10.30.0.0/24", "machines": ["machine:other"] }]
+                },
+                {
+                    "refused": {
+                        "id": "network:unstated",
+                        "provider": { "digitalocean.vpc": { "region": "sfo3" } },
+                        "blocks": ["10.40.0.0/16"],
+                        "subnets": [{ "cidr": "10.40.0.0/24", "machines": ["machine:open"] }]
+                    }
+                },
+                { "id": "network:adopted", "adopt": "1", "provider": { "digitalocean.vpc": { "region": "sfo3" } }, "blocks": ["10.50.0.0/16"], "operators": { "refused": ["192.0.2.0/24"] } },
+                { "id": "network:local", "blocks": ["10.60.0.0/16"], "operators": { "refused": ["192.0.2.0/24"] } }
+            ]
+        },
+        {
+            "id": "environment:preview",
+            "zone": { "cloudflare.zone": { "id": "zone:example.net" } },
+            "ingress": { "machine": "machine:preview" },
+            "machines": [{ "id": "machine:preview", "existing": "7", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": 80 } }],
+            "networks": [
+                {
+                    "id": "network:main",
+                    "provider": { "digitalocean.vpc": { "region": "sfo3" } },
+                    "blocks": ["10.20.0.0/16"],
+                    "operators": ["192.0.2.0/24"],
+                    "subnets": [{ "cidr": "10.20.0.0/24", "machines": ["machine:preview"] }]
+                }
+            ],
+            "routes": [{ "target": "app:site/process:web", "edge": { "cloudflare.tunnel": {} } }]
+        },
+        {
+            "id": "environment:plain",
+            "zone": { "externalZone": { "id": "zone:example.com" } },
+            "ingress": { "machine": "machine:plain" },
+            "machines": [
+                { "id": "machine:plain", "existing": "8", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": 443 } },
+                { "id": "machine:web80", "existing": "9", "capacity": { "digitalocean.droplet": { "region": "sfo3", "size": "s-1vcpu-1gb" } }, "connection": { "port": { "refused": 80 } } }
+            ],
+            "networks": [
+                {
+                    "id": "network:main",
+                    "provider": { "digitalocean.vpc": { "region": "sfo3" } },
+                    "blocks": ["10.20.0.0/16"],
+                    "operators": ["192.0.2.0/24"],
+                    "subnets": [{ "cidr": "10.20.0.0/24", "machines": ["machine:plain", "machine:web80"] }]
+                }
+            ],
+            "routes": [{ "target": "app:site/process:web", "visibility": "private" }, { "target": "app:site/process:web", "subdomain": "www" }]
+        }
+    ]
+}

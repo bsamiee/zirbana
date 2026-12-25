@@ -75,15 +75,15 @@ impl PrivatePath {
         }
     }
 
-    fn available(&self, source: &Name, target: &Name, evidence: &Evidence, deferred: bool) -> bool {
+    fn available(&self, source: &Name, target: &Name, evidence: &Evidence, provisional: bool) -> bool {
         let overlay = matches!(self.kind, Some(PathKind::Overlay));
         let addresses = if overlay { &evidence.overlay_addresses } else { &evidence.addresses };
         let observed = |name| addresses.get(name);
-        let pending = |name| deferred && !overlay && evidence.pending_network.contains(name);
+        let pending = |name| provisional && !overlay && evidence.pending_network.contains(name);
         let gateway = match &self.kind {
             Some(PathKind::Gateway { machine }) =>
                 evidence.machines.get(machine.name()).is_some_and(|limits| limits.available)
-                    && evidence.addresses.get(machine.name()).is_none_or(|listed| listed.iter().any(|&ip| private_address(ip) && ip.is_ipv4() == self.source.addr().is_ipv4())),
+                    && observed(machine.name()).map_or_else(|| pending(machine.name()), |listed| listed.iter().any(|&ip| private_address(ip) && ip.is_ipv4() == self.source.addr().is_ipv4())),
             _ => true,
         };
         gateway
@@ -125,7 +125,7 @@ impl Routes {
         self.0.iter().flat_map(|(source, destinations)| destinations.iter().flat_map(move |(destination, paths)| paths.iter().map(move |path| (source, destination, path))))
     }
 
-    pub(super) fn new(document: &Document, environment: &Environment, evidence: &Evidence) -> Self {
+    pub(super) fn new(document: &Document, environment: &Environment, evidence: &Evidence, provisional: bool) -> Self {
         let networks = environment.networks.iter().map(|network| (&network.id, network)).collect::<BTreeMap<_, _>>();
         let overlays =
             document.network.iter().flat_map(|_| {
@@ -159,7 +159,7 @@ impl Routes {
                 })
             })
         });
-        let paths = paths.chain(overlays).filter(|(source, destination, path)| path.available(source.name(), destination.name(), evidence, true));
+        let paths = paths.chain(overlays).filter(|(source, destination, path)| path.available(source.name(), destination.name(), evidence, provisional));
         let preferred = paths.sorted_unstable_by(|(_, _, left), (_, _, right)| {
             (left.observed.is_none(), &left.kind, &left.network, left.destination, left.source).cmp(&(right.observed.is_none(), &right.kind, &right.network, right.destination, right.source))
         });
@@ -176,13 +176,8 @@ impl Routes {
         self.0.get(source).and_then(|destinations| destinations.get(destination)).map_or_default(Vec::as_slice)
     }
 
-    pub(super) fn reachable(&self, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>, private: bool, evidence: &Evidence, deferred: bool) -> bool {
-        source == destination
-            || private
-                && self.between(source, destination).iter().any(|path| {
-                    path.available(source.name(), destination.name(), evidence, deferred)
-                        && self.between(destination, source).iter().any(|reverse| path.pairs_with(reverse) && reverse.available(destination.name(), source.name(), evidence, deferred))
-                })
+    pub(super) fn reachable(&self, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> bool {
+        self.between(source, destination).iter().any(|path| self.between(destination, source).iter().any(|reverse| path.pairs_with(reverse)))
     }
 
     pub(super) fn selected(mut self, pairs: &BTreeSet<(&Id<{ Kind::Machine }>, &Id<{ Kind::Machine }>)>) -> Self {

@@ -2,13 +2,11 @@ use std::collections::BTreeMap;
 
 use genco::Tokens;
 use genco::lang::Lang;
-use heck::AsUpperCamelCase;
+use zirbana::app::App;
 use zirbana::app::source::Source;
-use zirbana::app::{App, Setting};
 use zirbana::names::{Key, Name, VariableName};
-use zirbana::resource::connection::{Connection, Encoding, properties};
-use zirbana::resource::queue::Role;
-use zirbana::resource::{Request, postgres};
+use zirbana::resource::Request;
+use zirbana::resource::connection::{Connection, Encoding};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -18,7 +16,6 @@ pub(crate) const RESOURCES_HEADING: &str = "--- [RESOURCES] --------------------
 
 pub(crate) enum Typed {
     Plain(Encoding),
-    Secret,
     Connection { record: String, public: bool },
 }
 
@@ -44,18 +41,10 @@ impl<'app> From<&'app App> for Variables<'app> {
                 Request::Postgres(postgres) if !browser => Some(Request::Postgres(app.fixture(postgres))),
                 _ => None,
             };
-            Entry { key, variable: need.variable.clone(), typed: Typed::Connection { record: record(&need), public: is_public(&need) }, fixture }
+            Entry { key, variable: need.variable.clone(), typed: Typed::Connection { record: need.interface.to_string(), public: is_public(&need) }, fixture }
         });
-        let settings = app.exposed_settings().map(|(key, setting)| {
-            let typed = match setting {
-                Setting::Secret {} => Typed::Secret,
-                Setting::Plain(postgres::Setting::Text(_)) => Typed::Plain(Encoding::Text),
-                Setting::Plain(postgres::Setting::Integer(_)) => Typed::Plain(Encoding::Integer),
-                Setting::Plain(postgres::Setting::Boolean(_)) => Typed::Plain(Encoding::Flag),
-            };
-            Entry { key, variable: VariableName::from(key), typed, fixture: None }
-        });
-        Self { app: app.id.name(), browser, entries: connections.chain(settings).collect(), records: app.connections().map(|(_, need)| (record(&need), need)).collect() }
+        let settings = app.exposed_settings().map(|(key, setting)| Entry { key, variable: VariableName::from(key), typed: Typed::Plain(Encoding::from(setting)), fixture: None });
+        Self { app: app.id.name(), browser, entries: connections.chain(settings).collect(), records: app.connections().map(|(_, need)| (need.interface.to_string(), need)).collect() }
     }
 }
 
@@ -65,13 +54,7 @@ impl Variables<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn is_public(need: &Connection<'_>) -> bool { properties(need.kind).iter().any(|property| need.fields.iter().all(|field| field.property != *property)) }
-
-fn record(need: &Connection<'_>) -> String {
-    let category = AsUpperCamelCase(need.kind.to_string());
-    let role = need.client_type.map(|client| client.to_string()).or_else(|| need.request.queue_role().filter(|role| *role != Role::Private).map(|role| role.to_string()));
-    role.map_or_else(|| category.to_string(), |role| format!("{category}{}", AsUpperCamelCase(role)))
-}
+const fn is_public(need: &Connection<'_>) -> bool { need.fields.len() < need.interface.properties().len() }
 
 #[expect(clippy::expect_used, reason = "Balanced tokens format into an in-memory string")]
 pub(crate) fn formatted<L>(tokens: &Tokens<L>) -> String

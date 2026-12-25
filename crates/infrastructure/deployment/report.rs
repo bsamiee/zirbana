@@ -357,8 +357,7 @@ fn application<P>(app: &App, runs: Vec<Run<BTreeMap<Id<{ Kind::Machine }>, NonZe
             Ok(None) => return None,
             Err(unresolved) => Supplier::Unresolved { unresolved },
         };
-        let role = need.client_type.map(|client| client.to_string()).or_else(|| need.request.queue_role().map(|role| role.to_string()));
-        Some((key.to_string(), Resource { category: need.kind, role, variables: need.fields.into_iter().map(|field| field.variable).collect(), supplier }))
+        Some((key.to_string(), Resource { category: need.kind, role: need.interface.role().map(str::to_owned), variables: need.fields.into_iter().map(|field| field.variable).collect(), supplier }))
     });
     let overrides = environment.and_then(|environment| environment.overrides.iter().find(|stated| stated.app == app.id));
     let settings = app.settings.iter().map(|(key, setting)| {
