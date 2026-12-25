@@ -25,6 +25,7 @@ use crate::DeploymentError;
 use crate::accounts::credentials::{ROOT_KEY, Secret};
 use crate::accounts::requirements::unheld;
 use crate::accounts::{AccountError, Accounts, Secrets};
+use crate::application::task::Attempt;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, released};
 
@@ -192,7 +193,10 @@ impl Claim {
         self.held
             .update(|state| {
                 let mut part = state.get(address).cloned().unwrap_or_default();
-                let output = change(part.records.entry(address.clone()).or_default());
+                let held = part.records.entry(address.clone()).or_default();
+                let output = change(held);
+                let run = Attempt::release_run(held);
+                part.last_runs.extend(run.map(|run| (address.clone(), run)));
                 replace(state, address.clone(), Some(part))?;
                 Ok(output)
             })

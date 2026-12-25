@@ -20,7 +20,7 @@ use zirbana_ssh::{SshError, forwarding::Target};
 
 #[cfg(feature = "ssh")]
 use crate::client::hosts::SYSTEM_SOCKET;
-use crate::client::{AUTHORITY, Host, within};
+use crate::client::{Host, within};
 use crate::errors::{ConnectionError, DockerError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -58,19 +58,23 @@ impl Connection for Box<dyn Duplex> {
 #[derive(Debug, Clone)]
 pub(super) struct Dialer {
     pub(super) host: Host,
+    #[cfg(feature = "ssh")]
     is_direct: Arc<OnceLock<bool>>,
 }
 
 impl Dialer {
-    pub(super) fn new(host: Host) -> Self { Self { host, is_direct: Arc::default() } }
-
-    pub(super) fn allows_idle(&self) -> bool { self.is_direct.get() == Some(&true) }
+    pub(super) fn new(host: Host) -> Self {
+        Self {
+            host,
+            #[cfg(feature = "ssh")]
+            is_direct: Arc::default(),
+        }
+    }
 
     pub(super) async fn dial(&self) -> Result<Box<dyn Duplex>, ConnectionError> {
         match &self.host {
             Host::Socket(socket) | Host::VirtualMachine(socket) => {
                 let stream = UnixStream::connect(socket).await.map_err(|source| ConnectionError::Socket { socket: socket.to_path_buf(), source: Arc::new(source) })?;
-                self.is_direct.get_or_init(|| true);
                 Ok(Box::new(stream))
             }
             #[cfg(feature = "ssh")]
@@ -126,5 +130,5 @@ pub(super) fn connect(dialer: Dialer) -> Result<bollard::Docker, Error> {
             }
         }
     };
-    bollard::Docker::connect_with_custom_transport(send, Some(format!("http://{AUTHORITY}")), u64::MAX, API_DEFAULT_VERSION)
+    bollard::Docker::connect_with_custom_transport(send, Some("http://api.moby.localhost"), u64::MAX, API_DEFAULT_VERSION)
 }

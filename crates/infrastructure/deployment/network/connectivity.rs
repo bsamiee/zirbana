@@ -15,7 +15,6 @@ use zirbana::hosting::ServiceKind;
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
-use zirbana_compute::machines::NetworkAttachment;
 use zirbana_docker::containers::name_of;
 use zirbana_docker::containers::ports::{PublishedPort, publish, requested};
 use zirbana_docker::projects::Observation;
@@ -25,7 +24,7 @@ use zirbana_machine::facts::network::Interface;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Routing, interface, ports};
 use zirbana_placement::connection::{Access, Binding, Bindings, HostedEndpoint, ServiceEndpoint, Serving};
-use zirbana_placement::network::{PathKind, PrivatePath, Routes, private_address};
+use zirbana_placement::network::{Routes, private_address};
 use zirbana_placement::placement::Placement;
 use zirbana_placement::services::{Instance, InstancePlacement, ServicePlacement};
 
@@ -47,8 +46,6 @@ pub(crate) struct Paths<'deployment> {
     pub placement: &'deployment Placement,
     pub routes: &'deployment Routes,
     pub interfaces: BTreeMap<&'deployment Name, &'deployment Result<Vec<Interface>, Arc<MachineError>>>,
-    pub attachments: &'deployment BTreeMap<Name, NetworkAttachment>,
-    pub peerings: &'deployment BTreeSet<(Name, Name)>,
 }
 
 #[derive(Default)]
@@ -85,34 +82,8 @@ impl Paths<'_> {
     }
 
     pub(crate) fn between(&self, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> Result<NEVec<IpAddr>, Arc<PathError>> {
-        let paths = self.routes.between(source, destination).iter().map(|path| self.address(path, source, destination));
-        let (addresses, failed): (Vec<_>, Vec<_>) = paths.partition_result();
-        NEVec::try_from_vec(addresses.into_iter().unique().collect()).ok_or_else(|| failed.into_iter().next().unwrap_or_else(|| PathError::missing(source, destination)))
-    }
-
-    fn address(&self, path: &PrivatePath, source: &Id<{ Kind::Machine }>, destination: &Id<{ Kind::Machine }>) -> Result<IpAddr, Arc<PathError>> {
-        let attached = |machine: &Id<{ Kind::Machine }>| self.attachments.get(machine.name());
-        let shares = |other| attached(source).zip(attached(other)).is_some_and(|(left, right)| (left.provider, &left.network) == (right.provider, &right.network));
-        let is_routed = match (&path.kind, self.environment.networks.iter().find(|network| Some(network.id.name()) == path.network.as_ref())) {
-            (Some(PathKind::Overlay), _) => true,
-            (_, None) => false,
-            (None, Some(network)) => network.provider.is_none() || shares(destination),
-            (Some(PathKind::Peering { destination_network }), Some(network)) => {
-                let (local, peer) = (network.id.name(), destination_network);
-                self.peerings.contains(&(local.min(peer).clone(), local.max(peer).clone()))
-                    && attached(source).zip(attached(destination)).is_some_and(|(left, right)| left.provider == right.provider && left.network != right.network)
-            }
-            (Some(PathKind::Gateway { machine }), Some(network)) => {
-                let is_gateway = |address: IpAddr| network.subnets.iter().any(|subnet| subnet.machines.contains(machine) && subnet.cidr.contains(&address));
-                let forwards = shares(machine) && shares(destination) && attached(machine).is_some_and(|gateway| gateway.ip_forwarding);
-                forwards && self.active(machine)?.any(|address| private_address(address) && address.is_ipv4() == path.source.addr().is_ipv4() && is_gateway(address))
-            }
-        };
-        let unrouted = |network: &Name| PathError::new(source, format!("has a provider attachment that does not support the private path to {destination} on {network}"));
-        is_routed.ok_or_else(|| path.network.as_ref().map_or_else(|| PathError::missing(source, destination), unrouted))?;
-        let unseen = |machine, subnet| PathError::new(machine, format!("has no uniquely observed private address in {subnet}"));
-        self.active(source)?.any(|address| path.accepts_source(address)).ok_or_else(|| unseen(source, path.source))?;
-        path.address(self.active(destination)?).ok_or_else(|| unseen(destination, path.destination))
+        let addresses = self.routes.between(source, destination).iter().filter_map(|path| path.observed).unique().collect();
+        NEVec::try_from_vec(addresses).ok_or_else(|| PathError::missing(source, destination))
     }
 }
 

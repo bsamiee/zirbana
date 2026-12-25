@@ -1,7 +1,7 @@
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::{EitherOrBoth, Itertools};
+use itertools::{EitherOrBoth, Itertools, chain};
 use nonempty_collections::NEVec;
 use petgraph::algo::{tarjan_scc, toposort};
 use petgraph::graphmap::DiGraphMap;
@@ -22,6 +22,7 @@ pub enum HazardKind {
     DropType,
     AlterColumnType,
     RestartSequence,
+    ExposeRows,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display)]
@@ -55,7 +56,8 @@ pub struct Object {
     alter: Option<String>,
     drop: Option<String>,
     pending: Option<String>,
-    online: Vec<String>,
+    online: Option<String>,
+    attach: Option<String>,
     aside: Option<(String, String)>,
     retire: Option<String>,
     index: Option<String>,
@@ -65,6 +67,7 @@ pub struct Object {
     position: Option<i64>,
     bounds: Option<[i64; 2]>,
     loses: Option<HazardKind>,
+    exposes: Option<HazardKind>,
     converts: Option<HazardKind>,
     needs: BTreeSet<String>,
 }
@@ -80,8 +83,14 @@ pub struct Catalog {
 pub struct Changes {
     pub before: Vec<String>,
     pub together: Vec<String>,
-    pub online: Vec<String>,
+    pub online: Vec<Online>,
     pub hazards: Vec<Hazard>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Online {
+    pub statement: String,
+    pub blocks: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, derive_more::Display)]
@@ -121,7 +130,7 @@ impl Changes {
     #[must_use]
     pub const fn is_empty(&self) -> bool { self.before.is_empty() && self.together.is_empty() && self.online.is_empty() }
 
-    pub fn statements(&self) -> impl Iterator<Item = &String> { [&self.before, &self.together, &self.online].into_iter().flatten() }
+    pub fn statements(&self) -> impl Iterator<Item = &String> { chain!(&self.before, &self.together, self.online.iter().map(|online| &online.statement)) }
 }
 
 impl Object {
@@ -167,6 +176,8 @@ impl Catalog {
 
     pub(crate) fn stated(&self) -> impl Iterator<Item = String> { self.objects.iter().map(|(id, object)| format!("{id}\0{}", object.stated())) }
 
+    pub(crate) fn compared(&self) -> impl Iterator<Item = String> { self.objects.iter().map(|(id, object)| format!("{id}\0{:?}\0{}", object.origin, object.stated())) }
+
     pub(crate) fn columns(&self, table: &str) -> impl Iterator<Item = (&str, &str)> {
         let columns = self.objects.iter().filter(|(id, _)| id.starts_with("column ")).filter_map(|(_, held)| Some((held.path.rsplitn(3, '.').collect::<Vec<_>>(), held.definition.as_deref()?)));
         columns.filter_map(move |(path, definition)| matches!(path[..], [_, held, _] if held == table).then_some((path.first().copied()?, definition)))
@@ -174,7 +185,7 @@ impl Catalog {
 
     pub(crate) fn offline(self) -> Self {
         let objects = self.objects.into_iter().filter(|(id, _)| !id.starts_with("comment of schema "));
-        let objects = objects.map(|(id, object)| (id, Object { pending: None, online: Vec::new(), aside: None, retire: None, ..object }));
+        let objects = objects.map(|(id, object)| (id, Object { pending: None, online: None, attach: None, aside: None, retire: None, ..object }));
         Self { objects: objects.collect(), ..self }
     }
 
@@ -182,6 +193,10 @@ impl Catalog {
         let is_known = |id: &str| core::iter::successors(Some(id), |held| self.objects.get(*held)?.parent.as_deref()).any(|held| known.contains(held));
         let (kept, foreign): (BTreeMap<_, _>, BTreeMap<_, _>) = self.objects.iter().map(|(id, object)| (id.clone(), object.clone())).partition(|(id, _)| is_known(id));
         foreign.into_keys().find(|id| id.starts_with("routine ")).map_or(Ok(Self { objects: kept, ..Self::default() }), Err)
+    }
+
+    pub(crate) fn added(&self, known: [&BTreeSet<String>; 2]) -> Option<&str> {
+        self.objects.iter().find(|(id, object)| object.shape.as_deref() != Some("") && known.iter().all(|names| !names.contains(*id))).map(|(id, _)| id.as_str())
     }
 
     pub(crate) fn created(&self, database: &str) -> Result<Changes, PostgresError> {
@@ -239,7 +254,7 @@ impl<'schema> Comparison<'schema> {
         self.fates.iter().filter_map(|(&id, fate)| {
             let leaving = |held: Option<&String>| held.is_some_and(|parent| self.leaves(parent) || self.live[parent].parent.as_ref().is_some_and(|parent| self.leaves(parent)));
             let kind = match (fate, self.live.get(id), self.desired.get(id)) {
-                (Fate::Dropped | Fate::Replaced, Some(held), _) => held.loses.filter(|_| !leaving(held.parent.as_ref()) && !leaving(held.owner.as_ref())),
+                (Fate::Dropped | Fate::Replaced, Some(held), _) => held.loses.or(held.exposes.filter(|_| *fate == Fate::Dropped)).filter(|_| !leaving(held.parent.as_ref()) && !leaving(held.owner.as_ref())),
                 (Fate::Altered, Some(held), Some(wanted)) => wanted.converts.or_else(|| held.restarts(wanted).then_some(HazardKind::RestartSequence)),
                 _ => None,
             };
@@ -251,7 +266,8 @@ impl<'schema> Comparison<'schema> {
         let extended = self.live.iter().filter_map(|(id, held)| held.extended_by(self.desired.get(id)?)).flatten();
         let Departures { obsolete, asides, dropped, trailing, retired } = self.departures()?;
         let (created, online) = self.arrivals()?;
-        Ok(Changes { before: extended.chain(obsolete).collect(), together: [asides, dropped, created, trailing].concat(), online: [online, retired].concat(), ..Changes::default() })
+        let retired = retired.into_iter().map(|statement| Online { statement, blocks: false });
+        Ok(Changes { before: extended.chain(obsolete).collect(), together: [asides, dropped, created, trailing].concat(), online: online.into_iter().chain(retired).collect(), ..Changes::default() })
     }
 
     fn departures(&self) -> Result<Departures, String> {
@@ -274,24 +290,25 @@ impl<'schema> Comparison<'schema> {
         Ok(Departures { obsolete: retired(obsolete), asides, dropped: stated(dropped), trailing: stated(trailing), retired: [set_aside, retired(retiring)].concat() })
     }
 
-    fn arrivals(&self) -> Result<(Vec<String>, Vec<String>), String> {
+    fn arrivals(&self) -> Result<(Vec<String>, Vec<Online>), String> {
         let desired = self.desired;
         let has_new_parent = |id: &str| desired[id].parent.as_ref().is_some_and(|parent| self.arrives(parent));
         let arriving = ordered(desired, self.fates.iter().filter(|(_, fate)| **fate != Fate::Dropped).map(|(id, _)| *id), |id| !(desired[id].is_inline && has_new_parent(id)))?;
         let (mut late, mut together, mut online) = (BTreeSet::new(), Vec::new(), Vec::new());
         for id in arriving {
             let (fate, wanted) = (self.fates.get(id).copied().unwrap_or(Fate::Created), &desired[id]);
-            let builds = !wanted.online.is_empty() && !has_new_parent(id) && (fate == Fate::Created || fate == Fate::Replaced && wanted.index.is_none());
-            let (stated, finished) = match (fate, &wanted.alter) {
-                (Fate::Altered, Some(alter)) if wanted.pending.is_some() => (None, vec![alter.clone()]),
-                (Fate::Altered, Some(alter)) => (Some(self.live.get(id).filter(|held| held.restarts(wanted)).map_or_else(|| alter.clone(), |_| format!("{alter} RESTART"))), Vec::new()),
-                _ if builds => (wanted.pending.clone(), wanted.online.clone()),
-                _ => (Some(wanted.create.clone()), Vec::new()),
+            let builds = wanted.online.is_some() && !has_new_parent(id) && (fate == Fate::Created || fate == Fate::Replaced && wanted.index.is_none());
+            let (stated, [built, attached]) = match (fate, &wanted.alter) {
+                (Fate::Altered, Some(alter)) if wanted.pending.is_some() => (None, [Some(alter.clone()), None]),
+                (Fate::Altered, Some(alter)) => (Some(self.live.get(id).filter(|held| held.restarts(wanted)).map_or_else(|| alter.clone(), |_| format!("{alter} RESTART"))), [None, None]),
+                _ if builds => (wanted.pending.clone(), [wanted.online.clone(), wanted.attach.clone()]),
+                _ => (Some(wanted.create.clone()), [None, None]),
             };
             let is_late = stated.is_none() || wanted.needs.iter().any(|need| late.contains(need.as_str()));
             (is_late || builds).then(|| late.insert(id));
-            if is_late { &mut online } else { &mut together }.extend(stated);
-            online.extend(finished);
+            let (delayed, prompt) = if is_late { (stated, None) } else { (None, stated) };
+            together.extend(prompt);
+            online.extend([(delayed, true), (built, false), (attached, true)].into_iter().filter_map(|(statement, blocks)| Some(Online { statement: statement?, blocks })));
         }
         Ok((together, online))
     }

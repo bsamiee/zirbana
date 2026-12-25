@@ -1,8 +1,7 @@
 use core::num::NonZero;
 use core::{fmt, iter};
-use std::collections::BTreeSet;
 use std::error::Report;
-use std::io;
+use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -66,7 +65,7 @@ impl From<Conflict> for DockerError {
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConnectionError {
-    #[error("could not reach `{}`", socket.display())]
+    #[error("could not reach Docker at `{}`", socket.display())]
     Socket { socket: PathBuf, source: Arc<io::Error> },
     #[cfg(feature = "ssh")]
     #[error(transparent)]
@@ -92,24 +91,18 @@ pub enum DockerError {
     Unreachable(#[from] ConnectionError),
     #[error("Docker was asked to change nothing more")]
     Fenced(#[source] Box<dyn core::error::Error + Send + Sync>),
-    #[error("no Docker daemon answers `{}`", socket.display())]
-    Stopped { socket: PathBuf, source: Arc<io::Error> },
     #[error("Docker operation on `{subject}` timed out")]
     TimedOut { subject: String, source: tokio::time::error::Elapsed },
-    #[error("Docker reported no value for `{subject}`")]
+    #[error("Docker reported no `{subject}`")]
     Missing { subject: String },
-    #[error("Docker reported a malformed {subject}")]
+    #[error("could not parse {subject}")]
     Malformed { subject: String, source: Box<dyn core::error::Error + Send + Sync> },
-    #[error("`{subject}` holds JSON of another shape")]
-    Decode { subject: String, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("could not encode a request or a record as JSON")]
     Encode(#[from] serde_json::Error),
     #[error("{}", _0.iter().format("\n"))]
     Conflict(NEVec<Conflict>),
     #[error("{resource} changed since it was observed")]
     InputChanged { resource: Resource },
-    #[error("{resource} stays as it was, as it needs {}", needs.iter().format(", "))]
-    Withheld { resource: Resource, needs: BTreeSet<Resource> },
     #[error("Docker could not publish host port {port} because it is already allocated")]
     PortAllocated { port: NonZero<u16>, source: Error },
     #[error("container `{name}` is not ready: {reason}")]
@@ -123,33 +116,22 @@ pub enum DockerError {
     Operation { operation: &'static str, subject: String, source: Error },
     #[error("output of container `{container}` exceeded {limit} bytes")]
     OutputLimit { container: String, limit: usize },
-    #[error("`{path}` names no file inside a container")]
-    InvalidPath { path: String },
     #[error("`{path}` in container `{container}` is no regular file")]
     NotRegularFile { container: String, path: String },
     #[error("a container named `{name}` cannot stay beside its replacement")]
     Unretainable { name: String },
-    #[error("uploading `{path}` to the candidate for `{name}` would overwrite its predecessor's storage")]
-    SharedUpload { name: String, path: String },
-    #[error("the image of container `{name}` already holds `{path}`")]
-    Occupied { name: String, path: String },
+    #[error("uploading `{path}` to container `{name}` would overwrite what its {holder} holds")]
+    Occupied { name: String, path: String, holder: &'static str },
     #[error("network namespace of container `{container}` is shared, so its connections are not its own")]
     SharedNetwork { container: String },
-    #[error("a deadline falls outside the range of a timestamp")]
-    Deadline(#[from] jiff::Error),
     #[error("a container lifetime must be positive, got {time}")]
     Lifetime { time: jiff::SignedDuration },
     #[error("`{image}` is not the image {digest}")]
     ImageChanged { image: String, digest: Digest },
-    #[error("Docker has no runnable image `{image}`")]
-    ImageMissing { image: String },
     #[error("{}\ncleanup also failed: {}", Report::new(failure.as_ref()), Report::new(cleanup.as_ref()))]
     Cleanup { failure: Box<Self>, cleanup: Box<Self> },
     #[error(transparent)]
     Registry(#[from] RegistryError),
-    #[cfg(feature = "ssh")]
-    #[error(transparent)]
-    Ssh(#[from] SshError),
     #[error(transparent)]
     Io(io::Error),
 }
@@ -165,6 +147,9 @@ impl DockerError {
             _ => None,
         }
     }
+
+    #[must_use]
+    pub fn is_stopped(&self) -> bool { matches!(self, Self::Unreachable(ConnectionError::Socket { source, .. }) if matches!(source.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)) }
 
     pub(crate) fn missing(subject: impl Into<String>) -> Self { Self::Missing { subject: subject.into() } }
 
@@ -188,16 +173,15 @@ impl DockerError {
 impl From<Error> for DockerError {
     fn from(source: Error) -> Self {
         match source {
-            Error::DockerResponseServerError { status_code: 400, message } if message.strip_prefix("client version ").is_some_and(|rest| rest.contains(" is too new")) =>
-                Self::Outdated { source: Error::DockerResponseServerError { status_code: 400, message } },
-            Error::DockerResponseServerError { status_code: 500, message } if let Some(port) = ports::allocated(&message) =>
-                Self::PortAllocated { port, source: Error::DockerResponseServerError { status_code: 500, message } },
             Error::IOError { err } => match Self::from(err) {
                 Self::Io(err) => Self::Engine(Error::IOError { err }),
                 held => held,
             },
-            Error::HyperResponseError { err } => lost_connection(&err).map_or(Self::Engine(Error::HyperResponseError { err }), Self::Unreachable),
-            other => Self::Engine(other),
+            source => match &source {
+                Error::DockerResponseServerError { status_code: 400, message } if message.contains(" is too new") => Self::Outdated { source },
+                Error::DockerResponseServerError { status_code: 500, message } if let Some(port) = ports::allocated(message) => Self::PortAllocated { port, source },
+                _ => lost_connection(&source).map_or(Self::Engine(source), Self::Unreachable),
+            },
         }
     }
 }
@@ -234,5 +218,5 @@ pub(crate) fn all(failures: Vec<DockerError>) -> Result<(), NEVec<DockerError>> 
 pub(crate) fn unclaimed(conflicts: Vec<Conflict>) -> Result<(), DockerError> { NEVec::try_from_vec(conflicts).map_or(Ok(()), |conflicts| Err(DockerError::Conflict(conflicts))) }
 
 pub(crate) fn decode<T: serde::de::DeserializeOwned>(subject: &str, bytes: &[u8]) -> Result<T, DockerError> {
-    zirbana_registry::decode(bytes).map_err(|source| DockerError::Decode { subject: subject.to_owned(), source })
+    zirbana_registry::decode(bytes).map_err(|source| DockerError::malformed(subject, source))
 }

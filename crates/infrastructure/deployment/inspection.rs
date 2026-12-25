@@ -20,6 +20,7 @@ use zirbana_state::{Holder, Readers, Scope, StateFailure};
 
 use crate::DeploymentError;
 use crate::accounts::Secrets;
+use crate::disclosure::Withheld;
 use crate::host::{Host, Run};
 use crate::ownership::checkout;
 use crate::state::{ClaimStore, Committed, DeploymentIdentity, Snapshot, state_key};
@@ -48,7 +49,7 @@ pub struct StateRecord {
     pub revisions: Vec<Committed>,
     pub pending: Option<DeploymentIdentity>,
     pub applied: Option<DeploymentIdentity>,
-    pub contents: Snapshot,
+    pub contents: Withheld<Snapshot>,
 }
 
 impl fmt::Display for Inspection {
@@ -118,7 +119,7 @@ pub struct Rewritten {
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum Rewrite {
-    Moved { from: Option<Box<Store>>, to: Option<Box<Store>> },
+    Moved { from: Withheld<Option<Box<Store>>>, to: Withheld<Option<Box<Store>>> },
     Shared { readers: Readers },
 }
 
@@ -126,15 +127,15 @@ impl fmt::Display for Rewritten {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { backend, rewrite, environments, remaining } = self;
         match rewrite {
-            Rewrite::Moved { from, to } => writeln!(out, "Moving the state of {backend} from {} to {}", placed(from.as_deref()), placed(to.as_deref()))?,
+            Rewrite::Moved { from, to } => writeln!(out, "Moving the state of {backend} from {} to {}", placed((**from).as_deref()), placed((**to).as_deref()))?,
             Rewrite::Shared { readers } => write!(out, "Sealing the state of {backend}\n{}", recipients(readers))?,
         }
         environments.iter().try_for_each(|environment| writeln!(out, "  {environment} done"))?;
         remaining.iter().try_for_each(|environment| writeln!(out, "  {environment} is not finished"))?;
         match rewrite {
             _ if !remaining.is_empty() => writeln!(out, "Keep the definition and run the same command again to finish"),
-            Rewrite::Moved { to: Some(store), .. } => writeln!(out, "Set `state` in the definition to {}", serde_json::to_string(store).map_err(|_| fmt::Error)?),
-            Rewrite::Moved { to: None, .. } => writeln!(out, "Remove `state` from the definition"),
+            Rewrite::Moved { to, .. } if to.is_none() => writeln!(out, "Remove `state` from the definition"),
+            Rewrite::Moved { to, .. } => writeln!(out, "Set `state` in the definition to {}", serde_json::to_string(to).map_err(|_| fmt::Error)?),
             Rewrite::Shared { .. } if environments.is_empty() => writeln!(out, "No environment has state yet. Share again after the first `apply`"),
             Rewrite::Shared { .. } => Ok(()),
         }
@@ -157,7 +158,7 @@ pub async fn inspect(run: &Run, document: &Document, host: &Host, environment: &
         let ((state, holders), readers) = (inspected?, readers?);
         let recorded = state.map(|state| {
             let (basis, revisions, pending, applied) = (state.basis()?, state.history().collect(), state.pending().cloned(), state.applied().cloned());
-            Ok::<_, DeploymentError>(Box::new(StateRecord { basis, revisions, pending, applied, contents: state.redacted() }))
+            Ok::<_, DeploymentError>(Box::new(StateRecord { basis, revisions, pending, applied, contents: state.into() }))
         });
         Ok(Inspection { backend: document.backend.clone(), environment: environment.clone(), readers, holders, state: recorded.transpose()? })
     })
@@ -199,7 +200,7 @@ pub async fn transfer(run: &Run, document: &Document, host: &Host, to: Option<St
     };
     (document.state != to).ok_or_else(settled)?;
     let (target, holder) = (Document { state: to, ..document.clone() }.compile()?.into_document(), host.claimant("state move"));
-    let rewrite = Rewrite::Moved { from: document.state.clone().map(Box::new), to: target.state.clone().map(Box::new) };
+    let rewrite = Rewrite::Moved { from: document.state.clone().map(Box::new).into(), to: target.state.clone().map(Box::new).into() };
     let open = async |held: &Secrets| ClaimStore::declared(&target, host, held).await;
     let moving = each(run, document, host, rewrite, open, async |origin, destination, environment| {
         origin.environment(environment).transfer::<Address, Snapshot>(&destination.environment(environment), &holder).await
@@ -247,7 +248,7 @@ async fn each<Beside>(
         Err(error) => Either::Right((environment.clone(), DeploymentError::from(error))),
     });
     let remaining = listed.into_iter().map(|(_, environment)| environment).filter(|environment| !environments.contains(*environment)).cloned().collect();
-    let failure = DeploymentError::all(failed.into_iter().map(|(environment, error)| error.at(Segment::Environment(environment))).chain(ended)).err();
+    let failure = DeploymentError::all(failed.into_iter().map(|(name, error)| error.at(Segment::Environment(name))).chain(ended)).err();
     Ok((Rewritten { backend: document.backend.clone(), rewrite, environments, remaining }, failure))
 }
 

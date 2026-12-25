@@ -19,7 +19,7 @@ cfg_select! {
         pub use errors::ServiceError;
         pub use logs::{LogEntry, LogStart, Severity};
         pub use manager::{Control, Folders, InstalledService, ServiceManager};
-        pub use schedule::Schedule;
+        pub use schedule::{Schedule, Timing};
         pub use service::{FileKind, Readiness, Service, ServiceId};
         pub use status::{ActiveState, Observation, ProcessState, ServiceStatus};
         pub use supervision::{Field, Manager};

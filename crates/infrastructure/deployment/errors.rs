@@ -131,7 +131,7 @@ pub enum DeploymentError {
     Shared(#[from] Arc<Self>),
     #[error("{}", refusals.iter().format("\n"))]
     Refused { refusals: NEVec<Refusal>, environment: Option<Name> },
-    #[error("the definition holds no {kind} `{name}`{}", listed(*kind, held))]
+    #[error("the definition holds no {kind} `{name}`{}", listed(*kind, name, held))]
     Undeclared { kind: Kind, name: Name, held: Vec<Name> },
     #[error("`{command}` {cancel}, so it stopped waiting on each call it held and started no other")]
     Ended { command: &'static str, cancel: Cancel },
@@ -244,6 +244,9 @@ impl DeploymentError {
 
     #[must_use]
     pub fn is_unfinished(&self) -> bool { self.leaves().all(|leaf| matches!(leaf, Self::Change(ChangeError { fault: Fault::Unfinished(_), .. }))) }
+
+    #[must_use]
+    pub fn needs_group(&self) -> bool { self.leaves().any(|leaf| matches!(leaf, Self::Regroup)) && !self.leaves().any(|leaf| matches!(leaf, Self::Ended { .. })) }
 
     #[must_use]
     pub fn class(&self) -> FailureClass {
@@ -397,6 +400,8 @@ converted! {
 foreign! {
     io::Error => FailureClass::from,
     Arc<PathError> => |_| FailureClass::Unavailable,
+    Arc<RegistryError> => |error: &Arc<RegistryError>| class::registry(error),
+    Arc<PostgresError> => |error: &Arc<PostgresError>| class::postgres(error),
     DeviceError => class::device,
     PreparationError => |error: &PreparationError| class::machine(&error.source),
     zirbana_monitoring::InvalidSetting => |_| FailureClass::Refused,
@@ -427,9 +432,9 @@ pub(crate) fn both<A, B>(first: Result<A, DeploymentError>, second: Result<B, De
     Validated::from(first).map2(Validated::from(second), |first, second| (first, second)).ok().map_err(DeploymentError::from)
 }
 
-fn listed(kind: Kind, held: &[Name]) -> impl fmt::Display {
+fn listed(kind: Kind, missing: &Name, held: &[Name]) -> impl fmt::Display {
     fmt::from_fn(move |out| {
-        let names = iter::chain(reserved(kind), held.iter().map(AsRef::<str>::as_ref)).collect::<Vec<_>>();
+        let names = iter::chain(reserved(kind), held.iter().map(AsRef::<str>::as_ref)).filter(|name| *name != missing.as_ref()).collect::<Vec<_>>();
         match names.as_slice() {
             [] => Ok(()),
             names => write!(out, ", where it holds {}", names.iter().format_with(", ", |name, to| to(&format_args!("`{name}`")))),

@@ -5,13 +5,13 @@ use std::collections::BTreeSet;
 
 use futures::future::join_all;
 use sqlx::{AssertSqlSafe, PgPool};
-use zirbana_jobs::postgres::schema::{Definition, QueueDefinition, Schema, StreamStorage};
+use zirbana_jobs::postgres::schema::{Definition, Schema, StreamStorage};
 use zirbana_jobs::{InitialPosition, JobsError, NewJob, Postgres, WorkerConfig};
 use zirbana_jobs_tests::work;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::schema::installation::{SchemaChange, SchemaObjects, install, is_current, reconcile};
 
-use super::queue::{installed, local};
+use super::queue::{installed, local, stream};
 use super::server::{cut_at_each_statement, described};
 use crate::support::shared::{self, Shared};
 
@@ -78,10 +78,11 @@ async fn an_upgrade_cut_at_any_statement_leaves_the_former_schema_serving_and_it
 }
 
 #[tokio::test]
-async fn startup_refuses_each_drift_and_reconciling_repairs_it() -> Result<(), Box<dyn Error>> {
+async fn startup_refuses_each_drift_and_reconciling_repairs_it_beside_what_the_application_keeps_there() -> Result<(), Box<dyn Error>> {
     let (server, schema) = (shared::postgres().await?, Schema::default());
     let pool = installed(&server, "drift", &[]).await?;
     let mut owner = pool.acquire().await?;
+    sqlx::raw_sql("CREATE TABLE jobs.note (body text); CREATE AGGREGATE jobs.revenue(int) (SFUNC = int4pl, STYPE = int, INITCOND = '0')").execute(&mut *owner).await?;
     let declared = objects(&server, &pool).await?;
     for drift in [
         "DROP INDEX jobs.job_ready",
@@ -90,11 +91,24 @@ async fn startup_refuses_each_drift_and_reconciling_repairs_it() -> Result<(), B
         "ALTER TABLE jobs.job DROP CONSTRAINT job_attempt_check",
         "ALTER FUNCTION jobs.send SECURITY INVOKER",
         "GRANT EXECUTE ON FUNCTION jobs.maintain TO PUBLIC",
+        "ALTER TABLE jobs.job ENABLE ROW LEVEL SECURITY",
+        "ALTER TABLE jobs.job SET (fillfactor = 70)",
+        "ALTER TABLE jobs.job ALTER COLUMN message SET STORAGE EXTERNAL",
+        "ALTER TABLE jobs.job REPLICA IDENTITY FULL",
+        "ALTER TABLE jobs.job ALTER COLUMN key SET DEFAULT 'one'",
+        "COMMENT ON TABLE jobs.job IS 'by hand'",
     ] {
         sqlx::raw_sql(drift).execute(&mut *owner).await?;
         assert_matches!(schema.install(&mut owner).await, Err(JobsError::Schema { source: deref!(PostgresError::SchemaChanged { .. }), .. }), "a start after {drift}");
         assert_eq!([schema.reconcile(&mut owner).await?, schema.reconcile(&mut owner).await?], [SchemaChange::Repaired, SchemaChange::Unchanged], "after {drift}");
         assert_eq!(objects(&server, &pool).await?.symmetric_difference(&declared).collect::<Vec<_>>(), [""; 0], "what pg_dump reads differently after {drift} was repaired");
+    }
+    for (made, name) in [("CREATE INDEX by_hand ON jobs.job (enqueued_at)", "by_hand"), ("ALTER TABLE jobs.job ADD COLUMN paid int", "paid"), ("ALTER TABLE jobs.job ADD CONSTRAINT short CHECK (length(key) < 9)", "short")] {
+        sqlx::raw_sql(made).execute(&mut *owner).await?;
+        let refused = schema.reconcile(&mut owner).await;
+        assert_matches!(&refused, Err(JobsError::Schema { source: deref!(PostgresError::Refused { subject, .. }), .. }) if subject.contains(name), "after {made}");
+        assert_eq!(objects(&server, &pool).await?.iter().filter(|line| line.contains(name)).count().min(1), 1, "what {made} made, after the refusal");
+        sqlx::raw_sql("DROP INDEX IF EXISTS jobs.by_hand; ALTER TABLE jobs.job DROP COLUMN IF EXISTS paid, DROP CONSTRAINT IF EXISTS short").execute(&mut *owner).await?;
     }
     drop(owner);
     Ok(server.dropped(&pool).await?)
@@ -119,7 +133,7 @@ async fn an_installation_is_refused_before_it_touches_a_function_or_a_schema_of_
         sqlx::raw_sql("DROP SCHEMA billing CASCADE").execute(&mut *owner).await?;
     }
     assert!(billing.install(&mut owner).await?, "under a name that is free again");
-    billing.define(&pool, &QueueDefinition { stream: Some(StreamStorage::default()), ..local("orders") }).await?;
+    billing.define(&pool, &stream("orders", StreamStorage::default())).await?;
     billing.send(&pool, "orders", &NewJob::new(&"kept")?).await?;
     let reader = Postgres::new(pool.clone(), billing).stream("orders".to_owned(), "mail".to_owned(), InitialPosition::Start, WorkerConfig::default());
     assert_eq!(work(&reader).await?.decode::<&str>()?, "kept", "a record in the schema of another name");

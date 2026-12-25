@@ -79,7 +79,9 @@ To review now and apply elsewhere, call `inspect` with `true` and serialize `Pla
 
 Stop a run through its `Run`: with a signal, `within`, or the token of `with_cancellation`. It then [ends in order](../../../docs/design/releases.md#03-interruption). A second signal ends the time that orders under way have for their reply. If you drop its future, it leaves what a killed process leaves.
 
-`requests` has these operations as commands with arguments, description and printable answer. The command line and the [MCP server](../mcp/README.md) read them from `requests::each`. Implement `Visitor` and `Reply` to offer them in another way. `up` answers once its apps run, and its future ends with the session. `tokio::spawn` cannot take the future of `Request::answer`, as it stays on its thread.
+`Plan::changes` leaves out logins and variables, which `Plan::graph` holds for `apply`. Neither the graph nor `Plan::executable` is in the JSON.
+
+`requests` has these operations as commands with arguments, description and `Printable` answer. Put a value that can hold a secret into `Withheld`, which removes it, or `Kept`, which leaves the value out. The command line and the [MCP server](../mcp/README.md) read them from `requests::each`. Implement `Visitor` and `Reply` to offer them in another way. `up` answers once its apps run, and its future ends with the session. `tokio::spawn` cannot take the future of `Request::answer`, as it stays on its thread.
 
 ## [02]-[LOCAL_APPLY]
 
@@ -97,7 +99,7 @@ Sessions run a `release` task again when one of these differs from its last succ
 
 Tasks that failed or were cut off run again in any case.
 
-On Linux, a local operation installs Docker if there is none and adds the user to the group `docker`. Your process is not in that group yet and gets `DeploymentError::Regroup` inside an `At`. Start your program again with `zirbana_machine::docker::with_group`, or after a new login.
+On Linux, a local operation installs Docker if there is none and adds the user to the group `docker`. Your process is not in that group yet, and `DeploymentError::needs_group` answers true for the error it gets. Start your program again with `zirbana_machine::docker::with_group`, or after a new login.
 
 ## [03]-[ORDER_AND_TIME]
 
@@ -145,6 +147,6 @@ Plans hold one [graph](../provisioning/README.md) with a change for each address
 |  [04]   | `Forbidden`   | Credential is missing or rejected, or a machine shows another host key             | Correct the access            |
 |  [05]   | `Defect`      | Fault of the engine                                                                | Report it                     |
 
-`recovery` returns the operation that helps, with the environment, and `Recovery::request` its command. For `Unlock`, `contested` names the address. End that claim only when its holder has stopped, as [another run holds an address](../../../cli/README.md#042-another_run_holds_an_address) explains. For `SettleRequest`, an order got no reply and somebody has to [look at the supplier](../../../cli/README.md#043-order_without_answer) before a second one is sent.
+`recovery` returns the operation that helps, with the environment, and `Recovery::request` its command. For an address that another run holds it is `InspectState`, which names the holder and ends nothing. Release that claim only when its holder has stopped, as [another run holds an address](../../../cli/README.md#042-another_run_holds_an_address) explains. For `SettleRequest`, an order got no reply and somebody has to [look at the supplier](../../../cli/README.md#043-order_without_answer) before a second one is sent.
 
 `At` and `During` wrap an error with its address or operation, and `Failed` holds more than one. Errors of other packages are in `Foreign`, where `downcast_ref` finds the original, such as `rollback::RestoreError`.
