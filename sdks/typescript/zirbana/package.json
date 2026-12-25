@@ -38,18 +38,19 @@
     "./package.json": "./package.json"
   },
   "peerDependencies": {
-    "@types/node": ">=26",
-    "postgres": "^4.3.0"
+    "@opentelemetry/api": "^1.9.0",
+    "@types/node": ">=26"
   },
   "peerDependenciesMeta": {
-    "@types/node": {
+    "@opentelemetry/api": {
       "optional": true
     },
-    "postgres": {
+    "@types/node": {
       "optional": true
     }
   },
   "devDependencies": {
+    "@opentelemetry/api": "1.10.0",
     "@types/node": "26.6.12",
     "postgres": "4.3.0",
     "typescript": "7.2.0-dev.20261217.1"
