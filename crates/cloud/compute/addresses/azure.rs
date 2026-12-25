@@ -73,7 +73,7 @@ impl Kind<Subscription> for Address {
         let nic = nic_of(interface).unwrap_or(interface);
         let missing = || ProviderError::incomplete(PROVIDER, nic);
         let url = subscription.url(NETWORK_INTERFACES, nic)?;
-        let mut native = subscription.client.get::<Resource<NetworkInterface>>(url.clone()).await?;
+        let mut native = subscription.client.get::<Resource<NetworkInterface>>(&url).await?;
         let etag = native.etag.clone().ok_or_else(missing)?;
         let is_here = native.location.as_deref().is_some_and(|region| subscription.location.region.as_ref().is_none_or(|selected| is_same(PROVIDER, region, selected)));
         let settings = native.properties.as_mut().ok_or_else(missing)?;
