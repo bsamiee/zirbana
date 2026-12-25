@@ -5,8 +5,8 @@
 pub mod buckets;
 mod client;
 mod objects;
-#[cfg(feature = "seaweedfs")]
-pub mod seaweedfs;
+#[cfg(feature = "tenants")]
+pub mod tenants;
 #[cfg(feature = "transfers")]
 pub mod transfers;
 

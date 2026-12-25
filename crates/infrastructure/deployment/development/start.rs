@@ -192,7 +192,8 @@ impl<'run> Starting<'run> {
         forgetting.await?.into_iter().for_each(|volume| tracing::warn!(volume, "the volume is gone with its data, so its server starts empty"));
         let settled = launching(observed.clone(), BTreeSet::new());
         drop(self.engine.set(Engine { docker, daemon, observed, settled }));
-        Ok(())
+        let is_leaving = |owner: &Name| self.apps.values().all(|held| held.app.names().all(|known| known != owner));
+        OptionFuture::from((*lifetime == Lifetime::Session).then(|| self.retire(is_leaving))).await.transpose().map(drop)
     }
 
     async fn supervise(&self) -> Result<(), DeploymentError> {
@@ -319,9 +320,8 @@ impl<'run> Starting<'run> {
                 Ok(())
             }
             Lifetime::Session | Lifetime::Command => {
-                let retired = self.retire(|owner| self.apps.values().all(|held| held.app.names().all(|known| known != owner))).await;
                 let needed = self.apps.values().filter_map(|held| Some(held.acquired.get()?.image.reference.digest.clone())).collect::<Vec<_>>();
-                DeploymentError::cleaned(retired, discard_unneeded(&self.engine()?.docker, &self.project, &[], &needed, true, *bound).await)
+                discard_unneeded(&self.engine()?.docker, &self.project, &[], &needed, true, *bound).await
             }
         }
     }

@@ -59,8 +59,6 @@ zirbana-terminal = { workspace = true, features = ["program"] }
 async-trait.workspace = true
 aws-sdk-iam = { workspace = true, features = ["behavior-version-latest"] }
 aws-sdk-s3 = { workspace = true, features = ["behavior-version-latest"] }
-aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
-aws-types.workspace = true
 axum = { workspace = true, features = ["http1", "json", "tokio"] }
 base64.workspace = true
 bollard.workspace = true
@@ -106,7 +104,7 @@ zirbana-filesystem = { workspace = true, features = ["cache"] }
 zirbana-jobs-tests.workspace = true
 zirbana-lima.workspace = true
 zirbana-monitoring = { workspace = true, features = ["storage"] }
-zirbana-object-storage = { workspace = true, features = ["seaweedfs"] }
+zirbana-object-storage = { workspace = true, features = ["tenants"] }
 zirbana-placement.workspace = true
 zirbana-placement-tests.workspace = true
 zirbana-postgres = { workspace = true, features = ["client"] }

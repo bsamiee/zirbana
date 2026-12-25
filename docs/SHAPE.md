@@ -85,7 +85,8 @@ Plans choose a machine for each process and server from memory, processors, disk
 
 - `place(shop, { on: host, replicas: 2 })` limits the machines and sets the number of copies. `replicas: 'each'` runs one on each machine
 - `override(shop, { settings: { currency: 'USD' } })` changes plain settings in one environment, with a value of the same type
-- `hosted` selects a supplier for a kind of service, for all environments on `backend` or for one. `selfHosted: ['redis']` replaces Valkey on machines
+- `hosted` selects a supplier for a kind of service, for all environments on `backend` or for one
+- `selfHosted: ['redis', 'rustfs']` runs Redis in place of Valkey, and RustFS in place of SeaweedFS
 - `state` on `backend` and `backups(...)` in an environment name a [store](design/definition.md) each
 
 ### [01.3]-[LOCAL_DEVELOPMENT]
@@ -116,16 +117,15 @@ Definitions accept these choices, and a deployment does not carry them out. `pla
 |  [04]   | `existing`, `adopt` of a daemon                              | Cannot be taken over. `up` refuses it too       | Environment      |
 |  [05]   | `existing`, `adopt` of an instance on a machine              | Runs in a container. Works for a hosted server  | Environment      |
 |  [06]   | `existing` of a Cloudflare tunnel                            | Engine writes its routes. Use `adopt`           | Environment      |
-|  [07]   | `selfHosted: ['rustfs']` with a bucket                       | Machines run SeaweedFS                          | Apps that use it |
-|  [08]   | `major` of an instance on a machine                          | One version is pinned, 19 for PostgreSQL        | Environment      |
-|  [09]   | `logs` of a daemon                                           | `systemd` has no such limit                     | Environment      |
-|  [10]   | `objectStorage` of AWS and Cloudflare, `digitalocean.spaces` | No bucket is created                            | Apps that use it |
-|  [11]   | Hosted PostgreSQL with `structure`, queue or stream          | Plain databases only                            | Apps that use it |
-|  [12]   | New hosted PostgreSQL server with extensions                 | Its extensions are unknown before the order     | Apps that use it |
-|  [13]   | Machine without image, `order`, `existing` or `adopt`        | Prices only                                     | What runs there  |
-|  [14]   | `staticRoute` in a `vpc` without `provider`                  | Needs a cloud network                           | That network     |
-|  [15]   | Private route, ingress machine in no `vpc` subnet or mesh    | Nobody could reach it                           | Its app          |
-|  [16]   | Backups of buckets and hosted databases                      | Left out, and the plan lists them               | Nothing          |
+|  [07]   | `major` of an instance on a machine                          | One version is pinned, 19 for PostgreSQL        | Environment      |
+|  [08]   | `logs` of a daemon                                           | `systemd` has no such limit                     | Environment      |
+|  [09]   | `objectStorage` of AWS and Cloudflare, `digitalocean.spaces` | No bucket is created                            | Apps that use it |
+|  [10]   | Hosted PostgreSQL with `structure`, queue or stream          | Plain databases only                            | Apps that use it |
+|  [11]   | New hosted PostgreSQL server with extensions                 | Its extensions are unknown before the order     | Apps that use it |
+|  [12]   | Machine without image, `order`, `existing` or `adopt`        | Prices only                                     | What runs there  |
+|  [13]   | `staticRoute` in a `vpc` without `provider`                  | Needs a cloud network                           | That network     |
+|  [14]   | Private route, ingress machine in no `vpc` subnet or mesh    | Nobody could reach it                           | Its app          |
+|  [15]   | Backups of buckets and hosted databases                      | Left out, and the plan lists them               | Nothing          |
 
 On a Mac, `up` refuses the daemon settings that [`launchd` lacks](design/processes.md#05-host_supervisors).
 

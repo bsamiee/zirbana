@@ -1,33 +1,49 @@
+use core::fmt::Debug;
 use core::future::ready;
 use core::iter;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use async_trait::async_trait;
 use aws_sdk_iam::types::StatusType;
 use aws_sdk_s3::config::Builder;
 use aws_sdk_s3::config::timeout::TimeoutConfig;
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_smithy_http_client::tls::Provider as TlsProvider;
 use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
-use futures::future::OptionFuture;
-use futures::{StreamExt, TryStreamExt, future, stream};
+use aws_types::SdkConfig;
+use futures::future::{OptionFuture, join};
+use futures::{StreamExt, TryStreamExt, stream};
 use nonempty_collections::{NEVec, NonEmptyArrayExt};
 use serde_json::{Value, json};
-use url::form_urlencoded::Serializer;
-use zirbana_accounts::aws_sdk::{AccessKey, ThrottledAlone};
-use zirbana_accounts::http::parse;
-use zirbana_accounts::{Provider, ProviderError, present};
+use zirbana_accounts::aws_sdk::AccessKey;
+use zirbana_accounts::{Provider, ProviderError};
 
 use crate::buckets::{Bucket, BucketChange, BucketSpec};
 use crate::client::{ObjectStorage, compatible};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod administration;
+mod iam;
+
+use self::administration::Administration;
+use self::iam::Iam;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::S3Compatible;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    Seaweedfs,
+    Rustfs,
+}
 
 // --- [OBSERVATION]
 
@@ -69,39 +85,63 @@ pub struct Grant<'request> {
 pub enum TenantChange<'grant> {
     CreateBucket,
     ChangeBucket(BucketChange),
-    CreateUser,
-    PutUserPolicy(Value),
-    CreateAccessKey(AccessKey<'grant>),
-    ActivateAccessKey(&'grant str),
+    ChangeUser(UserChange<'grant>),
     ConfirmAccess(AccessKey<'grant>),
-    DeleteAccessKey(String),
-    DeleteUser,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserChange<'grant> {
+    Create,
+    PutPolicy(Value),
+    CreateKey(AccessKey<'grant>),
+    ActivateKey(&'grant str),
+    DeleteKey(String),
+    Delete,
+}
+
+#[async_trait]
+trait Users: Debug + Send + Sync {
+    async fn identity(&self, name: &str) -> Result<Option<Identity>, ProviderError>;
+
+    async fn change(&self, name: &str, change: &UserChange<'_>) -> Result<(), ProviderError>;
 }
 
 #[derive(Debug, Clone)]
 pub struct Server {
     storage: ObjectStorage,
-    iam: aws_sdk_iam::Client,
+    users: Arc<dyn Users>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
-pub fn healthcheck(port: NonZero<u16>) -> NEVec<String> {
-    let address = format!("http://{}:{port}/healthz", Ipv4Addr::LOCALHOST);
-    ["curl", "--fail", "--silent", "--show-error", address.as_str()].map(str::to_owned).into_nonempty_vec()
+impl Engine {
+    #[must_use]
+    pub fn healthcheck(self, port: NonZero<u16>) -> NEVec<String> {
+        let path = match self {
+            Self::Seaweedfs => "healthz",
+            Self::Rustfs => "health/ready",
+        };
+        let address = format!("http://{}:{port}/{path}", Ipv4Addr::LOCALHOST);
+        ["curl", "--fail", "--silent", "--show-error", address.as_str()].map(str::to_owned).into_nonempty_vec()
+    }
 }
 
 impl Server {
     #[must_use]
-    pub fn new(s3: aws_sdk_s3::Client, iam: aws_sdk_iam::Client) -> Self { Self { storage: s3.into(), iam } }
+    pub fn new(engine: Engine, config: &SdkConfig) -> Self {
+        let storage = ObjectStorage::from(aws_sdk_s3::Client::from_conf(Builder::from(config).force_path_style(true).build()));
+        let users: Arc<dyn Users> = match engine {
+            Engine::Seaweedfs => Arc::new(Iam { storage: storage.clone(), client: aws_sdk_iam::Client::new(config) }),
+            Engine::Rustfs => Arc::new(Administration(storage.clone())),
+        };
+        Self { storage, users }
+    }
 
     #[must_use]
-    pub fn connect(endpoint: &str, region: &str, administrator: AccessKey<'_>, timeout: Duration) -> Self {
+    pub fn connect(engine: Engine, endpoint: &str, region: &str, administrator: AccessKey<'_>, timeout: Duration) -> Self {
         let direct = aws_smithy_http_client::Builder::new().tls_provider(TlsProvider::Rustls(CryptoMode::AwsLc)).build_https();
         let timeout = TimeoutConfig::builder().operation_timeout(timeout).build();
-        let shared = compatible(endpoint, region, administrator).http_client(direct).timeout_config(timeout).build();
-        Self::new(aws_sdk_s3::Client::from_conf(Builder::from(&shared).force_path_style(true).build()), aws_sdk_iam::Client::new(&shared))
+        Self::new(engine, &compatible(endpoint, region, administrator).http_client(direct).timeout_config(timeout).build())
     }
 
     #[must_use]
@@ -119,26 +159,26 @@ impl Tenant {
         let settings = settings.into_iter().map(TenantChange::ChangeBucket);
         let kept = desired.map_or_default(|grant| [Some(grant.key.id), grant.former]);
         let held = self.user.iter().flat_map(|user| user.keys.keys());
-        let retired = held.filter(|id| !kept.contains(&Some(id.as_str()))).map(|id| TenantChange::DeleteAccessKey(id.clone())).collect::<Vec<_>>();
+        let retired = held.filter(|id| !kept.contains(&Some(id.as_str()))).map(|id| TenantChange::ChangeUser(UserChange::DeleteKey(id.clone()))).collect::<Vec<_>>();
         let user = self.user.as_ref();
         Ok(match desired {
-            None => iter::chain(retired, user.map(|_| TenantChange::DeleteUser)).chain(settings).collect(),
+            None => iter::chain(retired, user.map(|_| TenantChange::ChangeUser(UserChange::Delete))).chain(settings).collect(),
             Some(Grant { key, spec, is_read, .. }) => {
                 let unlocked = ["s3:DeleteObject", "s3:GetObjectTagging", "s3:PutObjectTagging"].into_iter().filter(|_| !spec.append_only);
                 let actions = iter::chain(["s3:GetObject", "s3:PutObject", "s3:ListBucket"], unlocked).collect::<Vec<_>>();
                 let resource = format!("arn:aws:s3:::{bucket}");
                 let policy = json!({ "Version": "2012-10-17", "Statement": [{ "Effect": "Allow", "Action": actions, "Resource": [resource, format!("{resource}/*")] }] });
                 let made = (self.bucket.is_none() && !is_read).then_some(TenantChange::CreateBucket);
-                let joined = user.is_none().then_some(TenantChange::CreateUser);
-                let allowed = (user.and_then(|user| user.policy.as_ref()) != Some(&policy)).then_some(TenantChange::PutUserPolicy(policy));
+                let joined = user.is_none().then_some(UserChange::Create);
+                let allowed = (user.and_then(|user| user.policy.as_ref()) != Some(&policy)).then_some(UserChange::PutPolicy(policy));
                 let issued = match user.and_then(|user| user.keys.get(key.id)) {
-                    None => Some(TenantChange::CreateAccessKey(key)),
+                    None => Some(UserChange::CreateKey(key)),
                     Some(StatusType::Active) => None,
-                    Some(_) => Some(TenantChange::ActivateAccessKey(key.id)),
+                    Some(_) => Some(UserChange::ActivateKey(key.id)),
                 };
                 let confirmed = (!retired.is_empty()).then_some(TenantChange::ConfirmAccess(key));
-                let login = [made, joined, allowed, issued].into_iter().flatten();
-                iter::chain(login, settings).chain(confirmed).chain(retired).collect()
+                let login = [joined, allowed, issued].into_iter().flatten().map(TenantChange::ChangeUser);
+                iter::chain(made, login).chain(settings).chain(confirmed).chain(retired).collect()
             }
         })
     }
@@ -152,30 +192,15 @@ impl Server {
         tenancies: impl IntoIterator<Item = Tenancy<'name>>,
         concurrency: NonZero<usize>,
     ) -> Result<BTreeMap<Tenancy<'name>, Result<Tenant, ProviderError>>, ProviderError> {
-        let users = self.iam.list_users().into_paginator().items().send().try_collect();
-        let (buckets, users) = future::join(self.storage.bucket_names(), users).await;
-        let (buckets, users) = (buckets?, users.map_err(self.storage.read_error("list the users"))?);
+        let buckets = self.storage.bucket_names().await?;
         let observed = stream::iter(tenancies).map(async |tenancy| {
             let Tenancy { user, bucket } = tenancy;
             let found = OptionFuture::from(buckets.contains(bucket).then(|| self.storage.bucket(bucket)));
-            let identity = OptionFuture::from(users.iter().any(|held| held.user_name == user).then(|| self.identity(user)));
-            let (found, identity) = future::join(found, identity).await;
-            let tenant = found.transpose().and_then(|found| Ok(Tenant { bucket: found.flatten().map(|found| found.observed), user: identity.transpose()? }));
+            let (found, identity) = join(found, self.users.identity(user)).await;
+            let tenant = found.transpose().and_then(|found| Ok(Tenant { bucket: found.flatten().map(|found| found.observed), user: identity? }));
             (tenancy, tenant.map_err(ProviderError::unread(format_args!("bucket {bucket} with user {user}"))))
         });
         Ok(observed.buffer_unordered(concurrency.get()).collect().await)
-    }
-
-    async fn identity(&self, name: &str) -> Result<Identity, ProviderError> {
-        const POLICY: &str = "read the user's policy";
-        let listed = self.iam.list_access_keys().user_name(name).into_paginator().items().send().try_collect();
-        let policy = self.storage.read(POLICY, self.iam.get_user_policy().user_name(name).policy_name(name).send());
-        let (listed, policy) = future::join(listed, policy).await;
-        let incomplete = || ProviderError::incomplete(PROVIDER, format_args!("an access key of {name}"));
-        let keys = listed.map_err(self.storage.read_error("list the user's access keys"))?.into_iter();
-        let keys = keys.map(|key| Ok::<_, ProviderError>((key.access_key_id.ok_or_else(incomplete)?, key.status.ok_or_else(incomplete)?)));
-        let policy = policy?.map(|held| parse(held.policy_document.as_bytes())).transpose().map_err(ProviderError::sdk(PROVIDER, POLICY))?;
-        Ok(Identity { keys: keys.collect::<Result<_, _>>()?, policy })
     }
 }
 
@@ -199,37 +224,19 @@ impl Server {
     }
 
     async fn change(&self, Tenancy { user, bucket }: Tenancy<'_>, change: &TenantChange<'_>) -> Result<(), ProviderError> {
-        let (storage, iam) = (&self.storage, &self.iam);
+        let Self { storage, users } = self;
         match change {
             TenantChange::CreateBucket => match storage.s3.create_bucket().bucket(bucket).send().await {
                 Err(error) if error.code() == Some("BucketAlreadyOwnedByYou") => Ok(()),
                 answer => answer.map(drop).map_err(storage.write_error("create the bucket")),
             },
             TenantChange::ChangeBucket(change) => storage.change_bucket(bucket, change).await,
-            TenantChange::CreateUser => match iam.create_user().user_name(user).send().await {
-                Err(error) if error.code() == Some("EntityAlreadyExists") => Ok(()),
-                answer => answer.map(drop).map_err(storage.write_error("create the user")),
-            },
-            TenantChange::PutUserPolicy(policy) => storage.written("write the user's policy", iam.put_user_policy().user_name(user).policy_name(user).policy_document(policy.to_string()).send()).await,
-            TenantChange::CreateAccessKey(AccessKey { id, secret, .. }) => {
-                let stated = [("AccessKeyId", (*id).to_owned()), ("SecretAccessKey", (*secret).to_owned())];
-                let once = aws_sdk_iam::config::Builder::new().retry_classifier(ThrottledAlone);
-                let request = iam.create_access_key().user_name(user).customize().config_override(once).mutate_request(move |request| {
-                    let form = request.body().bytes().map_or_default(String::from_utf8_lossy).into_owned();
-                    let form = Serializer::new(form).extend_pairs(&stated).finish();
-                    request.headers_mut().insert("content-length", form.len().to_string());
-                    *request.body_mut() = form.into();
-                });
-                storage.written("create the access key", request.send()).await
-            }
-            TenantChange::ActivateAccessKey(id) => storage.written("activate the access key", iam.update_access_key().user_name(user).access_key_id(*id).status(StatusType::Active).send()).await,
+            TenantChange::ChangeUser(change) => users.change(user, change).await,
             TenantChange::ConfirmAccess(key) => {
                 let login = Builder::new().credentials_provider(key.credentials());
                 let listed = storage.s3.list_objects_v2().bucket(bucket).max_keys(1).customize().config_override(login).send().await;
                 listed.map(drop).map_err(storage.read_error("list the bucket with the access key"))
             }
-            TenantChange::DeleteAccessKey(id) => storage.written("delete the access key", iam.delete_access_key().user_name(user).access_key_id(id).send()).await,
-            TenantChange::DeleteUser => present(storage.written("delete the user", iam.delete_user().user_name(user).send()).await).map(drop),
         }
     }
 }

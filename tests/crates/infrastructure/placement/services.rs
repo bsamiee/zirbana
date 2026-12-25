@@ -138,6 +138,7 @@ fn each_machine_that_stores_buckets_runs_one_proxy_and_no_other_does(#[strategy 
         "place":[{"workload":"app:shop/process:web","on":"machine:web"},{"workload":"postgres","on":"machine:box"},{"workload":"instance:main","on":"machine:web"}]"#),
     || Ok((Hosting::Machine { engine: ServiceEngine::Postgres, on: "machine:web".parse()? }, None))
 )]
+#[case::selected_object_storage(production(&[app("shop", FILES)], r#","selfHosted":["rustfs"]"#), || Ok((Hosting::Machine { engine: ServiceEngine::Rustfs, on: "machine:web".parse()? }, None)))]
 #[case::selected_engine(production(&[app("shop", r#""login":{"kv":{}}"#)], r#","selfHosted":["redis"]"#), || Ok((Hosting::Machine { engine: ServiceEngine::Redis, on: "machine:web".parse()? }, None)))]
 fn the_nearest_statement_chooses_who_serves_a_request(#[case] text: String, #[case] want: fn() -> Result<(Hosting, Option<u16>), Failure>) -> Result<(), Failure> {
     let instances = realized(&text)?.resources.instances;
@@ -161,7 +162,6 @@ fn a_choice_nothing_can_honor_is_refused_where_it_is_stated(#[case] text: String
 
 #[rstest]
 #[case::identity_provider(production(&[app("desk", r#""login":{"identity":{}}"#)], ""), ServiceEngine::Zitadel)]
-#[case::object_storage_that_was_selected(production(&[app("shop", FILES)], r#","selfHosted":["rustfs"]"#), ServiceEngine::Rustfs)]
 fn a_server_no_machine_can_run_gets_neither_a_machine_nor_a_proxy(#[case] text: String, #[case] engine: ServiceEngine) -> Result<(), Failure> {
     let placement = realized(&text)?;
     let servers = placement.resources.instances.iter().map(|instance| &instance.placed.hosting).collect::<Vec<_>>();

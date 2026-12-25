@@ -21,7 +21,7 @@ use zirbana_object_storage::buckets::cloudflare::Buckets;
 use zirbana_object_storage::buckets::cors::allowing;
 use zirbana_object_storage::buckets::lifecycle::expiring;
 use zirbana_object_storage::buckets::{Bucket, BucketChange, BucketSpec, ObjectLock, Retained};
-use zirbana_object_storage::seaweedfs::{Grant, Identity, Tenancy, Tenant, TenantChange};
+use zirbana_object_storage::tenants::{Grant, Identity, Tenancy, Tenant, TenantChange, UserChange};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -184,19 +184,19 @@ impl Held {
         match change {
             TenantChange::CreateBucket => assert!(self.bucket.replace(Settings::default()).is_none(), "the bucket was there"),
             TenantChange::ChangeBucket(change) => self.bucket.get_or_insert_default().accept(change, Provider::S3Compatible)?,
-            TenantChange::CreateUser => assert!(self.user.replace(Identity::default()).is_none(), "the user was there"),
-            TenantChange::PutUserPolicy(policy) => assert!(self.user.as_mut().map(|user| user.policy = Some(policy)).is_some(), "a policy belongs to a user"),
-            TenantChange::CreateAccessKey(issued) => assert_eq!(key(&mut self.user, issued.id), None, "the key was there"),
-            TenantChange::ActivateAccessKey(id) => assert!(key(&mut self.user, id).is_some(), "the key was missing"),
+            TenantChange::ChangeUser(UserChange::Create) => assert!(self.user.replace(Identity::default()).is_none(), "the user was there"),
+            TenantChange::ChangeUser(UserChange::PutPolicy(policy)) => assert!(self.user.as_mut().map(|user| user.policy = Some(policy)).is_some(), "a policy belongs to a user"),
+            TenantChange::ChangeUser(UserChange::CreateKey(issued)) => assert_eq!(key(&mut self.user, issued.id), None, "the key was there"),
+            TenantChange::ChangeUser(UserChange::ActivateKey(id)) => assert!(key(&mut self.user, id).is_some(), "the key was missing"),
             TenantChange::ConfirmAccess(login) => {
                 assert!(self.active().contains(&login.id) && self.grants("s3:ListBucket"), "the new key cannot list the bucket yet");
                 self.is_confirmed = true;
             }
-            TenantChange::DeleteAccessKey(id) => {
+            TenantChange::ChangeUser(UserChange::DeleteKey(id)) => {
                 self.is_cut_off |= !self.is_confirmed;
                 assert!(self.user.as_mut().and_then(|user| user.keys.remove(&id)).is_some(), "the key was missing");
             }
-            TenantChange::DeleteUser => assert!(self.user.take().is_some_and(|user| user.keys.is_empty()), "a user with keys stays"),
+            TenantChange::ChangeUser(UserChange::Delete) => assert!(self.user.take().is_some_and(|user| user.keys.is_empty()), "a user with keys stays"),
         }
         Ok(())
     }

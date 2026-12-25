@@ -44,10 +44,10 @@ use crate::{DeploymentError, RecordError};
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub(crate) mod containers;
+pub(crate) mod object_storage;
 pub(crate) mod ports;
 pub(crate) mod postgres;
 mod removal;
-pub(crate) mod seaweedfs;
 pub(crate) mod traefik;
 pub(crate) mod valkey;
 
@@ -76,7 +76,7 @@ impl<'target> ServiceTarget<'target> {
         let known = ownership.into_iter().flat_map(|held| held.shares.keys()).map(String::as_str).collect();
         match ownership.map(|held| held.engine) {
             Some(ServiceEngine::Postgres) => Ok(self.postgres()?.other_databases(&known).await?),
-            Some(ServiceEngine::Seaweedfs) => seaweedfs::others(self, &known).await,
+            Some(ServiceEngine::Seaweedfs | ServiceEngine::Rustfs) => object_storage::others(self, &known).await,
             Some(ServiceEngine::Redis | ServiceEngine::Valkey) => valkey::connected(self, async |server| Ok(server.other_data(&known).await?)).await,
             _ => Err(DeploymentError::Unsupported { target: self.stored.name.clone(), reason: "no question lists what this server holds".to_owned() }),
         }
@@ -145,9 +145,9 @@ fn container(engine: ServiceEngine, category: ServiceKind, memory: Option<Size>,
     match engine {
         ServiceEngine::Redis => Some(valkey::container(Engine::Redis, category, memory, secrets)),
         ServiceEngine::Valkey => Some(valkey::container(Engine::Valkey, category, memory, secrets)),
-        ServiceEngine::Seaweedfs => Some(seaweedfs::container(memory, secrets)),
+        ServiceEngine::Seaweedfs | ServiceEngine::Rustfs => object_storage::container(engine, memory, secrets),
         ServiceEngine::Traefik => Some(traefik::container()),
-        ServiceEngine::Cloudflared | ServiceEngine::Postgres | ServiceEngine::Rustfs | ServiceEngine::Zitadel => None,
+        ServiceEngine::Cloudflared | ServiceEngine::Postgres | ServiceEngine::Zitadel => None,
     }
 }
 
@@ -156,9 +156,9 @@ pub(crate) fn readiness(engine: ServiceEngine) -> BTreeMap<NonZero<u16>, Ready<N
         ServiceEngine::Postgres => ports(engine).iter().map(|&port| (port, Ready::Probe { probe: Probe::Exec(docker::readiness(port)), .. })).collect(),
         ServiceEngine::Redis => BTreeMap::from([valkey::ready(Engine::Redis)]),
         ServiceEngine::Valkey => BTreeMap::from([valkey::ready(Engine::Valkey)]),
-        ServiceEngine::Seaweedfs => BTreeMap::from([seaweedfs::ready()]),
+        ServiceEngine::Seaweedfs | ServiceEngine::Rustfs => object_storage::ready(engine).into_iter().collect(),
         ServiceEngine::Traefik => BTreeMap::from([traefik::ready()]),
-        ServiceEngine::Cloudflared | ServiceEngine::Rustfs | ServiceEngine::Zitadel => BTreeMap::new(),
+        ServiceEngine::Cloudflared | ServiceEngine::Zitadel => BTreeMap::new(),
     }
 }
 
@@ -372,14 +372,14 @@ impl<'definition> Services<'definition> {
         let others = |failures| Reconciled { failures, .. };
         let reconciled = match plan.source.placed {
             ServiceEngine::Redis | ServiceEngine::Valkey => valkey::reconcile(store, &plan.requests).await.map(others),
-            ServiceEngine::Seaweedfs => seaweedfs::reconcile(store, &plan.requests).await.map(others),
+            ServiceEngine::Seaweedfs | ServiceEngine::Rustfs => object_storage::reconcile(store, &plan.requests).await.map(others),
             ServiceEngine::Postgres => {
                 let transfers = transfers((docker, self.project), self.names(), self.instances, record, self.bound).await?;
                 let databases = plan.requests.iter().filter_map(|request| request.database(&state)).collect::<Vec<_>>();
                 let created = async |made: &BTreeSet<&Address>| intend_seeds(document, made, claim).await;
                 postgres::reconcile(&store.postgres()?, store.stored, &databases, (&transfers, retires), created, async |_, _| Ok(()), settled).await
             }
-            ServiceEngine::Traefik | ServiceEngine::Cloudflared | ServiceEngine::Rustfs | ServiceEngine::Zitadel => Ok(others(Vec::new())),
+            ServiceEngine::Traefik | ServiceEngine::Cloudflared | ServiceEngine::Zitadel => Ok(others(Vec::new())),
         };
         Ok(DeploymentError::contained(reconciled)?.unwrap_or_else(|error| others(vec![error])))
     }

@@ -14,7 +14,7 @@ use zirbana_postgres::installation::POOLER;
 
 use super::containers::{Definition, ServiceInstance, ServiceLifetime, specs};
 use super::postgres::{configuration, invalid, role_names};
-use super::{ServiceTarget, container, seaweedfs, valkey};
+use super::{ServiceTarget, container, object_storage, valkey};
 use crate::DeploymentError;
 use crate::changes::within;
 use crate::containers::pinned;
@@ -77,7 +77,7 @@ impl ServiceTarget<'_> {
     pub(crate) async fn dispose(self, share: &str) -> Result<(), DeploymentError> {
         match self.stored.ownership()?.engine {
             ServiceEngine::Postgres => Ok(self.postgres()?.drop_database(share, &role_names(share)).await?),
-            ServiceEngine::Seaweedfs => seaweedfs::dispose(self, share).await,
+            ServiceEngine::Seaweedfs | ServiceEngine::Rustfs => object_storage::dispose(self, share).await,
             ServiceEngine::Redis | ServiceEngine::Valkey => valkey::connected(self, async |server| Ok(server.clear(share).await?)).await,
             engine => Err(DeploymentError::Unsupported { target: self.stored.name.clone(), reason: format!("{engine} keeps no data of its own") }),
         }
