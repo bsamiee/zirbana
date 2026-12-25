@@ -10271,6 +10271,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "uuid",
  "zirbana-faults",
  "zirbana-jobs",
 ]
@@ -10822,6 +10823,7 @@ dependencies = [
  "hex",
  "hmac-sha256",
  "http",
+ "itertools 0.16.0",
  "jiff 1.1.1",
  "jiff-sqlx",
  "object_store",

@@ -28,6 +28,7 @@ futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
 hmac-sha256.workspace = true
 http.workspace = true
+itertools = { workspace = true, features = ["use_alloc"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 jiff-sqlx = { workspace = true, optional = true }
 object_store.workspace = true
