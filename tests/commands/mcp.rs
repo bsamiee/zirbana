@@ -129,6 +129,19 @@ fn a_plan_is_saved_over_nothing_but_a_plan(#[case] tool: &str) -> io::Result<()>
     Ok(())
 }
 
+#[rstest]
+#[case::plan("plan", "production", "backend.ts")]
+#[case::rollback("rollback", "production", "backend.ts")]
+#[case::destroy("destroy", "production", "backend.ts")]
+#[case::plan_of_this_checkout("plan", "local", "new.json")]
+fn a_file_no_plan_can_be_saved_to_is_refused_before_the_definition_runs(#[case] tool: &str, #[case] environment: &str, #[case] out: &str) -> io::Result<()> {
+    let project = Project::new(&[("backend.ts", r#"import { writeFileSync } from "node:fs"; writeFileSync("evaluated", "");"#)])?;
+    let answer = Client::start(&project)?.call(tool, &json!({ "environment": environment, "out": out }))?;
+    let found = ["evaluated", "new.json"].map(|name| project.path(name).exists());
+    assert_eq!((failure(&answer).map(|(class, _)| class), found), (Some("refused"), [false; 2]), "{answer}");
+    Ok(())
+}
+
 #[test]
 fn a_saved_plan_takes_no_other_choice_of_apps() -> io::Result<()> {
     let project = Project::declaring(PRODUCTION)?;
