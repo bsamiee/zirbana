@@ -35,12 +35,7 @@ impl<T> From<Result<T, MachineError>> for Fact<T> {
 }
 
 impl<T: Serialize> Serialize for Fact<T> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match &self.0 {
-            Ok(value) => value.serialize(serializer),
-            Err(error) => serializer.collect_map([("error", Report::new(error.as_ref()).to_string())]),
-        }
-    }
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { outcome(&self.0, serializer) }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,8 +65,8 @@ impl fmt::Display for Host {
         }?;
         match &self.activity.filesystems.0 {
             Ok(held) => {
-                let used = |filesystem: &&FilesystemUsage| filesystem.used_bytes.saturating_mul(100) / filesystem.capacity_bytes.max(1);
-                held.iter().max_by_key(used).map_or(Ok(()), |fullest| write!(out, " · {} {}% full", fullest.mount.display(), used(&fullest)))
+                let used = |filesystem: &&FilesystemUsage| filesystem.used_bytes.saturating_mul(100) / filesystem.used_bytes.saturating_add(filesystem.available_bytes).max(1);
+                held.iter().filter(|filesystem| !filesystem.read_only).max_by_key(used).map_or(Ok(()), |fullest| write!(out, " · {} {}% full", fullest.mount.display(), used(&fullest)))
             }
             Err(error) => write!(out, " · filesystems unknown ({})", Report::new(error)),
         }
@@ -91,6 +86,16 @@ pub struct Memory {
     pub total: NonZero<u64>,
     #[serde(rename = "availableBytes")]
     pub available: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swap: Option<Swap>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Swap {
+    #[serde(rename = "totalBytes")]
+    pub total: NonZero<u64>,
+    #[serde(rename = "freeBytes")]
+    pub free: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, SerializeDisplay, strum::Display)]
@@ -142,6 +147,7 @@ pub struct FilesystemUsage {
     pub device: String,
     pub kind: String,
     pub mount: PathBuf,
+    pub read_only: bool,
     pub capacity_bytes: u64,
     pub used_bytes: u64,
     pub available_bytes: u64,
@@ -159,6 +165,13 @@ impl Host {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub fn outcome<T: Serialize, E: core::error::Error, S: Serializer>(outcome: &Result<T, E>, serializer: S) -> Result<S::Ok, S::Error> {
+    match outcome {
+        Ok(value) => value.serialize(serializer),
+        Err(error) => serializer.collect_map([("error", Report::new(error).to_string())]),
+    }
+}
 
 fn platform([operating_system, kernel, machine]: [&str; 3]) -> (Os, String, Arch) { (Os::from(&*operating_system.to_ascii_lowercase()), kernel.to_owned(), architecture(machine)) }
 

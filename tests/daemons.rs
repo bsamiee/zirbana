@@ -60,7 +60,7 @@ fn units_name_no_engine_version_so_an_upgrade_leaves_a_probed_daemon_running() -
     )? {
         let files = services.files(&service("zirbana.tools.local.", &daemon, home, home))?;
         let written = files.values().filter_map(|entry| if let Entry::File(bytes) = entry { Some(String::from_utf8_lossy(bytes)) } else { None }).collect::<String>();
-        assert!(written.contains("/engine/current/zirbana internal ready "), "{written}");
+        assert!(written.contains(r#"/engine/current/zirbana" "internal" "ready" "#), "{written}");
         assert!(!written.contains(env!("CARGO_PKG_VERSION")), "{written}");
     }
     Ok(())
