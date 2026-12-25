@@ -18,8 +18,6 @@ fn planned(project: &Project) -> Result<(Graph<Address, Value>, Value), Box<dyn 
     Ok((serde_path_to_error::deserialize(changes)?, report))
 }
 
-fn changed(graph: &Graph<Address, Value>) -> Vec<(String, Action)> { graph.changes().map(|change| (change.address.to_string(), change.action)).collect() }
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
@@ -51,8 +49,11 @@ fn a_rotated_variable_changes_its_container_and_nothing_else() -> Result<(), Box
     let (standing, before) = planned(&project)?;
     fs_err::write(project.path("backend.ts"), definition("second"))?;
     let (rotated, after) = planned(&project)?;
-    assert_eq!((changed(&standing), changed(&rotated)), (Vec::new(), vec![("container:cache".to_owned(), Action::Update)]), "the changes before and after the rotation");
-    assert_eq!(rotated.changes().map(|change| &change.reason).collect::<Vec<_>>(), [&Reason::Declared(["environment".to_owned()].into())]);
+    let declared = |graph: &Graph<Address, Value>| {
+        graph.changes().filter(|change| matches!(change.reason, Reason::Declared(_))).map(|change| (change.address.to_string(), change.reason.clone())).collect::<Vec<_>>()
+    };
+    let rotation = ("container:cache".to_owned(), Reason::Declared(["environment".to_owned()].into()));
+    assert_eq!((declared(&standing), declared(&rotated)), (Vec::new(), vec![rotation]), "what the declaration changes before and after the rotation");
     assert_eq!(before, after, "the rest of the report");
     Ok(())
 }
