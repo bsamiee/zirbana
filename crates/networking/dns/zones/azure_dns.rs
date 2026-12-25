@@ -15,12 +15,12 @@ use zirbana_accounts::azure::{Reference, Resource, ResourceType, Revision, Subsc
 use zirbana_accounts::rest::{Kind, Rest};
 use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Submission, Supplier};
 
-use super::{Visibility, Zone, ZoneProvider, made, unused};
+use super::{Visibility, Zone, ZoneProvider, apex, made, sought_rows, unused};
 use crate::changes::{Capabilities, Record, RecordChange, sequence};
 use crate::errors::DnsError;
 use crate::records::fields::Fields;
 use crate::records::presentation::TextForm;
-use crate::records::{RecordKey, RecordSet, Ttl, absolute, relative};
+use crate::records::{RecordKey, RecordSet, Ttl, relative};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -28,7 +28,7 @@ const PROVIDER: Provider = Provider::Azure;
 
 const ZONES: ResourceType = ResourceType { namespace: "Microsoft.Network", name: "dnsZones", version: "2023-07-01-preview" };
 
-const CONCURRENT_READS: usize = 16;
+const PAGE_SETS: usize = 100;
 
 const UNSUPPORTED: [RecordType; 2] = [RecordType::HTTPS, RecordType::SVCB];
 
@@ -139,7 +139,7 @@ impl Kind<Subscription> for Zone {
 
 #[async_trait]
 impl ZoneProvider for Subscription {
-    fn capabilities(&self) -> Capabilities { Capabilities { conditional: true, unsupported: &UNSUPPORTED, ..Capabilities::default() } }
+    fn capabilities(&self) -> Capabilities { Capabilities { unsupported: &UNSUPPORTED, ..Capabilities::default() } }
 
     fn serving<'zones>(&'zones self, domain: &'zones str) -> Discovery<'zones, Zone> {
         match self.group {
@@ -155,20 +155,18 @@ impl ZoneProvider for Subscription {
             RecordType::NS if key.name.is_wildcard() => false,
             kind => [kind, RecordType::CNAME].contains(&key.kind),
         };
-        let rows = match keys {
-            None => self.client.list::<Resource<RecordProperties>>(url(self, id, &["all"])?).try_collect::<Vec<_>>().await?,
-            Some(keys) => {
-                let kinds = |key| LAYOUTS.iter().map(|layout| layout.kind).filter(move |kind| answers(*kind, key));
-                let lookups = keys.iter().flat_map(|key| kinds(key).map(move |kind| (kind, &key.name))).collect::<BTreeSet<_>>();
-                let urls = lookups.into_iter().map(|(kind, name)| Ok(url(self, id, &[kind.into(), &relative(name, &apex)?])?)).collect::<Result<Vec<_>, DnsError>>()?;
-                let found = stream::iter(urls.into_iter().map(async |url| self.client.resource::<RecordProperties>(&url).await)).buffered(CONCURRENT_READS);
-                found.try_filter_map(|found| ready(Ok(found))).try_collect::<Vec<_>>().await?
-            }
-        };
+        let sets = keys.map(|keys| {
+            let kinds = |key| LAYOUTS.iter().map(|layout| layout.kind).filter(move |kind| answers(*kind, key));
+            let sets = keys.iter().flat_map(|key| kinds(key).map(move |kind| (kind, &key.name)));
+            sets.map(|(kind, name)| Ok(url(self, id, &[kind.into(), &relative(name, &apex)?])?)).collect::<Result<BTreeSet<_>, DnsError>>()
+        });
+        let whole = self.client.list::<Resource<RecordProperties>>(url(self, id, &["all"])?);
+        let read = async |set: Url| self.client.resource::<RecordProperties>(&set).await.map(Vec::from_iter);
+        let rows = sought_rows(sets.transpose()?, |rounds| PAGE_SETS * usize::from(rounds > 2), whole, read).await?;
         let observe = |row: Resource<RecordProperties>| {
             let kind = row.kind.as_deref().and_then(|kind| kind.rsplit('/').next());
             let (name, kind) = row.name.as_deref().zip(kind).ok_or_else(|| row.incomplete())?;
-            let key = RecordKey::within(&apex, name, kind, TextForm::Bare)?;
+            let key = RecordKey::within(&apex, name, kind, TextForm::BARE)?;
             let properties = row.properties.unwrap_or_default();
             let is_plain = [&properties.target_resource, &properties.traffic_management_profile].into_iter().flatten().all(|target| target.id.is_none());
             let owner = Owner::among(properties.metadata.iter().flatten());
@@ -204,7 +202,7 @@ impl ZoneProvider for Subscription {
 }
 
 fn zone_name(domain: &str) -> Result<String, ProviderError> {
-    absolute(domain).map(|name| TextForm::Bare.name(&name).trim_end_matches('.').to_owned()).map_err(ProviderError::sdk(PROVIDER, "read the domain"))
+    apex(PROVIDER, domain).map(|name| TextForm::BARE.name(&name).trim_end_matches('.').to_owned())
 }
 
 fn url(account: &Subscription, zone: &str, record: &[&str]) -> Result<Url, ProviderError> {

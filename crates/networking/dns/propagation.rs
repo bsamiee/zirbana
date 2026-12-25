@@ -15,7 +15,7 @@ use zirbana_accounts::Provider;
 use crate::delegation::{delegation, exchange, resolver};
 use crate::errors::DnsError;
 use crate::records::presentation::{TextForm, presentation};
-use crate::records::{RecordSet, Ttl, absolute_data};
+use crate::records::{RecordSet, Ttl, canonical};
 use crate::zones::{Visibility, Zone, ZoneClient};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -42,7 +42,7 @@ impl Answer {
         let held = reply.answers.iter().chain(&reply.authorities).filter(is_asked);
         match (code, held.clone().map(|record| record.ttl).min()) {
             (ResponseCode::NoError | ResponseCode::NXDomain, Some(ttl)) if is_authoritative => {
-                let values = held.map(|record| absolute_data(record.data.clone())).collect::<Result<BTreeSet<_>, _>>();
+                let values = held.map(|record| canonical(record.data.clone())).collect::<Result<BTreeSet<_>, _>>();
                 values.map_or_else(|error| Self::Unavailable(error.to_string()), |values| Self::Served { ttl, values })
             }
             (ResponseCode::NoError | ResponseCode::NXDomain, None) if is_authoritative && is_denied() => Self::Absent { code, negative_ttl: reply.negative_ttl() },
@@ -268,7 +268,7 @@ fn stands_in(records: &RecordSet, values: &BTreeSet<RData>) -> bool {
 
 fn presented(values: &BTreeSet<RData>, ttl: Option<u32>) -> impl fmt::Display {
     fmt::from_fn(move |line| {
-        write!(line, "{}", values.iter().map(|value| presentation(value, TextForm::Zone)).format(", "))?;
+        write!(line, "{}", values.iter().map(|value| presentation(value, TextForm::ZONE)).format(", "))?;
         ttl.iter().try_for_each(|ttl| write!(line, " (TTL {ttl})"))
     })
 }

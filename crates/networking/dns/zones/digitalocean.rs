@@ -74,7 +74,7 @@ impl Post {
         let data = match value {
             RData::CAA(record) if record.tag != "iodef" => fields.data.map(|issuer| format!("{issuer}.")),
             RData::TXT(_) => {
-                let text = presentation(value, TextForm::Bare);
+                let text = presentation(value, TextForm::BARE);
                 (!text.contains('\\')).ok_or_else(|| DnsError::refused(key, "the provider holds no TXT value that needs a backslash"))?;
                 Some(text)
             }
@@ -101,7 +101,7 @@ impl Kind<Team> for Zone {
     async fn recover(_: &Team, _: &&str, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { Ok(None) }
 
     async fn create(team: &Team, domain: &str, _: Uuid) -> Result<Submission, ProviderError> {
-        let name = TextForm::Bare.name(&absolute(domain).map_err(|error| error.at(PROVIDER))?);
+        let name = TextForm::BARE.name(&absolute(domain).map_err(|error| error.at(PROVIDER))?);
         team.post::<Self>(&["domains"], json!({ "name": name.trim_end_matches('.') })).await
     }
 
@@ -119,17 +119,15 @@ impl ZoneProvider for Team {
 
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
         let (id, domain, apex) = (&zone.identity.id, &zone.observed.domain, zone.observed.apex()?);
-        let rows = at_names(keys, async |name| {
-            let name = name.map(|name| TextForm::Bare.name(name));
-            let filter = name.as_deref().map(|name| ("name", name.trim_end_matches('.')));
-            self.client.list::<NativeRecord>(["domains", id, "records"], filter).await
-        });
+        let name = keys.filter(|keys| keys.iter().map(|key| &key.name).all_equal()).and_then(BTreeSet::first).map(|key| TextForm::BARE.name(&key.name));
+        let filter = name.as_deref().map(|name| ("name", name.trim_end_matches('.')));
+        let rows = self.client.list::<NativeRecord>(["domains", id, "records"], filter).await?;
         let observe = |row: NativeRecord| {
-            let (row_id, key) = (row.id.to_string(), RecordKey::within(&apex, &row.name, &row.kind, TextForm::Bare)?);
+            let (row_id, key) = (row.id.to_string(), RecordKey::within(&apex, &row.name, &row.kind, TextForm::BARE)?);
             let value = row.decode(domain, &key);
             Ok(Record::observe(key, Some(row_id), Some(value), Value::Null))
         };
-        rows.await?.into_iter().map(observe).collect()
+        rows.into_iter().map(observe).collect()
     }
 
     async fn change(&self, zone: &Observation<Zone>, changes: &[RecordChange], held: &[Observation<Record>], _: Uuid) -> Result<Vec<Operation>, DnsError> {
