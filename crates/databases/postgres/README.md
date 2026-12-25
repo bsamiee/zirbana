@@ -133,8 +133,7 @@ async fn types_of_a_query(docker: &Docker, project: &Project, image: &PinnedImag
 
 - `Shared` keeps the server for later leases with the same image and settings, and copies each database from a template. Release drops the copy
 - That server runs until you remove its containers, `<namespace>.<project>.<hash>.postgres` and the same name with `-pgbouncer`
-- `Exclusive` starts a server for one lease and removes it on release
-- `Fixture` releases itself when dropped, in the background. Killed processes leave their database or server behind
+- `Fixture` and a dropped `lease` release themselves in the background. Await `Docker::finished` before the process ends. Killed processes leave their database or server behind
 
 ## [04]-[ADMINISTRATION]
 
@@ -167,30 +166,19 @@ Archives, declared schemas and settings of the server need a container and are r
 
 - `ServerSpec::logins` creates further logins, and `roles::privileges::grant_schema` gives them stated rights in one schema and revokes the rest
 - `Server::repack` rewrites a bloated table while it serves. Its `lock_timeout` bounds each wait for a lock, among them the exclusive one at the end
-- `Server::vacuum_priorities` lists the tables that autovacuum visits next
 - `Server::extension_indexes` lists indexes built before the last update of their extension, and `Server::rebuild_indexes` rebuilds those you name
 - `Endpoints::reconnect_pooler` renews the pool's connections and returns `false` if transactions outlasted the time you gave
 - `Endpoints::with_session` opens an administrator's session. It waits 30 seconds for the server, 3 for a lock and without limit for a statement
 - `schema::installation::reconcile` installs or repairs the schema of a library. Its `rows` run each time and must bear that
 - It repairs options changed by hand, and refuses a schema it did not install, a function, index, column or constraint somebody added, and lost data
-- Indexes of such a schema are built under a lock on their table
 
 ## [05]-[DECLARED_SCHEMAS]
 
-`DatabaseSpec::schema` takes a `Declaration`, SQL files that describe the whole schema. `schema::read` loads them from a folder. Each plan runs them in an empty database on a temporary server, reads both catalogs and compares every object:
+`DatabaseSpec::schema` takes a `Declaration`, SQL files that describe the whole schema. `schema::read` loads them from a folder. Each plan runs them in an empty database on a temporary server, reads both catalogs and compares every object.
 
-| [INDEX] | [TREATMENT]     | [OBJECTS]                                                                                             |
-| :-----: | :-------------- | :---------------------------------------------------------------------------------------------------- |
-|  [01]   | Compared        | Schemas, tables, partitions, columns, defaults, identities, constraints, indexes, extended statistics |
-|  [02]   | Compared        | Views, materialized views, sequences, enums, domains, ranges, composite types                         |
-|  [03]   | Compared        | Functions, procedures, aggregates, triggers, rules, row policies                                      |
-|  [04]   | Compared        | Storage options, replica identity, comments, security labels                                          |
-|  [05]   | Refused by name | Collations, conversions, operators and their classes, text search objects, casts, transforms          |
-|  [06]   | Refused by name | Base types, languages, foreign tables and servers, typed tables, publications, subscriptions          |
-|  [07]   | Refused by name | Event triggers, extensions, schemas in `Server::reserved_schemas`                                     |
-|  [08]   | Without effect  | Rows, grants, default privileges, settings of a database                                              |
+Statements that write rows, move a sequence, or change grants or settings are refused by file. Kinds that are not compared, such as extensions, publications, foreign tables, operators and text search objects, are refused by name.
 
-Compared objects that the database holds and the files lack are dropped, also when somebody made them by hand. For schemas, tables, columns, sequences and types, `allowed_hazards` has to hold the kind of loss. Indexes, constraints, views, functions, triggers and permissive policies are dropped without it. `ExposeRows` has to be allowed before row security is disabled, no longer forced, or loses a restrictive policy.
+Compared objects that the database holds and the files lack are dropped, also when somebody made them by hand. For schemas, tables, columns, sequences and types, `allowed_hazards` has to hold the kind of loss. Indexes, constraints, views, functions, triggers and permissive policies are dropped without it. `ExposeRows` has to be allowed before rows show to more readers: through row security that goes or is no longer forced, a changed policy or function that a policy calls, or a view that loses `security_invoker`.
 
 These objects stay in the database, whatever the files say:
 - Kinds that are refused in files, such as a publication made by hand
@@ -204,14 +192,13 @@ Some edits replace an object instead of changing it:
 - Views, policies, triggers and functions that depend on a replaced object are made again with it
 - New columns go to the end of the table. Order of columns is not compared
 
-Files are SQL alone, without commands of `psql`, and stand at the top of the folder. They run in the order of their names, and each statement commits on its own. When neither the files nor the database changed since the last apply, no temporary server starts. The deployment guide has [allowed losses](../../../docs/design/postgresql.md#034-losses), [order of the statements](../../../docs/design/postgresql.md#033-execution) and [what an interrupted change leaves](../../../docs/design/postgresql.md#035-order_and_failure).
+Files are SQL alone, without commands of `psql`, and stand at the top of the folder. They run in the order of their names, and each statement commits on its own. Values are read in the time zone and date format the database has after the same plan. The deployment guide has [allowed losses](../../../docs/design/postgresql.md#034-losses), [order of the statements](../../../docs/design/postgresql.md#033-execution) and [what an interrupted change leaves](../../../docs/design/postgresql.md#035-order_and_failure).
 
 `Server::plan` returns the difference as `DatabaseChange::ApplySchema`. Its `compared` is `None` for a new database, or holds the reason when another change of the plan has to come first. Otherwise it is a `Comparison`:
-- `changes` holds the statements in run order, `before`, `together` and `online`, and the allowed `hazards` among them
 - `locks` names each locked table and whether reads wait too. `Definition` is brief, `Scan` reads all rows, `Rewrite` writes them
 - `locks` comes from a run on a copy without rows, and holds the error when that run failed
 
-`PostgresError::SchemaApply` names the statement that failed. A statement that blocks others and waited longer than `Declaration::lock_timeout`, 3 seconds unless stated, fails with the code `55P03`. Index builds and validations block nobody and wait without that limit. Repeat `reconcile` in both cases.
+`PostgresError::SchemaApply` names the statement that failed. A statement that blocks others and waited longer than `Declaration::lock_timeout`, 3 seconds unless stated, fails with the code `55P03`. Index builds and validations block nobody and wait without that limit. A new partition is attached beside running reads and writes. Repeat `reconcile` in both cases.
 
 To reconcile the rest of a database without its files, state `Desired::Applied` with the digest that `Declaration::digest` returned for them. Planning refuses a database that holds another schema.
 
@@ -219,8 +206,6 @@ To reconcile the rest of a database without its files, state `Desired::Applied` 
 
 `statements::describe` returns the types of the parameters and columns of a statement without running it, and `describe_all` those of many. A refusal has the line and column. Connect as the login that will run the statement, with `statement_cache_capacity(0)`, outside a transaction and not through a pool.
 
-- Types have schema and name, as in `pg_catalog.text`. A domain is given as its base type
 - `Column::is_nullable` is false for a `NOT NULL` column of a table, unless an outer join, grouping sets, `MERGE`, `OLD` or `NEW` can add a null
 - Expressions, columns of views, foreign tables and tables with rules count as nullable
 - Parsing can take locks, so set `lock_timeout` and `statement_timeout`. `Fixture::describe` limits statements to 15 seconds
-- Described statements can fail when they run, for a missing right or a value

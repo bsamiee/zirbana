@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use clap::ValueHint;
@@ -6,9 +7,11 @@ use futures::future::OptionFuture;
 use schemars::JsonSchema;
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_with::base64::Base64;
 use serde_with::serde_as;
 use uuid::Uuid;
+use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, LOCAL};
@@ -105,8 +108,9 @@ pub struct Delivery {
 }
 
 #[serde_as]
-#[derive(Serialize, Deserialize, derive_more::From)]
+#[derive(Serialize, Deserialize, derive_more::From, strum::EnumDiscriminants)]
 #[serde(rename_all = "lowercase")]
+#[strum_discriminants(name(SavedKind), derive(PartialOrd, Ord, Deserialize), serde(rename_all = "lowercase"))]
 enum Saved {
     Deployment(Box<Executable>),
     Rollback(rollback::Rollback),
@@ -119,23 +123,29 @@ enum Saved {
     },
 }
 
+struct SavedFile(PathBuf);
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn plan(Plan { environment, selected, out }: Plan, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    let out = match (&environment, out) {
+        (Target::Local, Some(_)) => Err(DeploymentError::Unsupported {
+            target: literal!(Name, LOCAL),
+            reason: "local plans run from their own checkout. Save the plan of a named environment".to_owned(),
+        }),
+        (_, out) => SavedFile::vacant(host, out).await,
+    }?;
     declared(lifetime, host, environment.name(), async |run, document| {
         let plan = crate::plan::inspect(run, document, &environment, &selected.apps.into_iter().collect(), host, out.is_some()).await?;
         let sent = reply.send(&plan);
         let written = match (out, plan) {
             (_, plan) if plan.partial() => Err(DeploymentError::PartialPlan(Box::new(plan))),
             (None, _) => Ok(()),
-            (Some(path), report::Plan { executable: Some(Kept(executable)), .. }) => Saved::Deployment(executable).write(path, run, document, host).await,
-            (Some(_), report::Plan { environment: target, .. }) => {
-                let reason = match environment {
-                    Target::Local => "local plans run from their own checkout. Save the plan of a named environment",
-                    Target::Named(_) => "its network has yet to admit this computer, and `apply` reads the machines behind it only then. Apply without a saved plan",
-                };
-                Err(DeploymentError::Unsupported { target, reason: reason.to_owned() })
-            }
+            (Some(file), report::Plan { executable: Some(Kept(executable)), .. }) => Saved::Deployment(executable).write(file, run, document, host).await,
+            (Some(_), report::Plan { environment: target, .. }) => Err(DeploymentError::Unsupported {
+                target,
+                reason: "its network has yet to admit this computer, and `apply` reads the machines behind it only then. Apply without a saved plan".to_owned(),
+            }),
         };
         DeploymentError::all([sent, written].into_iter().filter_map(Result::err))
     })
@@ -161,26 +171,28 @@ pub(super) async fn apply(Apply { environment, selected, plan, parallel }: Apply
     }
 }
 
-pub(super) async fn rollback(Rollback { environment, to, review }: Rollback, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+pub(super) async fn rollback(Rollback { environment, to, review: Review { apply, out } }: Rollback, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+    let out = SavedFile::vacant(host, out).await?;
     declared(lifetime, host, Some(&environment), async |run, document| {
         let plan = rollback::plan(run, document, &environment, host, to).await?;
         let unresolved = plan.partial().then_some(DeploymentError::Unresolved("rollback observations"));
-        let review = Review { out: review.out.filter(|_| unresolved.is_none()), ..review };
-        Box::pin(review.complete(plan, unresolved, run, document, host, reply)).await
+        let out = out.filter(|_| unresolved.is_none());
+        Box::pin(reviewed((apply, out), plan, unresolved, run, document, host, reply)).await
     })
     .await
 }
 
-pub(super) async fn destroy(Destroy { environment, workloads, delete, review }: Destroy, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
+pub(super) async fn destroy(Destroy { environment, workloads, delete, review: Review { apply, out } }: Destroy, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     let selection = match (workloads, delete) {
         (false, data) => Selection::Obsolete { data: data.into_iter().collect() },
         (true, data) if data.is_empty() => Selection::Workloads,
         (true, _) => return Err(DeploymentError::Destination { name: environment.to_string(), reason: "choose all workloads or name obsolete data to delete".to_owned() }),
     };
+    let out = SavedFile::vacant(host, out).await?;
     declared(lifetime, host, Some(&environment), async |run, document| {
         let plan = run.bounded(async || crate::retirement::plan(run, document, &environment, host, selection).await).await?;
         let unresolved = plan.partial().then_some(DeploymentError::Unresolved("removal observations"));
-        Box::pin(review.complete(plan, unresolved, run, document, host, reply)).await
+        Box::pin(reviewed((apply, out), plan, unresolved, run, document, host, reply)).await
     })
     .await
 }
@@ -190,35 +202,42 @@ pub(super) async fn deliver(Delivery { action, settings }: Delivery, run: &Run, 
     delivery::deliver(run, host, settings, action, reply).await.map_err(|error| error.within(environment))
 }
 
-impl Review {
-    async fn complete<Reviewed: Answer + Into<Saved>>(
-        self,
-        plan: Reviewed,
-        unresolved: Option<DeploymentError>,
-        run: &Run,
-        document: &Document,
-        host: &Host,
-        reply: &mut dyn Reply,
-    ) -> Result<(), DeploymentError> {
-        match self {
-            Self { apply: true, .. } => plan.into().apply(run, document, host, None, reply).await,
-            Self { out, .. } => {
-                let sent = reply.send(&plan);
-                let written = OptionFuture::from(out.map(|path| plan.into().write(path, run, document, host))).await;
-                DeploymentError::all([Some(sent), written].into_iter().flatten().filter_map(Result::err).chain(unresolved))
-            }
-        }
+async fn reviewed<Reviewed: Answer + Into<Saved>>(
+    (apply, out): (bool, Option<SavedFile>),
+    plan: Reviewed,
+    unresolved: Option<DeploymentError>,
+    run: &Run,
+    document: &Document,
+    host: &Host,
+    reply: &mut dyn Reply,
+) -> Result<(), DeploymentError> {
+    if apply {
+        return plan.into().apply(run, document, host, None, reply).await;
+    }
+    let sent = reply.send(&plan);
+    let written = OptionFuture::from(out.map(|file| plan.into().write(file, run, document, host))).await;
+    DeploymentError::all([Some(sent), written].into_iter().flatten().filter_map(Result::err).chain(unresolved))
+}
+
+impl SavedFile {
+    async fn vacant(host: &Host, path: Option<PathBuf>) -> Result<Option<Self>, DeploymentError> {
+        let Some(path) = path else { return Ok(None) };
+        let file = host.root.join(&path);
+        let held = zirbana_filesystem::existing(fs_err::tokio::read(&file).await)?.unwrap_or_default();
+        let is_free = held.is_empty() || zirbana::decoding::read::<BTreeMap<SavedKind, Value>>(&held).is_ok_and(|kinds| kinds.len() == 1);
+        let refused = || DeploymentError::Destination { name: path.display().to_string(), reason: "it holds something other than a saved plan. Name another file".to_owned() };
+        is_free.then_some(Some(Self(file))).ok_or_else(refused)
     }
 }
 
 impl Saved {
-    async fn write(self, path: PathBuf, run: &Run, document: &Document, host: &Host) -> Result<(), DeploymentError> {
+    async fn write(self, SavedFile(file): SavedFile, run: &Run, document: &Document, host: &Host) -> Result<(), DeploymentError> {
         let plain = serde_json::to_vec_pretty(&self)?;
         let written = match inspection::readers(run, document, host, self.environment()).await? {
             Some(readers) => serde_json::to_vec_pretty(&Self::Sealed { environment: self.environment().clone(), contents: readers.seal(&plain)? })?,
             None => plain,
         };
-        Ok(zirbana_filesystem::replace(&host.root.join(path), 0o600, written.as_slice())?)
+        Ok(zirbana_filesystem::replace(&file, 0o600, written.as_slice())?)
     }
 
     async fn apply(self, run: &Run, document: &Document, host: &Host, parallel: Option<NonZero<usize>>, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
@@ -247,6 +266,7 @@ impl Saved {
 pub(crate) fn deployed(result: Result<Applied, DeploymentError>, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     match result {
         Err(DeploymentError::PartialPlan(plan)) => reply.send_partial(plan, |plan| [DeploymentError::PartialPlan(plan)]),
+        Ok(Applied { outcome, .. }) if outcome.failures.iter().any(DeploymentError::needs_group) => DeploymentError::all(outcome.failures),
         result => reply.send_partial(result?, |applied| applied.outcome.failures),
     }
 }

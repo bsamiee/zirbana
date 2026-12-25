@@ -4,24 +4,32 @@
 
 import { build } from "#values";
 
-/** An EC2 instance in an AWS region. Without `ami`, the plan prices the offering and creates nothing. */
+/** An EC2 instance in an AWS region. Without `launch`, the plan prices the offering and creates nothing. */
 export type Ec2 = {
-    /** The Amazon Machine Image to launch. */
-    readonly ami?: string;
     /** Credential variable prefix for the AWS account. */
     readonly credential?: string;
     /** The EC2 instance type, such as `c8g.large`. */
     readonly instanceType: string;
-    /** Assign a public IPv4 address. Omit to inherit the subnet setting. */
-    readonly publicIp?: boolean;
+    /** Image and network of the instance to create. */
+    readonly launch?: Launch;
     /** The AWS region. */
     readonly region: string;
+    /** An Availability Zone in that region. Omit it to discover all zone offerings. */
+    readonly zone?: string;
+};
+
+/** Image and network of an EC2 instance to create. */
+export type Launch = {
+    /** The Amazon Machine Image to launch. */
+    readonly ami: string;
+    /** Assign a public IPv4 address. Omit to inherit the subnet setting. */
+    readonly publicIp?: boolean;
+    /** IDs of existing security groups. Omit to use the default group of the network. */
     readonly securityGroups?: ReadonlyArray<string>;
+    /** Name of an existing EC2 key pair to admit beside the engine's own key. */
     readonly sshKey?: string;
     /** An existing subnet ID. Omit when a declared subnet assigns this machine. */
     readonly subnet?: string;
-    /** An Availability Zone in that region. Omit it to discover all zone offerings. */
-    readonly zone?: string;
 };
 
 /** Amazon RDS for PostgreSQL in an AWS region. Provisioning is unavailable. */
@@ -57,7 +65,7 @@ export type Zone = {
     readonly region?: string;
 };
 
-/** An EC2 instance in an AWS region. Without `ami`, the plan prices the offering and creates nothing. */
+/** An EC2 instance in an AWS region. Without `launch`, the plan prices the offering and creates nothing. */
 function ec2(options: Ec2): {
     readonly "aws.ec2": Ec2;
 };
@@ -81,6 +89,7 @@ function objectStorage(...stated: unknown[]): unknown {
     return build({"builder":"aws.objectStorage","kind":"HostedService","tag":"aws.objectStorage"}, stated);
 }
 
+/** Amazon VPC in one region. */
 function vpc(region: string, options?: {
     readonly credential?: string;
 }): {
@@ -102,7 +111,7 @@ function s3(...stated: unknown[]): unknown {
 }
 
 /**
- * Amazon Route 53 hosted zone. State its hosted zone ID as `existing` or `adopt`, as an account can hold several zones of one domain.
+ * Amazon Route 53 public hosted zone. State its hosted zone ID as `existing` or `adopt` when the account holds several zones of the domain.
  *
  * @param domain Domain of the zone. The document writes it as `zone:<domain>`.
  */

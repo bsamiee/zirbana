@@ -1,5 +1,5 @@
 use core::error::Error;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::{Command, Stdio};
 
 use bollard::models::VolumeCreateRequest;
@@ -111,8 +111,8 @@ fn a_plan_names_each_change_with_its_cause_its_effects_and_who_else_is_affected(
         &["run app:shop/process:migrate", "app:shop", "unknown", "after: app:shop/database:db"],
         &["remove app:old/release", "service", "after: app:shop/process:migrate"],
         &["total", "30 USD"],
-        &["affected app:blog/database:db", "instance:main"],
-        &["affected app:blog", "app:blog/database:db"],
+        &["affected app:blog/database:db: ", "instance:main"],
+        &["affected app:blog: ", "app:blog/database:db"],
         &["app shop", "ZIRBANA_BANNER from environment", "ZIRBANA_TITLE from declaration", "ZIRBANA_PRIVATE from ZIRBANA_APP_SHOP__PRIVATE"],
         &["image ghcr.io/acme/search:2", "credential of ghcr.io"],
     ];
@@ -149,7 +149,7 @@ fn a_partial_plan_advises_the_recovery_of_the_failure_that_has_one() -> Result<(
 #[case::removal_beside_smaller_changes(
     [
         plan::Change::CreateVolume(Box::<VolumeCreateRequest>::default()),
-        plan::Change::Settle { name: "web".to_owned(), handover: Handover::Complete },
+        plan::Change::Settle { name: "web".to_owned(), transactions: BTreeMap::from([("web-1".to_owned(), Handover::Complete)]) },
         plan::Change::Remove { resource: plan::Resource::Container("old".to_owned()), id: "old".to_owned() },
     ].iter().flat_map(Effect::of).collect(),
     Reason::Requested,

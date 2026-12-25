@@ -177,9 +177,9 @@ impl ZoneProvider for Zones {
         });
         let requests = batched(rows.collect::<Result<Vec<_>, DnsError>>()?, |batch, group| batch.len() + group.len() <= BATCH_CHANGES).map(async |batch| {
             let request = self.client.request(Method::POST, ["zones", &zone.identity.id, "dns_records", "batch"])?.json(&batch.into_iter().into_group_map());
-            Ok(self.client.write::<IgnoredAny>(request).await.map(|_| None)?)
+            self.client.write::<IgnoredAny>(request).await.map(|_| None)
         });
-        sequence(requests.collect()).await
+        sequence(vec![requests.collect()]).await
     }
 }
 

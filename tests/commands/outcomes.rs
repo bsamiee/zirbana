@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io;
 #[cfg(target_os = "linux")]
 use std::net::TcpListener;
@@ -8,7 +9,7 @@ use std::process::Stdio;
 use rstest::rstest;
 use rustix::io::Errno;
 use secrecy::ExposeSecret;
-use walkdir::{DirEntry, WalkDir};
+use walkdir::WalkDir;
 use zirbana_state::StateKey;
 
 use super::{Answer, Project, answering, parsed};
@@ -84,7 +85,7 @@ fn a_request_with_a_wrong_argument_evaluates_no_definition() -> io::Result<()> {
 #[test]
 fn a_plan_leaves_the_project_and_the_home_as_they_were() -> io::Result<()> {
     let project = Project::declaring(HOSTS)?;
-    let held = || [&project.folder, &project.home].into_iter().flat_map(|folder| WalkDir::new(folder.path()).sort_by_file_name()).map(|entry| entry.map(DirEntry::into_path)).collect::<Result<Vec<_>, _>>();
+    let held = || [&project.folder, &project.home].into_iter().flat_map(WalkDir::new).map(|entry| Ok(entry?.into_path())).collect::<io::Result<BTreeSet<_>>>();
     let before = held()?;
     [&["plan"][..], &["plan", "production"], &["apply", "production"]].into_iter().try_for_each(|arguments| Answer::of(&mut project.engine(arguments)).map(drop))?;
     assert_eq!(held()?, before);

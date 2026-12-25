@@ -105,7 +105,7 @@ fn steps(application: &Application, workspace: &Workspace<'_>, unpackaged: bool)
              && mkdir /local && uv pip install --python {VENV} --no-deps --prefix /local -r /tmp/local{compiling}"
         )),
         output,
-        runtime: [copy("build", PYTHON, PYTHON), copy("build", VENV, VENV), copy("build", "/local", VENV), path].into_iter().chain(copied).join("\n"),
+        runtime: [copy("build", PYTHON, PYTHON), copy("build", VENV, VENV), copy("build", "/local", VENV), path].into_iter().chain(copied).chain(application.trusted("/etc/ssl/cert.pem")).join("\n"),
         ..
     })
 }

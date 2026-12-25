@@ -2,6 +2,7 @@ use core::error::Error;
 use std::collections::{BTreeMap, BTreeSet};
 
 use sqlx::AssertSqlSafe;
+use zirbana::errors::InvalidValue;
 use zirbana::resource::postgres::{Extension, Setting};
 use zirbana_placement::postgres::{image, installation, parameters};
 
@@ -11,7 +12,8 @@ use super::settings::Own;
 
 #[tokio::test]
 async fn every_extension_the_spatial_image_offers_installs_in_one_database_and_answers() -> Result<(), Box<dyn Error>> {
-    let preloaded = BTreeSet::from(["postgis", "pg_stat_statements", "pgactive", "pg_textsearch", "pg_cron", "pgaudit", "pg_net", "pg_tle", "pg_ivm", "vchord"].map(Extension::from));
+    let preloaded = ["postgis", "pg_stat_statements", "pgactive", "pg_textsearch", "pg_cron", "pgaudit", "pg_net", "pg_tle", "pg_ivm", "vchord"];
+    let preloaded = preloaded.into_iter().map(|name| Ok(Extension::Name(name.parse()?))).collect::<Result<BTreeSet<_>, InvalidValue>>()?;
     let requested = installation([("extensions", &preloaded)])?;
     let settings = parameters(&requested, &BTreeMap::from([("max_worker_processes".to_owned(), Setting::Integer(24))]))?;
     let own = Own::start("host-extensions", &image(&requested), &settings).await?;
