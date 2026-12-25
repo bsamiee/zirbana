@@ -1,9 +1,9 @@
 {
-  "include": ["*.ts", "providers/*.ts", "package.json"],
+  "include": ["*.ts", "providers/*.ts"],
   "compilerOptions": {
-    "composite": true,
-    "noEmit": true,
-    "tsBuildInfoFile": "../../../.cache/.build/typescript/zirbana.tsbuildinfo",
+    "rootDir": ".",
+    "outDir": "dist",
+    "declaration": true,
     "module": "nodenext",
     "types": ["node"],
     "erasableSyntaxOnly": true,

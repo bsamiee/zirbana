@@ -2,8 +2,7 @@
   "name": "guestbook-api",
   "private": true,
   "type": "module",
-  "packageManager": "pnpm@13.0.0-alpha.0",
   "dependencies": {
-    "postgres": "4.3.0"
+    "postgres": "catalog:"
   }
 }
