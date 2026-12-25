@@ -6,7 +6,6 @@ use std::path::Path;
 use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
-use tempfile::TempDir;
 use zirbana_build::ecosystems::evaluation::{Evaluation, Evaluator};
 use zirbana_build::{Application, Build, BuildError, Capture, Content, Destination, Ecosystem, Image, WorkingTree};
 use zirbana_deployment::ownership::NAMESPACE;
@@ -26,7 +25,7 @@ mod registry;
 fn evaluator(docker: &Docker, readings: &Path, checkout: &Path) -> io::Result<Evaluator> {
     let namespace = Namespace::from(unique("host-evaluation"));
     own(docker, &[Object::Labelled(&namespace.key(Label::Project), &Project::helper(namespace.clone()).to_string())])?;
-    Ok(Evaluator::new(Cache::new(readings.to_owned(), checkout.to_owned()), namespace, AuthConfig::default()))
+    Ok(Evaluator::new(Cache::new(readings.to_owned(), checkout.to_owned()), namespace, Client::new(AuthConfig::default())))
 }
 
 fn evaluating(docker: &Docker, platform: &Platform) -> io::Result<impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, BuildError>> {
@@ -36,7 +35,7 @@ fn evaluating(docker: &Docker, platform: &Platform) -> io::Result<impl AsyncFn(E
 
 async fn working(case: &str) -> Result<WorkingTree, Box<dyn Error>> {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/host/fixtures/bases").join(case);
-    Ok(WorkingTree::read(TempDir::new()?.path(), &fixture).await?)
+    Ok(WorkingTree::read(&fixture).await?)
 }
 
 pub(crate) fn application(ecosystem: Ecosystem) -> Application { Application { project: "host-image".to_owned(), ecosystem, .. } }

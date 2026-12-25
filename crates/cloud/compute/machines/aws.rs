@@ -1,25 +1,24 @@
 use core::net::IpAddr;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use aws_sdk_ec2::Client;
 use aws_sdk_ec2::types::{
     self, AttributeValue, BlockDeviceMapping, DeviceType, EbsBlockDevice, EbsInstanceBlockDevice, EbsInstanceBlockDeviceSpecification, Filter, HttpTokensState,
     InstanceBlockDeviceMappingSpecification, InstanceIpv6Address, InstanceMetadataOptionsRequest, InstanceNetworkInterface, InstanceNetworkInterfaceSpecification, InstancePrivateIpAddress,
-    InstanceStateName, InstanceTypeInfo, IpSource, Ipv6AddressAttribute, Placement, Reservation, ResourceType, Subnet, SubnetCidrBlockStateCode, SubnetIpv6CidrBlockAssociation, TagSpecification,
+    InstanceStateName, IpSource, Ipv6AddressAttribute, Placement, ResourceType, Subnet, SubnetCidrBlockStateCode, SubnetIpv6CidrBlockAssociation, TagSpecification,
     VolumeType,
 };
 use base64::Engine;
+use futures::TryStreamExt;
 use futures::future::{OptionFuture, join};
-use futures::{StreamExt, TryStreamExt, stream};
 use ipnet::Ipv6Net;
 use itertools::{Either, Itertools};
 use uuid::Uuid;
-use zirbana_accounts::aws::{Account, items, read_error, write_error};
-use zirbana_accounts::ec2::{Kind, observation, owner_tags, tag};
-use zirbana_accounts::{Discovery, Location, Observation, Owner, Provider, ProviderError, Refusal, Replay, Scope};
+use zirbana_accounts::aws::{Account, read_error, write_error};
+use zirbana_accounts::ec2::{Native, Regional, made, owner_tags, tag};
+use zirbana_accounts::{Kind, Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request, user_data};
 use crate::disks::{DiskKind, check_exclusive};
@@ -30,13 +29,11 @@ use crate::offers;
 
 pub(crate) const PROVIDER: Provider = Provider::Aws;
 
-const BATCH: usize = 1000;
-
 pub(crate) const TOKEN: Replay = Replay::Token { valid: Duration::from_hours(24) };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launch {
     pub image: String,
     pub subnet: Option<String>,
@@ -49,16 +46,65 @@ pub struct Launch {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Kind for Machine {
-    const FILTER: &'static str = "instance-id";
+impl Kind<Account> for Machine {
+    type Native = Regional<types::Instance>;
+
+    const ENDPOINT: &'static str = "instance-id";
     const REPLAY: Replay = TOKEN;
 
-    fn list(account: &Account, client: Client, filters: Option<Vec<Filter>>) -> Discovery<'_, Self> {
-        let batches = items(client.describe_instances().set_filters(filters).into_paginator().items().send(), "list the EC2 instances").ready_chunks(BATCH);
-        batches.then(move |reservations| describe(account, client.clone(), reservations)).flat_map(stream::iter).boxed()
+    async fn observe(account: &Account, native: Regional<types::Instance>) -> Result<Observation<Self>, ProviderError> {
+        let missing = || ProviderError::incomplete(PROVIDER, native.instance_id().unwrap_or("an EC2 instance"));
+        let state = state(&native).ok_or_else(missing)?;
+        let ephemeral = (native.root_device_type() != Some(&DeviceType::Ebs)).then(MachineDisk::ephemeral);
+        let disks = native.block_device_mappings().iter().filter_map(|mapping| {
+            let volume = mapping.ebs()?;
+            Some(MachineDisk {
+                id: EbsInstanceBlockDevice::volume_id(volume).map(str::to_owned),
+                interface: mapping.device_name().map(str::to_owned),
+                retention: if volume.delete_on_termination() == Some(true) { DiskRetention::Delete } else { DiskRetention::Retain },
+                boot: mapping.device_name() == native.root_device_name(),
+            })
+        });
+        let interfaces = native.network_interfaces().iter().filter_map(|interface| {
+            let primary = interface.attachment().is_some_and(|attachment| attachment.device_index() == Some(0) && attachment.network_card_index().unwrap_or_default() == 0);
+            Some(NetworkInterface { id: interface.network_interface_id()?.to_owned(), primary })
+        });
+        let power = match state {
+            InstanceStateName::Pending => PowerState::Starting,
+            InstanceStateName::Running => PowerState::Running,
+            InstanceStateName::Stopping => PowerState::Stopping,
+            InstanceStateName::Stopped => PowerState::Stopped,
+            InstanceStateName::ShuttingDown => PowerState::Deleting,
+            InstanceStateName::Terminated => PowerState::Deleted,
+            _ => PowerState::Unknown,
+        };
+        let size = native.instance_type().ok_or_else(missing)?.as_str().to_owned();
+        let client = Client::new(&account.at(&Location { region: Some(native.region.clone()), zone: None }));
+        let (specification, public) = join(offers::aws::instance_type(account, &client, &native.region, &size), public_ranges(&client, &native)).await;
+        let specification = specification.as_ref().map_or_else(Hardware::unknown, |found| found.as_ref().map_or_else(Hardware::default, offers::aws::hardware));
+        let vcpus = native.cpu_options().and_then(|options| u32::try_from(options.core_count()?.checked_mul(options.threads_per_core()?)?).ok()).filter(|&cpus| cpus > 0);
+        let architectures = native.architecture().map_or(specification.architectures, |arch| vec![architecture(arch.as_str())]);
+        let (public, private) = addresses(&native, &public?)?;
+        let observed = Self {
+            state: state.as_str().to_owned(),
+            power,
+            size,
+            hardware: Hardware { vcpus: vcpus.or(specification.vcpus), architectures, ..specification },
+            disks: ephemeral.into_iter().chain(disks).collect(),
+            interfaces: interfaces.collect(),
+            public,
+            private,
+        };
+        let found = native.observation(power.is_settled(), observed)?;
+        Ok(Observation {
+            location: Location { zone: native.placement().and_then(|placement| account.zone([placement.availability_zone_id(), Placement::availability_zone(placement)])), ..found.location },
+            failure: (power == PowerState::Deleted).then(|| native.state_reason().and_then(|reason| reason.message()).unwrap_or("the instance ended while launching").to_owned()),
+            ..found
+        })
     }
 
-    async fn create(account: &Account, client: &Client, request: Request<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
+    async fn create(account: &Account, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let client = account.writer(account.location());
         let launch = request.launch::<Launch>(PROVIDER)?;
         let subnet = request.joins(PROVIDER, launch.subnet.as_deref(), |network| &network.subnet)?;
         let subnet = subnet.ok_or_else(|| PROVIDER.refuse(request.name, "an instance needs a subnet or a prepared network"))?;
@@ -100,11 +146,11 @@ impl Kind for Machine {
             .send()
             .await
             .map_err(write_error("launch the EC2 instance"))?;
-        Ok(created.instances.into_iter().flatten().exactly_one().ok().and_then(|launched| launched.instance_id))
+        made(created.instances.into_iter().flatten().exactly_one().ok().and_then(|launched| launched.instance_id), owner)
     }
 
-    async fn apply(account: &Account, client: &Client, found: &Observation<Self>, change: &Change<'_>) -> Result<(), ProviderError> {
-        let id = &found.identity.id;
+    async fn apply(account: &Account, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let (id, client) = (&found.identity.id, account.writer(&found.location));
         match change {
             Change::Power(Power::On) => client.start_instances().instance_ids(id).send().await.map(drop).map_err(write_error("start the EC2 instance")),
             Change::Power(stop) => client.stop_instances().instance_ids(id).force(*stop == Power::Cut).send().await.map(drop).map_err(write_error("stop the EC2 instance")),
@@ -125,12 +171,10 @@ impl Kind for Machine {
                 call.send().await.map(drop).map_err(write_error("change the EBS volumes' termination policy"))
             }
         }
+        .map(|()| None)
     }
 
-    async fn delete(account: &Account, client: &Client, found: &Observation<Self>) -> Result<(), ProviderError> {
-        check_exclusive(account, found, None).await?;
-        client.terminate_instances().instance_ids(&found.identity.id).send().await.map(drop).map_err(write_error("terminate the EC2 instance"))
-    }
+    async fn check_removal(account: &Account, found: &Observation<Self>) -> Result<(), ProviderError> { check_exclusive(account, found, None).await }
 }
 
 pub(crate) fn zone(account: &Account) -> (Option<String>, Option<String>) {
@@ -148,75 +192,13 @@ pub(crate) fn performance(kind: Option<&DiskKind>) -> (VolumeType, Option<i32>, 
 
 // --- [INSTANCES]
 
-async fn describe(account: &Account, client: Client, reservations: Vec<Result<Reservation, ProviderError>>) -> Vec<Result<Observation<Machine>, ProviderError>> {
-    let (reservations, unread): (Vec<_>, Vec<_>) = reservations.into_iter().partition_result();
-    let live = reservations.iter().flat_map(Reservation::instances).filter(|native| !is_gone(native)).collect::<Vec<_>>();
-    let names = live.iter().filter_map(|native| native.instance_type().cloned()).unique().collect::<Vec<_>>();
-    let (types, public) = join(offers::aws::instance_types(&client, names), public_ranges(&client, &live)).await;
-    let observed = public.map(|public| live.into_iter().map(|native| observe(account, native, &types, &public)).collect::<Vec<_>>());
-    observed.unwrap_or_else(|error| vec![Err(error)]).into_iter().chain(unread.into_iter().map(Err)).collect()
-}
-
-fn is_gone(native: &types::Instance) -> bool {
-    let ended_by_request = |code: &str| ["Client.UserInitiatedShutdown", "Client.InstanceInitiatedShutdown"].contains(&code);
-    state(native) == Some(&InstanceStateName::Terminated) && native.state_reason().and_then(|reason| reason.code()).is_none_or(ended_by_request)
-}
-
-fn observe(account: &Account, native: &types::Instance, types: &Result<BTreeMap<String, InstanceTypeInfo>, ProviderError>, public: &[Ipv6Net]) -> Result<Observation<Machine>, ProviderError> {
-    let missing = || ProviderError::incomplete(PROVIDER, native.instance_id().unwrap_or("an EC2 instance"));
-    let state = state(native).ok_or_else(missing)?;
-    let ephemeral = (native.root_device_type() != Some(&DeviceType::Ebs)).then(MachineDisk::ephemeral);
-    let disks = native.block_device_mappings().iter().filter_map(|mapping| {
-        let volume = mapping.ebs()?;
-        Some(MachineDisk {
-            id: EbsInstanceBlockDevice::volume_id(volume).map(str::to_owned),
-            interface: mapping.device_name().map(str::to_owned),
-            retention: if volume.delete_on_termination() == Some(true) { DiskRetention::Delete } else { DiskRetention::Retain },
-            boot: mapping.device_name() == native.root_device_name(),
-        })
-    });
-    let interfaces = native.network_interfaces().iter().filter_map(|interface| {
-        let primary = interface.attachment().is_some_and(|attachment| attachment.device_index() == Some(0) && attachment.network_card_index().unwrap_or_default() == 0);
-        Some(NetworkInterface { id: interface.network_interface_id()?.to_owned(), primary })
-    });
-    let power = match state {
-        InstanceStateName::Pending => PowerState::Starting,
-        InstanceStateName::Running => PowerState::Running,
-        InstanceStateName::Stopping => PowerState::Stopping,
-        InstanceStateName::Stopped => PowerState::Stopped,
-        InstanceStateName::ShuttingDown => PowerState::Deleting,
-        InstanceStateName::Terminated => PowerState::Deleted,
-        _ => PowerState::Unknown,
-    };
-    let size = native.instance_type().ok_or_else(missing)?.as_str().to_owned();
-    let specification = types.as_ref().map_or_else(Hardware::unknown, |types| types.get(&size).map_or_else(Hardware::default, offers::aws::hardware));
-    let vcpus = native.cpu_options().and_then(|options| u32::try_from(options.core_count()?.checked_mul(options.threads_per_core()?)?).ok()).filter(|&cpus| cpus > 0);
-    let architectures = native.architecture().map_or(specification.architectures, |arch| vec![architecture(arch.as_str())]);
-    let (public, private) = addresses(native, public)?;
-    let observed = Machine {
-        state: state.as_str().to_owned(),
-        power,
-        size,
-        hardware: Hardware { vcpus: vcpus.or(specification.vcpus), architectures, ..specification },
-        disks: ephemeral.into_iter().chain(disks).collect(),
-        interfaces: interfaces.collect(),
-        public,
-        private,
-    };
-    Ok(Observation {
-        location: Location { region: None, zone: native.placement().and_then(|placement| account.zone([placement.availability_zone_id(), Placement::availability_zone(placement)])) },
-        failure: (power == PowerState::Deleted).then(|| native.state_reason().and_then(|reason| reason.message()).unwrap_or("the instance ended while launching").to_owned()),
-        ..observation(native.instance_id(), native.tags(), power.is_settled(), observed)?
-    })
-}
-
 fn state(native: &types::Instance) -> Option<&InstanceStateName> { native.state()?.name() }
 
-async fn public_ranges(client: &Client, natives: &[&types::Instance]) -> Result<Vec<Ipv6Net>, ProviderError> {
-    let interfaces = natives.iter().flat_map(|native| native.network_interfaces()).filter(|interface| !interface.ipv6_addresses().is_empty());
+async fn public_ranges(client: &Client, native: &types::Instance) -> Result<Vec<Ipv6Net>, ProviderError> {
+    let interfaces = native.network_interfaces().iter().filter(|interface| !interface.ipv6_addresses().is_empty());
     let ids = interfaces.filter_map(|interface| interface.subnet_id().map(str::to_owned)).unique().collect::<Vec<_>>();
-    let subnets = (!ids.is_empty()).then(|| items(client.describe_subnets().set_subnet_ids(Some(ids)).into_paginator().items().send(), "read the EC2 IPv6 subnets").try_collect::<Vec<_>>());
-    let subnets = OptionFuture::from(subnets).await.transpose()?;
+    let filters = (!ids.is_empty()).then(|| vec![Filter::builder().name("subnet-id").set_values(Some(ids)).build()]);
+    let subnets = OptionFuture::from(filters.map(|filters| Subnet::list(client, Some(filters)).try_collect::<Vec<_>>())).await.transpose()?;
     let is_public = |block: &&SubnetIpv6CidrBlockAssociation| match (block.ipv6_address_attribute(), block.ip_source()) {
         (Some(attribute), _) => *attribute == Ipv6AddressAttribute::Public,
         (None, source) => matches!(source, Some(IpSource::Amazon | IpSource::Byoip)),

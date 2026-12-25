@@ -246,10 +246,10 @@ impl DeploymentError {
             Self::Repository(RepositoryError::Storage(source)) => class::provider(source),
             Self::Retirement(error) => class::removal(error),
             Self::Postgres(error) => class::postgres(error),
+            Self::Queues { source, .. } => source.into(),
             Self::Ended { .. } | Self::Session { exchange: Exchange::Serve, source: LeaseError::Locked { .. } } => FailureClass::Retry,
             Self::IncompleteBackup
             | Self::PartialPlan(_)
-            | Self::Queues { .. }
             | Self::Regroup
             | Self::Reported(_)
             | Self::Repository(_)
@@ -276,13 +276,6 @@ impl DeploymentError {
     }
 
     pub fn all(errors: impl IntoIterator<Item = Self>) -> Result<(), Self> { NEVec::try_from_vec(errors.into_iter().collect()).map_or(Ok(()), |errors| Err(errors.into())) }
-
-    pub(crate) fn owned(failures: impl IntoIterator<Item = (Option<Address>, Self)>) -> Result<(), Self> {
-        Self::all(failures.into_iter().map(|(owner, error)| match owner {
-            Some(owner) => error.at(owner),
-            None => error,
-        }))
-    }
 
     pub(crate) fn each(segment: impl Fn(Name) -> Segment, failures: impl IntoIterator<Item = (Name, Self)>) -> Result<(), Self> {
         Self::all(failures.into_iter().map(|(name, error)| error.at(segment(name))))

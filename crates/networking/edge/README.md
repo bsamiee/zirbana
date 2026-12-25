@@ -33,12 +33,11 @@ pub async fn publish(token: &str, owner: Uuid, origin: Url, run: impl AsyncFnOnc
     let tunnel = tunnels.read(Lookup::Owner(owner)).await?.ok_or_else(|| tunnels.provider().refuse(owner, Refusal::Absent))?;
     let held = Recorded { identity: tunnel.identity, owner: Some(owner) };
     let routes = BTreeMap::from([("www.example.com".to_owned(), Some(origin))]);
-    let served = tunnels.serve(&held, &routes, Duration::from_mins(2), run).await?;
-    Ok(served.observed.hostname)
+    tunnels.serve(&held, &routes, Duration::from_mins(2), run).await
 }
 ```
 
-`run` starts `cloudflared` with the arguments and environment of the `Connector`. `serve` returns once every connected connector runs these routes, and writes them again if another change replaced them. The duration covers the whole call. Then point a proxied CNAME record of the same account at the returned hostname.
+`run` starts `cloudflared` with the arguments and environment of the `Connector`. `serve` returns the tunnel's hostname once every connected connector runs these routes, and writes them again if another change replaced them. A failed read does not end the wait. The duration covers the whole call. Then point a proxied CNAME record of the same account at that hostname.
 
 ## [02]-[TUNNELS]
 
@@ -47,6 +46,8 @@ pub async fn publish(token: &str, owner: Uuid, origin: Url, run: impl AsyncFnOnc
 - `Tunnels::connect` finds the one account the token reaches and refuses a token reaching more. `Tunnels::new` takes the account ID
 - Tunnels take their name from the owner, so `Lookup::Owner` finds one after a lost reply
 - Routes map a hostname to its origin, and every other route stays. `None` withdraws the hostname. Remove its DNS record first
+- New routes go ahead of the first rule that would answer all their requests
+- Changes of one process take turns, as Cloudflare replaces the whole configuration. A change that replaced another process's one says so
 - Origins hold a scheme, a host and a port. `cloudflared` refuses a configuration whose origin has a path
 - `Tunnel::routes` lists the hostnames visitors reach. A rule behind one that matches first is left out
 - `Tunnel::routes` is `None` when the connector's machine holds the configuration, and changes refuse such a tunnel

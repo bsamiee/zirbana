@@ -3,7 +3,7 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use serde_with::serde_as;
+use serde_with::{TryFromInto, serde_as};
 use validated::Validated;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
@@ -15,7 +15,6 @@ use zirbana_reverse_proxy::traefik::{Proxy, Routes};
 use super::gateway::{ProxyContainer, retained_proxy, serving};
 use super::{LEAVES_WITHIN, LOADS_WITHIN};
 use crate::DeploymentError;
-use crate::record::Identified;
 use crate::release::{Running, evidence};
 use crate::state::Snapshot;
 
@@ -33,7 +32,7 @@ pub(crate) struct Publication {
     pub proxy: String,
     pub change: Switch,
     pub routes: Routes,
-    #[serde_as(as = "BTreeMap<Identified<{ Kind::Machine }>, _>")]
+    #[serde_as(as = "BTreeMap<TryFromInto<Id<{ Kind::Machine }>>, _>")]
     pub backends: BTreeMap<Name, BTreeSet<String>>,
 }
 
@@ -67,9 +66,10 @@ pub(super) async fn handed_over(serving: &Proxy<ProxyContainer<'_>>, change: &Sw
 pub(crate) async fn detach(project: &Project, docker: &Docker, machine: &Id<{ Kind::Machine }>, state: &Snapshot) -> Result<(), DeploymentError> {
     let Some(proxy) = retained_proxy(docker, project).await? else { return Ok(()) };
     let (serving, emptied) = (serving(docker, &proxy), Routes::default());
+    let loaded = serving.loaded().await?;
     let files = publications(state)?.into_iter().filter(|(_, held)| held.gateway == *machine && !held.is_empty()).map(|(_, held)| held.change.file).collect::<BTreeSet<_>>();
     for file in files {
-        handed_over(&serving, &serving.prepare(&file, &emptied, None).await?, &emptied, LEAVES_WITHIN).await?;
+        handed_over(&serving, &serving.prepare(&file, &emptied, &loaded, None).await?, &emptied, LEAVES_WITHIN).await?;
     }
     Ok(())
 }

@@ -8,6 +8,12 @@ use crate::extensions::ExtensionChange;
 use crate::pgbouncer::{DRAIN, PoolerLimits};
 use crate::roles::Role;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub const MAX_IDENTIFIER_LENGTH: usize = 63;
+
+pub const PORT: NonZero<u16> = NonZero::new(5432).unwrap();
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]

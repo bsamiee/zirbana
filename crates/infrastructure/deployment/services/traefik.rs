@@ -76,20 +76,24 @@ fn serving(target: ServiceTarget<'_>) -> Proxy<ProxyContainer<'_>> {
     Proxy { host, administration: ADMINISTRATION, directory: DIRECTORY.to_owned() }
 }
 
+fn bucket_routes<'route>(buckets: impl IntoIterator<Item = &'route (Name, String)>) -> Routes { Routes { routers: buckets.into_iter().map(bucket_route).collect(), ..Routes::default() } }
+
 pub(super) async fn tighten_buckets<'route>(target: ServiceTarget<'_>, desired: &'route [(Name, String)]) -> Result<BTreeSet<&'route (Name, String)>, DeploymentError> {
     let proxy = serving(target);
-    let (held, active) = (proxy.installed(BUCKETS).await?, proxy.loaded().await?);
-    let recorded = held.filter(|held| active.has(held)).unwrap_or_default();
+    let (held, active) = tokio::join!(proxy.installed(BUCKETS), proxy.loaded());
+    let (held, active) = (held?.unwrap_or_default(), active?);
+    let is_served = active.serves(BUCKETS, &held);
     let is_retained = |entry: &&(Name, String)| {
         let (name, route) = bucket_route(entry);
-        recorded.routers.get(&name) == Some(&route)
+        is_served && held.routers.get(&name) == Some(&route)
     };
     let retained = desired.iter().filter(is_retained).collect::<BTreeSet<_>>();
-    load_buckets(target, retained.iter().copied()).await?;
+    if !is_served || held != bucket_routes(retained.iter().copied()) {
+        load_buckets(target, retained.iter().copied()).await?;
+    }
     Ok(retained)
 }
 
 pub(super) async fn load_buckets(target: ServiceTarget<'_>, buckets: impl IntoIterator<Item = &(Name, String)>) -> Result<(), DeploymentError> {
-    let wanted = Routes { routers: buckets.into_iter().map(bucket_route).collect(), ..Routes::default() };
-    serving(target).install(BUCKETS, &wanted, Ready::within().into()).await
+    serving(target).install(BUCKETS, &bucket_routes(buckets), Ready::within().into()).await.map(drop)
 }

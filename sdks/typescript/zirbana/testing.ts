@@ -3,10 +3,6 @@ import type { Request } from '#/definition';
 import { Engine } from '#/engine';
 import { exchange } from '#/exchange';
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const PENDING = 16;
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 export type { RelationalDatabase } from '#/database';
@@ -22,9 +18,9 @@ export interface Fixture<Resource> {
 
 export interface FixtureOptions {
     /** Engine to ask. Each `Engine` keeps one process until the program ends, so share it between tests. */
-    readonly engine?: Engine;
+    readonly engine?: Engine | undefined;
     /** `shared` gives the fixture a database on a server other fixtures use, and `own` a server of its own. */
-    readonly instance?: 'shared' | 'own';
+    readonly instance?: 'shared' | 'own' | undefined;
 }
 
 /** The engine refused to make or release a fixture. */
@@ -42,25 +38,26 @@ export class FixtureError extends Error {
     }
 }
 
-interface Refused<Id> {
-    readonly id: Id;
-    readonly error: ConstructorParameters<typeof FixtureError>[0];
-}
-
-type Reply = Refused<number> | { readonly id: number; readonly result: unknown };
+type Reply =
+    | { readonly id: number | null; readonly error: ConstructorParameters<typeof FixtureError>[0] }
+    | { readonly id: number; readonly result: unknown };
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 const attach = (engine: Engine) => {
-    const { child, closed, messages, send } = exchange<Reply | Refused<null>>(engine, 'hold');
-    const waiting = new Map<number, { readonly message: object; readonly resolve: (reply: Reply) => void }>();
+    const { child, closed, messages, send } = exchange<Reply>(engine, 'hold');
+    const waiting = new Map<Reply['id'], (reply: Reply) => void>();
+    const attend = (): void => {
+        const refer = waiting.size > 0 ? process.ref : process.unref;
+        for (const handle of [child, child.stdout]) refer(handle);
+    };
     let asked = 0;
     const answer = async (): Promise<never> => {
         for await (const reply of messages) {
-            if (reply.id === null) throw new FixtureError(reply.error);
-            waiting.get(reply.id)?.resolve(reply);
-            if (waiting.delete(reply.id)) waiting.values().drop(PENDING - 1).take(1).forEach(({ message }) => { send(message); });
-            if (waiting.size === 0) for (const handle of [child, child.stdout]) process.unref(handle);
+            if ('error' in reply && reply.id === null) throw new FixtureError(reply.error);
+            waiting.get(reply.id)?.(reply);
+            waiting.delete(reply.id);
+            attend();
         }
         throw new Error(`The engine ended with ${await closed ?? 'status 0'}`);
     };
@@ -70,10 +67,10 @@ const attach = (engine: Engine) => {
     });
     return async (method: 'fixture' | 'release', params: object): Promise<unknown> => {
         const { promise, resolve } = Promise.withResolvers<Reply>();
-        const message = { jsonrpc: '2.0', id: ++asked, method, params };
-        if (waiting.size === 0) for (const handle of [child, child.stdout]) process.ref(handle);
-        if (waiting.size < PENDING) send(message);
-        waiting.set(message.id, { message, resolve });
+        const id = ++asked;
+        waiting.set(id, resolve);
+        attend();
+        send({ jsonrpc: '2.0', id, method, params });
         const reply = await Promise.race([promise, ended]);
         if ('error' in reply) throw new FixtureError(reply.error);
         return reply.result;
@@ -95,7 +92,7 @@ export function fixture(source: DatabaseRequest, options?: FixtureOptions): Prom
 export async function fixture(source: DatabaseRequest | Fixture<object>, { engine = local, instance }: FixtureOptions = {}): Promise<object> {
     const { request, read } = 'read' in source ? source : { ...fixtures.database, request: source };
     const ask = sessions.getOrInsertComputed(engine, attach);
-    const { handle, values } = await ask('fixture', { request, instance }) as { readonly handle: number; readonly values: Parameters<typeof read>[0] };
+    const { handle, values } = await ask('fixture', { request, instance }) as { readonly handle: number; readonly values: Readonly<Record<string, string>> };
     let releasing: Promise<unknown> | undefined;
     const release = async (): Promise<void> => {
         await (releasing ??= ask('release', { handle }).catch((cause: unknown) => {
