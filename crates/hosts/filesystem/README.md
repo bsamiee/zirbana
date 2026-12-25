@@ -37,7 +37,7 @@ After a failed write, a kill or a power loss, the path of `replace` holds the ol
 
 `replacement::place` takes a batch of files, links, copies and removals. It prepares all of them before it changes the first path, so a full disk, a missing right or a file stated where a folder stands changes nothing. Copies read what was there before the batch, and nothing is written or removed through a link that the batch places.
 
-Renames follow in the order of the batch. After a kill, a power loss or a failed rename among them, the first paths are new and the others old, and hidden `.<random>.<number>` entries can stay. Place the same batch again to complete it, unless a copy reads a path that the batch also changes.
+Renames follow in the order of the batch. After a kill, a power loss or a failed rename among them, the first paths are new and the others old. Hidden `.<random>.<number>` entries then keep everything the batch had prepared or moved. Place the same batch again to complete it, unless a copy reads a path that the batch also changes.
 
 - Copies share their content with the source through hard links where they can. Change such a file with `replace`, as writing into it changes both
 - Folders are exchanged in one step. Where a filesystem cannot, the old one is deleted first, and a kill then leaves the new one under its hidden name
@@ -64,7 +64,7 @@ Keep lock files on a local disk, as `flock` on a network filesystem can fail to 
 
 Archives own their folder. Another release deletes everything else in it, so keep settings and data elsewhere. Files changed by hand inside are not noticed. Archives without the stated program are refused, and the old folder stays.
 
-Requests end after 15 seconds without a connection or 30 seconds without a byte. Lost connections and the answers 408, 429 and 5xx are retried 3 times, each time from the first byte. After a kill, call `install` again. It deletes the unfinished `<folder>.staged`. Processes that install the same archive wait for one another at `<folder>.lock`.
+Requests end after 15 seconds without a connection or 30 seconds without a byte. Lost connections and the answers 408, 429 and 5xx are retried 3 times, each time from the first byte. After a kill, call `install` again. It puts a finished `<folder>.staged` in its place without a request, and deletes an unfinished one. Processes that install the same archive wait for one another at `<folder>.lock`.
 
 ## [05]-[CACHE]
 
