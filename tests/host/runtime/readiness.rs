@@ -7,7 +7,8 @@ use serde_json::json;
 use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::{DockerError, Label, NotReady, Project};
 
-use super::{BUSYBOX, cause};
+use super::cause;
+use crate::support::BUSYBOX;
 use crate::support::services::{LocalServices, deployment_failure};
 
 // --- [TESTS] ---------------------------------------------------------------------------
