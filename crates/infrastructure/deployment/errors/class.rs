@@ -193,7 +193,7 @@ pub(super) fn ssh(error: &SshError) -> FailureClass {
     match error {
         SshError::HostKey { .. } | SshError::HostIdentity { .. } | SshError::Login { .. } | SshError::Agent { .. } => FailureClass::Forbidden,
         SshError::Disconnected { source, .. } => ssh(source),
-        SshError::PrivateKey { .. } | SshError::KnownHosts { .. } | SshError::Argument { .. } => FailureClass::Refused,
+        SshError::PrivateKey { .. } | SshError::KnownHosts { .. } | SshError::KnownHostsLine { .. } | SshError::Argument { .. } => FailureClass::Refused,
         _ => FailureClass::Unavailable,
     }
 }

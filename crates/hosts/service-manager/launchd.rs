@@ -1,6 +1,7 @@
 use core::iter;
 use core::num::NonZero;
 use core::ops::RangeInclusive;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
@@ -9,17 +10,17 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use croner::time::days_in_month;
 use futures::future::OptionFuture;
-use itertools::{Either, iproduct};
+use itertools::iproduct;
 use plist::{Dictionary, Value};
 use zirbana_machine::commands::{Privilege, shell};
 use zirbana_machine::files::Entry;
 use zirbana_machine::{Machine, MachineError};
 use zirbana_terminal::process::ExitStatus;
 
-use crate::errors::{ServiceError, duration};
+use crate::errors::ServiceError;
 use crate::manager::{Control, ServiceManager, Supervisor};
 use crate::plan::Difference;
-use crate::schedule::{Recurrence, Schedule};
+use crate::schedule::{Recurrence, Schedule, Timing};
 use crate::service::{Service, ServiceId};
 use crate::status::{ProcessState, ServiceStatus};
 use crate::supervision::{Field, Restart, Scope, Start};
@@ -169,25 +170,27 @@ fn is_absent(error: &MachineError) -> bool {
 
 pub(crate) fn service(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {
     const ENTRIES: usize = 1_000;
+    const LIMITED: &str = "alarm shift; exec { $ARGV[0] } @ARGV or die $!";
     let Service { id, arguments, user, limits, logs, start, schedule, background, restart, stop, .. } = service;
     let refused = |field, found| Err(manager.unsupported(&id.name, field, found));
     let (program, folder) = manager.execution(service)?;
     let timing = match schedule {
         None => None,
-        Some(Schedule::Calendar { zone: Some(zone), .. }) => return refused(Field::TimeZone, format!("{zone:?}")),
-        Some(schedule) => Some(match schedule.timing(manager, &id.name, rows)? {
-            Either::Left(rows) if rows.len() > ENTRIES => return refused(Field::Schedule, format!("{} calendar entries, more than {ENTRIES}", rows.len())),
-            Either::Left(rows) => ("StartCalendarInterval", rows.into_iter().map(|row| Dictionary::from_iter(row).into()).collect::<Vec<Value>>().into()),
-            Either::Right(every) if every.subsec_nanos() > 0 => return refused(Field::Schedule, duration(every)),
-            Either::Right(every) => ("StartInterval", every.as_secs().into()),
-        }),
+        Some(Schedule { timing: Timing::Calendar { zone: Some(zone), .. }, .. }) => return refused(Field::TimeZone, format!("{zone:?}")),
+        Some(Schedule { timing, .. }) => match timing.rows(manager, &id.name, rows)? {
+            rows if rows.len() > ENTRIES => return refused(Field::Schedule, format!("{} calendar entries, more than {ENTRIES}", rows.len())),
+            rows => Some(rows.into_iter().map(|row| Dictionary::from_iter(row).into()).collect::<Vec<Value>>().into()),
+        },
     };
     let sessions: &[&str] = match id.scope {
         Scope::User => &["Aqua", "Background"],
         Scope::System => &["System"],
     };
     let listed = |words: &[&str]| Value::from(words.iter().map(|&word| Value::from(word)).collect::<Vec<_>>());
-    let words = iter::once(&program).chain(arguments).map(String::as_str).collect::<Vec<_>>();
+    let whole = |within: Duration| within.as_secs().saturating_add(u64::from(within.subsec_nanos() > 0)).max(1);
+    let within = schedule.as_ref().map(|schedule| whole(schedule.within).to_string());
+    let limited = within.as_deref().map(|seconds| ["/usr/bin/perl", "-e", LIMITED, seconds]);
+    let words = limited.into_iter().flatten().chain([program.as_str()]).chain(arguments.iter().map(String::as_str)).collect::<Vec<_>>();
     if let Some(text) = words.iter().copied().chain(folder.as_deref()).chain(user.as_deref()).find(|text| text.contains('\0')) {
         return refused(Field::Text, text.to_owned());
     }
@@ -200,7 +203,7 @@ pub(crate) fn service(manager: &ServiceManager, service: &Service) -> Result<BTr
     };
     let stated = [
         ("EnvironmentVariables", manager.variables(service).map(|variables| Dictionary::from_iter(variables).into())),
-        ("ExitTimeOut", Some(stop.within.as_secs().saturating_add(u64::from(stop.within.subsec_nanos() > 0)).max(1).into())),
+        ("ExitTimeOut", Some(whole(stop.within).into())),
         ("HardResourceLimits", files.clone()),
         ("KeepAlive", kept),
         ("Label", Some(id.name.as_str().into())),
@@ -208,15 +211,16 @@ pub(crate) fn service(manager: &ServiceManager, service: &Service) -> Result<BTr
         ("LowPriorityIO", background.then_some(true.into())),
         ("Nice", background.then_some(1.into())),
         ("ProgramArguments", Some(listed(&words))),
-        ("RunAtLoad", Some((*background || !matches!(timing, Some(("StartCalendarInterval", _)))).into())),
+        ("RunAtLoad", Some((*background || schedule.is_none()).into())),
         ("SoftResourceLimits", files),
+        ("StartCalendarInterval", timing),
         ("StandardErrorPath", Some(log.as_str().into())),
         ("StandardOutPath", Some(log.as_str().into())),
         ("UserName", user.as_deref().map(Value::from)),
         ("WorkingDirectory", folder.map(Value::from)),
     ];
     let mut written = Vec::new();
-    let list = Dictionary::from_iter(stated.into_iter().filter_map(|(key, value)| Some((key, value?))).chain(timing));
+    let list = Dictionary::from_iter(stated.into_iter().filter_map(|(key, value)| Some((key, value?))));
     plist::to_writer_xml(&mut written, &list).map_err(io::Error::other)?;
     let bounded = logs.as_ref().map(serde_json::to_vec).transpose().map_err(io::Error::from)?;
     Ok(iter::once((manager.unit_path(id, *start), Entry::File(written))).chain(bounded.map(|bytes| (manager.state_path(id, "logs"), Entry::File(bytes)))).collect())
