@@ -3,6 +3,7 @@ use core::sync::SyncView;
 use std::sync::LazyLock;
 
 use bollard::container::AttachContainerResults;
+use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, ContainerCreateResponse, ExecConfig, HostConfig};
 use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions};
 use oci_spec::image::Platform;
@@ -10,7 +11,7 @@ use serde::Deserialize;
 use tokio::io::AsyncWrite;
 use zirbana_registry::{PinnedImage, platforms};
 
-use crate::client::{Docker, joined};
+use crate::client::Docker;
 use crate::containers::exec::{Attached, Limits, Output};
 use crate::containers::health::unchecked;
 use crate::errors::DockerError;
@@ -78,19 +79,32 @@ impl Docker {
         let body =
             ContainerCreateBody { attach_stdin: Some(true), open_stdin: Some(true), stdin_once: Some(true), stop_timeout: Some(0), healthcheck: Some(unchecked()), host_config: Some(host), ..body };
         let docker = self.clone();
-        let starting = tokio::spawn(async move {
-            let ContainerCreateResponse { id, warnings } = docker.api().create_container(Some(options), body).await?;
-            warn(&id, warnings);
-            let started = async {
-                let streams = AttachContainerOptions { stream: true, stdin: true, stdout: true, ..AttachContainerOptions::default() };
-                let attached = docker.api().attach_container(&id, Some(streams)).await?;
-                docker.launch(&id).await.map(|_| attached)
-            };
-            match started.await {
-                Ok(AttachContainerResults { input, output }) => Ok(Attached { id, input, output }),
-                Err(failure) => DockerError::cleaned(Err(failure), docker.remove(&id).await),
+        let starting = async move {
+            let image = body.image.clone().unwrap_or_default();
+            loop {
+                let creating = docker.api().create_container(Some(options.clone()), body.clone());
+                let ContainerCreateResponse { id, warnings } = creating.await.map_err(DockerError::operation("create a helper container from", &image))?;
+                warn(&id, warnings);
+                let started = async {
+                    let streams = AttachContainerOptions { stream: true, stdin: true, stdout: true, ..AttachContainerOptions::default() };
+                    let attached = docker.api().attach_container(&id, Some(streams)).await.map_err(DockerError::operation("attach to container", &id))?;
+                    docker.launch(&id).await.map(|_| attached)
+                };
+                match started.await {
+                    Ok(AttachContainerResults { input, output }) => break Ok(Attached { id, input, output }),
+                    Err(failure) if was_removed(&id, &failure) => docker.remove(&id).await?,
+                    Err(failure) => break DockerError::cleaned(Err(failure), docker.remove(&id).await),
+                }
             }
-        });
-        joined(starting.await)?
+        };
+        self.finishing(Box::pin(starting)).await
+    }
+}
+
+fn was_removed(id: &str, failure: &DockerError) -> bool {
+    match failure {
+        DockerError::Operation { source: Error::DockerResponseServerError { status_code: 404, message }, .. } => message.ends_with(id),
+        DockerError::Operation { source: Error::DockerResponseServerError { status_code: 409, message }, .. } => message.contains("is marked for removal"),
+        _ => false,
     }
 }

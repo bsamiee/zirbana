@@ -3,104 +3,140 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HostConfig, MountPoint, MountType};
-use itertools::Itertools;
-use uuid::Uuid;
+use itertools::iproduct;
 
 use crate::containers::{auto_removes, is_running, ports};
-use crate::devices::identity;
+use crate::devices::{are_apart, mapped, requested};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub(crate) struct Occupancy<'held> {
     host: Option<&'held HostConfig>,
-    networks: Option<&'held HashMap<String, EndpointSettings>>,
-    storage: Option<Vec<(Option<MountType>, Option<&'held str>, bool)>>,
+    addresses: BTreeSet<(&'held str, String)>,
+    mounts: Vec<Mounted<'held>>,
+    nodes: Vec<&'held Path>,
+    devices: Vec<String>,
+}
+
+struct Mounted<'held> {
+    storage: Storage<'held>,
+    is_read_only: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Storage<'held> {
+    Volume(&'held str),
+    Files(&'held Path),
+}
+
+impl<'held> Storage<'held> {
+    fn stated(typ: Option<MountType>, source: Option<&'held str>) -> Option<Self> {
+        let source = source.filter(|source| !source.is_empty())?;
+        match typ? {
+            MountType::VOLUME => Some(Self::Volume(source)),
+            MountType::BIND => Some(Self::Files(Path::new(source))),
+            _ => None,
+        }
+    }
+
+    fn mounted(held: &'held MountPoint) -> impl Iterator<Item = Self> {
+        let is_shareable = held.typ.as_deref().is_none_or(|typ| matches!(typ, "bind" | "volume"));
+        let sources = [(MountType::VOLUME, held.name.as_deref()), (MountType::BIND, held.source.as_deref())];
+        sources.into_iter().filter(move |_| is_shareable).filter_map(|(typ, source)| Self::stated(Some(typ), source))
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Volume(one), Self::Volume(other)) => one == other,
+            (Self::Files(one), Self::Files(other)) => are_nested(one, other),
+            (Self::Volume(_), Self::Files(_)) | (Self::Files(_), Self::Volume(_)) => false,
+        }
+    }
+}
+
+impl<'held> Mounted<'held> {
+    fn bind(text: &'held str) -> Option<Self> {
+        let (source, target) = text.split_once(':')?;
+        let options = target.split_once(':').map_or("", |(_, options)| options);
+        let typ = if source.starts_with('/') { MountType::BIND } else { MountType::VOLUME };
+        let storage = Storage::stated(Some(typ), Some(source))?;
+        Some(Self { storage, is_read_only: options.split(',').any(|option| option == "ro") })
+    }
+
+    fn conflicts(&self, other: &Self) -> bool { !(self.is_read_only && other.is_read_only) && self.storage.overlaps(other.storage) }
 }
 
 impl<'held> From<&'held ContainerCreateBody> for Occupancy<'held> {
     fn from(body: &'held ContainerCreateBody) -> Self {
-        let mounts = body.host_config.iter().flat_map(|host| host.mounts.iter().flatten()).map(|mount| (mount.typ, mount.source.as_deref(), mount.read_only == Some(true)));
-        let binds = body.host_config.iter().flat_map(|host| host.binds.iter().flatten()).filter_map(|bind| {
-            let (source, target) = bind.split_once(':')?;
-            let options = target.split_once(':').map_or("", |(_, options)| options);
-            Some((Some(if source.starts_with('/') { MountType::BIND } else { MountType::VOLUME }), Some(source), options.split(',').any(|option| option == "ro")))
+        let host = body.host_config.as_ref();
+        let networks = body.networking_config.as_ref().and_then(|config| config.endpoints_config.as_ref());
+        let mounts = host.into_iter().flat_map(|host| host.mounts.iter().flatten()).filter_map(|mount| {
+            let storage = Storage::stated(mount.typ, mount.source.as_deref())?;
+            Some(Mounted { storage, is_read_only: mount.read_only == Some(true) })
         });
-        Self { host: body.host_config.as_ref(), networks: body.networking_config.as_ref().and_then(|config| config.endpoints_config.as_ref()), storage: Some(mounts.chain(binds).collect()) }
+        let binds = host.into_iter().flat_map(|host| host.binds.iter().flatten()).filter_map(|bind| Mounted::bind(bind));
+        Self {
+            host,
+            addresses: addresses(networks),
+            mounts: mounts.chain(binds).collect(),
+            nodes: host.into_iter().flat_map(mapped).collect(),
+            devices: host.map_or_default(|host| requested(host, body.env.as_deref())),
+        }
     }
 }
 
 impl<'held> From<&'held ContainerInspectResponse> for Occupancy<'held> {
     fn from(held: &'held ContainerInspectResponse) -> Self {
-        let mount = |mount: &'held MountPoint| {
-            let typ = mount.typ.as_deref().and_then(|typ| typ.parse::<MountType>().ok());
-            (typ, if typ == Some(MountType::VOLUME) { mount.name.as_deref() } else { mount.source.as_deref() }, mount.rw == Some(false))
-        };
-        Self {
-            host: held.host_config.as_ref(),
-            networks: held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref()),
-            storage: held.mounts.as_ref().map(|mounts| mounts.iter().map(mount).collect()),
-        }
+        let host = held.host_config.as_ref();
+        let networks = held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref());
+        let environment = held.config.as_ref().and_then(|config| config.env.as_deref());
+        let mounts = held.mounts.iter().flatten().flat_map(|mount| {
+            let is_read_only = mount.rw == Some(false);
+            Storage::mounted(mount).map(move |storage| Mounted { storage, is_read_only })
+        });
+        Self { host, addresses: addresses(networks), mounts: mounts.collect(), nodes: host.into_iter().flat_map(mapped).collect(), devices: host.map_or_default(|host| requested(host, environment)) }
     }
 }
 
 impl Occupancy<'_> {
     pub(crate) fn conflicts(&self, held: &ContainerInspectResponse) -> bool {
-        let settings = held.network_settings.as_ref();
-        let published = self.host.and_then(|host| host.port_bindings.as_ref());
-        let bound = [settings.and_then(|settings| settings.ports.as_ref()), held.host_config.as_ref().and_then(|host| host.port_bindings.as_ref())];
-        let attached = settings.and_then(|settings| settings.networks.as_ref());
-        let same_address = self.networks.into_iter().flatten().any(|(network, next)| attached.and_then(|networks| networks.get(network)).is_some_and(|endpoint| reserves_same_address(next, endpoint)));
-        let same_storage = held
-            .mounts
-            .as_deref()
-            .zip(self.storage.as_ref())
-            .is_none_or(|(held, next)| next.iter().any(|&(typ, source, read_only)| held.iter().any(|held| !(read_only && held.rw == Some(false)) && is_same_storage(typ, source, held))));
-        same_address
-            || same_storage
-            || held.host_config.as_ref().zip(self.host).is_some_and(|(held, next)| shares_device(held, next))
-            || bound.into_iter().any(|bound| ports::conflict(published, bound))
+        let current = Occupancy::from(held);
+        ports::conflict(self.host, held)
+            || !self.addresses.is_disjoint(&current.addresses)
+            || iproduct!(&self.mounts, &current.mounts).any(|(next, mounted)| next.conflicts(mounted))
+            || self.shares_device(&current)
     }
 
     pub(super) fn can_run_beside(&self, held: &ContainerInspectResponse) -> bool {
         let shares_namespace = |host: &HostConfig| host.network_mode.as_deref().is_some_and(|mode| mode == "host" || mode.starts_with("container:"));
-        let inherits_mounts = |host: &HostConfig| host.volumes_from.as_ref().is_some_and(|from| !from.is_empty()) || host.binds.as_ref().is_some_and(|binds| !binds.is_empty());
-        let mut hosts = [held.host_config.as_ref(), self.host].into_iter().flatten();
-        is_running(held) && !hosts.any(|host| auto_removes(Some(host)) || shares_namespace(host) || inherits_mounts(host)) && !self.conflicts(held)
+        let is_exclusive = |host: &HostConfig| auto_removes(Some(host)) || shares_namespace(host);
+        let borrows_mounts = self.host.and_then(|host| host.volumes_from.as_ref()).is_some_and(|sources| !sources.is_empty());
+        let mut hosts = [self.host, held.host_config.as_ref()].into_iter().flatten();
+        is_running(held) && !borrows_mounts && !hosts.any(is_exclusive) && !self.conflicts(held)
+    }
+
+    fn shares_device(&self, held: &Occupancy<'_>) -> bool {
+        iproduct!(&self.nodes, &held.nodes).any(|(next, held)| are_nested(next, held))
+            || !self.nodes.is_empty() && !held.devices.is_empty()
+            || !self.devices.is_empty() && !held.nodes.is_empty()
+            || iproduct!(&self.devices, &held.devices).any(|(next, held)| !are_apart(next, held))
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn reserves_same_address(next: &EndpointSettings, held: &EndpointSettings) -> bool {
-    let requested = next.ipam_config.as_ref();
-    let same = |wanted: Option<&str>, live: Option<&str>| {
-        wanted.filter(|wanted| !wanted.is_empty()).zip(live).is_some_and(|(wanted, live)| match (wanted.parse::<IpAddr>(), live.parse::<IpAddr>()) {
-            (Ok(wanted), Ok(live)) => wanted == live,
-            _ => wanted.eq_ignore_ascii_case(live),
-        })
-    };
-    same(requested.and_then(|config| config.ipv4_address.as_deref()), held.ip_address.as_deref())
-        || same(requested.and_then(|config| config.ipv6_address.as_deref()), held.global_ipv6_address.as_deref())
-        || same(next.mac_address.as_deref(), held.mac_address.as_deref())
+fn addresses(networks: Option<&HashMap<String, EndpointSettings>>) -> BTreeSet<(&str, String)> {
+    let normal = |address: &str| address.parse::<IpAddr>().map_or_else(|_| address.to_ascii_lowercase(), |address| address.to_canonical().to_string());
+    let held = networks.into_iter().flatten().flat_map(|(network, endpoint)| {
+        let assigned = [&endpoint.ip_address, &endpoint.global_ipv6_address, &endpoint.mac_address];
+        let reserved = endpoint.ipam_config.iter().flat_map(|config| [&config.ipv4_address, &config.ipv6_address]);
+        assigned.into_iter().chain(reserved).flatten().map(move |address| (network.as_str(), address))
+    });
+    held.filter(|(_, address)| !address.is_empty()).map(|(network, address)| (network, normal(address))).collect()
 }
 
-fn shares_device(held: &HostConfig, next: &HostConfig) -> bool {
-    fn identities(ids: &[String]) -> Option<BTreeSet<(&str, Uuid)>> { ids.iter().map(|device| identity(device)).collect() }
-    let requests = |host: &HostConfig| host.device_requests.as_ref().is_some_and(|devices| !devices.is_empty());
-    let mapped = |host: &HostConfig| host.devices.as_ref().is_some_and(|devices| !devices.is_empty());
-    let separate = |one: &BTreeSet<(&str, Uuid)>, other: &BTreeSet<(&str, Uuid)>| one.is_disjoint(other) && one.iter().chain(other).map(|(kind, _)| kind).all_equal();
-    mapped(held) && (mapped(next) || requests(next))
-        || mapped(next) && requests(held)
-        || held.device_requests.iter().flatten().cartesian_product(next.device_requests.iter().flatten()).any(|(held, next)| match (held.device_ids.as_deref(), next.device_ids.as_deref()) {
-            (Some(held @ [_, ..]), Some(next @ [_, ..])) => identities(held).zip(identities(next)).is_none_or(|(held, next)| !separate(&held, &next)),
-            _ => true,
-        })
-}
+fn are_nested(one: &Path, other: &Path) -> bool { one.starts_with(other) || other.starts_with(one) }
 
 pub(super) fn is_same_storage(typ: Option<MountType>, source: Option<&str>, held: &MountPoint) -> bool {
-    source.is_some_and(|source| match typ {
-        Some(MountType::VOLUME) => held.name.as_deref() == Some(source),
-        Some(MountType::BIND) => held.source.as_ref().is_some_and(|held| Path::new(source).starts_with(held) || Path::new(held).starts_with(source)),
-        _ => false,
-    })
+    Storage::stated(typ, source).is_some_and(|next| Storage::mounted(held).any(|held| next.overlaps(held)))
 }

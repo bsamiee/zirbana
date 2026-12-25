@@ -14,7 +14,7 @@ use zirbana_deployment::ownership::labelled;
 use zirbana_docker::{Docker, Host, Label};
 use zirbana_faults::{Broken, Fault, Line, sweep, wire};
 
-use super::BUSYBOX;
+use crate::support::BUSYBOX;
 use crate::support::checkout::Checkout;
 use crate::support::endpoint::local_docker;
 
@@ -49,7 +49,7 @@ async fn cut(line: &Arc<Line>, run: impl AsyncFn(&mut Command) -> Result<(), Box
 
     trial.define(&json!({ "local": { "containers": [serving("web", "second"), serving("new", "first")] } }))?;
     let socket = trial.home.path().join("docker.sock");
-    let proxy = wire::http(&socket, engine, line, |method| *method != Method::GET && *method != Method::HEAD)?;
+    let proxy = wire::http(&socket, engine, line, |method, _| *method != Method::GET && *method != Method::HEAD)?;
     run(trial.engine(&["apply"])?.env("DOCKER_HOST", format!("unix://{}", socket.display()))).await?;
     drop(proxy);
     let during = held(&docker, &trial).await?;
