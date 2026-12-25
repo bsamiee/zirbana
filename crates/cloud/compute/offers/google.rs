@@ -1,4 +1,6 @@
-use std::collections::BTreeSet;
+use core::iter;
+use std::collections::HashMap;
+use std::error::Report;
 
 use async_trait::async_trait;
 use bytesize::{GB, GIB};
@@ -7,12 +9,12 @@ use google_cloud_billing_v1::model::Sku;
 use google_cloud_compute_v1::client::{MachineTypes, Zones};
 use google_cloud_compute_v1::model::MachineType;
 use google_cloud_compute_v1::model::deprecation_status::State;
-use google_cloud_compute_v1::model::machine_type::Architecture;
+use google_cloud_compute_v1::model::machine_type::{Accelerators, Architecture};
 use google_cloud_compute_v1::model::zone::Status;
 use itertools::Itertools;
 use jiff::Timestamp;
 use rust_decimal::Decimal;
-use zirbana_accounts::compute_engine::{region_of, zone_of};
+use zirbana_accounts::compute_engine::zone_of;
 use zirbana_accounts::google::{Project, items, optional};
 use zirbana_accounts::{ProviderError, Refusal, Scope};
 use zirbana_costs::prices::google::{covers, price, skus};
@@ -28,12 +30,19 @@ use crate::machines::google::PROVIDER;
 const COMPUTE_ENGINE: &str = "6F81-5844-456A";
 const CURRENCY: &str = "USD";
 
+// --- [TYPES] ---------------------------------------------------------------------------
+
+struct Meters<'catalog> {
+    families: Vec<String>,
+    sold: HashMap<String, Vec<&'catalog Sku>>,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
 impl Catalog for Project {
     async fn offers(&self, size: Option<&Size>, _: Timestamp) -> Result<Vec<Offer>, ProviderError> {
-        let (zone, region, name) = (zone_of(self, self.location())?, region_of(self, self.location())?, size.map(|size| size.name(PROVIDER)).transpose()?);
+        let (zone, region, name) = (zone_of(self, self.location())?, self.region()?, size.map(|size| size.name(PROVIDER)).transpose()?);
         let machines = async {
             match name {
                 None => {
@@ -41,8 +50,8 @@ impl Catalog for Project {
                     items(types.by_item()).map_ok(|machine| (machine, None)).try_collect().await.map_err(ProviderError::sdk(PROVIDER, "list the Compute Engine machine types"))
                 }
                 Some(name) => {
-                    let custom = || Some((custom_machine_type(name)?, Some(format!("Compute Engine does not list custom machine type {name}, so its shape and zone are unconfirmed"))));
-                    Ok(machine_type(self, zone, name).await?.map(|machine| (machine, None)).or_else(custom).into_iter().collect())
+                    let custom = || Some((custom_machine_type(name)?, Some(format!("the zone answers no machine type {name}, so its shape and availability are unconfirmed"))));
+                    Ok(listed(self, zone, name).await?.map(|machine| (machine, None)).or_else(custom).into_iter().collect())
                 }
             }
         };
@@ -52,7 +61,7 @@ impl Catalog for Project {
         };
         let (machines, status, catalog) = Box::pin(future::join3(machines, status, skus(&self.client, COMPUTE_ENGINE, CURRENCY))).await;
         let machines: Vec<(MachineType, Option<String>)> = machines?;
-        let meters = catalog.as_ref().map(|skus| meters(skus, region));
+        let meters = catalog.as_ref().map(|skus| Meters::new(skus, region));
         let offers = machines.into_iter().map(|(machine, unlisted)| {
             let availability = match (machine.deprecated.as_ref().and_then(|deprecation| deprecation.state.as_ref()), status.as_ref()) {
                 (Some(State::Obsolete | State::Deleted), _) | (_, Ok(Some(Status::Down))) => Availability::Unavailable,
@@ -61,10 +70,7 @@ impl Catalog for Project {
             };
             let hardware = hardware(&machine);
             let limit = machine.maximum_persistent_disks_size_gb.and_then(|maximum| u64::try_from(maximum).ok()?.checked_mul(GIB));
-            let quoted = match meters.as_ref() {
-                Ok(meters) => hourly(meters, &machine, &hardware),
-                Err(error) => Err(error.to_string()),
-            };
+            let quoted = meters.as_ref().map_err(|error| Report::new(error).to_string()).and_then(|meters| meters.hourly(&machine, &hardware));
             let shared = (machine.is_shared_cpu == Some(true)).then(|| "Compute Engine reports shared vCPUs without a sustained capacity guarantee".to_owned());
             Offer {
                 provider: PROVIDER,
@@ -73,7 +79,7 @@ impl Catalog for Project {
                 storage: limit.map(|total_bytes| Storage::AttachmentLimit { total_bytes, devices: machine.maximum_persistent_disks.and_then(|count| count.try_into().ok()) }),
                 locations: [Location { kind: LocationKind::Zone { region: Some(region.to_owned()) }, id: zone.to_owned(), availability }].into(),
                 prices: quoted.iter().cloned().collect(),
-                warnings: status.as_ref().err().map(ToString::to_string).into_iter().chain(unlisted).chain(shared).collect(),
+                warnings: status.as_ref().err().map(|error| Report::new(error).to_string()).into_iter().chain(unlisted).chain(shared).collect(),
                 price_warnings: quoted.err().into_iter().collect(),
                 ..
             }
@@ -82,106 +88,150 @@ impl Catalog for Project {
     }
 
     async fn storage_prices(&self, kind: Option<&str>, _: Timestamp) -> Result<Vec<Price>, ProviderError> {
-        let region = region_of(self, self.location())?;
-        let group = match kind.unwrap_or("pd-standard") {
-            "pd-standard" => "PDStandard",
-            "pd-ssd" => "SSD",
-            kind => return Err(PROVIDER.refuse(kind, Refusal::Unsupported("the catalog groups no single rate under this disk type"))),
+        let (region, kind) = (self.region()?, kind.unwrap_or("pd-standard"));
+        let subject = match kind.strip_prefix("pd-") {
+            Some("standard") => "Storage PD Capacity".to_owned(),
+            Some("ssd") => "SSD backed PD Capacity".to_owned(),
+            Some(tier) => format!("{tier} PD Capacity"),
+            None => format!("{kind} Capacity"),
         };
         let catalog = skus(&self.client, COMPUTE_ENGINE, CURRENCY).await?;
-        let sold = catalog.iter().filter(|sku| on_demand_group(sku) == Some(group) && covers(sku, region) && !sku.description.contains("Regional"));
-        Ok(sold.filter_map(|sku| price(sku).ok()).filter(|price| (price.measure, price.period) == (Measure::Gibibyte, Period::Month)).collect())
+        let prices = Meters::new(&catalog, region).of(&subject).iter().copied().map(price).collect::<Result<Vec<_>, _>>()?;
+        (!prices.is_empty()).then_some(prices).ok_or_else(|| PROVIDER.refuse(kind, Refusal::Unsupported("the price list names no rate per GiB for this disk type in the region")))
     }
 }
 
-// --- [PRICES]
+impl<'catalog> Meters<'catalog> {
+    fn new(skus: &'catalog [Sku], region: &str) -> Self {
+        let on_demand = skus.iter().filter(|sku| sku.category.as_ref().is_some_and(|category| category.usage_type == "OnDemand"));
+        let named = on_demand.map(|sku| (meter(&sku.description), sku)).collect::<Vec<_>>();
+        let families = named.iter().filter_map(|(subject, _)| subject.strip_suffix("core")).unique().map(str::to_owned).collect();
+        Self { families, sold: named.into_iter().filter(|(_, sku)| covers(sku, region)).into_group_map() }
+    }
 
-fn on_demand_group(sku: &Sku) -> Option<&str> { sku.category.as_ref().filter(|category| category.usage_type == "OnDemand").map(|category| category.resource_group.as_str()) }
+    fn of(&self, subject: &str) -> &[&'catalog Sku] { self.sold.get(&meter(subject)).map_or(&[], Vec::as_slice) }
 
-struct Meter<'catalog> {
-    subject: &'catalog str,
-    group: &'catalog str,
-    price: Result<Price, String>,
-}
+    fn hourly(&self, machine: &MachineType, hardware: &Hardware) -> Result<Price, String> {
+        let name = machine.name.as_deref().unwrap_or_default();
+        let parts = self.parts(machine, hardware).ok_or_else(|| format!("The public price list has no on-demand rate for {name}, or Compute Engine describes it in part"))?;
+        let costs = parts.iter().map(|(subject, quantity)| match self.of(subject) {
+            [sku] => hourly_cost(sku, *quantity),
+            _ => Err(format!("The regional catalog has no single on-demand price of {subject} for {name}")),
+        });
+        let amount = costs.sum::<Result<_, _>>()?;
+        let product = format!("{name} ({})", parts.iter().map(|(subject, _)| subject).format(", "));
+        Ok(Price { product, currency: CURRENCY.to_owned(), amount, period: Period::Hour, .. })
+    }
 
-impl Meter<'_> {
-    fn hourly_cost(&self, quantity: Decimal) -> Result<Decimal, String> {
-        let Price { amount, measure, .. } = self.price.as_ref().map_err(Clone::clone)?;
-        let unit = match measure {
-            Measure::Item => 1,
-            Measure::Gibibyte => GIB,
-            Measure::Gigabyte => GB,
+    fn parts(&self, machine: &MachineType, hardware: &Hardware) -> Option<Vec<(String, Decimal)>> {
+        let name = machine.name.as_deref()?;
+        let words = name.split('-').collect::<Vec<_>>();
+        let vcpus = Decimal::from(hardware.vcpus?);
+        let whole = match (words.as_slice(), chips(name)) {
+            (["f1", ..], _) => Some(("Micro Instance with burstable CPU".to_owned(), Decimal::ONE)),
+            (["g1", ..], _) => Some(("Small Instance with 1 VCPU".to_owned(), Decimal::ONE)),
+            (["ct5l" | "ct5lp", ..], Some(chips)) => Some(("TpuV5e".to_owned(), chips.into())),
+            ([series, ..], Some(chips)) => Some((series.replacen("ct", "TpuV", 1), chips.into())),
+            _ => shares_card(machine).then(|| ("1/8 vGPU no lssd".to_owned(), vcpus / Decimal::from(6))),
         };
-        amount.checked_mul(quantity).map(|cost| cost / Decimal::from(unit)).ok_or_else(|| format!("{}: hourly cost out of range", self.subject))
-    }
-}
-
-fn meters<'catalog>(skus: &'catalog [Sku], region: &str) -> Vec<Meter<'catalog>> {
-    let compute = skus.iter().filter(|sku| sku.category.as_ref().is_some_and(|category| category.resource_family == "Compute") && covers(sku, region));
-    let priced = compute.filter_map(|sku| Some(Meter { subject: sku.description.split_once(" running in ")?.0, group: on_demand_group(sku)?, price: price(sku).map_err(|error| error.to_string()) }));
-    priced.filter(|meter| meter.price.as_ref().map_or(true, |price| price.period == Period::Hour)).collect()
-}
-
-fn hourly(meters: &[Meter<'_>], machine: &MachineType, hardware: &Hardware) -> Result<Price, String> {
-    let name = machine.name.as_deref().unwrap_or_default();
-    if let Some(count) = machine.bundled_local_ssds.as_ref().and_then(|disks| disks.partition_count).filter(|&count| count > 0) {
-        return Err(format!("{name} bundles {count} local SSD partitions of unreported billed capacity"));
-    }
-    let parts = components(meters, name, machine, hardware).ok_or_else(|| format!("The regional catalog has no unique on-demand price for every part of {name}"))?;
-    let amount = parts.iter().map(|(meter, quantity)| meter.hourly_cost(*quantity)).sum::<Result<_, _>>()?;
-    let product = format!("{name} ({})", parts.iter().map(|(meter, _)| meter.subject).format(", "));
-    Ok(Price { product, currency: CURRENCY.to_owned(), amount, period: Period::Hour, .. })
-}
-
-fn components<'meters>(meters: &'meters [Meter<'meters>], name: &str, machine: &MachineType, hardware: &Hardware) -> Option<Vec<(&'meters Meter<'meters>, Decimal)>> {
-    let only = |select: &dyn Fn(&Meter<'_>) -> bool| meters.iter().filter(|meter| select(meter)).exactly_one().ok();
-    if matches!(name, "f1-micro" | "g1-small") {
-        let group = name.replace('-', "");
-        return Some(vec![(only(&|meter| meter.group.eq_ignore_ascii_case(&group))?, Decimal::ONE)]);
-    }
-    let cores = match shared_cores(name) {
-        Some(fraction) => fraction,
-        None if machine.is_shared_cpu == Some(true) => return None,
-        None => Decimal::from(hardware.vcpus?),
-    };
-    let memory = Decimal::from(hardware.memory_bytes?);
-    let series = name.split('-').next()?;
-    let normal = match (name.ends_with("-ext"), series) {
-        (false, _) => memory,
-        (true, "n1" | "custom") => (cores * Decimal::new(65, 1) * Decimal::from(GIB)).min(memory),
-        (true, _) => return None,
-    };
-    let families = meters.iter().filter_map(|meter| Some((specificity(name, series, meter.subject.strip_suffix(" Core")?)?, meter)));
-    let (_, core) = families.max_set_by_key(|(specificity, _)| *specificity).into_iter().exactly_one().ok()?;
-    let family = core.subject.strip_suffix("Core")?;
-    let ram = only(&|meter| meter.subject.strip_suffix("Ram") == Some(family))?;
-    let extended = (memory > normal).then(|| Some((only(&|meter| meter.subject == "Custom Extended Instance Ram")?, memory - normal)));
-    let premiums = (series == "m2").then(|| {
-        let premium = |part: &str, quantity| Some((only(&|meter| meter.subject.strip_prefix("Memory Optimized Upgrade Premium for Memory-optimized Instance ") == Some(part))?, quantity));
-        [premium("Core", cores), premium("Ram", memory)]
-    });
-    let model = |text: &str| text.to_ascii_lowercase().split(['-', ' ']).filter(|word| !matches!(*word, "tesla" | "gpu" | "")).map(str::to_owned).collect::<BTreeSet<_>>();
-    let cards = machine.accelerators.iter().map(|unit| {
-        let wanted = model(unit.guest_accelerator_type.as_deref()?);
-        Some((only(&|meter| meter.group == "GPU" && model(meter.subject) == wanted)?, unit.guest_accelerator_count?.into()))
-    });
-    [Some((core, cores)), Some((ram, normal))].into_iter().chain(extended).chain(premiums.into_iter().flatten()).chain(cards).collect()
-}
-
-fn specificity(name: &str, series: &str, family: &str) -> Option<usize> {
-    let custom = name.contains("custom-");
-    match series {
-        "c2" => matches!(family, "Compute optimized" | "Compute optimized Instance").then_some(0),
-        "m1" | "m2" => (family == "Memory-optimized Instance").then_some(0),
-        "custom" | "n1" if custom => (family == "Custom Instance").then_some(0),
-        _ => {
-            let text = family.strip_suffix("Instance")?.to_ascii_lowercase();
-            let mut words = text.split_whitespace();
-            let prefix = words.next()?.replace('-', "");
-            let compatible = name.replace('-', "").starts_with(&prefix) && prefix.starts_with(series);
-            (compatible && words.clone().any(|word| word == "custom") == custom && !words.any(|word| matches!(word, "sole" | "extended"))).then_some(prefix.len())
+        match whole {
+            Some(part) => Some(vec![part]),
+            None => self.components(machine, &words, vcpus, Decimal::from(hardware.memory_bytes?)),
         }
     }
+
+    fn components(&self, machine: &MachineType, words: &[&str], vcpus: Decimal, memory: Decimal) -> Option<Vec<(String, Decimal)>> {
+        let family = self.family(words)?;
+        let cores = shared_cores(machine.name.as_deref()?).or_else(|| (machine.is_shared_cpu != Some(true)).then_some(vcpus))?;
+        let ceiling = if family == "custom" { Decimal::new(65, 1) } else { Decimal::from(8) } * cores * Decimal::from(GIB);
+        let included = if words.ends_with(&["ext"]) { memory.min(ceiling) } else { memory };
+        let premium = words.starts_with(&["m2"]).then(|| format!("Memory Optimized Upgrade Premium for {family}"));
+        let rated = iter::once(family.to_owned()).chain(premium).flat_map(|group| [(format!("{group} Core"), cores), (format!("{group} Ram"), included)]);
+        let disk = match words {
+            ["a2" | "a3" | "c3" | "c3d", ..] => "SSD backed Local Storage".to_owned(),
+            _ => format!("{family} Local SSD"),
+        };
+        let disk = (disk, Decimal::from(bundled_gibibytes(machine)?) * Decimal::from(GIB));
+        let used = rated.chain([(format!("{family} Extended Ram"), memory - included), disk]).filter(|(_, quantity)| !quantity.is_zero());
+        let cards = machine.accelerators.iter().map(|unit| {
+            let subject = match unit.guest_accelerator_type.as_deref()? {
+                "nvidia-h100-mega-80gb" => "H100 80GB Mega",
+                "nvidia-rtx-pro-6000" => "RTX 6000 96GB",
+                kind => kind,
+            };
+            Some((subject.to_owned(), Decimal::from(unit.guest_accelerator_count?)))
+        });
+        used.map(Some).chain(cards).collect()
+    }
+
+    fn family(&self, words: &[&str]) -> Option<&str> {
+        match words {
+            ["n1", "custom", ..] => Some("custom"),
+            ["n1", "megamem" | "ultramem", ..] | ["m1" | "m2", ..] => Some("Memory-optimized"),
+            ["n1", ..] => Some("N1 Predefined"),
+            ["c2", ..] => Some("Compute optimized"),
+            ["m3", ..] => Some("M3 Memory-optimized"),
+            ["a3", "megagpu", ..] => Some("A3Plus"),
+            ["a3", "ultragpu", ..] => Some("A3Ultra"),
+            ["a3", kind, ..] if *kind != "highgpu" => None,
+            [series, shape @ ..] => {
+                let is_spelled = |family: &str| family.strip_prefix(*series).is_some_and(|rest| shape.iter().fold(rest, |left, word| left.strip_prefix(*word).unwrap_or(left)).is_empty());
+                self.families.iter().map(String::as_str).filter(|family| is_spelled(family)).max_by_key(|family| family.len())
+            }
+            [] => None,
+        }
+    }
+}
+
+fn meter(description: &str) -> String {
+    let subject = description.split_once(" in ").map_or(description, |(subject, _)| subject).to_ascii_lowercase();
+    let words = subject.split(|letter: char| !letter.is_ascii_alphanumeric()).map(|word| word.trim_end_matches("instance"));
+    words.filter(|word| !matches!(*word, "amd" | "arm" | "gpu" | "nvidia" | "running" | "tesla")).map(|word| if word == "plus" { "mega" } else { word }).collect()
+}
+
+fn hourly_cost(sku: &Sku, quantity: Decimal) -> Result<Decimal, String> {
+    let Price { amount, product, measure, period, .. } = price(sku).map_err(|error| Report::new(error).to_string())?;
+    let unit = match measure {
+        Measure::Item => 1,
+        Measure::Gibibyte => GIB,
+        Measure::Gigabyte => GB,
+    };
+    let hours = match period {
+        Period::Hour => Some(1),
+        Period::Month => Some(730),
+        _ => None,
+    };
+    let cost = hours.and_then(|hours| amount.checked_mul(quantity)?.checked_div(Decimal::from(unit) * Decimal::from(hours)));
+    cost.ok_or_else(|| format!("{product}: no hourly cost follows from its unit"))
+}
+
+// --- [SPECIFICATIONS]
+
+pub(crate) async fn machine_type(project: &Project, zone: &str, name: &str) -> Result<Option<MachineType>, ProviderError> {
+    Ok(listed(project, zone, name).await?.or_else(|| custom_machine_type(name)))
+}
+
+async fn listed(project: &Project, zone: &str, name: &str) -> Result<Option<MachineType>, ProviderError> {
+    let read = async || {
+        let types = project.client.open(MachineTypes::builder()).await?;
+        optional(types.get().set_project(&project.id).set_zone(zone).set_machine_type(name).send().await, "read the Compute Engine machine type")
+    };
+    project.client.cached(&format!("{}/{zone}/{name}", project.id), read).await
+}
+
+fn custom_machine_type(name: &str) -> Option<MachineType> {
+    let (_, shape) = name.split_once("custom-")?;
+    let (cpus, memory) = shape.strip_suffix("-ext").unwrap_or(shape).split_once('-')?;
+    let shared = shared_cores(name).is_some();
+    let cpus: i32 = if shared { 2 } else { cpus.parse().ok()? };
+    let cards = match cpus {
+        24 => 2,
+        48 => 4,
+        96 => 8,
+        _ => 1,
+    };
+    let cards = name.starts_with("g2-").then(|| Accelerators::new().set_guest_accelerator_type("nvidia-l4").set_guest_accelerator_count(cards));
+    Some(MachineType::new().set_name(name).set_guest_cpus(cpus).set_memory_mb(memory.parse::<i32>().ok()?).set_is_shared_cpu(shared).set_accelerators(cards))
 }
 
 fn shared_cores(name: &str) -> Option<Decimal> {
@@ -194,28 +244,30 @@ fn shared_cores(name: &str) -> Option<Decimal> {
     }
 }
 
-// --- [SPECIFICATIONS]
-
-pub(crate) async fn machine_type(project: &Project, zone: &str, name: &str) -> Result<Option<MachineType>, ProviderError> {
-    let read = async || {
-        let types = project.client.open(MachineTypes::builder()).await?;
-        optional(types.get().set_project(&project.id).set_zone(zone).set_machine_type(name).send().await, "read the Compute Engine machine type")
-    };
-    project.client.cached(&format!("{}/{zone}/{name}", project.id), read).await
-}
-
-pub(crate) fn custom_machine_type(name: &str) -> Option<MachineType> {
-    let (_, shape) = name.split_once("custom-")?;
-    let (cpus, memory) = shape.strip_suffix("-ext").unwrap_or(shape).split_once('-')?;
-    let shared = shared_cores(name).is_some();
-    let cpus = if shared { 2 } else { cpus.parse().ok()? };
-    Some(MachineType::new().set_name(name).set_guest_cpus(cpus).set_memory_mb(memory.parse::<i32>().ok()?).set_is_shared_cpu(shared))
-}
-
 pub(crate) fn hardware(found: &MachineType) -> Hardware {
+    let mut cards = found.accelerators.iter().filter(|unit| unit.guest_accelerator_type.as_deref().is_none_or(|kind| kind.starts_with("nvidia-")));
+    let gpus = cards.try_fold(0_u32, |total, unit| total.checked_add(unit.guest_accelerator_count?.try_into().ok()?));
     Hardware {
-        gpus: found.accelerators.iter().try_fold(0_u32, |total, unit| total.checked_add(unit.guest_accelerator_count?.try_into().ok()?)),
+        gpus: gpus.filter(|_| !shares_card(found)),
         architectures: found.architecture.iter().filter(|arch| **arch != Architecture::Unspecified).filter_map(Architecture::name).map(architecture).collect(),
         ..Hardware::sized(found.guest_cpus, found.memory_mb)
     }
+}
+
+fn shares_card(machine: &MachineType) -> bool { machine.name.as_deref().is_some_and(|name| name.starts_with("g4-")) && machine.guest_cpus.is_some_and(|cpus| cpus < 48) }
+
+pub(crate) fn chips(name: &str) -> Option<u32> { name.split('-').find_map(|word| word.strip_suffix('t')?.parse().ok()) }
+
+pub(crate) fn bundled_gibibytes(machine: &MachineType) -> Option<u64> {
+    let name = machine.name.as_deref()?;
+    let size = match (name.split('-').next()?, name.ends_with("-metal")) {
+        ("z4m", _) => Some(14_000),
+        ("z4d", true) => Some(7_000),
+        ("z3", true) => Some(6_000),
+        ("z4d", false) => Some(3_500),
+        ("c4" | "c4d", true) | ("z3", false) => Some(3_000),
+        ("a2" | "a3" | "c3" | "c3d" | "c4" | "c4a" | "c4d" | "c4n" | "g4" | "h4d", false) => Some(375),
+        _ => None,
+    };
+    machine.bundled_local_ssds.as_ref().map_or(Some(0), |disks| u64::try_from(disks.partition_count?).ok()?.checked_mul(size?))
 }

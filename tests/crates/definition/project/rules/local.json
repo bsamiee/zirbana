@@ -22,7 +22,7 @@
             "auto_explain.log_analyze": true,
             "work_mem": { "refused": "1MB" },
             "WORK_MEM": { "refused": "2MB" },
-            "9lives": { "refused": 1 },
+            "auto_explain.9lives": { "refused": 1 },
             "pg stat": { "refused": 1 },
             "Port": { "refused": 5433 }
         },
@@ -31,7 +31,7 @@
             {
                 "id": "instance:main",
                 "service": "postgres",
-                "serves": [{ "related": "app:shop" }, "queue:mail", { "refused": "queue:uploads" }, { "refused": "app:ghost" }, { "refused": "queue:ghost" }, { "refused": "bucket:media" }, { "related": "app:shop" }]
+                "serves": [{ "related": "app:shop" }, "queue:mail", { "refused": "queue:uploads" }, { "refused": "app:ghost" }, { "refused": "queue:ghost" }, { "related": "app:shop" }]
             },
             { "id": "instance:other", "service": "postgres", "serves": [{ "refused": "app:shop" }, "app:mail"] },
             { "id": "instance:events", "service": "stream", "serves": ["app:shop", { "refused": "queue:mail" }] },
@@ -50,11 +50,10 @@
             { "id": "container:probed", "image": "busybox:1.37.0", "port": 7700, "keep": { "ready": { "http": "/health" } } }
         ],
         "daemons": [
-            { "id": "daemon:sync", "command": ["sync"], "after": { "refused": ["daemon:vpn", "daemon:net"] } },
-            { "id": "daemon:self", "command": ["self"], "after": { "refused": ["daemon:self"] } },
+            { "id": "daemon:sync", "command": ["sync"], "after": { "refused": { "refused": ["daemon:sync", "daemon:vpn", "daemon:net"] } } },
             { "id": "daemon:left", "command": ["left"], "after": { "refused": ["daemon:right"] } },
             { "id": "daemon:right", "command": ["right"], "after": { "refused": ["daemon:left", "daemon:net"] } },
-            { "id": "daemon:upper", "command": ["upper"], "after": ["daemon:exporter", "daemon:net", "daemon:left"] },
+            { "id": "daemon:outbox-relay", "command": ["relay"], "after": ["daemon:exporter", "daemon:net", "daemon:left"] },
             { "id": "daemon:exporter", "command": ["exporter", "--port"], "binary": { "file": "./bin/exporter" }, "after": ["daemon:net"] },
             { "id": "daemon:renamed", "command": [{ "refused": "exporter" }], "binary": { "file": "./bin/export" } },
             { "id": "daemon:rooted", "command": [{ "refused": "/opt/exporter" }], "binary": { "file": "./bin/exporter" } },

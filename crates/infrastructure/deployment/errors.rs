@@ -18,7 +18,7 @@ use zirbana::errors::{InvalidValue, Refusal, Subject};
 use zirbana::names::{Key, Name};
 use zirbana::project::DocumentError;
 use zirbana::quantities::Duration;
-use zirbana::reference::{Address, Kind, LOCAL, Segment, reserved};
+use zirbana::reference::{Address, Kind, Segment, reserved};
 use zirbana_accounts::ProviderError;
 use zirbana_backup::RepositoryError;
 use zirbana_build::{BuildError, EcosystemError, SourceError};
@@ -188,7 +188,6 @@ pub enum DeploymentError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Recovery {
     Replan,
-    ResumeRetirement,
     VerifyBackup,
     InspectState,
     RepairState,
@@ -219,18 +218,18 @@ impl DeploymentError {
                 let (recovery, environment) = plan.inventory()?.failures.iter().find_map(Self::recovery)?;
                 Some((recovery, environment.or(Some(plan.environment.as_ref()))))
             }
-            Self::Store(StateFailure::Held { environment, .. }) => (environment != LOCAL).then_some((Recovery::InspectState, Some(environment.as_str()))),
+            Self::Store(StateFailure::Held { environment, .. }) => Some((Recovery::InspectState, Some(environment.as_str()))),
             Self::Store(StateFailure::Changed { environment, .. }) => Some((Recovery::Replan, Some(environment.as_str()))),
             Self::Stale { environment, .. } => Some((Recovery::Replan, Some(environment.as_ref()))),
             Self::Change(ChangeError { fault: Fault::Stale, .. }) => Some((Recovery::Replan, None)),
             Self::Change(ChangeError { fault: Fault::Open, .. }) => Some((Recovery::RepairState, None)),
             Self::Change(ChangeError { fault: Fault::Unresolved(_), request, .. }) => request.map(|request| (Recovery::SettleRequest(request), None)),
             Self::Retirement(error) => match error.as_ref() {
-                RemovalError::Drift | RemovalError::DifferentEngine { .. } => Some((Recovery::ResumeRetirement, None)),
-                RemovalError::Deploying(_) => Some((Recovery::Replan, None)),
-                _ => None,
+                RemovalError::Drift | RemovalError::DifferentEngine { .. } => Some((Recovery::Replan, None)),
+                RemovalError::Deploying(_) => Some((Recovery::InspectState, None)),
+                RemovalError::Refused(_) => None,
             },
-            Self::Repository(RepositoryError::Missing { .. } | RepositoryError::Damaged { .. }) | Self::NoArchive(_) | Self::IncompleteBackup => Some((Recovery::VerifyBackup, None)),
+            Self::Repository(RepositoryError::Missing { .. } | RepositoryError::Damaged { .. } | RepositoryError::Unread(_)) | Self::NoArchive(_) | Self::IncompleteBackup => Some((Recovery::VerifyBackup, None)),
             _ => None,
         }
     }

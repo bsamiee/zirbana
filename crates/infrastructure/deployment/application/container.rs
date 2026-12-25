@@ -1,14 +1,14 @@
 use core::iter;
-use core::net::{IpAddr, Ipv4Addr};
+use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, HashMap};
 
-use bollard::models::{ContainerCreateBody, DeviceRequest, EndpointSettings, HostConfig, Mount, MountType, NetworkingConfig, PortBinding};
+use bollard::models::{ContainerCreateBody, DeviceRequest, EndpointSettings, HostConfig, Mount, MountType, NetworkingConfig};
 use nonempty_collections::nev;
 use url::Host;
 use zirbana::app::App;
-use zirbana::app::process::{Process, Restart, Start, Supervision};
+use zirbana::app::process::{Process, Start};
 use zirbana::container::{Container, Lifetime};
 use zirbana::environment::Environment;
 use zirbana::errors::Site;
@@ -18,6 +18,7 @@ use zirbana::quantities::Size;
 use zirbana::reference::{Id, ProcessReference};
 use zirbana_docker::containers::Provenance;
 use zirbana_docker::containers::files::Upload;
+use zirbana_docker::containers::ports::{ContainerPort, PublishedPort, publish};
 use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, Label, Project};
 use zirbana_placement::resources::Run;
@@ -67,7 +68,7 @@ impl Workload<'_> {
         const FIRST: NonZero<usize> = NonZero::<usize>::MIN;
         let Self { app, name: process, process: stated, mode, image, configuration: Configuration { variables, site, authorities } } = *self;
         let (reference, once) = (ProcessReference { app: app.id.clone(), process: process.clone() }, stated.run.is_task());
-        let run = Run::local(app, process, stated)?;
+        let run = Run::of(app, process, stated, Start::Manual);
         let entrypoint = run.command(&app.source)?.map(|words| words.iter().cloned().collect());
         let port = run.port;
         let represented =
@@ -89,11 +90,8 @@ impl Workload<'_> {
         let is_routed = release.is_some_and(|(runtime, ..)| runtime.is_routed);
         let origin = release.and_then(|(runtime, ..)| runtime.origin).filter(|_| is_routed);
         let published = run.published.filter(|_| !is_routed && replica.is_none_or(|replica| replica == FIRST));
-        let exposed = port.map(|port| format!("{port}/tcp"));
-        let port_bindings = exposed.clone().map(|key| {
-            let binding = |ip: IpAddr, fixed: Option<NonZero<u16>>| PortBinding { host_ip: Some(ip.to_string()), host_port: fixed.map(|fixed| fixed.to_string()) };
-            HashMap::from([(key, Some(iter::once(binding(Ipv4Addr::LOCALHOST.into(), published)).chain(origin.map(|ip| binding(ip, None))).collect()))])
-        });
+        let addresses = iter::once((Ipv4Addr::LOCALHOST.into(), published)).chain(origin.map(|ip| (ip, None)));
+        let port_bindings = port.map(|port| publish(addresses.map(|(ip, fixed)| PublishedPort::tcp(port, ip, fixed))));
         let (telemetry, provenance) = release.map_or_default(|(runtime, document, environment)| {
             let identity = ServiceIdentity {
                 instance: Some(name.clone()),
@@ -101,8 +99,11 @@ impl Workload<'_> {
                 ..ServiceIdentity::new(document.backend.as_ref(), environment.id.name().as_ref(), app.id.name().as_ref())
             };
             let described = |service: &ServiceIdentity| {
-                let settings = environment.telemetry.as_ref().or(document.telemetry.as_ref());
-                instrumentation(service, Some(&address), settings, &app.source).into_iter().filter(|(variable, _)| !variables.contains_key(*variable)).map(|(variable, value)| (variable.to_owned(), value))
+                let settings = crate::observation::settings(document, Some(environment));
+                instrumentation(service, Some(&address), settings, &app.source)
+                    .into_iter()
+                    .filter(|(variable, _)| !variables.contains_key(*variable))
+                    .map(|(variable, value)| (variable.to_owned(), value))
             };
             let revision = runtime.release.id.to_string();
             let released = described(&ServiceIdentity { version: Some(revision.clone()), deployment: Some(revision.clone()), ..identity.clone() });
@@ -114,13 +115,12 @@ impl Workload<'_> {
         let base = ContainerCreateBody {
             entrypoint,
             labels: Some(HashMap::from([(NAMESPACE.key(WorkloadLabel::Application), address.clone()), (NAMESPACE.key(Label::Manager), "application".to_owned())])),
-            exposed_ports: exposed.map(|key| vec![key]),
+            exposed_ports: port.map(|port| vec![ContainerPort::tcp(port).to_string()]),
             env: Some(stated_env.chain(telemetry.into_iter().map(|(key, value)| format!("{key}={value}"))).collect()),
             host_config: Some(HostConfig { memory, nano_cpus, device_requests, port_bindings, mounts: (!mounts.is_empty()).then_some(mounts), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
-        let keep = Supervision { start: Start::Manual, restart: if once { Restart::Never } else { Restart::Always }, ready: run.keep.ready, stop: stated.keep.stop, .. };
-        let container = Container { id: Id::try_from(process.clone())?, image: (), lifetime: Lifetime::Stable, keep, port, on: (), .. };
+        let container = Container { id: Id::try_from(process.clone())?, image: (), lifetime: Lifetime::Stable, keep: run.keep, port, on: (), .. };
         let bridge = project.network().name;
         let mut spec = spec(project, &container, base, daemon.gateway, &image.reference, &nev![bridge.clone()])?;
         let endpoint = EndpointSettings { aliases: (!once && copies > 1).then(|| vec![address]), ..EndpointSettings::default() };

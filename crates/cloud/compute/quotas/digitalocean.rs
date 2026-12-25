@@ -15,10 +15,8 @@ use crate::machines::digitalocean::PROVIDER;
 #[serde_as]
 #[derive(Deserialize)]
 struct Limit {
-    resource: String,
-    #[serde(rename = "limit")]
     #[serde_as(as = "PickFirst<(_, DisplayFromStr)>")]
-    maximum: u64,
+    limit: u64,
 }
 
 #[derive(Deserialize)]
@@ -41,7 +39,7 @@ impl Allowance for Team {
         let query = [("type", kind), ("per_page", "1")];
         let (account, limits, droplets) = future::join3(self.account(), limits, self.client.get::<Counted>(["droplets"], &query)).await;
         let scope = QuotaScope { account: account?.ok_or_else(|| ProviderError::incomplete(PROVIDER, resource))?, region: None };
-        let limit = limits?.into_iter().find(|row| row.resource == resource).map(|row| row.maximum);
+        let limit = limits?.into_iter().next().map(|row| row.limit);
         let used = Some(droplets?.meta.total);
         Ok(vec![Quota { scope, name: resource.to_owned(), used, limit, required: Some(1), observed: None }.complete(PROVIDER)])
     }

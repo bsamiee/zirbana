@@ -13,6 +13,7 @@ use bollard::models::ContainerSummaryStateEnum::{EXITED, RUNNING};
 use bollard::models::{ContainerCreateBody, ContainerSummaryStateEnum, EndpointSettings, ExecConfig, NetworkingConfig};
 use bollard::query_parameters::CreateContainerOptions;
 use itertools::Itertools;
+use jiff::Timestamp;
 use oci_spec::distribution::Reference;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -35,18 +36,20 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use zirbana::decoding::read;
 use zirbana::names::Name;
+use zirbana::reference::Address;
 use zirbana_build::{Artifact, Capture};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::ownership::{NAMESPACE, WorkloadLabel, labelled, project, unit};
 use zirbana_deployment::record::Instance;
 use zirbana_deployment::state::{ClaimStore, DeploymentIdentity, Snapshot};
+use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::{Docker, Host, Label, Project};
 use zirbana_docker_tests::Object;
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_postgres::pgbouncer;
 use zirbana_postgres::server::PORT;
 use zirbana_registry::{AuthConfig, Client};
-use zirbana_state::Files;
+use zirbana_state::{Files, Holder, Scope, StateFailure};
 use zirbana_state::records::Fingerprint;
 
 use crate::database::server::{login, sqlstate};
@@ -61,15 +64,15 @@ const MACHINE: &str = "FROM public.ecr.aws/docker/library/debian:13.8-slim
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends iproute2 openssh-server && mkdir -p /run/sshd /var/lib/docker
 ";
 const ENTRY: [&str; 3] = ["sh", "-c", "echo serving; exec sleep infinity"];
-const WITHIN: Duration = Duration::from_mins(2);
+pub(super) const WITHIN: Duration = Duration::from_mins(2);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [MACHINE]
 
-struct Machine {
-    writes: UnboundedReceiver<String>,
-    holding: watch::Sender<fn(&str) -> bool>,
+pub(super) struct Machine {
+    pub(super) writes: UnboundedReceiver<String>,
+    pub(super) holding: watch::Sender<fn(&str) -> bool>,
     cutting: watch::Sender<fn(&str) -> bool>,
     port: u16,
 }
@@ -108,7 +111,7 @@ impl Machine {
         Ok(())
     }
 
-    fn written(&mut self) -> Vec<String> { iter::from_fn(|| self.writes.try_recv().ok()).collect() }
+    pub(super) fn written(&mut self) -> Vec<String> { iter::from_fn(|| self.writes.try_recv().ok()).collect() }
 }
 
 fn creates_application(request: &str) -> bool { request.starts_with("POST ") && request.contains("/containers/create?") && request.contains(".app.") }
@@ -195,15 +198,15 @@ enum Role {
     Pooler,
 }
 
-struct Trial {
-    docker: Docker,
-    machine: Machine,
+pub(super) struct Trial {
+    pub(super) docker: Docker,
+    pub(super) machine: Machine,
     project: Project,
     environment: Name,
     store: ClaimStore,
-    folder: TempDir,
-    author: TempDir,
-    runner: TempDir,
+    pub(super) folder: TempDir,
+    pub(super) author: TempDir,
+    pub(super) runner: TempDir,
     key: String,
 }
 
@@ -216,7 +219,7 @@ impl Trial {
         command
     }
 
-    fn command(&self, checkout: &TempDir, arguments: &[&str]) -> Command {
+    pub(super) fn command(&self, checkout: &TempDir, arguments: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_zirbana"));
         command
             .env_clear()
@@ -295,7 +298,7 @@ impl Trial {
 
     async fn insert(&self) -> Result<i64, Box<dyn Error>> {
         let mut database = self.database(PORT).await?;
-        sqlx::query("CREATE TABLE sentinel (project text NOT NULL)").execute(&mut database).await?;
+        sqlx::raw_sql("SET ROLE web_db; CREATE TABLE sentinel (project text NOT NULL); RESET ROLE").execute(&mut database).await?;
         Ok(sqlx::query_scalar("INSERT INTO sentinel VALUES ($1) RETURNING (SELECT system_identifier FROM pg_control_system())").bind(&self.project.name).fetch_one(&mut database).await?)
     }
 
@@ -352,7 +355,7 @@ async fn native(arguments: &[&str], input: &str) -> Result<(), Box<dyn Error>> {
     succeeded(child.wait_with_output().await?).map(drop)
 }
 
-fn succeeded(output: Output) -> Result<Vec<u8>, Box<dyn Error>> {
+pub(super) fn succeeded(output: Output) -> Result<Vec<u8>, Box<dyn Error>> {
     let Output { status, stdout, stderr } = output;
     status.success().ok_or_else(|| format!("{status}\n{}\n{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr)))?;
     Ok(stdout)
@@ -370,7 +373,7 @@ fn source() -> Value { json!({ "image": { "reference": ServiceEngine::Traefik.im
 
 fn web() -> Value { json!({ "id": "app:web", "source": source(), "resources": { "db": { "postgres": {} } }, "processes": { "serve": { "entry": ENTRY } } }) }
 
-async fn prepared(case: &str, (apps, instances, registry): (Value, Value, Option<&Reference>), run: impl AsyncFnOnce(&mut Trial) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
+pub(super) async fn prepared(case: &str, (apps, instances, registry): (Value, Value, Option<&Reference>), run: impl AsyncFnOnce(&mut Trial) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
     let (docker, folder) = (local_docker().await?, home()?);
     let (author, runner) = (TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?);
     let (backend, environment) = (Name::try_new(unique(case))?, Name::try_new("production")?);
@@ -501,7 +504,7 @@ async fn a_saved_build_deploys_from_another_runner(#[case] is_published: bool) -
         own(&trial.docker, &[Object::Image(&format!("{NAMESPACE}/{backend}/web"))])?;
         let (applied, _) = trial.applied(&trial.runner).await?;
         let workloads = trial.workloads().await?;
-        let served = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", page.len()).await?;
+        let served = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", Limits { .. }).await?;
         assert_eq!((workloads.len(), served.as_deref()), (2, Some(page.as_bytes())), "replicas of the release and what one serves");
         let running = async |place: &Reference| -> Result<(), Box<dyn Error>> {
             own(&trial.docker, &[Object::Image(&format!("{}/{}", place.registry(), place.repository()))])?;
@@ -528,7 +531,7 @@ async fn a_saved_build_deploys_from_another_runner(#[case] is_published: bool) -
         assert_eq!((changed.failures.as_slice(), changed.release == applied.release), ([].as_slice(), false), "a changed page takes a release of its own");
         let returned = timeout(WITHIN, trial.command(&trial.author, &["rollback", trial.environment.as_ref(), "--apply", "--json"]).output()).await??;
         let returned: Report = read(&succeeded(returned)?)?;
-        let serving = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", page.len()).await?;
+        let serving = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", Limits { .. }).await?;
         assert_eq!((returned.release.fingerprint, serving.as_deref()), (applied.release.fingerprint, Some(page.as_bytes())), "the rollback serves the first page from the image it kept");
 
         fs_err::write(&page_file, page.to_uppercase())?;
@@ -541,7 +544,7 @@ async fn a_saved_build_deploys_from_another_runner(#[case] is_published: bool) -
         let printed = String::from_utf8_lossy(&older.stdout);
         let named = printed.contains("app:web") && printed.contains("the definition names no `registry`");
         assert_eq!((older.status.success(), named), (is_published, !is_published), "{printed} {}", String::from_utf8_lossy(&older.stderr));
-        let shown = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", page.len()).await?;
+        let shown = trial.docker.read_file(&trial.project.container_name("app.web.serve.1"), "/public/index.html", Limits { .. }).await?;
         let want = if is_published { next } else { page.to_uppercase() };
         assert_eq!(
             (shown.as_deref(), is_published || trial.workloads().await? == held),
@@ -589,8 +592,11 @@ async fn logs_read_every_replica_and_a_saved_removal_applies_from_another_checko
 
 // --- [INTERRUPTION]
 
+#[rstest]
+#[case::recorded(true)]
+#[case::not_yet_recorded(false)]
 #[tokio::test]
-async fn an_interrupted_release_resumes_from_another_checkout_on_the_database_it_created() -> Result<(), Box<dyn Error>> {
+async fn an_interrupted_release_resumes_from_another_checkout_on_the_database_it_created(#[case] is_recorded: bool) -> Result<(), Box<dyn Error>> {
     staged("release-resume", async |trial| {
         trial.machine.holding.send_replace(creates_application);
         let mut controller = trial.applying(&trial.author).spawn()?;
@@ -607,6 +613,14 @@ async fn an_interrupted_release_resumes_from_another_checkout_on_the_database_it
         let services = trial.workloads().await?;
         let expected = [trial.name(Role::Postgres, database)?, trial.name(Role::Pooler, database)?].map(|name| (name, RUNNING));
         assert_eq!((state.applied(), states(&services)), (None, BTreeMap::from(expected)), "only PostgreSQL and PgBouncer run before resumption");
+        if !is_recorded {
+            let [user, host, program, command] = ["1000", "laptop", "zirbana", "apply"].map(str::to_owned);
+            let claim = trial.store.open(&trial.environment, Scope::everything(), &Holder { user, host, program, command, started: Timestamp::now() }).await?;
+            let created = "app:web/database:db".parse::<Address>()?;
+            let forgotten = claim.update(|held| Ok::<_, StateFailure>(held.records.remove(&created))).await;
+            claim.release().await?;
+            assert!(forgotten?.is_some(), "the killed run had recorded its database");
+        }
 
         let (resumed, _) = trial.applied(&trial.runner).await?;
         assert_eq!(&resumed.release, pending, "the same plan completes the pending release");
@@ -1101,3 +1115,4 @@ async fn a_route_moves_with_each_release_and_survives_an_interrupted_and_a_faile
 }
 
 mod removal;
+mod rollback;

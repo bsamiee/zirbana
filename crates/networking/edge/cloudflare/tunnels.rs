@@ -16,7 +16,7 @@ use tokio::time::{Instant, sleep};
 use url::{Position, Url};
 use uuid::Uuid;
 use zirbana_accounts::cloudflare::Client;
-use zirbana_accounts::{Discovery, Looks, Lookup, Observation, Operation, Owner, Provider, ProviderError, Recorded, Refusal, Replay, Resource, Scope, Standing, Submission, Supplier};
+use zirbana_accounts::{Discovery, Looks, Lookup, Observation, Operation, Owner, Provider, ProviderError, Recorded, Refusal, Replay, Resource, Scope, Submission, Supplier};
 
 use super::PROVIDER;
 use crate::tunnels::{holds, hostname, service};
@@ -64,55 +64,36 @@ impl Tunnels {
     where E: From<ProviderError> {
         let (started, id) = (Instant::now(), &held.identity.id);
         let token = async { self.client.read::<String>(self.request(Method::GET, &[id, "token"])?).await };
-        let (found, token) = join(self.require(held), token).await;
-        let found = found?;
-        let standing = Tunnel::compare(&found, routes, PROVIDER);
-        let mut version = match (standing, found.revision.as_deref().and_then(|version| version.parse().ok())) {
-            _ if held.owner.is_none() => Err(PROVIDER.refuse(id, "changing it needs its recorded owner")),
-            (Standing::Refused(refusal), _) => Err(PROVIDER.refuse(id, refusal)),
-            (Standing::Settled, Some(version)) => Ok(version),
-            _ => self.settle(id, routes).await,
-        }?;
+        let (changed, token) = join(self.change(held, routes, Uuid::nil()), token).await;
+        changed?;
         let arguments = ["tunnel", "--no-autoupdate", "run"].map(str::to_owned).into();
         run(Connector { arguments, environment: BTreeMap::from([("TUNNEL_TOKEN".to_owned(), SecretString::from(token?))]) }).await?;
 
         let mut looks = Looks::default();
         loop {
-            let (current, evidence) = match self.look(id, routes, version).await {
-                Ok((_, None)) => break Ok(found.observed.hostname),
-                Ok((current, Some(unserved))) => (current, unserved),
-                Err(error) if error.refusal().is_some() => break Err(error.into()),
-                Err(unread) => (version, unread),
+            let evidence = match self.look(id, routes).await {
+                Ok(None) => return Ok(address(id)),
+                Err(error) if error.refusal().is_some() => return Err(error.into()),
+                Ok(Some(evidence)) | Err(evidence) => evidence,
             };
             match looks.after(evidence.retry_after()).min(within.saturating_sub(started.elapsed())) {
-                wait if wait.is_zero() => break Err(evidence.unconfirmed().into()),
+                Duration::ZERO => return Err(evidence.unconfirmed().into()),
                 wait => sleep(wait).await,
             }
-            version = current;
         }
     }
 
-    async fn look(&self, id: &str, routes: &BTreeMap<String, Option<Url>>, version: i64) -> Result<(i64, Option<ProviderError>), ProviderError> {
+    async fn look(&self, id: &str, routes: &BTreeMap<String, Option<Url>>) -> Result<Option<ProviderError>, ProviderError> {
         let replicas = self.client.find::<Vec<Replica>>(["accounts", &self.account, "cfd_tunnel", id, "connections"]).await?;
-        let connected = replicas.into_iter().flatten().filter(Replica::is_connected).collect::<Vec<_>>();
-        let version = match connected.iter().filter_map(|replica| replica.config_version).max() {
-            Some(newest) if newest > version => self.settle(id, routes).await?,
-            _ => version,
-        };
-        let behind = connected.iter().filter(|replica| replica.config_version != Some(version)).collect::<Vec<_>>();
-        let unserved = match (connected.as_slice(), behind.as_slice()) {
-            ([], _) => {
-                self.native(id).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
-                Some(PROVIDER.refuse(id, Refusal::State("no connector is connected to it")))
-            }
-            (_, []) => None,
-            (_, behind) => {
-                let held = |replica: &Replica| replica.config_version.map_or_else(|| "no configuration".to_owned(), |held| format!("configuration {held}"));
-                let behind = behind.iter().format_with(", ", |replica, line| line(&format_args!("{} ({})", replica.id, held(replica))));
-                Some(PROVIDER.refuse(format_args!("tunnel {id} with connector {behind}"), Refusal::State("the connector does not run its current routes")))
-            }
-        };
-        Ok((version, unserved))
+        let connected = replicas.into_iter().flatten().filter(|replica| replica.conns.as_ref().is_some_and(|held| !held.is_empty())).collect::<Vec<_>>();
+        if connected.is_empty() {
+            self.native(id).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
+            return Ok(Some(PROVIDER.refuse(id, Refusal::State("no connector is connected to it"))));
+        }
+        let version = self.settle(id, routes).await?;
+        let held = |replica: &Replica| replica.config_version.map_or_else(|| "no configuration".to_owned(), |held| format!("configuration {held}"));
+        let behind = connected.iter().filter(|replica| replica.config_version != Some(version)).map(|replica| format!("{} ({})", replica.id, held(replica))).join(", ");
+        Ok((!behind.is_empty()).then(|| PROVIDER.refuse(format_args!("tunnel {id} with connector {behind}"), Refusal::State("the connector does not run its current routes"))))
     }
 
     async fn settle(&self, id: &str, routes: &BTreeMap<String, Option<Url>>) -> Result<i64, ProviderError> {
@@ -152,7 +133,7 @@ impl Tunnels {
         let held = if is_managed { Some(self.configuration(&id).await?) } else { None };
         let revision = held.as_ref().map(|held| held.version.to_string());
         let routes = held.map(|held| held.config.unwrap_or_default().routes());
-        let tunnel = Tunnel { status, hostname: format!("{id}.cfargotunnel.com"), routes };
+        let tunnel = Tunnel { status, hostname: address(&id), routes };
         let owner = Owner::named("tunnel", &name);
         Ok(Observation { name: Some(name), revision, ..Observation::new(&id, &id, owner, true, tunnel) })
     }
@@ -207,16 +188,9 @@ impl Supplier<Tunnel> for Tunnels {
     }
 
     async fn delete(&self, found: &Observation<Tunnel>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let id = &found.identity.id;
-        let path = ["accounts", &self.account, "cfd_tunnel", id];
-        let deleting = async {
-            self.client.delete(path.into_iter().chain(["connections"])).await?;
-            self.client.delete(path).await.map_err(ProviderError::unconfirmed)
-        };
-        match deleting.await {
-            Err(_) if matches!(self.native(id).await, Ok(None)) => Ok(None),
-            deleted => deleted.map(|()| None),
-        }
+        let path = ["accounts", &self.account, "cfd_tunnel", &found.identity.id];
+        self.client.delete(path.into_iter().chain(["connections"])).await?;
+        self.client.delete(path).await.map(|()| None).map_err(ProviderError::unconfirmed)
     }
 }
 
@@ -256,7 +230,8 @@ impl Configuration {
     }
 
     fn routing(self, wanted: BTreeMap<String, Option<String>>) -> Self {
-        let ingress = wanted.into_iter().fold(self.ingress, routed);
+        let withdrawn_first = wanted.into_iter().sorted_by_key(|(_, service)| service.is_some());
+        let ingress = withdrawn_first.fold(self.ingress, routed);
         let is_closed = ingress.last().is_some_and(|rule| rule.hostname.is_none() && rule.answers_every_path());
         let last = (!is_closed).then(|| Ingress { hostname: None, path: None, service: "http_status:404".to_owned(), options: Map::new() });
         Self { ingress: ingress.into_iter().chain(last).collect(), ..self }
@@ -290,11 +265,9 @@ struct Replica {
     conns: Option<Vec<IgnoredAny>>,
 }
 
-impl Replica {
-    fn is_connected(&self) -> bool { self.conns.as_ref().is_some_and(|connections| !connections.is_empty()) }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn address(id: &str) -> String { format!("{id}.cfargotunnel.com") }
 
 fn pattern<'wire, D>(value: D) -> Result<Option<String>, D::Error>
 where D: Deserializer<'wire> {

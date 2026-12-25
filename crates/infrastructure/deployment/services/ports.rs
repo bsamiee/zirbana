@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use bollard::errors::Error;
 use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, stream};
-use itertools::{Either, Itertools};
 use nonempty_collections::NEVec;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Kind, Segment};
@@ -36,75 +35,39 @@ pub(crate) struct Operations {
     pub(crate) unread: Vec<(Address, DeploymentError)>,
 }
 
-struct Group {
-    names: BTreeSet<String>,
-    owners: BTreeSet<Address>,
-    steps: Vec<Step>,
-}
-
-impl Group {
-    fn joined(self, other: Self) -> Self { Self { names: &self.names | &other.names, owners: &self.owners | &other.owners, steps: self.steps.into_iter().chain(other.steps).collect() } }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [PLANS]
 
-const fn is_removal(step: &Step) -> bool { matches!(step.change, Change::Remove { .. }) }
-
 const fn is_changing(step: &Step) -> bool { !matches!(step.change, Change::Keep { update: None, run: None | Some(Run::Probe), .. }) }
 
 impl Operations {
-    pub(crate) fn without_removals(self) -> Self {
-        let needed = self.plan.steps.iter().filter(|step| !is_removal(step)).flat_map(|step| step.needs.clone()).collect::<BTreeSet<_>>();
-        let is_due = |step: &Step| !matches!(&step.change, Change::Remove { resource, .. } if !needed.contains(resource));
-        Self { plan: Plan { steps: self.plan.steps.into_iter().filter(is_due).collect() }, ..self }
-    }
-
-    pub(crate) fn of(self, is_included: impl Fn(&Address) -> bool) -> Self {
+    pub(crate) fn of(self, is_included: impl Fn(&Address) -> bool) -> Result<Self, DockerError> {
         let Self { plan, instances, units, unread } = self;
-        let is_kept = |step: &Step| step.change.resources().iter().filter_map(|resource| units.get(resource.name())).all(&is_included);
-        Self {
-            plan: Plan { steps: plan.steps.into_iter().filter(is_kept).collect() },
+        Ok(Self {
+            plan: plan.select(|resource| units.get(resource.name()).is_none_or(&is_included))?,
             instances: instances.into_iter().filter(|(address, _)| is_included(address)).collect(),
             units: units.into_iter().filter(|(_, owner)| is_included(owner)).collect(),
             unread: unread.into_iter().filter(|(owner, _)| is_included(owner)).collect(),
-        }
+        })
     }
 
-    fn separated(self) -> (Plan, Vec<(BTreeSet<Address>, Self)>) {
+    fn separated(self) -> Vec<(BTreeSet<Address>, Self)> {
         let Self { plan, mut instances, units, mut unread } = self;
-        let (images, changing): (BTreeMap<_, _>, Vec<_>) = plan.steps.into_iter().partition_map(|step| match step.change {
-            Change::Pull(image) => Either::Left((Resource::Image(image.reference.clone()), image)),
-            change => Either::Right(Step { change, needs: step.needs }),
-        });
-        let (networks, changing): (Vec<_>, Vec<_>) = changing.into_iter().partition(|step| matches!(step.change, Change::CreateNetwork(_)));
-        let created = networks.iter().flat_map(|step| step.change.resources()).collect::<BTreeSet<_>>();
-        let grouped = changing.into_iter().fold(Vec::<Group>::new(), |groups, step| {
-            let (needs, resources) = (&step.needs - &created, step.change.resources());
-            let owners = resources.iter().filter_map(|resource| units.get(resource.name())).cloned().collect::<BTreeSet<_>>();
-            let named = resources.iter().chain(needs.iter().filter(|need| !matches!(need, Resource::Image(_)))).map(ToString::to_string);
-            let group = Group { names: named.chain(owners.iter().map(ToString::to_string)).collect(), owners, steps: vec![Step { needs, ..step }] };
-            let (joining, apart): (Vec<_>, Vec<_>) = groups.into_iter().partition(|held| !held.names.is_disjoint(&group.names));
-            apart.into_iter().chain([joining.into_iter().rev().fold(group, |later, earlier| earlier.joined(later))]).collect()
-        });
-        let started = grouped.iter().flat_map(|group| &group.owners).cloned().collect::<BTreeSet<_>>();
+        let parts = plan.separate(|resource| units.get(resource.name()).cloned());
+        let started = parts.iter().flat_map(|(owners, _)| owners).collect::<BTreeSet<_>>();
         let idle = units.values().chain(unread.iter().map(|(owner, _)| owner)).filter(|owner| !started.contains(owner)).cloned().collect::<BTreeSet<_>>();
-        let separate = grouped.into_iter().map(|group| (group.owners, group.steps)).chain(idle.into_iter().map(|owner| (BTreeSet::from([owner]), Vec::new())));
-        let groups = separate.map(|(owners, steps)| {
-            let needed = steps.iter().flat_map(|step| &step.needs).collect::<BTreeSet<_>>();
-            let pulled = images.iter().filter(|(resource, _)| needed.contains(resource)).map(|(_, image)| Step { change: Change::Pull(image.clone()), .. });
-            let steps = pulled.collect::<Vec<_>>().into_iter().chain(steps).collect();
+        let parts = parts.into_iter().chain(idle.into_iter().map(|owner| (BTreeSet::from([owner]), Plan::default())));
+        let groups = parts.map(|(owners, part)| {
             let operations = Self {
-                plan: Plan { steps },
+                plan: part,
                 instances: instances.extract_if(.., |address, _| owners.contains(address)).collect(),
                 units: units.iter().filter(|(_, owner)| owners.contains(owner)).map(|(unit, owner)| (unit.clone(), owner.clone())).collect(),
                 unread: unread.extract_if(.., |(owner, _)| owners.contains(owner)).collect(),
             };
             (owners, operations)
         });
-        let groups = groups.collect();
-        (Plan { steps: networks }, groups)
+        groups.collect()
     }
 }
 
@@ -120,12 +83,10 @@ pub(crate) async fn start(
     step: &provisioning::Step<'_, Address, DeploymentError>,
 ) -> Result<(), DeploymentError> {
     let (drawn, planned) = prepare(refused, None).await?;
-    let (networks, groups) = planned.separated();
-    if !networks.steps.is_empty() || groups.iter().any(|(_, group)| group.plan.steps.iter().any(is_changing)) {
+    let (drawn, prepare, groups) = (&drawn, &prepare, planned.separated());
+    if groups.iter().any(|(_, group)| group.plan.steps.iter().any(is_changing)) {
         claim.require_current().await?;
     }
-    docker.apply_plan(project, networks, bound).await?;
-    let (drawn, prepare) = (&drawn, &prepare);
     let started = join_all(groups.into_iter().map(async |(owners, mut operations)| {
         let (mut held, mut taken) = (drawn.clone(), refused.clone());
         let (changed, progress) = loop {
@@ -141,12 +102,12 @@ pub(crate) async fn start(
             taken.extend(occupied);
             let (next, again) = prepare(&taken, Some(&owners)).await?;
             held = next;
-            operations = again.separated().1.into_iter().find(|(others, _)| !others.is_disjoint(&owners)).map_or_else(Operations::default, |(_, group)| group);
+            operations = again.separated().into_iter().find(|(others, _)| !others.is_disjoint(&owners)).map_or_else(Operations::default, |(_, group)| group);
         };
         let Progress { failed, withheld, .. } = progress;
         let is_complete = failed.is_empty();
         let owned_by = |resource: &Resource| operations.units.get(resource.name()).cloned();
-        let left = withheld.iter().map(|resource| (owned_by(resource), DockerError::Withheld { resource: resource.clone() }.into()));
+        let left = withheld.into_iter().map(|(resource, needs)| (owned_by(&resource), DockerError::Withheld { resource, needs }.into()));
         let unstarted = failed.into_iter().map(|(resource, error)| (owned_by(&resource), error.into())).chain(left);
         let unstarted = unstarted.chain(operations.unread.into_iter().map(|(address, error)| (Some(address), error))).collect::<Vec<_>>();
         let recording = stream::iter(operations.instances).map(async |(address, instance)| {

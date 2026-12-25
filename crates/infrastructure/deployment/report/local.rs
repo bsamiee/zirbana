@@ -1,17 +1,15 @@
-use core::net::SocketAddr;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use bollard::models::{ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, HealthStatusEnum, PortBinding};
+use bollard::models::{ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, HealthStatusEnum};
 use itertools::Itertools;
 use serde_json::Value;
 use zirbana::errors::grouped;
-use zirbana::project::Document;
 use zirbana_docker::Label;
+use zirbana_docker::containers::ports::served;
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::{Change, Run};
-use zirbana_placement::{PlanError, resources};
 use zirbana_provisioning::graph::{self, Interruption, Reason};
 use zirbana_service_manager::plan as supervisor;
 
@@ -88,8 +86,9 @@ pub fn guest(Needed { needs_tools, change }: &Needed, restarted: &[String]) -> V
     let guest = match change {
         Some(zirbana_lima::Change::Create) => Some(Effect { action: "create", subject: subject(), reason: Reason::Missing, .. }),
         Some(zirbana_lima::Change::Start) => Some(Effect { action: "start", subject: subject(), reason: Reason::Stopped, .. }),
-        Some(zirbana_lima::Change::Edit { running: false, settings }) => Some(Effect { action: "edit and start", subject: subject(), reason: declared(settings), .. }),
-        Some(zirbana_lima::Change::Edit { running: true, settings }) => Some(Effect { action: "restart", subject: subject(), reason: declared(settings), interruption: Interruption::Service }),
+        Some(zirbana_lima::Change::Restart(settings)) if settings.is_empty() => Some(Effect { action: "restart", subject: subject(), reason: Reason::Unfinished, interruption: Interruption::Service }),
+        Some(zirbana_lima::Change::Edit(settings)) => Some(Effect { action: "edit and start", subject: subject(), reason: declared(settings), .. }),
+        Some(zirbana_lima::Change::Restart(settings)) => Some(Effect { action: "restart", subject: subject(), reason: declared(settings), interruption: Interruption::Service }),
         None if *needs_tools => Some(Effect { action: "planned once its programs are installed", subject: subject(), .. }),
         Some(zirbana_lima::Change::Unchanged) | None => None,
     };
@@ -107,10 +106,6 @@ pub fn stated<Address>(change: graph::Change<Address, Value>, effects: &[Effect]
 
 // --- [OBSERVATION]
 
-pub(crate) fn runs(document: &Document) -> Result<Vec<resources::Run<()>>, PlanError> {
-    document.apps.iter().flat_map(|app| app.processes().map(move |(name, process)| resources::Run::local(app, name, process))).collect()
-}
-
 pub(super) fn observed(seen: &Observation) -> BTreeMap<String, ObservedContainer> {
     let named = seen.containers.iter().filter_map(|container| {
         let identity = labelled(labels(container), WorkloadLabel::Application).or_else(|| labelled(labels(container), Label::Name)).filter(|name| !name.is_empty())?;
@@ -127,18 +122,13 @@ pub(super) fn observed(seen: &Observation) -> BTreeMap<String, ObservedContainer
 impl From<&ContainerInspectResponse> for ObservedContainer {
     fn from(container: &ContainerInspectResponse) -> Self {
         let state = container.state.as_ref();
-        let published = container.network_settings.as_ref().and_then(|settings| settings.ports.as_ref()).filter(|_| state.and_then(|state| state.running) == Some(true));
-        let address = |binding: &PortBinding| {
-            let port = binding.host_port.as_deref()?.parse::<NonZero<u16>>().ok()?;
-            Some(SocketAddr::new(binding.host_ip.as_deref()?.parse().ok()?, port.get()))
-        };
-        let ports = published.into_iter().flatten().map(|(port, bindings)| (port.clone(), bindings.iter().flatten().filter_map(address).collect::<Vec<_>>()));
+        let listening = served(container).filter(|_| state.and_then(|state| state.running) == Some(true));
         let ended = |held: &&ContainerState| matches!(held.status, Some(ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::DEAD | ContainerStateStatusEnum::STOPPED));
         Self {
             status: state.and_then(|state| state.status).filter(|status| *status != ContainerStateStatusEnum::EMPTY),
             health: state.and_then(|state| state.health.as_ref()?.status).filter(|health| *health != HealthStatusEnum::EMPTY),
             exit_code: state.filter(ended).and_then(|state| state.exit_code),
-            ports: ports.filter(|(_, addresses)| !addresses.is_empty()).collect(),
+            ports: grouped(listening.filter_map(|published| Some((published.container.to_string(), [published.socket()?])))),
         }
     }
 }

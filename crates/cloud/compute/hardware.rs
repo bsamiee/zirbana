@@ -1,4 +1,5 @@
 use core::fmt;
+use std::error::Report;
 
 use bytesize::ByteSize;
 use itertools::Itertools;
@@ -31,7 +32,7 @@ impl Hardware {
     }
 
     #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-    pub(crate) fn unknown(error: &zirbana_accounts::ProviderError) -> Self { Self { warning: Some(error.to_string()), ..Self::default() } }
+    pub(crate) fn unknown(error: &zirbana_accounts::ProviderError) -> Self { Self { warning: Some(Report::new(error).to_string()), ..Self::default() } }
 }
 
 impl fmt::Display for Hardware {
@@ -54,7 +55,7 @@ impl fmt::Display for Hardware {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google", feature = "hostinger", feature = "incus"))]
+#[cfg(any(feature = "aws", feature = "azure", feature = "google", feature = "incus"))]
 pub(crate) fn architecture(name: &str) -> Arch {
     match name.to_ascii_lowercase().as_str() {
         "x86_64" | "x86-64" | "x64" | "x86_64_mac" => Arch::Amd64,

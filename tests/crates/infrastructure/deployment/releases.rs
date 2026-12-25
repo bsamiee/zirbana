@@ -1,3 +1,4 @@
+use core::num::NonZero;
 use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -5,7 +6,8 @@ use proptest::prelude::{ProptestConfig, any, prop_assert, prop_assert_eq};
 use proptest::property_test;
 use proptest::sample::{Index, select};
 use proptest::test_runner::TestCaseError;
-use serde_json::Value;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 use zirbana::decoding::read;
 use zirbana::environment::Environment;
 use zirbana::literal;
@@ -18,19 +20,19 @@ use zirbana_deployment::retirement::{self, Selection, report};
 use zirbana_deployment::rollout::{Outcome, apply};
 use zirbana_deployment::state::{DeploymentIdentity, Snapshot};
 use zirbana_placement_tests::Backend;
-use zirbana_provisioning::execution::Outputs;
+use zirbana_provisioning::execution::{self, Outputs};
 use zirbana_provisioning::graph::{Action, Graph};
 use zirbana_state::records::Fingerprint;
 use zirbana_state::{Scope, StateFailure};
 
 use crate::Failure;
-use crate::environments::{Checkout, Past, Recorded, Step, holder, pasts, runtime};
+use crate::environments::{Checkout, Past, Recorded, Step, holder, pasts, running, runtime};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const WHOLE: Step = Step::Apply { chosen: Vec::new(), changed: Vec::new(), unfinished: Vec::new() };
 
-const EDITS: [Edit; 6] = [Edit::Added, Edit::Enrolled, Edit::Forgotten, Edit::Protected, Edit::Replaced, Edit::Stored];
+const EDITS: [Edit; 7] = [Edit::Added, Edit::Enrolled, Edit::Forgotten, Edit::Interrupted, Edit::Protected, Edit::Replaced, Edit::Stored];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -39,6 +41,7 @@ enum Edit {
     Added,
     Enrolled,
     Forgotten,
+    Interrupted,
     Protected,
     Replaced,
     Stored,
@@ -48,7 +51,7 @@ impl Edit {
     fn make(self, at: Index, state: &mut Snapshot) -> Address {
         let (instance, machine) = (literal!(Name, "primary"), literal!(Name, "box"));
         let address = match self {
-            Self::Added => Address::from(Segment::App(literal!(Name, "wiki"))).child(Segment::Release),
+            Self::Added | Self::Interrupted => Address::from(Segment::App(literal!(Name, "wiki"))).child(Segment::Release),
             Self::Enrolled => Segment::Machine(machine.clone()).into(),
             Self::Stored => Segment::Instance(instance.clone()).into(),
             Self::Forgotten | Self::Protected | Self::Replaced => at.get(&state.records.keys().cloned().collect::<Vec<_>>()).clone(),
@@ -57,6 +60,7 @@ impl Edit {
             Self::Added | Self::Replaced => replace(state, &address),
             Self::Enrolled => state.hosts.extend([(machine, "ssh-ed25519".to_owned())]),
             Self::Stored => state.volumes.extend([(instance, machine)]),
+            Self::Interrupted => _ = state.records.entry(address.clone()).or_default().intend(Action::Update, json!({ "app": "wiki" }), running()),
             Self::Forgotten => state.records.retain(|held, _| *held != address),
             Self::Protected => state.records.entry(address.clone()).or_default().protect(true),
         }
@@ -106,6 +110,18 @@ fn a_committed_release_names_the_request_each_app_runs(#[strategy = pasts()] pas
         let refused = recorded.state.begin_release(&reused, &BTreeSet::from([Segment::Release.into()]));
         assert_matches!(refused, Err(StateFailure::Conflict { .. }), "{} names one deployment", identity.revision);
     }
+}
+
+#[property_test]
+fn a_repair_of_one_app_takes_the_place_of_its_release(#[strategy = pasts()] past: Past, #[strategy = any::<Index>()] app: Index) {
+    let mut state = past.recorded()?.after(&past.backend, &WHOLE)?.state;
+    let released = |held: &Snapshot| held.history().map(|committed| committed.release).collect::<Vec<_>>();
+    let (before, repaired) = (released(&state), Address::from(&app.get(&past.backend.document.apps).id));
+    let covered = BTreeSet::from([repaired.clone()]);
+    state.begin_release(before.first().ok_or(Failure::Missing("a committed release"))?, &covered)?;
+    replace(&mut state, &repaired.child(Segment::Release));
+    state.commit_release(&covered)?;
+    prop_assert_eq!(released(&state), before, "after a repair of {}", repaired);
 }
 
 #[property_test(config = ProptestConfig::with_cases(64))]
@@ -192,6 +208,29 @@ fn a_saved_plan_holds_until_a_record_changes_and_then_names_it(#[strategy = past
         let Outcome { failures, withheld, .. } = applied(&saved, &checkout).await?;
         prop_assert!(failures.is_empty(), "{:?}", failures);
         prop_assert_eq!(withheld, BTreeMap::new(), "the reviewed records accept the plan");
+        Ok::<_, TestCaseError>(())
+    })?;
+}
+
+#[property_test(config = ProptestConfig::with_cases(32))]
+fn a_saved_plan_finishes_its_own_run_and_repeats_without_a_write(#[strategy = pasts()] past: Past, #[strategy = any::<Index>()] stop: Index) {
+    runtime()?.block_on(async {
+        let checkout = left(&past.backend, past.recorded()?.state).await?;
+        let (saved, changes) = planned(&checkout).await?;
+        let begun = changes.iter().take(stop.index(changes.len() + 1)).map(|change| change.address.clone()).collect::<BTreeSet<_>>();
+        let (part, _) = changes.select(|change| begun.contains(&change.address));
+        let claim = checkout.store.open(&checkout.environment, Scope::everything(), &holder()).await?;
+        let partial = part
+            .execute(&execution::Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(&claim), .. }, async |_, _| Ok::<_, DeploymentError>(Outputs::default()))
+            .await;
+        prop_assert!(partial.failed.is_empty(), "{:?}", partial.failed);
+        claim.release().await?;
+
+        let finished = applied(&saved, &checkout).await?;
+        prop_assert!(finished.failures.is_empty() && finished.withheld.is_empty(), "after {:?}: {:?}", begun, finished);
+        let settled = checkout.state().await?.basis()?;
+        applied(&saved, &checkout).await?;
+        prop_assert_eq!(checkout.state().await?.basis()?, settled, "a completed plan repeats");
         Ok::<_, TestCaseError>(())
     })?;
 }

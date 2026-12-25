@@ -12,9 +12,9 @@ impl LeaseKey {
     pub fn of_this_process() -> Result<Self, LeaseError> { Self::try_new(identity(Pid::from_u32(std::process::id()))?) }
 
     pub fn of_caller() -> Result<Self, LeaseError> {
-        let above = || read(Pid::from_u32(parent_id()), Process::parent);
+        let above = || read(Pid::from_u32(parent_id()), |parent| parent.parent().or(Some(parent.pid())));
         let caller = above()?;
-        let key = Self::try_new(format!("{}-{}", identity(caller)?, getpgrp().as_raw_pid()))?;
+        let key = Self::try_new(format!("{}-{}", identity(caller)?, getpgrp().as_raw_nonzero()))?;
         (above()? == caller).then_some(key).ok_or_else(|| unread(caller, None))
     }
 }
@@ -25,7 +25,7 @@ fn identity(pid: Pid) -> Result<String, LeaseError> {
         target_os = "linux" => format!(
             "{}-{}",
             started.get().saturating_sub(System::boot_time().map_err(|source| unread(pid, Some(source)))?),
-            std::os::unix::fs::MetadataExt::ino(&fs_err::metadata("/proc/self/ns/pid")?)
+            std::os::unix::fs::MetadataExt::ino(&fs_err::metadata("/proc/self/ns/pid").map_err(|source| unread(pid, Some(source.into())))?)
         ),
         _ => started.to_string(),
     };

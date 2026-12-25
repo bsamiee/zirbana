@@ -7,18 +7,19 @@ use serde_json::json;
 use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::{DockerError, Label, NotReady, Project};
 
-use super::{BUSYBOX, cause};
+use super::cause;
+use crate::support::BUSYBOX;
 use crate::support::services::{LocalServices, deployment_failure};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::it_listens_late("tcp", "9000", "20s", "sleep 1; exec nc -lk -p 9000 -e true", None)]
+#[case::it_listens_late("tcp", "9000", "20s", "sleep 1; exec httpd -f -p 9000", None)]
 #[case::nothing_listens("tcp", "9000", "10s", "exec sleep 600", Some(("nc", 1)))]
-#[case::it_answers("http", r#"":9000/health""#, "20s", r"exec nc -lk -p 9000 -e printf 'HTTP/1.1 204 No Content\r\n\r\n'", None)]
-#[case::it_answers_unavailable("http", r#"":9000/health""#, "10s", r"exec nc -lk -p 9000 -e printf 'HTTP/1.1 503 Service Unavailable\r\n\r\n'", Some(("curl", 22)))]
+#[case::it_answers("http", r#"":9000/health""#, "20s", "touch /tmp/health && exec httpd -f -p 9000 -h /tmp", None)]
+#[case::it_answers_not_found("http", r#"":9000/health""#, "10s", "exec httpd -f -p 9000 -h /tmp", Some(("curl", 22)))]
 #[case::it_accepts_and_never_answers("http", r#"":9000/health""#, "10s", "exec nc -lk -p 9000 -e sleep 600", Some(("curl", 28)))]
-#[case::its_second_run_listens("tcp", "9000", "20s", "mkdir /tmp/ran && exit 37; exec nc -lk -p 9000 -e true", None)]
+#[case::its_second_run_listens("tcp", "9000", "20s", "mkdir /tmp/ran && exit 37; exec httpd -f -p 9000", None)]
 #[tokio::test]
 async fn a_container_counts_as_started_once_its_probe_passes_and_names_what_refused_it(
     #[case] probe: &str,

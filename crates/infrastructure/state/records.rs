@@ -3,8 +3,6 @@ use core::iter;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-
-use hmac_sha256::Hash;
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use rpds::{RedBlackTreeMapSync, VectorSync};
@@ -12,6 +10,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_with::hex::Hex;
 use serde_with::serde_as;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::claim::Scope;
@@ -39,7 +38,7 @@ impl Fingerprint {
     pub fn of(value: &impl Serialize) -> Result<Self, serde_json::Error> {
         let mut contents = serde_json::to_value(value)?;
         contents.sort_all_objects();
-        serde_json::to_vec(&contents).map(|bytes| Self(Hash::hash(&bytes)))
+        serde_json::to_vec(&contents).map(|bytes| Self(Sha256::digest(&bytes).0))
     }
 }
 

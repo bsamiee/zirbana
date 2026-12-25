@@ -12,7 +12,7 @@ use zirbana_accounts::{Lookup, Provider, Refusal, Supplier};
 use zirbana_object_storage::AccessKey;
 use zirbana_object_storage::buckets::{Bucket, BucketSpec};
 use zirbana_object_storage::seaweedfs::{Grant, Server, Tenancy, healthcheck};
-use zirbana_placement::catalog::{Generated, REGION};
+use zirbana_placement::catalog::{Generated, REGION, ServiceEngine, ports};
 use zirbana_placement::services::{BucketPolicy, ShareKind};
 
 use super::containers::ServiceContainer;
@@ -21,7 +21,7 @@ use crate::DeploymentError;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const PORT: NonZero<u16> = NonZero::new(8333).unwrap();
+const PORT: NonZero<u16> = *ports(ServiceEngine::Seaweedfs).first().unwrap();
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -84,7 +84,7 @@ pub(super) async fn reconcile(target: ServiceTarget<'_>, requests: &[ShareReques
     });
     let wanted = wanted.collect::<BTreeMap<_, _>>();
     connected(target, async |server| {
-        let logins = target.shares(wanted.keys().copied());
+        let logins = target.shares(requests);
         let tenancies = logins.into_iter().map(|user| wanted.get(user).map_or_else(|| user.into(), |(share, _)| Tenancy { user, bucket: share.object() }));
         let planned = server.observe(tenancies, target.bound).await?.into_iter().map(|(tenancy, observed)| {
             let (held, stated) = (observed?, wanted.get(tenancy.user));

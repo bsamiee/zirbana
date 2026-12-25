@@ -2,7 +2,7 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build, declaration, type Keyed, type Undeclared } from "#/values";
+import { build, declaration, type Keyed, type Undeclared } from "#values";
 
 /** What one of these builders returned. */
 declare class Declared<Builder extends string> {
@@ -142,17 +142,17 @@ export type Bucket = {
 export type Capacity = {
     readonly ssh: Ssh;
 } | {
-    readonly "digitalocean.droplet": import("#/providers/digitalocean").Droplet;
+    readonly "digitalocean.droplet": import("#providers/digitalocean").Droplet;
 } | {
-    readonly "aws.ec2": import("#/providers/aws").Ec2;
+    readonly "aws.ec2": import("#providers/aws").Ec2;
 } | {
-    readonly "azure.virtualMachine": import("#/providers/azure").VirtualMachine;
+    readonly "azure.virtualMachine": import("#providers/azure").VirtualMachine;
 } | {
-    readonly "google.compute": import("#/providers/google").Compute;
+    readonly "google.compute": import("#providers/google").Compute;
 } | {
-    readonly "hostinger.vps": import("#/providers/hostinger").Vps;
+    readonly "hostinger.vps": import("#providers/hostinger").Vps;
 } | {
-    readonly "incus.machine": import("#/providers/incus").Machine;
+    readonly "incus.machine": import("#providers/incus").Machine;
 };
 
 /** Standalone Docker container with its own lifetime and restart policy. */
@@ -240,7 +240,7 @@ export type DatabaseUrl = string;
 export type Days = string;
 
 export type Delivery = {
-    readonly "github.delivery": import("#/providers/github").Delivery;
+    readonly "github.delivery": import("#providers/github").Delivery;
 };
 
 /** Block storage that outlives its machine. */
@@ -319,7 +319,7 @@ export type DockerStart = "login";
 export type Duration = string;
 
 export type Edge = {
-    readonly "cloudflare.tunnel": import("#/providers/cloudflare").Tunnel;
+    readonly "cloudflare.tunnel": import("#providers/cloudflare").Tunnel;
 };
 
 /** Deployment environment with its own machines, services, application settings, and routes. */
@@ -406,13 +406,13 @@ export type HostIdentity = {
 
 /** Hosted service for a resource category. Regional offerings specify their own provider and region. */
 export type HostedService = {
-    readonly "aws.rds": import("#/providers/aws").Rds;
+    readonly "aws.rds": import("#providers/aws").Rds;
 } | {
-    readonly "azure.flexibleServer": import("#/providers/azure").FlexibleServer;
+    readonly "azure.flexibleServer": import("#providers/azure").FlexibleServer;
 } | {
-    readonly "google.cloudSql": import("#/providers/google").CloudSql;
+    readonly "google.cloudSql": import("#providers/google").CloudSql;
 } | {
-    readonly "digitalocean.postgres": import("#/providers/digitalocean").Postgres;
+    readonly "digitalocean.postgres": import("#providers/digitalocean").Postgres;
 } | {
     readonly "aws.objectStorage": ObjectStorage;
 } | {
@@ -596,7 +596,7 @@ export type MachineConnection = {
     readonly timeout?: Duration;
     /** Consecutive unanswered keepalives before disconnecting. Defaults to 3. */
     readonly unanswered?: number;
-    /** Login on a provider's server. Defaults to `root`. AWS, Azure and Google need the login their image or launch supplies. */
+    /** Login on a provider's server. Defaults to `root`. AWS needs it stated. Azure, DigitalOcean and Google need one other than `root`, which Hostinger creates only by a post-install script. */
     readonly user?: string;
 };
 
@@ -1028,7 +1028,7 @@ export type StorageDisposition = "retain" | "delete";
 
 /** Existing store for remote state or backups. */
 export type Store = {
-    readonly "aws.s3": import("#/providers/aws").S3;
+    readonly "aws.s3": import("#providers/aws").S3;
 } | {
     readonly "cloudflare.r2": AccountBucket;
 } | {
@@ -1036,7 +1036,7 @@ export type Store = {
 } | {
     readonly "google.storage": AccountBucket;
 } | {
-    readonly "azure.blob": import("#/providers/azure").Blob;
+    readonly "azure.blob": import("#providers/azure").Blob;
 } | {
     readonly s3Compatible: S3Compatible;
 } | {
@@ -1163,15 +1163,15 @@ export type { Vpc };
 
 /** DNS zone at its provider. Without `existing` or `adopt`, the engine reads the zone the account serves for this domain. */
 export type Zone = {
-    readonly "cloudflare.zone": import("#/providers/cloudflare").Zone;
+    readonly "cloudflare.zone": import("#providers/cloudflare").Zone;
 } | {
-    readonly "digitalocean.zone": import("#/providers/digitalocean").Zone;
+    readonly "digitalocean.zone": import("#providers/digitalocean").Zone;
 } | {
-    readonly "aws.route53": import("#/providers/aws").Zone;
+    readonly "aws.route53": import("#providers/aws").Zone;
 } | {
-    readonly "google.dns": import("#/providers/google").Zone;
+    readonly "google.dns": import("#providers/google").Zone;
 } | {
-    readonly "azure.dns": import("#/providers/azure").Zone;
+    readonly "azure.dns": import("#providers/azure").Zone;
 } | {
     readonly externalZone: {
         /** Domain of the zone. The document writes it as `zone:<domain>`. */
@@ -1205,7 +1205,7 @@ export type { ProcessHandle };
 /** @param email Contact address for the ACME account. */
 export function acme(email: string, options?: Pick<Acme, "directory">): Acme;
 export function acme(...stated: unknown[]): unknown {
-    return build({"builder":"acme","kind":"acme","arguments":["email"]}, stated);
+    return build({"arguments":["email"],"builder":"acme","kind":"acme"}, stated);
 }
 
 /**
@@ -1223,7 +1223,7 @@ export function app<Processes extends string = never, Resources extends string =
     readonly settings?: Settings;
 }): AppWith<Processes, Resources, Settings>;
 export function app(...stated: unknown[]): unknown {
-    return build({"builder":"app","kind":"app","arguments":["id","source"],"identity":["id","app"],"converted":{"processes":{"children":{"kind":"process","implied":"web","field":"processes","row":"Process","builder":"app"}},"resources":{"linked":{"tag":"process","shape":"Request","child":{"kind":"process","implied":"web","field":"processes","row":"Process","builder":"app"}}}}}, stated);
+    return build({"arguments":["id","source"],"builder":"app","converted":{"processes":{"children":{"builder":"app","field":"processes","implied":"web","kind":"process","row":"Process"}},"resources":{"linked":{"child":{"builder":"app","field":"processes","implied":"web","kind":"process","row":"Process"},"shape":"Request","tag":"process"}}},"identity":["id","app"],"kind":"app"}, stated);
 }
 
 export type BackendOptions = Pick<Backend,
@@ -1248,7 +1248,7 @@ export function backend(backend: string, ...declarations: (Declared<
     | "telemetry"
 > | BackendOptions)[]): Backend;
 export function backend(...stated: unknown[]): unknown {
-    return build({"builder":"backend","kind":"backend","arguments":["backend"],"constants":{"schema":"0.0.0"},"declarations":{"app":["apps"],"environment":["environments"],"local":"local","telemetry":"telemetry"}}, stated);
+    return build({"arguments":["backend"],"builder":"backend","constants":{"schema":"0.0.0"},"declarations":{"app":["apps"],"environment":["environments"],"local":"local","telemetry":"telemetry"},"kind":"backend"}, stated);
 }
 
 /**
@@ -1258,7 +1258,7 @@ export function backend(...stated: unknown[]): unknown {
  */
 export function backups(store: Store, options?: Pick<Backups, "schedule">): Backups;
 export function backups(...stated: unknown[]): unknown {
-    return build({"builder":"backups","kind":"backups","arguments":["store"]}, stated);
+    return build({"arguments":["store"],"builder":"backups","kind":"backups"}, stated);
 }
 
 /**
@@ -1270,7 +1270,7 @@ export function node(path: string, options?: Pick<Package, "build" | "cache" | "
     readonly node: Package;
 };
 export function node(...stated: unknown[]): unknown {
-    return build({"builder":"node","kind":"Base","tag":"node","arguments":["path"]}, stated);
+    return build({"arguments":["path"],"builder":"node","kind":"Base","tag":"node"}, stated);
 }
 
 /**
@@ -1282,7 +1282,7 @@ export function python(path: string, options?: Pick<Package, "build" | "cache" |
     readonly python: Package;
 };
 export function python(...stated: unknown[]): unknown {
-    return build({"builder":"python","kind":"Base","tag":"python","arguments":["path"]}, stated);
+    return build({"arguments":["path"],"builder":"python","kind":"Base","tag":"python"}, stated);
 }
 
 /**
@@ -1294,7 +1294,7 @@ export function dotnet(path: string, options?: Pick<Package, "build" | "cache" |
     readonly dotnet: Package;
 };
 export function dotnet(...stated: unknown[]): unknown {
-    return build({"builder":"dotnet","kind":"Base","tag":"dotnet","arguments":["path"]}, stated);
+    return build({"arguments":["path"],"builder":"dotnet","kind":"Base","tag":"dotnet"}, stated);
 }
 
 /**
@@ -1311,7 +1311,7 @@ export function rust(path: string, options?: Pick<Crate,
     readonly rust: Crate;
 };
 export function rust(...stated: unknown[]): unknown {
-    return build({"builder":"rust","kind":"Base","tag":"rust","arguments":["path"]}, stated);
+    return build({"arguments":["path"],"builder":"rust","kind":"Base","tag":"rust"}, stated);
 }
 
 /** Upload an executable from the specified file path. */
@@ -1319,7 +1319,7 @@ export function binary(file: string): {
     readonly file: string;
 };
 export function binary(...stated: unknown[]): unknown {
-    return build({"builder":"binary","kind":"Binary","arguments":["file"]}, stated);
+    return build({"arguments":["file"],"builder":"binary","kind":"Binary"}, stated);
 }
 
 /** Existing machine reached over SSH. */
@@ -1349,7 +1349,7 @@ export function container(name: string, options: Pick<Container,
     | "protect"
 >): Container;
 export function container(...stated: unknown[]): unknown {
-    return build({"builder":"container","kind":"container","arguments":["id"],"identity":["id","container"]}, stated);
+    return build({"arguments":["id"],"builder":"container","identity":["id","container"],"kind":"container"}, stated);
 }
 
 /**
@@ -1374,7 +1374,7 @@ export function daemon(name: string, options: Pick<Daemon,
     | "user"
 >): Daemon;
 export function daemon(...stated: unknown[]): unknown {
-    return build({"builder":"daemon","kind":"daemon","arguments":["id"],"identity":["id","daemon"]}, stated);
+    return build({"arguments":["id"],"builder":"daemon","identity":["id","daemon"],"kind":"daemon"}, stated);
 }
 
 /**
@@ -1396,7 +1396,7 @@ export function disk(name: string, options: Pick<Disk,
     | "snapshot"
 >): Disk;
 export function disk(...stated: unknown[]): unknown {
-    return build({"builder":"disk","kind":"disk","arguments":["id"],"identity":["id","disk"]}, stated);
+    return build({"arguments":["id"],"builder":"disk","identity":["id","disk"],"kind":"disk"}, stated);
 }
 
 /**
@@ -1412,7 +1412,7 @@ export function diskSnapshot(name: string, source: SnapshotSource, options?: Pic
     | "protect"
 >): DiskSnapshot;
 export function diskSnapshot(...stated: unknown[]): unknown {
-    return build({"builder":"diskSnapshot","kind":"diskSnapshot","arguments":["id","source"],"identity":["id","snapshot"]}, stated);
+    return build({"arguments":["id","source"],"builder":"diskSnapshot","identity":["id","snapshot"],"kind":"diskSnapshot"}, stated);
 }
 
 export type EnvironmentOptions = Pick<Environment,
@@ -1454,7 +1454,7 @@ export function environment(name: string, ...declarations: (Declared<
     | "vpc"
 > | EnvironmentOptions)[]): Environment;
 export function environment(...stated: unknown[]): unknown {
-    return build({"builder":"environment","kind":"environment","arguments":["id"],"identity":["id","environment"],"declarations":{"backups":"backup","container":["containers"],"daemon":["daemons"],"disk":["disks"],"diskSnapshot":["snapshots"],"ingress":"ingress","instance":["instances"],"machine":["machines"],"machineImage":["images"],"override":["overrides"],"place":["place"],"reservedAddress":["addresses"],"retireMachine":["retireMachines"],"route":["routes"],"scrape":["prometheus"],"telemetry":"telemetry","volume":["volumes"],"vpc":["networks"]}}, stated);
+    return build({"arguments":["id"],"builder":"environment","declarations":{"backups":"backup","container":["containers"],"daemon":["daemons"],"disk":["disks"],"diskSnapshot":["snapshots"],"ingress":"ingress","instance":["instances"],"machine":["machines"],"machineImage":["images"],"override":["overrides"],"place":["place"],"reservedAddress":["addresses"],"retireMachine":["retireMachines"],"route":["routes"],"scrape":["prometheus"],"telemetry":"telemetry","volume":["volumes"],"vpc":["networks"]},"identity":["id","environment"],"kind":"environment"}, stated);
 }
 
 export type IngressOptions = Pick<Ingress, "addresses" | "ttl"> & Undeclared;
@@ -1465,7 +1465,7 @@ export type IngressOptions = Pick<Ingress, "addresses" | "ttl"> & Undeclared;
  */
 export function ingress(machine: Machine, ...declarations: (Declared<"acme"> | IngressOptions)[]): Ingress;
 export function ingress(...stated: unknown[]): unknown {
-    return build({"builder":"ingress","kind":"ingress","arguments":["machine"],"declarations":{"acme":"certificates"}}, stated);
+    return build({"arguments":["machine"],"builder":"ingress","declarations":{"acme":"certificates"},"kind":"ingress"}, stated);
 }
 
 /**
@@ -1485,7 +1485,7 @@ export function instance(service: ResourceKind, name: string, options?: Pick<Ins
     | "volume"
 >): Instance;
 export function instance(...stated: unknown[]): unknown {
-    return build({"builder":"instance","kind":"instance","arguments":["service","id"],"identity":["id","instance"]}, stated);
+    return build({"arguments":["service","id"],"builder":"instance","identity":["id","instance"],"kind":"instance"}, stated);
 }
 
 /**
@@ -1505,7 +1505,7 @@ export function expiring(time: Duration, options?: {
     };
 };
 export function expiring(...stated: unknown[]): unknown {
-    return build({"builder":"expiring","kind":"Lifetime","tag":"expiring","arguments":["time"]}, stated);
+    return build({"arguments":["time"],"builder":"expiring","kind":"Lifetime","tag":"expiring"}, stated);
 }
 
 export type LocalOptions = Pick<Local, "docker" | "postgres" | "selfHosted"> & Undeclared;
@@ -1522,7 +1522,7 @@ export function local(...declarations: (Declared<
     | "volume"
 > | LocalOptions)[]): Local;
 export function local(...stated: unknown[]): unknown {
-    return build({"builder":"local","kind":"local","declarations":{"container":["containers"],"daemon":["daemons"],"instance":["instances"],"volume":["volumes"]}}, stated);
+    return build({"builder":"local","declarations":{"container":["containers"],"daemon":["daemons"],"instance":["instances"],"volume":["volumes"]},"kind":"local"}, stated);
 }
 
 /**
@@ -1539,7 +1539,7 @@ export function machine(name: string, capacity: Capacity, options?: Pick<Machine
     | "protect"
 >): Machine;
 export function machine(...stated: unknown[]): unknown {
-    return build({"builder":"machine","kind":"machine","arguments":["id","capacity"],"identity":["id","machine"]}, stated);
+    return build({"arguments":["id","capacity"],"builder":"machine","identity":["id","machine"],"kind":"machine"}, stated);
 }
 
 /**
@@ -1555,7 +1555,7 @@ export function machineImage(name: string, machine: Machine, options?: Pick<Mach
     | "protect"
 >): MachineImage;
 export function machineImage(...stated: unknown[]): unknown {
-    return build({"builder":"machineImage","kind":"machineImage","arguments":["id","machine"],"identity":["id","image"]}, stated);
+    return build({"arguments":["id","machine"],"builder":"machineImage","identity":["id","image"],"kind":"machineImage"}, stated);
 }
 
 export function nat(options?: Pick<Nat,
@@ -1573,7 +1573,7 @@ export function nat(...stated: unknown[]): unknown {
 /** @param endpoint Exact endpoint for this signal, including its complete path for OTLP over HTTP. */
 export function otlp(endpoint: string, options?: Pick<Otlp, "protocol">): Otlp;
 export function otlp(...stated: unknown[]): unknown {
-    return build({"builder":"otlp","kind":"otlp","arguments":["endpoint"]}, stated);
+    return build({"arguments":["endpoint"],"builder":"otlp","kind":"otlp"}, stated);
 }
 
 /**
@@ -1588,7 +1588,7 @@ export function override<Given extends App>(app: Given, options?: {
     readonly settings?: Keyed<Given["settings"], SettingValue>;
 }): Override;
 export function override(...stated: unknown[]): unknown {
-    return build({"builder":"override","kind":"override","arguments":["app"]}, stated);
+    return build({"arguments":["app"],"builder":"override","kind":"override"}, stated);
 }
 
 /**
@@ -1598,7 +1598,7 @@ export function override(...stated: unknown[]): unknown {
  */
 export function place(workload: ResourceKind | App | ProcessHandle | Container | Daemon | Instance, options?: Pick<Place, "on" | "replicas">): Place;
 export function place(...stated: unknown[]): unknown {
-    return build({"builder":"place","kind":"place","arguments":["workload"],"converted":{"workload":{"sole":{"kind":"process","implied":"web","field":"processes","row":"Process","builder":"app"}}}}, stated);
+    return build({"arguments":["workload"],"builder":"place","converted":{"workload":{"sole":{"builder":"app","field":"processes","implied":"web","kind":"process","row":"Process"}}},"kind":"place"}, stated);
 }
 
 /** A PostgreSQL database. */
@@ -1632,7 +1632,7 @@ export function bucket(options?: Pick<Bucket,
     readonly bucket: Bucket;
 };
 export function bucket(...stated: unknown[]): unknown {
-    return build({"builder":"bucket","kind":"Request","tag":"bucket","leading":"name"}, stated);
+    return build({"builder":"bucket","kind":"Request","leading":"name","tag":"bucket"}, stated);
 }
 
 /** Cache with isolated keys and pub/sub channels. The server can evict cached keys. */
@@ -1680,7 +1680,7 @@ export function queue(options?: Pick<Queue,
     readonly queue: Queue;
 };
 export function queue(...stated: unknown[]): unknown {
-    return build({"builder":"queue","kind":"Request","tag":"queue","leading":"name","shared":["name","queue"]}, stated);
+    return build({"builder":"queue","kind":"Request","leading":"name","shared":["name","queue"],"tag":"queue"}, stated);
 }
 
 /**
@@ -1692,7 +1692,7 @@ export function receive(queue: { readonly queue: Queue & { readonly name: string
     readonly receive: Receive;
 };
 export function receive(...stated: unknown[]): unknown {
-    return build({"builder":"receive","kind":"Request","tag":"receive","arguments":["queue"],"converted":{"queue":{"copied":{"tag":"queue","dropped":["database"]}}}}, stated);
+    return build({"arguments":["queue"],"builder":"receive","converted":{"queue":{"copied":{"dropped":["database"],"tag":"queue"}}},"kind":"Request","tag":"receive"}, stated);
 }
 
 /** Request sign-in for an app or native client. Identity provider deployment is unavailable. */
@@ -1721,7 +1721,7 @@ export function reservedAddress(name: string, options: Pick<ReservedAddress,
     | "resourceGroup"
 >): ReservedAddress;
 export function reservedAddress(...stated: unknown[]): unknown {
-    return build({"builder":"reservedAddress","kind":"reservedAddress","arguments":["id"],"identity":["id","address"]}, stated);
+    return build({"arguments":["id"],"builder":"reservedAddress","identity":["id","address"],"kind":"reservedAddress"}, stated);
 }
 
 /**
@@ -1730,7 +1730,7 @@ export function reservedAddress(...stated: unknown[]): unknown {
  */
 export function retireMachine(machine: Machine, capacity: Capacity, providerId: string, options?: Pick<RetireMachine, "storage">): RetireMachine;
 export function retireMachine(...stated: unknown[]): unknown {
-    return build({"builder":"retireMachine","kind":"retireMachine","arguments":["machine","capacity","providerId"]}, stated);
+    return build({"arguments":["machine","capacity","providerId"],"builder":"retireMachine","kind":"retireMachine"}, stated);
 }
 
 /**
@@ -1749,7 +1749,7 @@ export function route(target: "identity" | App | ProcessHandle | Container, opti
     | "zone"
 >): Route;
 export function route(...stated: unknown[]): unknown {
-    return build({"builder":"route","kind":"route","arguments":["target"],"converted":{"target":{"sole":{"kind":"process","implied":"web","field":"processes","row":"Process","builder":"app"}}}}, stated);
+    return build({"arguments":["target"],"builder":"route","converted":{"target":{"sole":{"builder":"app","field":"processes","implied":"web","kind":"process","row":"Process"}}},"kind":"route"}, stated);
 }
 
 /**
@@ -1760,7 +1760,7 @@ export function route(...stated: unknown[]): unknown {
  */
 export function scrape(endpoint: string, service: string, options?: Pick<Scrape, "maximum" | "timeout">): Scrape;
 export function scrape(...stated: unknown[]): unknown {
-    return build({"builder":"scrape","kind":"scrape","arguments":["endpoint","service"]}, stated);
+    return build({"arguments":["endpoint","service"],"builder":"scrape","kind":"scrape"}, stated);
 }
 
 /** Value resolved from the environment's secret store. */
@@ -1781,7 +1781,7 @@ export function files(folder: string, from?: Base): {
     readonly files: Files;
 };
 export function files(...stated: unknown[]): unknown {
-    return build({"builder":"files","kind":"Source","tag":"files","arguments":["folder","from"]}, stated);
+    return build({"arguments":["folder","from"],"builder":"files","kind":"Source","tag":"files"}, stated);
 }
 
 /**
@@ -1793,7 +1793,7 @@ export function image(reference: string): {
     readonly image: Image;
 };
 export function image(...stated: unknown[]): unknown {
-    return build({"builder":"image","kind":"Source","tag":"image","arguments":["reference"]}, stated);
+    return build({"arguments":["reference"],"builder":"image","kind":"Source","tag":"image"}, stated);
 }
 
 /** Authenticate through a local SSH agent. */
@@ -1826,13 +1826,13 @@ export function sshCertificate(certificate: string): {
     };
 };
 export function sshCertificate(...stated: unknown[]): unknown {
-    return build({"builder":"sshCertificate","kind":"SshIdentity","tag":"sshCertificate","arguments":["certificate"]}, stated);
+    return build({"arguments":["certificate"],"builder":"sshCertificate","kind":"SshIdentity","tag":"sshCertificate"}, stated);
 }
 
 /** @param via The next hop. AWS, Azure, and Google use a machine in a separate subnet of this network. DigitalOcean uses a machine attached to the source subnet. */
 export function staticRoute(to: IpNet, via: Machine): StaticRoute;
 export function staticRoute(...stated: unknown[]): unknown {
-    return build({"builder":"staticRoute","kind":"staticRoute","arguments":["to","via"]}, stated);
+    return build({"arguments":["to","via"],"builder":"staticRoute","kind":"staticRoute"}, stated);
 }
 
 /** Existing S3-compatible bucket. Remote state requires conditional `PutObject` with `If-Match` and `If-None-Match`. */
@@ -1840,7 +1840,7 @@ export function s3Compatible(bucket: string, options: Pick<S3Compatible, "creden
     readonly s3Compatible: S3Compatible;
 };
 export function s3Compatible(...stated: unknown[]): unknown {
-    return build({"builder":"s3Compatible","kind":"Store","tag":"s3Compatible","arguments":["bucket"]}, stated);
+    return build({"arguments":["bucket"],"builder":"s3Compatible","kind":"Store","tag":"s3Compatible"}, stated);
 }
 
 /** Existing PostgreSQL database for remote state. The engine keeps it in the table `state_records`. */
@@ -1848,7 +1848,7 @@ export function postgresStore(url: DatabaseUrl, options?: Pick<PostgresStore, "c
     readonly postgresStore: PostgresStore;
 };
 export function postgresStore(...stated: unknown[]): unknown {
-    return build({"builder":"postgresStore","kind":"Store","tag":"postgresStore","arguments":["url"]}, stated);
+    return build({"arguments":["url"],"builder":"postgresStore","kind":"Store","tag":"postgresStore"}, stated);
 }
 
 export type SubnetOptions = Pick<Subnet,
@@ -1863,7 +1863,7 @@ export type SubnetOptions = Pick<Subnet,
 /** @param declarations What it holds, as the builders return it, and one object with its options. */
 export function subnet(cidr: IpNet, ...declarations: (Declared<"nat" | "staticRoute"> | SubnetOptions)[]): Subnet;
 export function subnet(...stated: unknown[]): unknown {
-    return build({"builder":"subnet","kind":"subnet","arguments":["cidr"],"declarations":{"nat":"nat","staticRoute":["routes"]}}, stated);
+    return build({"arguments":["cidr"],"builder":"subnet","declarations":{"nat":"nat","staticRoute":["routes"]},"kind":"subnet"}, stated);
 }
 
 /** @param endpoint Collector base URL. HTTP exporters append the path for each signal. */
@@ -1876,7 +1876,7 @@ export function telemetry(endpoint: string, options?: Pick<Telemetry,
     | "traces"
 >): Telemetry;
 export function telemetry(...stated: unknown[]): unknown {
-    return build({"builder":"telemetry","kind":"telemetry","arguments":["endpoint"]}, stated);
+    return build({"arguments":["endpoint"],"builder":"telemetry","kind":"telemetry"}, stated);
 }
 
 /**
@@ -1892,7 +1892,7 @@ export function volume(name: string, options?: Pick<Volume,
     | "protect"
 >): Volume;
 export function volume(...stated: unknown[]): unknown {
-    return build({"builder":"volume","kind":"volume","arguments":["id"],"identity":["id","volume"]}, stated);
+    return build({"arguments":["id"],"builder":"volume","identity":["id","volume"],"kind":"volume"}, stated);
 }
 
 export type VpcOptions = Pick<Vpc,
@@ -1914,7 +1914,7 @@ export type VpcOptions = Pick<Vpc,
  */
 export function vpc(name: string, blocks: readonly [IpNet, ...ReadonlyArray<IpNet>], ...declarations: (Declared<"subnet"> | VpcOptions)[]): Vpc;
 export function vpc(...stated: unknown[]): unknown {
-    return build({"builder":"vpc","kind":"vpc","arguments":["id","blocks"],"identity":["id","network"],"declarations":{"subnet":["subnets"]}}, stated);
+    return build({"arguments":["id","blocks"],"builder":"vpc","declarations":{"subnet":["subnets"]},"identity":["id","network"],"kind":"vpc"}, stated);
 }
 
 /**
@@ -1929,5 +1929,5 @@ export function externalZone(domain: string): {
     };
 };
 export function externalZone(...stated: unknown[]): unknown {
-    return build({"builder":"externalZone","kind":"Zone","tag":"externalZone","arguments":["id"],"identity":["id","zone"]}, stated);
+    return build({"arguments":["id"],"builder":"externalZone","identity":["id","zone"],"kind":"Zone","tag":"externalZone"}, stated);
 }

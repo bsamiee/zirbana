@@ -17,7 +17,7 @@ bench = false
 [[test]]
 name = "accounts"
 path = "../../../tests/crates/cloud/accounts/main.rs"
-required-features = ["aws-sdk", "google"]
+required-features = ["aws-sdk", "azure", "cloudflare", "digitalocean", "google"]
 
 [features]
 aws = ["aws-sdk", "dep:aws-config", "dep:aws-sdk-sts", "dep:aws-smithy-async", "dep:aws-smithy-http-client", "dep:aws-smithy-types-convert", "dep:aws-types"]
@@ -29,7 +29,7 @@ azure = ["azure_core/unstable_resource_manager", "dep:azure_core", "dep:azure_id
 cloudflare = ["derive_more/deref"]
 digitalocean = ["derive_more/deref"]
 google = ["dep:google-cloud-auth", "dep:google-cloud-gax", "dep:http"]
-google-compute = ["dep:google-cloud-compute-v1", "google"]
+google-compute = ["dep:google-cloud-compute-v1", "google", "uuid/std"]
 google-dns = ["dep:google-cloud-dns-v1", "google"]
 google-sql = ["dep:google-cloud-sql-v1", "google"]
 hostinger = ["derive_more/deref", "dep:rust_decimal"]

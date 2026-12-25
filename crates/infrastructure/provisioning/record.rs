@@ -91,6 +91,12 @@ impl<Address> Record<Address> {
         }
     }
 
+    #[must_use]
+    pub fn has_begun(&self, change: &Change<Address, impl Serialize>) -> bool {
+        let answer = serde_json::to_value(&change.work).ok().and_then(|work| self.answer(change, &work, None).ok()?);
+        answer.is_some_and(|request| change.reason != Reason::Unfinished || request.outcome.is_some())
+    }
+
     pub(crate) fn answer<Work>(&self, change: &Change<Address, Work>, work: &Value, inputs: Option<&Outputs>) -> Result<Option<&Request<Address>>, (Option<Uuid>, Fault)> {
         let is_answer = |request: &&Request<Address>| {
             let is_same = (request.action, request.basis, &request.scope, &request.work) == (change.action, change.basis, &change.scope, work);

@@ -14,6 +14,7 @@ use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use redis::aio::MultiplexedConnection;
 use redis::{AsyncCommands, AsyncConnectionConfig, Client, Cmd, ErrorKind, FromRedisValue, IntoConnectionInfo, ParsingError, RedisConnectionInfo, RedisError, RedisResult, ScanOptions, Value};
 use secrecy::{ExposeSecret, SecretString};
+use sha2::{Digest, Sha256};
 
 use crate::statistics::ServerSample;
 
@@ -40,7 +41,7 @@ impl ValkeyError {
 #[derive(Debug, Clone, derive_more::From)]
 pub struct Server(MultiplexedConnection);
 
-struct Exceptions(BTreeSet<String>);
+struct Exceptions(Vec<String>);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -89,18 +90,11 @@ impl Server {
     pub async fn statistics(&self) -> Result<ServerSample, ValkeyError> { Ok(ServerSample::from_info(&self.ask::<String>("INFO ALL").await?, Timestamp::now())) }
 
     pub async fn other_data(&self, known: &BTreeSet<&str>) -> Result<BTreeSet<String>, ValkeyError> {
-        const NAMED: usize = 8;
-        let (users, sample) = join(self.ask::<Vec<String>>("ACL USERS"), self.statistics()).await;
-        let databases = sample?.databases.into_keys().filter(|&id| id != 0).map(|id| format!("db{id}"));
-        let mut others = users?.into_iter().filter(|user| user != ADMINISTRATOR && !known.contains(user.as_str())).chain(databases).collect::<BTreeSet<_>>();
-        let prefixes = known.iter().map(|user| prefix(user)).collect::<Vec<_>>();
         let mut scanning = self.0.clone();
         let scanned = scanning.scan_options::<Vec<u8>>(ScanOptions::default().with_count(1_000)).await.map_err(ValkeyError::command(ADMINISTRATOR, "SCAN"))?;
-        let foreign = scanned.try_filter(|key| ready(!prefixes.iter().any(|held| key.starts_with(held.as_bytes()))));
+        let foreign = scanned.try_filter(|key| ready(!known.iter().any(|user| key.strip_prefix(user.as_bytes()).is_some_and(|rest| rest.starts_with(b":")))));
         let names = foreign.map_ok(|key| String::from_utf8_lossy(&key).split(':').next().unwrap_or_default().to_owned());
-        let added = names.try_filter(|name| ready(others.insert(name.clone()))).take(NAMED);
-        added.try_for_each(|_| ready(Ok(()))).await.map_err(ValkeyError::command(ADMINISTRATOR, "SCAN"))?;
-        Ok(others)
+        names.take(8).try_collect().await.map_err(ValkeyError::command(ADMINISTRATOR, "SCAN"))
     }
 
     pub async fn clear(&self, user: &str) -> Result<(), ValkeyError> {
@@ -116,40 +110,26 @@ impl Server {
 
 impl FromRedisValue for Exceptions {
     fn from_redis_value(command: Value) -> Result<Self, ParsingError> {
-        match command.as_sequence() {
-            Some([name, _, _, _, _, _, categories, _, places, nested, ..]) => {
-                let name = String::from_redis_value_ref(name)?.to_lowercase();
-                let is_granted = Vec::<String>::from_redis_value_ref(categories)?.iter().any(|category| matches!(category.as_str(), "@read" | "@write"));
-                let is_key = |place: &BTreeMap<String, Value>| place.get("flags").and_then(Value::as_sequence).is_some_and(|marks| !marks.contains(&Value::SimpleString("not_key".to_owned())));
-                let own = match (Vec::from_redis_value_ref(places)?.iter().any(is_key), is_granted) {
-                    (true, false) => Some(format!(" +{name}")),
-                    (false, true) => Some(format!(" -{name}")),
-                    (true, true) | (false, false) => None,
-                };
-                Ok(Self(Vec::<Self>::from_redis_value_ref(nested)?.into_iter().flat_map(|held| held.0).chain(own).collect()))
-            }
-            _ => Err(format!("{command:?} describes no command").into()),
-        }
+        let (name, .., categories, _, places, nested) = <(String, Value, Value, Value, Value, Value, Vec<String>, Value, Vec<BTreeMap<String, Value>>, Vec<Self>)>::from_redis_value(command)?;
+        let is_granted = categories.iter().any(|category| matches!(category.as_str(), "@read" | "@write"));
+        let names_key = |flags: &[Value]| !flags.contains(&Value::SimpleString("not_key".to_owned()));
+        let is_keyed = places.iter().any(|place| place.get("flags").and_then(Value::as_sequence).is_some_and(names_key));
+        let own = (is_keyed != is_granted).then(|| format!(" {}{}", if is_keyed { '+' } else { '-' }, name.to_lowercase()));
+        Ok(Self(nested.into_iter().flat_map(|held| held.0).chain(own).collect()))
     }
 }
 
 fn request(command: &str) -> Cmd { Cmd::new().arg(command.split(' ').collect::<Vec<_>>()).take() }
 
-fn prefix(user: &str) -> String { format!("{user}:") }
-
-fn key_pattern(user: &str) -> String {
-    prefix(user).chars().flat_map(|letter| iter::chain(matches!(letter, '\\' | '*' | '?' | '[' | ']').then_some('\\'), [letter])).chain(['*']).collect()
-}
+fn key_pattern(user: &str) -> String { user.chars().flat_map(|letter| iter::chain(matches!(letter, '\\' | '*' | '?' | '[' | ']').then_some('\\'), [letter])).chain([':', '*']).collect() }
 
 fn rules(user: &str, passwords: &[&SecretString], exceptions: &str) -> String {
     let hashes = passwords.iter().map(|password| format!(" #{}", password_hash(password))).collect::<BTreeSet<_>>().into_iter().collect::<String>();
+    let (pattern, granted) = (key_pattern(user), "-@all +@read +@write +@hash +@connection +@transaction +@pubsub");
     match user {
         ADMINISTRATOR => format!("on{hashes} ~* &* +@all"),
-        _ => {
-            let (pattern, granted) = (key_pattern(user), "-@all +@read +@write +@hash +@connection +@transaction +@pubsub");
-            format!("on{hashes} ~{pattern} resetchannels &{pattern} {granted}{exceptions} -@dangerous -pubsub -client|tracking +script|load +script|exists +info +time")
-        }
+        _ => format!("on{hashes} ~{pattern} resetchannels &{pattern} {granted}{exceptions} -@dangerous -pubsub -client|tracking +script|load +script|exists +info +time"),
     }
 }
 
-pub(crate) fn password_hash(password: &SecretString) -> String { hex::encode(hmac_sha256::Hash::hash(password.expose_secret().as_bytes())) }
+pub(crate) fn password_hash(password: &SecretString) -> String { hex::encode(Sha256::digest(password.expose_secret().as_bytes())) }

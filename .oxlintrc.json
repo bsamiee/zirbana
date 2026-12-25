@@ -9,26 +9,33 @@
     "no-empty": "error",
     "no-undef": "off",
     "no-underscore-dangle": "off",
+    "import/max-dependencies": "off",
     "import/no-cycle": "error",
+    "promise/always-return": ["error", { "ignoreLastCallback": true }],
     "typescript/no-explicit-any": "error",
     "typescript/no-non-null-assertion": "error",
     "typescript/no-unsafe-type-assertion": "off",
     "typescript/prefer-readonly-parameter-types": "off",
     "typescript/strict-boolean-expressions": ["error", { "allowNullableBoolean": true }],
     "typescript/unbound-method": "off",
-    "typescript/use-unknown-in-catch-callback-variable": "error"
+    "typescript/use-unknown-in-catch-callback-variable": "error",
+    "unicorn/consistent-function-scoping": "off",
+    "unicorn/no-useless-undefined": ["error", { "checkArguments": false }],
+    "unicorn/prefer-event-target": "off"
   },
   "ignorePatterns": [
     "examples/guestbook/api",
     "sdks/typescript/zirbana/{database,definition}.ts",
     "sdks/typescript/zirbana/providers",
-    "tests/fixtures/definitions/queue-homes/moved/misuse.ts"
+    "tests/fixtures/definitions/queue-homes/moved/misuse.ts",
+    "tests/host/fixtures/queries"
   ],
   "overrides": [
     {
-      "files": ["crates/definition/configuration/typescript/reader.ts"],
+      "files": ["crates/definition/configuration/typescript/reading.ts"],
       "rules": {
         "no-array-constructor": "off",
+        "no-unused-vars": "off",
         "typescript/no-explicit-any": "off",
         "typescript/no-unnecessary-type-parameters": "off",
         "typescript/no-unsafe-argument": "off",

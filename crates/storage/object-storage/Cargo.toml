@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Buckets, access, lifecycle, transfers and signed URLs on S3 and compatible stores, with SeaweedFS identities"
+description = "Buckets, access, lifecycle, retention and transfers on S3 and compatible stores, with SeaweedFS users"
 keywords = ["s3", "storage", "buckets", "seaweedfs", "r2"]
 categories = ["filesystem", "asynchronous"]
 
@@ -44,7 +44,6 @@ reqwest = { workspace = true, features = ["json", "query"] }
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
-serde_path_to_error.workspace = true
 tokio = { workspace = true, optional = true }
 url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true, features = ["serde"] }
