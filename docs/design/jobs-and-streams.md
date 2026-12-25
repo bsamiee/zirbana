@@ -43,17 +43,17 @@ await work(getReceipts(), async (job, signal) => {
 
 Here `deliverReceipt` is the app's delivery function. Use a business identifier such as the order ID to make an external effect safe to repeat after a lost reply. An exception requests a retry. If the engine cancels an attempt, stop the effect and release its resources before returning.
 
-For a Python shop, install the [Python SDK with the `postgres` extra](../../sdks/python/zirbana/README.md) and use Psycopg's default async cursor for `send`. For [named queries](postgresql.md) in that transaction, open `AsyncRawCursor(db)` on the same connection. An exception rolls back both writes.
+For a Python shop, install the [Python SDK with the `postgres` extra](../../sdks/python/zirbana/README.md) and pass `send` a Psycopg connection. On an `AsyncConnection` it returns an awaitable. For [named queries](postgresql.md) in that transaction, open a `RawCursor` on the same connection. An exception rolls back both writes.
 
 ```python
-from psycopg import AsyncConnection
+import psycopg
 from shop.app_resources import get_db, get_receipts
 from zirbana.jobs import send
 
-async def submit(order_id: str):
-    async with await AsyncConnection.connect(get_db().pool_url) as db:
-        await db.execute("INSERT INTO orders (id) VALUES (%s)", (order_id,))
-        return await send(db, get_receipts(), {"order": order_id})
+def submit(order_id: str):
+    with psycopg.connect(get_db().pool_url) as db:
+        db.execute("INSERT INTO orders (id) VALUES (%s)", (order_id,))
+        return send(db, get_receipts(), {"order": order_id})
 ```
 
 In Python, import `work` from `zirbana.jobs` and pass an async handler to `await work(get_receipts(), handler)`. Set `handler_timeout` and delays with `timedelta`. The engine cancels the handler task on timeout or lease loss. In TypeScript the handler receives an `AbortSignal`. Send large integers as `bigint`. The sender rejects unsafe integral `number` values to prevent precision loss.

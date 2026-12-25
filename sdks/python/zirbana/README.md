@@ -44,9 +44,53 @@ Each builder returns a value of its own class, which other builders take: `app()
 
 For a Python app, `zirbana generate` writes `app_resources/__init__.py` inside the app package. With `postgres(queries="./queries")`, generation needs Docker and writes a callable for each SQL file. In a package named `shop` with `search.sql`, import `get_db` and `queries` with `from shop.app_resources import get_db, queries`, then execute `cursor.execute(*queries.db.search(term))` on a Psycopg `RawCursor` or await it on an `AsyncRawCursor`.
 
-Use `send` from `zirbana.jobs` inside an async Psycopg transaction. Open `AsyncRawCursor(db)` on the same connection when combining `send` with named queries. Use `await work(get_receipts(), handler, shutdown=stop, slots=10, handler_timeout=timedelta(minutes=2))` for a receiving queue. It runs up to ten handlers at once. Set the `asyncio.Event` named `stop` to drain. Cancelling the worker once requests a drain. Cancelling again stops the child and waits for handler cleanup.
+## [03]-[JOBS]
 
-## [03]-[TEST]
+Send a job in the transaction that records the change. On an `AsyncConnection`, await `send` and `signal`. For [named queries](../../../docs/design/postgresql.md) in that transaction, open a `RawCursor` on the same connection.
+
+```python
+from datetime import timedelta
+import psycopg
+from shop.app_resources import get_db, get_receipts
+from zirbana.jobs import send
+
+with psycopg.connect(get_db().pool_url) as db:
+    db.execute("INSERT INTO orders (id) VALUES (%s)", ("A-1",))
+    send(db, get_receipts(), {"order": "A-1"}, key="A-1", delay=timedelta(minutes=5))
+```
+
+`work` runs a handler for each job. Here `next_number` and `deliver` are async functions of the app.
+
+```python
+import asyncio
+from datetime import timedelta
+from mail.app_resources import get_receipts
+from zirbana.jobs import Failed, Job, work
+
+
+async def handle(job: Job) -> Failed | None:
+    number = await job.step("number", next_number)
+    try:
+        await job.wait("paid", timeout=timedelta(days=3))
+    except TimeoutError:
+        return Failed("nobody paid")
+    await job.step("mail", lambda: deliver(job.payload, number))
+
+
+asyncio.run(work(get_receipts(), handle, slots=10, handler_timeout=timedelta(minutes=2)))
+```
+
+- Return nothing to complete a job, `Retry(delay, reason)` to repeat it and `Failed(reason)` to keep it as a dead letter. An exception repeats it
+- `job.step` records a result once, as JSON holds it. Later attempts read it back, so keep steps, sleeps and waits in one order
+- No attempt passes a step that raised. Return `Failed` or `Retry` after catching its error
+- `job.sleep` and `job.wait` suspend the job, free its slot and cancel this attempt
+- `signal(db, get_receipts(), "paid", payload)` answers a wait, before or after the job reaches it
+- `schedules=[{"cron": "0 4 * * * [Europe/Vienna]", "name": "nightly"}]` sends a job at each time
+- SIGTERM drains the worker and leaves handlers their `grace`. Pass an `asyncio.Event` as `shutdown` to drain it yourself, or outside the main thread
+- Cancelling `work` once drains it. Cancelling again kills the engine and waits for handler cleanup
+- `subscribe(get_events(), "mailer", handle, position="end")` reads a stream. Workers of one name share its records, and each name gets all of them
+
+## [04]-[TEST]
 
 `fixture` starts a real PostgreSQL database for one synchronous scope and releases it at scope exit.
 
@@ -63,9 +107,9 @@ with fixture(fixtures.db) as db, psycopg.connect(db.pool_url) as connection:
 - Fixtures of a test run share one server, each with its own database. Pass `instance="own"` for a dedicated server
 - `FixtureError` holds the engine's refusal, with its `code` and `data`. A failing test keeps its own error
 - Pass `engine=Engine(directory="/srv/studio")` when tests start outside the project root
-- With a source checkout, pass `Engine(executable="zirbana")` to use the engine on `PATH`
+- From a source checkout, `zirbana` on `PATH` runs. An installed package without its engine raises `FileNotFoundError`
 
-## [04]-[OPERATE]
+## [05]-[OPERATE]
 
 ```python
 import json

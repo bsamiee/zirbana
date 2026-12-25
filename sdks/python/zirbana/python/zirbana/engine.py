@@ -24,13 +24,15 @@ class _AsyncStreams(_Streams, total=False):
 
 
 def _executable() -> Path:
-    """Find the binary the wheel installed, through its record or in the `bin` folder of a `--target` install."""
+    """Find the binary the wheel installed, through its record or in the `bin` folder of a `--target` install. From a source checkout, `PATH` holds it."""
     name = __name__.partition(".")[0]
     try:
         installed = distribution(name)
         recorded = (Path(str(file.locate())) for file in installed.files or () if file.name == name)
         return next(filter(Path.is_file, (*recorded, Path(str(installed.locate_file("bin")), name))))
-    except PackageNotFoundError, StopIteration:
+    except PackageNotFoundError:
+        return Path(name)
+    except StopIteration:
         raise FileNotFoundError(f"No engine is installed with the package `{name}`. Install its wheel, or name an engine with `Engine(executable=...)`") from None
 
 
