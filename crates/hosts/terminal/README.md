@@ -1,52 +1,100 @@
 # [TERMINAL]
 
-`zirbana-terminal` gives interactive command line tools cancellable standard streams, raw mode, pseudoterminals and process groups on Linux and macOS. It needs a nightly Rust toolchain and a Tokio runtime with I/O enabled.
+`zirbana-terminal` runs programs and remote shells from a command line tool, on Linux and macOS. Programs get the terminal and the signals of the user, end with everything they started when you stop them, and leave the terminal of the user as it was.
 
 ```rust
-use std::process::Stdio;
+use core::time::Duration;
 
 use tokio::process::Command;
-use zirbana_terminal::TerminalError;
+use tokio::time::sleep;
 use zirbana_terminal::process::{ExitStatus, run};
 
-async fn list() -> Result<ExitStatus, TerminalError> {
-    let mut command = Command::new("ls");
-    command.arg("--color=auto").stdin(Stdio::null());
-    match run(command, core::future::pending::<core::convert::Infallible>()).await? {
+async fn test() -> Result<ExitStatus, Box<dyn std::error::Error>> {
+    let mut command = Command::new("cargo");
+    command.args(["test", "--workspace"]);
+    match run(command, sleep(Duration::from_mins(10))).await? {
         Ok(status) => Ok(status),
-        Err(never) => match never {},
+        Err(()) => Err("the tests took longer than ten minutes".into()),
     }
 }
 ```
 
-## [01]-[STREAMS]
+`run` returns the status of the program, or the value of the future if that completes first and stops the program. The package needs nightly Rust and a Tokio runtime with I/O and time enabled.
 
-`standard_streams::Reader` and `standard_streams::Writer` wrap standard streams or borrowed file descriptors. Pipes, sockets and terminals use Tokio readiness, so a read or write can be cancelled. Regular files, unpollable devices and named pipes on macOS read on the blocking pool, where a started read finishes after cancellation, and files take a write directly. Other processes that share a descriptor keep its blocking status. When another process takes the bytes of a shared pipe between the readiness check and the read, that read blocks its thread until more arrive.
+## [01]-[CHOOSE]
 
-`capture::Capture` is a writer that keeps the first and the last 512 KiB of long output, or another limit for each end.
+| [INDEX] | [CALL]                    | [PROGRAM_GETS]                           | [WHEN_STOPPED]                                    |
+| :-----: | :------------------------ | :--------------------------------------- | :------------------------------------------------ |
+|  [01]   | `process::run`            | Caller's streams                         | Killed at once with all processes below it        |
+|  [02]   | `process::Process`        | Pipes, which the caller reads and writes | Killed at once with its process group             |
+|  [03]   | `process::Group::capture` | Pipes, copied to writers of the caller   | `TERM` to its process group, `KILL` after `grace` |
+|  [04]   | `console::Console`        | User's terminal, for a remote program    | Decided by the transport                          |
 
-## [02]-[INTERACTIVE_SESSIONS]
+When a program ends by itself, the processes it left behind run on. If your own process is killed with `SIGKILL`, nothing stops the program.
 
-`console::Console` joins local streams to a remote program. `Console::interact` sends local input, shuts the input down at its end, and keeps returning output until the transport completes. A broken pipe closes its own destination alone. The resize callback receives the dimensions at the start, after each window change and when the process resumes.
+## [02]-[RUN_ON_A_TERMINAL]
 
-`Console` gives the terminal back when the relay returns, fails or is dropped. A session that broke also leaves the alternate screen, mouse reports, a hidden cursor and keyboard modes of its remote program switched on, so a failed or dropped relay ends them. Outside a console, hold the guard of `raw_mode::Terminal::raw`. `RawGuard::restore` puts the settings back and returns an error, and dropping the guard also ends those modes. A panic gives the terminal back before its message prints, also in a program built with `panic = "abort"`. A background process leaves terminal settings alone and cannot enter raw mode. Killing the process can leave shared settings changed.
+`process::run` starts the program with your standard streams, or those the `Command` states. In a terminal it is in the foreground beside your own process, so keys, sizes and job control reach it as from a shell.
 
-## [03]-[PSEUDOTERMINALS]
+| [INDEX] | [EVENT]                                    | [PROGRAM]                                                                      |
+| :-----: | :----------------------------------------- | :----------------------------------------------------------------------------- |
+|  [01]   | Ctrl+C or Ctrl+\ in the terminal           | Gets it from the terminal, as do its children. `run` does not repeat it        |
+|  [02]   | `TERM` or `HUP` sent to your process       | Gets it, its children do not                                                   |
+|  [03]   | `INT` or `QUIT` sent to your process       | Gets it unless it is in the foreground of a terminal, which is taken for a key |
+|  [04]   | Terminal is closed                         | Gets `HUP`. If it handles `HUP` and stays, `run` waits for it                  |
+|  [05]   | Terminal is closed, started with `nohup`   | Runs on, as it still ignores `HUP`                                             |
+|  [06]   | Your future completes, or `run` is dropped | Killed with every process below it, without a chance to clean up               |
 
-`pty::Pty::open` returns the controller and peer of a pseudoterminal in raw mode for sessions driven by hand. `Pty::resize` sets its size, `standard_streams::Writer::from_fd` over the controller writes its input, and `Pty::relay` copies output until its future `exited` completes or every process has closed the terminal.
+Processes whose parent ended are no longer found and survive the kill. So do processes of another user, such as those `sudo` starts, and an error is logged for them. If the program needs time to end, use `Group::capture`.
 
-Queued bytes are drained at exit, even when a descendant holds the peer open.
+After the first `run`, these signals no longer end your own process, as Tokio keeps its handlers. Wait for them with `process::wait_for_signal`, which starts to listen when it is called.
 
-## [04]-[PROCESSES]
+If a signal ended the program, the user's terminal gets its settings back.
 
-`process::Process` is one running command with an input, an output and an exit. `Process::spawn` starts it on this computer, and `zirbana-ssh` returns the same type for a remote command. Write its input and read its output as streams, or call `output` for stdout, stderr and status and `success` for the stdout of a command that must exit with zero. `fail_on_exit_status` reports a failed exit to the reader of a stream. A failure is a `CommandError` holding the command, its status and its stderr, or its stdout when it wrote nothing to stderr. The two halves of `tokio::io::split` can live in different tasks. Dropping the process kills it with every process of its group, through `sudo` when it was started so, before its input ends. What a finished command left behind keeps running, and output it writes after the command has exited is not read. A program that cannot start is named in the error. Input that a program did not read is no failure, as its exit status decides. Input that cannot be read to its end is one, and the command is killed.
+`pty::Pty::open` returns both ends of a pseudoterminal for a session you drive yourself. Write its input through `standard_streams::Writer::from_fd`. `Pty::relay` copies its output, also what was written before the end while a process left behind still holds the terminal.
 
-`process::line` quotes the words of a command for a message, and `process::is_closed` tells whether an error only means that the other side has gone.
+## [03]-[RUN_WITH_PIPES]
 
-`process::run` runs a command in the foreground with the standard streams of this process. It forwards `TERM` and `HUP` that reach this process alone, and a command under `nohup` keeps ignoring `HUP`. In the foreground, an `INT` or `QUIT` counts as typed, which the terminal has sent to the command too, so send `TERM` from another shell. When a caller's future completes, or `run` is dropped, the command ends at once with every process below it. Processes of another user are reported and keep running, and one whose parent has already ended is no longer found. After a command that a signal ended, the terminal gets its settings back.
+```rust
+use std::io;
 
-`process::Group` runs a command in its own process group. `Group::spawn` and `Group::wait` leave its streams as the caller set them. `Group::capture` copies its output into two writers and returns its status or, like `process::run`, the reason it was interrupted. An interruption sends `TERM` to the group and kills what still runs or holds the output after the grace period. `process::detach` and `process::raise_file_limit` prepare a daemon, and `process::wait_for_signal` completes on the first of the signals it is given.
+use tokio::process::Command;
+use zirbana_terminal::process::Process;
 
-## [05]-[PROGRAMS]
+async fn revision() -> io::Result<Vec<u8>> {
+    let process = Process::spawn(Command::new("git").args(["rev-parse", "HEAD"]))?;
+    process.success(tokio::io::empty()).await
+}
+```
 
-Feature `program` adds the entry point of a command line tool: `program::run` parses arguments, prints a failure with its source chain and next command, and returns its exit status, also when nobody reads the message. `program::log` writes events to standard error, and `program::Runtime` runs asynchronous work and bounds its shutdown.
+`success` requires exit status 0. Its error holds a `CommandError` with the command, its status and what it wrote to standard error, or to standard output if that was empty. `io::Error::downcast` takes it out, and `Process::map_err` changes to an error type of yours. `output` returns any status. [`zirbana-ssh`](../ssh/README.md) returns the same `Process` for a command on another host.
+
+To talk to a program while it runs, read and write the `Process` as a stream, also from separate tasks through `tokio::io::split`. After `fail_on_exit_status`, the reader gets a failed exit as an error in place of the end of the stream. Standard error is kept with its first and last 512 KiB.
+
+- Programs get a process group of their own, so Ctrl+C does not reach them. Drop the `Process` to stop one
+- Commands that start with `sudo` are killed through `sudo -n`, which cannot ask for a password
+- Input that the program did not read is no error, as its exit status decides
+- When your own input cannot be read to its end, the call fails and the program is killed
+- What a process left behind writes after the program ended is not read
+
+`Group::capture` hands standard output and standard error to writers of yours, such as `capture::Capture`, which keeps the beginning and the end of a long output. Like `process::run`, it returns the status or the reason of the interruption.
+
+## [04]-[INTERACTIVE_SESSIONS]
+
+`Console::stdio` takes the terminal of the user, and `Client::attach` of `zirbana-ssh` joins it to a remote shell. `Console::interact` does the same for a transport of your own: it sends the input, reports the window size at the start and after each change, and returns when your receiving function does.
+
+While a session runs, the terminal is in raw mode. It gets its settings back when the session ends, fails or is dropped. A panic gives them back too: before its message with `panic = "abort"`, after it otherwise. After a failure, mouse reports, the alternate screen, a hidden cursor and keyboard modes of the remote program are switched off too. `SIGKILL` leaves the terminal in raw mode, and `reset` in the shell repairs it.
+
+`raw_mode::Terminal::raw` does this without a console. It is refused in a background process. Its guard gives the terminal back when dropped, and `RawGuard::restore` also returns an error. End two guards of one terminal in reverse order.
+
+## [05]-[STREAMS]
+
+`standard_streams::Reader` and `Writer` make standard streams cancellable: a dropped read of a terminal, pipe or socket takes no input. A started read of a file runs to its end on the blocking pool, and on macOS so does one of a named pipe.
+
+Other programs that share a stream keep its blocking mode. If one of them takes the bytes of a shared pipe between the check and the read, that read blocks its thread until more arrive.
+
+## [06]-[TOOLS_AND_DAEMONS]
+
+Feature `program` adds `program::run`, the `main` of a command line tool. It parses arguments with `clap`, prints an error with its causes and the next command, and returns an exit status of `sysexits`: 64 for wrong usage, and for a failure what its type implements in `Failure`. `program::Runtime` bounds how long the end of the process waits for blocking work, such as a started read of standard input.
+
+`process::detach` starts a new session, so a daemon outlives its terminal. It fails in the leader of a process group, which a program started from a shell is. Call it in a child process. `process::raise_file_limit` raises the limit of open files as far as the system allows.

@@ -138,6 +138,9 @@ async fn a_command_keeps_its_words_its_streams_and_its_end(#[case] ending: &str,
 async fn a_command_cut_off_before_its_output_ended_is_no_success() -> Result<(), Box<dyn Error>> {
     let (container, client) = Container::start().await?;
     let cutting = async {
+        while container.exec(&["pgrep", "--exact", "--full", "sleep 60"]).is_err() {
+            sleep(Duration::from_millis(100)).await;
+        }
         sleep(Duration::from_secs(1)).await;
         container.exec(&["pkill", "--oldest", "--full", "^sshd-session: trial"])
     };

@@ -152,6 +152,26 @@ fn a_host_is_trusted_with_the_keys_openssh_finds_for_it(
 }
 
 #[rstest]
+#[case::revocation("[box.example]:2222 <key>\n@revoked box.example ssh-ed25519 AAAA", Some(2))]
+#[case::revocation_with_a_misspelled_marker("[box.example]:2222 <key>\n@Revoked box.example <key>", Some(2))]
+#[case::revocation_with_a_space_between_hosts("[box.example]:2222 <key>\n@revoked other.example, box.example <key>", Some(2))]
+#[case::revocation_of_nobody_knows_whom("[box.example]:2222 <key>\n@revoked |1|AAAA|AAAA <key>", Some(2))]
+#[case::revocation_for_another("[box.example]:2222 <key>\n@revoked other.example ssh-ed25519 AAAA", None)]
+#[case::only_key_of_the_host("other.example <key>\n[box.example]:2222 ssh-ed25519 AAAA", Some(2))]
+#[case::only_authority_of_the_host("@cert-authority *.example ssh-ed25519 AAAA", Some(1))]
+#[case::beside_an_authority_of_the_host("@cert-authority box.example <key>\n@cert-authority [box.example]:2222 ssh-ed25519 AAAA", None)]
+#[case::beside_a_key_of_the_host("[box.example]:2222 <key>\n[box.example]:2222 ssh-ed25519 AAAA", None)]
+#[tokio::test]
+async fn a_line_that_cannot_be_read_refuses_where_it_can_change_the_answer(#[case] written: &str, #[case] want: Option<usize>) -> Result<(), Box<dyn Error>> {
+    let file = tempfile::NamedTempFile::new()?;
+    fs_err::write(file.path(), written.replace("<key>", &key(PRESENTED).public_key().to_openssh()?))?;
+    let unknown = HostKeyPolicy { accepts_new: true, ..HostKeyPolicy::default() };
+    let read = unknown.with_known_hosts([file.path().to_owned()], "box.example".into(), const { NonZero::new(2222).unwrap() }).await;
+    assert_eq!(read.err().and_then(|refused| if let SshError::KnownHostsLine { line, .. } = refused { Some(line) } else { None }), want, "{written}");
+    Ok(())
+}
+
+#[rstest]
 #[case::issued_by_the_authority(Issue { by: AUTHORITY, .. }, &[], true)]
 #[case::issued_by_another(Issue { by: PRESENTED, .. }, &[], false)]
 #[case::expired(Issue { by: AUTHORITY, lasts: 30, .. }, &[], false)]
@@ -161,10 +181,15 @@ fn a_host_is_trusted_with_the_keys_openssh_finds_for_it(
 #[case::of_a_revoked_authority(Issue { by: AUTHORITY, .. }, &[AUTHORITY], false)]
 #[case::beside_another_revoked_key(Issue { by: AUTHORITY, .. }, &[0], true)]
 #[tokio::test]
-async fn a_certificate_is_an_identity_only_as_its_authority_issued_it(#[case] issue: Issue, #[case] revoked: &[u8], #[case] accepted: bool) -> Result<(), Box<dyn Error>> {
+async fn a_certificate_is_an_identity_only_as_its_authority_issued_it(
+    #[case] issue: Issue,
+    #[case] revoked: &[u8],
+    #[case] accepted: bool,
+    #[values(false, true)] accepts_new: bool,
+) -> Result<(), Box<dyn Error>> {
     let port = presenting(vec![(key(PRESENTED), Some(issue.certificate()?))]).await?;
     let public = |seed: u8| key(seed).public_key().clone();
-    let policy = HostKeyPolicy { authorities: vec![public(0), public(AUTHORITY)], revoked: revoked.iter().copied().map(public).collect(), ..HostKeyPolicy::default() };
+    let policy = HostKeyPolicy { authorities: vec![public(0), public(AUTHORITY)], revoked: revoked.iter().copied().map(public).collect(), accepts_new, ..HostKeyPolicy::default() };
     match Client::open(options(port, policy)).await {
         Ok(client) => assert_eq!((accepted, client.host_key().key_data()), (true, public(PRESENTED).key_data())),
         Err(refused) => {

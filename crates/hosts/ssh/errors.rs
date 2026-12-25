@@ -67,6 +67,8 @@ pub enum SshError {
     Argument { found: String },
     #[error("could not read known hosts from `{}`", path.display())]
     KnownHosts { path: PathBuf, source: io::Error },
+    #[error("line {line} of `{}` can speak of this host and cannot be read. Correct or remove it", path.display())]
+    KnownHostsLine { path: PathBuf, line: usize, source: Box<russh::keys::ssh_key::Error> },
     #[error("terminal I/O with SSH on `{host}` failed")]
     ShellIo { host: String, source: TerminalError },
     #[error("SSH on `{host}` could not {operation}")]
