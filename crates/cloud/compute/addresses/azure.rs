@@ -90,7 +90,8 @@ impl Kind<Subscription> for Address {
         let interface = interface_of(selection).unwrap_or(selection);
         let holds = |held: &InterfaceAddress, address: &str| held.public_ip_address.as_ref().and_then(|held| held.id.as_deref()).is_some_and(|held| is_same(PROVIDER, held, address));
         let bundled = if matches!(change, Change::Unassign(_)) { None } else { bundled(subscription, place, interface, selection, found.observed.ip).await? };
-        let edited = |card: &mut NetworkInterface| -> Result<(), ProviderError> {
+        let edited = |native: &mut Resource<NetworkInterface>| -> Result<(), ProviderError> {
+            let card = native.properties.as_mut().ok_or_else(|| ProviderError::incomplete(PROVIDER, interface))?;
             match change {
                 Change::Assign(_) | Change::Move { .. } => {
                     let ip = found.observed.ip.ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
@@ -103,7 +104,7 @@ impl Kind<Subscription> for Address {
             }
             Ok(())
         };
-        let sent = subscription.edit::<NetworkInterface>(NETWORK_INTERFACES, interface, request, edited).await?;
+        let sent = subscription.edit(NETWORK_INTERFACES, interface, request, edited).await?;
         match bundled {
             None => Ok(sent),
             Some(replaced) => {

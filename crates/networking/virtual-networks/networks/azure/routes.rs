@@ -13,7 +13,7 @@ use uuid::Uuid;
 use zirbana_accounts::azure::{NETWORK_INTERFACES, NetworkInterface, NetworkProfile, Reference, Resource as Native, ResourceType, Subscription, VIRTUAL_MACHINES};
 use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, ProviderError, Refusal, Resource, Standing, Submission, Supplier, is_same};
 
-use super::{NETWORKS, PROVIDER, attached, edit, observed, owner_of, parent, refer, rewrite, sibling};
+use super::{NETWORKS, PROVIDER, attached, observed, owner_of, parent, refer, rewrite, sibling};
 use crate::networks::{named, part_name};
 use crate::resources::{Forwarder, IpForwarding, NextHop, Route, RouteTable, Routing};
 
@@ -72,7 +72,7 @@ impl Kind<Subscription> for RouteTable {
         let joined = found.clone().map(|table| Self { subnets: BTreeSet::from([wanted.subnet.to_owned()]), ..table });
         match Self::compare(&joined, wanted, PROVIDER) {
             Standing::Settled => refer(account, TABLES, id, wanted.subnet, true, attempt).await,
-            _ => edit(account, TABLES, id, attempt, |native| rewrite(native, "routes", |rows| routed(wanted, owner, rows))).await,
+            _ => account.edit(TABLES, id, attempt, |native| rewrite(native, "routes", |rows| routed(wanted, owner, rows))).await,
         }
     }
 
@@ -162,5 +162,5 @@ async fn forward(account: &Subscription, found: &Observation<IpForwarding>, enab
         native.tags = Some(tags.chain(owner.map(|owner| (FORWARDING.to_owned(), owner.to_string()))).collect());
         Ok(())
     };
-    edit(account, NETWORK_INTERFACES, &found.identity.id, attempt, change).await
+    account.edit(NETWORK_INTERFACES, &found.identity.id, attempt, change).await
 }
