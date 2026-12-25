@@ -115,9 +115,14 @@ async fn execute<T: DeserializeOwned>(host: &Host, client: Client, program: &str
     "import postgres from 'postgres';
 import { getDb, queries } from './zirbana/resources.ts';
 
-await using sql = postgres(getDb().poolUrl, { transform: postgres.camel });
+const { poolUrl } = getDb();
+await using sql = postgres(poolUrl, { transform: postgres.camel });
+await using second = postgres(poolUrl, { transform: postgres.camel });
+await using unprepared = postgres(poolUrl, { transform: postgres.camel, prepare: false });
 await sql.unsafe(process.argv[2]!);
-console.log(JSON.stringify(await queries.db.search(sql, 'Blue Note', 'kind of bleu', 2)));
+const found = await Array.fromAsync([sql, second, unprepared, sql, second, unprepared], client => queries.db.search(client, 'Blue Note', 'kind of bleu', 2));
+if (new Set(found.map(rows => JSON.stringify(rows))).size !== 1) throw new Error(JSON.stringify(found));
+console.log(JSON.stringify(found[0]));
 "
 )]
 #[case::python(
@@ -301,22 +306,25 @@ async fn a_domain_accepts_and_returns_the_typescript_values_of_its_base_type() -
     const SCHEMA: &str = "CREATE DOMAIN amount AS integer CHECK (VALUE > 0);
         CREATE DOMAIN cents AS amount;
         CREATE DOMAIN price AS numeric(8, 2);
-        CREATE TABLE record (title text NOT NULL, cents cents NOT NULL, price price NOT NULL);";
+        CREATE TYPE format AS ENUM ('LP', 'CD');
+        CREATE TABLE record (title citext NOT NULL, format format NOT NULL, cents cents NOT NULL, price price NOT NULL);";
     const STOCK: &str = "import type { Sql } from 'postgres';
 import { queries } from './zirbana/resources.ts';
 
 declare const sql: Sql;
-const receipts = await queries.db.stock(sql, 'Kind of Blue', 1200, '12.50');
+const receipts = await queries.db.stock(sql, 'Kind of Blue', 1200, '12.50', 'LP');
+export const texts: (string | null)[] = receipts.flatMap(receipt => [receipt.title, receipt.format]);
 export const cents: (number | null)[] = receipts.map(receipt => receipt.cents);
 export const price: (string | null)[] = receipts.map(receipt => receipt.price);
 // @ts-expect-error
 export const centsAsText: (string | null)[] = receipts.map(receipt => receipt.cents);
 // @ts-expect-error
 export const priceAsNumber: (number | null)[] = receipts.map(receipt => receipt.price);
+await queries.db.stock(sql, 'Blue Train', 1200, 10n, 'CD');
 // @ts-expect-error
-await queries.db.stock(sql, 'Blue Train', '1200', '12.50');
+await queries.db.stock(sql, 'Blue Train', '1200', '12.50', 'CD');
 // @ts-expect-error
-await queries.db.stock(sql, 'Blue Train', 1200, true);
+await queries.db.stock(sql, 'Blue Train', 1200, true, 'CD');
 ";
     hosted(async |host, backend| {
         let config = json!({
@@ -324,9 +332,9 @@ await queries.db.stock(sql, 'Blue Train', 1200, true);
             "compilerOptions": {"types": ["node"], "skipLibCheck": true}
         });
         fs_err::os::unix::fs::symlink(Path::new(SDK).join("node_modules"), host.root.join("node_modules"))?;
-        let query = "INSERT INTO record (title, cents, price) VALUES ($1, $2, $3) RETURNING cents, price";
+        let query = "INSERT INTO record (title, cents, price, format) VALUES ($1, $2, $3, $4) RETURNING title, format, cents, price";
         write(host, "shop", &[TYPESCRIPT.manifest, ("tsconfig.json", &config.to_string()), ("sql/records.sql", SCHEMA), ("queries/stock.sql", query), ("stock.ts", STOCK)])?;
-        generated(host, backend, &[]).await??;
+        generated(host, backend, &["citext"]).await??;
         completed(Command::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../node_modules/.bin/tsc")).arg("-p").arg(host.root.join("shop")).kill_on_drop(true)).await?;
         Ok(())
     })

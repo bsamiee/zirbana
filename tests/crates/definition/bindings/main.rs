@@ -8,7 +8,7 @@ use std::process::{Command, Output};
 
 use itertools::Itertools;
 use rstest::rstest;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana::project::{Document, Version};
 use zirbana_bindings::Bindings;
@@ -92,6 +92,8 @@ fn ordered(value: Value) -> Value {
     }
 }
 
+fn disk(field: &str) -> Value { json!({"type": "object", "properties": {"disk": {"type": "object", "properties": {(field): {"type": "string"}}}}, "required": ["disk"], "x-builder": {"builder": []}}) }
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
@@ -138,6 +140,23 @@ fn the_packages_ship_what_the_schema_renders() -> Result<(), Failure> {
             assert!(fs_err::read_to_string(&shipped)? == file.source, "`cargo xtask generate` writes another {}", shipped.display());
         }
     }
+    Ok(())
+}
+
+#[rstest]
+#[case::flattened_enum(json!({"type": "object", "properties": {"id": {"type": "string"}}, "oneOf": [{"type": "object"}, {"type": "string"}]}), "$defs.Part", "more than one type")]
+#[case::flattened_map(json!({"type": "object", "properties": {"id": {"type": "string"}}, "additionalProperties": {"type": "string"}}), "$defs.Part", "more than one type")]
+#[case::text_or_nothing(json!({"type": "object", "properties": {"id": {"type": ["string", "null"]}}}), "$defs.Part.properties.id.type", "without `null`")]
+#[case::absent_definition(json!({"type": "object", "properties": {"id": {"$ref": "#/$defs/Nobody"}}}), "Part", "`Nobody`")]
+#[case::reference_to_no_kind(json!({"type": "object", "properties": {"id": {"type": "string", "x-builder": {"reference": ["proces"]}}}}), "Part", "proces")]
+#[case::key_of_no_builder(json!({"type": "object", "properties": {"id": {"type": "string", "x-builder": {"key": "proces"}}}}), "Part", "proces")]
+#[case::copy_of_no_builder(json!({"type": "object", "properties": {"id": {"type": "string", "x-builder": {"copied": "proces"}}}}), "Part", "proces")]
+#[case::argument_of_no_field(json!({"type": "object", "properties": {"name": {"type": "string"}}, "x-builder": {"builder": ["nmae"]}}), "Part", "nmae")]
+#[case::builder_of_a_taken_name(json!({"oneOf": [disk("a"), disk("b")]}), "disk", "second builder")]
+fn a_schema_that_would_lose_a_field_or_a_builder_is_refused_where_it_does(#[case] part: Value, #[case] at: &str, #[case] reason: &str) -> Result<(), Failure> {
+    let schema = json!({"title": "Whole", "type": "object", "properties": {"part": {"$ref": "#/$defs/Part"}}, "$defs": {"Part": part}}).try_into()?;
+    let refused = Bindings::compile(&schema).err().map(|errors| errors.iter().map(|error| (error.at.clone(), error.reason.clone())).collect_vec());
+    assert!(refused.as_ref().is_some_and(|found| found.iter().any(|(place, why)| place == at && why.contains(reason))), "{refused:?}");
     Ok(())
 }
 
@@ -202,11 +221,7 @@ project = backend('studio', app('api', node('api'), resources={'db': db, 'copy':
     "export default backend('studio', [app('api', node('api'))]);",
     "project = backend('studio', [app('api', node('api'))])"
 )]
-#[case::absent_declaration(
-    "backend() takes app, environment, local, or telemetry as its builder returns it",
-    "export default backend('studio', null);",
-    "project = backend('studio', None)"
-)]
+#[case::absent_declaration("backend() takes app, environment, local, or telemetry as its builder returns it", "export default backend('studio', null);", "project = backend('studio', None)")]
 #[case::second_of_a_single_part("backend() takes one local", "export default backend('studio', local(), local());", "project = backend('studio', local(), local())")]
 #[case::record_holding_itself(
     "<file>:4: the value at `apps[0].settings.loop` holds itself",
