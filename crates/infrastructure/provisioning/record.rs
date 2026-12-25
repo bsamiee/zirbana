@@ -56,22 +56,22 @@ impl<Address> Record<Address> {
     pub fn intend(&mut self, action: Action, work: Value, receipt: Value) -> Uuid
     where Address: Ord {
         let open = self.latest.take_if(|open| open.outcome.is_none() && (open.action, &open.work) == (action, &work));
-        let (basis, inputs, dependencies) = (self.basis(), Outputs::default(), BTreeSet::new());
-        let opened = || Request { id: Uuid::new_v4(), at: Timestamp::now(), action, work, inputs, dependencies, scope: None, protected: false, basis, receipt: None, outcome: None, ended: None };
-        let request = Request { receipt: Some(receipt), ..open.unwrap_or_else(opened) };
+        let request = Request { receipt: Some(receipt), ..open.unwrap_or_else(|| Request::opened(action, work, self.basis())) };
         self.latest.insert(request).id
     }
 
     pub fn complete(&mut self, outputs: Outputs) {
-        let latest = self.latest.take_if(|request| request.outcome.is_none());
-        self.standing = latest.map(|request| Request { outcome: Some(Ok(outputs)), ended: Some(Timestamp::now()), ..request }).or_else(|| self.standing.take());
+        if let Some(mut open) = self.latest.take_if(|request| request.outcome.is_none()) {
+            open.settle(Ok(outputs));
+            self.standing = Some(open);
+        }
     }
 
     pub fn protect(&mut self, protected: bool) { self.standing.iter_mut().chain(&mut self.latest).for_each(|request| request.protected = protected); }
 
     pub fn reject(&mut self, reason: String) {
         if let Some(open) = self.latest.as_mut().filter(|request| request.outcome.is_none()) {
-            (open.outcome, open.ended) = (Some(Err(reason)), Some(Timestamp::now()));
+            open.settle(Err(reason));
         }
     }
 
@@ -89,6 +89,15 @@ impl<Address> Record<Address> {
             answer => Ok(answer),
         }
     }
+}
+
+impl<Address> Request<Address> {
+    pub(crate) fn opened(action: Action, work: Value, basis: Option<Uuid>) -> Self {
+        let (inputs, dependencies) = (Outputs::default(), BTreeSet::new());
+        Self { id: Uuid::new_v4(), at: Timestamp::now(), action, work, inputs, dependencies, scope: None, protected: false, basis, receipt: None, outcome: None, ended: None }
+    }
+
+    pub(crate) fn settle(&mut self, outcome: Result<Outputs, String>) { (self.outcome, self.ended) = (Some(outcome), Some(Timestamp::now())); }
 }
 
 impl<Address: Clone + Ord> Request<Address> {

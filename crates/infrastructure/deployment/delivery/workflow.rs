@@ -4,14 +4,14 @@ use serde_json::{Value, json};
 use zirbana::names::Name;
 use zirbana::quantities::Duration;
 
-// --- [WORKFLOW] -------------------------------------------------------------------------
+// --- [WORKFLOW] ------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub struct Workflow<'settings> {
     pub runner: &'settings str,
     pub environment: &'settings Name,
     pub branch: &'settings str,
-    pub preview: Option<(&'settings Name, Duration)>,
+    pub preview: Option<&'settings (Name, Duration)>,
     pub schedule: Option<&'settings str>,
 }
 

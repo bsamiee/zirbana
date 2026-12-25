@@ -1,7 +1,9 @@
+use core::future::ready;
+
 use futures::{StreamExt, TryStreamExt, stream};
 #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
 use zirbana_accounts::Owner;
-use zirbana_accounts::{Discovery, ProviderError, Supplier};
+use zirbana_accounts::{Discovery, Observation, ProviderError, Supplier};
 
 use crate::resources::{Firewall, IpForwarding, NatGateway, Network, Peering, Resource, RouteTable, Subnet};
 use crate::topology::NetworkSpec;
@@ -35,6 +37,16 @@ pub trait Networks: Supplier<Network> + Supplier<Subnet> + Supplier<Firewall> + 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl dyn Networks + '_ {
+    pub async fn contents(&self, network: &str) -> Result<Vec<Observation<Resource>>, ProviderError> {
+        let is_inside = |found: &Observation<Resource>| match &found.observed {
+            Resource::Subnet(subnet) => subnet.network == network && !subnet.default,
+            Resource::Peering(peering) => peering.network == network,
+            Resource::NatGateway(gateway) => gateway.placements.iter().any(|placement| placement.network == network),
+            Resource::Network(_) | Resource::Firewall(_) | Resource::Ingress(_) | Resource::IpForwarding(_) | Resource::RouteTable(_) => false,
+        };
+        self.discover().try_filter(|found| ready(is_inside(found))).try_collect().await
+    }
+
     pub fn discover(&self) -> Discovery<'_, Resource> {
         fn found<T>(supplier: &dyn Supplier<T>) -> Discovery<'_, Resource>
         where
