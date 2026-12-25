@@ -319,7 +319,7 @@ impl<'definition> Services<'definition> {
             restarts.map_err(|error| Box::new((entry.plan.source.address(), DeploymentError::from(error))))
         });
         let (restarts, unanswered): (Vec<_>, Vec<_>) = pending.buffered(self.bound.get()).collect::<Vec<_>>().await.into_iter().partition_result();
-        let retained = host.ingress.and_then(|scope| scope.retained).into_iter().flatten().cloned();
+        let retained = host.ingress.into_iter().flat_map(|routed| routed.serving).cloned();
         let observed = Observation {
             pending_restart: observed.pending_restart.into_iter().chain(restarts.into_iter().flatten()).collect(),
             serving: observed.serving.into_iter().chain(retained).collect(),

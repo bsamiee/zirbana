@@ -153,12 +153,10 @@ pub(super) fn export(error: &DeliveryError) -> FailureClass {
     }
 }
 
-pub(super) fn removal(error: &RemovalError) -> FailureClass {
+pub(super) const fn removal(error: &RemovalError) -> FailureClass {
     match error {
-        RemovalError::ProviderPending | RemovalError::Drift | RemovalError::DifferentEngine { .. } => FailureClass::Retry,
-        RemovalError::Account(source) => account(source),
-        RemovalError::Docker(source) => docker(source),
-        _ => FailureClass::Refused,
+        RemovalError::Drift | RemovalError::DifferentEngine { .. } => FailureClass::Retry,
+        RemovalError::Deploying(_) | RemovalError::Refused(_) => FailureClass::Refused,
     }
 }
 

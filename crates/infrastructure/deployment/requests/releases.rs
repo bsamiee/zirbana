@@ -222,13 +222,13 @@ impl Saved {
     }
 
     async fn apply(self, run: &Run, document: &Document, host: &Host, parallel: Option<NonZero<usize>>, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
-        match self {
+         match self {
             Self::Sealed { environment, contents } => {
                 let plain = inspection::unsealed(run, document, host, &environment, &contents).await?;
                 Box::pin(zirbana::decoding::read::<Self>(plain.expose_secret())?.apply(run, document, host, parallel, reply)).await
             }
             Self::Removal(_) if parallel.is_some() => Err(DeploymentError::Destination { name: "parallel".to_owned(), reason: "a removal takes no limit of concurrent operations".to_owned() }),
-            Self::Removal(plan) => reply.send_partial(plan.apply(run, document, host).await?, |applied| applied.partial().then_some(DeploymentError::Unresolved("removals"))),
+            Self::Removal(plan) => reply.send_partial(plan.apply(run, document, host).await?, crate::retirement::Applied::unresolved),
             Self::Deployment(plan) => deployed(Box::pin(plan.apply(&run.with_parallel(parallel), document, host)).await, reply),
             Self::Rollback(plan) => deployed(Box::pin(plan.restore(&run.with_parallel(parallel), document, host)).await, reply),
         }

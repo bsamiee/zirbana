@@ -2,15 +2,17 @@ use core::num::NonZero;
 use std::env;
 use std::path::PathBuf;
 
+use futures::future::OptionFuture;
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
 use zirbana::app::source::{Base, Source};
+use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::network::Endpoint;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
 use zirbana::telemetry::{OtlpProtocol, Telemetry};
-use zirbana_telemetry::export::{DeliveryError, Destination, Destinations};
+use zirbana_telemetry::export::{Destination, Destinations};
 use zirbana_telemetry::signals::resource_attributes;
 use zirbana_telemetry::storage::{Export, ExportFailure};
 use zirbana_telemetry::{OtlpExporter, Protocol, ServiceIdentity, Signal, TelemetryStore};
@@ -53,7 +55,7 @@ pub async fn import_releases<'document>(
     let destination = format!("{}/{environment}", document.backend);
     run.bounded(async || {
         let imported = release::import(run, store, otlp.then_some(destination.as_str()), document, named, host).await?;
-        let exported = if otlp { Some(deliver(store, named.telemetry.as_ref().or(document.telemetry.as_ref()), &destination).await?) } else { None };
+        let exported = OptionFuture::from(otlp.then(|| deliver(store, settings(document, Some(named)), &destination))).await.transpose()?;
         Ok(release::Import { exported, ..imported })
     })
     .await
@@ -65,8 +67,7 @@ pub async fn publish(run: &Run, report: &Collection, document: &Document, target
         let destination = report.subject();
         store.record(&report.batch(), Timestamp::now(), None, otlp.then_some(destination.as_str()).as_slice()).await?;
         if otlp {
-            let Export { failures, refused, .. } =
-                deliver(&store, target.environment(document)?.and_then(|environment| environment.telemetry.as_ref()).or(document.telemetry.as_ref()), &destination).await?;
+            let Export { failures, refused, .. } = deliver(&store, settings(document, target.environment(document)?), &destination).await?;
             let failures = failures
                 .into_iter()
                 .map(|ExportFailure { error, .. }| error.into())
@@ -78,15 +79,18 @@ pub async fn publish(run: &Run, report: &Collection, document: &Document, target
     .await
 }
 
-async fn deliver(store: &TelemetryStore, settings: Option<&Telemetry>, destination: &str) -> Result<Export, DeploymentError> {
-    let export = store.deliver(&exporter(settings)?, destination).await?;
+pub(crate) fn settings<'document>(document: &'document Document, environment: Option<&'document Environment>) -> Option<&'document Telemetry> {
+    environment.and_then(|named| named.telemetry.as_ref()).or(document.telemetry.as_ref())
+}
+
+async fn deliver(store: &TelemetryStore, stated: Option<&Telemetry>, destination: &str) -> Result<Export, DeploymentError> {
+    let exporter = OtlpExporter::new(&destinations(stated), env::vars_os())?;
+    let export = store.deliver(&exporter, destination).await?;
     export.warnings.iter().for_each(|warning| tracing::warn!(%warning, "OTLP receiver accepted telemetry with a warning"));
     Ok(export)
 }
 
-pub fn exporter(settings: Option<&Telemetry>) -> Result<OtlpExporter, DeliveryError> { OtlpExporter::new(&destinations(settings), env::vars_os()) }
-
-fn destinations(settings: Option<&Telemetry>) -> Destinations {
+fn destinations(stated: Option<&Telemetry>) -> Destinations {
     let destination = |url: &Endpoint, transport: Option<OtlpProtocol>| Destination {
         endpoint: url.as_ref().clone(),
         protocol: transport.map(|value| match value {
@@ -95,20 +99,18 @@ fn destinations(settings: Option<&Telemetry>) -> Destinations {
             OtlpProtocol::HttpJson => Protocol::HttpJson,
         }),
     };
-    let Some(settings) = settings else { return Destinations::default() };
-    let signals = [(Signal::Metrics, &settings.metrics), (Signal::Logs, &settings.logs), (Signal::Traces, &settings.traces)]
-        .into_iter()
-        .filter_map(|(signal, target)| target.as_ref().map(|export| (signal, destination(&export.endpoint, export.protocol))))
-        .collect();
+    let bytes = |limit: Option<Size>, default| limit.map_or(default, |Size(size)| NonZero::<usize>::try_from(size).unwrap_or(NonZero::<usize>::MAX));
     let defaults = Destinations::default();
-    let bytes = |stated: Option<Size>, default| stated.map_or(default, |Size(size)| NonZero::<usize>::try_from(size).unwrap_or(NonZero::<usize>::MAX));
-    Destinations {
-        base: Some(destination(&settings.endpoint, settings.protocol)),
-        signals,
-        request_bytes: bytes(settings.request, defaults.request_bytes),
-        response_bytes: bytes(settings.response, defaults.response_bytes),
-        ..defaults
-    }
+    stated.map_or_default(|Telemetry { endpoint, protocol, metrics, logs, traces, request, response }| {
+        let signals = [(Signal::Metrics, metrics), (Signal::Logs, logs), (Signal::Traces, traces)];
+        Destinations {
+            base: Some(destination(endpoint, *protocol)),
+            signals: signals.into_iter().filter_map(|(signal, target)| target.as_ref().map(|export| (signal, destination(&export.endpoint, export.protocol)))).collect(),
+            request_bytes: bytes(*request, defaults.request_bytes),
+            response_bytes: bytes(*response, defaults.response_bytes),
+            ..defaults
+        }
+    })
 }
 
 #[must_use]

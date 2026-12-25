@@ -5,9 +5,10 @@ use std::process::{Child, Stdio};
 
 use rstest::rstest;
 use rustix::process::{Pid, Signal, kill_process};
+use serde_json::Value;
 use zirbana::reference::LOCAL;
 
-use super::{Answer, Lifeline, Project, released};
+use super::{Answer, Lifeline, Project, parsed, released};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -70,7 +71,6 @@ fn a_definition_ends_with_the_command_that_evaluates_it(#[values(Signal::INT, Si
 }
 
 #[rstest]
-#[case::checkout("", &["apply"], LOCAL)]
 #[case::environment(r#"environments: [{ id: "environment:production", machines: [{ id: "machine:web", capacity: { ssh: { host: "127.0.0.1", port: 1 } } }] }]"#, &["state", "adopt", "production", "machine:web"], "production")]
 fn the_command_a_refused_claim_advises_ends_that_claim(#[case] definition: &str, #[case] claiming: &[&str], #[case] environment: &str) -> Result<(), Box<dyn Error>> {
     let project = Project::declaring(definition)?;
@@ -84,8 +84,31 @@ fn the_command_a_refused_claim_advises_ends_that_claim(#[case] definition: &str,
     Ok(())
 }
 
+#[test]
+fn a_run_that_died_holds_back_no_later_run_of_its_checkout() -> Result<(), Box<dyn Error>> {
+    let project = Project::declaring("")?;
+    project.claim(LOCAL)?;
+    let next = Answer::of(&mut project.engine(&["apply"]))?;
+    assert_eq!(next.status, Some(0), "{}", next.stderr);
+    Ok(())
+}
+
+#[test]
+fn the_claim_of_a_checkout_is_named_and_ended_as_local() -> Result<(), Box<dyn Error>> {
+    let project = Project::declaring("")?;
+    project.claim(LOCAL)?;
+    let holders = || {
+        let inspected = parsed(&Answer::of(&mut project.engine(&["state", "inspect", LOCAL, "--json"]))?.stdout)?;
+        Ok::<_, io::Error>(inspected.get("holders").and_then(Value::as_array).map(Vec::len))
+    };
+    let before = holders()?;
+    let ended = Answer::of(&mut project.engine(&["state", "unlock", LOCAL]))?;
+    assert_eq!((before, ended.status, holders()?), (Some(1), Some(0), Some(0)), "{ended:?}");
+    Ok(())
+}
+
 #[rstest]
-fn a_command_ends_with_the_exec_that_started_it(#[values(Signal::TERM)] signal: Signal) -> io::Result<()> {
+fn a_command_ends_with_the_exec_that_started_it(#[values(Signal::TERM, Signal::HUP)] signal: Signal) -> io::Result<()> {
     let project = Project::declaring(HOLDING)?;
     let lifeline = Lifeline::new(&project.path("site"))?;
     let engine = project.engine(&["exec", "app:site", "--", "sh", "-c", "exec 3>alive; echo holding >&3; exec sleep 600"]).spawn()?;

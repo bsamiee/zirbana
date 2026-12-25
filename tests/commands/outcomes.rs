@@ -6,9 +6,9 @@ use std::os::unix::net::UnixListener;
 use std::process::Stdio;
 
 use rstest::rstest;
-use walkdir::{DirEntry, WalkDir};
 use rustix::io::Errno;
 use secrecy::ExposeSecret;
+use walkdir::{DirEntry, WalkDir};
 use zirbana_state::StateKey;
 
 use super::{Answer, Project, answering, parsed};

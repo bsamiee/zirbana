@@ -1,6 +1,7 @@
 mod saved;
 pub(crate) mod works;
 
+use core::iter;
 use core::num::NonZero;
 use core::str::FromStr;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -28,7 +29,7 @@ use zirbana_placement::selection::Change;
 use zirbana_placement::services::{Instance, NativeNames, ServicePlacement};
 use zirbana_registry::platforms::linux_architectures;
 use zirbana_registry::{Client, PinnedImage, platforms};
-use zirbana_state::records::Fingerprint;
+use zirbana_state::records::{Fingerprint, Revision};
 
 use crate::accounts::requirements::Scope;
 use crate::application::image::Builds;
@@ -37,8 +38,7 @@ use crate::development::{Lifetime, LocalEnvironment};
 use crate::disclosure::Kept;
 use crate::host::{Host, Run, SYSTEM};
 use crate::inventory::supervision::supervised;
-use crate::inventory::{Inventory, Reached, Stays, inventory, unread};
-use crate::machines::servers::Access;
+use crate::inventory::{Inventory, Observed, Reached, Stays, unread};
 use crate::operator::Operator;
 use crate::release::{Contents, Running};
 use crate::report::Plan;
@@ -75,10 +75,6 @@ enum Review<'plan> {
     Capture { saves: bool },
     Execute(&'plan Executable),
     Restore(&'plan BTreeMap<Name, (Contents, Running)>),
-}
-
-impl Review<'_> {
-    const fn is_kept(self) -> bool { matches!(self, Self::Capture { .. } | Self::Execute(_)) }
 }
 
 pub type Apps = BTreeSet<Id<{ Kind::App }>>;
@@ -156,6 +152,7 @@ pub(crate) struct Opening<'project> {
 pub(crate) struct Deployment<'project> {
     pub assignment: Assignment<'project>,
     pub artifacts: Artifacts<'project>,
+    pub reviewed: Option<Revision>,
     pub scope: zirbana_state::Scope,
     pub basis: BTreeMap<Address, Fingerprint>,
     pub key: SecretString,
@@ -220,9 +217,8 @@ async fn observe<'project>(
     let planner = Planner { operator, named, apps: chosen.clone(), bound: run.parallel };
     let selected = candidates.dependencies.select(&planner.selecting(), &Evidence::default())?;
     let concerns = |subject: &Subject| planner.is_whole() || works::concerns(&selected, false, named, subject);
-    let (mut inventory, mut artifacts, access) = planner.survey(&candidates, stored, missing.into_iter().filter(|refusal| concerns(&refusal.at.subject)).collect(), review).await;
-    let (access, state) = inventory.settle(&named.id, access).unzip();
-    let machines = inventory.observe(&planner, &mut candidates, access.unwrap_or_default(), state.as_ref()).await?;
+    let (mut inventory, mut artifacts, Observed { machines, state, majors }) =  planner.survey(&candidates, stored, missing.into_iter().filter(|refusal| concerns(&refusal.at.subject)).collect(), review).await?;
+    iter::zip(&mut candidates.resources.instances, majors).for_each(|(instance, major)| instance.placed.major = major);
     let assigned = inventory.assign(&planner, &candidates, state.as_ref(), &machines, run.deadline()).await;
     if let Some((accepted, state)) = assigned.as_ref().zip(state.as_ref()) {
         let reviewing = inventory.rollout(&planner, accepted, &machines, &artifacts.schemas, state);
@@ -291,7 +287,7 @@ impl<'project> Planner<'project> {
         stored: Result<Snapshot, DeploymentError>,
         missing: Vec<Refusal>,
         review: Review<'_>,
-    ) -> (Inventory, Artifacts<'project>, Result<(BTreeMap<Name, Result<Access, DeploymentError>>, Snapshot), DeploymentError>) {
+    ) -> Result<(Inventory, Artifacts<'project>, Observed), DeploymentError> {
         let (operator, document, users) = (&self.operator, self.operator.document, self.images(candidates));
         let registry = Client::new(operator.registries());
         let applied = if let (Review::Restore(_), Ok(state)) = (review, &stored) { Some(SchemaInputs::applied(&candidates.resources.instances, state)) } else { None };
@@ -301,8 +297,9 @@ impl<'project> Planner<'project> {
                 None => SchemaInputs::capture(&operator.host.root, &candidates.resources.instances, self.bound).await,
             }
         };
-        let (mut inventory, discovered, access, (schemas, unread_schemas)) =
-            tokio::join!(inventory(self, candidates, missing), registry.resolve_all(users.iter().map(|(_, image)| *image)), crate::apply::access(operator, self.named, stored, self.bound), schemas);
+        let (observed, discovered, (schemas, unread_schemas)) =
+            tokio::join!(Box::pin(Inventory::observe(self, candidates, missing, stored)), registry.resolve_all(users.iter().map(|(_, image)| *image)), schemas);
+        let (mut inventory, observed) = observed?;
         let (found, failed): (Vec<_>, Vec<_>) = discovered.into_iter().sorted_by_cached_key(|(reference, _)| reference.whole()).partition_map(|(reference, answer)| match answer {
             Ok((image, platforms)) => Either::Left(((reference.clone(), image), (reference.whole(), linux_architectures(&platforms)))),
             Err(error) => Either::Right((reference, Report::new(error).to_string())),
@@ -317,7 +314,7 @@ impl<'project> Planner<'project> {
         inventory.platforms = platforms;
         let (repository, project) = (document.registry(self.named).map(AsRef::as_ref), operator.project.clone());
         let builds = Builds { registry, repository, project, sources: None, planned: BTreeMap::new(), restored: BTreeMap::new() };
-        (inventory, Artifacts { builds, images, schemas }, access)
+        Ok((inventory, Artifacts { builds, images, schemas }, observed))
     }
 
     // --- [ARTIFACTS]
@@ -369,7 +366,7 @@ impl<'project> Planner<'project> {
     ) -> Result<Proposal<'project>, DeploymentError> {
         let evidence = plan.inventory().ok_or_else(|| DeploymentError::Unplaced { environment: self.named.id.name().clone() })?;
         let reviewed = if let Review::Execute(saved) = review { Some(saved) } else { None };
-        let key = state.key().or_else(|| reviewed.map(|saved| saved.key.clone())).unwrap_or_else(Snapshot::fresh_key);
+        let key = state.key().or_else(|| reviewed?.key.clone()).unwrap_or_else(Snapshot::fresh_key);
         let works = works::read(&self, &placement, evidence, &artifacts, state, &key).await?;
         let (contents, selection) = (self.contents(&placement, &artifacts, state, &key)?, placement.selection.clone());
         let assignment = Assignment { planner: self, placement, machines, works, contents };
@@ -377,11 +374,11 @@ impl<'project> Planner<'project> {
         let scope = if assignment.is_whole() && matches!(review, Review::Restore(_)) { crate::rollback::scope(&graph) } else { scope };
         let basis = state.parts(&scope)?;
         reviewed.map_or(Ok(()), |saved| saved.compare(&graph, &basis, state))?;
-        if review.is_kept() && !plan.partial() {
-            plan.executable = Some(Kept(Box::new(Executable::capture(&assignment, &graph, &basis, &key).await?)));
+        if matches!(review, Review::Capture { saves: true }) && !plan.partial() {
+            plan.executable = Some(Kept(Box::new(Executable::capture(&assignment, &graph, &basis, state.key().is_none().then(|| key.clone())).await?)));
         }
         plan.propose(selection, graph);
-        Ok(Proposal { plan, deployment: Some(Deployment { assignment, artifacts, scope, basis, key, refusals }), opening: None, restored: None })
+        Ok(Proposal { plan, deployment: Some(Deployment { assignment, artifacts, reviewed: reviewed.map(|saved| saved.revision), scope, basis, key, refusals }), opening: None, restored: None })
     }
 }
 

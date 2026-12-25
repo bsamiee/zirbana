@@ -29,7 +29,7 @@ use crate::host::digest;
 use crate::inventory::Inventory;
 use crate::network::Topology;
 use crate::plan::{Artifacts, Planner, platform};
-use crate::state::Snapshot;
+use crate::state::{Snapshot, sealed};
 use crate::worker::Duty;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -43,7 +43,6 @@ pub(super) async fn read(
     key: &SecretString,
 ) -> Result<BTreeMap<Address, Value>, DeploymentError> {
     let host = operator.host;
-    let sealed = |value: Value| Snapshot::sealed(key, value).map(|digest| digest.to_string());
     let image = |reference: &Reference| images.get(reference).map(|image| image.reference.clone());
     let platform = |machine: &Name| platform(inventory, machine).map(|platform| platforms::display(&platform).to_string());
     let resources = &placement.resources;
@@ -57,7 +56,7 @@ pub(super) async fn read(
         };
         let overrides = named.overrides.iter().find(|stated| stated.app == app.id);
         let telemetry = named.telemetry.as_ref().or(operator.document.telemetry.as_ref());
-        let settings = sealed(json!({ "stated": app.settings, "secrets": held(app, &operator.held.names), "overrides": overrides, "telemetry": telemetry }))?;
+        let settings = sealed(key, &json!({ "stated": app.settings, "secrets": held(app, &operator.held.names), "overrides": overrides, "telemetry": telemetry }))?;
         let runs = placement.processes.iter().filter(|run| run.process.app == app.id && !matches!(run.trigger, Trigger::Seed(_)));
         let configured = joined(source.clone(), json!({ "settings": settings }));
         Ok(runs.map(|run| (Address::from(&run.process), configured.clone())).chain([(Address::from(&app.id).child(Segment::Artifacts), source)]).collect::<Vec<_>>())
@@ -68,15 +67,14 @@ pub(super) async fn read(
         Some((instance.address().child(Segment::Runtime), json!({ "image": pinned(&service).reference, "major": instance.placed.major, "settings": settings })))
     });
     let containers = resources.containers.iter().map(|container| {
-        let environment = sealed(serde_json::to_value(&container.env)?)?;
-        Ok((Address::from(&container.id), json!({ "image": image(&container.image), "environment": environment })))
+        Ok((Address::from(&container.id), json!({ "image": image(&container.image), "environment": sealed(key, &container.env)? })))
     });
     let daemons = resources.daemons.iter().map(async |daemon| {
         let program = match &daemon.binary {
             Binary::Present => None,
             Binary::File(file) => Some(hex::encode(digest(host.root.join(file)).await.map_err(|error| DeploymentError::from(error).at(&daemon.id))?)),
         };
-        Ok((Address::from(&daemon.id), json!({ "digest": program, "platform": platform(daemon.on.name()), "environment": sealed(serde_json::to_value(&daemon.env)?)? })))
+        Ok((Address::from(&daemon.id), json!({ "digest": program, "platform": platform(daemon.on.name()), "environment": sealed(key, &daemon.env)? })))
     });
     let scheduled = named.backup.as_ref().and_then(|backups| Some((backups.store.name(), backups.schedule?)));
     let duties = named.machines.iter().map(|machine| machine.id.name()).flat_map(|machine| {
