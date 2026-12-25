@@ -1,17 +1,19 @@
+use core::error::Error;
 use core::num::NonZero;
 use core::{fmt, iter};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::error::Report;
 use std::io;
+use std::path::PathBuf;
 
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
-use tokio::time::error::Elapsed;
 use validated::Validated;
 use zirbana::app::process::Signal;
 use zirbana::diagnostics::SourcePosition;
 use zirbana::errors::{InvalidValue, Refusal, Subject};
-use zirbana::names::Name;
+use zirbana::names::{Key, Name};
 use zirbana::project::DocumentError;
 use zirbana::quantities::Duration;
 use zirbana::reference::{Address, Kind, Segment, reserved};
@@ -24,31 +26,35 @@ use zirbana_docker::DockerError;
 use zirbana_jobs::JobsError;
 use zirbana_leases::LeaseError;
 use zirbana_lima::LimaError;
+use zirbana_machine::MachineError;
 use zirbana_machine::docker::GROUP;
-use zirbana_monitoring::alerts::AlertIdentity;
-use zirbana_monitoring::storage::WebhookError;
 use zirbana_placement::PlanError;
-use zirbana_placement::catalog::Generated;
 use zirbana_postgres::PostgresError;
 use zirbana_provisioning::execution::{ChangeError, Failure, Fault};
 use zirbana_registry::RegistryError;
 use zirbana_reverse_proxy::RouteError;
 use zirbana_service_manager::ServiceError;
+use zirbana_ssh::SshError;
 use zirbana_state::StateFailure;
-use zirbana_telemetry::storage::RefusedBatch;
+use zirbana_telemetry::storage::StoreError;
+use zirbana_terminal::TerminalError;
 use zirbana_valkey::ValkeyError;
 
+use self::class::FailureClass;
 use crate::accounts::AccountError;
 use crate::continuity::Database;
 use crate::definition::DefinitionError;
-use crate::definition::packages::PackageError;
 use crate::delivery::errors::DeliveryError;
 use crate::delivery::github::GitHubError;
 use crate::delivery::preview::PreviewError;
 use crate::development::checkouts::CheckoutError;
 use crate::network::connectivity::PathError;
 use crate::report::Plan;
-use crate::{retirement, rollback};
+use crate::retirement::RemovalError;
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+pub(crate) mod class;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -64,18 +70,6 @@ pub enum Exchange {
     Serve,
 }
 
-// --- [MODELS] --------------------------------------------------------------------------
-
-#[derive(Debug, derive_more::Display)]
-pub enum Operation {
-    #[display("listen for signals")]
-    Signal,
-    #[display("run the command")]
-    Run,
-    #[display("print the result")]
-    Print,
-}
-
 #[derive(Debug, Clone, Copy, derive_more::Display)]
 pub enum Cancel {
     #[display("was cancelled by the caller")]
@@ -85,8 +79,6 @@ pub enum Cancel {
     #[display("took `{_0}`")]
     Signal(Signal),
 }
-
-// --- [ERRORS] --------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 pub enum RecordError {
@@ -100,14 +92,37 @@ impl RecordError {
     pub(crate) fn retained(reasons: impl IntoIterator<Item = String>) -> Result<(), Self> { NEVec::try_from_vec(reasons.into_iter().collect()).map_or(Ok(()), |reasons| Err(Self::Retained(reasons))) }
 }
 
+#[derive(Debug)]
+pub struct Foreign {
+    class: FailureClass,
+    source: Box<dyn Error + Send + Sync>,
+}
+
+impl Foreign {
+    #[must_use]
+    pub fn downcast_ref<E: Error + 'static>(&self) -> Option<&E> { self.source.downcast_ref() }
+}
+
+impl fmt::Display for Foreign {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.source.fmt(out) }
+}
+
+impl Error for Foreign {
+    fn source(&self) -> Option<&(dyn Error + 'static)> { self.source.source() }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum DeploymentError {
     #[error("{subject}")]
     At { subject: Subject, source: Box<Self> },
+    #[error("could not {operation}")]
+    During { operation: Cow<'static, str>, source: Box<Self> },
     #[error("{}", _0.iter().format_with("\n", |failure, out| out(&Report::new(failure))))]
     Failed(NEVec<Self>),
     #[error("cleanup also failed: {}", Report::new(cleanup.as_ref()))]
     Cleanup { source: Box<Self>, cleanup: Box<Self> },
+    #[error(transparent)]
+    Foreign(Foreign),
     #[error("{}", refusals.iter().format("\n"))]
     Refused { refusals: NEVec<Refusal>, environment: Option<Name> },
     #[error("the definition holds no {kind} `{name}`{}", listed(*kind, held))]
@@ -116,14 +131,6 @@ pub enum DeploymentError {
     Ended { command: &'static str, cancel: Cancel },
     #[error("restart the process under group `{GROUP}` to use Docker")]
     Regroup,
-    #[error("could not {operation}")]
-    Io { operation: Operation, source: io::Error },
-    #[error(transparent)]
-    File(#[from] io::Error),
-    #[error("could not write a value as JSON")]
-    Encode(#[from] serde_json::Error),
-    #[error("could not read the recorded JSON value")]
-    Decode(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error("cannot resolve a deployment machine for `{environment}`")]
     Unplaced { environment: Name },
     #[error("cannot select `{name}`: {reason}")]
@@ -146,90 +153,30 @@ pub enum DeploymentError {
     PartialPlan(Box<Plan>),
     #[error("the session process failed during {exchange}")]
     Session { exchange: Exchange, source: LeaseError },
-    #[error("cannot generate SQL for app `{app}`")]
-    Queries { app: Name, source: Box<zirbana_configuration::queries::QueryError> },
     #[error("cannot describe queries for `{app}.{resource}` in `{}`", .directory.display())]
-    QueryFiles { app: Name, resource: zirbana::names::Key, directory: std::path::PathBuf, source: Box<Self> },
-    #[error("the record for `{instance}` lacks the required credentials {}", secrets.iter().format(", "))]
-    Undrawn { instance: Name, secrets: NEVec<Generated> },
-    #[error("no running container of `{instance}` holds its {secret}")]
-    Unexposed { instance: Name, secret: Generated },
-    #[error("{queue} has no receiving database on the same machine as {database}")]
-    MissingReceiver { queue: Address, database: String },
+    QueryFiles { app: Name, resource: Key, directory: PathBuf, source: Box<Self> },
     #[error("could not reconcile the queues of database `{database}`")]
     Queues { database: String, source: JobsError },
-    #[error(transparent)]
-    Terminal(#[from] zirbana_terminal::TerminalError),
-    #[error(transparent)]
-    Daemon(Box<crate::requests::DaemonError>),
-    #[error(transparent)]
-    Definition(Box<DefinitionError>),
-    #[error(transparent)]
-    Packages(#[from] PackageError),
-    #[error(transparent)]
-    Configuration(#[from] ProjectError),
-    #[error(transparent)]
-    Delivery(Box<DeliveryError>),
-    #[error(transparent)]
-    Telemetry(#[from] zirbana_telemetry::storage::StoreError),
-    #[error(transparent)]
-    MonitoringSetting(#[from] zirbana_monitoring::InvalidSetting),
-    #[error(transparent)]
-    Export(#[from] zirbana_telemetry::export::DeliveryError),
-    #[error("the endpoint did not answer as the probe expects")]
-    ProbeUnavailable,
-    #[error("deliver the {} alert", alert.rule)]
-    Notification { alert: Box<AlertIdentity>, source: WebhookError },
-    #[error("the collector refused {} records of {}: {}", _0.records, _0.signal, _0.reason)]
-    RefusedBatch(RefusedBatch),
-    #[error("metrics deadline elapsed while attempting to {operation}")]
-    Elapsed { operation: &'static str, source: Elapsed },
-    #[error(transparent)]
-    Store(#[from] StateFailure),
-    #[error(transparent)]
-    Ssh(#[from] zirbana_ssh::SshError),
-    #[error(transparent)]
-    Account(#[from] AccountError),
-    #[error(transparent)]
-    Private(#[from] std::sync::Arc<PathError>),
     #[error("no retained archive for {0}")]
     NoArchive(Database),
     #[error("one or more PostgreSQL backups failed")]
     IncompleteBackup,
     #[error(transparent)]
+    Terminal(#[from] TerminalError),
+    #[error(transparent)]
+    Definition(Box<DefinitionError>),
+    #[error(transparent)]
+    Store(#[from] StateFailure),
+    #[error(transparent)]
+    Ssh(#[from] SshError),
+    #[error(transparent)]
+    Account(#[from] AccountError),
+    #[error(transparent)]
     Repository(#[from] RepositoryError),
     #[error(transparent)]
-    Retirement(Box<retirement::RemovalError>),
-    #[error(transparent)]
-    Rollback(Box<rollback::RestoreError>),
-    #[error(transparent)]
-    Checkout(#[from] CheckoutError),
-    #[error(transparent)]
-    Docker(#[from] DockerError),
-    #[error(transparent)]
-    Image(#[from] BuildError),
-    #[error(transparent)]
-    Registry(#[from] RegistryError),
-    #[error(transparent)]
-    Lima(#[from] LimaError),
-    #[error(transparent)]
-    Service(#[from] ServiceError),
-    #[error(transparent)]
-    Machine(#[from] zirbana_machine::MachineError),
-    #[error(transparent)]
-    DockerPreparation(#[from] zirbana_machine::docker::PreparationError),
-    #[error(transparent)]
-    Device(#[from] zirbana_docker::devices::DeviceError),
+    Retirement(Box<RemovalError>),
     #[error(transparent)]
     Postgres(#[from] PostgresError),
-    #[error(transparent)]
-    Valkey(#[from] ValkeyError),
-    #[error(transparent)]
-    ReverseProxy(#[from] RouteError),
-    #[error(transparent)]
-    Record(#[from] RecordError),
-    #[error(transparent)]
-    Plan(Box<PlanError>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,7 +195,7 @@ impl DeploymentError {
         match self {
             Self::Failed(errors) => Box::new(errors.iter().flat_map(Self::leaves)),
             Self::Cleanup { source, cleanup } => Box::new(source.leaves().chain(cleanup.leaves())),
-            Self::At { source, .. } | Self::QueryFiles { source, .. } | Self::Checkout(CheckoutError::Cleanup { source, .. }) => source.leaves(),
+            Self::At { source, .. } | Self::During { source, .. } | Self::QueryFiles { source, .. } => source.leaves(),
             leaf => Box::new(iter::once(leaf)),
         }
     }
@@ -270,9 +217,9 @@ impl DeploymentError {
             Self::Store(StateFailure::Conflict { .. }) | Self::Change(ChangeError { fault: Fault::Open, .. }) => Some((Recovery::RepairState, None)),
             Self::Change(ChangeError { fault: Fault::Unresolved(_), .. }) => Some((Recovery::SettleRequest, None)),
             Self::Retirement(error) => match error.as_ref() {
-                retirement::RemovalError::ProviderPending => Some((Recovery::ResumeRetirement, None)),
-                retirement::RemovalError::Drift | retirement::RemovalError::DifferentEngine { .. } => Some((Recovery::Replan, None)),
-                retirement::RemovalError::Deploying(_) => Some((Recovery::InspectState, None)),
+                RemovalError::ProviderPending => Some((Recovery::ResumeRetirement, None)),
+                RemovalError::Drift | RemovalError::DifferentEngine { .. } => Some((Recovery::Replan, None)),
+                RemovalError::Deploying(_) => Some((Recovery::InspectState, None)),
                 _ => None,
             },
             Self::PartialPlan(plan) => plan.inventory()?.failures.iter().find_map(Self::recovery),
@@ -280,6 +227,35 @@ impl DeploymentError {
             _ => None,
         })
     }
+
+    #[must_use]
+    pub fn class(&self) -> FailureClass {
+        match self {
+            Self::Failed(errors) => errors.iter().map(Self::class).max().unwrap_or(FailureClass::Unavailable),
+            Self::At { source, .. } | Self::During { source, .. } | Self::Cleanup { source, .. } | Self::QueryFiles { source, .. } => source.class(),
+            Self::Foreign(Foreign { class, .. }) => *class,
+            Self::Terminal(TerminalError { source, .. }) => source.into(),
+            Self::Store(error) => class::state(error),
+            Self::Ssh(error) => class::ssh(error),
+            Self::Account(error) => class::account(error),
+            Self::Repository(RepositoryError::Storage(source)) => class::provider(source),
+            Self::Retirement(error) => class::removal(error),
+            Self::Postgres(error) => class::postgres(error),
+            Self::Ended { .. } | Self::Session { exchange: Exchange::Serve, source: LeaseError::Locked { .. } } => FailureClass::Retry,
+            Self::IncompleteBackup
+            | Self::PartialPlan(_)
+            | Self::Queues { .. }
+            | Self::Regroup
+            | Self::Reported(_)
+            | Self::Repository(_)
+            | Self::Session { .. }
+            | Self::Unreleased { .. }
+            | Self::Unresolved(_) => FailureClass::Unavailable,
+            _ => FailureClass::Refused,
+        }
+    }
+
+    pub(crate) fn foreign(class: FailureClass, source: impl Error + Send + Sync + 'static) -> Self { Self::Foreign(Foreign { class, source: Box::new(source) }) }
 
     #[must_use]
     pub fn is_cancelled(&self) -> bool { self.leaves().all(|leaf| matches!(leaf, Self::Ended { cancel: Cancel::Requested, .. })) }
@@ -309,6 +285,9 @@ impl DeploymentError {
 
     #[must_use]
     pub fn at(self, subject: impl Into<Subject>) -> Self { Self::At { subject: subject.into(), source: Box::new(self) } }
+
+    #[must_use]
+    pub fn during(self, operation: impl Into<Cow<'static, str>>) -> Self { Self::During { operation: operation.into(), source: Box::new(self) } }
 
     pub(crate) fn within(self, environment: Option<Name>) -> Self {
         match (self.recovery(), environment) {
@@ -359,7 +338,7 @@ impl From<PlanError> for DeploymentError {
     fn from(value: PlanError) -> Self {
         match value {
             PlanError::Refused(refusals) => Self::Refused { refusals, environment: None },
-            value => Self::Plan(Box::new(value)),
+            value => Self::foreign(FailureClass::Refused, value),
         }
     }
 }
@@ -372,11 +351,17 @@ macro_rules! converted {
     )+};
 }
 
+macro_rules! foreign {
+    ($($source:ty => $class:expr),+ $(,)?) => {
+        converted! { $($source => |value| Self::foreign($class(&value), value)),+ }
+    };
+}
+
 converted! {
     bollard::errors::Error => |value| DockerError::from(value).into(),
-    crate::requests::DaemonError => |value| Self::Daemon(Box::new(value)),
+    serde_json::Error => |value| Self::foreign(FailureClass::Defect, value).during("write a value as JSON"),
+    serde_path_to_error::Error<serde_json::Error> => |value| Self::foreign(FailureClass::Refused, value).during("read the recorded JSON value"),
     DefinitionError => |value| Self::Definition(Box::new(value)),
-    DeliveryError => |value| Self::Delivery(Box::new(value)),
     DnsError => |value| AccountError::from(value).into(),
     Failure<Address, ProviderError> => |value| match value {
         Failure::Change(error) => error.into(),
@@ -390,6 +375,32 @@ converted! {
     (Name, ProjectError) => |value| Self::from(value.1).at(Segment::App(value.0)),
     ProviderError => |value| AccountError::from(value).into(),
     SourceError => |value| BuildError::from(value).into(),
+}
+
+foreign! {
+    io::Error => FailureClass::from,
+    std::sync::Arc<PathError> => |_| FailureClass::Unavailable,
+    zirbana_docker::devices::DeviceError => |_| FailureClass::Unavailable,
+    zirbana_machine::docker::PreparationError => |_| FailureClass::Unavailable,
+    zirbana_monitoring::InvalidSetting => |_| FailureClass::Refused,
+    zirbana_telemetry::export::DeliveryError => |_| FailureClass::Unavailable,
+    BuildError => class::build,
+    CheckoutError => CheckoutError::class,
+    DeliveryError => class::delivery,
+    DockerError => class::docker,
+    LimaError => |_| FailureClass::Unavailable,
+    MachineError => class::machine,
+    ProjectError => |error: &_| match error {
+        ProjectError::Unread { source, .. } => source.as_ref().into(),
+        ProjectError::Unavailable { .. } => FailureClass::Unavailable,
+        _ => FailureClass::Refused,
+    },
+    RecordError => |_| FailureClass::Refused,
+    RegistryError => class::registry,
+    RouteError => |_| FailureClass::Unavailable,
+    ServiceError => |_| FailureClass::Unavailable,
+    StoreError => |error: &_| if matches!(error, StoreError::Query(_)) { FailureClass::Refused } else { FailureClass::Unavailable },
+    ValkeyError => |_| FailureClass::Unavailable,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

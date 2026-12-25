@@ -28,11 +28,12 @@ use self::report::{Effect, Location, Outcome, ProviderImpact, Removal, Stage, Ta
 use self::resources::Resources;
 use crate::DeploymentError;
 use crate::accounts::AccountError;
+use crate::changes::change;
 use crate::host::{Host, Run};
 use crate::machines::connections::Connections;
 use crate::ownership::{WorkloadLabel, labelled};
 use crate::state::{Claim, Snapshot, claimed, environment};
-use crate::suppliers::{Suppliers, change};
+use crate::suppliers::Suppliers;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

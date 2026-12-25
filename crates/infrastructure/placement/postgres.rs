@@ -11,19 +11,6 @@ use crate::errors::none;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(crate) const ENGINE_ROLE_SUFFIX: usize = {
-    const fn longest(roles: &[EngineRole]) -> usize {
-        match roles {
-            [] => 0,
-            [role, rest @ ..] => {
-                let (length, remaining) = (suffix(*role).len(), longest(rest));
-                if length > remaining { length } else { remaining }
-            }
-        }
-    }
-    longest(EngineRole::VARIANTS)
-};
-
 pub(crate) const MAX_IDENTIFIER_LENGTH: usize = 63;
 
 pub const POOLER: &str = "pgbouncer";
@@ -61,6 +48,8 @@ pub fn parameters(installation: &Installation, settings: &BTreeMap<String, Setti
 pub fn image(installation: &Installation) -> ImageDigest {
     if installation.is_spatial() { IMAGES.get("postgres_spatial").expect("a published OCI image") } else { ServiceEngine::Postgres.image() }.clone()
 }
+
+pub(crate) fn longest_name() -> usize { MAX_IDENTIFIER_LENGTH - EngineRole::VARIANTS.iter().map(|role| suffix(*role).len()).max().unwrap_or_default() }
 
 #[must_use]
 pub fn engine_role(native_name: &str, role: EngineRole) -> String { format!("{native_name}{}", suffix(role)) }
