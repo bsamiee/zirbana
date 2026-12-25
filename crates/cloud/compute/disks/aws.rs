@@ -2,7 +2,7 @@ use core::num::NonZero;
 
 use async_trait::async_trait;
 use aws_sdk_ec2::types::{self, ResourceType, SnapshotState, VolumeAttachmentState, VolumeState};
-use jiff::Timestamp;
+use aws_smithy_types_convert::date_time::DateTimeExt;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, write_error};
 use zirbana_accounts::ec2::{Regional, made, owner_tags};
@@ -85,7 +85,7 @@ impl Kind<Account> for Snapshot {
     const REPLAY: Replay = Replay::Mark;
 
     async fn observe(_: &Account, native: Regional<types::Snapshot>) -> Result<Observation<Self>, ProviderError> {
-        let created_at = native.start_time().and_then(|at| Timestamp::new(at.secs(), at.subsec_nanos().try_into().ok()?).ok());
+        let created_at = native.start_time().and_then(|at| at.to_jiff().ok());
         let observed = Self { bytes: bytes(native.volume_size()), source: native.volume_id().map(str::to_owned), created_at };
         Ok(Observation {
             failure: (native.state() == Some(&SnapshotState::Error)).then(|| native.state_message().unwrap_or("the EBS snapshot failed").to_owned()),

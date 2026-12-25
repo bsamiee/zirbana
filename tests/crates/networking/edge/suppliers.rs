@@ -1,21 +1,25 @@
 #![cfg(target_os = "linux")]
 
 use core::iter;
+use core::sync::atomic::{AtomicUsize, Ordering};
+use core::time::Duration;
 use std::collections::BTreeMap;
 
+use async_trait::async_trait;
 use futures::future::join;
+use http::{Method, StatusCode};
 use proptest::collection::btree_map;
 use proptest::option;
 use proptest::prelude::Strategy;
 use proptest::sample::select;
 use proptest::test_runner::{TestCaseError, TestRunner};
-use reqwest::Method;
+use rstest::rstest;
 use serde_json::{Value, json};
 use url::Url;
 use uuid::Uuid;
 use zirbana_accounts::cloudflare::Client;
-use zirbana_accounts::Recorded;
-use zirbana_accounts_tests::{Internet, Outcome, Shelf, bought, connected, converges, keeps_the_contract, online};
+use zirbana_accounts::{ProviderError, Recorded, Refusal};
+use zirbana_accounts_tests::{Bytes, Cloud, Internet, Outcome, Reply, Request, Shelf, bought, connected, converges, keeps_the_contract, online, reply};
 use zirbana_edge::Tunnel;
 use zirbana_edge::cloudflare::{CacheRules, Tunnels};
 
@@ -23,6 +27,57 @@ use zirbana_edge::cloudflare::{CacheRules, Tunnels};
 
 const ACCOUNT: &str = "00000000000000000000000000000004";
 const HOSTS: [&str; 6] = ["shop.example.com", "api.example.com", "v1.api.example.com", "*.example.com", "*.api.example.com", "*.v1.api.example.com"];
+
+#[derive(Debug, Clone, Copy)]
+enum Look {
+    Nobody,
+    Current,
+    OneBehind,
+    Unread,
+    Deleted,
+    Replaced,
+}
+
+#[derive(Debug)]
+struct Connectors {
+    shelf: Shelf,
+    seen: AtomicUsize,
+    looks: &'static [Look],
+}
+
+#[async_trait]
+impl Cloud for Connectors {
+    async fn answer(&self, request: Request<Bytes>) -> Reply {
+        let asked = request.uri().path().strip_suffix("/connections").filter(|_| request.method() == Method::GET).map(str::to_owned);
+        let Some(tunnel) = asked else { return self.shelf.answer(request).await };
+        let sent = async |method: Method, path: &str, body: Value| self.shelf.answer(Request::builder().method(method).uri(path).body(Bytes::from(body.to_string())).unwrap_or_default()).await;
+        let configurations = format!("{tunnel}/configurations");
+        let held = sent(Method::GET, &configurations, Value::Null).await;
+        let held = str::from_utf8(held.body()).ok().and_then(|text| text.parse::<Value>().ok()).unwrap_or_default();
+        let version = held.pointer("/result/version").and_then(Value::as_i64).unwrap_or_default();
+        let replica = |id: &str, runs: i64, connections: Value| json!({ "id": id, "config_version": runs, "conns": connections });
+        let connectors = match self.looks.get(self.seen.fetch_add(1, Ordering::Relaxed)).or(self.looks.last()) {
+            Some(Look::Current) => json!([replica("new", version, json!([{}])), replica("gone", version - 1, Value::Null)]),
+            Some(Look::OneBehind) => json!([replica("new", version, json!([{}])), replica("old", version - 1, json!([{}]))]),
+            Some(Look::Unread) => return reply(StatusCode::NOT_IMPLEMENTED, ""),
+            Some(Look::Replaced) => {
+                sent(Method::PUT, &configurations, json!({ "config": { "ingress": [{ "service": "http_status:404" }] } })).await;
+                json!([replica("new", version + 1, json!([{}]))])
+            }
+            Some(Look::Deleted) => {
+                sent(Method::DELETE, &tunnel, Value::Null).await;
+                json!([])
+            }
+            Some(Look::Nobody) | None => json!([]),
+        };
+        reply(StatusCode::OK, json!({ "success": true, "result": connectors }).to_string())
+    }
+
+    async fn reset(&self) -> Outcome {
+        self.seen.store(0, Ordering::Relaxed);
+        self.shelf.reset().await
+    }
+}
 
 async fn nothing() -> Outcome { Ok(()) }
 
@@ -121,6 +176,27 @@ fn routes_changed_at_the_same_moment_all_stay() -> Outcome {
     })
 }
 
+#[rstest]
+#[case::every_connector_runs_it(&[Look::Nobody, Look::OneBehind, Look::Current], None)]
+#[case::a_look_fails_between(&[Look::OneBehind, Look::Unread, Look::Current], None)]
+#[case::another_writer_replaced_it(&[Look::Replaced, Look::Current], None)]
+#[case::deleted_meanwhile(&[Look::OneBehind, Look::Deleted, Look::Current], Some(Refusal::Absent))]
+#[case::one_never_follows(&[Look::OneBehind], Some(Refusal::State("the connector does not run its current routes")))]
+fn a_hostname_is_served_once_every_connector_runs_its_route(#[case] looks: &'static [Look], #[case] refused: Option<Refusal>) -> Outcome {
+    online(Connectors { shelf: shelf(), seen: AtomicUsize::new(0), looks }, async |_| {
+        let (tunnels, owner) = (Tunnels::new(Client::connect("token")?, Uuid::from_u128(4)), Uuid::new_v4());
+        let held = Recorded { identity: bought::<Tunnel>(&*tunnels, (), owner).await?.identity, owner: Some(owner) };
+        let routes = changed([("shop.example.com", Some(8000))])?;
+        let served = tunnels.serve(&held, &routes, Duration::from_mins(1), async |_| Ok::<_, ProviderError>(())).await;
+        assert_eq!(served.as_ref().err().and_then(ProviderError::refusal), refused, "{looks:?} ended as {served:?}");
+        if served.is_ok() {
+            let left = tunnels.require(&held).await?.observed.routes.unwrap_or_default();
+            assert_eq!(left, BTreeMap::from([("shop.example.com".to_owned(), origin(8000))]), "{looks:?}");
+        }
+        Ok(())
+    })
+}
+
 // --- [CACHE_RULES]
 
 #[test]
@@ -141,9 +217,11 @@ fn a_cache_rule_comes_back_after_an_edit_and_leaves_those_of_others() -> Outcome
             let rule = held().await?.pop().ok_or("the rule is missing")?;
             let id = rule.pointer("/id").and_then(Value::as_str).unwrap_or_default();
             let stated = |field: &str| rule.get(field).cloned();
-            let by_hand = json!({ "ref": stated("ref"), "expression": stated("expression"), "action": stated("action"), "description": format!("keep owning-request={owner} until May"), "enabled": false });
+            let by_hand =
+                json!({ "ref": stated("ref"), "expression": stated("expression"), "action": stated("action"), "description": format!("keep owning-request={owner} until May"), "enabled": false });
             client.write::<Value>(client.request(Method::PATCH, ["zones", "shop", "rulesets", "held", "rules", id])?.json(&by_hand)).await?;
-            let later = json!({ "ref": "later", "expression": "true", "action": "set_cache_settings", "action_parameters": { "edge_ttl": { "mode": "override_origin", "default": 60 } }, "enabled": true });
+            let later =
+                json!({ "ref": "later", "expression": "true", "action": "set_cache_settings", "action_parameters": { "edge_ttl": { "mode": "override_origin", "default": 60 } }, "enabled": true });
             client.write::<Value>(client.request(Method::POST, ["zones", "shop", "rulesets", "held", "rules"])?.json(&later)).await?;
             Ok(rule)
         };
@@ -154,14 +232,22 @@ fn a_cache_rule_comes_back_after_an_edit_and_leaves_those_of_others() -> Outcome
         converges(internet, edited, async |_| Ok(rules.respect_origin("api.example.com", owner).await?), settled).await?;
         let rows = held().await?;
         let last = rows.last().ok_or("the rule is missing")?;
-        assert_eq!((rows.len(), last.pointer("/enabled"), last.pointer("/action_parameters/edge_ttl/mode")), (3, Some(&json!(true)), Some(&json!("bypass_by_default"))), "it decides over a later rule: {rows:?}");
+        assert_eq!(
+            (rows.len(), last.pointer("/enabled"), last.pointer("/action_parameters/edge_ttl/mode")),
+            (3, Some(&json!(true)), Some(&json!("bypass_by_default"))),
+            "it decides over a later rule: {rows:?}"
+        );
         assert_eq!(last.pointer("/description"), Some(&json!(format!("keep until May owning-request={owner}"))), "a team's words stay");
 
         internet.written();
         rules.withdraw("api.example.com", Uuid::from_u128(8)).await?;
         assert_eq!(internet.written(), 0, "another owner has no rule here");
         rules.withdraw("api.example.com", owner).await?;
-        assert_eq!(held().await?.iter().filter_map(|rule| rule.pointer("/expression")?.as_str().map(str::to_owned)).collect::<Vec<_>>(), ["http.host eq \"api.example.com\"", "true"], "the rules of others stay");
+        assert_eq!(
+            held().await?.iter().filter_map(|rule| rule.pointer("/expression")?.as_str().map(str::to_owned)).collect::<Vec<_>>(),
+            ["http.host eq \"api.example.com\"", "true"],
+            "the rules of others stay"
+        );
         Ok(())
     })
 }
