@@ -98,11 +98,17 @@ impl Client {
 
     pub async fn process(&self, command: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<Process<SshError>, SshError> {
         let line = quoted(command)?;
-        let name = String::from_utf8_lossy(&line).into_owned();
-        let mut session = self.session().await?;
-        let write = session.write.clone();
-        session.request("request command execution", NoExitStatus::Refused, write.exec(true, line)).await?;
-        Ok(process(session, name))
+        started(self.session().await?, line).await
+    }
+
+    pub async fn hold(&self, command: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<Process<SshError>, SshError> {
+        const HELD_AND_FREE: u32 = 2;
+        let line = quoted(command)?;
+        let session = match self.0.places.clone().try_acquire_many_owned(HELD_AND_FREE).ok().and_then(|mut places| places.split(1)) {
+            Some(place) => self.occupied(place).await?,
+            None => self.reconnect().await?.session().await?,
+        };
+        started(session, line).await
     }
 
     pub async fn subsystem(&self, name: &str) -> Result<Process<SshError>, SshError> {
@@ -111,6 +117,12 @@ impl Client {
         session.request("request a subsystem", NoExitStatus::Refused, write.request_subsystem(true, name)).await?;
         Ok(process(session, format!("subsystem {name}")))
     }
+}
+
+async fn started(mut session: DropGuard<Session, fn(Session)>, line: Vec<u8>) -> Result<Process<SshError>, SshError> {
+    let (name, write) = (String::from_utf8_lossy(&line).into_owned(), session.write.clone());
+    session.request("request command execution", NoExitStatus::Refused, write.exec(true, line)).await?;
+    Ok(process(session, name))
 }
 
 fn process(mut session: DropGuard<Session, fn(Session)>, command: String) -> Process<SshError> {
@@ -147,9 +159,12 @@ fn signalled(signal: Sig) -> Result<ExitStatus, NoExitStatus> {
 
 impl Client {
     pub(crate) async fn session(&self) -> Result<DropGuard<Session, fn(Session)>, SshError> {
-        let failed = |source| self.failure("open a session", source);
         let waiting = self.0.places.clone().acquire_owned();
-        let place = self.0.state.ended.run_until_cancelled(waiting).await.and_then(Result::ok).ok_or_else(|| failed(russh::Error::Disconnect))?;
+        let place = self.0.state.ended.run_until_cancelled(waiting).await.and_then(Result::ok).ok_or_else(|| self.failure("open a session", russh::Error::Disconnect))?;
+        self.occupied(place).await
+    }
+
+    async fn occupied(&self, place: OwnedSemaphorePermit) -> Result<DropGuard<Session, fn(Session)>, SshError> {
         let connection = self.clone();
         let opening = tokio::spawn(async move {
             let (read, write) = connection.opened().await?.split();
@@ -160,7 +175,7 @@ impl Client {
             let session = Session { read, write: Arc::new(write), refusals: VecDeque::new(), is_running: false, connection, runtime: Handle::current(), _place: place };
             Ok(DropGuard::new(session, Session::abandon as fn(Session)))
         });
-        opening.await.unwrap_or(Err(russh::Error::Disconnect)).map_err(failed)
+        opening.await.unwrap_or(Err(russh::Error::Disconnect)).map_err(|source| self.failure("open a session", source))
     }
 
     async fn opened(&self) -> Result<Channel<Msg>, russh::Error> {
