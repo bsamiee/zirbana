@@ -32,13 +32,13 @@ Each archive holds one database at one moment, and archives of different databas
 
 ## [02]-[RUNS]
 
-With `schedule`, `apply` installs a systemd timer on each machine that hosts a covered database. It runs there without your computer. New databases, schedules and credentials reach the timer with the next `apply`.
+With `schedule`, `apply` installs a systemd timer on each machine that hosts a covered database. It runs there without your computer. New databases, schedules and credentials reach the timer with the next `apply`. `every` is a time that a day or a week repeats, such as `6h` or `7d`. Others, such as `36h` or `2d`, are refused, as no restart would keep them. A run missed while the machine was off starts with the machine.
 
 - First run comes with the next slot of the timer. Run `zirbana backup create production` for an archive at once
 - State an interval that divides a day, or whole hours that divide a week, such as `6h`, `24h` or `7d`. Its slots are fixed in UTC
 - Slots missed while the machine was off run once after it starts
 - Any other interval, such as `36h`, counts from the last run, and a run also follows 15 minutes after each start of the machine
-- Databases of a machine follow one another. Runs end after `every`, and a database they did not reach gets no archive
+- Databases of a machine follow one another. Runs end after `within`, or after `every` where it is omitted, so a run that hangs holds no later one back. A database they did not reach gets no archive
 - Each archive needs free disk for a compressed copy in Docker's storage and another in the temporary folder
 
 `apply` copies the credential variables of the store to the machine. Use a credential that does not expire. If none of them is set, the machine signs in to AWS, Google or Azure as itself, and not as your computer.

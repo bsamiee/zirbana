@@ -18,11 +18,11 @@ use zirbana_machine::Machine;
 use zirbana_machine::commands::{Privilege, shell};
 use zirbana_service_manager::plan::Action;
 use zirbana_service_manager::supervision::{Check, Restart, Scope, Start};
-use zirbana_service_manager::{ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager};
+use zirbana_service_manager::{ProcessState, Readiness, Service, ServiceError, ServiceId, ServiceManager};
 use zirbana_ssh::{Client, ClientConfig};
 use zirbana_ssh_tests::Container;
 
-use super::fixtures::{PARALLEL, PREFIX, actions, first, manager, sleeper};
+use super::fixtures::{HOURLY, PARALLEL, PREFIX, actions, first, manager, sleeper};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -46,7 +46,7 @@ fn service() -> impl Strategy<Value = Service> {
         start,
         restart: if scheduled { Restart::Never } else { restart },
         after: after.map(str::to_owned).into_iter().collect(),
-        schedule: scheduled.then_some(Schedule::Interval(Duration::from_hours(1))),
+        schedule: scheduled.then_some(HOURLY),
         environment: environment.then(|| ("REGION".to_owned(), "west 1".to_owned())).into_iter().collect(),
         program: program.to_owned(),
         arguments: (!argument.is_empty()).then(|| argument.to_owned()).into_iter().collect(),

@@ -79,6 +79,31 @@ pub enum Field {
     Logs,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Period {
+    minutes: NonZero<u16>,
+}
+
+impl Period {
+    #[must_use]
+    pub const fn from_mins(minutes: NonZero<u16>) -> Option<Self> {
+        const HOUR: u16 = 60;
+        const DAY: u16 = 24 * HOUR;
+        const WEEK: u16 = 7 * DAY;
+        match minutes.get() {
+            step if DAY.is_multiple_of(step) || (step.is_multiple_of(HOUR) && WEEK.is_multiple_of(step)) => Some(Self { minutes }),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn minutes(self) -> NonZero<u16> { self.minutes }
+}
+
+impl From<Period> for Duration {
+    fn from(Period { minutes }: Period) -> Self { Self::from_mins(minutes.get().into()) }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "When a daemon or container starts."))]
 #[serde(rename_all = "lowercase")]

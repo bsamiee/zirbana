@@ -1,5 +1,4 @@
 use core::num::NonZero;
-use core::time::Duration;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::{env, io};
@@ -17,8 +16,8 @@ use zirbana_filesystem::Download;
 use zirbana_machine::commands::{Privilege, shell};
 use zirbana_machine::{Machine, MachineError};
 use zirbana_service_manager::plan::Plan;
-use zirbana_service_manager::supervision::Start;
-use zirbana_service_manager::{Manager, Schedule, Service, ServiceError, ServiceId, ServiceManager};
+use zirbana_service_manager::supervision::{Period, Start};
+use zirbana_service_manager::{Manager, Schedule, Service, ServiceError, ServiceId, ServiceManager, Timing};
 
 use super::daemons::{manager, scope_of, service_name};
 use crate::DeploymentError;
@@ -30,7 +29,7 @@ use crate::suppliers::unsupported_by;
 
 const CURRENT: &str = "current";
 
-pub(crate) const CLEANUP_INTERVAL: Duration = Duration::from_mins(15);
+pub(crate) const CLEANUP_INTERVAL: Period = Period::from_mins(NonZero::new(15).unwrap()).unwrap();
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -110,7 +109,7 @@ pub fn timer(services: &ServiceManager, home: EngineHome<'_>) -> Result<Service,
     };
     let paths = owned.iter().map(PathBuf::as_path).chain([engine_path(home).as_path()]).map(text).collect::<Result<Vec<_>, _>>()?;
     let arguments = ["-c".to_owned(), script.to_owned(), id.name.clone()].into_iter().chain(paths).chain(["prune".to_owned()]).chain(selection).collect();
-    Ok(Service { id, program: "/bin/sh".to_owned(), arguments, schedule: Some(Schedule::Interval(CLEANUP_INTERVAL)), background: true, .. })
+    Ok(Service { id, program: "/bin/sh".to_owned(), arguments, schedule: Some(Schedule { timing: Timing::Interval(CLEANUP_INTERVAL), within: CLEANUP_INTERVAL.into() }), background: true, .. })
 }
 
 fn versioned(arch: &str, system: &str, abi: &str, digest: &[u8; 32]) -> String { format!("{}+{arch}-{system}-{abi}.{}", Version::VERSION, hex::encode(digest)) }

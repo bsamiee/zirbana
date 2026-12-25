@@ -7,11 +7,12 @@ use futures::StreamExt;
 use tokio::time::timeout;
 use zirbana_machine::Machine;
 use zirbana_service_manager::plan::Action;
-use zirbana_service_manager::supervision::{Check, Restart, Scope, Signal};
-use zirbana_service_manager::{Control, LogEntry, LogStart, ProcessState, Readiness, Schedule, Service, ServiceError, Severity};
+use zirbana_service_manager::supervision::{Check, Period, Restart, Scope, Signal, Stop};
+use zirbana_service_manager::{Control, LogEntry, LogStart, ProcessState, Readiness, Schedule, Service, ServiceError, Severity, Timing};
 use zirbana_ssh_tests::Container;
+use zirbana_terminal::process::ExitStatus;
 
-use super::fixtures::{PARALLEL, PREFIX, actions, first, manager, sleeper};
+use super::fixtures::{HOURLY, PARALLEL, PREFIX, actions, first, manager, sleeper};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -93,11 +94,39 @@ async fn a_change_that_loses_its_connection_is_reverted_through_a_new_one() -> R
 }
 
 #[tokio::test]
+async fn a_run_missed_while_the_machine_was_off_starts_with_its_timer_and_ends_after_its_time() -> Result<(), Box<dyn Error>> {
+    const MISSED: &str = r#"systemctl stop "$1" && touch -d '8 days ago' "/var/lib/systemd/timers/stamp-$1" && systemctl start "$1""#;
+    let (container, client) = Container::start().await?;
+    let services = manager(Machine::from(client)).await?;
+    let weekly = Timing::Interval(const { Period::from_mins(NonZero::new(7 * 24 * 60).unwrap()).unwrap() });
+    let export = Service {
+        program: "/bin/sh".to_owned(),
+        arguments: vec!["-c".to_owned(), "trap : TERM; while :; do sleep 0.1; done".to_owned()],
+        restart: Restart::Never,
+        schedule: Some(Schedule { timing: weekly, within: Duration::from_secs(2) }),
+        stop: Stop { signal: None, within: Duration::from_secs(1) },
+        ..sleeper("export", Scope::System, "")
+    };
+    services.reconcile(PREFIX, slice::from_ref(&export), PARALLEL).await.map_err(first)?;
+    let process = async || services.status(Scope::System, &export.id.name).await.map(|status| status.unwrap_or_default().process);
+    assert_eq!(process().await?, ProcessState::NotLoaded, "nothing was missed yet");
+    container.exec(&["sh", "-c", MISSED, "sh", &format!("{}.timer", export.id.name)])?;
+    let ended = async {
+        while !matches!(process().await?, ProcessState::Ended(_)) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        process().await
+    };
+    assert_eq!(timeout(Duration::from_secs(20), ended).await??, ProcessState::Ended(ExitStatus::Signalled(9)));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_schedule_and_a_service_take_over_a_name_from_each_other() -> Result<(), Box<dyn Error>> {
     let (_container, client) = Container::start().await?;
     let services = manager(Machine::from(client)).await?;
     let daemon = sleeper("export", Scope::System, "600");
-    let timer = Service { program: "/usr/bin/true".to_owned(), arguments: Vec::new(), restart: Restart::Never, schedule: Some(Schedule::Interval(Duration::from_hours(1))), ..daemon.clone() };
+    let timer = Service { program: "/usr/bin/true".to_owned(), arguments: Vec::new(), restart: Restart::Never, schedule: Some(HOURLY), ..daemon.clone() };
     let status = async || services.status(Scope::System, &daemon.id.name).await.map(Option::unwrap_or_default);
     for wanted in [&timer, &daemon, &timer] {
         services.reconcile(PREFIX, slice::from_ref(wanted), PARALLEL).await.map_err(first)?;

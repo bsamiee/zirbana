@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::fs::Metadata;
@@ -106,7 +107,7 @@ async fn expire(docker: &Docker, home: EngineHome<'_>, now: Timestamp, bound: No
     let expired = docker.remove_expired(Sweep { namespace: &NAMESPACE, home: &identity, deadlines: &deadlines, now, bound }).await;
     let pruning = async {
         let EngineHome::User(_) = home else { return Ok(()) };
-        let (built, recent) = (NAMESPACE.key(WorkloadLabel::Build), now - CLEANUP_INTERVAL);
+        let (built, recent) = (NAMESPACE.key(WorkloadLabel::Build), now - Duration::from(CLEANUP_INTERVAL));
         let is_needed = |held: &Image| held.label(&built).is_none() || !held.names.is_empty() || held.tagged.is_some_and(|tagged| tagged >= recent);
         Ok(docker.prune_images(is_needed, bound).await.map(drop)?)
     };
