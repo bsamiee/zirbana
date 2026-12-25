@@ -15,6 +15,7 @@ use aws_smithy_types::error::ErrorMetadata;
 use bytes::Bytes;
 use futures::TryStreamExt;
 use google_cloud_gax::error;
+use google_cloud_gax::error::rpc::Status;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::redirect::Policy;
 use reqwest::{Method, StatusCode, Url};
@@ -50,6 +51,11 @@ fn serve(answers: Vec<String>) -> Result<(Client, JoinHandle<io::Result<usize>>)
 }
 
 fn answer(status: &str, body: &str) -> String { format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()) }
+
+fn limited(body: &'static str) -> error::Error {
+    let status = Status::try_from(&Bytes::from_static(body.as_bytes())).unwrap_or_default();
+    error::Error::service_with_http_metadata(status, Some(403), None)
+}
 
 fn throttled() -> error::Error { error::Error::http(429, HeaderMap::from_iter([(RETRY_AFTER, 7.into())]), Bytes::new()) }
 
@@ -145,6 +151,9 @@ async fn an_aws_write_without_a_connection_or_a_credential_took_no_effect() -> R
 
 #[rstest]
 #[case::throttled_to_the_end(error::Error::exhausted(throttled()), Some(429), true)]
+#[case::over_the_rate_of_an_older_service(limited(r#"{"error":{"code":403,"message":"Rate Limit Exceeded","errors":[{"domain":"usageLimits","reason":"rateLimitExceeded"}]}}"#), Some(429), true)]
+#[case::over_the_operations_it_may_run(limited(r#"{"error":{"code":403,"message":"Rate Limit Exceeded","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"CONCURRENT_OPERATIONS_QUOTA_EXCEEDED"}]}}"#), Some(429), true)]
+#[case::without_the_permission(limited(r#"{"error":{"code":403,"message":"Required permission","errors":[{"domain":"global","reason":"forbidden"}]}}"#), Some(403), true)]
 #[case::unanswered(error::Error::timeout("no answer within a minute"), None, false)]
 #[case::failed_inside(error::Error::exhausted(error::Error::http(503, HeaderMap::new(), Bytes::new())), Some(503), false)]
 #[case::without_a_credential(error::Error::authentication(error::CredentialsError::from_msg(false, "invalid_grant")), Some(401), true)]

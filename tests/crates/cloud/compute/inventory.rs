@@ -124,6 +124,6 @@ async fn an_unread_kind_leaves_its_resources_unknown_and_the_others_listed() -> 
     let found = compute.survey(&Records::default(), &wanted).await;
     let disks = found.disks.as_ref().ok_or("no disks")?;
     assert!(found.machines.resources.is_empty() && !found.machines.failures.is_empty() && found.machines.absent.is_empty(), "{found:?}");
-    assert_eq!((holder(disks, "data"), disks.absent.len(), disks.failures.len()), (Some(&Holder::Nobody), 1, 1), "a volume that answers 404 is absent, and its machine was not read");
+    assert_eq!((holder(disks, "data"), disks.absent.len(), disks.failures.len()), (Some(&Holder::Nobody), 0, 1), "a listed volume is not absent as well, and its machine was not read");
     Ok(())
 }
