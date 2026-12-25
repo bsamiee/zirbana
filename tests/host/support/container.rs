@@ -2,17 +2,15 @@ use core::time::Duration;
 use std::io::{self, ErrorKind};
 
 use bollard::container::LogOutput;
-use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, ContainerCreateResponse, HostConfig, HostConfigLogConfig, PortBinding};
 use bollard::query_parameters::{CreateContainerOptions, LogsOptions};
 use futures::TryStreamExt;
 use tokio::time::timeout;
-use zirbana_docker::containers::exec::{Exit, ExitCause};
+use zirbana_docker::Docker;
 use zirbana_docker::projects::warn;
-use zirbana_docker::{Docker, DockerError};
 use zirbana_docker_tests::Object;
 
-use super::{own, paired, unique};
+use super::{own, unique};
 
 // --- [SERVERS] --------------------------------------------------------------------------
 
@@ -47,12 +45,10 @@ pub(crate) async fn run_image(docker: &Docker, image: &str, command: &[&str]) ->
         let ContainerCreateResponse { id, warnings } = docker.api().create_container(Some(options), body).await.map_err(io::Error::other)?;
         warn(&id, warnings);
         docker.api().start_container(&id, None).await.map_err(io::Error::other)?;
-        let exit = exit_code(docker.wait_exit(&id, None).await)?;
-        let inspect =
-            async { docker.api().inspect_container(&id, None).await.map_err(io::Error::other)?.image.ok_or_else(|| io::Error::other(format!("Docker omitted the image ID of container `{id}`"))) };
-        let (inspected, logs) = tokio::join!(inspect, output(docker, &id));
-        let (image_id, (stdout, stderr)) = paired(inspected, logs, || [format!("inspect container `{id}`"), format!("read logs for container `{id}`")])?;
-        Ok((image_id, exit, stdout, stderr))
+        let exit = docker.wait_exit(&id, None).await.map_err(io::Error::other)?.status;
+        let used = docker.container(&id).await.map_err(io::Error::other)?.and_then(|held| held.image).ok_or_else(|| io::Error::other(format!("Docker lost container `{id}`")))?;
+        let (stdout, stderr) = output(docker, &id).await?;
+        Ok((used, exit, stdout, stderr))
     };
     Ok(timeout(Duration::from_secs(30), running).await.map_err(io::Error::from).flatten()?)
 }
@@ -72,16 +68,4 @@ async fn output(docker: &Docker, id: &str) -> io::Result<(Vec<u8>, Vec<u8>)> {
             Ok((stdout, stderr))
         })
         .await
-}
-
-// --- [WAIT] ----------------------------------------------------------------------------
-
-pub(super) fn exit_code(outcome: Result<Exit, DockerError>) -> io::Result<i64> {
-    match outcome {
-        Ok(Exit { status, cause: Some(ExitCause::Engine(error)) }) => Err(io::Error::other(Error::DockerContainerWaitError { error, code: status })),
-        Ok(Exit { status, .. }) => Ok(status),
-        Err(source @ DockerError::Missing { .. }) => Err(io::Error::new(ErrorKind::UnexpectedEof, source)),
-        Err(DockerError::Io(source)) => Err(source),
-        Err(source) => Err(io::Error::other(source)),
-    }
 }
