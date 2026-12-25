@@ -1,7 +1,6 @@
 use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
 
@@ -19,7 +18,6 @@ use zirbana::names::Name;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Segment};
 use zirbana::resource::postgres::Setting;
-use zirbana_docker::containers::is_running;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Project};
 use zirbana_placement::catalog::{Generated, Requirements, Routing, ServiceEngine, interface, ports, requirements};
@@ -37,8 +35,7 @@ use self::postgres::queues::{QueueRequest, roles};
 use self::postgres::schemas::{SchemaInput, SchemaInputs};
 use self::postgres::{DatabaseRequest, InstalledServer};
 use crate::containers::{ContainerHost, pinned, planned};
-use crate::record::{self, CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, Unrecorded, draw_credentials, draw_secrets};
-use crate::state::Claim;
+use crate::record::{CredentialKind, CredentialRequest, InstanceRecord, Record, ShareCredentials, draw_credentials, draw_secrets};
 use crate::worker::{draining_receivers, exchanges};
 use crate::{DeploymentError, FailureClass, RecordError};
 
@@ -47,6 +44,7 @@ use crate::{DeploymentError, FailureClass, RecordError};
 pub(crate) mod containers;
 pub(crate) mod ports;
 pub(crate) mod postgres;
+mod removal;
 pub(crate) mod seaweedfs;
 pub(crate) mod traefik;
 pub(crate) mod valkey;
@@ -76,19 +74,6 @@ impl<'target> ServiceTarget<'target> {
             _ => Err(DeploymentError::Unsupported { target: self.stored.name.clone(), reason: "no question lists what this server holds".to_owned() }),
         }
     }
-}
-
-pub(crate) async fn record_unrecorded(docker: &Docker, project: &Project, name: &Name, claim: &Claim, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-    let (state, unit) = (claim.state(), project.container_name(name));
-    let Some((server, volume)) = docker.container(&unit).await?.filter(is_running).zip(docker.volume(&unit).await?) else { return Ok(()) };
-    let answered = ServiceTarget { docker, project, stored: state.services.stored(name)?, bound }.unrecorded().await;
-    let answered = answered.inspect_err(|error| tracing::warn!(instance = %name, error = %Report::new(error), "cannot list what the server holds, so a removal will keep its volume")).ok();
-    let unrecorded = answered.zip(record::created(&volume)).map(|(names, volume)| Unrecorded { volume, started: record::started(&server), names });
-    let recording = claim.update(|next| {
-        next.services.instances.get_mut(name).into_iter().for_each(|held| held.unrecorded.clone_from(&unrecorded));
-        Ok(())
-    });
-    recording.await
 }
 
 struct ShareRequest<'definition> {

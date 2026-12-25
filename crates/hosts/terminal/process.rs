@@ -1,13 +1,15 @@
 use core::fmt;
 use core::future::poll_fn;
 use core::pin::{Pin, pin};
-use core::task::{Context, Poll, ready};
+use core::task::{Context, Poll, Waker, ready};
 use core::time::Duration;
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
 use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::nonpoison::Mutex;
+use std::task::Wake;
 
 use rustix::process::setsid;
 use shlex::bytes::Quoter;
@@ -86,6 +88,7 @@ pub struct Process<Error> {
     output: Pin<Box<dyn AsyncRead + Send + Sync>>,
     ending: Option<ReusableBoxFuture<'static, Result<(ExitStatus, Capture), Error>>>,
     ended: Option<Result<(ExitStatus, Capture), Error>>,
+    halves: Arc<Halves>,
     refused: Arc<dyn Fn(CommandError) -> Error + Send + Sync>,
     checked: bool,
 }
@@ -93,9 +96,10 @@ pub struct Process<Error> {
 impl<Error> Unpin for Process<Error> {}
 
 impl<Error> Process<Error> {
-    fn poll_ending(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    fn poll_ending(&mut self, half: fn(&Halves) -> &Mutex<Waker>, cx: &Context<'_>) -> Poll<()> {
         if let Some(ending) = &mut self.ending {
-            self.ended = Some(ready!(ending.poll(cx)));
+            half(&self.halves).lock().clone_from(cx.waker());
+            self.ended = Some(ready!(ending.poll(&mut Context::from_waker(&self.halves.clone().into()))));
             self.ending = None;
         }
         Poll::Ready(())
@@ -139,11 +143,11 @@ impl<Error: core::error::Error + Send + Sync + 'static> Process<Error> {
         ending: impl Future<Output = Result<(ExitStatus, Capture), Error>> + Send + 'static,
         refused: impl Fn(CommandError) -> Error + Send + Sync + 'static,
     ) -> Self {
-        Self { command: command.into(), input: Some(Box::pin(input)), output: Box::pin(output), ending: Some(ReusableBoxFuture::new(ending)), ended: None, refused: Arc::new(refused), checked: false }
+        Self { command: command.into(), input: Some(Box::pin(input)), output: Box::pin(output), ending: Some(ReusableBoxFuture::new(ending)), ended: None, halves: Arc::default(), refused: Arc::new(refused), checked: false }
     }
 
     pub fn map_err<Mapped: core::error::Error + Send + Sync + 'static>(self, map: impl Fn(Error) -> Mapped + Clone + Send + Sync + 'static) -> Process<Mapped> {
-        let Self { command, input, output, ending, ended, refused, checked } = self;
+        let Self { command, input, output, ending, ended, halves, refused, checked } = self;
         let failed = map.clone();
         Process {
             command,
@@ -151,6 +155,7 @@ impl<Error: core::error::Error + Send + Sync + 'static> Process<Error> {
             output,
             ending: ending.map(|mut ending| ReusableBoxFuture::new(async move { poll_fn(|cx| ending.poll(cx)).await.map_err(failed) })),
             ended: ended.map(|ended| ended.map_err(&map)),
+            halves,
             refused: Arc::new(move |failure| map(refused(failure))),
             checked,
         }
@@ -176,7 +181,7 @@ impl<Error: core::error::Error + Send + Sync + 'static> Process<Error> {
         let mut receiving = pin!(async move {
             let mut stdout = Vec::new();
             self.read_to_end(&mut stdout).await?;
-            poll_fn(|cx| self.poll_ending(cx)).await;
+            poll_fn(|cx| self.poll_ending(|halves| &halves.reader, cx)).await;
             let (status, stderr) = self.ended.take().ok_or_else(|| io::Error::from(ErrorKind::NotConnected))??;
             Ok(CommandOutput { status, stdout, stderr: stderr.finish().into() })
         });
@@ -193,7 +198,7 @@ impl<Error: core::error::Error + Send + Sync + 'static> Process<Error> {
 
 impl<Error: core::error::Error + Send + Sync + 'static> AsyncRead for Process<Error> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, target: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        let ending = self.poll_ending(cx);
+        let ending = self.poll_ending(|halves| &halves.reader, cx);
         let held = target.filled().len();
         ready!(self.output.as_mut().poll_read(cx, target))?;
         if !self.checked || target.filled().len() > held || target.remaining() == 0 {
@@ -215,7 +220,7 @@ impl<Error: core::error::Error + Send + Sync + 'static> AsyncRead for Process<Er
 
 impl<Error> AsyncWrite for Process<Error> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        let ending = self.poll_ending(cx);
+        let ending = self.poll_ending(|halves| &halves.writer, cx);
         match &mut self.input {
             _ if bytes.is_empty() => Poll::Ready(Ok(0)),
             Some(input) if ending.is_pending() => input.as_mut().poll_write(cx, bytes),
@@ -224,15 +229,34 @@ impl<Error> AsyncWrite for Process<Error> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let ending = self.poll_ending(cx);
+        let ending = self.poll_ending(|halves| &halves.writer, cx);
         self.input.as_mut().filter(|_| ending.is_pending()).map_or(Poll::Ready(Ok(())), |input| input.as_mut().poll_flush(cx))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let ending = self.poll_ending(cx);
+        let ending = self.poll_ending(|halves| &halves.writer, cx);
         let closed = ready!(self.input.as_mut().filter(|_| ending.is_pending()).map_or(Poll::Ready(Ok(())), |input| input.as_mut().poll_shutdown(cx)));
         self.input = None;
         Poll::Ready(closed)
+    }
+}
+
+#[derive(Debug)]
+struct Halves {
+    reader: Mutex<Waker>,
+    writer: Mutex<Waker>,
+}
+
+impl Default for Halves {
+    fn default() -> Self { Self { reader: Mutex::new(Waker::noop().clone()), writer: Mutex::new(Waker::noop().clone()) } }
+}
+
+impl Wake for Halves {
+    fn wake(self: Arc<Self>) {
+        [&self.reader, &self.writer].into_iter().for_each(|half| {
+            let waker = half.lock().clone();
+            waker.wake();
+        });
     }
 }
 

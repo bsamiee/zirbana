@@ -2,14 +2,15 @@ use core::net::IpAddr;
 
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream};
+use jiff::Timestamp;
 use reqwest::{Method, Url};
 use serde::Deserialize;
 use serde_json::json;
-use serde_with::{DefaultOnNull, NoneAsEmptyString, serde_as};
+use serde_with::{NoneAsEmptyString, serde_as};
 use uuid::Uuid;
 use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Provider, ProviderError, Scope, Supplier, http};
 
-use crate::peers::{EnrollmentId, EnrollmentKey, EnrollmentKeySpec, IssuedKey, Peer, Peers};
+use crate::peers::{EnrollmentKey, EnrollmentKeySpec, IssuedKey, Peer, Peers};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -29,9 +30,10 @@ impl Client {
         Ok(Self { api: http::Client::new(PROVIDER, http::client()?, endpoint)?.authorized("Token", token)?, network })
     }
 
-    fn observe(Native { id, name, ip, ipv6, connected }: Native) -> Observation<Peer> {
-        let peer = Peer { addresses: ipv6.into_iter().chain([ip]).collect(), connected: Some(connected), routes: None };
-        Observation { name: Some(name), ..Observation::new(&id, &id, None, connected, peer) }
+    fn observe(Native { id, name, ip, ipv6, connected, approval_required, disapproval_reason, groups }: Native) -> Observation<Peer> {
+        let groups = groups.unwrap_or_default().into_iter().map(|group| group.id).collect();
+        let peer = Peer { addresses: ipv6.into_iter().chain([ip]).collect(), groups, connected: Some(connected), approved: !approval_required, expires: None, routes: None };
+        Observation { name: Some(name), failure: disapproval_reason, ..Observation::new(&id, &id, None, connected && peer.approved, peer) }
     }
 }
 
@@ -61,13 +63,24 @@ impl Supplier<Peer> for Client {
 
 #[async_trait]
 impl Peers for Client {
-    async fn create_enrollment_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<EnrollmentKey, ProviderError> {
-        let EnrollmentKeySpec { description, groups, ephemeral, .. } = spec;
-        let body = json!({ "name": description, "type": "one-off", "expires_in": spec.seconds(PROVIDER)?, "auto_groups": groups, "usage_limit": 1, "ephemeral": ephemeral });
-        self.api.write::<IssuedKey>(Method::POST, ["setup-keys"], &body).await.map(|key| key.issued(&self.network))
+    async fn enrollment_keys(&self) -> Result<Vec<EnrollmentKey>, ProviderError> {
+        #[derive(Deserialize)]
+        struct SetupKey {
+            id: String,
+            name: String,
+            expires: Timestamp,
+            valid: bool,
+        }
+        let keys = self.api.get::<Vec<SetupKey>>(["setup-keys"], &[]).await?;
+        Ok(keys.into_iter().map(|SetupKey { id, name, expires, valid }| EnrollmentKey { id, name, expires: (expires > Timestamp::UNIX_EPOCH).then_some(expires), usable: valid }).collect())
     }
 
-    async fn delete_enrollment_key(&self, key: &EnrollmentId) -> Result<(), ProviderError> { self.api.delete(["setup-keys", key.within(PROVIDER, &self.network)?]).await }
+    async fn issue_key(&self, spec: &EnrollmentKeySpec<'_>) -> Result<IssuedKey, ProviderError> {
+        let body = json!({ "name": spec.name(), "type": "one-off", "expires_in": spec.seconds(PROVIDER)?, "auto_groups": spec.groups, "usage_limit": 1, "ephemeral": spec.ephemeral });
+        self.api.write(Method::POST, ["setup-keys"], &body).await
+    }
+
+    async fn revoke_key(&self, id: &str) -> Result<(), ProviderError> { self.api.delete(["setup-keys", id]).await }
 }
 
 #[serde_as]
@@ -77,7 +90,18 @@ struct Native {
     name: String,
     ip: IpAddr,
     #[serde(default)]
-    #[serde_as(as = "DefaultOnNull<NoneAsEmptyString>")]
+    #[serde_as(as = "NoneAsEmptyString")]
     ipv6: Option<IpAddr>,
     connected: bool,
+    #[serde(default)]
+    approval_required: bool,
+    #[serde(default)]
+    #[serde_as(as = "NoneAsEmptyString")]
+    disapproval_reason: Option<String>,
+    groups: Option<Vec<Group>>,
+}
+
+#[derive(Deserialize)]
+struct Group {
+    id: String,
 }

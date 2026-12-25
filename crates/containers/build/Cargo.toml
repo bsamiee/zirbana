@@ -57,6 +57,7 @@ uuid = { workspace = true, features = ["v4"] }
 zirbana-docker.workspace = true
 zirbana-filesystem = { workspace = true, features = ["cache"] }
 zirbana-registry = { workspace = true, features = ["layout"] }
+zirbana-terminal.workspace = true
 
 [dev-dependencies]
 rstest.workspace = true

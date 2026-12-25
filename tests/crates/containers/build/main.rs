@@ -6,6 +6,7 @@ use std::process::Stdio;
 
 use tokio::process::Command;
 
+mod capture;
 mod definition;
 mod ecosystems;
 mod source;

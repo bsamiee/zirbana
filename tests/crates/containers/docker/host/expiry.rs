@@ -10,7 +10,7 @@ use zirbana_docker::containers::name_of;
 use zirbana_docker::expiry::{Deadline, Lifetime};
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Owner, Project};
 
-use crate::{BOUND, Outcome, echoed, echoing, engine, port, project, refusal, remove_expired, shown, stated};
+use crate::{BOUND, Outcome, PORT, echoed, echoing, engine, port, project, refusal, remove_expired, shell, shown, stated};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -75,6 +75,15 @@ async fn a_container_is_kept_while_clients_connect_whichever_home_sweeps_and_goe
     echoed(&mut client).await?;
     remove_expired(&engine, &project, ours.path(), at(30)).await.map_err(shown)?;
     assert_eq!(deadline().await?, Some(at(90)), "a client connected since the last sweep");
+    echoed(&mut client).await?;
+    let neighbor = engine.converge(&echoing(&project, "neighbor")).await.map_err(shown)?;
+    let address = engine.container(&id).await?.and_then(|held| held.network_settings?.networks?.into_values().next()?.ip_address).ok_or("the container has no address")?;
+    for (caller, target) in [(&id, "127.0.0.1"), (&neighbor, address.as_str())] {
+        engine.output(caller, shell(&format!("nc -z {target} {PORT}"))).await?;
+    }
+    remove_expired(&engine, &project, ours.path(), at(40)).await.map_err(shown)?;
+    assert_eq!(deadline().await?, Some(at(90)), "an open connection, the container itself and its neighbor keep nothing alive");
+    engine.remove(&neighbor).await?;
     remove_expired(&engine, &project, theirs.path(), at(80)).await.map_err(shown)?;
     assert_eq!(names(&engine, &project).await?, ["web".to_owned()].into(), "another home has no record of the client");
     remove_expired(&engine, &project, ours.path(), at(91)).await.map_err(shown)?;
