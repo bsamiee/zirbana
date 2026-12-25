@@ -29,7 +29,7 @@ Code in `web` then imports `getDb` from `zirbana/resources.ts`. [App access](../
 
 ## [01]-[LOCATING]
 
-`SourceTree::locate` answers for each app on its own, so one fault hides no other file. It leaves out an app that is an image, and one without a folder or project file at its path. Compare the answer with your apps to notice a wrong path.
+`SourceTree::locate` answers for each app on its own, so one fault hides no other file. It leaves out an app that is an image. An app without a folder or project file at its path gets an error that names the path.
 
 | [INDEX] | [SOURCE]           | [DECIDES]                                                        | [NEEDS]                          |
 | :-----: | :----------------- | :--------------------------------------------------------------- | :------------------------------- |

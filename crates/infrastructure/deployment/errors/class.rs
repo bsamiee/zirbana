@@ -12,6 +12,7 @@ use zirbana_lima::LimaError;
 use zirbana_machine::MachineError;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::errors::Cause;
+use zirbana_provisioning::execution::Fault;
 use zirbana_postgres::statements::DescribeError;
 use zirbana_registry::RegistryError;
 use zirbana_reverse_proxy::RouteError;
@@ -79,7 +80,7 @@ impl From<&JobsError> for FailureClass {
         match failure {
             JobsError::Schema { source, .. } => postgres(source),
             JobsError::Store { code: ErrorCode::Unavailable | ErrorCode::Refused, cause } => Cause::from(cause.as_ref()).into(),
-            JobsError::WorkerStopped { .. } | JobsError::UnexpectedReply => Self::Defect,
+            JobsError::WorkerStopped { .. } => Self::Defect,
             JobsError::CommitUnknown { .. } | JobsError::IncompleteShutdown { .. } => Self::Unavailable,
             _ if failure.code() == Some(ErrorCode::LeaseExpired) => Self::Retry,
             _ => Self::Refused,
@@ -177,6 +178,15 @@ pub(super) fn delivery(error: &ReconcileError) -> FailureClass {
         ReconcileError::GitHub(GitHubError::Origin | GitHubError::WrongOrigin { .. }) => FailureClass::Refused,
         ReconcileError::GitHub(_) => FailureClass::Unavailable,
         _ => FailureClass::Refused,
+    }
+}
+
+pub(super) fn change(fault: &Fault) -> FailureClass {
+    match fault {
+        Fault::Stale | Fault::Unfinished(_) => FailureClass::Retry,
+        Fault::Unrecorded(source) => source.downcast_ref().map_or(FailureClass::Unavailable, state),
+        Fault::Open | Fault::Unresolved(_) | Fault::Rejected(_) => FailureClass::Refused,
+        Fault::Unusable { .. } => FailureClass::Defect,
     }
 }
 

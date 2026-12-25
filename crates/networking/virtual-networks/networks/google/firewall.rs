@@ -12,7 +12,7 @@ use zirbana_accounts::{Discovery, Observation, Operation, Owner, ProviderError, 
 
 use super::{PROVIDER, by_network, insert, mark, remove, together, within};
 use crate::networks::part_name;
-use crate::resources::{Firewall, IngressRule, Perimeter, Protocol};
+use crate::resources::{Firewall, IngressRule, NativeRule, Perimeter, Protocol};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -21,7 +21,8 @@ impl Supplier<Firewall> for Project {
     fn list(&self) -> Discovery<'_, Firewall> { by_network(self, |native: &model::Firewall| native.network.as_deref(), |network, natives| vec![firewall(network, natives, None)]) }
 
     async fn recover(&self, wanted: &Perimeter<'_>, owner: Uuid) -> Result<Option<Observation<Firewall>>, ProviderError> {
-        Ok(Some(firewall(wanted.network, &within::<model::Firewall>(self, wanted.network).await?, Some(owner))))
+        let found = firewall(wanted.network, &within::<model::Firewall>(self, wanted.network).await?, Some(owner));
+        Ok(Some(Observation { failure: found.observed.obstacle(&wanted.ingress), ..found }))
     }
 
     async fn create(&self, wanted: Perimeter<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -78,24 +79,25 @@ fn parts(network: &str, owner: Uuid, rules: BTreeSet<IngressRule>) -> BTreeMap<S
 
 fn firewall(network: &str, natives: &[model::Firewall], asked: Option<Uuid>) -> Observation<Firewall> {
     let owner = natives.iter().filter_map(|native| mark(native.description.as_deref())).find(|owner| asked.is_none_or(|asked| asked == *owner));
-    let priority = |native: &model::Firewall| native.priority.unwrap_or(1_000);
     let enforced = natives.iter().filter(|native| native.disabled != Some(true) && native.direction != Some(Direction::Egress));
-    let denial = enforced.clone().filter(|native| !native.denied.is_empty()).map(priority).min();
-    let rules = enforced.map(|native| {
-        let mark = mark(native.description.as_deref());
-        let is_certain = (mark.is_some() && mark == owner) || denial.is_none_or(|denial| priority(native) < denial);
-        (mark, admitted(native).filter(|_| is_certain).ok_or_else(|| summary(native)))
+    let rules = enforced.map(|native| NativeRule {
+        mark: mark(native.description.as_deref()),
+        precedence: native.priority.unwrap_or(1_000),
+        denies: !native.denied.is_empty(),
+        traffic: traffic(native).map(|rules| rules.into_iter().collect()),
+        text: summary(native),
     });
     Observation::new(network, network, owner.map(Owner::Request), true, Firewall::new(owner, None, rules))
 }
 
-fn admitted(native: &model::Firewall) -> Option<BTreeSet<IngressRule>> {
+fn admitted(native: &model::Firewall) -> Option<BTreeSet<IngressRule>> { traffic(native).filter(|_| native.denied.is_empty()) }
+
+fn traffic(native: &model::Firewall) -> Option<BTreeSet<IngressRule>> {
     let limits = [&native.source_tags, &native.source_service_accounts, &native.target_tags, &native.target_service_accounts, &native.destination_ranges];
     let is_open = native.disabled != Some(true) && limits.into_iter().all(Vec::is_empty);
-    let rules = native.allowed.iter().filter(|_| is_open).map(|allowed| {
-        let (ports, sources) = (allowed.ports.iter().map(String::as_str), native.source_ranges.iter().map(String::as_str));
-        IngressRule::read(allowed.ip_protocol.as_deref()?, ports, sources)
-    });
+    let (allowed, denied) = (native.allowed.iter().map(|part| (&part.ip_protocol, &part.ports)), native.denied.iter().map(|part| (&part.ip_protocol, &part.ports)));
+    let rules =
+        allowed.chain(denied).filter(|_| is_open).map(|(protocol, ports)| IngressRule::read(protocol.as_deref()?, ports.iter().map(String::as_str), native.source_ranges.iter().map(String::as_str)));
     rules.collect::<Option<Vec<_>>>().map(|rules| rules.into_iter().flatten().collect::<BTreeSet<_>>()).filter(|rules| !rules.is_empty())
 }
 
