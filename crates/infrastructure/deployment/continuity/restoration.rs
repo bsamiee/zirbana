@@ -130,12 +130,12 @@ impl Restoration {
     pub(crate) async fn apply(self, run: &Run, document: &Document, host: &Host) -> Result<Restored, DeploymentError> {
         let Self { backend, environment, instance, address, order: Order { source, point, .. }, .. } = &self;
         let (operator, named) = opened(run, document, environment, host).await?;
-        let stale = || refused(address, "is served by another server than the plan shows, or its server changed since. Plan the restore again");
-        (*backend == document.backend).ok_or_else(stale)?;
+        let outdated = || refused(address, "is served by another server than the plan shows, or its server changed since. Plan the restore again");
+        (*backend == document.backend).ok_or_else(outdated)?;
         let scope = zirbana_state::Scope::write([claimed(address)]).reading([state::environment()]);
         let restoring = operator.claimed(run, scope, format!("backup restore {environment} {instance}"), async |claim| {
             let current = run.bounded(async || planned(&operator, named, &claim.state(), instance, point.clone()).await).await?;
-            (current == self).ok_or_else(stale)?;
+            (current == self).ok_or_else(outdated)?;
             let (state, work, [order, runtime]) = (claim.state(), serde_json::to_value(&self.order)?, [Segment::Backup, Segment::Runtime].map(|part| address.child(part)));
             let earlier = state.record(&order).filter(|record| record.standing.as_ref().is_some_and(|standing| standing.work == work)).and_then(|record| record.outputs());
             let outputs = match earlier {

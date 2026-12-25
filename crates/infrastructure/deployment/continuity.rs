@@ -296,7 +296,10 @@ pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &H
     let servers = owners.keys().map(|database| claimed(&state.services.address(&database.instance)));
     let scope = zirbana_state::Scope::write(owners.values()).reading(servers);
     let saving = archives.operator.claimed(run, scope, format!("backup create {environment}"), async |claim| {
-        let save = async |database: &Database| run.bounded(async || Box::pin(archives.record(run, database, owners[database], claim)).await).await;
+        let save = async |database: &Database| {
+            let owner = owners.get(database).copied().ok_or_else(|| database.unmanaged())?;
+            run.bounded(async || Box::pin(archives.record(run, database, owner, claim)).await).await
+        };
         let (saved, failures) = each(run, owners.keys(), save).await?;
         Ok(Backups { archives: saved, failures, excluded, ..Backups::default() })
     });
