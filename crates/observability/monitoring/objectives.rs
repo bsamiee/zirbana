@@ -87,12 +87,12 @@ impl ServiceLevelObjective {
         let objective = Self { name, target, window, interval: Interval::new(interval)?, alerts: alerts.into_iter().collect() };
         (Decimal::ZERO < target && target < Decimal::ONE).ok_or_else(|| InvalidSetting::new("target", format!("is {target}, outside zero to one")))?;
         (1..u32::MAX).contains(&objective.interval.count(window)).ok_or_else(|| InvalidSetting::new("window", format!("holds no check or more than {}", u32::MAX - 1)))?;
-        objective.alerts.iter().try_for_each(|BurnRateRule { name, budget, short, long }| {
+        objective.alerts.iter().try_for_each(|BurnRateRule { name: rule, budget, short, long }| {
             [interval, *short, *long, window]
                 .is_sorted()
-                .ok_or_else(|| InvalidSetting::new("alert", format!("{name} has windows {} and {} out of order between {} and {}", shown(*short), shown(*long), shown(interval), shown(window))))?;
+                .ok_or_else(|| InvalidSetting::new("alert", format!("{rule} has windows {} and {} out of order between {} and {}", shown(*short), shown(*long), shown(interval), shown(window))))?;
             (Decimal::ZERO < *budget && *budget <= Decimal::ONE && objective.errors(*budget) < objective.interval.count(*long).into())
-                .ok_or_else(|| InvalidSetting::new("alert", format!("{name} spends {budget} of the budget, more than {} can spend", shown(*long))))
+                .ok_or_else(|| InvalidSetting::new("alert", format!("{rule} spends {budget} of the budget, more than {} can spend", shown(*long))))
         })?;
         let names = objective.alerts.iter().map(|rule| &rule.name).collect::<BTreeSet<_>>();
         (names.len() == objective.alerts.len()).ok_or_else(|| InvalidSetting::new("alert", "names more than one rule alike"))?;
