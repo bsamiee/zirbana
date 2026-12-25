@@ -15,11 +15,8 @@ bench = false
 cargo_metadata.workspace        = true
 clap.workspace                  = true
 fs-err.workspace                = true
-futures                         = { workspace = true, features = ["alloc"] }
 itertools                       = { workspace = true, features = ["use_std"] }
-jsonc-parser                    = { workspace = true, features = ["cst"] }
 oci-spec.workspace              = true
-semver.workspace                = true
 serde_json.workspace            = true
 serde_path_to_error.workspace   = true
 tokio                           = { workspace = true, features = ["net", "rt", "time"] }
