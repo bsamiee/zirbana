@@ -123,9 +123,9 @@ fn a_machine_of_another_account_is_never_taken_for_a_removed_one() -> Outcome {
 }
 
 #[rstest]
-#[case::machine("droplets", "machine:web", &[])]
-#[case::database("databases", "instance:main/runtime", &["instance:main/runtime"])]
-fn a_removal_deletes_what_a_failed_order_left(#[case] kind: &str, #[case] address: &str, #[case] named: &[&str]) -> Outcome {
+#[case::machine("droplets", "machine:web", json!({ "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1" } } }), &[])]
+#[case::database("databases", "instance:main/runtime", json!({ "resource": "db-0", "provider": { "size": "db-s-1vcpu-1gb", "region": "fra1" }, "major": 18 }), &["instance:main/runtime"])]
+fn a_removal_deletes_what_a_failed_order_left(#[case] kind: &str, #[case] address: &str, #[case] work: Value, #[case] named: &[&str]) -> Outcome {
     let shelf = Shelf::digitalocean(|objects| {
         objects.stock("droplets", "droplets/7", &json!({ "id": 7, "status": "off", "region": { "slug": "fra1" }, "tags": [owner_tag(ORDER)] }));
         objects.stock("databases", "databases/7", &json!({ "id": "7", "engine": "pg", "version": "18", "status": "online", "region": "fra1", "tags": [owner_tag(ORDER)] }));
@@ -133,7 +133,6 @@ fn a_removal_deletes_what_a_failed_order_left(#[case] kind: &str, #[case] addres
     connected(shelf, |_, runtime| {
         let droplet = json!({ "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1" } });
         let (retired, target) = (json!([{ "machine": "machine:web", "capacity": droplet, "providerId": "7", "storage": "delete" }]), address.parse::<Address>()?);
-        let work = json!({ "capacity": droplet, "resource": "db-0", "provider": { "size": "db-s-1vcpu-1gb", "region": "fra1" }, "major": 18 });
         let recorded = |state: &mut Snapshot, at| {
             let object = json!({ "identity": { "id": "7", "immutable": "7" }, "owner": ORDER, "account": "token" });
             let receipt = json!({ "call": 1, "sent": at, "account": "token", "submission": null, "object": object });

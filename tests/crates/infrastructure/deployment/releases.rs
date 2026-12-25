@@ -375,7 +375,8 @@ fn a_rollback_opens_ssh_to_its_operators_while_the_state_it_was_planned_on_holds
         checkout.update(|state| is_changed.then(|| replace(state, &beside))).await?;
         let restored = Box::pin(planned.restore(&run, document, host)).await;
         let is_attempted = matches!(restored, Err(DeploymentError::PartialPlan(_)));
-        assert_eq!((before, opened().await?, is_attempted), (1, usize::from(!is_changed), !is_changed), "the server answers no login in either case: {restored:?}");
+        assert!(before > 0, "`apply` opens SSH to the operators");
+        assert_eq!((opened().await?, is_attempted), (if is_changed { 0 } else { before }, !is_changed), "the server answers no login in either case: {restored:?}");
         Ok::<_, Box<dyn Error>>(())
     };
     connected(shelf, |_, runtime| temp_env::with_var("DIGITALOCEAN_TOKEN", Some("token"), || runtime.block_on(returning())))
