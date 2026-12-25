@@ -1,13 +1,13 @@
-use core::net::SocketAddr;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
-use bollard::models::{ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, HealthStatusEnum, PortBinding};
+use bollard::models::{ContainerInspectResponse, ContainerState, ContainerStateStatusEnum, HealthStatusEnum};
 use itertools::Itertools;
 use serde_json::Value;
 use zirbana::errors::grouped;
 use zirbana::project::Document;
 use zirbana_docker::Label;
+use zirbana_docker::containers::ports::served;
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::{Change, Run};
@@ -127,18 +127,13 @@ pub(super) fn observed(seen: &Observation) -> BTreeMap<String, ObservedContainer
 impl From<&ContainerInspectResponse> for ObservedContainer {
     fn from(container: &ContainerInspectResponse) -> Self {
         let state = container.state.as_ref();
-        let published = container.network_settings.as_ref().and_then(|settings| settings.ports.as_ref()).filter(|_| state.and_then(|state| state.running) == Some(true));
-        let address = |binding: &PortBinding| {
-            let port = binding.host_port.as_deref()?.parse::<NonZero<u16>>().ok()?;
-            Some(SocketAddr::new(binding.host_ip.as_deref()?.parse().ok()?, port.get()))
-        };
-        let ports = published.into_iter().flatten().map(|(port, bindings)| (port.clone(), bindings.iter().flatten().filter_map(address).collect::<Vec<_>>()));
+        let listening = served(container).filter(|_| state.and_then(|state| state.running) == Some(true));
         let ended = |held: &&ContainerState| matches!(held.status, Some(ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::DEAD | ContainerStateStatusEnum::STOPPED));
         Self {
             status: state.and_then(|state| state.status).filter(|status| *status != ContainerStateStatusEnum::EMPTY),
             health: state.and_then(|state| state.health.as_ref()?.status).filter(|health| *health != HealthStatusEnum::EMPTY),
             exit_code: state.filter(ended).and_then(|state| state.exit_code),
-            ports: ports.filter(|(_, addresses)| !addresses.is_empty()).collect(),
+            ports: grouped(listening.filter_map(|published| Some((published.container.to_string(), [published.socket()?])))),
         }
     }
 }

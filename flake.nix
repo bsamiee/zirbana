@@ -116,6 +116,7 @@
                   IMAGE_ROOTS = "$HOME/.local/share/pnpm /usr/local/cargo $PWD/.venv $PWD/.cache/.build/cargo";
                   OTEL_EXPORTER_OTLP_TIMEOUT = "2000";
                   OTEL_RESOURCE_ATTRIBUTES = "host.name=boat,boat.sandbox.name=$BOATPARTY_MEMBER";
+                  SHLVL = "2";
                   UV_LINK_MODE = "copy";
                   UV_NO_CACHE = "1";
                   pnpm_config_store_dir = "$HOME/.local/share/pnpm/store";

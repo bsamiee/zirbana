@@ -10,7 +10,7 @@ from pathlib import Path
 from selectors import DefaultSelector, SelectorKey
 import sys
 from textwrap import dedent
-from typing import Literal, override
+from typing import ClassVar, Literal, override
 import pytest
 from zirbana.engine import Engine
 from zirbana.jobs import Job, work
@@ -24,7 +24,7 @@ class Receiver:
 
     store: str = "postgres"
     name: str = "receipts"
-    role: Literal["receiver"] = "receiver"
+    role: ClassVar[Literal["receiver"]] = "receiver"
     url: str = "postgresql://worker@db.example:5432/studio"
     pool_url: str = "postgresql://worker@pool.example:6432/studio"
 
@@ -96,7 +96,7 @@ def peer(tmp_path: Path) -> Iterator[Callable[[str], Engine]]:
     [
         pytest.param('emit("shutdown")', nullcontext(), id="acknowledged"),
         pytest.param('emit("shutdown"); sys.exit(75)', pytest.raises(RuntimeError, match="75"), id="failed-after-acknowledgement"),
-        pytest.param("", pytest.raises(RuntimeError, match="acknowledging"), id="missing-acknowledgement"),
+        pytest.param("", pytest.raises(RuntimeError, match="status 0"), id="missing-acknowledgement"),
         pytest.param("sys.exit(75)", pytest.raises(RuntimeError, match="75"), id="failed"),
     ],
 )
@@ -239,20 +239,14 @@ def test_failed_and_cancelled_deliveries_retry_before_the_next_one_completes(
     assert [record.exc_info and record.exc_info[1] for record in caplog.records if record.name == work.__module__] == [failure]
     retry = {"retry": {"delay": None}}
     assert [json.loads(line) for line in (tmp_path / "received").read_text(encoding="utf-8").splitlines()] == [
-        {"complete": {"id": "7", "delivery": "raises", "outcome": retry}},
+        {"complete": {"id": "7", "delivery": "raises", "outcome": {"retry": {"delay": None, "reason": "ConnectionRefusedError: ledger"}}}},
         {"complete": {"id": "7", "delivery": "propagates", "outcome": retry}},
         {"complete": {"id": "7", "delivery": "suppresses", "outcome": retry}},
         {"complete": {"id": "7", "delivery": "completes", "outcome": "completed"}},
     ]
 
 
-@pytest.mark.parametrize(
-    "event",
-    [
-        pytest.param("emit(None)", id="null"),
-        pytest.param("sys.stdout.write('\"shutdown\"'); sys.stdout.flush()", id="unterminated-acknowledgement"),
-    ],
-)
+@pytest.mark.parametrize("event", [pytest.param("emit(None)", id="null"), pytest.param("sys.stdout.write('\"shutdown\"'); sys.stdout.flush()", id="unterminated-acknowledgement")])
 def test_protocol_failure_settles_the_active_delivery_and_stops_the_engine(peer: Callable[[str], Engine], event: str) -> None:
     """Keep the peer running after a bad message so that the worker must end it."""
     engine = peer(f"""\
@@ -271,7 +265,7 @@ def test_protocol_failure_settles_the_active_delivery_and_stops_the_engine(peer:
             raise
 
     with asyncio.Runner() as runner:
-        with pytest.raises(RuntimeError, match="delivery message"):
+        with pytest.raises(RuntimeError, match="Last read"):
             runner.run(work(Receiver(), handler, engine=engine))
         (pid,) = settled
         assert isinstance(pid, int)
