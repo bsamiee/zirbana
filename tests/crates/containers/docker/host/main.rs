@@ -3,6 +3,7 @@
 use core::error::Error;
 use core::fmt::Debug;
 use core::num::NonZero;
+use core::slice;
 use core::time::Duration;
 use std::collections::HashMap;
 use std::io;
@@ -108,7 +109,7 @@ fn changes(engine: &Docker, project: &Project, actions: &[&str]) -> impl Stream<
 }
 
 async fn remove_expired(engine: &Docker, project: &Project, deadlines: &Path, now: Timestamp) -> Result<(), NEVec<DockerError>> {
-    engine.remove_expired(Sweep { namespace: &project.namespace, home: "ours", deadlines, now, bound: BOUND }).await
+    Sweep { engines: slice::from_ref(engine), namespace: &project.namespace, home: "ours", deadlines, now, bound: BOUND }.remove_expired().await
 }
 
 // --- [CONTAINERS]

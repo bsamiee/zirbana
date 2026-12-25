@@ -9,7 +9,7 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 
 use futures::future;
-use futures::future::{OptionFuture, join_all};
+use futures::future::join_all;
 use itertools::Itertools;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
@@ -94,20 +94,24 @@ pub async fn collect(home: EngineHome<'_>, stop: &CancellationToken) -> Result<R
     let services = Machine::Local.while_locked(&installation, scope_of(home.scope()).into(), pruning, |failed| NEVec::new(ServiceError::from(failed)));
     let caches = Cache::prune(home.path(Location::Directory(Directory::Readings)));
     let reaching = async {
-        let (docker, unreachable) = match guest::connect(home).await {
+        let (selected, unreachable) = match guest::connect(home).await {
             Ok(docker) => (Some(docker), None),
             Err(failure) if failure.is_stopped() => (None, None),
             Err(failure) => (None, Some(DeploymentError::from(failure))),
         };
-        let expired = OptionFuture::from(docker.as_ref().map(|docker| expire(docker, home, now, bound)));
-        let (expired, sessions) = tokio::join!(expired, collect_sessions(docker.as_ref(), home, bound));
-        let failures = unreachable.into_iter().chain(expired.and_then(Result::err)).chain(sessions.err()).collect::<Vec<_>>();
-        (docker, failures)
+        let (engines, unread) = match home {
+            EngineHome::User(folder) => checkouts::engines(folder, selected).await.map_or_else(|failure| (BTreeMap::new(), Some(failure)), |engines| (engines, None)),
+            EngineHome::System => (selected.into_iter().map(|docker| (String::new(), docker)).collect(), None),
+        };
+        let dockers = engines.values().cloned().collect::<Vec<_>>();
+        let (expired, sessions) = tokio::join!(expire(&dockers, home, now, bound), collect_sessions(&dockers, home, bound));
+        let failures = unreachable.into_iter().chain(unread).chain(expired.err()).chain(sessions.err()).collect::<Vec<_>>();
+        (engines, failures)
     };
     let objects = async {
-        let (docker, unfinished) = stop.run_until_cancelled(Box::pin(reaching)).await.unwrap_or_default();
+        let (engines, unfinished) = stop.run_until_cancelled(Box::pin(reaching)).await.unwrap_or_default();
         let abandoned = match home {
-            EngineHome::User(folder) => checkouts::collect(docker.as_ref(), folder, bound, stop).await.unwrap_or_else(|failure| (Vec::new(), vec![failure])),
+            EngineHome::User(folder) => checkouts::collect(&engines, folder, bound, stop).await.unwrap_or_else(|failure| (Vec::new(), vec![failure])),
             EngineHome::System => (Vec::new(), Vec::new()),
         };
         (abandoned, unfinished)
@@ -120,28 +124,26 @@ pub async fn collect(home: EngineHome<'_>, stop: &CancellationToken) -> Result<R
 
 pub(super) async fn vacant(lock: PathBuf) -> io::Result<Option<Lock>> { task::spawn_blocking(move || Lock::try_acquire(&lock, Access::Exclusive)).await? }
 
-async fn expire(docker: &Docker, home: EngineHome<'_>, now: Timestamp, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+async fn expire(engines: &[Docker], home: EngineHome<'_>, now: Timestamp, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let (identity, deadlines) = (home_identity(home)?, home.path(Location::Directory(Directory::Deadlines)));
-    Ok(docker.remove_expired(Sweep { namespace: &NAMESPACE, home: &identity, deadlines: &deadlines, now, bound }).await?)
+    Ok(Sweep { engines, namespace: &NAMESPACE, home: &identity, deadlines: &deadlines, now, bound }.remove_expired().await?)
 }
 
-pub(super) async fn collect_sessions(docker: Option<&Docker>, home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+pub(super) async fn collect_sessions(engines: &[Docker], home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let identity = home_identity(home)?;
-    let labels = OptionFuture::from(docker.map(|docker| docker.engines(const { &NAMESPACE }, &identity)));
-    let (sockets, labels) = future::join(entries(home.path(Location::Directory(Directory::Session))), labels).await;
+    let listing = join_all(engines.iter().map(async |docker| Ok::<_, DeploymentError>((docker, docker.engines(const { &NAMESPACE }, &identity).await?))));
+    let (sockets, listed) = future::join(entries(home.path(Location::Directory(Directory::Session))), listing).await;
     let sockets = sockets?;
     let sockets = sockets.iter().filter(|(_, metadata)| metadata.file_type().is_socket()).filter_map(|(path, _)| path.file_name()?.to_str()?.strip_suffix(".sock"));
-    let (engines, unread) = match labels.unwrap_or_else(|| Ok(BTreeSet::new())) {
-        Ok(engines) => (engines, None),
-        Err(failures) => (BTreeSet::new(), Some(DeploymentError::from(failures))),
-    };
-    let versions = engines.iter().map(String::as_str).chain(sockets).filter(|version| Version::parse(version).is_ok()).unique();
-    let ending = versions.map(async |engine| match sessions::endpoint(home, engine).try_reclaim() {
-        Ok(Some(_locks)) if let Some(docker) = docker.filter(|_| engines.contains(engine)) => {
-            let scope = Scope { namespace: &NAMESPACE, home: &identity, engine, session: None };
-            docker.remove_scope(scope, bound).await.map_err(DeploymentError::from)
+    let (held, unread): (Vec<_>, Vec<_>) = listed.into_iter().partition_result();
+    let versions = held.iter().flat_map(|(_, versions)| versions).map(String::as_str).chain(sockets).filter(|version| Version::parse(version).is_ok()).unique();
+    let ending = versions.map(async |version| match sessions::endpoint(home, version).try_reclaim() {
+        Ok(Some(_locks)) => {
+            let scope = Scope { namespace: &NAMESPACE, home: &identity, engine: version, session: None };
+            let emptied = join_all(held.iter().filter(|(_, versions)| versions.contains(version)).map(|(docker, _)| docker.remove_scope(scope, bound))).await;
+            DeploymentError::all(emptied.into_iter().filter_map(Result::err).map(DeploymentError::from))
         }
-        Ok(_) => Ok(()),
+        Ok(None) => Ok(()),
         Err(source) => Err(DeploymentError::foreign(FailureClass::Unavailable, source)),
     });
     let ended = join_all(ending).await;

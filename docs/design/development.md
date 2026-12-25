@@ -52,7 +52,7 @@ docker ps --all --quiet --filter "label=zirbana.folder=$(pwd -P)" | xargs -r doc
 docker volume ls --quiet --filter "label=zirbana.folder=$(pwd -P)" | xargs -r docker volume rm
 ```
 
-To remove a whole checkout, end its sessions, delete the folder and run `zirbana prune` elsewhere. That removes its containers, daemons and images. It prints the names of the volumes and leaves them. Delete them with `docker volume rm`, and the next `prune` forgets the checkout. Every `up` prunes as well, so deleting a folder ends its services at the next `up` anywhere.
+To remove a whole checkout, end its sessions, delete the folder and run `zirbana prune` elsewhere. That removes its containers, daemons and images, on the Docker engine it used last, whichever one `DOCKER_HOST` names now. It prints the names of the volumes and leaves them. Delete them with `docker volume rm`, and the next `prune` forgets the checkout. Every `up` prunes as well, so deleting a folder ends its services at the next `up` anywhere.
 
 ## [03]-[CHECKOUTS]
 
