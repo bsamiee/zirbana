@@ -96,9 +96,13 @@ fn departures() -> impl Strategy<Value = Release> {
 }
 
 fn reachable(placement: Result<Placement, PlanError>) -> Result<Placement, TestCaseError> {
-    let is_apart = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Unreachable { .. } | PlacementConflict::Count { .. });
+    let runs_elsewhere = |destination: &str| destination.parse::<Address>().is_ok();
+    let is_apart = |conflict: &PlacementConflict| match conflict {
+        PlacementConflict::Unreachable { destination, .. } => runs_elsewhere(destination),
+        conflict => matches!(conflict, PlacementConflict::Count { .. }),
+    };
     match placement {
-        Err(PlanError::Conflicts(conflicts)) if conflicts.iter().all(is_apart) => Err(TestCaseError::reject("what the change needs on one machine already runs on several")),
+        Err(PlanError::Conflicts(conflicts)) if conflicts.iter().all(is_apart) => Err(TestCaseError::reject("what the changed app needs beside it already runs on different machines")),
         placement => Ok(placement?),
     }
 }
@@ -111,30 +115,30 @@ fn holds(app: &App) -> impl Iterator<Item = Address> {
     requests(app).filter(|(_, request)| !matches!(request, Request::Process(_)) && request.queue_role() != Some(QueueRole::Sender)).map(|(address, _)| address)
 }
 
-fn services(app: &App, placement: &Placement) -> Result<Vec<(Vec<Address>, Option<Address>)>, Failure> {
+fn helpers(placement: &Placement) -> Result<Vec<(Address, Address)>, Failure> {
     let instances = &placement.resources.instances;
-    let (bindings, relay) = (Bindings::new(instances), "daemon:outbox-relay".parse::<Address>()?);
-    let proxy = |machine| {
-        let beside = instances.iter().find(|instance| instance.category == ServiceKind::ReverseProxy && instance.placed.machine() == Some(machine));
-        beside.map(Instance::address).ok_or(Failure::Missing("storage proxy"))
-    };
-    let services = app.resources.iter().map(|(key, request)| {
-        let address = request.address(&app.id, key);
-        let Binding::Service(service) = bindings.get(app, key)?.ok_or(Failure::Missing("binding"))? else { return Ok((vec![address], None)) };
-        let home = bindings.work_database(&address);
-        let helper = match service.instance.category {
-            ServiceKind::ObjectStorage => service.instance.placed.machine().map(proxy).transpose()?,
-            _ => home.map(|_| relay.clone()),
-        };
-        let stores = iter::once((service.instance, service.share)).chain(home).flat_map(|(instance, share)| [instance.address(), share.owner.clone()]);
-        Ok((stores.chain([address]).collect(), helper))
+    let helped = instances.iter().filter_map(|instance| Some((instance, instance.placed.machine()?))).map(|(instance, machine)| {
+        let relay = format!("{machine}/daemon:outbox-relay").parse::<Address>()?;
+        let relayed = instance.shares.iter().filter(|share| share.kind.messages().next().is_some()).map(|share| (share.owner.clone(), relay.clone()));
+        let beside = instances.iter().filter(|other| other.category == ServiceKind::ReverseProxy && other.placed.machine() == Some(machine));
+        let proxied = beside.filter(|_| instance.category == ServiceKind::ObjectStorage).map(|proxy| (instance.address(), proxy.address()));
+        Ok(relayed.chain(proxied).collect::<Vec<_>>())
     });
-    services.collect()
+    Ok(helped.collect::<Result<Vec<_>, Failure>>()?.concat())
 }
 
 fn uses(app: &App, placement: &Placement) -> Result<BTreeSet<Address>, Failure> {
-    let services = services(app, placement)?.into_iter();
-    Ok(services.flat_map(|(served, helper)| served.into_iter().chain(helper)).collect())
+    let bindings = Bindings::new(&placement.resources.instances);
+    let reached = requests(app).zip(app.resources.keys()).map(|((address, _), key)| {
+        let served = match bindings.get(app, key)?.ok_or(Failure::Missing("binding"))? {
+            Binding::Process(_) => Vec::new(),
+            Binding::Service(service) => iter::once((service.instance, service.share)).chain(bindings.work_database(&address)).flat_map(|(instance, share)| [instance.address(), share.owner.clone()]).collect(),
+        };
+        Ok(served.into_iter().chain([address]).collect::<Vec<_>>())
+    });
+    let reached = reached.collect::<Result<Vec<_>, Failure>>()?.into_iter().flatten().collect::<BTreeSet<_>>();
+    let helping = helpers(placement)?.into_iter().filter(|(served, _)| reached.contains(served)).map(|(_, helper)| helper).collect();
+    Ok(&reached | &helping)
 }
 
 fn hosts(placement: &Placement) -> BTreeMap<Address, BTreeMap<Name, usize>> {
@@ -178,10 +182,8 @@ fn whatever_a_changing_app_uses_exists_or_is_created_with_it(#[strategy = releas
 #[property_test(config = ProptestConfig::with_cases(64))]
 fn a_relay_or_storage_proxy_is_included_exactly_with_a_share_or_instance_it_serves(#[strategy = releases()] release: Release) {
     let outcome = release.applied()?;
-    let deployed = release.apps(&(&outcome.running | &outcome.changing)).map(|app| services(app, &outcome.after)).collect::<Result<Vec<_>, _>>()?;
-    let served = deployed.into_iter().flatten().filter_map(|(used, helper)| Some((helper?, used)));
-    for (helper, used) in grouped::<_, _, BTreeSet<_>>(served) {
-        prop_assert_eq!(outcome.is_included(&helper), used.iter().any(|address| outcome.is_included(address)), "{} serves {:?}\n{}", helper, used, outcome.after.selection);
+    for (helper, served) in grouped::<_, _, BTreeSet<_>>(helpers(&outcome.after)?.into_iter().map(|(served, helper)| (helper, [served]))) {
+        prop_assert_eq!(outcome.is_included(&helper), served.iter().any(|address| outcome.is_included(address)), "{} serves {:?}\n{}", helper, served, outcome.after.selection);
     }
 }
 
@@ -204,6 +206,19 @@ fn a_change_starts_moves_and_stops_nothing_outside_it(#[strategy = releases()] r
         workloads
     });
     prop_assert_eq!(after, before, "beside {:?}", outcome.changing);
+}
+
+#[property_test(config = ProptestConfig::with_cases(64))]
+fn a_process_changes_alone_while_its_app_runs_and_brings_an_absent_app_whole(#[strategy = releases()] release: Release) {
+    let Backend { document, environment } = &release.backend;
+    let web = format!("{}/process:web", release.chosen).parse::<Address>()?;
+    let included = |chosen: &Address, evidence| {
+        let after = changed(document, environment, Change { chosen: Some(nebts![chosen.clone()]), .. }, evidence)?;
+        Ok::<_, PlanError>(after.selection.0.into_iter().filter(|(_, member)| member.role == Role::Included).map(|(address, _)| address).collect::<BTreeSet<_>>())
+    };
+    let running = deployed(&solved(document, environment, observed(environment))?, observed(environment));
+    prop_assert_eq!(included(&web, running)?, BTreeSet::from([web.clone()]), "while everything runs");
+    prop_assert_eq!(included(&web, observed(environment))?, included(&release.chosen, observed(environment))?, "while nothing runs");
 }
 
 // --- [REMOVAL]

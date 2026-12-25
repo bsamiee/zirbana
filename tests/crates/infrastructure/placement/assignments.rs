@@ -3,6 +3,8 @@ use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
+use microlp::SolveOptions;
+use nonempty_collections::nebts;
 use proptest::array::uniform3;
 use proptest::bool::weighted;
 use proptest::collection::vec;
@@ -17,13 +19,13 @@ use zirbana::reference::{Address, Id, Kind};
 use zirbana_placement::PlanError;
 use zirbana_placement::errors::PlacementConflict;
 use zirbana_placement::placement::{Placement, placed};
-use zirbana_placement::scheduling::{Evidence, FailureDomain, Limits, Price};
+use zirbana_placement::scheduling::{Evidence, FailureDomain, Limits, Passed, Price, Resource, Schedule};
 use zirbana_placement::selection::Change;
 use zirbana_placement::services::NativeNames;
-use zirbana_placement_tests::solved;
+use zirbana_placement_tests::{changed, observed};
 use zirbana_project_tests::decode;
 
-use crate::Failure;
+use crate::{Failure, backend};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -81,9 +83,14 @@ impl Fleet {
         Ok(Evidence { machines: machines.collect::<Result<_, Failure>>()?, running: running.collect::<Result<_, Failure>>()?, ..Evidence::default() })
     }
 
-    fn placement(&self) -> Result<Option<Placement>, Failure> {
+    fn schedule(&self) -> Result<Schedule, Failure> {
         let document = self.document()?;
-        match solved(&document, document.environments.first().ok_or(Failure::Missing("environment"))?, self.evidence()?) {
+        let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
+        Ok(placed(&document, environment, &NativeNames::default()).map_err(PlanError::Refused)?.schedule(&document, environment, Change::default(), self.evidence()?))
+    }
+
+    fn placement(&self) -> Result<Option<Placement>, Failure> {
+        match self.schedule()?.solve(SolveOptions::default()) {
             Err(PlanError::Conflicts(_)) => Ok(None),
             placement => Ok(Some(placement?)),
         }
@@ -224,9 +231,7 @@ fn a_placement_is_refused_on_each_machine_that_newer_evidence_shows_overloaded(#
 
 #[property_test]
 fn a_machine_is_eligible_for_the_copies_it_has_room_for_beside_what_the_app_calls(#[strategy = fleets()] (fleet, _): (Fleet, Vec<Limits>)) {
-    let document = fleet.document()?;
-    let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
-    let schedule = placed(&document, environment, &NativeNames::default()).map_err(PlanError::Refused)?.schedule(&document, environment, Change::default(), fleet.evidence()?);
+    let schedule = fleet.schedule()?;
     for (index, work) in fleet.work.iter().enumerate() {
         let eligible = schedule.eligibility(&format!("app:a{index}/process:web").parse::<Address>()?)?;
         for (host, held) in fleet.hosts.iter().enumerate() {
@@ -235,6 +240,51 @@ fn a_machine_is_eligible_for_the_copies_it_has_room_for_beside_what_the_app_call
             let want = (1..=u64::from(work.copies.unwrap_or(1))).filter(|copies| is_allowed && has_room(*copies)).max();
             let got = eligible.get(&format!("machine:m{host}").parse::<Id<{ Kind::Machine }>>()?).and_then(|copies| u64::try_from(*copies.as_ref().ok()?.end()).ok());
             prop_assert_eq!(got, want, "copies of a{} on m{}: {:?}", index, host, eligible);
+        }
+    }
+}
+
+#[property_test]
+fn a_search_cut_short_keeps_every_limit_and_says_what_it_left(#[strategy = fleets()] (fleet, _): (Fleet, Vec<Limits>), #[strategy = 0_u64..=6] nodes: u64) {
+    let mut options = SolveOptions::default();
+    options.node_limit = Some(nodes);
+    let placement = match fleet.schedule()?.solve(options) {
+        Err(PlanError::Conflicts(_) | PlanError::Interrupted { .. }) => return Ok(()),
+        placement => placement?,
+    };
+    let placed = fleet.placed(&placement);
+    let answers = fleet.answers(&placed.keys().copied().collect());
+    prop_assert!(answers.contains(&placed), "{:?} breaks a limit", placed);
+    let is_untried = placement.refused.values().flatten().any(|conflict| matches!(conflict, PlacementConflict::Untried(_)));
+    let is_best = answers.iter().all(|other| fleet.merit(other) <= fleet.merit(&placed));
+    prop_assert!(is_best || is_untried || placement.termination.is_some(), "{:?} passes for the best answer", placed);
+    let tried = placement.refused.iter().filter(|(_, conflicts)| !conflicts.iter().any(|conflict| matches!(conflict, PlacementConflict::Untried(_)))).map(|(address, _)| address.to_string());
+    let tried = tried.filter_map(|address| address.strip_prefix("app:a")?.parse::<usize>().ok()).filter(|index| !fleet.answers(&fleet.with_calls([*index])).is_empty());
+    prop_assert!(is_untried || tried.clone().all(|index| fleet.answers(&fleet.with_calls(placed.keys().copied().chain([index]))).is_empty()), "refused though they fit: {:?}", tried.collect::<Vec<_>>());
+}
+
+#[property_test]
+fn each_machine_passed_over_is_told_what_a_copy_there_would_lose(#[strategy = fleets()] (fleet, _): (Fleet, Vec<Limits>)) {
+    let Some(placement) = fleet.placement()? else { return Ok(()) };
+    let placed = fleet.placed(&placement);
+    let (answers, merit) = (fleet.answers(&placed.keys().copied().collect()), fleet.merit(&placed));
+    let goals = |(kept, domains, machines, _): (usize, usize, usize, Reverse<Decimal>)| (kept, domains, machines);
+    for (index, copies) in &placed {
+        let choice = placement.choices.get(&format!("app:a{index}/process:web").parse::<Address>()?).ok_or(Failure::Missing("choice"))?;
+        let allowed = fleet.work.get(*index).into_iter().flat_map(|work| work.on.iter().copied());
+        for host in allowed.filter(|host| copies.get(*host) == Some(&0)) {
+            let moved = |leaving: usize| copies.iter().enumerate().map(|(at, held)| held + usize::from(at == host) - usize::from(at == leaving)).collect::<Vec<_>>();
+            let moves = copies.iter().positions(|held| *held > 0).map(|leaving| iter::chain(placed.clone(), [(*index, moved(leaving))]).collect::<BTreeMap<_, _>>());
+            let nearest = moves.filter(|moved| answers.contains(moved)).map(|moved| fleet.merit(&moved)).max();
+            let passed = choice.passed.get(&format!("machine:m{host}").parse::<Id<{ Kind::Machine }>>()?);
+            let is_true = match (passed, nearest) {
+                (Some(Passed::Refused(_)), nearest) => nearest.is_none(),
+                (Some(Passed::Fewer { .. }), Some(nearest)) => goals(nearest) < goals(merit),
+                (Some(Passed::Costs(_) | Passed::Incomparable { .. }), Some(nearest)) => goals(nearest) == goals(merit),
+                (Some(Passed::Equal), Some(nearest)) => nearest == merit,
+                _ => false,
+            };
+            prop_assert!(is_true, "a{} on m{} beside {:?}: {:?}, where a copy moved there reaches {:?} of {:?}", index, host, placed, passed, nearest, merit);
         }
     }
 }
@@ -252,5 +302,33 @@ fn a_price_that_cannot_be_compared_decides_nothing(#[case] prices: [Option<(&'st
     let [first, second] = prices;
     let unpriced = chosen([None, None])?;
     assert_eq!([chosen([first, second])?, chosen([second, first])?], [unpriced.clone(), unpriced], "{prices:?}");
+    Ok(())
+}
+
+#[rstest]
+#[case::three_that_fit_alone_and_not_together(
+    [r#"{"cpus":3}"#; 3], "", &["app:shop/process:p0", "app:shop/process:p1", "app:shop/process:p2"], |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Capacity { resource: Resource::Cpu, required: 6, held: 0, observed: Some(4), .. })
+)]
+#[case::a_port_that_the_ingress_opens(
+    [r#"{"port":80}"#, "{}", "{}"], r#","ingress":{"machine":"machine:web"},"zone":{"cloudflare.zone":{"id":"zone:example.com"}},"routes":[{"target":"container:search"}],
+        "containers":[{"id":"container:search","image":"busybox:1.37.0","port":8080}],"place":[{"workload":"app:shop/process:p0","on":"machine:web"}]"#,
+    &[], |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Port { port, .. } if port.get() == 80)
+)]
+fn a_refusal_names_who_does_not_fit_together_and_what_is_short(
+    #[case] processes: [&str; 3],
+    #[case] fields: &str,
+    #[case] joint: &[&str],
+    #[case] is_shortage: fn(&PlacementConflict) -> bool,
+) -> Result<(), Failure> {
+    let processes = processes.iter().enumerate().map(|(index, process)| format!(r#""p{index}":{process}"#)).join(",");
+    let shop = format!(r#"{{"id":"app:shop","source":{{"node":{{"path":"shop"}}}},"processes":{{{processes}}}}}"#);
+    let document = decode(&backend("", &["box", "web"], &[shop], fields))?;
+    let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
+    let mut evidence = observed(environment);
+    evidence.machines.values_mut().for_each(|limits| limits.cpus = Some(4));
+    let Err(PlanError::Conflicts(conflicts)) = changed(&document, environment, Change { chosen: Some(nebts!["app:shop".parse()?]), .. }, evidence) else { return Err(Failure::Missing("refusal")) };
+    let together = conflicts.iter().filter_map(|conflict| if let PlacementConflict::Joint(workloads) = conflict { Some(workloads.iter().map(ToString::to_string)) } else { None });
+    assert_eq!(together.flatten().collect::<Vec<_>>(), joint, "{conflicts:?}");
+    assert!(conflicts.iter().any(is_shortage), "{conflicts:?}");
     Ok(())
 }

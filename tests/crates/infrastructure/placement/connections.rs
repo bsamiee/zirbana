@@ -20,7 +20,7 @@ use zirbana_placement::services::{DeliveryMode, Instance, NativeNames, ServicePl
 use zirbana_placement_tests::{Backend, backends, observed, solved};
 use zirbana_project_tests::decode;
 
-use crate::{Failure, sending_database};
+use crate::{Failure, app, production, sending_database};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -85,7 +85,9 @@ fn reached(Backend { document, environment }: &Backend, reader: &App, key: &Key,
         (Some(Role::Sender), None) => document.apps.iter().find(|app| app.resources.values().any(|held| matches!(held, Request::Receive(_)))).ok_or(Failure::Missing("receiver"))?,
         _ => reader,
     };
-    let is_open = |instance: &&zirbana::hosting::Instance| instance.serves.as_ref().is_none_or(|served| served.contains(&Address::from(&home.id)));
+    let shares = |app: &&App| app.id == home.id || app.resources.values().any(|held| held == request && matches!(held, Request::Bucket(bucket) if bucket.name.is_some()));
+    let consumers = document.apps.iter().filter(shares).map(|app| Address::from(&app.id)).collect::<Vec<_>>();
+    let is_open = |instance: &&zirbana::hosting::Instance| instance.serves.as_ref().is_none_or(|served| consumers.iter().any(|app| served.contains(app)));
     let server = environment.instances.iter().filter(is_open).find(|instance| ServiceKind::from(instance.service) == ServiceKind::from(request).server());
     let queue = |app: &App| format!("{}/queue:{key}", app.id).parse::<Address>();
     let resource = match (request.queue_role(), sending_database(home)) {
@@ -227,6 +229,19 @@ fn a_database_is_reached_where_its_server_answers() -> Result<(), Failure> {
         let want = [at.to_owned(), listens.to_owned(), url("shop_db", direct), url("shop_db", pooled), url("shop_db_read", reading), tls.to_owned()];
         assert_eq!(got, want.each_ref().map(|value| Some(value.as_str())), "{access:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn an_adopted_name_reaches_its_server_as_it_is() -> Result<(), Failure> {
+    let overrides = r#","overrides":[{"app":"app:shop","resources":{"db":{"adopt":"sales%20eu"}}}]"#;
+    let document = decode(&production(&[app("shop", r#""db":{"postgres":{}}"#)], overrides))?;
+    let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
+    let instances = solved(&document, environment, observed(environment))?.resources.instances;
+    let shop = document.apps.first().ok_or(Failure::Missing("app"))?;
+    let values = read(&document, shop, &instances, &Kept::new(&instances).serving(&instances), Access::Bridge { proxy: None })?;
+    let want = "postgresql://sales%2520eu:main-app-shop-db%2Fsales%2520eu@main-app-shop-db:5432/sales%2520eu?sslmode=disable";
+    assert_eq!(values.get("ZIRBANA_DB_URL").map(String::as_str), Some(want));
     Ok(())
 }
 
