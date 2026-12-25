@@ -764,7 +764,7 @@ async fn a_review_shows_the_statements_of_a_schema_change_and_a_saved_one_is_ref
         run("CREATE INDEX stray ON posts (stars)").await?;
         let drifted = planned(&[]).await?.map_err(|printed| format!("the review lists the changed database: {printed}"))?;
         assert!(drifted.contains("as schema changed outside the recorded requests") && drifted.contains("DROP INDEX CONCURRENTLY public.stray") && drifted.contains("interruption: none"), "{drifted}");
-        let server = trial.workloads().await?.into_keys().find(|name| !name.contains(".app.") && !name.contains(POOLER)).ok_or("PostgreSQL runs")?;
+        let server = trial.workloads().await?.into_keys().find(|name| !name.contains(".app.") && !name.contains(pgbouncer::NAME)).ok_or("PostgreSQL runs")?;
         trial.docker.stop(&server).await?;
         let unread = planned(&[]).await?.map_err(|printed| format!("the review lists the unread database: {printed}"))?;
         assert!(unread.contains("  unresolved: its server does not run\n  interruption: unknown"), "{unread}");
