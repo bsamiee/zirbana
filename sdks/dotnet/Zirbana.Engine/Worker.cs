@@ -11,7 +11,7 @@ namespace Zirbana;
 
 public sealed record Job(string Id, int Attempt, DateTimeOffset Enqueued, IReadOnlyDictionary<string, string> Headers, JsonElement Payload)
 {
-    [JsonInclude]
+    [JsonInclude, JsonRequired]
     internal string Delivery { get; init; } = "";
 
     public override string ToString() => $"{Id} attempt {Attempt}";
@@ -70,9 +70,13 @@ public sealed record WorkerOptions
         new(from field in fields where field.Value is not null select KeyValuePair.Create(field.Name, field.Value));
 }
 
-[JsonSourceGenerationOptions(JsonSerializerDefaults.Web, MaxDepth = int.MaxValue)]
-[JsonSerializable(typeof(Job))]
-[JsonSerializable(typeof(JsonElement))]
+internal sealed record Cancellation(string Delivery);
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+internal sealed record WorkerEvent(Job? Work = null, Cancellation? Cancel = null);
+
+[JsonSourceGenerationOptions(JsonSerializerDefaults.Web, MaxDepth = int.MaxValue, RespectNullableAnnotations = true, RespectRequiredConstructorParameters = true)]
+[JsonSerializable(typeof(WorkerEvent))]
 [JsonSerializable(typeof(JsonNode))]
 internal sealed partial class Exchange : JsonSerializerContext;
 
@@ -99,31 +103,40 @@ public sealed partial class Engine
         Channel<JsonNode> requests = Channel.CreateUnbounded<JsonNode>();
         requests.Writer.TryWrite(queue.Store is "postgres" ? stated.Open(queue) : throw new NotSupportedException($"Queue {queue.Name} is on {queue.Store}, which has no worker"));
         Dictionary<string, (Task Attempt, CancellationTokenSource Cancellation)> held = [];
-        (bool drained, JsonException? unreadable) = (false, null);
+        (bool drained, string line, JsonException? unreadable) = (false, "", null);
         ProcessExitStatus ended;
         Process child = Attach("work");
         Task sending = SendAsync(child.StandardInput.BaseStream, requests.Reader);
         try
         {
             using CancellationTokenRegistration drain = stopping.Register(() => requests.Writer.TryWrite("shutdown"));
-            await foreach (JsonElement message in JsonSerializer.DeserializeAsyncEnumerable(child.StandardOutput.BaseStream, Exchange.Default.JsonElement, topLevelValues: true, CancellationToken.None).ConfigureAwait(false))
+            while (await child.StandardOutput.ReadLineAsync(CancellationToken.None).ConfigureAwait(false) is { } read)
             {
-                drained = message.ValueKind is JsonValueKind.String;
+                line = read;
+                drained = line is "\"shutdown\"";
                 if (drained) break;
-                if (message.TryGetProperty("work", out JsonElement work))
+                switch (JsonSerializer.Deserialize(line, Exchange.Default.WorkerEvent))
                 {
-                    foreach (string settled in held.Where(static entry => entry.Value.Attempt.IsCompleted).Select(static entry => entry.Key))
-                    {
-                        held.Remove(settled);
-                    }
+                    case { Work: { } job }:
+                        foreach ((string delivery, (Task attempt, CancellationTokenSource source)) in held)
+                        {
+                            if (!attempt.IsCompleted) continue;
+                            held.Remove(delivery);
+                            source.Dispose();
+                        }
 
-                    Job job = work.Deserialize(Exchange.Default.Job)!;
-                    CancellationTokenSource cancellation = new();
-                    held[job.Delivery] = (Task.Run(() => AttemptAsync(queue, job, handler, stated.Failed, requests.Writer, cancellation.Token), CancellationToken.None), cancellation);
-                }
-                else if (held.TryGetValue(message.GetProperty("cancel").GetProperty("delivery").GetString()!, out (Task Attempt, CancellationTokenSource Cancellation) running))
-                {
-                    _ = running.Cancellation.CancelAsync();
+                        CancellationTokenSource cancellation = new();
+                        held[job.Delivery] = (Task.Run(() => AttemptAsync(queue, job, handler, stated.Failed, requests.Writer, cancellation.Token), CancellationToken.None), cancellation);
+                        break;
+                    case { Cancel.Delivery: var cancelled }:
+                        if (held.TryGetValue(cancelled, out (Task Attempt, CancellationTokenSource Cancellation) running))
+                        {
+                            held[cancelled] = running with { Attempt = Task.WhenAll(running.Attempt, running.Cancellation.CancelAsync()) };
+                        }
+
+                        break;
+                    default:
+                        throw new JsonException("The line holds neither work nor a cancellation");
                 }
             }
         }
@@ -134,6 +147,11 @@ public sealed partial class Engine
         finally
         {
             await Task.WhenAll(held.Values.Select(static entry => Task.WhenAll(entry.Attempt, entry.Cancellation.CancelAsync()))).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            foreach ((_, CancellationTokenSource source) in held.Values)
+            {
+                source.Dispose();
+            }
+
             requests.Writer.TryComplete();
             await sending.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             ended = await EndAsync(child).ConfigureAwait(false);
@@ -141,10 +159,11 @@ public sealed partial class Engine
 
         await sending.ConfigureAwait(false);
         if (drained && ended.ExitCode is 0) return;
+        string end = ended.Signal is { } signal ? $"was ended by {signal}" : $"ended with status {ended.ExitCode}";
         throw new EngineException(
-            ended.Signal is { } signal
-                ? $"The worker of queue {queue.Name} was ended by {signal}"
-                : $"The worker of queue {queue.Name} ended with status {ended.ExitCode}. It wrote the cause to standard error",
+            unreadable is null
+                ? $"The worker of queue {queue.Name} {end}. The engine writes its own failures to standard error"
+                : $"The worker of queue {queue.Name} {end} after a line this package cannot read: {line}",
             unreadable);
     }
 
