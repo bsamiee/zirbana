@@ -14,7 +14,7 @@ use zirbana_accounts::aws::{Account, home_region, items, read_error, write_error
 use zirbana_accounts::aws_sdk::ThrottledAlone;
 use zirbana_accounts::{Discovery, Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission, Supplier, http, present};
 
-use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Origin, Request, Role, Server, Source, State, States, check_engine, has_standby, reachable};
+use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Origin, Request, Role, Server, Software, Source, State, States, check_engine, has_standby, reachable};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -128,7 +128,7 @@ impl Access for Account {
                 Some(Login { user, password: password.ok_or_else(|| ProviderError::incomplete(PROVIDER, &arn))? })
             }
         };
-        let database = (server.observed.engine == Engine::Postgres).then(|| "postgres".to_owned());
+        let database = (server.observed.engine == Software::Known(Engine::Postgres)).then(|| "postgres".to_owned());
         let authority = Some(authority(config.region().map_or("", AsRef::as_ref)).await?);
         Ok(Connection { endpoint, login, database, authority })
     }
@@ -191,8 +191,8 @@ fn describe(native: &DbInstance) -> Result<Observation<Server>, ProviderError> {
     let address = native.endpoint().and_then(|endpoint| Some((endpoint.address().filter(|host| !host.is_empty())?.to_owned(), endpoint.port()?.try_into().ok()?)));
     let observed = Server {
         engine: match native.engine().ok_or_else(missing)? {
-            "postgres" => Engine::Postgres,
-            engine => Engine::Other(engine.to_owned()),
+            "postgres" => Engine::Postgres.into(),
+            engine => Software::Other(engine.to_owned()),
         },
         version: native.engine_version().map(str::to_owned),
         capacity: native.db_instance_class().map(|size| Capacity::observed(size.to_owned(), native.multi_az() == Some(true), native.allocated_storage())),

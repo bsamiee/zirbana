@@ -51,7 +51,7 @@ impl Catalog for Subscription {
             let is_restricted = location.supported_features.iter().any(|feature| matches!(feature.name.as_str(), "Restricted" | "OfferRestricted") && feature.status.as_deref() == Some("Enabled"));
             let restriction = is_restricted.then(|| location.reason.clone().unwrap_or_else(|| format!("Subscription restricted in {region}")));
             Offer {
-                engine: terms.engine.clone(),
+                engine: terms.engine,
                 versions: available(&location.supported_server_versions).map(|version| version.name.clone()).collect(),
                 zones: sku.supported_zones.iter().cloned().collect(),
                 storage: available(&edition.supported_storage_editions).map(|storage| storage.name.clone()).collect(),

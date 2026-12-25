@@ -79,7 +79,7 @@ Each supplier is a feature, and none is on by default. They differ in what a tea
 - DigitalOcean servers without rules read as `0.0.0.0/0`
 - `Request::network` puts a server on a private network. At RDS it is a subnet group, at Azure a delegated subnet with its DNS zone
 - RDS gets 20 GiB when you state no storage. Elsewhere the supplier chooses
-- `Engine::Other` is refused everywhere but at DigitalOcean, which gets the name as you wrote it
+- Every supplier runs PostgreSQL, and DigitalOcean runs Valkey too. A server of any other engine can be read and changed, and not ordered
 
 ## [03]-[CHANGES]
 

@@ -51,7 +51,7 @@ impl Catalog for Team {
     fn engines(&self) -> &'static [Engine] { &[Engine::Postgres, Engine::Valkey] }
 
     async fn list(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> {
-        let (region, size, group) = (self.region()?, terms.size, slug(&terms.engine));
+        let (region, size, group) = (self.region()?, terms.size, slug(terms.engine));
         let (listed, listing) = join(self.client.get::<Listed>(["databases", "options"], &[]), skus(&self.client, &[group])).await;
         let Listed { options, version_availability } = listed?;
         Ok(options.get(group).filter(|offered| offered.regions.contains(region)).and_then(|offered| {
@@ -63,7 +63,7 @@ impl Catalog for Team {
             let shape = [("cpu_type", class), ("vcpu", count("vcpu")), ("memory_gb", count("gb"))];
             let (prices, warnings) = listing.quote(size, |product| shape.iter().all(|(name, value)| product.has(name, value)));
             Some(Offer {
-                engine: terms.engine.clone(),
+                engine: terms.engine,
                 versions: &offered.versions - &ended.map(|release| release.version.clone()).collect::<BTreeSet<_>>(),
                 high_availability: Some(nodes > 1),
                 memory_bytes: count("gb").parse::<u64>().ok().map(|memory| memory * GIB),

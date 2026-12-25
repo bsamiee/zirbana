@@ -39,7 +39,7 @@ impl Catalog for Project {
         let warnings = iter::once(missing).chain(unplaced).chain(flags.as_ref().err().map(|error| Report::new(error).to_string())).collect();
         let releases = flags.into_iter().flat_map(|flags| flags.items).flat_map(|flag| flag.applies_to);
         Ok((is_placed || is_unplaced).then(|| Offer {
-            engine: terms.engine.clone(),
+            engine: terms.engine,
             versions: releases.filter_map(|release| release.name()?.strip_prefix("POSTGRES_").map(str::to_owned)).collect(),
             high_availability: Some(true),
             replicas: Some(true),

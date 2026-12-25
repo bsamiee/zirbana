@@ -72,7 +72,7 @@ impl Configuration {
     }
 
     fn running(&self, address: &Address, found: Observation<Server>) -> Result<Observation<Server>, DeploymentError> {
-        let runs = found.observed.runs(&Engine::Postgres, Some(&self.major.to_string()));
+        let runs = found.observed.runs(Engine::Postgres, Some(&self.major.to_string()));
         runs.then_some(found).ok_or_else(|| refused(address, format!("runs another engine than PostgreSQL {}", self.major)))
     }
 

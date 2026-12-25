@@ -19,7 +19,7 @@ use zirbana_accounts::digitalocean::{self, Answer, Team, marked, owner_tag};
 use zirbana_accounts::http::stated;
 use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Scope, Submission, Supplier};
 
-use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Origin, Request, Role, Server, Source, State};
+use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Origin, Request, Role, Server, Software, Source, State};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -132,7 +132,7 @@ impl Kind<Team> for Server {
         let sources = request.sources.or_else(|| copied.as_ref()?.0.observed.sources.as_ref());
         let body = json!({
             "name": request.name,
-            "engine": slug(&request.engine),
+            "engine": slug(request.engine),
             "version": version,
             "size": size,
             "num_nodes": nodes.unwrap_or(NonZero::<u32>::MIN),
@@ -163,7 +163,7 @@ impl Kind<Team> for Server {
 impl Access for Team {
     async fn connection(&self, server: &Observation<Server>, private: bool) -> Result<Connection, ProviderError> {
         let id = &server.identity.id;
-        let issuer = (server.observed.engine != Engine::Valkey).then(|| self.client.get::<Answer<Certificate>>(["databases", id, "ca"], &[]));
+        let issuer = (server.observed.engine != Software::Known(Engine::Valkey)).then(|| self.client.get::<Answer<Certificate>>(["databases", id, "ca"], &[]));
         let (found, issuer) = futures::join!(self.client.find::<Answer<Cluster>>(["databases", id]), OptionFuture::from(issuer));
         let cluster = found?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?.item;
         let selected = if private { cluster.private_connection } else { cluster.connection };
@@ -212,12 +212,11 @@ fn rules(sources: &BTreeSet<Source>) -> Result<Value, ProviderError> {
     if *sources == everyone() { Ok(json!([])) } else { sources.iter().map(rule).collect() }
 }
 
-pub(crate) fn engine(name: &str) -> Engine { [Engine::Postgres, Engine::Valkey].into_iter().find(|known| slug(known) == name).unwrap_or_else(|| Engine::Other(name.to_owned())) }
+pub(crate) fn engine(name: &str) -> Software { [Engine::Postgres, Engine::Valkey].into_iter().find(|&known| slug(known) == name).map_or_else(|| Software::Other(name.to_owned()), Software::Known) }
 
-pub(crate) fn slug(engine: &Engine) -> &str {
+pub(crate) const fn slug(engine: Engine) -> &'static str {
     match engine {
         Engine::Postgres => "pg",
         Engine::Valkey => "valkey",
-        Engine::Other(name) => name,
     }
 }
