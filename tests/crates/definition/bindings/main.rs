@@ -268,6 +268,24 @@ fn every_value_no_document_holds_is_reported_in_one_run_at_its_line(#[case] lang
     json!({ "title": "Backend", "properties": {}, "$defs": { "App": { "properties": { "name": { "type": "string" } }, "anyOf": [{ "type": "string" }] } } }),
     &["`$defs.App` states no type or more than one"]
 )]
+#[case::parameters_a_language_spells_alike(
+    json!({
+        "title": "Backend",
+        "x-builder": { "builder": ["max-size", "max_size", "options"] },
+        "properties": { "max-size": { "type": "integer" }, "max_size": { "type": "integer" }, "options": { "type": "string" }, "region": { "type": "string" } },
+        "$defs": {
+            "App": { "x-builder": { "builder": ["name"] }, "properties": { "name": { "type": "string" } } },
+            "Group": { "x-builder": { "builder": ["declarations"] }, "properties": { "declarations": { "type": "string" }, "apps": { "items": { "$ref": "#/$defs/App" } } } },
+        },
+    }),
+    &[
+        "`Backend` gives two parameters the name `maxSize` in TypeScript",
+        "`Backend` gives two parameters the name `options` in TypeScript",
+        "`Backend` gives two parameters the name `max_size` in Python",
+        "`Group` gives two parameters the name `declarations` in TypeScript",
+        "`Group` gives two parameters the name `declarations` in Python",
+    ]
+)]
 #[case::text_or_null(json!({ "title": "Backend", "properties": { "region": { "type": ["string", "null"] } } }), &["`properties.region.type` "])]
 fn a_schema_whose_builders_would_lose_a_field_is_refused_at_each_place(#[case] schema: Value, #[case] wanted: &[&str]) -> Result<(), Failure> {
     let schema = schemars::Schema::try_from(schema)?;

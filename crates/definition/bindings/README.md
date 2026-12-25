@@ -64,6 +64,7 @@ Generated code calls a small runtime that `render` does not return. Copy it from
 - Types come from `type`, `$ref`, `const` and `enum` of text, `anyOf`, `oneOf`, `items`, `properties`, `patternProperties` and `additionalProperties`
 - Limits such as `pattern`, `minimum` and `uniqueItems` do not reach the types. Whoever reads the record has to enforce them
 - `null` is refused, and `schemars` writes it for every `Option`. Mark an `Option<String>` with `#[schemars(default, with = "String")]`
+- Fields that become one parameter are refused, such as `max-size` beside `max_size`. Builders also use the names `options` and `declarations` themselves
 - Refused as well are `allOf`, maps of any value, and fields beside variants or a map, as `#[serde(flatten)]` can make them
 
 Fields keep their names, such as `max-size` or `from`. Python functions take them as `max_size` and `from_`. Names with a digit first get an underscore before them, as in `_2fa`. A variant `delete` has the builder `delete_` in TypeScript, where the word is reserved. Spell definitions as identifiers. Nothing refuses another name there, and the generated file does not parse.

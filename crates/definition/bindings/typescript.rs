@@ -20,6 +20,8 @@ pub(crate) const LANGUAGE: Language = Language {
         env!("CARGO_PKG_NAME"),
         " from a JSON Schema. Change the schema, never this file.\n\n// --- [DECLARATIONS] --------------------------------------------------------------------\n\n"
     ),
+    name: "TypeScript",
+    parameters,
     files,
 };
 
@@ -167,6 +169,11 @@ fn words(keys: &[impl AsRef<str>]) -> js::Tokens {
 }
 
 // --- [SIGNATURES]
+
+fn parameters(built: &Builder<'_>) -> Vec<String> {
+    let rest = built.declarations().next().map(|_| "declarations").or_else(|| built.of(ParameterKind::Option).next().map(|_| "options"));
+    built.of(ParameterKind::Argument).map(argument_identifier).chain(rest.map(str::to_owned)).collect()
+}
 
 fn options<'description>(site: Site<'_, 'description>, built: &Builder<'description>, keyed: impl Fn(&str, &js::Tokens) -> Option<js::Tokens>) -> Option<js::Tokens> {
     let is_inline = !site.read.shapes.contains_key(built.record.as_str());

@@ -23,6 +23,8 @@ where the schema declares it, and the form of this file in the generator's `pyth
 """
 
 "#,
+    name: "Python",
+    parameters,
     files,
 };
 
@@ -208,6 +210,11 @@ fn definition(site: Site<'_, '_>, name: &str, node: &SchemaNode<'_>) -> (String,
 }
 
 // --- [BUILDERS]
+
+fn parameters(built: &Builder<'_>) -> Vec<String> {
+    let stated = iter::chain(built.of(ParameterKind::Argument), built.of(ParameterKind::Option)).map(|parameter| python_identifier(parameter.argument()));
+    stated.chain(built.declarations().next().map(|_| "declarations".to_owned())).collect()
+}
 
 fn class(site: Site<'_, '_>, name: &str, summary: &str, child: Option<Child<'_>>) -> (String, python::Tokens) {
     let local = homed(name).1;
