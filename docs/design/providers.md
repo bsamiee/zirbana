@@ -28,6 +28,7 @@ Credentials are environment variables of the process that runs `zirbana`. The en
 |  [18]   | NetBird       | `NETBIRD_TOKEN`                                                    |                        |
 
 - `GOOGLE_*_JSON` and both Incus variables hold the text itself. `INCUS_CLIENT_IDENTITY` is a certificate with its key, in PEM
+- `R2_ENDPOINT` is `https://<account>.r2.cloudflarestorage.com`
 - `AZURE_AUTHORITY_HOST` selects the Azure cloud of the US government or of China
 - Incus servers on a Unix socket need no credential
 
@@ -99,7 +100,7 @@ Suppliers can accept an order and lose the reply. The engine saves the ID of an 
 
 Orders are sent again only where that cannot make a second object. AWS answers the same token with the first server, and the others refuse a name that exists.
 
-Where `apply` waits, it prints the ID of the order. Look for that ID in the supplier's console, where names spell it without dashes. For a reserved address, compare creation times. Then record the result with [`state settle`](../../cli/README.md#04-situations).
+Where `apply` waits, it prints the ID of the order. Look for that ID in the supplier's console, where names spell it without dashes. For a reserved address, compare creation times. Then record the result with [`state settle`](../../cli/README.md#043-order_without_answer).
 
 `--absent` is the one way to pay twice. It lets `apply` order again. If the first order did succeed, you own both objects, and the engine knows only the second.
 

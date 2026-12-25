@@ -117,4 +117,6 @@ Until then the record still leads to the machine. `destroy` refuses a record whi
 - Zones that change their supplier serve the same records at both until the TTL of the old delegation has passed, as resolvers still ask the old servers
 - Request limits and web filters state per route whether requests pass or stop when the counter or filter fails. Neither is right for every route
 - Forwarded headers are accepted from the tunnel or a declared edge alone, as any other client could invent its address
+- Model gateways try another model only until the caller sees a part of the answer or a tool call, as it can have acted on that
+- A spending limit for models reserves the highest possible charge before a call. Calls without a reply keep it until the supplier states their usage
 - Signed grants for playback cover a path prefix, so that one grant plays a manifest and its segments. They are checked before the cache answers

@@ -62,11 +62,11 @@ App secrets are not in the state. It holds a keyed digest of them, which shows a
 - Previews of a pull request run its code with the secret config of the environment they copy. Give that environment test credentials
 - Pull requests from forks get no preview
 
-Services listen on the loopback address of their machine, and on its private address when an app on another machine uses them. The engine encrypts neither connection, so use an encrypting mesh on a network you share with others. Connections to DigitalOcean PostgreSQL use TLS and verify the server. Its address is public, and the engine sets no list of allowed sources, so set the trusted sources at DigitalOcean. Volumes, buckets and database archives are not encrypted by the engine.
+Services listen on the loopback address of their machine, and on its private address when an app on another machine uses them. The engine encrypts neither connection, so use an encrypting mesh on a network you share with others. Connections to [DigitalOcean PostgreSQL](postgresql.md#06-digitalocean) use TLS and verify the server, which stands open to every address until you set trusted sources there. Volumes, buckets and database archives are not encrypted by the engine.
 
 ## [03]-[STATE_KEYS]
 
-State in the files of one computer is plain. In a [shared store](definition.md#05-stores) it is always sealed, and the engine opens it with `ZIRBANA_ROOT_KEY` alone. Only `state unlock` works without that key. Give each person and each runner a key of their own, and pass the public keys to [`state share`](../../cli/README.md#01-state).
+State in the files of one computer is plain. In a [shared store](definition.md#05-stores) it is always sealed, and the engine opens it with `ZIRBANA_ROOT_KEY` alone. Only `state unlock` works without that key. Give each person and each runner a key of their own, and pass the public keys to [`state share`](../../cli/README.md#047-teammate_needs_access).
 
 One random data key encrypts the records of an environment, and the public key of each reader encrypts that data key. Whoever can read the store still sees the names of environments, the public keys, and who holds a claim: user ID, host, command and addresses.
 
@@ -97,16 +97,13 @@ Each app has its own login at each service and reaches its own data alone. For `
 | [INDEX] | [SERVER]        | [LOGIN]         | [RIGHTS]                                                               |
 | :-----: | :-------------- | :-------------- | :--------------------------------------------------------------------- |
 |  [01]   | PostgreSQL      | `postgres`      | Everything. Used by the engine, PgBouncer and the backup timer         |
-|  [02]   | PostgreSQL      | `shop_db`       | Rows, sequences and functions. Owns the database without `structure`   |
-|  [03]   | PostgreSQL      | `shop_db_read`  | Read rows, call functions that write nothing. In `ZIRBANA_DB_READ_URL` |
-|  [04]   | PostgreSQL      | `shop_db_owner` | With `structure`: owns the schema. The engine alone uses it            |
-|  [05]   | PostgreSQL      | `shop_db_mover` | With queues or streams: owns the `jobs` schema and runs the relay      |
-|  [06]   | Valkey or Redis | `default`       | Everything. Used by the engine                                         |
-|  [07]   | Valkey or Redis | `shop_carts`    | Data commands on keys and channels that start with `shop_carts:`       |
-|  [08]   | SeaweedFS       | Generated key   | Everything. Used by the engine                                         |
-|  [09]   | SeaweedFS       | `shop-files`    | List, read, write and delete in its bucket. No delete with `lock`      |
+|  [02]   | PostgreSQL      | `shop_db`, more | [Logins of a database](postgresql.md#02-logins)                        |
+|  [03]   | Valkey or Redis | `default`       | Everything. Used by the engine                                         |
+|  [04]   | Valkey or Redis | `shop_carts`    | Data commands on keys and channels that start with `shop_carts:`       |
+|  [05]   | SeaweedFS       | Generated key   | Everything. Used by the engine                                         |
+|  [06]   | SeaweedFS       | `shop-files`    | List, read, write and delete in its bucket. No delete with `lock`      |
 
-With `structure`, an app cannot change its own schema. Without it, the app can create and drop tables. Apps that send to a queue in the database of another app get a login there that can call `send` and `signal` and reads no table.
+Apps that send to a queue in the database of another app get a login there that can call `send` and `signal` and reads no table.
 
 On its own servers the engine marks each login it makes, and refuses a database when somebody else already took the name of one. On DigitalOcean it reads the administrator from the provider at each run and does not store it.
 

@@ -54,15 +54,8 @@ Ten companies test the product. One is supported when its team can develop, depl
 
 ## [04]-[SCOPE]
 
-Developers work on Linux or an Apple silicon Mac. Docker runs their containers directly on Linux, and in a Linux virtual machine on a Mac. Deployments go to Linux machines and hosted services in accounts the team owns. Windows, another local container engine and an application framework are outside the product.
+Developers work on Linux or an Apple silicon Mac. Docker runs their containers directly on Linux, and in a Linux virtual machine on a Mac. Deployments go to Linux machines, clusters and hosted services in accounts the team owns. Windows, another local container engine and an application framework are outside the product.
 
-Definitions are written in TypeScript or Python. TypeScript, Python, C# and Rust code gets generated connections, runs queue workers and calls the engine. Tests in TypeScript, Python and C# start databases of their own. Any other program reads its connections from environment variables.
+TypeScript, Python, C# and Rust are the languages for definitions, app access, workers, fixtures and automation. Any other program reads its connections from environment variables.
 
 Support for a category of resources is complete when a team can create, change, observe, move, recover and remove them, and the documents say where the guarantees of suppliers differ.
-
-## [05]-[NOT_BUILT]
-
-- [Moves](design/backup-and-movement.md) to another supplier copy, catch up and switch writers within a stated data loss, as the app must not change
-- Kubernetes clusters become a target beside machines, for teams that have one. The same app requests apply
-- C# and Rust definitions write the same document as TypeScript and Python, so that one engine serves all four
-- Supplier resources outside the service catalog get the same lifecycle, so that no second tool has to manage them

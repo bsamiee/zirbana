@@ -34,7 +34,7 @@ An app is released in this order:
 4. The proxy switches to the new copies. Connections to the old ones get `keep.stop.within` to finish, 10 seconds by default
 5. The release is recorded. The old containers stop and stay on their machine for a rollback
 
-All copies of a process start at once, so a machine needs memory for both versions, and a database needs connections for both. Some processes cannot run beside their old copy: one with a stated `port` and no route, one that holds a GPU, and one from an image with a `VOLUME`. There the old copy stops first, and the process is away until the new one is ready. The plan shows this as interruption `service`.
+Machines need memory for both versions, and databases need connections for both. A process that cannot run beside its old copy is away during the change, which the plan shows as interruption `service`. [Handover](processes.md#03-handover) says which ones that are.
 
 Until step 4, the old version runs on the new schema, and it stays there if a later step fails. Make each schema change work with both versions. Drop a column in the release after the one that stopped reading it.
 
@@ -56,19 +56,9 @@ Ctrl-C, `SIGTERM` and the end of `timeout` stop a run in order. No further chang
 
 Run `apply` again to continue, also after an edit of the definition. If you cannot apply yet, `state repair` completes or undoes container replacements that were cut off and asks suppliers about open orders. It orders nothing.
 
-### [03.1]-[RELEASE_TASKS]
+A release task that failed, or whose container is gone, is not repeated by itself. [Tasks](processes.md#04-tasks) says how to continue.
 
-A release task runs once for each release of its app. Any change of the app makes a release, even a rotated secret or another machine, so write tasks that can run again.
-
-A failed task keeps its result, and the next `apply` reports that failure without running the task. Change the app, or allow another attempt with [`state settle`](../../cli/README.md#041-apply_stopped). The same command helps when `apply` says that the container of a task is gone and its effects are unknown. Look at the data before you use it.
-
-### [03.2]-[LOST_REPLIES]
-
-The engine records each order before it sends it. If the reply is lost, the next `apply` looks for an object with the mark or name of that order and continues with it. When the supplier shows none, the answer depends on the supplier:
-- Google Cloud, Azure, and for 24 hours EC2 instances and EBS volumes. The order goes out again, and they make no second object
-- DigitalOcean, Hostinger and other AWS objects. `apply` reports an unknown outcome and orders nothing more at that address
-
-In the second case, look for the object at the supplier and [record what you find](../../cli/README.md#043-order_without_answer).
+If the reply to an order is lost, the next `apply` looks for an object with the mark or name of that order and continues with it. When there is none, it orders again only at [suppliers that make no second object](providers.md#04-lost_replies). Elsewhere it reports an unknown outcome and waits until you [record what you find](../../cli/README.md#043-order_without_answer) there.
 
 ## [04]-[CLAIMS_AND_STATE]
 

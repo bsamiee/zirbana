@@ -222,3 +222,6 @@ Each package describes its calls: [Rust](../../crates/messaging/jobs/README.md),
 - Devices get topic rights from the identity they proved, so none can publish as another
 - Moving a queue with its jobs takes outbox, receipts, delays, steps, dead letters and positions along. Without receipts, jobs repeat
 - Child workflows take their ID from the parent's job and step, so a repeated parent finds the child it started
+- Incoming webhooks are verified over the bytes as received and stored before the reply, by account, mode and event ID
+- Outgoing webhooks keep one event ID over all attempts, and each attempt signs its own time, so receivers can drop repeats and old requests
+- Usage for billing is counted in rows of the company's database and sent from there. Suppliers forget duplicates, and a late repeat bills twice

@@ -95,7 +95,7 @@ Zirbana deletes nothing from a registry. Cleanup rules there must keep the image
 
 Without `registry`, the image stays in the Docker of the machine that built it. For other machines of that platform it passes through a temporary file of the runner, and each one fetches the layers it lacks over SSH. Machines that refuse port forwarding receive the whole image each time.
 
-Machines keep an image while [a release needs it](releases.md#05-rollback_and_promotion). To go back more than one release, declare a `registry`.
+Machines keep an image while [a release needs it](releases.md#05-rollback). To go back more than one release, declare a `registry`.
 
 Images built by `up` stay on the development computer until the last checkout of the backend is gone and `zirbana prune` or its timer runs.
 
@@ -103,7 +103,7 @@ Images built by `up` stay on the development computer until the last checkout of
 
 Failed builds stop the release of their app. The version that runs keeps running, and other apps continue. Schema changes of the app's databases do not wait for the build and can be applied although it failed. The error names the step and shows the last 64 KiB of its output. Add `-v` to follow the output of every step.
 
-Builds are not retried. Run the same command again, also after a runner died and [its claim](../../cli/README.md) expired. Finished steps come from the build cache, and finished platforms from the registry or the machine. Runners that build one capture at the same time [end with one image](../../crates/containers/registry/README.md#02-write).
+Builds are not retried. Run the same command again, also after a runner died and [its claim](releases.md#04-claims_and_state) expired. Finished steps come from the build cache, and finished platforms from the registry or the machine. Runners that build one capture at the same time [end with one image](../../crates/containers/registry/README.md#02-write).
 
 - No lockfile found -> Create it with the package manager, and remove it from the ignore rules
 - Version refused -> State a version that the engine pins, or build elsewhere and use `image(...)`

@@ -68,7 +68,7 @@ One address names a thing in definitions, plans, records, claims and reports, su
 
 ### [03.2]-[EFFECTS]
 
-Record a request before you send it, when repeating it can do harm. A supplier can accept an order and lose the reply, and a second order is a second machine on the bill. `Step` of `provisioning` records first. The next run then finds the object by its owner, or sends the order again where `Supplier::replay` says that this is safe. Where neither works, the request stays open until an operator decides with [`state settle`](../cli/README.md#01-state). Containers, schemas and host services need no such record, as their live state can be read and compared.
+Record a request before you send it, when repeating it can do harm. A supplier can accept an order and lose the reply, and a second order is a second machine on the bill. `Step` of `provisioning` records first. The next run then finds the object by its owner, or sends the order again where `Supplier::replay` says that this is safe. Where neither works, the request stays open until an operator decides with [`state settle`](../cli/README.md#043-order_without_answer). Containers, schemas and host services need no such record, as their live state can be read and compared.
 
 Prove that an object is ours before you change it. Somebody else can own an object with the same name, so a name proves nothing. The proof is the recorded native ID, together with the owner mark where the supplier has one. Objects read through `existing` are recorded without an owner, and `Supplier` refuses to change or remove them.
 
@@ -132,13 +132,7 @@ State holds the passwords the engine generated, as later runs connect with them.
 |  [36]   | [`observability/monitoring`](../crates/observability/monitoring/README.md)       | Probes, objectives and alerts                       |
 |  [37]   | [`security/secret-stores`](../crates/security/secret-stores/README.md)           | Secrets of a Doppler config                         |
 
-Some libraries do more than a deployment uses:
-- `managed-databases` orders servers at AWS, Azure, DigitalOcean and Google Cloud. Deployments order PostgreSQL at DigitalOcean
-- `object-storage` manages buckets at hosted suppliers. Deployments create app buckets on a SeaweedFS server of their own
-- `mesh-networks` enrolls and removes peers. Deployments read the peers to find private paths between machines
-- `postgres` puts a recovered database into service, and `valkey` copies a dataset. No command does either
-
-[Interface](SHAPE.md#01-definition) lists the choices a definition accepts and a deployment refuses.
+Some libraries do more than a deployment uses, such as ordering RDS servers or enrolling mesh peers. The [design](design/) of each subject says what a deployment does.
 
 ## [05]-[NOT_BUILT]
 

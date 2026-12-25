@@ -1,37 +1,36 @@
 # [ARCHITECTURE]
 
-Each capability owns the operations a caller installs it to perform. Deployment composes capabilities through their public APIs.
+These rules decide what a package holds and where a new operation goes. [Architecture](../ARCHITECTURE.md) names the packages, the decisions each one owns, and the reasons behind the rules on effects.
 
 ## [01]-[PACKAGES]
 
+- Give a package every operation a caller installs it for, including those the engine does not use
 - Keep the model, invariants and operations of a capability together when they share private state or form one operation for a caller
-- Split a package at an independently useful contract. Publish the package with the dependencies and assets its operations need
-- Keep the public capability complete when the engine uses only part of it
-- Give optional backends with independent dependencies their own features
-- Accept capability inputs without a project document. Resolve project declarations in the packages that translate them into operations
-- Keep the definition model and schema in `definition/project`. Keep process arguments, exit status and terminal output in `cli/`
+- Split a package where one part is useful alone. Publish it with the dependencies and assets its operations need
+- When `deployment` assembles steps that outside callers need together, give the capability an operation that owns those steps
+- Take plain inputs, never a project document. The packages that [know the definition](../ARCHITECTURE.md#031-boundaries) translate it into operations
+- Keep the definition model and its schema in `definition/project`. Keep process arguments, exit status and terminal output in `cli/`
 
-`networking/dns` takes desired and observed DNS records. Deployment resolves routes into records and uses the same DNS API as other callers. [DNS API](../../crates/networking/dns/README.md)
+For example, [`networking/dns`](../../crates/networking/dns/README.md) compares desired with observed records and knows nothing of routes. `deployment` turns routes into records, and then calls the package as any other program would.
 
 ## [02]-[IMPLEMENTATIONS]
 
-- Give interchangeable implementations one trait and shared request, observation and result types
-- Give each implementation its own module beside the shared trait
-- Give categories self-hosted and hosted implementations. Register each implementation once
-- Select a provider and account explicitly for each capability
-- Keep each provider's wire types, request construction, ID rules and recovery guarantees in its implementation module
-- Call the provider's maintained SDK, generate calls from its published specification when it has no SDK, or implement its published protocol directly
-- Report supported operations and settings through the shared contract. Expose provider-specific inputs through the provider module
-- Put provider clients shared across capabilities in `cloud/accounts`. Keep resource behavior with the capability using the client
+- Give implementations that can replace each other one trait, with shared request, observation and result types
+- Give each category self-hosted and hosted implementations, as `mesh-networks` has with NetBird and Tailscale. Register each implementation once
+- Select the provider and account of each capability explicitly
+- Call the maintained SDK of a provider. Without one, generate the calls from its published specification, or implement its published protocol
+- Keep the wire types, request construction, ID rules and recovery guarantees of a provider in its implementation module
+- Take inputs that one provider alone has through its module, such as `machines::aws::Launch`
+- State through the shared contract what an implementation supports, as `ZoneProvider::capabilities` and `Supplier::replay` do
+- Put a provider client that several capabilities use in `cloud/accounts`. What it does to a resource stays with the capability
 
 ## [03]-[OPERATIONS]
 
-- Compute changes from desired, observed and recorded values. Keep each change's resource identity and dependencies through execution
-- Give the effect's owner responsibility for completion and cleanup. Set deadlines and concurrency from caller policy and provider limits
-- Record request identity before dispatch. Keep the provider receipt when it arrives so a later invocation can resume the operation
-- After a lost reply, resume the recorded operation or recover it by the identity supported by the provider. Report uncertainty when neither works
-- Record completed work as it happens. Keep it available for resumption when a later operation fails
-- Define database schema as desired state. Give renames, removals and moves explicit semantics that preserve data by default
-- Use the same lifecycle contract to create, change, observe, move, recover and remove a resource
+- Compute changes from desired, observed and recorded values. Each change keeps its resource identity and dependencies until it is done
+- Make the owner of an effect complete it and clean up after it
+- Record a request before you send it, its receipt when it arrives, and completed work as it happens. A later run resumes from these records
+- After a lost reply, resume the recorded operation or find it by the identity its provider supports. Report uncertainty when neither works
+- Declare a database schema as the state it must have. Renames, removals and moves are explicit, and keep data by default
+- Create, change, observe, move, recover and remove a resource through one contract. For objects at a supplier, it is `Supplier`
 
-Product roles and the dependency graph belong in [Architecture](../ARCHITECTURE.md). Recovery guarantees for individual providers belong in [Providers](../design/providers.md).
+[Effects](../ARCHITECTURE.md#032-effects) says which effects need no record. [Providers](../design/providers.md#04-lost_replies) lists what each provider guarantees after a lost reply.

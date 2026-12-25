@@ -144,7 +144,7 @@ Shares change when a workload or server joins or leaves the machine. They are ro
 A restart ends every session on the server and rolls back open transactions, for all of its databases. The plan states the interruption `service` and names the settings, as in `restart for shared_buffers`. These changes cause one:
 - Another step of the memory share
 - Server settings PostgreSQL reads at its start, such as `max_connections`
-- First use of an extension that loads at the start, such as `pg_stat_statements`, `pg_cron` or `pgaudit`
+- First use of an extension that loads at the start, such as `pg_stat_statements`, `pg_cron`, `pg_textsearch` or `vchord`
 - First use of a spatial extension, which needs the image with PostGIS
 - Engine releases with another PostgreSQL image
 
@@ -155,6 +155,7 @@ Servers start only on the volume and cluster they were created with. When the vo
 List an extension by name, or as `{ name, version }`. Dependencies come with it. The [image](../../images/postgres/image.nix) shows what a server on a machine holds. `timescaledb`, `pg_repack` and `pg_squeeze` are not in it and are refused.
 
 - Extensions without a version follow the server's default. A newer image updates them, and the plan calls the interruption `unknown`
+- `pg_trgm`, `pg_textsearch` and `rum` search text, `vector` and `vchord` compare embeddings
 - `pg_cron` and `pg_net` work in one database of a server. Another database is refused, also after the first one stopped asking
 - Extensions you no longer list stay installed with their data and libraries
 - When a new image sorts text differently, apply rebuilds the affected indexes beside reads and writes
@@ -212,5 +213,7 @@ Nothing runs a standby, fails over, streams changes or moves a server to another
 - Plans state which acknowledged writes a failover can lose. With asynchronous replication, these are all the standby has not received
 - Read URLs move to a replica only where the definition accepts its lag. Readers of their own writes wait for them or use the primary
 - Change streams acknowledge a commit after the consumer stored it. After a lost slot they start again from a snapshot
+- Copies in ClickHouse acknowledge the source once an insert is stored, and repeat the identical batch, as sorting keys keep duplicates
+- Search indexes outside PostgreSQL follow deletes too. A new one is built beside the one in use and takes over at its position
 - Replication slots limit the log they retain, as a stopped consumer otherwise fills the primary's disk
 - Major upgrades keep the former server. After the first write to the new one, the way back is a reverse transfer or a restore

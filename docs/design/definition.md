@@ -144,42 +144,22 @@ Between apps, evaluation refuses:
 
 `state` on the backend and `backups(store)` in an environment take the same builders. Create the bucket or database yourself, and use separate buckets for state and backups.
 
-| [INDEX] | [STORE]          | [STATE]                   | [BACKUPS] | [WITHOUT_VARIABLES]                         |
-| :-----: | :--------------- | :------------------------ | :-------- | :------------------------------------------ |
-|  [01]   | `aws.s3`         | Yes                       | Yes       | AWS profile, SSO or role of the computer    |
-|  [02]   | `cloudflare.r2`  | Yes                       | Yes       | Refused                                     |
-|  [03]   | `s3Compatible`   | With conditional writes   | Yes       | Refused                                     |
-|  [04]   | `backblaze.b2`   | No, no conditional writes | Yes       | Refused                                     |
-|  [05]   | `google.storage` | Yes                       | Yes       | Application Default Credentials             |
-|  [06]   | `azure.blob`     | Yes                       | Yes       | Managed identity, or login of `az` or `azd` |
-|  [07]   | `postgresStore`  | Yes                       | No        | Refused                                     |
+| [INDEX] | [STORE]          | [STATE]                   | [BACKUPS] |
+| :-----: | :--------------- | :------------------------ | :-------- |
+|  [01]   | `aws.s3`         | Yes                       | Yes       |
+|  [02]   | `cloudflare.r2`  | Yes                       | Yes       |
+|  [03]   | `s3Compatible`   | With conditional writes   | Yes       |
+|  [04]   | `backblaze.b2`   | No, no conditional writes | Yes       |
+|  [05]   | `google.storage` | Yes                       | Yes       |
+|  [06]   | `azure.blob`     | Yes                       | Yes       |
+|  [07]   | `postgresStore`  | Yes                       | No        |
 
-Set all variables of one row. When more than one row of a store is complete, the first one counts.
+Credentials are the [variables of the supplier](providers.md#01-accounts), and `PGPASSWORD` for `postgresStore`. `credential: 'ARCHIVE'` on a store puts `ARCHIVE_` before each name, as in `ARCHIVE_AWS_ACCESS_KEY_ID`. With `doppler.project` as secret store, they are read from the Doppler config of the environment. Those of `state` can also stay in the shell or come from the login of the computer.
 
-| [INDEX] | [STORE]          | [VARIABLES]                                                        | [OPTIONAL]             |
-| :-----: | :--------------- | :----------------------------------------------------------------- | :--------------------- |
-|  [01]   | `aws.s3`         | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`                       | `AWS_SESSION_TOKEN`    |
-|  [02]   | `aws.s3`         | `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`                      | None                   |
-|  [03]   | `cloudflare.r2`  | `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_ENDPOINT`          | `R2_SESSION_TOKEN`     |
-|  [04]   | `s3Compatible`   | `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`                         | `S3_SESSION_TOKEN`     |
-|  [05]   | `backblaze.b2`   | `B2_APPLICATION_KEY_ID`, `B2_APPLICATION_KEY`                      | None                   |
-|  [06]   | `google.storage` | `GOOGLE_SERVICE_ACCOUNT_JSON`                                      | None                   |
-|  [07]   | `google.storage` | `GOOGLE_EXTERNAL_ACCOUNT_JSON`                                     | None                   |
-|  [08]   | `azure.blob`     | `AZURE_ACCESS_TOKEN`                                               | `AZURE_AUTHORITY_HOST` |
-|  [09]   | `azure.blob`     | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`        | `AZURE_AUTHORITY_HOST` |
-|  [10]   | `azure.blob`     | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_FEDERATED_TOKEN_FILE` | `AZURE_AUTHORITY_HOST` |
-|  [11]   | `postgresStore`  | `PGPASSWORD`                                                       | None                   |
-
-`credential: 'ARCHIVE'` on a store puts `ARCHIVE_` before each name, as in `ARCHIVE_AWS_ACCESS_KEY_ID`. Such a store never uses the login of the computer. Without a prefix, that login counts only when no variable of the store is set. An incomplete set is refused.
-
-- `GOOGLE_*_JSON` hold the text of the credential file and not its path
-- `R2_ENDPOINT` is `https://<account>.r2.cloudflarestorage.com`
 - `AZURE_ACCESS_TOKEN` must be issued for `https://storage.azure.com`, which does not cover Azure machines. Use a prefix to hold both
 - `aws.s3` without `region` takes that of the AWS configuration, and asks the bucket when it is absent or `us-east-1`
 - `postgresStore` needs PostgreSQL 18 or later. Its URL names the user and holds no password
 - On first use `postgresStore` creates the table `public.state_records`, for which its login needs `CREATE` on that schema
-
-With `doppler.project` as secret store, these names are read from the Doppler config of the environment, with `DOPPLER_TOKEN` in the shell. Credentials of `state` can also stay in the shell or come from the login of the computer. Those of backups cannot.
 
 `state` also needs `ZIRBANA_ROOT_KEY`, which encrypts it. Records stand under `<backend>/<environment>`, so backends with different names can share a store. The first claim on an environment proves that its store refuses a conflicting write, and stops when it does not.
 
