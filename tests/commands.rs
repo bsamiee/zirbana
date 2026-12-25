@@ -1,5 +1,6 @@
 mod emit;
 mod exec;
+mod managed;
 mod mcp;
 mod observation;
 mod plan;
