@@ -1,4 +1,5 @@
-#![cfg_attr(feature = "manager", feature(default_field_values, iter_next_chunk))]
+#![feature(default_field_values)]
+#![cfg_attr(feature = "manager", feature(iter_next_chunk))]
 
 pub mod supervision;
 

@@ -8,7 +8,7 @@ use bollard::models::{ContainerCreateBody, DeviceRequest, EndpointSettings, Host
 use nonempty_collections::nev;
 use url::Host;
 use zirbana::app::App;
-use zirbana::app::process::{Process, Start};
+use zirbana::app::process::Process;
 use zirbana::container::{Container, Lifetime};
 use zirbana::environment::Environment;
 use zirbana::errors::Site;
@@ -22,6 +22,7 @@ use zirbana_docker::containers::ports::{ContainerPort, PublishedPort, publish};
 use zirbana_docker::projects::replacement::Retention;
 use zirbana_docker::{ContainerSpec, Label, Project};
 use zirbana_placement::resources::Run;
+use zirbana_service_manager::supervision::{Logs, Start};
 use zirbana_state::records::Fingerprint;
 use zirbana_telemetry::ServiceIdentity;
 
@@ -120,7 +121,7 @@ impl Workload<'_> {
             host_config: Some(HostConfig { memory, nano_cpus, device_requests, port_bindings, mounts: (!mounts.is_empty()).then_some(mounts), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
-        let container = Container { id: Id::try_from(process.clone())?, image: (), lifetime: Lifetime::Stable, keep: run.keep, port, on: (), .. };
+        let container = Container { id: Id::try_from(process.clone())?, image: (), lifetime: Lifetime::Stable, keep: run.keep, port, logs: Logs::default(), on: (), .. };
         let bridge = project.network().name;
         let mut spec = spec(project, &container, base, daemon.gateway, &image.reference, &nev![bridge.clone()])?;
         let endpoint = EndpointSettings { aliases: (!once && copies > 1).then(|| vec![address]), ..EndpointSettings::default() };

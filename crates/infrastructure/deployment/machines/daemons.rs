@@ -7,20 +7,19 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use validated::Validated;
-use zirbana::app::process::{Attempts, Ready, Restart, Signal, Start, Supervision};
-use zirbana::daemon::{Binary, CommandLine, Daemon, Limits, Program, Scope};
+use zirbana::app::process::{Ready, Supervision};
+use zirbana::daemon::{Binary, CommandLine, Daemon, Program};
 use zirbana::errors::{Refusal, Site, grouped};
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind, Segment};
 use zirbana_docker::Project;
 use zirbana_machine::Machine;
 use zirbana_service_manager::plan::Plan;
-use zirbana_service_manager::supervision;
+use zirbana_service_manager::supervision::{Limits, Logs, Restart, Scope, Start, Stop};
 use zirbana_service_manager::{Folders, Observation, Readiness, Service, ServiceError, ServiceId, ServiceManager, readiness};
 
 use super::bootstrap::engine_path;
 use crate::DeploymentError;
-use crate::containers::check;
 use crate::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -41,18 +40,11 @@ pub fn manager(machine: Machine, home: &Path) -> ServiceManager {
     ServiceManager::new(machine, home.to_owned(), folders(EngineHome::User(home)), folders(EngineHome::System))
 }
 
-pub(crate) const fn scope_of(scope: Scope) -> supervision::Scope {
-    match scope {
-        Scope::User => supervision::Scope::User,
-        Scope::System => supervision::Scope::System,
-    }
-}
-
 // --- [CONVERSION]
 
 #[must_use]
 pub fn service(prefix: &str, daemon: &Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>, home: &Path, root: &Path) -> Service {
-    let Daemon { id, command: CommandLine { program, arguments }, binary, scope, env, cwd, user, limits: Limits { memory, cpus, files }, after, logs, keep, on: (), origin: _, options: _ } = daemon;
+    let Daemon { id, command: CommandLine { program, arguments }, binary, scope, env, cwd, user, limits, after, logs, keep, on: (), origin: _, options: _ } = daemon;
     let Supervision { start, restart, attempts, ready, stop } = keep;
     let name = format!("{prefix}{}", id.name());
     let readiness = ready.as_ref().map(|ready| match ready {
@@ -60,11 +52,11 @@ pub fn service(prefix: &str, daemon: &Daemon<Supervision<Start, Restart, NonZero
         Ready::Probe { probe, within } => {
             let engine = engine_path(EngineHome::new(*scope, home));
             let runner = [engine.display().to_string(), "internal".to_owned(), "ready".to_owned(), name.clone(), serde_json::to_string(ready).unwrap_or_default()];
-            Readiness::Check { check: check(probe), within: (*within).into(), runner: runner.into() }
+            Readiness::Check { check: probe.into(), within: (*within).into(), runner: runner.into() }
         }
     });
     Service {
-        id: ServiceId::new(name, scope_of(*scope)),
+        id: ServiceId::new(name, *scope),
         program: program.as_ref().to_owned(),
         arguments: arguments.clone(),
         upload: match binary {
@@ -74,25 +66,14 @@ pub fn service(prefix: &str, daemon: &Daemon<Supervision<Start, Restart, NonZero
         environment: env.iter().map(|(key, value)| (key.to_string(), value.clone())).collect(),
         working_directory: cwd.as_ref().map(|folder| PathBuf::from(AsRef::<str>::as_ref(folder))),
         user: user.as_ref().map(ToString::to_string),
-        limits: supervision::Limits { memory: memory.map(|size| size.0), cpus: *cpus, files: *files },
-        logs: logs.map(|logs| supervision::Logs { max_size: logs.max_size.0, max_files: logs.max_files }),
+        limits: Limits { memory: limits.memory.map(|size| size.0), ..*limits },
+        logs: logs.map(|logs| Logs { max_size: logs.max_size.0, ..logs }),
         after: after.iter().map(|before| format!("{prefix}{}", before.name())).collect(),
-        start: match start {
-            Start::Boot => supervision::Start::Boot,
-            Start::Login => supervision::Start::Login,
-            Start::Manual => supervision::Start::Manual,
-        },
-        restart: match restart {
-            Restart::Never => supervision::Restart::Never,
-            Restart::OnFailure => supervision::Restart::OnFailure,
-            Restart::Always => supervision::Restart::Always,
-        },
-        attempts: match attempts {
-            Attempts::Unlimited => supervision::Attempts::Unlimited,
-            Attempts::Count(count) => supervision::Attempts::Count(*count),
-        },
+        start: *start,
+        restart: *restart,
+        attempts: *attempts,
         readiness,
-        stop: supervision::Stop { signal: stop.signal.map(signal_of), within: stop.within.into() },
+        stop: Stop { within: stop.within.into(), ..*stop },
         ..
     }
 }
@@ -101,22 +82,9 @@ pub async fn wait_ready(name: &str, ready: &Ready<NonZero<u16>>) -> Result<(), D
     match ready {
         Ready::Notify => Ok(()),
         Ready::Probe { probe, within } => {
-            let expected = Readiness::Check { check: check(probe), within: (*within).into(), runner: Vec::new() };
-            Ok(readiness::wait(&Machine::Local, supervision::Scope::User, name, &expected).await?)
+            let expected = Readiness::Check { check: probe.into(), within: (*within).into(), runner: Vec::new() };
+            Ok(readiness::wait(&Machine::Local, Scope::User, name, &expected).await?)
         }
-    }
-}
-
-const fn signal_of(signal: Signal) -> supervision::Signal {
-    match signal {
-        Signal::Hup => supervision::Signal::Hup,
-        Signal::Int => supervision::Signal::Int,
-        Signal::Quit => supervision::Signal::Quit,
-        Signal::Kill => supervision::Signal::Kill,
-        Signal::Usr1 => supervision::Signal::Usr1,
-        Signal::Usr2 => supervision::Signal::Usr2,
-        Signal::Term => supervision::Signal::Term,
-        Signal::Winch => supervision::Signal::Winch,
     }
 }
 
@@ -149,7 +117,7 @@ pub(crate) async fn located(
 ) -> Result<Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>, DeploymentError> {
     let bare = daemons.iter().filter(|daemon| matches!(daemon.binary, Binary::Present)).filter_map(|daemon| Some((daemon.scope, [daemon.command.program.bare()?.to_owned()])));
     let searched = stream::iter(grouped::<_, _, BTreeSet<_>>(bare)).map(async |(scope, names)| {
-        let found = machine.find_programs(folders, names, scope_of(scope).into()).await.map_err(ServiceError::from)?;
+        let found = machine.find_programs(folders, names, scope.into()).await.map_err(ServiceError::from)?;
         Ok::<_, ServiceError>(found.into_iter().map(move |(name, path)| ((scope, name), path)).collect::<Vec<_>>())
     });
     let found = searched.buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().collect::<Validated<Vec<_>, _>>().ok()?;

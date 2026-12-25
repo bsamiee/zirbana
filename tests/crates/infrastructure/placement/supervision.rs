@@ -4,13 +4,13 @@ use core::num::NonZero;
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
 use http::uri::PathAndQuery;
-use zirbana::app::process::{Http, Probe, Ready, Restart, Start, Supervision};
-use zirbana::daemon::Scope;
+use zirbana::app::process::{Http, Probe, Ready, Supervision};
 use zirbana::errors::Refusal;
 use zirbana_placement::PlanError;
 use zirbana_placement::resources::{Os, Resources, resolved, runs};
 use zirbana_placement::services::NativeNames;
 use zirbana_project_tests::{assert_refused, checked, decode};
+use zirbana_service_manager::supervision::{Restart, Scope, Start, Stop};
 
 use crate::{Failure, production, realized};
 
@@ -30,7 +30,7 @@ fn computer(stated: &str, system: Os) -> Result<Result<Resources, NEVec<Refusal>
 }
 
 fn kept(start: Start, restart: Restart, probe: Option<Probe<NonZero<u16>>>) -> Supervision<Start, Restart, NonZero<u16>> {
-    Supervision { start, restart, ready: probe.map(|probe| Ready::Probe { probe, within: Ready::within() }), .. }
+    Supervision { start, restart, ready: probe.map(|probe| Ready::Probe { probe, within: Ready::within() }), stop: Stop::default(), .. }
 }
 
 const fn health(port: NonZero<u16>) -> Probe<NonZero<u16>> { Probe::Http(Http { port, path: PathAndQuery::from_static("/health") }) }

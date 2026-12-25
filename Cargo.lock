@@ -10227,6 +10227,7 @@ dependencies = [
  "tracing",
  "zirbana",
  "zirbana-deployment",
+ "zirbana-service-manager",
  "zirbana-terminal",
 ]
 
@@ -10332,6 +10333,7 @@ dependencies = [
  "validated",
  "zirbana",
  "zirbana-postgres",
+ "zirbana-service-manager",
 ]
 
 [[package]]
@@ -10353,6 +10355,7 @@ dependencies = [
  "zirbana",
  "zirbana-placement",
  "zirbana-project-tests",
+ "zirbana-service-manager",
 ]
 
 [[package]]

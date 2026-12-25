@@ -7,8 +7,9 @@ use oci_spec::distribution::Reference;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_with::{DeserializeFromStr, SerializeDisplay};
+use zirbana_service_manager::supervision::{Attempts, Logs, Restart, Start};
 
-use crate::app::process::{Attempts, Restart, Start, Supervision};
+use crate::app::process::Supervision;
 use crate::app::source::referenced;
 use crate::decoding::variables;
 use crate::errors::{InvalidValue, Refusal, Site};
@@ -42,7 +43,7 @@ pub struct Container<K = Supervision, O = (), I = ImageReference> {
     pub port: Option<NonZero<u16>> = None,
     #[schemars(description = "Rotation policy for Docker's `json-file` logging driver.")]
     #[serde(default)]
-    pub logs: Logs = Logs { .. },
+    pub logs: Logs<Size>,
     #[serde(flatten)]
     pub origin: Origin = Origin::Create,
     #[serde(flatten)]
@@ -55,7 +56,7 @@ pub struct Container<K = Supervision, O = (), I = ImageReference> {
 
 impl Container {
     #[must_use]
-    pub fn new(id: Id<{ Kind::Container }>, image: ImageReference) -> Self { Self { id, image, keep: Supervision::default(), on: (), .. } }
+    pub fn new(id: Id<{ Kind::Container }>, image: ImageReference) -> Self { Self { id, image, keep: Supervision::default(), logs: Logs::default(), on: (), .. } }
 
     #[must_use]
     pub fn supervision(&self) -> Supervision<Start, Restart> {
@@ -129,16 +130,6 @@ pub enum Lifetime {
     #[schemars(description = "Keep until explicitly removed.")]
     #[default]
     Stable,
-}
-
-#[record(Default, Copy)]
-#[schemars(description = "Log file limits for a Docker container or a launchd job.")]
-#[expect(clippy::struct_field_names, reason = "Each field is the key of the `json-file` option it sets, `max-size` and `max-file`")]
-pub struct Logs {
-    #[schemars(description = "Log size before rotation. Defaults to 50 MB.")]
-    pub max_size: Size = Size(NonZero::new(50_000_000).unwrap()),
-    #[schemars(description = "Maximum number of files including the active log. By default only the active log remains.")]
-    pub max_files: NonZero<u32> = NonZero::<u32>::MIN,
 }
 
 pub(crate) const fn is_undeclared<O>(_: &O) -> bool { size_of::<O>() == 0 }

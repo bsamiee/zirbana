@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use oci_spec::image::Arch;
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
-use zirbana::app::process::{Restart, Start, Supervision};
-use zirbana::daemon::{Daemon, OUTBOX_RELAY, Scope};
+use zirbana::app::process::Supervision;
+use zirbana::daemon::{Daemon, OUTBOX_RELAY};
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Segment};
@@ -15,6 +15,7 @@ use zirbana_placement::selection::Role;
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement};
 use zirbana_provisioning::graph::{DataEffect, Interruption};
 use zirbana_service_manager::plan::{Action, Change, Comparison};
+use zirbana_service_manager::supervision::{Restart, Scope, Start};
 use zirbana_service_manager::{Manager, Observation, ProcessState, Service, ServiceError, ServiceManager, ServiceStatus};
 
 use super::{Inventory, Reached, each};

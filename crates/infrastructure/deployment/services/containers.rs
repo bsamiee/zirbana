@@ -7,7 +7,7 @@ use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType};
 use itertools::Itertools;
 use nonempty_collections::{NEVec, nev};
 use secrecy::{ExposeSecret, SecretString};
-use zirbana::app::process::{Ready, Restart, Start, Supervision};
+use zirbana::app::process::{Ready, Supervision};
 use zirbana::container::{Container, Lifetime};
 use zirbana::errors::{Site, repeated};
 use zirbana::hosting::ServiceKind;
@@ -20,6 +20,7 @@ use zirbana_docker::{ContainerSpec, Gateway, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Routing, ServiceEngine, interface};
 use zirbana_registry::PinnedImage;
+use zirbana_service_manager::supervision::{Logs, Restart, Start, Stop};
 
 use super::traefik::listeners;
 use crate::DeploymentError;
@@ -113,7 +114,7 @@ pub(super) fn specs(
         };
         let label = (NAMESPACE.key(WorkloadLabel::ServiceEngine), engine.to_string());
         let made = |alias: Name, ready, command, body, networks: &NEVec<String>| {
-            let row = Container { id: Id::try_from(alias)?, image: (), command, lifetime: kept, keep: Supervision { start: Start::Manual, restart, ready, .. }, on: (), .. };
+            let row = Container { id: Id::try_from(alias)?, image: (), command, lifetime: kept, keep: Supervision { start: Start::Manual, restart, ready, stop: Stop::default(), .. }, logs: Logs::default(), on: (), .. };
             Ok::<_, DeploymentError>(ContainerSpec { started: true, ..spec(&owned, &row, body, gateway, &image, networks)? })
         };
         let container = match containers {

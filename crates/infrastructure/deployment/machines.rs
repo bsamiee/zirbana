@@ -3,15 +3,15 @@ use core::time::Duration;
 use std::collections::BTreeSet;
 
 use semver::Version;
-use zirbana::app::process::{Ready, Restart, Start, Supervision};
+use zirbana::app::process::{Ready, Supervision};
 use zirbana::container::{Container, Lifetime};
-use zirbana::daemon::Scope;
 use zirbana::reference::{Id, Kind};
 use zirbana_docker::{Daemon, Docker, DockerError};
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 use zirbana_machine::docker::{GROUP, Installation, RELEASE, prepare};
 use zirbana_placement::services::Instance;
+use zirbana_service_manager::supervision::{Restart, Scope, Start};
 
 use crate::DeploymentError;
 use crate::host::paths::{EngineHome, Location};

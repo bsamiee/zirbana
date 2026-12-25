@@ -48,6 +48,7 @@ zirbana-leases.workspace = true
 zirbana-machine.workspace = true
 zirbana-mcp.workspace = true
 zirbana-registry.workspace = true
+zirbana-service-manager.workspace = true
 zirbana-telemetry = { workspace = true, features = ["export", "viewer"] }
 zirbana-terminal = { workspace = true, features = ["program"] }
 

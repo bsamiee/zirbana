@@ -34,6 +34,7 @@ tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 zirbana.workspace = true
 zirbana-deployment.workspace = true
+zirbana-service-manager.workspace = true
 zirbana-terminal.workspace = true
 
 [lints]

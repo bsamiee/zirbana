@@ -10,7 +10,7 @@ use serde::{Serialize, Serializer};
 use serde_json::Value;
 use serde_with::{DisplayFromStr, SerializeAs, serde_as};
 use zirbana::app::App;
-use zirbana::app::process::{Ready, Restart, Start, Supervision};
+use zirbana::app::process::{Ready, Supervision};
 use zirbana::app::source::Source;
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;
@@ -35,6 +35,7 @@ use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ServiceP
 use zirbana_postgres::pgbouncer;
 use zirbana_provisioning::graph::Graph;
 use zirbana_registry::PinnedImage;
+use zirbana_service_manager::supervision::{Restart, Start};
 use zirbana_state::records::Fingerprint;
 
 use self::local::observed;
@@ -77,7 +78,7 @@ pub struct Plan {
     pub applications: BTreeMap<Name, Application>,
     pub instances: BTreeMap<Name, Service>,
     pub containers: Vec<Container<Supervision<Start, Restart, NonZero<u16>>, Option<Id<{ Kind::Machine }>>>>,
-    pub daemons: Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, zirbana::daemon::Scope, Option<Id<{ Kind::Machine }>>>>,
+    pub daemons: Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, zirbana_service_manager::supervision::Scope, Option<Id<{ Kind::Machine }>>>>,
     #[serde(flatten)]
     pub scope: Scope,
 }

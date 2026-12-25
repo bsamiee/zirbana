@@ -8,12 +8,12 @@ use async_trait::async_trait;
 use futures::future::{Either, select};
 use secrecy::ExposeSecret;
 use tokio::process::Command;
-use zirbana::app::process::Stop;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Kind, LOCAL};
 use zirbana_placement::connection::{Access, Bindings};
 use zirbana_placement::resources::Resources;
+use zirbana_service_manager::supervision::Stop;
 use zirbana_telemetry::ServiceIdentity;
 use zirbana_terminal::process::{ExitStatus, Group};
 use zirbana_terminal::pty;
@@ -61,7 +61,7 @@ impl requests::Command for Exec {
                     Either::Right((cancel, _)) => cancel,
                 }
             };
-            let captured = Box::pin(Group::capture(&mut command, self.stdin.as_deref().map(str::as_bytes), (stdout, stderr), Stop::within().into(), interrupted)).await;
+            let captured = Box::pin(Group::capture(&mut command, self.stdin.as_deref().map(str::as_bytes), (stdout, stderr), <Stop>::GRACE, interrupted)).await;
             session.finish(DeploymentError::cleaned(captured.map_err(not_run), lost.map_or(Ok(()), Err))).await
         }))
         .await

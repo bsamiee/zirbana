@@ -14,7 +14,7 @@ use serde_json::Value;
 use tokio::sync::OnceCell;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
-use zirbana::app::process::{Ready, Stop};
+use zirbana::app::process::Ready;
 use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
@@ -24,6 +24,7 @@ use zirbana_placement::connection::HostedEndpoint;
 use zirbana_placement::services::{Hosting, ServicePlacement};
 use zirbana_provisioning::execution::{Event, Execution, Outputs, Run as Execute, Step};
 use zirbana_provisioning::graph::{Action, Graph};
+use zirbana_service_manager::supervision::Stop;
 use zirbana_state::records::Revision;
 use zirbana_state::{Scope, StateFailure};
 
@@ -171,7 +172,7 @@ pub(crate) async fn execute(
     let mut applying = Box::pin(graph.execute(&executing, async |step, _| {
         let stopped = async {
             stop.cancelled().await;
-            sleep(Duration::from(Stop::within())).await;
+            sleep(<Stop>::GRACE).await;
         };
         tokio::select! {
             performed = Box::pin(perform(step)) => performed,

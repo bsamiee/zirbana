@@ -53,6 +53,7 @@ Change a decision in the package that owns it. Paths start at [`crates/`](../cra
 |  [10]   | Who can write an address                            | `infrastructure/state`        | `environment.rs`                                   |
 |  [11]   | Whether an object of a supplier is ours             | `cloud/accounts`              | `supplier.rs`                                      |
 |  [12]   | Arguments of a command and an MCP tool              | `infrastructure/deployment`   | `requests.rs`                                      |
+|  [13]   | How a process starts, restarts, logs and stops      | `hosts/service-manager`       | `supervision.rs`                                   |
 
 After a change to the definition model, run `cargo xtask generate`, which writes the SDK builders.
 
@@ -61,6 +62,8 @@ After a change to the definition model, run `cargo xtask generate`, which writes
 ### [03.1]-[BOUNDARIES]
 
 Only `bindings`, `configuration`, `placement`, `deployment` and `mcp` know the definition model. Every other library takes plain values, as one that reads a definition cannot serve a program without one. `state` and `provisioning` accept any address type for the same reason.
+
+Terms a definition shares with a library come from that library, such as the restart policy from `service-manager`. Each stands in a module that builds without the library's client, so a program that only reads definitions compiles none.
 
 One address names a thing in definitions, plans, records, claims and reports, such as `app:shop/database:db`. A claim on an address covers everything below it. Give a part its own address when it can fail, wait or go by itself, because results are kept per address.
 

@@ -23,7 +23,7 @@ use zirbana_machine::commands::Privilege;
 use zirbana_machine::docker::{GROUP, INSTALLER, Installation, Membership, RELEASE, prepare};
 use zirbana_placement::resources::Os;
 use zirbana_service_manager::plan::Plan;
-use zirbana_service_manager::supervision::{Restart, Scope, Stop};
+use zirbana_service_manager::supervision::{Restart, Scope};
 use zirbana_service_manager::{Manager, Service, ServiceId};
 
 use crate::DeploymentError;
@@ -245,7 +245,6 @@ pub fn login_service(home: EngineHome<'_>) -> Result<Service, DeploymentError> {
         arguments: iter::chain(arguments, Lima::start_arguments(LIMA_INSTANCE).map(str::to_owned)).collect(),
         environment: BTreeMap::from([("LIMA_HOME".to_owned(), text(folders.as_os_str())?), ("PATH".to_owned(), text(lima.search_path())?)]),
         restart: Restart::Always,
-        stop: Stop { signal: None, within: zirbana::app::process::Stop::within().into() },
         ..
     })
 }

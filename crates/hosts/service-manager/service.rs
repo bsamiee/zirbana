@@ -40,7 +40,7 @@ pub struct Service {
     pub environment: BTreeMap<String, String> = BTreeMap::new(),
     pub working_directory: Option<PathBuf> = None,
     pub user: Option<String> = None,
-    pub limits: Limits = Limits { memory: None, cpus: None, files: None },
+    pub limits: Limits = Limits { .. },
     pub logs: Option<Logs> = None,
     pub after: BTreeSet<String> = BTreeSet::new(),
     pub start: Start = Start::Login,

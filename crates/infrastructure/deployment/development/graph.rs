@@ -3,7 +3,6 @@ use std::error::Report;
 
 use futures::future::join_all;
 use serde_json::{Value, json};
-use zirbana::app::process::Start;
 use zirbana::daemon::OUTBOX_RELAY;
 use zirbana::errors::{Subject, grouped};
 use zirbana::literal;
@@ -16,6 +15,7 @@ use zirbana_docker::{Docker, Label};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::resources::runs;
 use zirbana_provisioning::graph::{Action, Graph};
+use zirbana_service_manager::supervision::Start;
 
 use super::{Lifetime, LocalEnvironment, guest};
 use crate::DeploymentError;

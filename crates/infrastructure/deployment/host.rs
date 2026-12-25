@@ -16,11 +16,11 @@ use tokio::sync::{Mutex, OnceCell};
 use tokio::task;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
-use zirbana::app::process::Signal;
 use zirbana::project::Version;
 use zirbana::quantities::Duration;
 use zirbana_placement::resources::Os;
 use zirbana_registry::AuthConfig;
+use zirbana_service_manager::supervision::Signal;
 use zirbana_state::Holder;
 
 use crate::state::Claim;

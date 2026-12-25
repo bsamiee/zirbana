@@ -31,6 +31,7 @@ use zirbana::resource::stream::Stream;
 use zirbana::resource::Request;
 use zirbana::route::{Ingress, Route, Target};
 use zirbana_placement::scheduling::Evidence;
+use zirbana_service_manager::supervision::Logs;
 
 use crate::solutions::observed;
 
@@ -148,8 +149,8 @@ fn app(index: usize, member: &Member, receiver: Option<usize>) -> Result<App, In
         Ok((Key::try_new(key)?, request))
     });
     let called = calls.iter().map(|&key| Ok((Key::try_new(key)?, Request::Process(format!("app:{key}/process:web").parse()?))));
-    let web = Process { port: u16::try_from(3000 + index).ok().and_then(NonZero::new), .. };
-    let tasks = tasks.iter().map(|&task| Ok((Name::try_new(task)?, Process { run: if task == "migrate" { Trigger::Release } else { Trigger::Continuous }, .. })));
+    let web = Process { port: u16::try_from(3000 + index).ok().and_then(NonZero::new), ..Process::default() };
+    let tasks = tasks.iter().map(|&task| Ok((Name::try_new(task)?, Process { run: if task == "migrate" { Trigger::Release } else { Trigger::Continuous }, ..Process::default() })));
     let source = Source::Base(Base::Node(Package { path: Folder::try_new(format!("apps/{name}"))?, .. }));
     Ok(App {
         id: Id::parse_name(name)?,
@@ -183,7 +184,7 @@ fn environment(members: &[Member], stated: &Surroundings) -> Result<Environment,
     });
     let zone = Zone { id: "zone:example.com".parse()?, at: cloudflare::Zone { account: None }, credential: None, origin: Origin::Create, options: ResourceOptions::default() };
     let office = Subnet { cidr: "10.30.1.0/24".parse()?, machines: ids.clone(), origin: Origin::Create, options: ResourceOptions::default(), .. };
-    let search = Container { id: Id::parse_name("search")?, image: "busybox:1.37.0".parse()?, keep: Supervision::default(), on: (), .. };
+    let search = Container { id: Id::parse_name("search")?, image: "busybox:1.37.0".parse()?, keep: Supervision::default(), logs: Logs::default(), on: (), .. };
     let agent = Daemon { id: Id::parse_name("agent")?, command: CommandLine { program: "agent".parse()?, arguments: Vec::new() }, scope: None, keep: Supervision::default(), on: (), .. };
     Ok(Environment {
         id: Id::parse_name("production")?,
