@@ -191,6 +191,7 @@ impl Docker {
     pub async fn project_containers(&self, project: &Project) -> Result<Vec<ContainerSummary>, DockerError> { self.containers(project.filter()).await }
 
     pub async fn observe_project(&self, project: &Project, bound: NonZero<usize>) -> Result<Observation, NEVec<DockerError>> {
+        project.orphans_finished().await;
         let (time, prefix) = (Timestamp::now(), project.container_name(""));
         let inspecting = async {
             let listed = self.containers(HashMap::new()).await?;

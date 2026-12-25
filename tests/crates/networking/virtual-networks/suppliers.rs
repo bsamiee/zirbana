@@ -1,3 +1,4 @@
+#![feature(error_reporter)]
 #![cfg(target_os = "linux")]
 
 use core::error::Error;
@@ -6,21 +7,25 @@ use core::num::NonZero;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Report;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::TryStreamExt;
+use google_cloud_compute_v1::model;
+use google_cloud_compute_v1::model::firewall::Denied;
 use ipnet::IpNet;
 use itertools::Itertools;
-use reqwest::{Method, StatusCode};
-use serde_json::{Value, json};
+use reqwest::{Method, StatusCode, Url};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
-use zirbana_accounts::{Location, Observation, Provider, Scope, Supplier, azure, digitalocean, google};
+use zirbana_accounts::compute_engine::{Mutation, Native, Path};
+use zirbana_accounts::{Location, Observation, Provider, Scope, Supplier, azure, digitalocean, google, http};
 use zirbana_accounts_tests::{Bytes, Cloud, Internet, Loss, Outcome, Reply, Request, Shelf, bought, converges, google_key, keeps_the_contract, online, reply, swept};
 use zirbana_faults::{Fault, Line};
 use zirbana_virtual_networks::networks::Reach;
 use zirbana_virtual_networks::resources::{Connection, IngressRule, NatGateway, Network, Peering, Protocol, Segment, Subnet, TimeoutSeconds, Translation};
-use zirbana_virtual_networks::topology::{NatSpec, NetworkSpec, Source, SubnetSpec};
+use zirbana_virtual_networks::topology::{NatSpec, NetworkSpec, Part, ResourceKey, Source, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -29,6 +34,18 @@ const SETTLES: Duration = Duration::from_mins(5);
 
 fn spec(range: &str) -> Outcome<NetworkSpec> {
     Ok(NetworkSpec { owner: Uuid::new_v4(), source: Source::Create, prefixes: BTreeSet::from([range.parse()?]), subnets: BTreeMap::new(), peers: BTreeSet::new(), ingress: None })
+}
+
+fn team() -> Outcome<digitalocean::Team> { Ok(digitalocean::Team::new(digitalocean::Client::connect("token")?, Some("fra1".to_owned()))) }
+
+fn subscription() -> Outcome<azure::Subscription> {
+    let client = azure::Client::connect(azure::Credential::AccessToken("token"), Some("login.microsoftonline.com"))?;
+    Ok(azure::Subscription { client, id: "prod".to_owned(), group: Some("shop".to_owned()), location: Location { region: Some("westus".to_owned()), zone: None } })
+}
+
+fn project() -> Outcome<google::Project> {
+    let client = google::Client::connect(google::Credential::ServiceAccount(&google_key("shop")?))?;
+    Ok(google::Project { client, id: "shop".to_owned(), location: Location { region: Some("europe-west1".to_owned()), zone: None } })
 }
 
 async fn network(networks: &dyn Networks, range: &str) -> Outcome<Observation<Network>> { bought::<Network>(networks, &spec(range)?, Uuid::new_v4()).await }
@@ -103,7 +120,56 @@ async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
     internet.written();
     settle(&declared, Some(&renamed)).await?;
     assert_eq!(internet.written(), 0, "a network keeps its owner under another name, and nothing of it is written or removed");
+    built().await?;
+    let key = ResourceKey { part: Part::Network, network: "shop".to_owned() };
+    let shop_id = declared.observe(declared.keys()).await?.get(&key).ok_or("the shop has no network")?.identity.id.clone();
+    let by_hand = bought::<Subnet>(&*networks, Segment { network: &shop_id, prefix: "10.20.9.0/24".parse()?, location: None }, Uuid::new_v4()).await?;
+    internet.written();
+    let kept = settle(&nothing, Some(&declared)).await;
+    assert!(kept.is_err_and(|error| error.to_string().contains(&by_hand.identity.id)), "the refusal names what somebody else made inside the network");
+    assert_eq!(
+        (internet.written(), networks.contents(&shop_id).await?.iter().any(|found| found.identity == by_hand.identity)),
+        (0, true),
+        "nothing goes while the network holds what somebody else made"
+    );
+    internet.reset().await?;
     converges(internet, built, async |()| Ok(settle(&nothing, Some(&declared)).await.map(drop)?), async |()| held().await).await
+}
+
+const DENIED: [(&str, &str); 2] = [("22", "0.0.0.0/0"), ("443", "198.51.100.9/32")];
+
+async fn tells_a_denial(internet: &Internet, networks: Arc<dyn Networks>, deny: impl AsyncFn(&str) -> Outcome) -> Outcome {
+    let rule = |port: u16, source: &str| Ok::<_, ipnet::AddrParseError>(IngressRule { protocol: Protocol::Tcp(port.into()), source: source.parse()? });
+    let (ssh, web) = (rule(22, "203.0.113.7/32")?, rule(443, "0.0.0.0/0")?);
+    let shop = NetworkSpec { subnets: BTreeMap::from([("10.20.0.0/20".parse()?, SubnetSpec::default())]), ..spec("10.20.0.0/16")? };
+    let declared = |ingress: BTreeSet<IngressRule>| Topology::new([("shop".to_owned(), Arc::clone(&networks), NetworkSpec { ingress: Some(ingress), ..shop.clone() })], BTreeMap::new());
+    let (both, narrowed) = (declared(BTreeSet::from([ssh, web]))?, declared(BTreeSet::from([web]))?);
+    let settled = both.reconcile(None, SETTLES).await?;
+    deny(&settled.values().find(|found| found.observed.try_as_network_ref().is_some()).ok_or("the shop has no network")?.identity.id).await?;
+    let observed = both.observe(both.keys()).await?;
+    let firewall = observed.values().find_map(|found| found.observed.try_as_firewall_ref()).ok_or("the network has no firewall")?;
+    assert_eq!((firewall.admits(&ssh), firewall.admits(&web)), (false, true), "SSH is denied to all, and the web to one address: {firewall:?}");
+    refuses(internet, &both, "by-hand").await?;
+    narrowed.reconcile(Some(&both), SETTLES).await?;
+    Ok(())
+}
+
+async fn refuses(internet: &Internet, declared: &Topology, reason: &str) -> Outcome {
+    internet.written();
+    let refused = Report::new(declared.reconcile(None, SETTLES).await.err().ok_or("a run settled what somebody else decides")?).to_string();
+    assert!(refused.contains(reason), "the refusal names {reason}: {refused}");
+    assert_eq!(internet.written(), 0, "nothing is written before the refusal");
+    Ok(())
+}
+
+async fn by_hand(id: &str, field: &str, change: impl FnOnce(Value) -> Value) -> Outcome {
+    let account = subscription()?;
+    let url = Url::parse(&format!("https://management.azure.com{id}?api-version={}", azure::NETWORK_API))?;
+    let mut native = account.client.resource::<Map<String, Value>>(&url).await?.map_or_else(|| http::parse(br#"{"location":"westus"}"#), Ok)?;
+    let properties = native.properties.get_or_insert_default();
+    let held = properties.remove(field).unwrap_or_default();
+    properties.insert(field.to_owned(), change(held));
+    Ok(account.client.change(azure_core::http::Method::Put, &url, None, Uuid::new_v4(), Some(&native)).await.map(drop)?)
 }
 
 #[derive(Debug)]
@@ -137,7 +203,7 @@ fn digitalocean_keeps_the_contract() -> Outcome {
         ["vpcs", "vpc_peerings", "vpc_nat_gateways"].into_iter().for_each(|kind| objects.stock(kind, &format!("{kind}/other"), &json!({ "id": "other" })));
     });
     online(shelf, async |internet| {
-        let team = &digitalocean::Team::new(digitalocean::Client::connect("token")?, Some("fra1".to_owned()));
+        let team = &team()?;
         keep_the_contract(internet, team).await?;
         converge(internet, Arc::new(team.clone())).await?;
         let prefix = "10.20.1.0/24".parse::<IpNet>()?;
@@ -169,7 +235,7 @@ fn every_droplet_stands_behind_the_firewall_and_a_rule_for_one_opens_nothing_for
         objects.stock("firewalls", "firewalls/by-hand", &by_hand);
     });
     online(shelf, async |_| {
-        let team = digitalocean::Team::new(digitalocean::Client::connect("token")?, Some("fra1".to_owned()));
+        let team = team()?;
         let rule = IngressRule { protocol: Protocol::Tcp(22.into()), source: "203.0.113.7/32".parse()? };
         let shop = NetworkSpec { subnets: BTreeMap::from([("10.20.0.0/16".parse()?, SubnetSpec::default())]), ingress: Some(BTreeSet::from([rule])), ..spec("10.20.0.0/16")? };
         let declared = Topology::new([("shop".to_owned(), Arc::new(team.clone()) as Arc<dyn Networks>, shop)], BTreeMap::new())?;
@@ -192,8 +258,7 @@ fn azure_keeps_the_contract() -> Outcome {
         objects.stock("virtualNetworks", place, &json!({ "id": format!("/{place}"), "name": "other", "location": "westus", "etag": "1", "properties": { "resourceGuid": "other" } }));
     });
     online(shelf, async |internet| {
-        let client = azure::Client::connect(azure::Credential::AccessToken("token"), Some("login.microsoftonline.com"))?;
-        let subscription = azure::Subscription { client, id: "prod".to_owned(), group: Some("shop".to_owned()), location: Location { region: Some("westus".to_owned()), zone: None } };
+        let subscription = subscription()?;
         keep_the_contract(internet, &subscription).await?;
         converge(internet, Arc::new(subscription)).await
     })
@@ -209,10 +274,75 @@ fn google_keeps_the_contract() -> Outcome {
         )
     });
     online(shelf, async |internet| {
-        let client = google::Client::connect(google::Credential::ServiceAccount(&google_key("shop")?))?;
-        let project = google::Project { client, id: "shop".to_owned(), location: Location { region: Some("europe-west1".to_owned()), zone: None } };
+        let project = project()?;
         keep_the_contract(internet, &project).await?;
         converge(internet, Arc::new(project)).await
+    })
+}
+
+#[test]
+fn digitalocean_tells_a_rule_that_somebody_else_denies() -> Outcome {
+    let shelf = Shelf::digitalocean(|objects| ["vpcs", "subnets"].into_iter().for_each(|kind| objects.publish(kind, &json!({ "region": "fra1" }))));
+    online(shelf, async |internet| {
+        let deny = async |network: &str| {
+            let rules = DENIED.map(|(port, source)| json!({ "action": "deny", "protocol": "tcp", "ports": port, "sources": { "addresses": [source] } }));
+            Ok(team()?.client.submit(Method::POST, ["firewalls"], Some(&json!({ "name": "by-hand", "tags": [format!("vpc:{network}")], "inbound_rules": rules }))).await?)
+        };
+        tells_a_denial(internet, Arc::new(team()?), deny).await
+    })
+}
+
+#[test]
+fn azure_tells_a_rule_that_somebody_else_denies() -> Outcome {
+    online(Shelf::azure(|objects| objects.publish("networkSecurityGroups", &json!({}))), async |internet| {
+        let deny = async |network: &str| {
+            let groups =
+                subscription()?.resources::<Value>(azure::ResourceType { namespace: "Microsoft.Network", name: "networkSecurityGroups", version: azure::NETWORK_API }).try_collect::<Vec<_>>().await?;
+            let group = groups.iter().find_map(|group| group.id.as_deref()).ok_or_else(|| format!("no group stands in front of {network}"))?;
+            let denials = (100..).zip(DENIED).map(|(priority, (port, source))| {
+                json!({ "name": format!("by-hand-{port}"), "properties": {
+                    "priority": priority, "direction": "Inbound", "access": "Deny", "protocol": "Tcp", "sourceAddressPrefix": source, "sourcePortRange": "*",
+                    "destinationAddressPrefix": "*", "destinationPortRange": port
+                } })
+            });
+            let behind = |mut rules: Value| {
+                let priorities = rules.as_array_mut().into_iter().flatten().filter_map(|rule| rule.pointer_mut("/properties/priority"));
+                priorities.for_each(|priority| *priority = json!(priority.as_u64().unwrap_or_default() + 100));
+                rules.as_array().into_iter().flatten().cloned().chain(denials).collect()
+            };
+            by_hand(group, "securityRules", behind).await
+        };
+        tells_a_denial(internet, Arc::new(subscription()?), deny).await
+    })
+}
+
+#[test]
+fn google_tells_a_rule_that_somebody_else_denies() -> Outcome {
+    online(Shelf::google(|_| ()), async |internet| {
+        let deny = async |network: &str| {
+            for (port, source) in DENIED {
+                let denied = Denied::new().set_ip_protocol("tcp").set_ports([port]);
+                let native = model::Firewall::new().set_network(network).set_priority(100).set_source_ranges([source]).set_denied([denied]);
+                native.insert(Path { place: "", name: &format!("by-hand-{port}") }).submit(&project()?).await?;
+            }
+            Ok(())
+        };
+        tells_a_denial(internet, Arc::new(project()?), deny).await
+    })
+}
+
+#[test]
+fn an_azure_subnet_behind_another_group_is_refused_before_any_is_covered() -> Outcome {
+    online(Shelf::azure(|_| ()), async |internet| {
+        let shop = NetworkSpec { subnets: BTreeMap::from([("10.20.1.0/24".parse()?, SubnetSpec::default()), ("10.20.2.0/24".parse()?, SubnetSpec::default())]), ..spec("10.20.0.0/16")? };
+        let networks = Arc::new(subscription()?) as Arc<dyn Networks>;
+        let declared = |ingress| Topology::new([("shop".to_owned(), Arc::clone(&networks), NetworkSpec { ingress, ..shop.clone() })], BTreeMap::new());
+        let open = declared(None)?.reconcile(None, SETTLES).await?;
+        let last = open.values().rfind(|found| found.observed.try_as_subnet_ref().is_some()).ok_or("the network has no subnet")?;
+        let group = "/subscriptions/prod/resourceGroups/shop/providers/Microsoft.Network/networkSecurityGroups/by-hand";
+        by_hand(group, "securityRules", |_| json!([])).await?;
+        by_hand(&last.identity.id, "networkSecurityGroup", |_| json!({ "id": group })).await?;
+        refuses(internet, &declared(Some(BTreeSet::new()))?, "by-hand").await
     })
 }
 
@@ -227,12 +357,9 @@ fn a_network_waits_for_the_work_a_provider_still_does_on_it() -> Outcome {
     };
     let in_progress = r#"{"error":{"code":400,"message":"There is a peering operation in progress on the local or peer network. Try again later."}}"#;
     let google = Busy { shelf: Shelf::google(|_| ()), call: (Method::POST, "addPeering"), answer: (StatusCode::BAD_REQUEST, in_progress), is_met: AtomicBool::new(false) };
-    online(google, async |_| {
-        let client = google::Client::connect(google::Credential::ServiceAccount(&google_key("shop")?))?;
-        settles(Arc::new(google::Project { client, id: "shop".to_owned(), location: Location { region: Some("europe-west1".to_owned()), zone: None } })).await
-    })?;
+    online(google, async |_| settles(Arc::new(project()?)).await)?;
     let shelf = Shelf::digitalocean(|objects| ["vpcs", "subnets"].into_iter().for_each(|kind| objects.publish(kind, &json!({ "region": "fra1" }))));
     let occupied = r#"{"id":"forbidden","message":"Can not delete VPC with members"}"#;
     let digitalocean = Busy { shelf, call: (Method::DELETE, "/v2/vpcs/"), answer: (StatusCode::FORBIDDEN, occupied), is_met: AtomicBool::new(false) };
-    online(digitalocean, async |_| settles(Arc::new(digitalocean::Team::new(digitalocean::Client::connect("token")?, Some("fra1".to_owned())))).await)
+    online(digitalocean, async |_| settles(Arc::new(team()?)).await)
 }

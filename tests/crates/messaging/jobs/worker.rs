@@ -247,7 +247,7 @@ async fn a_workflow_performs_each_step_once_through_a_failure_a_sleep_and_a_sign
         if delivery.envelope().lease.attempt.get() == 1 {
             return Ok(Some(Outcome::Retry { delay: None, reason: None }));
         }
-        if !delivery.sleep(seconds(30)).await? {
+        if !delivery.sleep(Duration::from_secs(30)).await? {
             let _woken = queue.signal("paid".to_owned(), &"in full")?;
             return Ok(None);
         }
