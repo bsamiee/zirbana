@@ -99,7 +99,7 @@ impl<'definition> AssetWork<'definition> {
         };
         let holder = holder.map(|machine| identities.held(&machine.into())).transpose()?.flatten();
         let held = identities.acquired(address, asset.origin())?;
-        let previous = attached(address, state)?;
+        let previous = attached(address, identities.state)?;
         Ok(Self { asset, scope, accounts, provider, source, holder, held, previous, environment })
     }
 
@@ -303,7 +303,7 @@ impl<'definition> AssetWork<'definition> {
 
 const ATTACHMENT: &str = "attachment";
 
-fn attached(address: &reference::Address, state: &state::Snapshot) -> Result<Option<Attached>, DeploymentError> { identities.state.output(&address.child(Segment::Attachment), ATTACHMENT) }
+fn attached(address: &reference::Address, state: &state::Snapshot) -> Result<Option<Attached>, DeploymentError> { state.output(&address.child(Segment::Attachment), ATTACHMENT) }
 
 pub(crate) fn touched(asset: Asset<'_>, state: &state::Snapshot) -> Result<BTreeSet<Name>, DeploymentError> {
     let left = attached(&asset.address(), state)?.map(|held| held.machine);
