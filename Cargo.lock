@@ -10414,6 +10414,7 @@ dependencies = [
  "itertools 0.16.0",
  "microlp",
  "nonempty-collections",
+ "proptest",
  "rstest",
  "rust_decimal",
  "secrecy",
@@ -10623,10 +10624,12 @@ version = "0.0.0"
 dependencies = [
  "derive_more",
  "fs-err",
+ "hmac",
  "nix",
  "russh",
  "rustix",
  "secrecy",
+ "sha1 0.11.0",
  "shlex",
  "thiserror 2.0.24",
  "tokio",
@@ -10639,12 +10642,18 @@ dependencies = [
 name = "zirbana-ssh-tests"
 version = "0.0.0"
 dependencies = [
+ "fs-err",
+ "futures",
+ "jiff 1.1.1",
+ "proptest",
  "rand 0.10.5",
  "rstest",
  "russh",
  "rustix",
+ "tempfile",
  "tokio",
  "zirbana-docker-tests",
+ "zirbana-faults",
  "zirbana-ssh",
  "zirbana-terminal",
 ]
@@ -10736,6 +10745,8 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "derive_more",
+ "futures",
+ "proptest",
  "rlimit",
  "rstest",
  "rustix",
