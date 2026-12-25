@@ -139,7 +139,7 @@ impl Machine<'_> {
                 _ => Ok(false),
             }
         };
-        let (cached, compatible) = tokio::join!(holds(&image.reference), native);
+        let (cached, compatible) = tokio::join!(holds(image.digest.as_ref()), native);
         let mut failures = Vec::new();
         let is_compatible = answer(compatible, &mut failures) == Some(true);
         let service = stored.filter(|_| running.is_some() && desired.is_some()).map(|stored| ServiceTarget { docker: self.docker, project: self.project, stored, bound: self.bound });

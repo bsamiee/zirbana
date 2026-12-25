@@ -9,9 +9,15 @@ use std::io;
 use secrecy::SecretString;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
-use zirbana_valkey::{Server, ValkeyError};
+use zirbana_valkey::{Server, ValkeyError, key_prefix};
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+#[test]
+fn a_prefix_ends_at_its_only_colon_and_holds_no_wildcard() {
+    let prefixes = [("shop_cart-2.a~b", "shop_cart-2.a~b:"), ("shop:cart", "shop%3Acart:"), ("shop%3Acart", "shop%253Acart:"), (r"*?[\]", "%2A%3F%5B%5C%5D:"), ("a\u{a0}b", "a%C2%A0b:")];
+    assert_eq!(prefixes.map(|(user, _)| key_prefix(user)), prefixes.map(|(_, prefix)| prefix));
+}
 
 #[tokio::test]
 async fn a_server_that_falls_silent_is_given_up_at_the_deadline_of_its_caller() -> Result<(), Box<dyn Error>> {
