@@ -1,3 +1,4 @@
+use core::iter;
 use std::path::Path;
 
 use async_trait::async_trait;
@@ -59,8 +60,11 @@ impl Client {
         self.api.get::<Envelope<T>>(path.iter().copied(), query).await.map(|answer| answer.metadata)
     }
 
-    pub fn rows<'client>(&'client self, path: Vec<&'client str>) -> BoxStream<'client, Result<Row, ProviderError>> {
-        let listed = async move { self.read::<Vec<Value>>(&path, &[("recursion", "2")]).await };
+    pub fn rows<'client>(&'client self, path: Vec<&'client str>, filter: Option<String>) -> BoxStream<'client, Result<Row, ProviderError>> {
+        let listed = async move {
+            let query = iter::chain([("recursion", "2")], filter.as_deref().map(|filter| ("filter", filter))).collect::<Vec<_>>();
+            self.read::<Vec<Value>>(&path, &query).await
+        };
         listed.into_stream().map_ok(|rows| stream::iter(rows.into_iter().map(named))).try_flatten().boxed()
     }
 
@@ -80,7 +84,11 @@ impl Client {
     }
 
     pub async fn submit(&self, method: Method, path: &[&str], etag: Option<HeaderValue>, body: Option<Value>) -> Result<Option<Operation>, ProviderError> {
-        let request = self.api.request(method, path.iter().copied())?.headers(etag.map(|etag| (IF_MATCH, etag)).into_iter().collect());
+        self.submit_to(None, method, path, etag, body).await
+    }
+
+    async fn submit_to(&self, member: Option<&str>, method: Method, path: &[&str], etag: Option<HeaderValue>, body: Option<Value>) -> Result<Option<Operation>, ProviderError> {
+        let request = self.api.request(method, path.iter().copied())?.query(&[("target", member)]).headers(etag.map(|etag| (IF_MATCH, etag)).into_iter().collect());
         let started = self.api.send(http::stating(request, body.as_ref())).await.and_then(|response| match response.status {
             StatusCode::ACCEPTED => response.decode::<Envelope<Background>>().map(|answer| Some(Operation::new(PROVIDER, answer.metadata.id.into()))),
             _ => response.accepted().map(|_| None),
@@ -137,7 +145,7 @@ impl Project {
     pub async fn post<T: Kind<Self, Native = Row>>(&self, id: String, body: Value) -> Result<Submission, ProviderError> {
         let path = T::ENDPOINT.at(&id)?;
         let collection = path.split_last().map_or(&[][..], |(_, collection)| collection);
-        let operation = self.client.submit(Method::POST, collection, None, Some(body)).await?;
+        let operation = self.client.submit_to(self.location.region.as_deref(), Method::POST, collection, None, Some(body)).await?;
         Ok(Submission::new(id, operation))
     }
 }
@@ -186,7 +194,7 @@ impl Endpoint {
 impl Natives<Row> for Project {
     type Endpoint = Endpoint;
 
-    fn rows(&self, endpoint: Endpoint, _: Option<Lookup<'_>>) -> BoxStream<'_, Result<Row, ProviderError>> { self.client.rows(endpoint.names.to_vec()) }
+    fn rows(&self, endpoint: Endpoint, _: Option<Lookup<'_>>) -> BoxStream<'_, Result<Row, ProviderError>> { self.client.rows(endpoint.names.to_vec(), None) }
 
     async fn fetch(&self, endpoint: Endpoint, id: &str) -> Result<Option<Row>, ProviderError> {
         Ok(self.client.find(&endpoint.at(id)?, endpoint.query).await?.map(|native| Row { id: id.to_owned(), native }))

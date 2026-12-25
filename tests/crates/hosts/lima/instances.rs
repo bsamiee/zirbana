@@ -2,18 +2,20 @@ use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
 use std::env;
+use std::os::unix::net::UnixListener;
 use std::path::Path;
+use std::time::SystemTime;
 
 use proptest::test_runner::{Config, TestCaseError};
 use proptest::{prop_assert_eq, property_test};
 use rstest::rstest;
+use serde_json::Map;
 use tempfile::TempDir;
 use tokio::runtime::Builder;
 use zirbana_filesystem::replace;
 use zirbana_lima::configuration::Provision;
 use zirbana_lima::instances::Status;
 use zirbana_lima::{Change, Configuration, Lima, LimaError};
-use zirbana_machine::MachineError;
 
 use crate::configuration::configuration;
 
@@ -23,12 +25,13 @@ const LIMACTL: &str = r#"
 case "$refused" in *" $1 "*) echo "$1 refused" >&2; exit 19 ;; esac
 machine="$LIMA_HOME/linux"
 case "$*" in
-    "start "*" -") mkdir -p "$machine" && cat >"$machine/lima.yaml" && : >"$machine/disk" && : >"$machine/running" ;;
-    "start "*) : >"$machine/running" ;;
-    "stop "*) rm "$machine/running" ;;
-    "edit "*) test ! -e "$machine/running" || { echo "edit needs a stopped machine" >&2; exit 1; } ;;
-    "list "*) test -e "$machine/running" && status=Running || status=Stopped; echo "{\"status\":\"$status\",\"errors\":[]}" ;;
+    "start "*" -") mkdir -p "$machine" && cat >"$machine/lima.yaml" && : >"$machine/disk" && : >"$machine/ha.pid" ;;
+    "start "* | "restart "*) : >"$machine/ha.pid" ;;
+    "stop "*) rm "$machine/ha.pid" ;;
+    "edit "*) test ! -e "$machine/ha.pid" || { echo "edit needs a stopped machine" >&2; exit 1; } ;;
+    "list "*) test -e "$machine/ha.pid" && echo '["Running",7]' || echo '["Stopped",0]' ;;
 esac
+echo '{"status":{"running":true}}' >"$machine/ha.stdout.log"
 "#;
 
 fn lima(home: &Path, refused: &str) -> Result<Lima, Box<dyn Error>> {
@@ -37,13 +40,14 @@ fn lima(home: &Path, refused: &str) -> Result<Lima, Box<dyn Error>> {
     Ok(Lima::new(program, home.join("machines"), &env::var_os("PATH").ok_or("a shell needs a search path")?)?)
 }
 
-fn answers(refusal: LimaError) -> Vec<String> {
-    match refusal {
-        LimaError::Restart { failure, restart } => [*failure, *restart].into_iter().flat_map(answers).collect(),
-        LimaError::Machine(MachineError::Command { source, .. }) => vec![source.stderr],
-        other => vec![other.to_string()],
-    }
+fn listing(home: &Path, listed: &str) -> Result<Lima, Box<dyn Error>> {
+    fs_err::create_dir_all(home.join("machines/linux"))?;
+    let lima = lima(home, "")?;
+    replace(&home.join("limactl"), 0o755, format!("#!/bin/sh\nprintf '%s\\n' '{listed}'\n").as_bytes())?;
+    Ok(lima)
 }
+
+fn answer(refusal: LimaError) -> String { if let LimaError::Command(source) = refusal { source.diagnostic } else { refusal.to_string() } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -58,7 +62,7 @@ fn a_machine_made_from_a_configuration_needs_no_change_until_its_disk_or_lima_is
         fs_err::remove_file(home.path().join("machines/linux/disk"))?;
         let status = lima.instance("linux").await?.map(|held| held.status);
         fs_err::remove_file(home.path().join("limactl"))?;
-        assert_matches!(lima.instance("linux").await, Err(LimaError::NotInstalled { instance, .. }) if instance == "linux");
+        assert_matches!(lima.instance("linux").await, Err(LimaError::NotInstalled { program }) if program == home.path().join("limactl"));
         Ok::<_, Box<dyn Error>>((change, status))
     };
     let made = Builder::new_current_thread().enable_all().build()?.block_on(made).map_err(|failure| TestCaseError::fail(failure.to_string()))?;
@@ -66,16 +70,16 @@ fn a_machine_made_from_a_configuration_needs_no_change_until_its_disk_or_lima_is
 }
 
 #[rstest]
-#[case::nothing(Some(true), "", &[], Some(Status::Running))]
-#[case::a_creation_before_it_read_the_configuration(None, "start", &["start refused"], None)]
-#[case::an_edit(Some(true), "edit", &["edit refused"], Some(Status::Running))]
-#[case::an_edit_of_a_stopped_machine(Some(false), "edit", &["edit refused"], Some(Status::Stopped))]
-#[case::an_edit_and_the_start_after_it(Some(true), "edit start", &["edit refused", "start refused"], Some(Status::Stopped))]
+#[case::nothing(Some(true), "", None, Some(Status::Running))]
+#[case::a_creation_before_it_read_the_configuration(None, "start", Some("start refused"), None)]
+#[case::an_edit(Some(true), "restart", Some("restart refused"), Some(Status::Running))]
+#[case::an_edit_of_a_stopped_machine(Some(false), "edit", Some("edit refused"), Some(Status::Stopped))]
+#[case::the_start_after_an_edit(Some(false), "start", Some("start refused"), Some(Status::Stopped))]
 #[tokio::test]
 async fn a_machine_that_ran_runs_and_limas_words_are_told_when_lima_refuses(
     #[case] was_running: Option<bool>,
     #[case] refused: &str,
-    #[case] want: &[&str],
+    #[case] want: Option<&str>,
     #[case] ended: Option<Status>,
 ) -> Result<(), Box<dyn Error>> {
     let home = TempDir::new()?;
@@ -92,6 +96,44 @@ async fn a_machine_that_ran_runs_and_limas_words_are_told_when_lima_refuses(
     let outcome = lima(home.path(), refused)?.apply("linux", &wanted, &change).await;
     lima(home.path(), "")?;
     let held = willing.instance("linux").await?.map(|held| held.status);
-    assert_eq!((outcome.err().map_or_default(answers), held), (want.iter().map(|&answer| answer.to_owned()).collect(), ended));
+    assert_eq!((outcome.err().map(answer).as_deref(), held), (want, ended));
+    Ok(())
+}
+
+#[rstest]
+#[case::started(r#"["Running",7]"#, &["ha.pid", "disk"], r#"{"status":{"running":true}}"#, Status::Running)]
+#[case::scripts_still_run(r#"["Running",7]"#, &["ha.pid", "disk"], r#"{"status":{"sshLocalPort":22}}"#, Status::Busy)]
+#[case::agent_boots_without_its_machine(r#"["Broken",7]"#, &["ha.pid", "disk", "listening"], "", Status::Busy)]
+#[case::agent_has_no_socket_yet(r#"["Broken",7]"#, &["ha.pid", "disk"], "", Status::Busy)]
+#[case::process_id_of_a_dead_agent_was_reused(r#"["Broken",7]"#, &["ha.pid", "disk", "refusing"], "", Status::Stopped)]
+#[case::agent_was_killed(r#"["Broken",0]"#, &["disk"], "", Status::Stopped)]
+#[case::image_was_copied(r#"["Stopped",0]"#, &["image"], "", Status::Stopped)]
+#[case::download_failed(r#"["Stopped",0]"#, &[], "", Status::Uninitialized)]
+#[tokio::test]
+async fn a_status_follows_the_agent_and_the_files_lima_keeps(#[case] listed: &str, #[case] files: &[&str], #[case] event: &str, #[case] want: Status) -> Result<(), Box<dyn Error>> {
+    let home = TempDir::new_in("/tmp")?;
+    let lima = listing(home.path(), listed)?;
+    let machine = home.path().join("machines/linux");
+    fs_err::write(machine.join("lima.yaml"), "cpus: 3\n")?;
+    fs_err::write(machine.join("ha.stdout.log"), format!("{{}}\n{event}\n"))?;
+    files.iter().filter(|file| !matches!(**file, "listening" | "refusing")).try_for_each(|file| fs_err::write(machine.join(file), "7\n"))?;
+    let listener = files.iter().any(|file| matches!(*file, "listening" | "refusing")).then(|| UnixListener::bind(machine.join("ha.sock"))).transpose()?;
+    let _listening = listener.filter(|_| files.contains(&"listening"));
+    assert_eq!(lima.instance("linux").await?.map(|held| held.status), Some(want), "{listed} {files:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_template_written_after_the_agent_started_restarts_the_machine() -> Result<(), Box<dyn Error>> {
+    let home = TempDir::new_in("/tmp")?;
+    let lima = listing(home.path(), r#"["Running",7]"#)?;
+    let machine = home.path().join("machines/linux");
+    fs_err::write(machine.join("ha.pid"), "7")?;
+    fs_err::File::open(machine.join("ha.pid"))?.file().set_modified(SystemTime::UNIX_EPOCH)?;
+    fs_err::write(machine.join("ha.stdout.log"), r#"{"status":{"running":true}}"#)?;
+    fs_err::write(machine.join("lima.yaml"), serde_json::Value::Object(Configuration::default().template()).to_string())?;
+    let held = lima.instance("linux").await?;
+    assert_eq!(held.as_ref().map(|held| held.status), Some(Status::Outdated));
+    assert_eq!(Configuration::default().change("linux", held.as_ref())?, Change::Restart(Map::new()));
     Ok(())
 }
