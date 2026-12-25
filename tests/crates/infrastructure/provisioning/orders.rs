@@ -66,12 +66,12 @@ fn record(claim: &Held) -> Record<String> { claim.state().get(&"server".to_owned
 async fn claimed() -> Result<Held, Failed> { Ok(over(Memory::default()).claim(Scope::everything(), &holder("ann")).await?) }
 
 async fn ordered(claim: &Held, cloud: &Cloud, wanted: Change<String, Act>, held: Option<&Recorded>, settles: bool) -> Result<Answer, Failed> {
-    let (run, cloud) = (Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: claim.into(), settles, .. }, &Servers(cloud.clone()));
+    let (run, cloud) = (Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(claim), settles, .. }, &Servers(cloud.clone()));
     let execution = Graph::new([wanted], claim.state().iter())?.execute(&run, async |step, act| {
         match (act, held) {
             (Act::Create(size), _) => drop(step.create(cloud, size).await?),
             (Act::CreateThenResize, _) => {
-                let made = Recorded { identity: step.create(cloud, 1).await?.identity, owner: Some(step.request.id) };
+                let made = Recorded { identity: step.create(cloud, 1).await?.identity, owner: Some(step.request.id), account: None };
                 step.change(cloud, &made, Alteration::Resize(2), None).await?;
             }
             (Act::Adopt, Some(held)) => drop(step.adopt(cloud, &held.identity).await?),
@@ -192,14 +192,14 @@ async fn the_stronger_form_of_a_change_goes_out_once(#[case] changed: fn(&Server
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_order_whose_object_vanishes_after_any_look_fails_long_before_its_time() -> Result<(), Failed> {
+async fn an_order_whose_object_vanishes_after_any_look_fails_after_a_few_minutes_without_it() -> Result<(), Failed> {
     for looks in 2.. {
         let (claim, cloud, began) = (claimed().await?, cloud(Replay::Name), Instant::now());
         cloud.end_operations(Progress::Finished, true);
         cloud.vanish_after(looks);
         let change = Change { within: Some(SignedDuration::from_hours(1)), ..wanted(Act::Create(1)) };
         let answer = ordered(&claim, &cloud.slowed(Duration::ZERO, Duration::from_mins(1)), change, None, false).await?;
-        assert!(began.elapsed() < Duration::from_mins(2), "gone after {looks} looks and told after {:?}", began.elapsed());
+        assert!((Duration::from_mins(2)..Duration::from_mins(7)).contains(&began.elapsed()) || cloud.sent().len() == 1 && record(&claim).standing.is_some(), "gone after {looks} looks and told after {:?}", began.elapsed());
         if answer == Answer::Done {
             assert!(looks > 3, "the object was ready after {looks} looks");
             break;

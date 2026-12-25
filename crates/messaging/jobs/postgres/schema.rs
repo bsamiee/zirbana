@@ -8,7 +8,7 @@ use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgExecutor, SqlSafeStr, SqlStr};
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::roles::privileges::SchemaGrant;
-use zirbana_postgres::schema::installation::{self, SchemaChange, SchemaObjects};
+use zirbana_postgres::schema::installation::{self, IdentityColumn, SchemaChange, SchemaObjects};
 use zirbana_postgres::server::MAX_IDENTIFIER_LENGTH;
 
 use crate::duration::PositiveDuration;
@@ -17,7 +17,6 @@ use crate::errors::JobsError;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const DEFAULT_NAME: &str = "jobs";
-const ROWS: &str = "insert into jobs.installation default values on conflict (one) do nothing";
 const DECLARATION: &str = concat!(
     include_str!("schema/objects.sql"),
     include_str!("schema/lookup.sql"),
@@ -44,15 +43,23 @@ impl Definition {
     #[must_use]
     pub fn schema_objects(&self) -> SchemaObjects<'_> {
         let Self { name, declaration, rows } = self;
-        SchemaObjects { name, declaration, rows, private_functions: true, identity_column: Some(("installation", "origin", "uuid")), .. }
+        let identity_column = Some(IdentityColumn { table: "installation", name: "origin", data_type: "uuid" });
+        SchemaObjects { name, declaration, rows, private_functions: true, identity_column, .. }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct QueueDefinition {
     pub name: String,
-    pub stream: Option<StreamStorage>,
+    pub senders: Vec<String>,
     pub location: QueueLocation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QueueLocation {
+    Local { retention: PositiveDuration, stream: Option<StreamStorage> },
+    Remote { destination: RemoteQueue, is_stream: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -60,13 +67,6 @@ pub struct QueueDefinition {
 pub struct StreamStorage {
     pub partition_size: NonZero<u32> = const { NonZero::new(200_000).unwrap() },
     pub max_bytes: Option<NonZero<u64>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum QueueLocation {
-    Local { retention: PositiveDuration, senders: Vec<String> },
-    Remote { destination: RemoteQueue, senders: Vec<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -115,7 +115,7 @@ impl fmt::Display for Schema {
 
 impl Schema {
     pub const WORKER: SchemaGrant<'static> = SchemaGrant { tables: &["SELECT", "INSERT", "UPDATE", "DELETE"], sequences: &["USAGE", "SELECT"], routines: None };
-    pub const PRODUCER: SchemaGrant<'static> = SchemaGrant { tables: &[], sequences: &[], routines: Some(&["send", "signal"]) };
+    pub const PRODUCER: SchemaGrant<'static> = SchemaGrant { tables: &[], sequences: &[], routines: Some(&["send", "send_batch", "signal"]) };
 
     #[must_use]
     pub fn new(name: &str) -> Option<Self> {
@@ -125,7 +125,7 @@ impl Schema {
 
     #[must_use]
     pub fn definition(&self) -> Definition {
-        let [declaration, rows] = [DECLARATION, ROWS].map(|text| self.qualify(text));
+        let [declaration, rows] = [DECLARATION, "insert into jobs.installation default values on conflict (one) do nothing"].map(|text| self.qualify(text));
         Definition { name: Arc::clone(&self.0), declaration, rows }
     }
 
@@ -161,13 +161,12 @@ impl Schema {
 
     pub async fn queues(&self, executor: impl PgExecutor<'_>) -> Result<Vec<QueueDefinition>, JobsError> {
         let Json(queues) = sqlx::query_scalar(self.sql(
-            "SELECT coalesce(json_agg(json_build_object(
-                 'name', q.name, 'stream', CASE WHEN q.stream THEN json_object('partition_size': s.partition_size, 'max_bytes': s.max_bytes ABSENT ON NULL) END,
-                 'location', CASE WHEN q.remote_app IS NULL
-                      THEN json_build_object('local', json_build_object('retention', (extract(epoch FROM q.retention) * 1000000)::bigint || 'us', 'senders', q.senders))
-                                  ELSE json_build_object('remote', json_build_object('destination', json_build_object('app', q.remote_app, 'database', q.remote_database), 'senders', q.senders)) END
-             ) ORDER BY q.name), '[]')
-             FROM jobs.queue q LEFT JOIN jobs.stream s ON s.name = q.name AND q.remote_app IS NULL WHERE NOT q.retired",
+            "SELECT coalesce(json_agg(json_build_object('name', q.name, 'senders', q.senders, 'location', CASE WHEN q.remote_app IS NULL
+                 THEN json_build_object('local', json_build_object('retention', (extract(epoch FROM q.retention) * 1000000)::bigint || 'us',
+                                                                   'stream', CASE WHEN q.stream THEN json_build_object('partition_size', s.partition_size, 'max_bytes', s.max_bytes) END))
+                 ELSE json_build_object('remote', json_build_object('destination', json_build_object('app', q.remote_app, 'database', q.remote_database), 'is_stream', q.stream))
+             END) ORDER BY q.name), '[]')
+             FROM jobs.queue q LEFT JOIN jobs.stream s ON s.name = q.name WHERE NOT q.retired",
         ))
         .fetch_one(executor)
         .await?;
@@ -175,14 +174,14 @@ impl Schema {
     }
 
     pub async fn define(&self, executor: impl PgExecutor<'_>, queue: &QueueDefinition) -> Result<(), JobsError> {
-        let QueueDefinition { name, stream, location } = queue;
-        let StreamStorage { partition_size, max_bytes } = stream.unwrap_or_default();
-        let (retention, senders, destination) = match location {
-            QueueLocation::Local { retention, senders } => (Some(retention.get()), senders, None),
-            QueueLocation::Remote { destination, senders } => (None, senders, Some(destination)),
+        let QueueDefinition { name, senders, location } = queue;
+        let (is_stream, retention, storage, destination) = match location {
+            QueueLocation::Local { retention, stream } => (stream.is_some(), Some(retention.get()), *stream, None),
+            QueueLocation::Remote { destination, is_stream } => (*is_stream, None, None, Some(destination)),
         };
-        let define = sqlx::query(self.sql("SELECT jobs.define_queue($1, $2, $3, $4, $5, $6, $7, $8)")).bind(name).bind(stream.is_some()).bind(retention).bind(senders);
-        let define = define.bind(destination.map(|remote| &remote.app)).bind(NonZero::<i64>::from(partition_size)).bind(max_bytes.map(|bytes| i64::try_from(bytes.get()).unwrap_or(i64::MAX)));
+        let define = sqlx::query(self.sql("SELECT jobs.define_queue($1, $2, $3, $4, $5, $6, $7, $8)")).bind(name).bind(is_stream).bind(retention).bind(senders);
+        let define = define.bind(destination.map(|remote| &remote.app)).bind(storage.map(|storage| NonZero::<i64>::from(storage.partition_size)));
+        let define = define.bind(storage.and_then(|storage| storage.max_bytes).map(|bytes| i64::try_from(bytes.get()).unwrap_or(i64::MAX)));
         define.bind(destination.and_then(|remote| remote.database.as_ref()).map(Json)).execute(executor).await?;
         Ok(())
     }

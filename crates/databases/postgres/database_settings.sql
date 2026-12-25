@@ -12,6 +12,6 @@ with declared as materialized (
 select (select string_agg(name, ', ' order by name) from wanted where not is_usable),
        (select string_agg(case
             when w.name is null then format('ALTER DATABASE %I RESET %I', current_database(), name)
-            when is_text then format('SELECT set_config(%L, %L, true); ALTER DATABASE %I SET %I FROM CURRENT', name, w.value, current_database(), name)
+            when is_text then format('SELECT pg_catalog.set_config(%L, %L, true); ALTER DATABASE %I SET %I FROM CURRENT', name, w.value, current_database(), name)
             else format('ALTER DATABASE %I SET %I TO %L', current_database(), name, w.value) end, '; ')
         from stored s full join wanted w using (name) where s.value is distinct from w.value)

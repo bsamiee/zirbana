@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bollard::errors::Error;
 use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, stream};
+use itertools::Itertools;
 use nonempty_collections::NEVec;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Kind, Segment};
@@ -83,8 +84,11 @@ pub(crate) async fn start(
     step: &provisioning::Step<'_, Address, DeploymentError>,
 ) -> Result<(), DeploymentError> {
     let (drawn, planned) = prepare(refused, None).await?;
-    let (drawn, prepare) = (&drawn, &prepare);
-    let started = join_all(planned.separated().into_iter().map(async |(owners, mut operations)| {
+    let (drawn, prepare, groups) = (&drawn, &prepare, planned.separated());
+    if groups.iter().any(|(_, group)| group.plan.steps.iter().any(is_changing)) {
+        claim.require_current().await?;
+    }
+    let started = join_all(groups.into_iter().map(async |(owners, mut operations)| {
         let (mut held, mut taken) = (drawn.clone(), refused.clone());
         let (changed, progress) = loop {
             let changed = operations.plan.steps.iter().filter(|action| is_changing(action)).flat_map(|action| action.change.resources());
@@ -104,7 +108,10 @@ pub(crate) async fn start(
         let Progress { failed, withheld, .. } = progress;
         let is_complete = failed.is_empty();
         let owned_by = |resource: &Resource| operations.units.get(resource.name()).cloned();
-        let left = withheld.into_iter().map(|(resource, needs)| (owned_by(&resource), DockerError::Withheld { resource, needs }.into()));
+        let left = withheld.into_iter().map(|(resource, needs)| {
+            let needs = needs.iter().format(", ");
+            (owned_by(&resource), DeploymentError::Reported(format!("{resource} stays as it was, as it needs {needs}")))
+        });
         let unstarted = failed.into_iter().map(|(resource, error)| (owned_by(&resource), error.into())).chain(left);
         let unstarted = unstarted.chain(operations.unread.into_iter().map(|(address, error)| (Some(address), error))).collect::<Vec<_>>();
         let recording = stream::iter(operations.instances).map(async |(address, instance)| {

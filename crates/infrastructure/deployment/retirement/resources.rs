@@ -46,6 +46,7 @@ pub(crate) fn undeclared(state: &Snapshot, named: &Environment, declares: impl F
         [Segment::Zone(_)] => dns::declared(named).any(|(zone, ..)| zone == *address),
         [Segment::Zone(_), Segment::Tunnel] => edge::tunnels(named).contains_key(address),
         [Segment::Machine(_), ..] | [Segment::App(_), Segment::Process(_)] => true,
+        [Segment::Route(_)] => declares(address),
         [owner, Segment::Runtime | Segment::Release | Segment::Ingress] => !stays(address) || declares(&owner.clone().into()),
         _ => !stays(address) || declares(address),
     };
@@ -62,7 +63,7 @@ impl Inputs<'_> {
         data: &BTreeSet<String>,
         bound: NonZero<usize>,
     ) -> Result<(Vec<(Target, Effect)>, Vec<Outcome>), DeploymentError> {
-        let undeclared = undeclared(state, self.named, |address| self.declares(address)).into_iter().filter(|address| !state.is_borrowed(address));
+        let undeclared = undeclared(state, self.named, |address| self.declares(address)).into_iter().filter(|address| address.kind() != Kind::Route && !state.is_borrowed(address));
         let placed = state.volumes.iter().flat_map(|(name, on)| {
             let (address, held, has_left) = (state.services.address(name), state.services.instances.get(name), self.has_left(on));
             let shares = held.filter(|_| has_left).and_then(|held| held.ownership.as_deref()).into_iter().flat_map(|held| held.shares.values().cloned());

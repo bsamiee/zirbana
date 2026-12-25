@@ -268,11 +268,7 @@ impl fmt::Display for Inventory {
             writeln!(f, "  candidate {} [{}] ({connected}): {}", peer.name.as_deref().unwrap_or_default(), peer.identity.id, peer.observed.addresses.iter().format(", "))
         })?;
         self.renamed.iter().try_for_each(|(former, current)| writeln!(f, "rename {former} to {current}, with everything recorded below it"))?;
-        self.undeclared.iter().try_for_each(|(target, stays)| writeln!(f, "undeclared: {target} stays{stays}"))?;
-        self.notes.iter().try_for_each(|note| writeln!(f, "note: {note}"))?;
-        self.unscheduled.iter().try_for_each(|error| writeln!(f, "unresolved: {}", Report::new(error)))?;
-        self.failures.iter().try_for_each(|error| writeln!(f, "unresolved: {}", Report::new(error)))?;
-        self.missing.iter().try_for_each(|item| writeln!(f, "missing: {item}"))
+        self.undeclared.iter().try_for_each(|(target, stays)| writeln!(f, "undeclared: {target} stays{stays}"))
     }
 }
 
@@ -469,7 +465,7 @@ impl Inventory {
             let serving = inventory.zones.iter().find(|found| found.observed.serves(zone.id().domain.as_ref())).cloned();
             let stated = serving.as_ref().map_or_else(|| origin.clone(), |found| dns::selected(origin, &found.identity));
             let acquired = inventory.settle(address.clone(), held.acquired(&address, &stated)).flatten();
-            let is_standing = serving.zip(acquired).is_some_and(|(found, Recorded { identity, owner })| {
+            let is_standing = serving.zip(acquired).is_some_and(|(found, Recorded { identity, owner, .. })| {
                 let is_marked = owner.zip(found.owning_request()).is_none_or(|(owner, marked)| owner == marked);
                 is_marked && found.observed.provider.is_some_and(|provider| found.is(provider, &identity))
             });

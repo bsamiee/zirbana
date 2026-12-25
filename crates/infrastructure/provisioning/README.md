@@ -91,7 +91,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let stop = CancellationToken::new();
     let interrupted = stop.clone();
     tokio::spawn(async move { tokio::signal::ctrl_c().await.map(|()| interrupted.cancel()) });
-    let run: Run<'_, String, Failed> = Run { limit: NonZero::<usize>::MIN, stop, records: (&claim).into(), .. };
+    let run: Run<'_, String, Failed> = Run { limit: NonZero::<usize>::MIN, stop, records: Some(&claim), .. };
     let execution = graph.execute(&run, async |step, work| match work {
         Work::Disk { bytes } => {
             let made = step.create(disks, disks::Request { bytes, kind: None, snapshot: None }).await?;
@@ -226,7 +226,7 @@ What the supplier itself refuses arrives as `Failure::Effect` with its `Provider
 
 If a `Replace` is `Rejected` while the old object stands, its order stays open. Delete the object it left at the supplier, then decide with `None`.
 
-`Unresolved` comes only from suppliers that would make a second object. [Lost replies](../../../docs/design/providers.md#04-lost_replies) lists them. Run once more first, as every run looks for the object again. If it still does not show, search the console of the supplier for the ID in the message and record what you found:
+`Unresolved` comes only from suppliers that would make a second object. [Lost replies](../../../docs/design/providers.md#04-lost_replies) lists them. Run once more first, as every run looks for the object again. Lists of a supplier can lag, so an object counts as missing five minutes after the last sign of it. If it still does not show, search the console of the supplier for the ID in the message and record what you found:
 
 ```rust
 use std::error::Error;

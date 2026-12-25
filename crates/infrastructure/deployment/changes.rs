@@ -15,9 +15,11 @@ use zirbana::environment::Environment;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::project::Document;
+use zirbana::quantities::{self, Size};
 use zirbana::reference::{Address, Kind, Origin, Segment};
 use zirbana_accounts::Recorded;
 use zirbana_costs::prices::{self, Measure, Period, Price};
+use zirbana_docker::projects::Storage;
 use zirbana_placement::catalog::{Generated, Routing, interface};
 use zirbana_placement::dependencies::{Dependencies, Relation};
 use zirbana_placement::resources::Run;
@@ -168,13 +170,48 @@ pub(crate) struct Live {
 
 impl Live {
     pub(crate) fn unread(reason: &str) -> Self { Self { standing: Standing::Unread, effects: (Interruption::Unknown, DataEffect::Unknown), shown: json!({ "unresolved": reason }) } }
+
+    pub(crate) fn removing(containers: &BTreeMap<&str, Storage<'_>>) -> Result<Self, serde_json::Error> {
+        let data = if containers.values().all(|storage| storage.removed.is_empty()) { DataEffect::Retained } else { DataEffect::Deleted };
+        Ok(Self { standing: Standing::Same, effects: (Interruption::Service, data), shown: serde_json::to_value(containers)? })
+    }
 }
 
 pub(crate) fn within(address: &Address) -> Duration { nature(address, &Value::Null).within.unwrap_or_default() }
 
-fn effects(change: &Change<Address, Value>, live: Option<&Live>, prices: Option<&[Price]>) -> (Interruption, DataEffect, Option<Vec<Charge>>) {
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct Limits {
+    #[serde(alias = "expire")]
+    retention: Option<quantities::Duration>,
+    size: Option<Size>,
+    keep: Option<NonZero<usize>>,
+    lock: bool,
+}
+
+impl Limits {
+    fn of(address: &Address, work: &Value) -> Option<Self> {
+        let stated = match address.segments() {
+            _ if matches!(origin(work), Some(Origin::Existing(_))) => None,
+            [.., Segment::Bucket(_)] => work.get("settings"),
+            [.., Segment::Stream(_)] => work.pointer("/streams/0/stored"),
+            [.., Segment::Queue(_)] => work.pointer("/delivery/stored").or_else(|| work.pointer("/queues/0/stored")),
+            [Segment::Machine(_), Segment::Daemon(_)] => work.get("for"),
+            _ => None,
+        };
+        Self::deserialize(stated?).ok()
+    }
+
+    fn deletes_beyond(&self, held: &Self) -> bool { is_tighter(held.retention, self.retention) || is_tighter(held.size, self.size) || is_tighter(held.keep, self.keep) || held.lock && !self.lock }
+}
+
+fn is_tighter<Limit: Ord>(held: Option<Limit>, stated: Option<Limit>) -> bool { stated.is_some_and(|stated| held.is_none_or(|held| stated < held)) }
+
+fn effects(change: &Change<Address, Value>, held: Option<&Value>, live: Option<&Live>, prices: Option<&[Price]>) -> (Interruption, DataEffect, Option<Vec<Charge>>) {
     let nature = nature(&change.address, &change.work);
     let cost = prices.map_or_else(|| (!nature.is_unpriced).then(Vec::new), charges);
+    let retained = held.and_then(|held| Limits::of(&change.address, held)).or_else(|| matches!(origin(&change.work), Some(Origin::Adopt(_))).then(Limits::default));
+    let is_shortened = Limits::of(&change.address, &change.work).zip(retained).is_some_and(|(stated, earlier)| stated.deletes_beyond(&earlier));
     match (change.action, &change.reason) {
         (Action::Keep | Action::Check | Action::Read, _) => (Interruption::None, DataEffect::None, Some(Vec::new())),
         (_, Reason::Declared(fields)) if fields.iter().eq([PROTECT]) => (Interruption::None, DataEffect::None, Some(Vec::new())),
@@ -182,6 +219,7 @@ fn effects(change: &Change<Address, Value>, live: Option<&Live>, prices: Option<
             let (interruption, data) = live.map_or((Interruption::None, DataEffect::Retained), |seen| seen.effects);
             (interruption.max(Interruption::Connections), data, cost)
         }
+        _ if is_shortened => (live.map_or(nature.changed.0, |seen| seen.effects.0), DataEffect::Deleted, cost),
         _ if let Some(Live { effects: (interruption, data), .. }) = live => (*interruption, *data, cost),
         (Action::Run, _) if change.address.kind() == Kind::Process => (Interruption::None, DataEffect::Unknown, cost),
         (Action::Create | Action::Adopt | Action::Run, _) | (_, Reason::Missing) => (Interruption::None, nature.made, cost),
@@ -250,7 +288,8 @@ impl Decisions<'_> {
             let inputs = producers.map(|on| (on.to_string(), Input::of::<Recorded>(on.clone(), OBJECT))).collect();
             let is_reconciled = matches!(wanted.get(*address), Some(Wanted { goal: Goal::Workload | Goal::Recorded | Goal::Supplied(_), .. }));
             let change = self.settled(Change { inputs, ..change.clone() }, self.renewal(&decided, address).filter(|_| is_reconciled), (is_reconciled, stays(address)));
-            let (interruption, data, cost) = effects(&change, live(address), priced(address));
+            let held = self.state.record(address).and_then(|record| record.standing.as_ref()).map(|request| &request.work);
+            let (interruption, data, cost) = effects(&change, held, live(address), priced(address));
             Change { observed: change.observed.filter(|_| change.action.is_change()), interruption, data, cost, ..change }
         });
         let records = self.state.records.iter().filter(|(address, _)| wanted.contains_key(address));
@@ -367,9 +406,10 @@ pub(crate) fn change(state: &Snapshot, address: Address, action: Action, work: V
     Change { address, action, reason, work, basis: record.and_then(Record::basis), within, .. }
 }
 
+fn origin(stated: &Value) -> Option<Origin> { Origin::deserialize(stated.get("origin")?).ok() }
+
 fn adopted<'work>(address: &Address, work: &'work Value) -> Option<&'work str> {
-    let origin = Origin::deserialize(work.get("origin").filter(|_| address.kind() == Kind::Database)?).ok()?;
-    work.get("name").filter(|_| matches!(origin, Origin::Adopt(_)))?.as_str()
+    work.get("name").filter(|_| address.kind() == Kind::Database && matches!(origin(work), Some(Origin::Adopt(_))))?.as_str()
 }
 
 fn fields(held: &Value, work: &Value) -> BTreeSet<String> {
@@ -446,7 +486,7 @@ pub(crate) fn apps<'app, On: Serialize>(
     dependencies: &Dependencies,
     apps: impl IntoIterator<Item = &'app App>,
     runs: &[Run<On>],
-    is_due: impl Fn(&Run<On>) -> Result<bool, DeploymentError>,
+    is_due: impl Fn(&Run<On>) -> bool,
 ) -> Result<Vec<Wanted>, DeploymentError> {
     let waves = dependencies.waves().into_iter().enumerate().flat_map(|(wave, ready)| ready.into_iter().map(move |app| (app, wave))).collect::<BTreeMap<_, _>>();
     let wanted = apps.into_iter().flat_map(|declared| {
@@ -460,7 +500,7 @@ pub(crate) fn apps<'app, On: Serialize>(
             let address = Address::from(&run.process);
             let earlier = tasks.iter().take_while(|task| **task != address).cloned().collect::<Vec<_>>();
             let work = if matches!(run.trigger, Trigger::Seed(_)) { Value::Null } else { stated(run, &["process"])? };
-            let goal = if run.trigger.is_task() { Goal::Task { is_due: is_due(run)? } } else { Goal::Workload };
+            let goal = if run.trigger.is_task() { Goal::Task { is_due: is_due(run) } } else { Goal::Workload };
             Ok(Wanted::new(address, goal, work).needing(common.iter().cloned().chain(earlier)))
         });
         processes.collect::<Vec<_>>().into_iter().chain([Ok(Wanted::new(artifacts, Goal::Workload, Value::Null))])

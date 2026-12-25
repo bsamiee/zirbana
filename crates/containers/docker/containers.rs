@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use bollard::container::StartContainerResult;
 use bollard::errors::Error;
 use bollard::models::{
-    ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, MountType,
+    ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, MountType, MountVolumeOptions,
     NetworkingConfig, RestartPolicy, RestartPolicyNameEnum,
 };
 use bollard::query_parameters::{CreateContainerOptions, ListContainersOptions, RemoveContainerOptions, RenameContainerOptions, WaitContainerOptions};
@@ -97,7 +97,6 @@ impl ContainerSpec {
         });
         let on_loopback = |&(container, port): &(NonZero<u16>, Option<NonZero<u16>>)| PublishedPort::tcp(container, Ipv4Addr::LOCALHOST.into(), port);
         let bindings = host.port_bindings.unwrap_or_else(|| publish(ports.iter().map(on_loopback)));
-        let exposed = bindings.keys().cloned().sorted().collect::<Vec<_>>();
         let restart = (host.auto_remove != Some(true)).then(|| RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), ..RestartPolicy::default() });
         let rotated = HostConfigLogConfig { typ: Some("local".to_owned()), config: None };
         let host = HostConfig {
@@ -107,12 +106,7 @@ impl ContainerSpec {
             log_config: host.log_config.or(Some(rotated)),
             ..host
         };
-        let body = ContainerCreateBody {
-            exposed_ports: body.exposed_ports.or_else(|| (!exposed.is_empty()).then_some(exposed)),
-            networking_config: body.networking_config.or(joined),
-            host_config: Some(host),
-            ..body
-        };
+        let body = ContainerCreateBody { networking_config: body.networking_config.or(joined), host_config: Some(host), ..body };
         Self { project: project.clone(), name: project.container_name(alias), identity: alias.to_owned(), image, body, .. }
     }
 
@@ -143,6 +137,22 @@ impl ContainerSpec {
     pub(crate) fn volumes(&self) -> impl Iterator<Item = &str> {
         let mounts = self.body.host_config.iter().flat_map(|host| host.mounts.iter().flatten()).filter(|mount| mount.typ == Some(MountType::VOLUME));
         mounts.filter_map(|mount: &Mount| mount.source.as_deref()).unique()
+    }
+
+    pub(crate) fn is_temporary(&self) -> bool {
+        let expires = self.project.namespace.value(self.body.labels.as_ref(), Label::Time).is_some();
+        self.project.owner.is_some() || expires || auto_removes(self.body.host_config.as_ref())
+    }
+
+    pub(crate) fn storage(&self, target: &str) -> Mount {
+        let digest = sha256(format!("{}:{target}", self.identity).as_bytes());
+        Mount {
+            typ: Some(MountType::VOLUME),
+            source: Some(self.project.container_name(format_args!("{:.12}", digest.digest()))),
+            target: Some(target.to_owned()),
+            volume_options: Some(MountVolumeOptions { labels: Some(self.project.volume_labels(&self.identity)), ..MountVolumeOptions::default() }),
+            ..Mount::default()
+        }
     }
 
     pub(crate) fn owns_volume(&self, labels: &HashMap<String, String>) -> bool { self.project.shares(Some(labels)) && self.project.namespace.value(Some(labels), Label::Name) == Some(&self.identity) }
@@ -188,42 +198,34 @@ impl Docker {
         future::join_all(checking).await.into_iter().collect::<Result<(), _>>()?;
         let stated = body.labels.clone().unwrap_or_default();
         let options = CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() };
-        match self.api().create_container(Some(options), body).await {
-            Ok(ContainerCreateResponse { id, warnings }) => {
-                warn(name, warnings);
-                Ok(id)
-            }
-            Err(refused) => {
-                let is_requested = |held: &ContainerInspectResponse| {
-                    let is_unstarted = held.state.as_ref().and_then(|state| state.status) == Some(ContainerStateStatusEnum::CREATED);
-                    is_unstarted && labels(held).is_some_and(|held| stated.iter().all(|(key, value)| held.get(key) == Some(value)))
-                };
-                let created = self.container(name).await.ok().flatten().filter(is_requested);
-                created.and_then(|held| held.id).ok_or_else(|| DockerError::operation("create container", name)(refused))
-            }
-        }
+        let created = self.api().create_container(Some(options), body).await;
+        let recovered = |held: &ContainerInspectResponse| {
+            let is_unstarted = held.state.as_ref().and_then(|state| state.status) == Some(ContainerStateStatusEnum::CREATED);
+            let is_requested = is_unstarted && labels(held).is_some_and(|held| stated.iter().all(|(key, value)| held.get(key) == Some(value)));
+            held.id.clone().filter(|_| is_requested).map(|id| ContainerCreateResponse { id, warnings: Vec::new() })
+        };
+        let ContainerCreateResponse { id, warnings } = self.recovering("create container", name, created, recovered).await?;
+        warn(name, warnings);
+        Ok(id)
     }
 
     pub async fn rename(&self, id: &str, name: &str) -> Result<(), DockerError> {
-        match self.api().rename_container(id, RenameContainerOptions { name: name.to_owned() }).await {
-            Ok(()) => Ok(()),
-            Err(refused) => {
-                let held = self.container(id).await.ok().flatten();
-                held.as_ref().is_some_and(|held| name_of(held) == Some(name)).ok_or_else(|| refused.into())
-            }
-        }
+        let renamed = self.api().rename_container(id, RenameContainerOptions { name: name.to_owned() }).await;
+        self.recovering("rename container", id, renamed, |held| (name_of(held) == Some(name)).then_some(())).await
     }
 
     pub async fn launch(&self, container: &str) -> Result<StartContainerResult, DockerError> {
-        match self.api().start_container(container, None).await {
-            Ok(started) => Ok(started),
+        let started = self.api().start_container(container, None).await;
+        self.recovering("start container", container, started, |held| is_running(held).then_some(StartContainerResult::Started)).await
+    }
+
+    async fn recovering<T>(&self, operation: &'static str, container: &str, answer: Result<T, Error>, recovered: impl FnOnce(&ContainerInspectResponse) -> Option<T>) -> Result<T, DockerError> {
+        match answer {
+            Ok(done) => Ok(done),
             Err(refused) => {
                 let held = self.container(container).await.ok().flatten();
-                let name = held.as_ref().and_then(name_of).unwrap_or(container);
-                match DockerError::operation("start container", name)(refused) {
-                    lost if lost.status().is_none() && held.as_ref().is_some_and(is_active) => Ok(StartContainerResult::Started),
-                    refused => Err(refused),
-                }
+                let subject = held.as_ref().and_then(name_of).unwrap_or(container);
+                held.as_ref().and_then(recovered).ok_or_else(|| DockerError::operation(operation, subject)(refused))
             }
         }
     }
@@ -251,7 +253,7 @@ impl Docker {
 
     pub(crate) async fn stop_and_retire(&self, container: &str, carried: &BTreeSet<String>) -> Result<(), DockerError> {
         let Some(held) = self.container(container).await? else { return Ok(()) };
-        let left = self.anonymous_volumes(&held).await?.into_iter().filter(|volume| !carried.contains(volume)).collect::<Vec<_>>();
+        let left = mounted_volumes(&held).filter(|volume| !carried.contains(*volume)).collect::<Vec<_>>();
         self.stop(container).await?;
         if !left.is_empty() {
             tracing::warn!(
@@ -282,8 +284,7 @@ impl Docker {
     }
 
     async fn anonymous_volumes(&self, held: &ContainerInspectResponse) -> Result<Vec<String>, DockerError> {
-        let mounted = held.mounts.iter().flatten().filter(|mount| mount.typ.as_deref() == Some("volume")).filter_map(|mount| mount.name.as_deref()).unique();
-        let volumes = future::join_all(mounted.map(|name| self.volume(name))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
+        let volumes = future::join_all(mounted_volumes(held).map(|name| self.volume(name))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
         Ok(volumes.into_iter().flatten().filter(|volume| volume.labels.contains_key(ANONYMOUS)).map(|volume| volume.name).collect())
     }
 }
@@ -299,6 +300,10 @@ pub fn labels(held: &ContainerInspectResponse) -> Option<&HashMap<String, String
 pub fn name_of(held: &ContainerInspectResponse) -> Option<&str> { held.name.as_deref().map(|name| name.trim_start_matches('/')) }
 
 pub fn names(held: &ContainerSummary) -> impl Iterator<Item = &str> { held.names.iter().flatten().map(|name| name.trim_start_matches('/')) }
+
+pub(crate) fn mounted_volumes(held: &ContainerInspectResponse) -> impl Iterator<Item = &str> {
+    held.mounts.iter().flatten().filter(|mount| mount.typ.as_deref() == Some("volume")).filter_map(|mount| mount.name.as_deref()).unique()
+}
 
 pub fn id_of(held: &ContainerInspectResponse) -> Result<&str, DockerError> { held.id.as_deref().ok_or_else(|| DockerError::missing(format!("ID of container {}", name_of(held).unwrap_or_default()))) }
 

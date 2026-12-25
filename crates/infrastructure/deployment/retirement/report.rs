@@ -47,7 +47,7 @@ pub struct ProviderImpact {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Effect {
-    Container { owner: Option<Address>, stage: Stage, status: Option<ContainerStateStatusEnum>, before: BTreeSet<String> },
+    Container { owner: Option<Address>, stage: Stage, status: Option<ContainerStateStatusEnum>, before: BTreeSet<String>, volumes: BTreeSet<String> },
     Network { before: BTreeSet<String> },
     Units,
     Machine(ProviderImpact),
@@ -63,8 +63,8 @@ impl Effect {
             (Self::Machine(reviewed), Self::Machine(found)) => *found == ProviderImpact { power: found.power.and(reviewed.power), ..reviewed.clone() },
             (Self::Object(_), Self::Object(None)) => true,
             (Self::Network { before }, Self::Network { before: left }) => left.is_subset(before),
-            (Self::Container { owner, stage, status, before }, Self::Container { owner: held, stage: level, status: now, before: left }) =>
-                owner == held && stage == level && (status == now || *now != Some(ContainerStateStatusEnum::RUNNING)) && left.is_subset(before),
+            (Self::Container { owner, stage, status, before, volumes }, Self::Container { owner: held, stage: level, status: now, before: left, volumes: stored }) =>
+                owner == held && stage == level && (status == now || *now != Some(ContainerStateStatusEnum::RUNNING)) && left.is_subset(before) && stored.is_subset(volumes),
             (reviewed, found) => reviewed == found,
         }
     }
@@ -77,8 +77,8 @@ pub enum Reason {
     Declared,
     #[display("it holds the data of {}, which stays until `destroy --delete` names it", _0.iter().format(", "))]
     Data(BTreeSet<Address>),
-    #[display("no record names an owner of its data, so `docker volume rm` alone deletes it")]
-    Unrecorded,
+    #[display("{}, so `docker volume rm` alone deletes it", _0.as_ref().map_or_else(|| "no record names an owner of its data".to_owned(), |owner| format!("it holds what {owner} stored")))]
+    Unrecorded(Option<String>),
     #[display("owned by a development session")]
     Session,
     #[display("an ingress controller owns its traffic. Apply a definition without its route first")]
@@ -166,11 +166,12 @@ impl fmt::Display for Outcome {
 impl fmt::Display for Effect {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Container { status, .. } => {
+            Self::Container { status, volumes, .. } => {
                 let status = status.filter(|status| *status != ContainerStateStatusEnum::EMPTY);
                 out.write_str("remove it")?;
                 status.iter().try_for_each(|status| write!(out, " ({status})"))?;
-                out.write_str(" and discard its writable layer")
+                out.write_str(" and discard its writable layer")?;
+                volumes.iter().try_for_each(|volume| write!(out, " and its volume {volume}"))
             }
             Self::Network { .. } => out.write_str("remove it"),
             Self::Units => out.write_str("stop and remove what the supervisor runs for it"),

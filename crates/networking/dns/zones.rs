@@ -169,6 +169,13 @@ impl ZoneClient {
     #[must_use]
     pub const fn zone(&self) -> &Observation<Zone> { &self.zone }
 
+    pub async fn account(&self) -> Result<Option<String>, DnsError> {
+        match (&self.zone.observed.account, &self.provider) {
+            (None, Some(provider)) => Ok(provider.account().await?),
+            (stated, _) => Ok(stated.clone()),
+        }
+    }
+
     #[must_use]
     pub fn is(&self, zone: &Observation<Zone>) -> bool {
         let (own, other) = (&self.zone.observed, &zone.observed);

@@ -24,6 +24,7 @@ use self::report::{Effect, Outcome, Settlement, Stage, Target};
 use crate::DeploymentError;
 use crate::apply::execute;
 use crate::changes::{self, change};
+use crate::disclosure::Kept;
 use crate::host::{Host, Run};
 use crate::report::ErrorReport;
 use crate::state::{Claim, Snapshot, claimed, environment, is_released};
@@ -47,7 +48,7 @@ pub enum Selection {
     Workloads,
 }
 
-#[derive(derive_more::Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Retirement {
     backend: Name,
     pub(crate) environment: Name,
@@ -57,9 +58,8 @@ pub struct Retirement {
     graph: Graph<Address, Value>,
     pub actions: Vec<(Target, Effect)>,
     pub outcomes: Vec<Outcome>,
-    #[debug(skip)]
     #[serde(skip)]
-    seen: Mutex<Option<Seen>>,
+    seen: Kept<Mutex<Option<Seen>>>,
 }
 
 struct Seen {
@@ -211,7 +211,7 @@ pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Hos
         graph: ordered(&inputs, &steps)?,
         actions,
         outcomes,
-        seen: Mutex::new(Some(Seen { basis: Fingerprint::of(&(document, &inputs.state))?, machines })),
+        seen: Kept(Mutex::new(Some(Seen { basis: Fingerprint::of(&(document, &inputs.state))?, machines }))),
     };
     let scope = planned.scope(&inputs.state);
     planned.require_settled(&inputs.state, &scope)?;
@@ -290,7 +290,7 @@ impl Retirement {
     }
 
     async fn discovery(&self, run: &Run, inputs: &Inputs<'_>, state: &Snapshot, gone: &BTreeSet<&Address>) -> Result<Discovery, DeploymentError> {
-        let (seen, basis) = (self.seen.lock().take(), Fingerprint::of(&(inputs.operator.document, state))?);
+        let (seen, basis) = (self.seen.0.lock().take(), Fingerprint::of(&(inputs.operator.document, state))?);
         let selection = match &self.selection {
             Selection::Obsolete { data } => Selection::Obsolete { data: data - &gone.iter().map(ToString::to_string).collect::<BTreeSet<_>>() },
             Selection::Workloads => Selection::Workloads,
@@ -350,7 +350,7 @@ impl fmt::Display for Retirement {
         writeln!(out, "Retirement plan for {}.{}", self.backend, self.environment)?;
         self.actions.iter().try_for_each(|(target, effect)| writeln!(out, "  {target}: {effect}"))?;
         self.outcomes.iter().try_for_each(|item| writeln!(out, "  {item}"))?;
-        writeln!(out, "Removing a Docker container preserves its mounts. The disks of a retired machine follow their declared disposition. State history stays in place.")
+        writeln!(out, "Every other volume stays. The disks of a retired machine follow their declared disposition. State history stays in place.")
     }
 }
 

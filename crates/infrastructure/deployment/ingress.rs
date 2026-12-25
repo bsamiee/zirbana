@@ -118,6 +118,13 @@ pub(crate) struct Ingress<'deployment> {
 
 // --- [PLANNING]
 
+pub(crate) fn declares<Machines, Processes>(placement: &Placement<Machines, Processes>, address: &Address) -> bool {
+    match address.segments() {
+        [Segment::Route(host)] => placement.routes.iter().any(|route| route.route.visibility == Visibility::Public && route.address.fqdn == *host),
+        _ => placement.dependencies.declares(address),
+    }
+}
+
 const fn target(route: &Addressed) -> Option<&Address> {
     match &route.route.target {
         Target::Declared(address) => Some(address),

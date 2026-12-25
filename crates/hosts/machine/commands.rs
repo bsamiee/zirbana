@@ -39,9 +39,10 @@ impl Machine {
     pub async fn open(&self, command: impl IntoIterator<Item: AsRef<OsStr>>, privilege: Privilege) -> Result<Process<MachineError>, MachineError> {
         let words = command.into_iter().map(|word| word.as_ref().to_owned()).collect::<Vec<_>>();
         let invocation = self.elevation(privilege).iter().map(OsStr::new).chain(words.iter().map(AsRef::as_ref)).collect::<Vec<_>>();
+        let named = line(&words);
         match self {
             Self::Local => {
-                let (machine, operation) = (self.clone(), format!("run `{}`", line(&words)));
+                let (machine, operation) = (self.clone(), format!("run `{named}`"));
                 let failed = move |source: std::io::Error| match source.downcast::<CommandError>() {
                     Ok(source) => MachineError::Command { host: machine.host().into_owned(), source },
                     Err(source) => machine.failed(&*operation, Some(source.into())),
@@ -53,7 +54,21 @@ impl Machine {
                 Ok(Process::spawn(Command::new(program).args(arguments)).map_err(&failed)?.map_err(failed))
             }
             #[cfg(feature = "ssh")]
-            Self::Ssh(client) => Ok(client.process(invocation).await?.map_err(MachineError::from)),
+            Self::Ssh(client) => Ok(client.process(invocation).await?.map_err(move |failure| match failure.into() {
+                MachineError::Command { host, source } => MachineError::Command { host, source: CommandError { command: named.clone(), ..source } },
+                failure => failure,
+            })),
+        }
+    }
+
+    pub async fn hold(&self, command: impl IntoIterator<Item: AsRef<OsStr>>, privilege: Privilege) -> Result<Process<MachineError>, MachineError> {
+        match self {
+            Self::Local => self.open(command, privilege).await,
+            #[cfg(feature = "ssh")]
+            Self::Ssh(client) => {
+                let command = self.elevation(privilege).iter().map(OsString::from).chain(command.into_iter().map(|word| word.as_ref().to_owned()));
+                Ok(client.hold(command).await?.map_err(MachineError::from))
+            }
         }
     }
 
@@ -66,7 +81,7 @@ impl Machine {
     }
 
     pub async fn lines(&self, command: impl IntoIterator<Item: AsRef<OsStr>>, privilege: Privilege) -> Result<BoxStream<'static, Result<Vec<u8>, MachineError>>, MachineError> {
-        let mut process = self.open(command, privilege).await?.fail_on_exit_status();
+        let mut process = self.hold(command, privilege).await?.fail_on_exit_status();
         drop(process.shutdown().await);
         Ok(stream::try_unfold(BufReader::new(process).split(b'\n'), async |mut lines| Ok(lines.next_segment().await?.map(|line| (line, lines)))).boxed())
     }
