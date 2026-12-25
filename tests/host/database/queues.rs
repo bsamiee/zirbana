@@ -352,8 +352,8 @@ async fn records_stored_between_the_plan_and_the_snapshot_of_a_statement_are_nei
             waiting = until(&pool, format!("{storer} = ANY(pg_blocking_pids({planner}))")) => waiting?,
         }
         storing.commit().await?;
-        running.await?;
-    }
+        running.await?
+    };
     let read = if matches!(planned, Planned::Retention) {
         Vec::new()
     } else {
