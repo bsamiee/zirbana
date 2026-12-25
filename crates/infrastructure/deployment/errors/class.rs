@@ -1,0 +1,169 @@
+use std::io::{self, ErrorKind};
+
+use http::StatusCode;
+use serde::Serialize;
+use zirbana_accounts::{ProviderError, Refusal};
+use zirbana_build::{BuildError, SourceError};
+use zirbana_code_hosts::GitHubError;
+use zirbana_docker::DockerError;
+use zirbana_machine::MachineError;
+use zirbana_postgres::PostgresError;
+use zirbana_registry::RegistryError;
+use zirbana_ssh::SshError;
+use zirbana_state::StateFailure;
+
+use crate::accounts::AccountError;
+use crate::delivery::ReconcileError;
+use crate::retirement::RemovalError;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FailureClass {
+    Unavailable,
+    Retry,
+    Refused,
+    Forbidden,
+    Defect,
+}
+
+impl From<ErrorKind> for FailureClass {
+    fn from(kind: ErrorKind) -> Self {
+        match kind {
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => Self::Forbidden,
+            ErrorKind::BrokenPipe | ErrorKind::Interrupted | ErrorKind::ResourceBusy | ErrorKind::TimedOut | ErrorKind::WouldBlock => Self::Retry,
+            ErrorKind::AlreadyExists | ErrorKind::InvalidData | ErrorKind::InvalidFilename | ErrorKind::InvalidInput | ErrorKind::IsADirectory | ErrorKind::NotADirectory | ErrorKind::NotFound =>
+                Self::Refused,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+impl From<&io::Error> for FailureClass {
+    fn from(error: &io::Error) -> Self { error.kind().into() }
+}
+
+impl From<Option<StatusCode>> for FailureClass {
+    fn from(status: Option<StatusCode>) -> Self {
+        match status {
+            Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => Self::Forbidden,
+            Some(StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED | StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS) => Self::Retry,
+            Some(status) if status.is_client_error() => Self::Refused,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn build(error: &BuildError) -> FailureClass {
+    match error {
+        BuildError::Io(source) | BuildError::Source(SourceError::Io(source)) => source.into(),
+        BuildError::Source(_) | BuildError::Ecosystem(_) | BuildError::Secret { .. } | BuildError::Unoffered { .. } => FailureClass::Refused,
+        _ => FailureClass::Unavailable,
+    }
+}
+
+pub(super) fn machine(error: &MachineError) -> FailureClass {
+    match error {
+        MachineError::Io(source) => source.into(),
+        MachineError::Ssh(source) => ssh(source),
+        MachineError::Timeout { .. } => FailureClass::Retry,
+        _ => FailureClass::Unavailable,
+    }
+}
+
+pub(super) fn removal(error: &RemovalError) -> FailureClass {
+    match error {
+        RemovalError::ProviderPending | RemovalError::Drift | RemovalError::DifferentEngine { .. } => FailureClass::Retry,
+        RemovalError::Account(source) => account(source),
+        RemovalError::Docker(source) => docker(source),
+        _ => FailureClass::Refused,
+    }
+}
+
+pub(super) fn account(error: &AccountError) -> FailureClass {
+    match error {
+        AccountError::MissingCredential { .. } | AccountError::Unissued { .. } => FailureClass::Forbidden,
+        AccountError::Provider(source) if let Some(refusal) = source.refusal() => match refusal {
+            Refusal::State(_) => FailureClass::Retry,
+            Refusal::Absent | Refusal::Replaced | Refusal::Foreign | Refusal::Unsupported(_) | Refusal::Invalid(_) => FailureClass::Refused,
+        },
+        AccountError::Unavailable { .. } | AccountError::Unusable { .. } => FailureClass::Refused,
+        _ => error.status().into(),
+    }
+}
+
+pub(super) const fn delivery(error: &ReconcileError) -> FailureClass {
+    match error {
+        ReconcileError::RevisionAdvanced | ReconcileError::Expired(_) | ReconcileError::Changed(_) => FailureClass::Retry,
+        ReconcileError::GitHub(GitHubError::Origin) => FailureClass::Refused,
+        ReconcileError::GitHub(_) => FailureClass::Unavailable,
+        _ => FailureClass::Refused,
+    }
+}
+
+pub(super) fn state(error: &StateFailure) -> FailureClass {
+    match error {
+        StateFailure::Store(object_store::Error::PermissionDenied { .. } | object_store::Error::Unauthenticated { .. }) => FailureClass::Forbidden,
+        StateFailure::Store(object_store::Error::Generic { source, .. }) => source.downcast_ref::<object_store::RetryError>().and_then(object_store::RetryError::status).into(),
+        StateFailure::Store(_) => FailureClass::Unavailable,
+        StateFailure::Encode(_) => FailureClass::Defect,
+        StateFailure::Held { .. } | StateFailure::Ended { .. } | StateFailure::Changed { .. } | StateFailure::Arriving { .. } => FailureClass::Retry,
+        _ => FailureClass::Refused,
+    }
+}
+
+pub(super) fn provider(error: &ProviderError) -> FailureClass { if error.refusal().is_some() { FailureClass::Refused } else { error.status().into() } }
+
+pub(super) const fn ssh(error: &SshError) -> FailureClass {
+    match error {
+        SshError::HostKey { .. } | SshError::HostIdentity { .. } | SshError::Login { .. } | SshError::Agent { .. } => FailureClass::Forbidden,
+        SshError::PrivateKey { .. } | SshError::KnownHosts { .. } | SshError::Argument { .. } => FailureClass::Refused,
+        _ => FailureClass::Unavailable,
+    }
+}
+
+pub(super) fn registry(error: &RegistryError) -> FailureClass {
+    match error {
+        RegistryError::Io(source) => source.into(),
+        _ if error.is_unauthorized() => FailureClass::Forbidden,
+        _ if error.is_rate_limited() => FailureClass::Retry,
+        _ if error.is_missing() => FailureClass::Refused,
+        _ => FailureClass::Unavailable,
+    }
+}
+
+pub(super) fn docker(error: &DockerError) -> FailureClass {
+    match error {
+        DockerError::Cleanup { failure, .. } => docker(failure),
+        DockerError::Io(source) | DockerError::Unreachable { source, .. } => source.into(),
+        DockerError::Registry(source) => registry(source),
+        DockerError::Ssh(source) => ssh(source),
+        DockerError::ImageChanged { .. } | DockerError::InputChanged { .. } | DockerError::PortAllocated { .. } | DockerError::TimedOut { .. } => FailureClass::Retry,
+        DockerError::Conflict(_)
+        | DockerError::Occupied { .. }
+        | DockerError::SharedUpload { .. }
+        | DockerError::Unretainable { .. }
+        | DockerError::Exited { .. }
+        | DockerError::UnsupportedHost { .. } => FailureClass::Refused,
+        DockerError::Encode(_) => FailureClass::Defect,
+        _ => FailureClass::Unavailable,
+    }
+}
+
+pub(super) fn postgres(error: &PostgresError) -> FailureClass {
+    match error {
+        PostgresError::Independent(errors) => errors.iter().map(postgres).max().unwrap_or(FailureClass::Unavailable),
+        PostgresError::Cleanup { source, .. } | PostgresError::SchemaApply { source, .. } => postgres(source),
+        PostgresError::Docker(source) => docker(source),
+        PostgresError::Io(source) => source.into(),
+        PostgresError::Database(_)
+        | PostgresError::Hazards { .. }
+        | PostgresError::Refused { .. }
+        | PostgresError::Restore(_)
+        | PostgresError::Statement(zirbana_postgres::statements::DescribeError::Rejected { .. }) => FailureClass::Refused,
+        _ => FailureClass::Unavailable,
+    }
+}

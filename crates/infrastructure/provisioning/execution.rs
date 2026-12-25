@@ -10,7 +10,6 @@ use futures::StreamExt;
 use futures::future::{BoxFuture, join, join_all, select};
 use futures::stream::FuturesUnordered;
 use itertools::{Either, Itertools};
-use jiff::Timestamp;
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
@@ -146,6 +145,7 @@ pub struct Run<'run, Address, E> {
     pub limits: BTreeMap<Option<String>, NonZero<usize>> = BTreeMap::new(),
     pub records: Records<'run, Address, E> = Records(None),
     pub events: Option<&'run (dyn Fn(&Address, Event<'_, Address, E>) + Send + Sync)> = None,
+    pub settles: bool = false,
 }
 
 impl<Address, E> Debug for Run<'_, Address, E> {
@@ -163,6 +163,7 @@ type Part<E> = SetOnce<Mutex<Option<Result<Outputs, E>>>>;
 
 struct Scheduler<'run, Address, E> {
     stop: &'run CancellationToken,
+    settles: bool,
     ledger: Option<&'run dyn Ledger<Address>>,
     #[cfg_attr(not(feature = "suppliers"), expect(dead_code, reason = "supplier calls alone submit"))]
     submitted: &'run (dyn Fn(&Address, Option<&str>) + Send + Sync),
@@ -208,6 +209,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
     }
 
     pub async fn idle<T>(&mut self, waiting: impl Future<Output = T>) -> Result<T, ChangeError<Address>> {
+        (!self.scheduler.settles).ok_or_else(|| self.refused(Fault::Unfinished("nothing shows its result yet".to_owned())))?;
         self.permit = None;
         let waited = self.bounded(waiting).await?;
         self.permit = self.scheduler.place(self.change).await;
@@ -260,7 +262,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
 
     pub(crate) async fn settle(&mut self, outcome: Result<Outputs, String>, stands: bool) -> Result<(), ChangeError<Address>> {
         let is_removed = outcome.is_ok() && !stands;
-        (self.request.outcome, self.request.ended) = (Some(outcome), Some(Timestamp::now()));
+        self.request.settle(outcome);
         let request = self.request.clone();
         let record = if stands { Record { standing: Some(request), latest: None } } else { Record { standing: self.standing.clone().filter(|_| !is_removed), latest: Some(request) } };
         self.save(record).await
@@ -282,6 +284,7 @@ impl<Address: Clone + Debug + Display + Ord, Work: Serialize> Graph<Address, Wor
         let places = |scope| Semaphore::new(run.limits.get(scope).unwrap_or(&run.limit).get().min(Semaphore::MAX_PERMITS));
         let scheduler = Scheduler {
             stop: &run.stop,
+            settles: run.settles,
             ledger,
             submitted: &submitted,
             places: changes.iter().map(|Change { scope, .. }| (scope, places(scope))).collect(),
@@ -361,17 +364,24 @@ impl<Address: Clone + Ord, E> Scheduler<'_, Address, E> {
         if let Some(Request { outcome: Some(Ok(outputs)), .. }) = &held {
             return Ok(ControlFlow::Break(Some(outputs.clone())));
         }
-        let resumed = held.is_some();
-        let (id, at, receipt) = held.as_ref().map_or_else(|| (Uuid::new_v4(), Timestamp::now(), None), |held| (held.id, held.at, held.receipt.clone()));
-        if self.stop.is_cancelled() && receipt.is_none() && !is_done {
+        let is_sent = is_done || held.as_ref().is_some_and(|held| held.receipt.is_some());
+        if !is_sent && (self.stop.is_cancelled() || self.settles && change.recorded) {
             return Ok(ControlFlow::Break(None));
         }
-        let Change { action, scope, protected, basis, .. } = change;
-        let dependencies = held.as_ref().map_or_else(|| change.needs().into_iter().cloned().collect(), |held| held.dependencies.clone());
-        let inputs = held.as_ref().filter(|_| change.inputs.is_empty()).map_or(inputs, |held| held.inputs.clone());
+        let resumed = held.is_some();
+        let request = match held {
+            Some(held) => Request { inputs: if change.inputs.is_empty() { held.inputs } else { inputs }, protected: change.protected, ..held },
+            None => Request {
+                inputs,
+                dependencies: change.needs().into_iter().cloned().collect(),
+                scope: change.scope.clone(),
+                protected: change.protected,
+                ..Request::<Address>::opened(change.action, work, change.basis)
+            },
+        };
         let step = Step {
             change,
-            request: Request { id, at, action: *action, work, inputs, dependencies, scope: scope.clone(), protected: *protected, basis: *basis, receipt, outcome: None, ended: None },
+            request,
             standing: record.standing,
             scheduler: self,
             deadline: change.within.and_then(|within| Instant::now().checked_add(within.unsigned_abs())),

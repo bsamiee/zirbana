@@ -14,7 +14,7 @@ use zirbana::project::{Document, DocumentError, Project};
 use zirbana::reference::{Address, Segment};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
-use zirbana_deployment::retirement::report::{self, Outcome};
+use zirbana_deployment::retirement::report::{self, Outcome, Settlement};
 use zirbana_deployment::retirement::{Retirement, Selection, plan};
 use zirbana_deployment::state::ClaimStore;
 use zirbana_provisioning::execution::Outputs;
@@ -89,7 +89,7 @@ async fn withdrawn(peerings: &[([&str; 2], Request)], document: &Document) -> Re
     let claim = store.open(&environment, zirbana_state::Scope::everything(), &holder).await?;
     claim
         .update(|draft| {
-            draft.contents.declared = recorded.environment(&environment).cloned().map(Box::new);
+            draft.declared = recorded.environment(&environment).cloned().map(Box::new);
             draft.records.extend(requests.into_iter().map(|(address, request)| {
                 let record = request.record(&address, started);
                 (address, record)
@@ -115,7 +115,7 @@ fn endpoints(address: &Address) -> Option<(&str, Option<&str>)> {
 async fn a_peering_is_obsolete_once_neither_network_declares_it() -> Result<(), Box<dyn Error>> {
     let document = definition(&NETWORKS, &[["apps", "ops"], ["ops", "data"]])?;
     let retirement = withdrawn(&[(["apps", "data"], Request::Open), (["apps", "ops"], Request::Open), (["data", "ops"], Request::Open)], &document).await?;
-    assert_matches!(retirement.outcomes(), [Outcome::Kept { target: report::Target::Resource(address), .. }] if endpoints(address) == Some(("apps", Some("data"))), "{retirement}");
+    assert_matches!(retirement.outcomes.as_slice(), [Outcome { target: report::Target::Resource(address), settlement: Settlement::Kept(_) }] if endpoints(address) == Some(("apps", Some("data"))), "{retirement}");
     Ok(())
 }
 
@@ -123,11 +123,12 @@ async fn a_peering_is_obsolete_once_neither_network_declares_it() -> Result<(), 
 async fn networks_stay_while_a_peering_may_still_connect_them() -> Result<(), Box<dyn Error>> {
     let peerings = [(["apps", "data"], Request::Open), (["data", "ops"], Request::Confirmed), (["apps", "media"], Request::Refused), (["media", "ops"], Request::Removed)];
     let retirement = withdrawn(&peerings, &definition(&[], &[])?).await?;
-    let kept = retirement.outcomes().iter().filter_map(|outcome| if let Outcome::Kept { target: report::Target::Resource(address), .. } = outcome { endpoints(address) } else { None });
+    let kept =
+        retirement.outcomes.iter().filter_map(|outcome| if let Outcome { target: report::Target::Resource(address), settlement: Settlement::Kept(_) } = outcome { endpoints(address) } else { None });
     let unavailable = retirement
-        .outcomes()
+        .outcomes
         .iter()
-        .filter_map(|outcome| if let Outcome::Unavailable { location: report::Location::Native(report::Target::Resource(address)), .. } = outcome { endpoints(address) } else { None });
+        .filter_map(|outcome| if let Outcome { target: report::Target::Resource(address), settlement: Settlement::Unavailable(_) } = outcome { endpoints(address) } else { None });
     assert_eq!(kept.sorted().collect_vec(), [("apps", None), ("apps", Some("data")), ("data", None), ("ops", None)], "{retirement}");
     assert_eq!(unavailable.sorted().collect_vec(), [("data", Some("ops")), ("media", None)], "{retirement}");
     Ok(())

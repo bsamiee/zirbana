@@ -1,6 +1,8 @@
+use core::future::ready;
 use core::iter;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
+use core::pin::pin;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -73,6 +75,23 @@ impl Server {
     pub async fn statistics(&self) -> Result<ServerSample, ValkeyError> {
         let info = cmd("INFO").arg("ALL").query_async::<String>(&mut self.0.clone()).await.map_err(ValkeyError::command(ADMINISTRATOR, "INFO"))?;
         Ok(ServerSample::from_info(&info, Timestamp::now()))
+    }
+
+    pub async fn other_data(&self, known: &BTreeSet<&str>) -> Result<BTreeSet<String>, ValkeyError> {
+        const NAMED: usize = 8;
+        let users = Cmd::acl_users().query_async::<Vec<String>>(&mut self.0.clone()).await.map_err(ValkeyError::command(ADMINISTRATOR, "ACL USERS"))?;
+        let keyspaces = cmd("INFO").arg("keyspace").query_async::<String>(&mut self.0.clone()).await.map_err(ValkeyError::command(ADMINISTRATOR, "INFO"))?;
+        let keyspaces = keyspaces.lines().filter_map(|line| line.split_once(':')).map(|(name, _)| name.to_owned()).filter(|name| name.starts_with("db") && name != "db0");
+        let mut scanning = self.0.clone();
+        let scanned = scanning.scan_options::<Vec<u8>>(ScanOptions::default().with_count(1_000)).await.map_err(ValkeyError::command(ADMINISTRATOR, "SCAN"))?;
+        let mut others = users.into_iter().filter(|user| user != ADMINISTRATOR && !known.contains(user.as_str())).chain(keyspaces).collect::<BTreeSet<_>>();
+        let mut unnamed = pin!(scanned.map_ok(|key| String::from_utf8_lossy(&key).split(':').next().unwrap_or_default().to_owned()).try_filter(|prefix| ready(!known.contains(prefix.as_str()))));
+        while others.len() < NAMED
+            && let Some(prefix) = unnamed.try_next().await.map_err(ValkeyError::command(ADMINISTRATOR, "SCAN"))?
+        {
+            others.insert(prefix);
+        }
+        Ok(others)
     }
 
     pub async fn clear(&self, user: &str) -> Result<(), ValkeyError> {

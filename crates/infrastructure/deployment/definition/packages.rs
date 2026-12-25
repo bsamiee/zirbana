@@ -1,31 +1,19 @@
 use std::env;
 use std::ffi::OsString;
 use std::path::Path;
-use std::process::{ExitStatus, Stdio};
+use std::process::Stdio;
 
 use itertools::Itertools;
 use tempfile::TempDir;
 use tokio::process::Command;
 use zirbana_terminal::process::Group;
 
-use super::languages::Language;
-use crate::DeploymentError;
+use super::Language;
 use crate::accounts::credentials::DOPPLER_TOKEN;
 use crate::host::Host;
+use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, thiserror::Error)]
-pub enum PackageError {
-    #[error("could not run {program}")]
-    Run { program: &'static str, source: std::io::Error },
-    #[error("{program} could not install the definition's packages: {status}")]
-    Install { program: &'static str, status: ExitStatus },
-    #[error("lockfiles name several package managers: {}", .0.iter().format(", "))]
-    Ambiguous(Vec<&'static str>),
-    #[error("the installed packages could not be added to PATH")]
-    Path(#[from] env::JoinPathsError),
-}
 
 pub(crate) struct Installed {
     pub(crate) path: OsString,
@@ -41,7 +29,7 @@ pub(crate) async fn install(root: &Path, host: &Host) -> Result<Installed, Deplo
             .current_dir(root)
             .args(arguments)
             .env("PATH", &host.path)
-            .env_remove(crate::delivery::triggers::TOKEN)
+            .env_remove(crate::delivery::TOKEN)
             .env_remove(DOPPLER_TOKEN)
             .env_remove(zirbana_registry::AuthConfig::VARIABLE)
             .stdin(Stdio::null())
@@ -49,9 +37,9 @@ pub(crate) async fn install(root: &Path, host: &Host) -> Result<Installed, Deplo
         environment.into_iter().for_each(|folder| {
             command.env("UV_PROJECT_ENVIRONMENT", folder);
         });
-        let failed = |source| PackageError::Run { program, source };
-        let status = Group::spawn(&mut command).map_err(failed)?.wait().await.map_err(failed)?;
-        status.success().ok_or_else(|| DeploymentError::from(PackageError::Install { program, status }))
+        let running = async { Group::spawn(&mut command)?.wait().await };
+        let status = running.await.map_err(|source| DeploymentError::from(source).during(format!("run {program}")))?;
+        status.exit_ok().map_err(|source| DeploymentError::foreign(FailureClass::Refused, source).during(format!("install the definition's packages with {program}")))
     };
     match Language::detect(root).await? {
         Language::TypeScript => {
@@ -65,7 +53,10 @@ pub(crate) async fn install(root: &Path, host: &Host) -> Result<Installed, Deplo
             match present.collect::<Result<Vec<_>, _>>()?.as_slice() {
                 [] => (),
                 [(_, program, arguments)] => run(program, arguments, None).await?,
-                several => return Err(PackageError::Ambiguous(several.iter().map(|(file, ..)| *file).collect()).into()),
+                several => {
+                    let reason = format!("lockfiles name several, {}", several.iter().map(|(file, ..)| file).format(", "));
+                    return Err(DeploymentError::Destination { name: "package manager".to_owned(), reason });
+                }
             }
             Ok(Installed { path: host.path.clone(), _environment: None })
         }
@@ -77,7 +68,8 @@ pub(crate) async fn install(root: &Path, host: &Host) -> Result<Installed, Deplo
             let environment = TempDir::new()?;
             let arguments: &[&str] = if locked { &["sync", "--locked"] } else { &["sync"] };
             run("uv", arguments, Some(environment.path())).await?;
-            let path = env::join_paths(core::iter::once(environment.path().join("bin")).chain(env::split_paths(&host.path))).map_err(PackageError::from)?;
+            let path = env::join_paths(core::iter::once(environment.path().join("bin")).chain(env::split_paths(&host.path)))
+                .map_err(|source| DeploymentError::foreign(FailureClass::Refused, source).during("add the installed packages to PATH"))?;
             Ok(Installed { path, _environment: Some(environment) })
         }
     }

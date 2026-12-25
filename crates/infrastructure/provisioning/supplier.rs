@@ -228,7 +228,7 @@ impl<Address> Record<Address> {
         };
         match next {
             Some(receipt) => open.receipt = Some(serde_json::to_value(receipt).map_err(|source| Fault::unusable("receipt", source))?),
-            None => (open.outcome, open.ended) = (Some(Err("an operator found that it created nothing".to_owned())), Some(Timestamp::now())),
+            None => open.settle(Err("an operator found that it created nothing".to_owned())),
         }
         Ok(())
     }
