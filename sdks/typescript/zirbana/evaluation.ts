@@ -45,7 +45,7 @@ const serialize = (backend: unknown, root: string) => {
         const unheld =
             refusal !== undefined ? refusal
             : typeof value === 'function' ? `the uncalled \`${value.name}\``
-            : value === undefined || typeof value === 'symbol' || typeof value === 'bigint' || (typeof value === 'number' && !Number.isFinite(value)) ? inspect(value)
+            : value === undefined || typeof value === 'symbol' || typeof value === 'bigint' || (typeof value === 'number' && (!Number.isFinite(value) || Number.isInteger(value) && !Number.isSafeInteger(value))) ? inspect(value)
             : held(value) && active.has(value) ? 'itself'
             : undefined;
         if (unheld !== undefined) {

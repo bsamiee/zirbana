@@ -1,19 +1,24 @@
 use core::fmt;
-use std::io;
-use std::process::ExitStatusError;
+use std::ffi::OsStr;
+use std::io::{self, ErrorKind};
+use std::path::Path;
+use std::process::{ExitStatusError, Stdio};
 
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
+use tempfile::TempDir;
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
 use zirbana::diagnostics::{Diagnostic, SourceMap, SourcePosition};
-use zirbana::project::{Document, Project};
+use zirbana::project::{Document, DocumentError, Project};
+use zirbana_terminal::process::Group;
 
-use self::evaluation::evaluate;
-use self::languages::Language;
-use crate::DeploymentError;
+use crate::errors::both;
 use crate::host::{Host, Run};
+use crate::{DeploymentError, FailureClass};
 
-pub(crate) mod evaluation;
-pub(crate) mod languages;
+// --- [MODULES] -------------------------------------------------------------------------
+
 pub(crate) mod packages;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -44,9 +49,10 @@ impl Definition {
     #[must_use]
     pub fn with_source(&self, error: DeploymentError) -> DeploymentError {
         match error {
-            DeploymentError::Cleanup { source, cleanup } => DeploymentError::Cleanup { source: Box::new(self.with_source(*source)), cleanup: Box::new(self.with_source(*cleanup)) },
+            DeploymentError::Cleanup { source, cleanup } => self.with_source(*source).cleanup(self.with_source(*cleanup)),
             DeploymentError::Failed(errors) => DeploymentError::Failed(errors.into_nonempty_iter().map(|failure| self.with_source(failure)).collect()),
-            DeploymentError::At { subject, source } => DeploymentError::At { subject, source: Box::new(self.with_source(*source)) },
+            DeploymentError::At { subject, source } => self.with_source(*source).at(subject),
+            DeploymentError::During { operation, source } => self.with_source(*source).during(operation),
             DeploymentError::Refused { refusals, environment } => {
                 let scope = environment.as_ref().and_then(|name| self.document().environment(name));
                 DefinitionError::Refused(self.source.locate(self.document(), scope, refusals)).into()
@@ -56,30 +62,16 @@ impl Definition {
     }
 }
 
-#[derive(Debug, Clone, Copy, derive_more::Display)]
-pub enum DefinitionOutput {
-    #[display("its document")]
-    Document,
-    #[display("its map of source positions")]
-    Positions,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum DefinitionError {
     #[error("this directory holds no definition, `{}` or `{}`", Language::TypeScript.file(), Language::Python.file())]
     Missing,
     #[error("this directory holds both `{}` and `{}`, where a definition is one file", Language::TypeScript.file(), Language::Python.file())]
     Ambiguous,
-    #[error("could not read the definition")]
-    Read(#[source] io::Error),
-    #[error("could not create a folder for the definition's output")]
-    Workspace(#[source] io::Error),
-    #[error("could not start {}", language.program())]
-    Start { language: Language, source: io::Error },
     #[error("definition `{}` failed", language.file())]
     Failed { language: Language, source: ExitStatusError },
     #[error("definition `{}` ended before {output} was written", language.file())]
-    Unwritten { language: Language, output: DefinitionOutput },
+    Unwritten { language: Language, output: &'static str },
     #[error("definition `{}` wrote a map of source positions this engine cannot read", language.file())]
     Positions { language: Language, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("the definition printed a document this engine refuses{}", written(position.as_ref()))]
@@ -100,7 +92,79 @@ impl DefinitionError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Language {
+    TypeScript,
+    Python,
+}
+
+struct Runtime {
+    file: &'static str,
+    program: &'static str,
+    arguments: &'static [&'static str],
+    unset: &'static [&'static str],
+}
+
+impl Language {
+    const fn runtime(self) -> Runtime {
+        match self {
+            Self::TypeScript => Runtime {
+                file: "backend.ts",
+                program: "node",
+                arguments: &["--input-type=module", "--eval", r#"await import(process.env.ZIRBANA_EVALUATOR ?? "zirbana/evaluation")"#],
+                unset: &["NODE_OPTIONS"],
+            },
+            Self::Python => Runtime { file: "backend.py", program: "python3", arguments: &["-m", "zirbana.evaluation"], unset: &["PYTHONSAFEPATH", "PYTHONINSPECT"] },
+        }
+    }
+
+    #[must_use]
+    pub const fn file(self) -> &'static str { self.runtime().file }
+
+    async fn detect(folder: &Path) -> Result<Self, DeploymentError> {
+        let present = async |language: Self| fs_err::tokio::try_exists(folder.join(language.file())).await.map_err(unread);
+        let (typescript, python) = tokio::join!(present(Self::TypeScript), present(Self::Python));
+        match both(typescript, python)? {
+            (true, false) => Ok(Self::TypeScript),
+            (false, true) => Ok(Self::Python),
+            (false, false) => Err(DefinitionError::Missing.into()),
+            (true, true) => Err(DefinitionError::Ambiguous.into()),
+        }
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn unread(source: io::Error) -> DeploymentError { DeploymentError::from(source).during("read the definition") }
+
+async fn evaluate(folder: &Path, path: &OsStr) -> Result<Definition, DeploymentError> {
+    let language = Language::detect(folder).await?;
+    let Runtime { file, program, arguments, unset } = language.runtime();
+    fs_err::tokio::File::open(folder.join(file)).await.map_err(unread)?.read(&mut [0]).await.map_err(unread)?;
+    let output = TempDir::new().map_err(|source| DeploymentError::from(source).during("create a folder for the definition's output"))?;
+    let mut command = Command::new(program);
+    command.current_dir(folder).env("PATH", path).args(arguments).arg(output.path()).arg(file).stdin(Stdio::null()).stdout(io::stderr());
+    unset.iter().for_each(|variable| {
+        command.env_remove(variable);
+    });
+    let running = async { Group::spawn(&mut command)?.wait().await };
+    let status = running.await.map_err(|source| DeploymentError::foreign(FailureClass::Unavailable, source).during(format!("start {program}")))?;
+    status.exit_ok().map_err(|source| DefinitionError::Failed { language, source })?;
+    let read = async |name: &str, described: &'static str| {
+        fs_err::tokio::read(output.path().join(name)).await.map_err(|source| match source.kind() {
+            ErrorKind::NotFound => DeploymentError::from(DefinitionError::Unwritten { language, output: described }),
+            _ => unread(source),
+        })
+    };
+    let (bytes, positions) = tokio::join!(read("document.json", "its document"), read("positions.json", "its map of source positions"));
+    let (bytes, positions) = both(bytes, positions)?;
+    let source = SourceMap::read(&positions).map_err(|failure| DefinitionError::Positions { language, source: failure })?;
+    let project = Project::from_json(&bytes).map_err(|error| match error {
+        DocumentError::Shape(failure) => DefinitionError::Malformed { position: source.shape(&failure).cloned(), source: failure },
+        DocumentError::Rules { document, refusals } => DefinitionError::Refused(source.locate(&document, None, refusals)),
+    })?;
+    Ok(Definition { bytes, project, source })
+}
 
 fn written(position: Option<&SourcePosition>) -> impl fmt::Display {
     fmt::from_fn(move |out| position.map_or(Ok(()), |SourcePosition(file, line)| write!(out, ", written at {}:{line}", file.display())))

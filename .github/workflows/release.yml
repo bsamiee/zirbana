@@ -118,6 +118,7 @@ jobs:
                   TARGET: ${{ matrix.target }}
                   PLATFORM: ${{ matrix.platform }}
               run: |-
+                  ! type -P dev-setup >/dev/null || dev-setup
                   cp LICENSE sdks/python/zirbana
                   SECONDS=0
                   uv build --wheel sdks/python/zirbana --out-dir dist

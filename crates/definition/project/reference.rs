@@ -64,7 +64,7 @@ segments! {
         Network(Name), Subnet(IpNet), StaticRoute(IpNet), Peering(Name),
         Instance(Name), Volume(Name), Container(Name), Daemon(Name), Zone(Domain), Route(Domain),
     }
-    single { Ingress, Forwarding, Membership, Gateway, RouteTable, Attachment, Tunnel, Runtime, Services, Daemons, Artifacts, Release }
+    single { Ingress, Forwarding, Membership, Gateway, RouteTable, Attachment, Tunnel, Runtime, Services, Daemons, Artifacts, Backup, Release }
 }
 
 impl fmt::Display for Segment {
@@ -289,6 +289,7 @@ impl Origin {
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct NativeIdentity {
     #[schemars(description = "Native ID of an object to read. The engine uses it and never changes or removes it.")]
     #[serde(skip_serializing_if = "Option::is_none")]

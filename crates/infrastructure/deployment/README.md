@@ -25,11 +25,12 @@ async fn preview(host: &Host, environment: &Target) -> Result<String, Deployment
 - Pass `true` to `inspect` when saving, which publishes the captured source a second runner needs
 - `rollback` and `retirement` support saved plans. A rollback applies recorded releases of the apps
 - `continuity` archives and restores data separately
-- `requests::Connect` opens a shell or service client. `metrics` samples machines, containers and services
+- `requests` states each operation once, with its arguments and answer. The CLI and the MCP server read their commands and tools from `requests::each`
+- `requests::access::Connect` opens a shell or service client. `metrics` samples machines, containers and services
 
 `Plan::applications` holds the digest of each app's captured source, and its image once the declared `registry` holds one. A build goes to that registry, or to the engine of each machine that runs the app.
 
-After an interruption, inspect `DeploymentError::recovery()`. A provider can accept a request before the engine receives its reply. When ownership remains uncertain, recover the recorded request before ordering another resource. Only release a claim once the previous writer has stopped.
+`DeploymentError` has a case where a caller can act. Any other failure is `Foreign`, which keeps the error of its package for `downcast_ref`. `class()` says whether to retry, correct or report it. After an interruption, inspect `recovery()`. A provider can accept a request before the engine receives its reply. When ownership remains uncertain, recover the recorded request before ordering another resource. Only release a claim once the previous writer has stopped.
 
 ## [01]-[NAMED_APPLY]
 
@@ -60,15 +61,15 @@ Services, databases, queues, containers, daemons and processes have a record too
 
 Runs for chosen apps change what [placement](../placement/README.md#02-selections) includes. What those apps need and already have stays as it is. Undeclared apps, containers and open ports are left to a run for the whole environment. Runs for different apps claim different addresses and proceed at the same time, unless both change something they share.
 
-`existing` records an object without an owner, and no change or removal reaches it. `adopt` records the request that marked it. `Plan` lists the holdings of an account before the first of either. An override names a database or bucket on the server of the app.
+`existing` records an object without an owner, and no change or removal reaches it. `adopt` records the request that marked it. `Plan` lists the holdings of an account before the first of either. Adopting a database gives the login with its name a new password, and the plan says so. An override names a database or bucket on the server of the app.
 
-Rollback is an apply of the apps it moves. Removing what a definition no longer names claims those objects and the owners of their containers. `state settle` and `state adopt` claim their object, and `state repair` with a machine claims what runs there. Removing every workload or an app that an earlier release did not have needs the whole environment.
+Every other operation claims what it changes. Rollback is an apply of the apps it moves, and an app that release did not have is removed with them. Removal claims its objects and the owners of their containers. `state settle` and `state adopt` claim their object. `state repair` claims open requests and unfinished container replacements, and runs both as one graph that orders nothing. Backups claim the databases they capture, a preview its own environment, and `daemon restart` the daemon.
 
 Apps commit one by one, each after its own routes. Apps that did not finish get their previous routes and containers back, and their new copies stop. First versions keep the processes that started.
 
 Each supplier object has one record at its address, with its declared settings, native identity and open request. `app:<name>/release` records what an app runs, with its images, containers and loaded routes. Objects that stand as declared are left alone. An interrupted request continues under its own ID. An order with a lost reply goes out again where its supplier recognizes the name or token of the first one, and otherwise waits for `state repair`. Each zone with a tunnel route has its own tunnel and connector.
 
-When `ingress` names another machine, one apply moves it. The new proxy starts with the certificates of the old one, takes the routes and then the public host names. The old proxy and the containers behind it keep serving until the lifetime of the replaced DNS records has passed, and then go.
+When `ingress` names another machine, one apply moves it. The new proxy starts with the certificates of the old one, takes the routes and then the public host names. The old proxy and the containers behind it keep serving until the lifetime of the replaced DNS records has passed. Each app waits for its own records, also when another part of the move fails. The old proxy then goes with its certificates.
 
 Repeating `apply` continues with what is missing. Release tasks interrupted under an earlier definition finish before their new version runs. Undeclared apps, unused pools and open ports are removed by a run that observed every machine and placed every app. Containers that Docker reports healthy are not probed again.
 
@@ -93,7 +94,7 @@ Repeating `apply` continues with what is missing. Release tasks interrupted unde
 |  [08]   | Tasks and processes of an app       | Image, own databases, called processes, tasks        | Local apply, tasks already done |
 |  [09]   | Release of an app, `machine:local`  | Processes of that app, then every app                | Nothing obsolete                |
 
-`plan` shows these changes. The work of `machine:local` and its parts names each native object they create, replace, start or remove, and programs to install such as Lima. It needs no running Docker.
+`plan` shows these changes. The work of `machine:local` and its parts names each native object they create, replace, start or remove, and programs to install such as Lima. Its interruption follows from those objects, so starting a stopped Mac guest interrupts nothing. It needs no running Docker.
 
 Tasks are recorded with the digest of their image, their declaration, their settings and the identity of each database they use. They run again when one of these differs, or when the last run failed or was interrupted. A seed runs once in each database that local apply or a session created. When `up` is killed, the lease process records finished tasks before it removes the containers of the session.
 

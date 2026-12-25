@@ -1,0 +1,80 @@
+use core::fmt;
+
+use jiff::SignedDuration;
+
+use super::{Latency, LatencyChange, Page, QueryResult, Sample};
+use crate::metrics::{Reading, points};
+use crate::signals::{Batch, record_time, timestamp};
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl fmt::Display for QueryResult {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Services(page) => table(out, page, |out, row| {
+                let latency = |side: Option<Latency>| {
+                    fmt::from_fn(move |text| match side {
+                        Some(Latency { requests, failed, p50_ns, p95_ns, p99_ns }) =>
+                            write!(text, "{failed} of {requests} requests failed · p50 {}, p95 {}, p99 {}", elapsed(p50_ns), elapsed(p95_ns), elapsed(p99_ns)),
+                        None => text.write_str("no requests"),
+                    })
+                };
+                let [name, method, route] = [&row.service.name, &row.method, &row.route].map(|part| part.as_deref().unwrap_or_default());
+                write!(out, "  {name} {method} {route} · {}", latency(row.latency))?;
+                (row.baseline.is_some() || row.latency.is_none()).then(|| write!(out, ", baseline {}", latency(row.baseline))).transpose()?;
+                row.change.iter().try_for_each(|LatencyChange { p50_ns, p95_ns, p99_ns, error_rate }| {
+                    write!(out, " · p50 change {}, p95 change {}, p99 change {} · error rate change {:+.2} points", elapsed(*p50_ns), elapsed(*p95_ns), elapsed(*p99_ns), 100.0 * error_rate)
+                })?;
+                writeln!(out)
+            }),
+            Self::Errors(page) => table(out, page, |out, row| writeln!(out, "  {row}")),
+            Self::Series(page) => table(out, page, |out, row| {
+                let service = row.resource.get("service.name").and_then(serde_json::Value::as_str).unwrap_or_default();
+                writeln!(out, "  {service} {row}")?;
+                row.samples.iter().try_for_each(|Sample { at, value, rate }| {
+                    write!(out, "    {at} · {} {}", number(*value), row.unit)?;
+                    rate.iter().try_for_each(|rate| write!(out, " · {rate:.3} per second"))?;
+                    writeln!(out)
+                })
+            }),
+            Self::Batches(page) => table(out, page, |out, row| {
+                writeln!(out, "  {} · {} · {}", row.sequence, row.received, row.batch.signal())?;
+                match &row.batch {
+                    Batch::Logs(_) => row.batch.log_records().try_for_each(|(_, log)| {
+                        let body = serde_json::to_string(&log.body).map_err(|_| fmt::Error)?;
+                        writeln!(out, "    {} · {} · {body}", record_time(log, row.received), log.severity_text)
+                    }),
+                    Batch::Traces(_) => row.batch.spans().try_for_each(|(_, span)| {
+                        let began = timestamp(span.start_time_unix_nano).unwrap_or(row.received);
+                        writeln!(out, "    {began} · {} · {}", span.name, elapsed(span.end_time_unix_nano.saturating_sub(span.start_time_unix_nano)))
+                    }),
+                    Batch::Metrics(_) => row.batch.metrics().try_for_each(|(_, metric)| {
+                        points(metric).into_iter().try_for_each(|point| {
+                            let at = timestamp(point.time_unix_nano).unwrap_or(row.received);
+                            point.readings.iter().try_for_each(|Reading { name, unit, value, .. }| writeln!(out, "    {at} · {name} · {} {unit}", number(*value)))
+                        })
+                    }),
+                }
+            }),
+        }
+    }
+}
+
+fn number(value: Option<f64>) -> impl fmt::Display {
+    fmt::from_fn(move |out| match value {
+        Some(value) => write!(out, "{value}"),
+        None => out.write_str("no value"),
+    })
+}
+
+fn elapsed(nanos: impl Into<i128>) -> impl fmt::Display {
+    let duration = SignedDuration::from_nanos_i128(nanos.into());
+    fmt::from_fn(move |out| write!(out, "{duration:#}"))
+}
+
+fn table<T>(out: &mut fmt::Formatter<'_>, page: &Page<T>, row: impl Fn(&mut fmt::Formatter<'_>, &T) -> fmt::Result) -> fmt::Result {
+    writeln!(out, "{} records from {} to {}", page.records.len(), page.since, page.until)?;
+    page.records.iter().try_for_each(|record| row(out, record))?;
+    page.omitted.iter().try_for_each(|omitted| writeln!(out, "{omitted} additional records omitted"))?;
+    page.before.map_or(Ok(()), |before| writeln!(out, "Earlier records before {before}"))
+}
