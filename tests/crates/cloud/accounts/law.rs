@@ -106,7 +106,7 @@ where
         let answer = self.internet.losing(line, loss, supplier.create((self.request)(&held), owner)).await;
         let (made, left) = (supplier.made(&(self.request)(&held), owner).await?, census(supplier).await?);
         let count = left.len() - before.len();
-        assert!(count <= 1 && self.is_told(&answer, count == 1, loss), "{case} answered {answer:?} and left {count}");
+        assert!(count <= 1 && Self::is_told(&answer, count == 1, self.internet.written() > 0, loss), "{case} answered {answer:?} and left {count}");
         assert!(count == 0 || made.is_some() || replay == Replay::Never, "{case} left an object that nobody finds again");
         self.is_followed(&answer).await?;
         let other = supplier.made(&(self.request)(&held), Uuid::new_v4()).await;
@@ -148,7 +148,7 @@ where
         }
         let answer = self.internet.losing(line, loss, supplier.remove(&recorded, request)).await;
         let left = census(supplier).await?;
-        assert!(self.is_told(&answer, left.len() == before.len(), loss), "{case} answered {answer:?} with {} left of {}", left.len(), before.len() + 1);
+        assert!(Self::is_told(&answer, left.len() == before.len(), self.internet.written() > 0, loss), "{case} answered {answer:?} with {} left of {}", left.len(), before.len() + 1);
         self.is_followed(&answer).await?;
         supplier.remove(&recorded, request).await?;
         self.internet.written();
@@ -171,7 +171,7 @@ where
         assert_eq!((refused, self.internet.written()), (Some(Refusal::Foreign), 0), "{case} before its owner is recorded");
         let answer = self.internet.losing(line, loss, supplier.adopt(&held)).await;
         let is_marked = supplier.read(Lookup::Id(&held.identity.id)).await?.is_some_and(|found| found.is_owned_by(owner));
-        assert!(self.is_told(&answer, is_marked, loss), "{case} answered {answer:?}");
+        assert!(Self::is_told(&answer, is_marked, false, loss), "{case} answered {answer:?}");
         self.is_followed(&answer).await?;
         supplier.adopt(&held).await?;
         self.internet.written();
@@ -181,12 +181,11 @@ where
         Ok(())
     }
 
-    fn is_told(&self, answer: &Result<Submission, ProviderError>, is_done: bool, loss: Loss) -> bool {
-        let is_untouched = self.internet.written() == 0 && matches!(loss, Loss::Throttled | Loss::Denied);
+    fn is_told(answer: &Result<Submission, ProviderError>, is_done: bool, is_begun: bool, loss: Loss) -> bool {
         match answer {
             Ok(_) => is_done,
-            Err(error) if is_done => !error.rejected(),
-            Err(error) => error.rejected() || !is_untouched,
+            Err(error) if is_done || is_begun => !error.rejected(),
+            Err(error) => error.rejected() || !matches!(loss, Loss::Throttled | Loss::Denied),
         }
     }
 

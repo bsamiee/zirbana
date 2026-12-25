@@ -13,7 +13,7 @@ use zirbana::environment::Environment;
 use zirbana::names::Domain;
 use zirbana::provider::{self, DnsZone};
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
-use zirbana_accounts::{Recorded, Refusal, Scope};
+use zirbana_accounts::{Recorded, Refusal};
 use zirbana_dns::DnsError;
 use zirbana_dns::changes::{RecordChange, RecordPlan};
 use zirbana_dns::publications::Publication;
@@ -85,9 +85,8 @@ impl Names<'_> {
         let moved = |held: &Zone| format!("has records in {held}, where {} serves it now. Leave the route out, withdraw it with `destroy` and declare it again", zone.zone().observed);
         elsewhere.map_or(Ok(()), |held| Err(refused(address, moved(&held.observed))))?;
         let replaced = earlier(standing.as_ref(), sent.as_ref()).cloned().collect();
-        let known = standing.iter().chain(&sent).find_map(|held| held.account.clone()).or_else(|| zone.zone().observed.account.clone());
-        let account = match known {
-            None => OptionFuture::from(zone.managed().ok().map(Scope::account)).await.transpose()?.flatten(),
+        let account = match standing.iter().chain(&sent).find_map(|held| held.account.clone()) {
+            None => zone.account().await?,
             known => known,
         };
         let is_resumed = sent.as_ref().is_some_and(|sent| sent.publication.desired == desired);
@@ -243,7 +242,7 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
     let bound = accounts.zone_client(&declared).await?;
     let created = async |_: &mut Step<'_, Address, DeploymentError>| Err(refused(address, "is found by its domain, and nothing adopts it"));
     let (held, _) = obtain::<Zone>(bound.managed()?, address, origin, state.acquired(address, origin)?, step, created).await?;
-    Ok(object(&held, origin)?)
+    Ok(object(&Recorded { account: bound.account().await?, ..held }, origin)?)
 }
 
 pub(crate) async fn release(accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>, state: &Snapshot) -> Result<Outputs, DeploymentError> {
@@ -272,8 +271,9 @@ pub(crate) async fn held(accounts: &Accounts, state: &Snapshot, address: &Addres
 async fn opened(accounts: &Accounts, declared: &DnsZone, account: Option<&str>) -> Result<Option<ZoneClient>, DeploymentError> {
     match accounts.zone_client(declared).await {
         Err(AccountError::Dns(DnsError::Provider(gone))) if gone.refusal() == Some(Refusal::Absent) => {
-            let provider = accounts.zones(declared).await?;
-            OptionFuture::from(provider.as_deref().map(|provider| provider.absent(declared.id().domain.as_ref(), account))).await.transpose()?;
+            if let Some(provider) = accounts.zone_provider(declared).await? {
+                provider.verify_account(declared.id().domain.as_ref(), account).await?;
+            }
             Ok(None)
         }
         bound => Ok(bound.map(Some)?),

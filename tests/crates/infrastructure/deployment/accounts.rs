@@ -15,6 +15,7 @@ use zirbana_accounts::digitalocean::{Client, owner_tag};
 use zirbana_accounts_tests::{Outcome, Shelf, connected};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
+use zirbana_deployment::plan::{Apps, Proposal};
 use zirbana_deployment::retirement::report::Settlement;
 use zirbana_deployment::retirement::{Selection, plan};
 use zirbana_deployment::state::{ClaimStore, Snapshot};
@@ -111,6 +112,26 @@ fn a_machine_of_another_account_is_never_taken_for_a_removed_one() -> Outcome {
     })
 }
 
+#[test]
+fn a_network_of_another_account_is_never_ordered_a_second_time() -> Outcome {
+    connected(Shelf::digitalocean(|_| ()), |_, runtime| {
+        let network = json!({ "id": "network:main", "blocks": ["10.0.0.0/16"], "provider": { "digitalocean.vpc": { "region": "fra1" } } });
+        let recorded = |state: &mut Snapshot, at| {
+            let object = json!({ "identity": { "id": "vpc-1", "immutable": "vpc-1" }, "owner": ORDER, "account": "token" });
+            state.records.insert("network:main".parse()?, standing(at, Value::Null, &[("object", object)])?);
+            Ok(())
+        };
+        let trial = runtime.block_on(Trial::of(json!({ "networks": [network] }), recorded))?;
+        for (login, is_refused) in [("another", true), ("token", false)] {
+            let run = Run::new("plan", Timestamp::now());
+            let planning = || runtime.block_on(Box::pin(Proposal::prepare(&run, &trial.document, &trial.environment, &Apps::new(), &trial.host)));
+            let plan = temp_env::with_var("DIGITALOCEAN_TOKEN", Some(login), planning)?.report().to_string();
+            assert_eq!(plan.contains("vpc-1 of account token"), is_refused, "the login of {login}: {plan}");
+        }
+        Ok(())
+    })
+}
+
 #[rstest]
 #[case::made_by_the_engine(Some(ORDER))]
 #[case::read_under_any_name(None)]
@@ -132,7 +153,10 @@ fn a_deleted_database_takes_its_connection_pool_with_it(#[case] owner: Option<Uu
             let shares = json!({ "shop_db": "app:shop/database:db", "blog_db": "app:blog/database:db" });
             let served = json!({ "ownership": { "category": "relational-database", "engine": "postgres", "declared": null, "shares": shares }, "secrets": {}, "ports": {}, "shares": {} });
             state.services = read(json!({ "instances": { "main": served } }).to_string().as_bytes())?;
-            state.records.insert("instance:main/runtime".parse()?, standing(at, work, &[("object", object)])?);
+            let databases = ["app:shop/database:db", "app:blog/database:db"].map(|database| (database, standing(at, Value::Null, &[])));
+            for (address, record) in databases.into_iter().chain([("instance:main/runtime", standing(at, work, &[("object", object)]))]) {
+                state.records.insert(address.parse()?, record?);
+            }
             Ok(())
         };
         let trial = runtime.block_on(Trial::of(json!({}), recorded))?;

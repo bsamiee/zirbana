@@ -61,6 +61,7 @@ enum Beside {
     Nothing,
     AnotherApp,
     MadeByHand,
+    MadeBeforeAKill,
     MadeSinceItStopped,
     Unreadable,
     Replaced,
@@ -145,6 +146,7 @@ async fn a_protected_database_outlasts_its_app_and_a_backup_until_an_apply_lifts
     (Kind::Postgres, Beside::Nothing),
     (Kind::Postgres, Beside::AnotherApp),
     (Kind::Postgres, Beside::MadeByHand),
+    (Kind::Postgres, Beside::MadeBeforeAKill),
     (Kind::Postgres, Beside::MadeSinceItStopped),
 ])]
 #[case::with_buckets_and_keys(&[(Kind::Bucket, Beside::Nothing), (Kind::Bucket, Beside::MadeByHand), (Kind::Kv, Beside::Nothing), (Kind::Kv, Beside::MadeByHand)])]
@@ -168,8 +170,11 @@ async fn what_was_named_goes_and_the_volume_of_a_server_only_with_the_last_of_it
 
     machine.define(&json!(apps.concat()), &json!({ "instances": instances }))?;
     machine.converge().await?;
-    for (unit, (kind, _)) in iter::zip(&units, servers).filter(|(_, (_, beside))| *beside == Beside::MadeByHand) {
+    for (unit, (kind, _)) in iter::zip(&units, servers).filter(|(_, (_, beside))| matches!(beside, Beside::MadeByHand | Beside::MadeBeforeAKill)) {
         native(&["exec", unit, "sh", "-ec", kind.adding_by_hand()], "")?;
+    }
+    for (unit, _) in iter::zip(&units, servers).filter(|(_, (_, beside))| *beside == Beside::MadeBeforeAKill) {
+        native(&["kill", unit], "")?;
     }
     machine.define(&json!([]), &json!({}))?;
     machine.converge().await?;
@@ -178,7 +183,7 @@ async fn what_was_named_goes_and_the_volume_of_a_server_only_with_the_last_of_it
 
     for (unit, (_, beside)) in iter::zip(&units, servers) {
         match beside {
-            Beside::Nothing | Beside::AnotherApp | Beside::MadeByHand => (),
+            Beside::Nothing | Beside::AnotherApp | Beside::MadeByHand | Beside::MadeBeforeAKill => (),
             Beside::MadeSinceItStopped => drop(on_its_volume(unit, ALONE, "CREATE DATABASE ledger\n")?),
             Beside::Unreadable => drop(on_its_volume(unit, r#"mv "$PGDATA/global/pg_control" "$PGDATA/pg_control""#, "")?),
             Beside::Replaced => ["rm", "create"].into_iter().try_for_each(|change| native(&["volume", change, unit], "").map(drop))?,
@@ -203,7 +208,7 @@ async fn what_was_named_goes_and_the_volume_of_a_server_only_with_the_last_of_it
     for (index, (unit, (kind, beside))) in iter::zip(&units, servers).enumerate() {
         let kept = match (kind, beside) {
             (Kind::Postgres, Beside::AnotherApp) => format!("blog{index}_held"),
-            (Kind::Postgres, Beside::MadeByHand | Beside::MadeSinceItStopped) => "ledger".to_owned(),
+            (Kind::Postgres, Beside::MadeByHand | Beside::MadeBeforeAKill | Beside::MadeSinceItStopped) => "ledger".to_owned(),
             _ => continue,
         };
         let listed = on_its_volume(unit, ALONE, &format!("{DATABASES}\n"))?;
@@ -408,23 +413,30 @@ async fn a_cache_keeps_its_login_through_a_replacement_and_leaves_nothing_behind
 // --- [EXPIRY]
 
 #[tokio::test]
-async fn a_plan_says_when_another_policy_deletes_what_a_bucket_holds() -> Result<(), Box<dyn Error>> {
+async fn a_plan_says_when_another_policy_deletes_what_a_bucket_or_stream_holds() -> Result<(), Box<dyn Error>> {
     let machine = Machine::start("expiring").await?;
-    let declare = |policy: &Value| machine.define(&json!([holding("web", &json!({ "media": { "bucket": policy } }))]), &json!({}));
-    declare(&json!({}))?;
+    let declare = |media: &Value, events: &Value| machine.define(&json!([holding("web", &json!({ "media": { "bucket": media }, "events": { "stream": events } }))]), &json!({}));
+    let policies = [
+        ("bucket:media", json!({ "expire": "30d" }), true),
+        ("bucket:media", json!({ "expire": "7d" }), true),
+        ("bucket:media", json!({ "expire": "30d" }), false),
+        ("bucket:media", json!({}), false),
+        ("bucket:media", json!({ "lock": true }), false),
+        ("bucket:media", json!({}), true),
+        ("stream:events", json!({ "retention": "3d" }), true),
+        ("stream:events", json!({ "retention": "9d" }), false),
+        ("stream:events", json!({ "retention": "9d", "size": "2GB" }), true),
+        ("stream:events", json!({ "retention": "9d", "size": "1GB" }), true),
+        ("stream:events", json!({}), true),
+    ];
+    let unlimited = json!({});
+    declare(&unlimited, &unlimited)?;
     machine.converge().await?;
-    for (policy, deletes) in [
-        (json!({ "expire": "30d" }), true),
-        (json!({ "expire": "7d" }), true),
-        (json!({ "expire": "30d" }), false),
-        (json!({}), false),
-        (json!({ "lock": true }), false),
-        (json!({}), true),
-    ] {
-        declare(&policy)?;
+    for (resource, policy, deletes) in policies {
+        if resource == "bucket:media" { declare(&policy, &unlimited) } else { declare(&unlimited, &policy) }?;
         let plan = succeeded(machine.engine(&["plan", "production"]).output().await?)?;
-        let effect = plan.lines().skip_while(|line| !line.contains("app:web/bucket:media,")).find(|line| line.contains("data: ")).ok_or_else(|| format!("no change of the bucket: {plan}"))?;
-        assert_eq!(effect.contains("data: deleted"), deletes, "the policy becomes {policy}: {plan}");
+        let effect = plan.lines().skip_while(|line| !line.contains(&format!("app:web/{resource},"))).find(|line| line.contains("data: ")).ok_or_else(|| format!("no change of {resource}: {plan}"))?;
+        assert_eq!(effect.contains("data: deleted"), deletes, "the policy of {resource} becomes {policy}: {plan}");
         machine.converge().await?;
     }
     Ok(())

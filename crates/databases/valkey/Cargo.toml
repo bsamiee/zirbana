@@ -41,6 +41,7 @@ serde = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["io-util"], optional = true }
+percent-encoding.workspace = true
 zirbana-docker = { workspace = true, optional = true }
 zirbana-registry = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, optional = true }

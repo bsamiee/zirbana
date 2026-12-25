@@ -230,7 +230,7 @@ impl Accounts {
 
     // --- [ZONES]
 
-    pub(crate) async fn zones(&self, zone: &DnsZone) -> Result<Option<Arc<dyn ZoneProvider>>, AccountError> {
+    pub(crate) async fn zone_provider(&self, zone: &DnsZone) -> Result<Option<Arc<dyn ZoneProvider>>, AccountError> {
         let account = self.scope(zone.credential_scope());
         Ok(match (zone, Place::of_zone(zone)) {
             (DnsZone::Cloudflare(place), _) => Some(Arc::new(Zones { client: account.cloudflare(zone.id())?, account: place.at.account.clone() })),
@@ -241,7 +241,7 @@ impl Accounts {
 
     pub(crate) async fn zone_client(&self, zone: &DnsZone) -> Result<ZoneClient, AccountError> {
         let domain = zone.id().domain.as_ref();
-        Ok(match self.zones(zone).await? {
+        Ok(match self.zone_provider(zone).await? {
             Some(provider) => ZoneClient::open(provider, domain, zone.managed().and_then(|(origin, _)| origin.id())).await?,
             None => ZoneClient::external(domain).await?,
         })

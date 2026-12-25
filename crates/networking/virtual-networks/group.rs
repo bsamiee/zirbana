@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use futures::future::{OptionFuture, select_ok};
+use futures::future::select_ok;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use serde::Serialize;
@@ -86,8 +86,10 @@ impl Scope for Group<'_> {
     fn provider(&self) -> Provider { self.provider }
 
     async fn account(&self) -> Result<Option<String>, ProviderError> {
-        let networks = self.keys.first().and_then(|key| self.topology.supplier(&key.network));
-        OptionFuture::from(networks.map(Scope::account)).await.unwrap_or(Ok(None))
+        match self.keys.first().and_then(|key| self.topology.supplier(&key.network)) {
+            Some(networks) => networks.account().await,
+            None => Ok(None),
+        }
     }
 
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {

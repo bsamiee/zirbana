@@ -188,7 +188,7 @@ Certificates take no tag at DigitalOcean, so the name holds the owner and `MARKS
 
 `mutation` is what makes `rejected` true or false. An error without it counts as rejected, also after a lost reply.
 
-`Kind` works with the accounts of this package. For a part of another object, implement `Supplier` itself, and for an account type of your own also `Scope`. `Provider` is a closed list, so a company it does not name needs a new variant here.
+`Kind` works with the accounts of this package. For a part of another object, implement `Supplier` itself, and for an account type of your own also `Scope`. Where one login reaches more than one account, write `Scope::reaches` too. `Provider` is a closed list, so a company it does not name needs a new variant here.
 
 ## [06]-[OTHER_REQUESTS]
 

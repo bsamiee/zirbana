@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::http::{StatusCode, Uri};
+use bollard::query_parameters::ListImagesOptions;
 use itertools::Itertools;
 use redis::aio::MultiplexedConnection;
 use redis::{AsyncTypedCommands, Client, ConnectionAddr, IntoConnectionInfo, RedisConnectionInfo};
@@ -15,16 +16,19 @@ use tempfile::TempDir;
 use tokio::net::UnixListener;
 use tokio::process::Command;
 use tokio_util::task::AbortOnDropHandle;
+use zirbana_deployment::ownership::checkout;
 use zirbana_deployment::record::Instance;
 use zirbana_docker::Host;
+use zirbana_docker_tests::Object;
 use zirbana_faults::{Fault, Line, wire};
 use zirbana_placement::catalog::Generated;
-use zirbana_valkey::container::PORT;
+use zirbana_valkey::PORT;
 
+use super::up::site;
 use crate::support::checkout::Checkout;
 use crate::support::endpoint::local_docker;
 use crate::support::services::{credential, recorded_port};
-use crate::support::{BUSYBOX, succeeded, unique};
+use crate::support::{BUSYBOX, own, own_project, succeeded, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -129,5 +133,33 @@ async fn prune_passes_by_a_checkout_that_applies_and_takes_it_once_that_ends() -
     fs_err::remove_dir_all(busy.root.path())?;
     succeeded(pruning(&busy)?.output().await?)?;
     assert_eq!(docker.project_containers(&busy.project).await?, [], "containers of the checkout whose apply ended");
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_takes_the_image_of_a_gone_checkout_and_leaves_the_one_another_home_built_for_the_same_backend() -> Result<(), Box<dyn Error>> {
+    let docker = local_docker().await?;
+    let [gone, other] = [Checkout::new(&docker, "images")?, Checkout::new(&docker, "images")?];
+    own(&docker, &[Object::Image(&format!("zirbana/{}*/*", gone.backend))])?;
+    let built = async |trial: &Checkout, page: &str| {
+        let project = checkout(&gone.backend, &fs_err::canonicalize(trial.root.path())?);
+        own_project(&docker, &project.name)?;
+        trial.define(&json!({ "backend": gone.backend, "apps": [site(trial, page)?] }))?;
+        trial.up().await?.interrupted().await?;
+        Ok::<_, Box<dyn Error>>(format!("zirbana/{}/*", project.name))
+    };
+    let (first, second) = tokio::join!(built(&gone, "first"), built(&other, "second"));
+    let images = [first?, second?];
+    let held = async || {
+        let listed = async |name: &String| docker.api().list_images(Some(ListImagesOptions { filters: Some([("reference".to_owned(), vec![name.clone()])].into()), ..ListImagesOptions::default() })).await;
+        let [of_gone, of_other] = &images;
+        let (left, kept) = tokio::join!(listed(of_gone), listed(of_other));
+        Ok::<_, Box<dyn Error>>([left?.len(), kept?.len()])
+    };
+    assert_eq!(held().await?, [1; 2], "both images outlast their sessions");
+
+    fs_err::remove_dir_all(gone.root.path())?;
+    succeeded(pruning(&gone)?.output().await?)?;
+    assert_eq!(held().await?, [0, 1], "the image of the gone checkout, and that of the other home");
     Ok(())
 }

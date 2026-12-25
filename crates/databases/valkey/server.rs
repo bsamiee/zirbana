@@ -16,6 +16,7 @@ use redis::{AsyncCommands, AsyncConnectionConfig, Client, Cmd, ErrorKind, FromRe
 use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 
+use crate::key_prefix;
 use crate::statistics::ServerSample;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -90,9 +91,10 @@ impl Server {
     pub async fn statistics(&self) -> Result<ServerSample, ValkeyError> { Ok(ServerSample::from_info(&self.ask::<String>("INFO ALL").await?, Timestamp::now())) }
 
     pub async fn other_data(&self, known: &BTreeSet<&str>) -> Result<BTreeSet<String>, ValkeyError> {
+        let prefixes = known.iter().map(|user| key_prefix(user)).collect::<Vec<_>>();
         let mut scanning = self.0.clone();
         let scanned = scanning.scan_options::<Vec<u8>>(ScanOptions::default().with_count(1_000)).await.map_err(ValkeyError::command(ADMINISTRATOR, "SCAN"))?;
-        let foreign = scanned.try_filter(|key| ready(!known.iter().any(|user| key.strip_prefix(user.as_bytes()).is_some_and(|rest| rest.starts_with(b":")))));
+        let foreign = scanned.try_filter(|key| ready(!prefixes.iter().any(|prefix| key.starts_with(prefix.as_bytes()))));
         let names = foreign.map_ok(|key| String::from_utf8_lossy(&key).split(':').next().unwrap_or_default().to_owned());
         names.take(8).try_collect().await.map_err(ValkeyError::command(ADMINISTRATOR, "SCAN"))
     }
@@ -101,7 +103,7 @@ impl Server {
         const BATCH: usize = 1_000;
         self.reconcile(&BTreeMap::from([(user, Vec::new())])).await.map_err(|failures| failures.into_nonempty_iter().next().0)?;
         let mut scanning = self.0.clone();
-        let matching = ScanOptions::default().with_pattern(key_pattern(user)).with_count(BATCH);
+        let matching = ScanOptions::default().with_pattern(format!("{}*", key_prefix(user))).with_count(BATCH);
         let keys = scanning.scan_options::<Vec<u8>>(matching).await.map_err(ValkeyError::command(user, "SCAN"))?;
         let batches = keys.try_chunks(BATCH).map_err(|TryChunksError(_, source)| ValkeyError::command(user, "SCAN")(source));
         batches.try_for_each(async |held| Cmd::unlink(held).query_async::<()>(&mut self.0.clone()).await.map_err(ValkeyError::command(user, "UNLINK"))).await
@@ -121,14 +123,12 @@ impl FromRedisValue for Exceptions {
 
 fn request(command: &str) -> Cmd { Cmd::new().arg(command.split(' ').collect::<Vec<_>>()).take() }
 
-fn key_pattern(user: &str) -> String { user.chars().flat_map(|letter| iter::chain(matches!(letter, '\\' | '*' | '?' | '[' | ']').then_some('\\'), [letter])).chain([':', '*']).collect() }
-
 fn rules(user: &str, passwords: &[&SecretString], exceptions: &str) -> String {
     let hashes = passwords.iter().map(|password| format!(" #{}", password_hash(password))).collect::<BTreeSet<_>>().into_iter().collect::<String>();
-    let (pattern, granted) = (key_pattern(user), "-@all +@read +@write +@hash +@connection +@transaction +@pubsub");
+    let (prefix, granted) = (key_prefix(user), "-@all +@read +@write +@hash +@connection +@transaction +@pubsub");
     match user {
         ADMINISTRATOR => format!("on{hashes} ~* &* +@all"),
-        _ => format!("on{hashes} ~{pattern} resetchannels &{pattern} {granted}{exceptions} -@dangerous -pubsub -client|tracking +script|load +script|exists +info +time"),
+        _ => format!("on{hashes} ~{prefix}* resetchannels &{prefix}* {granted}{exceptions} -@dangerous -pubsub -client|tracking +script|load +script|exists +info +time"),
     }
 }
 

@@ -138,6 +138,8 @@ pub(crate) async fn converge(
     step: &mut Step<'_, Address, DeploymentError>,
     state: &Snapshot,
 ) -> Result<Outputs, DeploymentError> {
+    let ordered = step.request.work.get("capacity").map(serde_path_to_error::deserialize).transpose()?;
+    let machine = &Machine { capacity: ordered.unwrap_or_else(|| machine.capacity.clone()), ..machine.clone() };
     let (held, address) = (allocated(machine, state)?, step.change.address.clone());
     let account = connections.accounts.compute(&machine.capacity, machine.origin.id()).await?;
     let (machines, size) = (account.machines(), size(&machine.capacity).ok_or_else(|| unsupported(machine, "no provider supplies it"))?);
@@ -183,10 +185,7 @@ pub(crate) async fn retire(accounts: &Accounts, request: &Retirement, held: &Rec
 }
 
 pub(crate) async fn standing(machines: &dyn Supplier<machines::Machine>, held: &Recorded) -> Result<Option<Observation<machines::Machine>>, DeploymentError> {
-    match machines.require(held).await {
-        Err(error) if error.refusal() == Some(Refusal::Absent) => Ok(None),
-        found => Ok(Some(found?).filter(|found| found.observed.power != PowerState::Deleted)),
-    }
+    Ok(machines.recorded(held).await?.filter(|found| found.observed.power != PowerState::Deleted))
 }
 
 pub(crate) async fn record_host(claim: &Claim, name: &Name, host_key: String) -> Result<(), StateFailure> {

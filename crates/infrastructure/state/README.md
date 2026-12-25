@@ -79,7 +79,7 @@ Claims protect the values, and nothing outside the store. A request that you alr
 |  [04]   | Computer asleep or offline      | Stays         | Next program can take it after `lease` |
 |  [05]   | `take_over` by somebody         | Ends at once  | Ends at once                           |
 
-`lease` is 60 seconds by default and is counted by the clock of the store from the last renewal. A task of the Tokio runtime renews the claim every third of it. Blocking work on a single-threaded runtime holds that task up, so another program can take the addresses while yours still works.
+`lease` is 60 seconds by default and is counted by the clock of the store from the last renewal. Object stores date a write to the second, so choose ten seconds or more. A task of the Tokio runtime renews the claim every third of it. Blocking work on a single-threaded runtime holds that task up, so another program can take the addresses while yours still works.
 
 `take_over(&scope)` ends each claim that conflicts with the scope, also of programs that only read there, and returns the holders. It ends the whole claim, with its other addresses, and gives you none: call `claim` afterwards. Use it when you know that the holder has stopped.
 
@@ -101,10 +101,10 @@ After an error, `release` can be called again. If the first call did succeed, th
 |  [02]   | S3, R2, compatible   | `AmazonS3`, feature `aws` of `object_store`                   | Writes with `If-Match` and `If-None-Match` |
 |  [03]   | Google Cloud Storage | `GoogleCloudStorage`, feature `gcp` of `object_store`         | Bucket                                     |
 |  [04]   | Azure Blob Storage   | `MicrosoftAzure`, feature `azure` of `object_store`           | Container                                  |
-|  [05]   | PostgreSQL           | `Postgres::open(options)`, feature `postgres` of this package | PostgreSQL 18 or later, for `uuidv7()`     |
+|  [05]   | PostgreSQL           | `Postgres::open(options)`, feature `postgres` of this package | PostgreSQL 13 or later                     |
 |  [06]   | Your own             | `impl Store`                                                  | Writes that depend on the version replaced |
 
-Create the bucket or database yourself. Its credential must read, write, list and delete objects under `root`. `Postgres::open` creates the table `public.state_records` when it is missing, which needs `CREATE` on that schema. Each environment is a prefix, so one bucket or database can hold many, and `stored` lists those under a root.
+Create the bucket or database yourself. Its credential must read, write, list and delete objects under `root`. `Postgres::open` creates the table `public.state_records` when it is missing, which needs `CREATE` on that schema. A pooler that shares connections between transactions has to track prepared statements, as PgBouncer does with `max_prepared_statements` above 0. Each environment is a prefix, so one bucket or database can hold many, and `stored` lists those under a root.
 
 During the first claim on an environment, the package repeats a write that the store must refuse. Stores without conditional writes, such as Backblaze B2, could give one address to two programs, so `claim` returns `StateFailure::Unconditional` there.
 
@@ -146,7 +146,7 @@ Values, their addresses and releases are encrypted. Everybody who can read the s
 - Public keys of the readers, and the store that the state moved to
 
 Rules for keys:
-- State that began without a key stays plain when you set `key` later. `readers` then returns `None`. Call `share` to encrypt it
+- State that began without a key is encrypted by the first `claim` that brings one. That claim is refused with `Held` while another one stands, and from then on every program needs a key
 - `share(&readers, &holder)` replaces the list of public keys and writes the state again under a new data key. No other claim can stand meanwhile
 - Lists without your own key are refused, so that you cannot lock yourself out
 - Removed readers can open nothing written from then on. Old versions in the bucket stay open to them, so change the passwords in it
@@ -155,7 +155,7 @@ Rules for keys:
 
 One key of the list is enough to open everything. Keep a second one elsewhere: if every key is lost, nothing opens the state, and you have to start at another `root` and record again what exists. `take_over` works without a key, as it reads no value.
 
-Encryption hides the values from those who can read the store. Whoever can write to it can still delete records or put an older version back.
+Encryption hides the values from those who can read the store. Whoever can write to it can still delete records or put an older version back. A record or list of readers that somebody changed is refused as `Altered`.
 
 ## [05]-[MOVES]
 

@@ -1,12 +1,12 @@
 use core::time::Duration;
 use std::error::Report;
 
-use futures::future::OptionFuture;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::time::Instant;
 use uuid::Uuid;
-use zirbana_accounts::{Identity, Lookup, Looks, Observation, Progress, ProviderError, Recorded, Refusal, Resource, Standing, Submission, Supplier};
+use zirbana_accounts::{Identity, Looks, Lookup, Observation, Operation, Progress, ProviderError, Recorded, Refusal, Replay, Resource, Standing, Submission, Supplier};
 
 use crate::execution::{ChangeError, Failure, Fault, Pending, Step};
 use crate::record::Record;
@@ -18,7 +18,6 @@ use crate::record::Record;
 pub struct Receipt {
     pub call: usize,
     pub sent: Timestamp,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
     pub submission: Option<Submission>,
 }
@@ -26,7 +25,7 @@ pub struct Receipt {
 #[derive(Debug, Default)]
 pub(crate) struct Calls {
     made: usize,
-    has_created: bool,
+    has_acquired: bool,
 }
 
 pub trait Native = PartialEq + Resource + Serialize where for<'input> <Self as Resource>::Request<'input>: Clone;
@@ -39,11 +38,16 @@ enum Wanted<'input, T: Resource> {
 }
 
 impl<T: Native> Wanted<'_, T> {
-    async fn read(&self, supplier: &dyn Supplier<T>, request: Uuid, accepted: Option<&Submission>) -> Result<(Option<Observation<T>>, Standing), ProviderError> {
+    async fn read(&self, supplier: &dyn Supplier<T>, request: Uuid, made: Option<&str>) -> Result<(Option<Observation<T>>, Standing), ProviderError> {
         Ok(match self {
             Self::Created(input) => {
-                let found = match accepted.and_then(|accepted| accepted.id.as_deref()) {
-                    Some(id) => supplier.read(Lookup::Id(id)).await?,
+                let found = match made {
+                    Some(id) => {
+                        let found = supplier.read(Lookup::Id(id)).await?;
+                        let is_foreign = found.as_ref().is_some_and(|found| found.owner.is_some() && !supplier.owns(found, Some(request)));
+                        (!is_foreign).ok_or_else(|| supplier.provider().refuse(id, Refusal::Foreign))?;
+                        found
+                    }
                     None => supplier.made(input, request).await?,
                 };
                 let standing = found.as_ref().map_or(Standing::Differs, |found| if found.ready { Standing::Settled } else { Standing::Underway });
@@ -59,29 +63,105 @@ impl<T: Native> Wanted<'_, T> {
                 let standing = T::compare(&found, change, supplier.provider());
                 (Some(found), standing)
             }
-            Self::Removed(held) => match supplier.require(held).await {
-                Err(error) if error.refusal() == Some(Refusal::Absent) => (None, Standing::Settled),
-                found => {
-                    let found = found?;
-                    let standing = T::removal(&found);
-                    (Some(found), standing)
-                }
-            },
+            Self::Removed(held) => {
+                let found = supplier.recorded(held).await?;
+                let standing = found.as_ref().map_or(Standing::Settled, T::removal);
+                (found, standing)
+            }
         })
     }
 
     async fn submit(&self, supplier: &dyn Supplier<T>, request: Uuid) -> Result<Submission, ProviderError> {
         match self {
             Self::Created(input) => supplier.create(input.clone(), request).await,
-            Self::Adopted(identity) => supplier.adopt(&Recorded { identity: (*identity).clone(), owner: Some(request), account: None }).await,
+            Self::Adopted(identity) => supplier.adopt(&Recorded { identity: (*identity).clone(), owner: Some(request) }).await,
             Self::Changed { held, change, .. } => supplier.change(held, change, request).await,
             Self::Removed(held) => supplier.remove(held, request).await,
         }
     }
 
-    fn insist(&mut self) -> bool {
-        let Self::Changed { change, forced, .. } = self else { return false };
-        forced.take().map(|stronger| *change = stronger).is_some()
+    fn stronger(&mut self) -> Option<Self> {
+        let Self::Changed { held, forced, .. } = self else { return None };
+        Some(Self::Changed { held, change: forced.take()?, forced: None })
+    }
+}
+
+enum Stage {
+    Passed,
+    Unsent,
+    Unanswered,
+    Following(Operation),
+    Accepted,
+    Shown,
+    Failed(String),
+}
+
+enum Next {
+    Done,
+    Wait,
+    Send,
+    Fail(String),
+    Unresolved,
+}
+
+struct Order<T> {
+    receipt: Receipt,
+    stage: Stage,
+    heard: Option<Instant>,
+    before: Option<Observation<T>>,
+    seen: Option<Observation<T>>,
+    looks: Looks,
+}
+
+impl<T: Native> Order<T> {
+    fn resumed(recorded: Option<Receipt>, call: usize, now: Instant, wall: Timestamp) -> Self {
+        let (stage, receipt) = match recorded {
+            Some(receipt) if receipt.call == call => {
+                let stage = receipt.submission.as_ref().map_or(Stage::Unanswered, |submission| submission.operation.clone().map_or(Stage::Accepted, Stage::Following));
+                (stage, receipt)
+            }
+            recorded => {
+                let stage = if recorded.is_some_and(|receipt| receipt.call > call) { Stage::Passed } else { Stage::Unsent };
+                (stage, Receipt { call, sent: wall, account: None, submission: None })
+            }
+        };
+        let heard = now.checked_sub(Duration::try_from(wall.duration_since(receipt.sent)).unwrap_or_default());
+        Self { receipt, stage, heard, before: None, seen: None, looks: Looks::default() }
+    }
+
+    fn is_recent(&self, now: Instant) -> bool { self.heard.is_some_and(|heard| now.duration_since(heard) < Duration::from_mins(5)) }
+
+    fn is_unmoved(&self) -> bool {
+        let is_same = |(before, seen): (&Observation<T>, &Observation<T>)| (&before.observed, &before.owner, before.ready, &before.failure) == (&seen.observed, &seen.owner, seen.ready, &seen.failure);
+        self.before.as_ref().zip(self.seen.as_ref()).is_some_and(is_same)
+    }
+
+    fn look(&mut self, found: Option<Observation<T>>, is_creation: bool, now: Instant) {
+        if is_creation && found.is_some() {
+            self.heard = Some(now);
+            if let Stage::Unsent | Stage::Unanswered | Stage::Accepted = self.stage {
+                self.stage = Stage::Shown;
+            }
+        }
+        self.seen = found;
+    }
+
+    fn next(&self, standing: Standing, replay: Option<Replay>, now: Instant, wall: Timestamp) -> Next {
+        let age = || Duration::try_from(wall.duration_since(self.receipt.sent)).unwrap_or(Duration::MAX);
+        match (&self.stage, replay, standing) {
+            (_, _, Standing::Settled) => Next::Done,
+            (Stage::Passed, ..) if replay.is_none() || self.seen.is_some() => Next::Done,
+            (Stage::Failed(reason), ..) => Next::Fail(reason.clone()),
+            (Stage::Following(_), ..) | (_, None, Standing::Underway) | (Stage::Accepted, None, Standing::Refused(_)) => Next::Wait,
+            (_, Some(_), _) if let Some(seen) = &self.seen => seen.failure.clone().map_or(Next::Wait, Next::Fail),
+            (Stage::Accepted, None, Standing::Differs) if self.is_unmoved() => Next::Wait,
+            (Stage::Unanswered, None, Standing::Refused(_)) if self.is_recent(now) => Next::Wait,
+            (Stage::Unanswered, Some(replay), _) if replay.repeats(age()) => Next::Send,
+            (Stage::Unsent, ..) | (_, None, _) => Next::Send,
+            (_, Some(_), _) if self.is_recent(now) => Next::Wait,
+            (Stage::Shown, ..) => Next::Fail("its supplier showed it and shows it no more".to_owned()),
+            (_, Some(_), _) => Next::Unresolved,
+        }
     }
 }
 
@@ -113,126 +193,160 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
         self.converge(supplier, Wanted::Removed(held)).await.map(drop)
     }
 
+    pub async fn abandoned<T: Native>(&self, supplier: &dyn Supplier<T>) -> Result<Option<(Uuid, Observation<T>)>, Failure<Address, ProviderError>> {
+        let Some(earlier) = self.standing.as_ref().filter(|request| matches!(request.outcome, Some(Err(_)))) else { return Ok(None) };
+        let found = supplier.read(Lookup::Owner(earlier.id)).await.map_err(Failure::Effect)?;
+        if found.is_none() {
+            let account = self.decoded::<Receipt>("receipt", earlier.receipt.as_ref())?.and_then(|receipt| receipt.account);
+            supplier.verify_account(&format!("the order {}", earlier.id), account.as_deref()).await.map_err(Failure::Effect)?;
+        }
+        Ok(found.map(|found| (earlier.id, found)))
+    }
+
     async fn found<T: Native>(&mut self, supplier: &dyn Supplier<T>, wanted: Wanted<'_, T>) -> Result<Observation<T>, Failure<Address, ProviderError>> {
         self.converge(supplier, wanted).await?.ok_or_else(|| self.refused(Fault::Stale).into())
     }
 
     async fn converge<T: Native>(&mut self, supplier: &dyn Supplier<T>, mut wanted: Wanted<'_, T>) -> Result<Option<Observation<T>>, Failure<Address, ProviderError>> {
-        let (id, call) = (self.request.id, self.calls.made);
-        let replay = matches!(wanted, Wanted::Created(_)).then(|| supplier.replay());
+        let (begun, replay) = (Instant::now(), matches!(wanted, Wanted::Created(_)).then(|| supplier.replay()));
+        let halfway = self.deadline.map(|end| begun + end.saturating_duration_since(begun) / 2);
+        let mut order = Order::resumed(self.receipt()?, self.calls.made, begun, Timestamp::now());
         self.calls.made += 1;
-        let recorded = self.receipt::<Receipt>()?;
-        let is_passed = recorded.as_ref().is_some_and(|receipt| receipt.call > call);
-        let mut receipt = recorded.filter(|receipt| receipt.call == call);
-        let mut following = receipt.as_ref().and_then(|receipt| receipt.submission.as_ref()?.operation.clone());
-        let (mut acted, mut failure, mut declined, mut is_expired, mut is_forced, mut looks) = (None, None, None, false, false, Looks::default());
-        let mut misses = None::<u8>;
-        let mut halfway = self.deadline.map(|end| Instant::now() + end.saturating_duration_since(Instant::now()) / 2);
         loop {
-            if halfway.take_if(|at| Instant::now() >= *at).is_some() && wanted.insist() {
-                (following, acted, is_forced) = (None, None, true);
-            }
-            if let Some(operation) = following.take() {
-                match supplier.status(&operation).await.map_err(Failure::Effect)? {
-                    Progress::Pending { after } => {
-                        self.pause(looks.after(after)).await?;
-                        following = Some(operation);
+            let now = Instant::now();
+            let is_late = halfway.is_some_and(|halfway| halfway <= now) && matches!(wanted, Wanted::Changed { forced: Some(_), .. });
+            if let Stage::Following(operation) = &order.stage {
+                let progress = supplier.status(operation).await.map_err(Failure::Effect)?;
+                order.heard = Some(now);
+                match progress {
+                    Progress::Pending { after } if !is_late => {
+                        self.pause(order.looks.after(after)).await?;
                         continue;
                     }
+                    Progress::Pending { .. } => (),
                     Progress::Awaiting(step) => return Err(self.unfinished(Pending::Awaiting(step)).into()),
-                    Progress::Failed { reason } => failure = Some(reason),
-                    Progress::Expired => {
-                        self.pause(looks.after(None)).await?;
-                        is_expired = true;
-                    }
-                    Progress::Finished => (),
+                    Progress::Failed { reason } => order.stage = Stage::Failed(reason),
+                    Progress::Finished => order.stage = Stage::Accepted,
+                    Progress::Expired => order.stage = Stage::Unanswered,
                 }
             }
-            let accepted = receipt.as_ref().and_then(|receipt| receipt.submission.as_ref());
-            let (found, standing) = wanted.read(supplier, id, accepted).await.map_err(Failure::Effect)?;
-            if is_passed || standing == Standing::Settled {
-                self.calls.has_created |= replay.is_some();
-                return Ok(found);
-            }
-            let is_left = replay.is_some() && accepted.is_some() && found.is_some();
-            if let Some(reason) = failure.take().or_else(|| found.as_ref().filter(|_| is_left)?.failure.clone()) {
-                self.reject(reason.clone(), is_left).await?;
-                return Err(self.refused(Fault::Rejected(reason)).into());
-            }
-            misses = if found.is_some() { Some(0) } else { misses.map(|misses| misses.saturating_add(1)) };
-            if replay.is_some() && accepted.is_some() && misses.is_some_and(|misses| misses > 1) {
-                let gone = "the supplier showed it after the order and shows it no more".to_owned();
-                self.reject(gone.clone(), false).await?;
-                return Err(self.refused(Fault::Rejected(gone)).into());
-            }
-            let is_due = match (standing, replay, &receipt) {
-                (Standing::Settled | Standing::Underway, ..) => false,
-                (Standing::Refused(_), ..) => accepted.is_none(),
-                (Standing::Differs, None, _) => is_expired || acted.as_ref() != Some(&found),
-                (Standing::Differs, Some(_), None) => true,
-                (Standing::Differs, Some(_), Some(_)) if accepted.is_some() && !is_expired => false,
-                (Standing::Differs, Some(replay), Some(Receipt { sent, account, .. })) => {
-                    supplier.absent(&format!("the order {id}"), account.as_deref()).await.map_err(Failure::Effect)?;
-                    let elapsed = Duration::try_from(Timestamp::now().duration_since(*sent)).unwrap_or(Duration::MAX);
-                    let lost = if is_expired { "the supplier no longer reports the operation it accepted" } else { "the supplier gave no answer" };
-                    replay.repeats(elapsed).ok_or_else(|| self.refused(Fault::Unresolved(lost.to_owned())))?;
-                    true
-                }
-            };
-            if !is_due {
-                self.pause(looks.after(None)).await?;
-                continue;
-            }
-            self.remaining()?;
-            let is_first = receipt.is_none();
-            if is_first && call == 0 && self.differs(found.as_ref())? {
-                let stale = self.refused(Fault::Stale);
-                self.reject(stale.fault.to_string(), false).await?;
-                return Err(stale.into());
-            }
-            let sent = receipt.as_ref().map_or_else(Timestamp::now, |receipt| receipt.sent);
-            let account = match &receipt {
-                Some(receipt) => receipt.account.clone(),
-                None => OptionFuture::from(replay.map(|_| supplier.account())).await.transpose().map_err(Failure::Effect)?.flatten(),
-            };
-            self.record(Receipt { call, sent, account: account.clone(), submission: None }).await?;
-            let submitted = match wanted.submit(supplier, id).await {
-                Err(error) if error.rejected() && wanted.insist() => {
-                    (acted, is_forced, declined) = (None, true, Some(error));
-                    continue;
-                }
-                Err(error) if is_forced && matches!(error.refusal(), Some(Refusal::Unsupported(_))) => declined.take().map_or(Ok(Submission { id: None, operation: None }), Err),
-                submitted => submitted,
-            };
-            match submitted {
-                Ok(submission) => {
-                    self.submitted(submission.id.as_deref());
-                    following.clone_from(&submission.operation);
-                    receipt = Some(self.record(Receipt { call, sent, account, submission: Some(submission) }).await?);
-                    looks = if acted.as_ref() == Some(&found) { looks } else { Looks::default() };
-                    (acted, is_expired) = (Some(found), false);
+            let made = order.receipt.submission.as_ref().and_then(|submission| submission.id.as_deref());
+            let standing = match wanted.read(supplier, self.request.id, made).await {
+                Ok((found, standing)) => {
+                    order.look(found, replay.is_some(), now);
+                    standing
                 }
                 Err(error) => {
-                    if error.rejected() && (is_first || replay.is_none()) {
+                    let is_gone = matches!(error.refusal(), Some(Refusal::Absent | Refusal::Replaced));
+                    if is_gone && !order.is_recent(now) {
                         self.reject(Report::new(&error).to_string(), false).await?;
                     }
                     return Err(Failure::Effect(error));
                 }
+            };
+            match order.next(standing, replay, now, Timestamp::now()) {
+                Next::Done => {
+                    self.calls.has_acquired |= matches!(wanted, Wanted::Created(_) | Wanted::Adopted(_));
+                    return Ok(order.seen);
+                }
+                Next::Wait =>
+                    if !(is_late && self.insist(supplier, &mut wanted, &mut order).await?) {
+                        self.pause(order.looks.after(None)).await?;
+                    },
+                Next::Send => {
+                    let is_first = matches!(order.stage, Stage::Unsent);
+                    if matches!(order.stage, Stage::Unanswered) {
+                        self.pause(order.looks.after(None)).await?;
+                    }
+                    if let Err(error) = self.send(supplier, &wanted, &mut order).await? {
+                        let is_declined = error.refusal().is_some() || error.status().is_some_and(|status| matches!(status.as_u16(), 400 | 405 | 409 | 422 | 501));
+                        if !(error.rejected() && is_declined && self.insist(supplier, &mut wanted, &mut order).await?) {
+                            if error.rejected() && (is_first || replay.is_none()) {
+                                self.reject(Report::new(&error).to_string(), false).await?;
+                            }
+                            return Err(Failure::Effect(error));
+                        }
+                    }
+                }
+                Next::Fail(reason) =>
+                    if !self.insist(supplier, &mut wanted, &mut order).await? {
+                        self.reject(reason.clone(), replay.is_some() && order.seen.is_some()).await?;
+                        return Err(self.refused(Fault::Rejected(reason)).into());
+                    },
+                Next::Unresolved => return Err(self.refused(Fault::Unresolved("its supplier shows no object of it".to_owned())).into()),
             }
         }
     }
 
-    fn differs(&self, found: Option<&Observation<impl Serialize>>) -> Result<bool, ChangeError<Address>> {
+    async fn send<T: Native>(&mut self, supplier: &dyn Supplier<T>, wanted: &Wanted<'_, T>, order: &mut Order<T>) -> Result<Result<(), ProviderError>, ChangeError<Address>> {
+        self.remaining()?;
+        if matches!(order.stage, Stage::Unsent) {
+            let is_reviewed = order.receipt.call > 0 || self.is_reviewed(order.seen.as_ref())?;
+            is_reviewed.ok_or_else(|| self.refused(Fault::Stale))?;
+            order.receipt.sent = Timestamp::now();
+        }
+        let checking = async {
+            match order.stage {
+                Stage::Unsent if matches!(wanted, Wanted::Created(_)) => supplier.account().await,
+                Stage::Unanswered => supplier.verify_account(&format!("the order {}", self.request.id), order.receipt.account.as_deref()).await.map(|()| order.receipt.account.clone()),
+                _ => Ok(order.receipt.account.clone()),
+            }
+        };
+        match checking.await {
+            Ok(account) => order.receipt.account = account,
+            Err(error) => return Ok(Err(error)),
+        }
+        self.submit(&order.receipt).await?;
+        let submission = match wanted.submit(supplier, self.request.id).await {
+            Ok(submission) => submission,
+            Err(error) => return Ok(Err(error)),
+        };
+        self.submitted(submission.id.as_deref());
+        if !matches!(order.stage, Stage::Unanswered) {
+            order.looks = Looks::default();
+        }
+        order.stage = submission.operation.clone().map_or(Stage::Accepted, Stage::Following);
+        order.receipt.submission = Some(submission);
+        (order.heard, order.before) = (Some(Instant::now()), order.seen.take());
+        self.submit(&order.receipt).await.map(Ok)
+    }
+
+    async fn insist<T: Native>(&mut self, supplier: &dyn Supplier<T>, wanted: &mut Wanted<'_, T>, order: &mut Order<T>) -> Result<bool, Failure<Address, ProviderError>> {
+        let Some(stronger) = wanted.stronger() else { return Ok(false) };
+        match self.send(supplier, &stronger, order).await? {
+            Ok(()) => {
+                *wanted = stronger;
+                Ok(true)
+            }
+            Err(error) if error.refusal().is_some() => Ok(false),
+            Err(error) => Err(Failure::Effect(error)),
+        }
+    }
+
+    fn is_reviewed(&self, found: Option<&Observation<impl Serialize>>) -> Result<bool, ChangeError<Address>> {
+        let Some(reviewed) = &self.change.observed else { return Ok(true) };
         let live = serde_json::to_value(found.map(|found| &found.observed)).map_err(|source| self.refused(Fault::unusable("observation", source)))?;
-        Ok(self.change.observed.as_ref().is_some_and(|reviewed| *reviewed != live))
+        Ok(is_within(reviewed, &live))
     }
 
     async fn reject(&mut self, reason: String, is_left: bool) -> Result<(), ChangeError<Address>> {
-        let stands = is_left || self.calls.has_created;
-        if stands && self.standing.is_some() { Ok(()) } else { self.settle(Err(reason), stands).await }
+        let stands = is_left || self.calls.has_acquired;
+        if stands && self.standing().is_some() {
+            return Ok(());
+        }
+        self.settle(Err(reason), stands).await?;
+        if stands {
+            self.standing = Some(self.request.clone());
+        }
+        Ok(())
     }
+}
 
-    async fn record(&mut self, receipt: Receipt) -> Result<Receipt, ChangeError<Address>> { self.submit(&receipt).await.map(|()| receipt) }
+fn is_within(reviewed: &Value, live: &Value) -> bool {
+    match (reviewed, live) {
+        (Value::Object(reviewed), Value::Object(live)) => reviewed.iter().all(|(name, reviewed)| live.get(name).is_some_and(|live| is_within(reviewed, live))),
+        _ => reviewed == live,
+    }
 }
 
 impl<Address> Record<Address> {
@@ -244,7 +358,7 @@ impl<Address> Record<Address> {
                 let receipt = sent?.unwrap_or(Receipt { call: 0, sent: open.at, account: None, submission: None });
                 Some(Receipt { submission: Some(Submission::new(object, None)), ..receipt })
             }
-            (None, Ok(Some(receipt))) => receipt.call.checked_sub(1).map(|call| Receipt { call, submission: None, ..receipt }),
+            (None, Ok(Some(receipt))) => receipt.call.checked_sub(1).map(|call| Receipt { call, sent: open.at, submission: None, ..receipt }),
             (None, Ok(None) | Err(_)) => None,
         };
         match next {
