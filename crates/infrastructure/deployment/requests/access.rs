@@ -27,11 +27,6 @@ pub struct Connect {
     pub stdin: Option<String>,
 }
 
-impl Connect {
-    pub const NAME: &'static str = "connect";
-    pub const ABOUT: &'static str = "Open a machine shell, a service client, or a command inside a deployed container";
-}
-
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Exec {
@@ -44,11 +39,6 @@ pub struct Exec {
     #[arg(skip)]
     #[schemars(description = "Text sent to the command's standard input")]
     pub stdin: Option<String>,
-}
-
-impl Exec {
-    pub const NAME: &'static str = "exec";
-    pub const ABOUT: &'static str = "Run a local command with the app's settings and service connections";
 }
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
@@ -71,11 +61,6 @@ pub struct Logs {
     pub since: Option<Moment>,
     #[arg(long, allow_negative_numbers = true, help = "Stop at this timestamp, in RFC 3339 or Unix seconds")]
     pub until: Option<Moment>,
-}
-
-impl Logs {
-    pub const NAME: &'static str = "logs";
-    pub const ABOUT: &'static str = "Read the standard output and errors of every container of an app, process or service";
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

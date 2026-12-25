@@ -31,8 +31,21 @@ use zirbana_registry::{Client, PinnedImage, RegistryError};
 use crate::DeploymentError;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::ingress::ContainerScope;
+use crate::network::connectivity::Publications;
 use crate::ownership::NAMESPACE;
 use crate::services::containers::ServiceLifetime;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+pub(crate) struct ContainerHost<'run> {
+    pub files: &'run crate::host::Host,
+    pub docker: &'run Docker,
+    pub daemon: &'run Daemon,
+    pub declared: &'run [Container<Supervision<Start, Restart, NonZero<u16>>>],
+    pub ingress: Option<ContainerScope<'run>>,
+    pub private: Option<&'run Publications>,
+    pub lifetime: ServiceLifetime<'run>,
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -117,16 +130,14 @@ pub fn expiry(lifetime: Lifetime) -> Result<Option<zirbana_docker::expiry::Lifet
 
 pub(crate) async fn planned(
     project: &Project,
-    (containers, ingress): (&[Container<Supervision<Start, Restart, NonZero<u16>>>], Option<ContainerScope<'_>>),
+    ContainerHost { files, docker, daemon, declared: containers, ingress, private: _, lifetime }: &ContainerHost<'_>,
     parts: &[NEVec<ContainerSpec>],
     observed: &Observation,
-    (host, docker, daemon): (&crate::host::Host, &Docker, &Daemon),
-    lifetime: ServiceLifetime<'_>,
     images: impl Fn(&Reference) -> Result<PinnedImage, DeploymentError>,
 ) -> Result<(Plan, Vec<(Address, DeploymentError)>), DeploymentError> {
     let (machine, home, privilege) = match docker.host() {
         Host::Ssh(connection) => (Machine::from(connection.clone()), EngineHome::System, Privilege::Root),
-        _ => (Machine::Local, EngineHome::User(&host.home), Privilege::User),
+        _ => (Machine::Local, EngineHome::User(&files.home), Privilege::User),
     };
     let folder = home.path(Location::Directory(Directory::Deadlines));
     let expiring = containers.iter().filter_map(|container| {
@@ -159,7 +170,7 @@ pub(crate) async fn planned(
             row.body.host_config.get_or_insert_default().port_bindings.get_or_insert_default().entry(port).or_default().get_or_insert_default().push(binding);
         }
         if let (ServiceLifetime::Session { owner, .. }, Lifetime::Ephemeral) = (lifetime, container.lifetime) {
-            row.project = row.project.owned_by(owner.clone());
+            row.project = row.project.owned_by(Clone::clone(*owner));
         }
         Ok::<_, DeploymentError>(row)
     };

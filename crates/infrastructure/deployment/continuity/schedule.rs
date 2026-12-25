@@ -23,18 +23,22 @@ use zirbana_placement::services::Instance;
 use zirbana_service_manager::supervision::{Scope, Stop};
 use zirbana_service_manager::{Schedule, Service, ServiceId};
 
-use super::{Backups, Coverage, Database, archive, databases, repository, saved};
+use super::{Backups, Coverage, Database, capture, repository, saved};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::accounts::credentials::Secret;
 use crate::host::Run;
 use crate::host::paths::EngineHome;
-use crate::machines::bootstrap::{destination, engine_path};
+use crate::machines::bootstrap::engine_path;
 use crate::machines::daemons::{manager, service_name};
 use crate::ownership::project;
-use crate::record::Record;
+use crate::record::{self, Record};
 use crate::services::ServiceTarget;
 use crate::worker::{Duty, VARIABLE};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const TIMER: &str = "backup";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -53,58 +57,43 @@ pub(crate) struct Scheduled {
 
 pub(crate) fn required<'declared>(named: &'declared Environment, instances: &[Instance]) -> Option<(&'declared Store, BackupSchedule, BTreeSet<Database>)> {
     let backups = named.backup.as_ref()?;
-    let schedule = backups.schedule?;
-    let databases = databases(instances);
-    (!databases.is_empty()).then_some((&backups.store, schedule, databases))
+    let databases = Coverage::of(instances).databases;
+    Some((&backups.store, backups.schedule?, databases)).filter(|(.., databases)| !databases.is_empty())
 }
 
 pub(crate) async fn schedule(
-    machine: (&zirbana_ssh::Client, &Path),
-    (backend, environment): (&Name, &Name),
-    wanted: Option<(&Store, BackupSchedule, BTreeSet<Database>)>,
+    machine: &Machine,
+    home: &Path,
+    backend: &Name,
+    named: &Environment,
+    instances: &[Instance],
     record: &Record,
     held: &BTreeMap<String, SecretString>,
 ) -> Result<(), DeploymentError> {
-    let scheduled = wanted
-        .map(|(store, schedule, databases)| {
-            let secret = Secret::from(store);
-            let variables = secret.variables().chain(secret.ancillary_variables());
-            let names = databases.iter().map(|database| &database.instance).collect::<BTreeSet<_>>();
-            let instances = names
-                .into_iter()
-                .map(|name| {
-                    let stored = record.stored(name)?;
-                    let system_identifier = stored.instance.system_identifier.ok_or_else(|| PlanError::unrecorded(name))?;
-                    let source = crate::record::Instance {
-                        secrets: [(Generated::Password, stored.secret(Generated::Password)?.clone())].into(),
-                        ports: [(PORT, stored.port(PORT)?), (POOLER_PORT, stored.port(POOLER_PORT)?)].into(),
-                        system_identifier: Some(system_identifier),
-                        ..crate::record::Instance::default()
-                    };
-                    Ok::<_, DeploymentError>((name.clone(), source))
-                })
-                .collect::<Result<_, _>>()?;
-            Ok::<_, DeploymentError>(Scheduled {
-                backend: backend.clone(),
-                environment: environment.clone(),
-                store: store.clone(),
-                schedule,
-                databases,
-                record: Record { instances },
-                credentials: variables.filter_map(|name| Some((name.to_string(), held.get(name.as_ref())?.expose_secret().to_owned()))).collect(),
-            })
-        })
-        .transpose()?;
-    arrange(machine, &project(backend, environment), scheduled).await
+    let scheduled = required(named, instances).map(|(store, schedule, databases)| {
+        let secret = Secret::from(store);
+        let variables = secret.variables().chain(secret.ancillary_variables());
+        let sources = databases.iter().map(|database| &database.instance).collect::<BTreeSet<_>>().into_iter().map(|name| {
+            let stored = record.stored(name)?;
+            let source = record::Instance {
+                secrets: [(Generated::Password, stored.secret(Generated::Password)?.clone())].into(),
+                ports: [(PORT, stored.port(PORT)?), (POOLER_PORT, stored.port(POOLER_PORT)?)].into(),
+                system_identifier: Some(stored.instance.system_identifier.ok_or_else(|| PlanError::unrecorded(name))?),
+                ..record::Instance::default()
+            };
+            Ok::<_, DeploymentError>((name.clone(), source))
+        });
+        let sources = Record { instances: sources.collect::<Result<_, _>>()? };
+        let credentials = variables.filter_map(|name| Some((name.to_string(), held.get(name.as_ref())?.expose_secret().to_owned()))).collect();
+        Ok::<_, DeploymentError>(Scheduled { backend: backend.clone(), environment: named.id.name().clone(), store: store.clone(), schedule, databases, record: sources, credentials })
+    });
+    arrange(machine, home, &project(backend, named.id.name()), scheduled.transpose()?).await
 }
 
-pub(crate) async fn unschedule((connection, machine): (&zirbana_ssh::Client, &Name), project: &Project) -> Result<(), DeploymentError> {
-    let resolved = destination(&Machine::from(connection.clone()), machine).await?;
-    arrange((connection, &resolved.home), project, None).await
-}
+pub(crate) async fn unschedule(machine: &Machine, home: &Path, project: &Project) -> Result<(), DeploymentError> { arrange(machine, home, project, None).await }
 
-async fn arrange((connection, home): (&zirbana_ssh::Client, &Path), project: &Project, wanted: Option<Scheduled>) -> Result<(), DeploymentError> {
-    let name = service_name(&format!("backup-{project}"));
+async fn arrange(machine: &Machine, home: &Path, project: &Project, wanted: Option<Scheduled>) -> Result<(), DeploymentError> {
+    let name = service_name(&format!("{TIMER}-{project}"));
     let wanted = wanted.map(|scheduled| {
         let every = scheduled.schedule.every;
         Ok::<_, DeploymentError>(Service {
@@ -117,30 +106,26 @@ async fn arrange((connection, home): (&zirbana_ssh::Client, &Path), project: &Pr
             ..
         })
     });
-    Ok(manager(Machine::from(connection.clone()), home).reconcile(&name, wanted.transpose()?.as_slice(), NonZero::<usize>::MIN).await?)
+    Ok(manager(machine.clone(), home).reconcile(&name, wanted.transpose()?.as_slice(), NonZero::<usize>::MIN).await?)
 }
 
 pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, store, schedule, databases, record, credentials }: Scheduled) -> Result<Backups, DeploymentError> {
-    if databases.is_empty() {
-        return Err(DeploymentError::Unsupported { target: environment, reason: "the backup schedule names no database".to_owned() });
-    }
-    let lifetime = &lifetime.within(Some(schedule.every));
+    (!databases.is_empty()).ok_or_else(|| DeploymentError::Unsupported { target: environment.clone(), reason: "the backup schedule names no database".to_owned() })?;
     let started = Timestamp::now();
     let id = Builder::from_unix_timestamp_millis(started.as_millisecond().cast_unsigned(), &UnwrapErr(SysRng).random()).into_uuid();
     let abandoned = started.saturating_sub(*schedule.every.as_ref()).map_err(std::io::Error::other)?;
-    lifetime
-        .bounded(async || {
-            let socket = Path::new(SYSTEM_SOCKET);
-            let docker = Host::socket(socket).answer().await?.ok_or_else(|| DockerError::Stopped { socket: socket.to_owned() })?;
-            let accounts = Accounts::new(&credentials.into_iter().map(|(name, value)| (name, value.into())).collect(), true);
-            let storage = repository((&backend, &environment), &store, &accounts).await?;
-            let project = project(&backend, &environment);
-            let archived = saved(Coverage { databases, ..Coverage::default() }, &storage, Some(schedule), NonZero::<usize>::MIN, async |database| {
-                let target = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: NonZero::<usize>::MIN };
-                storage.discard_unfinished(&database.subject(), |_, initiated| initiated < abandoned).await?;
-                archive(target, &storage, database, async || Ok(id)).await
-            });
-            Box::pin(archived).await
-        })
-        .await
+    let archiving = async || {
+        let socket = Path::new(SYSTEM_SOCKET);
+        let docker = Host::socket(socket).answer().await?.ok_or_else(|| DockerError::Stopped { socket: socket.to_owned() })?;
+        let accounts = Accounts::new(&credentials.into_iter().map(|(name, value)| (name, value.into())).collect(), true);
+        let (storage, project) = (repository(&backend, &environment, &store, &accounts).await?, project(&backend, &environment));
+        let save = async |database: &Database| {
+            let target = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: NonZero::<usize>::MIN };
+            storage.discard_unfinished(&database.subject(), |_, initiated| initiated < abandoned).await?;
+            let (captured, file) = capture(target, &database.name).await?;
+            Ok(storage.save(&database.subject(), id, &captured, file.path(), None).await?)
+        };
+        Box::pin(saved(Coverage { databases, ..Coverage::default() }, &storage, Some(schedule), NonZero::<usize>::MIN, save)).await
+    };
+    lifetime.within(Some(schedule.every)).bounded(archiving).await
 }
