@@ -131,7 +131,7 @@ async fn a_command_keeps_its_words_its_streams_and_its_end(#[case] ending: &str,
     assert_eq!(run?, want);
     assert_eq!(CommandOutput { status: attached?, stdout, stderr }, want, "attached to a console");
     let Err(SshError::Command { host, source: CommandError { status: ended, stderr: diagnostic, .. } }) = checked else { return Err(format!("the command passed: {checked:?}").into()) };
-    assert_eq!((host.as_str(), ended, diagnostic.as_bytes()), (client.host(), status, want.stderr.as_slice()));
+    assert_eq!((host.as_str(), ended, diagnostic.as_str()), (client.host(), status, "diagnostic"));
     Ok(())
 }
 

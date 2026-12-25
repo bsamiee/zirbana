@@ -169,6 +169,7 @@ async fn listener_recovers_from_rejected_frames_on_the_same_connection() -> Resu
             b"{\"jsonrpc\":\"2.0\",\"id\":23}\n",
             b"{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"hold\",\"params\":{\"key\":\"\"}}\n",
             b"{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}\n",
+            b"{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"ping\"}{\"jsonrpc\":\"2.0\",\"id\":26,\"method\":\"ping\"}\n",
             b"{\"jsonrpc\":\"2.0\",\"id\":\"hold-catalog\",\"method\":\"hold\",\"params\":{\"key\":\"catalog\"}}\n",
         ];
         client.get_mut().write_all(&batch.concat()).await?;
@@ -180,6 +181,7 @@ async fn listener_recovers_from_rejected_frames_on_the_same_connection() -> Resu
             json!({"jsonrpc":"2.0", "id":22, "error":{"code":-32601, "message":"Method not found"}}),
             json!({"jsonrpc":"2.0", "id":23, "error":{"code":-32600, "message":"Invalid request"}}),
             json!({"jsonrpc":"2.0", "id":24, "error":{"code":-32602, "message":"Invalid params", "data":"key"}}),
+            json!({"jsonrpc":"2.0", "id":null, "error":{"code":-32700, "message":"Parse error"}}),
             json!({"jsonrpc":"2.0", "id":"hold-catalog", "result":"catalog"}),
         ] {
             assert_eq!(response(&mut client).await?, expected);

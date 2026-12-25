@@ -2,7 +2,7 @@ use core::iter;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::net::SocketAddr;
-use std::path::{self, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -59,10 +59,10 @@ pub struct Lima {
 }
 
 impl Lima {
-    pub fn new(program: PathBuf, home: PathBuf, search: &OsStr) -> Result<Self, LimaError> {
-        let (program, home) = (path::absolute(program)?, path::absolute(home)?);
+    pub fn new(program: PathBuf, home: PathBuf, path: &OsStr) -> Result<Self, LimaError> {
+        let (program, home) = (std::path::absolute(program)?, std::path::absolute(home)?);
         let folder = program.parent().unwrap_or_else(|| Path::new("/")).to_owned();
-        let entries = iter::chain([folder.clone()], env::split_paths(search).filter(|entry| !entry.as_os_str().is_empty()));
+        let entries = iter::chain([folder.clone()], env::split_paths(path).filter(|entry| !entry.as_os_str().is_empty()));
         let search = env::join_paths(entries).map_err(|source| LimaError::SearchPath { folder, source })?;
         Ok(Self { program, home, search })
     }
