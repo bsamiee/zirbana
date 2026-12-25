@@ -9,12 +9,12 @@ use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::ProcessReference;
+use zirbana_postgres::pgbouncer;
 
 use super::Credential;
 use crate::PlanError;
 use crate::catalog::{REGION, Routing, ServiceEngine, interface, ports};
 use crate::errors::service;
-use crate::postgres::POOLER;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -51,7 +51,7 @@ impl Access<'_> {
             (None, Routing::Direct) => None,
             (None, Routing::Proxied) => Some(Host::Domain(proxy.ok_or_else(|| refused("requires a proxy on this network".to_owned()))?.to_string())),
         };
-        let containers = [instance.to_string(), format!("{instance}-{POOLER}")];
+        let containers = [instance.to_string(), format!("{instance}-{}", pgbouncer::NAME)];
         let reached = ports(engine).iter().zip(containers).map(|(&listens, container)| match &outward {
             Some(host) => published.get(&listens).map(|&port| (host.clone(), port)).ok_or(listens),
             None => Ok((Host::Domain(container), listens)),

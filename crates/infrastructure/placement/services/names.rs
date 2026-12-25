@@ -8,10 +8,11 @@ use zirbana::names::Name;
 use zirbana::provider::aws;
 use zirbana::reference::{Address, Origin, Segment};
 use zirbana_postgres::connection::ADMINISTRATOR;
+use zirbana_postgres::pgbouncer;
+use zirbana_postgres::server::MAX_IDENTIFIER_LENGTH;
 
 use super::{Instance, ServicePlacement, Share, ShareKind};
 use crate::catalog::{instance, interface};
-use crate::postgres::{MAX_IDENTIFIER_LENGTH, POOLER};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -49,7 +50,7 @@ pub fn resource_name(owner: &Address, category: ServiceKind) -> String { spelled
 
 pub(crate) fn sender_role(sender: &Address) -> String { resource_name(sender, ServiceKind::RelationalDatabase) }
 
-fn companion(category: ServiceKind) -> Option<&'static str> { (category == ServiceKind::RelationalDatabase).then_some(POOLER) }
+fn companion(category: ServiceKind) -> Option<&'static str> { (category == ServiceKind::RelationalDatabase).then_some(pgbouncer::NAME) }
 
 #[expect(clippy::expect_used, reason = "A category's word, `-` and the 32 digits of a digest are a name, with room for the pooler's suffix")]
 pub(super) fn derived(category: ServiceKind, owner: &Address) -> Name {
