@@ -29,8 +29,6 @@ pub struct ServiceId {
 impl ServiceId {
     #[must_use]
     pub const fn new(name: String, scope: Scope) -> Self { Self { name, scope } }
-
-    pub(crate) fn is_label(name: &str) -> bool { name.split('.').all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'@' | b':'))) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +67,8 @@ pub enum FileKind {
     Env,
     Logs,
     Journal,
+    Link,
+    Programs,
 }
 
 impl FileKind {
