@@ -57,7 +57,7 @@ const ELSEWHERE: &str = r#"{
     [
         &[("zone:example.com", "CLOUDFLARE_API_TOKEN"), ("machine:web", "DIGITALOCEAN_TOKEN")][..],
         &[("environment:production", "B2_APPLICATION_KEY_ID")],
-        &[("instance:object-storage-app-worker-assets", "MEDIA_SPACES_KEY")],
+        &[("instance:bucket-app-worker-assets", "MEDIA_SPACES_KEY")],
     ]
 )]
 #[case::machines_of_another_environment(ELSEWHERE, [&[][..], &[], &[("backend", "TAILSCALE_API_KEY")]])]
@@ -65,7 +65,7 @@ fn an_operation_asks_for_the_secrets_of_what_it_reaches(#[case] text: &str, #[ca
     let document = decode(text)?;
     let environment = document.environments.first().ok_or("the declared environment")?;
     let placement = solved(&document, environment, observed(environment))?;
-    let asked = [Scope::Access, Scope::Backup, Scope::deploy(&placement)].map(|scope| {
+    let asked = [Scope::Access, Scope::Backup, Scope::deploy(&placement.resources.instances)].map(|scope| {
         let wanted = required(&document, environment, scope).into_iter().map(|(secret, owner)| {
             let owner = if let Subject::Declared(address) = owner { address.to_string() } else { "backend".to_owned() };
             (owner, secret.variables().next().map_or_default(String::from))

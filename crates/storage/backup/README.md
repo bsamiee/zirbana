@@ -49,7 +49,7 @@ Each archive is one object under `<prefix><service>/<name in hexadecimal>/<id>`.
 - Equal ones mean that an earlier attempt arrived, and `save` returns that archive. Others give `Conflict`
 - After any other error, repeat `save` with the same values. A new ID could store the same capture twice
 - Keep the file unchanged until `save` returns. Its digest is computed before the upload
-- Descriptions are stored as ASCII JSON in object metadata. Amazon S3 allows 2 KB for it
+- Amazon S3 allows 2 KB for the description, as it is object metadata
 - `retain_until` asks the store to hold the archive. Repeating `save` with a later time extends the hold, and an earlier time changes nothing
 - `metadata_name` holds letters, digits and underscores, as Azure accepts no other name
 
@@ -59,20 +59,16 @@ Keep one `ArchiveFormat` for the life of a prefix. With another content type or 
 
 `list` returns readable archives, newest capture first, and beside them the unreadable ones as `Unread`. If the store cannot answer for one of them, the whole call fails.
 
-Archives are `Unread` when their content type, digest, capture time or description is missing or has another form, for example after a copy without metadata. `Unread` names the ID, the size, the hold and the field. Objects under other keys are ignored.
+Archives are `Unread` when their content type, digest, capture time or description is missing or has another form, for example after a copy without metadata. `Unread` names the ID, the size, the hold and the field.
 
-- `latest` returns the newest archive of a subject and reads only as many as it needs
 - `latest` fails with `Unread` while an unreadable archive can be newer than its answer. Choose one from `list`, or save a new one
-- If the clock behind `captured` ran ahead of the store, `latest` can differ from the first one of `list`. It is never older than the last one saved
 - `open` replaces the content of a file and compares its digest. Use the file only after `Ok`, as it can hold partial or wrong content after an error
-- `read_description` returns the description as a type of yours. A description of another shape fails there, and nowhere else
 
 ## [04]-[REMOVAL]
 
 `retain` deletes the readable archives of one subject, except its newest by capture time. Run it after a `save` that succeeded, as in the example. It never deletes:
 - Archives under a hold. Later runs delete them once the hold has ended
 - Unreadable archives, which do not count as one of the newest either
-- Archives of another subject, or anything if listing failed
 
 `retain` counts archives without reading their content. If your dumps are broken for longer than you keep them, the last good one is deleted.
 

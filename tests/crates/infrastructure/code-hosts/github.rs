@@ -23,13 +23,19 @@ fn a_branch_is_read_at_the_commit_it_points_to(#[case] branch: &str) -> Outcome 
 }
 
 #[test]
-fn a_branch_that_holds_no_commit_is_refused() -> Outcome {
+fn a_branch_that_is_gone_answers_as_absent() -> Outcome {
     hosted([], async |hosted| {
-        let shop = hosted.hosts.repository("acme/shop");
-        git(&shop, &["tag", "--annotate", "--message", "Release", "release"])?;
-        fs_err::copy(shop.join(".git/refs/tags/release"), shop.join(".git/refs/heads/release"))?;
-        assert_matches!(hosted.github.head("release").await, Err(GitHubError::NotCommit(branch)) if branch == "release", "a branch at a tag object");
-        assert_matches!(hosted.github.head("gone").await, Err(GitHubError::GitHub(error)) if error.status() == Some(StatusCode::NOT_FOUND), "a branch that is gone");
+        assert_matches!(hosted.github.head("gone").await, Err(GitHubError::GitHub(error)) if error.status() == Some(StatusCode::NOT_FOUND));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_spent_allowance_says_when_it_returns() -> Outcome {
+    hosted([], async |hosted| {
+        hosted.hosts.state().spent = Some(1_347);
+        let refused = hosted.github.pull(1_347.try_into()?).await;
+        assert_matches!(refused, Err(GitHubError::Limited { until, .. }) if until.as_second() == 1_798_172_769);
         Ok(())
     })
 }

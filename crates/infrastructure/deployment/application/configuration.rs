@@ -36,7 +36,7 @@ pub(crate) struct Configuration {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn plain<'written>(app: &'written App, environment: Option<&'written Environment>) -> impl Iterator<Item = (&'written Key, &'written postgres::Setting)> {
+fn plain<'written>(app: &'written App, environment: Option<&'written Environment>) -> impl Iterator<Item = (&'written Key, &'written postgres::Setting)> {
     let stated = environment.and_then(|environment| environment.overrides.iter().find(|stated| stated.app == app.id));
     app.settings.iter().filter_map(move |(key, setting)| match setting {
         Setting::Plain(default) => Some((key, stated.and_then(|stated| stated.settings.get(key)).unwrap_or(default))),
@@ -73,7 +73,7 @@ pub(crate) fn local((document, project): (&Document, &Project), app: &App, insta
     Ok(Configuration { variables: iter::chain(connected, stated).collect(), ..Configuration::default() })
 }
 
-pub(crate) fn settings<T: From<String>>(app: &App, environment: Option<&Environment>, secret: impl Fn(&Key) -> Option<T>) -> Result<BTreeMap<VariableName, T>, DeploymentError> {
+fn settings<T: From<String>>(app: &App, environment: Option<&Environment>, secret: impl Fn(&Key) -> Option<T>) -> Result<BTreeMap<VariableName, T>, DeploymentError> {
     let plain = plain(app, environment).map(|(key, value)| (VariableName::from(key), Ok(value.to_string().into())));
     let secrets = app.settings.iter().filter(|(_, setting)| matches!(setting, Setting::Secret {})).map(|(key, _)| (VariableName::from(key), secret(key).ok_or_else(|| unstated(app, key))));
     let (stated, missing): (BTreeMap<_, _>, Vec<_>) = iter::chain(plain, secrets).partition_map(|(name, value)| match value {

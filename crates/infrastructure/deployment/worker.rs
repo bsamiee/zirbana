@@ -31,8 +31,8 @@ use zirbana_postgres::server::PORT;
 use zirbana_provisioning::execution::Exposed;
 
 use crate::DeploymentError;
-use crate::continuity::Database;
 use crate::continuity::schedule::{self, Scheduled};
+use crate::continuity::{Backups, Database};
 use crate::host::Run;
 use crate::host::paths::{EngineHome, Location};
 use crate::record::{InstanceRecord, Record};
@@ -360,6 +360,10 @@ pub async fn maintain(run: &Run, encoded: &str, reply: &mut dyn Reply) -> Result
             let result = run.held(async || pending().await).await;
             finish(relays, result).await
         }
-        Duty::Archive(scheduled) => schedule::run(run, *scheduled, reply).await,
+        Duty::Archive(scheduled) => {
+            let environment = scheduled.environment.clone();
+            let answered = schedule::run(run, *scheduled).await.and_then(|backups| reply.send_partial(backups, Backups::failures));
+            answered.map_err(|error| error.within(Some(environment)))
+        }
     }
 }
