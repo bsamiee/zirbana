@@ -1,6 +1,8 @@
+use zirbana_telemetry::Protocol;
+
 use crate::names::{Endpoint, Name};
 use crate::quantities::{Duration, Size};
-use crate::schema::{builder, record, words};
+use crate::schema::{builder, record};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -10,7 +12,7 @@ pub struct Telemetry {
     #[schemars(description = "Collector base URL. HTTP exporters append the path for each signal.")]
     pub endpoint: Endpoint,
     #[schemars(description = "Export transport. Defaults to OTLP over HTTP with binary protobuf.")]
-    pub protocol: Option<OtlpProtocol> = None,
+    pub protocol: Option<Protocol> = None,
     #[schemars(description = "Destination of metrics. Defaults to the collector.")]
     pub metrics: Option<Exporter> = None,
     #[schemars(description = "Destination of logs. Defaults to the collector.")]
@@ -29,18 +31,7 @@ pub struct Exporter {
     #[schemars(description = "Exact endpoint for this signal, including its complete path for OTLP over HTTP.")]
     pub endpoint: Endpoint,
     #[schemars(description = "Transport for this signal. Inherits the collector protocol when omitted.")]
-    pub protocol: Option<OtlpProtocol> = None,
-}
-
-#[words]
-pub enum OtlpProtocol {
-    Grpc,
-    #[serde(rename = "http/protobuf")]
-    #[display("http/protobuf")]
-    HttpProtobuf,
-    #[serde(rename = "http/json")]
-    #[display("http/json")]
-    HttpJson,
+    pub protocol: Option<Protocol> = None,
 }
 
 #[record]

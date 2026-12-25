@@ -29,7 +29,8 @@ use tonic::{Code, Status};
 use tonic_types::StatusExt;
 
 use crate::http::{EncodedMessage, read_body};
-use crate::signals::{Batch, Protocol, Signal, decode_json, read};
+use crate::protocol::Protocol;
+use crate::signals::{Batch, Signal, decode_json, read};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

@@ -7,7 +7,8 @@ use strum::VariantArray;
 
 use super::{Queued, StoreError, TelemetryStore, content};
 use crate::export::{Delivery, DeliveryError, Disposition, OtlpExporter};
-use crate::signals::{Batch, Protocol, Signal};
+use crate::protocol::Protocol;
+use crate::signals::{Batch, Signal};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
