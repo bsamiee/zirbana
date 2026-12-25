@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team};
-use zirbana_accounts::{Discovery, Kind, Lookup, Observation, Operation, Provider, ProviderError, Submission, Supplier};
+use zirbana_accounts::{Discovery, Kind, Lookup, Observation, Operation, Provider, ProviderError, Replay, Submission, Supplier};
 
 use super::{Zone, ZoneProvider, unused};
 use crate::changes::{Capabilities, Record, RecordChange, at_names, row_changes, sequence};
@@ -59,6 +59,7 @@ impl Kind<Team> for Zone {
     type Native = Value;
 
     const ENDPOINT: Endpoint = Endpoint { collection: |_| "domains", listings: &[("domains", &[])], tagged_as: None };
+    const REPLAY: Replay = Replay::Never;
     const MARKS: bool = false;
 
     async fn observe(team: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {

@@ -2,7 +2,7 @@
 name = "zirbana-placement-tests"
 version.workspace = true
 edition.workspace = true
-description = "Drawn backends, machine observations and solved placements of the suites reading them"
+description = "Machine observations and solved placements of the suites reading them"
 publish = false
 
 [lib]
@@ -17,17 +17,16 @@ path = "main.rs"
 
 [dependencies]
 microlp.workspace = true
-nonempty-collections.workspace = true
-proptest.workspace = true
-serde_json.workspace = true
 zirbana.workspace = true
 zirbana-placement.workspace = true
 
 [dev-dependencies]
 itertools = { workspace = true, features = ["use_std"] }
+nonempty-collections.workspace = true
 rstest.workspace = true
 rust_decimal.workspace = true
 secrecy.workspace = true
+serde_json.workspace = true
 serde_path_to_error.workspace = true
 thiserror.workspace = true
 url.workspace = true
