@@ -121,6 +121,8 @@ Each plan asks these probes, and a `port` alone, again for a running container. 
 
 Removing a container for good also deletes its anonymous volumes, unless another container uses them. Only a replacement keeps them. `Observation::storage` says which volumes of a container a removal keeps and which go. It sends the stop signal without a drain. Repeat a removal that was cut off. A plan with an empty list removes a whole project except its named volumes, which `remove_volume` deletes.
 
+A command started with `attach_exec` goes on in its container after you drop `Attached`. `end_exec` ends it as a closed terminal would, with `SIGHUP` to its process group, and with `SIGKILL` after ten seconds.
+
 ### [04.1]-[SESSIONS_AND_DEADLINES]
 
 `Project::owned_by` labels all objects of a project with a session, volumes included. `Docker::reaper` starts a container that removes such a `Scope` once your process ends, is killed or drops the `Reaper`. After a restart of Docker, or when `Reaper::lost` returns, call `remove_scope`.
@@ -141,7 +143,7 @@ Removing a container for good also deletes its anonymous volumes, unless another
 
 - Engine API 1.57 or later, with images in the containerd store. `Docker::daemon` refuses graph drivers and names the setting to change
 - Access to the engine's socket, which equals root on that machine. Over SSH, it is `/var/run/docker.sock`, or the `docker` program
-- Engine access to `quay.io` for HTTP and TCP probes, drains and reapers, and to `registry.k8s.io` for lifetimes that renew
+- Engine access to `quay.io` for HTTP and TCP probes, drains, reapers and `end_exec`, and to `registry.k8s.io` for lifetimes that renew
 
 When the helper of a drain cannot start, a warning says so and the old container stops at once. Requests have no time limit unless `Docker::with_request_timeout` sets one. Feature `ssh`, on by default, adds `Host::Ssh`, and `opentelemetry` maps container statistics to metrics.
 
