@@ -23,6 +23,7 @@ use crate::machine::Machine;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PATHS: &str = r#"
+    command -v sha256sum >/dev/null || sha256sum() { shasum -a 256 "$@"; }
     denied() { printf '%s: Permission denied\n' "$1" >&2; exit 77; }
     absent() {
         test ! -e "$1" || return 1

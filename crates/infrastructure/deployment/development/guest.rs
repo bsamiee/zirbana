@@ -241,8 +241,9 @@ impl<'run> Guest<'run> {
         let settings = self.shared().await?;
         let changing = async {
             let needed = self.needed(&settings).await?;
+            let alone = OptionFuture::from((settings != self.asked).then(|| self.needed(&self.asked))).await.transpose()?;
             let stopped = OptionFuture::from(needed.change.as_ref().map(|change| self.stopped(change))).await.transpose()?;
-            Ok::<_, DeploymentError>(local::guest(&needed, &stopped.unwrap_or_default()))
+            Ok::<_, DeploymentError>(local::guest(&needed, &stopped.unwrap_or_default(), alone.is_some_and(|alone| alone.change != needed.change)))
         };
         let (changing, agent) = tokio::join!(changing, self.login(settings.start));
         let (changing, agent) = both(changing, agent)?;
