@@ -13,6 +13,7 @@ use uuid::Builder;
 use zirbana::environment::{BackupSchedule, Environment};
 use zirbana::names::Name;
 use zirbana::provider::Store;
+use zirbana_backup::Capture;
 use zirbana_docker::client::hosts::SYSTEM_SOCKET;
 use zirbana_docker::{DockerError, Host, Project};
 use zirbana_machine::Machine;
@@ -121,9 +122,9 @@ pub(crate) async fn run(lifetime: &Run, Scheduled { backend, environment, store,
         let (storage, project) = (repository(&backend, &environment, &store, &accounts).await?, project(&backend, &environment));
         let save = async |database: &Database| {
             let target = ServiceTarget { docker: &docker, project: &project, stored: record.stored(&database.instance)?, bound: NonZero::<usize>::MIN };
-            storage.discard_unfinished(&database.subject(), |_, initiated| initiated < abandoned).await?;
+            storage.discard_unfinished(&database.subject(), |_, received| received < abandoned).await?;
             let (captured, file) = capture(target, &database.name).await?;
-            Ok(storage.save(&database.subject(), id, &captured, file.path(), None).await?)
+            Ok(storage.save(Capture { subject: &database.subject(), id, captured: captured.captured, description: &captured, file: file.path(), retain_until: None }).await?)
         };
         Box::pin(saved(Coverage { databases, ..Coverage::default() }, &storage, Some(schedule), NonZero::<usize>::MIN, save)).await
     };

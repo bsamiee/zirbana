@@ -22,7 +22,7 @@ use self::records::Rows;
 pub(crate) use self::records::{Record, RecordRow};
 pub use self::series::{Sample, StoredSeries};
 use crate::metrics::families;
-use crate::signals::{Batch, Protocol, Signal, read};
+use crate::signals::{Batch, Protocol, ServiceIdentity, Signal, read};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -124,15 +124,6 @@ impl FromRow<'_, SqliteRow> for StoredBatch {
         batch.retain(|| position.next().is_some_and(|position| positions.contains(&position)));
         Ok(Self { sequence: row.try_get("sequence")?, received: row.try_get::<UnixNanos, _>("received")?.into(), batch, traces: traces.into_iter().flatten().collect() })
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, sqlx::FromRow)]
-pub struct ServiceIdentity {
-    pub namespace: Option<String>,
-    #[serde(rename = "service")]
-    #[sqlx(rename = "service")]
-    pub name: Option<String>,
-    pub environment: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]

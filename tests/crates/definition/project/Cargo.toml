@@ -23,9 +23,6 @@ serde_path_to_error.workspace = true
 zirbana.workspace = true
 
 [dev-dependencies]
-fs-err.workspace = true
-jiff.workspace = true
-oci-spec.workspace = true
 proptest.workspace = true
 rstest.workspace = true
 
