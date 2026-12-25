@@ -319,7 +319,7 @@ fn check_override(at: &Site, Override { app, settings, resources }: &Override, f
         };
         Some(at.keys(&["settings", key.as_ref()]).refuse(reason))
     });
-    let resources = resources.iter().filter_map(|(key, origin)| {
+    let misstated = |(key, origin): (&Key, &Origin)| {
         let reason = match (found.resources.get(key), origin) {
             (Some(Request::Postgres(_)), Origin::Existing(_)) => {
                 let publishing = found.resources.keys().find(|&held| found.publishing_database(held) == Some(key))?;
@@ -331,8 +331,23 @@ fn check_override(at: &Site, Override { app, settings, resources }: &Override, f
             (None, _) => format!("`{app}` requests no `{key}`"),
         };
         Some(at.keys(&["resources", key.as_ref()]).refuse(reason))
+    };
+    let ignored = resources.iter().filter_map(|(key, origin)| match (found.resources.get(key)?, origin) {
+        (request @ Request::Postgres(held), Origin::Existing(_)) => {
+            let request = found.request_site(key).key(<&str>::from(request));
+            let stated = [
+                held.structure.is_some().then(|| request.key("structure")),
+                (!held.extensions.is_empty()).then(|| request.key("extensions")),
+                (!held.settings.is_empty()).then(|| request.key("settings")),
+                held.limits.temp_file_percent.map(|_| request.keys(&["limits", "tempFilePercent"])),
+            ];
+            let reason = format!("{} reads `{key}` as `existing`, which never changes a database. Remove this field, or state `adopt` to manage the database", at.subject);
+            let named = at.keys(&["resources", key.as_ref()]);
+            Some(stated.into_iter().flatten().map(move |field| Refusal { related: Box::new([named.clone()]), ..field.refuse(reason.clone()) }))
+        }
+        _ => None,
     });
-    settings.chain(resources).collect()
+    settings.chain(resources.iter().filter_map(misstated)).chain(ignored.flatten()).collect()
 }
 
 // --- [WORKLOADS]

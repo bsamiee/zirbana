@@ -51,7 +51,7 @@ async fn deploy(image: PinnedImage) -> Result<Option<SocketAddr>, NEVec<DockerEr
 
 After a failure, independent steps still finish. `apply_plan` returns the failures alone, and `advance_plan` also what completed. Observe and plan again to continue.
 
-Nothing locks a project. A second caller takes a running replacement for an interrupted one and can undo it, so let one change it at a time.
+Nothing locks a project. Another process, or a second run of yours beside one that still runs, takes a replacement under way for an interrupted one and can undo it. Let one change a project at a time.
 
 ## [02]-[REPLACEMENT]
 
@@ -81,7 +81,7 @@ What an interruption leaves:
 - Process killed after the name moved -> Next plan completes if the new one is still ready, or goes back
 - Process killed with an old one removed -> Next plan removes the others
 
-Await `Docker::finished` before your process ends or plans again, as a dropped replacement goes on in the runtime. `recover_replacements` does what the next plan would do.
+A dropped replacement goes on in the runtime, so await `Docker::finished` before your process ends. Within the process, observing, applying and settling the project wait for it, through any `Docker`. A task you abort counts as dropped once you have joined it. `recover_replacements` does what the next plan would do.
 
 ### [02.2]-[KEEP_THE_OLD_VERSION]
 

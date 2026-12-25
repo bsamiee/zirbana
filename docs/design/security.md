@@ -1,8 +1,6 @@
 # [SECURITY]
 
-Secrets come from the team, and the engine generates the passwords between an app and its services. Each value ends as plain text in the container that uses it. The sections below name every other copy, who can read it, and what to do when a value changes or a person leaves.
-
-`identity()` can be declared, but no deployment provides it. `plan` says so, and `up` and `apply` hold back the app that requests it. An app that signs users in needs a provider of its own. The last section holds the rules for whoever builds identity, customer API keys and audit.
+Secrets come from the team, and the engine generates the passwords between an app and its services. Each value ends as plain text in the container that uses it.
 
 ## [01]-[SECRETS]
 
@@ -19,16 +17,7 @@ const production = environment('production', web, { hosted: [doppler.project()],
 export default backend('acme', shop, production);
 ```
 
-Every value the engine needs from outside has a variable name:
-
-| [INDEX] | [VARIABLE]                     | [VALUE]                                                                  |
-| :-----: | :----------------------------- | :----------------------------------------------------------------------- |
-|  [01]   | `ZIRBANA_APP_SHOP__STRIPE_KEY` | Secret `stripeKey` of `app:shop`, which reads it as `ZIRBANA_STRIPE_KEY` |
-|  [02]   | `ZIRBANA_MACHINE_WEB_KEY`      | Private SSH key for `machine:web`, without a passphrase                  |
-|  [03]   | `ZIRBANA_ROOT_KEY`             | Your key to the shared state                                             |
-|  [04]   | `CLOUDFLARE_API_TOKEN`         | Login of a supplier, under its usual names. `credential` adds a prefix   |
-|  [05]   | `DOCKER_AUTH_CONFIG`           | Registry logins. Without it the engine reads `~/.docker/config.json`     |
-|  [06]   | `DOPPLER_TOKEN`                | Access to the Doppler config, read from the shell alone                  |
+`app:shop` reads this secret as `ZIRBANA_STRIPE_KEY`, and the engine takes its value from `ZIRBANA_APP_SHOP__STRIPE_KEY`. SSH keys, supplier tokens and the state key have [variables](../../cli/README.md#02-options) too.
 
 Where the engine looks for them depends on the environment:
 - `up` and `exec` read app secrets from the shell, also when an environment uses Doppler
@@ -37,13 +26,11 @@ Where the engine looks for them depends on the environment:
 - Doppler then has to hold SSH keys and supplier credentials too. The shell and a cloud login of this computer no longer count
 - Credentials of the state store and `ZIRBANA_ROOT_KEY` can stay in the shell. Doppler wins when both have them
 
-Blank values count as missing. The plan names each missing variable with the app or machine that needs it, and cannot be saved until all are there. The engine refuses a Doppler token of another project or config.
-
 App settings alone take `secret()`. The `env` of a container or daemon is text in the definition, so everyone who reads the repository can read it. Run a program that needs a secret as an app. Apps made with `files` refuse secrets because browsers download their settings, and no build receives one.
 
 ## [02]-[READERS]
 
-Reports, plans and messages of the engine never print a secret or a generated password. `state inspect` leaves them out as well. With `--json` it does show plain settings. The values themselves are here:
+Reports, plans and messages of the engine never print a secret or a generated password. Their values are in these places:
 
 | [INDEX] | [PLACE]                      | [CONTENT]                                    | [READER]                                |
 | :-----: | :--------------------------- | :------------------------------------------- | :-------------------------------------- |
@@ -57,11 +44,9 @@ Docker access to a machine is access to everything on it. When the engine signs 
 
 App secrets are not in the state. It holds a keyed digest of them, which shows a change. Saved plans hold the digest and its key, so their reader can test a guess. Long random values withstand that, a short password does not.
 
-- An agent with the tools `exec` or `connect` reads every credential those commands print
+- Agents with the tools `exec` or `connect` read every credential those commands print
 - Programs under `exec` inherit your shell, including `DOPPLER_TOKEN` and `ZIRBANA_ROOT_KEY`. The engine removes the `ZIRBANA_APP_` variables alone
-- `zirbana logs` prints what an app wrote, unchanged
-- Previews of a pull request run its code with the secret config of the environment they copy. Give that environment test credentials
-- Pull requests from forks get no preview
+- [Previews](releases.md#061-previews) run the code of a pull request with the secrets of the environment they copy
 
 Services listen on the loopback address of their machine, and on its private address when an app on another machine uses them. The engine encrypts neither connection, so use an encrypting mesh on a network you share with others. Connections to [DigitalOcean PostgreSQL](postgresql.md#06-digitalocean) use TLS and verify the server, which stands open to every address until you set trusted sources there. Volumes, buckets and database archives are not encrypted by the engine.
 
@@ -79,7 +64,7 @@ Keep the key of a second reader offline. If the last key is lost, nobody can ope
 
 ## [04]-[CHANGED_VALUES]
 
-Change a secret in Doppler or the shell, then run `zirbana apply production`. Nothing watches the store, so the old value stays in use until then. The plan shows that the settings of the app differ, without the value. `apply` replaces every container of that app as in any release, and runs its `release` tasks again.
+Change a secret in Doppler or the shell, then run `zirbana apply production`. Nothing watches the store, so the old value stays in use until then. The plan shows that the settings of the app differ, without the value. `apply` releases the app again, `release` tasks included.
 
 Keep the former value valid at its supplier until `apply` ends. Old and new containers can serve together during the change, and a failed release returns to the old ones. The containers kept for a rollback also hold the former value, until the next release of the app.
 
@@ -87,7 +72,7 @@ Keep the former value valid at its supplier until `apply` ends. Old and new cont
 
 Changing `ZIRBANA_MACHINE_WEB_KEY` alone locks the engine out. It writes the public key once, when it creates a server. Add the new public key to the machine, change the variable, then delete the old public key from the machine.
 
-No command replaces a generated password. The engine draws it once and sets it again when a database or cache holds another, so a change by hand is undone. When the administrator password of a server no longer matches the record, the engine cannot sign in, so leave it alone. When a database leaves the definition, the next `apply` of the whole environment disables its logins and ends their sessions. Declaring it again brings back the same passwords.
+No command replaces a generated password. The engine draws it once and sets it again when a database or cache holds another, so a change by hand is undone. When the administrator password of a server no longer matches the record, the engine cannot sign in, so leave it alone.
 
 After a leak, cut the access to the machine and its private network first, since nothing else reaches the services on it. For DigitalOcean PostgreSQL, restrict its trusted sources. To get a new password, declare the database, bucket or cache under another key, copy the data, move the app and delete the old one with `destroy --delete`. For the administrator password, move to a new `instance` in the same way.
 
@@ -106,9 +91,9 @@ Each app has its own login at each service and reaches its own data alone. For `
 
 Apps that send to a queue in the database of another app get a login there that can call `send` and `signal` and reads no table.
 
-On its own servers the engine marks each login it makes, and refuses a database when somebody else already took the name of one. On DigitalOcean it reads the administrator from the provider at each run and does not store it.
+On its own servers the engine marks each login it makes, and refuses a database when somebody else already took the name of one.
 
-`zirbana connect app:shop/database:db production` signs in as `shop_db`. With the address of the server, such as `instance:primary`, it signs in as the administrator. Both need the SSH login of the machine and a key to the state. The engine keeps no record of who connected.
+`zirbana connect` signs in as `shop_db`, or as `postgres` with the address of the server. The engine keeps no record of who connected.
 
 ## [06]-[DEPARTURES]
 
@@ -122,10 +107,7 @@ To avoid the shared key, let each person sign in with their own SSH key: state `
 
 ## [07]-[NOT_BUILT]
 
-- Replace a generated password by letting both work until each app has moved. PostgreSQL has one password per role, so it takes a second role
-- Offer that replacement when `state share` removes a reader. A new data key does not take back the passwords they saw
-- Derive the redirect addresses of `identity()` from routes, and state those of a native app beside them. A list kept by hand lets a removed host keep receiving logins
+- Offer to replace the generated passwords when `state share` removes a reader. A new data key does not take back what they saw
 - Tie app users to issuer and subject, so that they survive a change of directory. Passkeys are bound to a domain, and their owners enroll again
 - Keep each authorization model while a rollback can reach a release that uses it. The older release checks access against the model it was built for
-- Show how long an endpoint caches the check of a customer API key. A revoked key works that long
-- Write an audit event in the transaction of its change, or a crash loses one of them. Keep the archive after the app is removed
+- Keep the audit archive after the app is removed

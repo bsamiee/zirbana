@@ -22,6 +22,7 @@ use tokio::process::{Child, Command};
 use tokio::time;
 use zirbana_deployment::host::paths::EngineHome;
 use zirbana_deployment::ownership::{NAMESPACE, home_identity, labelled};
+#[cfg(target_os = "linux")]
 use zirbana_deployment::state::DeploymentIdentity;
 use zirbana_docker::{Docker, Host, Label, Project};
 use zirbana_docker_tests::Object;
@@ -32,6 +33,7 @@ pub(crate) mod container;
 pub(crate) mod endpoint;
 #[cfg(target_os = "linux")]
 pub(crate) mod machine;
+#[cfg(target_os = "linux")]
 pub(crate) mod registry;
 pub(crate) mod services;
 pub(crate) mod shared;
@@ -46,7 +48,9 @@ pub(crate) const ENGINE: &str = env!("CARGO_BIN_EXE_zirbana");
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct Report {
+    #[cfg(target_os = "linux")]
     pub(crate) release: Option<DeploymentIdentity>,
+    #[cfg(target_os = "linux")]
     #[serde(default)]
     pub(crate) released: BTreeSet<String>,
     #[serde(default)]
