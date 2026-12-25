@@ -27,7 +27,7 @@ use crate::support::{shared, unique};
 
 const ORDERS: &str = "orders";
 
-const fn seconds(count: u64) -> PositiveDuration { PositiveDuration::new(Duration::from_secs(count)).unwrap() }
+fn seconds(count: u64) -> PositiveDuration { PositiveDuration::new(Duration::from_secs(count)).unwrap_or(PositiveDuration::MAX) }
 
 fn impatient() -> WorkerConfig {
     let moment = const { PositiveDuration::new(Duration::from_millis(20)).unwrap() };
@@ -37,7 +37,7 @@ fn impatient() -> WorkerConfig {
 fn reached(pool: &PgPool, port: u16) -> PgConnectOptions { PgConnectOptions::clone(&pool.connect_options()).port(port) }
 
 async fn charged(worker: Worker, observer: &PgPool, queue: &str) -> Result<(), Box<dyn Error>> {
-    let settled = until(observer, format!("NOT EXISTS (SELECT FROM jobs.job WHERE queue = '{queue}' AND finished_at IS NULL)"));
+    let finished = until(observer, format!("NOT EXISTS (SELECT FROM jobs.job WHERE queue = '{queue}' AND finished_at IS NULL)"));
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let run = worker.run(const { NonZero::new(3).unwrap() }, async { drop(stopped.await) }, async |delivery| {
         let first = delivery.envelope().lease.attempt.get() == 1;
@@ -57,9 +57,9 @@ async fn charged(worker: Worker, observer: &PgPool, queue: &str) -> Result<(), B
         charging.await.map_or(Outcome::Retry { delay: None }, |()| Outcome::Completed)
     });
     let ending = async {
-        let settled = settled.await;
+        let outcome = finished.await;
         drop(stop);
-        settled
+        outcome
     };
     let (ran, settled) = tokio::join!(run, ending);
     settled?;
@@ -169,7 +169,7 @@ async fn a_row_held_past_its_lease_delays_its_own_settlement_alone() -> Result<(
     let mut transaction = pool.begin().await?;
     sqlx::query("SELECT FROM jobs.job WHERE id = $1::uuid FOR UPDATE").bind(&locked.lease.id).execute(&mut *transaction).await?;
     let mut completing = pin!(holder.complete(locked.lease.completion(Outcome::Completed)));
-    let beside = async {
+    let working = async {
         holder.complete(sibling.lease.completion(Outcome::Completed)).await?;
         until(&pool, format!("(SELECT visible_at + interval '1 s' < jobs.now() FROM jobs.job WHERE id = '{}')", locked.lease.id)).await?;
         let stolen = timeout(Duration::from_millis(500), rival.poll(1)).await;
@@ -178,7 +178,7 @@ async fn a_row_held_past_its_lease_delays_its_own_settlement_alone() -> Result<(
     };
     tokio::select! {
         early = &mut completing => return Err(format!("{early:?} while another transaction held the row").into()),
-        beside = beside => beside?,
+        worked = working => worked?,
     }
     transaction.rollback().await?;
     completing.await?;
@@ -279,7 +279,7 @@ async fn a_worker_whose_connections_fall_silent_takes_the_next_job_over_new_ones
 async fn replicas_in_postgresql_send_missed_times_once(#[values(MissedTimes::All, MissedTimes::Newest, MissedTimes::Skip)] missed: MissedTimes) -> Result<(), Box<dyn Error>> {
     let server = shared::postgres().await?;
     let pool = installed(&server, "schedule", &[local(ORDERS)]).await?;
-    let store = Held { jobs: Postgres::new(pool.clone(), Schema::default()), pool: pool.clone(), name: ORDERS.to_owned() };
+    let store = Held { pool: pool.clone(), jobs: Postgres::new(pool.clone(), Schema::default()), name: ORDERS.to_owned() };
     replicas_send_missed_times_once(&store, missed).await?;
     Ok(server.dropped(&pool).await?)
 }

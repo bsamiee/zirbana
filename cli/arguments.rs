@@ -11,7 +11,7 @@ use jiff::{SignedDuration, Timestamp};
 use zirbana::app::process::Ready;
 use zirbana::quantities::{Duration, Size};
 use zirbana_deployment::host::STARTED;
-use zirbana_deployment::requests::{Connect, Exec, Logs, Request, Visitor, each};
+use zirbana_deployment::requests::{self, History, Request, Visitor, each};
 use zirbana_deployment::worker;
 use zirbana_telemetry::receive::Limits;
 
@@ -69,12 +69,6 @@ pub(crate) enum Command {
     Up,
     #[command(flatten)]
     Request(Requested),
-    #[command(about = Connect::ABOUT)]
-    Connect(Connect),
-    #[command(about = Logs::ABOUT)]
-    Logs(Logs),
-    #[command(about = Exec::ABOUT)]
-    Exec(Exec),
     #[command(about = "Print the evaluated definition as JSON")]
     Config {
         #[arg(long, help = "Print the engine's definition schema")]
@@ -145,7 +139,9 @@ impl Operation {
 struct Listed(Vec<Operation>);
 
 impl Visitor for Listed {
-    fn visit<R: Request>(&mut self) { self.0.push(Operation::new(R::NAME, R::ABOUT, Project::answer::<R>)); }
+    fn request<R: Request>(&mut self) { self.0.push(Operation::new(R::NAME, R::ABOUT, Project::answer::<R>)); }
+
+    fn command<C: requests::Command>(&mut self) { self.0.push(Operation::new(C::NAME, C::ABOUT, Project::attach::<C>)); }
 }
 
 #[derive(Debug, Args)]
@@ -158,8 +154,8 @@ pub(crate) struct Report<R: Args> {
 
 #[derive(Debug, Args)]
 pub(crate) struct Serve {
-    #[arg(long, help = "SQLite observation database. Defaults to `ZIRBANA_OBSERVATIONS`, then the engine's user store")]
-    pub(crate) history: Option<PathBuf>,
+    #[command(flatten)]
+    pub(crate) history: History,
     #[arg(long, default_value = "127.0.0.1:4318")]
     pub(crate) bind: SocketAddr,
     #[arg(long, default_value_t = Limits::default().body_bytes, value_parser = body_size, help = "Maximum encoded and decoded OTLP body size")]

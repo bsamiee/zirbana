@@ -17,11 +17,11 @@ use crate::support::shared;
 
 const ORDERS: &str = "orders";
 
-const FORMER: &str = r#"
+const FORMER: &str = "
 drop function jobs.enqueue_scheduled;
 create function jobs.enqueue_scheduled(name text, due timestamptz, first boolean) returns timestamptz language sql as 'select due';
 alter function jobs.send stable;
-"#;
+";
 
 fn former() -> Definition {
     let current = Schema::default().definition();
@@ -78,7 +78,7 @@ async fn startup_repairs_nothing_that_drifted_and_reconciling_does() -> Result<(
         .execute(&mut *owner)
         .await?;
     let refused = schema.install(&mut owner).await;
-    assert!(matches!(&refused, Err(JobsError::Schema { source, .. }) if matches!(&**source, PostgresError::SchemaChanged { schema } if schema == "jobs")), "{refused:?} at startup");
+    assert!(matches!(&refused, Err(JobsError::Schema { source, .. }) if matches!(&**source, PostgresError::SchemaChanged { schema: name } if name == "jobs")), "{refused:?} at startup");
     assert_eq!([schema.reconcile(&mut owner).await?, schema.reconcile(&mut owner).await?], [SchemaChange::Repaired, SchemaChange::Unchanged]);
     drop(owner);
     Ok(server.dropped(&pool).await?)

@@ -68,7 +68,7 @@ impl Shared {
         PgConnectOptions::new_without_pgpass().host("127.0.0.1").port(self.port.get()).username("postgres").password(PASSWORD).database(database).ssl_mode(PgSslMode::Disable)
     }
 
-    pub(crate) fn server<'held>(&'held self, owner: &'held str, password: &'held SecretString) -> Server<'held> {
+    pub(crate) const fn server<'held>(&'held self, owner: &'held str, password: &'held SecretString) -> Server<'held> {
         let container = Container { docker: &self.docker, project: &self.project, name: "postgres" };
         let endpoints = Endpoints { server: self.port, password, container: Some(container), .. };
         Server { endpoints, owner, reserved_schemas: &["observed"], concurrency: const { NonZero::new(4).unwrap() }, .. }

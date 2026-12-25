@@ -34,7 +34,7 @@ pub(crate) struct Opened {
 }
 
 impl Opened {
-    fn bucket(name: &str, storage: ObjectStorage, (endpoint, region): (Option<&str>, &str), credentials: AwsCredentialProvider) -> Result<Self, StateFailure> {
+    fn bucket(name: &str, storage: ObjectStorage, endpoint: Option<&str>, region: &str, credentials: AwsCredentialProvider) -> Result<Self, StateFailure> {
         let builder = AmazonS3Builder::new().with_bucket_name(name).with_region(region).with_allow_http(true).with_credentials(credentials);
         let state = endpoint.into_iter().fold(builder, AmazonS3Builder::with_endpoint).build()?;
         Ok(Self { state: Some(Arc::new(state)), archives: Some(Arc::new(S3 { storage, bucket: name.to_owned() })) })
@@ -132,16 +132,16 @@ impl Accounts {
                     None => resolve_bucket_region(name, &ClientOptions::new()).await.map_err(StateFailure::from)?,
                 };
                 let storage = ObjectStorage::aws(&config, Location { region: Some(region.clone()), zone: None });
-                Opened::bucket(name, storage, (config.endpoint_url(), &region), credentials)?
+                Opened::bucket(name, storage, config.endpoint_url(), &region, credentials)?
             }
             Store::Cloudflare(_) => {
                 let (endpoint, key) = accounts.r2(store)?;
-                Opened::bucket(name, ObjectStorage::cloudflare(endpoint, key), (Some(endpoint), "auto"), fixed(key))?
+                Opened::bucket(name, ObjectStorage::cloudflare(endpoint, key), Some(endpoint), "auto", fixed(key))?
             }
             Store::Compatible(spec) => {
                 let [id, secret] = accounts.keys(credentials::S3, store)?;
                 let (key, endpoint) = (AccessKey { id, secret, session_token: accounts.value(S3_SESSION_TOKEN) }, spec.endpoint.as_ref().as_str());
-                Opened::bucket(name, ObjectStorage::compatible(endpoint, &spec.region, key, AddressingStyle::Path), (Some(endpoint), &spec.region), fixed(key))?
+                Opened::bucket(name, ObjectStorage::compatible(endpoint, &spec.region, key, AddressingStyle::Path), Some(endpoint), &spec.region, fixed(key))?
             }
             Store::Backblaze(_) => {
                 let [id, secret] = accounts.keys(BACKBLAZE, store)?;

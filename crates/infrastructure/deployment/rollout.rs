@@ -17,8 +17,7 @@ use crate::application::process::Launch;
 use crate::development::{Lifetime, LocalEnvironment};
 use crate::host::{Host, Run};
 use crate::plan::{Apps, Target};
-use crate::report::Plan;
-use crate::report::outcomes::ErrorReport;
+use crate::report::{ErrorReport, Plan};
 use crate::state::{DeploymentIdentity, ReleaseSource};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -80,40 +79,6 @@ pub struct Promotion {
     pub expected: Option<Fingerprint>,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-pub enum ApplyReport {
-    Applied(Box<Applied>),
-    PartialPlan(Box<Plan>),
-}
-
-impl ApplyReport {
-    pub fn of(result: Result<Applied, DeploymentError>) -> Result<Self, DeploymentError> {
-        match result {
-            Ok(applied) => Ok(Self::Applied(Box::new(applied))),
-            Err(DeploymentError::PartialPlan(plan)) => Ok(Self::PartialPlan(plan)),
-            Err(error) => Err(error),
-        }
-    }
-
-    #[must_use]
-    pub fn into_failure(self) -> Option<DeploymentError> {
-        match self {
-            Self::Applied(applied) => DeploymentError::all(applied.outcome.failures).err(),
-            Self::PartialPlan(plan) => Some(DeploymentError::PartialPlan(plan)),
-        }
-    }
-}
-
-impl fmt::Display for ApplyReport {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Applied(applied) => write!(out, "{applied}"),
-            Self::PartialPlan(plan) => write!(out, "{plan}"),
-        }
-    }
-}
-
 impl fmt::Display for Applied {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { plan, outcome: Outcome { released, removed, machines, withheld, .. } } = self;
@@ -148,7 +113,7 @@ pub(crate) fn waiting(withheld: &BTreeMap<Address, BTreeSet<Address>>) -> impl f
 
 pub async fn apply(run: &Run, document: &Document, (environment, apps): (&Target, &Apps), host: &Host) -> Result<Applied, DeploymentError> {
     if let Target::Named(name) = environment {
-        return Box::pin(crate::plan::Proposal::prepare(run, document, (name, apps), host).await?.apply(run, None)).await;
+        return Box::pin(crate::plan::Proposal::prepare(run, document, name, apps, host).await?.apply(run, None)).await;
     }
     apps.is_empty().ok_or_else(crate::plan::unselectable)?;
     let local = run.bounded(async || LocalEnvironment::declared(document, host, Lifetime::Kept, run.parallel).await).await?;

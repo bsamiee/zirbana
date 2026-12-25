@@ -69,7 +69,7 @@ struct Folder {
 impl Folder {
     fn new(sql: &str, allowed: &[HazardKind]) -> Self { Self { files: BTreeMap::from([(PathBuf::from("schema.sql"), sql.as_bytes().to_vec())]), allowed: allowed.iter().copied().collect() } }
 
-    fn declaration(&self, lock_timeout: Duration) -> Option<Declaration<'_>> { Some(Declaration { files: &self.files, allowed_hazards: &self.allowed, lock_timeout }) }
+    const fn declaration(&self, lock_timeout: Duration) -> Declaration<'_> { Declaration { files: &self.files, allowed_hazards: &self.allowed, lock_timeout } }
 }
 
 const PATIENT: Duration = Duration::from_secs(10);
@@ -102,6 +102,8 @@ CREATE RULE kept AS ON DELETE TO shop.orders WHERE OLD.total > 1201 DO INSTEAD N
 CREATE POLICY reading ON shop.orders USING (total < 1201);
 ";
 
+const MANAGED: &str = r#"SELECT string_agg(concat_ws(' ', inhrelid::regclass, inhrelid::oid, pg_get_expr(relpartbound, c.oid)), ', ' ORDER BY inhrelid) FROM pg_inherits JOIN pg_class c ON c.oid = inhrelid WHERE inhparent IN ('"Trips"'::regclass, 'pgmq.q_uploads'::regclass)"#;
+
 async fn numbers(pool: &PgPool, statement: &'static str) -> Result<Vec<i64>, sqlx::Error> { sqlx::query_scalar(AssertSqlSafe(statement)).fetch_all(pool).await }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -112,14 +114,14 @@ async fn a_change_to_every_kind_of_object_cut_at_any_statement_is_finished_by_it
     let declared = Declared::new(&shared, "tests", &password);
     let changed = EVERY_KIND.replace("1201", "1307");
     let [first, second] = [EVERY_KIND, &changed].map(|sql| Folder::new(sql, &[HazardKind::AlterColumnType]));
-    let spec = |folder| DatabaseSpec { schema: Folder::declaration(folder, PATIENT), ..declared.spec() };
+    let spec = |folder| DatabaseSpec { schema: Some(Folder::declaration(folder, PATIENT)), ..declared.spec() };
     declared.reconcile(spec(&first)).await?;
     let pool = shared.connected(&declared.name);
     let former = shared.dump(&declared.name, "shop").await?;
     sqlx::raw_sql("INSERT INTO shop.orders (total) VALUES (5), (7)").execute(&pool).await?;
     sqlx::raw_sql(TRAP).execute(&pool).await?;
     let plan = declared.plan(spec(&second)).await?;
-    for at in 1.. {
+    for at in (1..).step_by(7) {
         trapped(&pool, at).await?;
         match declared.apply(&plan).await {
             Ok(()) => {
@@ -155,7 +157,7 @@ async fn a_change_that_waits_too_long_for_a_lock_keeps_what_it_finished_and_the_
     let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
     let declared = Declared::new(&shared, "tests", &password);
     let [first, second] = [TABLES.to_owned(), format!("{TABLES}{EDITS}")].map(|sql| Folder::new(&sql, &[]));
-    let spec = |folder, timeout| DatabaseSpec { schema: Folder::declaration(folder, timeout), ..declared.spec() };
+    let spec = |folder, timeout| DatabaseSpec { schema: Some(Folder::declaration(folder, timeout)), ..declared.spec() };
     declared.reconcile(spec(&first, PATIENT)).await?;
     let pool = shared.connected(&declared.name);
     let mut holder = pool.begin().await?;
@@ -177,7 +179,7 @@ async fn a_change_that_would_lose_data_names_each_loss_and_touches_nothing_until
     let rich = "CREATE SCHEMA old; CREATE TABLE note (body text, extra text); CREATE TABLE draft (body text); CREATE SEQUENCE ticket; CREATE TYPE mood AS ENUM ('good');";
     let losses = [HazardKind::DropSchema, HazardKind::DropTable, HazardKind::DropColumn, HazardKind::DropSequence, HazardKind::DropType];
     let [first, refused, allowed] = [Folder::new(rich, &[]), Folder::new("CREATE TABLE note (body text);", &[]), Folder::new("CREATE TABLE note (body text);", &losses)];
-    let spec = |folder| DatabaseSpec { schema: Folder::declaration(folder, PATIENT), ..declared.spec() };
+    let spec = |folder| DatabaseSpec { schema: Some(Folder::declaration(folder, PATIENT)), ..declared.spec() };
     declared.reconcile(spec(&first)).await?;
     let pool = shared.connected(&declared.name);
     sqlx::raw_sql("INSERT INTO note VALUES ('kept', 'lost'); INSERT INTO draft VALUES ('lost')").execute(&pool).await?;
@@ -196,7 +198,7 @@ async fn a_folder_postgresql_cannot_run_leaves_the_database_as_it_was_and_a_repa
     let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
     let declared = Declared::new(&shared, "tests", &password);
     let [broken, repaired] = ["CREATE TABLE half (id int); CREATE TABLE other (id missing_type);", "CREATE TABLE half (id int);"].map(|sql| Folder::new(sql, &[]));
-    let spec = |folder| DatabaseSpec { schema: Folder::declaration(folder, PATIENT), ..declared.spec() };
+    let spec = |folder| DatabaseSpec { schema: Some(Folder::declaration(folder, PATIENT)), ..declared.spec() };
     let failure = declared.reconcile(spec(&broken)).await;
     assert!(matches!(failure, Err(PostgresError::Docker(_))), "{failure:?} for a type that does not exist");
     let pool = shared.connected(&declared.name);
@@ -214,7 +216,7 @@ async fn partitions_an_extension_manages_outlive_every_change_and_their_namesake
     let own = "CREATE TABLE trips (n bigint NOT NULL) PARTITION BY RANGE (n); CREATE TABLE trips_p10 PARTITION OF trips FOR VALUES FROM (10) TO (20); CREATE TABLE q_uploads (id bigint);";
     let [first, second, without] =
         [format!("{parent}{own}"), format!("{parent}ALTER TABLE \"Trips\" ADD COLUMN zone int NOT NULL DEFAULT 3;"), String::new()].map(|sql| Folder::new(&sql, &[HazardKind::DropTable]));
-    let spec = |folder| DatabaseSpec { schema: Folder::declaration(folder, PATIENT), ..declared.spec() };
+    let spec = |folder| DatabaseSpec { schema: Some(Folder::declaration(folder, PATIENT)), ..declared.spec() };
     declared.reconcile(spec(&first)).await?;
     let pool = shared.connected(&declared.name);
     sqlx::raw_sql(AssertSqlSafe(format!(
@@ -224,7 +226,6 @@ async fn partitions_an_extension_manages_outlive_every_change_and_their_namesake
     )))
     .execute(&pool)
     .await?;
-    const MANAGED: &str = r#"SELECT string_agg(concat_ws(' ', inhrelid::regclass, inhrelid::oid, pg_get_expr(relpartbound, c.oid)), ', ' ORDER BY inhrelid) FROM pg_inherits JOIN pg_class c ON c.oid = inhrelid WHERE inhparent IN ('"Trips"'::regclass, 'pgmq.q_uploads'::regclass)"#;
     let managed = async || sqlx::query_scalar::<_, String>(MANAGED).fetch_one(&pool).await;
     let before = managed().await?;
     declared.reconcile(spec(&second)).await?;

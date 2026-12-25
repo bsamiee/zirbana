@@ -229,7 +229,7 @@ impl Model {
         let held = count(|job| matches!(job.state, State::Held { .. }));
         if is_stream {
             let lag = self.group.map_or(0, |group| self.log.len().saturating_sub(group) + ready.len() + later.len());
-            return Counts { position: self.finished_through(), lag, leased: held, ..Counts::default() };
+            return Counts { leased: held, position: self.finished_through(), lag, ..Counts::default() };
         }
         let dead = self.jobs.iter().filter(|job| matches!(job.state, State::Dead(_))).count();
         Counts { ready: ready.len(), delayed: count(|job| job.state == State::Waiting && !job.is_suspended()), leased: held, suspended: count(Job::is_suspended), dead, ..Counts::default() }
@@ -262,9 +262,9 @@ fn config() -> WorkerConfig {
 fn positive(length: Duration) -> PositiveDuration { PositiveDuration::new(length).unwrap_or(PositiveDuration::MAX) }
 
 impl<S: Store> Run<'_, S> {
-    fn leased(&self, lease: Leased) -> Option<(usize, Lease)> {
+    fn leased(&self, chosen: Leased) -> Option<(usize, Lease)> {
         let held = self.leases.iter().filter(|(_, lease)| self.in_hand.contains(&lease.delivery)).collect::<Vec<_>>();
-        match lease {
+        match chosen {
             Leased::InHand(index) => (!held.is_empty()).then(|| (*index.get(&held)).clone()),
             Leased::Ever(index) => (!self.leases.is_empty()).then(|| index.get(&self.leases).clone()),
         }
@@ -273,8 +273,8 @@ impl<S: Store> Run<'_, S> {
     async fn send(&mut self, key: Option<&'static str>, delay: u32) -> Result<(), Failed> {
         self.sent += 1;
         let number = self.sent;
-        let job = NewJob { key: key.map(str::to_owned), delay: PositiveDuration::new(STEP * delay).filter(|_| !S::IS_STREAM), ..NewJob::new(&number)? };
-        let id = self.store.send(&job).await?;
+        let sending = NewJob { key: key.map(str::to_owned), delay: PositiveDuration::new(STEP * delay).filter(|_| !S::IS_STREAM), ..NewJob::new(&number)? };
+        let id = self.store.send(&sending).await?;
         if S::IS_STREAM {
             self.model.log.push((number, key));
             return Ok(());
@@ -327,9 +327,9 @@ impl<S: Store> Run<'_, S> {
         });
         let (operation, delay) = (recorded.filter(|_| is_replaying).unwrap_or(stated.0), STEP * (stated.1 + 1));
         let Some(client) = self.workers.get(worker) else { return Ok(()) };
-        let text = result.as_deref().map(to_raw_value).transpose()?;
+        let recording = result.as_deref().map(to_raw_value).transpose()?;
         let answer = match operation.kind {
-            OperationKind::Step => client.step(&lease, &operation.name, text).await.map(|held| held.map(|text| text.get().trim_matches('"').to_owned())),
+            OperationKind::Step => client.step(&lease, &operation.name, recording).await.map(|held| held.map(|text| text.get().trim_matches('"').to_owned())),
             OperationKind::Sleep => client.sleep(&lease, positive(delay)).await.map(|woke| woke.then(|| "true".to_owned())),
             OperationKind::Wait => client.wait(&lease, &operation.name, positive(delay)).await.map(|received| {
                 received.map(|received| match received {
@@ -377,12 +377,12 @@ impl<S: Store> Run<'_, S> {
         Ok(())
     }
 
-    async fn cancel(&mut self, job: Index) -> Result<(), Failed> {
+    async fn cancel(&mut self, chosen: Index) -> Result<(), Failed> {
         let named = self.model.jobs.iter().filter_map(|job| Some((job.number, job.id.clone()?))).collect::<Vec<_>>();
         if named.is_empty() {
             return Ok(());
         }
-        let (number, id) = job.get(&named);
+        let (number, id) = chosen.get(&named);
         let Some(answer) = self.store.cancel(id).await? else { return Ok(()) };
         let open = self.model.job(*number).filter(|job| job.is_open());
         assert_eq!(answer, open.map(|job| job.state = State::Cancelled).is_some(), "cancelling {number}");
@@ -478,7 +478,7 @@ impl<S: Store> Run<'_, S> {
         }
         let [idle, _] = &self.workers;
         let unexpected = timeout(Duration::from_millis(20), work(idle)).await;
-        assert!(self.model.clone().lease(S::IS_STREAM, S::LEASE_SCAN).len() > 0 || unexpected.is_err(), "{unexpected:?} was handed over with nothing due: {:#?}", self.model);
+        assert!(!self.model.clone().lease(S::IS_STREAM, S::LEASE_SCAN).is_empty() || unexpected.is_err(), "{unexpected:?} was handed over with nothing due: {:#?}", self.model);
         for job in &self.model.jobs {
             let Some(status) = self.store.status(job.id.as_deref().unwrap_or_default()).await? else { continue };
             let is_agreed = match (&job.state, status) {

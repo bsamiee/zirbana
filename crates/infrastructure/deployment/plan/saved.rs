@@ -5,7 +5,6 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_with::serde_as;
-use zirbana::environment::Environment;
 use zirbana::names::Name;
 use zirbana::project::{Document, Version};
 use zirbana::reference::{Address, Segment};
@@ -14,6 +13,7 @@ use zirbana_state::records::Fingerprint;
 
 use super::{Apps, Proposal, Review, environment, observe};
 use crate::DeploymentError;
+use crate::apply::graph::Assignment;
 use crate::host::{Host, Run};
 use crate::rollout::Applied;
 use crate::state::{Exposed, Snapshot};
@@ -38,16 +38,12 @@ pub struct Executable {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Executable {
-    pub(super) async fn capture(
-        (document, named, host): (&Document, &Environment, &Host),
-        apps: &Apps,
-        graph: &Graph<Address, Value>,
-        (basis, key): (&BTreeMap<Address, Fingerprint>, &SecretString),
-    ) -> Result<Self, DeploymentError> {
+    pub(super) async fn capture(assignment: &Assignment<'_>, graph: &Graph<Address, Value>, basis: &BTreeMap<Address, Fingerprint>, key: &SecretString) -> Result<Self, DeploymentError> {
+        let (document, host) = (assignment.operator.document, assignment.operator.host);
         Ok(Self {
             backend: document.backend.clone(),
-            environment: named.id.name().clone(),
-            apps: apps.clone(),
+            environment: assignment.named.id.name().clone(),
+            apps: assignment.apps.clone(),
             engine: engine(host).await?,
             definition: Fingerprint::of(document)?,
             basis: basis.clone(),
@@ -60,7 +56,7 @@ impl Executable {
         let named = environment(document, &self.environment)?;
         (self.backend == document.backend && self.definition == Fingerprint::of(document)?).ok_or_else(|| self.stale("the backend definition changed"))?;
         (self.engine == engine(host).await?).ok_or_else(|| self.stale("the engine version changed"))?;
-        let Proposal { plan, deployment, .. } = run.bounded(async || Box::pin(observe(run, document, (named, &self.apps), host, Review::Execute(self))).await).await?;
+        let Proposal { plan, deployment, .. } = run.bounded(async || Box::pin(observe(run, document, named, &self.apps, host, Review::Execute(self))).await).await?;
         match deployment {
             Some(deployment) if !plan.partial() => Box::pin(crate::apply::apply(run, plan, deployment, None)).await,
             _ => Err(DeploymentError::PartialPlan(Box::new(plan))),

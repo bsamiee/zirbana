@@ -1,3 +1,4 @@
+use core::future::ready;
 use core::time::Duration;
 
 use tokio::time::error::Elapsed;
@@ -31,17 +32,17 @@ pub trait Store {
 
     fn pass(&self, time: Duration) -> impl Future<Output = Result<(), JobsError>>;
 
-    fn maintain(&self) -> impl Future<Output = Result<(), JobsError>> { core::future::ready(Ok(())) }
+    fn maintain(&self) -> impl Future<Output = Result<(), JobsError>> { ready(Ok(())) }
 
-    fn cancel(&self, _: &str) -> impl Future<Output = Result<Option<bool>, JobsError>> { core::future::ready(Ok(None)) }
+    fn cancel(&self, _: &str) -> impl Future<Output = Result<Option<bool>, JobsError>> { ready(Ok(None)) }
 
-    fn complete(&self, _: &Lease) -> impl Future<Output = Option<Result<bool, JobsError>>> { core::future::ready(None) }
+    fn complete(&self, _: &Lease) -> impl Future<Output = Option<Result<bool, JobsError>>> { ready(None) }
 
-    fn move_group(&self, _: Option<u64>) -> impl Future<Output = Result<bool, JobsError>> { core::future::ready(Ok(false)) }
+    fn move_group(&self, _: Option<u64>) -> impl Future<Output = Result<bool, JobsError>> { ready(Ok(false)) }
 
-    fn status(&self, _: &str) -> impl Future<Output = Result<Option<JobStatus>, JobsError>> { core::future::ready(Ok(None)) }
+    fn status(&self, _: &str) -> impl Future<Output = Result<Option<JobStatus>, JobsError>> { ready(Ok(None)) }
 
-    fn counts(&self) -> impl Future<Output = Result<Option<Counts>, JobsError>> { core::future::ready(Ok(None)) }
+    fn counts(&self) -> impl Future<Output = Result<Option<Counts>, JobsError>> { ready(Ok(None)) }
 }
 
 impl Store for MemoryQueue {
@@ -50,13 +51,13 @@ impl Store for MemoryQueue {
 
     fn worker(&self, config: WorkerConfig) -> Worker { self.worker(config) }
 
-    async fn send(&self, job: &NewJob) -> Result<String, JobsError> { Ok(self.send(job.clone())) }
+    fn send(&self, job: &NewJob) -> impl Future<Output = Result<String, JobsError>> { ready(Ok(self.send(job.clone()))) }
 
-    async fn signal(&self, name: &str, payload: u32) -> Result<usize, JobsError> { self.signal(name.to_owned(), &payload) }
+    fn signal(&self, name: &str, payload: u32) -> impl Future<Output = Result<usize, JobsError>> { ready(self.signal(name.to_owned(), &payload)) }
 
-    async fn replay(&self, id: &str) -> Result<Replay, JobsError> { Ok(self.replay(id)) }
+    fn replay(&self, id: &str) -> impl Future<Output = Result<Replay, JobsError>> { ready(Ok(self.replay(id))) }
 
-    async fn dead_letters(&self) -> Result<Vec<DeadLetter>, JobsError> { Ok(self.dead_letters()) }
+    fn dead_letters(&self) -> impl Future<Output = Result<Vec<DeadLetter>, JobsError>> { ready(Ok(self.dead_letters())) }
 
     async fn pass(&self, time: Duration) -> Result<(), JobsError> {
         time::advance(time).await;

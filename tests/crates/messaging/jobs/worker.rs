@@ -2,7 +2,7 @@ use core::cell::{Cell, RefCell};
 use core::future::pending;
 use core::num::NonZero;
 use core::time::Duration;
-use std::panic::panic_any;
+use std::panic::resume_unwind;
 
 use opentelemetry::global::set_text_map_propagator;
 use opentelemetry::trace::{TraceContextExt, TraceId, TracerProvider};
@@ -66,7 +66,7 @@ async fn a_failing_handler_is_tried_again_after_a_doubling_wait_until_its_attemp
         seen.borrow_mut().push((delivery.envelope().lease.attempt.get(), opened.elapsed().as_secs()));
         match failing {
             Failing::Returned => Outcome::Retry { delay: None },
-            Failing::Panicked => panic_any("the handler failed"),
+            Failing::Panicked => resume_unwind(Box::new("the handler failed")),
             Failing::Hung => pending().await,
         }
     });
@@ -121,7 +121,8 @@ async fn a_worker_suspended_past_its_lease_cancels_its_handler_and_hands_the_job
             stop.notify_one();
             return Outcome::Completed;
         }
-        reasons.borrow_mut().push(delivery.cancelled().await);
+        let reason = delivery.cancelled().await;
+        reasons.borrow_mut().push(reason);
         Outcome::Completed
     });
     let suspended = async {

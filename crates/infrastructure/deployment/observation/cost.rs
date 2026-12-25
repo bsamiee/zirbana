@@ -20,7 +20,7 @@ use crate::accounts::requirements::Scope;
 use crate::accounts::{AccountError, BillingScope, Offering};
 use crate::host::{Host, Run};
 use crate::operator::Operator;
-use crate::report::outcomes::Outcome;
+use crate::report::Outcome;
 
 #[derive(Debug, Serialize)]
 pub struct Report<'document> {
@@ -86,59 +86,13 @@ impl fmt::Display for Report<'_> {
             billing.accounts.iter().try_for_each(|account| {
                 write!(out, "  {} · ", account.environment_machines.iter().format(", "))?;
                 match &account.evidence {
-                    Ok(statement) => write_statement(out, statement),
+                    Ok(statement) => write!(out, "{statement}"),
                     Err(error) => writeln!(out, "billing failed · {}", std::error::Report::new(error)),
                 }
             })?;
             billing.unsupported.iter().try_for_each(|machine| writeln!(out, "  {machine} · billing unavailable"))
         })
     }
-}
-
-fn write_statement(out: &mut fmt::Formatter<'_>, statement: &Statement) -> fmt::Result {
-    write!(out, "{}", statement.provider)?;
-    statement.billing_account_id.iter().try_for_each(|account| write!(out, " account {account}"))?;
-    statement.project_billing.iter().try_for_each(|billing| {
-        let status = if billing.billing_enabled { "billing enabled" } else { "billing disabled" };
-        write!(out, " · project {} · {status}", billing.project_id)
-    })?;
-    writeln!(out)?;
-    statement.balances.iter().try_for_each(|balance| {
-        write!(out, "    balance · {} {}", balance.name, balance.amount)?;
-        balance.reported.iter().try_for_each(|at| write!(out, " · reported {at}"))?;
-        writeln!(out)
-    })?;
-    statement.subscriptions.iter().try_for_each(|subscription| {
-        write!(out, "    subscription · {}", subscription.id)?;
-        [subscription.name.as_deref(), subscription.status.as_deref()].into_iter().flatten().filter(|part| !part.is_empty()).try_for_each(|part| write!(out, " · {part}"))?;
-        [("total", subscription.total_price), ("renewal", subscription.renewal_price)].into_iter().filter_map(|(kind, amount)| Some((kind, amount?))).try_for_each(|(kind, amount)| {
-            write!(out, " · {kind} {amount}")?;
-            subscription.currency_code.iter().try_for_each(|currency| write!(out, " {currency}"))
-        })?;
-        subscription.next_billing_at.iter().try_for_each(|at| write!(out, " · next charge {at}"))?;
-        subscription.expires_at.iter().try_for_each(|at| write!(out, " · ends {at}"))?;
-        subscription.is_auto_renewed.iter().try_for_each(|renews| write!(out, " · {}", if *renews { "auto-renew" } else { "no auto-renew" }))?;
-        writeln!(out)
-    })?;
-    statement.charges.iter().try_for_each(|charge| {
-        write!(out, "    {} · {} {}", charge.period_start, charge.billed_cost, charge.billing_currency)?;
-        [
-            charge.region_id.as_deref(),
-            charge.service_name.as_deref(),
-            charge.sku_id.as_deref(),
-            charge.resource_id.as_deref(),
-            charge.resource_group.as_deref(),
-            charge.sub_account_id.as_deref(),
-            charge.description.as_deref(),
-            charge.owner.as_ref().map(ToString::to_string).as_deref(),
-            charge.estimated.then_some("estimated"),
-        ]
-        .into_iter()
-        .flatten()
-        .try_for_each(|part| write!(out, " · {part}"))?;
-        writeln!(out)
-    })?;
-    statement.warnings.iter().try_for_each(|warning| writeln!(out, "    Unknown · {warning}"))
 }
 
 pub async fn read<'document>(run: &Run, document: &'document Document, environment: &Name, host: &Host, billed: Option<Range<Date>>) -> Result<Report<'document>, DeploymentError> {

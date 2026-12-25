@@ -124,18 +124,15 @@ impl<P> ServiceBinding<'_, P> {
     fn connection<'held>(&'held self, app: &'held App, request: &Request, credentials: &BTreeMap<&str, Credential<'held>>) -> Result<Connection<'held>, PlanError> {
         let (login, native_name) = (self.credential_name(), self.share.native_name.as_str());
         let absent = |role: &str| PlanError::unconnected(Subject::from(self.instance.address()), format!("holds no credential for `{role}`"));
-        let password = |role: &str| match credentials.get(role) {
-            Some(Credential::Password(password)) => Ok(*password),
-            _ => Err(absent(role)),
-        };
-        match (request, &self.queue, credentials.get(login)) {
-            (Request::Postgres(_), ..) => Ok(Connection::Database { native_name: self.share.object(), login, password: password(login)?, reader: password(&engine_role(login, EngineRole::Reader))? }),
-            (Request::Cache(_) | Request::Kv(_), ..) => Ok(Connection::Prefix { native_name, password: password(login)? }),
-            (Request::Stream(_), ..) => Ok(Connection::Stream { native_name, app: app.id.name(), password: password(login)? }),
-            (_, Some(QueueBinding { name, role }), _) => Ok(Connection::Queue { name, role: role.as_deref().unwrap_or(native_name), database: native_name, password: password(login)? }),
-            (Request::Bucket(_), _, Some(Credential::Key { id, secret })) => Ok(Connection::Bucket { native_name: self.share.object(), id, secret }),
-            _ => Err(absent(login)),
-        }
+        let password = |role: &str| if let Some(Credential::Password(password)) = credentials.get(role) { Ok(*password) } else { Err(absent(role)) };
+        Ok(match (request, &self.queue) {
+            (Request::Postgres(_), _) => Connection::Database { native_name: self.share.object(), login, password: password(login)?, reader: password(&engine_role(login, EngineRole::Reader))? },
+            (Request::Cache(_) | Request::Kv(_), _) => Connection::Prefix { native_name, password: password(login)? },
+            (Request::Stream(_), _) => Connection::Stream { native_name, app: app.id.name(), password: password(login)? },
+            (_, Some(QueueBinding { name, .. })) => Connection::Queue { name, role: login, database: native_name, password: password(login)? },
+            _ if let Some(Credential::Key { id, secret }) = credentials.get(login) => Connection::Bucket { native_name: self.share.object(), id, secret },
+            _ => return Err(absent(login)),
+        })
     }
 }
 
@@ -263,6 +260,12 @@ fn addressed<K>(
     let absent = |property| PlanError::unconnected(service(instance), format!("supplies no {property} value for {category}"));
     let endpoint = endpoint(category, instance, engine, target, access)?;
     let (host, port, tls) = (&endpoint.host, endpoint.port, endpoint.tls != Tls::Disabled);
+    let relational = match connection {
+        Connection::Database { native_name, login, password, .. } => Some((login, password, native_name)),
+        Connection::Stream { native_name, password, .. } => Some((native_name, password, native_name)),
+        Connection::Queue { role, database, password, .. } => Some((role, password, database)),
+        Connection::Prefix { .. } | Connection::Bucket { .. } => None,
+    };
     let value = |property| {
         let postgres = |user: &str, password: &SecretString, database: &str| {
             let (server, listening, database) = match (property, &endpoint.pool, &endpoint.reader) {
@@ -270,18 +273,16 @@ fn addressed<K>(
                 (Property::ReadUrl, _, Some((reader, listening))) => (reader, *listening, database),
                 _ => (host, port, database),
             };
-            located("postgresql", server, listening, (user, password), database, Some(endpoint.tls)).map_err(malformed)
+            located("postgresql", server, listening, user, password, database, Some(endpoint.tls)).map_err(malformed)
         };
         let text = match (connection, property) {
             (_, Property::Tls) => tls.to_string(),
             (Connection::Database { password, .. } | Connection::Prefix { password, .. }, Property::Password) => return Ok(password.clone()),
             (Connection::Bucket { secret, .. }, Property::SecretAccessKey) => return Ok(secret.clone()),
             (Connection::Bucket { id, .. }, Property::AccessKeyId) => return Ok(id.clone()),
-            (Connection::Database { native_name, login, password, .. }, Property::Url | Property::PoolUrl) => return postgres(login, password, native_name),
-            (Connection::Stream { native_name, password, .. }, Property::Url | Property::PoolUrl) => return postgres(native_name, password, native_name),
+            (_, Property::Url | Property::PoolUrl) if let Some((user, password, database)) = relational => return postgres(user, password, database),
             (Connection::Database { native_name, login, reader, .. }, Property::ReadUrl) => return postgres(&engine_role(login, EngineRole::Reader), reader, native_name),
-            (Connection::Queue { role, database, password, .. }, Property::Url | Property::PoolUrl) => return postgres(role, password, database),
-            (Connection::Prefix { native_name, password }, Property::Url) => return located(if tls { "rediss" } else { "redis" }, host, port, (native_name, password), "", None).map_err(malformed),
+            (Connection::Prefix { native_name, password }, Property::Url) => return located(if tls { "rediss" } else { "redis" }, host, port, native_name, password, "", None).map_err(malformed),
             (Connection::Database { .. } | Connection::Prefix { .. }, Property::Host) => host_name(host),
             (Connection::Database { .. } | Connection::Prefix { .. }, Property::Port) => port.to_string(),
             (Connection::Database { login, .. }, Property::User) => (*login).to_owned(),
@@ -376,7 +377,7 @@ fn endpoint<'target>(category: ServiceKind, instance: &Name, engine: Option<Serv
     }
 }
 
-fn located(scheme: &str, host: &Host<String>, port: NonZero<u16>, (user, password): (&str, &SecretString), path: &str, tls: Option<Tls>) -> Result<SecretString, String> {
+fn located(scheme: &str, host: &Host<String>, port: NonZero<u16>, user: &str, password: &SecretString, path: &str, tls: Option<Tls>) -> Result<SecretString, String> {
     let mut url = Url::parse(&format!("{scheme}://{host}:{port}")).map_err(|source| source.to_string())?;
     let refused = |()| format!("is at {scheme}://{host}:{port}, which holds no login or path");
     if !path.is_empty() {

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use futures::future;
 use futures::future::OptionFuture;
 use itertools::Itertools;
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use semver::Version;
 use tokio::task;
@@ -20,25 +20,19 @@ use zirbana_docker::expiry::Sweep;
 use zirbana_docker::images::Image;
 use zirbana_docker::projects::removal::Scope;
 use zirbana_docker::{Docker, DockerError};
-use zirbana_filesystem::existing;
 use zirbana_filesystem::locks::{Access, Lock};
+use zirbana_filesystem::{Cache, existing};
 use zirbana_machine::Machine;
-use zirbana_registry::AuthConfig;
 use zirbana_service_manager::supervision::Logs;
 use zirbana_service_manager::{InstalledService, ServiceError, ServiceManager};
 
 use crate::DeploymentError;
-use crate::application::image::evaluator;
 use crate::development::{checkouts, guest, sessions};
 use crate::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX, SESSION_NAME};
 use crate::host::processors;
 use crate::machines::bootstrap::{CLEANUP_INTERVAL, cleanup_name, current_engine, engine_path};
 use crate::machines::daemons::{manager, scope_of};
 use crate::ownership::{NAMESPACE, WorkloadLabel, home_identity};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const RETENTION: SignedDuration = SignedDuration::from_hours(30 * 24);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -87,9 +81,9 @@ pub async fn collect(home: EngineHome<'_>) -> Result<(), DeploymentError> {
     let services = Machine::Local.while_locked(&installation, scope_of(home.scope()).into(), pruning, |failed| NEVec::new(ServiceError::from(failed)));
     let caches = async {
         let snapshots = async { WorkingTree::prune(home.path(Location::Directory(Directory::Snapshots)), now - CLEANUP_INTERVAL).await };
-        let (snapshots, readings) = tokio::join!(snapshots, async { evaluator(home, AuthConfig::default()).prune(now - RETENTION).await });
+        let (snapshots, readings) = tokio::join!(snapshots, Cache::prune(home.path(Location::Directory(Directory::Readings))));
         let (snapshots, unread) = snapshots.unwrap_or_else(|failure| (0, vec![failure.into()]));
-        tracing::info!(snapshots, readings = readings.as_ref().copied().unwrap_or_default(), "removed expired build inputs");
+        tracing::info!(snapshots, readings = readings.as_ref().copied().unwrap_or_default(), "removed build inputs nothing needs");
         DeploymentError::all(unread.into_iter().map(DeploymentError::from).chain(readings.err().map(DeploymentError::from)))
     };
     let objects = async {

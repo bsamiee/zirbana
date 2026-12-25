@@ -35,7 +35,7 @@ const SOCKET: &str = "sock/docker.sock";
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Default)]
-pub(crate) struct Needed {
+pub struct Needed {
     pub needs_tools: bool,
     pub change: Option<Change>,
 }
@@ -117,7 +117,13 @@ fn is_denied(failure: &DockerError) -> bool { matches!(failure, DockerError::Unr
 
 // --- [VIRTUAL_MACHINE]
 
-fn lima(home: EngineHome<'_>, path: &OsStr) -> Result<Lima, LimaError> { Lima::new(home.path(Location::Limactl), home.path(Location::Directory(Directory::Lima)), path) }
+async fn lima(client: &crate::host::Host) -> Result<Lima, DeploymentError> {
+    let canonical = fs_err::tokio::canonicalize(&client.home).await?;
+    let home = EngineHome::User(&canonical);
+    Ok(Lima::new(home.path(Location::Limactl), home.path(Location::Directory(Directory::Lima)), &client.path)?)
+}
+
+fn is_managed(home: EngineHome<'_>) -> Result<bool, DockerError> { Ok(SYSTEM == Os::Macos && endpoint(home)?.is_none()) }
 
 #[must_use]
 pub fn configuration(settings: &zirbana::machine::Docker) -> Configuration {
@@ -174,11 +180,10 @@ async fn provisioned(settings: &zirbana::machine::Docker, held: Option<&Instance
 
 pub(crate) async fn needed(document: &Document, client: &crate::host::Host, needs: bool) -> Result<Needed, DeploymentError> {
     let home = EngineHome::User(&client.home);
-    if SYSTEM == Os::Linux || endpoint(home)?.is_some() {
+    if !is_managed(home)? {
         return Ok(Needed::default());
     }
-    let canonical = fs_err::tokio::canonicalize(&client.home).await?;
-    let lima = lima(EngineHome::User(&canonical), &client.path)?;
+    let lima = lima(client).await?;
     let change = match lima.instance(LIMA_INSTANCE).await {
         Err(LimaError::NotInstalled { .. }) => None,
         found => Some(match found? {
@@ -194,7 +199,7 @@ pub(crate) async fn needed(document: &Document, client: &crate::host::Host, need
 
 pub(crate) async fn converge(document: &Document, client: &crate::host::Host, needs: bool, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let home = EngineHome::User(&client.home);
-    if SYSTEM == Os::Linux || endpoint(home)?.is_some() {
+    if !is_managed(home)? {
         return Ok(());
     }
     let _starting = Lock::acquire_async(home.path(Location::GuestLock), Access::Exclusive).await?;
@@ -211,8 +216,7 @@ pub(crate) async fn converge(document: &Document, client: &crate::host::Host, ne
             Change::Create => provisioned(&document.local.docker, None).await?,
             _ => configuration(&document.local.docker),
         };
-        let canonical = fs_err::tokio::canonicalize(&client.home).await?;
-        lima(EngineHome::User(&canonical), &client.path)?.apply(LIMA_INSTANCE, &configuration, &change).await?;
+        lima(client).await?.apply(LIMA_INSTANCE, &configuration, &change).await?;
     }
     Ok(services.apply(&agent(client, document.local.docker.start).await?, bound).await?)
 }
@@ -224,23 +228,20 @@ pub(crate) async fn restarted(home: EngineHome<'_>, change: Option<&Change>) -> 
 }
 
 pub(crate) async fn agent(client: &crate::host::Host, start: Option<DockerStart>) -> Result<Plan, DeploymentError> {
-    let home = EngineHome::User(&client.home);
-    match SYSTEM {
-        Os::Macos if endpoint(home)?.is_none() => {
-            let services = manager(Machine::Local, &client.home);
-            let canonical = fs_err::tokio::canonicalize(&client.home).await?;
-            let agent = login_service(EngineHome::User(&canonical))?;
-            let (name, observed) = (agent.id.name.clone(), services.observe(&agent.id.name, &[]).await?);
-            let wanted = matches!(start, Some(DockerStart::Login)).then_some(agent);
-            Ok(services.plan(&name, wanted.as_slice(), &observed)?)
-        }
-        Os::Linux | Os::Macos => Ok(Plan::default()),
+    if !is_managed(EngineHome::User(&client.home))? {
+        return Ok(Plan::default());
     }
+    let services = manager(Machine::Local, &client.home);
+    let canonical = fs_err::tokio::canonicalize(&client.home).await?;
+    let agent = login_service(EngineHome::User(&canonical))?;
+    let (name, observed) = (agent.id.name.clone(), services.observe(&agent.id.name, &[]).await?);
+    let wanted = matches!(start, Some(DockerStart::Login)).then_some(agent);
+    Ok(services.plan(&name, wanted.as_slice(), &observed)?)
 }
 
 pub fn login_service(home: EngineHome<'_>) -> Result<Service, DeploymentError> {
     let folders = home.path(Location::Directory(Directory::Lima));
-    let lima = lima(home, OsStr::new(Manager::Launchd.default_path()))?;
+    let lima = Lima::new(home.path(Location::Limactl), folders.clone(), OsStr::new(Manager::Launchd.default_path()))?;
     let text = |path: &OsStr| path.to_str().map(str::to_owned).ok_or_else(|| DeploymentError::from(std::io::Error::from(std::io::ErrorKind::InvalidFilename)));
     let arguments = ["-k".to_owned(), text(home.path(Location::GuestLock).as_os_str())?, text(home.path(Location::Limactl).as_os_str())?];
     Ok(Service {

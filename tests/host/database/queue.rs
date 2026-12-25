@@ -193,7 +193,7 @@ impl Store for Relayed {
     async fn counts(&self) -> Result<Option<Counts>, JobsError> { self.target.counts().await }
 }
 
-fn modelled<S: Store>(cases: u32, store: impl AsyncFn(&Shared, Held) -> Result<S, Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
+fn modelled<S: Store>(cases: u32, open: &impl AsyncFn(&Shared, Held) -> Result<S, Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
     let runtime = Builder::new_current_thread().enable_all().build()?;
     let opening = runtime.block_on(async {
         let server = shared::postgres().await?;
@@ -204,7 +204,7 @@ fn modelled<S: Store>(cases: u32, store: impl AsyncFn(&Shared, Held) -> Result<S
     TestRunner::new(ProptestConfig::with_cases(cases)).run(&commands(), |commands| {
         let held = Held { pool: pool.clone(), jobs: jobs.clone(), name: format!("orders-{}", queues.fetch_add(1, Ordering::Relaxed)) };
         runtime.block_on(async {
-            let store = store(&server, held).await.map_err(|failure| TestCaseError::fail(failure.to_string()))?;
+            let store = open(&server, held).await.map_err(|failure| TestCaseError::fail(failure.to_string()))?;
             Ok(follows(&store, &commands).await?)
         })
     })?;
@@ -217,7 +217,7 @@ fn modelled<S: Store>(cases: u32, store: impl AsyncFn(&Shared, Held) -> Result<S
 
 #[test]
 fn a_queue_in_postgresql_follows_the_model() -> Result<(), Box<dyn Error>> {
-    modelled(64, async |_, held| {
+    modelled(64, &async |_, held| {
         Schema::default().define(&held.pool, &local(&held.name)).await?;
         Ok(held)
     })
@@ -225,7 +225,7 @@ fn a_queue_in_postgresql_follows_the_model() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn a_consumer_group_follows_the_model_in_the_order_of_each_key() -> Result<(), Box<dyn Error>> {
-    modelled(64, async |_, held| {
+    modelled(64, &async |_, held| {
         let storage = StreamStorage { partition_size: const { NonZero::new(4).unwrap() }, max_bytes: None };
         Schema::default().define(&held.pool, &QueueDefinition { stream: Some(storage), ..local(&held.name) }).await?;
         Ok(Streamed(held))
@@ -235,7 +235,7 @@ fn a_consumer_group_follows_the_model_in_the_order_of_each_key() -> Result<(), B
 #[test]
 fn a_queue_behind_a_relay_follows_the_model() -> Result<(), Box<dyn Error>> {
     let sending = OnceCell::new();
-    modelled(24, async |server, held| {
+    modelled(24, &async |server, held| {
         let schema = Schema::default();
         let source = sending.get_or_try_init(async || installed(server, "source", &[]).await).await?.clone();
         schema.define(&held.pool, &local(&held.name)).await?;

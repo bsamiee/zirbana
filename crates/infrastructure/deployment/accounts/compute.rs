@@ -3,17 +3,17 @@ use core::fmt;
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use zirbana::machine::{Capacity, DiskPlacement, ServerConnection, StorageDisposition};
+use zirbana::machine::{Capacity, ServerConnection, StorageDisposition};
 use zirbana::provider::azure::Image;
-use zirbana_accounts::{Location, Provider, Resource, Supplier, aws, azure, digitalocean, google, incus};
+use zirbana_accounts::Provider;
 use zirbana_compute::addresses::Address;
 use zirbana_compute::disks::{Attachment, Disk, Snapshot};
 use zirbana_compute::images;
-use zirbana_compute::inventory::Compute;
-use zirbana_compute::machines::{self, DiskDisposition, DiskRetention, Launch, Machine, Size, hostinger};
+use zirbana_compute::machines::{self, DiskDisposition, DiskRetention, Launch, Size, hostinger};
 use zirbana_compute::offers::{Catalog, Offer};
 use zirbana_compute::quotas::{Quota, Reservation};
 
+use super::providers::Place;
 use super::{AccountError, Accounts};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -56,97 +56,9 @@ impl fmt::Display for Offering {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) enum ComputeAccount {
-    Aws(Box<aws::Account>),
-    Azure(azure::Subscription),
-    Digitalocean(digitalocean::Team),
-    Google(google::Project),
-    Hostinger(hostinger::Account),
-    Incus(incus::Project),
-}
-
-impl ComputeAccount {
-    pub(crate) const fn machines(&self) -> &dyn Supplier<Machine> {
-        match self {
-            Self::Aws(scope) => &**scope,
-            Self::Azure(scope) => scope,
-            Self::Digitalocean(scope) => scope,
-            Self::Google(scope) => scope,
-            Self::Hostinger(scope) => scope,
-            Self::Incus(scope) => scope,
-        }
-    }
-
-    pub(crate) fn storage<T: Resource>(&self) -> Result<&dyn Supplier<T>, AccountError>
-    where
-        aws::Account: Supplier<T>,
-        azure::Subscription: Supplier<T>,
-        digitalocean::Team: Supplier<T>,
-        google::Project: Supplier<T>,
-        incus::Project: Supplier<T>,
-    {
-        match self {
-            Self::Aws(scope) => Ok(&**scope),
-            Self::Azure(scope) => Ok(scope),
-            Self::Digitalocean(scope) => Ok(scope),
-            Self::Google(scope) => Ok(scope),
-            Self::Incus(scope) => Ok(scope),
-            Self::Hostinger(_) => Err(self.without("independent storage or images")),
-        }
-    }
-
-    pub(crate) fn addresses(&self) -> Result<&dyn Supplier<Address>, AccountError> {
-        match self {
-            Self::Aws(scope) => Ok(&**scope),
-            Self::Azure(scope) => Ok(scope),
-            Self::Digitalocean(scope) => Ok(scope),
-            Self::Google(scope) => Ok(scope),
-            Self::Hostinger(_) | Self::Incus(_) => Err(self.without("independent addresses")),
-        }
-    }
-
-    pub(crate) const fn stock(&self) -> &dyn Compute {
-        match self {
-            Self::Aws(scope) => &**scope,
-            Self::Azure(scope) => scope,
-            Self::Digitalocean(scope) => scope,
-            Self::Google(scope) => scope,
-            Self::Hostinger(scope) => scope,
-            Self::Incus(scope) => scope,
-        }
-    }
-
-    fn without(&self, missing: &'static str) -> AccountError { AccountError::Unavailable { target: self.machines().provider().to_string(), missing } }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Accounts {
-    pub(crate) async fn compute(&self, capacity: &Capacity, id: Option<&str>) -> Result<ComputeAccount, AccountError> {
-        self.scope(capacity.credential_scope()).placed(capacity, placement(capacity, id)).await
-    }
-
-    pub(crate) async fn placed(&self, capacity: &Capacity, placement: Option<DiskPlacement>) -> Result<ComputeAccount, AccountError> {
-        let (group, pool) = match placement {
-            Some(DiskPlacement::ResourceGroup(group)) => (Some(group), None),
-            Some(DiskPlacement::StoragePool(pool)) => (None, Some(pool)),
-            None => (None, None),
-        };
-        let at = |region: &str, zone: Option<&str>| Location { region: Some(region.to_owned()), zone: zone.map(str::to_owned) };
-        Ok(match capacity {
-            Capacity::Ssh(_) => return Err(AccountError::Unavailable { target: capacity.to_string(), missing: "a provider account" }),
-            Capacity::Aws(spec) => ComputeAccount::Aws(Box::new(aws::Account::new(&self.aws(&spec.region, capacity).await?, at(&spec.region, spec.zone.as_deref())))),
-            Capacity::Azure(spec) =>
-                ComputeAccount::Azure(azure::Subscription { client: self.azure(capacity)?, id: spec.subscription.clone(), group, location: at(&spec.region, spec.zone.as_deref()) }),
-            Capacity::Digitalocean(spec) => ComputeAccount::Digitalocean(digitalocean::Team::new(self.digitalocean(capacity)?, spec.region.clone())),
-            Capacity::Google(spec) =>
-                ComputeAccount::Google(google::Project { client: self.google(capacity)?, id: spec.project.clone(), location: Location { region: None, zone: Some(spec.zone.clone()) } }),
-            Capacity::Hostinger(spec) => ComputeAccount::Hostinger(hostinger::Account::new(self.hostinger(capacity)?, spec.data_center)),
-            Capacity::Incus(spec) => ComputeAccount::Incus(incus::Project::new(self.incus(spec)?, pool)),
-        })
-    }
-
     pub(crate) async fn offering(&self, capacity: &Capacity, at: Timestamp) -> Result<Option<Offering>, AccountError> {
         let Some(size) = size(capacity) else { return Ok(None) };
         let account = self.compute(capacity, None).await?;
@@ -161,17 +73,6 @@ impl Accounts {
             quotas,
             reservations,
         }))
-    }
-}
-
-pub(crate) fn placement(capacity: &Capacity, id: Option<&str>) -> Option<DiskPlacement> {
-    match capacity {
-        Capacity::Azure(spec) => {
-            let holding = |path: &str| path.split('/').tuple_windows().find_map(|(part, group)| part.eq_ignore_ascii_case("resourceGroups").then(|| group.to_owned()));
-            spec.resource_group.clone().or_else(|| holding(id?)).map(DiskPlacement::ResourceGroup)
-        }
-        Capacity::Incus(spec) => spec.pool.clone().map(DiskPlacement::StoragePool),
-        _ => None,
     }
 }
 
@@ -229,17 +130,7 @@ pub(crate) fn launch(capacity: &Capacity, login: &ServerConnection) -> Option<La
     })
 }
 
-pub(crate) const fn provider(capacity: &Capacity) -> Option<Provider> {
-    match capacity {
-        Capacity::Ssh(_) => None,
-        Capacity::Aws(_) => Some(Provider::Aws),
-        Capacity::Azure(_) => Some(Provider::Azure),
-        Capacity::Google(_) => Some(Provider::Google),
-        Capacity::Digitalocean(_) => Some(Provider::Digitalocean),
-        Capacity::Hostinger(_) => Some(Provider::Hostinger),
-        Capacity::Incus(_) => Some(Provider::Incus),
-    }
-}
+pub(crate) fn provider(capacity: &Capacity) -> Option<Provider> { Place::of_capacity(capacity, None).map(|place| place.provider()) }
 
 pub(crate) const fn is_ordered(capacity: &Capacity) -> bool { matches!(capacity, Capacity::Hostinger(_)) }
 

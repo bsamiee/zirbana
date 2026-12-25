@@ -66,7 +66,10 @@
                 pkgs.local.ty
                 pkgs.shellcheck
               ]
-              ++ lib.optional isLinux pkgs.local.docker;
+              ++ lib.optionals isLinux [
+                pkgs.gitMinimal
+                pkgs.local.docker
+              ];
               variables = {
                 DOPPLER_CONFIG = "dev";
                 DOPPLER_PROJECT = "zirbana";
@@ -128,7 +131,7 @@
                         upper="/var/tmp/images$target"
                         sudo mkdir -p "$lower" "$upper/upper" "$upper/work"
                         mkdir -p "$target" 2>/dev/null || sudo mkdir -p "$target"
-                        mountpoint -q "$lower" || sudo mount -t squashfs -o loop,ro "$1" "$lower"
+                        mountpoint -q "$lower" || sudo mount -t squashfs -o loop,ro,threads=multi "$1" "$lower"
                         sudo chown --reference="$lower" "$upper/upper"
                         sudo chmod --reference="$lower" "$upper/upper"
                         mountpoint -q "$target" || sudo mount -t overlay overlay -o "lowerdir=$lower,upperdir=$upper/upper,workdir=$upper/work" "$target"
