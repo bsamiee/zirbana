@@ -62,6 +62,7 @@ enum Beside {
     Nothing,
     AnotherApp,
     MadeByHand,
+    MadeBeforeAKill,
     MadeSinceItStopped,
     Unreadable,
     Replaced,
@@ -182,6 +183,7 @@ async fn archives_of_a_protected_database_stay_also_where_an_app_only_reads_it()
     (Kind::Postgres, Beside::Nothing),
     (Kind::Postgres, Beside::AnotherApp),
     (Kind::Postgres, Beside::MadeByHand),
+    (Kind::Postgres, Beside::MadeBeforeAKill),
     (Kind::Postgres, Beside::MadeSinceItStopped),
 ])]
 #[case::with_buckets_and_keys(&[(Kind::Bucket, Beside::Nothing), (Kind::Bucket, Beside::MadeByHand), (Kind::Kv, Beside::Nothing), (Kind::Kv, Beside::MadeByHand)])]
@@ -205,8 +207,11 @@ async fn what_was_named_goes_and_the_volume_of_a_server_only_with_the_last_of_it
 
     machine.define(&json!(apps.concat()), &json!({ "instances": instances }))?;
     machine.converge().await?;
-    for (unit, (kind, _)) in iter::zip(&units, servers).filter(|(_, (_, beside))| *beside == Beside::MadeByHand) {
+    for (unit, (kind, _)) in iter::zip(&units, servers).filter(|(_, (_, beside))| matches!(beside, Beside::MadeByHand | Beside::MadeBeforeAKill)) {
         native(&["exec", unit, "sh", "-ec", kind.adding_by_hand()], "")?;
+    }
+    for (unit, _) in iter::zip(&units, servers).filter(|(_, (_, beside))| *beside == Beside::MadeBeforeAKill) {
+        native(&["kill", unit], "")?;
     }
     machine.define(&json!([]), &json!({}))?;
     machine.converge().await?;
@@ -215,7 +220,7 @@ async fn what_was_named_goes_and_the_volume_of_a_server_only_with_the_last_of_it
 
     for (unit, (_, beside)) in iter::zip(&units, servers) {
         match beside {
-            Beside::Nothing | Beside::AnotherApp | Beside::MadeByHand => (),
+            Beside::Nothing | Beside::AnotherApp | Beside::MadeByHand | Beside::MadeBeforeAKill => (),
             Beside::MadeSinceItStopped => drop(on_its_volume(unit, ALONE, "CREATE DATABASE ledger\n")?),
             Beside::Unreadable => drop(on_its_volume(unit, r#"mv "$PGDATA/global/pg_control" "$PGDATA/pg_control""#, "")?),
             Beside::Replaced => ["rm", "create"].into_iter().try_for_each(|change| native(&["volume", change, unit], "").map(drop))?,
@@ -240,7 +245,7 @@ async fn what_was_named_goes_and_the_volume_of_a_server_only_with_the_last_of_it
     for (index, (unit, (kind, beside))) in iter::zip(&units, servers).enumerate() {
         let kept = match (kind, beside) {
             (Kind::Postgres, Beside::AnotherApp) => format!("blog{index}_held"),
-            (Kind::Postgres, Beside::MadeByHand | Beside::MadeSinceItStopped) => "ledger".to_owned(),
+            (Kind::Postgres, Beside::MadeByHand | Beside::MadeBeforeAKill | Beside::MadeSinceItStopped) => "ledger".to_owned(),
             _ => continue,
         };
         let listed = on_its_volume(unit, ALONE, &format!("{DATABASES}\n"))?;
