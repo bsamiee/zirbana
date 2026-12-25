@@ -10134,6 +10134,7 @@ dependencies = [
  "hex",
  "hmac-sha256",
  "itertools 0.16.0",
+ "proptest",
  "reqwest",
  "rustix",
  "tar",
@@ -10141,6 +10142,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "walkdir 3.1.1",
+ "zirbana-faults",
 ]
 
 [[package]]
