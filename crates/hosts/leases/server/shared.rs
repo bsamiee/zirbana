@@ -217,7 +217,7 @@ impl<C: Error> SharedLeases<C> {
         let (now, clean) = (Instant::now(), self.policy.clean_on_shutdown);
         self.draining = true;
         self.leases.values_mut().filter(|_| clean).for_each(|lease| match lease {
-            Lease::Held { .. } | Lease::Grace(_) => *lease = Lease::Grace(Some(now)),
+            Lease::Held { .. } | Lease::Grace(_) => *lease = Lease::Grace(Some(lease.due().map_or(now, |due| due.min(now)))),
             Lease::Failed { attempts, .. } => *lease = Lease::Queued { since: now, cleanup: Cleanup { attempts: *attempts, .. } },
             Lease::Queued { .. } | Lease::Cleaning(_) => (),
         });
