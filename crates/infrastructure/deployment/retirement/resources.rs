@@ -179,7 +179,7 @@ impl Inputs<'_> {
                 });
                 (described, attached)
             }
-            [Segment::Instance(_), Segment::Runtime] => (crate::hosted::find(&self.accounts, state, target).await?.map(|server| server.identity.id), None),
+            [Segment::Instance(_), Segment::Runtime] => (crate::hosted::find(&self.accounts, state, target).await?.map(|found| found.identity.id), None),
             [Segment::Zone(_)] => (dns::held(&self.accounts, state, target).await?.map(|(zone, _)| zone.zone().observed.to_string()), None),
             [Segment::Zone(_), Segment::Tunnel] => (edge::find(&self.recorded, &self.accounts, state, target).await?, None),
             _ => (self.topology().find(state, target).await?, None),

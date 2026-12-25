@@ -1,6 +1,8 @@
 use core::net::SocketAddr;
 use core::time::Duration;
+use std::collections::BTreeSet;
 
+use itertools::Itertools;
 use nonempty_collections::NEBTreeSet;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -17,17 +19,15 @@ pub struct Route<'route> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Listener<'names> {
     Http { entry_point: &'names str },
-    Https { entry_point: &'names str, resolver: &'names str },
+    Https { entry_point: &'names str },
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum RouteError {
-    #[error("HTTP route for {host}{path} contains a query")]
-    Query { host: String, path: String },
+    #[error("a route of {host} cannot match the path {path:?}, which has to start with `/` and hold neither a query nor a fragment")]
+    Path { host: String, path: String },
     #[error("HTTP route for {host}{path} appears more than once on {entry_point}")]
     Duplicate { host: String, path: String, entry_point: String },
-    #[error("HTTP route for {host}{path} has a response timeout of {timeout:?}, which is outside Traefik's duration range")]
-    Timeout { host: String, path: String, timeout: Duration },
     #[error("Traefik upstream {0} has no replacement address")]
     Upstream(String),
     #[error("could not write a Traefik configuration as TOML")]
@@ -36,6 +36,10 @@ pub enum RouteError {
     Decode(#[from] toml::de::Error),
     #[error("could not read Traefik's answer")]
     Answer(#[from] serde_path_to_error::Error<serde_json::Error>),
-    #[error("Traefik has not loaded {0}")]
-    Unloaded(String),
+    #[error("Traefik has not loaded {file}{}", reasons.iter().format_with("", |reason, written| written(&format_args!("; {reason}"))))]
+    Unloaded { file: String, reasons: Vec<String> },
+    #[error("no certificate covers {}{}", names.iter().format(", "), reasons.iter().format_with("", |reason, written| written(&format_args!("; {reason}"))))]
+    Uncertified { names: BTreeSet<String>, reasons: Vec<String> },
+    #[error("the proxy gave no answer within {within:?}")]
+    Unanswered { within: Duration },
 }

@@ -11,7 +11,7 @@ export type AccountBucket = {
 };
 
 export type Acme = {
-    /** The ACME directory URL. Omit it to use the ingress provider's default. */
+    /** The ACME directory URL over HTTPS. Omit it to use the ingress provider's default. */
     readonly directory?: string;
     /** Contact address for the ACME account. */
     readonly email: string;
@@ -597,7 +597,7 @@ export type Mesh = {
 } | {
     readonly "netbird.network": {
         readonly credential?: string;
-        /** Management API root, including its API path. Hosted and self-managed endpoints use the same contract. */
+        /** Management API root over HTTPS, including its API path. Hosted and self-managed endpoints use the same contract. */
         readonly endpoint: string;
     };
 };

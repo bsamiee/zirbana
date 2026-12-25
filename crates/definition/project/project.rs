@@ -144,6 +144,8 @@ impl Document {
         let renamed = scopes.iter().flat_map(|(_, declarations)| check_aliases(declarations)).collect::<BTreeSet<_>>();
         environment::check_workloads(&Site::from(Subject::Local), &self.local.containers, &self.local.daemons)
             .chain(hosting::check_local(&self.local.instances, &self.apps))
+            .chain(hosting::check_services(&root, &self.hosted, &[]))
+            .chain(hosting::check_services(&Site::from(Subject::Local), &[], &self.local.self_hosted))
             .chain(app::check(&self.apps))
             .chain(app::check_processes(&self.apps, &self.environments, apps))
             .chain(state)
@@ -224,11 +226,12 @@ impl Renames {
     }
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(derive_more::Debug, thiserror::Error)]
 pub enum DocumentError {
     #[error(transparent)]
     Shape(#[from] serde_path_to_error::Error<serde_json::Error>),
     #[error("{}", refusals.iter().format("\n"))]
+    #[debug("{}", refusals.iter().format("\n"))]
     Rules { document: Box<Document>, refusals: NEVec<Refusal> },
 }
 
