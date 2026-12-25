@@ -66,12 +66,12 @@ impl ServiceTarget<'_> {
         requirements.secrets.iter().try_for_each(|&secret| self.stored.secret(secret).map(drop))?;
         let (image, containers, port) = match &instance.postgres {
             Some(installation) => {
-                let installed = InstalledServer::new(installation, &BTreeMap::new(), (None, 1)).map_err(invalid(name))?;
+                let installed = InstalledServer::new(installation, &BTreeMap::new(), None).map_err(invalid(name))?;
                 let containers = self.postgres()?.containers(&installed.configuration())?;
                 (installed.image, Definition::Specified(containers), PORT)
             }
             None => {
-                let container = container(engine, category, &instance.secrets).ok_or_else(unsupported)?;
+                let container = container(engine, category, None, &instance.secrets).ok_or_else(unsupported)?;
                 let port = container.port;
                 (pinned(engine.image()), Definition::Described(Box::new(container)), port)
             }
