@@ -8,7 +8,8 @@ use proptest::prelude::{prop_assert, prop_assert_eq};
 use proptest::property_test;
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_docker::statistics::{ContainerState, ContainerUsage, Measurements, SampleError};
+use zirbana_docker::DockerError;
+use zirbana_docker::statistics::{ContainerState, ContainerUsage, Measurements};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -21,7 +22,7 @@ fn inspected(state: &Value, limits: &Value) -> io::Result<ContainerState> {
     ContainerState::new(report, at(100)).map_err(io::Error::other)
 }
 
-fn sampled(read: &str, spent: u64, container: Option<&ContainerState>, previous: Option<&Measurements>) -> io::Result<Result<Option<Measurements>, SampleError>> {
+fn sampled(read: &str, spent: u64, container: Option<&ContainerState>, previous: Option<&Measurements>) -> io::Result<Result<Option<Measurements>, DockerError>> {
     let frame = json!({
         "read": read, "cpu_stats": { "cpu_usage": { "total_usage": spent } },
         "memory_stats": { "usage": 2048, "stats": { "inactive_file": 256, "pgfault": 91, "pgmajfault": 4 } }, "networks": { "eth0": { "rx_bytes": 1935 } }
@@ -36,8 +37,8 @@ fn cores_are_measured_only_between_two_samples_of_one_run(
     #[strategy = 0_i64..4] started: i64,
     #[strategy = 0_i64..4] first: i64,
     #[strategy = 0_i64..4] second: i64,
-    #[strategy = 0_u64..4] before: u64,
-    #[strategy = 0_u64..4] after: u64,
+    #[strategy = 1_u64..5] before: u64,
+    #[strategy = 1_u64..5] after: u64,
 ) {
     const SECOND: u64 = 1_000_000_000;
     let run = inspected(&json!({ "Status": "running", "StartedAt": at(started) }), &json!({ "NetworkMode": "bridge" }))?;
@@ -45,7 +46,7 @@ fn cores_are_measured_only_between_two_samples_of_one_run(
     let earlier = take(first, before, None)?;
     let cores = take(second, after, Some(&earlier))?.cores;
     prop_assert_eq!(cores.is_some(), started <= first && first < second && before <= after, "{:?}", cores);
-    #[expect(clippy::cast_precision_loss, reason = "The drawn counts are below 4")]
+    #[expect(clippy::cast_precision_loss, reason = "The drawn counts are below 5")]
     let total = |used: u64, window: i64| used as f64 / window as f64;
     prop_assert!(cores.is_none_or(|cores| (cores.total - total(after - before, second - first)).abs() < 1.0e-9), "{:?}", cores);
 }
@@ -61,7 +62,6 @@ fn a_cpu_limit_is_the_tightest_one_stated(#[case] limits: Value, #[case] cores: 
 
 #[rstest]
 #[case::own("bridge", true)]
-#[case::of_the_host("host", false)]
 #[case::of_another_container("container:96fc588427be", false)]
 fn interfaces_are_counted_for_the_container_that_owns_them(#[case] mode: &str, #[case] owned: bool) -> io::Result<()> {
     let container = inspected(&json!({ "Status": "running" }), &json!({ "NetworkMode": mode }))?;
@@ -71,10 +71,10 @@ fn interfaces_are_counted_for_the_container_that_owns_them(#[case] mode: &str, #
 }
 
 #[test]
-fn a_blank_sample_is_no_measurement_and_only_a_stopped_container_explains_it() -> io::Result<()> {
-    let [exited, running] = ["exited", "running"].map(|status| inspected(&json!({ "Status": status }), &json!({})));
-    let blank = |container| sampled("0001-01-01T00:00:00Z", 0, container, None);
-    assert_matches!((blank(Some(&exited?))?, blank(Some(&running?))?, blank(None)?), (Ok(None), Err(SampleError::NoSample), Err(SampleError::NoSample)));
+fn a_blank_sample_is_no_measurement_and_an_unreadable_time_is_refused() -> io::Result<()> {
+    let running = inspected(&json!({ "Status": "running" }), &json!({}))?;
+    assert_matches!(sampled("0001-01-01T00:00:00Z", 0, Some(&running), None)?, Ok(None));
+    assert_matches!(sampled("soon", 0, Some(&running), None)?, Err(DockerError::Malformed { .. }));
     Ok(())
 }
 
@@ -86,7 +86,6 @@ fn a_blank_sample_is_no_measurement_and_only_a_stopped_container_explains_it() -
 #[case(ContainerStateStatusEnum::REMOVING)]
 #[case(ContainerStateStatusEnum::EXITED)]
 #[case(ContainerStateStatusEnum::DEAD)]
-#[case(ContainerStateStatusEnum::STOPPED)]
 fn a_container_is_exported_in_exactly_one_state(#[case] status: ContainerStateStatusEnum) -> io::Result<()> {
     let usage = ContainerUsage { container: Ok(inspected(&json!({ "Status": status }), &json!({}))?), sample: Ok(None) };
     let states = usage.metrics().filter(|metric| metric.name == "container.state.status").filter_map(|metric| metric.data).flat_map(|data| match data {

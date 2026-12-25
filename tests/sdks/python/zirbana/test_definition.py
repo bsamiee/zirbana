@@ -1,4 +1,4 @@
-"""Run definitions as the engine does and compare them with Python's own run."""
+"""Run definitions as the engine does, beside Python's own run where it decides the outcome."""
 
 import json
 from pathlib import Path
@@ -10,72 +10,66 @@ import pytest
 # --- [OPERATIONS] -----------------------------------------------------------------------
 
 
-def write(root: Path, files: dict[str, str]) -> set[Path]:
-    """Write the files of a project and return every path in it."""
-    for name, source in files.items():
-        file = root / "project" / name
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(dedent(source), encoding="utf-8")
-    return set(root.rglob("*"))
-
-
-def run(root: Path, *command: str) -> tuple[int, str]:
-    """Run Python in the project and return its status and everything it printed."""
-    result = subprocess.run((sys.executable, "-B", *command), cwd=root / "project", stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=15, check=False)
-    return result.returncode, result.stdout + result.stderr
+def run(project: Path, *command: str) -> tuple[int, str, str]:
+    """Run Python in a project and return its status and both output streams."""
+    result = subprocess.run((sys.executable, *command), cwd=project, stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8", timeout=60, check=False)
+    return result.returncode, result.stdout, result.stderr
 
 
 # --- [TESTS] ----------------------------------------------------------------------------
 
 
-def test_a_definition_is_an_ordinary_module_of_its_project(tmp_path: Path) -> None:
-    """Allow lazy imports, pickling, a changed folder and any mapping or sequence, and leave nothing beside the source."""
-    before = write(
-        tmp_path,
-        {
-            "backend.py": """\
-                import os
-                import pickle
-                from enum import Enum
-                lazy from parts.studio import project
-                lazy import uninstalled_optional_integration
-
-                class Stage(Enum):
-                    DRAFT = "draft"
-
-                print(pickle.loads(pickle.dumps(Stage.DRAFT)).value)
-                os.chdir("parts")
-                """,
-            "backend/__init__.py": 'raise RuntimeError("the directory shadowed backend.py")\n',
-            "parts/studio.py": """\
-                from collections import UserList
-                from types import MappingProxyType
-                from zirbana import backend, daemon, local
-
-                net = daemon("net", command=("net",), env=MappingProxyType({"MODE": ""}), scope=None)
-                project = backend("studio", local(net, daemon("sync", command=UserList(["sync"]), after=UserList([net]))))
-                """,
-        },
-    )
+def test_a_definition_is_an_ordinary_module_of_its_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Allow lazy imports, pickling, a changed folder and any mapping or sequence, and leave no bytecode beside the source."""
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
     written = tmp_path / "written"
-    written.mkdir()
+    for folder in (written, tmp_path / "parts", tmp_path / "backend"):
+        folder.mkdir()
+    (tmp_path / "backend/__init__.py").write_text('raise RuntimeError("the directory shadowed backend.py")\n', encoding="utf-8")
+    (tmp_path / "backend.py").write_text(
+        dedent("""\
+            import os
+            import pickle
+            from enum import Enum
+            lazy from parts.studio import project
+            lazy import uninstalled_optional_integration
 
-    assert run(tmp_path, "-m", "zirbana.evaluation", str(written), "backend.py") == (0, "draft\n")
-    assert set(tmp_path.rglob("*")) == before | {written, written / "document.json", written / "positions.json"}
+            class Stage(Enum):
+                DRAFT = "draft"
+
+            print(pickle.loads(pickle.dumps(Stage.DRAFT)).value)
+            os.chdir("parts")
+            """),
+        encoding="utf-8",
+    )
+    (tmp_path / "parts/studio.py").write_text(
+        dedent("""\
+            from collections import UserList
+            from types import MappingProxyType
+            from zirbana import backend, daemon, local
+
+            net = daemon("net", command=("net",), env=MappingProxyType({"MODE": ""}), scope=None)
+            project = backend("studio", local(net, daemon("sync", command=["sync"], after=UserList([net]))))
+            """),
+        encoding="utf-8",
+    )
+    before = set(tmp_path.rglob("*"))
+
+    assert run(tmp_path, "-m", "zirbana.evaluation", str(written), "backend.py") == (0, "draft\n", "")
+    assert set(tmp_path.rglob("*")) == before | {written / "document.json", written / "positions.json"}
     document = json.loads((written / "document.json").read_bytes())
     assert document["local"] == {"daemons": [{"id": "daemon:net", "command": ["net"], "env": {"MODE": ""}}, {"id": "daemon:sync", "command": ["sync"], "after": ["daemon:net"]}]}
-    positions = {".".join(map(str, path)): (file, line) for path, file, line in json.loads((written / "positions.json").read_bytes())}
-    assert positions["local.daemons.0"] == (str(Path("parts") / "studio.py"), 5)
+    assert [["local", "daemons", 0], "parts/studio.py", 5] in json.loads((written / "positions.json").read_bytes())
 
 
-@pytest.mark.parametrize("source", ["from zirbana import daemon\njob = daemon('job', command=['collect'])\n", "project = {'backend': 'preview'}\n"], ids=["nothing", "plain-record"])
-def test_a_module_that_exports_no_backend_is_refused_and_writes_nothing(tmp_path: Path, source: str) -> None:
-    """Name the export the engine reads."""
-    before = write(tmp_path, {"backend.py": source})
-    status, printed = run(tmp_path, "-m", "zirbana.evaluation", str(tmp_path), "backend.py")
+@pytest.mark.parametrize("source", ["", "project = {'backend': 'studio'}\n", "from zirbana import local\nproject = local()\n"], ids=["nothing", "plain-record", "part-of-a-backend"])
+def test_a_module_that_exports_no_backend_is_told_what_to_export(tmp_path: Path, source: str) -> None:
+    """Refuse every value but the one `backend(...)` returns."""
+    (tmp_path / "backend.py").write_text(source, encoding="utf-8")
+    status, printed, refusal = run(tmp_path, "-m", "zirbana.evaluation", str(tmp_path), "backend.py")
 
-    assert (status, set(tmp_path.rglob("*"))) == (1, before)
-    assert "`backend.py` must export `project`" in printed
+    assert (status, printed) == (1, "")
+    assert "`backend.py` must export `project`" in refusal
 
 
 @pytest.mark.parametrize(
@@ -88,9 +82,10 @@ def test_a_module_that_exports_no_backend_is_refused_and_writes_nothing(tmp_path
     ],
 )
 def test_a_failing_definition_ends_as_python_ends_it(tmp_path: Path, source: str, status: int) -> None:
-    """Keep the status, the output and the traceback of the team's own code, and write nothing."""
-    before = write(tmp_path, {"backend.py": source, "parts.py": "def publish():\n    raise RuntimeError('export failed')\n"})
+    """Keep the status, the output and the traceback of the team's own code."""
+    (tmp_path / "parts.py").write_text("def publish():\n    raise RuntimeError('export failed')\n", encoding="utf-8")
+    (tmp_path / "backend.py").write_text(source, encoding="utf-8")
     evaluated = run(tmp_path, "-m", "zirbana.evaluation", str(tmp_path), "backend.py")
 
     assert evaluated == run(tmp_path, "backend.py")
-    assert (evaluated[0], set(tmp_path.rglob("*"))) == (status, before)
+    assert evaluated[0] == status

@@ -91,7 +91,7 @@ impl<'model> Comparison<'model> {
     fn conflict(&self, moved: &Demand, to: &Id<{ Kind::Machine }>) -> Option<PlacementConflict> {
         let here = self.beside(to, &moved.workload).chain(moved.hosts().filter(|(machine, _)| *machine == to).map(|(_, copies)| (moved, copies))).collect_vec();
         let used = self.placed.keys().copied().filter(|machine| self.beside(machine, &moved.workload).next().is_some()).chain(moved.machines.keys()).collect::<BTreeSet<_>>();
-        let model = Model { workloads: self.model.workloads, evidence: self.model.evidence, paths: self.model.paths, provisional: self.model.provisional };
+        let model: Model<'_> = self.model;
         let crowded = model.crowded(to, &here).next().or_else(|| model.charged(used.iter().copied()).next());
         crowded.or_else(|| Model { workloads: &self.solved.around(moved.clone()), ..self.model }.misplaced().into_iter().next())
     }

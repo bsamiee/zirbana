@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bollard::models::PortBinding;
-use futures::future::OptionFuture;
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use secrecy::SecretString;
@@ -141,8 +140,7 @@ impl Connectivity {
         (document, placement, app): (&Document, &Placement, &App),
         (record, hosted): (&Record, &BTreeMap<&Name, &HostedEndpoint>),
         secrets: &BTreeMap<String, SecretString>,
-        bound: NonZero<usize>,
-    ) -> Result<Vec<(VariableName, SecretString)>, DeploymentError> {
+    ) -> Result<(Vec<(VariableName, SecretString)>, BTreeMap<String, String>), DeploymentError> {
         let instances = &placement.resources.instances;
         let is_local = |instance: &&Instance<InstancePlacement>| instance.placed.machine() == Some(machine);
         let proxy = instances.iter().filter(is_local).find(|instance| instance.category == ServiceKind::ReverseProxy).map(Instance::name);
@@ -158,11 +156,10 @@ impl Connectivity {
         });
         let services = services.collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
         let endpoints = services.values().flat_map(|(_, addresses)| addresses).flat_map(|(_, endpoints)| endpoints).copied().collect::<BTreeSet<_>>();
-        let probing = (!endpoints.is_empty()).then(|| docker.reachable(project, &endpoints, bound, Ready::within().into()));
-        let reached = OptionFuture::from(probing).await.transpose().map_err(|source| PathError::caused(machine, "did not report connections from its application network", source))?;
-        let reached = reached.into_iter().flatten().collect::<BTreeMap<_, _>>();
+        let probing = docker.unreachable(project, &endpoints, Ready::within().into()).await;
+        let unreached = probing.map_err(|source| PathError::caused(machine, "did not report connections from its application network", source))?;
         let hosts = services.into_iter().map(|(service, (target, addresses))| {
-            let failure = |listening: &[SocketAddr]| listening.iter().find_map(|endpoint| Some((*endpoint, reached.get(endpoint)?.as_ref().err()?)));
+            let failure = |listening: &[SocketAddr]| listening.iter().find_map(|endpoint| unreached.get_key_value(endpoint));
             let refused = || {
                 addresses
                     .iter()
@@ -178,7 +175,7 @@ impl Connectivity {
         let bindings = resolver.connect(document, app, &stored, Access::Private { proxy, hosts: &hosts }, &names)?;
         let secret = app.settings.iter().filter(|(_, setting)| matches!(setting, Setting::Secret {}));
         let settings = secret.filter_map(|(key, _)| Some((VariableName::from(key), secrets.get(app_variable(&app.id, key).as_ref())?.clone())));
-        Ok(bindings.into_iter().chain(settings).collect())
+        Ok((bindings.into_iter().chain(settings).collect(), resolver.authorities(app, &stored)))
     }
 
     #[expect(clippy::type_complexity, reason = "One service maps its machine and each candidate address to the endpoints there")]

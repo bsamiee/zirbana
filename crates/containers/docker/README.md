@@ -25,15 +25,19 @@ async fn converge(containers: Vec<ContainerSpec>) -> Result<(), NEVec<DockerErro
 
 ## [01]-[PLANS]
 
-`Plan` holds steps in dependency order. Each step names its change and the resources it needs. A container waits for its image, its new networks and volumes, the member before it in a set, and any departing container that holds a port, volume, device or address it takes. Containers that wait on each other, as when they exchange ports, become one replacement. `Plan::execute` runs ready steps within a bound and returns the native ID of each resource. After a failure, independent steps still finish.
+`Plan` holds steps in dependency order. Each step names its change and the resources it needs. A container waits for its image, its new networks and volumes, the member before it in a set, and any departing container that holds a port, volume, device or address it takes. Containers that wait on each other, as when they exchange ports, become one replacement. `Plan::execute` runs ready steps within a bound and returns the native ID of each resource. After a failure, independent steps still finish, and `Progress::withheld` names what each remaining one needed.
 
-`ContainerSpec` holds a native Engine request with an image pinned by digest. The plan compares it with the container's recorded fields and live settings, and updates resource limits and the restart policy in place. `Provenance` records labels and variables that never replace a container.
+`Plan::select` keeps the steps of chosen resources, and refuses a selection that needs a change outside it. `Plan::separate` splits a plan into parts that share nothing.
+
+`ContainerSpec` holds a native Engine request with an image pinned by digest. The plan compares it with the container's recorded fields and live settings, and updates resource limits and the restart policy in place. `Provenance` records labels and variables that never replace a container. `ContainerSpec::service` fills the network, alias, loopback ports, restart policy and rotated logs of a container that keeps running.
 
 ## [02]-[REPLACEMENT]
 
-Candidates start beside their predecessor when their ports, storage, devices and addresses allow it. Once ready, a candidate takes over the container's name. Give clients that name, or `<container>.<network>`, as Docker DNS moves it to the new container within milliseconds. Between the renames the name resolves to neither, so a client retries a failed lookup. An alias resolves to both containers until the predecessor exits, so a client that tries one address alone can be refused while the predecessor shuts down.
+Candidates start beside their predecessor when their ports, storage, devices and addresses allow it. Once ready, a candidate takes over the container's name. Give clients that name, or `<container>.<network>`, as Docker DNS moves it to the new container within milliseconds. Between the renames the name resolves to neither, so a client retries a failed lookup.
 
-Predecessors keep the connections they accepted for up to `ContainerSpec::drain`, and then receive their stop signal. `Retention` keeps a predecessor instead, until `Docker::settle` completes, archives or rolls back the handover. Container names record each step, so the next plan or `recover_replacements` settles an interrupted replacement. It finishes when the candidates have their names and are still ready, and brings the predecessors back otherwise. Once a predecessor of a set is removed, the replacement only goes forward.
+Leaving predecessors first give up their aliases and keep their addresses. New connections through an alias reach the candidate, and accepted ones go on for up to `ContainerSpec::drain`. The predecessor then receives its stop signal. `Retention` keeps a predecessor instead, until `Docker::settle` completes, archives or rolls back the handover. Until then an alias resolves to both. An archived container has its aliases back for a later start.
+
+Container names record each step. A caller that stops waiting, as at a deadline, leaves the replacement to itself: it returns to the predecessors, or goes forward once the first of them leaves. `Docker::finished` returns when that has ended. After a killed process, the next plan or `recover_replacements` settles what was interrupted. It finishes when the candidates have their names and are still ready, and brings the predecessors back otherwise.
 
 Files in the volume of an image move to the new version when it declares the same path. When it declares another one, the volume stays and a warning names it.
 
@@ -45,6 +49,8 @@ Files in the volume of an image move to the new version when it declares the sam
 |  [02]   | `Command`       | Command exits with status 0                  | Engine repeats the command       |
 |  [03]   | `Http` or `Tcp` | Helper container in its network reaches it   | No further checks, unless stated |
 
+Results the engine recorded before the wait do not count. A failure names the command, its status and the first and last lines it printed.
+
 Set `healthcheck` in the request to change the interval, timeout or retries, or to add a command beside an HTTP probe.
 
 ## [04]-[OTHER_OPERATIONS]
@@ -55,14 +61,15 @@ Images live in the containerd store. `Docker::daemon` refuses an engine that sti
 
 `export_image` returns an image as an OCI layout that holds its name. `import_image` gives another engine the content it lacks and that name. An engine reached over SSH pulls the layers it lacks through that connection. Where its server forwards no port, it receives the whole image. `prune_images` removes the images with a label that no container uses and its caller does not keep.
 
-- `usage` streams a container's measurements. `statistics` takes one sample, in milliseconds when given the previous one
+- `usage` samples a container at an interval, with its state and limits. `statistics` takes one sample, at once if given the previous one
 - `UploadChange::Keep` lets a caller update file contents in place. The destination, mode and ownership still take effect through replacement
-- `remove_expired` ends containers past their deadline. A home without a record of a container that renews starts its own count, and records of another engine stay
+- `remove_expired` ends containers past their deadline and helpers that no longer run
+- Homes without a record of a container that renews start their own count. Records of another engine stay until their time has passed
 - Bounded commands, exec streams, files, logs and expiring containers have operations of their own
-- `remove_scope` removes the containers, networks and volumes that hold a home, engine and session label
+- `remove_scope` removes the containers, networks and volumes labelled with one home, engine and session, except those still in use
 - `reaper` starts one container per scope. It holds the engine's socket and removes the scope once the engine closes its caller's connection
 - `Reaper::lost` returns the failure that ended the reaper. Dropping a `Reaper` removes its scope
-- `HelperContainer` runs commands in a container of its own, and `scoped` removes it after the work. The engine removes it once its owner drops it or is killed, whatever its commands do
+- `HelperContainer` runs commands in a container of its own. The engine removes it once its owner ends, drops it or is killed
 - `Docker::api` returns the Bollard client for any other Engine operation
 
 | [INDEX] | [FEATURE]       | [ADDS]                                                 |

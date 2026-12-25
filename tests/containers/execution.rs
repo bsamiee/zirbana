@@ -18,7 +18,7 @@ use super::{Failure, IMAGE, PROJECT, SEARCH, owned, pinned, row, search, spec_of
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn outputs(change: &Change) -> Vec<(Resource, String)> { change.resources().into_iter().map(|resource| (resource, String::new())).collect() }
+fn outputs(change: &Change) -> Vec<String> { change.resources().into_iter().map(|_| String::new()).collect() }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -50,7 +50,7 @@ proptest! {
         });
         let Progress { failed, withheld, .. } = Builder::new_current_thread().build()?.block_on(applying);
         let failures = failed.into_iter().map(|(_, failure)| failure).collect::<BTreeSet<_>>();
-        let withheld = withheld.iter().map(|resource| resource.name().to_owned()).collect::<BTreeSet<_>>();
+        let withheld = withheld.keys().map(|resource| resource.name().to_owned()).collect::<BTreeSet<_>>();
         let ended = ended.into_inner();
         prop_assert!(ended.iter().all(|(_, busy)| *busy <= bound.get()), "a bound of {} over {:?}", bound, ended);
         let order = ended.into_iter().enumerate().map(|(turn, (name, _))| (name, turn)).collect::<BTreeMap<_, _>>();

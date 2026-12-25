@@ -5,9 +5,9 @@ use serde::Serialize;
 use zirbana_accounts::{ProviderError, Refusal};
 use zirbana_build::{BuildError, SourceError};
 use zirbana_code_hosts::GitHubError;
-use zirbana_docker::DockerError;
-use zirbana_jobs::{ErrorCode, JobsError};
+use zirbana_docker::{ConnectionError, DockerError};
 use zirbana_docker::devices::DeviceError;
+use zirbana_jobs::{ErrorCode, JobsError};
 use zirbana_lima::LimaError;
 use zirbana_machine::MachineError;
 use zirbana_postgres::PostgresError;
@@ -76,7 +76,7 @@ impl From<&JobsError> for FailureClass {
     fn from(failure: &JobsError) -> Self {
         match failure {
             JobsError::Schema { source, .. } => postgres(source),
-            JobsError::Store { code: ErrorCode::Unavailable | ErrorCode::Refused, source } => Cause::from(source.as_ref()).into(),
+            JobsError::Store { code: ErrorCode::Unavailable | ErrorCode::Refused, cause } => Cause::from(cause.as_ref()).into(),
             JobsError::WorkerStopped { .. } | JobsError::UnexpectedReply => Self::Defect,
             JobsError::CommitUnknown { .. } | JobsError::IncompleteShutdown { .. } => Self::Unavailable,
             _ if failure.code() == Some(ErrorCode::LeaseExpired) => Self::Retry,
@@ -213,7 +213,9 @@ pub(super) fn registry(error: &RegistryError) -> FailureClass {
 pub(super) fn docker(error: &DockerError) -> FailureClass {
     match error {
         DockerError::Cleanup { failure, .. } => docker(failure),
-        DockerError::Io(source) | DockerError::Unreachable { source, .. } => source.into(),
+        DockerError::Io(source) => source.into(),
+        DockerError::Unreachable(ConnectionError::Socket { source, .. }) => source.as_ref().into(),
+        DockerError::Unreachable(ConnectionError::Ssh(source)) => ssh(source),
         DockerError::Registry(source) => registry(source),
         DockerError::Ssh(source) => ssh(source),
         DockerError::ImageChanged { .. } | DockerError::InputChanged { .. } | DockerError::PortAllocated { .. } | DockerError::TimedOut { .. } => FailureClass::Retry,
