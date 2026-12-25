@@ -18,7 +18,7 @@ use validated::Validated;
 use zirbana_docker::expiry::Sweep;
 use zirbana_docker::images::Image;
 use zirbana_docker::projects::removal::Scope;
-use zirbana_docker::{Docker, DockerError};
+use zirbana_docker::Docker;
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_filesystem::{Cache, existing};
 use zirbana_machine::Machine;

@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bollard::errors::Error;
 use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, stream};
+use itertools::Itertools;
 use nonempty_collections::NEVec;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Kind, Segment};

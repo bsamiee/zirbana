@@ -96,7 +96,7 @@ impl Docker {
     }
 
     pub async fn capture(&self, container: &str, config: ExecConfig, stdin: Option<&[u8]>, limits: Limits) -> Result<Output, DockerError> {
-        within(limits.within, container, async {
+        let capturing = async {
             let Attached { id, output, mut input } = self.attach_exec(container, ExecConfig { attach_stdin: Some(stdin.is_some()), ..config }).await?;
             let writing = OptionFuture::from(stdin.map(async |bytes| {
                 input.write_all(bytes).await?;
@@ -121,8 +121,8 @@ impl Docker {
                 (0, Some(Err(failure))) if !is_unread(&failure) => Err(DockerError::from(failure)),
                 (status, _) => Ok(Output { stdout, stderr: stderr.finish().into(), status }),
             }
-        })
-        .await
+        };
+        within(limits.within, container, Box::pin(capturing)).await
     }
 
     pub async fn exit_status(&self, id: &str) -> Result<i64, DockerError> {
