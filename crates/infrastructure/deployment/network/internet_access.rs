@@ -31,7 +31,8 @@ impl InternetAccess {
 
     pub(crate) fn admits_operators(&self) -> bool { self.operators.iter().all(|rule| self.ready && self.observed.admits(rule)) }
 
-    pub(crate) fn shuts_out(&self, caller: IpAddr, port: NonZero<u16>) -> bool {
+    #[must_use]
+    pub fn shuts_out(&self, caller: IpAddr, port: NonZero<u16>) -> bool {
         let login = IngressRule { protocol: Protocol::Tcp(port.get().into()), source: caller.into() };
         let admits = |rules: &BTreeSet<IngressRule>| rules.iter().any(|rule| rule.covers(&login));
         admits(&self.observed.ingress) && !admits(&self.desired) && !admits(&self.observed.unmanaged)
