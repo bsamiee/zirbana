@@ -18,6 +18,7 @@ bench = false
 async-trait.workspace = true
 aws-lc-rs.workspace = true
 aws-sdk-s3.workspace = true
+aws-smithy-types-convert = { workspace = true, features = ["convert-jiff-1-x"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
