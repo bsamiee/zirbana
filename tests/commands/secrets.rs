@@ -160,7 +160,7 @@ fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case]
         }
         let written = NamedTempFile::new()?;
         let mut command = project.engine(&name.split(' ').collect::<Vec<_>>());
-        command.args(form).args(PROBED.iter().filter(|_| ["telemetry probe", "telemetry slo"].contains(&name))).args(arguments).envs(supplied(peer)).env("ZIRBANA_TIMEOUT", "20s");
+        command.args(form).args(PROBED.iter().filter(|_| ["telemetry probe", "telemetry slo"].contains(&name))).args(arguments).envs(supplied(peer)).env("ZIRBANA_TIMEOUT", "4s");
         let output = written.reopen()?;
         let engine = command.stdout(output.try_clone()?).stderr(output).spawn()?;
         Ok::<_, Box<dyn Error>>((name, project, written, engine))
