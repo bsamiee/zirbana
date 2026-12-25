@@ -1,5 +1,6 @@
+use core::iter;
+use std::env;
 use std::path::Path;
-use std::{env, io};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -45,7 +46,7 @@ pub(crate) async fn clone(url: &Url, commit: ObjectId, credential: Option<&Secre
             }
         }
         let refused = move |source| GitHubError::Clone { commit, source };
-        Process::spawn(&mut git, line(["git"].iter().chain(arguments)), GitHubError::from, refused)?.success(empty()).await.map(drop)
+        Process::spawn(&mut git, line(iter::once(&"git").chain(arguments)), GitHubError::from, refused)?.success(empty()).await.map(drop)
     };
     let (id, format) = (commit.to_string(), format!("--object-format={}", commit.kind()));
     run(&["init", "--quiet", &format], false).await?;
