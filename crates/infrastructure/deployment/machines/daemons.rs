@@ -184,17 +184,18 @@ pub fn resolve_programs(
 // --- [MACHINES]
 
 pub(crate) async fn supervise(
-    (machine, home): (Machine, &Path),
+    manager: &ServiceManager,
     root: &Path,
-    (project, environment): (&Project, Option<&Name>),
-    (daemons, is_included): (&[Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>], &dyn Fn(&Id<{ Kind::Daemon }>) -> bool),
+    project: &Project,
+    environment: Option<&Name>,
+    daemons: &[Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>],
+    is_included: &dyn Fn(&Id<{ Kind::Daemon }>) -> bool,
     bound: NonZero<usize>,
 ) -> Result<(), DeploymentError> {
     let prefix = service_prefix(project);
-    let services = daemons.iter().map(|daemon| service(&prefix, daemon, home, root)).collect::<Vec<_>>();
+    let services = daemons.iter().map(|daemon| service(&prefix, daemon, &manager.home, root)).collect::<Vec<_>>();
     let concerns = |service: &ServiceId| service.name.strip_prefix(&prefix).and_then(|name| Id::parse_name(name).ok()).is_some_and(|daemon| is_included(&daemon));
     let reconciled = async {
-        let manager = manager(machine, home);
         manager.recover(&prefix, bound).await?;
         let observed = manager.observe(&prefix, &services).await?;
         manager.apply(&manager.plan(&prefix, &services, &observed)?.of(concerns), bound).await

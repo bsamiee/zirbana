@@ -55,7 +55,7 @@ pub(crate) async fn observe(connections: &Connections<'_>, machine: &Machine, st
         (Capacity::Ssh(_), _, None) => Ok(Access { instance: None, connection: connections.open(machine, state).await.map(Some), provision: None }),
         (Capacity::Ssh(_), _, Some(_)) => Err(unsupported(machine, "the recorded provider allocation conflicts with direct SSH")),
         (_, origin @ (Origin::Existing(id) | Origin::Adopt(id)), held) => {
-            let instance = located(accounts, &machine.capacity, (id, held.as_ref())).await?;
+            let instance = located(accounts, &machine.capacity, id, held.as_ref()).await?;
             let (is_managed, is_sized) = (matches!(origin, Origin::Adopt(_)), fits(&machine.capacity, &instance));
             (is_managed || is_sized).ok_or_else(|| unsupported(machine, format!("declared {}, found {}", machine.capacity, instance.observed)))?;
             let provision = match (is_sized, held) {
@@ -81,7 +81,7 @@ pub(crate) async fn observe(connections: &Connections<'_>, machine: &Machine, st
     }
 }
 
-pub(crate) async fn located(accounts: &Accounts, capacity: &Capacity, (id, held): (&str, Option<&Recorded>)) -> Result<Observation<machines::Machine>, DeploymentError> {
+pub(crate) async fn located(accounts: &Accounts, capacity: &Capacity, id: &str, held: Option<&Recorded>) -> Result<Observation<machines::Machine>, DeploymentError> {
     let account = accounts.compute(capacity, None).await?;
     let machines = account.machines();
     let found = machines.read(Lookup::Id(id)).await?.filter(|found| held.is_none_or(|held| found.is(machines.provider(), &held.identity)));
@@ -139,7 +139,7 @@ pub(crate) async fn converge(
         let request = machines::Request { name: &label, size: &size, boot: BootDisk::default(), network: attachment, public_key: &public, launch: &launch };
         Ok(ordering.create(machines, request).await?)
     };
-    let (held, found) = obtain(machines, (&address, &machine.origin, held), step, create).await?;
+    let (held, found) = obtain(machines, &address, &machine.origin, held, step, create).await?;
     if matches!(machine.origin, Origin::Adopt(_)) {
         let size = size(&machine.capacity).filter(|_| !fits(&machine.capacity, &found) || step.reached() > usize::from(is_new));
         if let Some(size) = &size {
@@ -195,7 +195,7 @@ pub(crate) async fn first_login(connections: &Connections<'_>, machine: &Machine
     let held = allocated(machine, state)?.ok_or_else(|| unsupported(machine, "the server is awaiting provisioning"))?;
     let Identity { id, .. } = &held.identity;
     let addressed = answered(async || {
-        let current = located(connections.accounts, &machine.capacity, (id, Some(&held))).await?;
+        let current = located(connections.accounts, &machine.capacity, id, Some(&held)).await?;
         address(&policy, &current.observed).map(|_| current).ok_or(BootError::Early)
     })
     .await?;

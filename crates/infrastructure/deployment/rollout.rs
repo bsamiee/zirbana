@@ -148,7 +148,7 @@ pub(crate) fn waiting(withheld: &BTreeMap<Address, BTreeSet<Address>>) -> impl f
 
 pub async fn apply(run: &Run, document: &Document, (environment, apps): (&Target, &Apps), host: &Host) -> Result<Applied, DeploymentError> {
     if let Target::Named(name) = environment {
-        return Box::pin(crate::plan::Proposal::prepare(run, document, (name, apps), host).await?.apply(run, None)).await;
+        return Box::pin(crate::plan::Proposal::prepare(run, document, name, apps, host).await?.apply(run, None)).await;
     }
     apps.is_empty().ok_or_else(crate::plan::unselectable)?;
     let local = run.bounded(async || LocalEnvironment::declared(document, host, Lifetime::Kept, run.parallel).await).await?;

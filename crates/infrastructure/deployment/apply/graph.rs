@@ -294,14 +294,14 @@ impl<'plan> Planning<'plan> {
 
     fn workloads(&self) -> Result<Vec<Wanted>, DeploymentError> {
         let (resources, includes) = (&self.placement.resources, |address: &Address| self.includes(address));
-        let known = (&self.state.contents.record, &includes);
+        let recorded = &self.state.contents.record;
         let hosted = self.hosts().map(|name| {
             let here = resources.instances.iter().filter(|instance| instance.placed.machine().is_some_and(|on| on.name() == name)).collect::<Vec<_>>();
             let whole = machine(name, Some(Segment::Daemons));
             let serves = here.iter().flat_map(|instance| &instance.shares).any(|share| self.includes(&share.owner));
             let kept = self.works.keys().filter(|address| serves && matches!(address.segments(), [Segment::Machine(on), Segment::Daemon(_)] if on == name));
             let kept = kept.map(|daemon| Wanted::part(daemon.clone(), &whole, Value::Null)).collect();
-            let services = services(name, &here, resources.containers.iter().filter(|container| container.on.name() == name), known)?;
+            let services = services(name, &here, resources.containers.iter().filter(|container| container.on.name() == name), recorded, &includes)?;
             Ok([services, daemons(name, resources.daemons.iter().filter(|daemon| daemon.on.name() == name && includes(&(&daemon.id).into())))?, kept].concat())
         });
         let managed = resources.instances.iter().filter(|instance| instance.placed.machine().is_none()).map(|instance| {
@@ -311,7 +311,7 @@ impl<'plan> Planning<'plan> {
                 Some(managed) => Wanted::new(runtime, Goal::Supplied(acquisition(&managed.configuration.origin)), serde_json::to_value(&managed.configuration)?),
                 None => Wanted::step(runtime, Action::Check),
             };
-            Ok([contents(instance, &[], known), vec![held]].concat())
+            Ok([contents(instance, &[], recorded, &includes), vec![held]].concat())
         });
         let is_due = |run: &zirbana_placement::resources::Run| match &run.trigger {
             Trigger::Continuous => Ok(false),

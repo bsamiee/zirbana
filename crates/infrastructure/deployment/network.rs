@@ -153,7 +153,7 @@ impl<'deployment> Topology<'deployment> {
         let changes = native.changes(&name, &observed)?;
         let is_ready = changes.iter().all(|(key, _)| key.part != Part::Firewall);
         let firewall = observed.get(&ResourceKey { part: Part::Firewall, network: name });
-        let internet_access = firewall.and_then(|found| InternetAccess::of(self.environment, declared, ingress, (is_ready, found)));
+        let internet_access = firewall.and_then(|found| InternetAccess::of(self.environment, declared, ingress, is_ready, found));
         Ok(Network { observed, changes, internet_access })
     }
 

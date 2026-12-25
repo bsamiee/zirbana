@@ -273,7 +273,7 @@ fn addressed<K>(
                 (Property::ReadUrl, _, Some((reader, listening))) => (reader, *listening, database),
                 _ => (host, port, database),
             };
-            located("postgresql", server, listening, (user, password), database, Some(endpoint.tls)).map_err(malformed)
+            located("postgresql", server, listening, user, password, database, Some(endpoint.tls)).map_err(malformed)
         };
         let text = match (connection, property) {
             (_, Property::Tls) => tls.to_string(),
@@ -282,7 +282,7 @@ fn addressed<K>(
             (Connection::Bucket { id, .. }, Property::AccessKeyId) => return Ok(id.clone()),
             (_, Property::Url | Property::PoolUrl) if let Some((user, password, database)) = relational => return postgres(user, password, database),
             (Connection::Database { native_name, login, reader, .. }, Property::ReadUrl) => return postgres(&engine_role(login, EngineRole::Reader), reader, native_name),
-            (Connection::Prefix { native_name, password }, Property::Url) => return located(if tls { "rediss" } else { "redis" }, host, port, (native_name, password), "", None).map_err(malformed),
+            (Connection::Prefix { native_name, password }, Property::Url) => return located(if tls { "rediss" } else { "redis" }, host, port, native_name, password, "", None).map_err(malformed),
             (Connection::Database { .. } | Connection::Prefix { .. }, Property::Host) => host_name(host),
             (Connection::Database { .. } | Connection::Prefix { .. }, Property::Port) => port.to_string(),
             (Connection::Database { login, .. }, Property::User) => (*login).to_owned(),
@@ -377,7 +377,7 @@ fn endpoint<'target>(category: ServiceKind, instance: &Name, engine: Option<Serv
     }
 }
 
-fn located(scheme: &str, host: &Host<String>, port: NonZero<u16>, (user, password): (&str, &SecretString), path: &str, tls: Option<Tls>) -> Result<SecretString, String> {
+fn located(scheme: &str, host: &Host<String>, port: NonZero<u16>, user: &str, password: &SecretString, path: &str, tls: Option<Tls>) -> Result<SecretString, String> {
     let mut url = Url::parse(&format!("{scheme}://{host}:{port}")).map_err(|source| source.to_string())?;
     let refused = |()| format!("is at {scheme}://{host}:{port}, which holds no login or path");
     if !path.is_empty() {

@@ -211,7 +211,7 @@ impl<'definition> AssetWork<'definition> {
     where
         AssetDetails: From<T>,
     {
-        let (held, found) = obtain(supplier, (&self.asset.address(), self.asset.origin(), self.held.clone()), step, create).await?;
+        let (held, found) = obtain(supplier, &self.asset.address(), self.asset.origin(), self.held.clone(), step, create).await?;
         Ok((held, found.map(AssetDetails::from)))
     }
 
@@ -283,7 +283,7 @@ impl<'definition> AssetWork<'definition> {
     fn target_machine(&self) -> &'definition Machine { self.asset.attachment().and_then(|wanted| self.environment.machines.iter().find(|machine| machine.id == *wanted)).unwrap_or(self.scope) }
 
     async fn machine(&self, machine: &Machine, holder: &Recorded) -> Result<Observation<machines::Machine>, DeploymentError> {
-        let observed = located(&self.accounts, &machine.capacity, (&holder.identity.id, Some(holder))).await?;
+        let observed = located(&self.accounts, &machine.capacity, &holder.identity.id, Some(holder)).await?;
         let marked = self.provider.machines();
         holder.owner.is_none_or(|owner| marked.owns(&observed, Some(owner))).then_some(observed).ok_or_else(|| self.refuse("the machine belongs to another owner than its record states"))
     }

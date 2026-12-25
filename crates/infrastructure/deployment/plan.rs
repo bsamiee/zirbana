@@ -90,9 +90,9 @@ pub struct Proposal<'project> {
 }
 
 impl<'project> Proposal<'project> {
-    pub async fn prepare(run: &Run, document: &'project Document, (name, apps): (&Name, &Apps), host: &'project Host) -> Result<Self, DeploymentError> {
+    pub async fn prepare(run: &Run, document: &'project Document, name: &Name, apps: &Apps, host: &'project Host) -> Result<Self, DeploymentError> {
         let named = environment(document, name)?;
-        run.bounded(async || Box::pin(observe(run, document, (named, apps), host, Review::Direct)).await).await
+        run.bounded(async || Box::pin(observe(run, document, named, apps, host, Review::Direct)).await).await
     }
 
     #[must_use]
@@ -103,10 +103,11 @@ impl<'project> Proposal<'project> {
         document: &'project Document,
         name: &Name,
         host: &'project Host,
-        (restored, apps): (&'project BTreeMap<Name, (Contents, Running)>, &Apps),
+        restored: &'project BTreeMap<Name, (Contents, Running)>,
+        apps: &Apps,
     ) -> Result<Self, DeploymentError> {
         let named = environment(document, name)?;
-        let proposal = run.bounded(async || Box::pin(observe(run, document, (named, apps), host, Review::Restore(restored))).await).await?;
+        let proposal = run.bounded(async || Box::pin(observe(run, document, named, apps, host, Review::Restore(restored))).await).await?;
         Ok(Self { restored: Some(restored), ..proposal })
     }
 
@@ -120,7 +121,7 @@ impl<'project> Proposal<'project> {
                 let promotion = crate::apply::admit_operators(run, &self.plan, &opening, promotion).await?;
                 let Planner { operator: Operator { document, host, .. }, named, apps, .. } = opening.planner;
                 let review = || self.restored.map_or(Review::Direct, Review::Restore);
-                (run.bounded(async || Box::pin(observe(run, document, (named, &apps), host, review())).await).await?, promotion)
+                (run.bounded(async || Box::pin(observe(run, document, named, &apps, host, review())).await).await?, promotion)
             }
             None => (self, promotion),
         };
@@ -200,7 +201,8 @@ pub(crate) fn unselectable() -> DeploymentError {
 async fn observe<'project>(
     run: &Run,
     document: &'project Document,
-    (named, chosen): (&'project Environment, &Apps),
+    named: &'project Environment,
+    chosen: &Apps,
     host: &'project Host,
     review: Review<'_>,
 ) -> Result<Proposal<'project>, DeploymentError> {
@@ -242,7 +244,7 @@ async fn observe<'project>(
         return nothing(plan, Some(Opening { planner, basis }));
     }
     match assigned.zip(plan.inventory().filter(|reviewed| !reviewed.blocked())) {
-        Some((placement, _)) => planner.propose(plan, artifacts, (placement, machines), &state, review).await,
+        Some((placement, _)) => planner.propose(plan, artifacts, placement, machines, &state, review).await,
         None => nothing(plan, None),
     }
 }
@@ -344,7 +346,8 @@ impl<'project> Planner<'project> {
         self,
         mut plan: Plan,
         artifacts: Artifacts<'project>,
-        (placement, machines): (Placement, BTreeMap<Name, Reached>),
+        placement: Placement,
+        machines: BTreeMap<Name, Reached>,
         state: &Snapshot,
         review: Review<'_>,
     ) -> Result<Proposal<'project>, DeploymentError> {
@@ -358,20 +361,20 @@ impl<'project> Planner<'project> {
         let basis = state.parts(&scope)?;
         reviewed.map_or(Ok(()), |saved| saved.compare(&graph, &basis, state))?;
         if review.is_kept() && !plan.partial() {
-            plan.executable = Some(Box::new(Executable::capture(&assignment, &graph, (&basis, &key)).await?));
+            plan.executable = Some(Box::new(Executable::capture(&assignment, &graph, &basis, &key).await?));
         }
         plan.propose(selection, graph);
         Ok(Proposal { plan, deployment: Some(Deployment { assignment, artifacts, scope, basis, key, refusals }), opening: None, restored: None })
     }
 }
 
-pub async fn inspect(run: &Run, document: &Document, (environment, apps): (&Target, &Apps), host: &Host, saves: bool) -> Result<Plan, DeploymentError> {
+pub async fn inspect(run: &Run, document: &Document, environment: &Target, apps: &Apps, host: &Host, saves: bool) -> Result<Plan, DeploymentError> {
     match environment {
         Target::Local if !apps.is_empty() => Err(unselectable()),
         Target::Local => run.bounded(async || Box::pin(LocalEnvironment::declared(document, host, Lifetime::Kept, run.parallel).await?.inspect()).await).await,
         Target::Named(name) => {
             let named = self::environment(document, name)?;
-            Ok(run.bounded(async || Box::pin(observe(run, document, (named, apps), host, Review::Capture { saves })).await).await?.plan)
+            Ok(run.bounded(async || Box::pin(observe(run, document, named, apps, host, Review::Capture { saves })).await).await?.plan)
         }
     }
 }

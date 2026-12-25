@@ -49,8 +49,8 @@ pub struct Installation {
 }
 
 impl Installation {
-    async fn observe(services: &ServiceManager, scope: Scope, folder: &Path, version: &str, expected: &[u8; 32]) -> Result<Self, NEVec<ServiceError>> {
-        let home = EngineHome::new(scope, folder);
+    async fn observe(services: &ServiceManager, scope: Scope, version: &str, expected: &[u8; 32]) -> Result<Self, NEVec<ServiceError>> {
+        let home = EngineHome::new(scope, &services.home);
         let (selected, name, timer) = (engine_path(home), cleanup_name(home), [timer(services, home)?]);
         let differs = services.machine.digests([selected.as_path()], true, scope_of(scope).into()).await.map_err(ServiceError::from)?.get(&selected) != Some(expected);
         Ok(Self { version: version.to_owned(), scope, differs, timer: services.plan(&name, &timer, &services.observe(&name, &timer).await?)? })
@@ -59,15 +59,14 @@ impl Installation {
     async fn install(
         services: &ServiceManager,
         scope: Scope,
-        folder: &Path,
         version: &str,
         expected: &[u8; 32],
         acquire: impl AsyncFnOnce(&Path, Privilege) -> Result<(), MachineError>,
     ) -> Result<(), DeploymentError> {
-        let (machine, home, privilege) = (&services.machine, EngineHome::new(scope, folder), Privilege::from(scope_of(scope)));
+        let (machine, home, privilege) = (&services.machine, EngineHome::new(scope, &services.home), Privilege::from(scope_of(scope)));
         let installing = async {
             services.recover(&cleanup_name(home), NonZero::<usize>::MIN).await?;
-            let Self { differs, timer, .. } = Self::observe(services, scope, folder, version, expected).await?;
+            let Self { differs, timer, .. } = Self::observe(services, scope, version, expected).await?;
             if differs {
                 let copy = home.path(Location::Engine { version });
                 if machine.digests([copy.as_path()], true, privilege).await?.get(&copy) != Some(expected) {
@@ -132,7 +131,7 @@ pub(crate) async fn installations(host: &Host, scopes: &BTreeSet<Scope>) -> Resu
     }
     let services = manager(Machine::Local, &host.home);
     let (version, digest) = local_version(&host.engine).await.map_err(ServiceError::from)?;
-    let observed = scopes.iter().map(async |&scope| Installation::observe(&services, scope, &host.home, &version, digest).await);
+    let observed = scopes.iter().map(async |&scope| Installation::observe(&services, scope, &version, digest).await);
     let (planned, failed): (Vec<_>, Vec<_>) = join_all(observed).await.into_iter().partition_result();
     NEVec::try_from_vec(failed.into_iter().flatten().collect()).map_or(Ok(planned), Err)
 }
@@ -142,7 +141,7 @@ pub(crate) async fn install_local(host: &Host, scopes: &BTreeSet<Scope>) -> Resu
     for &scope in scopes {
         let (version, digest) = local_version(&host.engine).await?;
         let upload = async |copy: &Path, privilege| Machine::Local.upload(&host.engine.path, copy, 0o755, privilege).await;
-        Installation::install(&services, scope, &host.home, &version, digest, upload).await?;
+        Installation::install(&services, scope, &version, digest, upload).await?;
     }
     Ok(())
 }
@@ -204,7 +203,7 @@ pub(crate) async fn install_remote(
                 machine.install(&Download { url: &format!("{release}/{asset_name}"), sha256: expected }, copy, privilege).await
             }
         };
-        Installation::install(&services, scope, &destination.home, &installed, &expected, acquire).await?;
+        Installation::install(&services, scope, &installed, &expected, acquire).await?;
     }
     Ok(Some(installed))
 }

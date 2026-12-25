@@ -7,7 +7,7 @@ use zirbana_machine::Machine;
 use super::RemovalError;
 use crate::DeploymentError;
 use crate::host::processors;
-use crate::machines::daemons::supervise;
+use crate::machines::daemons::{manager, supervise};
 use crate::state::Snapshot;
 
 pub(super) async fn retire(docker: &Docker, name: &Name, project: &Project, state: &Snapshot) -> Result<(), DeploymentError> {
@@ -16,5 +16,5 @@ pub(super) async fn retire(docker: &Docker, name: &Name, project: &Project, stat
     };
     let host = Machine::from(connection.clone());
     let home = host.home().await?;
-    supervise((host, &home), Path::new("/"), (project, None), (&[], &|daemon| state.protection(&daemon.into()).is_none()), processors()).await
+    supervise(&manager(host, &home), Path::new("/"), project, None, &[], &|daemon| state.protection(&daemon.into()).is_none(), processors()).await
 }

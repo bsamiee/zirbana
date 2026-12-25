@@ -23,7 +23,7 @@ pub struct InternetAccess {
 }
 
 impl InternetAccess {
-    pub(super) fn of(environment: &Environment, network: &Vpc, ingress: Option<&Ingress>, (ready, found): (bool, &Observation<Resource>)) -> Option<Self> {
+    pub(super) fn of(environment: &Environment, network: &Vpc, ingress: Option<&Ingress>, ready: bool, found: &Observation<Resource>) -> Option<Self> {
         let observed = found.observed.try_as_firewall_ref()?.clone();
         Some(Self { operators: operators(environment, network), desired: rules(environment, network, ingress), ready, observed })
     }

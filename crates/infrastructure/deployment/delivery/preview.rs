@@ -116,7 +116,7 @@ pub(crate) async fn apply_preview(
         if !is_staged {
             claim.record(&address, |record| record.intend(Action::Create, Value::Null, staged.clone())).await?;
         }
-        let applied = Box::pin(Proposal::prepare(run, &document, (&target, &Apps::new()), host).await?.apply(run, Some(Promotion { source: Some(preview.source), expected: None }))).await?;
+        let applied = Box::pin(Proposal::prepare(run, &document, &target, &Apps::new(), host).await?.apply(run, Some(Promotion { source: Some(preview.source), expected: None }))).await?;
         if applied.outcome.failures.is_empty() {
             let outputs = Outputs { values: BTreeMap::from([(ACTIVE.to_owned(), staged)]), ..Outputs::default() };
             claim.record(&address, |record| record.complete(outputs)).await?;

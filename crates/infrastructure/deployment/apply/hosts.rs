@@ -32,7 +32,7 @@ use crate::inventory::ssh::GpuWorkloads;
 use crate::inventory::{Inventory, Provision, Reached, demand, ssh};
 use crate::machines::bootstrap::{Destination, destination, install_remote};
 use crate::machines::connections::enrolled;
-use crate::machines::daemons::{located, supervise};
+use crate::machines::daemons::{located, manager, supervise};
 use crate::machines::{Target, servers};
 use crate::network::connectivity::{Connectivity, Paths};
 use crate::record::Record;
@@ -315,7 +315,7 @@ impl<'run> Deploying<'run> {
         let supervising = async {
             let machine = zirbana_machine::Machine::from(runtime.connection.clone());
             let wanted = located(&machine, Manager::Systemd.default_path().as_ref(), wanted, Some(target), self.bound).await?;
-            supervise((machine, home), &self.host.root, (project, Some(target)), (&wanted, &is_included), self.bound).await
+            supervise(&manager(machine, home), &self.host.root, project, Some(target), &wanted, &is_included, self.bound).await
         };
         let scheduling = continuity::schedule::schedule((&runtime.connection, home), (&self.operator.document.backend, target), archived, record, secrets);
         let (supervised, scheduled) = tokio::join!(Box::pin(supervising), scheduling);
@@ -369,7 +369,7 @@ impl<'run> Deploying<'run> {
             return Box::pin(self.contents(on.name(), name, false, settled)).await;
         }
         let change = self.plan.inventory().and_then(|inventory| inventory.managed.get(name)).ok_or_else(|| PlanError::unrecorded(name))?;
-        let (endpoint, failed) = Box::pin(crate::hosted::share(change, instance, &self.operator.accounts, self.claim, (&|owner| self.planning.includes(owner), self.bound))).await?;
+        let (endpoint, failed) = Box::pin(crate::hosted::share(change, instance, &self.operator.accounts, self.claim, &|owner| self.planning.includes(owner), self.bound)).await?;
         self.databases.get(name).into_iter().for_each(|cell| drop(cell.set(endpoint.clone())));
         failed.into_iter().for_each(|(owner, error)| settled(&owner, Err(error)));
         Ok(())

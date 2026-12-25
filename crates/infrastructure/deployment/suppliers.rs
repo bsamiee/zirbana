@@ -43,7 +43,9 @@ pub(crate) fn unsupported_by(target: &Name, reason: impl Into<String>) -> Deploy
 
 pub(crate) async fn obtain<T: Native>(
     supplier: &dyn Supplier<T>,
-    (address, origin, held): (&Address, &Origin, Option<Recorded>),
+    address: &Address,
+    origin: &Origin,
+    held: Option<Recorded>,
     step: &mut Step<'_, Address, DeploymentError>,
     create: impl AsyncFnOnce(&mut Step<'_, Address, DeploymentError>) -> Result<Observation<T>, DeploymentError>,
 ) -> Result<(Recorded, Observation<T>), DeploymentError> {

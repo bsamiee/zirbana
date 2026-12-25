@@ -152,7 +152,7 @@ impl<'plan> Surveying<'plan> {
         let instance = self.planner.named.instances.iter().find(|instance| Address::from(&instance.id) == *address);
         let instance = instance.filter(|instance| self.is_new(&address.child(Segment::Runtime), &instance.origin));
         let Some((instance, id)) = instance.and_then(|instance| Some((instance, instance.origin.id()?))) else { return Ok(None) };
-        let held = hosted::survey(&self.planner.operator.accounts, instance.id.name(), (provider, id), records).await?;
+        let held = hosted::survey(&self.planner.operator.accounts, instance.id.name(), provider, id, records).await?;
         let conflicts = conflicts(Kind::Instance, Some(&held), &[(address.clone(), &instance.origin)]);
         Ok(Some((Holdings { account: provider.region.clone(), held: Held::Databases(held) }, conflicts)))
     }

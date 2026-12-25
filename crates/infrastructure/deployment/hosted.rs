@@ -156,7 +156,7 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
         let wanted = servers::Request { name, engine: Engine::Postgres, version: Some(&version), capacity: &capacity, network: None, sources: &sources, administrator: None, restore: None };
         Ok(ordering.create(servers, wanted).await?)
     };
-    let (held, _) = obtain(servers, (address, origin, state.acquired(address, origin)?), step, create).await?;
+    let (held, _) = obtain(servers, address, origin, state.acquired(address, origin)?, step, create).await?;
     if held.owner.is_some() {
         step.change(servers, &held, servers::Change::Resize(&capacity), None).await?;
     }
@@ -168,7 +168,8 @@ pub(crate) async fn share(
     instance: &Instance<InstancePlacement>,
     accounts: &Accounts,
     claim: &Claim,
-    (is_included, bound): (&dyn Fn(&Address) -> bool, NonZero<usize>),
+    is_included: &dyn Fn(&Address) -> bool,
+    bound: NonZero<usize>,
 ) -> Result<(HostedEndpoint, BTreeMap<Address, DeploymentError>), DeploymentError> {
     let (name, address) = (instance.name(), instance.address().child(Segment::Runtime));
     unsupported(instance).map_or(Ok(()), |refused| Err(unsupported_by(name, refused.reason)))?;
@@ -267,7 +268,7 @@ async fn found(servers: &dyn Supplier<Server>, address: &Address, id: &str) -> R
     servers.read(Lookup::Id(id)).await?.ok_or_else(|| refused(address, "was not found at its declared native identity"))
 }
 
-pub(crate) async fn survey(accounts: &Accounts, name: &Name, (provider, id): (&Postgres, &str), records: &Records) -> Result<Survey<Server>, DeploymentError> {
+pub(crate) async fn survey(accounts: &Accounts, name: &Name, provider: &Postgres, id: &str, records: &Records) -> Result<Survey<Server>, DeploymentError> {
     let (team, capacity) = (accounts.database_account(name.as_ref(), provider)?, capacity(provider));
     Ok((&team as &dyn Supplier<Server>).survey(records, &[Declaration { id, changes: vec![servers::Change::Resize(&capacity)] }]).await)
 }

@@ -86,7 +86,7 @@ impl Request for Plan {
     async fn answer(self, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         defined(lifetime, host, async |run, definition| {
             let apps = self.selected.apps.iter().cloned().collect();
-            let plan = crate::plan::inspect(run, definition.document(), (&self.environment, &apps), host, self.out.is_some()).await?;
+            let plan = crate::plan::inspect(run, definition.document(), &self.environment, &apps, host, self.out.is_some()).await?;
             let readers = sealing(self.out.as_deref().zip(self.environment.name()), run, definition.document(), host).await;
             reply.send_partial(plan, |plan| match (self.out, plan) {
                 (_, plan) if plan.partial() => Some(DeploymentError::PartialPlan(Box::new(plan))),

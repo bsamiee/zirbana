@@ -302,7 +302,8 @@ pub(crate) fn services<'held, P: 'held, On: Serialize + 'held>(
     on: &Name,
     instances: &[&Instance<P>],
     containers: impl IntoIterator<Item = &'held Container<Supervision<Start, Restart, NonZero<u16>>, On>>,
-    (record, includes): (&Services, &impl Fn(&Address) -> bool),
+    record: &Services,
+    includes: &impl Fn(&Address) -> bool,
 ) -> Result<Vec<Wanted>, DeploymentError> {
     let [runtime, whole] = [Segment::Runtime, Segment::Services].map(|part| machine(on, Some(part)));
     let instances = instances.iter().flat_map(|instance| {
@@ -312,14 +313,14 @@ pub(crate) fn services<'held, P: 'held, On: Serialize + 'held>(
         } else {
             Wanted::step(part, Action::Check).needing([runtime.clone()])
         };
-        contents(instance, instances, (record, includes)).into_iter().chain([held])
+        contents(instance, instances, record, includes).into_iter().chain([held])
     });
     let containers = containers.into_iter().filter(|container| includes(&(&container.id).into()));
     let containers = containers.map(|container| Ok(Wanted::part((&container.id).into(), &whole, stated(container, &BESIDE)?)));
     iter::once(Wanted::step(whole.clone(), Action::Check).needing([runtime.clone()])).chain(instances).map(Ok).chain(containers).collect()
 }
 
-pub(crate) fn contents<P>(instance: &Instance<P>, beside: &[&Instance<P>], (record, includes): (&Services, &impl Fn(&Address) -> bool)) -> Vec<Wanted> {
+pub(crate) fn contents<P>(instance: &Instance<P>, beside: &[&Instance<P>], record: &Services, includes: &impl Fn(&Address) -> bool) -> Vec<Wanted> {
     let (address, is_proxied) = (instance.address(), interface(instance.category).routing == Routing::Proxied);
     let is_used = |other: &&&Instance<P>| is_proxied && other.category == ServiceKind::ReverseProxy || exchanges(instance, record) && exchanges(other, record);
     let used = beside.iter().filter(is_used).map(|used| used.address()).chain([address.clone()]).map(|used| used.child(Segment::Runtime));
