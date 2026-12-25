@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Buckets, access, lifecycle, retention and transfers on S3 and compatible stores, with SeaweedFS users"
-keywords = ["s3", "storage", "buckets", "seaweedfs", "r2"]
+description = "Buckets, access, lifecycle, retention and transfers on S3 and compatible stores, with users of SeaweedFS and RustFS"
+keywords = ["s3", "storage", "buckets", "seaweedfs", "rustfs"]
 categories = ["filesystem", "asynchronous"]
 
 [lib]
@@ -18,15 +18,15 @@ bench = false
 name = "host"
 path = "../../../tests/crates/storage/object-storage/host/main.rs"
 test = false
-required-features = ["seaweedfs"]
+required-features = ["tenants"]
 
 [[test]]
 name = "object_storage"
 path = "../../../tests/crates/storage/object-storage/main.rs"
-required-features = ["seaweedfs"]
+required-features = ["tenants"]
 
 [features]
-seaweedfs = ["dep:aws-sdk-iam", "dep:aws-smithy-http-client"]
+tenants = ["dep:aws-sdk-iam", "dep:aws-smithy-http-client", "dep:aws-smithy-runtime-api"]
 transfers = ["dep:aws-s3-transfer", "tokio/rt", "tokio/sync"]
 
 [dependencies]
@@ -35,6 +35,7 @@ aws-s3-transfer = { workspace = true, optional = true }
 aws-sdk-iam = { workspace = true, optional = true }
 aws-sdk-s3 = { workspace = true, features = ["default-https-client"] }
 aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"], optional = true }
+aws-smithy-runtime-api = { workspace = true, optional = true }
 aws-types.workspace = true
 futures = { workspace = true, features = ["alloc", "async-await"] }
 http.workspace = true

@@ -2,6 +2,8 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use bollard::models::Volume;
 use futures::future::join_all;
 use itertools::Itertools;
@@ -239,7 +241,7 @@ pub(crate) fn draw<R>(secret: Generated, random: &mut R) -> SecretString
 where R: CryptoRng {
     const LENGTH: usize = 32;
     match secret {
-        Generated::KeyEncryptionKey => hex::encode(random.random::<[u8; LENGTH]>()).into(),
+        Generated::KeyEncryptionKey => STANDARD.encode(random.random::<[u8; LENGTH]>()).into(),
         Generated::Password | Generated::SecretAccessKey => Alphanumeric.sample_string(random, LENGTH).into(),
         Generated::AccessKeyId => Alphabetic.sample_string(random, LENGTH).to_ascii_uppercase().into(),
     }

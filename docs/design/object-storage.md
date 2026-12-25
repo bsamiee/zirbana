@@ -1,6 +1,6 @@
 # [OBJECT_STORAGE]
 
-`bucket()` gives an app a bucket with the S3 API. SeaweedFS serves it on one of your machines and keeps one copy of each object in a Docker volume, so a lost disk loses the bucket. [Backups](backup-and-movement.md) leave buckets out. [Hosted buckets](../SHAPE.md#02-unsupported_choices) are unavailable.
+`bucket()` gives an app a bucket with the S3 API. SeaweedFS or RustFS serves it on one of your machines, and `selfHosted: ['rustfs']` chooses RustFS. Both keep one copy of each object in a Docker volume, so a lost disk loses the bucket. [Backups](backup-and-movement.md) leave buckets out. [Hosted buckets](../SHAPE.md#02-unsupported_choices) are unavailable.
 
 ```ts
 import { app, bucket, node } from 'zirbana';

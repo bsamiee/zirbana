@@ -80,14 +80,14 @@ After a leak, cut the access to the machine and its private network first, since
 
 Each app has its own login at each service and reaches its own data alone. For `app:shop` with a database `db`, a key-value store `carts` and a bucket `files`:
 
-| [INDEX] | [SERVER]        | [LOGIN]         | [RIGHTS]                                                          |
-| :-----: | :-------------- | :-------------- | :---------------------------------------------------------------- |
-|  [01]   | PostgreSQL      | `postgres`      | Everything. Used by the engine, PgBouncer and the backup timer    |
-|  [02]   | PostgreSQL      | `shop_db`, more | [Logins of a database](postgresql.md#02-logins)                   |
-|  [03]   | Valkey or Redis | `default`       | Everything. Used by the engine                                    |
-|  [04]   | Valkey or Redis | `shop_carts`    | Data commands on keys and channels that start with `shop_carts:`  |
-|  [05]   | SeaweedFS       | Generated key   | Everything. Used by the engine                                    |
-|  [06]   | SeaweedFS       | `shop-files`    | List, read, write and delete in its bucket. No delete with `lock` |
+| [INDEX] | [SERVER]          | [LOGIN]         | [RIGHTS]                                                          |
+| :-----: | :---------------- | :-------------- | :---------------------------------------------------------------- |
+|  [01]   | PostgreSQL        | `postgres`      | Everything. Used by the engine, PgBouncer and the backup timer    |
+|  [02]   | PostgreSQL        | `shop_db`, more | [Logins of a database](postgresql.md#02-logins)                   |
+|  [03]   | Valkey or Redis   | `default`       | Everything. Used by the engine                                    |
+|  [04]   | Valkey or Redis   | `shop_carts`    | Data commands on keys and channels that start with `shop_carts:`  |
+|  [05]   | SeaweedFS, RustFS | Generated key   | Everything. Used by the engine                                    |
+|  [06]   | SeaweedFS, RustFS | `shop-files`    | List, read, write and delete in its bucket. No delete with `lock` |
 
 Apps that send to a queue in the database of another app get a login there that can call `send` and `signal` and reads no table.
 

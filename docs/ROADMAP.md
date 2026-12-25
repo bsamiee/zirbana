@@ -566,7 +566,7 @@ Marketplace, mobile backend and developer platform are complete. Tenant SaaS is 
 
 Mobile backend and media pipeline take uploads that no app process should carry.
 
-Works: `bucket()` gives each app its own key on SeaweedFS (`storage/object-storage`). `public: true` opens a bucket that the internet cannot reach, as routes lead to processes and containers alone. Apps know their bucket by an internal name, which a signed URL would contain.
+Works: `bucket()` gives each app its own key on SeaweedFS or RustFS (`storage/object-storage`). `public: true` opens a bucket that the internet cannot reach, as routes lead to processes and containers alone. Apps know their bucket by an internal name, which a signed URL would contain.
 
 Within reach: `BucketSpec.versioned` keeps versions, and no field sets it.
 
@@ -1031,7 +1031,7 @@ No company of the brief needs these capabilities. Each waits for the event that 
 |  [10]   | RFC 2136, zone transfer, DNSSEC                     | Domain that stays on a company's own name servers    |
 |  [11]   | IPv6 in new subnets outside AWS, peering owners     | Network that a team cannot address otherwise         |
 |  [12]   | Provider load balancers, private endpoints, Envoy   | Traffic beyond what entrances take                   |
-|  [13]   | RustFS, Garage, Neon, Supabase                      | Guarantee that a supported supplier lacks            |
+|  [13]   | Garage, Neon, Supabase                              | Guarantee that a supported supplier lacks            |
 |  [14]   | Public status page                                  | Customer that asks for one                           |
 
 Clusters are a target in the scope of the brief, and the code has no trace of them.

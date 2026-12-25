@@ -178,7 +178,7 @@ impl ObjectStorage {
         let held = self.versions(bucket).try_filter_map(async |version| Ok(version.left())).map_ok(async |version| {
             let named = version.key().zip(version.version_id().filter(|id| !id.is_empty())).zip(version.last_modified());
             let ((key, id), written) = named.ok_or_else(|| ProviderError::incomplete(self.provider, format_args!("an object version of {bucket}")))?;
-            let until = DateTime::from_secs_and_nanos(written.secs() + 86_400 * i64::from(days), written.subsec_nanos());
+            let until = DateTime::from_secs(written.secs() + 1 + 86_400 * i64::from(days));
             match self.retain_until(bucket, key, id, until, &ObjectLockRetentionMode::Governance).await {
                 Err(error) if error.refusal() == Some(Refusal::Absent) => Ok(()),
                 retained => retained,

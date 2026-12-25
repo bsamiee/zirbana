@@ -110,7 +110,7 @@ fn formed(secret: Generated, text: &SecretString) -> bool {
     let (length, class): (usize, fn(char) -> bool) = match secret {
         Generated::Password | Generated::SecretAccessKey => (32, |character| character.is_ascii_alphanumeric()),
         Generated::AccessKeyId => (32, |character| character.is_ascii_digit() || character.is_ascii_uppercase()),
-        Generated::KeyEncryptionKey => (64, |character| matches!(character, '0'..='9' | 'a'..='f')),
+        Generated::KeyEncryptionKey => (44, |character| character.is_ascii_alphanumeric() || matches!(character, '+' | '/' | '=')),
     };
     text.expose_secret().len() == length && text.expose_secret().chars().all(class)
 }

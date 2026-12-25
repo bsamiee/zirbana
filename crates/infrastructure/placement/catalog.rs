@@ -68,13 +68,12 @@ impl ServiceEngine {
                 ports: &[zirbana_valkey::PORT],
                 requirements: Some(Requirements { secrets: &[Generated::Password] }),
             },
-            Self::Seaweedfs => Offering {
+            Self::Seaweedfs | Self::Rustfs => Offering {
                 serves: const { &[(ServiceKind::Resource(ResourceKind::Bucket), Some(Size(NonZero::new(256 << 20).unwrap())))] },
                 ports: const { &[NonZero::new(8333).unwrap()] },
                 requirements: Some(Requirements { secrets: &[Generated::AccessKeyId, Generated::SecretAccessKey, Generated::KeyEncryptionKey] }),
             },
             Self::Traefik => Offering { serves: const { &[(ServiceKind::ReverseProxy, Some(Size(NonZero::new(64 << 20).unwrap())))] }, requirements: Some(Requirements { .. }), .. },
-            Self::Rustfs => Offering { serves: &[(ServiceKind::Resource(ResourceKind::Bucket), None)], .. },
             Self::Zitadel => Offering { serves: &[(ServiceKind::Resource(ResourceKind::Identity), None)], .. },
             Self::Cloudflared => Offering { serves: &[], .. },
         }

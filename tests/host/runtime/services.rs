@@ -2,18 +2,13 @@ use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use aws_sdk_iam::types::StatusType;
 use aws_sdk_s3::config::http::HttpResponse;
-use aws_sdk_s3::config::retry::RetryConfig;
-use aws_sdk_s3::config::{Credentials, Region, RequestChecksumCalculation, ResponseChecksumValidation, SharedCredentialsProvider};
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::types::{BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter};
-use aws_smithy_http_client::tls::Provider;
-use aws_smithy_http_client::tls::rustls_provider::CryptoMode;
-use aws_types::SdkConfig;
+use aws_sdk_s3::types::{BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, ServerSideEncryption};
 use bollard::models::ExecConfig;
 use jiff::Timestamp;
 use redis::aio::MultiplexedConnection;
@@ -24,11 +19,13 @@ use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 use zirbana::app::process::Ready;
 use zirbana::hosting::{ResourceKind, SelfHostedService, ServiceKind};
+use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_deployment::continuity::{self, Rehearsal};
 use zirbana_deployment::host::Run;
 use zirbana_deployment::plan::Target;
 use zirbana_deployment::record::Instance;
 use zirbana_docker::DockerError;
+use zirbana_object_storage::tenants::{Engine, Server, Tenancy, TenantChange, UserChange};
 use zirbana_placement::catalog::{Generated, REGION, ServiceEngine};
 use zirbana_valkey::ValkeyError;
 
@@ -36,8 +33,6 @@ use super::cause;
 use crate::support::services::{LocalServices, credential, decoded, deployment_failure, recorded_port, secret, shared};
 
 const REDIS: NonZero<u16> = NonZero::new(6379).unwrap();
-
-const S3: NonZero<u16> = NonZero::new(8333).unwrap();
 
 async fn restarted(case: &LocalServices, category: ServiceKind, engine: ServiceEngine, port: NonZero<u16>, password: &SecretString) -> Result<(), Box<dyn Error>> {
     case.docker.api().restart_container(&case.container(category), None).await?;
@@ -224,47 +219,37 @@ async fn a_local_server_whose_volume_was_deleted_starts_empty_on_its_port() -> R
     Ok(())
 }
 
-struct Buckets {
-    share: aws_sdk_s3::Client,
-    identities: aws_sdk_iam::Client,
-}
+struct Buckets(Server);
 
 impl Buckets {
     const OWNER: &str = "portfolio-files";
     const PEER: &str = "shop-files";
 
-    fn open(held: &Instance, share: Option<&str>) -> Result<Self, Box<dyn Error>> {
+    fn endpoint(held: &Instance) -> Result<String, Box<dyn Error>> { Ok(format!("http://127.0.0.1:{}", held.ports.values().next().ok_or("the store has no recorded port")?)) }
+
+    fn open(engine: Engine, held: &Instance, share: Option<&str>) -> Result<Self, Box<dyn Error>> {
         let word = |word| share.map_or_else(|| secret(held, word), |share| credential(held, share, word));
-        let credentials = Credentials::new(word(Generated::AccessKeyId)?.expose_secret(), word(Generated::SecretAccessKey)?.expose_secret(), None, None, env!("CARGO_PKG_NAME"));
-        let shared = SdkConfig::builder()
-            .http_client(aws_smithy_http_client::Builder::new().tls_provider(Provider::Rustls(CryptoMode::AwsLc)).build_https())
-            .region(Region::from_static(REGION))
-            .endpoint_url(format!("http://127.0.0.1:{}", recorded_port(held, S3)?))
-            .credentials_provider(SharedCredentialsProvider::new(credentials))
-            .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
-            .response_checksum_validation(ResponseChecksumValidation::WhenRequired)
-            .retry_config(RetryConfig::disabled())
-            .timeout_config(aws_sdk_s3::config::timeout::TimeoutConfig::builder().operation_timeout(Duration::from_secs(15)).build())
-            .build();
-        Ok(Self { share: aws_sdk_s3::Client::from_conf(aws_sdk_s3::config::Builder::from(&shared).force_path_style(true).build()), identities: aws_sdk_iam::Client::new(&shared) })
+        let key = AccessKey { id: word(Generated::AccessKeyId)?.expose_secret(), secret: word(Generated::SecretAccessKey)?.expose_secret(), session_token: None };
+        Ok(Self(Server::connect(engine, &Self::endpoint(held)?, REGION, key, Duration::from_secs(15))))
     }
 
     async fn write(&self, bucket: &str, contents: &'static str) -> Result<(), Refused> {
-        refused(self.share.put_object().bucket(bucket).key("page").body(ByteStream::from_static(contents.as_bytes())).send().await).map(drop)
+        refused(self.0.storage().s3().put_object().bucket(bucket).key("page").server_side_encryption(ServerSideEncryption::Aes256).body(ByteStream::from_static(contents.as_bytes())).send().await)
+            .map(drop)
     }
 
     async fn read(&self, bucket: &str) -> Result<String, Refused> {
-        let found = refused(self.share.get_object().bucket(bucket).key("page").send().await)?;
+        let found = refused(self.0.storage().s3().get_object().bucket(bucket).key("page").send().await)?;
         Ok(String::from_utf8_lossy(&found.body.collect().await.map_err(|error| (0, error.to_string()))?.into_bytes()).into_owned())
     }
 
-    async fn keys(&self, user: &str) -> Result<Vec<(Option<String>, Option<StatusType>)>, Refused> {
-        let listing = refused(self.identities.list_access_keys().user_name(user).send().await)?;
-        Ok(listing.access_key_metadata().iter().map(|key| (key.access_key_id().map(str::to_owned), key.status().cloned())).collect())
+    async fn keys(&self, user: &str) -> Result<BTreeMap<String, StatusType>, Box<dyn Error>> {
+        let observed = self.0.observe([Tenancy::from(user)], NonZero::<usize>::MIN).await?.into_values().next().ok_or("the user was not observed")??;
+        Ok(observed.user.unwrap_or_default().keys)
     }
 
     async fn expirations(&self) -> Result<BTreeSet<(String, Option<i32>)>, Refused> {
-        let held = refused(self.share.get_bucket_lifecycle_configuration().bucket(Self::OWNER).send().await)?;
+        let held = refused(self.0.storage().s3().get_bucket_lifecycle_configuration().bucket(Self::OWNER).send().await)?;
         let rule = |rule: &LifecycleRule| (rule.filter().and_then(LifecycleRuleFilter::prefix).unwrap_or_default().to_owned(), rule.expiration().and_then(LifecycleExpiration::days));
         Ok(held.rules().iter().map(rule).collect())
     }
@@ -279,47 +264,56 @@ fn refused<O, E: ProvideErrorMetadata + core::fmt::Debug>(reply: Result<O, SdkEr
     })
 }
 
-async fn buckets(case: &LocalServices, portfolio: Option<Value>) -> Result<(), Box<dyn Error>> {
+async fn buckets(engine: Engine, case: &LocalServices, portfolio: Option<Value>) -> Result<(), Box<dyn Error>> {
     let apps = [("shop", Some(json!({ "lock": true }))), ("portfolio", portfolio)];
     let stated = apps.into_iter().filter_map(|(app, bucket)| Some((app.to_owned(), json!({ "files": { "bucket": bucket? } }))));
-    case.apply(stated.collect(), shared(ResourceKind::Bucket, &[])).await
+    let selection = (engine == Engine::Rustfs).then_some(SelfHostedService::Rustfs);
+    case.apply(stated.collect(), shared(ResourceKind::Bucket, selection.as_slice())).await
 }
 
+#[rstest]
+#[case::seaweedfs(Engine::Seaweedfs)]
+#[case::rustfs(Engine::Rustfs)]
 #[tokio::test]
-async fn an_app_reaches_the_objects_of_its_own_bucket_alone_and_overwrites_them_unless_it_is_locked() -> Result<(), Box<dyn Error>> {
+async fn an_app_reaches_the_objects_of_its_own_bucket_alone_and_overwrites_them_unless_it_is_locked(#[case] engine: Engine) -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-bucket").await?;
-    buckets(&case, Some(json!({ "lock": true }))).await?;
+    buckets(engine, &case, Some(json!({ "lock": true }))).await?;
     let held = case.stored(ServiceKind::Resource(ResourceKind::Bucket)).await?;
-    let (own, peer) = (Buckets::open(&held, Some(Buckets::OWNER))?, Buckets::open(&held, Some(Buckets::PEER))?);
-    let unsigned = reqwest::Client::new().get(format!("http://127.0.0.1:{}/{}/page", recorded_port(&held, S3)?, Buckets::OWNER));
+    let (own, peer) = (Buckets::open(engine, &held, Some(Buckets::OWNER))?, Buckets::open(engine, &held, Some(Buckets::PEER))?);
+    let unsigned = reqwest::Client::new().get(format!("{}/{}/page", Buckets::endpoint(&held)?, Buckets::OWNER));
     (own.write(Buckets::OWNER, "first").await.and(peer.write(Buckets::PEER, "peer").await)).map_err(|refused| format!("{refused:?}"))?;
     let forbidden = Err((403, "AccessDenied".to_owned()));
     assert_eq!(unsigned.send().await?.status(), reqwest::StatusCode::FORBIDDEN);
     assert_eq!((own.read(Buckets::PEER).await.map(drop), own.write(Buckets::PEER, "foreign").await), (forbidden.clone(), forbidden.clone()));
-    assert_eq!(refused(own.share.delete_bucket().bucket(Buckets::OWNER).send().await).map(drop), forbidden, "access to objects deletes no bucket");
-    assert_matches!(refused(own.identities.create_user().user_name("intruder").send().await), Err((403, _)));
+    assert_eq!(refused(own.0.storage().s3().delete_bucket().bucket(Buckets::OWNER).send().await).map(drop), forbidden, "access to objects deletes no bucket");
+    let intrusion = BTreeMap::from([(Tenancy::from("intruder"), vec![TenantChange::ChangeUser(UserChange::Create)])]);
+    let intruded = own.0.apply(&intrusion, NonZero::<usize>::MIN).await.into_values().map(|(_, error)| error.status()).collect::<Vec<_>>();
+    assert_eq!(intruded, [Some(reqwest::StatusCode::FORBIDDEN)], "access to objects creates no user");
 
     let locked = Err((412, "PreconditionFailed".to_owned()));
     assert_eq!(own.write(Buckets::OWNER, "second").await, locked);
-    buckets(&case, Some(json!({}))).await?;
+    buckets(engine, &case, Some(json!({}))).await?;
     assert_eq!((own.write(Buckets::OWNER, "third").await, own.read(Buckets::OWNER).await), (Ok(()), Ok("third".to_owned())));
     assert_eq!((peer.write(Buckets::PEER, "second").await, peer.read(Buckets::PEER).await), (locked.clone(), Ok("peer".to_owned())), "the lock of a neighbor stays");
-    buckets(&case, Some(json!({ "lock": true }))).await?;
+    buckets(engine, &case, Some(json!({ "lock": true }))).await?;
     assert_eq!(own.write(Buckets::OWNER, "fourth").await, locked);
     Ok(())
 }
 
+#[rstest]
+#[case::seaweedfs(Engine::Seaweedfs)]
+#[case::rustfs(Engine::Rustfs)]
 #[tokio::test]
-async fn an_app_that_leaves_and_returns_finds_its_bucket_its_key_and_the_rules_others_set() -> Result<(), Box<dyn Error>> {
+async fn an_app_that_leaves_and_returns_finds_its_bucket_its_key_and_the_rules_others_set(#[case] engine: Engine) -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-bucket").await?;
-    buckets(&case, Some(json!({ "expire": "11d" }))).await?;
+    buckets(engine, &case, Some(json!({ "expire": "11d" }))).await?;
     let held = case.stored(ServiceKind::Resource(ResourceKind::Bucket)).await?;
-    let (own, admin) = (Buckets::open(&held, Some(Buckets::OWNER))?, Buckets::open(&held, None)?);
+    let (own, admin) = (Buckets::open(engine, &held, Some(Buckets::OWNER))?, Buckets::open(engine, &held, None)?);
     let shown = |refused: Refused| format!("{refused:?}");
     own.write(Buckets::OWNER, "kept").await.map_err(shown)?;
-    let key = admin.keys(Buckets::OWNER).await.map_err(shown)?;
-    assert_matches!(key.as_slice(), [(Some(_), Some(StatusType::Active))]);
-    let declared = refused(admin.share.get_bucket_lifecycle_configuration().bucket(Buckets::OWNER).send().await).map_err(shown)?;
+    let key = admin.keys(Buckets::OWNER).await?;
+    assert_eq!(key.values().collect::<Vec<_>>(), [&StatusType::Active]);
+    let declared = refused(admin.0.storage().s3().get_bucket_lifecycle_configuration().bucket(Buckets::OWNER).send().await).map_err(shown)?;
     let archive = LifecycleRule::builder()
         .id("by-hand")
         .status(ExpirationStatus::Enabled)
@@ -327,15 +321,17 @@ async fn an_app_that_leaves_and_returns_finds_its_bucket_its_key_and_the_rules_o
         .expiration(LifecycleExpiration::builder().days(91).build())
         .build()?;
     let rules = BucketLifecycleConfiguration::builder().set_rules(Some(declared.rules().iter().cloned().chain([archive]).collect())).build()?;
-    refused(admin.share.put_bucket_lifecycle_configuration().bucket(Buckets::OWNER).lifecycle_configuration(rules).send().await).map_err(shown)?;
+    refused(admin.0.storage().s3().put_bucket_lifecycle_configuration().bucket(Buckets::OWNER).lifecycle_configuration(rules).send().await).map_err(shown)?;
 
-    buckets(&case, None).await?;
-    assert_eq!((admin.keys(Buckets::OWNER).await, own.read(Buckets::OWNER).await), (Ok(Vec::new()), Err((403, "InvalidAccessKeyId".to_owned()))));
-    assert_eq!(admin.read(Buckets::OWNER).await, Ok("kept".to_owned()), "its objects stay");
+    buckets(engine, &case, None).await?;
+    assert_eq!((admin.keys(Buckets::OWNER).await?, admin.read(Buckets::OWNER).await), (BTreeMap::new(), Ok("kept".to_owned())), "its key goes and its objects stay");
     assert_eq!(admin.expirations().await, Ok(BTreeSet::from([("archive/".to_owned(), Some(91))])), "its own rule leaves and the other stays");
 
-    buckets(&case, Some(json!({ "expire": "12d" }))).await?;
-    assert_eq!((admin.keys(Buckets::OWNER).await, own.read(Buckets::OWNER).await), (Ok(key), Ok("kept".to_owned())));
+    buckets(engine, &case, Some(json!({ "expire": "12d" }))).await?;
+    assert_eq!((admin.keys(Buckets::OWNER).await?, own.read(Buckets::OWNER).await), (key, Ok("kept".to_owned())));
     assert_eq!(admin.expirations().await, Ok(BTreeSet::from([(String::new(), Some(12)), ("archive/".to_owned(), Some(91))])));
+
+    buckets(engine, &case, None).await?;
+    assert_eq!(own.read(Buckets::OWNER).await, Err((403, "InvalidAccessKeyId".to_owned())), "the key of an app that is gone opens nothing");
     Ok(())
 }

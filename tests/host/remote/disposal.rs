@@ -1,6 +1,5 @@
 use core::error::Error;
 use core::iter;
-use core::num::NonZero;
 use core::pin::pin;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -19,7 +18,7 @@ use zirbana_deployment::machines::daemons::service_prefix;
 use zirbana_docker_tests::{Store, docker as native, store};
 use zirbana_faults::{Broken, Fault, Line, sweep};
 use zirbana_object_storage::{AddressingStyle, ObjectStorage};
-use zirbana_placement::catalog::{Generated, REGION, ServiceEngine, ports};
+use zirbana_placement::catalog::{Generated, REGION, ServiceEngine};
 use zirbana_postgres::installation::PORT;
 
 use crate::database::server::{login, sqlstate};
@@ -33,8 +32,6 @@ use crate::support::succeeded;
 
 const DATABASES: &str = "SELECT datname::text FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres' ORDER BY datname";
 
-const STORE: NonZero<u16> = *ports(ServiceEngine::Seaweedfs).first().unwrap();
-
 const ALONE: &str = r#"exec postgres --single -D "$PGDATA" postgres"#;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -43,6 +40,7 @@ const ALONE: &str = r#"exec postgres --single -D "$PGDATA" postgres"#;
 enum Kind {
     Postgres,
     Bucket,
+    Rustfs,
     Kv,
 }
 
@@ -50,17 +48,18 @@ impl Kind {
     const fn request(self) -> (&'static str, &'static str) {
         match self {
             Self::Postgres => ("postgres", "database"),
-            Self::Bucket => ("bucket", "bucket"),
+            Self::Bucket | Self::Rustfs => ("bucket", "bucket"),
             Self::Kv => ("kv", "kv"),
         }
     }
 
-    fn options(self) -> Value { if self == Self::Bucket { json!({ "lock": true }) } else { json!({}) } }
+    fn options(self) -> Value { if matches!(self, Self::Bucket | Self::Rustfs) { json!({ "lock": true }) } else { json!({}) } }
 
     const fn adding_by_hand(self) -> &'static str {
         match self {
             Self::Postgres => "psql -U postgres -c 'CREATE DATABASE ledger'",
             Self::Bucket => "echo 's3.bucket.create -name ledger' | weed shell",
+            Self::Rustfs => r#"curl -sSf --aws-sigv4 aws:amz:us-east-1:s3 --user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" --request PUT http://127.0.0.1:8333/ledger"#,
             Self::Kv => "valkey-cli SET ledger:entry 1",
         }
     }
@@ -222,6 +221,7 @@ async fn archives_of_a_protected_database_stay_also_where_an_app_only_reads_it()
     (Kind::Postgres, Beside::MadeSinceItStopped),
 ])]
 #[case::with_buckets_and_keys(&[(Kind::Bucket, Beside::Nothing), (Kind::Bucket, Beside::AnotherApp), (Kind::Bucket, Beside::MadeByHand), (Kind::Kv, Beside::Nothing), (Kind::Kv, Beside::MadeByHand)])]
+#[case::with_buckets_of_rustfs(&[(Kind::Rustfs, Beside::Nothing), (Kind::Rustfs, Beside::AnotherApp), (Kind::Rustfs, Beside::MadeByHand)])]
 #[case::that_cannot_say_what_it_holds(&[(Kind::Postgres, Beside::Unreadable), (Kind::Postgres, Beside::Replaced)])]
 #[tokio::test]
 async fn what_was_named_goes_and_the_volume_of_a_server_only_with_the_last_of_its_content(#[case] servers: &[(Kind, Beside)]) -> Result<(), Box<dyn Error>> {
@@ -240,10 +240,11 @@ async fn what_was_named_goes_and_the_volume_of_a_server_only_with_the_last_of_it
     let named = servers.iter().enumerate().map(|(index, (kind, _))| format!("app:web{index}/{}:held", kind.request().1)).collect::<Vec<_>>();
     let units = (0..servers.len()).map(|index| machine.project.container_name(format_args!("s{index}"))).collect::<Vec<_>>();
 
-    machine.define(&json!(apps.concat()), &json!({ "instances": instances }))?;
+    let selected = servers.iter().any(|(kind, _)| *kind == Kind::Rustfs).then_some("rustfs");
+    machine.define(&json!(apps.concat()), &json!({ "instances": instances, "selfHosted": selected.as_slice() }))?;
     machine.converge().await?;
-    for held in machine.state().await?.services.instances.values().filter(|held| held.ports.contains_key(&STORE)) {
-        let endpoint = format!("http://127.0.0.1:{}", recorded_port(held, STORE)?);
+    for held in machine.state().await?.services.instances.values().filter(|held| held.secrets.contains_key(&Generated::AccessKeyId)) {
+        let endpoint = format!("http://127.0.0.1:{}", held.ports.values().next().ok_or("the store has no recorded port")?);
         let key = AccessKey { id: secret(held, Generated::AccessKeyId)?.expose_secret(), secret: secret(held, Generated::SecretAccessKey)?.expose_secret(), session_token: None };
         let storage = ObjectStorage::compatible(&endpoint, REGION, key, AddressingStyle::Path);
         for bucket in held.shares.keys() {

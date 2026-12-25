@@ -65,7 +65,7 @@ impl ServiceKind {
 pub enum SelfHostedService {
     #[schemars(description = "Use Redis for cache and durable key-value storage.")]
     Redis,
-    #[schemars(description = "RustFS object storage. Self-hosted deployment with RustFS is unavailable.")]
+    #[schemars(description = "Use RustFS for buckets.")]
     Rustfs,
 }
 
