@@ -1,6 +1,7 @@
 use core::assert_matches;
 use core::net::Ipv4Addr;
 use core::pin::pin;
+use core::slice::from_ref;
 use core::time::Duration;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -184,14 +185,14 @@ async fn a_run_waits_for_the_replacement_an_earlier_one_was_dropped_from() -> Ou
 async fn a_kept_predecessor_stays_until_its_handover_ends_as_asked_though_it_is_cut_at_any_write(#[case] handover: Handover, #[case] serving: &str, #[case] aside: &[(&str, bool)]) -> Outcome<()> {
     let trial = async |line: &Arc<Line>| {
         let trial = Trial { retention: Retention::Keep, ..Trial::new(BESIDE)? };
-        let ([first, second], web) = (trial.kept().await?, trial.project.container_name("web"));
+        let [first, second] = trial.kept().await?;
         trial.recover().await?;
-        assert_eq!(trial.engine.predecessors(&trial.project, &web).await?, core::slice::from_ref(&first), "recovery leaves a kept predecessor");
+        assert_eq!(trial.engine.predecessors(&trial.project, &second).await?, from_ref(&first), "recovery leaves a kept predecessor");
         let listed = trial.engine.project_containers(&trial.project).await?;
-        assert_eq!(listed.into_iter().filter(|held| trial.project.runs_currently(held)).filter_map(|held| held.id).collect::<Vec<_>>(), [second], "a predecessor is not the current version");
+        assert_eq!(listed.into_iter().filter(|held| trial.project.runs_currently(held)).filter_map(|held| held.id).collect::<Vec<_>>(), from_ref(&second), "a predecessor is not the current version");
         let (docker, _wire) = cut(trial.home.path(), line)?;
-        drop(until_killed(line, docker.settle(&trial.project, &web, handover)).await?);
-        trial.engine.settle(&trial.project, &web, handover).await.map_err(shown)?;
+        drop(until_killed(line, docker.settle(&trial.project, &second, handover)).await?);
+        trial.engine.settle(&trial.project, &second, handover).await.map_err(shown)?;
         if handover == Handover::Archive {
             trial.engine.launch(&first).await?;
         }
@@ -265,4 +266,34 @@ async fn a_predecessor_serves_the_connections_it_accepted(#[case] drain: Duratio
     drop(used?);
     assert_eq!(trial.held().await?, trial.serving("second", &[]));
     Ok(())
+}
+
+#[rstest]
+#[case::keeping(BESIDE, Retention::Keep)]
+#[case::in_turn(IN_TURN, Retention::Remove)]
+#[tokio::test]
+async fn a_replacement_held_at_any_write_touches_nothing_another_one_installed_meanwhile(#[case] names: &'static [&'static str], #[case] retention: Retention) -> Outcome<()> {
+    let trial = async |line: &Arc<Line>| {
+        let trial = Trial { retention, ..Trial::new(names)? };
+        trial.converge(&trial.engine, "first").await?;
+        let (docker, _wire) = cut(trial.home.path(), line)?;
+        let mut replacing = pin!(trial.converge(&docker, "second"));
+        if line.until_killed(&mut replacing).await.is_some() {
+            return Ok(());
+        }
+        let overtaking = async || trial.converge(&trial.engine, "third").await;
+        if overtaking().await.is_err() {
+            overtaking().await.map_err(|failure| format!("two runs beside {line}: {failure}"))?;
+        }
+        line.release();
+        let ended = replacing.await;
+        docker.finished().await;
+        let standing = trial.held().await?;
+        assert!(trial.serving("third", &[]).iter().all(|made| standing.contains(made)), "the replacement {line} ended with {ended:?} and left {standing:?}");
+        trial.converge(&trial.engine, "fourth").await.map_err(|failure| format!("the next run after {line}: {failure}"))?;
+        let settled = trial.held().await?;
+        assert!(trial.serving("fourth", &[]).iter().all(|made| settled.contains(made)), "the next run after {line} leaves {settled:?}");
+        Ok(())
+    };
+    at_each_write(Fault::Held, trial).await
 }

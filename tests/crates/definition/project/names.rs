@@ -175,6 +175,16 @@ fn a_secret_written_in_a_definition_is_refused_and_never_repeated(#[case] settin
     assert_eq!(refusal.map(|refusal| format!("{refusal} {refusal:?}").contains("hush")), Some(false), "{setting} beside {overriding}");
 }
 
+#[rstest]
+#[case::with_a_login("https://trial:hush@push.example.com:8443/v1/traces", "https://push.example.com:8443/v1/traces")]
+#[case::with_a_token("https://push.example.com/api?token=hush&zone=eu", "https://push.example.com/api?token=withheld&zone=withheld")]
+#[case::with_a_bare_secret("https://push.example.com/api?hush#hush", "https://push.example.com/api")]
+fn an_address_shows_where_it_leads_and_nothing_it_was_trusted_with(#[case] text: &str, #[case] want: &str) -> Result<(), InvalidValue> {
+    let (endpoint, https) = (text.parse::<Endpoint>()?, text.parse::<HttpsEndpoint>()?);
+    assert_eq!([endpoint.to_string(), format!("{endpoint:?}"), endpoint.disclosed().as_ref().to_string(), https.disclosed().as_ref().to_string()], [want; 4]);
+    Ok(())
+}
+
 #[test]
 fn a_folder_stays_inside_the_one_above_it() -> Result<(), InvalidValue> {
     let [outer, inner, want] = ["./apps/portfolio", "./sql", "apps/portfolio/sql"].map(str::parse::<Folder>);

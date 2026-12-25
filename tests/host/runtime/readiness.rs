@@ -26,7 +26,7 @@ async fn a_container_counts_as_started_once_its_probe_passes_and_names_what_refu
     #[case] target: &str,
     #[case] within: &str,
     #[case] script: &str,
-    #[case] refusal: Option<(&str, i64)>,
+    #[case] refusal: Option<(&str, u32)>,
 ) -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("ready").await?;
     let ready = format!(r#"{{"{probe}":{target},"within":"{within}"}}"#).parse::<serde_json::Value>()?;

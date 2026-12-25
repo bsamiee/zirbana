@@ -26,6 +26,7 @@ use zirbana_postgres::docker::{Identity, identity};
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_provisioning::graph::Action;
 use zirbana_state::records::Fingerprint;
+use zirbana_terminal::process::{CommandError, ExitStatus};
 
 use super::AppHost;
 use super::configuration::Configuration;
@@ -57,7 +58,7 @@ pub(crate) struct Attempt {
     pub(crate) machine: Option<Id<{ Kind::Machine }>>,
     pub(crate) name: Option<String>,
     pub(crate) container: Option<String>,
-    pub(crate) exit: Option<i64>,
+    pub(crate) exit: Option<u32>,
     pub(crate) cause: Option<String>,
 }
 
@@ -297,15 +298,15 @@ async fn settle(docker: &Docker, attempt: Attempt, exit: Exit, step: &mut Step<'
     ended(docker, &step.change.address, &attempt, status).await
 }
 
-async fn ended(docker: &Docker, address: &Address, attempt: &Attempt, status: i64) -> Result<Outputs, DeploymentError> {
+async fn ended(docker: &Docker, address: &Address, attempt: &Attempt, status: u32) -> Result<Outputs, DeploymentError> {
     let id = attempt.container.as_deref().unwrap_or_default();
     if status == 0 && attempt.cause.is_none() {
         docker.stop_and_remove(id).await?;
         return Ok(Outputs::default().with(ATTEMPT, attempt)?);
     }
     let logs = docker.tail_logs(id, 10, Limits { within: Duration::from(Ready::within()) / 16, bytes: 8192 }).await.unwrap_or_default();
-    let stderr = attempt.cause.iter().chain([&logs]).filter(|line| !line.is_empty()).join("\n");
-    Err(DockerError::Exited { container: attempt.name.as_deref().unwrap_or(id).to_owned(), command: address.to_string(), status, stderr }.into())
+    let diagnostic = attempt.cause.iter().chain([&logs]).filter(|line| !line.is_empty()).join("\n");
+    Err(DockerError::exited(attempt.name.as_deref().unwrap_or(id))(CommandError { command: address.to_string(), status: ExitStatus::Exited(status), diagnostic }).into())
 }
 
 fn lost(address: &Address) -> DeploymentError { refused(address, "was started, and its container is gone. Its effects are unknown") }

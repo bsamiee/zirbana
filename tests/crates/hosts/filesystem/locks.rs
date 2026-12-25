@@ -32,7 +32,8 @@ fn a_lock_has_one_writer_or_readers_and_is_free_once_they_left_while_programs_st
                 let is_left_out = is_open && waiting.iter().any(|(waited, _)| *waited == access);
                 assert_eq!((Lock::try_acquire(&path, access)?.is_some(), is_left_out), (is_open, false), "{access:?} beside {held:?}");
             }
-            assert_eq!((Lock::is_held(&path)?, held.len() < 2 || !held.contains(&Access::Exclusive)), (!held.is_empty(), true), "{held:?}");
+            let is_written = held.contains(&Access::Exclusive);
+            assert_eq!((Lock::is_held(&path)?, held.len() < 2 || !is_written), (is_written, true), "{held:?}");
         }
         Ok::<_, io::Error>(())
     };

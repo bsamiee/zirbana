@@ -66,7 +66,7 @@ Google Cloud:
 - Without a table, the statement says whether billing is enabled, and a warning says that charges are missing
 - BigQuery bills the scan. Export tables are scanned from the day before the period. Views are scanned whole
 
-Hostinger lists what each subscription costs and never what it charged. Its statement always has a warning that says so.
+Statements of Hostinger always have a warning, as they hold no charges.
 
 ## [03]-[PRICES]
 
@@ -81,11 +81,8 @@ AWS, Azure and DigitalOcean return a `Listing`. `Listing::quote` returns the pri
 
 Each `Price` is one public rate, without the discounts of your account. Rates that depend on the amount used or have an unknown unit are errors that name them.
 
-- `Price::unit_rate` converts a rate per hour, day or week to one per second, so that providers can be compared
 - `Charge::Cap` is the most a month can cost. DigitalOcean states it as a second price of the same product
 - `Measure::Gibibyte` is also what AWS calls GB for disks. Azure meters per GB and month are errors
-- Currencies are those of the catalog. AWS states CNY in China and EUR in its European Sovereign Cloud
-- AWS has no price list in GovCloud, and the call is refused there
 - Google clients keep the SKUs they read. Open a new client to see new prices
 
 ## [04]-[RIGHTS]

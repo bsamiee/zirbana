@@ -14,15 +14,20 @@ use super::{PROVIDER, by_network, insert, mark, remove, together, within};
 use crate::networks::part_name;
 use crate::resources::{Firewall, IngressRule, NativeRule, Perimeter, Protocol};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const PRIORITY: i32 = 1_000;
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
 impl Supplier<Firewall> for Project {
-    fn list(&self) -> Discovery<'_, Firewall> { by_network(self, |native: &model::Firewall| native.network.as_deref(), |network, natives| vec![firewall(network, natives, None)]) }
+    fn list(&self) -> Discovery<'_, Firewall> {
+        by_network(self, |native: &model::Firewall| native.network.as_deref(), |network, natives| vec![firewall(network, natives, None, const { &BTreeSet::new() })])
+    }
 
     async fn recover(&self, wanted: &Perimeter<'_>, owner: Uuid) -> Result<Option<Observation<Firewall>>, ProviderError> {
-        let found = firewall(wanted.network, &within::<model::Firewall>(self, wanted.network).await?, Some(owner));
-        Ok(Some(Observation { failure: found.observed.obstacle(&wanted.ingress), ..found }))
+        Ok(Some(firewall(wanted.network, &within::<model::Firewall>(self, wanted.network).await?, Some(owner), &wanted.ingress)))
     }
 
     async fn create(&self, wanted: Perimeter<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -41,7 +46,7 @@ impl Supplier<Firewall> for Project {
 async fn write(project: &Project, network: &str, owner: Option<Uuid>, wanted: Option<&Perimeter<'_>>) -> Result<Option<Operation>, ProviderError> {
     let owner = owner.ok_or_else(|| PROVIDER.refuse(network, "its rules need an owner"))?;
     let natives = within::<model::Firewall>(project, network).await?;
-    let held = firewall(network, &natives, Some(owner)).observed;
+    let held = firewall(network, &natives, Some(owner), const { &BTreeSet::new() }).observed;
     let stated = parts(network, owner, wanted.map_or_default(|wanted| &(&held.ingress - &held.closes(wanted)) | &held.opens(wanted)));
     let own = natives.iter().filter(|native| mark(native.description.as_deref()) == Some(owner));
     let own = own.filter_map(|native| Some((native.name.as_deref()?, admitted(native)))).collect::<BTreeMap<_, _>>();
@@ -77,17 +82,18 @@ fn parts(network: &str, owner: Uuid, rules: BTreeSet<IngressRule>) -> BTreeMap<S
     described.collect()
 }
 
-fn firewall(network: &str, natives: &[model::Firewall], asked: Option<Uuid>) -> Observation<Firewall> {
+fn firewall(network: &str, natives: &[model::Firewall], asked: Option<Uuid>, wanted: &BTreeSet<IngressRule>) -> Observation<Firewall> {
     let owner = natives.iter().filter_map(|native| mark(native.description.as_deref())).find(|owner| asked.is_none_or(|asked| asked == *owner));
     let enforced = natives.iter().filter(|native| native.disabled != Some(true) && native.direction != Some(Direction::Egress));
     let rules = enforced.map(|native| NativeRule {
         mark: mark(native.description.as_deref()),
-        precedence: native.priority.unwrap_or(1_000),
+        precedence: native.priority.unwrap_or(PRIORITY),
         denies: !native.denied.is_empty(),
-        traffic: traffic(native).map(|rules| rules.into_iter().collect()),
+        traffic: traffic(native),
         text: summary(native),
     });
-    Observation::new(network, network, owner.map(Owner::Request), true, Firewall::new(owner, None, rules))
+    let firewall = Firewall::new(owner, None, rules, wanted.iter().map(|rule| (*rule, PRIORITY)));
+    Observation { failure: firewall.obstacle(wanted), ..Observation::new(network, network, owner.map(Owner::Request), true, firewall) }
 }
 
 fn admitted(native: &model::Firewall) -> Option<BTreeSet<IngressRule>> { traffic(native).filter(|_| native.denied.is_empty()) }
@@ -95,17 +101,19 @@ fn admitted(native: &model::Firewall) -> Option<BTreeSet<IngressRule>> { traffic
 fn traffic(native: &model::Firewall) -> Option<BTreeSet<IngressRule>> {
     let limits = [&native.source_tags, &native.source_service_accounts, &native.target_tags, &native.target_service_accounts, &native.destination_ranges];
     let is_open = native.disabled != Some(true) && limits.into_iter().all(Vec::is_empty);
-    let (allowed, denied) = (native.allowed.iter().map(|part| (&part.ip_protocol, &part.ports)), native.denied.iter().map(|part| (&part.ip_protocol, &part.ports)));
-    let rules =
-        allowed.chain(denied).filter(|_| is_open).map(|(protocol, ports)| IngressRule::read(protocol.as_deref()?, ports.iter().map(String::as_str), native.source_ranges.iter().map(String::as_str)));
-    rules.collect::<Option<Vec<_>>>().map(|rules| rules.into_iter().flatten().collect::<BTreeSet<_>>()).filter(|rules| !rules.is_empty())
+    let rules = decided(native).map(|(protocol, ports)| IngressRule::read(protocol, ports.iter().map(String::as_str), native.source_ranges.iter().map(String::as_str)));
+    rules.collect::<Option<Vec<_>>>().map(|rules| rules.into_iter().flatten().collect::<BTreeSet<_>>()).filter(|rules| is_open && !rules.is_empty())
+}
+
+fn decided(native: &model::Firewall) -> impl Iterator<Item = (&str, &[String])> {
+    let allowed = native.allowed.iter().map(|part| (&part.ip_protocol, &part.ports));
+    let denied = native.denied.iter().map(|part| (&part.ip_protocol, &part.ports));
+    allowed.chain(denied).map(|(protocol, ports)| (protocol.as_deref().unwrap_or_default(), ports.as_slice()))
 }
 
 fn summary(native: &model::Firewall) -> String {
     let action = if native.denied.is_empty() { "allow" } else { "deny" };
-    let allowed = native.allowed.iter().map(|part| (&part.ip_protocol, &part.ports));
-    let denied = native.denied.iter().map(|part| (&part.ip_protocol, &part.ports));
-    let traffic = allowed.chain(denied).map(|(protocol, ports)| format!("{} {}", protocol.as_deref().unwrap_or_default(), ports.iter().format(" ")).trim_end().to_owned());
+    let traffic = decided(native).map(|(protocol, ports)| format!("{protocol} {}", ports.iter().format(" ")).trim_end().to_owned());
     let sources = native.source_ranges.iter().chain(&native.source_tags).chain(&native.source_service_accounts).format(", ");
     let targets = native.target_tags.iter().chain(&native.target_service_accounts).chain(&native.destination_ranges).format(", ");
     format!("{action} {} in {} from [{sources}] to [{targets}]", traffic.format(", "), native.name.as_deref().unwrap_or_default())
