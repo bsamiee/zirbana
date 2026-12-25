@@ -115,6 +115,7 @@ zirbana-reverse-proxy.workspace = true
 zirbana-service-manager = { workspace = true, features = ["manager"] }
 zirbana-ssh.workspace = true
 zirbana-state = { workspace = true, features = ["postgres"] }
+zirbana-state-tests.workspace = true
 zirbana-valkey.workspace = true
 
 [lints]
