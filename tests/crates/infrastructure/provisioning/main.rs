@@ -12,7 +12,7 @@ use proptest::collection::vec;
 use proptest::prelude::{Strategy, any};
 use proptest::sample::Index;
 use serde::Serialize;
-use zirbana_accounts::{Observation, Provider, ProviderError, Refusal, Resource, Standing};
+use zirbana_accounts::{Observation, Provider, ProviderError, Refusal, Replay, Resource, Standing};
 use zirbana_provisioning::execution::{ChangeError, Failure};
 use zirbana_provisioning::graph::{Action, Change, Invalid, Reason};
 use zirbana_state::StateFailure;
@@ -34,12 +34,12 @@ enum Alteration {
 }
 
 impl Server {
-    const fn made(size: &u32) -> Self { Self { size: *size, running: true } }
+    const fn made(size: u32) -> Self { Self { size, running: true } }
 
-    fn changed(&self, change: &Alteration) -> Self {
+    fn changed(&self, change: Alteration) -> Self {
         match change {
             Alteration::Stop | Alteration::Cut => Self { running: false, ..self.clone() },
-            Alteration::Resize(size) => Self { size: *size, ..self.clone() },
+            Alteration::Resize(size) => Self { size, ..self.clone() },
             Alteration::Start => Self { running: true, ..self.clone() },
         }
     }
@@ -51,7 +51,7 @@ impl Resource for Server {
 
     fn compare(found: &Observation<Self>, change: &Alteration, _: Provider) -> Standing {
         match change {
-            _ if found.observed.changed(change) == found.observed => Standing::Settled,
+            _ if found.observed.changed(*change) == found.observed => Standing::Settled,
             Alteration::Resize(_) if found.observed.running => Standing::Refused(Refusal::State("it changes its size while it is stopped")),
             _ => Standing::Differs,
         }
@@ -93,9 +93,11 @@ struct Work {
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
+fn cloud(replay: Replay) -> Cloud { Cloud::new(replay, Server::made, |held, change| held.changed(*change)) }
+
 fn nodes() -> impl Strategy<Value = Vec<Node>> {
-    let work = (0_u64..4, weighted(0.2), any::<bool>()).prop_map(|(seconds, is_failing, is_idle)| Work { seconds, is_failing, is_idle });
-    let node = (vec(any::<Index>(), 0..3), vec(any::<Index>(), 0..2), weighted(0.2), work);
+    let works = (0_u64..4, weighted(0.2), any::<bool>()).prop_map(|(seconds, is_failing, is_idle)| Work { seconds, is_failing, is_idle });
+    let node = (vec(any::<Index>(), 0..3), vec(any::<Index>(), 0..2), weighted(0.2), works);
     vec(node.prop_map(|(needs, after, is_kept, work)| Node { needs, after, is_kept, work }), 1..10)
 }
 

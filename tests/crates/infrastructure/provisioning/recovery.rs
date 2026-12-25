@@ -8,10 +8,10 @@ use proptest::prelude::{any, prop_assert_eq};
 use proptest::property_test;
 use proptest::sample::Index;
 use rstest::rstest;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
-use zirbana_accounts::{Recorded, Replay};
+use zirbana_accounts::{Observation, Recorded, Replay};
 use zirbana_faults::{Broken, Fault, interleaved, paused, sweep};
 use zirbana_provisioning::execution::{ChangeError, Execution, Failure, Fault as Refused, Outputs, Run};
 use zirbana_provisioning::graph::{Action, Change, Graph, Input, Output};
@@ -19,7 +19,7 @@ use zirbana_provisioning::record::Record;
 use zirbana_state::{Claim, Environment, Scope, StateFailure};
 use zirbana_state_tests::{Memory, holder, over};
 
-use crate::{Alteration, Cloud, Failed, Server, change, drawn};
+use crate::{Alteration, Cloud, Failed, Server, change, cloud};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -45,8 +45,8 @@ impl Stage {
 
     fn leaves(self) -> Vec<Server> {
         match self {
-            Self::Create => vec![Server::made(&1); 2],
-            Self::Resize => vec![Server::made(&2); 2],
+            Self::Create => vec![Server::made(1); 2],
+            Self::Resize => vec![Server::made(2); 2],
             Self::Remove => Vec::new(),
         }
     }
@@ -64,7 +64,7 @@ async fn run(environment: &Environment, cloud: &Cloud, graph: &Graph<String, Sta
     let claim: Held = environment.claim(Scope::everything(), &holder("ann")).await?;
     let run = Run { limit: NonZero::<usize>::MIN, stop: stop.clone(), records: (&claim).into(), .. };
     let execution = graph.clone().execute(&run, async |step, stage| {
-        let held = step.standing().and_then(|outputs| outputs.values.get("made")).map(|made| serde_json::from_value::<Recorded>(made.clone())).transpose()?;
+        let held = step.standing().and_then(|outputs| Recorded::deserialize(outputs.values.get("made")?).ok());
         let made = match (stage, held) {
             (Stage::Create, _) => Recorded { identity: step.create(cloud, 1).await?.identity, owner: Some(step.request.id) },
             (Stage::Resize, Some(held)) => {
@@ -112,7 +112,7 @@ async fn finished(environment: &Environment, cloud: &Cloud, graph: &Graph<String
 }
 
 async fn reached(stage: Stage, replay: Replay) -> Result<(Memory, Cloud), Failed> {
-    let (memory, cloud) = (Memory::default(), Cloud::new(replay, Server::made, Server::changed));
+    let (memory, cloud) = (Memory::default(), cloud(replay));
     for earlier in [Stage::Create, Stage::Resize].into_iter().filter(|earlier| *earlier < stage) {
         let environment = over(memory.clone());
         finished(&environment, &cloud, &planned(&environment, earlier).await?).await?;
@@ -188,6 +188,6 @@ fn two_runs_of_one_graph_buy_once_when_the_second_takes_over_at_any_moment(#[str
         finished(&environment, &cloud, &graph).await?;
         Ok::<_, Failed>(cloud)
     })??;
-    let owners = cloud.objects().iter().filter_map(|found| found.owning_request()).collect::<BTreeSet<_>>();
+    let owners = cloud.objects().iter().filter_map(Observation::owning_request).collect::<BTreeSet<_>>();
     prop_assert_eq!((observed(&cloud), owners.len()), (Stage::Create.leaves(), 2));
 }

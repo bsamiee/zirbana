@@ -19,7 +19,7 @@ pub struct Cloud<T: Resource> {
     pub replay: Replay,
     replies: Duration,
     finishes: Duration,
-    made: fn(&T::Request<'_>) -> T,
+    made: fn(T::Request<'_>) -> T,
     changed: fn(&T, &T::Change<'_>) -> T,
     held: Arc<Mutex<Held<T>>>,
     line: Arc<Line>,
@@ -39,7 +39,7 @@ impl<T: Resource + Clone> Clone for Cloud<T> {
 
 impl<T: Resource + Clone> Cloud<T> {
     #[must_use]
-    pub fn new(replay: Replay, made: fn(&T::Request<'_>) -> T, changed: fn(&T, &T::Change<'_>) -> T) -> Self {
+    pub fn new(replay: Replay, made: fn(T::Request<'_>) -> T, changed: fn(&T, &T::Change<'_>) -> T) -> Self {
         let held = Held { objects: BTreeMap::new(), sent: Vec::new(), unreadable: None, unwritable: None, fate: None };
         Self { replay, replies: Duration::ZERO, finishes: Duration::ZERO, made, changed, held: Arc::new(Mutex::new(held)), line: Arc::new(Line::intact()) }
     }
@@ -119,8 +119,12 @@ impl<T: Resource + Clone> Supplier<T> for Cloud<T> {
     async fn create(&self, request: T::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let order = || {
             let known = self.objects().into_iter().find(|found| found.is_owned_by(owner) && !matches!(self.replay, Replay::Mark | Replay::Never));
-            let id = known.map_or_else(|| self.place((self.made)(&request), Some(Owner::Request(owner))).identity.id, |found| found.identity.id);
-            self.held().objects.get_mut(&id).into_iter().for_each(|(_, finished)| *finished = Instant::now() + self.replies + self.finishes);
+            let id = known.map_or_else(|| self.place((self.made)(request), Some(Owner::Request(owner))).identity.id, |found| found.identity.id);
+            let mut held = self.held();
+            let reason = if let Some((Progress::Failed { reason }, _)) = &held.fate { Some(reason.clone()) } else { None };
+            if let Some((found, finished)) = held.objects.get_mut(&id) {
+                (found.failure, *finished) = (reason, Instant::now() + self.replies + self.finishes);
+            }
             id
         };
         self.send(order).await.map(|(id, operation)| Submission { id, operation })

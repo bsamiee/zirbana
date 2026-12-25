@@ -4,6 +4,7 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
 
+use futures::FutureExt;
 use jiff::SignedDuration;
 use proptest::option::weighted;
 use proptest::prelude::{prop_assert, prop_assert_eq};
@@ -42,8 +43,8 @@ fn a_graph_runs_as_reviewed_within_its_limits_and_starts_nothing_once_stopped(
         let run = Run { limit: NonZero::new(limit).unwrap_or(NonZero::<usize>::MIN), stop: stop.clone(), .. };
         let running = graph.execute(&run, async |step, work| {
             let (from, working) = (began.elapsed(), sleep(Duration::from_secs(work.seconds)));
-            let waited = if work.is_idle { step.idle(working).await.is_ok() } else { working.await == () };
-            let done = Ran { from, to: began.elapsed(), work, is_done: waited && !work.is_failing };
+            let waited = if work.is_idle { step.idle(working).await } else { working.map(Ok).await };
+            let done = Ran { from, to: began.elapsed(), work, is_done: waited.is_ok() && !work.is_failing };
             ran.borrow_mut().insert(step.change.address, done);
             done.is_done.then(Outputs::default).ok_or_else(|| ChangeError { address: step.change.address, request: None, fault: Fault::Rejected(String::new()) })
         });
@@ -95,8 +96,8 @@ async fn a_secret_reaches_the_change_that_reads_it_and_no_output_of_the_run() ->
         tell(&step.change.address, Event::Submitted { object: Some(&format!("{step:?}")) });
         Ok(Outputs::default().with_secret("password", secret()))
     });
-    let ended = format!("{:?}", execution.await);
-    let shown = seen.lock().unwrap_or_else(PoisonError::into_inner).join("\n") + &ended;
+    let ended = execution.await;
+    let shown = format!("{:?}{ended:?}", seen.lock().unwrap_or_else(PoisonError::into_inner));
     assert_eq!((read.into_inner().as_deref(), shown.contains(secret().expose_secret())), (Some("correct horse"), false), "{shown}");
     Ok(())
 }

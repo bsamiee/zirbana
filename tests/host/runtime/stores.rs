@@ -1,11 +1,9 @@
-use core::assert_matches;
 use core::error::Error;
 use core::time::Duration;
 use std::process::Stdio;
 use std::sync::Arc;
 
 use bollard::models::ContainerCreateBody;
-use jiff::Timestamp;
 use object_store::ObjectStore;
 use object_store::azure::{AzureAccessKey, AzureAuthorizer, AzureCredential, MicrosoftAzureBuilder};
 use object_store::client::HttpRequestBody;

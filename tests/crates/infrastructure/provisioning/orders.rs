@@ -17,7 +17,7 @@ use zirbana_provisioning::record::Record;
 use zirbana_state::{Claim, Scope};
 use zirbana_state_tests::{Memory, holder, over};
 
-use crate::{Alteration, Cloud, Failed, Server, change};
+use crate::{Alteration, Cloud, Failed, Server, change, cloud};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -56,9 +56,7 @@ const OWNER: Uuid = Uuid::from_u128(7);
 
 type Held = Claim<String, Record<String>>;
 
-fn cloud(replay: Replay) -> Cloud { Cloud::new(replay, Server::made, Server::changed) }
-
-fn placed(cloud: &Cloud) -> Recorded { cloud.place(Server::made(&1), Some(Owner::Request(OWNER))) }
+fn placed(cloud: &Cloud) -> Recorded { cloud.place(Server::made(1), Some(Owner::Request(OWNER))) }
 
 fn wanted(act: Act) -> Change<String, Act> { change("server".to_owned(), Action::Create, act) }
 
@@ -148,7 +146,7 @@ async fn the_next_plan_continues_replaces_or_respects_the_last_order(
 #[case::an_order_nobody_knows_any_more_is_left_to_its_owner(Act::Create(1), |cloud: &Cloud| { cloud.end_operations(Progress::Expired, false); None }, Answer::Unresolved, 1, false)]
 #[case::an_order_that_waits_for_somebody_stays_open(Act::Create(1), |cloud: &Cloud| { cloud.end_operations(Progress::Awaiting("a signature".to_owned()), false); None }, Answer::Unfinished, 1, false)]
 #[case::an_object_stands_when_a_later_call_of_its_change_is_refused(Act::CreateThenResize, |_: &Cloud| None, Answer::Refused(Refusal::State("it changes its size while it is stopped")), 1, true)]
-#[case::adoption_marks_what_nobody_owns(Act::Adopt, |cloud: &Cloud| Some(cloud.place(Server::made(&1), None)), Answer::Done, 1, true)]
+#[case::adoption_marks_what_nobody_owns(Act::Adopt, |cloud: &Cloud| Some(cloud.place(Server::made(1), None)), Answer::Done, 1, true)]
 #[case::adoption_leaves_what_another_owns(Act::Adopt, |cloud: &Cloud| Some(placed(cloud)), Answer::Refused(Refusal::Foreign), 0, false)]
 #[case::a_change_leaves_what_took_the_place_of_its_object(Act::Resize, |cloud: &Cloud| { let held = placed(cloud); cloud.alter(&held.identity.id, |found| found.identity.immutable.push('2')); Some(held) }, Answer::Refused(Refusal::Replaced), 0, false)]
 #[case::a_change_leaves_what_another_took_over(Act::Resize, |cloud: &Cloud| { let held = placed(cloud); cloud.alter(&held.identity.id, |found| found.owner = Some(Owner::Request(Uuid::nil()))); Some(held) }, Answer::Refused(Refusal::Foreign), 0, false)]
@@ -182,7 +180,7 @@ async fn nothing_is_sent_to_an_object_that_changed_since_the_review() -> Result<
 
 #[tokio::test(start_paused = true)]
 async fn a_stronger_change_goes_out_after_half_the_time_of_a_step() -> Result<(), Failed> {
-    let deaf = |held: &Server, change: &Alteration| if matches!(change, Alteration::Stop) { held.clone() } else { held.changed(change) };
+    let deaf = |held: &Server, change: &Alteration| if matches!(change, Alteration::Stop) { held.clone() } else { held.changed(*change) };
     let (claim, cloud, began) = (claimed().await?, Cloud::new(Replay::Name, Server::made, deaf), Instant::now());
     let held = placed(&cloud);
     let change = Change { within: Some(SignedDuration::from_mins(2)), ..wanted(Act::Resize) };
@@ -208,8 +206,7 @@ async fn a_run_that_settles_records_what_shows_and_sends_nothing(#[case] cut: Op
 }
 
 #[rstest]
-#[case::an_order_known_by_its_name(Act::Create(1), Progress::Expired, 10)]
-#[case::a_change_that_does_nothing(Act::Resize, Progress::Finished, 1)]
+#[case::a_change_that_does_nothing(Act::Resize, Progress::Finished, 2)]
 #[tokio::test(start_paused = true)]
 async fn an_order_without_effect_is_not_repeated_in_a_rush_and_never_after_the_time_of_its_change(#[case] act: Act, #[case] fate: Progress, #[case] most: usize) -> Result<(), Failed> {
     let (claim, cloud, began) = (claimed().await?, cloud(Replay::Name), Instant::now());

@@ -75,7 +75,16 @@ fn a_review_shows_each_change_its_order_and_the_whole_cost() -> Result<(), Inval
     let image = Change { dependencies: ["disk"].into(), ..change("image", Action::Keep, None) };
     let server = |cost| Change { cost, dependencies: ["image"].into(), inputs: [("volume".to_owned(), Input::of::<String>("disk", "id"))].into(), ..change("server", Action::Replace, None) };
     let priced = Graph::new([server(Some(vec![charge(Decimal::from(12), "USD"), charge(Decimal::from(3), "EUR")])), image.clone(), disk.clone()], [])?;
-    insta::assert_snapshot!(priced, @"");
+    let review = r#"create disk in digitalocean, as it was requested
+  "100 GiB"
+  interruption: unknown, data: unknown, cost: 4.5 USD per month
+replace server, as it was requested
+  volume: `id` of disk
+  interruption: unknown, data: unknown, cost: 12 USD per month, 3 EUR per month
+  after: disk
+total cost: 3 EUR per month, 16.5 USD per month
+"#;
+    assert_eq!(priced.to_string(), review);
     assert_eq!(Graph::new([server(None), image, disk], [])?.cost(), None, "one unknown price leaves the total unknown");
     Ok(())
 }

@@ -20,7 +20,7 @@ use zirbana_state::store::Stored;
 use zirbana_state::{Files, Scope, StateFailure, Store};
 use zirbana_state_tests::{Memory, Step, follows, holder, keeps, over};
 
-use crate::{Claim, drawn};
+use crate::Claim;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

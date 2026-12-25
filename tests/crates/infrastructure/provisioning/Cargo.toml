@@ -26,7 +26,6 @@ zirbana-accounts.workspace = true
 zirbana-faults.workspace = true
 
 [dev-dependencies]
-insta.workspace = true
 itertools.workspace = true
 jiff.workspace = true
 proptest.workspace = true
