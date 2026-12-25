@@ -16,7 +16,6 @@ use bollard::models::{
 };
 use futures::FutureExt;
 use futures::future::{self, BoxFuture, OptionFuture};
-use itertools::Itertools;
 use nonempty_collections::{NEVec, NonEmptyIterator};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -133,8 +132,8 @@ impl Docker {
 
     async fn candidate(&self, Member { spec, predecessor, .. }: Member, is_alone: bool, receipt: String) -> Result<Candidate, DockerError> {
         let (predecessor, stated) = future::join(self.predecessor(&spec, predecessor.as_deref()), self.container_body(&spec)).await;
-        let (predecessor, (body, declared)) = (predecessor?, stated?);
-        let mut body = inherit_storage(&spec, body, &declared, predecessor.as_ref().and_then(|held| held.mounts.as_deref()).unwrap_or_default())?;
+        let (predecessor, (body, storage)) = (predecessor?, stated?);
+        let mut body = inherit_storage(&spec, body, &storage, predecessor.as_ref().and_then(|held| held.mounts.as_deref()).unwrap_or_default())?;
         let runs_beside = is_alone && spec.started && predecessor.as_ref().is_some_and(|held| Occupancy::from(&body).can_run_beside(held));
         let withheld = runs_beside.then(|| Withheld::take(&mut body));
         let staying = predecessor.as_ref().filter(|held| runs_beside || !ends_when_stopped(held));
@@ -156,7 +155,7 @@ impl Docker {
 
 fn ends_when_stopped(held: &ContainerInspectResponse) -> bool { is_active(held) && auto_removes(held.host_config.as_ref()) }
 
-pub(super) fn inherit_storage(spec: &ContainerSpec, mut body: ContainerCreateBody, declared: &[String], previous: &[MountPoint]) -> Result<ContainerCreateBody, DockerError> {
+pub(super) fn inherit_storage(spec: &ContainerSpec, mut body: ContainerCreateBody, storage: &[Mount], previous: &[MountPoint]) -> Result<ContainerCreateBody, DockerError> {
     let volumes = previous.iter().filter(|held| held.typ.as_deref() == Some("volume")).collect::<Vec<_>>();
     let held_at = |target: Option<&str>| volumes.iter().find(|held| held.destination.as_deref().map(Path::new) == target.map(Path::new));
     let earlier = |mount: &Mount| match (mount.typ, &mount.source) {
@@ -169,11 +168,10 @@ pub(super) fn inherit_storage(spec: &ContainerSpec, mut body: ContainerCreateBod
     let bound = host.binds.iter().flatten().map(|bind| bind.split(':').nth(1).unwrap_or(bind));
     let in_memory = host.tmpfs.iter().flat_map(HashMap::keys).map(String::as_str);
     let taken = stated.iter().filter_map(|mount| mount.target.as_deref()).chain(bound).chain(in_memory).map(Path::new).collect::<BTreeSet<_>>();
-    let declared = declared.iter().chain(body.volumes.iter().flatten()).unique_by(|target| Path::new(target.as_str()));
-    let open = declared.filter(|target| !taken.contains(Path::new(target.as_str())));
-    let added = open.filter_map(|target| match held_at(Some(target)) {
-        Some(held) => Some(Mount { typ: Some(MountType::VOLUME), target: Some(target.clone()), read_only: held.rw.map(|is_writable| !is_writable), ..Mount::default() }),
-        None => (!spec.is_temporary()).then(|| spec.storage(target)),
+    let open = storage.iter().filter(|mount| mount.target.as_deref().is_some_and(|target| !taken.contains(Path::new(target))));
+    let added = open.filter_map(|mount| match held_at(mount.target.as_deref()) {
+        Some(held) => Some(Mount { source: None, volume_options: None, read_only: held.rw.map(|is_writable| !is_writable), ..mount.clone() }),
+        None => mount.source.is_some().then(|| mount.clone()),
     });
     let added = added.collect::<Vec<_>>();
     let mounts = stated.into_iter().chain(added).map(|mount| match earlier(&mount) {
@@ -304,8 +302,9 @@ impl Docker {
             ..decode(name, &serde_json::to_vec(&config)?)?
         };
         let previous = held.mounts.as_deref().unwrap_or_default();
-        let volumes = previous.iter().filter(|mount| mount.typ.as_deref() == Some("volume")).filter_map(|mount| mount.destination.clone()).collect::<Vec<_>>();
-        let body = inherit_storage(&ContainerSpec { uploads: Vec::new(), ..spec.clone() }, body, &volumes, previous)?;
+        let volumes = previous.iter().filter(|mount| mount.typ.as_deref() == Some("volume"));
+        let storage = volumes.map(|mount| Mount { typ: Some(MountType::VOLUME), target: mount.destination.clone(), ..Mount::default() }).collect::<Vec<_>>();
+        let body = inherit_storage(&ContainerSpec { uploads: Vec::new(), ..spec.clone() }, body, &storage, previous)?;
         let copy = self.create_named(spec, name, body).await?;
         let is_kept =
             |upload: &&Upload| host.readonly_rootfs == Some(true) || previous.iter().filter_map(|mount| mount.destination.as_deref()).any(|target| Path::new(&upload.path).starts_with(target));

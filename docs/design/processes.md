@@ -141,7 +141,7 @@ When a machine restarts, Docker starts everything at once. No task runs, no chec
 
 Routes lead to the address each copy had when it was released. When a container starts again, Docker can give it another address, or another port if the proxy is on a different machine. If a route fails after a crash or a reboot, run `apply`, which reads the addresses again. `plan` does not show the difference.
 
-Declared containers are replaced like processes, but their old version is removed. Everything declared runs from the end of `apply` or the start of `up`, until its declaration goes or its `lifetime` ends. What the image keeps under `VOLUME` stays through new versions and a rename through `aliases`. It is deleted when the container leaves the definition or moves to another machine.
+Declared containers are replaced like processes, but their old version is removed. Everything declared runs from the end of `apply` or the start of `up`, until its declaration goes or its `lifetime` ends. What the image keeps under `VOLUME` stays through new versions and a rename through `aliases`. When the container leaves the definition, it stays on the machine, where a container you declare later under that name finds it again, unless another one uses it. After a rename, that is the first name. With a `lifetime`, it goes with the container.
 
 ## [07]-[NOT_BUILT]
 
