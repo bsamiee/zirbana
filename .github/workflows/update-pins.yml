@@ -40,14 +40,15 @@ jobs:
         permissions:
             contents: read
         steps:
-            - name: Check out repository
-              uses: actions/checkout@v7.0.1
-              timeout-minutes: &net 5
-              with:
-                  persist-credentials: false
-            - name: Setup Nix environment
-              uses: bsamiee/Parametric_Forge/.github/actions/nix-env@main
-              timeout-minutes: 15
+            - parallel:
+                  - name: Check out repository
+                    uses: actions/checkout@v7.0.1
+                    timeout-minutes: &net 5
+                    with:
+                        persist-credentials: false
+                  - name: Set up Nix
+                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@main
+                    timeout-minutes: *net
             - name: Update flake inputs and actions
               shell: nix develop --no-update-lock-file .#pins --command bash --noprofile --norc -eo pipefail {0}
               timeout-minutes: 15
