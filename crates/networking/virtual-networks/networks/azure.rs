@@ -122,7 +122,7 @@ impl Networks for Subscription {
         let NativeSubnet { ip_configurations, private_endpoints, .. } = found.decode()?;
         let users = ip_configurations.into_iter().chain(private_endpoints).filter_map(|held| held.id);
         join_all(users.map(async |user| match user.split_once("/ipConfigurations/") {
-            Some((interface, _)) => attached(self, interface).await,
+            Some((interface, _)) => occupant(self, interface).await,
             None => Ok(Occupant::Other(user)),
         }))
         .await
@@ -272,7 +272,7 @@ async fn refer(account: &Subscription, kind: ResourceType, holder: &str, subnet:
 
 // --- [OBSERVATIONS]
 
-async fn attached(account: &Subscription, interface: &str) -> Result<Occupant, ProviderError> {
+async fn occupant(account: &Subscription, interface: &str) -> Result<Occupant, ProviderError> {
     let stated = |native: Option<Native<Value>>, pointer: &str| Some(native?.properties?.pointer(pointer)?.as_str()?.to_owned());
     let Some(id) = stated(account.fetch(NETWORK_INTERFACES, interface).await?, "/virtualMachine/id") else { return Ok(Occupant::Other(interface.to_owned())) };
     let immutable = stated(account.fetch(VIRTUAL_MACHINES, &id).await?, "/vmId");

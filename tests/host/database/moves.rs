@@ -324,8 +324,8 @@ async fn a_recorded_database_that_was_dropped_by_hand_is_named_by_the_next_comma
 #[tokio::test]
 async fn a_server_that_leaves_with_its_queue_runs_until_it_has_the_uploads_sent_to_it() -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-awaited").await?;
-    let media = json!({"db": postgres(), "inbox": {"receive": {"queue": uploads(), "database": "db"}}});
-    case.apply(json!({"api": {"db": postgres(), "uploads": {"queue": uploads()}}, "media": media}), json!({})).await?;
+    let receiving = json!({"db": postgres(), "inbox": {"receive": {"queue": uploads(), "database": "db"}}});
+    case.apply(json!({"api": {"db": postgres(), "uploads": {"queue": uploads()}}, "media": receiving}), json!({})).await?;
     let held = case.recorded().await?;
     let on = |database: &str| held.iter().find(|(_, server)| server.shares.contains_key(database)).ok_or("a server without a record");
     let ((_, sender), (name, home)) = (on("api_db")?, on("media_db")?);
