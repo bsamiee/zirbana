@@ -418,8 +418,8 @@ impl Topology {
             provider.map(|provider| ProviderError::sdk(provider, "reconcile the networks")(format!("{address} {fault}")).unconfirmed())
         };
         let failure = |(address, failure)| match failure {
-            Failure::Effect(Failure::Effect(error)) => Some(error),
-            Failure::Effect(Failure::Change(ChangeError { fault, .. })) | Failure::Change(ChangeError { fault, .. }) => described(&address, fault.to_string()),
+            Failure::Effect(error) => Some(error),
+            Failure::Change(ChangeError { fault, .. }) => described(&address, fault.to_string()),
         };
         let run = Run { limit: NonZero::<usize>::MAX, stop: CancellationToken::new(), .. };
         let failed = match Graph::new(changed.chain(removed), []) {
