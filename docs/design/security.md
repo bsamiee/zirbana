@@ -48,7 +48,7 @@ App secrets are not in the state. It holds a keyed digest of them, which shows a
 - Programs under `exec` inherit your shell, including `DOPPLER_TOKEN` and `ZIRBANA_ROOT_KEY`. The engine removes the `ZIRBANA_APP_` variables alone
 - [Previews](releases.md#061-previews) run the code of a pull request with the secrets of the environment they copy
 
-Services listen on the loopback address of their machine, and on its private address when an app on another machine uses them. The engine encrypts neither connection, so use an encrypting mesh on a network you share with others. Connections to [DigitalOcean PostgreSQL](postgresql.md#06-digitalocean) use TLS and verify the server, which stands open to every address until you set trusted sources there. Volumes, buckets and database archives are not encrypted by the engine.
+Services listen on the loopback address of their machine, and on its private address when an app on another machine uses them. The engine encrypts neither connection, so use an encrypting mesh on a network you share with others. Connections to [DigitalOcean PostgreSQL](postgresql.md#06-digitalocean) use TLS and verify the server, which stands open to every address unless you state `operators`. Volumes, buckets and database archives are not encrypted by the engine.
 
 ## [03]-[STATE_KEYS]
 
@@ -74,7 +74,7 @@ Changing `ZIRBANA_MACHINE_WEB_KEY` alone locks the engine out. It writes the pub
 
 No command replaces a generated password. The engine draws it once and sets it again when a database or cache holds another, so a change by hand is undone. When the administrator password of a server no longer matches the record, the engine cannot sign in, so leave it alone.
 
-After a leak, cut the access to the machine and its private network first, since nothing else reaches the services on it. For DigitalOcean PostgreSQL, restrict its trusted sources. To get a new password, declare the database, bucket or cache under another key, copy the data, move the app and delete the old one with `destroy --delete`. For the administrator password, move to a new `instance` in the same way.
+After a leak, cut the access to the machine and its private network first, since nothing else reaches the services on it. For DigitalOcean PostgreSQL, restrict `operators`. To get a new password, declare the database, bucket or cache under another key, copy the data, move the app and delete the old one with `destroy --delete`. For the administrator password, move to a new `instance` in the same way.
 
 ## [05]-[SERVICE_LOGINS]
 
