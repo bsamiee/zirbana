@@ -153,9 +153,12 @@ impl Supplier<Tunnel> for Tunnels {
 
     async fn apply(&self, found: &Observation<Tunnel>, change: &<Tunnel as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &found.identity.id;
-        let Configuration { ingress, settings } = self.configuration(id).await?.config.unwrap_or_default();
+        let held = self.configuration(id).await?;
+        let Configuration { ingress, settings } = held.config.unwrap_or_default();
         let config = Configuration { ingress: routed(id, ingress, change)?, settings };
-        self.client.write::<Versioned>(self.request(Method::PUT, &[id, "configurations"])?.json(&json!({ "config": config }))).await.map(|_| None)
+        let written = self.client.write::<Versioned>(self.request(Method::PUT, &[id, "configurations"])?.json(&json!({ "config": config }))).await?;
+        let is_next = written.version <= held.version + 1;
+        is_next.then_some(None).ok_or_else(|| PROVIDER.refuse(id, Refusal::State("another change was written at the same time and its routes are lost. Apply it again")).unconfirmed())
     }
 
     async fn delete(&self, found: &Observation<Tunnel>, _: Uuid) -> Result<Option<Operation>, ProviderError> {

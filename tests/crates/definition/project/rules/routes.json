@@ -1,0 +1,49 @@
+{
+    "schema": "<version>",
+    "backend": "studio",
+    "apps": [
+        { "id": "app:shop", "source": { "node": { "path": "./shop" } }, "processes": { "web": { "port": 3000 }, "work": {} } },
+        { "id": "app:idle", "source": { "files": { "folder": "./idle" } } }
+    ],
+    "environments": [
+        {
+            "id": "environment:production",
+            "apps": ["app:shop"],
+            "zone": { "cloudflare.zone": { "id": "zone:example.com" } },
+            "containers": [{ "id": "container:search", "image": "busybox:1.37.0", "port": 7700 }, { "id": "container:silent", "image": "busybox:1.37.0" }],
+            "routes": [
+                { "related": { "target": "app:shop/process:web" } },
+                { "refused": { "target": "container:search", "path": "/" } },
+                { "target": "container:search", "path": "/search" },
+                { "target": "container:search", "path": "/", "visibility": "private" },
+                { "related": { "target": "identity" } },
+                { "refused": { "target": "container:search", "subdomain": "auth", "path": "/docs" } },
+                { "target": { "refused": "app:shop/process:work" }, "path": "/work" },
+                { "target": { "refused": "app:idle/process:web" }, "path": "/idle" },
+                { "target": { "refused": "container:silent" }, "path": "/silent" },
+                { "target": { "refused": "container:ghost" }, "path": "/ghost" },
+                { "target": { "refused": "app:shop" }, "path": "/app" },
+                { "target": "container:search", "subdomain": "tunnel", "edge": { "cloudflare.tunnel": {} } },
+                { "target": "container:search", "subdomain": "inner", "visibility": "private", "edge": { "refused": { "cloudflare.tunnel": {} } } },
+                { "target": "container:search", "zone": { "externalZone": { "id": "zone:example.net" } }, "edge": { "refused": { "cloudflare.tunnel": {} } } },
+                { "target": "container:search", "zone": { "aws.route53": { "refused": { "id": "zone:example.org" } } } },
+                { "target": "container:search", "zone": { "google.dns": { "id": "zone:example.edu", "project": "studio", "existing": "edu" } } },
+                { "related": { "target": "container:search", "subdomain": "staging", "path": "/old" } }
+            ]
+        },
+        {
+            "id": "environment:staging",
+            "zone": { "cloudflare.zone": { "id": "zone:example.com" } },
+            "label": "staging",
+            "containers": [{ "id": "container:search", "image": "busybox:1.37.0", "port": 7700 }],
+            "routes": [
+                { "refused": { "target": "app:shop/process:web" } },
+                { "target": "app:shop/process:web", "visibility": "private" },
+                { "target": "container:search", "subdomain": "auth" },
+                { "target": "identity" },
+                { "target": "container:search", "subdomain": { "refused": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } }
+            ]
+        },
+        { "id": "environment:bare", "routes": [{ "refused": { "target": "app:shop/process:web" } }] }
+    ]
+}
