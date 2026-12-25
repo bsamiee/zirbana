@@ -99,9 +99,8 @@ impl Resource<Value> {
     pub fn observe<T>(self, immutable: Option<String>, state: Option<&PollerStatus>, observed: T) -> Result<Observation<T>, ProviderError> {
         let (id, immutable) = self.id.clone().zip(immutable).ok_or_else(|| self.incomplete())?;
         let owner = self.owner();
-        let failure = state.filter(|state| matches!(state, PollerStatus::Failed | PollerStatus::Canceled)).map(|state| format!("its provisioning ended as {state:?}"));
         let location = Location { region: self.location, zone: self.zones.into_iter().flatten().next() };
-        Ok(Observation { name: self.name, location, revision: self.etag, failure, ..Observation::new(id, immutable, owner, state == Some(&PollerStatus::Succeeded), observed) })
+        Ok(Observation { name: self.name, location, revision: self.etag, failure: failure(state), ..Observation::new(id, immutable, owner, state == Some(&PollerStatus::Succeeded), observed) })
     }
 }
 
@@ -113,6 +112,11 @@ impl<P> Resource<P> {
 
     #[must_use]
     pub fn incomplete(&self) -> ProviderError { ProviderError::incomplete(PROVIDER, self.id.as_deref().or(self.name.as_deref()).unwrap_or("an Azure resource")) }
+}
+
+#[must_use]
+pub fn failure(state: Option<&PollerStatus>) -> Option<String> {
+    state.filter(|state| matches!(state, PollerStatus::Failed | PollerStatus::Canceled)).map(|state| format!("its provisioning ended as {state:?}"))
 }
 
 #[async_trait]
