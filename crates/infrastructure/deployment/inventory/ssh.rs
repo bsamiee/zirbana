@@ -16,7 +16,7 @@ use serde::Serialize;
 use serde_with::{serde_as, skip_serializing_none};
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind, ProcessReference, Segment};
-use zirbana_docker::containers::{labels, name_of};
+use zirbana_docker::containers::{labels, name_of, names};
 use zirbana_docker::devices::DeviceError;
 use zirbana_docker::{Daemon, DockerError, Label, Project};
 use zirbana_machine::docker::{GROUP, Installation, RELEASE};
@@ -186,7 +186,7 @@ pub(crate) fn current<'inventory>(project: &'inventory Project, containers: &'in
         let labels = native.labels.as_ref().filter(|&labels| project.owns(Some(labels)) && labelled(Some(labels), Label::Session).is_none());
         let stated = labelled(labels, Label::Name)?;
         let name = stated.parse::<Id<{ Kind::Container }>>().map_or(Cow::Borrowed(stated), |container| Cow::Owned(project.container_name(container.name())));
-        native.names.iter().flatten().any(|actual| actual.trim_start_matches('/') == name.as_ref()).then_some((name, native))
+        names(native).any(|actual| actual == name.as_ref()).then_some((name, native))
     })
 }
 

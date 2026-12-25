@@ -22,7 +22,7 @@ declare
     reading jsonb;
 begin
     if (got.delivery = record_step.delivery) is not true then
-        if record_step.kind <> 'step' and got.settled = record_step.delivery then
+        if record_step.kind <> 'step' and got.settled = record_step.delivery and got.finished_at is null then
             return null;
         end if;
         perform jobs.lock_leased_job(record_step.id, record_step.delivery);
