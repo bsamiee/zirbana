@@ -12,8 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{Reference, Resource, ResourceType, Revision, Subscription};
-use zirbana_accounts::rest::{Kind, Rest};
-use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Submission, Supplier};
+use zirbana_accounts::{Discovery, Kind, Lookup, Observation, Operation, Owner, Provider, ProviderError, Submission, Supplier};
 
 use super::{Visibility, Zone, ZoneProvider, apex, made, sought_rows, unused};
 use crate::changes::{Capabilities, Record, RecordChange, sequence};
@@ -104,9 +103,11 @@ impl RecordProperties {
 
 #[async_trait]
 impl Kind<Subscription> for Zone {
+    type Native = Resource<Value>;
+
     const ENDPOINT: ResourceType = ZONES;
 
-    fn id(_: &Subscription, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(None) }
+    fn id(_: &Subscription, _: &&str, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(None) }
 
     async fn recover(account: &Subscription, domain: &&str, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
         Lookup::Owner(owner).select(PROVIDER, account.serving(&zone_name(domain)?)).await
@@ -131,10 +132,7 @@ impl Kind<Subscription> for Zone {
         account.put::<Self>(&zone_name(domain)?, owner, json!({ "location": "global", "properties": { "zoneType": "Public" } })).await
     }
 
-    async fn delete(account: &Subscription, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        unused(account, found).await?;
-        account.erase(ZONES, &found.identity.id, found.revision.as_deref(), request).await
-    }
+    async fn check_removal(account: &Subscription, found: &Observation<Self>) -> Result<(), ProviderError> { unused(account, found).await }
 }
 
 #[async_trait]

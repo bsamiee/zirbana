@@ -1,26 +1,28 @@
 use core::net::IpAddr;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+use futures::future::OptionFuture;
 use itertools::Itertools;
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
 use russh::keys::{Certificate, PublicKey};
 use russh::{Preferred, keys};
 use secrecy::SecretString;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
+use tokio::time::timeout;
 use zirbana::environment::Environment;
 use zirbana::machine::{Algorithms, Capacity, Connection, HostIdentity, Identity, Machine, ServerConnection, Ssh};
-use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana_accounts::Observation;
 use zirbana_compute::machines::{self, PowerState};
 use zirbana_docker::Project;
 use zirbana_ssh::authentication::{Auth, private_key};
 use zirbana_ssh::host_keys::HostKeyPolicy;
-use zirbana_ssh::{Client, ClientConfig};
+use zirbana_ssh::{Client, ClientConfig, SshError};
 
 use crate::DeploymentError;
 use crate::accounts::Accounts;
@@ -37,7 +39,14 @@ pub(crate) struct Connections<'environment> {
     pub(crate) environment: &'environment Environment,
     pub(crate) accounts: &'environment Accounts,
     names: &'environment BTreeMap<String, SecretString>,
-    jumps: BTreeMap<&'environment Name, Mutex<Option<Client>>>,
+    jumps: BTreeMap<&'environment Id<{ Kind::Machine }>, Jump<'environment>>,
+}
+
+#[derive(Debug)]
+struct Jump<'environment> {
+    machine: &'environment Machine,
+    client: Mutex<Option<Client>>,
+    attempt: Mutex<Option<Arc<OnceCell<Result<Client, Arc<DeploymentError>>>>>>,
 }
 
 impl<'environment> Connections<'environment> {
@@ -48,7 +57,9 @@ impl<'environment> Connections<'environment> {
         accounts: &'environment Accounts,
         names: &'environment BTreeMap<String, SecretString>,
     ) -> Self {
-        let jumps = environment.machines.iter().filter_map(|machine| Some((machine.connection.jump.as_ref()?.name(), Mutex::new(None)))).collect();
+        let machines = &environment.machines;
+        let jumps = machines.iter().filter_map(|machine| machine.connection.jump.as_ref()).filter_map(|jump| machines.iter().find(|machine| machine.id == *jump));
+        let jumps = jumps.map(|machine| (&machine.id, Jump { machine, client: Mutex::default(), attempt: Mutex::default() })).collect();
         Self { home, project, environment, accounts, names, jumps }
     }
 
@@ -74,58 +85,56 @@ impl<'environment> Connections<'environment> {
     }
 
     async fn dial(&self, machine: &Machine, endpoint: &Ssh, state: &Snapshot) -> Result<Client, DeploymentError> {
-        let opening = async {
-            let connect = || self.connect(machine, endpoint, state);
-            match self.jumps.get(machine.id.name()) {
-                Some(shared) => {
-                    let mut held = shared.lock().await;
-                    match held.as_ref() {
-                        Some(client) if !client.is_closed() && client.host() == endpoint.host.as_ref() && client.port() == endpoint.port && client.user() == endpoint.user.as_ref() =>
-                            Ok(client.clone()),
-                        _ => connect().await.inspect(|client| *held = Some(client.clone())),
-                    }
+        match self.jumps.get(&machine.id) {
+            None => self.connect(machine, endpoint, state).await,
+            Some(Jump { client, .. }) => {
+                let mut held = client.lock().await;
+                let stated = (endpoint.host.as_ref(), endpoint.port, endpoint.user.as_ref());
+                match held.as_ref().filter(|open| !open.is_closed() && (open.host(), open.port(), open.user()) == stated) {
+                    Some(open) => Ok(open.clone()),
+                    None => Ok(held.insert(self.connect(machine, endpoint, state).await?).clone()),
                 }
-                None => connect().await,
             }
-        };
-        tokio::time::timeout(machine.connection.timeout.into(), opening).await.map_err(|source| zirbana_ssh::SshError::Unreached {
-            host: endpoint.host.to_string(),
-            port: endpoint.port,
-            source: source.into(),
-        })?
+        }
     }
 
     async fn connect(&self, machine: &Machine, Ssh { host, port, user }: &Ssh, state: &Snapshot) -> Result<Client, DeploymentError> {
         let Connection { host: identity, jump, timeout, keepalive, unanswered, sessions, algorithms, .. } = &machine.connection;
-        let trusted = match identity {
-            Some(HostIdentity::Key(key)) => HostKeyPolicy::Known(vec![public_key(machine, key)?]),
-            Some(HostIdentity::Authority(key)) => HostKeyPolicy::CertificateAuthority(vec![public_key(machine, key)?]),
-            None => match state.hosts.get(machine.id.name()) {
-                Some(key) => HostKeyPolicy::Known(vec![public_key(machine, key)?]),
-                None => {
-                    let files = [self.home.join(".ssh/known_hosts"), "/etc/ssh/ssh_known_hosts".into()];
-                    HostKeyPolicy::known_hosts(files, host.as_ref().into(), *port, HostKeyPolicy::AcceptNew).await?
-                }
-            },
-        };
-        let jump = match jump {
-            Some(jump) => Some(Box::pin(self.through(jump, state)).await?),
-            None => None,
+        let (trusted, basis) = match (identity, state.hosts.get(machine.id.name())) {
+            (Some(HostIdentity::Key(key)), _) => (HostKeyPolicy::Known(vec![public_key(machine, key)?]), "`connection.host` states"),
+            (Some(HostIdentity::Authority(key)), _) => (HostKeyPolicy::CertificateAuthority(vec![public_key(machine, key)?]), "`connection.host` states"),
+            (None, Some(key)) => (HostKeyPolicy::Known(vec![public_key(machine, key)?]), "an earlier run recorded, which `connection.host` replaces"),
+            (None, None) if machine.capacity.launches() => (HostKeyPolicy::AcceptNew, "it presented first"),
+            (None, None) => {
+                let files = [self.home.join(".ssh/known_hosts"), "/etc/ssh/ssh_known_hosts".into()];
+                (HostKeyPolicy::known_hosts(files, host.as_ref().into(), *port, HostKeyPolicy::AcceptNew).await?, "`known_hosts` holds, which `connection.host` replaces")
+            }
         };
         let options = ClientConfig {
-            jump,
             timeout: Some((*timeout).into()),
             keepalive: Some(((*keepalive).into(), (*unanswered).into())),
             max_sessions: sessions.map(Into::into),
             preferred: preferred(machine, algorithms)?,
             ..ClientConfig::new(host.as_ref().into(), *port, user.as_ref().into(), self.login(machine).await?, trusted)
         };
-        Ok(Client::open(options).await?)
+        let jump = OptionFuture::from(jump.as_ref().map(|jump| Box::pin(self.through(jump, state)))).await.transpose().map_err(|cause| match &*cause {
+            DeploymentError::Ssh(_) => SshError::Unreached { host: host.to_string(), port: *port, source: io::Error::other(cause) }.into(),
+            _ => DeploymentError::foreign(cause.class(), cause),
+        })?;
+        Client::open(ClientConfig { jump, ..options }).await.map_err(|error| match error {
+            SshError::HostKey { .. } | SshError::HostIdentity { .. } => DeploymentError::from(error).during(format!("match the host key of `{}` with what {basis}", machine.id.name())),
+            error => error.into(),
+        })
     }
 
-    async fn through(&self, jump: &Id<{ Kind::Machine }>, state: &Snapshot) -> Result<Client, DeploymentError> {
-        let machine = self.environment.machines.iter().find(|machine| machine.id == *jump).ok_or_else(|| DeploymentError::Unplaced { environment: jump.name().clone() })?;
-        self.open(machine, state).await
+    async fn through(&self, jump: &Id<{ Kind::Machine }>, state: &Snapshot) -> Result<Client, Arc<DeploymentError>> {
+        let Jump { machine, attempt, .. } = self.jumps.get(jump).ok_or_else(|| DeploymentError::Unplaced { environment: jump.name().clone() })?;
+        let shared = {
+            let mut held = attempt.lock().await;
+            drop(held.take_if(|earlier| earlier.get().is_some_and(|ended| ended.as_ref().ok().is_none_or(Client::is_closed))));
+            held.get_or_insert_default().clone()
+        };
+        shared.get_or_init(async || self.open(machine, state).await.map_err(Arc::new)).await.clone()
     }
 
     pub(crate) async fn login(&self, machine: &Machine) -> Result<Auth, DeploymentError> {
@@ -142,28 +151,28 @@ impl<'environment> Connections<'environment> {
             }
             Some(Identity::Agent { key: stated, socket }) => {
                 let stated = stated.as_deref().map(|text| public_key(machine, text)).transpose()?;
-                let held = held_identities(socket.as_deref()).await.map_err(|error| unsupported(machine, format!("the SSH agent did not list its identities: {error}")))?;
+                let listing = async {
+                    let agent = match socket {
+                        Some(path) => AgentClient::connect_uds(path).await,
+                        None => AgentClient::connect_env().await,
+                    };
+                    agent?.request_identities().await
+                };
+                let listed = timeout(machine.connection.timeout.into(), listing).await.map_err(|elapsed| keys::Error::IO(elapsed.into())).flatten();
+                let held = listed.map_err(|error| unsupported(machine, format!("the SSH agent did not list its identities: {error}")))?;
                 let matching = held.into_iter().filter(|identity| stated.as_ref().is_none_or(|stated| stated.key_data() == identity.public_key().key_data()));
-                let mut matching = matching.sorted_by_key(|identity| matches!(identity, AgentIdentity::PublicKey { .. })).collect::<Vec<_>>();
-                let keys = matching.iter().map(|identity| identity.public_key().key_data().clone()).unique().count();
-                match keys {
-                    1 => Ok(Auth::Agent { socket: socket.as_ref().map(Into::into), identity: Arc::new(matching.swap_remove(0)) }),
-                    0 => Err(unsupported(machine, "the SSH agent holds no matching identity")),
-                    count => Err(unsupported(machine, format!("the SSH agent holds {count} identities. State the public key of one in `connection.identity`"))),
-                }
+                let certified = matching.sorted_by_key(|identity| matches!(identity, AgentIdentity::PublicKey { .. })).unique_by(|identity| identity.public_key().key_data().clone());
+                let identity = certified.exactly_one().map_err(|found| match found.count() {
+                    0 => unsupported(machine, "the SSH agent holds no matching identity"),
+                    count => unsupported(machine, format!("the SSH agent holds {count} identities. State the public key of one in `connection.identity`")),
+                })?;
+                Ok(Auth::Agent { socket: socket.as_ref().map(Into::into), identity: Arc::new(identity) })
             }
         }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-async fn held_identities(socket: Option<&str>) -> Result<Vec<AgentIdentity>, keys::Error> {
-    match socket {
-        Some(path) => AgentClient::connect_uds(path).await?.request_identities().await,
-        None => AgentClient::connect_env().await?.request_identities().await,
-    }
-}
 
 pub(crate) fn login_key(login: &Auth) -> Cow<'_, PublicKey> {
     match login {
@@ -173,22 +182,18 @@ pub(crate) fn login_key(login: &Auth) -> Cow<'_, PublicKey> {
 }
 
 pub(crate) fn address(policy: &ServerConnection, instance: &machines::Machine) -> Option<IpAddr> {
-    let named = if policy.private { &instance.private } else { &instance.public };
-    named.iter().map(IpAddr::to_canonical).filter(routable).min()
-}
-
-const fn routable(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && !ip.is_link_local(),
-        IpAddr::V6(ip) => !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() && !ip.is_unicast_link_local(),
-    }
+    let is_link_local = |ip: &IpAddr| match ip {
+        IpAddr::V4(ip) => ip.is_link_local(),
+        IpAddr::V6(ip) => ip.is_unicast_link_local(),
+    };
+    let held = if policy.private { &instance.private } else { &instance.public };
+    held.iter().map(IpAddr::to_canonical).filter(|ip| !(ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || is_link_local(ip))).min()
 }
 
 pub(crate) fn enrolled(machine: &Machine, state: &Snapshot, connection: &Client) -> Result<String, DeploymentError> {
-    let observed = connection.host_key();
-    let recorded = state.hosts.get(machine.id.name()).filter(|_| machine.connection.host.is_none()).map(|key| public_key(machine, key)).transpose()?;
-    recorded.is_none_or(|expected| expected.key_data() == observed.key_data()).ok_or_else(|| unsupported(machine, "SSH host identity changed after planning"))?;
-    observed.to_openssh().map_err(|error| unsupported(machine, error.to_string()))
+    let presented = connection.host_key().to_openssh().map_err(|error| unsupported(machine, error.to_string()))?;
+    let is_same = machine.connection.host.is_some() || state.hosts.get(machine.id.name()).is_none_or(|recorded| *recorded == presented);
+    is_same.then_some(presented).ok_or_else(|| unsupported(machine, "SSH host identity changed after planning"))
 }
 
 fn public_key(machine: &Machine, text: &str) -> Result<PublicKey, DeploymentError> {
@@ -196,14 +201,19 @@ fn public_key(machine: &Machine, text: &str) -> Result<PublicKey, DeploymentErro
 }
 
 fn preferred(machine: &Machine, Algorithms { key_exchange, host_key, cipher, mac, compression }: &Algorithms) -> Result<Preferred, DeploymentError> {
-    fn named<T: Clone>(machine: &Machine, stated: &[String], library: Cow<'static, [T]>, read: impl Fn(&str) -> Option<T>) -> Result<Cow<'static, [T]>, DeploymentError> {
-        let named = stated.iter().map(|name| read(name).ok_or_else(|| unsupported(machine, format!("no SSH algorithm of its kind is named `{name}`")))).collect::<Result<Vec<_>, _>>()?;
-        Ok(if named.is_empty() { library } else { Cow::Owned(named) })
+    fn named<T: AsRef<str> + Clone>(machine: &Machine, stated: &[String], library: Cow<'static, [T]>, read: impl Fn(&str) -> Option<T>) -> Result<Cow<'static, [T]>, DeploymentError> {
+        match stated {
+            [] => Ok(library),
+            stated => {
+                let chosen = stated.iter().map(|name| read(name).ok_or_else(|| unsupported(machine, format!("no SSH algorithm of its kind is named `{name}`"))));
+                chosen.chain(library.iter().filter(|marker| read((*marker).as_ref()).is_none()).cloned().map(Ok)).collect()
+            }
+        }
     }
     let library = Preferred::DEFAULT;
     Ok(Preferred {
         kex: named(machine, key_exchange, library.kex, |name| name.try_into().ok())?,
-        key: named(machine, host_key, library.key, |name| name.parse().ok())?,
+        key: named(machine, host_key, library.key, |name| Preferred::DEFAULT.key.iter().find(|known| known.as_str() == name).cloned())?,
         cipher: named(machine, cipher, library.cipher, |name| name.try_into().ok())?,
         mac: named(machine, mac, library.mac, |name| name.try_into().ok())?,
         compression: named(machine, compression, library.compression, |name| name.try_into().ok())?,
