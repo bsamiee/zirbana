@@ -46,7 +46,7 @@ Machines with `connection: { private: true }` or without a public address need n
 
 Rules cover the network and not single machines. While ports 80 and 443 are open for the proxy, another program that listens on one of them on any machine there is open too.
 
-New rules open before the engine prepares a machine. Old ones close at the end of an `apply` for the whole environment that read and finished everything. After a failed `apply`, or one for chosen apps, they stay open.
+New rules open before the engine prepares a machine. Old ones close at the end of an `apply` for the whole environment that read and finished everything, once no resolver holds a DNS answer that needs them. After a failed `apply`, or one for chosen apps, they stay open.
 
 Rules somebody else made are never closed. `plan` lists each one, and says when one opens SSH to more than `operators`. Rules that deny, or that it cannot read, are printed with `It can change who reaches SSH`. When a denial shuts out a stated rule as a whole, `plan` reports the network as refused and names that denial. Delete such rules at the supplier.
 

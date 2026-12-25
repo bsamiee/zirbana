@@ -11,7 +11,8 @@ use tokio::time::Instant;
 
 use super::configuration::{Router, Tls, host_name, host_rule};
 use super::proxy::{Host, LogEntry, Proxy, decode, until};
-use super::{Administration, FILE_PROVIDER, Routes};
+use super::runtime::marked;
+use super::{Administration, FILE_PROVIDER, INTERNAL, Routes};
 use crate::routes::RouteError;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -19,6 +20,8 @@ use crate::routes::RouteError;
 const SHORTEST_WAIT: Duration = Duration::from_secs(20);
 
 const LONGEST_WAIT: Duration = Duration::from_mins(12);
+
+const FOREMOST: usize = 1 << 32;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -82,18 +85,24 @@ impl<H: Host> Proxy<H> {
         let file = format!("certificates-{}", hex::encode(Sha256::digest(names.iter().join(",").as_bytes())));
         match self.certificates(names).await? {
             Some(covered) => self.host.write(&self.path(&file), None).await.map(|()| covered),
-            None => self.order(&file, resolver, names, within).await,
+            None => {
+                let ordered = self.order(&file, resolver, names, within).await;
+                let withdrawn = self.host.write(&self.path(&file), None).await;
+                ordered.and_then(|covered| withdrawn.map(|()| covered))
+            }
         }
     }
 
     async fn order(&self, file: &str, resolver: &str, names: &BTreeSet<String>, within: Duration) -> Result<BTreeMap<String, String>, H::Error> {
         let started = Instant::now();
         let left = || within.saturating_sub(started.elapsed());
-        let orders = orders(&format!("{file}_{}", Timestamp::now().as_nanosecond()), resolver, names);
+        let (orders, answers) = (orders(&format!("{file}_{}", Timestamp::now().as_nanosecond()), resolver, names), answers(file, names));
+        let both = Routes { routers: orders.routers.clone().into_iter().chain(answers.routers.clone()).collect(), ..Routes::default() };
+        let answering = marked(file, &answers)?;
         loop {
-            let placed = self.install(file, &orders, left()).await;
-            let withdrawn = self.host.write(&self.path(file), None).await;
-            placed.and(withdrawn)?;
+            let placed = self.install(file, &both, left()).await;
+            let ordered = self.host.write(&self.path(file), answering.as_deref()).await;
+            placed.and(ordered)?;
             let next = (started.elapsed() * 4).clamp(SHORTEST_WAIT, LONGEST_WAIT);
             let wait = Some(next).filter(|next| *next + SHORTEST_WAIT <= left()).unwrap_or_else(left);
             if let Some(covered) = until(wait, async || self.certificates(names).await, Option::is_some).await? {
@@ -115,8 +124,18 @@ fn orders(id: &str, resolver: &str, names: &BTreeSet<String>) -> Routes {
         entry_points: BTreeSet::from([Administration::ENTRY_POINT.to_owned()]),
         rule: host_rule(host),
         priority: 1,
-        service: "noop@internal".to_owned(),
+        service: format!("noop{INTERNAL}"),
         tls: Some(Tls { cert_resolver: Some(resolver.to_owned()) }),
+        ..Router::default()
+    };
+    Routes { routers: names.iter().map(|host| (format!("{id}_{host}"), router(host))).collect(), ..Routes::default() }
+}
+
+fn answers(id: &str, names: &BTreeSet<String>) -> Routes {
+    let router = |host: &String| Router {
+        rule: format!(r#"{} && PathPrefix("/.well-known/acme-challenge/")"#, host_rule(host)),
+        priority: FOREMOST,
+        service: format!("acme-http{INTERNAL}"),
         ..Router::default()
     };
     Routes { routers: names.iter().map(|host| (format!("{id}_{host}"), router(host))).collect(), ..Routes::default() }

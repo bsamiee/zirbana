@@ -38,6 +38,8 @@ use crate::worker::exchanges;
 
 const PROTECT: &str = "protect";
 
+pub(crate) const EDGES: &str = "edges";
+
 const BESIDE: [&str; 4] = ["id", "env", "aliases", PROTECT];
 
 const LIVE: [&str; 2] = ["cpus", "memory"];
@@ -221,7 +223,7 @@ fn effects(change: &Change<Address, Value>, held: Option<&Value>, (live, stops):
     let is_shortened = Limits::of(&change.address, &change.work).zip(retained).is_some_and(|(stated, earlier)| stated.deletes_beyond(&earlier));
     match (change.action, &change.reason) {
         (Action::Keep | Action::Check | Action::Read, _) => (Interruption::None, DataEffect::None, Some(Vec::new())),
-        (_, Reason::Declared(fields)) if fields.iter().eq([PROTECT]) => (Interruption::None, DataEffect::None, Some(Vec::new())),
+        (_, Reason::Declared(fields)) if fields.iter().eq([PROTECT]) || fields.iter().eq([EDGES]) => (Interruption::None, DataEffect::None, Some(Vec::new())),
         (_, Reason::Declared(fields)) if change.address.kind() == Kind::Process && fields.iter().all(|field| LIVE.contains(&field.as_str()) && change.work.get(field).is_some_and(|limit| !limit.is_null())) =>
             (Interruption::None, DataEffect::None, cost),
         (Action::Adopt, Reason::Adopted(_)) => {

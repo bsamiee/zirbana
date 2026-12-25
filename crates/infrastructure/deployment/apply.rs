@@ -253,7 +253,7 @@ impl Deploying<'_> {
             [Segment::Instance(_)] => step.bounded(self.database(address, step)).await?,
             [Segment::Instance(_), Segment::Release] => step.bounded(Box::pin(self.release_shares(address))).await?,
             [Segment::App(name), Segment::Artifacts] => step.bounded(self.acquire(name)).await?,
-            [Segment::App(name), Segment::Ingress] => step.bounded(Box::pin(self.publish_app(name))).await?,
+            [Segment::App(name), Segment::Ingress] => step.bounded(Box::pin(self.route_app(name))).await?,
             [Segment::Network(_), ..] => return self.supply(step).await,
             _ if step.change.part_of.is_none() && step.change.recorded => return self.supply(step).await,
             _ => Ok(()),
@@ -322,7 +322,7 @@ impl Deploying<'_> {
         let is_released = unfinished.iter().all(|address| !self.apps.is_empty() && !matches!(address.segments(), [Segment::App(_), ..]));
         let concluding = self.claim.update(|state| {
             for (address, containers) in held {
-                let outcome = state.records.get_mut(address).and_then(|record| record.standing.as_mut()?.outcome.as_mut()?.as_mut().ok());
+                let outcome = state.records.get_mut(address).and_then(Record::outputs_mut);
                 outcome.into_iter().for_each(|outputs| drop(outputs.values.insert(CONTAINERS.to_owned(), containers.clone())));
             }
             if unfinished.is_empty() && self.is_complete() {

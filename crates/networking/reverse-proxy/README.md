@@ -128,6 +128,8 @@ A drain that runs out of time is no error. Read the returned `Drain` before you 
 
 Store the `Switch` of `prepare` before you call `hand_over`, as the program does. After any interruption, run the program again, also with another backend. Without the stored `Switch` there is no way back to the previous routes, and nobody knows which old backends still run.
 
+When a hostname changes its entry point, visitors can already use the new one before a failure. Put the result of `previous.entered_as(&routes)` in `previous` of the `Switch`, and the old backends come back at both entry points.
+
 `HandOverError` says where traffic goes:
 
 | [INDEX] | [ERROR]      | [TRAFFIC]                             | [NEXT]                                                              |
@@ -183,4 +185,5 @@ HTTPS routes order no certificate, and without one Traefik serves a self-signed 
 - If the time ends, `RouteError::Uncertified` holds what the certificate authority said
 - When your program is killed during an order, its file stays until the next `certify` for the same names
 - Orders go over HTTP, so there are no wildcard certificates
+- Every entry point answers the authority, so a hostname behind a tunnel can get its certificate before you change its record
 - `Resolver` redirects every request on its `http` entry point to HTTPS. Give plain HTTP routes another entry point
