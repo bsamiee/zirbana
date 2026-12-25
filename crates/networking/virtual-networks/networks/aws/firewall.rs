@@ -47,7 +47,9 @@ impl Native {
 #[async_trait]
 impl Supplier<Firewall> for Account {
     fn list(&self) -> Discovery<'_, Firewall> {
-        self.discover(|config| stream::once(async move { natives(&Client::new(&config), None).await }).map_ok(|natives| stream::iter(natives).map(|native| native.observe(None))).try_flatten().boxed())
+        self.discover(|config| {
+            stream::once(async move { natives(&Client::new(&config), None).await }).map_ok(|natives| stream::iter(natives).map(|native| native.observe(None))).try_flatten().boxed()
+        })
     }
 
     async fn recover(&self, wanted: &Perimeter<'_>, owner: Uuid) -> Result<Option<Observation<Firewall>>, ProviderError> {

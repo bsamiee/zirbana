@@ -81,7 +81,12 @@ impl ServiceTarget<'_> {
         let ContainerSpec { body, .. } = set.first();
         let binding = PortBinding { host_ip: Some(Ipv4Addr::LOCALHOST.to_string()), host_port: None };
         let target = format!("{port}/tcp");
-        let host = HostConfig { network_mode: None, restart_policy: None, port_bindings: Some(HashMap::from([(target.clone(), Some(vec![binding]))])), ..body.host_config.clone().unwrap_or_default() };
+        let host = HostConfig {
+            network_mode: None,
+            restart_policy: None,
+            port_bindings: Some(HashMap::from([(target.clone(), Some(vec![binding]))])),
+            ..body.host_config.clone().unwrap_or_default()
+        };
         let body = ContainerCreateBody { exposed_ports: Some(vec![target]), networking_config: None, host_config: Some(host), ..body.clone() };
         Ok(ContainerSpec { body, ..set.first().clone() })
     }

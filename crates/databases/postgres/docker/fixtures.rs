@@ -23,14 +23,15 @@ use super::containers::{self, PASSWORD};
 use super::helpers::draw;
 use super::{Configuration, Container, Ports};
 use crate::connection::{Endpoints, execute, identifier, milliseconds};
+use crate::database_settings;
 use crate::databases::{DatabaseSpec, ServerSpec};
 use crate::errors::PostgresError;
+use crate::pgbouncer;
 use crate::roles::privileges::Reach;
 use crate::roles::{RoleNames, login};
 use crate::schema::{Declaration, digest};
 use crate::server::{self, Server};
 use crate::statements::{Description, describe};
-use crate::{database_settings, pgbouncer};
 
 // --- [VALUES] --------------------------------------------------------------------------
 

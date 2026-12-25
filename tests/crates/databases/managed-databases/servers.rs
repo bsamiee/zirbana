@@ -4,8 +4,8 @@ use core::error::Error;
 use core::future::ready;
 use core::num::NonZero;
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
+use std::sync::Arc;
 
 use axum::Router;
 use axum::http::{Method, Uri};

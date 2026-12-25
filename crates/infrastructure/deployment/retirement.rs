@@ -280,7 +280,8 @@ impl Removing<'_> {
         held.iter().try_for_each(|(_, _, target, effect)| self.require(target, effect))?;
         let Some((server, ..)) = held.first() else { return Ok(()) };
         let owners = held.iter().map(|(_, owner, ..)| *owner).collect();
-        let Cleared { settled, unnamed } = server.clear(&owners, &state, (self.suppliers.connections.project, &self.inputs.accounts), self.machines, (self.is_blocked, processors())).await?;
+        let Cleared { settled, unnamed } =
+            server.clear(&owners, &state, (self.suppliers.connections.project, &self.inputs.accounts), self.machines, (self.is_blocked, processors())).await?;
         settled.into_iter().for_each(|(owner, result)| step.settle_part(&owner, result));
         if !unnamed.is_empty() {
             let whole = server.whole();

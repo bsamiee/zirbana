@@ -13,9 +13,9 @@ use uuid::Uuid;
 
 use crate::errors::ProviderError;
 use crate::http::{self, stated};
-use crate::kind::{Kind, Natives};
 use crate::provider::{Operation, Progress, Provider, Submission};
 use crate::resource::{Location, Lookup, Observation, Owner};
+use crate::kind::{Kind, Natives};
 use crate::supplier::Scope;
 
 // --- [VALUES] --------------------------------------------------------------------------

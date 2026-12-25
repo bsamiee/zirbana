@@ -47,8 +47,9 @@ pub struct Outcome {
 
 impl Outcome {
     pub(crate) fn unfinished(failed: BTreeMap<Address, DeploymentError>, withheld: BTreeMap<Address, BTreeSet<Address>>, ended: Option<DeploymentError>) -> Self {
-        let (pending, failed): (Vec<_>, Vec<_>) =
-            failed.into_iter().partition_map(|(address, error)| if ended.is_some() && error.is_unfinished() { Either::Left((address, BTreeSet::new())) } else { Either::Right(error.at(address)) });
+        let (pending, failed): (Vec<_>, Vec<_>) = failed.into_iter().partition_map(|(address, error)| {
+            if ended.is_some() && error.is_unfinished() { Either::Left((address, BTreeSet::new())) } else { Either::Right(error.at(address)) }
+        });
         Self { withheld: withheld.into_iter().chain(pending).collect(), failures: failed.into_iter().chain(ended).collect(), ..Self::default() }
     }
 }

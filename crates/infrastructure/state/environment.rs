@@ -131,7 +131,12 @@ impl Environment {
         Ok(Some(key.readers().clone()))
     }
 
-    async fn load<A: Address, V: Value>(&self, known: Option<(UpdateVersion, Head)>, written: &[Change<A, V>], included: impl Fn(&Claimed) -> bool) -> Result<Option<Loaded<A, V>>, StateFailure> {
+    async fn load<A: Address, V: Value>(
+        &self,
+        known: Option<(UpdateVersion, Head)>,
+        written: &[Change<A, V>],
+        included: impl Fn(&Claimed) -> bool,
+    ) -> Result<Option<Loaded<A, V>>, StateFailure> {
         let (mut read, mut missed) = (BTreeMap::new(), None);
         let mut opened = if known.is_some() { known } else { self.open().await? };
         while let Some((version, head)) = opened {

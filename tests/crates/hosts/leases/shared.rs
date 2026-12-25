@@ -1,9 +1,10 @@
+use core::assert_matches;
 use core::cell::RefCell;
 use core::error::Error;
 use core::future::pending;
+use core::iter;
 use core::num::NonZero;
 use core::time::Duration;
-use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 

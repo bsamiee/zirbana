@@ -2,9 +2,10 @@ use std::collections::BTreeMap;
 
 use itertools::Itertools;
 use proptest::collection::btree_map;
+use proptest::option;
 use proptest::prelude::{ProptestConfig, Strategy, prop_assert_eq};
+use proptest::property_test;
 use proptest::sample::select;
-use proptest::{option, property_test};
 use rstest::rstest;
 use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
@@ -149,10 +150,6 @@ fn published_names_never_change() -> Result<(), Failure> {
         ("app:photo-desk/kv:loginState", "key-value-app-photo-desk-loginstate", "photo-desk_loginstate"),
         ("app:photo-desk/stream:orderEvents", "main-app-photo-desk-orderevents", "photo-desk_orderevents"),
     ];
-    assert_eq!(
-        shares.sorted_unstable().collect::<Vec<_>>(),
-        want.map(|(owner, instance, native_name)| (owner.to_owned(), instance, native_name)),
-        "a derived name is recorded by every deployment that used it"
-    );
+    assert_eq!(shares.sorted_unstable().collect::<Vec<_>>(), want.map(|(owner, instance, native_name)| (owner.to_owned(), instance, native_name)), "a derived name is recorded by every deployment that used it");
     Ok(())
 }

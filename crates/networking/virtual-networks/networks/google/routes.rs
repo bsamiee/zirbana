@@ -105,7 +105,9 @@ async fn write(account: &Project, wanted: &Routing<'_>, owner: Uuid) -> Result<O
     call.submit(account).await.map(Some)
 }
 
-async fn withdraw(account: &Project, name: &str) -> Result<Operation, ProviderError> { model::Route::delete(Path { place: "", name }).submit(account).await }
+async fn withdraw(account: &Project, name: &str) -> Result<Operation, ProviderError> {
+    model::Route::delete(Path { place: "", name }).submit(account).await
+}
 
 async fn untagged<'machine>(account: &Project, tag: &str, wanted: &Routing<'machine>) -> Result<Vec<&'machine Machine>, ProviderError> {
     let read = wanted.members.iter().map(async |machine| {

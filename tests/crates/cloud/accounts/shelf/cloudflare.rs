@@ -21,8 +21,7 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
         }
         ("GET", [.., "token"]) => done(&json!("eyJhIjoiNWFiNGU5Z")),
         ("DELETE", [.., "connections"]) => done(&Value::Null),
-        ("GET", [zone @ .., "phases", _, "entrypoint"]) =>
-            objects.within(&zone.iter().join("/")).next().map_or_else(|| failed(StatusCode::NOT_FOUND, 10_003, "could not find entrypoint ruleset"), done),
+        ("GET", [zone @ .., "phases", _, "entrypoint"]) => objects.within(&zone.iter().join("/")).next().map_or_else(|| failed(StatusCode::NOT_FOUND, 10_003, "could not find entrypoint ruleset"), done),
         ("POST" | "PATCH" | "DELETE", [zone @ .., ruleset, "rules"] | [zone @ .., ruleset, "rules", _]) => {
             let named = path.last().filter(|part| **part != "rules");
             let owner = zone.iter().chain([ruleset]).join("/");
@@ -60,8 +59,7 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
         ("GET", [.., collection @ ("zones" | "cfd_tunnel" | "dns_records" | "accounts")]) => {
             let names = call.every("name").collect_vec();
             let is_asked = |held: &&Value| held["deleted_at"].is_null() && (names.is_empty() || held["name"].as_str().is_some_and(|name| names.contains(&name)));
-            let listed =
-                if *collection == "accounts" { vec![json!({ "id": "699d98642c564d2e855e9661899b7252", "name": "Example" })] } else { objects.within(&place).filter(is_asked).cloned().collect() };
+            let listed = if *collection == "accounts" { vec![json!({ "id": "699d98642c564d2e855e9661899b7252", "name": "Example" })] } else { objects.within(&place).filter(is_asked).cloned().collect() };
             let default = if *collection == "dns_records" { 100 } else { 20 };
             let [page, size] = [("page", 1), ("per_page", default)].map(|(field, stated)| call.asks(field).and_then(|count| count.parse().ok()).unwrap_or(stated));
             let shown = listed.iter().skip((page - 1) * size).take(size).collect_vec();
@@ -77,4 +75,6 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
 
 fn done(result: &Value) -> Reply { answered(StatusCode::OK, &json!({ "success": true, "errors": [], "messages": [], "result": result })) }
 
-fn failed(status: StatusCode, code: u32, message: &str) -> Reply { answered(status, &json!({ "success": false, "errors": [{ "code": code, "message": message }], "messages": [], "result": null })) }
+fn failed(status: StatusCode, code: u32, message: &str) -> Reply {
+    answered(status, &json!({ "success": false, "errors": [{ "code": code, "message": message }], "messages": [], "result": null }))
+}

@@ -1,6 +1,6 @@
-use core::iter;
 use core::mem::discriminant;
 use core::num::NonZero;
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -156,6 +156,7 @@ impl Environment {
     }
 
     pub(crate) fn runs(&self, app: &Id<{ Kind::App }>) -> bool { self.apps.as_ref().is_none_or(|runs| runs.contains(app)) }
+
 }
 
 #[derive(Debug)]
@@ -348,7 +349,7 @@ pub(crate) fn check_workloads(root: &Site, containers: &[Container], daemons: &[
             (Binary::File(_), None) => Some(format!("`{id}` uploads a binary. Use its filename as the command or omit `binary` to run an installed program")),
             (Binary::File(file), Some(program)) if Path::new(file).file_name().is_none_or(|name| name != program) =>
                 Some(format!("`{id}` runs `{program}`, where `binary` uploads a file of another name")),
-            (..) => None,
+            (_, _) => None,
         };
         let absent = before.iter().filter(|&former| !after.contains_key(former)).map(|former| format!("`{id}` starts after `{former}`, which is not declared beside it"));
         let ordered = absent.chain(looped.contains(id).then(|| format!("`{id}` starts after itself"))).map(|reason| at.key("after").refuse(reason));

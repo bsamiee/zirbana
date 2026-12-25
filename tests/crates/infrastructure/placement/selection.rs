@@ -184,8 +184,7 @@ fn uses(app: &App, placement: &Placement) -> Result<BTreeSet<Address>, Failure> 
     let reached = requests(app).zip(app.resources.keys()).map(|((address, _), key)| {
         let served = match bindings.get(app, key)?.ok_or(Failure::Missing("binding"))? {
             Binding::Process(_) => Vec::new(),
-            Binding::Service(service) =>
-                iter::once((service.instance, service.share)).chain(bindings.work_database(&address)).flat_map(|(instance, share)| [instance.address(), share.owner.clone()]).collect(),
+            Binding::Service(service) => iter::once((service.instance, service.share)).chain(bindings.work_database(&address)).flat_map(|(instance, share)| [instance.address(), share.owner.clone()]).collect(),
         };
         Ok(served.into_iter().chain([address]).collect::<Vec<_>>())
     });
@@ -267,9 +266,7 @@ fn a_process_changes_alone_while_its_app_runs_and_brings_an_absent_app_whole(#[s
     let web = format!("{}/process:web", release.chosen).parse::<Address>()?;
     let included = |chosen: &Address, evidence| {
         let after = changed(document, environment, Change { chosen: Some(nebts![chosen.clone()]), .. }, evidence)?;
-        Ok::<_, PlanError>(
-            after.selection.0.into_iter().filter(|(address, member)| member.role == Role::Included && address.kind() != Kind::Route).map(|(address, _)| address).collect::<BTreeSet<_>>(),
-        )
+        Ok::<_, PlanError>(after.selection.0.into_iter().filter(|(address, member)| member.role == Role::Included && address.kind() != Kind::Route).map(|(address, _)| address).collect::<BTreeSet<_>>())
     };
     let running = deployed(&solved(document, environment, observed(environment))?, observed(environment));
     prop_assert_eq!(included(&web, running)?, BTreeSet::from([web.clone()]), "while everything runs");

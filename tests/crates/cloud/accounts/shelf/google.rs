@@ -76,7 +76,8 @@ fn performed(objects: &mut Objects, call: &Call, (method, path, place): (&str, &
             answered(StatusCode::OK, &json!({ "items": listed.map(|held| peered(objects, held)).collect_vec() }))
         }
         ("GET", _) => peered(objects, place).map_or_else(|| failed(StatusCode::NOT_FOUND), |held| answered(StatusCode::OK, &held)),
-        ("POST", [owner @ .., "setLabels"]) => objects.edit(&owner.iter().join("/"), &json!({ "labels": at(&call.body, "/labels") })).map_or_else(|| failed(StatusCode::NOT_FOUND), |_| done("labels")),
+        ("POST", [owner @ .., "setLabels"]) =>
+            objects.edit(&owner.iter().join("/"), &json!({ "labels": at(&call.body, "/labels") })).map_or_else(|| failed(StatusCode::NOT_FOUND), |_| done("labels")),
         ("POST", [owner @ .., action @ ("addPeering" | "removePeering")]) => {
             let owner = owner.iter().join("/");
             let held = objects.held.get(&owner).and_then(|network| network["peerings"].as_array()).cloned().unwrap_or_default();
@@ -106,12 +107,9 @@ fn performed(objects: &mut Objects, call: &Call, (method, path, place): (&str, &
             answered(StatusCode::OK, &object)
         }
         ("PATCH" | "PUT", _) => objects.edit(place, &call.body).map_or_else(|| failed(StatusCode::NOT_FOUND), |_| done("patch")),
-        ("DELETE", [.., collection, name]) if objects.remove(place).is_some() =>
-            if *collection == "managedZones" {
-                reply(StatusCode::NO_CONTENT, "")
-            } else {
-                done(name)
-            },
+        ("DELETE", [.., collection, name]) if objects.remove(place).is_some() => {
+            if *collection == "managedZones" { reply(StatusCode::NO_CONTENT, "") } else { done(name) }
+        }
         _ => failed(StatusCode::NOT_FOUND),
     }
 }

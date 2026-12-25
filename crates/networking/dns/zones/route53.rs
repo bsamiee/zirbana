@@ -6,7 +6,9 @@ use aws_sdk_route53::Client;
 use aws_sdk_route53::config::Builder;
 use aws_sdk_route53::config::retry::{RetryConfig, RetryMode};
 use aws_sdk_route53::error::BuildError;
-use aws_sdk_route53::types::{Change, ChangeAction, ChangeBatch, DelegationSet, HostedZone, LinkedService, ResourceRecord, ResourceRecordSet, ResourceTagSet, RrType, Tag, TagResourceType};
+use aws_sdk_route53::types::{
+    Change, ChangeAction, ChangeBatch, DelegationSet, HostedZone, LinkedService, ResourceRecord, ResourceRecordSet, ResourceTagSet, RrType, Tag, TagResourceType,
+};
 use futures::future::join;
 use futures::stream::TryChunksError;
 use futures::{Stream, StreamExt, TryStreamExt, stream};

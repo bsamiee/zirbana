@@ -137,7 +137,9 @@ fn request(command: &str) -> Cmd { Cmd::new().arg(command.split(' ').collect::<V
 
 fn prefix(user: &str) -> String { format!("{user}:") }
 
-fn key_pattern(user: &str) -> String { prefix(user).chars().flat_map(|letter| iter::chain(matches!(letter, '\\' | '*' | '?' | '[' | ']').then_some('\\'), [letter])).chain(['*']).collect() }
+fn key_pattern(user: &str) -> String {
+    prefix(user).chars().flat_map(|letter| iter::chain(matches!(letter, '\\' | '*' | '?' | '[' | ']').then_some('\\'), [letter])).chain(['*']).collect()
+}
 
 fn rules(user: &str, passwords: &[&SecretString], exceptions: &str) -> String {
     let hashes = passwords.iter().map(|password| format!(" #{}", password_hash(password))).collect::<BTreeSet<_>>().into_iter().collect::<String>();

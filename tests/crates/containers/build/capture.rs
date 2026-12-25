@@ -40,13 +40,16 @@ async fn a_capture_changes_with_its_own_source_and_platforms_alone() -> Result<(
     let tiler = || Content::Application(Application { project: "studio".to_owned(), ecosystem: Ecosystem::Rust { folder: "apps/tiler".into(), binary: None }, .. });
     let site = || Content::Files { folder: "site".into(), from: None };
     let (offered, answered) = (platforms::new(Os::Linux, Arch::ARM64, None), platforms::new("linux".into(), "arm64".into(), None));
-    write(&checkout, &[
-        ("Cargo.toml", "[workspace]\nmembers = [\"apps/*\"]\nresolver = \"3\"\n"),
-        ("Cargo.lock", "version = 4\n\n[[package]]\nname = \"tiler\"\nversion = \"0.1.0\"\n"),
-        ("apps/tiler/Cargo.toml", "[package]\nname = \"tiler\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
-        ("apps/tiler/src/main.rs", "fn main() {}\n"),
-        ("site/index.html", "<p>first</p>\n"),
-    ])?;
+    write(
+        &checkout,
+        &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"apps/*\"]\nresolver = \"3\"\n"),
+            ("Cargo.lock", "version = 4\n\n[[package]]\nname = \"tiler\"\nversion = \"0.1.0\"\n"),
+            ("apps/tiler/Cargo.toml", "[package]\nname = \"tiler\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+            ("apps/tiler/src/main.rs", "fn main() {}\n"),
+            ("site/index.html", "<p>first</p>\n"),
+        ],
+    )?;
     let planned = captured(home, tiler(), nev![offered.clone(), offered.clone()], Some(PACKAGES)).await?;
     let served = captured(home, site(), nev![offered], None).await?;
 

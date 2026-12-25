@@ -160,12 +160,13 @@ pub(super) fn host_rule(host: &str) -> String { format!("Host({})", literal(host
 
 pub(super) fn routing_path(path: &str) -> Vec<u8> {
     let (first, escaped) = path.split_once('%').map_or((path, None), |(first, escaped)| (first, Some(escaped)));
-    let decoded =
-        escaped.into_iter().flat_map(|escaped| escaped.split('%')).flat_map(|part| match part.split_at_checked(2).and_then(|(digits, rest)| Some((<[u8; 1]>::from_hex(digits).ok()?, rest))) {
+    let decoded = escaped.into_iter().flat_map(|escaped| escaped.split('%')).flat_map(|part| {
+        match part.split_at_checked(2).and_then(|(digits, rest)| Some((<[u8; 1]>::from_hex(digits).ok()?, rest))) {
             Some(([byte], rest)) if RESERVED.contains(&byte) => format!("%{byte:02X}{rest}").into_bytes(),
             Some((byte, rest)) => [byte.as_slice(), rest.as_bytes()].concat(),
             None => format!("%25{part}").into_bytes(),
-        });
+        }
+    });
     first.bytes().chain(decoded).collect()
 }
 

@@ -26,8 +26,11 @@ impl ContainerUsage {
 impl ContainerState {
     fn points(&self) -> impl Iterator<Item = (Series, NumberDataPoint)> {
         let series = |name, unit, instrument| Series { time: self.time, start: None, name, unit, instrument };
-        let lifecycle = series("container.state.status", "{status}", UpDownCounter)
-            .states("container.state.status", &["created", "running", "paused", "restarting", "removing", "exited", "dead"], [self.status.as_ref()]);
+        let lifecycle = series("container.state.status", "{status}", UpDownCounter).states(
+            "container.state.status",
+            &["created", "running", "paused", "restarting", "removing", "exited", "dead"],
+            [self.status.as_ref()],
+        );
         let health = self
             .health
             .as_ref()

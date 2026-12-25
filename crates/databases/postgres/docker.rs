@@ -29,8 +29,19 @@ pub use self::backup::rehearse;
 pub use self::containers::readiness;
 pub use self::fixtures::{Fixture, FixtureDatabase, Isolation};
 
-const KEPT: [&str; 11] =
-    [SETTINGS_FILE.revision_setting, "config_file", "data_directory", "hba_file", "ident_file", "include", "include_dir", "include_if_exists", "listen_addresses", "port", "unix_socket_directories"];
+const KEPT: [&str; 11] = [
+    SETTINGS_FILE.revision_setting,
+    "config_file",
+    "data_directory",
+    "hba_file",
+    "ident_file",
+    "include",
+    "include_dir",
+    "include_if_exists",
+    "listen_addresses",
+    "port",
+    "unix_socket_directories",
+];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

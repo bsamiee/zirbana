@@ -21,8 +21,7 @@ impl Kind<Account> for Address {
     async fn observe(_: &Account, native: Regional<types::Address>) -> Result<Observation<Self>, ProviderError> {
         let ip = native.public_ip().map(str::parse).transpose().map_err(ProviderError::sdk(PROVIDER, "decode the Elastic IP"))?;
         let interface = native.network_interface_id().filter(|interface| !interface.is_empty());
-        let assigned =
-            interface.map(|interface| Attachment { machine: native.instance_id().filter(|machine| !machine.is_empty()).unwrap_or(interface).to_owned(), interface: Some(interface.to_owned()) });
+        let assigned = interface.map(|interface| Attachment { machine: native.instance_id().filter(|machine| !machine.is_empty()).unwrap_or(interface).to_owned(), interface: Some(interface.to_owned()) });
         Ok(Observation { revision: native.association_id.clone(), ..native.observation(ip.is_some(), Self { ip, assigned: assigned.into_iter().collect() })? })
     }
 

@@ -117,12 +117,8 @@ macro_rules! mutation {
 }
 
 macro_rules! identified {
-    ($request:ident) => {
-        $request.set_request_id(Uuid::new_v4())
-    };
-    ($request:ident anonymous) => {
-        $request
-    };
+    ($request:ident) => { $request.set_request_id(Uuid::new_v4()) };
+    ($request:ident anonymous) => { $request };
 }
 
 macro_rules! listing {

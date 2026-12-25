@@ -151,9 +151,7 @@ impl Fleet {
     fn overloaded(&self, placed: &BTreeMap<usize, Vec<usize>>) -> BTreeSet<usize> {
         let is_overloaded = |(host, held): &(usize, &Limits)| {
             let here = self.standing(placed).filter_map(|(work, copies, is_new)| Some((work, u64::try_from(*copies.get(*host)?).ok().filter(|count| *count > 0)?, is_new))).collect::<Vec<_>>();
-            let needs = |new: bool, resource: usize| {
-                here.iter().filter(|(.., is_new)| *is_new == new).filter_map(|(work, count, _)| Some(work.needs(new).get(resource)?.times(*count))).fold(Need::default(), Need::plus)
-            };
+            let needs = |new: bool, resource: usize| here.iter().filter(|(.., is_new)| *is_new == new).filter_map(|(work, count, _)| Some(work.needs(new).get(resource)?.times(*count))).fold(Need::default(), Need::plus);
             let short = capacity(held).into_iter().enumerate().any(|(resource, read)| !needs(true, resource).fits(read.map(|amount| amount.saturating_sub(needs(false, resource).reserved))));
             let clashing = here.iter().array_combinations().any(|[(left, _, first), (right, _, second)]| left.port.is_some() && left.port == right.port && (*first || *second));
             here.iter().any(|(.., is_new)| *is_new) && (!held.available || short || clashing)
@@ -193,7 +191,9 @@ impl Fleet {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn capacity(held: &Limits) -> [Option<u64>; 4] { [held.cpus.map(u64::from), held.memory_bytes.map(|bytes| bytes >> 30), held.gpus.map(u64::from), held.disk_bytes.map(|bytes| bytes / LOG_BYTES)] }
+fn capacity(held: &Limits) -> [Option<u64>; 4] {
+    [held.cpus.map(u64::from), held.memory_bytes.map(|bytes| bytes >> 30), held.gpus.map(u64::from), held.disk_bytes.map(|bytes| bytes / LOG_BYTES)]
+}
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -224,7 +224,15 @@ fn fleets() -> impl Strategy<Value = (Fleet, Vec<Limits>)> {
                 let running = if is_running && !is_called { running } else { vec![0; size] };
                 let limit = limit.filter(|_| running.iter().any(|held| *held > 0));
                 let on = on.iter().positions(|is_allowed| *is_allowed).collect::<Vec<_>>();
-                Work { demand, port: port.or_else(|| is_called.then_some(5000)), copies, on: if on.is_empty() { (0..size).collect() } else { on }, calls: called.clone(), running, limit }
+                Work {
+                    demand,
+                    port: port.or_else(|| is_called.then_some(5000)),
+                    copies,
+                    on: if on.is_empty() { (0..size).collect() } else { on },
+                    calls: called.clone(),
+                    running,
+                    limit,
+                }
             });
             (Fleet { hosts, work: work.collect() }, later)
         })
@@ -264,8 +272,7 @@ fn a_machine_that_could_not_be_measured_refuses_what_a_team_states_and_nothing_t
         }
     };
     let states = |needed: &BTreeMap<Address, u128>| memory.is_some() && needed.keys().all(|workload| stated.as_ref().is_some_and(|app| app.contains(workload)));
-    let is_wrong =
-        |conflict: &&PlacementConflict| matches!(conflict, PlacementConflict::Capacity { needed, resource, observed, .. } if !states(needed) || *resource != Resource::Memory || observed.is_some());
+    let is_wrong = |conflict: &&PlacementConflict| matches!(conflict, PlacementConflict::Capacity { needed, resource, observed, .. } if !states(needed) || *resource != Resource::Memory || observed.is_some());
     prop_assert_eq!(refused.iter().filter(is_wrong).collect::<Vec<_>>(), Vec::<&PlacementConflict>::new(), "with {:?}", evidence.machines);
     let is_connected = environment.machines.iter().all(|machine| evidence.addresses.contains_key(machine.id.name()));
     prop_assert!(refused.is_empty() || memory.is_some() || !is_connected, "{:?} with {:?}", refused, evidence.machines);

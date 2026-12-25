@@ -73,13 +73,7 @@ fn azure_keeps_the_contract() -> Outcome {
     let shelf = Shelf::azure(|objects| {
         objects.publish("instanceView", &json!({ "statuses": [{ "code": "OSState/generalized" }, { "code": "PowerState/deallocated" }] }));
         let other = |place: &str| json!({ "id": format!("/{place}"), "name": "other", "location": "westus", "properties": { "uniqueId": "other", "resourceGuid": "other", "vmId": "other", "storageProfile": { "osDisk": {} } } });
-        for (kind, place) in [
-            ("virtualMachines", format!("{COMPUTE}/virtualmachines/other")),
-            ("disks", format!("{COMPUTE}/disks/other")),
-            ("snapshots", format!("{COMPUTE}/snapshots/other")),
-            ("images", format!("{COMPUTE}/images/other")),
-            ("publicIPAddresses", format!("{NETWORK}/publicipaddresses/other")),
-        ] {
+        for (kind, place) in [("virtualMachines", format!("{COMPUTE}/virtualmachines/other")), ("disks", format!("{COMPUTE}/disks/other")), ("snapshots", format!("{COMPUTE}/snapshots/other")), ("images", format!("{COMPUTE}/images/other")), ("publicIPAddresses", format!("{NETWORK}/publicipaddresses/other"))] {
             objects.stock(kind, &place, &other(&place));
         }
     });
@@ -102,19 +96,9 @@ fn azure_keeps_the_contract() -> Outcome {
 fn google_keeps_the_contract() -> Outcome {
     const PROJECT: &str = "compute/v1/projects/shop";
     let shelf = Shelf::google(|objects| {
-        for (kind, place) in [
-            ("instances", "zones/europe-west1-b/instances"),
-            ("disks", "zones/europe-west1-b/disks"),
-            ("snapshots", "global/snapshots"),
-            ("images", "global/images"),
-            ("addresses", "regions/europe-west1/addresses"),
-        ] {
+        for (kind, place) in [("instances", "zones/europe-west1-b/instances"), ("disks", "zones/europe-west1-b/disks"), ("snapshots", "global/snapshots"), ("images", "global/images"), ("addresses", "regions/europe-west1/addresses")] {
             let scope = json!({ "zone": "zones/europe-west1-b", "region": "regions/europe-west1", "machineType": "machineTypes/e2-small" });
-            let known = scope.as_object().into_iter().flatten().filter(|(field, _)| match field.as_str() {
-                "zone" => place.starts_with("zones"),
-                "region" => place.starts_with("regions"),
-                _ => kind == "instances",
-            });
+            let known = scope.as_object().into_iter().flatten().filter(|(field, _)| match field.as_str() { "zone" => place.starts_with("zones"), "region" => place.starts_with("regions"), _ => kind == "instances" });
             let stated = known.map(|(field, value)| (field.clone(), value.clone())).chain([("name".to_owned(), json!("other")), ("id".to_owned(), json!("7000"))]).collect();
             objects.stock(kind, &format!("{PROJECT}/{place}/other"), &stated);
         }
@@ -122,13 +106,7 @@ fn google_keeps_the_contract() -> Outcome {
     online(shelf, async |internet| {
         let client = google::Client::connect(google::Credential::ServiceAccount(&google_key("shop")?))?;
         let project = &google::Project { client, id: "shop".to_owned(), location: Location { region: None, zone: Some("europe-west1-b".to_owned()) } };
-        let launch = machines::google::Launch {
-            image: "projects/debian-cloud/global/images/family/debian-13".to_owned(),
-            network: Some("global/networks/default".to_owned()),
-            subnetwork: None,
-            external_ip: true,
-            user: "deploy".to_owned(),
-        };
+        let launch = machines::google::Launch { image: "projects/debian-cloud/global/images/family/debian-13".to_owned(), network: Some("global/networks/default".to_owned()), subnetwork: None, external_ip: true, user: "deploy".to_owned() };
         let server = &Server::new("e2-small", launch);
         keeps_the_contract::<Machine, _>(internet, project, async || Ok(server.clone()), Server::request).await?;
         keeps_the_contract::<Disk, _>(internet, project, nothing, |()| DISK).await?;

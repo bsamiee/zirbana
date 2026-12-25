@@ -370,8 +370,10 @@ async fn a_file_is_replaced_when_the_engine_wrote_it(#[case] files: &[(&str, &st
 
 #[tokio::test]
 async fn a_folder_above_a_linked_app_is_found_behind_the_link() -> Result<(), Failure> {
-    let (_temp, root) =
-        project_tree(&[("services/api/pyproject.toml", "[project]\nname = \"api\"\n\n[tool.uv.build-backend]\nmodule-root = \"../shared/src\""), ("services/shared/src/api/__init__.py", "")])?;
+    let (_temp, root) = project_tree(&[
+        ("services/api/pyproject.toml", "[project]\nname = \"api\"\n\n[tool.uv.build-backend]\nmodule-root = \"../shared/src\""),
+        ("services/shared/src/api/__init__.py", ""),
+    ])?;
     fs_err::os::unix::fs::symlink("../services/api", root.join("apps/api"))?;
     let GeneratedFile { path, .. } = located(source_tree(&root), &app("python", "apps/api")?).await?;
     assert_eq!(path, Path::new("services/shared/src/api/app_resources/__init__.py"));

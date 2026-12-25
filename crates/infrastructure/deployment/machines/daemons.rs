@@ -179,7 +179,7 @@ pub fn resolve_programs(
                 Ok(absolute) => Ok(Daemon { command: CommandLine { program: absolute, ..daemon.command }, ..daemon }),
                 Err(reason) => Err(Site::from(&daemon.id).key("command").index(0).refuse(reason)),
             },
-            (..) => Ok(daemon),
+            (_, _) => Ok(daemon),
         })
         .partition_result();
     NEVec::try_from_vec(refused).map_or(Ok(located), Err)

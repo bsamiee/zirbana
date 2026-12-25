@@ -5,7 +5,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use uuid::Uuid;
-use zirbana_accounts::{Identity, Looks, Lookup, Observation, Progress, ProviderError, Recorded, Refusal, Resource, Standing, Submission, Supplier};
+use zirbana_accounts::{Identity, Lookup, Looks, Observation, Progress, ProviderError, Recorded, Refusal, Resource, Standing, Submission, Supplier};
 
 use crate::execution::{ChangeError, Failure, Fault, Pending, Step};
 use crate::record::Record;

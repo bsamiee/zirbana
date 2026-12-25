@@ -37,9 +37,10 @@ fn route53_orders_and_publishes_once() -> Result<(), Box<dyn Error>> {
     online(Moto::route53(cloud()?), async |internet| {
         let zones = connected(&internet.address).await;
         orders_once::<Zone, _>(internet, &*zones, async || Ok(()), |()| DOMAIN).await?;
-        let (held, wanted) =
-            (sets(&[("www", "A", &["203.0.113.7", "203.0.113.8"]), ("old", "TXT", &["\"proof\""])])?, sets(&[("www", "A", &["203.0.113.9"]), ("shop", "CNAME", &["www.example.com."])])?);
-        let publish = async |zone: &ZoneClient, [previous, desired]: [&[RecordSet]; 2], resumed| zone.publish(&stated(zone, OWNER, previous, desired), resumed).await;
+        let (held, wanted) = (sets(&[("www", "A", &["203.0.113.7", "203.0.113.8"]), ("old", "TXT", &["\"proof\""])])?, sets(&[("www", "A", &["203.0.113.9"]), ("shop", "CNAME", &["www.example.com."])])?);
+        let publish = async |zone: &ZoneClient, [previous, desired]: [&[RecordSet]; 2], resumed| {
+            zone.publish(&stated(zone, OWNER, previous, desired), resumed).await
+        };
         let opened = async || {
             let id = zones.create(DOMAIN, OWNER).await?.id;
             let zone = ZoneClient::open(Arc::clone(&zones), DOMAIN, id.as_deref()).await?;

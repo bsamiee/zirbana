@@ -202,7 +202,11 @@ project = backend('studio', app('api', node('api'), resources={'db': db, 'copy':
     "export default backend('studio', [app('api', node('api'))]);",
     "project = backend('studio', [app('api', node('api'))])"
 )]
-#[case::absent_declaration("backend() takes app, environment, local, or telemetry as its builder returns it", "export default backend('studio', null);", "project = backend('studio', None)")]
+#[case::absent_declaration(
+    "backend() takes app, environment, local, or telemetry as its builder returns it",
+    "export default backend('studio', null);",
+    "project = backend('studio', None)"
+)]
 #[case::second_of_a_single_part("backend() takes one local", "export default backend('studio', local(), local());", "project = backend('studio', local(), local())")]
 #[case::record_holding_itself(
     "<file>:4: the value at `apps[0].settings.loop` holds itself",

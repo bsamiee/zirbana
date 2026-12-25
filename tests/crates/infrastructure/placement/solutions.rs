@@ -22,21 +22,14 @@ pub fn observed(environment: &Environment) -> Evidence {
     let limits = Limits { available: true, cpus: Some(8), memory_bytes: Some(64 << 30), gpus: Some(1), disk_bytes: Some(80 << 30), ..Limits::default() };
     let attached = environment.networks.iter().flat_map(|network| &network.subnets);
     let addresses = attached.flat_map(|subnet| subnet.machines.iter().zip(subnet.cidr.hosts().skip(6)).map(|(machine, address)| (machine.name().clone(), [address])));
-    Evidence {
-        machines: environment.machines.iter().map(|machine| (machine.id.name().clone(), limits.clone())).collect(),
-        addresses: grouped::<Name, [IpAddr; 1], BTreeSet<_>>(addresses),
-        ..Evidence::default()
-    }
+    Evidence { machines: environment.machines.iter().map(|machine| (machine.id.name().clone(), limits.clone())).collect(), addresses: grouped::<Name, [IpAddr; 1], BTreeSet<_>>(addresses), ..Evidence::default() }
 }
 
 #[must_use]
 pub fn deployed(placement: &Placement, observed: Evidence) -> Evidence {
     let running = placement.allocations().map(|allocation| (allocation.workload.clone(), [(allocation.machine.name().clone(), allocation.copies)]));
     let instances = &placement.resources.instances;
-    let stored = instances
-        .iter()
-        .filter(|instance| !matches!(instance.category, ServiceKind::Cache | ServiceKind::ReverseProxy))
-        .filter_map(|instance| Some((instance.address(), instance.placed.machine()?.name().clone())));
+    let stored = instances.iter().filter(|instance| !matches!(instance.category, ServiceKind::Cache | ServiceKind::ReverseProxy)).filter_map(|instance| Some((instance.address(), instance.placed.machine()?.name().clone())));
     let hosted = instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Provider(_))).map(Instance::address);
     let shares = instances.iter().flat_map(|instance| &instance.shares).flat_map(|share| share.kind.messages().map(|message| &message.name).chain([&share.owner])).cloned();
     let present = hosted.chain(shares).collect::<BTreeSet<_>>();

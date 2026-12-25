@@ -102,10 +102,7 @@ impl Workload<'_> {
             };
             let described = |service: &ServiceIdentity| {
                 let settings = environment.telemetry.as_ref().or(document.telemetry.as_ref());
-                instrumentation(service, Some(&address), settings, &app.source)
-                    .into_iter()
-                    .filter(|(variable, _)| !variables.contains_key(*variable))
-                    .map(|(variable, value)| (variable.to_owned(), value))
+                instrumentation(service, Some(&address), settings, &app.source).into_iter().filter(|(variable, _)| !variables.contains_key(*variable)).map(|(variable, value)| (variable.to_owned(), value))
             };
             let revision = runtime.release.id.to_string();
             let released = described(&ServiceIdentity { version: Some(revision.clone()), deployment: Some(revision.clone()), ..identity.clone() });

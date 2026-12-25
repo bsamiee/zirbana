@@ -176,18 +176,14 @@ fn environment(members: &[Member], stated: &Surroundings) -> Result<Environment,
         let ssh = Ssh { host: Host::try_new(format!("{}.example.net", id.name()))?, user: UserName::default(), port: Ssh::default_port() };
         Ok(Machine::new(id.clone(), Capacity::Ssh(ssh)))
     });
-    let declared = [("primary", ResourceKind::Postgres), ("fast", ResourceKind::Cache), ("store", ResourceKind::Bucket)]
-        .into_iter()
-        .zip(&stated.servers)
-        .filter_map(|(server, apps)| Some((server, apps.as_ref()?)));
+    let declared = [("primary", ResourceKind::Postgres), ("fast", ResourceKind::Cache), ("store", ResourceKind::Bucket)].into_iter().zip(&stated.servers).filter_map(|(server, apps)| Some((server, apps.as_ref()?)));
     let instances = declared.map(|((name, service), apps)| {
         let serves = apps.iter().map(|app| format!("app:{app}").parse::<Address>()).collect::<Result<Vec<_>, _>>()?;
         Ok(Instance { service, id: Id::parse_name(name)?, serves: NEVec::try_from_vec(serves), .. })
     });
     let instances = instances.collect::<Result<Vec<_>, InvalidValue>>()?;
     let copied = members.iter().map(|member| Ok(Place { workload: Workload::Declared(web(member)?), replicas: Replicas::Count(member.copies), .. }));
-    let pinned =
-        instances.iter().zip(ids.last()).filter(|_| has(Part::PinnedServers)).map(|(instance, machine)| Ok(Place { workload: Workload::from(&instance.id), on: Some(nev![machine.clone()]), .. }));
+    let pinned = instances.iter().zip(ids.last()).filter(|_| has(Part::PinnedServers)).map(|(instance, machine)| Ok(Place { workload: Workload::from(&instance.id), on: Some(nev![machine.clone()]), .. }));
     let place = copied.chain(pinned).collect::<Result<_, InvalidValue>>()?;
     let routes = members.iter().enumerate().map(|(index, member)| {
         let subdomain = (index > 0).then(|| Domain::try_new(member.name)).transpose()?;

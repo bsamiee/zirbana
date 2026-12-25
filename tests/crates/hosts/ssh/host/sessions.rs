@@ -59,10 +59,11 @@ async fn each_kind_of_identity_signs_in_through_a_jump_host() -> Result<(), Box<
     assert!(announced.next_line().await?.is_some(), "the agent listens once it names its socket");
     AgentClient::connect_uds(&socket).await?.add_identity(login, &[]).await?;
 
-    let identities = [Auth::Key(Arc::clone(login)), Auth::Certificate { key: signed, certificate: Arc::new(issue.sign(&authority)?) }, Auth::Agent {
-        socket: Some(socket),
-        identity: Arc::new(AgentIdentity::PublicKey { key: login.public_key().clone(), comment: String::new() }),
-    }];
+    let identities = [
+        Auth::Key(Arc::clone(login)),
+        Auth::Certificate { key: signed, certificate: Arc::new(issue.sign(&authority)?) },
+        Auth::Agent { socket: Some(socket), identity: Arc::new(AgentIdentity::PublicKey { key: login.public_key().clone(), comment: String::new() }) },
+    ];
     let inner = ClientConfig { port: const { NonZero::new(22).unwrap() }, jump: Some(jump), ..container.options.clone() };
     let signed_in = join_all(identities.map(async |auth| Client::open(ClientConfig { auth, ..inner.clone() }).await?.exec(["id", "-un"], empty()).await))
         .await

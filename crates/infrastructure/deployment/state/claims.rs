@@ -2,8 +2,8 @@ use core::error::Error;
 use core::fmt::Display;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
+use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use object_store::path::Path;
@@ -214,8 +214,7 @@ impl Claim {
 }
 
 fn replace(state: &mut Draft<'_, Address, Snapshot>, address: Address, next: Option<Snapshot>) -> Result<(), StateFailure> {
-    let standing =
-        |part: &Snapshot| part.records.get(&address).filter(|_| matches!(address.segments(), [Segment::App(_), Segment::Release]))?.standing.as_ref().map(|held| Revision { at: held.at, id: held.id });
+    let standing = |part: &Snapshot| part.records.get(&address).filter(|_| matches!(address.segments(), [Segment::App(_), Segment::Release]))?.standing.as_ref().map(|held| Revision { at: held.at, id: held.id });
     let replaced = state.get(&address).and_then(standing).filter(|held| next.as_ref().and_then(standing) != Some(*held));
     replaced.map_or(Ok(()), |revision| state.release(revision, BTreeSet::from([address.clone()])))?;
     state.set(address, next)

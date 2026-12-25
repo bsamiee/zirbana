@@ -180,7 +180,9 @@ impl ZoneClient {
         Ok(self.managed()?.records(&self.zone, keys).await?.into_iter().filter(is_relevant).collect())
     }
 
-    pub async fn other_records(&self, known: &BTreeSet<RecordKey>) -> Result<BTreeSet<RecordKey>, DnsError> { Ok(&contents(self.managed()?, &self.zone).await? - known) }
+    pub async fn other_records(&self, known: &BTreeSet<RecordKey>) -> Result<BTreeSet<RecordKey>, DnsError> {
+        Ok(&contents(self.managed()?, &self.zone).await? - known)
+    }
 
     pub fn managed(&self) -> Result<&dyn ZoneProvider, DnsError> {
         self.provider.as_deref().ok_or_else(|| DnsError::refused(&self.zone.observed.domain, "its records are managed outside the selected providers"))
@@ -239,9 +241,7 @@ async fn sought_rows<T, Place: Ord, Rows>(
     whole: impl Stream<Item = Result<T, ProviderError>>,
     read: impl Fn(Place) -> Rows,
 ) -> Result<Vec<T>, ProviderError>
-where
-    Rows: Future<Output = Result<Vec<T>, ProviderError>>,
-{
+where Rows: Future<Output = Result<Vec<T>, ProviderError>> {
     const CONCURRENT_READS: usize = 8;
     let limit = match &places {
         None => usize::MAX,

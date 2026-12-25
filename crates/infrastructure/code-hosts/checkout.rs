@@ -29,8 +29,7 @@ pub(crate) async fn clone(url: &Url, commit: ObjectId, credential: Option<&Secre
     let host = url.host_str().unwrap_or_default();
     let login = credential.filter(|_| url.scheme() == "https").into_iter().flat_map(|credential| {
         let encoded = Zeroizing::new(STANDARD.encode(Zeroizing::new(format!("x-access-token:{}", credential.expose_secret())).as_bytes()));
-        [("extraHeader", Zeroizing::new(format!("Authorization: Basic {}", encoded.as_str()))), ("followRedirects", Zeroizing::new("false".to_owned()))]
-            .map(|(setting, value)| (format!("http.{origin}/.{setting}"), value))
+        [("extraHeader", Zeroizing::new(format!("Authorization: Basic {}", encoded.as_str()))), ("followRedirects", Zeroizing::new("false".to_owned()))].map(|(setting, value)| (format!("http.{origin}/.{setting}"), value))
     });
     let spelled = [format!("git@{host}:"), format!("ssh://git@{host}/")].map(|address| (format!("url.{origin}/.insteadOf"), Zeroizing::new(address)));
     let settings = login.chain(spelled).collect::<Vec<_>>();

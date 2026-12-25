@@ -146,14 +146,7 @@ impl LocalEnvironment<'_> {
             effects: grouped(prepared.chain(contained).map(|(address, effect)| (address, [effect]))),
             live: databases.into_iter().chain(daemons).chain(unread).collect(),
             leaving: leaving.into_iter().filter(|address| !declared.declares(address)).collect(),
-            refusals: if withholds {
-                grouped::<_, _, Vec<_>>(refused.iter().map(|(owner, error)| (owner.clone(), [Report::new(error).to_string()])))
-                    .into_iter()
-                    .map(|(owner, reasons)| (owner, reasons.join("\n")))
-                    .collect()
-            } else {
-                BTreeMap::new()
-            },
+            refusals: if withholds { grouped::<_, _, Vec<_>>(refused.iter().map(|(owner, error)| (owner.clone(), [Report::new(error).to_string()]))).into_iter().map(|(owner, reasons)| (owner, reasons.join("\n"))).collect() } else { BTreeMap::new() },
         };
         let graph = self.graph(state, is_docker_used, &reading)?;
         let failures = refused.into_iter().map(|(owner, error)| error.at(owner)).collect();

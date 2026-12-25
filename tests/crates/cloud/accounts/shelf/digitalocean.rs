@@ -46,10 +46,10 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             let made = created(objects, &place, &undotted(&call.body));
             answered(StatusCode::CREATED, &json!({ (singular(collection)): made }))
         }
-        ("GET", [.., collection, _]) if path.len() % 2 == 0 => objects
-            .held
-            .get(&place)
-            .map_or_else(|| failed(StatusCode::NOT_FOUND, "The resource you were accessing could not be found."), |held| answered(StatusCode::OK, &json!({ (singular(collection)): held }))),
+        ("GET", [.., collection, _]) if path.len() % 2 == 0 => objects.held.get(&place).map_or_else(
+            || failed(StatusCode::NOT_FOUND, "The resource you were accessing could not be found."),
+            |held| answered(StatusCode::OK, &json!({ (singular(collection)): held })),
+        ),
         ("GET", [.., collection]) => {
             let is_asked = |held: &&Value| match *collection {
                 "droplets" => call.asks("type") != Some("gpus"),

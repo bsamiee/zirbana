@@ -14,9 +14,9 @@ use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::{Location, Observation, Supplier, azure, digitalocean, google};
 use zirbana_accounts_tests::{Internet, Outcome, Shelf, bought, converges, google_key, keeps_the_contract, online};
+use zirbana_virtual_networks::{Networks, Topology};
 use zirbana_virtual_networks::resources::{Connection, IngressRule, NatGateway, Network, Peering, Protocol, Segment, Subnet, TimeoutSeconds, Translation};
 use zirbana_virtual_networks::topology::{NatSpec, NetworkSpec, Source, SubnetSpec};
-use zirbana_virtual_networks::{Networks, Topology};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -39,16 +39,12 @@ async fn keep_the_contract(internet: &Internet, networks: &dyn Networks) -> Outc
 async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
     let rule = |port: u16, source: &str| Ok::<_, Box<dyn Error>>(IngressRule { protocol: Protocol::Tcp, ports: port.into(), source: source.parse()? });
     let nat = networks.nat_gateways().map(|_| NatSpec { size: NonZero::new(1), ..NatSpec::default() });
-    let place = |range: &str, outward: Option<NatSpec>, ingress| {
-        Ok::<_, Box<dyn Error>>(NetworkSpec { subnets: BTreeMap::from([(range.replace("0.0/16", "1.0/24").parse()?, SubnetSpec { nat: outward, ..SubnetSpec::default() })]), ingress, ..spec(range)? })
-    };
+    let place = |range: &str, outward: Option<NatSpec>, ingress| Ok::<_, Box<dyn Error>>(NetworkSpec { subnets: BTreeMap::from([(range.replace("0.0/16", "1.0/24").parse()?, SubnetSpec { nat: outward, ..SubnetSpec::default() })]), ingress, ..spec(range)? });
     let shop = NetworkSpec { peers: BTreeSet::from(["warehouse".to_owned()]), ..place("10.20.0.0/16", nat, Some(BTreeSet::from([rule(443, "0.0.0.0/0")?, rule(22, "203.0.113.7/32")?])))? };
     let specs = [("shop", shop), ("warehouse", place("10.30.0.0/16", None, None)?)];
     let declared = Topology::new(specs.clone().map(|(name, spec)| (name.to_owned(), Arc::clone(&networks), spec)), BTreeMap::new())?;
     let nothing = Topology::new([], BTreeMap::new())?;
-    let held = async || {
-        Ok(networks.discover().map_ok(|found| found.map(|observed| format!("{:?}", discriminant(&observed)))).map_ok(|found| found.observed).try_collect::<Vec<_>>().await?.into_iter().counts())
-    };
+    let held = async || Ok(networks.discover().map_ok(|found| found.map(|observed| format!("{:?}", discriminant(&observed)))).map_ok(|found| found.observed).try_collect::<Vec<_>>().await?.into_iter().counts());
     let settle = async |wanted: &Topology, previous| wanted.reconcile(previous, Uuid::new_v4(), SETTLES).await;
     let left = async |(): &()| {
         let observed = declared.observe(declared.keys()).await?;
@@ -117,13 +113,7 @@ fn azure_keeps_the_contract() -> Outcome {
 
 #[test]
 fn google_keeps_the_contract() -> Outcome {
-    let shelf = Shelf::google(|objects| {
-        objects.stock(
-            "networks",
-            "compute/v1/projects/shop/global/networks/other",
-            &json!({ "name": "other", "id": "7000", "selfLink": "https://www.googleapis.com/compute/v1/projects/shop/global/networks/other" }),
-        )
-    });
+    let shelf = Shelf::google(|objects| objects.stock("networks", "compute/v1/projects/shop/global/networks/other", &json!({ "name": "other", "id": "7000", "selfLink": "https://www.googleapis.com/compute/v1/projects/shop/global/networks/other" })));
     online(shelf, async |internet| {
         let client = google::Client::connect(google::Credential::ServiceAccount(&google_key("shop")?))?;
         let project = google::Project { client, id: "shop".to_owned(), location: Location { region: Some("europe-west1".to_owned()), zone: None } };

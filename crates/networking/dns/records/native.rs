@@ -20,7 +20,13 @@ impl NativeSet {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn parse_native<'text>(provider: Provider, key: &RecordKey, ttl: Option<impl TryInto<u32>>, values: impl IntoIterator<Item = &'text str>, form: TextForm) -> Result<RecordSet, DnsError> {
+pub(crate) fn parse_native<'text>(
+    provider: Provider,
+    key: &RecordKey,
+    ttl: Option<impl TryInto<u32>>,
+    values: impl IntoIterator<Item = &'text str>,
+    form: TextForm,
+) -> Result<RecordSet, DnsError> {
     let ttl = ttl.and_then(|ttl| ttl.try_into().ok()).ok_or_else(|| ProviderError::incomplete(provider, key))?;
     RecordSet::new(key.name.clone(), Ttl::Seconds(ttl), values.into_iter().map(|value| parse_value(key, value, form)).collect::<Result<Vec<_>, _>>()?)
 }

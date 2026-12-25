@@ -185,8 +185,7 @@ async fn what_was_named_goes_and_its_volume_only_with_the_last_of_its_content(#[
         for (unit, held) in used {
             let image = held.config.and_then(|config| config.image).ok_or("the server names no image")?;
             let folder = held.mounts.into_iter().flatten().find(|mount| mount.name.as_ref() == Some(unit)).and_then(|mount| mount.destination).ok_or("the server mounts no volume")?;
-            let script =
-                "alone() { postgres --single -D \"$PGDATA\" postgres; }; echo 'CREATE DATABASE late' | alone; case $(echo 'SELECT datname FROM pg_database' | alone) in *late*) ;; *) exit 1 ;; esac";
+            let script = "alone() { postgres --single -D \"$PGDATA\" postgres; }; echo 'CREATE DATABASE late' | alone; case $(echo 'SELECT datname FROM pg_database' | alone) in *late*) ;; *) exit 1 ;; esac";
             native(&["run", "--rm", "--user=postgres", "--entrypoint=sh", &format!("--volume={unit}:{folder}"), &image, "-ec", script], "").await?;
         }
         let named = servers.iter().map(|(index, server, _)| format!("app:w{index}/{}", server.request().1)).collect::<Vec<_>>();

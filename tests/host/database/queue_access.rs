@@ -26,7 +26,9 @@ fn mover(held: &Instance, database: &str) -> io::Result<PgPool> { pool(held, dat
 
 async fn send(writer: &PgPool, queue: &str) -> Result<Uuid, sqlx::Error> { sqlx::query_scalar("SELECT jobs.send($1, '{}')").bind(queue).fetch_one(writer).await }
 
-async fn complete(writer: &PgPool, (id, delivery): &(Uuid, Uuid)) -> Result<bool, sqlx::Error> { sqlx::query_scalar("SELECT jobs.complete($1, $2)").bind(id).bind(delivery).fetch_one(writer).await }
+async fn complete(writer: &PgPool, (id, delivery): &(Uuid, Uuid)) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT jobs.complete($1, $2)").bind(id).bind(delivery).fetch_one(writer).await
+}
 
 async fn send_and_lease(writer: &PgPool, queue: &str) -> Result<[String; 2], sqlx::Error> {
     let lease = sqlx::query("SELECT FROM jobs.lease($1, ARRAY[uuidv7()], 5, '10 min', NULL)").bind(queue).execute(writer).await;

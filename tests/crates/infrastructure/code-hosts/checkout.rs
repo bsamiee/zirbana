@@ -56,11 +56,7 @@ fn a_checkout_is_the_commit_and_its_submodules_whatever_the_caller_set(#[case] c
         let held = files(checkout.path())?.into_iter().filter(|(path, _)| path.ends_with("word")).map(|(path, text)| Ok((path, String::from_utf8(text)?))).collect::<Outcome<BTreeMap<_, _>>>()?;
         let want = [("word", "first\n"), ("base/word", "base\n"), ("lib/word", "lib\n"), ("lib/base/word", "base\n"), ("far/word", "far\n")];
         assert_eq!(held, want.map(|(path, text)| (path.into(), text.to_owned())).into(), "files of {source:?}");
-        assert_eq!(
-            (git(checkout.path(), &["rev-parse", "HEAD"])?, git(checkout.path(), &["status", "--porcelain"])?),
-            (source.id.to_string(), String::new()),
-            "the commit checked out and what differs from it"
-        );
+        assert_eq!((git(checkout.path(), &["rev-parse", "HEAD"])?, git(checkout.path(), &["status", "--porcelain"])?), (source.id.to_string(), String::new()), "the commit checked out and what differs from it");
         checkout.close()?;
         assert_eq!(fs_err::read_dir(hosted.scratch)?.count(), 0, "folders left after the checkout");
         Ok(())
