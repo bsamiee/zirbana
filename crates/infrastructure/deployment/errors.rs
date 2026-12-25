@@ -375,6 +375,7 @@ converted! {
 foreign! {
     io::Error => FailureClass::from,
     std::sync::Arc<PathError> => |_| FailureClass::Unavailable,
+    std::sync::Arc<RegistryError> => |error: &std::sync::Arc<RegistryError>| class::registry(error),
     std::sync::Arc<PostgresError> => |error: &std::sync::Arc<PostgresError>| class::postgres(error),
     DeviceError => class::device,
     PreparationError => |error: &PreparationError| class::machine(&error.source),
