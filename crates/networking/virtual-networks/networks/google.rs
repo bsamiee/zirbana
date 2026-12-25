@@ -16,7 +16,7 @@ use zirbana_accounts::google::Project;
 use zirbana_accounts::{Discovery, Kind, Natives, Observation, Operation, Provider, ProviderError, Refusal, Submission, Supplier, present};
 
 use super::{NAME, Networks, Reach, looped, named, named_owner, uncontended};
-use crate::resources::{Connection, Network, Peering, Segment, State, Subnet};
+use crate::resources::{Connection, Network, Occupant, Peering, Segment, State, Subnet};
 use crate::topology::{NetworkSpec, Source};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -45,11 +45,10 @@ impl Networks for Project {
 
     fn admits(&self) -> Reach { Reach::Nothing }
 
-    async fn occupants(&self, _: &str, subnet: &str) -> Result<BTreeSet<String>, ProviderError> {
-        let is_inside = |link: &Option<String>| link.as_deref().is_some_and(|link| resource_path(link) == subnet);
-        let machines = Instance::list(self, None).try_filter(|native: &Instance| ready(native.network_interfaces.iter().any(|held| is_inside(&held.subnetwork))));
-        let named = machines.map_ok(|native| linked(native.self_link.as_deref()));
-        named.try_collect().await
+    async fn occupants(&self, _: &str, subnet: &str) -> Result<Vec<Occupant>, ProviderError> {
+        let is_inside = |native: &Instance| native.network_interfaces.iter().any(|held| held.subnetwork.as_deref().is_some_and(|link| resource_path(link) == subnet));
+        let machines = Instance::list(self, None).try_filter(|native| ready(is_inside(native)));
+        machines.and_then(async |native| Ok(Occupant::Machine(native.observation(true, ())?.identity))).try_collect().await
     }
 }
 

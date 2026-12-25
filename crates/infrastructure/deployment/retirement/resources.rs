@@ -206,7 +206,7 @@ impl Inputs<'_> {
                 crate::hosted::others(target, &known, &self.accounts, state, bound).await?
             }
             [Segment::Network(name)] => self.topology().others(state, target, name).await?,
-            [Segment::Network(name), Segment::Subnet(_)] => self.topology().occupants(state, target, name).await?,
+            [Segment::Network(name), Segment::Subnet(_)] => self.topology().occupants(state, target, name, &self.named.retire_machines).await?,
             [Segment::Zone(_)] => dns::others(&self.accounts, state, target).await?,
             _ => BTreeSet::new(),
         };

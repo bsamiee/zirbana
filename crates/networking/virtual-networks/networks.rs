@@ -19,7 +19,7 @@ use zirbana_accounts::Refusal;
 use zirbana_accounts::Standing;
 use zirbana_accounts::{Discovery, Observation, ProviderError, Supplier};
 
-use crate::resources::{Firewall, IpForwarding, NatGateway, Network, Peering, Resource, RouteTable, Subnet};
+use crate::resources::{Firewall, IpForwarding, NatGateway, Network, Occupant, Peering, Resource, RouteTable, Subnet};
 use crate::topology::NetworkSpec;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -57,7 +57,7 @@ pub trait Networks: Supplier<Network> + Supplier<Subnet> + Supplier<Firewall> + 
 
     fn admits(&self) -> Reach { Reach::Peers }
 
-    async fn occupants(&self, network: &str, subnet: &str) -> Result<BTreeSet<String>, ProviderError>;
+    async fn occupants(&self, network: &str, subnet: &str) -> Result<Vec<Occupant>, ProviderError>;
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
