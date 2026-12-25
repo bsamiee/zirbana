@@ -10,19 +10,14 @@ use fs_err::tokio::symlink;
 use futures::{StreamExt, TryStreamExt, stream};
 use rstest::rstest;
 use tempfile::TempDir;
+use tokio::process::Command;
 use zirbana_build::{Refusal, Snapshot, SourceError, WorkingTree};
 
-use crate::image::{commit, git, git_command, git_output, git_tree};
+use crate::{commit, git, git_command, git_output, wrote};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const SUBMODULE_OBJECTS: &str = ".git/modules/apps/sub/objects";
-
-async fn wrote(folder: &Path, path: &str, bytes: &[u8]) -> io::Result<()> {
-    let file = folder.join(path);
-    fs_err::tokio::create_dir_all(file.parent().unwrap_or(folder)).await?;
-    fs_err::tokio::write(file, bytes).await
-}
 
 async fn committed(folder: &Path) -> io::Result<()> {
     stream::iter([
@@ -61,7 +56,13 @@ async fn oracle(folder: &Path, paths: &[&str]) -> io::Result<String> {
     let copy = TempDir::new()?;
     let index = copy.path().join("index");
     fs_err::tokio::copy(folder.join(".git/index"), &index).await?;
-    let whole = git_tree(folder, &index, ["."]).await?;
+    let command = || {
+        let mut git = git_command(folder);
+        git.env("GIT_INDEX_FILE", &index);
+        git
+    };
+    git_output(command().args(["add", "-A", "--", "."])).await?;
+    let whole = git_output(command().arg("write-tree")).await?;
     let whole = embedded(folder, whole).await?;
     match paths {
         [] => Ok(whole),
@@ -84,6 +85,12 @@ async fn embedded(folder: &Path, tree: String) -> io::Result<String> {
     git_output(command().args(["rm", "-q", "--cached", "apps/sub"])).await?;
     git_output(command().args(["read-tree", "--prefix=apps/sub/", &commit])).await?;
     git_output(command().arg("write-tree")).await
+}
+
+async fn listed(repository: &Path, tree: &str) -> io::Result<Vec<String>> {
+    let mut git = git_command(repository);
+    git.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", repository.join(SUBMODULE_OBJECTS)).args(["ls-tree", "-r", tree]);
+    Ok(git_output(&mut git).await?.lines().map(str::to_owned).collect())
 }
 
 fn scope(paths: &[&str]) -> Vec<PathBuf> { if paths.is_empty() { vec![PathBuf::new()] } else { paths.iter().map(PathBuf::from).collect() } }
@@ -166,6 +173,12 @@ async fn submodule(folder: &Path) -> io::Result<()> {
     git(folder, &["commit", "-q", "-am", "submodule"]).await.map(drop)
 }
 
+async fn submodule_absent(folder: &Path) -> io::Result<()> {
+    submodule(folder).await?;
+    git(folder, &["submodule", "deinit", "-q", "-f", "apps/sub"]).await?;
+    wrote(folder, "libs/x/lib.js", b"export const x = 83\n").await
+}
+
 async fn submodule_moved(folder: &Path) -> io::Result<()> {
     submodule(folder).await?;
     git(&folder.join("apps/sub"), &["checkout", "-q", "main"]).await.map(drop)
@@ -243,13 +256,16 @@ async fn large_file_inside(folder: &Path) -> io::Result<()> {
 #[case::submodule_ignored_in_gitmodules(submodule_ignored_in_gitmodules, &[])]
 #[case::large_file_outside(large_file_outside, &["apps"])]
 #[case::two_paths(staged_and_on_disk, &["apps/web", "libs"])]
+#[case::outside_a_submodule_with_no_checkout(submodule_absent, &["libs"])]
+#[case::nothing_changed(async |_: &Path| Ok(()), &[])]
 #[tokio::test]
 async fn a_snapshot_is_the_tree_git_writes_from_a_copy_of_the_index(#[case] changed: impl AsyncFn(&Path) -> io::Result<()>, #[case] paths: &[&str]) -> Result<(), Box<dyn Error>> {
     let (home, folder) = repository().await?;
     changed(&folder).await?;
     let (before, want) = (index(&folder).await?, oracle(&folder, paths).await?);
     let taken = taken(&home.path().join("snapshots"), &folder, paths).await?;
-    assert_eq!(taken.tree().to_string(), want, "{paths:?} of the tree `git add -A` writes from a copied index");
+    assert_eq!(listed(taken.repository(), &taken.tree().to_string()).await?, listed(&folder, &want).await?, "{paths:?} of the tree `git add -A` writes from a copied index");
+    assert_eq!(taken.tree().to_string(), want);
     assert_eq!(index(&folder).await?, before, "the user's index is untouched");
     Ok(())
 }
@@ -269,28 +285,6 @@ async fn a_snapshot_takes_a_moved_submodule_at_its_checked_out_commit(#[case] mo
     assert_eq!(git(&folder, &["rev-parse", &format!("{expected}:apps/sub")]).await?, content, "Git holds the files of the checked out commit");
     assert_eq!(taken(&home.path().join("snapshots"), &folder, &["apps"]).await?.tree().to_string(), expected, "the snapshot holds the submodule's files as Git writes them");
     assert_eq!(index(&folder).await?, before, "taking a moved gitlink preserves the checkout index");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_snapshot_takes_paths_outside_a_submodule_with_no_checkout() -> Result<(), Box<dyn Error>> {
-    let (home, folder) = repository().await?;
-    submodule(&folder).await?;
-    git(&folder, &["submodule", "deinit", "-q", "-f", "apps/sub"]).await?;
-    wrote(&folder, "libs/x/lib.js", b"export const x = 83\n").await?;
-    let expected = oracle(&folder, &["libs"]).await?;
-    assert_eq!(taken(&home.path().join("snapshots"), &folder, &["libs"]).await?.tree().to_string(), expected, "the selected library is captured without its sibling submodule");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_clean_tree_is_the_tree_of_head() -> Result<(), Box<dyn Error>> {
-    let (home, folder) = repository().await?;
-    let cache = home.path().join("snapshots");
-    let head = git(&folder, &["rev-parse", "HEAD:"]).await?;
-    assert_eq!(taken(&cache, &folder, &[]).await?.tree().to_string(), head);
-    wrote(&folder, "notes/outside.txt", b"outside every path\n").await?;
-    assert_eq!(taken(&cache, &folder, &["apps"]).await?.tree().to_string(), selected(&folder, &head, &["apps"]).await?, "a file outside every path never reaches the tree");
     Ok(())
 }
 
@@ -344,6 +338,27 @@ async fn a_folder_outside_git_is_taken_under_its_ignore_files_into_a_repository_
         (want, false, fs_err::tokio::canonicalize(&folder).await?.display().to_string()),
         "a folder that is no Git repository gives the tree `git add -A` writes, gains no `.git`, and the repository the cache keeps names the folder"
     );
+    Ok(())
+}
+
+async fn jujutsu(folder: &Path) -> io::Result<()> {
+    let run = async |arguments: &[&str]| git_output(Command::new("jj").current_dir(folder).args(arguments).env("JJ_CONFIG", "/dev/null").stdin(Stdio::null())).await.map(drop);
+    run(&["git", "init", "--colocate"]).await?;
+    wrote(folder, "apps/web/new.js", b"in the working copy\n").await?;
+    wrote(folder, "apps/web/debug.log", b"ignored\n").await
+}
+
+#[tokio::test]
+async fn a_jujutsu_checkout_is_the_tree_git_writes_and_refuses_a_large_file_it_holds_as_a_pointer() -> Result<(), Box<dyn Error>> {
+    let (home, folder) = repository().await?;
+    let cache = home.path().join("snapshots");
+    jujutsu(&folder).await?;
+    let want = oracle(&folder, &["apps"]).await?;
+    assert_eq!(taken(&cache, &folder, &["apps"]).await?.tree().to_string(), want);
+    large_file_inside(&folder).await?;
+    let refused = taken(&cache, &folder, &["apps"]).await;
+    assert_matches!(&refused, Err(SourceError::Refused { paths }) if paths.iter().map(|(path, reason)| (path.to_string(), *reason)).eq([("apps/web/model.bin".to_owned(), Refusal::LfsPointer)]));
+    assert!(taken(&cache, &folder, &["libs"]).await.is_ok(), "paths beside the pointer are taken");
     Ok(())
 }
 
