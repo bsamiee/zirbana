@@ -168,8 +168,9 @@ pub(crate) fn owner<'request>(desired: &[DatabaseRequest<'request>], database: &
 
 pub(super) async fn reconcile(
     target: ServiceTarget<'_>,
-    (desired, unselected): (&[DatabaseRequest<'_>], &BTreeSet<String>),
-    draining: &BTreeSet<String>,
+    desired: &[DatabaseRequest<'_>],
+    unselected: &BTreeSet<String>,
+    draining: Option<&BTreeSet<String>>,
     before: impl AsyncFnOnce(&BTreeSet<String>) -> Result<(), DeploymentError>,
     settled: impl AsyncFn(&str, Result<(), DeploymentError>),
 ) -> Result<Vec<DeploymentError>, DeploymentError> {
