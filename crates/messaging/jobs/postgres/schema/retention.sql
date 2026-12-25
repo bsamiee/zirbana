@@ -77,6 +77,7 @@ declare
     idle constant interval := '30 seconds';
     settled boolean;
     most int;
+    appended int;
     expired regclass[];
 begin
     if not pg_try_advisory_xact_lock(hashtextextended('jobs.maintain', 0)) then
@@ -84,7 +85,7 @@ begin
     end if;
     settled := jobs.advance_visibility_floor();
     select greatest(d.deleted_jobs, d.deleted_signals, d.deleted_messages, d.deleted_records) into most from jobs.delete_expired() d;
-    most := greatest(most, (select max(jobs.append_records(h.name)) from jobs.stream h where exists (select from jobs.stream_buffer b where b.stream = h.name)));
+    appended := (select sum(jobs.append_records(h.name)) from jobs.stream h where exists (select from jobs.stream_buffer b where b.stream = h.name));
     begin
         perform set_config('lock_timeout', '100ms', true);
         expired := array(
@@ -100,7 +101,7 @@ begin
     exception when lock_not_available then
         null;
     end;
-    return case when most >= 1000 then interval '0'
+    return case when most >= 1000 or appended > 0 and exists (select from jobs.stream_buffer) then interval '0'
                 when not settled or exists (select from jobs.queue q cross join lateral (
                     select from jobs.job j where j.queue = q.name and j.outcome < 'failed' and j.finished_at > statement_timestamp() - idle limit 1) j) then interval '1 second'
                 else idle end;
