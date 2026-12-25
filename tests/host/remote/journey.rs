@@ -64,7 +64,7 @@ async fn an_app_that_asks_for_sign_in_is_held_back_alone() -> Result<(), Box<dyn
     let routes = json!({ "routes": [{ "target": "app:notes/process:serve", "visibility": "private" }, { "target": "identity", "visibility": "private" }] });
     let apps = vec![app("desk", &json!({ "login": { "identity": {} } }), &serving), app("notes", &json!({}), &serving)];
     machine.define(&Value::from(apps), &with(routed("app:notes/process:serve"), &routes))?;
-    let Report { withheld, failures } = machine.apply().await?;
+    let Report { withheld, failures, .. } = machine.apply().await?;
     let started = machine.running().await?.into_keys().filter(|name| name.starts_with("app.")).collect::<BTreeSet<_>>();
     assert_eq!(started, BTreeSet::from(["app.notes.serve.1", "app.notes.serve.2"].map(str::to_owned)), "{failures:?} hold back {withheld:?}");
     let is_held = |owner: &str| withheld.keys().any(|address| address.starts_with(owner));
