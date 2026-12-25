@@ -1,5 +1,6 @@
 use core::error::Error;
 use core::num::NonZero;
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::BTreeSet;
 use std::process::Output;
 
@@ -74,6 +75,23 @@ async fn a_removal_stopped_between_two_servers_is_finished_by_the_next_and_its_a
         trial.define(&all, &[], &[])?;
         trial.converge().await?;
         assert_eq!(trial.volumes().await?, volumes, "both apps have a database again");
+        Ok(())
+    }))
+    .await
+}
+
+#[tokio::test]
+async fn a_docker_that_stops_answering_after_the_release_leaves_the_result_of_the_run() -> Result<(), Box<dyn Error>> {
+    static HAS_ENDED: AtomicBool = AtomicBool::new(false);
+    fn ends(request: &str) -> bool {
+        let is_last = request.starts_with("GET ") && request.contains("/images/json");
+        HAS_ENDED.fetch_or(is_last, Ordering::Relaxed) || is_last
+    }
+    Box::pin(prepared("silent-docker", (json!([json!({ "id": "app:web", "source": source(), "processes": { "serve": { "entry": ENTRY } } })]), json!([]), None), async |trial| {
+        trial.machine.cutting.send_replace(ends);
+        let output = trial.run(&["apply", "--json", trial.environment.as_ref()]).await?;
+        let report = read::<Partial>(&output.stdout).map_err(|error| format!("{error}: {}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr)))?;
+        assert_eq!((output.status.success(), report.released, report.failures.is_empty()), (false, BTreeSet::from(["web".to_owned()]), false));
         Ok(())
     }))
     .await
