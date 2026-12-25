@@ -19,4 +19,4 @@ pub use index::{Variant, canonical_digest, decode, sha256};
 #[cfg(feature = "layout")]
 pub use layout::Layout;
 pub use oci_client::client::{Certificate, CertificateEncoding, ClientConfig, ClientProtocol};
-pub use repository::{digested, tagged};
+pub use repository::tagged;

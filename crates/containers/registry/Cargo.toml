@@ -20,8 +20,8 @@ path = "../../../tests/crates/containers/registry/main.rs"
 
 [features]
 default = ["layout", "server"]
-layout = ["dep:flate2", "dep:tar", "dep:tempfile", "dep:tokio-util", "tokio/fs", "tokio/io-util"]
-server = ["layout", "dep:axum", "tokio/net"]
+layout = ["dep:flate2", "dep:tar", "dep:tempfile", "dep:tokio-util", "dep:zirbana-filesystem", "tokio/fs", "tokio/io-util"]
+server = ["layout", "dep:axum", "dep:http-range-header", "dep:hyper", "dep:hyper-util", "tokio/net"]
 
 [dependencies]
 axum = { workspace = true, features = ["http1", "tokio"], optional = true }
@@ -35,6 +35,9 @@ fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
 hmac-sha256.workspace = true
+http-range-header = { workspace = true, optional = true }
+hyper = { workspace = true, features = ["http1", "server"], optional = true }
+hyper-util = { workspace = true, features = ["service"], optional = true }
 itertools = { workspace = true, features = ["use_std"] }
 oci-client.workspace = true
 oci-spec.workspace = true
@@ -48,6 +51,7 @@ tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["io"], optional = true }
+zirbana-filesystem = { workspace = true, optional = true }
 
 [dev-dependencies]
 rstest.workspace = true

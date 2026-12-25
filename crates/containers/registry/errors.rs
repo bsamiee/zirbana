@@ -2,6 +2,7 @@ use core::error::Error;
 use core::{fmt, iter};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use docker_credential::CredentialRetrievalError;
 use itertools::Itertools;
@@ -43,6 +44,8 @@ pub enum RegistryError {
     #[error("`{image}` is an index of images where one image belongs")]
     Index { image: String },
     #[error(transparent)]
+    Shared(#[from] Arc<Self>),
+    #[error(transparent)]
     Io(#[from] io::Error),
 }
 
@@ -72,6 +75,7 @@ impl RegistryError {
         match self {
             Self::Unauthorized { .. } => Failure::Unauthorized,
             Self::Request { source, .. } => source.as_ref().into(),
+            Self::Shared(held) => held.failure(),
             _ => Failure::Final,
         }
     }

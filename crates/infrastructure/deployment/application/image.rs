@@ -50,7 +50,7 @@ impl Sources {
 
     pub(crate) async fn open(host: &Host, apps: &[&App], bound: NonZero<usize>) -> Result<Self, DeploymentError> {
         let home = EngineHome::User(&host.home);
-        let working = WorkingTree::read(&home.path(Location::Directory(Directory::Snapshots)), &host.root).await?;
+        let working = WorkingTree::read(&host.root).await?;
         let view = working.checkout(apps.iter().filter_map(|app| app.source.base()).map(ecosystem).collect()).await?;
         let [view_root, canonical_root] = &[fs_err::tokio::canonicalize(view.path()).await?, fs_err::tokio::canonicalize(&host.root).await?];
         let packages = apps.iter().filter_map(|app| match app.source.base() {
@@ -82,7 +82,7 @@ impl Sources {
         Ok(Self {
             host: host.clone(),
             working,
-            evaluator: Evaluator::new(Cache::new(home.path(Location::Directory(Directory::Readings)), host.root.clone()), NAMESPACE, host.registries(None)),
+            evaluator: Evaluator::new(Cache::new(home.path(Location::Directory(Directory::Readings)), host.root.clone()), NAMESPACE, Client::new(host.registries(None))),
             view,
             located,
             failed: Mutex::new(failed),

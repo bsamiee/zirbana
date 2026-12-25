@@ -40,7 +40,7 @@ impl<'client> Repository<'client> {
 
     pub(crate) fn pinned(&self, digest: Digest) -> PinnedImage { PinnedImage::new(&self.reference, digest, self.credential.clone()) }
 
-    pub(crate) fn at(&self, id: &Digest) -> Reference { digested(&self.reference, id) }
+    pub(crate) fn at(&self, id: &Digest) -> Reference { self.reference.clone_with_digest(id.to_string()) }
 
     pub(crate) fn tagged(&self, tag: &str) -> Reference { tagged(&self.reference, tag) }
 
@@ -166,6 +166,3 @@ impl Content for Repository<'_> {
 
 #[must_use]
 pub fn tagged(repository: &Reference, tag: &str) -> Reference { Reference::with_tag(repository.registry().to_owned(), repository.repository().to_owned(), tag.to_owned()) }
-
-#[must_use]
-pub fn digested(repository: &Reference, digest: &Digest) -> Reference { repository.clone_with_digest(digest.to_string()) }

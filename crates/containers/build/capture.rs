@@ -223,7 +223,7 @@ impl Capture {
         let ImageDefinition { platforms, cross, .. } = &self.definition;
         let placing = platforms.iter().map(|platform| {
             let (index, _) = self.nearest(&builders, if *cross { platforms.first() } else { platform })?;
-            Ok((index, platform.clone()))
+            Ok::<_, BuildError>((index, platform.clone()))
         });
         let placed = all(placing)?.into_iter().into_group_map().into_iter();
         let parts = placed.filter_map(|(index, own)| Some((*engines.get(index)?, builders.get(index)?, self.on(NEVec::try_from_vec(own)?)))).collect::<Vec<_>>();
@@ -231,11 +231,12 @@ impl Capture {
             [(docker, builder, whole)] => {
                 let digest = whole.built(docker, builder, temporary, &files, build).await?;
                 docker.tag_image(digest.as_ref(), &target.whole()).await.map_err(BuildError::from)?;
-                Ok(Supply::Engine(*docker, digest))
+                Ok(Supply::Engine(docker, digest))
             }
             several => {
                 let exporting = several.iter().map(async |(docker, builder, own)| {
-                    own.built(docker, builder, temporary, &files, build).await?;
+                    let digest = own.built(docker, builder, temporary, &files, build).await?;
+                    docker.tag_image(digest.as_ref(), temporary).await?;
                     Ok::<_, BuildError>(docker.export_image(temporary, &own.definition.platforms).await?)
                 });
                 let exported = all(future::join_all(exporting).await)?;

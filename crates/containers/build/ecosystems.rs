@@ -129,7 +129,7 @@ pub enum EcosystemError {
     Unlisted { folder: PathBuf, root: PathBuf },
     #[error("`{}` is outside the repository", path.display())]
     Outside { path: PathBuf },
-    #[error("{input} is not of the form its tool writes")]
+    #[error("could not read {input}")]
     Malformed { input: String, source: Box<dyn core::error::Error + Send + Sync> },
     #[error("`{}` states {tool} {range}, which no {tool} on offer satisfies. State `images` or lock another version", path.display())]
     Unsatisfied { path: PathBuf, tool: &'static str, range: Box<Range> },
@@ -212,7 +212,7 @@ pub(crate) fn join_within(from: &str, relative: impl AsRef<Path>) -> Result<Stri
 pub(crate) fn in_repository(path: &str) -> String { if path.is_empty() { REPOSITORY.to_owned() } else { format!("{REPOSITORY}/{path}") } }
 
 fn from_repository(path: &Path) -> Result<String, EcosystemError> {
-    join_within("", path.strip_prefix(REPOSITORY).ok().ok_or_else(|| EcosystemError::Outside { path: path.to_owned() })?)
+    join_within("", path.strip_prefix(REPOSITORY).map_err(|_| EcosystemError::Outside { path: path.to_owned() })?)
 }
 
 // --- [IMAGES]

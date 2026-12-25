@@ -25,7 +25,7 @@ use {
 use crate::credentials::{AuthConfig, Credential, Host, HostCredential};
 use crate::errors::RegistryError;
 use crate::index::{Content, Document, Manifest, Variant, all, attested, is_index, join, select, variants};
-use crate::repository::{Repository, digested};
+use crate::repository::Repository;
 use crate::transfer::{Transfer, Uploads};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -43,7 +43,7 @@ impl PinnedImage {
     pub fn new(reference: &Reference, digest: Digest, credential: Option<HostCredential>) -> Self {
         let pinned = match reference.tag() {
             Some(tag) => Reference::with_tag_and_digest(reference.registry().to_owned(), reference.repository().to_owned(), tag.to_owned(), digest.to_string()),
-            None => digested(reference, &digest),
+            None => reference.clone_with_digest(digest.to_string()),
         };
         Self { reference: pinned.whole(), digest, credential }
     }
@@ -56,7 +56,7 @@ impl PinnedImage {
         Ok(Self::new(&reference, digest.into(), None))
     }
 
-    pub fn with_digest(&self, digest: Digest) -> Result<Self, RegistryError> { Ok(Self::new(&digested(&parse(&self.reference)?, &digest), digest, self.credential.clone())) }
+    pub fn with_digest(&self, digest: Digest) -> Result<Self, RegistryError> { Ok(Self::new(&parse(&self.reference)?.clone_with_digest(digest.to_string()), digest, self.credential.clone())) }
 }
 
 impl TryFrom<String> for PinnedImage {
@@ -100,6 +100,9 @@ struct Transport {
     client: oci_client::Client,
 }
 
+#[derive(Debug, Default)]
+struct Lookup(OnceCell<Result<Option<HostCredential>, Arc<RegistryError>>>);
+
 #[derive(derive_more::Debug, Clone)]
 pub struct Client {
     #[debug(skip)]
@@ -107,7 +110,7 @@ pub struct Client {
     #[debug(skip)]
     transports: Arc<Mutex<HashMap<Account, Transport>>>,
     credentials: AuthConfig,
-    answers: Arc<Mutex<HashMap<Host, Arc<OnceCell<Option<HostCredential>>>>>>,
+    answers: Arc<Mutex<HashMap<Host, Arc<Lookup>>>>,
     mirrors: BTreeMap<Host, Host>,
     reads: Arc<Semaphore>,
     writes: Arc<Semaphore>,
@@ -156,7 +159,10 @@ impl Client {
     }
 
     pub async fn inspect(&self, reference: &Reference) -> Result<InspectedImage, RegistryError> {
-        self.root(reference, None, async |source, root| Ok(InspectedImage { variants: variants(&source, &root, None).await?, image: source.pinned(root.digest) })).await
+        self.root(reference, None, async |source, root| {
+            let variants = variants(&source, &root, None).await?;
+            Ok(InspectedImage { image: source.pinned(root.digest), variants })
+        }).await
     }
 
     pub async fn find(&self, reference: &Reference) -> Result<Option<PinnedImage>, RegistryError> {
@@ -198,7 +204,8 @@ impl Client {
         let fetched = self.open(image, async |source, root| {
             let Manifest::Image(manifest) = root.manifest else { return Err(RegistryError::Index { image: image.reference.clone() }) };
             let layers = all(manifest.layers().iter().map(async |layer| Ok::<_, RegistryError>((layer.media_type().clone(), source.fetch(layer).await?))));
-            future::try_join(source.json::<C>(manifest.config()), layers).await
+            let (configuration, layers) = future::join(source.json::<C>(manifest.config()), layers).await;
+            Ok((configuration?, layers?))
         });
         let (configuration, layers) = fetched.await?;
         let visiting = task::spawn_blocking(move || visit(&configuration, &mut layout::files(layers)?).map(|visited| (configuration, visited)));
@@ -242,7 +249,7 @@ impl Client {
     #[cfg(feature = "layout")]
     pub async fn publish(&self, layout: &Layout, target: &Reference) -> Result<PinnedImage, RegistryError> {
         let root = layout.root().await?;
-        self.write(target, async |target| Transfer::new(&**layout.content(), None, &target, &self.uploads).publish(&root).await).await
+        self.write(target, async |repository| Transfer::new(&**layout.content(), None, &repository, &self.uploads).publish(&root).await).await
     }
 
     pub async fn copy(&self, image: &PinnedImage, target: &Reference) -> Result<PinnedImage, RegistryError> {
@@ -256,7 +263,7 @@ impl Client {
             return Ok(held);
         }
         let (source, root) = self.open(image, async |source, root| Ok((source, root))).await?;
-        let PinnedImage { digest, credential, .. } = self.place(&source, &root, &digested(tag, &root.digest)).await?;
+        let PinnedImage { digest, credential, .. } = self.place(&source, &root, &tag.clone_with_digest(root.digest.to_string())).await?;
         if let Some(held) = self.find(tag).await? {
             return Ok(held);
         }
@@ -286,15 +293,15 @@ impl Client {
     }
 
     pub async fn attach(&self, image: &PinnedImage, artifact: &PinnedImage) -> Result<PinnedImage, RegistryError> {
-        let (subject, (source, root)) =
-            future::try_join(self.open(image, async |_, subject| subject.descriptor()), self.open(artifact, async |source, root| Ok((source, root)))).await?;
+        let (subject, opened) = future::join(self.open(image, async |_, subject| subject.descriptor()), self.open(artifact, async |source, root| Ok((source, root)))).await;
+        let (subject, (source, root)) = (subject?, opened?);
         let Manifest::Image(mut manifest) = root.manifest else { return Err(RegistryError::Index { image: artifact.reference.clone() }) };
         manifest.set_subject(Some(subject.clone()));
         let (artifact_type, annotations) = (manifest.artifact_type().clone().or_else(|| Some(manifest.config().media_type().clone())), manifest.annotations().clone());
         let document = Document::new(Manifest::Image(manifest))?;
         let mut entry = document.descriptor()?;
         entry.set_artifact_type(artifact_type).set_annotations(annotations);
-        self.write(&digested(&parse(&image.reference)?, &document.digest), async |target| {
+        self.write(&parse(&image.reference)?.clone_with_digest(document.digest.to_string()), async |target| {
             let attached = Transfer::new(&source, origin(&source, &target), &target, &self.uploads).publish(&document).await?;
             target.refer(subject.digest(), slice::from_ref(&entry)).await?;
             Ok(attached)
@@ -303,11 +310,11 @@ impl Client {
     }
 
     async fn place(&self, source: &Repository<'_>, root: &Document, target: &Reference) -> Result<PinnedImage, RegistryError> {
-        self.write(target, async |target| {
-            let origin = origin(source, &target);
-            let transfer = Transfer::new(source, origin, &target, &self.uploads);
-            if origin.is_none_or(|from| from.repository() != target.reference.repository()) {
-                refer(source, &transfer, &target, &root.descriptor()?).await?;
+        self.write(target, async |repository| {
+            let origin = origin(source, &repository);
+            let transfer = Transfer::new(source, origin, &repository, &self.uploads);
+            if origin.is_none_or(|from| from.repository() != repository.reference.repository()) {
+                refer(source, &transfer, &repository, &root.descriptor()?).await?;
             }
             transfer.publish(root).await
         })
@@ -325,11 +332,12 @@ impl Client {
     async fn attempt<T>(&self, host: &Host, first: Option<HostCredential>, operation: impl AsyncFn(Option<HostCredential>) -> Result<T, RegistryError>) -> Result<T, RegistryError> {
         let once = async |credential: Option<HostCredential>| Box::pin(operation(credential.clone())).await.map_err(|refused| (credential, refused));
         let again = async |outcome: Result<T, (Option<HostCredential>, RegistryError)>| match outcome {
-            Err((used, refused)) if refused.is_unauthorized() || (used.is_none() && (refused.is_rate_limited() || refused.is_missing())) => match self.credential(host, |known| refused.is_unauthorized() && known == used.as_ref()).await {
-                Ok(found) if found != used => once(found).await,
-                Err(unread) if refused.is_unauthorized() => Err((used, unread)),
-                Ok(_) | Err(_) => Err((used, refused)),
-            },
+            Err((used, refused)) if refused.is_unauthorized() || (used.is_none() && (refused.is_rate_limited() || refused.is_missing())) =>
+                match self.credential(host, |known| refused.is_unauthorized() && known == used.as_ref()).await {
+                    Ok(found) if found != used => once(found).await,
+                    Err(unread) if refused.is_unauthorized() => Err((used, unread)),
+                    Ok(_) | Err(_) => Err((used, refused)),
+                },
             settled => settled,
         };
         let signed = again(once(first).await).await;
@@ -340,12 +348,17 @@ impl Client {
         let answer = {
             let mut answers = self.answers.lock();
             let held = answers.entry(host.clone()).or_default();
-            if held.get().is_some_and(|known| is_refused(known.as_ref())) {
+            let is_spent = match held.0.get() {
+                Some(Ok(known)) => is_refused(known.as_ref()),
+                Some(Err(_)) => true,
+                None => false,
+            };
+            if is_spent {
                 *held = Arc::default();
             }
             Arc::clone(held)
         };
-        answer.get_or_try_init(|| self.credentials.find(host)).await.cloned()
+        answer.0.get_or_init(async || self.credentials.find(host).await.map_err(Arc::new)).await.clone().map_err(RegistryError::Shared)
     }
 
     async fn repository(&self, access: Access, reference: Reference, credential: Option<HostCredential>) -> Result<Repository<'_>, RegistryError> {
@@ -390,9 +403,7 @@ impl Client {
 
 fn parse(image: &str) -> Result<Reference, RegistryError> { image.parse().map_err(|source| RegistryError::Reference { image: image.to_owned(), source }) }
 
-fn origin<'source>(source: &'source Repository<'_>, target: &Repository<'_>) -> Option<&'source Reference> {
-    Some(&source.reference).filter(|from| Host::from(*from) == Host::from(&target.reference))
-}
+fn origin<'source>(source: &'source Repository<'_>, target: &Repository<'_>) -> Option<&'source Reference> { Some(&source.reference).filter(|from| Host::from(*from) == Host::from(&target.reference)) }
 
 fn refer<'copy>(
     source: &'copy Repository<'_>,

@@ -55,14 +55,14 @@ async fn the_stated_document_precedes_the_file_docker_login_writes() -> Result<(
 #[tokio::test]
 async fn a_credential_that_cannot_be_read_names_its_registry_and_not_the_text(#[case] document: &str, #[case] reason: CredentialRetrievalError) -> Result<(), Box<dyn core::error::Error>> {
     let refused = stated(document).find(&"ghcr.io".parse()?).await;
-    assert_matches!(&refused, Err(RegistryError::Credential { host, source }) if host.to_string() == "ghcr.io" && *source == reason, "{document}");
+    assert_matches!(&refused, Err(RegistryError::Credential { host, source, .. }) if host.to_string() == "ghcr.io" && *source == reason, "{document}");
     assert!(!format!("{refused:?}").contains("sesame"), "the failure keeps the secret out");
     Ok(())
 }
 
 #[rstest]
 #[case::host_with_a_scheme("https://ghcr.io")]
-#[case::upper_case("GHCR.io")]
+#[case::port_that_is_no_number("ghcr.io:https")]
 fn text_that_is_no_registry_host_is_refused_as_written(#[case] text: &str) {
     assert_eq!(text.parse::<Host>(), Err(InvalidHost(text.to_owned())));
 }

@@ -9,7 +9,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::serve::Listener;
-use futures::{FutureExt, StreamExt, TryStreamExt, stream};
+use futures::{FutureExt, StreamExt, stream};
 use http_range_header::{RangeUnsatisfiableError, parse_range_header};
 use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -26,11 +26,12 @@ use crate::layout::{Blobs, Layout};
 impl Layout {
     pub fn serve(&self, listener: TcpListener) -> impl Future<Output = io::Result<()>> + Send + 'static {
         let routes = Router::new().route("/v2/", get(StatusCode::OK)).route("/v2/{*content}", get(content)).with_state(Arc::clone(self.content()));
-        let connections = stream::unfold(listener, async |mut listener| Some((Listener::accept(&mut listener).await.0, listener)));
-        connections.map(Ok).try_for_each_concurrent(None, move |connection| {
+        let connections = stream::unfold(listener, async |mut open| Some((Listener::accept(&mut open).await.0, open)));
+        let served = connections.for_each_concurrent(None, move |connection| {
             let service = TowerToHyperService::new(routes.clone());
-            http1::Builder::new().serve_connection(TokioIo::new(connection), service).map(|_ended| Ok(()))
-        })
+            http1::Builder::new().serve_connection(TokioIo::new(connection), service).map(drop)
+        });
+        served.map(Ok)
     }
 }
 
@@ -42,8 +43,7 @@ async fn content(State(blobs): State<Arc<Blobs>>, Path(path): Path<String>, head
     };
     answered.unwrap_or_else(|(absent, error)| {
         let (status, code) = match error {
-            RegistryError::Layout { .. } => (StatusCode::NOT_FOUND, absent),
-            RegistryError::Digest { .. } => (StatusCode::BAD_REQUEST, "DIGEST_INVALID"),
+            RegistryError::Layout { .. } | RegistryError::Digest { .. } => (StatusCode::NOT_FOUND, absent),
             _ => (StatusCode::INTERNAL_SERVER_ERROR, "UNKNOWN"),
         };
         let refusal = json!({ "errors": [{ "code": code, "message": error.to_string() }] });
