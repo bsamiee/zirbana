@@ -1,7 +1,8 @@
 use core::num::NonZero;
 
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use zirbana_accounts::{Observation, Provider, Resource, Standing};
+use zirbana_accounts::{Observation, Provider, ProviderError, Resource, Standing, Supplier};
 
 use crate::servers::{Endpoint, Server};
 
@@ -49,6 +50,11 @@ pub struct Settings<'input> {
 pub struct Request<'input> {
     pub server: &'input Observation<Server>,
     pub settings: Settings<'input>,
+}
+
+#[async_trait]
+pub trait Pooler: Supplier<Pool> {
+    async fn pools(&self, server: &str) -> Result<Vec<Observation<Pool>>, ProviderError>;
 }
 
 impl Resource for Pool {

@@ -11,7 +11,7 @@ use zirbana_accounts::digitalocean::{Answer, Team};
 use zirbana_accounts::http::stated;
 use zirbana_accounts::{CONCURRENT_READS, Discovery, Location, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Submission, Supplier};
 
-use super::{Mode, Pool, Request, Settings};
+use super::{Mode, Pool, Pooler, Request, Settings};
 use crate::servers::Engine;
 use crate::servers::digitalocean::{Cluster, Connections, PROVIDER, engine};
 
@@ -45,7 +45,7 @@ impl Native {
 impl Supplier<Pool> for Team {
     fn list(&self) -> Discovery<'_, Pool> {
         let clusters = self.client.rows::<Cluster>(["databases"], []).try_filter(|cluster| ready(engine(&cluster.engine).0 == Engine::Postgres));
-        let pools = clusters.map_ok(|cluster| held(self, cluster)).try_buffered(CONCURRENT_READS);
+        let pools = clusters.map_ok(|cluster| held(self, cluster.id, Location { region: Some(cluster.region), zone: None })).try_buffered(CONCURRENT_READS);
         pools.map_ok(|observed| stream::iter(observed).map(Ok)).try_flatten().boxed()
     }
 
@@ -74,8 +74,12 @@ impl Supplier<Pool> for Team {
     async fn delete(&self, found: &Observation<Pool>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.client.delete(path(&found.identity.id)?).await.map(|()| None) }
 }
 
-async fn held(team: &Team, cluster: Cluster) -> Result<Vec<Observation<Pool>>, ProviderError> {
-    let (server, location) = (cluster.id.to_string(), Location { region: Some(cluster.region), zone: None });
+#[async_trait]
+impl Pooler for Team {
+    async fn pools(&self, server: &str) -> Result<Vec<Observation<Pool>>, ProviderError> { held(self, server.to_owned(), Location::default()).await }
+}
+
+async fn held(team: &Team, server: String, location: Location) -> Result<Vec<Observation<Pool>>, ProviderError> {
     let pools = team.client.find::<Answer<Option<Vec<Native>>>>(["databases", &server, "pools"]).await?.and_then(|answer| answer.item);
     Ok(pools.into_iter().flatten().map(|pool| pool.observe(&server, location.clone())).collect())
 }
