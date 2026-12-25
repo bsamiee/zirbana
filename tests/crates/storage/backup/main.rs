@@ -106,7 +106,7 @@ async fn latest_and_listed(archives: &[(i64, i64)]) -> Result<(Option<i64>, Opti
     let (writer, mut saved) = (repository(held.clone()), BTreeMap::new());
     for (id, (captured, lag)) in (0..).map(Uuid::from_u128).zip(archives) {
         writer.save(Capture { captured: Timestamp::from_second(*captured)?, ..capture(&orders, id, source.path()) }).await?;
-        saved.insert(writer.key(&orders, id).into(), Timestamp::from_second(captured + lag)?.into());
+        saved.insert(writer.key(&orders, id).into(), Timestamp::from_second(captured + lag)?.try_into()?);
     }
     let reader = repository(Arc::new(Cut { held, line: Arc::new(Line::intact()), saved, .. }));
     let (latest, listed) = (reader.latest(&orders).await?, reader.list(Some(&orders), NonZero::<usize>::MIN).await?);
