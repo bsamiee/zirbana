@@ -254,9 +254,10 @@ async fn one_app_that_cannot_be_placed_hides_no_other_file() -> Result<(), Failu
         ("bins/src/bin/first.rs", ""),
         ("bins/src/bin/second.rs", ""),
     ])?;
+    fs_err::os::unix::fs::symlink("whole", root.join(FOLDER).join("linked"))?;
     let node = |name: &str, folder: &str| app(name, &json!({ "node": { "path": format!("{FOLDER}/{folder}") } }));
     let rust = |bin: &str| app(bin, &json!({ "rust": { "path": format!("{FOLDER}/bins"), "bin": bin } }));
-    let apps = [node("broken", "broken")?, node("refused", "refused")?, node("whole", "whole")?, node("alias", "whole")?, rust("first")?, rust("second")?];
+    let apps = [node("broken", "broken")?, node("refused", "refused")?, node("whole", "whole")?, node("alias", "linked")?, rust("first")?, rust("second")?];
     let located = source_tree(&root).locate(&apps).await?;
     let [(_, broken), (_, refused), (_, whole), (_, alias), (_, first), (_, second)] = located.as_slice() else { return Err(Failure::Unplaced { project: root }) };
     assert_matches!(broken, Err(ProjectError::Unavailable { reason, .. }) if reason.contains("no compiler here"));

@@ -18,7 +18,7 @@ pub(super) async fn locate(workspace: &Workspace<'_>, folder: &Path, bin: Option
     let requested = folder.join("Cargo.toml");
     let Some(manifest) = existing(fs_err::tokio::canonicalize(&requested).await).map_err(unread(&requested))? else { return Ok(None) };
     let query = MetadataCommand::new().cargo_path("cargo").manifest_path(&manifest).current_dir(folder).no_deps().cargo_command();
-    let packages = workspace.evaluated::<Metadata>(query, &manifest, "Cargo", &[]).await?.packages;
+    let packages = workspace.evaluated::<Metadata>(query, &manifest, "Cargo").await?.packages;
     let package = packages.iter().find(|package| package.manifest_path == manifest);
     let package = package.ok_or_else(|| refused(&manifest, format_args!("declares a workspace and no package. Its packages are: {}", packages.iter().map(|member| &member.name).format(", "))))?;
 

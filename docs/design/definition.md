@@ -120,7 +120,7 @@ Supplier errors retain their request identity. Unknown observations block conclu
 
 ## [06]-[APP_ACCESS]
 
-Read variables directly or import generated readers. A database under `resources.db` supplies `ZIRBANA_DB_POOL_URL` for pooled connections. App setting `profile` supplies `ZIRBANA_PROFILE`. In `node('./web', { env: { BUILD_PROFILE: 'profile' } })`, the build receives `BUILD_PROFILE` from that plain setting. In a Python package named `shop`, import a reader with `from shop.app_resources import get_db`. An app without a package, such as one `main.py`, imports `app_resources` itself.
+Read variables directly or import generated readers. A database under `resources.db` supplies `ZIRBANA_DB_POOL_URL` for pooled connections. App setting `profile` supplies `ZIRBANA_PROFILE`. In `node('./web', { env: { BUILD_PROFILE: 'profile' } })`, the build receives `BUILD_PROFILE` from that plain setting. In a Python package named `shop`, import a reader with `from shop.app_resources import get_db`. An app without a package, such as one `main.py`, imports `app_resources` itself. Where a project holds more than one package and none has its name, the first by name takes the file, and `module-name` of `tool.uv.build-backend` chooses another.
 
 | [INDEX] | [LANGUAGE] | [GENERATED_FILE]                               | [LOCATION]             |
 | :-----: | :--------- | :--------------------------------------------- | :--------------------- |
@@ -137,7 +137,7 @@ Node projects with `jsconfig.json` alone and static `files(...)` apps emit `zirb
 
 Rust and C# apps that depend on [zirbana-resources](../../crates/definition/resources/) or [Zirbana](../../sdks/dotnet/Zirbana/) use those shared types. Other apps receive a file that holds the types they use and the code that reads them. A printed record shows `<hidden>` for each credential, in the JSON and inspection output of Node, in the `repr` of Python, in `Debug` of Rust and in `ToString` of C#. Drivers receive the actual values. Custom serializers can expose them.
 
-A generated file sits beside a `.gitignore` that leaves it out of the repository. A team that checks the file in deletes the `.gitignore`, and generation leaves it deleted.
+Each generated file sits beside a `.gitignore` that leaves it out of the repository. A team that checks the file in deletes the `.gitignore`, and generation leaves it deleted. So does a team that builds its own wheel with Poetry, which leaves ignored files out. Images built by the engine always hold the file.
 
 Use text, numbers and booleans for plain app settings and `secret()` for runtime values from the selected secret store. Readers return a number or a boolean for a setting declared as one, and an environment overrides it with the same type. The text `"secret"` stays literal. Browser code in a file app calls `await loadResources()` to read public settings from the file server.
 

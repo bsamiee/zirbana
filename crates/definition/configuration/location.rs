@@ -86,7 +86,7 @@ impl Workspace<'_> {
         Ok(GeneratedFile { path: inside.to_owned(), target })
     }
 
-    async fn evaluated<T: DeserializeOwned>(&self, command: Command, project: &Path, tool: &'static str, input: &[u8]) -> Result<T, ProjectError> {
+    async fn evaluated<T: DeserializeOwned>(&self, command: Command, project: &Path, tool: &'static str) -> Result<T, ProjectError> {
         let unavailable = |reason: String| ProjectError::Unavailable { tool, project: project.into(), reason };
         let _permit = self.slots.acquire().await.map_err(|error| unread(project)(io::Error::other(error)))?;
         let mut command = tokio::process::Command::from(command);
@@ -95,7 +95,7 @@ impl Workspace<'_> {
             ErrorKind::NotFound => unavailable(format!("{source}. Install `{}`, or add its folder to the search path", command.as_std().get_program().display())),
             _ => unread(project)(source),
         })?;
-        let CommandOutput { status, stdout, stderr } = process.output(input).await.map_err(unread(project))?;
+        let CommandOutput { status, stdout, stderr } = process.output(&[]).await.map_err(unread(project))?;
         let printed = || [&stdout, &stderr].map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned()).into_iter().filter(|text| !text.is_empty()).format("\n").to_string();
         (status == ExitStatus::Exited(0)).ok_or_else(|| refused(project, format_args!("is refused by {tool}, which {status}: {}", printed())))?;
         read(&stdout).map_err(|source| unavailable(format!("its answer has another form: {source}")))

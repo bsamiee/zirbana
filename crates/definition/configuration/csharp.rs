@@ -90,7 +90,7 @@ pub(crate) fn render(variables: &Variables<'_>, root: &str, library: Library) ->
     let (_, records) = variables.shared_and_own(library);
     let entries = variables.entries.iter().map(|entry| {
         let (typed, read) = match entry.typed {
-            Typed::Value(encoding) => (scalar(encoding).to_owned(), format!("static (variables, name) => variables.{encoding}(name)")),
+            Typed::Value(encoding) => (if encoding == Encoding::Secret { "Zirbana.Secret" } else { scalar(encoding) }.to_owned(), format!("static (variables, name) => variables.{encoding}(name)")),
             Typed::Record(Record { interface, .. }) => (format!("{interface}Connection"), format!("{interface}Connection.Read")),
         };
         let fixture = entry.fixture.as_ref().filter(|_| library == Library::Referenced).map(|request| format!("\"\"\"\n{request}\n\"\"\""));
@@ -131,7 +131,7 @@ pub(crate) fn render(variables: &Variables<'_>, root: &str, library: Library) ->
         },
         Library::Embedded => quote! {
             $(if !records.is_empty() {
-                namespace $root.Connections
+                namespace $root.Zirbana
                 {
                     $(for record in records join ($['\n']) => $(declaration(record)))
                 }
@@ -140,12 +140,12 @@ pub(crate) fn render(variables: &Variables<'_>, root: &str, library: Library) ->
             namespace $root
             {
                 using System;
-                using Connections;
+                using Zirbana;
                 $['\n']
                 $resources
             }
             $['\n']
-            namespace $root.Connections
+            namespace $root.Zirbana
             {
                 $(passage(include_str!("csharp/Reading.cs").lines().filter(|line| !line.starts_with("namespace "))))
             }

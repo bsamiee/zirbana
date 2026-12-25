@@ -42,7 +42,7 @@ pub(super) async fn locate(workspace: &Workspace<'_>, folder: &Path) -> Result<O
     let mut command = Command::new("node");
     command.current_dir(&workspace.root).args(["--input-type=module-typescript", "-e", include_str!("typescript.mts"), "--"]);
     command.args([&compiler, &script(Path::new(""), javascript).path, folder]).args(configs.iter().filter(|path| javascript || !path.ends_with("jsconfig.json")));
-    match workspace.evaluated(command, config, COMPILER, &[]).await? {
+    match workspace.evaluated(command, config, COMPILER).await? {
         Reply::Placed(parent) => Ok(Some(script(&parent, javascript))),
         Reply::Refused { project, reason } => Err(ProjectError::Refused { project, reason }),
         Reply::Unavailable(reason) => Err(ProjectError::Unavailable { tool: COMPILER, project: config.clone(), reason }),
