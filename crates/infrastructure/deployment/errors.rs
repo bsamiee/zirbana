@@ -235,10 +235,10 @@ impl DeploymentError {
     }
 
     pub(crate) fn is_superseded(&self) -> bool {
+        let is_ended = |cause: &(dyn Error + 'static)| matches!(cause.downcast_ref(), Some(StateFailure::Ended { .. }));
         self.leaves().any(|leaf| match leaf {
-            Self::Store(StateFailure::Ended { .. }) => true,
-            Self::Change(ChangeError { fault: Fault::Unrecorded(source), .. }) => matches!(source.downcast_ref(), Some(StateFailure::Ended { .. })),
-            _ => false,
+            Self::Store(failure) => is_ended(failure),
+            leaf => iter::successors(leaf.source(), |&cause| cause.source()).any(is_ended),
         })
     }
 

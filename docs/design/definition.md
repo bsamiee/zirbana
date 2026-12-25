@@ -6,6 +6,8 @@
 
 Commands that work on a project run its definition first, `backend.ts` with `node` or `backend.py` with `python3`, as `PATH` finds them. The engine refuses a definition that an SDK of another version wrote, so update both together.
 
+Every fault comes back at once, each with the place of its value. Where a secret can stand, the message leaves the value out.
+
 ## [02]-[IDENTITY]
 
 Each declaration and each recorded part has one address, written as `<kind>:<name>` parts from owner to part. Plans, reports, state and commands all use this text.
