@@ -4,14 +4,17 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Report;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HostConfig, HostConfigLogConfig, NetworkingConfig};
+use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, MountType, NetworkingConfig};
+use futures::future::join_all;
 use futures::{StreamExt, TryStreamExt, stream};
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
+use uuid::Uuid;
 use zirbana::app::process::{Lifecycle, Ready};
 use zirbana::app::source::ImageDigest;
 use zirbana::container::{Container, Lifetime};
@@ -25,19 +28,20 @@ use zirbana_docker::expiry::{Deadline, ended_lifetime};
 use zirbana_docker::networks::HOST_ALIAS;
 use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::projects::replacement::Retention;
-use zirbana_docker::projects::{Observation, Storage};
+use zirbana_docker::projects::Observation;
 use zirbana_docker::{ContainerSpec, Daemon, Docker, DockerError, Gateway, Host, Label, Project};
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
 use zirbana_registry::{Client, PinnedImage, RegistryError};
 use zirbana_service_manager::supervision::{Logs, Stop};
 
-use crate::DeploymentError;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::network::connectivity::Publications;
 use crate::ownership::{NAMESPACE, WorkloadLabel, labelled};
-use crate::record::Volumes;
+use crate::record::{MountPoint, Volumes};
 use crate::services::containers::ServiceLifetime;
+use crate::state::Claim;
+use crate::{DeploymentError, RecordError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -48,7 +52,7 @@ pub(crate) struct ContainerHost<'run> {
     pub declared: &'run [Container<Lifecycle<NonZero<u16>>>],
     pub ingress: Option<Routed<'run>>,
     pub private: Option<&'run Publications>,
-    pub kept: BTreeMap<Address, BTreeMap<PathBuf, String>>,
+    pub kept: BTreeMap<Address, Result<Vec<Mount>, Arc<DeploymentError>>>,
     pub lifetime: ServiceLifetime<'run>,
 }
 
@@ -71,14 +75,15 @@ pub fn declared(
     image: &PinnedImage,
     now: Timestamp,
     (observed, deadlines): (&[ContainerInspectResponse], &BTreeMap<String, Deadline>),
-    storage: BTreeMap<PathBuf, String>,
+    storage: Vec<Mount>,
 ) -> Result<ContainerSpec, DeploymentError> {
     let name = project.container_name(container.id.name());
     let former = container.options.aliases.iter().filter_map(|former| if let [Segment::Container(former)] = former.segments() { Some(project.container_name(former)) } else { None });
     let replaces = former.max_by_key(|former| observed.iter().any(|held| name_of(held) == Some(former)));
     let names = iter::once(name.as_str()).chain(replaces.as_deref());
     let labels = expiry(container.lifetime)?.map(|lifetime| lifetime.labels(&project.namespace, lifetime.deadline(project, names, observed, deadlines, now)));
-    Ok(ContainerSpec { replaces, storage, ..spec(project, container, ContainerCreateBody { labels, ..ContainerCreateBody::default() }, gateway, image, &nev![format!("{NAMESPACE}.{project}")])? })
+    let host_config = (!storage.is_empty()).then(|| HostConfig { mounts: Some(storage), ..HostConfig::default() });
+    Ok(ContainerSpec { replaces, ..spec(project, container, ContainerCreateBody { labels, host_config, ..ContainerCreateBody::default() }, gateway, image, &nev![format!("{NAMESPACE}.{project}")])? })
 }
 
 pub(crate) fn spec<I>(
@@ -155,7 +160,7 @@ pub(crate) async fn planned(
     let handed = serving.filter_map(|container| slot(project, container)).collect::<BTreeSet<_>>();
     let now = Timestamp::now();
     let specified = |container: &Container<_>| {
-        let storage = kept.get(&Address::from(&container.id)).cloned().unwrap_or_default();
+        let storage = kept.get(&Address::from(&container.id)).cloned().transpose()?.unwrap_or_default();
         let mut row = declared(project, container, daemon.gateway, &images(container.image.as_ref())?, now, (&observed.containers, &deadlines), storage)?;
         let routed = ingress.filter(|routed| routed.containers.contains(&container.id));
         if routed.is_some() || handed.iter().any(|former| *former == container.id || container.options.aliases.contains(&former.into())) {
@@ -172,28 +177,42 @@ pub(crate) async fn planned(
     Ok((Plan::new(project, &wanted, parts, observed)?, refused.into_iter().map(|refused| *refused).collect()))
 }
 
-pub(crate) fn volumes(
-    project: &Project,
-    machine: &Name,
+pub(crate) async fn kept(
+    claim: Option<&Claim>,
+    volumes: &Volumes,
+    (docker, project, observed): (&Docker, &Project, &Observation),
+    machine: Option<&Name>,
     declared: &[Container<Lifecycle<NonZero<u16>>>],
-    observed: &Observation,
-    recorded: &BTreeMap<Address, Volumes>,
-    writes: impl Fn(&Address) -> bool,
-) -> BTreeMap<Address, Volumes> {
-    let lasting = declared.iter().filter(|container| matches!(container.lifetime, Lifetime::Stable)).map(|container| (Address::from(&container.id), project.container_name(container.id.name())));
-    let mounted = lasting.filter(|(owner, _)| writes(owner)).filter_map(|(owner, name)| {
-        let held = observed.containers.iter().find(|held| name_of(held) == Some(&name) && project.owns(labels(held)))?;
-        let Storage { kept, .. } = observed.storage(held);
-        let paths = held.mounts.iter().flatten().filter_map(|mount| Some((PathBuf::from(mount.destination.as_deref()?), mount.name.as_deref().filter(|volume| kept.contains(volume))?.to_owned())));
-        Some((owner, Volumes { machine: machine.clone(), paths: paths.collect() }))
+    images: impl Fn(&Reference) -> Result<PinnedImage, DeploymentError>,
+) -> Result<BTreeMap<Address, Result<Vec<Mount>, Arc<DeploymentError>>>, DeploymentError> {
+    let lasting = declared.iter().filter(|container| matches!(container.lifetime, Lifetime::Stable)).map(|container| (Address::from(&container.id), container));
+    let reading = lasting.filter(|(owner, _)| claim.is_none_or(|claim| claim.writes(owner))).map(async |(owner, container)| {
+        let stored = async {
+            RecordError::retained(volumes.lost(observed, |point| point.owner == owner).map(|(.., reason)| reason))?;
+            Ok::<_, DeploymentError>(docker.acquire(&images(container.image.as_ref())?, None).await?.config.and_then(|config| config.volumes).unwrap_or_default())
+        };
+        let paths = stored.await;
+        (owner, paths)
     });
-    let standing = recorded.iter().map(|(owner, held)| (owner.clone(), held.clone())).chain(mounted).collect::<BTreeMap<_, _>>();
-    let present = standing.into_iter().filter_map(|(owner, Volumes { machine: on, paths })| {
-        let is_read = on == *machine && writes(&owner);
-        let paths = paths.into_iter().filter(|(_, volume)| !is_read || !observed.lacks_volume(volume)).collect::<BTreeMap<_, _>>();
-        (!paths.is_empty()).then_some((owner, Volumes { machine: on, paths }))
-    });
-    present.collect()
+    let read = join_all(reading).await;
+    let draw = |held: &mut Volumes| {
+        let mounted = read.into_iter().map(|(owner, paths)| {
+            let mounts = paths.map_err(Arc::new).map(|paths| {
+                let stored = paths.into_iter().map(|path| {
+                    let point = MountPoint { owner: owner.clone(), machine: machine.cloned(), copy: None, path: path.clone() };
+                    let volume = held.keep(point, || project.container_name(Uuid::new_v4().simple())).volume.clone();
+                    Mount { typ: Some(MountType::VOLUME), source: Some(volume), target: Some(path), ..Mount::default() }
+                });
+                stored.collect()
+            });
+            (owner, mounts)
+        });
+        mounted.collect()
+    };
+    match claim {
+        Some(claim) => claim.update(|next| Ok(draw(&mut next.volumes))).await,
+        None => Ok(draw(&mut volumes.clone())),
+    }
 }
 
 fn slot(project: &Project, container: &ContainerInspectResponse) -> Option<Id<{ Kind::Container }>> {

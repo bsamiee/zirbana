@@ -39,7 +39,7 @@ use self::start::Starting;
 use crate::application::process::Launch;
 use crate::apply::execute;
 use crate::changes::Protections;
-use crate::containers::{ContainerHost, resolve_images};
+use crate::containers::{self, ContainerHost, resolve_images};
 use crate::disclosure::Kept;
 use crate::errors::both;
 use crate::host::paths::EngineHome;
@@ -49,7 +49,7 @@ use crate::machines::bootstrap::{Installation, installations};
 use crate::machines::daemons::{located, manager, planned, refused, service, service_prefix};
 use crate::ownership::{WorkloadLabel, checkout, labelled, session};
 use crate::plan::local_resources;
-use crate::record::{Record, assign_ports};
+use crate::record::{Record, Volumes, assign_ports};
 use crate::report::Plan;
 use crate::requests::{Reply, defined};
 use crate::rollout::{Applied, Outcome, waiting};
@@ -378,6 +378,7 @@ impl<'run> LocalEnvironment<'run> {
         (docker, daemon): (&Docker, &Daemon),
         observed: Observation,
         state: &Snapshot,
+        claim: Option<&Claim>,
         refused: &BTreeSet<NonZero<u16>>,
     ) -> Result<(Record, BTreeMap<(Name, NonZero<u16>), NonZero<u16>>, Operations), DeploymentError> {
         let (Self { document, host, project, resources, lifetime, bound, .. }, owner, declared) = (self, self.owner()?, self.resources.dependencies(self.document));
@@ -387,7 +388,7 @@ impl<'run> LocalEnvironment<'run> {
         let images = resolve_images((docker, &daemon.platform), resources.containers.iter().map(|container| container.image.as_ref()), &host.registry(document, None)?, *bound).await?;
         let images = images.into_iter().map(|(reference, resolved)| (reference, resolved.map_err(Arc::new))).collect::<HashMap<_, _>>();
         let (placed, misplaced) = state.services.clone().place(resources.instances.iter().map(|instance| (instance, instance.placed)));
-        let (drawn, undrawn) = services.credentials(placed, &observed);
+        let (drawn, undrawn) = services.credentials(placed, &state.volumes, &observed);
         let unusable = misplaced.into_iter().map(|(address, error)| (address, error.into())).chain(undrawn).unique_by(|(address, _)| address.clone()).collect();
         let reserve = async |port: Option<NonZero<u16>>| match port {
             Some(port) => ports::reserve(port).map(|held| held.map(|held| (port, held))),
@@ -404,9 +405,11 @@ impl<'run> LocalEnvironment<'run> {
             let resolved = images.get(reference).ok_or_else(|| DockerError::Missing { subject: ToString::to_string(reference) })?;
             Ok(resolved.clone()?)
         };
-        let operations = services
-            .changes(&ContainerHost { files: host, docker, daemon, declared: &resources.containers, ingress: None, private: None, kept: BTreeMap::new(), lifetime }, &record, unusable, observed, image)
-            .await?;
+        let kept = match self.lifetime {
+            Lifetime::Kept => containers::kept(claim, &state.volumes, (docker, &self.project, &observed), None, &resources.containers, &image).await?,
+            Lifetime::Session | Lifetime::Command => BTreeMap::new(),
+        };
+        let operations = services.changes(&ContainerHost { files: host, docker, daemon, declared: &resources.containers, ingress: None, private: None, kept, lifetime }, &record, unusable, observed, image).await?;
         let plan = if operations.unread.is_empty() { operations.plan } else { operations.plan.without_removals() };
         Ok((record, replaced, Operations { plan, ..operations }))
     }

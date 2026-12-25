@@ -19,7 +19,7 @@ use zirbana_state::records::Revision;
 use self::process::Launch;
 use crate::DeploymentError;
 use crate::ownership::{WorkloadLabel, has_same_owner, labelled};
-use crate::release::MountPoint;
+use crate::record::MountPoint;
 
 // --- [MODULES] -------------------------------------------------------------------------
 

@@ -66,7 +66,7 @@ impl Inputs<'_> {
         bound: NonZero<usize>,
     ) -> Result<(Vec<(Target, Effect)>, Vec<Outcome>), DeploymentError> {
         let undeclared = undeclared(state, self.named, |address| self.declares(address)).into_iter().filter(|address| address.kind() != Kind::Route && !state.is_borrowed(address));
-        let placed = state.volumes.iter().flat_map(|(name, on)| {
+        let placed = state.stored().flat_map(|(name, on)| {
             let (address, held, has_left) = (state.services.address(name), state.services.instances.get(name), self.has_left(on));
             let shares = held.filter(|_| has_left).and_then(|held| held.ownership.as_deref()).into_iter().flat_map(|held| held.shares.values().cloned());
             shares.chain((has_left || !self.declares(&address)).then(|| address.child(Segment::Runtime)))
@@ -240,7 +240,7 @@ pub(super) async fn retirable(request: &Retirement, accounts: &Accounts, state: 
     state.protection(&machine.into()).map_or(Ok(()), |held| Err(RemovalError::refused(protected(held))))?;
     let target = owned(request, state)?;
     let provider = provider(capacity).ok_or_else(|| RemovalError::refused("the provider does not expose retirement of this machine"))?;
-    let volumes = state.volumes.iter().filter(|(_, on)| *on == machine.name()).map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
+    let volumes = state.volumes.0.iter().filter(|(point, _)| point.machine.as_ref() == Some(machine.name())).map(|(point, _)| point.owner.clone()).collect::<BTreeSet<_>>();
     let account = accounts.compute(capacity, None).await?;
     let (found, disposition) = (standing(account.machines(), &target).await?, retention(*storage));
     if let Some(server) = found.as_ref().filter(|found| found.observed.power != PowerState::Deleting) {

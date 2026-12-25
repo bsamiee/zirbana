@@ -219,7 +219,6 @@ async fn a_local_server_whose_volume_was_deleted_starts_empty_on_its_port() -> R
     apply().await?;
     let again = case.stored(ServiceKind::Resource(ResourceKind::Kv)).await?;
     assert_eq!(recorded_port(&again, REDIS)?, port);
-    assert_ne!(again.volume_created_at, held.volume_created_at);
     assert_eq!(call::<Option<String>>(&login(port, "default", secret(&again, Generated::Password)?).await?, &["GET", "kept"]).await?, None);
     Ok(())
 }

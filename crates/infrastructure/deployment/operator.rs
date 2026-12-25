@@ -111,7 +111,7 @@ impl<'project> Operator<'project> {
     }
 
     pub(crate) fn machine_of<'state>(&self, instance: &Name, state: &'state Snapshot) -> Result<Option<&'state Name>, DeploymentError> {
-        self.environment.map(|_| state.volumes.get(instance).ok_or_else(|| PlanError::unrecorded(instance).into())).transpose()
+        self.environment.map(|_| state.home(instance).ok_or_else(|| PlanError::unrecorded(instance).into())).transpose()
     }
 }
 

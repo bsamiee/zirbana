@@ -54,13 +54,6 @@ pub(crate) struct Replica {
     pub number: Option<NonZero<usize>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct MountPoint {
-    pub replica: Replica,
-    pub path: String,
-}
-
 #[serde_as]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,8 +64,6 @@ pub(crate) struct Running {
     pub containers: BTreeMap<Replica, String>,
     pub routes: Option<Publication>,
     pub last_runs: BTreeMap<Address, String>,
-    #[serde_as(as = "Vec<(_, _)>")]
-    pub volumes: BTreeMap<MountPoint, String>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -152,12 +143,6 @@ pub(crate) fn is_switched(record: &Record<Address>) -> Result<bool, DeploymentEr
     let routes = |request: Option<&Request<Address>>| Ok::<_, DeploymentError>(request.map(Running::read).transpose()?.flatten().and_then(|running| running.routes));
     let (open, standing) = (routes(record.open())?, routes(record.standing.as_ref())?);
     Ok(open.is_some() && open != standing)
-}
-
-pub(crate) fn volumes(state: &Snapshot) -> Result<BTreeMap<MountPoint, String>, DeploymentError> {
-    let recorded = state.records.iter().filter(|(address, _)| matches!(address.segments(), [Segment::App(_), Segment::Release])).flat_map(|(_, record)| record.requests());
-    let requests = state.released().map(|(_, request)| request).sorted_by_key(|request| request.at).chain(recorded);
-    requests.filter_map(|request| Running::read(request).transpose()).map_ok(|running| running.volumes).flatten_ok().collect()
 }
 
 pub(crate) fn kept(state: &Snapshot) -> Result<Vec<Running>, DeploymentError> {

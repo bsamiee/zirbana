@@ -41,9 +41,8 @@ use crate::accounts::requirements::Scope;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
 use crate::plan::Target;
-use crate::record::Record;
 use crate::rollout::Applied;
-use crate::state::{Claim, environment};
+use crate::state::{Claim, Snapshot, environment};
 use crate::storage::refused;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -152,13 +151,13 @@ pub(crate) fn data_shares<'held, P: 'held>(dependencies: &Dependencies, instance
 }
 
 pub(crate) async fn data_identity<'held, P: 'held>(
-    record: &Record,
+    state: &Snapshot,
     project: &Project,
     shares: Vec<(&'held Instance<P>, &'held Share)>,
     server: impl Fn(&'held Instance<P>) -> Result<Option<&'held Docker>, DeploymentError>,
 ) -> Result<Fingerprint, DeploymentError> {
     let identities = join_all(shares.into_iter().map(async |(instance, share)| {
-        let held = record.stored(instance.name())?.instance;
+        let held = state.services.stored(instance.name())?.instance;
         let made = match server(instance)?.filter(|_| matches!(share.kind, ShareKind::Database { .. })) {
             Some(docker) => {
                 let Identity { system, oid } = identity(docker, &project.container_name(instance.name()), share.object()).await?;
@@ -166,7 +165,7 @@ pub(crate) async fn data_identity<'held, P: 'held>(
             }
             None => serde_json::to_value(held.shares.get(&share.native_name)),
         };
-        Ok((made?, held.volume_created_at))
+        Ok((made?, state.volumes.0.iter().filter(|(point, _)| point.owner == instance.address()).find_map(|(_, kept)| kept.created)))
     }));
     Ok(Fingerprint::of(&identities.await.into_iter().collect::<Result<Vec<_>, DeploymentError>>()?)?)
 }

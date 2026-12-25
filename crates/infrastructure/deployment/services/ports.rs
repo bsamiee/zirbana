@@ -15,7 +15,7 @@ use zirbana_provisioning::execution::{Outputs, Step};
 
 use super::ServiceTarget;
 use crate::DeploymentError;
-use crate::record::created;
+use crate::record::MountPoint;
 use crate::state::Claim;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -23,6 +23,7 @@ use crate::state::Claim;
 pub(crate) struct Installing {
     pub(super) name: Name,
     pub(super) postgres: Option<(docker::Configuration, Installation)>,
+    pub(super) volumes: Vec<(String, String)>,
 }
 
 #[derive(Default)]
@@ -38,6 +39,11 @@ pub(crate) struct Operations {
 // --- [PLANS]
 
 impl Operations {
+    pub(crate) fn kept(&self, machine: Option<&Name>) -> impl Iterator<Item = (MountPoint, &str)> {
+        let stored = self.instances.iter().flat_map(|(owner, held)| held.volumes.iter().map(move |(path, volume)| (owner, path, volume)));
+        stored.map(move |(owner, path, volume)| (MountPoint { owner: owner.clone(), machine: machine.cloned(), copy: None, path: path.clone() }, volume.as_str()))
+    }
+
     pub(crate) fn of(self, is_included: impl Fn(&Address) -> bool) -> Result<Self, DockerError> {
         let Self { plan, instances, units, unread } = self;
         Ok(Self {
@@ -127,17 +133,9 @@ pub(crate) fn settle(step: &Step<'_, Address, DeploymentError>, owner: &Address,
 
 impl Installing {
     async fn record(self, docker: &Docker, project: &Project, bound: NonZero<usize>, claim: &Claim, is_started: bool) -> Result<(), DeploymentError> {
-        let Self { name, postgres } = self;
+        let Self { name, postgres, .. } = self;
         let (state, unit) = (claim.state(), project.container_name(&name));
         let stored = state.services.stored(&name)?;
-        if stored.instance.volume_created_at.is_none() {
-            let created = docker.volume(&unit).await?.as_ref().and_then(created);
-            let keeping = claim.update(|next| {
-                next.services.instances.entry(name.clone()).and_modify(|held| held.volume_created_at = created);
-                Ok::<_, DeploymentError>(())
-            });
-            keeping.await?;
-        }
         let Some((server, installation)) = postgres.filter(|_| is_started) else { return Ok(()) };
         ServiceTarget { docker, project, stored, bound }.postgres()?.reload(&server).await?;
         let system = match stored.instance.system_identifier {
