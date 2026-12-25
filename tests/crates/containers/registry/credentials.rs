@@ -49,9 +49,13 @@ async fn a_credential_that_cannot_be_read_names_its_registry_and_no_secret(#[cas
 }
 
 #[rstest]
-#[case::scheme("https://ghcr.io")]
-#[case::upper_case("GHCR.io")]
-#[case::port_no_server_has("ghcr.io:0")]
-fn text_that_is_no_registry_host_is_refused(#[case] text: &str) {
-    assert!(text.parse::<Host>().is_err(), "{text}");
+#[case::name("ghcr.io", true)]
+#[case::port("ghcr.io:5000", true)]
+#[case::scheme("https://ghcr.io", false)]
+#[case::upper_case("GHCR.io", false)]
+#[case::port_zero("ghcr.io:0", false)]
+#[case::port_with_a_leading_zero("ghcr.io:0443", false)]
+#[case::port_past_the_last("ghcr.io:65536", false)]
+fn a_registry_host_is_a_lower_case_name_with_a_port_that_can_be_reached(#[case] text: &str, #[case] is_host: bool) {
+    assert_eq!(text.parse::<Host>().is_ok_and(|host| host.to_string() == text), is_host, "{text}");
 }
