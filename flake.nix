@@ -101,6 +101,7 @@
             ];
             definition = {
               project.name = "zirbana";
+              run.shards."cargo nextest run" = [ ];
               build.output_dirs = [
                 ".cache/.build"
                 "target"
