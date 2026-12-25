@@ -98,4 +98,4 @@ function dns(...stated: unknown[]): unknown {
     return build({"builder":"google.dns","kind":"Zone","tag":"google.dns","arguments":["id"],"identity":["id","zone"]}, stated);
 }
 
-export const google: { readonly compute: typeof compute; readonly cloudSql: typeof cloudSql; readonly vpc: typeof vpc; readonly storage: typeof storage; readonly dns: typeof dns } = { compute, cloudSql, vpc, storage, dns };
+export const google = { compute, cloudSql, vpc, storage, dns };

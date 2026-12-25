@@ -1,15 +1,14 @@
-use core::future::ready;
 use core::time::Duration;
 use std::error::Report;
 
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use tokio::time::{Instant, sleep};
+use tokio::time::Instant;
 use uuid::Uuid;
 use zirbana_accounts::{Identity, Lookup, Observation, Progress, ProviderError, Recorded, Refusal, Resource, Standing, Submission, Supplier};
 
-use crate::execution::{ChangeError, Failure, Fault, Step};
+use crate::execution::{ChangeError, Failure, Fault, Pending, Step};
 use crate::record::Record;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -133,14 +132,18 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
             if let Some(operation) = following.take() {
                 match supplier.status(&operation).await.map_err(Failure::Effect)? {
                     Progress::Pending { after } => {
-                        self.idle(sleep(after.or_else(|| delays.next()).unwrap_or_default())).await?;
+                        self.pause(after.or_else(|| delays.next()).unwrap_or_default()).await?;
                         following = Some(operation);
                         continue;
                     }
-                    Progress::Awaiting(step) => return Err(self.refused(Fault::Unfinished(step)).into()),
+                    Progress::Awaiting(step) => return Err(self.unfinished(Pending::Awaiting(step)).into()),
                     Progress::Failed { reason } => failure = Some(reason),
-                    Progress::Expired => is_expired = true,
-                    Progress::Finished => acted = None,
+                    Progress::Expired if replay.is_some() => is_expired = true,
+                    Progress::Expired => {
+                        self.pause(delays.next().unwrap_or_default()).await?;
+                        acted = None;
+                    }
+                    Progress::Finished => (),
                 }
             }
             let accepted = receipt.as_ref().and_then(|receipt| receipt.submission.as_ref());
@@ -168,10 +171,10 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
                 }
             };
             if !is_due {
-                self.idle(sleep(delays.next().unwrap_or_default())).await?;
+                self.pause(delays.next().unwrap_or_default()).await?;
                 continue;
             }
-            self.idle(ready(())).await?;
+            self.remaining()?;
             let is_first = receipt.is_none();
             if is_first && call == 0 && self.differs(found.as_ref())? {
                 let stale = self.refused(Fault::Stale);
@@ -234,4 +237,4 @@ impl<Address> Record<Address> {
     }
 }
 
-fn delays() -> ExponentialBackoff { ExponentialBuilder::default().with_jitter().without_max_times().build() }
+fn delays() -> ExponentialBackoff { ExponentialBuilder::default().with_max_delay(Duration::from_secs(15)).with_jitter().without_max_times().build() }

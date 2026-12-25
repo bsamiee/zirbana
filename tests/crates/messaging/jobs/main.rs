@@ -1,5 +1,4 @@
-mod bindings;
-mod handlers;
-mod memory;
+mod queue;
 mod schedule;
+mod settings;
 mod worker;
