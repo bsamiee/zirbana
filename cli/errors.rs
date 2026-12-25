@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use sysexits::ExitCode;
 use tracing_subscriber::filter::ParseError;
-use zirbana_deployment::{DeploymentError, FailureClass};
+use zirbana_deployment::{DeploymentError, FailureClass, Recovery};
 use zirbana_jobs::bindings::ServeError;
 use zirbana_mcp::TransportError;
 use zirbana_terminal::{TerminalError, program};
@@ -60,10 +60,11 @@ impl program::Failure for Failed {
     fn next_command(&self) -> Option<String> {
         let CliError::Deployment(error) = self.error.as_ref() else { return None };
         let (recovery, environment) = error.recovery()?;
-        let folder = self.directory.as_deref().and_then(Path::to_str).and_then(|folder| shlex::try_quote(folder).ok());
-        let selected = folder.map_or_else(String::new, |folder| format!(" -C {folder}"));
-        let contested = error.contested().map_or_else(String::new, |address| format!(" {address}"));
-        Some(format!("{}{selected} {} {}{contested}", env!("CARGO_BIN_NAME"), recovery.request(), environment.unwrap_or("<environment>")))
+        let environment = environment.or((recovery != Recovery::Replan).then_some("<environment>"));
+        let settled = if let Recovery::SettleRequest(request) = recovery { Some(format!("{request} <--id OBJECT|--absent>")) } else { None };
+        let selected = self.directory.as_deref().and_then(Path::to_str).and_then(|folder| Some(format!("-C {}", shlex::try_quote(folder).ok()?)));
+        let words = [Some(env!("CARGO_BIN_NAME")), selected.as_deref(), Some(recovery.request()), environment, settled.as_deref()];
+        Some(words.into_iter().flatten().collect::<Vec<_>>().join(" "))
     }
 }
 
