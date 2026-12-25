@@ -1,6 +1,6 @@
 use core::cmp::Reverse;
 
-use itertools::{Itertools, chain};
+use itertools::{Itertools, chain, iproduct};
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::metrics::v1::Metric;
@@ -129,24 +129,9 @@ impl ServerSample {
         });
         let checkpoints = [("scheduled", self.checkpoints.scheduled), ("requested", self.checkpoints.requested)]
             .map(|(cause, count)| since(self.checkpoints.reset, "postgresql.bgwriter.checkpoint.count", "{checkpoint}").point(number(count), [KeyValue::new("type", cause)]));
-        let commands = known(&[
-            "ANALYZE",
-            "BASE_BACKUP",
-            "CLUSTER",
-            "CREATE INDEX",
-            "REPACK",
-            "VACUUM FULL",
-            "VACUUM normal by manual",
-            "VACUUM normal by autovacuum",
-            "VACUUM normal by autovacuum_wraparound",
-            "VACUUM aggressive by manual",
-            "VACUUM aggressive by autovacuum",
-            "VACUUM aggressive by autovacuum_wraparound",
-            "VACUUM failsafe by manual",
-            "VACUUM failsafe by autovacuum",
-            "VACUUM failsafe by autovacuum_wraparound",
-        ]);
-        let maintenance = series("postgresql.maintenance.count", "{operation}", UpDownCounter).states("postgresql.maintenance.command", commands, self.maintenance.iter().map(String::as_str));
+        let vacuums = iproduct!(["normal", "aggressive", "failsafe"], ["manual", "autovacuum", "autovacuum_wraparound"]).map(|(mode, cause)| format!("VACUUM {mode} by {cause}")).collect_vec();
+        let commands = chain!(["ANALYZE", "BASE_BACKUP", "CLUSTER", "CREATE INDEX", "REPACK", "VACUUM FULL"], vacuums.iter().map(String::as_str)).filter(|_| is_visible).collect_vec();
+        let maintenance = series("postgresql.maintenance.count", "{operation}", UpDownCounter).states("postgresql.maintenance.command", &commands, self.maintenance.iter().map(String::as_str));
         let optional = chain!(readings, replication, slots).flatten();
         metrics(chain!(optional, backends, locks, databases, slot_states, senders, receiver, checkpoints, maintenance)).into_iter()
     }

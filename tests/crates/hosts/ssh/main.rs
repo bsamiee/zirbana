@@ -2,5 +2,6 @@
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+mod addresses;
 mod algorithms;
 mod host_keys;

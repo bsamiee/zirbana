@@ -11,6 +11,7 @@ use serde_with::{DisplayFromStr, TryFromInto, serde_as, skip_serializing_none};
 use uuid::Uuid;
 use zirbana::environment::Environment;
 use zirbana::machine::assets::Asset;
+use zirbana::machine::{Capacity, Machine};
 use zirbana::names::Name;
 use zirbana::network::{INTERNET, Subnet, Vpc};
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
@@ -281,9 +282,14 @@ impl Snapshot {
         self.records.retain(|address, record| record.open().is_some() || record.is_protected() || !is_workload(address) || is_declared(address) || services.stored_in(address).is_some());
     }
 
+    pub(crate) fn former<'state>(&'state self, named: &'state Environment) -> impl Iterator<Item = &'state Machine> {
+        let recorded = self.declared.iter().flat_map(|declared| &declared.machines);
+        recorded.filter(|held| matches!(held.capacity, Capacity::Ssh(_)) && self.hosts.contains_key(held.id.name()) && named.machines.iter().all(|stated| stated.id != held.id))
+    }
+
     pub(crate) fn departed(&self, named: &Environment) -> impl Iterator<Item = Address> {
         let stated = named.machines.iter().map(|machine| &machine.id).chain(named.retire_machines.iter().map(|request| &request.machine)).map(Address::from);
-        let needed = stated.chain(self.volumes.values().map(|on| machine(on, None))).collect::<BTreeSet<_>>();
+        let needed = stated.chain(self.former(named).map(|held| Address::from(&held.id))).chain(self.volumes.values().map(|on| machine(on, None))).collect::<BTreeSet<_>>();
         let recorded = self.records.keys().filter(|address| address.kind() == Kind::Machine && self.is_borrowed(address)).cloned();
         let known = self.hosts.keys().map(|name| machine(name, None)).chain(recorded).unique();
         known.filter(move |address| !needed.contains(address) && (self.is_borrowed(address) || self.record(address).is_none_or(Record::is_vacant)))

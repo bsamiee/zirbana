@@ -350,7 +350,8 @@ async fn a_timer_with_nothing_but_its_variable_keeps_the_latest_rows_and_the_com
     case.apply_document(&document).await?;
     let (held, name) = (case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?, instance(ServiceKind::Resource(ResourceKind::Postgres)));
     let instances = case.recorded().await?;
-    let store_name = instances.iter().find(|(_, instance)| instance.share_secret("docs_cart", Generated::Password).is_some()).map(|(store, _)| store.clone()).ok_or("the record holds no key-value store")?;
+    let store_name =
+        instances.iter().find(|(_, instance)| instance.share_secret("docs_cart", Generated::Password).is_some()).map(|(store, _)| store.clone()).ok_or("the record holds no key-value store")?;
     let address = endpoints(&held)?;
     let mut app = login(address.server, "docs_db", credential(&held, "docs_db", Generated::Password)?, "docs_db").await?;
     sqlx::raw_sql("CREATE TABLE note (id int PRIMARY KEY); INSERT INTO note SELECT generate_series(1, 37)").execute(&mut app).await?;
@@ -373,7 +374,7 @@ async fn a_timer_with_nothing_but_its_variable_keeps_the_latest_rows_and_the_com
         let output = timeout(Duration::from_mins(2), engine.output()).await??;
         Ok::<_, Box<dyn Error>>((output.status.code(), String::from_utf8(output.stderr)?))
     };
-    let unread = format!("{}/{environment}/backups/{name}/{}/{}", case.backend, hex::encode("docs_db"), Uuid::nil());
+    let unread = format!("{}/{environment}/backups/{name}/docs_db/{}", case.backend, Uuid::nil());
     storage.s3().put_object().bucket("archives").key(&unread).send().await?;
     for (statement, expected) in [("INSERT INTO note VALUES (38)", 69), ("INSERT INTO note VALUES (39)", 0)] {
         sqlx::raw_sql(statement).execute(&mut app).await?;

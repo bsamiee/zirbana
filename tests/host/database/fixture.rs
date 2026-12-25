@@ -29,8 +29,9 @@ use zirbana_docker::{Docker, Label, Project};
 use zirbana_leases::{Client, Isolation, Lease, LeaseError, LeaseRequest};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::docker::{self, Configuration, Fixture, FixtureDatabase};
+use zirbana_postgres::installation::POOLER;
 use zirbana_postgres::schema::Declaration;
-use zirbana_postgres::{PostgresError, pgbouncer};
+use zirbana_postgres::PostgresError;
 use zirbana_registry::PinnedImage;
 
 use super::server::{login, sqlstate};
@@ -98,7 +99,7 @@ impl Borrower {
 
     async fn answer<T: DeserializeOwned>(&mut self) -> Result<T, Box<dyn Error>> {
         let line = self.output.next_line().await?.ok_or("a borrower ended before it answered")?;
-        Ok(zirbana::decoding::read(line.as_bytes())?)
+        Ok(serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&line))?)
     }
 
     async fn leave(&mut self) -> io::Result<()> { self.input.write_all(b"\n").await }
@@ -217,7 +218,7 @@ async fn borrowers_share_a_server_and_no_row_and_the_last_one_killed_leaves_noth
     let remaining = standing(&docker, &scope).await?;
     assert_eq!(remaining.len(), 3, "{remaining:?} where one server is shared");
 
-    let pooler = remaining.iter().find(|name| name.ends_with(&format!("-{}", pgbouncer::NAME))).ok_or("the shared server has no pooler")?;
+    let pooler = remaining.iter().find(|name| name.ends_with(&format!("-{POOLER}"))).ok_or("the shared server has no pooler")?;
     docker.api().remove_container(pooler.trim_start_matches('/'), Some(RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() })).await?;
     let mut third = start(PYTHON, "shared", group.as_raw_pid())?;
     let [late, last] = third.answer::<[Borrowed; 2]>().await?;

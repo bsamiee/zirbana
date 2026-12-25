@@ -1,11 +1,10 @@
 use core::fmt;
 use core::future::pending;
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
-use futures::future::OptionFuture;
 use itertools::Itertools;
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use zirbana::environment::Environment;
 use zirbana::hosting::HostedService;
@@ -13,19 +12,18 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Segment};
 use zirbana_accounts::{Observation, Owner, Provider, Recorded, Supplier};
-use zirbana_managed_databases::servers::{self, Backup, Capacity, Change, Network, Origin, Server, Software, Source, State};
+use zirbana_managed_databases::servers::{self, Backup, Capacity, Change, Engine, Network, Origin, Point, Server, Source, State};
 use zirbana_placement::services::NativeNames;
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_provisioning::graph::{self, Action, Graph};
 
 use crate::DeploymentError;
 use crate::accounts::Accounts;
-use crate::accounts::providers::Cloud;
 use crate::accounts::requirements::Scope;
 use crate::apply::{completed, execute};
-use crate::changes::{change, made, within};
+use crate::changes::{change, made};
 use crate::host::{Host, Run};
-use crate::hosted::managed;
+use crate::hosted::{Opened, managed};
 use crate::operator::Operator;
 use crate::plan::{Apps, Target, environment, placement};
 use crate::rollout::{self, Applied};
@@ -34,15 +32,6 @@ use crate::storage::refused;
 use crate::suppliers::unsupported_by;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum Point {
-    #[display("backup {_0}")]
-    Backup(String),
-    #[display("{_0}")]
-    Time(Timestamp),
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -120,23 +109,14 @@ impl fmt::Display for Restorable {
     }
 }
 
-struct Serving {
-    address: Address,
-    offering: HostedService,
-    account: Arc<dyn Cloud>,
-    source: Recorded,
-    found: Observation<Server>,
-    databases: BTreeSet<Address>,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) async fn backups(run: &Run, document: &Document, environment: &Name, host: &Host, instance: &Name) -> Result<Restorable, DeploymentError> {
     let (operator, named) = opened(run, document, environment, host).await?;
     run.bounded(async || {
-        let Serving { account, source, .. } = serving(&operator, named, &operator.state().await?, instance).await?;
-        let backups = account.backups(&source.identity.id).await?;
-        Ok(Restorable { instance: instance.clone(), provider: account.provider(), server: source.identity.id, backups })
+        let (Opened { account, held, .. }, ..) = serving(&operator, named, &operator.state().await?, instance).await?;
+        let backups = account.backups(&held.identity.id).await?;
+        Ok(Restorable { instance: instance.clone(), provider: account.provider(), server: held.identity.id, backups })
     })
     .await
 }
@@ -148,20 +128,18 @@ pub(crate) async fn plan(run: &Run, document: &Document, environment: &Name, hos
 
 impl Restoration {
     pub(crate) async fn apply(self, run: &Run, document: &Document, host: &Host) -> Result<Restored, DeploymentError> {
-        let Self { backend, environment, instance, address, order: Order { source, point, .. }, .. } = &self;
+        let Self { environment, instance, address, order: Order { source, point, .. }, .. } = &self;
         let (operator, named) = opened(run, document, environment, host).await?;
-        (*backend == document.backend).ok_or_else(|| self.stale())?;
         let scope = zirbana_state::Scope::write([claimed(address)]).reading([state::environment()]);
         let restoring = operator.claimed(run, scope, format!("backup restore {environment} {instance}"), async |claim| {
             let current = run.bounded(async || planned(&operator, named, &claim.state(), instance, point.clone()).await).await?;
-            (current == self).ok_or_else(|| self.stale())?;
+            (current == self).ok_or_else(|| refused(address, "is served by another server than the plan shows, or its server changed since. Plan the restore again"))?;
             let (state, work, [order, runtime]) = (claim.state(), serde_json::to_value(&self.order)?, [Segment::Backup, Segment::Runtime].map(|part| address.child(part)));
             let earlier = state.record(&order).filter(|record| record.standing.as_ref().is_some_and(|standing| standing.work == work)).and_then(|record| record.outputs());
             let outputs = match earlier {
                 Some(outputs) => outputs.clone(),
                 None => {
-                    let limit = SignedDuration::try_from(within(&runtime)).ok();
-                    let ordering = graph::Change { within: limit, outputs: made(), ..change(&state, order.clone(), Action::Create, work) };
+                    let ordering = graph::Change { outputs: made(), ..change(&state, order.clone(), Action::Create, work) };
                     let ordered = execute(run, Graph::new([ordering], [])?, BTreeMap::new(), claim, false, pending(), async |step| Box::pin(fulfil(&operator.accounts, step)).await).await;
                     completed(ordered)?.remove(&order).ok_or_else(|| refused(&order, "was not sent"))?
                 }
@@ -176,8 +154,6 @@ impl Restoration {
         let applied = Box::pin(rollout::apply(run, document, (&Target::Named(environment.clone()), &Apps::new()), host)).await.map_err(|error| error.during(moving()))?;
         Ok(Restored { instance: instance.clone(), server, former: source.clone(), applied })
     }
-
-    fn stale(&self) -> DeploymentError { refused(&self.address, "is served by another server than the plan shows, or its server changed since. Plan the restore again") }
 }
 
 pub(crate) async fn fulfil(accounts: &Accounts, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
@@ -188,23 +164,18 @@ pub(crate) async fn fulfil(accounts: &Accounts, step: &mut Step<'_, Address, Dep
     let left = step.abandoned(servers).await?.into_iter().find(|(_, left)| left.observed.state != Some(State::Deleting));
     let left = left.map(|(_, left)| refused(address, format!("still holds {} of an earlier restore, which failed. Delete it at its supplier, then restore again", left.identity.id)));
     left.map_or(Ok(()), Err)?;
-    let Observation { observed: Server { engine, capacity, sources, endpoints, network, .. }, .. } = servers.require(&source).await?;
-    let (engine, capacity) = match (engine, capacity) {
-        (Software::Known(engine), Some(capacity)) => Ok((engine, capacity)),
-        _ => Err(refused(address, "comes from a server whose engine or size the engine does not know")),
-    }?;
+    let Observation { observed: Server { capacity, sources, endpoints, network, .. }, .. } = servers.require(&source).await?;
+    let capacity = capacity.ok_or_else(|| refused(address, "comes from a server whose size its supplier does not state"))?;
     let ordered = Capacity { nodes: None, storage_bytes: capacity.storage_bytes.filter(|_| servers.provider() != Provider::Azure), ..capacity.clone() };
     let is_private = !endpoints.is_empty() && endpoints.iter().all(|endpoint| endpoint.private == Some(true));
     let network = network.filter(|_| is_private).map(|id| Network { id, dns_zone: None });
-    let origin = match &point {
-        Point::Backup(backup) => Origin::Backup { server: &source.identity.id, backup },
-        Point::Time(at) => Origin::Time { server: &source.identity.id, at: *at },
-    };
+    let origin = Origin::Restored { server: &source.identity.id, point: &point };
     let name = Owner::name("db", request);
-    let found = step.create(servers, servers::Request { name: &name, engine, origin, capacity: &ordered, network: network.as_ref(), sources: None }).await?;
+    let found = step.create(servers, servers::Request { name: &name, engine: Engine::Postgres, origin, capacity: &ordered, network: network.as_ref(), sources: None }).await?;
     let held = servers.record(found.identity, Some(request)).await?;
-    step.change(servers, &held, Change::Resize(&capacity), None).await?;
-    OptionFuture::from(sources.as_ref().map(|sources| step.change(servers, &held, Change::Admit(sources), None))).await.transpose()?;
+    for change in iter::chain([Change::Resize(&capacity)], sources.as_ref().map(Change::Admit)) {
+        step.change(servers, &held, change, None).await?;
+    }
     Ok(Outputs::default().with(OBJECT, &held)?.with("former", &source)?)
 }
 
@@ -214,36 +185,36 @@ async fn opened<'project>(run: &Run, document: &'project Document, name: &Name, 
     Ok((Operator::open(run, document, Some(named), host, Scope::deploy(&instances)).await?, named))
 }
 
-async fn serving(operator: &Operator<'_>, named: &Environment, state: &Snapshot, name: &Name) -> Result<Serving, DeploymentError> {
+async fn serving(operator: &Operator<'_>, named: &Environment, state: &Snapshot, name: &Name) -> Result<(Opened, Address, BTreeSet<Address>), DeploymentError> {
     let instances = placement(operator.document, named, &state.native())?.resources.instances;
     let instance = instances.iter().find(|instance| instance.name() == name);
     let (instance, offering) = instance.and_then(|instance| Some((instance, managed(instance)?))).ok_or_else(|| unsupported_by(name, "is no hosted database of this environment"))?;
     let (address, runtime) = (instance.address(), instance.address().child(Segment::Runtime));
     let is_changing = state.record(&runtime).is_some_and(|record| record.open().is_some());
     (!is_changing).ok_or_else(|| refused(&runtime, "has an unfinished order or change. Run `apply` first"))?;
-    let source = state.held(&runtime)?.ok_or_else(|| refused(&runtime, "has no server yet"))?;
-    source.owner.ok_or_else(|| refused(&runtime, "is declared with `existing`, so the engine never replaces it. Restore it at its supplier and state the ID of the new server"))?;
-    let account = operator.accounts.database_account(name, offering).await?;
-    let found = (&*account as &dyn Supplier<Server>).require(&source).await?;
-    Ok(Serving { address, offering: offering.clone(), account, source, found, databases: instance.shares.iter().map(|share| share.owner.clone()).collect() })
+    let opened = Opened::of(&operator.accounts, state, &runtime, state.held(&runtime)?).await?.ok_or_else(|| refused(&runtime, "has no server at its supplier"))?;
+    opened.configuration.is_at(offering).ok_or_else(|| refused(&runtime, "is declared at another supplier or region than its server, and a restore stays where the server is"))?;
+    opened.held.owner.ok_or_else(|| refused(&runtime, "is declared with `existing`, so the engine never replaces it. Restore it at its supplier and state the ID of the new server"))?;
+    Ok((opened, address, instance.shares.iter().map(|share| share.owner.clone()).collect()))
 }
 
 async fn planned(operator: &Operator<'_>, named: &Environment, state: &Snapshot, name: &Name, point: Point) -> Result<Restoration, DeploymentError> {
-    let Serving { address, offering, account, source, found, databases } = serving(operator, named, state, name).await?;
-    let order = Order { offering, source, point };
-    let (request, work) = (address.child(Segment::Backup), serde_json::to_value(&order)?);
-    let is_ordered = state.record(&request).is_some_and(|record| record.live().any(|sent| sent.work == work));
-    let held = match &order.point {
-        Point::Backup(_) | Point::Time(_) if is_ordered => Some(true),
+    let (Opened { configuration, account, held, server }, address, databases) = serving(operator, named, state, name).await?;
+    let order = Order { offering: configuration.provider, source: held, point };
+    let work = serde_json::to_value(&order)?;
+    let is_ordered = state.record(&address.child(Segment::Backup)).is_some_and(|record| record.live().any(|sent| sent.work == work));
+    let is_ready = match &order.point {
+        _ if is_ordered => Some(true),
         Point::Backup(id) => account.backups(&order.source.identity.id).await?.into_iter().find(|backup| backup.id == *id).map(|backup| backup.ready),
         Point::Time(at) => (*at <= Timestamp::now()).then_some(true),
     };
-    match held {
-        Some(true) => Ok(()),
-        Some(false) => Err(refused(&address, format!("cannot return to {}, which is not ready", order.point))),
-        None => Err(refused(&address, format!("cannot return to {}, which {} does not hold. `backup restore {} {name}` lists what it holds", order.point, account.provider(), named.id.name()))),
-    }?;
-    let (backend, environment, provider, region) = (operator.document.backend.clone(), named.id.name().clone(), account.provider(), found.location.region);
-    let capacity = found.observed.capacity.ok_or_else(|| refused(&address, "has a server whose size its supplier does not state"))?;
-    Ok(Restoration { backend, environment, instance: name.clone(), address, provider, region, order, capacity, sources: found.observed.sources, databases })
+    let (backend, environment, provider, region) = (operator.document.backend.clone(), named.id.name().clone(), account.provider(), server.location.region);
+    let refusal = match is_ready {
+        Some(true) => None,
+        Some(false) => Some("is not ready".to_owned()),
+        None => Some(format!("{provider} does not hold. `backup restore {environment} {name}` lists what it holds")),
+    };
+    refusal.map_or(Ok(()), |reason| Err(refused(&address, format!("cannot return to {}, which {reason}", order.point))))?;
+    let capacity = server.observed.capacity.ok_or_else(|| refused(&address, "has a server whose size its supplier does not state"))?;
+    Ok(Restoration { backend, environment, instance: name.clone(), address, provider, region, order, capacity, sources: server.observed.sources, databases })
 }

@@ -142,9 +142,7 @@ async fn an_archive_goes_by_its_id_after_a_review_unless_a_protection_or_a_lock_
     let files = Files::new(EngineHome::User(checkout.home.path()).path(Location::Directory(Directory::Store)));
     let claim = ClaimStore::new(files, &checkout.backend, None).open(&literal!(Name, "production"), Scope::everything(), &holder("ann")).await?;
     let protected = |draft: &mut Snapshot| {
-        let held = |kind, engine, declared: Option<&str>, shares: Value| {
-            json!({ "secrets": {}, "ports": {}, "shares": {}, "ownership": { "category": ServiceKind::Resource(kind), "engine": engine, "declared": declared, "shares": shares } })
-        };
+        let held = |kind, engine, declared: Option<&str>, shares: Value| json!({ "secrets": {}, "ports": {}, "shares": {}, "ownership": { "category": ServiceKind::Resource(kind), "engine": engine, "declared": declared, "shares": shares } });
         draft.services = serde_path_to_error::deserialize(json!({ "instances": {
             "main": held(ResourceKind::Postgres, ServiceEngine::Postgres, None, json!({ "web_db": "app:web/database:db" })),
             "rows": held(ResourceKind::Postgres, ServiceEngine::Postgres, Some("instance:rows"), json!({ "blog_db": "app:blog/database:db" })),

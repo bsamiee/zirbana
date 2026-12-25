@@ -46,7 +46,8 @@ fn a_hosted_server_is_restored_beside_itself_and_replaced_once() -> Outcome {
     let (runtime, order) = ("instance:rows/runtime".parse::<Address>()?, "instance:rows/backup".parse::<Address>()?);
     project.record("production", |state| {
         let held = state.records.entry(runtime.clone()).or_default();
-        held.intend(Action::Create, json!({}), Value::Null);
+        let provider = declared().pointer("/environments/0/instances/0/hosted").cloned();
+        held.intend(Action::Create, json!({ "instance": "rows", "resource": "db-rows", "provider": provider, "major": 18, "machines": [], "origin": {} }), Value::Null);
         held.complete(Outputs::default().with("object", &json!({ "identity": { "id": SERVER, "immutable": SERVER }, "owner": OWNER }))?);
         Ok(())
     })?;
@@ -55,7 +56,7 @@ fn a_hosted_server_is_restored_beside_itself_and_replaced_once() -> Outcome {
         let restoring = |arguments: &[&str]| -> Outcome<_> {
             let mut command = Command::from(project.engine(&["backup", "restore", "production", "rows", "--json"]));
             command.args(arguments).env("HTTPS_PROXY", &internet.address).env("SSL_CERT_FILE", &trusted).env("DIGITALOCEAN_TOKEN", "token");
-            Ok((serving.block_on(command.output())?, internet.written()))
+            Ok((serving.block_on(async { command.output().await })?, internet.written()))
         };
         let (listed, _) = restoring(&[])?;
         let backups = parsed(&String::from_utf8_lossy(&listed.stdout))?.pointer("/backups/0/id").cloned();

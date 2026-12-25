@@ -128,7 +128,7 @@ Zirbana deletes nothing from a registry. Cleanup rules there must keep the image
 
 Without `registry`, the image stays in the Docker of the machine that built it. For other machines of that platform it passes through a temporary file of the runner, and each one fetches the layers it lacks over SSH. Machines that refuse port forwarding receive the whole image each time.
 
-Each `up` removes the earlier images of the apps it built and those of apps that left the definition, and `zirbana prune` those of checkouts that are gone.
+On your computer, images last [as long as their session](development.md#02-what_stays).
 
 ## [05]-[NOT_BUILT]
 

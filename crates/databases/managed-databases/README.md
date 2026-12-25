@@ -88,13 +88,14 @@ Each supplier is a feature, and none is on by default.
 
 ## [04]-[RESTORE_AND_REMOVE]
 
-Restoring creates another server and leaves the source as it is. Order it with `Origin::Backup` and an ID from `Access::backups`, or with `Origin::Time`. The new server has the data, version and logins of its source, and the size you state.
+Restoring creates another server and leaves the source as it is. Order it with `Origin::Restored`, at a `Point::Backup` with an ID from `Access::backups`, or at a `Point::Time`. The new server has the data, version and logins of its source, and the size you state.
 
 - Azure restores without a standby. Add it afterwards with `Change::Resize`
-- Cloud SQL returns to a time by cloning, so the new server starts with the engine, region, size and `sources` of its source. A request for others is refused. Change size and `sources` once it is ready
-- Cloud SQL also refuses a time its log does not reach, before anything is ordered
-- Clones copy the labels of their source. The mark that counts is therefore `owning-request-<hash of the server's name>`, and the source keeps the one of each clone. Reports of Google's costs read `owning-request`, which names the owner of the source on a clone
-- For a server you removed at Azure, pass the time of removal to `Origin::Time`
+- Cloud SQL returns to a time by cloning, and refuses a time its log does not reach before anything is ordered
+- Clones start with the engine, region, size and `sources` of their source, and a request for others is refused. Change size and `sources` afterwards
+- Clones copy the labels of their source, so the mark that counts is `owning-request-<hash of the server's name>`
+- Cost reports of Google read `owning-request`, which names the owner of the source on a clone
+- For a server you removed at Azure, pass the time of removal as `Point::Time`
 
 `Supplier::remove` deletes the server with its data. Copy what you need out of a DigitalOcean server first, as nothing of it stays. RDS bills the snapshot `final-<request ID>` until you delete it. Replicas are removed without a copy. RDS can take no snapshot of some failed servers, and keeps their automated backups instead.
 

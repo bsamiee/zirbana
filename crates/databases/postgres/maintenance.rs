@@ -4,9 +4,8 @@ use serde::Serialize;
 use sqlx::postgres::types::Oid;
 use sqlx::{FromRow, PgConnection};
 
-use crate::connection::{execute, execute_formatted, milliseconds};
+use crate::connection::{Server, execute, execute_formatted, milliseconds};
 use crate::errors::PostgresError;
-use crate::server::Server;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

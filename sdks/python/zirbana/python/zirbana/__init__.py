@@ -9,8 +9,7 @@ from zirbana._values import Children, Declaration, build, copied, linked, sole
 import zirbana._values
 
 lazy from zirbana import aws, azure, backblaze, cloudflare, digitalocean, doppler, github, google, hostinger, incus, netbird, tailscale
-lazy from zirbana._records import BackupSchedule, DiskPlacementResourceGroup, DiskPlacementStoragePool, DiskSlotDevice, DiskSlotLun, Docker, ExtensionNameVersion, HostIdentityHostAuthority, HostIdentityHostKey, Lifecycle, Limits, Logs, MachineConnection, Origin, PostgresLimits, Process, ProcessRunSeed, ReadyExec, ReadyHttp, ReadyTcp, RegistryConnectionAuthority, RequestProcess, SshAlgorithms, Stop, Structure, Supervision
-lazy from zirbana._records import BackupSchedule, DiskPlacementResourceGroup, DiskPlacementStoragePool, DiskSlotDevice, DiskSlotLun, Docker, ExtensionNameVersion, HostIdentityHostAuthority, HostIdentityHostKey, Lifecycle, Limits, Logs, MachineConnection, Message, Origin, PostgresLimits, Process, ProcessRunSeed, ReadyExec, ReadyHttp, ReadyTcp, RequestProcess, SshAlgorithms, Stop, Structure, Supervision
+lazy from zirbana._records import BackupSchedule, DiskPlacementResourceGroup, DiskPlacementStoragePool, DiskSlotDevice, DiskSlotLun, Docker, ExtensionNameVersion, HostIdentityHostAuthority, HostIdentityHostKey, Lifecycle, Limits, Logs, MachineConnection, Message, Origin, PostgresLimits, Process, ProcessRunSeed, ReadyExec, ReadyHttp, ReadyTcp, RegistryConnectionAuthority, RequestProcess, SshAlgorithms, Stop, Structure, Supervision
 lazy from typing import Literal
 lazy from zirbana._lists import ListOf
 
@@ -18,8 +17,8 @@ __all__ = [
     "Acme",
     "Address",
     "AddressFamily",
-    "Alert",
     "Admission",
+    "Alert",
     "App",
     "Attempts",
     "Backend",
@@ -1991,8 +1990,8 @@ def vpc(
     adopt: str | None = None,
     aliases: ListOf[Address] | None = None,
     existing: str | None = None,
-    mark: str | None = None,
     ipv6: bool | None = None,
+    mark: str | None = None,
     operators: ListOf[IpNet] | None = None,
     peers: ListOf[Vpc] | None = None,
     protect: bool | None = None,
@@ -2006,8 +2005,8 @@ def vpc(
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
-        mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
         ipv6: Have AWS pick an IPv6 range for the network, beside its `blocks`. Azure takes one you state in `blocks`.
+        mark: UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused.
         operators: Source CIDRs for public SSH on a virtual network this environment creates. Required when a machine in the network exposes SSH.
         peers: Other networks in this environment to peer with. Declare each peering once.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
@@ -2021,8 +2020,8 @@ def vpc(
             "adopt": adopt,
             "aliases": aliases,
             "existing": existing,
-            "mark": mark,
             "ipv6": ipv6,
+            "mark": mark,
             "operators": operators,
             "peers": peers,
             "protect": protect,

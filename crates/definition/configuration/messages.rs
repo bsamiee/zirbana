@@ -3,7 +3,6 @@ use std::collections::HashSet;
 
 use heck::AsUpperCamelCase;
 use strum::VariantArray;
-use zirbana::names::Key;
 use zirbana::resource::connection::Interface;
 use zirbana::resource::message::{Form, Message};
 use zirbana::resource::postgres::Setting;
@@ -53,28 +52,34 @@ impl Field<'_> {
 
 pub(crate) struct Messages<'app> {
     taken: HashSet<String>,
+    defined: Vec<(String, &'app Message, Type<'app>)>,
     pub(crate) definitions: Vec<Definition<'app>>,
 }
 
 impl Default for Messages<'_> {
     fn default() -> Self {
         let taken = iter::chain(Interface::VARIANTS.iter().map(ToString::to_string), RESERVED.split_whitespace().map(ToOwned::to_owned)).collect();
-        Self { taken, definitions: Vec::new() }
+        Self { taken, defined: Vec::new(), definitions: Vec::new() }
     }
 }
 
 impl<'app> Messages<'app> {
-    pub(crate) fn define(&mut self, key: &Key, message: &'app Message) -> Type<'app> {
-        let key = AsUpperCamelCase(key.as_ref()).to_string();
-        let owner = if self.taken.contains(&key) { format!("{key}Message") } else { key };
-        if let Form::Object(_) = message.form {
-            self.typed(&owner, message)
-        } else {
-            let name = distinct(&mut self.taken, &owner);
-            let target = self.typed(&name, message);
-            self.definitions.push(Definition { name: name.clone(), description: described(message), body: Body::Alias(target.clone()) });
-            Type::Alias { name, target: target.into() }
-        }
+    pub(crate) fn define(&mut self, named: &str, message: &'app Message) -> Type<'app> {
+        let key = AsUpperCamelCase(named).to_string();
+        let earlier = self.defined.iter().find(|(owner, stated, _)| *owner == key && *stated == message).map(|(.., typed)| typed.clone());
+        earlier.unwrap_or_else(|| {
+            let owner = if self.taken.contains(&key) { format!("{key}Message") } else { key.clone() };
+            let typed = if let Form::Object(_) = message.form {
+                self.typed(&owner, message)
+            } else {
+                let name = distinct(&mut self.taken, &owner);
+                let target = self.typed(&name, message);
+                self.definitions.push(Definition { name: name.clone(), description: described(message), body: Body::Alias(target.clone()) });
+                Type::Alias { name, target: target.into() }
+            };
+            self.defined.push((key, message, typed.clone()));
+            typed
+        })
     }
 
     fn typed(&mut self, owner: &str, message: &'app Message) -> Type<'app> {
