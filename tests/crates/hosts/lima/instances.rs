@@ -92,6 +92,6 @@ async fn a_machine_that_ran_runs_and_limas_words_are_told_when_lima_refuses(
     let outcome = lima(home.path(), refused)?.apply("linux", &wanted, &change).await;
     lima(home.path(), "")?;
     let held = willing.instance("linux").await?.map(|held| held.status);
-    assert_eq!((outcome.err().map(answers).unwrap_or_default(), held), (want.iter().map(|&answer| answer.to_owned()).collect(), ended));
+    assert_eq!((outcome.err().map_or_default(answers), held), (want.iter().map(|&answer| answer.to_owned()).collect(), ended));
     Ok(())
 }

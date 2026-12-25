@@ -2,11 +2,11 @@ use core::assert_matches;
 use core::cell::RefCell;
 use core::error::Error;
 use core::future::pending;
+use core::iter;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
-use std::iter;
 
 use futures::{FutureExt, StreamExt, stream};
 use proptest::collection::vec;
@@ -135,10 +135,7 @@ impl Model {
     }
 
     fn cancel(&mut self, who: usize) -> Option<u64> {
-        let id = self.uses.values_mut().find_map(|held| {
-            let at = held.waiting.iter().position(|(_, waiter, _)| *waiter == who)?;
-            Some(held.waiting.remove(at).0)
-        })?;
+        let (id, ..) = self.uses.values_mut().find_map(|held| held.waiting.extract_if(.., |(_, waiter, _)| *waiter == who).next())?;
         self.answers.push((id, Err(-32800)));
         Some(id)
     }
@@ -153,7 +150,7 @@ impl Model {
     fn settle(&mut self, passes: bool) -> Option<(u64, LeaseKey)> {
         let start = self.uses.iter().filter_map(|(key, held)| Some((held.cleaning?, key.clone()))).min()?;
         let Use { waiting, failures, .. } = self.uses.remove(&start.1)?;
-        let mut next = Use { owed: !passes, failures: failures + 1, until: (failures < self.retries).then(|| self.now + (DELAY << failures)), ..Use::default() };
+        let mut next = Use { until: (failures < self.retries).then(|| self.now + (DELAY << failures)), owed: !passes, failures: failures + 1, ..Use::default() };
         if passes {
             next = Use::default();
             waiting.iter().filter_map(|&(_, who, call)| if let Call::Hold(lasts) = call { Some((who, lasts)) } else { None }).for_each(|(who, lasts)| next.hold(who, lasts, self.now));
@@ -218,7 +215,7 @@ fn request(id: u64, key: &LeaseKey, call: Call) -> String {
 fn answers(peers: &mut [Lines<BufReader<DuplexStream>>]) -> Result<Vec<(u64, Result<(), i64>)>, Box<dyn Error>> {
     let lines = peers.iter_mut().flat_map(|peer| iter::from_fn(move || peer.next_line().now_or_never()));
     let answers = lines.map(|line| {
-        let reply = serde_json::from_str::<Value>(&line?.ok_or("the server closed a live connection")?)?;
+        let reply = line?.ok_or("the server closed a live connection")?.parse::<Value>()?;
         let id = reply.get("id").and_then(Value::as_u64).ok_or("an answer to no request")?;
         Ok((id, reply.pointer("/error/code").and_then(Value::as_i64).map_or(Ok(()), Err)))
     });
@@ -301,7 +298,8 @@ async fn follow(steps: Vec<(usize, Step, u64)>, concurrency: NonZero<usize>, shu
         }
         Ok::<_, Box<dyn Error>>(model)
     };
-    let (outcome, model) = timeout(Duration::from_hours(1), async { tokio::try_join!(serving.map(Ok), work) }).await??;
+    let (outcome, model) = timeout(Duration::from_hours(1), async { tokio::join!(serving, work) }).await?;
+    let model = model?;
     let (stop, rest) = if shutdown.is_some() { (Stop::Shutdown, 0) } else { (Stop::Idle, IDLE) };
     assert_eq!((outcome.stop?, at(), outcome.remaining), (stop, model.now + rest, model.leases()), "the end beside {model:?}");
     assert_eq!(
@@ -353,7 +351,7 @@ async fn a_client_a_cleanup_and_a_shutdown_that_hang_keep_others_only_up_to_thei
 async fn a_client_that_never_pauses_delays_no_cleanup() -> Result<(), Box<dyn Error>> {
     const PINGS: u64 = 5_000;
     let (key, cleaned, (mut busy, stream)) = (LeaseKey::try_new("catalog")?, Notify::new(), duplex(1 << 20));
-    let pings = (0..PINGS).map(|id| format!("{}\n", json!({"jsonrpc": "2.0", "id": id, "method": "ping"}))).collect::<String>();
+    let pings = (0..PINGS).map(|id| format!("{}\n", json!({"jsonrpc": "2.0", "id": id, "method": "ping"}))).collect::<Vec<_>>().concat();
     let calls = [request(PINGS, &key, Call::Hold(None)), request(PINGS + 1, &key, Call::Release(ReleaseMode::Immediate)), pings].concat();
     busy.write_all(calls.as_bytes()).await?;
     let clean = async |_: &LeaseKey| {

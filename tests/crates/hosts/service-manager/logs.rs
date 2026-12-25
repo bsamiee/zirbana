@@ -22,7 +22,7 @@ fn written(folder: &Path, files: &[(&str, u64)]) -> io::Result<()> { files.iter(
 
 fn assert_kept(folder: &Path, kept: &[(&str, u64)]) -> io::Result<()> {
     let sizes = fs_err::read_dir(folder)?.map(|entry| entry.and_then(|file| Ok((file.file_name(), file.metadata()?.len()))));
-    assert_eq!(sizes.collect::<io::Result<BTreeMap<_, _>>>()?, kept.iter().map(|&(name, length)| (name.into(), length)).collect());
+    assert_eq!(sizes.collect::<io::Result<BTreeMap<_, _>>>()?, kept.iter().map(|&(name, length)| (name.into(), length)).collect(), "files left in {}", folder.display());
     Ok(())
 }
 

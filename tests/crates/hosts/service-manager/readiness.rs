@@ -2,12 +2,12 @@
 use core::assert_matches;
 use core::error::Error;
 use core::future::pending;
+use core::iter;
 use core::net::{Ipv4Addr, Ipv6Addr};
 use core::num::NonZero;
 use core::time::Duration;
 use std::io::{self, ErrorKind};
 
-use futures::future::try_join;
 use nonempty_collections::nev;
 use rstest::rstest;
 use tempfile::TempDir;
@@ -51,6 +51,13 @@ async fn checked(check: Check, within: Duration) -> Result<(), CheckError> {
     })
 }
 
+fn loopback() -> io::Result<(TcpSocket, TcpSocket)> {
+    let (first, second) = (TcpSocket::new_v6()?, TcpSocket::new_v4()?);
+    first.bind((Ipv6Addr::LOCALHOST, 0).into())?;
+    second.bind((Ipv4Addr::LOCALHOST, first.local_addr()?.port()).into())?;
+    Ok((first, second))
+}
+
 async fn served(socket: TcpSocket, replies: Option<&[Reply]>) -> io::Result<()> {
     let address = socket.local_addr()?;
     let Some(replies) = replies else { return pending().await };
@@ -92,15 +99,15 @@ async fn a_port_is_ready_at_its_first_good_answer_and_reported_by_its_last(
     #[case] page: Option<&str>,
     #[case] is_told: fn(&Result<(), CheckError>) -> bool,
 ) -> Result<(), Box<dyn Error>> {
-    let (first, second) = (TcpSocket::new_v6()?, TcpSocket::new_v4()?);
-    first.bind((Ipv6Addr::LOCALHOST, 0).into())?;
+    let drawn = iter::repeat_with(loopback).find(|drawn| !matches!(drawn, Err(taken) if taken.kind() == ErrorKind::AddrInUse));
+    let (first, second) = drawn.ok_or("a port is free")??;
     let port = NonZero::try_from(first.local_addr()?.port())?;
-    second.bind((Ipv4Addr::LOCALHOST, port.get()).into())?;
     let check = page.map_or(Check::Tcp(port), |path| Check::Http { port, path: path.to_owned() });
     let started = Instant::now();
     let ended = tokio::select! {
         ended = timeout(DEADLINE, checked(check, WITHIN)) => ended?,
-        broken = try_join(served(first, v6), served(second, v4)) => return Err(format!("a port closed: {broken:?}").into()),
+        Err(broken) = served(first, v6) => return Err(format!("the port closed: {broken}").into()),
+        Err(broken) = served(second, v4) => return Err(format!("the port closed: {broken}").into()),
     };
     let is_settled = matches!(ended, Ok(()) | Err(CheckError::Request(_)));
     assert!(is_told(&ended) && (started.elapsed() < WITHIN) == is_settled, "{ended:?} after {:?}", started.elapsed());

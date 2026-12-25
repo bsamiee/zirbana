@@ -24,7 +24,7 @@ const BUSY: &str = "the catalog is restoring";
 
 const fn shared<R>(request: R) -> LeaseRequest<R> { LeaseRequest::new(request, Isolation::Shared) }
 
-fn decode(bytes: &[u8]) -> Result<LeaseRequest<String>, String> { serde_json::from_slice(bytes).map_err(|error| error.to_string()) }
+fn decode(bytes: &[u8]) -> Result<LeaseRequest<String>, String> { serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_slice(bytes)).map_err(|error| error.path().to_string()) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -96,7 +96,7 @@ async fn a_resource_goes_back_in_its_time_beside_a_slow_acquisition_and_a_peer_t
     let calling = async {
         let mut call = async |id: u64, method: &str, params: Value| {
             writer.write_all(format!("{}\n", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).as_bytes()).await?;
-            let reply = serde_json::from_str::<Value>(&lines.next_line().await?.ok_or("the server closed the connection")?)?;
+            let reply = lines.next_line().await?.ok_or("the server closed the connection")?.parse::<Value>()?;
             Ok::<_, Box<dyn Error>>(reply)
         };
         assert_eq!(call(1, "fixture", json!({"request": "returned"})).await?, json!({"jsonrpc": "2.0", "id": 0, "result": "catalog"}));
@@ -107,7 +107,7 @@ async fn a_resource_goes_back_in_its_time_beside_a_slow_acquisition_and_a_peer_t
         slow.notified().await;
         assert_eq!(call(5, "release", json!({"handle": handle})).await?, json!({"jsonrpc": "2.0", "id": 5, "result": null}));
         writer.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"$/cancel\",\"params\":{\"id\":4}}\n").await?;
-        let cancelled = serde_json::from_str::<Value>(&lines.next_line().await?.ok_or("the server closed the connection")?)?;
+        let cancelled = lines.next_line().await?.ok_or("the server closed the connection")?.parse::<Value>()?;
         assert_eq!((cancelled.get("id"), cancelled.pointer("/error/code"), started.elapsed()), (Some(&json!(4)), Some(&json!(-32800)), Duration::ZERO));
         Ok::<_, Box<dyn Error>>(writer.write_all(&b"{}\n".repeat(1_000)).await?)
     };

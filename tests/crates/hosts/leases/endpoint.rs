@@ -82,7 +82,7 @@ async fn one_server_serves_all_its_callers_and_cleans_up_after_a_killed_one_unti
         };
         endpoint.hold_or_start(&LeaseKey::try_new(key)?, DEADLINE, start).await
     };
-    let held = |keys: &[&str]| keys.iter().map(|key| Ok((LeaseKey::try_new(key)?, LeaseState::Held { holders: 1, expires_in_ms: None }))).collect::<Result<BTreeMap<_, _>, LeaseError>>();
+    let standing = |keys: &[&str]| keys.iter().map(|key| Ok((LeaseKey::try_new(key)?, LeaseState::Held { holders: 1, expires_in_ms: None }))).collect::<Result<BTreeMap<_, _>, LeaseError>>();
     let work = async {
         assert_matches!(hold(&"long".repeat(1 << 20)).await, Err(LeaseError::Admission(_)));
         let mut callers = join_all(["catalog", "ledger", "search"].map(&hold)).await.into_iter().collect::<Result<Vec<_>, _>>()?;
@@ -93,14 +93,14 @@ async fn one_server_serves_all_its_callers_and_cleans_up_after_a_killed_one_unti
         holder.kill().await?;
         assert_eq!(heard(&events).await?, "cleaned holder");
         let mut observer = endpoint.connect().await?.ok_or("the server left its callers")?;
-        assert_eq!(observer.status().await?.leases, held(&["catalog", "ledger", "search"])?);
+        assert_eq!(observer.status().await?.leases, standing(&["catalog", "ledger", "search"])?);
 
         kill_process(running(servers.borrow().last().copied().flatten())?, Signal::KILL)?;
         for caller in &mut callers {
             assert_matches!(caller.closed().await, LeaseError::Closed);
         }
         let leases = hold("jobs").await?.status().await?.leases;
-        assert_eq!((servers.borrow().len(), leases), (3, held(&["jobs"])?), "a server takes the place of a killed one");
+        assert_eq!((servers.borrow().len(), leases), (3, standing(&["jobs"])?), "a server takes the place of a killed one");
         assert_eq!(heard(&events).await?, "cleaned jobs");
         Ok::<_, Box<dyn Error>>(())
     };

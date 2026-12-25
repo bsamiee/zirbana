@@ -30,7 +30,7 @@ async fn answers(frame: Vec<u8>) -> Result<[(Option<Value>, Option<i64>); 2], Bo
         peer.write_all(&[frame.as_slice(), b"\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n"].concat()).await?;
         let mut lines = BufReader::new(peer).lines();
         let mut answer = async || {
-            let reply = serde_json::from_str::<Value>(&lines.next_line().await?.ok_or("the server closed the connection")?)?;
+            let reply = lines.next_line().await?.ok_or("the server closed the connection")?.parse::<Value>()?;
             Ok::<_, Box<dyn Error>>((reply.get("id").cloned(), reply.pointer("/error/code").and_then(Value::as_i64)))
         };
         Ok::<_, Box<dyn Error>>([answer().await?, answer().await?])
