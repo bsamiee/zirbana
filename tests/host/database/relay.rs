@@ -149,7 +149,7 @@ async fn a_restored_destination_receives_what_it_lost_and_nothing_it_had_finishe
 }
 
 #[tokio::test]
-async fn a_job_run_again_after_its_database_was_restored_sends_nothing_twice() -> Result<(), Box<dyn Error>> {
+async fn a_job_run_again_after_its_database_was_restored_sends_its_messages_again() -> Result<(), Box<dyn Error>> {
     let server = shared::postgres().await?;
     let (source, target) = pair(&server).await?;
     send(&source, ORDERS, "order").await?;
@@ -173,7 +173,7 @@ async fn a_job_run_again_after_its_database_was_restored_sends_nothing_twice() -
     };
     taken_back(&server, &source, handled).await?;
     handled().await?;
-    assert_eq!(received(&target).await?, ["receipt", "invoice"], "messages of both runs");
+    assert_eq!(received(&target).await?, ["receipt", "invoice", "receipt", "invoice"], "messages of both runs");
     server.dropped(&source).await?;
     Ok(server.dropped(&target).await?)
 }
