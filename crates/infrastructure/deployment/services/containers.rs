@@ -3,7 +3,7 @@ use core::net::Ipv4Addr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, PortBinding};
+use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType};
 use itertools::Itertools;
 use nonempty_collections::{NEVec, nev};
 use secrecy::{ExposeSecret, SecretString};
@@ -14,7 +14,7 @@ use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Segment};
 use zirbana_docker::containers::files::Upload;
-use zirbana_docker::containers::ports::bindings;
+use zirbana_docker::containers::ports::{PublishedPort, publish, requested};
 use zirbana_docker::projects::Owner;
 use zirbana_docker::{ContainerSpec, Gateway, Project};
 use zirbana_placement::PlanError;
@@ -73,7 +73,7 @@ impl ServiceInstance<'_> {
                 Ok(vec![(self.name.to_string(), Some(*listen))])
             }
             Definition::Specified(specs) => {
-                let listening = |spec: &ContainerSpec| bindings(spec.body.host_config.as_ref()?.port_bindings.as_ref()).find_map(|(_, _, port)| port);
+                let listening = |spec: &ContainerSpec| requested(spec.body.host_config.as_ref()).find_map(|published| published.port);
                 specs.iter().map(|spec| Ok((spec.identity.clone(), Some(listening(spec).ok_or_else(|| PlanError::unpublished(&self.name, &[]))?)))).collect()
             }
         }
@@ -135,8 +135,7 @@ pub(super) fn specs(
         };
         let direct = ports.get(&port).filter(|_| !is_proxy && !is_proxied).map(|&listen| (port, listen));
         let bound = direct.into_iter().chain(fronts.iter().filter(|_| is_proxy).map(|&(_, listen, _)| (listen, listen)));
-        let binding = |listen: NonZero<u16>| Some(vec![PortBinding { host_ip: Some(Ipv4Addr::LOCALHOST.to_string()), host_port: Some(listen.to_string()) }]);
-        let bindings = bound.map(|(inside, listen)| (format!("{inside}/tcp"), binding(listen))).collect::<HashMap<_, _>>();
+        let bindings = publish(bound.map(|(inside, listen)| PublishedPort::tcp(inside, Ipv4Addr::LOCALHOST.into(), Some(listen))));
         let mount = volume.map(|target| vec![Mount { target: Some(target.to_owned()), typ: Some(MountType::VOLUME), source: Some(unit), ..Mount::default() }]);
         let body = ContainerCreateBody {
             env: Some(env.iter().map(|(variable, value)| format!("{variable}={}", value.expose_secret())).collect()),

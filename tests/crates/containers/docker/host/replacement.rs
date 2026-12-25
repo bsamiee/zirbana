@@ -1,253 +1,213 @@
 use core::assert_matches;
-use core::convert::identity;
 use core::net::Ipv4Addr;
+use core::pin::pin;
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use bollard::models::{ContainerInspectResponse, EndpointSettings, HostConfig, Mount, MountType, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum};
-use bollard::query_parameters::EventsOptions;
-use futures::{StreamExt, TryStreamExt, stream};
-use nonempty_collections::{NEVec, nev};
+use bollard::models::ContainerInspectResponse;
+use futures::TryStreamExt;
+use itertools::Itertools;
+use nonempty_collections::NEVec;
 use rstest::rstest;
+use serde_json::json;
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio::time::timeout;
-use zirbana_docker::containers::files::Upload;
-use zirbana_docker::containers::health::{Check, Probe};
-use zirbana_docker::containers::ports::published;
+use zirbana_docker::containers::exec::Limits;
+use zirbana_docker::containers::health::Probe;
 use zirbana_docker::containers::{id_of, is_running, name_of};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::Plan;
 use zirbana_docker::projects::replacement::{Handover, Retention};
-use zirbana_docker::{ConflictOwner, ContainerSpec, Docker, DockerError, Label, Project};
+use zirbana_docker::{ConflictOwner, ContainerSpec, Docker, DockerError, Project};
 use zirbana_faults::{Fault, Line};
 
-use crate::{BOUND, ENDING, Outcome, PORT, cut, echoing, engine, project, shown, swept};
+use crate::{BOUND, ENDING, ORDERS, Outcome, PORT, STORED, at_each_write, changes, check, cut, echoed, echoing, engine, orders, port, project, refusal, shown, stated};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const STORED: &str = "/data/orders";
-const ORDERS: &[u8] = b"order 37";
+const BESIDE: &[&str] = &["web"];
+const IN_TURN: &[&str] = &["web", "store"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Shape {
-    Beside,
-    InTurn,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Next {
-    Converges,
-    Recovers,
-}
-
-type Held = BTreeMap<String, (String, bool)>;
+type Held = Vec<(Option<&'static str>, String, bool)>;
 
 struct Trial {
     engine: Docker,
     project: Project,
-    shape: Shape,
     home: TempDir,
+    names: &'static [&'static str],
+    drain: Duration = Duration::ZERO,
+    retention: Retention = Retention::Remove,
 }
 
 impl Trial {
-    fn new(shape: Shape) -> Outcome<Self> { Ok(Self { engine: engine()?, project: project("replacement")?, shape, home: TempDir::new_in("/tmp")? }) }
+    fn new(names: &'static [&'static str]) -> Outcome<Self> { Ok(Self { engine: engine()?, project: project("replacement")?, home: TempDir::new_in("/tmp")?, names, .. }) }
 
-    const fn names(&self) -> &'static [&'static str] {
-        match self.shape {
-            Shape::Beside => &["web"],
-            Shape::InTurn => &["web", "store"],
-        }
-    }
-
-    fn spec(&self, name: &str, revision: &str) -> ContainerSpec {
-        let endpoint = EndpointSettings { aliases: Some(vec![name.to_owned()]), ..EndpointSettings::default() };
-        let volume = Mount { typ: Some(MountType::VOLUME), source: Some(self.project.container_name("data")), target: Some("/data".to_owned()), ..Mount::default() };
-        let binding = PortBinding { host_ip: Some(Ipv4Addr::LOCALHOST.to_string()), host_port: None };
-        let host = HostConfig {
-            mounts: (name == "store").then(|| vec![volume]),
-            port_bindings: Some(HashMap::from([(format!("{PORT}/tcp"), Some(vec![binding]))])),
-            restart_policy: Some(RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), ..RestartPolicy::default() }),
-            ..HostConfig::default()
+    fn specs(&self, revision: &str) -> Outcome<Vec<ContainerSpec>> {
+        let (network, volume) = (self.project.network().name, self.project.container_name("data"));
+        let spec = |name: &str| {
+            let body = json!({
+                "Env": [format!("REVISION={revision}")],
+                "NetworkingConfig": { "EndpointsConfig": { (network.as_str()): { "Aliases": [name] } } },
+                "HostConfig": {
+                    "Mounts": (name == "store").then(|| json!([{ "Type": "volume", "Source": volume, "Target": "/data" }])),
+                    "PortBindings": { "80/tcp": [{ "HostIp": "127.0.0.1" }] },
+                    "RestartPolicy": { "Name": "unless-stopped" }
+                }
+            });
+            let probe = Probe { check: Some(check(&format!("nc -z 127.0.0.1 {PORT}"))), within: ENDING };
+            Outcome::Ok(ContainerSpec { probe, drain: self.drain, retention: self.retention, ..stated(echoing(&self.project, name), &body)? })
         };
-        let mut spec = echoing(&self.project, name);
-        spec.body.env = Some(vec![format!("REVISION={revision}")]);
-        spec.body.networking_config = Some(NetworkingConfig { endpoints_config: Some(HashMap::from([(self.project.network().name, endpoint)])) });
-        spec.body.host_config = Some(host);
-        ContainerSpec { probe: Probe { check: Some(Check::Command(nev!["nc".to_owned(), "-z".to_owned(), "127.0.0.1".to_owned(), PORT.to_string()])), within: ENDING }, ..spec }
+        self.names.iter().map(|name| spec(name)).collect()
     }
 
-    async fn converge(&self, docker: &Docker, revision: &str, stated: impl Fn(ContainerSpec) -> ContainerSpec) -> Result<(), NEVec<DockerError>> {
-        self.converge_serving(docker, revision, BTreeSet::new(), stated).await
-    }
-
-    async fn converge_serving(&self, docker: &Docker, revision: &str, serving: BTreeSet<String>, stated: impl Fn(ContainerSpec) -> ContainerSpec) -> Result<(), NEVec<DockerError>> {
-        let set = NEVec::try_from_vec(self.names().iter().map(|name| stated(self.spec(name, revision))).collect());
+    async fn apply(&self, docker: &Docker, specs: &[ContainerSpec], serving: BTreeSet<String>) -> Result<(), NEVec<DockerError>> {
         let observed = Observation { serving, ..docker.observe_project(&self.project, BOUND).await? };
-        docker.apply_plan(&self.project, Plan::new(&self.project, &[], set.as_slice(), &observed)?, BOUND).await.map(drop)
+        docker.apply_plan(&self.project, Plan::new(&self.project, &[], NEVec::try_from_slice(specs).as_slice(), &observed)?, BOUND).await.map(drop)
     }
+
+    async fn converge(&self, docker: &Docker, revision: &str) -> Outcome<()> { Box::pin(self.apply(docker, &self.specs(revision)?, BTreeSet::new())).await.map_err(shown) }
 
     async fn recover(&self) -> Outcome<()> { self.engine.recover_replacements(&self.project, |_| true).await.map_err(shown) }
 
+    async fn containers(&self) -> Outcome<Vec<ContainerInspectResponse>> { Ok(self.engine.observe_project(&self.project, BOUND).await.map_err(shown)?.containers) }
+
     async fn held(&self) -> Outcome<Held> {
-        let observed = self.engine.observe_project(&self.project, BOUND).await.map_err(shown)?;
-        let revision = |held: &ContainerInspectResponse| held.config.as_ref()?.env.as_ref()?.iter().find_map(|entry| entry.strip_prefix("REVISION=")).map(str::to_owned);
-        Ok(observed.containers.iter().map(|held| (name_of(held).unwrap_or_default().to_owned(), (revision(held).unwrap_or_default(), is_running(held)))).collect())
+        let service = |held: &ContainerInspectResponse| self.names.iter().copied().find(|name| name_of(held) == Some(self.project.container_name(name).as_str()));
+        let answers = |held: &ContainerInspectResponse| {
+            let joined = held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref()?.get(&self.project.network().name));
+            is_running(held) && joined.and_then(|endpoint| endpoint.aliases.as_deref()).unwrap_or_default().iter().any(|alias| self.names.contains(&alias.as_str()))
+        };
+        Ok(self.containers().await?.iter().map(|held| (service(held), revision(held).to_owned(), answers(held))).sorted().collect())
     }
 
-    async fn id(&self, name: &str) -> Outcome<String> {
-        let held = self.engine.container(&self.project.container_name(name)).await?.ok_or_else(|| format!("nothing is named {name}"))?;
-        Ok(id_of(&held)?.to_owned())
+    fn serving(&self, revision: &str, aside: &[(&str, bool)]) -> Held {
+        let aside = aside.iter().map(|&(earlier, running)| (None, earlier.to_owned(), running));
+        aside.chain(self.names.iter().map(|&name| (Some(name), revision.to_owned(), true))).sorted().collect()
     }
 
-    fn serving(&self, revision: &str) -> Held { self.names().iter().map(|name| (self.project.container_name(name), (revision.to_owned(), true))).collect() }
+    async fn interrupted(&self, line: &Arc<Line>) -> Outcome<Held> {
+        self.converge(&self.engine, "first").await?;
+        if self.names == IN_TURN {
+            self.engine.upload(&self.project.container_name("store"), &[orders()]).await?;
+        }
+        let (docker, _wire) = cut(self.home.path(), line)?;
+        drop(line.until_killed(self.converge(&docker, "second")).await);
+        if line.lives() {
+            docker.finished().await;
+        }
+        self.held().await
+    }
 
     async fn settles(&self, line: &Line) -> Outcome<()> {
-        self.converge(&self.engine, "second", identity).await.map_err(|failures| format!("the next run: {failures:?}"))?;
-        assert_eq!(self.held().await?, self.serving("second"), "the next run after {line}");
+        self.converge(&self.engine, "second").await.map_err(|failure| format!("the next run: {failure}"))?;
+        assert_eq!(self.held().await?, self.serving("second", &[]), "the next run after {line}");
         let (refusing, _wire) = cut(self.home.path(), &Arc::new(Line::new(Fault::Unsent, 0)))?;
-        self.converge(&refusing, "second", identity).await.map_err(|failures| format!("a run that has nothing to do writes: {failures:?}"))?;
-        if self.shape == Shape::InTurn {
-            assert_eq!(self.engine.read_file(&self.project.container_name("store"), STORED, 64).await?.as_deref(), Some(ORDERS), "the volume after {line}");
+        self.converge(&refusing, "second").await.map_err(|failure| format!("a run that has nothing to do writes: {failure}"))?;
+        if self.names == IN_TURN {
+            assert_eq!(self.engine.read_file(&self.project.container_name("store"), STORED, Limits { .. }).await?.as_deref(), Some(ORDERS), "the volume after {line}");
         }
         Ok(())
     }
 
-    async fn interrupted(&self, line: &Arc<Line>) -> Outcome<Held> {
-        self.converge(&self.engine, "first", identity).await.map_err(shown)?;
-        if self.shape == Shape::InTurn {
-            let orders = Upload { path: STORED.to_owned(), bytes: ORDERS.to_vec().into(), .. };
-            self.engine.upload(&self.project.container_name("store"), &[orders]).await?;
-        }
-        let (docker, _wire) = cut(self.home.path(), line)?;
-        drop(line.until_killed(Box::pin(self.converge(&docker, "second", identity))).await);
-        self.held().await
-    }
-
     async fn kept(&self) -> Outcome<[String; 2]> {
-        self.converge(&self.engine, "first", identity).await.map_err(shown)?;
-        let first = self.id("web").await?;
-        self.converge(&self.engine, "second", keeping).await.map_err(shown)?;
-        Ok([first, self.id("web").await?])
+        let web = async || Outcome::Ok(self.engine.container(&self.project.container_name("web")).await?.and_then(|held| held.id).ok_or("nothing is named web")?);
+        self.converge(&self.engine, "first").await?;
+        let first = web().await?;
+        self.converge(&self.engine, "second").await?;
+        Ok([first, web().await?])
     }
 }
 
-fn keeping(spec: ContainerSpec) -> ContainerSpec { ContainerSpec { retention: Retention::Keep, ..spec } }
-
-async fn echoed(client: &mut TcpStream) -> io::Result<()> {
-    client.write_all(b"order").await?;
-    let mut answer = [0; 5];
-    client.read_exact(&mut answer).await?;
-    (answer == *b"order").ok_or_else(|| io::Error::other(format!("the server answered {}", answer.escape_ascii())))
+fn revision(held: &ContainerInspectResponse) -> &str {
+    let environment = held.config.as_ref().and_then(|config| config.env.as_deref()).unwrap_or_default();
+    environment.iter().find_map(|entry| entry.strip_prefix("REVISION=")).unwrap_or_default()
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::killed_beside(Shape::Beside, Fault::KilledAfter, Next::Converges)]
-#[case::killed_in_turn(Shape::InTurn, Fault::KilledAfter, Next::Recovers)]
-#[case::dropped(Shape::Beside, Fault::Dropped, Next::Recovers)]
-#[case::unanswered(Shape::Beside, Fault::Unanswered, Next::Converges)]
+#[case::killed(BESIDE, Fault::KilledAfter, false)]
+#[case::unanswered(BESIDE, Fault::Unanswered, false)]
+#[case::dropped_and_recovered(IN_TURN, Fault::Dropped, false)]
+#[case::killed_and_no_longer_ready(BESIDE, Fault::KilledAfter, true)]
+#[case::killed_and_recovered_though_no_longer_ready(IN_TURN, Fault::KilledAfter, true)]
 #[tokio::test]
-async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] shape: Shape, #[case] fault: Fault, #[case] next: Next) -> Outcome<()> {
+async fn a_replacement_cut_at_any_write_is_finished_by_the_next_run(#[case] names: &'static [&'static str], #[case] fault: Fault, #[case] stops: bool) -> Outcome<()> {
     let trial = async |line: &Arc<Line>| {
-        let trial = Trial::new(shape)?;
-        let left = Box::pin(trial.interrupted(line)).await?;
-        assert!(shape == Shape::InTurn || left.values().any(|(_, running)| *running), "nothing serves after {line}: {left:?}");
-        if next == Next::Recovers {
-            trial.recover().await?;
-            let recovered = trial.held().await?;
-            assert!(["first", "second"].map(|revision| trial.serving(revision)).contains(&recovered), "recovery after {line} leaves {recovered:?}");
+        let trial = Trial::new(names)?;
+        let left = trial.interrupted(line).await?;
+        assert!(names == IN_TURN || left.iter().any(|(.., running)| *running), "nothing serves after {line}: {left:?}");
+        for held in trial.containers().await?.iter().filter(|held| stops && revision(held) == "second") {
+            trial.engine.stop(id_of(held)?).await?;
         }
-        trial.settles(line).await
-    };
-    swept(fault, async |line| Box::pin(trial(line)).await).await
-}
-
-#[rstest]
-#[case::planned(Shape::Beside, Next::Converges)]
-#[case::recovered(Shape::InTurn, Next::Recovers)]
-#[tokio::test]
-async fn a_replacement_whose_candidates_stopped_after_it_was_cut_keeps_every_name(#[case] shape: Shape, #[case] next: Next) -> Outcome<()> {
-    let trial = async |line: &Arc<Line>| {
-        let trial = Trial::new(shape)?;
-        let left = Box::pin(trial.interrupted(line)).await?;
-        stream::iter(left.iter().filter(|(_, (revision, _))| revision == "second")).map(Ok).try_for_each(|(name, _)| trial.engine.stop(name)).await?;
-        if next == Next::Recovers {
+        if names == IN_TURN {
             trial.recover().await?;
             let recovered = trial.held().await?;
-            let firsts = left.values().filter(|(revision, _)| revision == "first").count();
-            let is_whole = if firsts == trial.names().len() { recovered == trial.serving("first") } else { recovered.keys().eq(trial.serving("second").keys()) };
+            let only_goes_forward = stops && left.iter().filter(|(_, held, _)| held == "first").count() < names.len();
+            let has_each_name = recovered.iter().map(|(name, ..)| *name).eq(trial.serving("second", &[]).iter().map(|(name, ..)| *name));
+            let is_whole = ["first", "second"].map(|version| trial.serving(version, &[])).contains(&recovered) || only_goes_forward && has_each_name;
             assert!(is_whole, "recovery after {line} turned {left:?} into {recovered:?}");
         }
         trial.settles(line).await
     };
-    swept(Fault::KilledAfter, async |line| Box::pin(trial(line)).await).await
+    at_each_write(fault, trial).await
 }
 
 #[rstest]
-#[case::rolled_back(Handover::RollBack)]
-#[case::completed(Handover::Complete)]
-#[case::archived(Handover::Archive)]
+#[case::rolled_back(Handover::RollBack, "first", &[])]
+#[case::completed(Handover::Complete, "second", &[])]
+#[case::archived(Handover::Archive, "second", &[("first", true)])]
 #[tokio::test]
-async fn a_kept_predecessor_stays_until_its_handover_ends_as_asked_though_it_is_cut_at_any_write(#[case] handover: Handover) -> Outcome<()> {
+async fn a_kept_predecessor_stays_until_its_handover_ends_as_asked_though_it_is_cut_at_any_write(#[case] handover: Handover, #[case] serving: &str, #[case] aside: &[(&str, bool)]) -> Outcome<()> {
     let trial = async |line: &Arc<Line>| {
-        let trial = Trial::new(Shape::Beside)?;
-        let ([first, _], web) = (trial.kept().await?, trial.project.container_name("web"));
+        let trial = Trial { retention: Retention::Keep, ..Trial::new(BESIDE)? };
+        let ([first, second], web) = (trial.kept().await?, trial.project.container_name("web"));
         trial.recover().await?;
         assert_eq!(trial.engine.predecessors(&trial.project, &web).await?, core::slice::from_ref(&first), "recovery leaves a kept predecessor");
+        let listed = trial.engine.project_containers(&trial.project).await?;
+        assert_eq!(listed.into_iter().filter(|held| trial.project.runs_currently(held)).filter_map(|held| held.id).collect::<Vec<_>>(), [second], "a predecessor is not the current version");
         let (docker, _wire) = cut(trial.home.path(), line)?;
         drop(line.until_killed(docker.settle(&trial.project, &web, handover)).await);
         trial.engine.settle(&trial.project, &web, handover).await.map_err(shown)?;
-        let serving = trial.serving(if handover == Handover::RollBack { "first" } else { "second" });
-        let archived = (handover == Handover::Archive).then(|| (format!("{}.retained.{first}", trial.project.namespace), ("first".to_owned(), false)));
-        assert_eq!(trial.held().await?, serving.into_iter().chain(archived).collect(), "{handover:?} after {line}");
+        if handover == Handover::Archive {
+            trial.engine.launch(&first).await?;
+        }
+        assert_eq!(trial.held().await?, trial.serving(serving, aside), "{handover:?} after {line}");
         Ok(())
     };
-    swept(Fault::KilledAfter, async |line| Box::pin(trial(line)).await).await
+    at_each_write(Fault::KilledAfter, trial).await
 }
 
 #[rstest]
 #[tokio::test]
-async fn candidates_that_never_become_ready_leave_their_predecessors_serving(#[values(Shape::Beside, Shape::InTurn)] shape: Shape) -> Outcome<()> {
-    let trial = Trial::new(shape)?;
-    trial.converge(&trial.engine, "first", identity).await.map_err(shown)?;
-    let unready = |spec: ContainerSpec| match trial.names().last() {
-        Some(last) if spec.identity == *last => ContainerSpec { probe: Probe { check: Some(Check::Command(nev!["false".to_owned()])), within: Duration::from_secs(2) }, ..spec },
-        _ => spec,
-    };
-    let refused = trial.converge(&trial.engine, "second", unready).await.map_err(Vec::from);
-    assert_matches!(refused.as_ref().map_err(Vec::as_slice), Err([DockerError::NotReady { name, .. }]) if trial.names().last().is_some_and(|last| *name == trial.project.container_name(last)));
-    assert_eq!(trial.held().await?, trial.serving("first"));
+async fn candidates_that_never_become_ready_leave_their_predecessors_serving(#[values(BESIDE, IN_TURN)] names: &'static [&'static str]) -> Outcome<()> {
+    let trial = Trial::new(names)?;
+    trial.converge(&trial.engine, "first").await?;
+    let mut specs = trial.specs("second")?;
+    let last = specs.last_mut().ok_or("a trial has a container")?;
+    last.probe = Probe { check: Some(check("false")), within: Duration::from_secs(2) };
+    let unready = last.name.clone();
+    let refused = refusal(trial.apply(&trial.engine, &specs, BTreeSet::new()).await)?;
+    assert_matches!(refused, DockerError::NotReady { name, .. } if name == unready);
+    assert_eq!(trial.held().await?, trial.serving("first", &[]));
     Ok(())
 }
 
 #[rstest]
-#[case::the_current_version(&[1], &[("second", true), ("first", false)])]
-#[case::the_previous_version(&[0], &[("first", true)])]
+#[case::the_current_one(&[1], "third", &[("first", false), ("second", true)])]
+#[case::the_previous_one(&[0], "third", &[("first", true)])]
+#[case::both(&[0, 1], "second", &[("first", true)])]
 #[tokio::test]
-async fn a_version_replaced_again_keeps_the_containers_clients_use(#[case] used: &[usize], #[case] kept: &[(&str, bool)]) -> Outcome<()> {
-    let trial = Trial::new(Shape::Beside)?;
+async fn a_version_that_clients_use_outlives_the_next_replacement(#[case] used: &[usize], #[case] serving: &str, #[case] aside: &[(&str, bool)]) -> Outcome<()> {
+    let trial = Trial { retention: Retention::Keep, ..Trial::new(BESIDE)? };
     let ids = trial.kept().await?;
-    let serving = used.iter().filter_map(|&index| ids.get(index).cloned()).collect();
-    trial.converge_serving(&trial.engine, "third", serving, keeping).await.map_err(shown)?;
-    let mut held = trial.held().await?;
-    assert_eq!(held.remove(&trial.project.container_name("web")), Some(("third".to_owned(), true)));
-    assert_eq!(held.values().map(|(revision, running)| (revision.as_str(), *running)).collect::<BTreeSet<_>>(), kept.iter().copied().collect());
-    Ok(())
-}
-
-#[tokio::test]
-async fn nothing_replaces_a_version_while_clients_use_both_it_and_its_predecessor() -> Outcome<()> {
-    let trial = Trial::new(Shape::Beside)?;
-    let serving = trial.kept().await?.into();
-    let before = trial.held().await?;
-    let refused = trial.converge_serving(&trial.engine, "third", serving, keeping).await.map_err(Vec::from);
-    assert_matches!(refused.as_ref().map_err(Vec::as_slice), Err([DockerError::Conflict(conflicts)]) if conflicts.first().owner == ConflictOwner::Serving);
-    assert_eq!(trial.held().await?, before);
+    let replaced = trial.apply(&trial.engine, &trial.specs("third")?, used.iter().filter_map(|&index| ids.get(index).cloned()).collect()).await;
+    let is_serving = |failure: &DockerError| matches!(failure, DockerError::Conflict(conflicts) if conflicts.first().owner == ConflictOwner::Serving);
+    assert_eq!(replaced.as_ref().err().map(|failures| failures.iter().all(is_serving)), (serving == "second").then_some(true), "{replaced:?}");
+    assert_eq!(trial.held().await?, trial.serving(serving, aside));
     Ok(())
 }
 
@@ -256,22 +216,23 @@ async fn nothing_replaces_a_version_while_clients_use_both_it_and_its_predecesso
 #[case::until_the_drain_ends(Duration::from_secs(1), false)]
 #[tokio::test]
 async fn a_predecessor_serves_the_connections_it_accepted(#[case] drain: Duration, #[case] closes: bool) -> Outcome<()> {
-    let trial = Trial::new(Shape::Beside)?;
-    trial.converge(&trial.engine, "first", |spec| ContainerSpec { drain, ..spec }).await.map_err(shown)?;
+    let trial = Trial { drain, ..Trial::new(BESIDE)? };
+    trial.converge(&trial.engine, "first").await?;
     let web = trial.project.container_name("web");
-    let port = published(trial.engine.container(&web).await?.as_slice()).into_iter().next().ok_or("Docker published no port")?;
-    let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port.get())).await?;
+    let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, port(&trial.engine, &web).await?)).await?;
     echoed(&mut client).await?;
-    let filters = HashMap::from([("event".to_owned(), vec!["rename".to_owned()]), ("label".to_owned(), vec![format!("{}={}", trial.project.namespace.key(Label::Project), trial.project)])]);
-    let mut renames = trial.engine.api().events(Some(EventsOptions { filters: Some(filters), ..EventsOptions::default() }));
+    let mut renames = pin!(changes(&trial.engine, &trial.project, &["rename"]));
     let using = async {
-        while renames.try_next().await?.and_then(|event| event.actor?.attributes?.remove("name")).ok_or("Docker ended its events")? != web {}
+        while renames.try_next().await?.ok_or("Docker ended its events")?.1 != web {}
+        if closes {
+            assert!(timeout(Duration::from_secs(1), client.read(&mut [0])).await.is_err(), "the predecessor left its client");
+        }
         echoed(&mut client).await?;
         Outcome::Ok((!closes).then_some(client))
     };
-    let (replaced, used) = timeout(ENDING * 4, async { tokio::join!(trial.converge(&trial.engine, "second", identity), using) }).await?;
-    replaced.map_err(shown)?;
+    let (replaced, used) = timeout(ENDING * 4, async { tokio::join!(trial.converge(&trial.engine, "second"), using) }).await?;
+    replaced?;
     drop(used?);
-    assert_eq!(trial.held().await?, trial.serving("second"));
+    assert_eq!(trial.held().await?, trial.serving("second", &[]));
     Ok(())
 }

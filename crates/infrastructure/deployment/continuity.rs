@@ -3,6 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::OptionFuture;
+use jiff::Timestamp;
 use oci_spec::distribution::Reference;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,7 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::Store;
 use zirbana::reference::{Address, Segment};
-use zirbana_backup::{Archive, ArchiveFormat, Capture, Repository, RepositoryError, Subject};
+use zirbana_backup::{Archive, ArchiveFormat, Capture, Repository, RepositoryError, Subject, Unread};
 use zirbana_docker::{Docker, DockerError};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
@@ -36,7 +37,7 @@ use crate::host::{Host, Run};
 use crate::operator::Operator;
 use crate::ownership::NAMESPACE;
 use crate::plan::{Target, placement};
-use crate::requests::ArchiveId;
+use crate::requests::backups::ArchiveId;
 use crate::services::ServiceTarget;
 use crate::state::{Claim, claimed};
 
@@ -117,6 +118,8 @@ fn shares<P>(instances: &[Instance<P>]) -> impl Iterator<Item = (&Instance<P>, &
 pub struct Backups {
     pub archives: Vec<Archive>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unread: Vec<Unread>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub failures: Vec<Failure>,
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub excluded: BTreeSet<Exclusion>,
@@ -136,6 +139,7 @@ impl Backups {
 impl fmt::Display for Backups {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.archives.iter().try_for_each(|Archive { subject, id, captured, bytes, .. }| writeln!(out, "{subject}  {id}  {captured}  {}", bytesize::ByteSize(*bytes)))?;
+        self.unread.iter().try_for_each(|unread| writeln!(out, "{unread}"))?;
         self.failures.iter().try_for_each(|failure| writeln!(out, "{}: {}", failure.database, failure.reason))?;
         self.excluded.iter().try_for_each(|share| writeln!(out, "Outside archive coverage, {share}"))
     }
@@ -204,15 +208,20 @@ async fn saved(
 ) -> Result<Backups, DeploymentError> {
     let mut report = Backups { excluded, ..Backups::default() };
     for database in databases {
-        let failure = match DeploymentError::contained(save(&database).await)? {
+        let failures = match DeploymentError::contained(save(&database).await)? {
             Ok(saved) => {
-                let expired = OptionFuture::from(schedule.map(|schedule| storage.retain(&saved.subject, schedule.keep, bound))).await.transpose();
+                let swept = OptionFuture::from(schedule.map(async |BackupSchedule { every, keep }| {
+                    let retained = storage.retain(&saved.subject, keep, bound).await;
+                    let abandoned = Timestamp::now().saturating_sub(*every.as_ref()).unwrap_or(Timestamp::MIN);
+                    [retained.err(), storage.discard_unfinished(&saved.subject, |_, received| received < abandoned, bound).await.err()]
+                }));
+                let left = swept.await.into_iter().flatten().flatten().map(DeploymentError::from).collect::<Vec<_>>();
                 report.archives.push(saved);
-                expired.err().map(DeploymentError::from)
+                left
             }
-            Err(source) => Some(source),
+            Err(source) => vec![source],
         };
-        report.failures.extend(failure.map(|source| Failure { database, reason: std::error::Report::new(source).to_string() }));
+        report.failures.extend(failures.into_iter().map(|source| Failure { database: database.clone(), reason: std::error::Report::new(source).to_string() }));
     }
     Ok(report)
 }
@@ -229,7 +238,7 @@ async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository, data
             let id = match pending {
                 Some(id) => {
                     claim.require_current().await?;
-                    storage.discard_unfinished(&subject, |upload, _| upload == id).await?;
+                    storage.discard_unfinished(&subject, |upload, _| upload == id, run.parallel).await?;
                     id
                 }
                 None => claim.record(address, |held| held.intend(Action::Run, Value::Null, database.name.as_str().into())).await?,
@@ -245,7 +254,11 @@ async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository, data
 pub async fn backups(run: &Run, document: &Document, environment: &Name, host: &Host, selected: Option<&Database>) -> Result<Backups, DeploymentError> {
     let named = crate::plan::environment(document, environment)?;
     let operator = Operator::open(run, document, Some(named), host, Scope::Backup).await?;
-    run.bounded(async || Ok(Backups { archives: storage(&operator, named).await?.list(selected.map(Database::subject).as_ref(), run.parallel).await?, ..Backups::default() })).await
+    run.bounded(async || {
+        let (archives, unread) = storage(&operator, named).await?.list(selected.map(Database::subject).as_ref(), run.parallel).await?;
+        Ok(Backups { archives, unread, ..Backups::default() })
+    })
+    .await
 }
 
 async fn storage(operator: &Operator<'_>, named: &Environment) -> Result<Repository, DeploymentError> {
@@ -267,7 +280,7 @@ pub async fn verify(run: &Run, document: &Document, environment: &Name, host: &H
         let (storage, subject) = (storage(&operator, named).await?, database.subject());
         let archive = match archive {
             ArchiveId::Exact(id) => storage.find(&subject, id).await?.ok_or_else(|| RepositoryError::Missing { subject, id })?,
-            ArchiveId::Latest => storage.list(Some(&subject), run.parallel).await?.into_iter().next().ok_or_else(|| DeploymentError::NoArchive(database.clone()))?,
+            ArchiveId::Latest => storage.latest(&subject).await?.ok_or_else(|| DeploymentError::NoArchive(database.clone()))?,
         };
         let source = archive.read_description::<Snapshot>()?;
         let state = OptionFuture::from(machine.map(|_| operator.state())).await.transpose()?.unwrap_or_default();

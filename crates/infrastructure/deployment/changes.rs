@@ -3,7 +3,7 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,7 +16,7 @@ use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::project::{Declaration, Document};
 use zirbana::reference::{Address, Kind, Origin, Segment};
-use zirbana_costs::prices::{Measure, Period, Price};
+use zirbana_costs::prices::{self, Measure, Period, Price};
 use zirbana_placement::catalog::{Routing, interface};
 use zirbana_placement::dependencies::{Dependencies, Relation};
 use zirbana_placement::resources::Run;
@@ -27,7 +27,7 @@ use zirbana_provisioning::record::Record;
 use crate::DeploymentError;
 use crate::ingress::edge::tunnels;
 use crate::record::Record as Services;
-use crate::state::Snapshot;
+use crate::state::{Snapshot, is_released};
 use crate::worker::exchanges;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -172,7 +172,7 @@ fn effects(change: &Change<Address, Value>, live: Option<&Live>, prices: Option<
 }
 
 fn charges(prices: &[Price]) -> Option<Vec<Charge>> {
-    let price = prices.iter().filter(|price| price.measure == Measure::Item).exactly_one().ok()?;
+    let price = prices.iter().filter(|price| price.measure == Measure::Item && price.charge != prices::Charge::Cap).exactly_one().ok()?;
     let per = match (price.period, price.count) {
         (Period::Once, _) => None,
         (period, 1) => Some(period.to_string()),
@@ -209,20 +209,27 @@ impl Decisions<'_> {
         let withheld = self.refusals.keys().map(|subject| (subject.clone(), Wanted::step(subject.clone(), Action::Run)));
         let wanted = withheld.chain(stated.clone()).collect::<BTreeMap<_, _>>();
         let withholds = |by: &Address, address: &Address| regions.get(by).is_some_and(|region| region.contains(address));
-        let related = |of: &Wanted, relation: Order| {
-            let is_named = |on: &Wanted| relation == Order::Needs && (of.needs.contains(&on.address) || withholds(&on.address, &of.address));
+        let related = |of: &Wanted| -> (BTreeSet<_>, BTreeSet<_>) {
             let others = wanted.values().filter(|on| on.address != of.address && !withholds(&of.address, &on.address));
-            others.filter(|on| is_named(on) || order(of, on) == Some(relation)).map(|on| on.address.clone()).collect::<BTreeSet<_>>()
+            let ordered = others.filter_map(|on| {
+                let is_named = of.needs.contains(&on.address) || withholds(&on.address, &of.address);
+                Some((if is_named { Order::Needs } else { order(of, on)? }, on.address.clone()))
+            });
+            ordered.partition_map(|(relation, on)| match relation {
+                Order::Needs => Either::Left(on),
+                Order::After => Either::Right(on),
+            })
         };
         let decided = wanted.iter().map(|(address, wanted)| {
-            let change = Change { dependencies: related(wanted, Order::Needs), after: related(wanted, Order::After), ..self.decided(wanted) };
+            let (dependencies, after) = related(wanted);
+            let change = Change { dependencies, after, ..self.decided(wanted) };
             let change = Change { observed: live(address).map(|seen| seen.shown.clone()).filter(|shown| !shown.is_null()), ..change };
             (address, if refused.contains_key(address) { Change { action: Action::Run, recorded: false, basis: None, ..change } } else { change })
         });
         let decided = decided.collect::<BTreeMap<_, _>>();
         let changes = decided.iter().map(|(address, change)| {
             let is_reconciled = matches!(wanted.get(*address), Some(Wanted { goal: Goal::Workload | Goal::Recorded, .. }));
-            let change = self.settled(change.clone(), self.renewal(&decided, address).filter(|_| is_reconciled), stays(address));
+            let change = self.settled(change.clone(), self.renewal(&decided, address).filter(|_| is_reconciled), (is_reconciled, stays(address)));
             let (interruption, data, cost) = effects(&change, live(address), priced(address));
             Change { observed: change.observed.filter(|_| change.action.is_change()), interruption, data, cost, ..change }
         });
@@ -275,15 +282,17 @@ impl Decisions<'_> {
         }
     }
 
-    fn settled(&self, change: Change<Address, Value>, by: Option<&Address>, stays: bool) -> Change<Address, Value> {
+    fn settled(&self, change: Change<Address, Value>, by: Option<&Address>, (is_reconciled, stays): (bool, bool)) -> Change<Address, Value> {
         let record = self.state.record(&change.address);
-        let next = match (change.action, by) {
-            (Action::Check, Some(by)) => Change { action: Action::Update, reason: Reason::Required(by.to_string()), recorded: true, basis: record.and_then(Record::basis), ..change },
-            _ => change,
+        let standing = record.and_then(|record| record.standing.as_ref());
+        let is_rebound = standing.is_none_or(|request| change.needs() != request.dependencies.iter().collect());
+        let due = by.map(|by| Reason::Required(by.to_string())).or_else(|| (is_reconciled && standing.is_some() && is_rebound).then_some(Reason::Standing));
+        let next = match due.filter(|_| change.action == Action::Check) {
+            Some(reason) => Change { action: Action::Update, reason, recorded: true, basis: record.and_then(Record::basis), ..change },
+            None => change,
         };
         let is_kept = next.recorded && (next.action == Action::Keep || next.action == Action::Update && stays);
-        let is_rebound = || record.and_then(|record| record.standing.as_ref()).is_none_or(|request| next.needs() != request.dependencies.iter().collect());
-        match is_kept.then(is_rebound) {
+        match is_kept.then_some(is_rebound) {
             None => next,
             Some(false) => Change { action: Action::Keep, reason: Reason::Standing, ..next },
             Some(true) => Change { action: Action::Update, reason: Reason::Standing, ..next },
@@ -311,7 +320,8 @@ impl Decisions<'_> {
 pub(crate) fn change(state: &Snapshot, address: Address, action: Action, work: Value) -> Change<Address, Value> {
     let record = state.record(&address);
     let open = record.and_then(Record::open);
-    let action = open.filter(|request| request.receipt.is_some()).map_or(action, |request| request.action);
+    let is_replaced = action == Action::Remove && is_released(&address);
+    let action = open.filter(|request| request.receipt.is_some() && !is_replaced).map_or(action, |request| request.action);
     let within = nature(&address, &work).within.and_then(|within| SignedDuration::try_from(within).ok());
     let reason = match (open, action) {
         (Some(_), _) => Reason::Unfinished,

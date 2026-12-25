@@ -11,6 +11,7 @@ use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 use zirbana::decoding::read;
+use zirbana_docker::containers::ports::published;
 use zirbana_docker_tests::Object;
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 
@@ -227,8 +228,7 @@ async fn protection_outlasts_a_backup() -> Result<(), Box<dyn Error>> {
         let server = ["mini", "-s3", "-ip=127.0.0.1", "-ip.bind=0.0.0.0", "-s3.port=8333", "-webdav=false", "-admin.ui=false"];
         native(&[&options[..], &server].concat(), "").await?;
         trial.inside(&archives, "until echo 's3.bucket.create -name archives' | weed shell && echo 's3.bucket.list' | weed shell | grep -q archives; do sleep 0.2; done").await?;
-        let held = trial.docker.container(&archives).await?.and_then(|held| held.network_settings).ok_or("the archive server has no network")?;
-        let port = zirbana_docker::containers::ports::bindings(held.ports.as_ref()).find_map(|(.., port)| port).ok_or("the archive server publishes no port")?;
+        let port = published(trial.docker.container(&archives).await?.as_slice()).into_iter().next().ok_or("the archive server publishes no port")?;
         let definition = trial.author.path().join("backend.ts");
         let store = json!({ "store": { "s3Compatible": { "bucket": "archives", "endpoint": format!("http://127.0.0.1:{port}"), "region": "us-east-1" } } });
         fs_err::write(&definition, fs_err::read_to_string(&definition)?.replace(r#""id":"environment:production""#, &format!(r#""id":"environment:production","backup":{store}"#)))?;
@@ -236,12 +236,20 @@ async fn protection_outlasts_a_backup() -> Result<(), Box<dyn Error>> {
         trial.converge().await?;
         succeeded(trial.run(&["backup", "create", trial.environment.as_ref()]).await?)?;
         let plan = String::from_utf8(succeeded(trial.run(&["plan", trial.environment.as_ref()]).await?)?)?;
-        trial.define(&[neighbor], &[], &[])?;
+        assert!(plan.contains("nothing to change"), "{plan}");
         trial.converge().await?;
-        let destroyed = trial.destroy(&["app:shop/database:db".to_owned()]).await?;
-        let (is_held, volumes) = (trial.holds("app:shop/database:db").await?, trial.volumes().await?);
-        let report = format!("{}{}", String::from_utf8_lossy(&destroyed.stdout), String::from_utf8_lossy(&destroyed.stderr));
-        assert!(plan.contains("nothing to change") && is_held && volumes.len() == 1, "{plan}\n{volumes:?}\n{report}");
+        let released: Value = guarded.to_string().replace(r#""protect":true"#, r#""protect":false"#).parse()?;
+        for (declared, is_kept) in [(None, true), (Some(guarded), true), (Some(released), false)] {
+            if let Some(shop) = declared {
+                trial.define(&[neighbor.clone(), shop], &[], &[])?;
+                trial.converge().await?;
+            }
+            trial.define(core::slice::from_ref(&neighbor), &[], &[])?;
+            trial.converge().await?;
+            let destroyed = trial.destroy(&["app:shop/database:db".to_owned()]).await?;
+            let held = (trial.holds("app:shop/database:db").await?, trial.volumes().await?.len());
+            assert_eq!(held, (is_kept, usize::from(is_kept)), "{}{}", String::from_utf8_lossy(&destroyed.stdout), String::from_utf8_lossy(&destroyed.stderr));
+        }
         Ok(())
     }))
     .await

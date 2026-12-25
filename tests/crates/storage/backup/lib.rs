@@ -48,12 +48,12 @@ pub async fn a_cut_backup_keeps_what_it_reports(line: &Line, prefix: &str, whole
         whole.save(capture(subject, id, earlier.path())).await?;
     }
     let run = async |repository: &Repository| {
-        repository.discard_unfinished(&orders, |upload, _| upload == third).await?;
+        repository.discard_unfinished(&orders, |upload, _| upload == third, NonZero::<usize>::MIN).await?;
         repository.save(capture(&orders, third, latest.path())).await?;
         repository.retain(&orders, const { NonZero::new(2).unwrap() }, NonZero::<usize>::MIN).await
     };
     let ended = line.until_killed(run(&cut)).await;
-    let listed = whole.list(Some(&orders), NonZero::<usize>::MIN).await?;
+    let (listed, _) = whole.list(Some(&orders), NonZero::<usize>::MIN).await?;
     assert!(listed.len() >= 2, "{} archives are left after {ended:?}", listed.len());
     for archive in &listed {
         let bytes = opened(&whole, archive).await?;
@@ -61,19 +61,19 @@ pub async fn a_cut_backup_keeps_what_it_reports(line: &Line, prefix: &str, whole
     }
     for _ in 0..2 {
         run(&whole).await?;
-        let kept = whole.list(Some(&orders), NonZero::<usize>::MIN).await?;
-        assert_eq!(kept.iter().map(|archive| archive.id).collect::<Vec<_>>(), [third, second], "the newest two stay after {ended:?}");
+        let (kept, unread) = whole.list(Some(&orders), NonZero::<usize>::MIN).await?;
+        assert_eq!((kept.iter().map(|archive| archive.id).collect::<Vec<_>>(), unread), (vec![third, second], Vec::new()), "the newest two stay after {ended:?}");
         for (archive, original) in kept.iter().zip([&large, &small]) {
             assert!(opened(&whole, archive).await? == *original, "archive {} differs from its file", archive.id);
         }
     }
-    assert_eq!(whole.list(None, NonZero::<usize>::MIN).await?.len(), 3, "the archive of another database stays");
+    assert_eq!(whole.list(None, NonZero::<usize>::MIN).await?.0.len(), 3, "the archive of another database stays");
     Ok(())
 }
 
 pub async fn an_archive_keeps_its_first_contents(prefix: &str, store: Arc<dyn Store>) -> Result<(), RepositoryError> {
-    let (repository, orders) = (Repository::new(store, prefix.to_owned(), FORMAT), subject("orders"));
-    for length in [0, 1, 200_001] {
+    let (repository, orders, copy) = (Repository::new(store, prefix.to_owned(), FORMAT), subject("orders"), NamedTempFile::new()?);
+    for length in [200_001, 1, 0] {
         let (id, original) = (Uuid::new_v4(), contents(length));
         let (source, longer) = (file(&original)?, file(&contents(length + 1))?);
         let changed = original.split_last().map(|(last, rest)| file(&[rest, &[last ^ 1]].concat())).transpose()?;
@@ -86,7 +86,11 @@ pub async fn an_archive_keeps_its_first_contents(prefix: &str, store: Arc<dyn St
             let stated = format!("{other:?}");
             assert_matches!(repository.save(other).await, Err(RepositoryError::Conflict { id: refused, .. }) if refused == id, "{stated} over {length} bytes");
         }
-        assert!(opened(&repository, &saved).await? == original, "{length} bytes changed");
+        let damaged = Archive { sha256: String::new(), ..saved.clone() };
+        let refused = repository.open(&damaged, copy.as_file().try_clone()?).await;
+        assert_matches!(refused, Err(RepositoryError::Damaged { id: named, .. }) if named == id, "{length} bytes that differ from their digest");
+        repository.open(&saved, copy.as_file().try_clone()?).await?;
+        assert!(fs_err::read(copy.path())? == original, "{length} bytes changed, or the file holds more than the archive");
     }
     Ok(())
 }

@@ -3,14 +3,16 @@ use core::num::NonZero;
 use std::collections::{BTreeSet, HashMap};
 
 use async_trait::async_trait;
-use bollard::models::{
-    ContainerCreateBody, ContainerInspectResponse, EndpointSettings, ExecConfig, HostConfig, Mount, MountType, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum, VolumeCreateRequest,
-};
+use bollard::models::{ContainerCreateBody, ContainerInspectResponse, ExecConfig, HostConfig, Mount, MountType, VolumeCreateRequest};
 use futures::future::OptionFuture;
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana::route::{Acme, Ingress};
-use zirbana_docker::containers::{is_running, name_of};
+use zirbana_docker::containers::exec::Limits;
+use zirbana_docker::containers::files::Upload;
+use zirbana_docker::containers::health::{Check, Probe};
+use zirbana_docker::containers::ports::{PublishedPort, publish};
+use zirbana_docker::containers::{is_running, labels, name_of, ports};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::replacement::{Handover, Retention};
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Label, Project};
@@ -21,7 +23,7 @@ use zirbana_reverse_proxy::traefik::{Host, Proxy, Routes};
 
 use super::{LOADS_WITHIN, Publication, refused};
 use crate::DeploymentError;
-use crate::containers::{pinned, read_file, write_file};
+use crate::containers::{pinned, write_file};
 use crate::host::paths::RESOURCE_PREFIX;
 use crate::ownership::{NAMESPACE, WorkloadLabel, labelled};
 use crate::services::traefik::{ADMINISTRATION, USER};
@@ -74,7 +76,7 @@ impl ProxyContainer<'_> {
 impl Host for ProxyContainer<'_> {
     type Error = DeploymentError;
 
-    async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, DeploymentError> { Ok(read_file(self.docker, &self.container, path).await?) }
+    async fn read(&self, path: &str) -> Result<Option<Vec<u8>>, DeploymentError> { Ok(self.docker.read_file(&self.container, path, Limits { .. }).await?) }
 
     async fn write(&self, path: &str, contents: Option<&[u8]>) -> Result<(), DeploymentError> {
         match contents {
@@ -87,12 +89,17 @@ impl Host for ProxyContainer<'_> {
 
     async fn peers(&self) -> Result<BTreeSet<SocketAddr>, DeploymentError> {
         match self.docker.container(&self.container).await? {
-            Some(proxy) if is_running(&proxy) => Ok(self.docker.tcp_peers(&self.container).await?),
+            Some(proxy) if !is_stopped(&proxy) => Ok(self.docker.tcp_peers(&self.container).await?),
             _ => Ok(BTreeSet::new()),
         }
     }
 
-    async fn log(&self) -> Result<Vec<u8>, DeploymentError> { Ok(self.docker.tail_logs(&self.container, 1_000, 1 << 20, LOADS_WITHIN).await?.into_bytes()) }
+    async fn log(&self) -> Result<Vec<u8>, DeploymentError> { Ok(self.docker.tail_logs(&self.container, 1_000, Limits { within: LOADS_WITHIN, bytes: 1 << 20 }).await?.into_bytes()) }
+}
+
+struct Retained<'docker> {
+    proxy: Proxy<ProxyContainer<'docker>>,
+    is_stopped: bool,
 }
 
 pub(crate) struct Gateway<'deployment> {
@@ -120,8 +127,7 @@ impl<'deployment> Gateway<'deployment> {
         let answered = async {
             let proxy = self.container(observed, addresses, certificates).await?;
             if let Some(account) = account.filter(|_| certificates.is_some()) {
-                write_file(self.docker, &proxy, &account_file(), USER, account).await?;
-                self.docker.api().restart_container(&proxy, None).await.map_err(DockerError::from)?;
+                self.adopt(&proxy, account).await?;
             }
             let loaded = serving(self.docker, &proxy).answering(LOADS_WITHIN).await?;
             Ok((proxy, loaded))
@@ -131,6 +137,17 @@ impl<'deployment> Gateway<'deployment> {
             Ok(listening) => Ok(self.docker.settle(self.project, &self.name, Handover::Complete).await.map(|()| listening)?),
             Err(error) => DeploymentError::cleaned(Err(error), Box::pin(self.docker.settle(self.project, &self.name, Handover::RollBack)).await.map_err(DeploymentError::from)),
         }
+    }
+
+    async fn adopt(&self, proxy: &str, account: &[u8]) -> Result<(), DeploymentError> {
+        if read_account(self.docker, proxy).await?.is_some() {
+            return Ok(());
+        }
+        let (uid, gid) = USER;
+        self.docker.stop(proxy).await?;
+        self.docker.upload(proxy, &[Upload { path: account_file(), uid, gid, bytes: account.to_vec().into(), .. }]).await?;
+        self.docker.api().start_container(proxy, None).await.map_err(DockerError::from)?;
+        Ok(())
     }
 
     fn held<'observed>(&self, observed: &'observed Observation) -> Option<&'observed ContainerInspectResponse> { observed.containers.iter().find(|held| name_of(held) == Some(&self.name)) }
@@ -153,13 +170,8 @@ impl<'deployment> Gateway<'deployment> {
         let (http, https) = ((!public.is_empty()).then_some(Entry::Public), certificates.map(|_| Entry::Tls));
         let ports = [(Some(Entry::Private), private), (http, &public), (https, &public)]
             .into_iter()
-            .filter_map(|(entry, addresses)| Some((entry?.port().to_string(), addresses)))
-            .filter(|(_, addresses)| !addresses.is_empty())
-            .map(|(port, addresses)| {
-                let bindings = addresses.iter().map(|host| PortBinding { host_ip: Some(host.to_string()), host_port: Some(port.clone()) }).collect();
-                (format!("{port}/tcp"), Some(bindings))
-            })
-            .collect::<HashMap<_, _>>();
+            .filter_map(|(entry, addresses)| Some((NonZero::new(entry?.port())?, addresses)))
+            .flat_map(|(port, addresses)| addresses.iter().map(move |&address| PublishedPort::tcp(port, address, Some(port))));
         let directory = certificates.and_then(|account| account.directory.as_ref()).map(ToString::to_string);
         let startup = Startup {
             administration: ADMINISTRATION,
@@ -170,25 +182,21 @@ impl<'deployment> Gateway<'deployment> {
         };
         let body = ContainerCreateBody {
             cmd: Some(core::iter::once("traefik".to_owned()).chain(startup.arguments()).collect()),
-            exposed_ports: Some(ports.keys().cloned().collect()),
             host_config: Some(HostConfig {
                 mounts: Some(vec![Mount { typ: Some(MountType::VOLUME), source: Some(volume), target: Some(DIRECTORY.to_owned()), ..Mount::default() }]),
-                port_bindings: Some(ports),
+                port_bindings: Some(publish(ports)),
                 ..HostConfig::default()
             }),
             ..ContainerCreateBody::default()
         };
-        self.converge(observed, &self.name, ServiceEngine::Traefik, body).await
+        self.converge(observed, &self.name, ServiceEngine::Traefik, Probe { check: Some(Check::Command(startup.healthcheck())), within: LOADS_WITHIN }, body).await
     }
 
-    pub(super) async fn converge(&self, observed: &Observation, name: &str, engine: ServiceEngine, mut body: ContainerCreateBody) -> Result<String, DeploymentError> {
-        let host = body.host_config.get_or_insert_default();
-        host.network_mode = Some(self.bridge.clone());
-        host.restart_policy = Some(RestartPolicy { name: Some(RestartPolicyNameEnum::UNLESS_STOPPED), ..RestartPolicy::default() });
-        body.networking_config = Some(NetworkingConfig { endpoints_config: Some(HashMap::from([(self.bridge.clone(), EndpointSettings::default())])) });
-        body.labels = Some(HashMap::from([(NAMESPACE.key(WorkloadLabel::Ingress), name.to_owned()), (NAMESPACE.key(Label::Manager), "ingress".to_owned())]));
+    pub(super) async fn converge(&self, observed: &Observation, name: &str, engine: ServiceEngine, probe: Probe, body: ContainerCreateBody) -> Result<String, DeploymentError> {
+        let labels = Some(HashMap::from([(NAMESPACE.key(WorkloadLabel::Ingress), name.to_owned()), (NAMESPACE.key(Label::Manager), "ingress".to_owned())]));
         let retention = if name == self.name { Retention::Keep } else { Retention::Remove };
-        let spec = ContainerSpec { project: self.project.clone(), name: name.to_owned(), identity: name.to_owned(), image: pinned(engine.image()), body, retention, .. };
+        let service = ContainerSpec::service(self.project, name, pinned(engine.image()), &[], ContainerCreateBody { labels, ..body });
+        let spec = ContainerSpec { name: name.to_owned(), probe, retention, ..service };
         Ok(self.docker.converge_from(&spec, observed).await?)
     }
 
@@ -196,15 +204,14 @@ impl<'deployment> Gateway<'deployment> {
 
     pub(crate) async fn restore(&self, Publication { change, .. }: &Publication) -> Result<(), DeploymentError> {
         match retained_proxy(self.docker, self.project).await? {
-            Some(proxy) => serving(self.docker, &proxy).restore(change, LOADS_WITHIN).await.map(drop),
+            Some(held) => held.proxy.restore(change, LOADS_WITHIN).await.map(drop),
             None => Ok(()),
         }
     }
 
-    pub(super) async fn probe(&self, proxy: &str, routes: &Routes, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-        let reached = self.docker.reachable_from(proxy, &routes.upstreams().collect(), bound, LOADS_WITHIN).await;
-        let failed = reached.into_iter().find_map(|(endpoint, result)| Some((endpoint, result.err()?)));
-        failed.map_or(Ok(()), |(endpoint, source)| Err(refused(self.owner.name(), format!("the ingress network cannot reach its backend {endpoint}: {source}"))))
+    pub(super) async fn probe(&self, proxy: &str, routes: &Routes) -> Result<(), DeploymentError> {
+        let unreached = self.docker.unreachable_from(proxy, &routes.upstreams().collect(), LOADS_WITHIN).await?;
+        unreached.into_iter().next().map_or(Ok(()), |(endpoint, source)| Err(refused(self.owner.name(), format!("the ingress network cannot reach its backend {endpoint}: {source}"))))
     }
 
     pub(super) async fn endpoint(&self, (docker, origin): (&Docker, Option<IpAddr>), machine: &Name, id: &str, port: NonZero<u16>) -> Result<(SocketAddr, (Name, String)), DeploymentError> {
@@ -214,15 +221,9 @@ impl<'deployment> Gateway<'deployment> {
     }
 
     fn address(&self, held: &ContainerInspectResponse, origin: Option<IpAddr>, port: NonZero<u16>) -> Option<SocketAddr> {
-        let state = held.state.as_ref()?;
-        let running = self.project.owns(held.config.as_ref()?.labels.as_ref()) && state.running == Some(true) && state.restarting != Some(true) && state.paused != Some(true);
-        let network = held.network_settings.as_ref().filter(|_| running)?;
+        let network = held.network_settings.as_ref().filter(|_| self.project.owns(labels(held)) && is_running(held))?;
         match origin {
-            Some(ip) => {
-                let target = format!("{port}/tcp");
-                zirbana_docker::containers::ports::bindings(network.ports.as_ref())
-                    .find_map(|(key, address, published)| (key == target && address == Some(ip.to_canonical())).then_some(SocketAddr::new(ip, published?.get())))
-            }
+            Some(ip) => ports::endpoint(held, port, |address| *address == ip.to_canonical()),
             None => {
                 let attached = network.networks.as_ref()?.get(&self.bridge)?;
                 let ip = attached.ip_address.iter().chain(&attached.global_ipv6_address).find_map(|address| address.parse::<IpAddr>().ok())?;
@@ -237,7 +238,12 @@ impl<'deployment> Gateway<'deployment> {
 fn account_file() -> String { format!("{DIRECTORY}/{}", Startup::CERTIFICATES) }
 
 pub(crate) async fn account(docker: &Docker, project: &Project) -> Result<Option<Vec<u8>>, DeploymentError> {
-    Ok(OptionFuture::from(retained_proxy(docker, project).await?.map(async |proxy| read_file(docker, &proxy, &account_file()).await)).await.transpose()?.flatten())
+    let reading = retained_proxy(docker, project).await?.map(async |held| read_account(docker, &held.proxy.host.container).await);
+    Ok(OptionFuture::from(reading).await.transpose()?.flatten())
+}
+
+async fn read_account(docker: &Docker, proxy: &str) -> Result<Option<Vec<u8>>, DeploymentError> {
+    Ok(docker.read_file(proxy, &account_file(), Limits { .. }).await?.filter(|account| !account.trim_ascii().is_empty()))
 }
 
 pub(crate) async fn close(docker: &Docker, project: &Project, bound: NonZero<usize>) -> Result<(), DeploymentError> {
@@ -251,13 +257,20 @@ fn state_volume(proxy: &str) -> String { format!("{proxy}.state") }
 
 pub(super) fn proxy_name(project: &Project) -> String { format!("{RESOURCE_PREFIX}{project}.ingress.proxy") }
 
-pub(super) async fn retained_proxy(docker: &Docker, project: &Project) -> Result<Option<String>, DeploymentError> {
+async fn retained_proxy<'docker>(docker: &'docker Docker, project: &Project) -> Result<Option<Retained<'docker>>, DeploymentError> {
     let name = proxy_name(project);
     let Some(held) = docker.container(&name).await? else { return Ok(None) };
-    let owner = held.config.as_ref().and_then(|config| config.labels.as_ref());
-    let id = held.id.filter(|_| project.owns(owner) && labelled(owner, WorkloadLabel::Ingress) == Some(&name));
-    id.map(Some).ok_or_else(|| DeploymentError::Destination { name, reason: "the native ingress identity could not be confirmed".to_owned() })
+    let is_ours = project.owns(labels(&held)) && labelled(labels(&held), WorkloadLabel::Ingress) == Some(&name);
+    let is_stopped = is_stopped(&held);
+    let retained = held.id.filter(|_| is_ours).map(|id| Retained { proxy: serving(docker, &id), is_stopped });
+    retained.map(Some).ok_or_else(|| DeploymentError::Destination { name, reason: "the native ingress identity could not be confirmed".to_owned() })
 }
+
+pub(super) async fn running_proxy<'docker>(docker: &'docker Docker, project: &Project) -> Result<Option<Proxy<ProxyContainer<'docker>>>, DeploymentError> {
+    Ok(retained_proxy(docker, project).await?.filter(|held| !held.is_stopped).map(|held| held.proxy))
+}
+
+fn is_stopped(held: &ContainerInspectResponse) -> bool { held.state.as_ref().and_then(|state| state.running) == Some(false) }
 
 pub(super) fn serving<'docker>(docker: &'docker Docker, container: &str) -> Proxy<ProxyContainer<'docker>> {
     Proxy { host: ProxyContainer { docker, container: container.to_owned() }, administration: ADMINISTRATION, directory: DIRECTORY.to_owned() }
