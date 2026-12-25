@@ -5,6 +5,7 @@ use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::error::Report;
 
+use futures::future::join_all;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -52,6 +53,7 @@ pub(super) struct Active {
     pub template: Name,
     pub preview: Preview,
     pub is_ending: bool,
+    production: Name,
     environment: Environment,
 }
 
@@ -82,12 +84,22 @@ impl State {
         Ok(Self { previews: active(&storage.read(&index).await?)?, storage, index })
     }
 
+    pub(super) async fn orphaned(&self, document: &Document, repository: NonZero<u64>) -> Result<Vec<Self>, DeploymentError> {
+        let others = self.storage.environments().await?.into_iter().filter(|index| index.as_ref().starts_with("previews-") && *index != self.index);
+        let reading = others.map(async |index| {
+            let held = active(&self.storage.read(&index).await?)?.into_iter();
+            let previews = held.filter(|(_, held)| held.preview.source.repository == repository && document.environment(&held.production).is_none()).collect();
+            Ok(Self { previews, storage: self.storage.clone(), index })
+        });
+        join_all(reading).await.into_iter().collect()
+    }
+
     pub(super) async fn source(&self, production: &Name) -> Result<Option<Commit>, DeploymentError> { Ok(self.storage.read(production).await?.applied().and_then(|applied| applied.source)) }
 
     pub(super) async fn apply(&self, run: &Run, document: &Document, production: &Name, host: &Host, template: &Name, preview: Preview) -> Result<Applied, DeploymentError> {
         let (environment, is_entered) = staged(document, production, template, preview)?;
         let access = Environment { secret_config: environment.secret_config.clone(), hosted: environment.hosted.clone(), id: environment.id.clone(), .. };
-        let active = Active { template: template.clone(), preview, is_ending: false, environment: access };
+        let active = Active { template: template.clone(), preview, is_ending: false, production: production.clone(), environment: access };
         let target = environment.id.name().clone();
         let beside = document.environments.iter().filter(|held| held.id.name() != template).cloned();
         let document = Document { environments: beside.chain([environment]).collect(), ..document.clone() };

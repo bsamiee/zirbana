@@ -306,10 +306,12 @@ impl Delivery<'_> {
     async fn watch(&self, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
         let trusted = self.prepare(self.head(&self.bounded).await?).await?;
         let (state, now) = (self.state(&trusted).await?, Timestamp::now());
-        let ending = stream::iter(state.previews.values()).map(async |active| {
+        let orphaned = trusted.run.bounded(async || state.orphaned(trusted.definition.document(), self.github.id()).await).await?;
+        let orphans = orphaned.iter().flat_map(|left| left.previews.values().map(move |active| (left, active, true)));
+        let ending = stream::iter(state.previews.values().map(|active| (&state, active, false)).chain(orphans)).map(async |(held, active, is_orphaned)| {
             let ended = async {
-                let is_over = active.is_ending || active.preview.expires <= now || matches!(self.pull(&trusted.run, active.preview.pull, now).await?, Pull::Retire);
-                if is_over { self.retire(&trusted, &state, active).await } else { Ok(None) }
+                let is_over = is_orphaned || active.is_ending || active.preview.expires <= now || matches!(self.pull(&trusted.run, active.preview.pull, now).await?, Pull::Retire);
+                if is_over { self.retire(&trusted, held, active).await } else { Ok(None) }
             };
             ended.await.map_err(|error| error.at(active.address()))
         });

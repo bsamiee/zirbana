@@ -134,6 +134,7 @@ Definitions come from the production branch, and the app files and schemas from 
 - Its images go with it, apart from names you gave them yourself and those in a `registry`
 - Tunnels and DNS names it made go as well. A tunnel under `adopt` stays
 - What could not be removed is named with its reason, and the job fails. Its preview stays listed, and the next delivery tries again
+- After production gets another name, the next scheduled run ends its previews. Pull requests get theirs again with the next commit
 - Without `preview` in the definition, the 5-minute schedule goes. Keep `drift`, or run `zirbana delivery drift` until the last preview has ended
 
 ## [07]-[REMOVAL]
