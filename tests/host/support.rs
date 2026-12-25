@@ -40,6 +40,11 @@ pub(crate) mod container;
 pub(crate) mod endpoint;
 pub(crate) mod registry;
 pub(crate) mod services;
+pub(crate) mod shared;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const ENGINE: &str = env!("CARGO_BIN_EXE_zirbana");
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -54,7 +59,9 @@ pub(crate) fn unique(purpose: &str) -> String {
 pub(crate) fn daemons(system: Os, backend: &str, rows: &Value) -> io::Result<Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>> {
     let document = json!({ "schema": Version::VERSION, "backend": backend, "local": { "daemons": rows } });
     let project = Project::from_json(&serde_json::to_vec(&document)?).map_err(io::Error::other)?;
-    resolved(project.document(), system, &zirbana_placement::services::NativeNames::default()).map(|resources| resources.daemons).map_err(|refusals| io::Error::other(DocumentError::Rules { document: Box::new(project.into_document()), refusals }))
+    resolved(project.document(), system, &zirbana_placement::services::NativeNames::default())
+        .map(|resources| resources.daemons)
+        .map_err(|refusals| io::Error::other(DocumentError::Rules { document: Box::new(project.into_document()), refusals }))
 }
 
 // --- [OWNERSHIP] -----------------------------------------------------------------------
@@ -118,17 +125,14 @@ pub(crate) async fn removed(docker: &Docker, ids: Vec<String>) -> io::Result<()>
 
 // --- [SESSION] -------------------------------------------------------------------------
 
+pub(crate) fn leases(home: &Path) -> io::Result<Command> {
+    let mut command = Command::new(ENGINE);
+    command.args(["internal", "leases", "--home"]).arg(home).env("DOCKER_HOST", endpoint::docker_host()?).stdin(Stdio::null());
+    Ok(command)
+}
+
 pub(crate) async fn session(home: &Path) -> io::Result<Child> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_zirbana"))
-        .args(["internal", "leases", "--grace", "2s", "--idle", "5s", "--home"])
-        .arg(home)
-        .env("HOME", home)
-        .env("DOCKER_HOST", endpoint::docker_host()?)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()?;
+    let mut child = leases(home)?.args(["--grace", "2s", "--idle", "5s"]).env("HOME", home).stdout(Stdio::piped()).stderr(Stdio::inherit()).kill_on_drop(true).spawn()?;
     let deadline = Duration::from_secs(10);
     let listening = async {
         let stdout = child.stdout.take().ok_or_else(|| io::Error::other("the session process opened no stdout"))?;
