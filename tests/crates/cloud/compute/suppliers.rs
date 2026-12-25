@@ -1,12 +1,14 @@
 #![cfg(target_os = "linux")]
 
 use core::num::NonZero;
+use core::sync::atomic::{AtomicBool, Ordering};
 
-use reqwest::Url;
-use serde_json::json;
+use async_trait::async_trait;
+use reqwest::{Method, Url};
+use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::{Declaration, Location, Lookup, Progress, Provider, Records, Resource, Standing, Supplier, azure, digitalocean, google, hostinger, incus};
-use zirbana_accounts_tests::{Internet, Outcome, Shelf, bought, google_key, keeps_the_contract, online};
+use zirbana_accounts::{Declaration, Location, Lookup, Progress, Provider, Recorded, Records, Resource, Standing, Supplier, azure, digitalocean, google, hostinger, incus};
+use zirbana_accounts_tests::{Answers, Bytes, Cloud, Internet, Outcome, Reply, Request, Shelf, bought, google_key, keeps_the_contract, online};
 use zirbana_compute::addresses::{self, Address, AddressFamily};
 use zirbana_compute::disks::{self, Disk, Snapshot};
 use zirbana_compute::images::Image;
@@ -45,6 +47,28 @@ async fn keep_the_contract(internet: &Internet, compute: &dyn Compute, server: &
     keeps_the_contract::<Address, _>(internet, addresses, async || Ok(()), |()| addresses::Request { family: AddressFamily::Ipv4, machine: None }).await
 }
 
+#[derive(Debug)]
+struct Contested {
+    shelf: Shelf,
+    place: &'static str,
+    is_met: AtomicBool,
+}
+
+#[async_trait]
+impl Cloud for Contested {
+    async fn answer(&self, request: Request<Bytes>) -> Reply {
+        let is_first = request.method() == Method::PUT && request.uri().path().trim_start_matches('/').eq_ignore_ascii_case(self.place) && !self.is_met.swap(true, Ordering::Relaxed);
+        if is_first {
+            let mut rival = Request::new(Bytes::from_static(br#"{ "etag": "2", "tags": { "team": "billing" } }"#));
+            (*rival.method_mut(), *rival.uri_mut()) = (Method::PATCH, request.uri().clone());
+            self.shelf.answer(rival).await;
+        }
+        self.shelf.answer(request).await
+    }
+
+    async fn reset(&self) -> Outcome { self.shelf.reset().await }
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
@@ -60,7 +84,7 @@ fn digitalocean_keeps_the_contract() -> Outcome {
     });
     online(shelf, async |internet| {
         let team = digitalocean::Team::new(digitalocean::Client::connect("token")?, Some("fra1".to_owned()));
-        let launch = machines::digitalocean::Launch { image: "debian-13-x64".to_owned(), vpc: None, subnet: None, ipv6: false };
+        let launch = machines::digitalocean::Launch { image: "debian-13-x64".to_owned(), vpc: None, subnet: None, ipv6: false, user: "deploy".to_owned() };
         keep_the_contract(internet, &team, &Server::new("s-1vcpu-1gb", launch)).await
     })
 }
@@ -167,6 +191,52 @@ fn a_hibernated_machine_is_suspended_and_resumes() -> Outcome {
         let machines: &dyn Supplier<Machine> = subscription;
         let found = machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
         assert_eq!((found.observed.power, Machine::compare(&found, &Change::Power(Power::On), Provider::Azure)), (PowerState::Suspended, Standing::Differs));
+        Ok(())
+    })
+}
+
+#[test]
+fn an_address_is_assigned_though_another_writer_changes_the_interface_meanwhile() -> Outcome {
+    const MACHINE: &str = "subscriptions/prod/resourcegroups/shop/providers/microsoft.compute/virtualmachines/web";
+    const INTERFACE: &str = "subscriptions/prod/resourcegroups/shop/providers/microsoft.network/networkinterfaces/web";
+    const ADDRESS: &str = "subscriptions/prod/resourcegroups/shop/providers/microsoft.network/publicipaddresses/web";
+    const OWNER: Uuid = Uuid::from_u128(7);
+    let shelf = Shelf::azure(|objects| {
+        let named = |place: &str, properties| json!({ "id": format!("/{place}"), "name": "web", "location": "westus", "etag": "1", "tags": { "owning-request": OWNER }, "properties": properties });
+        let configuration = json!({ "id": format!("/{INTERFACE}/ipConfigurations/main"), "properties": { "primary": true, "privateIPAddressVersion": "IPv4", "privateIPAddress": "10.0.0.4" } });
+        objects.stock("virtualMachines", MACHINE, &named(MACHINE, json!({ "vmId": "web", "networkProfile": { "networkInterfaces": [{ "id": format!("/{INTERFACE}") }] } })));
+        objects.stock("networkInterfaces", INTERFACE, &named(INTERFACE, json!({ "virtualMachine": { "id": format!("/{MACHINE}") }, "ipConfigurations": [configuration] })));
+        objects.stock("publicIPAddresses", ADDRESS, &named(ADDRESS, json!({ "resourceGuid": "web", "ipAddress": "203.0.113.7" })));
+    });
+    online(Contested { shelf, place: INTERFACE, is_met: AtomicBool::new(false) }, async |_| {
+        let client = azure::Client::connect(azure::Credential::AccessToken("token"), Some("login.microsoftonline.com"))?;
+        let subscription = &azure::Subscription { client, id: "prod".to_owned(), group: Some("shop".to_owned()), location: Location { region: Some("westus".to_owned()), zone: None } };
+        let (machines, addresses): (&dyn Supplier<Machine>, &dyn Supplier<Address>) = (subscription, subscription);
+        let machine = &machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
+        let held = addresses.read(Lookup::Id("web")).await?.ok_or("the address is gone")?;
+        let place = disks::Placement { machine, interface: None };
+        addresses.change(&Recorded { identity: held.identity, owner: Some(OWNER) }, &addresses::Change::Assign(place), Uuid::new_v4()).await?;
+        let interface = subscription.client.find::<azure::Resource<azure::NetworkInterface>>(&subscription.url(azure::NETWORK_INTERFACES, "web")?).await?.ok_or("the interface is gone")?;
+        let assigned = interface.properties.as_ref().and_then(|card| card.ip_configurations.first()?.properties.as_ref()?.public_ip_address.as_ref()?.id.as_deref());
+        assert_eq!((assigned.map(str::to_ascii_lowercase), interface.tag("team")), (Some(format!("/{ADDRESS}")), Some("billing")), "the address and what the other writer stated");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_droplet_boots_with_the_login_its_launch_states() -> Outcome {
+    const BOOTED: Answers = Answers(|request| {
+        let order = str::from_utf8(request.body()).ok()?.parse::<Value>().ok()?;
+        let (_, settings) = order.get("user_data")?.as_str()?.split_once('\n')?;
+        let settings = settings.parse::<Value>().ok()?;
+        let boots = (settings.pointer("/users/0/name")?.as_str()?, settings.get("disable_root")?.as_bool()?);
+        (boots == ("deploy", true)).then(|| json!({ "droplet": { "id": 7 } }))
+    });
+    online(BOOTED, async |_| {
+        let team = &digitalocean::Team::new(digitalocean::Client::connect("token")?, Some("fra1".to_owned()));
+        let server = Server::new("s-1vcpu-1gb", machines::digitalocean::Launch { image: "debian-13-x64".to_owned(), vpc: None, subnet: None, ipv6: false, user: "deploy".to_owned() });
+        let machines: &dyn Supplier<Machine> = team;
+        assert_eq!(machines.create(server.request(), Uuid::new_v4()).await?.id.as_deref(), Some("7"));
         Ok(())
     })
 }
