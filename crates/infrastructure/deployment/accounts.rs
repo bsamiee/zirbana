@@ -183,11 +183,11 @@ impl Accounts {
     }
 
     pub(crate) fn incus(&self, spec: &provider::incus::Machine) -> Result<incus::Client, AccountError> {
-        let slot = Arc::clone(self.clients.incus.lock().entry((spec.endpoint.clone(), spec.project.clone())).or_default());
+        let slot = Arc::clone(self.clients.incus.lock().entry((spec.endpoint.clone(), spec.project.to_string())).or_default());
          match &spec.endpoint {
-            Endpoint::Unix(socket) => Ok(slot.get_or_try_init(|| incus::Client::unix(socket, &spec.project))?.clone()),
+            Endpoint::Unix(socket) => Ok(slot.get_or_try_init(|| incus::Client::unix(socket, spec.project.as_ref()))?.clone()),
             Endpoint::Https(url) => self.client(&slot, credentials::INCUS, url, self.held(credentials::INCUS), |[identity]| {
-                incus::Client::https(url.as_ref().clone(), identity.as_bytes(), self.value(credentials::INCUS_SERVER_CA).map(str::as_bytes), &spec.project)
+                incus::Client::https(url.as_ref().clone(), identity.as_bytes(), self.value(credentials::INCUS_SERVER_CA).map(str::as_bytes), spec.project.as_ref())
             }),
         }
     }

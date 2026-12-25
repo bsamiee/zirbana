@@ -104,7 +104,7 @@ impl<'deployment> Topology<'deployment> {
                 let nat = subnet.nat.as_ref().map(|nat| NatSpec { source: source(&nat.origin), size: nat.size, addresses: nat.address.into_iter().collect(), ..NatSpec::default() });
                 let spec = SubnetSpec {
                     source: source(&subnet.origin),
-                    location: subnet.location.clone(),
+                    location: subnet.location.as_ref().map(ToString::to_string),
                     machines: subnet.machines.iter().map(|machine| machine.name().to_string()).collect(),
                     routes: withdrawn.chain(routes).collect(),
                     nat,
@@ -207,7 +207,8 @@ impl<'deployment> Topology<'deployment> {
 
     pub(crate) fn standing(&self, networks: &BTreeMap<Name, Network>, state: &Snapshot) -> Result<Vec<Address>, serde_json::Error> {
         let is_unchanged = |key: &ResourceKey| {
-            networks.get(&key.network).is_some_and(|found| (found.observed.contains_key(key) || matches!(key.part, Part::RouteTable(_))) && found.changes.iter().all(|(changed, _)| changed != key))
+            let reviewed = Name::try_new(&*key.network).ok().and_then(|name| networks.get(&name));
+            reviewed.is_some_and(|found| (found.observed.contains_key(key) || matches!(key.part, Part::RouteTable(_))) && found.changes.iter().all(|(changed, _)| changed != key))
         };
         let admits = |access: &InternetAccess| access.ready && access.desired.iter().all(|rule| access.observed.admits(rule));
         let stands = |address: &Address| match (address.segments(), parts_of(address).as_slice()) {

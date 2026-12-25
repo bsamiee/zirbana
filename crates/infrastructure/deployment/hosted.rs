@@ -1,10 +1,12 @@
 use core::future::ready;
+use core::iter;
 use core::net::IpAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::nonpoison::Mutex;
 
 use futures::TryStreamExt;
+use futures::future::OptionFuture;
 use itertools::Itertools;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -22,7 +24,7 @@ use zirbana::reference::{Address, Origin, Segment};
 use zirbana_accounts::digitalocean::Team;
 use zirbana_accounts::{Declaration, Lookup, Observation, Recorded, Records, Scope, Supplier, Survey};
 use zirbana_managed_databases::pools::{self, Pool};
-use zirbana_managed_databases::servers::{self, Access, Capacity, Connection, Endpoint, Engine, Server};
+use zirbana_managed_databases::servers::{self, Access, Capacity, Connection, Endpoint, Engine, Server, Source};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::connection::{HostedEndpoint, NamedPool, PostgresPool, Tls};
 use zirbana_placement::postgres::{EngineRole, engine_role};
@@ -62,6 +64,8 @@ impl Configuration {
     fn capacity(&self) -> Capacity { capacity(&self.provider) }
 
     fn is_sized(&self, server: &Observation<Server>) -> bool { server.observed.capacity.as_ref().is_some_and(|held| held.holds(&self.capacity())) }
+
+    fn is_admitting(&self, server: &Observation<Server>) -> bool { admitted(&self.provider).is_none_or(|wanted| server.observed.sources.as_ref() == Some(&wanted)) }
 
     async fn account(&self, accounts: &Accounts) -> Result<Team, DeploymentError> {
         let team = accounts.database_account(&self.resource, &self.provider)?;
@@ -122,7 +126,10 @@ impl Change {
             Some(server) if matches!(origin, Origin::Existing(_)) && !configuration.is_sized(server) => {
                 return Err(refused(&address, format!("does not have the declared size {}, and `existing` never changes it. `adopt` takes it over", configuration.capacity())));
             }
-            Some(server) if held.is_some() && configuration.is_sized(server) => Action::Keep,
+            Some(server) if matches!(origin, Origin::Existing(_)) && !configuration.is_admitting(server) => {
+                return Err(refused(&address, "admits other addresses than its `operators`, and `existing` never changes that. Leave them out, or take it over with `adopt`"));
+            }
+            Some(server) if held.is_some() && configuration.is_sized(server) && configuration.is_admitting(server) => Action::Keep,
             Some(_) if held.is_some() => Action::Update,
             _ => acquisition(origin),
         };
@@ -148,7 +155,7 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
     let configuration = serde_path_to_error::deserialize::<_, Configuration>(&step.request.work)?;
     let team = configuration.account(accounts).await?;
     let (servers, version, capacity) = (&team as &dyn Supplier<Server>, configuration.major.to_string(), configuration.capacity());
-    let (address, origin) = (&step.change.address.clone(), &configuration.origin);
+    let (address, origin, sources) = (&step.change.address.clone(), &configuration.origin, admitted(&configuration.provider));
     let create = async |ordering: &mut Step<'_, Address, DeploymentError>| {
         let wanted = servers::Request {
             name: &configuration.resource,
@@ -156,13 +163,14 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
             origin: servers::Origin::Empty { version: Some(&version), administrator: None },
             capacity: &capacity,
             network: None,
-            sources: None,
+            sources: sources.as_ref(),
         };
         Ok(ordering.create(servers, wanted).await?)
     };
     let (held, _) = obtain(servers, address, origin, state.acquired(address, origin)?, step, create).await?;
     if held.owner.is_some() {
         step.change(servers, &held, servers::Change::Resize(&capacity), None).await?;
+        OptionFuture::from(sources.as_ref().map(|wanted| step.change(servers, &held, servers::Change::Admit(wanted), None))).await.transpose()?;
     }
     Ok(object(&held, origin)?)
 }
@@ -261,11 +269,16 @@ async fn found(servers: &dyn Supplier<Server>, address: &Address, id: &str) -> R
 }
 
 pub(crate) async fn survey(accounts: &Accounts, name: &Name, provider: &Postgres, id: &str, records: &Records) -> Result<Survey<Server>, DeploymentError> {
-    let (team, capacity) = (accounts.database_account(name.as_ref(), provider)?, capacity(provider));
-    Ok((&team as &dyn Supplier<Server>).survey(records, &[Declaration { id, changes: vec![servers::Change::Resize(&capacity)] }]).await)
+    let (team, capacity, sources) = (accounts.database_account(name.as_ref(), provider)?, capacity(provider), admitted(provider));
+    let changes = iter::chain([servers::Change::Resize(&capacity)], sources.as_ref().map(servers::Change::Admit)).collect();
+    Ok((&team as &dyn Supplier<Server>).survey(records, &[Declaration { id, changes }]).await)
 }
 
-fn capacity(provider: &Postgres) -> Capacity { Capacity { size: provider.size.clone(), nodes: None, storage_bytes: None } }
+fn admitted(provider: &Postgres) -> Option<BTreeSet<Source>> {
+    (!provider.operators.is_empty()).then(|| provider.operators.iter().copied().map(Source::Network).collect())
+}
+
+fn capacity(provider: &Postgres) -> Capacity { Capacity { size: provider.size.to_string(), nodes: None, storage_bytes: None } }
 
 pub(crate) async fn major<Machine>(
     instance: &Instance<InstancePlacement<Machine>>,

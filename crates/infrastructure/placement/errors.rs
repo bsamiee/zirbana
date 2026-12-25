@@ -6,6 +6,7 @@ use bytesize::ByteSize;
 use itertools::{Either, Itertools};
 use microlp::{Stats, TerminationReason};
 use nonempty_collections::NEVec;
+use rust_decimal::Decimal;
 use zirbana::errors::{InvalidValue, Refusal, Subject};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Segment};
@@ -106,11 +107,15 @@ const fn limit(reason: TerminationReason) -> &'static str {
     }
 }
 
+#[must_use]
+pub fn cpus(thousandths: u128) -> Decimal { Decimal::from(thousandths) / Decimal::ONE_THOUSAND }
+
 impl Resource {
     fn shares(self, held: &BTreeMap<Address, u128>) -> impl fmt::Display {
         let share = move |amount: u128| match self {
             Self::Memory | Self::Disk => Either::Left(ByteSize(u64::try_from(amount).unwrap_or(u64::MAX))),
-            Self::Cpu | Self::Gpu => Either::Right(amount),
+            Self::Cpu => Either::Right(Either::Left(cpus(amount))),
+            Self::Gpu => Either::Right(Either::Right(amount)),
         };
         let listed = held.iter().map(move |(workload, &amount)| format!("{workload} {}", share(amount))).join(", ");
         fmt::from_fn(move |out| if listed.is_empty() { Ok(()) } else { write!(out, " ({listed})") })
@@ -119,7 +124,8 @@ impl Resource {
     fn amount(self, amount: u128) -> impl fmt::Display {
         fmt::from_fn(move |out| match self {
             Self::Memory | Self::Disk => write!(out, "{} ({amount} bytes)", ByteSize(u64::try_from(amount).unwrap_or(u64::MAX))),
-            Self::Cpu | Self::Gpu => write!(out, "{amount}"),
+            Self::Cpu => write!(out, "{}", cpus(amount)),
+            Self::Gpu => write!(out, "{amount}"),
         })
     }
 }

@@ -303,10 +303,10 @@ pub(crate) async fn observe(
 fn interface(asset: Asset<'_>) -> Option<String> {
     match asset {
         Asset::Disk(disk) => disk.slot.as_ref().map(|slot| match slot {
-            DiskSlot::Device(name) => name.clone(),
+            DiskSlot::Device(name) => name.to_string(),
             DiskSlot::Lun(index) => index.to_string(),
         }),
-        Asset::Address(address) => address.interface.clone(),
+        Asset::Address(address) => address.interface.as_ref().map(ToString::to_string),
         Asset::Snapshot(_) | Asset::Image(_) => None,
     }
 }

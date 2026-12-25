@@ -6,7 +6,7 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use sqlx::{Connection, PgConnection};
 use zirbana::errors::grouped;
-use zirbana::hosting::ServiceKind;
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::names::Name;
 use zirbana_jobs::postgres::schema::{Installed, QueueDefinition, QueueLocation, RelayWork, RemoteDatabase, RemoteQueue, Schema, StreamStorage};
 use zirbana_jobs::postgres::{OutboxRelay, Postgres};
@@ -100,7 +100,7 @@ fn producers<'definition>(messages: impl Iterator<Item = &'definition MessageBin
         DeliveryMode::Stored { senders, .. } => Some(senders),
         DeliveryMode::Forwarded(_) => None,
     });
-    senders.flatten().map(|(owner, &replicas)| (resource_name(owner, ServiceKind::RelationalDatabase), replicas))
+    senders.flatten().map(|(owner, &replicas)| (resource_name(owner, ServiceKind::Resource(ResourceKind::Postgres)), replicas))
 }
 
 pub(crate) fn roles(share: &Share) -> impl Iterator<Item = String> {

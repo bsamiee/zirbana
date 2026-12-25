@@ -62,7 +62,7 @@ pub(super) async fn dispose(target: ServiceTarget<'_>, name: &str) -> Result<(),
 pub(super) async fn reconcile(target: ServiceTarget<'_>, requests: &[ShareRequest<'_>]) -> Result<Vec<DeploymentError>, DeploymentError> {
     let wanted = requests.iter().filter_map(|request| {
         let ShareKind::Bucket(BucketPolicy { public, expire, lock }) = request.share.kind else { return None };
-        let expiration_days = expire.map(|days| NonZero::<u32>::try_from(days.0).unwrap_or(NonZero::<u32>::MAX));
+        let expiration_days = expire.map(|days| days.0.into());
         Some((request.share.native_name.as_str(), (request.share, BucketSpec { public, expiration_days, append_only: lock, ..BucketSpec::default() })))
     });
     let wanted = wanted.collect::<BTreeMap<_, _>>();
