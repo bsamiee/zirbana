@@ -200,7 +200,7 @@ impl<'plan> Index<'plan> {
 
     fn taken_volumes(&self) -> impl Iterator<Item = Conflict> {
         let taken = self.specs.iter().flat_map(move |spec| {
-            let is_foreign = move |volume: &&str| self.observed.volumes.iter().any(|held| held.name == *volume && !spec.owns_volume(&held.labels));
+            let is_foreign = move |volume: &&str| self.observed.volumes.iter().any(|held| held.name == *volume && !spec.owns_volume(volume, &held.labels));
             spec.volumes().filter(is_foreign)
         });
         taken.unique().map(|volume| Conflict { name: volume.to_owned(), owner: ConflictOwner::Volume })

@@ -55,6 +55,7 @@ pub struct ContainerSpec {
     pub drain: Duration = Duration::from_secs(10),
     pub retention: Retention = Retention::Remove,
     pub replaces: Option<String> = None,
+    pub carried: BTreeSet<String> = BTreeSet::new(),
     pub provenance: Provenance = Provenance { .. },
 }
 
@@ -66,7 +67,7 @@ pub struct Provenance {
 
 impl fmt::Debug for ContainerSpec {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { project, name, identity, image, body, started, probe, uploads, drain, retention, replaces, provenance } = self;
+        let Self { project, name, identity, image, body, started, probe, uploads, drain, retention, replaces, carried, provenance } = self;
         let env = body.env.as_ref().map(|env| env.iter().map(|pair| format!("{}=[REDACTED]", variable(pair))).collect());
         let body = ContainerCreateBody { env, ..body.clone() };
         out.debug_struct("ContainerSpec")
@@ -81,6 +82,7 @@ impl fmt::Debug for ContainerSpec {
             .field("drain", drain)
             .field("retention", retention)
             .field("replaces", replaces)
+            .field("carried", carried)
             .field("provenance", provenance)
             .finish()
     }
@@ -139,7 +141,9 @@ impl ContainerSpec {
         mounts.filter_map(|mount: &Mount| mount.source.as_deref()).unique()
     }
 
-    pub(crate) fn owns_volume(&self, labels: &HashMap<String, String>) -> bool { self.project.shares(Some(labels)) && self.project.namespace.value(Some(labels), Label::Name) == Some(&self.identity) }
+    pub(crate) fn owns_volume(&self, name: &str, labels: &HashMap<String, String>) -> bool {
+        self.project.shares(Some(labels)) && (self.carried.contains(name) || self.project.namespace.value(Some(labels), Label::Name) == Some(&self.identity))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -175,7 +179,7 @@ impl Docker {
 
     pub(crate) async fn create_named(&self, spec: &ContainerSpec, name: &str, body: ContainerCreateBody) -> Result<String, DockerError> {
         let checking = spec.volumes().map(async |volume| match self.volume(volume).await? {
-            Some(held) if spec.owns_volume(&held.labels) => Ok(()),
+            Some(held) if spec.owns_volume(volume, &held.labels) => Ok(()),
             Some(_) => Err(DockerError::from(Conflict { name: volume.to_owned(), owner: ConflictOwner::Volume })),
             None => Err(DockerError::InputChanged { resource: Resource::Volume(volume.to_owned()) }),
         });

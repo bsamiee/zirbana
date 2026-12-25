@@ -2,7 +2,7 @@ use core::net::{IpAddr, SocketAddr};
 use core::num::NonZero;
 use core::slice;
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bollard::models::ContainerSummary;
 use futures::future::{OptionFuture, join_all};
@@ -19,6 +19,7 @@ use super::container::{ProcessContainer, Workload};
 use super::{AppHost, application};
 use crate::DeploymentError;
 use crate::ownership::has_same_owner;
+use crate::release::Mounted;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -32,6 +33,8 @@ pub struct Launch {
     pub port: Option<NonZero<u16>>,
     pub image: Digest,
     pub predecessor: Option<String>,
+    #[serde(skip)]
+    pub(crate) volumes: BTreeMap<String, Mounted>,
     outcome: Outcome,
 }
 
@@ -44,7 +47,7 @@ enum Outcome {
 
 impl Launch {
     pub(crate) const fn completed(reference: ProcessReference, name: String, image: Digest) -> Self {
-        Self { reference, replica: None, name, id: None, port: None, image, predecessor: None, outcome: Outcome::Completed }
+        Self { reference, replica: None, name, id: None, port: None, image, predecessor: None, volumes: BTreeMap::new(), outcome: Outcome::Completed }
     }
 
     #[must_use]
@@ -78,13 +81,14 @@ impl AppHost<'_> {
     pub(crate) async fn launch(self, workload: &Workload<'_>, replicas: &[Option<NonZero<usize>>], desired: &BTreeSet<String>) -> Result<(Vec<Launch>, Vec<DeploymentError>), DeploymentError> {
         let containers = replicas.iter().map(|&replica| workload.container(self, replica, replicas.len())).collect::<Result<Vec<_>, _>>()?;
         let launching = containers.into_iter().map(|process| {
-            let replaces = self.port_holder(&process.spec, workload.app, desired);
+            let former = process.former.clone().filter(|former| self.observed.containers.iter().any(|held| held.id.as_ref() == Some(former)));
+            let replaces = former.or_else(|| self.port_holder(&process.spec, workload.app, desired));
             Box::pin(self.replace(ProcessContainer { spec: Box::new(ContainerSpec { replaces, ..*process.spec }), ..process }))
         });
         Ok(join_all(launching).await.into_iter().partition_result())
     }
 
-    async fn replace(self, ProcessContainer { reference, replica, spec, port }: ProcessContainer) -> Result<Launch, DeploymentError> {
+    async fn replace(self, ProcessContainer { reference, replica, spec, port, volumes, .. }: ProcessContainer) -> Result<Launch, DeploymentError> {
         let Self { docker, project, observed, bound, .. } = self;
         let name = spec.name.as_str();
         let plan = Plan::new(project, slice::from_ref(&*spec), &[], observed)?;
@@ -99,7 +103,7 @@ impl AppHost<'_> {
             Ok((outcome, id)) => {
                 let predecessors = OptionFuture::from((installs || !observed.replacing(project).is_empty()).then(|| docker.predecessors(project, name))).await;
                 let predecessor = predecessors.transpose()?.and_then(|held| held.into_iter().next());
-                Ok(Launch { reference, replica, name: spec.name, id: Some(id), port, image: spec.image.digest, predecessor, outcome })
+                Ok(Launch { reference, replica, name: spec.name, id: Some(id), port, image: spec.image.digest, predecessor, volumes, outcome })
             }
             Err(failure) => {
                 let undone = OptionFuture::from(installs.then(|| Box::pin(self.undo(name)))).await.transpose();

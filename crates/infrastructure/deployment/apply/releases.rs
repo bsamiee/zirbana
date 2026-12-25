@@ -78,7 +78,9 @@ impl<'run> AppRelease<'run> {
             (Some(_), None) => Action::Create,
             (Some(_), Some(_)) => Action::Update,
         };
-        let standing = standing.unwrap_or_default();
+        let earlier = state.released().filter(|(held, _)| **held == id).max_by_key(|(_, request)| request.at).map(|(_, request)| request);
+        let volumes = if standing.is_none() { read(earlier)?.map_or_default(|earlier| earlier.volumes) } else { BTreeMap::new() };
+        let standing = standing.unwrap_or(Running { volumes, ..Running::default() });
         let running = Mutex::new(running.unwrap_or_else(|| standing.clone()));
         let on = assignment.placement.processes.iter().filter(|run| run.process.app.name() == name).flat_map(|run| run.on.keys().into_iter().map(|on| on.name().clone()));
         Ok(Self {
@@ -135,7 +137,7 @@ impl<'run> AppRelease<'run> {
     async fn complete(&self, claim: &Claim, containers: BTreeMap<String, Replica>) -> Result<Outputs, DeploymentError> {
         let running = self.running.lock().await;
         let receipt = serde_json::to_value(&*running)?;
-        let outputs = Running { images: self.images(), containers, routes: running.routes.clone().filter(|held| !held.is_empty()), last_runs: claim.state().runs_of(&self.name) }.outputs()?;
+        let outputs = Running { images: self.images(), containers, routes: running.routes.clone().filter(|held| !held.is_empty()), last_runs: claim.state().runs_of(&self.name), volumes: running.volumes.clone() }.outputs()?;
         let settling = claim.record(&self.address, |held| {
             let is_recorded = held.open().is_none() && held.outputs() == Some(&outputs) && held.standing.as_ref().is_some_and(|standing| standing.work == self.work);
             if !is_recorded {
@@ -228,7 +230,8 @@ impl<'run> Deploying<'run> {
             .into_values()
             .flatten()
             .any(|route| matches!(&route.route.target, zirbana::route::Target::Declared(address) if *address == Address::from(reference)));
-        let running = Runtime { machine: on.name(), is_routed, origin: self.paths(|paths| origin(paths, on))?, devices: &runtime.devices, release: self.release.revision };
+        let standing = held.running.lock().await.clone();
+        let running = Runtime { machine: on.name(), is_routed, origin: self.paths(|paths| origin(paths, on))?, devices: &runtime.devices, release: self.release.revision, standing: &standing };
         let mode = Mode::Release { runtime: &running, document: self.operator.document, environment: self.named };
         let replicas = (1..=copies.get()).map(NonZero::new).collect::<Vec<_>>();
         let (name, process) = app.processes().find(|(declared, _)| **declared == reference.process).ok_or_else(|| DeploymentError::Unplaced { environment: reference.process.clone() })?;
@@ -236,7 +239,9 @@ impl<'run> Deploying<'run> {
         let desired = self.wanted().map(|(.., unit)| unit).collect();
         let (started, failed) = self.apps_on(runtime, &runtime.docker).launch(&workload, &replicas, &desired).await?;
         let placed = started.iter().filter_map(|launch| replica(on.name(), launch)).collect::<BTreeMap<_, _>>();
+        let volumes = started.iter().flat_map(|launch| launch.volumes.clone()).collect::<BTreeMap<_, _>>();
         let advancing = held.advance(self.claim, |next| {
+            next.volumes.extend(volumes);
             if placed.iter().any(|(unit, replica)| next.containers.get(unit) != Some(replica)) {
                 next.containers.extend(placed);
                 next.images = held.images();

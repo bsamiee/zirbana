@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::{OptionFuture, join_all};
 use oci_spec::distribution::Reference;
@@ -29,6 +29,7 @@ use crate::host::digest;
 use crate::inventory::Inventory;
 use crate::network::Topology;
 use crate::plan::{Artifacts, Planner, platform};
+use crate::release::Running;
 use crate::state::{Snapshot, sealed};
 use crate::worker::Duty;
 
@@ -125,9 +126,18 @@ pub(crate) fn unusable(placement: &Placement, state: &Snapshot, topology: &Topol
         let reason = format!("{} holds data on {prior}. Moving it to {on} requires a volume transfer", instance.name());
         Some((instance.address(), DeploymentError::Reported(reason)))
     });
+    let leaving = placement.processes.iter().filter(|run| !run.trigger.is_task()).filter_map(|run| {
+        let address = Address::from(&run.process.app).child(Segment::Release);
+        let volumes = Running::read(state.record(&address)?.standing.as_ref()?).ok().flatten()?.volumes;
+        let (kept, placed) = (volumes.iter().filter(|(_, held)| held.process == run.process), run.on.keys().into_iter().map(Id::name).collect::<BTreeSet<_>>());
+        let to = placed.iter().find(|on| kept.clone().all(|(_, held)| held.machine != ***on))?;
+        let (volume, held) = kept.clone().find(|(_, held)| !placed.contains(&held.machine))?;
+        let reason = format!("{} keeps `{}` in volume {volume} on {}. Moving it to {to} requires a volume transfer. An app that leaves the definition first starts there with an empty one", held.process, held.path, held.machine);
+        Some((address, DeploymentError::Reported(reason)))
+    });
     let (_, misplaced) = state.services.clone().place(owned(placement));
     let invalid = instances.iter().filter_map(|instance| Some((instance.address(), installed(instance, state).err()?)));
-    let refused = moved.chain(misplaced.into_iter().map(|(owner, error)| (owner, error.into()))).chain(invalid).chain(topology.unattachable());
+    let refused = moved.chain(leaving).chain(misplaced.into_iter().map(|(owner, error)| (owner, error.into()))).chain(invalid).chain(topology.unattachable());
     refused.map(|(owner, error): (Address, DeploymentError)| error.at(owner)).collect()
 }
 

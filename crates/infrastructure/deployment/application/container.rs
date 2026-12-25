@@ -33,6 +33,7 @@ use crate::containers::spec;
 use crate::host::paths::RESOURCE_PREFIX;
 use crate::observation::{RESOURCE_ATTRIBUTES, instrumentation};
 use crate::ownership::{NAMESPACE, WorkloadLabel};
+use crate::release::Mounted;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -61,6 +62,8 @@ pub(super) struct ProcessContainer {
     pub(super) replica: Option<NonZero<usize>>,
     pub(super) spec: Box<ContainerSpec>,
     pub(super) port: Option<NonZero<u16>>,
+    pub(super) volumes: BTreeMap<String, Mounted>,
+    pub(super) former: Option<String>,
 }
 
 impl Workload<'_> {
@@ -86,7 +89,14 @@ impl Workload<'_> {
         let device_requests = device.transpose()?.map(|device| vec![device]);
         let (address, name) = (reference.hostname().to_string(), process_name(project, app.id.name(), process, replica));
         let release = if let Mode::Release { runtime, document, environment } = mode { Some((runtime, document, environment)) } else { None };
-        let mounts = image.volumes.iter().filter(|_| release.is_some()).map(|target| storage(&name, target)).collect::<Result<Vec<_>, _>>()?;
+        let volumes = release.map(|(runtime, ..)| {
+            let mounted = image.volumes.iter().map(|path| Mounted { machine: runtime.machine.clone(), process: reference.clone(), number: replica, path: path.clone() });
+            let named = mounted.map(|held| Ok::<_, DeploymentError>((runtime.standing.volume(&held).map_or_else(|| storage(&name, &held.path), |volume| Ok(volume.to_owned()))?, held)));
+            named.collect::<Result<BTreeMap<_, _>, _>>()
+        });
+        let volumes = volumes.transpose()?.unwrap_or_default();
+        let former = release.filter(|_| !volumes.is_empty()).and_then(|(runtime, ..)| runtime.standing.former(&name, runtime.machine, &reference, replica)).map(str::to_owned);
+        let mounts = volumes.iter().map(|(volume, held)| Mount { typ: Some(MountType::VOLUME), source: Some(volume.clone()), target: Some(held.path.clone()), ..Mount::default() }).collect::<Vec<_>>();
         let is_routed = release.is_some_and(|(runtime, ..)| runtime.is_routed);
         let origin = release.and_then(|(runtime, ..)| runtime.origin).filter(|_| is_routed);
         let published = run.published.filter(|_| !is_routed && replica.is_none_or(|replica| replica == FIRST));
@@ -128,8 +138,9 @@ impl Workload<'_> {
         let trusted = authorities.iter().map(|(path, text)| Upload { path: path.clone(), mode: 0o644, bytes: text.clone().into_bytes().into(), .. });
         let uploads = site.iter().map(|bytes| Upload { path: SITE_FILE.to_owned(), mode: 0o644, bytes: bytes.clone().into(), exclusive: true, .. }).chain(trusted).collect();
         let (retention, drain) = release.map_or((Retention::Remove, Duration::ZERO), |_| (Retention::Keep, spec.drain));
-        let spec = Box::new(ContainerSpec { identity: name.clone(), name, started: !once, uploads, retention, drain, provenance, ..spec });
-        Ok(ProcessContainer { reference, replica, spec, port })
+        let carried = volumes.keys().cloned().collect();
+        let spec = Box::new(ContainerSpec { identity: name.clone(), name, started: !once, uploads, retention, drain, carried, provenance, ..spec });
+        Ok(ProcessContainer { reference, replica, spec, port, volumes, former })
     }
 }
 
@@ -152,7 +163,4 @@ pub(crate) fn hostnames<'run>(project: &Project, runs: impl IntoIterator<Item = 
     hosts.collect()
 }
 
-fn storage(container: &str, target: &str) -> Result<Mount, DeploymentError> {
-    let source = Some(format!("{RESOURCE_PREFIX}{}", Fingerprint::of(&(container, target, Option::<&str>::None))?));
-    Ok(Mount { typ: Some(MountType::VOLUME), source, target: Some(target.to_owned()), ..Mount::default() })
-}
+fn storage(container: &str, path: &str) -> Result<String, DeploymentError> { Ok(format!("{RESOURCE_PREFIX}{}", Fingerprint::of(&(container, path, Option::<&str>::None))?)) }

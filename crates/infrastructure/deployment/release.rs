@@ -64,6 +64,18 @@ pub(crate) struct Running {
     pub containers: BTreeMap<String, Replica>,
     pub routes: Option<Publication>,
     pub last_runs: BTreeMap<Address, String>,
+    pub volumes: BTreeMap<String, Mounted>,
+}
+
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Mounted {
+    #[serde_as(as = "TryFromInto<Id<{ Kind::Machine }>>")]
+    pub machine: Name,
+    pub process: ProcessReference,
+    pub number: Option<NonZero<usize>>,
+    pub path: String,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -123,6 +135,13 @@ impl Running {
 
     pub(crate) fn on<'running>(&'running self, machine: &Name) -> impl Iterator<Item = &'running str> {
         self.containers.values().filter(move |replica| replica.machine == *machine).map(|replica| replica.id.as_str())
+    }
+
+    pub(crate) fn volume(&self, wanted: &Mounted) -> Option<&str> { self.volumes.iter().find(|(_, held)| *held == wanted).map(|(volume, _)| volume.as_str()) }
+
+    pub(crate) fn former(&self, unit: &str, machine: &Name, process: &ProcessReference, number: Option<NonZero<usize>>) -> Option<&str> {
+        let is_former = |(held, replica): &(&String, &Replica)| held.as_str() != unit && (&replica.machine, &replica.process, replica.number) == (machine, process, number);
+        self.containers.iter().find(is_former).map(|(_, replica)| replica.id.as_str())
     }
 }
 
