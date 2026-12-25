@@ -1060,7 +1060,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0f70007233e586a768f2ce64eb6446d968eefd89e6bfc389a865c94e3c1866ca"
 dependencies = [
  "aws-smithy-async",
+ "aws-smithy-types",
  "futures-core",
+ "jiff 1.1.1",
 ]
 
 [[package]]
@@ -9566,6 +9568,7 @@ dependencies = [
  "async-trait",
  "aws-lc-rs",
  "aws-sdk-s3",
+ "aws-smithy-types-convert",
  "fs-err",
  "futures",
  "hex",
@@ -10380,7 +10383,6 @@ dependencies = [
  "http",
  "itertools 0.16.0",
  "nonempty-collections",
- "percent-encoding",
  "proptest",
  "reqwest",
  "rstest",

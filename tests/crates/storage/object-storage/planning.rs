@@ -12,9 +12,11 @@ use proptest::prelude::*;
 use proptest::sample::{select, subsequence};
 use proptest::{option, property_test};
 use serde_json::{Value, json};
-use zirbana_accounts::{Provider, Refusal};
-use zirbana_object_storage::buckets::access::Access;
-use zirbana_object_storage::buckets::{Bucket, BucketChange, BucketSpec};
+use zirbana_accounts::{Provider, ProviderError, Refusal};
+use zirbana_object_storage::AccessKey;
+use zirbana_object_storage::buckets::access::{Access, public_policies, public_read};
+use zirbana_object_storage::buckets::lifecycle::expiring;
+use zirbana_object_storage::buckets::{Bucket, BucketChange, BucketSpec, Retained};
 use zirbana_object_storage::seaweedfs::{Grant, Identity, Tenancy, Tenant, TenantChange};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -22,6 +24,7 @@ use zirbana_object_storage::seaweedfs::{Grant, Identity, Tenancy, Tenant, Tenant
 const TENANCY: Tenancy<'static> = Tenancy { user: "shop", bucket: "files" };
 const KEY: &str = "current";
 const LONGEST: u32 = 36_500;
+const LONGEST_ON_BACKBLAZE: u32 = 3_000;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -33,7 +36,7 @@ struct Settings {
     versioning: Option<BucketVersioningStatus>,
     lifecycle: Option<GetBucketLifecycleConfigurationOutput>,
     lock: Option<ObjectLockConfiguration>,
-    retained_days: Option<u32>,
+    retained: Retained,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +51,13 @@ impl Settings {
 
     fn held_days(&self) -> Option<i32> { self.retention().and_then(|held| held.days().or_else(|| held.years().map(|years| years * 365))) }
 
+    fn owns_retention(&self) -> bool {
+        let is_governed = self.retention().and_then(DefaultRetention::mode) == Some(&ObjectLockRetentionMode::Governance);
+        is_governed && self.retained.default_days.is_some() && self.retained.default_days.map(u32::cast_signed) == self.retention().and_then(DefaultRetention::days)
+    }
+
+    fn is_kept_for(&self, days: u32) -> bool { self.versioning == Some(BucketVersioningStatus::Enabled) && self.held_days() >= Some(days.cast_signed()) && self.retained.days == Some(days) }
+
     fn statements(&self) -> Vec<&Value> {
         let listed = self.policy.iter().filter_map(|policy| policy.get("Statement")).flat_map(|field| field.as_array().map_or_else(|| core::slice::from_ref(field), Vec::as_slice));
         listed.filter(|statement| statement.get("Sid").is_none_or(|sid| sid != "PublicRead")).collect()
@@ -57,8 +67,8 @@ impl Settings {
 
     fn states(&self, sid: &str) -> bool { self.statements().iter().any(|statement| statement.get("Sid").is_some_and(|held| held == sid)) }
 
-    fn contradicts(&self, spec: BucketSpec) -> bool {
-        let is_unversioned = self.lock.is_some() && !spec.append_only && spec.versioned == Some(false);
+    fn contradicts(&self, spec: BucketSpec, provider: Provider) -> bool {
+        let is_unversioned = (self.lock.is_some() || provider == Provider::Backblaze) && !spec.append_only && spec.versioned == Some(false);
         is_unversioned || self.states("ForeignRead") || self.states("ForeignDenial") && spec.public || spec.expiration_days.is_some_and(|days| i32::try_from(days.get()).is_err())
     }
 
@@ -67,48 +77,56 @@ impl Settings {
     }
 
     fn observed(&self) -> Bucket {
-        let Self { switch, policy, block, versioning, lifecycle, lock, retained_days } = self.clone();
-        Bucket {
-            access: Ok(switch.map_or(Access::Policy(policy), Access::Switch)),
-            public_access_block: Ok(block),
-            versioning: Ok(versioning),
-            lifecycle: Ok(lifecycle),
-            object_lock: Ok(lock),
-            retained_days: Ok(retained_days),
-            ..
-        }
+        let Self { switch, policy, block, versioning, lifecycle, lock, retained } = self.clone();
+        let access = Ok(switch.map_or(Access::Policy(policy), Access::Switch));
+        Bucket { access, public_access_block: Ok(block), versioning: Ok(versioning), lifecycle: Ok(lifecycle), object_lock: Ok(lock), retained: Ok(retained), .. }
     }
 
-    fn accept(&mut self, change: BucketChange) {
+    fn accept(&mut self, change: BucketChange, provider: Provider) -> Result<(), ProviderError> {
+        let switched = |block: Option<PublicAccessBlockConfiguration>, are_blocked| public_policies(block.as_ref(), are_blocked).or(block);
         match change {
-            BucketChange::PutPublicAccessBlock(block) => self.block = Some(block),
-            BucketChange::PutPolicy(policy) => {
+            BucketChange::SetPublic(public) if self.switch.is_some() => self.switch = Some(public),
+            BucketChange::SetPublic(public) => {
+                let merged = public_read(self.policy.as_ref(), "files", public, provider)?;
+                self.block = if public { switched(self.block.take(), false) } else { self.block.take() };
+                self.policy = merged.or_else(|| self.policy.take()).filter(|policy| policy.get("Statement").and_then(Value::as_array).is_none_or(|listed| !listed.is_empty()));
+                let is_open = Access::Policy(self.policy.clone()).is_public();
+                self.block = if public || is_open { self.block.take() } else { switched(self.block.take(), true) };
                 let is_blocked = self.block.as_ref().is_some_and(|block| block.block_public_policy == Some(true));
-                assert!(!is_blocked || self.states("ForeignRead") || !Access::Policy(policy.clone()).is_public(), "the store refuses a public policy behind its block");
-                self.policy = policy;
+                assert!(!is_blocked || !is_open || self.states("ForeignRead"), "the store refuses a public policy behind its block");
             }
-            BucketChange::SetPublic(is_public) => assert!(self.switch.replace(is_public).is_some(), "the store has no such switch"),
             BucketChange::PutVersioning(status) => {
                 assert!(self.lock.is_none() || status == BucketVersioningStatus::Enabled, "the store refuses to suspend the versions of a locked bucket");
+                assert_ne!(provider, Provider::Backblaze, "the store keeps the versions of every bucket");
                 self.versioning = Some(status);
             }
-            BucketChange::PutObjectLock { retention_days } => {
+            BucketChange::PutObjectLock { retention_days: None } => {
+                self.lock = if self.owns_retention() { Some(locked(None)) } else { self.lock.take() };
+                self.retained = Retained::default();
+            }
+            BucketChange::PutObjectLock { retention_days: Some(days) } => {
                 assert_eq!(self.versioning, Some(BucketVersioningStatus::Enabled), "the store locks versions alone");
+                assert!(provider != Provider::Backblaze || days <= LONGEST_ON_BACKBLAZE, "the store holds no version for {days} days");
+                let is_ours = self.retention().is_none() || self.owns_retention();
                 let mode = self.retention().and_then(DefaultRetention::mode).cloned().unwrap_or(ObjectLockRetentionMode::Governance);
-                self.lock = Some(locked(retention_days.map(|days| DefaultRetention::builder().mode(mode).days(days.cast_signed()).build())));
-                self.retained_days = None;
+                self.lock = Some(locked(Some(DefaultRetention::builder().mode(mode).days(days.cast_signed()).build())));
+                self.retained = Retained { default_days: is_ours.then_some(days), ..Retained::default() };
             }
             BucketChange::RetainVersions { days } => {
-                assert!(self.held_days().is_some(), "older versions follow an active rule");
-                self.retained_days = Some(days);
+                assert!(self.held_days() >= Some(days.cast_signed()), "older versions follow an active rule");
+                self.retained.days = Some(days);
             }
-            BucketChange::PutLifecycle(stated) => self.lifecycle = stated,
+            BucketChange::Expire { days, replaced_days } => {
+                let merged = expiring(self.lifecycle.as_ref(), days, replaced_days, provider)?;
+                self.lifecycle = merged.or_else(|| self.lifecycle.take()).filter(|held| !held.rules().is_empty());
+            }
         }
+        Ok(())
     }
 }
 
 impl Held {
-    fn plan(&self, desired: Option<Grant<'_>>) -> Result<Vec<TenantChange>, TestCaseError> {
+    fn plan<'grant>(&self, desired: Option<Grant<'grant>>) -> Result<Vec<TenantChange<'grant>>, TestCaseError> {
         let tenant = Tenant { bucket: self.bucket.as_ref().map(Settings::observed), user: self.user.clone() };
         tenant.plan(TENANCY, desired).map_err(|refused| TestCaseError::fail(format!("{refused:?}")))
     }
@@ -121,20 +139,23 @@ impl Held {
         is_listed("Action", action) && is_listed("Resource", "arn:aws:s3:::files/*")
     }
 
-    fn accept(&mut self, change: TenantChange) {
-        let set = |user: &mut Option<Identity>, key: String, status| user.as_mut().and_then(|user| user.keys.insert(key, status));
+    fn accept(&mut self, change: TenantChange<'_>) -> Result<(), ProviderError> {
+        let key = |user: &mut Option<Identity>, id: &str| user.as_mut().and_then(|user| user.keys.insert(id.to_owned(), StatusType::Active));
         match change {
-            TenantChange::CreateBucket { .. } => assert!(self.bucket.replace(Settings::default()).is_none(), "the bucket was there"),
-            TenantChange::ChangeBucket { change, .. } => self.bucket.get_or_insert_default().accept(change),
-            TenantChange::CreateUser { .. } => assert!(self.user.replace(Identity::default()).is_none(), "the user was there"),
-            TenantChange::CreateAccessKey { .. } => assert_eq!(set(&mut self.user, KEY.to_owned(), StatusType::Active), None, "the key was there"),
-            TenantChange::UpdateAccessKey { key: named, status, .. } => assert!(set(&mut self.user, named, status).is_some(), "the key was missing"),
-            TenantChange::PutUserPolicy { policy, .. } => assert!(self.user.as_mut().map(|user| user.policy = Some(policy)).is_some(), "a policy belongs to a user"),
-            TenantChange::ConfirmAccess { .. } => {
-                assert!(self.active().contains(&KEY) && self.grants("s3:ListBucket"), "the new key cannot list the bucket yet");
+            TenantChange::CreateBucket => assert!(self.bucket.replace(Settings::default()).is_none(), "the bucket was there"),
+            TenantChange::ChangeBucket(change) => self.bucket.get_or_insert_default().accept(change, Provider::S3Compatible)?,
+            TenantChange::CreateUser => assert!(self.user.replace(Identity::default()).is_none(), "the user was there"),
+            TenantChange::PutUserPolicy(policy) => assert!(self.user.as_mut().map(|user| user.policy = Some(policy)).is_some(), "a policy belongs to a user"),
+            TenantChange::CreateAccessKey(issued) => assert_eq!(key(&mut self.user, issued.id), None, "the key was there"),
+            TenantChange::ActivateAccessKey(id) => assert!(key(&mut self.user, id).is_some(), "the key was missing"),
+            TenantChange::ConfirmAccess(login) => {
+                assert!(self.active().contains(&login.id) && self.grants("s3:ListBucket"), "the new key cannot list the bucket yet");
                 self.is_confirmed = true;
             }
+            TenantChange::DeleteAccessKey(id) => assert!(self.user.as_mut().and_then(|user| user.keys.remove(&id)).is_some(), "the key was missing"),
+            TenantChange::DeleteUser => assert!(self.user.take().is_some_and(|user| user.keys.is_empty()), "a user with keys stays"),
         }
+        Ok(())
     }
 }
 
@@ -172,12 +193,13 @@ fn lifecycles() -> impl Strategy<Value = Option<GetBucketLifecycleConfigurationO
     })
 }
 
-fn versions() -> impl Strategy<Value = (Option<BucketVersioningStatus>, Option<ObjectLockConfiguration>, Option<u32>)> {
+fn versions() -> impl Strategy<Value = (Option<BucketVersioningStatus>, Option<ObjectLockConfiguration>, Retained)> {
     let retention = (select(vec![ObjectLockRetentionMode::Governance, ObjectLockRetentionMode::Compliance]), prop_oneof![Just((Some(30), None)), Just((None, Some(1)))])
         .prop_map(|(mode, (days, years))| DefaultRetention::builder().mode(mode).set_days(days).set_years(years).build());
+    let retained = (option::of(Just(30)), option::of(Just(30))).prop_map(|(default_days, days)| Retained { default_days, days, uploads_until: None });
     prop_oneof![
-        select(vec![None, Some(BucketVersioningStatus::Suspended), Some(BucketVersioningStatus::Enabled)]).prop_map(|status| (status, None, None)),
-        (option::of(retention), option::of(Just(30))).prop_map(|(retention, retained)| (Some(BucketVersioningStatus::Enabled), Some(locked(retention)), retained)),
+        select(vec![None, Some(BucketVersioningStatus::Suspended), Some(BucketVersioningStatus::Enabled)]).prop_map(|status| (status, None, Retained::default())),
+        (option::of(retention), retained).prop_map(|(retention, retained)| (Some(BucketVersioningStatus::Enabled), Some(locked(retention)), retained)),
     ]
 }
 
@@ -185,15 +207,7 @@ fn settings() -> impl Strategy<Value = Settings> {
     let blocks = (any::<bool>(), any::<bool>())
         .prop_map(|(policy, public)| PublicAccessBlockConfiguration::builder().block_public_acls(true).block_public_policy(policy).restrict_public_buckets(public).build());
     let access = prop_oneof![4 => (policies(), option::of(blocks)).prop_map(|(policy, block)| (None, policy, block)), 1 => any::<bool>().prop_map(|is_public| (Some(is_public), None, None))];
-    (access, versions(), lifecycles()).prop_map(|((switch, policy, block), (versioning, lock, retained_days), lifecycle)| Settings {
-        switch,
-        policy,
-        block,
-        versioning,
-        lifecycle,
-        lock,
-        retained_days,
-    })
+    (access, versions(), lifecycles()).prop_map(|((switch, policy, block), (versioning, lock, retained), lifecycle)| Settings { switch, policy, block, versioning, lifecycle, lock, retained })
 }
 
 fn tenants() -> impl Strategy<Value = Held> {
@@ -204,7 +218,7 @@ fn tenants() -> impl Strategy<Value = Held> {
 }
 
 fn specs() -> impl Strategy<Value = BucketSpec> {
-    let days = option::of(select(vec![1, 30, 366, LONGEST, LONGEST + 1, u32::MAX]).prop_filter_map("a day", NonZero::new));
+    let days = option::of(select(vec![1, 30, 366, LONGEST_ON_BACKBLAZE + 1, LONGEST, LONGEST + 1, u32::MAX]).prop_filter_map("a day", NonZero::new));
     (any::<bool>(), select(vec![None, Some(true), Some(false)]), days, any::<bool>()).prop_map(|(public, versioned, expiration_days, append_only)| BucketSpec {
         public,
         versioned,
@@ -219,10 +233,11 @@ fn specs() -> impl Strategy<Value = BucketSpec> {
 fn a_plan_stopped_after_any_change_is_finished_by_the_next_one(
     #[strategy = tenants()] first: Held,
     #[strategy = option::of((specs(), any::<bool>()))] stated: Option<(BucketSpec, bool)>,
+    #[strategy = option::of(Just("old"))] former: Option<&'static str>,
     #[strategy = option::of(0..12_usize)] stop: Option<usize>,
 ) {
-    let desired = stated.map(|(spec, is_read)| Grant { key: KEY, spec, is_read });
-    let contradicts = desired.is_some_and(|grant| !grant.is_read && first.bucket.clone().unwrap_or_default().contradicts(grant.spec));
+    let desired = stated.map(|(spec, is_read)| Grant { key: AccessKey { id: KEY, secret: "secret", session_token: None }, former, spec, is_read });
+    let contradicts = desired.is_some_and(|grant| !grant.is_read && first.bucket.clone().unwrap_or_default().contradicts(grant.spec, Provider::S3Compatible));
     prop_assert_eq!(first.plan(desired).is_err(), contradicts, "a plan the store or another owner rules out is refused as a whole");
     if contradicts {
         return Ok(());
@@ -231,15 +246,17 @@ fn a_plan_stopped_after_any_change_is_finished_by_the_next_one(
     for limit in stop.into_iter().chain([usize::MAX]) {
         held.is_confirmed = false;
         for change in held.plan(desired)?.into_iter().take(limit) {
-            let is_retired = matches!(change, TenantChange::UpdateAccessKey { status: StatusType::Inactive, .. });
+            let is_retired = matches!(change, TenantChange::DeleteAccessKey(_));
             prop_assert!(desired.is_none() || !is_retired || held.is_confirmed, "{:?} goes before the new key was seen to work", change);
-            held.accept(change);
+            held.accept(change).map_err(|failure| TestCaseError::fail(failure.to_string()))?;
         }
     }
     prop_assert_eq!(held.plan(desired)?, [], "nothing is left to change");
 
     let changes_bucket = desired.is_none_or(|grant| !grant.is_read);
-    prop_assert_eq!(held.active(), desired.map_or_else(Vec::new, |_| vec![KEY]));
+    let keys = held.user.iter().flat_map(|user| user.keys.keys().map(String::as_str)).filter(|key| Some(*key) != former).collect::<Vec<_>>();
+    prop_assert_eq!(keys, desired.map_or_else(Vec::new, |_| vec![KEY]), "the stated key and the former one are left");
+    prop_assert!(held.user.is_none() == desired.is_none() && desired.is_none_or(|_| held.active().contains(&KEY)), "the stated key opens the bucket");
     prop_assert!(desired.is_none_or(|grant| held.grants("s3:PutObject") && held.grants("s3:DeleteObject") != grant.spec.append_only));
     let (Some(bucket), spec) = (&held.bucket, desired.map_or_default(|grant| grant.spec)) else {
         prop_assert!(!changes_bucket || desired.is_none());
@@ -253,12 +270,12 @@ fn a_plan_stopped_after_any_change_is_finished_by_the_next_one(
         prop_assert_eq!(&expiry, &spec.expiration_days.map(|days| days.get().cast_signed()).into_iter().collect::<Vec<_>>());
         let replaced = bucket.rules(true).iter().filter_map(|rule| rule.noncurrent_version_expiration()?.noncurrent_days()).collect::<Vec<_>>();
         prop_assert!(bucket.versioning.is_none() || expiry.is_empty() || !replaced.is_empty(), "replaced versions of a bucket that expires stay for good");
-        let wanted = spec.expiration_days.map_or(LONGEST, |days| days.get().min(LONGEST)).cast_signed();
-        let is_kept = bucket.versioning == Some(BucketVersioningStatus::Enabled) && bucket.held_days() >= Some(wanted) && bucket.retained_days == Some(wanted.cast_unsigned());
-        prop_assert!(!spec.append_only || is_kept, "a locked bucket keeps every version for {} days", wanted);
+        let wanted = spec.expiration_days.map_or(LONGEST, |days| days.get().min(LONGEST));
+        prop_assert!(!spec.append_only || bucket.is_kept_for(wanted), "a locked bucket keeps every version for {} days", wanted);
         prop_assert!(spec.versioned != Some(true) || replaced.first() == expiry.first(), "asked to keep versions, replaced ones leave after {:?} days", replaced);
-        let is_foreign = before.retention().is_some() && before.retained_days.is_none();
+        let is_foreign = before.retention().is_some() && !before.owns_retention();
         prop_assert!(spec.append_only || !is_foreign || bucket.lock == before.lock, "the lock of others stays");
+        prop_assert!(!is_foreign || bucket.held_days() >= before.held_days(), "the lock of others never gets shorter");
         let is_open = bucket.block.as_ref().is_some_and(|block| (block.block_public_policy, block.restrict_public_buckets) != (Some(true), Some(true)));
         let was_opened = before.owns_access() && !spec.public && !bucket.states("ForeignRead");
         prop_assert!(!was_opened || !is_open, "the block that public access opened closes with it");
@@ -268,17 +285,32 @@ fn a_plan_stopped_after_any_change_is_finished_by_the_next_one(
 }
 
 #[property_test]
+fn a_store_that_keeps_every_version_locks_for_as_long_as_it_can(#[strategy = settings()] held: Settings, #[strategy = specs()] spec: BucketSpec) {
+    let mut bucket = Settings { versioning: Some(BucketVersioningStatus::Enabled), ..held };
+    let plan = |current: &Settings| current.observed().changes("files", Some(spec), Provider::Backblaze);
+    let planned = plan(&bucket);
+    prop_assert_eq!(planned.is_err(), bucket.contradicts(spec, Provider::Backblaze), "{:?} is refused before anything is written", spec);
+    let Ok(changes) = planned else { return Ok(()) };
+    let accepted = changes.into_iter().try_for_each(|change| bucket.accept(change, Provider::Backblaze));
+    accepted.map_err(|failure| TestCaseError::fail(failure.to_string()))?;
+    prop_assert_eq!(plan(&bucket).ok(), Some(Vec::new()), "nothing is left to change");
+    let wanted = spec.expiration_days.map_or(LONGEST_ON_BACKBLAZE, |days| days.get().min(LONGEST_ON_BACKBLAZE));
+    prop_assert!(!spec.append_only || bucket.is_kept_for(wanted), "a locked bucket keeps every version for {} days", wanted);
+}
+
+#[property_test]
 fn a_setting_nobody_could_read_is_neither_guessed_nor_overwritten(
     #[strategy = settings()] held: Settings,
     #[strategy = specs()] spec: BucketSpec,
     #[strategy = 0..6_usize] field: usize,
     is_lacking: bool,
 ) {
-    let mut observed = held.observed();
+    let (mut observed, mut readable) = (held.observed(), held.clone());
     let failure = Provider::S3Compatible.refuse("files", if is_lacking { Refusal::Unsupported("no such setting") } else { Refusal::State("access denied") });
     let is_needed = match field {
         0 => {
             observed.access = Err(failure);
+            readable.policy = None;
             spec.public
         }
         1 => {
@@ -287,7 +319,7 @@ fn a_setting_nobody_could_read_is_neither_guessed_nor_overwritten(
         }
         2 => {
             observed.versioning = Err(failure);
-            spec.versioned.is_some()
+            spec.versioned.is_some() || spec.append_only && held.lock.is_none() && !is_lacking
         }
         3 => {
             observed.lifecycle = Err(failure);
@@ -295,20 +327,21 @@ fn a_setting_nobody_could_read_is_neither_guessed_nor_overwritten(
         }
         4 => {
             observed.object_lock = Err(failure);
+            readable.lock = None;
             spec.append_only
         }
         _ => {
-            observed.retained_days = Err(failure);
+            observed.retained = Err(failure);
             spec.append_only
         }
     };
     let changes = observed.changes("files", Some(spec), Provider::S3Compatible);
-    prop_assert!(!is_needed || changes.is_err(), "{:?} needs the missing setting", spec);
+    let is_refused = is_needed || readable.contradicts(spec, Provider::S3Compatible);
+    prop_assert_eq!(changes.is_err(), is_refused, "{:?} is refused for the missing setting only when it needs that setting", spec);
     let is_overwritten = changes.unwrap_or_default().iter().any(|change| match change {
-        BucketChange::SetPublic(_) | BucketChange::PutPolicy(_) => field == 0,
-        BucketChange::PutPublicAccessBlock(_) => field == 1,
+        BucketChange::SetPublic(_) => field == 0,
         BucketChange::PutVersioning(_) => field == 2,
-        BucketChange::PutLifecycle(_) => field == 3,
+        BucketChange::Expire { .. } => field == 3,
         BucketChange::PutObjectLock { .. } => field == 4,
         BucketChange::RetainVersions { .. } => field == 5,
     });
