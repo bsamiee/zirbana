@@ -1,4 +1,3 @@
-use core::fmt;
 use core::num::NonZero;
 use core::pin::Pin;
 use std::collections::{BTreeSet, HashMap};
@@ -7,7 +6,7 @@ use std::path::Path;
 
 use bollard::container::LogOutput;
 use bollard::models::{ContainerCreateBody, ContainerSummary, HostConfig, Mount, MountType, Network, Volume};
-use bollard::query_parameters::{CreateContainerOptions, ListNetworksOptions, RemoveVolumeOptions};
+use bollard::query_parameters::{CreateContainerOptions, ListNetworksOptions};
 use futures::{StreamExt, future};
 use hmac_sha256::Hash;
 use nonempty_collections::NEVec;
@@ -15,13 +14,13 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, Lines}
 use tokio_util::io::StreamReader;
 use validated::Validated;
 
+use crate::client::Docker;
 use crate::client::hosts::SYSTEM_SOCKET;
-use crate::client::{Docker, joined};
-use crate::containers::connections::probe_image;
 use crate::containers::exec::Attached;
 use crate::containers::health::NotReady;
+use crate::containers::helpers::IMAGES;
 use crate::containers::{labels, summary_id};
-use crate::errors::{Conflict, ConflictOwner, DockerError, all, found};
+use crate::errors::{Conflict, ConflictOwner, DockerError, all};
 use crate::projects::{Label, Namespace, Project, each, filters};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -52,14 +51,13 @@ impl Scope<'_> {
     }
 }
 
+#[derive(derive_more::Debug)]
 pub struct Reaper {
     name: String,
+    #[debug(skip)]
     input: Pin<Box<dyn AsyncWrite + Send>>,
+    #[debug(skip)]
     answers: Lines<Pin<Box<dyn AsyncBufRead + Send>>>,
-}
-
-impl fmt::Debug for Reaper {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Reaper").field("name", &self.name).finish_non_exhaustive() }
 }
 
 impl Reaper {
@@ -88,9 +86,8 @@ impl Docker {
     pub async fn reaper(&self, scope: Scope<'_>) -> Result<Reaper, DockerError> {
         let filter = serde_json::to_string(&scope.filter())?;
         let name = format!("{}.reaper.{}", scope.namespace, hex::encode(Hash::hash(filter.as_bytes())));
-        let labels = Scope { session: scope.session.or(Some(&name)), ..scope }.stated().map(|(label, value)| (scope.namespace.key(label), value.to_owned())).collect::<HashMap<_, _>>();
-        let image = joined(tokio::task::spawn_blocking(probe_image).await)??;
-        let image = self.acquire(&image, None).await?.id.to_string();
+        let labels = scope.namespace.keyed(Scope { session: scope.session.or(Some(&name)), ..scope }.stated()).collect::<HashMap<_, _>>();
+        let image = self.acquire(&IMAGES.curl, None).await?.id.to_string();
         let start = async |socket: &Path| {
             let socket = Mount { typ: Some(MountType::BIND), source: Some(socket.display().to_string()), target: Some(SYSTEM_SOCKET.to_owned()), ..Mount::default() };
             let body = ContainerCreateBody {
@@ -139,7 +136,7 @@ impl Docker {
     }
 
     pub async fn remove_owned(&self, project: &Project, id: &str) -> Result<(), DockerError> {
-        let durable = |held: Option<&String>, labels| held.is_some_and(|held| held == id) && project.owns(labels) && project.label(labels, Label::Session).is_none();
+        let durable = |held: Option<&String>, labels| held.is_some_and(|held| held == id) && project.owns(labels) && project.namespace.value(labels, Label::Session).is_none();
         let (container, network) = future::join(self.container(id), self.network(id)).await;
         let owner = match (container?, network?) {
             (None, None) => return Ok(()),
@@ -162,7 +159,7 @@ impl Docker {
         let networks = networks.into_iter().filter(|held| scope.holds(held.labels.as_ref())).filter_map(|held| held.id).collect::<Vec<_>>();
         let volumes = volumes.into_iter().filter(|held| scope.holds(Some(&held.labels))).map(|held| held.name);
         let remove_volume = async |name: String| match self.volume(&name).await? {
-            Some(held) if scope.holds(Some(&held.labels)) => found(self.api().remove_volume(&name, None::<RemoveVolumeOptions>).await).map(drop),
+            Some(held) if scope.holds(Some(&held.labels)) => self.remove_volume(&name).await,
             Some(_) | None => Ok(()),
         };
         let (networks, volumes) = future::join(each(networks.iter().map(|id| self.remove_network(id, id)).collect(), bound), each(volumes.map(remove_volume).collect(), bound)).await;

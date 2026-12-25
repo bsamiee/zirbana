@@ -8,9 +8,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team, marked, owner_tag};
 use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Location, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Replay, Submission};
+use zirbana_accounts::{Location, Observation, Operation, Owner, ProviderError, Refusal, Replay, Submission};
 
-use super::{Attachment, Change, Disk, Request, Snapshot, bytes, gibibytes};
+use super::{Attachment, Change, Disk, Request, Snapshot, bytes};
 use crate::machines::digitalocean::{PROVIDER, RegionSlug, numeric};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -39,12 +39,13 @@ pub(crate) struct Taken {
 }
 
 impl Taken {
-    pub(crate) fn observe<T>(self, team: &Team, (source, kind): (&str, &str), describe: impl FnOnce(&Self) -> T) -> Option<Observation<T>> {
-        let observed = (self.resource_type == source).then(|| describe(&self))?;
+    pub(crate) fn observe<T>(self, team: &Team, (source, kind): (&str, &str), describe: impl FnOnce(&Self) -> T) -> Result<Observation<T>, ProviderError> {
+        (self.resource_type == source).ok_or_else(|| PROVIDER.refuse(&self.id, Refusal::Unsupported("it is of another kind")))?;
+        let observed = describe(&self);
         let owner = marked(self.tags.iter().flatten()).or_else(|| Owner::named(kind, &self.name));
         let regions = self.regions.unwrap_or_default();
         let selected = team.location.region.as_ref().filter(|region| regions.contains(region)).or(regions.first()).cloned();
-        Some(Observation { name: Some(self.name), location: Location { region: selected, zone: None }, ..Observation::new(self.id.clone(), self.id, owner, true, observed) })
+        Ok(Observation { name: Some(self.name), location: Location { region: selected, zone: None }, ..Observation::new(self.id.clone(), self.id, owner, true, observed) })
     }
 }
 
@@ -52,25 +53,25 @@ impl Taken {
 
 #[async_trait]
 impl Kind<Team> for Disk {
-    const ENDPOINT: Endpoint = Endpoint { names: |_| &["volumes"], listings: &[("volumes", &[])], tagged_as: Some("volume") };
+    const ENDPOINT: Endpoint = Endpoint { collection: |_| "volumes", listings: &[("volumes", &[])], tagged_as: Some("volume") };
     const REPLAY: Replay = Replay::Mark;
 
-    async fn observe(_: &Team, _: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let volume = PROVIDER.decode::<Volume>(native)?;
         let attached = volume.droplet_ids.into_iter().flatten().map(|droplet| Attachment { machine: droplet.to_string(), interface: None }).collect();
         let observed = Self { bytes: bytes(Some(volume.size_gigabytes)), kind: None, attached };
         let location = Location { region: Some(volume.region.slug), zone: None };
-        Ok(Some(Observation { name: Some(volume.name), location, ..Observation::new(volume.id.clone(), volume.id, marked(volume.tags.iter().flatten()), true, observed) }))
+        Ok(Observation { name: Some(volume.name), location, ..Observation::new(volume.id.clone(), volume.id, marked(volume.tags.iter().flatten()), true, observed) })
     }
 
     async fn create(team: &Team, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let name = Lookup::Owner(owner).name("volume");
+        let name = Owner::name("volume", owner);
         request.kind.is_none().ok_or_else(|| PROVIDER.refuse(&name, Refusal::Unsupported("DigitalOcean sells one kind of volume")))?;
         let body = json!({
             "name": name,
             "region": team.region()?,
             "tags": [owner_tag(owner)],
-            "size_gigabytes": gibibytes::<u64>(PROVIDER, request.bytes)?,
+            "size_gigabytes": PROVIDER.gibibytes::<u64>(request.bytes)?,
             "snapshot_id": request.snapshot.map(|snapshot| &snapshot.id),
         });
         team.post::<Self>(&["volumes"], body).await
@@ -79,7 +80,7 @@ impl Kind<Team> for Disk {
     async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &found.identity.id;
         let body = match change {
-            Change::Grow(bytes) => json!({ "type": "resize", "size_gigabytes": gibibytes::<u64>(PROVIDER, *bytes)? }),
+            Change::Grow(bytes) => json!({ "type": "resize", "size_gigabytes": PROVIDER.gibibytes::<u64>(*bytes)? }),
             Change::Attach(place) if place.interface.is_some() => return Err(PROVIDER.refuse(id, Refusal::Unsupported("DigitalOcean names the volume's device"))),
             Change::Attach(place) => json!({ "type": "attach", "droplet_id": numeric(&place.machine.identity.id)? }),
             Change::Detach(place) => json!({ "type": "detach", "droplet_id": numeric(&place.machine.identity.id)? }),
@@ -92,19 +93,15 @@ impl Kind<Team> for Disk {
 
 #[async_trait]
 impl Kind<Team> for Snapshot {
-    const ENDPOINT: Endpoint = Endpoint { names: |_| &["snapshots"], listings: &[("snapshots", &[("resource_type", "volume")])], tagged_as: Some("volume_snapshot") };
+    const ENDPOINT: Endpoint = Endpoint { collection: |_| "snapshots", listings: &[("snapshots", &[("resource_type", "volume")])], tagged_as: Some("volume_snapshot") };
     const REPLAY: Replay = Replay::Mark;
 
-    async fn observe(team: &Team, _: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
-        let taken = PROVIDER.decode::<Taken>(native)?;
-        Ok(taken.observe(team, ("volume", "volume"), |taken| Self {
-            bytes: taken.size_gigabytes.and_then(|size| (size * Decimal::from(GIB)).to_u64()),
-            source: taken.resource_id.clone(),
-            created_at: taken.created_at,
-        }))
+    async fn observe(team: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
+        let describe = |taken: &Taken| Self { bytes: taken.size_gigabytes.and_then(|size| (size * Decimal::from(GIB)).to_u64()), source: taken.resource_id.clone(), created_at: taken.created_at };
+        PROVIDER.decode::<Taken>(native)?.observe(team, ("volume", "volume"), describe)
     }
 
     async fn create(team: &Team, disk: &Observation<Disk>, owner: Uuid) -> Result<Submission, ProviderError> {
-        team.post::<Self>(&["volumes", &disk.identity.id, "snapshots"], json!({ "name": Lookup::Owner(owner).name("volume"), "tags": [owner_tag(owner)] })).await
+        team.post::<Self>(&["volumes", &disk.identity.id, "snapshots"], json!({ "name": Owner::name("volume", owner), "tags": [owner_tag(owner)] })).await
     }
 }

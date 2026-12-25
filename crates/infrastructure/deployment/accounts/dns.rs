@@ -19,7 +19,7 @@ impl Accounts {
         let (zones, id): (Arc<dyn ZoneProvider>, _) = match zone {
             DnsZone::External { .. } => return Ok(ZoneClient::external(domain).await?),
             DnsZone::Cloudflare(place) => (Arc::new(cloudflare::Zones { client: account.cloudflare(zone.id())?, account: place.at.account.clone() }), place.origin.id()),
-            DnsZone::Digitalocean(_) => (Arc::new(Team::new(account.digitalocean(zone.id())?, None)), None),
+            DnsZone::Digitalocean(place) => (Arc::new(Team::new(account.digitalocean(zone.id())?, None)), place.origin.id()),
             DnsZone::Aws(place) => {
                 let config = account.aws(place.at.region.as_deref().unwrap_or("us-east-1"), zone.id()).await?;
                 (Arc::new(Account::new(&config, Location::default())), place.origin.id())
@@ -30,7 +30,7 @@ impl Accounts {
             }
             DnsZone::Azure(place) => {
                 let subscription = Subscription { client: account.azure(zone.id())?, id: place.at.subscription.clone(), group: Some(place.at.resource_group.clone()), location: Location::default() };
-                (Arc::new(subscription), None)
+                (Arc::new(subscription), place.origin.id())
             }
         };
         Ok(ZoneClient::open(zones, domain, id).await?)

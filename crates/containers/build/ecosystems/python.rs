@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use crate::definition::{Steps, copy, packaged};
 use crate::ecosystems::evaluation::Evaluation;
-use crate::ecosystems::{Application, BuildInputs, EcosystemError, IMAGES, Workspace, in_repository, join, join_within, listed};
+use crate::ecosystems::{Application, BuildInputs, EcosystemError, Workspace, in_repository, join, join_within, listed, pinned};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -55,7 +55,7 @@ pub(super) async fn read<E: From<EcosystemError>>(application: &Application, wor
 echo "$members"
 printf '\0'
 ! echo "$members" | grep -Fxq -- "$1" || uv export --package "$2" --frozen --no-dev --no-hashes --only-emit-local --format pylock.toml"#;
-    let images = application.images(|| Ok([IMAGES.uv, IMAGES.debian]))?;
+    let images = application.images(|| Ok([pinned("uv"), pinned("debian")]))?;
     let Workspace { root, folder, held, .. } = workspace;
     workspace.lock(LOCK)?;
     let manifest = join(folder, MANIFEST);
@@ -64,7 +64,7 @@ printf '\0'
     let version = workspace.above(folder, &VERSIONS).into_iter().find(|path| path.starts_with(root));
     let files = workspace.present(&FILES).into_iter().chain(version).collect::<BTreeSet<_>>();
     let reads = |path: &Path| path.starts_with(root) && (path.ends_with(MANIFEST) || files.iter().any(|file| path == Path::new(file)));
-    let printed = workspace.ask(run, &images.builder, reads, SCRIPT, [in_repository(folder), name.clone()]).await?;
+    let printed = workspace.ask(run, &images.builder.reference, reads, SCRIPT, [in_repository(folder), name.clone()]).await?;
     let (members, exported) = printed.split_once_str("\0").unwrap_or_default();
     let members = listed("`uv workspace list`", members)?;
     members.contains(folder).ok_or_else(|| workspace.unlisted())?;

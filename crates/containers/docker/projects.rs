@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::models::{ContainerInspectResponse, ContainerSummary, Network, NetworkCreateRequest, Volume};
-use bollard::query_parameters::{ListNetworksOptions, ListVolumesOptions};
+use bollard::query_parameters::ListNetworksOptions;
 use futures::{StreamExt, future, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
@@ -21,7 +21,8 @@ use crate::errors::DockerError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display, derive_more::From)]
+#[from(String)]
 pub struct Namespace(Cow<'static, str>);
 
 impl Namespace {
@@ -36,20 +37,16 @@ impl Namespace {
         labels?.get(&self.key(label)).map(String::as_str)
     }
 
-    pub(crate) fn admits(&self, requested: Option<&HashMap<String, String>>, held: Option<&HashMap<String, String>>) -> bool {
+    pub(crate) fn keyed<V: Into<String>>(&self, stated: impl IntoIterator<Item = (Label, V)>) -> impl Iterator<Item = (String, String)> {
+        stated.into_iter().map(|(label, value)| (self.key(label), value.into()))
+    }
+
+    pub(crate) fn accepts(&self, requested: Option<&HashMap<String, String>>, held: Option<&HashMap<String, String>>) -> bool {
         let shared = Owner::LABELS.into_iter().all(|label| self.value(held, label).is_none());
         let is_owner = |key: &String| Owner::LABELS.into_iter().any(|label| *key == self.key(label));
         requested.into_iter().flatten().all(|(key, value)| held.and_then(|held| held.get(key)) == Some(value) || shared && is_owner(key))
             && Owner::LABELS.into_iter().chain([Label::Project]).all(|label| self.value(held, label).is_none() || self.value(requested, label).is_some())
     }
-}
-
-impl From<String> for Namespace {
-    fn from(name: String) -> Self { Self(Cow::Owned(name)) }
-}
-
-impl fmt::Display for Namespace {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.write_str(&self.0) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, strum::IntoStaticStr)]
@@ -58,8 +55,6 @@ pub enum Label {
     Project,
     Name,
     ConfigHash,
-    Image,
-    ImageId,
     Inherited,
     Readiness,
     Uploads,
@@ -89,20 +84,17 @@ impl Owner {
     #[must_use]
     pub fn labels(&self, namespace: &Namespace) -> HashMap<String, String> {
         let Self { home, session, engine } = self;
-        Self::LABELS.into_iter().zip([home, session, engine]).map(|(label, value)| (namespace.key(label), value.clone())).collect()
+        namespace.keyed(Self::LABELS.into_iter().zip([home, session, engine])).collect()
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+#[display("{name}")]
 pub struct Project {
     pub namespace: Namespace,
     pub name: String,
     pub owner: Option<Owner>,
     pub folder: Option<String>,
-}
-
-impl fmt::Display for Project {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.write_str(&self.name) }
 }
 
 impl Project {
@@ -120,10 +112,8 @@ impl Project {
 
     #[must_use]
     pub fn labels(&self) -> HashMap<String, String> {
-        let mut labels = self.owner.as_ref().map_or_default(|owner| owner.labels(&self.namespace));
-        let folder = self.folder.iter().map(|folder| (Label::Folder, folder));
-        labels.extend(folder.chain([(Label::Project, &self.name)]).map(|(label, value)| (self.namespace.key(label), value.clone())));
-        labels
+        let own = self.folder.iter().map(|folder| (Label::Folder, folder)).chain([(Label::Project, &self.name)]);
+        self.owner.iter().flat_map(|owner| owner.labels(&self.namespace)).chain(self.namespace.keyed(own)).collect()
     }
 
     #[must_use]
@@ -138,23 +128,18 @@ impl Project {
         }
     }
 
-    pub(crate) fn label<'held, S>(&self, labels: Option<&'held HashMap<String, String, S>>, label: impl Into<&'static str>) -> Option<&'held str>
-    where S: BuildHasher {
-        self.namespace.value(labels, label)
-    }
-
     #[must_use]
     pub fn owns<S>(&self, labels: Option<&HashMap<String, String, S>>) -> bool
     where S: BuildHasher {
-        self.label(labels, Label::Project) == Some(&self.name)
+        self.namespace.value(labels, Label::Project) == Some(&self.name)
     }
 
-    pub(crate) fn shares(&self, labels: Option<&HashMap<String, String>>) -> bool { self.namespace.admits(Some(&self.labels()), labels) }
+    pub(crate) fn shares(&self, labels: Option<&HashMap<String, String>>) -> bool { self.namespace.accepts(Some(&self.labels()), labels) }
 
     pub(crate) fn matches<S>(&self, labels: Option<&HashMap<String, String, S>>) -> bool
     where S: BuildHasher {
         let own = self.labels();
-        self.owns(labels) && Owner::LABELS.into_iter().all(|label| self.label(labels, label) == self.label(Some(&own), label))
+        self.owns(labels) && Owner::LABELS.into_iter().all(|label| self.namespace.value(labels, label) == self.namespace.value(Some(&own), label))
     }
 
     pub(crate) fn filter(&self) -> HashMap<String, Vec<String>> { filters("label", vec![format!("{}={self}", self.namespace.key(Label::Project))]) }
@@ -210,16 +195,6 @@ impl Docker {
                 Observation { containers, networks, network_members, listed, volumes, volumes_complete, ..Observation::default() }
             })
             .ok()
-    }
-
-    pub(crate) async fn volumes(&self, filters: HashMap<String, Vec<String>>) -> Result<Vec<Volume>, DockerError> { Ok(self.volume_inventory(filters).await?.0) }
-
-    async fn volume_inventory(&self, filters: HashMap<String, Vec<String>>) -> Result<(Vec<Volume>, bool), DockerError> {
-        let listed = self.api().list_volumes(Some(ListVolumesOptions { filters: Some(filters) })).await?;
-        let warnings = listed.warnings.unwrap_or_default();
-        let complete = listed.volumes.is_some() && warnings.iter().all(String::is_empty);
-        warn("volumes", warnings);
-        Ok((listed.volumes.unwrap_or_default(), complete))
     }
 }
 

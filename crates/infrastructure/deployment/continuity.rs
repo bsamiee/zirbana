@@ -1,12 +1,11 @@
 use core::fmt;
 use core::num::NonZero;
-use std::collections::BTreeSet;
-use std::io;
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::OptionFuture;
-use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 use zirbana::environment::{BackupSchedule, Environment};
@@ -15,19 +14,20 @@ use zirbana::hosting::ServiceKind;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::Store;
-use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana::reference::{Address, Segment};
 use zirbana_backup::{Archive, ArchiveFormat, Repository, Subject};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::services::{Instance, ServicePlacement, Share, ShareKind};
 use zirbana_postgres::backup::{Snapshot, VerifiedRestore};
-use zirbana_state::records::Revision;
+use zirbana_provisioning::execution::Outputs;
+use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::record::Record;
 
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
 use crate::accounts::{AccountError, Accounts};
 use crate::host::{Host, Run};
-use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationTarget};
 use crate::operator::Operator;
 use crate::plan::{Target, placement};
 use crate::requests::ArchiveId;
@@ -146,18 +146,21 @@ impl fmt::Display for Recovery {
 
 pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &Host, selected: Option<&Database>) -> Result<Backups, DeploymentError> {
     let named = crate::plan::environment(document, environment)?;
-    let coverage = Coverage::of(&placement(document, named)?.resources.instances);
+    let operator = Operator::open(run, document, Some(named), host, Scope::Backup).await?;
+    let instances = placement(document, named, &run.bounded(async || operator.state().await).await?.native())?.resources.instances;
+    let owners = instances.iter().flat_map(|instance| instance.shares.iter().filter_map(move |share| Some((database(instance, share)?, share.owner.clone())))).collect::<BTreeMap<_, _>>();
+    let coverage = Coverage::of(&instances);
     let requested = match selected {
         Some(database) if coverage.databases.contains(database) => Coverage { databases: BTreeSet::from([database.clone()]), ..Coverage::default() },
         Some(database) => return Err(unmanaged(database)),
         None if coverage.databases.is_empty() => return Err(Site::from(&named.id).key("backup").refuse("covers no host-managed PostgreSQL database").into()),
         None => coverage,
     };
-    let operator = Operator::open(run, document, Some(named), host, Scope::Backup).await?;
     let storage = run.bounded(async || storage(&operator, named).await).await?;
-    Box::pin(operator.claimed(run, format_args!("backup create {environment}"), async |claim| {
+    Box::pin(operator.claimed(run, (zirbana_state::Scope::everything(), format_args!("backup create {environment}")), async |claim| {
         Box::pin(saved(requested, &storage, named.backup.as_ref().and_then(|backups| backups.schedule), run.parallel, async |database| {
-            Box::pin(recorded(run, &operator, &storage, database, claim)).await
+            let owner = owners.get(database).cloned().ok_or_else(|| unmanaged(database))?;
+            Box::pin(recorded(run, &operator, &storage, (database, owner), claim)).await
         }))
         .await
     }))
@@ -186,34 +189,31 @@ async fn saved(
     Ok(report)
 }
 
-async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository<Snapshot>, database: &Database, claim: &Claim) -> Result<Archive, DeploymentError> {
+async fn recorded(run: &Run, operator: &Operator<'_>, storage: &Repository<Snapshot>, (database, address): (&Database, Address), claim: &Claim) -> Result<Archive, DeploymentError> {
     let subject = database.subject();
-    let target = OperationTarget::Backup { instance: database.instance.clone(), database: database.name.clone() };
-    let pending = claim.state().journal().unsettled_for(&target, OperationAction::Backup).map(|(id, operation)| (id.clone(), operation.request()));
-    let operation = pending.as_ref().map_or_else(|| OperationId { revision: Revision::new(Timestamp::now()), target, action: OperationAction::Backup }, |(id, _)| id.clone());
-    let ready = OptionFuture::from(pending.as_ref().map(|(_, id)| storage.find(&subject, *id))).await.transpose()?.flatten();
+    let pending = claim.state().record(&address).and_then(Record::open).map(|request| request.id);
+    let ready = OptionFuture::from(pending.map(|id| storage.find(&subject, id))).await.transpose()?.flatten();
     let archive = match ready {
         Some(archive) => archive,
         None => {
             let machine = operator.machine_of(&database.instance, &claim.state())?.cloned();
-            let owner = machine.clone().map(Id::<{ Kind::Machine }>::try_from).transpose().map_err(io::Error::other)?;
             let record = claim.state().contents.record.clone();
             let stored = record.stored(&database.instance)?;
-            OptionFuture::from(pending.as_ref().map(|_| claim.intend(&operation, Timestamp::now(), owner.clone()))).await.transpose()?;
             let docker = operator.docker(machine.as_ref(), &claim.state()).await?;
             let service = ServiceTarget { docker: &docker, project: &operator.project, stored, bound: run.parallel };
             archive(service, storage, database, async || match pending {
-                Some((_, id)) => {
+                Some(id) => {
                     claim.require_current().await?;
                     storage.discard_unfinished(&subject, |upload, _| upload == id).await?;
                     Ok(id)
                 }
-                None => Ok(claim.intend(&operation, Timestamp::now(), owner).await?),
+                None => Ok(claim.record(&address, |held| held.intend(Action::Run, Value::Null, database.name.as_str().into())).await?),
             })
             .await?
         }
     };
-    claim.complete(&operation, NativeReceipt::Backup { key: storage.key(&subject, archive.id) }, Timestamp::now()).await?;
+    let outputs = Outputs::default().with("archive", &storage.key(&subject, archive.id))?;
+    claim.record(&address, |held| held.complete(outputs)).await?;
     Ok(archive)
 }
 
@@ -242,7 +242,7 @@ fn databases(instances: &[Instance<impl ServicePlacement>]) -> BTreeSet<Database
 
 fn database(instance: &Instance<impl ServicePlacement>, share: &Share) -> Option<Database> {
     (instance.placed.engine() == Some(ServiceEngine::Postgres) && matches!(share.kind, ShareKind::Database { .. }))
-        .then(|| Database { instance: instance.name().clone(), name: share.native_name.clone() })
+        .then(|| Database { instance: instance.name().clone(), name: share.object().to_owned() })
 }
 
 fn exclusion(instance: &Instance<impl ServicePlacement>, share: &Share) -> Option<Exclusion> {
@@ -290,13 +290,13 @@ pub async fn verify(run: &Run, document: &Document, environment: &Name, host: &H
 
 pub async fn recover(run: &Run, document: &Document, target: &Target, host: &Host, request: &Address) -> Result<Recovery, DeploymentError> {
     let environment = target.environment(document)?;
-    let database = match environment {
-        None => selected(document, &crate::plan::local_resources(document)?.instances, request),
-        Some(named) => selected(document, &placement(document, named)?.resources.instances, request),
-    }?;
     let operator = Operator::open(run, document, environment, host, Scope::Access).await?;
     run.bounded(async || {
         let state = operator.state().await?;
+        let database = match environment {
+            None => selected(document, &crate::plan::local_resources(document, &state.native())?.instances, request),
+            Some(named) => selected(document, &placement(document, named, &state.native())?.resources.instances, request),
+        }?;
         let machine = operator.machine_of(&database.instance, &state)?;
         let docker = operator.docker(machine, &state).await?;
         let service = ServiceTarget { docker: &docker, project: &operator.project, stored: state.contents.record.stored(&database.instance)?, bound: run.parallel };
@@ -313,7 +313,7 @@ fn selected<P: ServicePlacement>(document: &Document, instances: &[Instance<P>],
     let app = document.apps.iter().find(|declared| declared.id.name() == app).ok_or_else(missing)?;
     match Bindings::new(instances).get(app, key)?.ok_or_else(missing)? {
         Binding::Service(binding) if matches!(binding.share.kind, ShareKind::Database { .. }) =>
-            database(binding.instance, binding.share).ok_or_else(|| unmanaged(&Database { instance: binding.instance.name().clone(), name: binding.share.native_name.clone() })),
+            database(binding.instance, binding.share).ok_or_else(|| unmanaged(&Database { instance: binding.instance.name().clone(), name: binding.share.object().to_owned() })),
         _ => Err(missing()),
     }
 }

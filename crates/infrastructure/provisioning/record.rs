@@ -24,6 +24,7 @@ pub struct Request<Address> {
     pub basis: Option<Uuid>,
     pub receipt: Option<Value>,
     pub outcome: Option<Result<Outputs, String>>,
+    pub ended: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,6 +52,28 @@ impl<Address> Record<Address> {
 
     #[must_use]
     pub fn outputs(&self) -> Option<&Outputs> { self.standing.as_ref()?.outcome.as_ref()?.as_ref().ok() }
+
+    pub fn intend(&mut self, action: Action, work: Value, receipt: Value) -> Uuid
+    where Address: Ord {
+        let open = self.latest.take_if(|open| open.outcome.is_none() && (open.action, &open.work) == (action, &work));
+        let (basis, inputs, dependencies) = (self.basis(), Outputs::default(), BTreeSet::new());
+        let opened = || Request { id: Uuid::new_v4(), at: Timestamp::now(), action, work, inputs, dependencies, scope: None, protected: false, basis, receipt: None, outcome: None, ended: None };
+        let request = Request { receipt: Some(receipt), ..open.unwrap_or_else(opened) };
+        self.latest.insert(request).id
+    }
+
+    pub fn complete(&mut self, outputs: Outputs) {
+        let latest = self.latest.take_if(|request| request.outcome.is_none());
+        self.standing = latest.map(|request| Request { outcome: Some(Ok(outputs)), ended: Some(Timestamp::now()), ..request }).or_else(|| self.standing.take());
+    }
+
+    pub fn protect(&mut self, protected: bool) { self.standing.iter_mut().chain(&mut self.latest).for_each(|request| request.protected = protected); }
+
+    pub fn reject(&mut self, reason: String) {
+        if let Some(open) = self.latest.as_mut().filter(|request| request.outcome.is_none()) {
+            (open.outcome, open.ended) = (Some(Err(reason)), Some(Timestamp::now()));
+        }
+    }
 
     pub(crate) fn answer<Work>(&self, change: &Change<Address, Work>, work: &Value, inputs: Option<&Outputs>) -> Result<Option<&Request<Address>>, (Option<Uuid>, Fault)> {
         let is_answer = |request: &&Request<Address>| {

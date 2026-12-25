@@ -120,7 +120,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
         let (id, call) = (self.request.id, self.calls.made);
         let replay = matches!(wanted, Wanted::Created(_)).then(|| supplier.replay());
         self.calls.made += 1;
-        let recorded = self.request.receipt.as_ref().map(serde_path_to_error::deserialize::<_, Receipt>).transpose().map_err(|source| self.refused(Fault::unusable("receipt", source)))?;
+        let recorded = self.receipt::<Receipt>()?;
         let is_passed = recorded.as_ref().is_some_and(|receipt| receipt.call > call);
         let mut receipt = recorded.filter(|receipt| receipt.call == call);
         let mut following = receipt.as_ref().and_then(|receipt| receipt.submission.as_ref()?.operation.clone());
@@ -211,24 +211,24 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
         if stands && self.standing.is_some() { Ok(()) } else { self.settle(Err(reason), stands).await }
     }
 
-    async fn record(&mut self, receipt: Receipt) -> Result<Receipt, ChangeError<Address>> {
-        let recorded = serde_json::to_value(&receipt).map_err(|source| self.refused(Fault::unusable("receipt", source)))?;
-        self.request.receipt = Some(recorded);
-        self.proceed().await.map(|()| receipt)
-    }
+    async fn record(&mut self, receipt: Receipt) -> Result<Receipt, ChangeError<Address>> { self.submit(&receipt).await.map(|()| receipt) }
 }
 
 impl<Address> Record<Address> {
     pub fn decide(&mut self, request: Uuid, object: Option<&str>) -> Result<(), Fault> {
         let open = self.latest.as_mut().filter(|held| held.id == request && held.outcome.is_none()).ok_or(Fault::Stale)?;
-        match object {
-            Some(object) => {
-                let sent = open.receipt.as_ref().map(serde_path_to_error::deserialize::<_, Receipt>).transpose().map_err(|source| Fault::unusable("receipt", source))?;
-                let (call, sent) = sent.map_or((0, open.at), |receipt| (receipt.call, receipt.sent));
-                let named = Receipt { call, sent, submission: Some(Submission::new(object, None)) };
-                open.receipt = Some(serde_json::to_value(named).map_err(|source| Fault::unusable("receipt", source))?);
+        let sent = open.receipt.as_ref().map(serde_path_to_error::deserialize::<_, Receipt>).transpose().map_err(|source| Fault::unusable("receipt", source));
+        let next = match (object, sent) {
+            (Some(object), sent) => {
+                let (call, sent) = sent?.map_or((0, open.at), |receipt| (receipt.call, receipt.sent));
+                Some(Receipt { call, sent, submission: Some(Submission::new(object, None)) })
             }
-            None => open.outcome = Some(Err("an operator found that it created nothing".to_owned())),
+            (None, Ok(Some(Receipt { call, sent, .. }))) => call.checked_sub(1).map(|earlier| Receipt { call: earlier, sent, submission: None }),
+            (None, Ok(None) | Err(_)) => None,
+        };
+        match next {
+            Some(receipt) => open.receipt = Some(serde_json::to_value(receipt).map_err(|source| Fault::unusable("receipt", source))?),
+            None => (open.outcome, open.ended) = (Some(Err("an operator found that it created nothing".to_owned())), Some(Timestamp::now())),
         }
         Ok(())
     }

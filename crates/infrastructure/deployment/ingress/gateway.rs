@@ -6,19 +6,20 @@ use async_trait::async_trait;
 use bollard::models::{
     ContainerCreateBody, ContainerInspectResponse, EndpointSettings, ExecConfig, HostConfig, Mount, MountType, NetworkingConfig, PortBinding, RestartPolicy, RestartPolicyNameEnum, VolumeCreateRequest,
 };
+use futures::future::OptionFuture;
+use futures::{StreamExt, stream};
 use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana::route::{Acme, Ingress};
 use zirbana_docker::containers::{is_running, name_of};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::replacement::{Handover, Retention};
-use zirbana_docker::{ContainerSpec, Docker, Label, Project};
+use zirbana_docker::{ContainerSpec, Docker, DockerError, Label, Project};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_reverse_proxy::traefik::runtime::LoadedConfiguration;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Resolver, Startup};
 use zirbana_reverse_proxy::traefik::{Host, Proxy};
 
-use super::publication::BackendLocation;
 use super::{LOADS_WITHIN, observation_deadline, observe_until, refused};
 use crate::DeploymentError;
 use crate::containers::{pinned, read_file, write_file};
@@ -108,9 +109,19 @@ impl<'deployment> Gateway<'deployment> {
 
     // --- [CONTAINERS]
 
-    pub(super) async fn listening(&self, observed: &Observation, addresses: (&[IpAddr], &BTreeSet<IpAddr>), certificates: Option<&Acme>) -> Result<(String, LoadedConfiguration), DeploymentError> {
+    pub(super) async fn listening(
+        &self,
+        observed: &Observation,
+        addresses: (&[IpAddr], &BTreeSet<IpAddr>),
+        certificates: Option<&Acme>,
+        account: Option<&[u8]>,
+    ) -> Result<(String, LoadedConfiguration), DeploymentError> {
         let answered = async {
             let proxy = self.container(observed, addresses, certificates).await?;
+            if let Some(account) = account.filter(|_| certificates.is_some()) {
+                write_file(self.docker, &proxy, &account_file(), USER, account).await?;
+                self.docker.api().restart_container(&proxy, None).await.map_err(DockerError::from)?;
+            }
             let loaded = observe_until(observation_deadline(LOADS_WITHIN)?, async || Ok(serving(self.docker, &proxy).loaded().await.ok())).await?;
             Ok((proxy, loaded))
         };
@@ -182,9 +193,9 @@ impl<'deployment> Gateway<'deployment> {
 
     // --- [BACKENDS]
 
-    pub(super) async fn endpoint(&self, (docker, origin): (&Docker, Option<IpAddr>), machine: &Name, id: &str, port: NonZero<u16>) -> Result<(SocketAddr, BackendLocation), DeploymentError> {
+    pub(super) async fn endpoint(&self, (docker, origin): (&Docker, Option<IpAddr>), machine: &Name, id: &str, port: NonZero<u16>) -> Result<(SocketAddr, (Name, String)), DeploymentError> {
         let held = docker.container(id).await?;
-        let located = held.and_then(|held| Some((self.address(&held, origin, port)?, BackendLocation { machine: machine.clone(), container: held.id?, port, origin })));
+        let located = held.and_then(|held| Some((self.address(&held, origin, port)?, (machine.clone(), held.id?))));
         located.ok_or_else(|| refused(self.owner.name(), format!("backend {id} has no running ingress socket on {}", origin.map_or_else(|| self.bridge.clone(), |ip| ip.to_string()))))
     }
 
@@ -208,6 +219,19 @@ impl<'deployment> Gateway<'deployment> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn account_file() -> String { format!("{DIRECTORY}/{}", Startup::CERTIFICATES) }
+
+pub(crate) async fn account(docker: &Docker, project: &Project) -> Result<Option<Vec<u8>>, DeploymentError> {
+    Ok(OptionFuture::from(retained_proxy(docker, project).await?.map(async |proxy| read_file(docker, &proxy, &account_file()).await)).await.transpose()?.flatten())
+}
+
+pub(crate) async fn close(docker: &Docker, project: &Project, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+    let listed = docker.project_containers(project).await?;
+    let ours = listed.iter().filter(|held| project.owns(held.labels.as_ref()) && labelled(held.labels.as_ref(), WorkloadLabel::Ingress).is_some()).filter_map(|held| held.id.as_deref());
+    let closing = stream::iter(ours).map(|id| docker.remove_owned(project, id)).buffer_unordered(bound.get()).filter_map(async |closed| closed.err()).collect::<Vec<_>>();
+    DeploymentError::all(closing.await.into_iter().map(DeploymentError::from))
+}
 
 pub(super) fn proxy_name(project: &Project) -> String { format!("{RESOURCE_PREFIX}{project}.ingress.proxy") }
 

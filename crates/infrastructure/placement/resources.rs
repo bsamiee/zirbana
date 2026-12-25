@@ -22,7 +22,7 @@ use crate::catalog::{Routing, ServiceEngine, interface};
 use crate::dependencies::Dependencies;
 use crate::errors::none;
 use crate::placement::{Candidates, candidates_for};
-use crate::services::{Instance, collisions, duplicate_self_hosted_services, local_instances, reverse_proxy};
+use crate::services::{Instance, NativeNames, collisions, duplicate_self_hosted_services, local_instances, reverse_proxy};
 use crate::supervision::{Supervisor, settled, supervised};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -76,10 +76,10 @@ impl Run<()> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn resolved(document: &Document, system: Os) -> Result<Resources, NEVec<Refusal>> {
+pub fn resolved(document: &Document, system: Os, native: &NativeNames) -> Result<Resources, NEVec<Refusal>> {
     let local = Site::from(Subject::Local);
     let (containers, daemons, held) = supervised(&document.local.containers, &document.local.daemons, system, Scope::User, |_| Ok(()));
-    let (mut instances, unavailable) = local_instances(document);
+    let (mut instances, unavailable) = local_instances(document, native);
     let ports = document.apps.iter().flat_map(|app| {
         app.processes.iter().filter(|(_, process)| !process.run.is_task()).filter_map(|(name, process)| {
             let at = Site::from(&ProcessReference { app: app.id.clone(), process: name.clone() });

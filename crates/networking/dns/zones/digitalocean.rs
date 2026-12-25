@@ -57,14 +57,14 @@ struct Post {
 
 #[async_trait]
 impl Kind<Team> for Zone {
-    const ENDPOINT: Endpoint = Endpoint { names: |_| &["domains"], listings: &[("domains", &[])], tagged_as: None };
+    const ENDPOINT: Endpoint = Endpoint { collection: |_| "domains", listings: &[("domains", &[])], tagged_as: None };
     const MARKS: bool = false;
 
-    async fn observe(team: &Team, _: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn observe(team: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let Domain { name } = PROVIDER.decode(native)?;
         let served = rows(team, &name, Some(&name), Some("NS")).await?.into_iter().filter(|row| row.name == "@" || row.name.trim_end_matches('.').eq_ignore_ascii_case(&name));
         let zone = Self::new(&name, Some(PROVIDER), served.filter_map(|row| row.fields.data));
-        Ok(Some(Observation::new(&name, &name, None, true, zone)))
+        Ok(Observation::new(&name, &name, None, true, zone))
     }
 
     async fn recover(_: &Team, _: &&str, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { Ok(None) }

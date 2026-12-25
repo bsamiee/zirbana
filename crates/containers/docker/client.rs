@@ -11,6 +11,7 @@ use futures::{Stream, StreamExt, future, stream};
 use oci_spec::image::Platform;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::{sleep, timeout};
+use zirbana_registry::platforms;
 
 pub use self::hosts::Host;
 use self::transport::Dialer;
@@ -85,9 +86,7 @@ impl Docker {
         let version = self.api.version().await?;
         let stated = |value: Option<String>| value.filter(|text| !text.is_empty());
         let (os, architecture) = stated(version.os).zip(stated(version.arch)).ok_or_else(|| DockerError::missing("daemon platform"))?;
-        let mut platform = Platform::default();
-        platform.set_os(os.as_str().into()).set_architecture(architecture.as_str().into());
-        Ok(platform)
+        Ok(platforms::new(os.as_str().into(), architecture.as_str().into(), None))
     }
 }
 
@@ -110,7 +109,7 @@ pub(crate) async fn within<T, E: Into<DockerError>>(limit: Duration, subject: &s
 }
 
 pub(crate) fn pauses(longest: Duration, changes: impl Stream) -> impl Stream<Item = ()> {
-    let delays = ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(longest).with_jitter().without_max_times().build().chain(core::iter::repeat(longest));
+    let delays = ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(longest).with_jitter().without_max_times().build();
     stream::unfold((delays, Box::pin(changes.fuse())), async |(mut waits, mut events)| {
         tokio::select! {
             Some(_) = events.next() => (),

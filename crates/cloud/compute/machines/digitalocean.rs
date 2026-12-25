@@ -70,10 +70,10 @@ struct Interface {
 
 #[async_trait]
 impl Kind<Team> for Machine {
-    const ENDPOINT: Endpoint = Endpoint { names: |_| &["droplets"], listings: &[("droplets", &[]), ("droplets", &[("type", "gpus")])], tagged_as: Some("droplet") };
+    const ENDPOINT: Endpoint = Endpoint { collection: |_| "droplets", listings: &[("droplets", &[]), ("droplets", &[("type", "gpus")])], tagged_as: Some("droplet") };
     const REPLAY: Replay = Replay::Mark;
 
-    async fn observe(_: &Team, _: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let droplet = PROVIDER.decode::<Droplet>(native)?;
         let power = match droplet.status.as_str() {
             "new" => PowerState::Starting,
@@ -95,7 +95,7 @@ impl Kind<Team> for Machine {
         };
         let (id, owner) = (droplet.id.to_string(), marked(droplet.tags.iter().flatten()));
         let location = Location { region: Some(droplet.region.slug), zone: None };
-        Ok(Some(Observation { name: Some(droplet.name), location, ..Observation::new(id.clone(), id, owner, power.is_settled(), observed) }))
+        Ok(Observation { name: Some(droplet.name), location, ..Observation::new(id.clone(), id, owner, power.is_settled(), observed) })
     }
 
     async fn create(team: &Team, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {

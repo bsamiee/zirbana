@@ -1,37 +1,47 @@
 use core::num::NonZero;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::io::{self, ErrorKind};
-use std::os::unix::ffi::OsStringExt;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use tokio::task;
+use zirbana::literal;
+use zirbana::reference::LOCAL;
 use zirbana_docker::projects::plan::Plan;
-use zirbana_docker::{Docker, DockerError, Host, Project};
-use zirbana_filesystem::existing;
+use zirbana_docker::{Docker, DockerError, Host as Endpoint, Project};
 use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_machine::Machine;
+use zirbana_state::Scope;
 
 use super::cleanup::entries;
 use crate::DeploymentError;
+use crate::application::image::is_built_for;
 use crate::host::paths::{Directory, EngineHome, Location};
+use crate::host::{Host, released};
 use crate::machines::daemons::{manager, service_prefix};
 use crate::ownership::NAMESPACE;
+use crate::state::{Claim, ClaimStore};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct CheckoutDocker {
-    daemon: String,
-    socket: String,
+pub struct Checkout {
+    pub folder: OsString,
+    pub docker: Option<CheckoutDocker>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckoutDocker {
+    pub daemon: String,
+    pub socket: String,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum CheckoutError {
-    #[error("could not read or write checkout ownership at `{}`. Keep the checkout records until its Docker daemon is identified", .path.display())]
-    Record { path: PathBuf, source: io::Error },
     #[error("checkout `{}` uses Docker daemon `{expected}`, last reached at `{socket}`. Select its socket with DOCKER_HOST. The selected daemon is {observed}", .root.display())]
     Daemon { root: PathBuf, expected: String, socket: String, observed: String },
     #[error("the Docker daemon for checkout `{}` did not report its native ID. Select a socket reporting an ID before changing Docker workloads", .root.display())]
@@ -46,40 +56,59 @@ pub enum CheckoutError {
 
 // --- [OWNERSHIP]
 
-impl CheckoutDocker {
-    fn file(records: &Path) -> PathBuf { records.join(".docker.json") }
-
-    pub(crate) async fn read(records: &Path) -> Result<Option<Self>, CheckoutError> {
-        let path = Self::file(records);
-        let decode = |bytes: Vec<u8>| zirbana::decoding::read(&bytes).map_err(|source| io::Error::new(ErrorKind::InvalidData, source));
-        existing(fs_err::tokio::read(&path).await).and_then(|held| held.map(decode).transpose()).map_err(|source| CheckoutError::Record { path, source })
-    }
-
-    pub(crate) fn require(&self, root: &Path, id: Option<&str>) -> Result<(), CheckoutError> {
+impl Checkout {
+    pub(crate) fn require(&self, id: Option<&str>) -> Result<(), CheckoutError> {
         let id = id.filter(|text| !text.is_empty());
-        (id == Some(self.daemon.as_str())).ok_or_else(|| CheckoutError::Daemon {
-            root: root.to_owned(),
-            expected: self.daemon.clone(),
-            socket: self.socket.clone(),
-            observed: id.unwrap_or("unavailable or unidentified").to_owned(),
+        let foreign = self.docker.as_ref().filter(|held| id != Some(held.daemon.as_str()));
+        foreign.map_or(Ok(()), |CheckoutDocker { daemon, socket }| {
+            Err(CheckoutError::Daemon { root: PathBuf::from(&self.folder), expected: daemon.clone(), socket: socket.clone(), observed: id.unwrap_or("unavailable or unidentified").to_owned() })
         })
     }
 
-    pub(crate) fn bind(held: &mut Option<Self>, (records, root): (&Path, &Path), (docker, id): (&Docker, Option<&str>)) -> Result<(), CheckoutError> {
+    pub(crate) fn bound(self, docker: &Docker, id: Option<&str>) -> Result<Self, CheckoutError> {
         let socket = match docker.host() {
-            Host::Socket(path) | Host::VirtualMachine(path) => format!("unix://{}", path.display()),
+            Endpoint::Socket(path) | Endpoint::VirtualMachine(path) => format!("unix://{}", path.display()),
             _ => "an unidentified socket".to_owned(),
         };
-        if held.as_ref().is_some_and(|held| held.socket == socket) {
-            return Ok(());
-        }
-        let daemon = id.filter(|text| !text.is_empty()).ok_or_else(|| CheckoutError::Identity { root: root.to_owned() })?.to_owned();
-        let (path, bound) = (Self::file(records), Self { daemon, socket });
-        let written = serde_json::to_vec(&bound).map_err(io::Error::from).and_then(|bytes| zirbana_filesystem::replace(&path, 0o600, bytes.as_slice()));
-        written.map_err(|source| CheckoutError::Record { path, source })?;
-        *held = Some(bound);
-        Ok(())
+        let daemon = id.filter(|text| !text.is_empty()).ok_or_else(|| CheckoutError::Identity { root: PathBuf::from(&self.folder) })?.to_owned();
+        Ok(Self { docker: Some(CheckoutDocker { daemon, socket }), ..self })
     }
+}
+
+pub(crate) async fn claimed(host: &Host, project: &Project, store: ClaimStore) -> Result<(Lock, Claim), DeploymentError> {
+    let holding = host.lock(project).await?;
+    let claim = store.open(&literal!(Name, LOCAL), Scope::everything(), &host.claimant("run the local environment")).await?;
+    if claim.state().contents.checkout.is_none() {
+        let checkout = Checkout { folder: host.root.clone().into_os_string(), docker: None };
+        let registering = claim.update(|state| {
+            state.contents.checkout = Some(checkout);
+            Ok::<_, DeploymentError>(())
+        });
+        registering.await?;
+    }
+    Ok((holding, claim))
+}
+
+pub(crate) async fn register(host: &Host, project: &Project) -> Result<(), DeploymentError> {
+    let (_holding, claim) = claimed(host, project, ClaimStore::checkout(&host.home, &project.name)).await?;
+    released(claim, Ok(())).await
+}
+
+pub(crate) async fn registered(home: &Path, project: &str) -> Result<Option<Checkout>, DeploymentError> {
+    Ok(ClaimStore::checkout(home, project).read(&literal!(Name, LOCAL)).await?.contents.checkout)
+}
+
+async fn backends(folder: &Path) -> Result<BTreeSet<String>, DeploymentError> {
+    let mut backends = BTreeSet::new();
+    for (path, _) in entries(EngineHome::User(folder).path(Location::Directory(Directory::Checkouts))).await? {
+        let Some((project, (backend, _))) = path.file_name().and_then(|name| name.to_str()).and_then(|name| Some((name, name.split_once('.')?))) else { continue };
+        if let Some(checkout) = registered(folder, project).await?
+            && fs_err::tokio::try_exists(&checkout.folder).await?
+        {
+            backends.insert(backend.to_owned());
+        }
+    }
+    Ok(backends)
 }
 
 // --- [REMOVAL]
@@ -94,23 +123,27 @@ pub(super) async fn collect(docker: Option<&Docker>, folder: &Path, bound: NonZe
 }
 
 async fn remove(docker: Option<&Docker>, folder: &Path, project: &Project, records: &Path, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-    let home = EngineHome::User(folder);
-    let path = home.path(Location::CheckoutLock { project: &project.name });
+    let path = EngineHome::User(folder).path(Location::CheckoutLock { project: &project.name });
     let Some(holding) = task::spawn_blocking(move || Lock::try_acquire(&path, Access::Exclusive)).await.map_err(io::Error::from)?? else { return Ok(()) };
-    let recorded = existing(fs_err::tokio::read(home.path(Location::CheckoutFolder { project: &project.name })).await)?;
-    let Some(root) = recorded.map(|bytes| PathBuf::from(OsString::from_vec(bytes))) else { return Ok(()) };
+    let Some(checkout) = registered(folder, &project.name).await? else { return Ok(()) };
+    let root = PathBuf::from(&checkout.folder);
     if fs_err::tokio::try_exists(&root).await? {
         return Ok(());
     }
     manager(Machine::Local, folder).reconcile(&service_prefix(project), &[], bound).await?;
-    if let Some(owner) = CheckoutDocker::read(records).await? {
-        let Some(docker) = docker else { return Ok(owner.require(&root, None)?) };
+    if checkout.docker.is_some() {
+        let Some(docker) = docker else { return Ok(checkout.require(None)?) };
         let incomplete = |source| CheckoutError::Cleanup { root: root.clone(), source: Box::new(source) };
         let native = docker.api().info().await.map_err(|source| incomplete(DockerError::from(source).into()))?;
-        owner.require(&root, native.id.as_deref())?;
+        checkout.require(native.id.as_deref())?;
         let removing = async {
             let observed = docker.observe_project(project, bound).await?;
             docker.apply_plan(project, Plan::new(project, &[], &[], &observed)?, bound).await?;
+            if let Some((backend, _)) = project.name.split_once('.')
+                && !backends(folder).await?.contains(backend)
+            {
+                docker.prune_images(|held| !is_built_for(backend, held), bound).await?;
+            }
             Ok::<_, DeploymentError>(observed)
         };
         let observed = removing.await.map_err(incomplete)?;

@@ -13,6 +13,7 @@ use zirbana::quantities::Size;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::resources::{Os, resolved};
+use zirbana_placement::services::NativeNames;
 use zirbana_project_tests::{assert_refused, decode};
 
 use crate::Failure;
@@ -34,7 +35,7 @@ fn ported(api: u16, more: &str) -> Result<Document, DocumentError> {
 #[rstest]
 fn local_defaults_follow_the_native_lifetime_and_job_scope(#[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
     let document = decode(include_str!("../../../fixtures/definitions/local-bare/document.json"))?;
-    let resources = resolved(&document, system).map_err(PlanError::Refused)?;
+    let resources = resolved(&document, system, &NativeNames::default()).map_err(PlanError::Refused)?;
     let actual_containers =
         resources.containers.iter().map(|search| (search.id.name().as_ref(), search.image.to_string(), &search.lifetime, search.keep.start, search.keep.restart)).collect::<Vec<_>>();
     assert_eq!(actual_containers, [("search", "docker.io/library/busybox:1.37.0".to_owned(), &Lifetime::Stable, Start::Boot, Restart::Always)]);
@@ -50,7 +51,7 @@ fn local_defaults_follow_the_native_lifetime_and_job_scope(#[values(Os::Macos, O
 #[test]
 fn systemd_keeps_the_declared_limits_readiness_and_stop_behavior() -> Result<(), Failure> {
     let document = decode(include_str!("../../../fixtures/definitions/local-full/document.json"))?;
-    let resources = resolved(&document, Os::Linux).map_err(PlanError::Refused)?;
+    let resources = resolved(&document, Os::Linux, &NativeNames::default()).map_err(PlanError::Refused)?;
     let [search] = resources.containers.as_slice() else {
         assert_eq!(resources.containers.iter().map(|container| container.id.name().as_ref()).collect::<Vec<_>>(), ["search"], "expected the search container: {resources:?}");
         return Err(Failure::Missing("the search container"));
@@ -96,7 +97,7 @@ fn systemd_keeps_the_declared_limits_readiness_and_stop_behavior() -> Result<(),
 fn local_service_budgets_follow_their_owning_processes(#[values(Os::Macos, Os::Linux)] system: Os, #[case] members: Vec<SelfHostedService>, #[case] cache: ServiceEngine) -> Result<(), Failure> {
     let mut document = ported(3001, r#","prepare":{"run": "release"},"publish":{"run": "release"}"#)?;
     document.local.self_hosted = members;
-    let resources = resolved(&document, system).map_err(PlanError::Refused)?;
+    let resources = resolved(&document, system, &NativeNames::default()).map_err(PlanError::Refused)?;
     let got = resources
         .instances
         .iter()
@@ -116,6 +117,6 @@ fn local_service_budgets_follow_their_owning_processes(#[values(Os::Macos, Os::L
 #[case::across_apps(3000, "", "`app:api/process:web` port <- `app:portfolio/process:web` port")]
 #[case::within_an_app(3001, r#","admin":{"port":3000}"#, "`app:portfolio/process:web` port <- `app:portfolio/process:admin` port")]
 fn local_port_conflicts_identify_both_processes(#[case] api: u16, #[case] more: &str, #[case] want: &str) -> Result<(), Failure> {
-    assert_refused(resolved(&ported(api, more)?, Os::Linux), &[want], more);
+    assert_refused(resolved(&ported(api, more)?, Os::Linux, &NativeNames::default()), &[want], more);
     Ok(())
 }

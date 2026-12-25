@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use bollard::models::{ContainerInspectResponse, MountType};
 use itertools::Itertools;
 use zirbana::names::{Domain, Name};
-use zirbana::reference::{Id, Kind, ProcessReference};
+use zirbana::reference::{Address, Id, Kind, ProcessReference};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Label, Project};
 use zirbana_placement::postgres::POOLER;
@@ -12,7 +12,6 @@ use zirbana_placement::postgres::POOLER;
 use super::Selection;
 use super::discovery::Runtime;
 use super::report::{Asset, Kept, Reason, Removal, Stage};
-use crate::journal::{NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
 use crate::ownership::{WorkloadLabel, labelled, unit};
 use crate::state::Snapshot;
 
@@ -23,42 +22,14 @@ pub(super) struct Desired {
     pub(super) applications: BTreeSet<ProcessReference>,
     pub(super) containers: BTreeSet<Id<{ Kind::Container }>>,
     pub(super) instances: BTreeSet<Name>,
-    pub(super) hosted: BTreeSet<Name>,
+    pub(super) declared: BTreeSet<Address>,
     pub(super) public_domains: BTreeSet<Domain>,
-}
-
-pub(super) fn protected(state: &Snapshot) -> BTreeMap<&Id<{ Kind::Machine }>, BTreeSet<&str>> {
-    let mut retained = BTreeMap::<_, BTreeSet<_>>::new();
-    for (_, operations) in state.journal().revisions().into_iter().filter(|(_, operations)| {
-        operations.iter().any(|(id, operation)| {
-            id.target == OperationTarget::Release && matches!(id.action, OperationAction::Apply | OperationAction::Rollback) && operation.outcome() == Some(&OperationOutcome::Applied)
-        })
-    }) {
-        for (id, operation) in operations {
-            if let OperationTarget::Process { machine, .. } = &id.target
-                && operation.outcome() == Some(&OperationOutcome::Applied)
-            {
-                retained.entry(machine).or_default().extend(
-                    operation
-                        .receipts()
-                        .iter()
-                        .flat_map(|receipt| match receipt {
-                            NativeReceipt::Process { id: active, predecessor } => [Some(active.as_str()), predecessor.as_deref()],
-                            _ => [None, None],
-                        })
-                        .flatten(),
-                );
-            }
-        }
-    }
-    retained
 }
 
 pub(super) struct Impact {
     pub(super) remove: Vec<Removal>,
     pub(super) kept: Vec<Kept>,
     pub(super) volumes: BTreeSet<String>,
-    pub(super) settle: Vec<OperationId>,
 }
 
 // --- [OBSERVATION] ---------------------------------------------------------------------
@@ -71,14 +42,13 @@ pub(super) fn present(view: &Observation, id: &str) -> bool {
 
 pub(super) fn observed(
     project: &Project,
-    machine: &Id<{ Kind::Machine }>,
     runtime: &Runtime,
     desired: &Desired,
     snapshot: &Snapshot,
-    (upstreams, protected, retained): (&BTreeSet<SocketAddr>, Option<&BTreeSet<&str>>, Option<&BTreeSet<String>>),
+    (upstreams, protected, retained): (&BTreeSet<SocketAddr>, &BTreeSet<&str>, Option<&BTreeSet<String>>),
     selection: &Selection,
 ) -> Impact {
-    let Runtime { engine, view, upstreams: local, .. } = runtime;
+    let Runtime { view, upstreams: local, .. } = runtime;
     let previous = snapshot.contents.record.instances.keys().chain(desired.instances.iter()).collect::<BTreeSet<_>>();
     let primary = previous.iter().map(|instance| (project.container_name(instance), *instance)).collect::<BTreeMap<_, _>>();
     let secondary = previous.iter().filter_map(|instance| Some((unit(project, instance, Some(POOLER)).ok()?, *instance))).collect::<BTreeMap<_, _>>();
@@ -112,22 +82,24 @@ pub(super) fn observed(
                                 .any(|(key, address, published)| key.ends_with("/tcp") && address.zip(published).is_some_and(|(ip, port)| upstreams.contains(&SocketAddr::new(ip, port.get()))))
                     })
             };
-            let classify = |held, replacement, stage| match (held, replacement) {
+            let classify = |held, replacement, owner: Option<Address>, stage| match (held, replacement) {
                 (true, false) => Err(Reason::Declared),
-                _ if obsolete && protected.is_some_and(|ids| ids.contains(asset.id.as_str())) => Err(Reason::Recovery),
+                _ if owner.as_ref().is_some_and(|owner| snapshot.protection(owner).is_some()) => Err(Reason::Protected),
+                _ if obsolete && protected.contains(asset.id.as_str()) => Err(Reason::Recovery),
                 _ if routed() => Err(Reason::Ingress),
                 _ if activity.is_none() || replacement || obsolete && replacing.contains(asset.name.as_str()) => Err(Reason::Transition),
                 _ if container.host_config.as_ref().is_none_or(|configuration| configuration.auto_remove == Some(true)) => Err(Reason::AutoRemove),
-                _ => Ok(stage),
+                _ => Ok((stage, owner)),
             };
             let outcome = match (process, original) {
                 _ if labelled(labels, Label::Session).is_some() => Err(Reason::Session),
                 _ if labelled(labels, WorkloadLabel::Ingress).is_some() => match selection {
                     Selection::Obsolete { .. } => Err(Reason::IngressOwner),
-                    Selection::Workloads => classify(false, false, Stage::Workload).map(|stage| (stage, None)),
+                    Selection::Workloads => classify(false, false, None, Stage::Workload).map(|(stage, owner)| (stage, None, owner)),
                 },
                 (Some(process), Some(original)) => match ProcessReference::from_hostname(process) {
-                    Ok(process) => classify(obsolete && desired.applications.contains(&process), obsolete && original != asset.name, Stage::Workload).map(|stage| (stage, None)),
+                    Ok(process) => classify(obsolete && desired.applications.contains(&process), obsolete && original != asset.name, Some(Address::from(&process)), Stage::Workload)
+                        .map(|(stage, owner)| (stage, None, owner.and_then(|owner| owner.parent()))),
                     Err(_) => Err(Reason::Transition),
                 },
                 (None, Some(original)) => match original.parse::<Id<{ Kind::Container }>>() {
@@ -139,14 +111,15 @@ pub(super) fn observed(
                             _ if labelled(labels, WorkloadLabel::ServiceEngine).is_some() => (false, Stage::Service, None),
                             _ => (obsolete && desired.containers.contains(&slot), Stage::Workload, None),
                         };
-                        classify(held, obsolete && canonical != asset.name, stage).map(|stage| (stage, instance))
+                        let owner = instance.map_or_else(|| Address::from(&slot), |name| snapshot.contents.record.address(name));
+                        classify(held, obsolete && canonical != asset.name, Some(owner), stage).map(|(stage, owner)| (stage, instance, owner))
                     }
                     Err(_) => Err(Reason::Transition),
                 },
                 (_, None) => Err(Reason::Transition),
             };
             Some(match outcome {
-                Ok((stage, instance)) => Ok((Removal { asset, stage, activity, dependencies: BTreeSet::new() }, instance)),
+                Ok((stage, instance, owner)) => Ok((Removal { asset, owner, stage, activity, dependencies: BTreeSet::new() }, instance)),
                 Err(reason) => Err(Kept { asset, reason }),
             })
         })
@@ -163,6 +136,7 @@ pub(super) fn observed(
             step
         })
         .collect::<Vec<_>>();
+    let protected_ids = kept.iter().filter(|held| matches!(held.reason, Reason::Protected)).map(|held| held.asset.id.clone()).collect::<BTreeSet<_>>();
     let departing = remove.iter().map(|step| &step.asset.id).collect::<BTreeSet<_>>();
     let networks = view.networks.iter().filter(|network| project.owns(network.labels.as_ref())).filter_map(|network| {
         let id = network.id.clone()?;
@@ -172,12 +146,13 @@ pub(super) fn observed(
             (Some(_), _, _) => Some(Reason::Session),
             (_, Selection::Obsolete { .. }, _) if protections.contains(&asset.name) => Some(Reason::Declared),
             (_, _, Some(members)) if members.iter().all(|member| departing.contains(member)) => None,
+            (_, _, Some(members)) if members.iter().any(|member| protected_ids.contains(member)) => Some(Reason::Protected),
             (_, _, Some(_)) => Some(Reason::Attached),
             (_, _, None) => Some(Reason::Transition),
         };
         Some(match reason {
             Some(reason) => Err(Kept { asset, reason }),
-            None => Ok(Removal { asset, stage: Stage::Network, activity: None, dependencies: attached.cloned().unwrap_or_default() }),
+            None => Ok(Removal { asset, owner: None, stage: Stage::Network, activity: None, dependencies: attached.cloned().unwrap_or_default() }),
         })
     });
     let (networks, held): (Vec<_>, Vec<_>) = networks.partition_result();
@@ -193,19 +168,7 @@ pub(super) fn observed(
         .flat_map(|container| container.mounts.iter().flatten())
         .filter(|mount| mount.typ.as_deref().and_then(|kind| kind.parse::<MountType>().ok()) == Some(MountType::VOLUME))
         .filter_map(|mount| mount.name.clone());
-    let settle = snapshot
-        .journal()
-        .iter()
-        .filter_map(|(id, operation)| match (&id.target, id.action, operation.outcome()) {
-            (
-                OperationTarget::Container { machine: owner, engine: observed_engine, identity } | OperationTarget::Network { machine: owner, engine: observed_engine, identity },
-                OperationAction::Retire,
-                None,
-            ) if owner == machine && observed_engine == engine && !present(view, identity) => Some(id.clone()),
-            _ => None,
-        })
-        .collect();
-    Impact { remove, kept, volumes: claimed.chain(mounted).collect(), settle }
+    Impact { remove, kept, volumes: claimed.chain(mounted).collect() }
 }
 
 fn container_labels(container: &ContainerInspectResponse) -> Option<&HashMap<String, String>> { container.config.as_ref()?.labels.as_ref() }

@@ -222,6 +222,16 @@ impl Environment {
         (iter::chain(stated, derived).collect(), iter::chain(unnamed, unaddressed).chain(same).collect())
     }
 
+    #[must_use]
+    pub fn served_zones(&self, apps: &[App]) -> BTreeSet<&DnsZone> {
+        let (routes, _) = self.addressed_routes(apps);
+        let is_private = |zone: &DnsZone| {
+            let mut uses = routes.iter().filter(|(_, route)| route.address.zone == *zone.id()).map(|(_, route)| route.route.visibility).peekable();
+            uses.peek().is_some() && uses.all(|visibility| visibility == Visibility::Private)
+        };
+        self.zone.iter().chain(self.routes.iter().filter_map(|route| route.zone.as_ref())).filter(|zone| !is_private(zone)).collect()
+    }
+
     pub fn public_ingress<'route>(&self, routes: impl IntoIterator<Item = &'route AddressedRoute>) -> Option<&Ingress> {
         self.ingress.as_ref().filter(|_| routes.into_iter().any(|entry| entry.route.visibility == Visibility::Public && entry.route.edge.is_none()))
     }
@@ -259,7 +269,8 @@ pub struct Override {
     pub app: Id<{ Kind::App }>,
     #[schemars(description = "Replacement values keyed by the app's plain setting names.")]
     pub settings: BTreeMap<Key, postgres::Setting> = BTreeMap::new(),
-    #[schemars(description = "Existing databases and buckets by the app's resource key. Using them is unavailable.")]
+    #[schemars(description = "Databases and buckets made elsewhere on the server that serves the app, by the app's resource key. \
+        `existing` gives the app a login and changes nothing else. `adopt` takes over the object and the login with its name.")]
     pub resources: BTreeMap<Key, Origin> = BTreeMap::new(),
 }
 

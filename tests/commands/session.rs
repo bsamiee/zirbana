@@ -12,12 +12,10 @@ use serde_json::{Value, json};
 use sysexits::ExitCode;
 use tempfile::TempDir;
 use tiny_http::{Method, Request, Response, Server};
-use zirbana::literal;
 use zirbana_deployment::host::Engine;
 use zirbana_deployment::host::paths::{EngineHome, Location};
-use zirbana_deployment::ownership::checkout;
 
-use super::{DEADLINE, Process, accepted, bounded, engine, receive};
+use super::{DEADLINE, Process, accepted, bounded, engine, receive, register};
 
 const LABEL: &str = "workbench";
 
@@ -298,11 +296,7 @@ fn fixture_structure_is_resolved_from_the_nearest_recorded_root(#[case] roots: &
         .map(|candidate| candidate.join("db"))
         .filter(|candidate| *candidate != folder)
         .try_for_each(fs_err::create_dir_all)?;
-    roots.iter().map(|root| tree.join(root)).try_for_each(|root| {
-        let entry = EngineHome::User(home.path()).path(Location::CheckoutFolder { project: &checkout(&literal!(Name, "tools"), &root).name });
-        fs_err::create_dir_all(entry.parent().ok_or(ErrorKind::NotFound)?)?;
-        fs_err::write(entry, root.as_os_str().as_encoded_bytes())
-    })?;
+    roots.iter().map(|root| tree.join(root)).try_for_each(|root| register(home.path(), &root, None).map(drop))?;
     let (mut attach, _lease, acknowledgement) = attached(home.path(), &tree.join(working))?;
     let mut input = attach.child.stdin.take().ok_or(ErrorKind::NotConnected)?;
     writeln!(input, "{}", json!({"jsonrpc":"2.0", "id":1, "method":"fixture", "params":{"request":{"postgres":{"structure":"db"}}}}))?;

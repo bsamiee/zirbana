@@ -102,6 +102,11 @@ impl Document {
         apps.chain(environments).chain(local.into_iter().flatten()).chain(environment.into_iter().flat_map(Environment::declarations)).collect()
     }
 
+    #[must_use]
+    pub fn renames(&self, environment: Option<&Environment>) -> Renames {
+        Renames(self.declarations(environment).into_iter().flat_map(|declaration| declaration.aliases().iter().map(|former| (former.clone(), declaration.address.clone())).collect_vec()).collect())
+    }
+
     fn check(&self) -> Vec<Refusal> {
         let root = Site::from(Subject::Backend);
         let apps = &index(self.apps.iter().map(|app| (&app.id, app)));
@@ -169,11 +174,6 @@ impl Project {
 
     #[must_use]
     pub fn into_document(self) -> Document { self.0 }
-
-    #[must_use]
-    pub fn renames(&self, environment: Option<&Environment>) -> Renames {
-        Renames(self.0.declarations(environment).into_iter().flat_map(|declaration| declaration.aliases().iter().map(|former| (former.clone(), declaration.address.clone())).collect_vec()).collect())
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,6 +200,8 @@ impl<'document> Declaration<'document> {
 pub struct Renames(BTreeMap<Address, Address>);
 
 impl Renames {
+    pub fn iter(&self) -> impl Iterator<Item = (&Address, &Address)> { self.0.iter() }
+
     #[must_use]
     pub fn current(&self, recorded: &Address) -> Address {
         let moved = |held: &Address| {

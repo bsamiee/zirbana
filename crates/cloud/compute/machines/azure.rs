@@ -11,11 +11,11 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{COMPUTE_API, NETWORK_API, NetworkInterface, Resource, ResourceType, Subscription};
 use zirbana_accounts::rest::{Kind, Rest};
-use zirbana_accounts::{Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission};
+use zirbana_accounts::{Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission};
 
 use super::{Change, DiskDisposition, DiskRetention, Machine, MachineDisk, NetworkAttachment, Power, PowerState, Request};
 use crate::addresses::azure::{PUBLIC_ADDRESSES, PublicIp};
-use crate::disks::{check_exclusive, gibibytes};
+use crate::disks::check_exclusive;
 use crate::hardware::Hardware;
 use crate::offers;
 
@@ -91,6 +91,8 @@ struct StorageProfile {
 }
 
 impl StorageProfile {
+    fn disks(self) -> impl Iterator<Item = MachineDisk> { iter::once(self.os_disk).chain(self.data_disks).map(MachineDisk::from) }
+
     fn retained(self, disposition: DiskDisposition) -> Self {
         let kept = |disk: AttachedDisk, retention| AttachedDisk { delete_option: Some(if retention == DiskRetention::Delete { DeleteOption::Delete } else { DeleteOption::Detach }), ..disk };
         Self { os_disk: kept(self.os_disk, disposition.boot), data_disks: self.data_disks.into_iter().map(|disk| kept(disk, disposition.data)).collect(), rest: self.rest }
@@ -152,14 +154,15 @@ struct InstanceStatus {
 impl Kind<Subscription> for Machine {
     const ENDPOINT: ResourceType = VIRTUAL_MACHINES;
 
-    async fn observe(subscription: &Subscription, id: String, native: Resource<Value>) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn observe(subscription: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
         let machine = native.decode::<VirtualMachine>()?;
         let (size, details) = machine.hardware_profile.and_then(|profile| Some((profile.size?, profile.details))).ok_or_else(|| native.incomplete())?;
         let attached = machine.network_profile.network_interfaces.into_iter();
         let attached = attached.filter_map(|held| Some(super::NetworkInterface { id: held.id?, primary: held.properties.is_some_and(|settings| settings.primary == Some(true)) }));
         let attached = attached.collect::<Vec<_>>();
         let region = native.location.as_deref().unwrap_or_default();
-        let (view, addresses, sku) = join3(instance_view(subscription, &id), addresses(subscription, &attached), offers::azure::sku(&subscription.client, &subscription.id, region, &size)).await;
+        let (view, addresses, sku) =
+            join3(instance_view(subscription, native.path()?), addresses(subscription, &attached), offers::azure::sku(&subscription.client, &subscription.id, region, &size)).await;
         let ((public, private), view) = (addresses?, view?);
         let state = view.iter().flat_map(InstanceView::codes).find_map(|code| code.strip_prefix("PowerState/")).unwrap_or_default().to_owned();
         let power = match state.as_str() {
@@ -172,18 +175,9 @@ impl Kind<Subscription> for Machine {
         };
         let hardware = sku.as_ref().map_or_else(Hardware::unknown, |sku| offers::azure::hardware(sku, region, native.zones.iter().flatten().next().map(String::as_str)).0);
         let vcpus = details.and_then(|details| details.vcpus_available).map_or(hardware.vcpus, |count| (count > 0).then_some(count));
-        let observed = Self {
-            state,
-            power,
-            size,
-            hardware: Hardware { vcpus, ..hardware },
-            disks: iter::once(machine.storage_profile.os_disk).chain(machine.storage_profile.data_disks).map(MachineDisk::from).collect(),
-            interfaces: attached,
-            public,
-            private,
-        };
+        let observed = Self { state, power, size, hardware: Hardware { vcpus, ..hardware }, disks: machine.storage_profile.disks().collect(), interfaces: attached, public, private };
         let found = native.observe(machine.vm_id, machine.provisioning_state.as_ref(), observed)?;
-        Ok(found.map(|found| Observation { ready: found.ready && power.is_settled(), ..found }))
+        Ok(Observation { ready: found.ready && power.is_settled(), ..found })
     }
 
     async fn create(subscription: &Subscription, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -193,7 +187,6 @@ impl Kind<Subscription> for Machine {
             Image::Marketplace { publisher, offer, sku, version } => json!({ "publisher": publisher, "offer": offer, "sku": sku, "version": version }),
         };
         let body = json!({
-            "location": subscription.region()?,
             "tags": { (Owner::KEY): owner, "Name": request.name },
             "zones": subscription.zones(),
             "properties": {
@@ -202,15 +195,15 @@ impl Kind<Subscription> for Machine {
                 "storageProfile": {
                     "imageReference": image,
                     "osDisk": {
-                        "name": Lookup::Owner(owner).name("boot"),
+                        "name": Owner::name("boot", owner),
                         "createOption": "FromImage",
                         "deleteOption": "Detach",
-                        "diskSizeGB": request.boot.bytes.map(|bytes| gibibytes::<u32>(PROVIDER, bytes)).transpose()?,
+                        "diskSizeGB": request.boot.bytes.map(|bytes| PROVIDER.gibibytes::<u32>(bytes)).transpose()?,
                         "managedDisk": request.boot.kind.map(|kind| json!({ "storageAccountType": kind.name })),
                     }
                 },
                 "osProfile": {
-                    "computerName": Lookup::Owner(owner).name("vm"),
+                    "computerName": Owner::name("vm", owner),
                     "adminUsername": launch.user,
                     "linuxConfiguration": {
                         "disablePasswordAuthentication": true,
@@ -219,7 +212,7 @@ impl Kind<Subscription> for Machine {
                 }
             }
         });
-        subscription.put::<Self>(&Lookup::Owner(owner).name("resource"), owner, body).await
+        subscription.put::<Self>(&Owner::name("resource", owner), owner, body).await
     }
 
     async fn apply(subscription: &Subscription, found: &Observation<Self>, change: &Change<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -268,9 +261,14 @@ fn child(subscription: &Subscription, machine: &str, name: &str) -> Result<Url, 
     Ok(url)
 }
 
-async fn virtual_machine(subscription: &Subscription, id: &str) -> Result<VirtualMachine, ProviderError> {
-    let native = subscription.client.find::<Resource<VirtualMachine>>(&subscription.url(VIRTUAL_MACHINES, id)?).await?;
-    native.and_then(|native| native.properties).ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))
+pub(crate) async fn disks_of(subscription: &Subscription, id: &str) -> Result<Vec<MachineDisk>, ProviderError> {
+    Ok(find(subscription, id).await?.into_iter().flat_map(|machine| machine.storage_profile.disks()).collect())
+}
+
+async fn virtual_machine(subscription: &Subscription, id: &str) -> Result<VirtualMachine, ProviderError> { find(subscription, id).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent)) }
+
+async fn find(subscription: &Subscription, id: &str) -> Result<Option<VirtualMachine>, ProviderError> {
+    Ok(subscription.client.find::<Resource<VirtualMachine>>(&subscription.url(VIRTUAL_MACHINES, id)?).await?.and_then(|native| native.properties))
 }
 
 async fn addresses(subscription: &Subscription, attached: &[super::NetworkInterface]) -> Result<(Vec<IpAddr>, Vec<IpAddr>), ProviderError> {
@@ -299,7 +297,7 @@ async fn interfaces(subscription: &Subscription, launch: &Launch, request: &Requ
             let tags = json!({ (Owner::KEY): owner });
             let public = (!launch.private).then(|| {
                 json!({
-                    "name": Lookup::Owner(owner).name("address"),
+                    "name": Owner::name("address", owner),
                     "tags": tags,
                     "sku": { "name": "Standard", "tier": "Regional" },
                     "properties": { "deleteOption": "Delete", "publicIPAllocationMethod": "Static" }
@@ -312,7 +310,7 @@ async fn interfaces(subscription: &Subscription, launch: &Launch, request: &Requ
                 "enableIPForwarding": network.ip_forwarding,
                 "ipConfigurations": [{ "name": "primary", "properties": address }]
             });
-            Ok(json!({ "networkApiVersion": "2022-11-01", "networkInterfaceConfigurations": [{ "name": Lookup::Owner(owner).name("interface"), "tags": tags, "properties": settings }] }))
+            Ok(json!({ "networkApiVersion": "2022-11-01", "networkInterfaceConfigurations": [{ "name": Owner::name("interface", owner), "tags": tags, "properties": settings }] }))
         }
         (None, None) => Err(PROVIDER.refuse(request.name, "a virtual machine needs a network, or the ID of a network interface")),
     }

@@ -4,6 +4,7 @@ with recursive target as (
     select part, quote_ident(name), (select oid from pg_roles where rolname::text = name) from (values ('writer', $1), ('reader', $2)) given(part, name)
     union all select 'public', 'PUBLIC', 0
     union all select 'previous', quote_ident(rolname), oid from pg_roles where rolname::text = any($5)
+        or $5::text[] is null and not starts_with(rolname, 'pg_') and oid in (select owner from objects) and oid <> (select owner from target)
 ), wanted(code, kind, writer, reader) as (values
     ('d'::"char", 'DATABASE', '{CONNECT,TEMPORARY}'::text[], '{CONNECT}'::text[]),
     ('n', 'SCHEMA', '{USAGE}', '{USAGE}'),
@@ -50,7 +51,11 @@ with recursive target as (
     from target t cross join roles r join pg_auth_members m on m.member = r.oid where r.part in ('writer', 'reader') and r.oid <> t.owner
     union all
     select 1, format('ALTER %s %s OWNER TO %s', k.keyword, o.identity, t.owner_name)
-    from target t cross join roles r join pg_shdepend d on d.refclassid = 'pg_authid'::regclass and d.refobjid = r.oid and d.deptype = 'o' and d.dbid = t.database
+    from target t cross join roles r cross join lateral (
+        select classid, objid from pg_shdepend where refclassid = 'pg_authid'::regclass and refobjid = r.oid and deptype = 'o' and dbid = t.database
+        union select classid, oid from objects where owner = r.oid and code <> 'd'
+        union select 'pg_type'::regclass, y.oid from pg_type y join objects s on s.code = 'n' and s.oid = y.typnamespace where y.typowner = r.oid and y.typtype in ('d', 'e', 'r')
+    ) d
     left join pg_class c on d.classid = 'pg_class'::regclass and c.oid = d.objid
     left join pg_type y on d.classid = 'pg_type'::regclass and y.oid = d.objid
     cross join lateral (
@@ -83,5 +88,6 @@ with recursive target as (
         select from pg_db_role_setting where setdatabase = t.database and setrole = r.oid and 'default_transaction_read_only=on' = any(setconfig))
 )
 select statement from (
-    select distinct priority, statement, case when priority = 3 then statement end as delegated from changes order by priority, delegated fetch first row with ties
+    select distinct priority, statement, case when priority = 3 then statement end as delegated from changes
+    where not $7 or priority = 5 or priority = 4 and starts_with(statement, 'GRANT') order by priority, delegated fetch first row with ties
 ) batch order by statement

@@ -1,6 +1,6 @@
 use core::iter;
 use core::num::NonZero;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::{Either, Itertools};
 use nonempty_collections::NEVec;
@@ -30,43 +30,35 @@ pub(crate) use shares::{connection_copies, owned};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeNames {
+    pub instances: BTreeMap<Address, Name>,
+    pub resources: BTreeMap<Address, String>,
+}
+
+impl NativeNames {
+    #[must_use]
+    pub fn resource(&self, owner: &Address, category: ServiceKind) -> String { self.resources.get(owner).cloned().unwrap_or_else(|| resource_name(owner, category)) }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Instance<P = ServiceEngine> {
-    #[serde(flatten)]
-    pub identity: InstanceIdentity,
+    pub name: Name,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared: Option<Id<{ Kind::Instance }>>,
     pub category: ServiceKind,
     pub shares: Vec<Share>,
     pub placed: P,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum InstanceIdentity {
-    Declared(Id<{ Kind::Instance }>),
-    Derived(Name),
-}
-
 impl<P> Instance<P> {
     #[must_use]
-    pub const fn name(&self) -> &Name {
-        match &self.identity {
-            InstanceIdentity::Declared(id) => id.name(),
-            InstanceIdentity::Derived(name) => name,
-        }
-    }
+    pub const fn name(&self) -> &Name { &self.name }
 
     #[must_use]
-    pub fn address(&self) -> Address { Segment::Instance(self.name().clone()).into() }
+    pub fn address(&self) -> Address { self.declared.as_ref().map_or_else(|| Segment::Instance(self.name.clone()).into(), Address::from) }
 
-    pub(crate) fn site(&self, within: &Subject) -> Site { site(self.declared(), &self.shares, within) }
-
-    #[must_use]
-    pub const fn declared(&self) -> Option<&Id<{ Kind::Instance }>> {
-        match &self.identity {
-            InstanceIdentity::Declared(id) => Some(id),
-            InstanceIdentity::Derived(_) => None,
-        }
-    }
+    pub(crate) fn site(&self, within: &Subject) -> Site { site(self.declared.as_ref(), &self.shares, within) }
 }
 
 impl Instance<InstancePlacement<Candidates>> {
@@ -161,14 +153,14 @@ impl Group<'_> {
         [version, unsupported].into_iter().flatten().map(Err).collect::<Validated<(), _>>().map(|()| *engine)
     }
 
-    fn into_instance<P>(self, within: &Site, place: impl FnOnce(&Self, &Site) -> Validated<P, Refusal>) -> Result<Instance<P>, NEVec<Refusal>> {
+    fn into_instance<P>(self, within: &Site, native: &NativeNames, place: impl FnOnce(&Self, &Site) -> Validated<P, Refusal>) -> Result<Instance<P>, NEVec<Refusal>> {
         let (at, category) = (site(self.declaration.map(|instance| &instance.id), &self.shares, &within.subject), self.kind.server());
-        let identity = match self.declaration {
-            Some(instance) => Ok(InstanceIdentity::Declared(instance.id.clone())),
-            None => derived(category, self.shares.first().map(|share| &share.owner)).map(InstanceIdentity::Derived).map_err(|invalid| at.clone().refuse(invalid.to_string())),
-        };
+        let declared = self.declaration.map(|instance| instance.id.clone());
+        let held = declared.iter().map(Address::from).chain(self.shares.iter().map(|share| share.owner.clone())).find_map(|owner| native.instances.get(&owner)).cloned();
+        let stated = held.or_else(|| declared.as_ref().map(|id| id.name().clone()));
+        let name = stated.map_or_else(|| derived(category, self.shares.first().map(|share| &share.owner)), Ok).map_err(|invalid| at.clone().refuse(invalid.to_string()));
         let placed = place(&self, &at);
-        Validated::from(identity).map2(placed, |identity, placed| Instance { identity, category, shares: self.shares, placed }).ok()
+        Validated::from(name).map2(placed, |name, placed| Instance { name, declared, category, shares: self.shares, placed }).ok()
     }
 }
 
@@ -204,7 +196,7 @@ pub(crate) fn collisions<P: ServicePlacement>(instances: &[Instance<P>], within:
             Some(offering) => offering.to_string(),
             None => format!("`{}`", instance.name()),
         };
-        instance.shares.iter().map(move |share| ((namespace.clone(), &share.native_name), Site::from(share.owner.clone())))
+        instance.shares.iter().filter(|share| !share.is_read()).map(move |share| ((namespace.clone(), &share.native_name), Site::from(share.owner.clone())))
     });
     let reserved = instances.iter().filter(|instance| matches!(instance.placed.provider(), Some(HostedService::AwsObjectStorage(_)))).flat_map(|instance| {
         instance
@@ -226,10 +218,10 @@ pub fn hosted_service<'scope>(document: &'scope Document, environment: &'scope E
     iter::chain(&environment.hosted, &document.hosted).find(|offering| offering.serves() == category)
 }
 
-pub(crate) fn reverse_proxy<P>(machine: Option<&Name>, placed: impl FnOnce(ServiceEngine) -> P) -> Result<Instance<P>, Refusal> {
+pub fn reverse_proxy<P>(machine: Option<&Name>, placed: impl FnOnce(ServiceEngine) -> P) -> Result<Instance<P>, Refusal> {
     let base = instance(ServiceKind::ReverseProxy);
     let name = machine.map_or_else(|| Ok(base.clone()), |machine| Name::derived(&base, machine.as_ref(), None))?;
-    Ok(Instance { identity: InstanceIdentity::Derived(name), category: ServiceKind::ReverseProxy, shares: Vec::new(), placed: placed(ServiceEngine::Traefik) })
+    Ok(Instance { name, declared: None, category: ServiceKind::ReverseProxy, shares: Vec::new(), placed: placed(ServiceEngine::Traefik) })
 }
 
 pub(crate) fn duplicate_self_hosted_services(within: &Site, members: &[SelfHostedService]) -> Vec<Refusal> {
@@ -290,22 +282,26 @@ fn grouped_shares<'definition>(
     (groups, refused.into_iter().chain(conflicts).collect())
 }
 
-pub(crate) fn local_instances(document: &Document) -> (Vec<Instance>, Vec<Refusal>) {
+pub(crate) fn local_instances(document: &Document, native: &NativeNames) -> (Vec<Instance>, Vec<Refusal>) {
     let root = Site::from(Subject::Local);
-    let (requests, unshared) = requested(&document.apps, &root.subject, |app| connection_copies(app.processes().map(|(_, process)| (&process.run, 1))));
+    let (requests, unshared) = requested(&document.apps, (&root.subject, native), (&BTreeMap::new(), |app: &App| connection_copies(app.processes().map(|(_, process)| (&process.run, 1)))));
     let (groups, unassigned) = grouped_shares(requests, &document.local.self_hosted, &document.local.instances, &root);
-    let (instances, unplaced): (Vec<_>, Vec<_>) = groups.into_iter().map(|group| group.into_instance(&root, Group::self_hosted)).partition_result();
+    let (instances, unplaced): (Vec<_>, Vec<_>) = groups.into_iter().map(|group| group.into_instance(&root, native, Group::self_hosted)).partition_result();
     (instances, unshared.into_iter().chain(unassigned).chain(unplaced.into_iter().flatten()).collect())
 }
 
 pub(crate) fn instances<'scope>(
     document: &'scope Document,
     environment: &'scope Environment,
+    native: &NativeNames,
     apps: impl IntoIterator<Item = &'scope App>,
     weight: impl Fn(&App) -> usize,
 ) -> (Vec<Instance<InstancePlacement<Candidates>>>, Vec<Refusal>) {
     let root = Site::from(&environment.id);
-    let (requests, unshared) = requested(apps, &root.subject, weight);
+    let apps = apps.into_iter().collect_vec();
+    let overridden = environment.overrides.iter().filter_map(|row| Some((row, apps.iter().find(|app| app.id == row.app)?)));
+    let origins = overridden.flat_map(|(row, app)| row.resources.iter().filter_map(|(key, origin)| Some((owned(app, key, app.resources.get(key)?), origin.clone())))).collect();
+    let (requests, unshared) = requested(apps, (&root.subject, native), (&origins, weight));
     let (groups, unassigned) = grouped_shares(requests, &environment.self_hosted, &environment.instances, &root);
     let rows = environment.place.iter().enumerate().map(|(index, row)| (root.key("place").index(index), row)).collect_vec();
     let placing = |group: &Group<'_>| {
@@ -322,7 +318,7 @@ pub(crate) fn instances<'scope>(
     let (instances, unplaced): (Vec<_>, Vec<_>) = groups
         .into_iter()
         .map(|group| {
-            group.into_instance(&root, |group, at| {
+            group.into_instance(&root, native, |group, at| {
                 let row = match placing(group).as_slice() {
                     [] => None,
                     [row] => Some(*row),

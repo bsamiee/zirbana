@@ -2,7 +2,6 @@ mod file_sync;
 mod progress;
 mod session;
 
-use core::fmt;
 use core::pin::pin;
 use core::task::{Context, Poll};
 use std::collections::{BTreeMap, HashMap};
@@ -28,27 +27,25 @@ use tower_service::Service;
 use uuid::Uuid;
 use zirbana_docker::Docker;
 use zirbana_docker::client::AUTHORITY;
-use zirbana_registry::platforms;
+use zirbana_registry::{platforms, sha256};
 
 pub(crate) use self::file_sync::FileTree;
 pub use self::progress::Observer;
 use self::progress::Progress;
 use self::session::Session;
 use crate::capture::{Build, Destination};
-use crate::definition::{CONTEXT, ImageDefinition, hash, part};
+use crate::definition::{CONTEXT, ImageDefinition, part};
 use crate::errors::BuildError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Clone)]
+#[derive(Clone, derive_more::Debug)]
 pub struct Builder {
     platforms: Vec<Platform>,
+    #[debug(skip)]
     client: ControlClient<Connection>,
+    #[debug(skip)]
     _connection: Arc<AbortOnDropHandle<()>>,
-}
-
-impl fmt::Debug for Builder {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { out.debug_struct("Builder").field("platforms", &self.platforms).finish_non_exhaustive() }
 }
 
 #[derive(Clone)]
@@ -165,7 +162,7 @@ fn pairs<'value, C: FromIterator<(String, String)>>(stated: impl IntoIterator<It
 
 fn input(operation: op::Op) -> Definition {
     let encoded = Op { constraints: Some(WorkerConstraints::default()), op: Some(operation), ..Op::default() }.encode_to_vec();
-    let digest = hash(&encoded).to_string();
+    let digest = sha256(&encoded).to_string();
     let result = Op { inputs: vec![Input { digest: digest.clone(), index: 0 }], ..Op::default() }.encode_to_vec();
     Definition { def: vec![encoded, result], metadata: BTreeMap::from([(digest, OpMetadata::default())]), source: None }
 }

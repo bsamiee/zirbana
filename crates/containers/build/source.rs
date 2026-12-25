@@ -4,7 +4,7 @@ mod submodules;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitStatus;
@@ -26,7 +26,7 @@ use tar::{EntryType, Header};
 use tempfile::TempDir;
 use tokio::sync::OnceCell;
 use tokio::task;
-use zirbana_filesystem::cache;
+use zirbana_filesystem::{cache, existing};
 use zirbana_registry::layout::{Files, Layer};
 
 use crate::ecosystems::{Ecosystem, is_manifest, normalize, rust};
@@ -294,10 +294,7 @@ impl WorkingTree {
             if !kind.is_dir() {
                 return Ok(None);
             }
-            let bytes = match fs_err::read(repository.join("config")) {
-                Err(absent) if absent.kind() == ErrorKind::NotFound => return Ok(Some(cache::Entry::Aging)),
-                read => read?,
-            };
+            let Some(bytes) = existing(fs_err::read(repository.join("config")))? else { return Ok(Some(cache::Entry::Aging)) };
             let config = gix::config::File::from_bytes_no_includes(&bytes, gix::config::file::Metadata::from(gix::config::Source::Local), gix::config::file::init::Options::default())?;
             let Some(worktree) = config.string(Core::WORKTREE) else { return Ok(Some(cache::Entry::Aging)) };
             Ok((!fs_err::exists(gix::path::from_bstring(worktree)?)?).then_some(cache::Entry::Orphaned))

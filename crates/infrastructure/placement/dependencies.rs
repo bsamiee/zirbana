@@ -53,7 +53,7 @@ pub struct Dependencies {
 impl Dependencies {
     pub(crate) fn new<'app, M, P: ServicePlacement>(apps: impl IntoIterator<Item = &'app App> + Clone, resources: &Resources<M, P>) -> Self {
         let Resources { containers, daemons, instances } = resources;
-        let declared = instances.iter().filter(|instance| instance.declared().is_some()).map(Instance::address).collect_vec();
+        let declared = instances.iter().filter(|instance| instance.declared.is_some()).map(Instance::address).collect_vec();
         let stored = instances.iter().filter(|instance| instance.category != ServiceKind::Cache).flat_map(|instance| &instance.shares);
         let stored = stored.flat_map(|share| share.kind.messages().map(|message| &message.name).chain([&share.owner])).cloned();
 
@@ -93,6 +93,11 @@ impl Dependencies {
     pub const fn links(&self) -> &BTreeSet<Link> { &self.links }
 
     pub(crate) fn addresses(&self) -> impl Iterator<Item = &Address> { self.links.iter().flat_map(|link| [&link.from, &link.to]).chain(&self.roots) }
+
+    pub fn declared(&self) -> impl Iterator<Item = &Address> { self.links.iter().filter(|link| link.relation != Relation::RunsOn).flat_map(|link| [&link.from, &link.to]).chain(&self.roots) }
+
+    #[must_use]
+    pub fn declares(&self, address: &Address) -> bool { self.declared().any(|declared| declared == address) }
 
     pub(crate) fn units(&self, change: &Change) -> BTreeSet<Address> {
         let everything = || self.roots.iter().filter(|root| !change.removed || !self.retained.contains(*root)).cloned().collect();

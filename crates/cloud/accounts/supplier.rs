@@ -9,21 +9,35 @@ use uuid::Uuid;
 use crate::errors::{ProviderError, Refusal};
 use crate::provider::{Operation, Progress, Provider, Replay, Submission};
 use crate::resource::{Discovery, Location, Lookup, Observation, Owner, Recorded};
+use crate::survey::Records;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
 #[serde(rename_all = "kebab-case")]
 pub enum Standing {
+    #[display("stands as declared")]
     Settled,
+    #[display("is changing")]
     Underway,
+    #[display("changes")]
     Differs,
+    #[display("conflicts: {_0}")]
     Refused(Refusal),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fixed(!);
+
+impl From<Fixed> for &'static str {
+    fn from(change: Fixed) -> Self { match change.0 {} }
 }
 
 pub trait Resource: Debug + Send + Sync + Sized + 'static {
     type Request<'input>: Send + Sync;
     type Change<'input>: Debug + Send + Sync;
+
+    const MANAGED: &'static [&'static str] = &[];
 
     fn compare(found: &Observation<Self>, change: &Self::Change<'_>, provider: Provider) -> Standing;
 
@@ -86,21 +100,17 @@ impl<T: Resource> dyn Supplier<T> + '_ {
     #[must_use]
     pub fn owns(&self, found: &Observation<T>, owner: Option<Uuid>) -> bool {
         match (&found.owner, owner) {
+            (_, None) => true,
             (Some(mark), Some(owner)) => *mark == Owner::Request(owner),
-            (None, owner) => owner.is_none() || !self.marks(),
-            (Some(_), None) => false,
+            (None, Some(_)) => !self.marks(),
         }
     }
 
     pub async fn adopt(&self, held: &Recorded) -> Result<Submission, ProviderError> {
         let owner = self.owner(held)?;
         let found = self.read(Lookup::Id(&held.identity.id)).await?.ok_or_else(|| self.provider().refuse(&held.identity.id, Refusal::Absent))?;
-        let standing = match &found.owner {
-            _ if !found.is(self.provider(), &held.identity) => Standing::Refused(Refusal::Replaced),
-            Some(mark) if *mark != Owner::Request(owner) => Standing::Refused(Refusal::Foreign),
-            None if self.marks() => Standing::Differs,
-            Some(_) | None => Standing::Settled,
-        };
+        let records = Records { requests: [owner].into(), ..Records::default() };
+        let standing = if found.is(self.provider(), &held.identity) { self.holder(&found, &records).adoption() } else { Standing::Refused(Refusal::Replaced) };
         self.submit(held, standing, self.mark(&found, owner)).await
     }
 

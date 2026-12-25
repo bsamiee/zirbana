@@ -27,6 +27,7 @@ use crate::database_settings;
 use crate::databases::{DatabaseSpec, ServerSpec};
 use crate::errors::PostgresError;
 use crate::roles::RoleNames;
+use crate::roles::privileges::Reach;
 use crate::schema::{Declaration, digest};
 use crate::server::Server;
 use crate::statements::{Description, describe};
@@ -199,7 +200,7 @@ async fn provision(server: &Server<'_>, declared: &FixtureDatabase<'_>, name: &s
     let FixtureDatabase { extensions, settings, schema, reserved_connections, temp_file_percent, .. } = *declared;
     let (roles, owner) = (RoleNames::derived(name), draw());
     let credentials = iter::zip([&roles.writer, &roles.reader, &roles.owner], [writer, reader, &owner]).map(|(role, password)| (role.clone(), password)).collect();
-    let database = DatabaseSpec { name, roles: &roles, extensions, settings, schema, replicas: 1, reserved_connections, temp_file_percent };
+    let database = DatabaseSpec { name, roles: &roles, extensions, settings, schema, replicas: 1, reserved_connections, temp_file_percent, .. };
     let spec = ServerSpec { databases: &[database], logins: &[], recorded: const { &BTreeMap::new() } };
     server.reconcile(&spec, &credentials).await.map(drop)
 }
@@ -221,7 +222,7 @@ async fn copy(server: &Server<'_>, declared: &FixtureDatabase<'_>, template: &st
     .await?;
     let initialize = async |connection: &mut PgConnection| {
         let mut transaction = connection.begin().await?;
-        server.reconcile_privileges(&mut transaction, &roles, &templated.iter().collect::<Vec<_>>()).await?;
+        server.reconcile_privileges(&mut transaction, &roles, Reach::Transferred(&templated.iter().collect::<Vec<_>>())).await?;
         database_settings::apply(&mut transaction, database, declared.settings).await?;
         Ok(transaction.commit().await?)
     };

@@ -4,7 +4,7 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rstest::rstest;
-use zirbana_postgres::databases::{ChangeTarget, Database, SchemaState};
+use zirbana_postgres::databases::{ChangeTarget, Claim, Database, SchemaState};
 use zirbana_postgres::extensions::ExtensionChange;
 use zirbana_postgres::roles::{Role, RoleState};
 use zirbana_postgres::schema::Declaration;
@@ -23,14 +23,14 @@ const MIGRATOR: &str = "portfolio_db_owner";
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn held(owner: &str, schema: SchemaState) -> Database {
-    Database { owner: owner.to_owned(), schema, is_marked: true, privileges_current: true, temp_file_limits: vec![Some(1_048_576)], ..Database::default() }
+    Database { owner: owner.to_owned(), schema, claim: Claim::Own, privileges_current: true, temp_file_limits: vec![Some(1_048_576)], ..Database::default() }
 }
 
 fn runtime() -> Vec<String> { vec![PORTFOLIO.to_owned(), format!("{PORTFOLIO}_read")] }
 
 fn limited() -> DatabaseChange { DatabaseChange::SetTempFileLimit { database: PORTFOLIO.to_owned(), roles: runtime(), kibibytes: Some(1_048_576) } }
 
-fn grant(declared_schema: bool) -> DatabaseChange { DatabaseChange::GrantPrivileges { database: PORTFOLIO.to_owned(), roles: roles(PORTFOLIO), declared_schema } }
+fn grant(declared_schema: bool) -> DatabaseChange { DatabaseChange::GrantPrivileges { database: PORTFOLIO.to_owned(), roles: roles(PORTFOLIO), declared_schema, adopts: false } }
 
 fn vector() -> BTreeMap<String, Option<String>> { [("vector".to_owned(), None)].into() }
 
@@ -101,7 +101,7 @@ fn structured() -> DatabaseChange {
     DatabaseChange::AlterOwner { database: PORTFOLIO.to_owned(), owner: PORTFOLIO.to_owned() }, grant(false)
 ])]
 #[case::existing_data_under_the_runtime_role(false, Some(held(PORTFOLIO, SchemaState::Unmanaged)), false, None, vec![])]
-#[case::unclaimed_database_refreshes_grants(false, Some(Database { is_marked: false, ..held(PORTFOLIO, SchemaState::Unmanaged) }), false, None, vec![grant(false)])]
+#[case::unclaimed_database_refreshes_grants(false, Some(Database { claim: Claim::Nobody, ..held(PORTFOLIO, SchemaState::Unmanaged) }), false, None, vec![grant(false)])]
 fn database_changes_keep_native_prerequisites_in_order(
     #[case] wants_schema: bool,
     #[case] database: Option<Database>,

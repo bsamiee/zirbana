@@ -21,10 +21,10 @@ use tokio::time::{Instant, timeout_at};
 use validated::Validated;
 
 use crate::client::{Docker, Host, joined, pauses};
-use crate::containers::connections::{dial, probe_image, seconds};
+use crate::containers::connections::{dial, seconds};
 use crate::containers::exec::{Limits, Output};
+use crate::containers::helpers::{HelperContainer, IMAGES};
 use crate::containers::ports::bindings;
-use crate::containers::temporary::Temporary;
 use crate::containers::{ContainerSpec, id_of, is_running, labels, name_of};
 use crate::errors::{DockerError, decode};
 use crate::projects::{Label, Project};
@@ -101,7 +101,7 @@ impl Docker {
 
     pub(crate) async fn acquire_probe(&self, probe: &Probe) -> Result<(), DockerError> {
         match probe.check {
-            Some(Check::Http { .. } | Check::Tcp(_)) => self.acquire(&probe_image()?, None).await.map(drop),
+            Some(Check::Http { .. } | Check::Tcp(_)) => self.acquire(&IMAGES.curl, None).await.map(drop),
             Some(Check::Command(_)) | None => Ok(()),
         }
     }
@@ -116,7 +116,7 @@ impl Docker {
 
 pub(crate) fn recorded_probe(project: &Project, held: &ContainerInspectResponse) -> Result<Probe, DockerError> {
     let name = name_of(held).unwrap_or("container");
-    decode(name, project.label(labels(held), Label::Readiness).ok_or_else(|| DockerError::missing(format!("recorded probe of {name}")))?.as_bytes())
+    decode(name, project.namespace.value(labels(held), Label::Readiness).ok_or_else(|| DockerError::missing(format!("recorded probe of {name}")))?.as_bytes())
 }
 
 struct Waiting<'spec> {
@@ -126,8 +126,8 @@ struct Waiting<'spec> {
     probe: &'spec Probe,
     ends: Instant,
     run: Option<String>,
-    creating: Option<JoinHandle<Result<Temporary, DockerError>>>,
-    helper: Option<Temporary>,
+    creating: Option<JoinHandle<Result<HelperContainer, DockerError>>>,
+    helper: Option<HelperContainer>,
     last: NotReady,
     stale: Option<String>,
 }
@@ -142,7 +142,10 @@ impl Waiting<'_> {
         let ends = self.ends;
         let mut pauses = pin!(pauses(longest, self.changes(id, since)));
         let waiting = async {
-            while !self.settled(id).await? {
+            while let Some(reason) = self.attempt(id).await? {
+                if reason != NotReady::Unprobed {
+                    self.last = reason;
+                }
                 pauses.next().await;
             }
             Ok(())
@@ -167,62 +170,61 @@ impl Waiting<'_> {
         stream::iter(events).flatten().take_while(|event| core::future::ready(event.is_ok()))
     }
 
-    async fn settled(&mut self, id: &str) -> Result<bool, DockerError> {
+    async fn attempt(&mut self, id: &str) -> Result<Option<NotReady>, DockerError> {
         let held = self.inspect(id).await?;
         let exited = |status| NotReady::Failed { command: held.path.iter().chain(held.args.iter().flatten()).join(" "), status, output: None };
         match held.state.clone().unwrap_or_default() {
-            ContainerState { paused: Some(true), .. } => return Err(self.failed(NotReady::Paused)),
-            ContainerState { restarting: Some(true), exit_code, .. } => self.last = exit_code.map_or(NotReady::Unprobed, exited),
+            ContainerState { paused: Some(true), .. } => Err(self.failed(NotReady::Paused)),
+            ContainerState { restarting: Some(true), exit_code, .. } => Ok(Some(exit_code.map_or(NotReady::Unprobed, exited))),
             ContainerState { running: Some(true), started_at, .. } => {
                 if self.run != started_at {
                     self.run.clone_from(&started_at);
                     self.last = NotReady::Unprobed;
                     self.close_helper().await?;
                 }
-                if self.passes(id, &held).await? {
-                    let current = self.inspect(id).await?;
-                    if is_running(&current) && current.state.as_ref().is_some_and(|state| state.started_at == started_at) {
-                        if !matches!(self.docker.host(), Host::VirtualMachine(_)) || publishes(&current, self.ends).await? {
-                            return Ok(true);
-                        }
-                        self.last = NotReady::Unpublished;
-                    }
+                if let Some(reason) = self.probe(id, &held).await? {
+                    return Ok(Some(reason));
                 }
+                let current = self.inspect(id).await?;
+                let is_same_run = is_running(&current) && current.state.as_ref().is_some_and(|state| state.started_at == started_at);
+                Ok(match self.docker.host() {
+                    _ if !is_same_run => Some(NotReady::Unprobed),
+                    Host::VirtualMachine(_) => (!publishes(&current, self.ends).await?).then_some(NotReady::Unpublished),
+                    _ => None,
+                })
             }
-            ContainerState { oom_killed: Some(true), .. } => return Err(self.failed(NotReady::OutOfMemory)),
-            ContainerState { exit_code, .. } => return Err(self.failed(exit_code.map_or(NotReady::Exited, exited))),
+            ContainerState { oom_killed: Some(true), .. } => Err(self.failed(NotReady::OutOfMemory)),
+            ContainerState { exit_code, .. } => Err(self.failed(exit_code.map_or(NotReady::Exited, exited))),
         }
-        Ok(false)
     }
 
-    async fn passes(&mut self, id: &str, held: &ContainerInspectResponse) -> Result<bool, DockerError> {
+    async fn probe(&mut self, id: &str, held: &ContainerInspectResponse) -> Result<Option<NotReady>, DockerError> {
         let (docker, probe) = (self.docker, self.probe);
         let starting = held.state.as_ref().and_then(|state| state.health.as_ref()?.status) == Some(HealthStatusEnum::STARTING);
-        let reported = starting || last_check(held).and_then(|check| check.start.as_ref()) != self.stale.as_ref();
-        let Some(check) = probe.check.as_ref().filter(|check| !(reported && matches!(check, Check::Command(_)))) else { return Ok(self.is_healthy(held)) };
+        let is_reported = starting || last_check(held).and_then(|check| check.start.as_ref()) != self.stale.as_ref();
+        let check = match &probe.check {
+            None => return Ok(unhealthy(held)),
+            Some(Check::Command(_)) if is_reported => return Ok(unhealthy(held)),
+            Some(check) => check,
+        };
         let left = self.ends.saturating_duration_since(Instant::now());
         let probing = async {
             let (target, address, within) = match check {
                 Check::Command(_) => (id, Ipv4Addr::LOCALHOST.into(), left),
                 Check::Http { .. } | Check::Tcp(_) => {
-                    let Some(address) = self.address(held.clone()).await? else { return Ok(None) };
+                    let Some(address) = self.address(held.clone()).await? else { return Ok(Some(NotReady::Unprobed)) };
                     (self.helper(id).await?, address, left.min((probe.within / 4).clamp(Duration::from_millis(250), Duration::from_secs(5))))
                 }
             };
             let words = check.command(address, within);
-            let answer = docker.capture(target, ExecConfig { cmd: Some(words.clone()), ..ExecConfig::default() }, None, Limits { within: left, bytes: 64 * 1024 }).await?;
-            Ok(Some((words, answer)))
+            let config = ExecConfig { cmd: Some(words.clone()), ..ExecConfig::default() };
+            let Output { status, stdout, stderr } = docker.capture(target, config, None, Limits { within: left, bytes: 64 * 1024 }).await?;
+            let output = String::from_utf8_lossy(&[stderr, stdout].concat()).trim_end().to_owned();
+            Ok((status != 0).then(|| NotReady::Failed { command: words.join(" "), status, output: Some(output) }))
         };
         match probing.await {
-            Ok(None) => Ok(false),
-            Ok(Some((_, Output { status: 0, .. }))) => Ok(true),
-            Ok(Some((words, Output { status, stdout, stderr }))) => {
-                let output = String::from_utf8_lossy(&[stderr, stdout].concat()).trim_end().to_owned();
-                self.last = NotReady::Failed { command: words.join(" "), status, output: Some(output) };
-                Ok(false)
-            }
-            Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 404 | 409, .. }) | DockerError::TimedOut { .. }) => self.close_helper().await.map(|()| false),
-            Err(failure) => Err(failure),
+            Err(DockerError::Engine(Error::DockerResponseServerError { status_code: 404 | 409, .. }) | DockerError::TimedOut { .. }) => self.close_helper().await.map(|()| Some(NotReady::Unprobed)),
+            answered => answered,
         }
     }
 
@@ -239,23 +241,12 @@ impl Waiting<'_> {
         }
     }
 
-    fn is_healthy(&mut self, held: &ContainerInspectResponse) -> bool {
-        let verdict = held.state.as_ref().and_then(|state| state.health.as_ref()?.status);
-        let healthy = matches!(verdict, None | Some(HealthStatusEnum::EMPTY | HealthStatusEnum::NONE | HealthStatusEnum::HEALTHY));
-        let failure = last_check(held).filter(|_| !healthy).and_then(|check| Some((check.exit_code.filter(|&exit| exit != 0)?, check.output.as_deref())));
-        if let Some((status, output)) = failure {
-            let test = held.config.as_ref().and_then(|config| config.healthcheck.as_ref()?.test.as_deref()).unwrap_or_default();
-            self.last = NotReady::Failed { command: test.iter().skip(1).join(" "), status, output: Some(output.unwrap_or_default().trim_end().to_owned()) };
-        }
-        healthy
-    }
-
     async fn helper(&mut self, target: &str) -> Result<&str, DockerError> {
         let helper = match self.helper.take() {
             Some(helper) => helper,
             None => {
                 let (docker, namespace, network) = (self.docker.clone(), self.project.namespace.clone(), format!("container:{target}"));
-                let created = self.creating.get_or_insert_with(|| tokio::spawn(async move { docker.network_helper(&namespace, network).await })).await;
+                let created = self.creating.get_or_insert_with(|| tokio::spawn(async move { HelperContainer::in_network(&docker, &namespace, network).await })).await;
                 self.creating = None;
                 joined(created)??
             }
@@ -271,6 +262,18 @@ impl Waiting<'_> {
         let removed = OptionFuture::from(self.helper.as_ref().map(|helper| self.docker.remove(helper.id()))).await.unwrap_or(Ok(()));
         self.helper = None;
         removed
+    }
+}
+
+fn unhealthy(held: &ContainerInspectResponse) -> Option<NotReady> {
+    match held.state.as_ref().and_then(|state| state.health.as_ref()?.status) {
+        None | Some(HealthStatusEnum::EMPTY | HealthStatusEnum::NONE | HealthStatusEnum::HEALTHY) => None,
+        Some(HealthStatusEnum::STARTING | HealthStatusEnum::UNHEALTHY) => {
+            let test = held.config.as_ref().and_then(|config| config.healthcheck.as_ref()?.test.as_deref()).unwrap_or_default();
+            let failure = last_check(held).and_then(|check| Some((check.exit_code.filter(|&exit| exit != 0)?, check.output.as_deref().unwrap_or_default())));
+            let failed = |(status, output): (i64, &str)| NotReady::Failed { command: test.iter().skip(1).join(" "), status, output: Some(output.trim_end().to_owned()) };
+            Some(failure.map_or(NotReady::Unprobed, failed))
+        }
     }
 }
 

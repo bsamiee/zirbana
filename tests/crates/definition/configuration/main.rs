@@ -28,6 +28,7 @@ use zirbana_configuration::{Library, ProjectError, Target};
 use zirbana_placement::PlanError;
 use zirbana_placement::connection::{Access, Bindings};
 use zirbana_placement::resources::{Os, resolved};
+use zirbana_placement::services::NativeNames;
 use zirbana_resources::Resource;
 
 use crate::Language::{CSharp, Python, Rust, TypeScript};
@@ -556,7 +557,7 @@ fn app_process_connections_use_observed_addresses_or_the_declared_peer_without_a
     let app = named(&project, "storefront")?;
     let process = ProcessReference { app: named(&project, "catalog")?.id.clone(), process: Name::try_new("http")? };
     let host = url::Host::Ipv6(Ipv6Addr::new(0x2001, 0xDB8, 0, 0, 0, 0, 0, 0x25));
-    let resources = resolved(project.document(), Os::Linux).map_err(Failure::Resources)?;
+    let resources = resolved(project.document(), Os::Linux, &NativeNames::default()).map_err(Failure::Resources)?;
     let values =
         Bindings::new(&resources.instances).connect(project.document(), app, &BTreeMap::new(), Access::Bridge { proxy: None }, &BTreeMap::from([(process, host)])).map_err(Failure::Connections)?;
     let found = ran(language, app, values.iter().map(|(name, value)| (name.as_ref(), value.expose_secret())), language.of(CONNECTIONS))?;

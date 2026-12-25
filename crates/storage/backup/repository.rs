@@ -17,7 +17,7 @@ use zirbana_object_storage::objects::ObjectVersion;
 
 use crate::archives::{Archive, ArchiveFormat, DIGEST, Subject};
 use crate::errors::RepositoryError;
-use crate::stores::{Contents, Store};
+use crate::stores::{Contents, Object, Store};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -42,8 +42,6 @@ impl<M> Repository<M> {
         let prefix = subject.map_or_else(|| self.prefix.clone(), |subject| format!("{}{}", self.prefix, subject.path()));
         let listed = self.store.list(&prefix).await?;
         let mut archives = listed.iter().filter_map(|object| self.source(&object.key).map(|(source, id)| Archive::new(source, id, object))).collect::<Vec<_>>();
-        archives.sort_unstable_by(|left, right| (&left.subject, left.id, right.stored).cmp(&(&right.subject, right.id, left.stored)));
-        archives.dedup_by(|left, right| left.subject == right.subject && left.id == right.id);
         archives.sort_unstable_by_key(|archive| Reverse((archive.stored, archive.id)));
         Ok(archives)
     }
@@ -60,7 +58,7 @@ impl<M> Repository<M> {
 impl<M: Serialize + DeserializeOwned + PartialEq> Repository<M> {
     pub async fn find(&self, subject: &Subject, id: Uuid) -> Result<Option<Archive>, RepositoryError> {
         let found = self.read(subject, id).await?;
-        found.map(|(archive, contents, _)| contents.map(|_| archive).ok_or_else(|| missing(subject, id))).transpose()
+        found.map(|(object, contents)| contents.map(|_| Archive::new(subject.clone(), id, &object)).ok_or_else(|| missing(subject, id))).transpose()
     }
 
     pub async fn save(&self, subject: &Subject, id: Uuid, metadata: &M, file: &Path, retain_until: Option<Timestamp>) -> Result<Archive, RepositoryError> {
@@ -73,7 +71,7 @@ impl<M: Serialize + DeserializeOwned + PartialEq> Repository<M> {
         let fields = [(self.format.metadata_name, String::from_utf8_lossy(&json.into_inner()).into_owned()), (DIGEST, digest.clone())];
         let uploaded = self.store.create(&key, Contents { file, content_type: self.format.content_type, metadata: &fields, retain_until }).await;
         match (self.read(subject, id).await, uploaded) {
-            (Ok(Some((archive, Some((held, stored)), _))), _) if archive.bytes == bytes && held == *metadata && stored == digest => Ok(archive),
+            (Ok(Some((object, Some((held, stored))))), _) if object.bytes == bytes && held == *metadata && stored == digest => Ok(Archive::new(subject.clone(), id, &object)),
             (Ok(Some(_)), _) => Err(RepositoryError::Conflict { subject: subject.clone(), id }),
             (Ok(None), Ok(())) => Err(missing(subject, id)),
             (Ok(None), Err(refused)) => Err(refused.into()),
@@ -95,7 +93,7 @@ impl<M: Serialize + DeserializeOwned + PartialEq> Repository<M> {
         let complete = stream::iter(archives)
             .map(async |Archive { id, .. }| {
                 let found = self.read(subject, id).await?;
-                Ok::<_, RepositoryError>(found.and_then(|(_, contents, version)| contents.map(|_| ObjectVersion { key: self.key(subject, id), version })))
+                Ok::<_, RepositoryError>(found.and_then(|(Object { key, version, .. }, contents)| contents.map(|_| ObjectVersion { key, version })))
             })
             .buffered(concurrency.get())
             .try_collect::<Vec<_>>()
@@ -104,11 +102,11 @@ impl<M: Serialize + DeserializeOwned + PartialEq> Repository<M> {
         Ok(self.store.remove(&expired, concurrency).await?)
     }
 
-    async fn read(&self, subject: &Subject, id: Uuid) -> Result<Option<(Archive, Option<(M, String)>, Option<String>)>, RepositoryError> {
+    async fn read(&self, subject: &Subject, id: Uuid) -> Result<Option<(Object, Option<(M, String)>)>, RepositoryError> {
         let key = self.key(subject, id);
         let Some((object, description)) = self.store.find(&key).await? else { return Ok(None) };
         let contents = self.format.decode(&key, &description)?;
-        Ok(Some((Archive::new(subject.clone(), id, &object), contents, object.version)))
+        Ok(Some((object, contents)))
     }
 }
 
@@ -119,15 +117,12 @@ async fn digest(mut file: File) -> io::Result<String> {
         let mut hash = Context::new(&SHA256);
         file.rewind()?;
         let mut contents = BufReader::with_capacity(1024 * 1024, file);
-        loop {
-            let read = contents.fill_buf()?;
-            if read.is_empty() {
-                return Ok(hex::encode(hash.finish()));
-            }
+        while let read @ [_, ..] = contents.fill_buf()? {
             hash.update(read);
             let count = read.len();
             contents.consume(count);
         }
+        Ok(hex::encode(hash.finish()))
     });
     hashed.await.map_err(io::Error::other)?
 }

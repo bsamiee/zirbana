@@ -1,9 +1,10 @@
+use core::convert::identity;
 use core::future::ready;
 use core::time::Duration;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
-use backon::{BackoffBuilder, ExponentialBuilder, Sleeper, TokioSleeper};
+use backon::{ExponentialBuilder, Retryable};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use futures::{FutureExt, Stream, StreamExt, TryFutureExt, TryStreamExt, stream};
@@ -53,7 +54,9 @@ impl Client {
 
     pub(crate) fn at(&self, method: Method, url: Url) -> RequestBuilder { self.http.request(method, url).headers(self.authorization.iter().map(|held| (AUTHORIZATION, held.clone())).collect()) }
 
-    pub async fn send(&self, request: RequestBuilder) -> Result<Response, ProviderError> { send(self.provider, request).await }
+    pub async fn send(&self, request: RequestBuilder) -> Result<Response, ProviderError> { send(self.provider, request, false).await }
+
+    pub async fn query(&self, request: RequestBuilder) -> Result<Response, ProviderError> { send(self.provider, request, true).await }
 
     pub async fn get<'path, T>(&self, path: impl IntoIterator<Item = &'path str>, query: &[(&str, &str)]) -> Result<T, ProviderError>
     where T: DeserializeOwned {
@@ -71,12 +74,7 @@ impl Client {
     }
 
     pub async fn submit<'path>(&self, method: Method, path: impl IntoIterator<Item = &'path str>, body: Option<&impl Serialize>) -> Result<(), ProviderError> {
-        let request = self.request(method, path)?;
-        let request = match body {
-            Some(body) => request.json(body),
-            None => request,
-        };
-        self.send(request).await.and_then(Response::accepted).map(drop).map_err(ProviderError::mutation)
+        self.send(stating(self.request(method, path)?, body)).await.and_then(Response::accepted).map(drop).map_err(ProviderError::mutation)
     }
 
     pub async fn delete<'path>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<(), ProviderError> { present(self.submit(Method::DELETE, path, None::<&Value>).await).map(drop) }
@@ -125,6 +123,13 @@ pub(crate) fn builder() -> ClientBuilder {
         .retry(reqwest::retry::never())
 }
 
+pub(crate) fn stating(request: RequestBuilder, body: Option<&impl Serialize>) -> RequestBuilder {
+    match body {
+        Some(body) => request.json(body),
+        None => request,
+    }
+}
+
 pub fn client() -> Result<reqwest::Client, ProviderError> {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_try_init(|| builder().https_only(true).build().map_err(ProviderError::Client)).cloned()
@@ -132,7 +137,7 @@ pub fn client() -> Result<reqwest::Client, ProviderError> {
 
 pub async fn read<T>(provider: Provider, request: RequestBuilder) -> Result<T, ProviderError>
 where T: DeserializeOwned {
-    send(provider, request).await?.decode()
+    send(provider, request, false).await?.decode()
 }
 
 pub(crate) fn present<T>(answer: Result<T, ProviderError>) -> Result<Option<T>, ProviderError> {
@@ -150,13 +155,6 @@ where T: Deserialize<'body> {
     Ok(value)
 }
 
-#[cfg(any(feature = "digitalocean", feature = "incus"))]
-pub(crate) fn path_of<'name>(provider: Provider, collections: &[&'name str], id: &'name str) -> Result<Vec<&'name str>, ProviderError> {
-    let names = id.split('/').collect::<Vec<_>>();
-    (names.len() == collections.len()).ok_or_else(|| provider.refuse(id, "its ID names each resource that holds it, then the resource itself"))?;
-    Ok(collections.iter().zip(names).flat_map(|(collection, name)| collection.split('/').chain([name])).collect())
-}
-
 #[must_use]
 pub fn stated(body: Value) -> Value {
     match body {
@@ -166,30 +164,31 @@ pub fn stated(body: Value) -> Value {
     }
 }
 
-fn send(provider: Provider, unsent: RequestBuilder) -> BoxFuture<'static, Result<Response, ProviderError>> { exchanged(provider, unsent).boxed() }
+fn send(provider: Provider, unsent: RequestBuilder, is_query: bool) -> BoxFuture<'static, Result<Response, ProviderError>> { exchanged(provider, unsent, is_query).boxed() }
 
-async fn exchanged(provider: Provider, unsent: RequestBuilder) -> Result<Response, ProviderError> {
+async fn exchanged(provider: Provider, unsent: RequestBuilder, is_query: bool) -> Result<Response, ProviderError> {
     let (client, built) = unsent.build_split();
-    let mut request = built.map_err(ProviderError::sdk(provider, "build the request"))?;
+    let request = built.map_err(ProviderError::sdk(provider, "build the request"))?;
     let call = Call { provider, endpoint: Box::new(request.url().clone()) };
-    let is_read = matches!(*request.method(), Method::GET | Method::HEAD) && request.body().is_none();
-    let mut delays = ExponentialBuilder::default().with_jitter().build();
-    loop {
-        let repeated = request.try_clone();
-        let answer = exchange(&client, request, &call).await;
-        let delay = match &answer {
-            Ok(response) if repeats(response.status, is_read) => delays.next().and_then(|delay| response.retry_after().map_or(Some(delay), |wait| (wait <= Duration::from_mins(1)).then_some(wait))),
-            Err(error) if is_read && (error.is_connect() || error.is_timeout() || error.is_body()) => delays.next(),
-            Ok(_) | Err(_) => None,
-        };
-        match repeated.zip(delay) {
-            Some((next, delay)) => {
-                TokioSleeper.sleep(delay).await;
-                request = next;
-            }
-            None => return answer.map_err(|source| ProviderError::Exchange { call, source }),
+    let is_read = is_query || matches!(*request.method(), Method::GET | Method::HEAD) && request.body().is_none();
+    let attempt = async || {
+        let copy = request.try_clone().ok_or_else(|| Err(provider.refuse(&call.endpoint, "a streamed body cannot be sent again")))?;
+        match exchange(&client, copy, &call).await {
+            Ok(response) if repeats(response.status, is_read) => Err(Ok(response)),
+            Ok(response) => Ok(response),
+            Err(source) => Err(Err(ProviderError::Exchange { call: call.clone(), source })),
         }
-    }
+    };
+    let is_due = |left: &Result<Response, ProviderError>| match left {
+        Ok(_) => true,
+        Err(ProviderError::Exchange { source, .. }) => is_read && (source.is_connect() || source.is_timeout() || source.is_body()),
+        Err(_) => false,
+    };
+    let wait = |left: &Result<Response, ProviderError>, planned: Option<Duration>| match left.as_ref().ok().and_then(Response::retry_after) {
+        Some(asked) => planned.and(Some(asked)).filter(|asked| *asked <= Duration::from_mins(1)),
+        None => planned,
+    };
+    attempt.retry(ExponentialBuilder::default().with_jitter()).when(is_due).adjust(wait).await.or_else(identity)
 }
 
 fn repeats(status: StatusCode, is_read: bool) -> bool {

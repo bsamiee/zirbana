@@ -147,7 +147,7 @@ impl Request for Apply {
 pub struct Rollback {
     #[arg(help = "The named environment")]
     pub environment: Name,
-    #[arg(long, value_name = "UUID", help = "Select a revision instead of the last applied predecessor")]
+    #[arg(long, value_name = "UUID", help = "Restore this release, or this release of one app, instead of the one before the current")]
     pub to: Option<Uuid>,
     #[command(flatten)]
     #[serde(flatten)]
@@ -157,7 +157,7 @@ pub struct Rollback {
 #[async_trait(?Send)]
 impl Request for Rollback {
     const NAME: &'static str = "rollback";
-    const ABOUT: &'static str = "Plan or restore an earlier retained release";
+    const ABOUT: &'static str = "Plan or restore an earlier release of the apps";
     const EFFECT: Effect = Effect::Read;
 
     fn environment(&self) -> Option<&Name> { Some(&self.environment) }
@@ -166,7 +166,8 @@ impl Request for Rollback {
         defined(lifetime, host, async |run, definition| {
             let document = definition.document();
             let plan = rollback::plan(run, document, &self.environment, host, self.to).await?;
-            Box::pin(self.review.complete(plan, None, run, document, (host, &self.environment), reply)).await
+            let unresolved = plan.partial().then_some(DeploymentError::Unresolved("rollback observations"));
+            Box::pin(self.review.complete(plan, unresolved, run, document, (host, &self.environment), reply)).await
         })
         .await
     }
@@ -276,10 +277,9 @@ impl Saved {
                 let plain = inspection::unsealed(run, document, host, &environment, &contents).await?;
                 Box::pin(zirbana::decoding::read::<Self>(plain.expose_secret())?.apply(run, document, host, parallel, reply)).await
             }
-            Self::Rollback(_) | Self::Removal(_) if parallel.is_some() =>
-                Err(DeploymentError::Destination { name: "parallel".into(), reason: "only a deployment takes a limit of concurrent operations".into() }),
+            Self::Removal(_) if parallel.is_some() => Err(DeploymentError::Destination { name: "parallel".into(), reason: "a removal takes no limit of concurrent operations".into() }),
             Self::Deployment(plan) => deployed(Box::pin(plan.apply(&run.with_parallel(parallel), document, host)).await, reply),
-            Self::Rollback(plan) => plan.restore(run, document, host).await.and_then(|restored| reply.send(&restored)),
+            Self::Rollback(plan) => deployed(Box::pin(plan.restore(&run.with_parallel(parallel), document, host)).await, reply),
             Self::Removal(plan) => match plan.apply(run, document, host).await {
                 Ok(applied) => reply.send_partial(applied, |applied| applied.partial().then_some(DeploymentError::Unresolved("removals"))),
                 Err(error) => Err(error),

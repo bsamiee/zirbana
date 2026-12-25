@@ -12,6 +12,7 @@ use zirbana::quantities::Duration;
 use zirbana::reference::Id;
 use zirbana_placement::placement::{Candidates, Placement, placed};
 use zirbana_placement::resources::{Os, Resources, resolved};
+use zirbana_placement::services::NativeNames;
 use zirbana_project_tests::{assert_refused, decode};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -51,7 +52,7 @@ fn machine(fields: &str) -> Result<Document, DocumentError> {
 
 fn placed_alone(document: &Document) -> Result<Result<Placement<Candidates, Candidates>, NEVec<Refusal>>, Failure> {
     match document.environments.as_slice() {
-        [environment] => Ok(placed(document, environment)),
+        [environment] => Ok(placed(document, environment, &NativeNames::default())),
         _ => Err(Failure::Environments),
     }
 }
@@ -77,7 +78,7 @@ const fn kept(start: Start, restart: Restart) -> Supervision<Start, Restart, Non
 #[case::request_naming_no_port_of_a_container_stating_none(r#","keep":{"ready":{"http":"/health"}}"#, &["keep.ready"])]
 #[case::independent_fields(r#","keep":{"start":"login","attempts":3,"ready":"notify"}"#, &["keep.start", "keep.attempts", "keep.ready"])]
 fn docker_refuses_of_a_container_on_either_host_what_it_cannot_honor(#[case] fields: &str, #[case] faults: &[&str], #[values(Os::Macos, Os::Linux)] system: Os) -> Result<(), Failure> {
-    assert_fields(resolved(&search(fields)?, system), &self::fields("container:search", faults), &format!("container fields {fields} on {system:?}"));
+    assert_fields(resolved(&search(fields)?, system, &NativeNames::default()), &self::fields("container:search", faults), &format!("container fields {fields} on {system:?}"));
     Ok(())
 }
 
@@ -104,7 +105,7 @@ fn container_policy_keeps_start_restart_and_the_resolved_probe(
     #[case] ready: Value,
     #[case] signal: Option<&str>,
 ) -> Result<(), Failure> {
-    let Resources { containers, daemons: _, instances: _ } = resolved(&search(fields)?, Os::Linux).map_err(Failure::Resolved)?;
+    let Resources { containers, daemons: _, instances: _ } = resolved(&search(fields)?, Os::Linux, &NativeNames::default()).map_err(Failure::Resolved)?;
     let mut expected = json!({"start":start,"restart":restart,"attempts":attempts.map_or_else(|| json!("unlimited"), |count| json!(count)),"stop":{"within":"10s"}});
     expected.as_object_mut().into_iter().for_each(|keep| keep.extend((!ready.is_null()).then(|| ("ready".to_owned(), ready.clone()))));
     expected.pointer_mut("/stop").and_then(Value::as_object_mut).into_iter().for_each(|stop| stop.extend(signal.map(|signal| ("signal".to_owned(), json!(signal)))));
@@ -120,7 +121,7 @@ fn container_policy_keeps_start_restart_and_the_resolved_probe(
 #[case::system_scope_stated(r#","scope":"system""#, Scope::System, Start::Boot)]
 #[case::manual_start_stated(r#","keep":{"start":"manual"}"#, Scope::User, Start::Manual)]
 fn daemon_of_this_computer_runs_as_its_user_from_login_and_restarts_on_failure(#[case] fields: &str, #[case] scope: Scope, #[case] start: Start) -> Result<(), Failure> {
-    let Resources { containers: _, daemons, instances: _ } = resolved(&sync(fields)?, Os::Linux).map_err(Failure::Resolved)?;
+    let Resources { containers: _, daemons, instances: _ } = resolved(&sync(fields)?, Os::Linux, &NativeNames::default()).map_err(Failure::Resolved)?;
     let id = Id::try_from(Name::try_new("sync")?)?;
     let got = daemons.into_iter().find(|daemon| daemon.id == id).map(|daemon| (daemon.scope, daemon.keep));
     assert_eq!(got, Some((scope, kept(start, Restart::OnFailure))), "daemon fields {fields}");
@@ -167,8 +168,8 @@ fn daemon_of_a_machine_runs_under_system_scope_from_boot_unless_it_states_its_us
 )]
 fn each_supervisor_refuses_of_a_daemon_what_it_cannot_honor(#[case] fields: &str, #[case] launchd: &[&str], #[case] systemd: &[&str]) -> Result<(), Failure> {
     let document = sync(fields)?;
-    assert_fields(resolved(&document, Os::Macos), &self::fields("daemon:sync", launchd), &format!("daemon fields {fields} under launchd"));
-    assert_fields(resolved(&document, Os::Linux), &self::fields("daemon:sync", systemd), &format!("daemon fields {fields} under systemd"));
+    assert_fields(resolved(&document, Os::Macos, &NativeNames::default()), &self::fields("daemon:sync", launchd), &format!("daemon fields {fields} under launchd"));
+    assert_fields(resolved(&document, Os::Linux, &NativeNames::default()), &self::fields("daemon:sync", systemd), &format!("daemon fields {fields} under systemd"));
     Ok(())
 }
 

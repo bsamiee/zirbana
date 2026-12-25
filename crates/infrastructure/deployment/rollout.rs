@@ -3,23 +3,23 @@ use core::net::SocketAddr;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use serde::Serialize;
 use serde_with::{DisplayFromStr, serde_as};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::Address;
+use zirbana_provisioning::execution::{ChangeError, Failure, Fault};
 use zirbana_state::records::Fingerprint;
 
 use crate::DeploymentError;
 use crate::application::process::Launch;
 use crate::development::{Lifetime, LocalEnvironment};
 use crate::host::{Host, Run};
-use crate::journal::ReleaseSource;
 use crate::plan::{Apps, Target};
 use crate::report::Plan;
 use crate::report::outcomes::ErrorReport;
-use crate::state::DeploymentIdentity;
+use crate::state::{DeploymentIdentity, ReleaseSource};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -46,6 +46,18 @@ pub struct Outcome {
     pub failures: Vec<DeploymentError>,
 }
 
+impl Outcome {
+    pub(crate) fn unfinished(failed: BTreeMap<Address, Failure<Address, DeploymentError>>, withheld: BTreeMap<Address, BTreeSet<Address>>, ended: Option<DeploymentError>) -> Self {
+        let (pending, failed): (Vec<_>, Vec<_>) = failed.into_iter().partition_map(|(address, failure)| match failure {
+            Failure::Change(ChangeError { fault: Fault::Unfinished(_), .. }) | Failure::Effect(DeploymentError::Change(ChangeError { fault: Fault::Unfinished(_), .. })) if ended.is_some() =>
+                Either::Left((address, BTreeSet::new())),
+            Failure::Change(error) => Either::Right(DeploymentError::from(error)),
+            Failure::Effect(error) => Either::Right(error.at(address)),
+        });
+        Self { withheld: withheld.into_iter().chain(pending).collect(), failures: failed.into_iter().chain(ended).collect(), ..Self::default() }
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineApplied {
@@ -64,7 +76,7 @@ pub struct PublishedService {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Promotion {
-    pub source: ReleaseSource,
+    pub source: Option<ReleaseSource>,
     pub expected: Option<Fingerprint>,
 }
 
@@ -119,9 +131,17 @@ impl fmt::Display for Applied {
         }
         released.iter().try_for_each(|app| writeln!(out, "app {app} released"))?;
         removed.iter().try_for_each(|app| writeln!(out, "app {app} removed"))?;
-        withheld.iter().filter(|(_, needs)| !needs.is_empty()).try_for_each(|(address, needs)| writeln!(out, "{address} waits for {}", needs.iter().format(", ")))?;
-        withheld.iter().filter(|(_, needs)| needs.is_empty()).try_for_each(|(address, _)| writeln!(out, "{address} is pending, as the run ended first"))
+        write!(out, "{}", waiting(withheld))
     }
+}
+
+pub(crate) fn waiting(withheld: &BTreeMap<Address, BTreeSet<Address>>) -> impl fmt::Display {
+    fmt::from_fn(move |out| {
+        withheld.iter().try_for_each(|(address, needs)| match needs.first() {
+            Some(_) => writeln!(out, "{address} waits for {}", needs.iter().format(", ")),
+            None => writeln!(out, "{address} is pending, as the run ended first"),
+        })
+    })
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -131,11 +151,6 @@ pub async fn apply(run: &Run, document: &Document, (environment, apps): (&Target
         return Box::pin(crate::plan::Proposal::prepare(run, document, (name, apps), host).await?.apply(run, None)).await;
     }
     apps.is_empty().ok_or_else(crate::plan::unselectable)?;
-    run.bounded(async || {
-        let local = LocalEnvironment::declared(document, host, Lifetime::Kept, run.parallel).await?;
-        let (plan, started) = Box::pin(local.start()).await?;
-        let failures = started.err().into_iter().collect();
-        Ok(Applied { plan, outcome: Outcome { failures, ..Outcome::default() } })
-    })
-    .await
+    let local = run.bounded(async || LocalEnvironment::declared(document, host, Lifetime::Kept, run.parallel).await).await?;
+    Box::pin(local.apply(run)).await
 }

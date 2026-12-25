@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::cache::Cache;
 use crate::errors::ProviderError;
-use crate::http::{self, Response, linked, present};
+use crate::http::{self, Response, linked, present, stating};
 use crate::provider::{Operation, Provider};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -132,7 +132,7 @@ impl Client {
         response.decode::<Resource<P>>().map(|found| Some(Resource { etag: found.etag.or(header), ..found }))
     }
 
-    pub async fn query(&self, url: Url, body: &impl Serialize) -> Result<Response, ProviderError> { self.0.api.send(self.request(reqwest::Method::POST, url).await?.json(body)).await?.accepted() }
+    pub async fn query(&self, url: Url, body: &impl Serialize) -> Result<Response, ProviderError> { self.0.api.query(self.request(reqwest::Method::POST, url).await?.json(body)).await?.accepted() }
 
     pub fn list<T: DeserializeOwned + Send + 'static>(&self, first: Url) -> impl Stream<Item = Result<T, ProviderError>> {
         let pages = linked(PROVIDER, self.resolve_url(first), str::eq_ignore_ascii_case, |page: &mut Page<T>| page.next_link.take(), |url| self.get(url).boxed());
@@ -155,11 +155,7 @@ impl Client {
                 Some(Revision::Match(etag)) => request.header(IF_MATCH, etag),
                 None => request,
             };
-            let request = match body {
-                Some(body) => request.json(body),
-                None => request,
-            };
-            self.0.api.send(request).await.and_then(Response::accepted)
+            self.0.api.send(stating(request, body)).await.and_then(Response::accepted)
         };
         let waits = ExponentialBuilder::default().with_jitter().without_max_times().with_max_delay(Duration::from_secs(10)).with_total_delay(Some(Duration::from_mins(2)));
         let answer = send.retry(waits).when(|error| matches!(error, ProviderError::Answered { body: answer, .. } if answer.contains("AnotherOperationInProgress"))).await;

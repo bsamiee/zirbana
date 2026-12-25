@@ -14,7 +14,6 @@ use zirbana::project::{Document, DocumentError, Project};
 use zirbana::reference::{Address, Segment};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
-use zirbana_deployment::journal::OperationTarget;
 use zirbana_deployment::retirement::report::{self, Outcome};
 use zirbana_deployment::retirement::{Retirement, Selection, plan};
 use zirbana_deployment::state::ClaimStore;
@@ -38,7 +37,7 @@ enum Request {
 }
 
 impl Request {
-    fn record(self, at: Timestamp) -> Record<Address> {
+    fn record(self, address: &Address, at: Timestamp) -> Record<Address> {
         let (id, action) = (Uuid::new_v4(), if self == Self::Removed { Action::Remove } else { Action::Create });
         let object = json!({"identity": {"id": id, "immutable": id}, "owner": id});
         let outcome = match self {
@@ -46,8 +45,23 @@ impl Request {
             Self::Confirmed | Self::Removed => Some(Ok(Outputs { values: BTreeMap::from([("object".to_owned(), object)]), ..Outputs::default() })),
             Self::Refused => Some(Err("peering limit".to_owned())),
         };
-        let request =
-            record::Request { id, at, action, work: Value::Null, inputs: Outputs::default(), dependencies: BTreeSet::new(), scope: None, protected: false, basis: None, receipt: None, outcome };
+        let request = record::Request {
+            id,
+            at,
+            action,
+            work: Value::Null,
+            inputs: Outputs::default(),
+            dependencies: match address.segments() {
+                [Segment::Network(network), Segment::Peering(peer)] => BTreeSet::from([network, peer].map(|name| Segment::Network(name.clone()).into())),
+                _ => BTreeSet::new(),
+            },
+            scope: None,
+            protected: false,
+            basis: None,
+            receipt: None,
+            outcome,
+            ended: None,
+        };
         if self == Self::Confirmed { Record { standing: Some(request), latest: None } } else { Record { standing: None, latest: Some(request) } }
     }
 }
@@ -72,11 +86,14 @@ async fn withdrawn(peerings: &[([&str; 2], Request)], document: &Document) -> Re
     let networks = NETWORKS.iter().map(|name| Ok((format!("network:{name}").parse::<Address>()?, Request::Confirmed)));
     let connections = peerings.iter().map(|([network, peer], request)| Ok((format!("network:{network}/peering:{peer}").parse()?, *request)));
     let requests = networks.chain(connections).collect::<Result<Vec<_>, InvalidValue>>()?;
-    let claim = store.open(&environment, &holder).await?;
+    let claim = store.open(&environment, zirbana_state::Scope::everything(), &holder).await?;
     claim
         .update(|draft| {
             draft.contents.declared = recorded.environment(&environment).cloned().map(Box::new);
-            draft.records.extend(requests.into_iter().map(|(address, request)| (address, request.record(started))));
+            draft.records.extend(requests.into_iter().map(|(address, request)| {
+                let record = request.record(&address, started);
+                (address, record)
+            }));
             Ok::<_, StateFailure>(())
         })
         .await?;
@@ -84,8 +101,7 @@ async fn withdrawn(peerings: &[([&str; 2], Request)], document: &Document) -> Re
     Ok(Box::pin(plan(&Run::new("retire", started), document, &environment, &host, Selection::Obsolete { data: BTreeSet::new() })).await?)
 }
 
-fn endpoints(target: &OperationTarget) -> Option<(&str, Option<&str>)> {
-    let OperationTarget::Resource(address) = target else { return None };
+fn endpoints(address: &Address) -> Option<(&str, Option<&str>)> {
     match address.segments() {
         [Segment::Network(network)] => Some((network.as_ref(), None)),
         [Segment::Network(network), Segment::Peering(peer)] => Some((network.as_ref(), Some(peer.as_ref()))),
@@ -99,7 +115,7 @@ fn endpoints(target: &OperationTarget) -> Option<(&str, Option<&str>)> {
 async fn a_peering_is_obsolete_once_neither_network_declares_it() -> Result<(), Box<dyn Error>> {
     let document = definition(&NETWORKS, &[["apps", "ops"], ["ops", "data"]])?;
     let retirement = withdrawn(&[(["apps", "data"], Request::Open), (["apps", "ops"], Request::Open), (["data", "ops"], Request::Open)], &document).await?;
-    assert_matches!(retirement.outcomes(), [Outcome::Kept { target, .. }] if endpoints(target) == Some(("apps", Some("data"))), "{retirement}");
+    assert_matches!(retirement.outcomes(), [Outcome::Kept { target: report::Target::Resource(address), .. }] if endpoints(address) == Some(("apps", Some("data"))), "{retirement}");
     Ok(())
 }
 
@@ -107,8 +123,11 @@ async fn a_peering_is_obsolete_once_neither_network_declares_it() -> Result<(), 
 async fn networks_stay_while_a_peering_may_still_connect_them() -> Result<(), Box<dyn Error>> {
     let peerings = [(["apps", "data"], Request::Open), (["data", "ops"], Request::Confirmed), (["apps", "media"], Request::Refused), (["media", "ops"], Request::Removed)];
     let retirement = withdrawn(&peerings, &definition(&[], &[])?).await?;
-    let kept = retirement.outcomes().iter().filter_map(|outcome| if let Outcome::Kept { target, .. } = outcome { endpoints(target) } else { None });
-    let unavailable = retirement.outcomes().iter().filter_map(|outcome| if let Outcome::Unavailable { location: report::Location::Native(target), .. } = outcome { endpoints(target) } else { None });
+    let kept = retirement.outcomes().iter().filter_map(|outcome| if let Outcome::Kept { target: report::Target::Resource(address), .. } = outcome { endpoints(address) } else { None });
+    let unavailable = retirement
+        .outcomes()
+        .iter()
+        .filter_map(|outcome| if let Outcome::Unavailable { location: report::Location::Native(report::Target::Resource(address)), .. } = outcome { endpoints(address) } else { None });
     assert_eq!(kept.sorted().collect_vec(), [("apps", None), ("apps", Some("data")), ("data", None), ("ops", None)], "{retirement}");
     assert_eq!(unavailable.sorted().collect_vec(), [("data", Some("ops")), ("media", None)], "{retirement}");
     Ok(())

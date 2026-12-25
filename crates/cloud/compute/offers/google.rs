@@ -12,7 +12,7 @@ use google_cloud_compute_v1::model::zone::Status;
 use itertools::Itertools;
 use jiff::Timestamp;
 use rust_decimal::Decimal;
-use zirbana_accounts::compute_engine::zone_of;
+use zirbana_accounts::compute_engine::{region_of, zone_of};
 use zirbana_accounts::google::{Project, items, optional};
 use zirbana_accounts::{ProviderError, Refusal, Scope};
 use zirbana_costs::prices::google::{covers, price, skus};
@@ -33,7 +33,7 @@ const CURRENCY: &str = "USD";
 #[async_trait]
 impl Catalog for Project {
     async fn offers(&self, size: Option<&Size>, _: Timestamp) -> Result<Vec<Offer>, ProviderError> {
-        let (zone, name) = (zone_of(self, self.location())?, size.map(|size| size.name(PROVIDER)).transpose()?);
+        let (zone, region, name) = (zone_of(self, self.location())?, region_of(self, self.location())?, size.map(|size| size.name(PROVIDER)).transpose()?);
         let machines = async {
             match name {
                 None => {
@@ -52,7 +52,7 @@ impl Catalog for Project {
         };
         let (machines, status, catalog) = Box::pin(future::join3(machines, status, skus(&self.client, COMPUTE_ENGINE, CURRENCY))).await;
         let machines: Vec<(MachineType, Option<String>)> = machines?;
-        let meters = catalog.as_ref().map(|skus| meters(skus, region(zone)));
+        let meters = catalog.as_ref().map(|skus| meters(skus, region));
         let offers = machines.into_iter().map(|(machine, unlisted)| {
             let availability = match (machine.deprecated.as_ref().and_then(|deprecation| deprecation.state.as_ref()), status.as_ref()) {
                 (Some(State::Obsolete | State::Deleted), _) | (_, Ok(Some(Status::Down))) => Availability::Unavailable,
@@ -71,7 +71,7 @@ impl Catalog for Project {
                 name: machine.name.unwrap_or_default(),
                 hardware,
                 storage: limit.map(|total_bytes| Storage::AttachmentLimit { total_bytes, devices: machine.maximum_persistent_disks.and_then(|count| count.try_into().ok()) }),
-                locations: [Location { kind: LocationKind::Zone { region: Some(region(zone).to_owned()) }, id: zone.to_owned(), availability }].into(),
+                locations: [Location { kind: LocationKind::Zone { region: Some(region.to_owned()) }, id: zone.to_owned(), availability }].into(),
                 prices: quoted.iter().cloned().collect(),
                 warnings: status.as_ref().err().map(ToString::to_string).into_iter().chain(unlisted).chain(shared).collect(),
                 price_warnings: quoted.err().into_iter().collect(),
@@ -82,7 +82,7 @@ impl Catalog for Project {
     }
 
     async fn storage_prices(&self, kind: Option<&str>, _: Timestamp) -> Result<Vec<Price>, ProviderError> {
-        let region = region(zone_of(self, self.location())?);
+        let region = region_of(self, self.location())?;
         let group = match kind.unwrap_or("pd-standard") {
             "pd-standard" => "PDStandard",
             "pd-ssd" => "SSD",
@@ -93,8 +93,6 @@ impl Catalog for Project {
         Ok(sold.filter_map(|sku| price(sku).ok()).filter(|price| (price.measure, price.period) == (Measure::Gibibyte, Period::Month)).collect())
     }
 }
-
-pub(crate) fn region(zone: &str) -> &str { zone.rsplit_once('-').map_or(zone, |(region, _)| region) }
 
 // --- [PRICES]
 

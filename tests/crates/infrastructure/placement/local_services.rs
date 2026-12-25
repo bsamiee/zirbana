@@ -10,11 +10,11 @@ use zirbana::hosting::{SelfHostedService, ServiceKind};
 use zirbana::names::{Folder, Name};
 use zirbana::project::Document;
 use zirbana::quantities::Duration;
-use zirbana::reference::{Address, Id};
+use zirbana::reference::{Address, Id, Origin};
 use zirbana::resource::postgres::{Extension, SchemaRisk, Setting, Structure};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::resources::{Os, Resources, resolved};
-use zirbana_placement::services::{BucketPolicy, DeliveryMode, Instance, InstanceIdentity, MessageBinding, Share, ShareKind};
+use zirbana_placement::services::{BucketPolicy, DeliveryMode, Instance, MessageBinding, NativeNames, Share, ShareKind, resource_name};
 use zirbana_project_tests::{assert_refused, checked, decode};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -38,7 +38,7 @@ fn document(apps: &[String]) -> String { format!(r#"{{"schema":"<version>","back
 fn app(name: &str, resources: &str) -> String { format!(r#"{{"id":"app:{name}","source":{{"node":{{"path":"./apps/{name}"}}}},"resources":{resources}}}"#) }
 
 fn derived(text: &str, system: Os) -> Result<Result<Resources, NEVec<Refusal>>, serde_path_to_error::Error<serde_json::Error>> {
-    let planned = checked(text).map(|checked| checked.and_then(|document| resolved(&document, system)));
+    let planned = checked(text).map(|checked| checked.and_then(|document| resolved(&document, system, &NativeNames::default())));
     planned.map(|held| held.map(|Resources { containers, daemons, instances }| Resources { containers, daemons, instances: sorted(instances) }))
 }
 
@@ -51,7 +51,7 @@ fn sorted(mut instances: Vec<Instance>) -> Vec<Instance> {
 }
 
 fn instance(name: &str, category: ServiceKind, placed: ServiceEngine, shares: Vec<Share>) -> Result<Instance, InvalidValue> {
-    Ok(Instance { identity: InstanceIdentity::Derived(Name::try_new(name)?), category, placed, shares })
+    Ok(Instance { name: Name::try_new(name)?, declared: None, category, placed, shares })
 }
 
 fn postgres(name: &str, share: Share) -> Result<Instance, InvalidValue> { instance(name, ServiceKind::RelationalDatabase, ServiceEngine::Postgres, vec![share]) }
@@ -64,7 +64,7 @@ fn share(app: &str, request: &str, kind: ShareKind) -> Result<Share, InvalidValu
         ShareKind::Database { .. } | ShareKind::Prefix | ShareKind::Identity(_) => '_',
     };
     let key = request.split_once(':').map_or(request, |(_, key)| key);
-    Ok(Share { owner: at(&format!("app:{app}/{request}"))?, kind, native_name: format!("{app}{dot}{key}").to_lowercase(), replicas: 1 })
+    Ok(Share { owner: at(&format!("app:{app}/{request}"))?, kind, native_name: format!("{app}{dot}{key}").to_lowercase(), origin: Origin::Create, replicas: 1 })
 }
 
 fn database(app: &str, request: &str, extensions: &[Extension]) -> Result<Share, InvalidValue> {
@@ -72,28 +72,31 @@ fn database(app: &str, request: &str, extensions: &[Extension]) -> Result<Share,
 }
 
 fn holding(held: Result<Share, InvalidValue>, rows: impl IntoIterator<Item = Result<(bool, MessageBinding), InvalidValue>>) -> Result<Share, InvalidValue> {
-    let (Share { owner, kind, native_name, replicas }, rows) = (held?, rows.into_iter().collect::<Result<Vec<_>, _>>()?);
+    let (held, rows) = (held?, rows.into_iter().collect::<Result<Vec<_>, _>>()?);
     let (streams, queues) = rows.into_iter().partition::<Vec<_>, _>(|(stream, _)| *stream);
     let set = |split: Vec<(bool, MessageBinding)>| split.into_iter().map(|(_, work)| work).collect::<BTreeSet<_>>();
-    let kind = match kind {
+    let kind = match held.kind {
         ShareKind::Database { extensions, settings, structure, .. } => ShareKind::Database { extensions, settings, structure, queues: set(queues), streams: set(streams), .. },
         other @ (ShareKind::Bucket(_) | ShareKind::Prefix | ShareKind::Identity(_)) => other,
     };
-    Ok(Share { owner, kind, native_name, replicas })
+    Ok(Share { kind, ..held })
 }
 
 fn homed(name: Result<Address, InvalidValue>, stream: bool) -> Result<(bool, MessageBinding), InvalidValue> {
+    let name = name?;
     Ok((
         stream,
         MessageBinding {
-            name: name?,
+            native_name: resource_name(&name, ServiceKind::Queue),
+            name,
             delivery: DeliveryMode::Stored { retention: Duration::from_secs(const { NonZero::new(604_800).unwrap() }), partition: None, size: None, senders: BTreeMap::new() },
         },
     ))
 }
 
 fn sent(name: Result<Address, InvalidValue>, stream: bool, receiver: &str) -> Result<(bool, MessageBinding), InvalidValue> {
-    Ok((stream, MessageBinding { name: name?, delivery: DeliveryMode::Forwarded(Id::try_from(Name::try_new(receiver)?)?) }))
+    let name = name?;
+    Ok((stream, MessageBinding { native_name: resource_name(&name, ServiceKind::Queue), name, delivery: DeliveryMode::Forwarded(Id::try_from(Name::try_new(receiver)?)?) }))
 }
 
 fn portfolio_db() -> Result<Share, InvalidValue> {
@@ -167,7 +170,7 @@ fn portfolio_keeps_its_stream_buckets_cache_and_key_value_store_in_separate_inst
     assert_eq!(processes.insert("publish".to_owned(), serde_json::json!({"entry":["node","dist/publish.js"],"run": "release"})), None, "portfolio fixture already declares publish");
     let document = decode(&declaration.to_string())?;
     let document = Document { local: Local { self_hosted: members.to_vec(), ..document.local }, ..document };
-    let planned = resolved(&document, Os::Linux).map(|resources| Resources { instances: sorted(resources.instances), ..resources });
+    let planned = resolved(&document, Os::Linux, &NativeNames::default()).map(|resources| Resources { instances: sorted(resources.instances), ..resources });
     assert_eq!(planned, Ok(alone(want)), "local catalog overrides {members:?}");
     Ok(())
 }

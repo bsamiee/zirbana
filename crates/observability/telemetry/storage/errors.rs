@@ -31,6 +31,10 @@ pub struct ErrorGroup {
     pub span_events: u64,
     pub log_records: u64,
     pub latest_trace: Option<String>,
+    #[sqlx(rename = "batch")]
+    pub latest_batch: i64,
+    #[serde(skip)]
+    position: u32,
     pub first_deployment: Option<String>,
     #[sqlx(json)]
     pub resource: BTreeMap<String, serde_json::Value>,
@@ -112,14 +116,7 @@ pub(super) fn is_failed(span: &Span) -> bool {
 
 impl TelemetryStore {
     pub async fn errors(&self, query: &Query, now: Timestamp) -> Result<Page<ErrorGroup>, StoreError> {
-        #[derive(sqlx::FromRow)]
-        struct Latest {
-            #[sqlx(flatten)]
-            group: ErrorGroup,
-            batch: i64,
-            position: u32,
-        }
-        let page = self.page::<Latest>(
+        let page = self.page::<ErrorGroup>(
             query,
             now,
             "SELECT error.*, record.batch, position, trace, telemetry_resource.attributes AS resource, namespace, service, environment
@@ -136,16 +133,16 @@ impl TelemetryStore {
                      WHERE identity = ranked.identity ORDER BY at, deployment IS NULL LIMIT 1) AS first_deployment
              FROM ranked WHERE rank = 1 ORDER BY at DESC, id DESC",
         );
-        let Page { since, until, before, omitted, records } = page.await?;
-        let batches = self.payloads(records.iter().filter(|latest| latest.group.exception.kind.is_none()).map(|latest| latest.batch)).await?;
-        let records = records.into_iter().map(|Latest { group, batch, position }| {
-            let evidence = batches.get(&batch).and_then(|held| match held {
-                Batch::Logs(_) => held.log_records().nth(position as usize).map(|(_, log)| Evidence::ErrorLog { log: Box::new(log.clone()) }),
-                Batch::Metrics(_) | Batch::Traces(_) => held.spans().nth(position as usize).map(|(_, span)| Evidence::FailedSpan { span: Box::new(span.clone()) }),
+        let page = page.await?;
+        let batches = self.payloads(page.records.iter().filter(|group| group.exception.kind.is_none()).map(|group| group.latest_batch)).await?;
+        let records = page.records.into_iter().map(|group| {
+            let evidence = batches.get(&group.latest_batch).filter(|_| group.exception.kind.is_none()).and_then(|held| match held {
+                Batch::Logs(_) => held.log_records().nth(group.position as usize).map(|(_, log)| Evidence::ErrorLog { log: Box::new(log.clone()) }),
+                Batch::Metrics(_) | Batch::Traces(_) => held.spans().nth(group.position as usize).map(|(_, span)| Evidence::FailedSpan { span: Box::new(span.clone()) }),
             });
-            ErrorGroup { evidence: evidence.filter(|_| group.exception.kind.is_none()).unwrap_or_default(), ..group }
+            ErrorGroup { evidence: evidence.unwrap_or_default(), ..group }
         });
-        Ok(Page { since, until, before, omitted, records: records.collect() })
+        Ok(Page { records: records.collect(), ..page })
     }
 }
 

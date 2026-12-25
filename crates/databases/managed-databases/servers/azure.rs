@@ -14,9 +14,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{Resource, ResourceType, Subscription};
 use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission};
+use zirbana_accounts::{Observation, Operation, Provider, ProviderError, Refusal, Submission};
 
-use super::{Access, Backup, Capacity, Change, Connection, Engine, Request, Restore, Role, Server, Source, gibibytes, is_standby, networks, postgres_endpoint, reachable};
+use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Request, Restore, Role, Server, Source, check_engine, is_standby, networks, reachable};
 use crate::offers::azure::{API_VERSION, tier_of};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -86,9 +86,9 @@ impl Kind<Subscription> for Server {
 
     fn id(_: &Subscription, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(None) }
 
-    async fn observe(subscription: &Subscription, id: String, native: Resource<Value>) -> Result<Option<Observation<Self>>, ProviderError> {
-        let server = native.decode::<FlexibleServer>()?;
-        let rules = children::<FirewallRule>(subscription, &id, "firewallRules").await?;
+    async fn observe(subscription: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
+        let (id, server) = (native.path()?, native.decode::<FlexibleServer>()?);
+        let rules = children::<FirewallRule>(subscription, id, "firewallRules").await?;
         let sources = rules.into_iter().filter_map(|rule| rule.properties).flat_map(|rule| Ipv4Subnets::new(rule.start, rule.end, 0)).map(|network| Source::Network(network.into())).collect();
         let has_standby = server.high_availability.mode.is_some_and(|mode| mode != "Disabled");
         let private = server.network.public_network_access.map(|access| access == "Disabled");
@@ -106,14 +106,15 @@ impl Kind<Subscription> for Server {
             role,
             network: server.network.delegated_subnet_resource_id,
             sources: Some(sources),
-            endpoints: server.fully_qualified_domain_name.map(|host| postgres_endpoint(host, role, private)).into_iter().collect(),
+            endpoints: server.fully_qualified_domain_name.map(|host| Endpoint { host, port: 5432, role, private, tls: None }).into_iter().collect(),
             connection_name: None,
         };
-        native.observe(server.create_date.or(Some(id)), status.as_ref(), observed)
+        let immutable = server.create_date.or_else(|| native.id.clone());
+        native.observe(immutable, status.as_ref(), observed)
     }
 
     async fn create(subscription: &Subscription, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        (request.engine == Engine::Postgres).ok_or_else(|| PROVIDER.refuse(request.engine, Refusal::Unsupported("Flexible Server runs no such engine")))?;
+        check_engine(&request, PROVIDER)?;
         let administrator = match (request.restore, request.administrator) {
             (Some(_), _) => None,
             (None, None) => return Err(PROVIDER.refuse(request.name, "creating a server needs its administrator")),
@@ -124,8 +125,6 @@ impl Kind<Subscription> for Server {
             Restore::Backup { server, backup } => (server, backup.to_owned()),
         });
         let body = json!({
-            "location": subscription.region()?,
-            "tags": { (Owner::KEY): owner },
             "sku": { "name": request.capacity.size, "tier": tier_of(subscription, &request.capacity.size).await? },
             "properties": {
                 "createMode": if origin.is_some() { "PointInTimeRestore" } else { "Create" },
@@ -134,7 +133,7 @@ impl Kind<Subscription> for Server {
                 "version": administrator.and(request.version),
                 "administratorLogin": administrator.map(|login| &login.user),
                 "administratorLoginPassword": administrator.map(|login| login.password.expose_secret()),
-                "storage": { "storageSizeGB": gibibytes::<u32>(PROVIDER, request.capacity.storage_bytes)? },
+                "storage": { "storageSizeGB": request.capacity.storage_bytes.map(|bytes| PROVIDER.gibibytes::<u32>(bytes)).transpose()? },
                 "highAvailability": { "mode": availability(request.capacity)? },
                 "availabilityZone": subscription.location.zone,
                 "network": {
@@ -150,7 +149,7 @@ impl Kind<Subscription> for Server {
     async fn apply(subscription: &Subscription, found: &Observation<Self>, change: &Change<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         match change {
             Change::Resize(capacity) => {
-                let grown = gibibytes::<u32>(PROVIDER, capacity.growth(found))?.map(|size| json!({ "storageSizeGB": size }));
+                let grown = capacity.growth(found).map(|bytes| PROVIDER.gibibytes::<u32>(bytes)).transpose()?.map(|size| json!({ "storageSizeGB": size }));
                 let sku = json!({ "name": capacity.size, "tier": tier_of(subscription, &capacity.size).await? });
                 subscription.patch(found, request, json!({ "sku": sku, "properties": { "highAvailability": { "mode": availability(capacity)? }, "storage": grown } })).await
             }

@@ -32,7 +32,7 @@ ssh = ["dep:zirbana-ssh", "zirbana-registry/server"]
 [dependencies]
 backon.workspace = true
 bollard.workspace = true
-derive_more = { workspace = true, features = ["display", "from_str"] }
+derive_more = { workspace = true, features = ["debug", "display", "from", "from_str"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
@@ -57,12 +57,12 @@ serde_jcs.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 smol-tar = { workspace = true, features = ["tokio"] }
-static-toml.workspace = true
 strum.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["io-util", "rt"] }
+toml.workspace = true
 tower.workspace = true
 tracing.workspace = true
 url.workspace = true

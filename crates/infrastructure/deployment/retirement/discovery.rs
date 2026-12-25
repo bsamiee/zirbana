@@ -6,25 +6,21 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use validated::Validated;
 use zirbana::environment::Environment;
-use zirbana::names::{Domain, Name};
+use zirbana::names::Name;
 use zirbana::project::Document;
-use zirbana::reference::{Id, Kind, Segment};
+use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::route::Visibility;
-use zirbana_dns::changes::{RecordChange, RecordPlan};
 use zirbana_docker::Docker;
 use zirbana_docker::projects::Observation;
-use zirbana_placement::services::Hosting;
-use zirbana_state::records::Revision;
 
-use super::observation::{Desired, observed, protected};
-use super::report::{Effect, Location, Outcome, Retained, Stage};
+use super::observation::{Desired, observed};
+use super::report::{Effect, Location, Outcome, Retained, Stage, Target};
 use super::resources::Resources;
 use super::{RemovalError, Selection, provider, unavailable};
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
 use crate::host::{Host, Run};
 use crate::ingress::dns;
-use crate::journal::{OperationAction, OperationId, OperationTarget};
 use crate::machines::connections::Connections;
 use crate::machines::servers;
 use crate::operator::Operator;
@@ -33,30 +29,32 @@ use crate::state::Snapshot;
 pub(super) struct Inputs<'definition> {
     pub(super) named: &'definition Environment,
     pub(super) operator: Operator<'definition>,
-    desired: Desired,
+    pub(super) desired: Desired,
 }
 
 impl<'definition> Inputs<'definition> {
     pub(super) async fn read(run: &Run, document: &'definition Document, environment: &Name, host: &'definition Host, selection: &Selection) -> Result<Self, DeploymentError> {
         let named = crate::plan::environment(document, environment)?;
+        let operator = Operator::open(run, document, Some(named), host, Scope::Access).await?;
         let desired = match (selection, named.machines.as_slice()) {
             (Selection::Obsolete { .. }, []) if !named.routes.is_empty() || !named.daemons.is_empty() =>
                 return Err(RemovalError::refused("the environment still declares routes or supervisor jobs").into()),
             (Selection::Obsolete { .. }, []) if named.instances.is_empty() && named.place.is_empty() && named.hosted.is_empty() && document.hosted.is_empty() => Desired::default(),
             (Selection::Workloads, _) if !named.retire_machines.is_empty() => return Err(RemovalError::refused("workload retirement cannot retire a provider machine").into()),
             (Selection::Obsolete { .. } | Selection::Workloads, _) => {
-                let placed = crate::plan::placement(document, named)?;
+                let state = operator.state().await?;
+                let placed = crate::plan::placement(document, named, &state.native())?;
+                let proxies = state.proxies(|address| placed.dependencies.declares(address) || state.protection(address).is_some());
                 let published = placed.routes.iter().filter(|route| matches!(selection, Selection::Obsolete { .. }) && route.route.visibility == Visibility::Public);
                 Desired {
                     applications: placed.processes.into_iter().map(|placed| placed.process).collect(),
                     containers: placed.resources.containers.into_iter().map(|container| container.id).collect(),
-                    instances: placed.resources.instances.iter().map(|instance| instance.name().clone()).collect(),
-                    hosted: placed.resources.instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Provider(_))).map(|instance| instance.name().clone()).collect(),
+                    instances: placed.resources.instances.iter().map(|instance| instance.name().clone()).chain(proxies).collect(),
+                    declared: placed.dependencies.declared().cloned().collect(),
                     public_domains: published.map(|route| route.address.fqdn.clone()).collect(),
                 }
             }
         };
-        let operator = Operator::open(run, document, Some(named), host, Scope::Access).await?;
         Ok(Self { named, operator, desired })
     }
 }
@@ -70,13 +68,14 @@ pub(super) struct Runtime {
 
 pub(super) struct Discovery {
     pub(super) machines: BTreeMap<Id<{ Kind::Machine }>, Runtime>,
-    pub(super) actions: Vec<(OperationTarget, Effect)>,
+    pub(super) actions: Vec<(Target, Effect)>,
     pub(super) outcomes: Vec<Outcome>,
-    pub(super) proposals: BTreeMap<Domain, RecordPlan>,
 }
 
 impl Inputs<'_> {
-    pub(super) async fn discover(&self, removal: &Resources<'_>, state: &Snapshot, selection: &Selection, revision: Revision, bound: NonZero<usize>) -> Result<Discovery, DeploymentError> {
+    fn is_obsolete_route(&self, address: &Address) -> bool { matches!(address.segments(), [Segment::Route(host)] if !self.desired.public_domains.contains(host)) }
+
+    pub(super) async fn discover(&self, removal: &Resources<'_>, state: &Snapshot, selection: &Selection, bound: NonZero<usize>) -> Result<Discovery, DeploymentError> {
         let (named, Resources { project, accounts, recorded, .. }) = (self.named, *removal);
         let connections = Connections::new(&self.operator.host.home, project, named, accounts, &self.operator.held.names);
         let reached = stream::iter(&named.machines)
@@ -122,24 +121,10 @@ impl Inputs<'_> {
             }
         });
         let (dns, providers) = tokio::join!(
-            stream::iter(dns::obsolete(state, &self.desired.public_domains, revision))
-                .map(async |(domain, retirement)| {
-                    let proposal = async {
-                        let Some(publication) = retirement? else { return Ok(None) };
-                        let docker = &machines.get(&publication.owner).ok_or_else(|| RemovalError::refused("the ingress machine is unavailable for DNS retirement"))?.docker;
-                        let proposal = publication.proposal(recorded, docker, project, accounts, state).await?;
-                        let records = proposal
-                            .changes()
-                            .iter()
-                            .filter_map(|change| match change {
-                                RecordChange::Delete(record) => Some(record.clone()),
-                                _ => None,
-                            })
-                            .collect();
-                        Ok::<_, DeploymentError>(Some((Effect::Dns { publication: Box::new(publication), records }, proposal)))
-                    }
-                    .await;
-                    (domain.clone(), proposal)
+            stream::iter(state.records.iter().filter(|(address, record)| !record.is_vacant() && self.is_obsolete_route(address) && state.protection(address).is_none()))
+                .map(async |(address, _)| {
+                    let docker = |machine: &Id<{ Kind::Machine }>| machines.get(machine).map(|runtime| &runtime.docker);
+                    (address.clone(), dns::withdrawn(recorded, project, accounts, docker, (address, state)).await)
                 })
                 .buffered(bound.get())
                 .collect::<Vec<_>>(),
@@ -155,18 +140,15 @@ impl Inputs<'_> {
                 .buffered(bound.get())
                 .collect::<Vec<_>>(),
         );
-        let (mut actions, mut proposals) = (Vec::new(), BTreeMap::new());
-        for (domain, proposal) in dns {
-            match proposal {
-                Ok(Some((effect, proposal))) => {
-                    proposals.insert(domain.clone(), proposal);
-                    actions.push((OperationTarget::Route(domain), effect));
-                }
+        let mut actions = Vec::new();
+        for (address, withdrawn) in dns {
+            match withdrawn {
+                Ok(Some(records)) => actions.push((Target::Resource(address), Effect::Dns { records })),
                 Ok(None) => (),
-                Err(error) => outcomes.push(unavailable(Location::Native(OperationTarget::Route(domain)), error)),
+                Err(error) => outcomes.push(unavailable(Location::Native(Target::Resource(address)), error)),
             }
         }
-        let history = protected(state);
+        let needed = crate::release::kept(state)?;
         let upstreams = machines.values().flat_map(|runtime| runtime.upstreams.iter().copied()).collect::<BTreeSet<_>>();
         let backends = match selection {
             Selection::Workloads if machines.len() == named.machines.len() => BTreeMap::new(),
@@ -175,11 +157,10 @@ impl Inputs<'_> {
         let mut docker = Vec::new();
         for (machine, runtime) in &machines {
             if matches!(selection, Selection::Workloads) {
-                actions.push((OperationTarget::Machine(machine.clone()), Effect::Supervisor));
+                actions.push((Target::Daemons(machine.clone()), Effect::Supervisor));
             }
-            let impact = observed(project, machine, runtime, &self.desired, state, (&upstreams, history.get(machine), backends.get(machine.name())), selection);
-            actions.extend(impact.settle.into_iter().map(|id| (id.target.clone(), Effect::Recover(id))));
-            docker.extend(impact.remove.into_iter().map(|step| (step.stage, target(machine, &runtime.engine, &step.asset.id, step.stage), Effect::Docker(step))));
+            let impact = observed(project, runtime, &self.desired, state, (&upstreams, &crate::release::containers(&needed, machine.name()), backends.get(machine.name())), selection);
+            docker.extend(impact.remove.into_iter().map(|step| (step.stage, target(machine, &step.asset.id, step.stage), Effect::Docker(step))));
             let retained = impact.kept.into_iter().map(Retained::Workload).chain(impact.volumes.into_iter().map(Retained::Volume));
             outcomes.extend(retained.map(|resource| Outcome::Retained { machine: machine.name().clone(), resource }));
         }
@@ -190,13 +171,13 @@ impl Inputs<'_> {
             match probe {
                 Ok(impact) => {
                     retiring.insert(machine.name().clone());
-                    actions.push((OperationTarget::Machine(machine), Effect::Machine(impact)));
+                    actions.push((Target::Resource((&machine).into()), Effect::Machine(impact)));
                 }
                 Err(error) => outcomes.push(unavailable(Location::Machine(machine.name().clone()), error)),
             }
         }
         if let Selection::Obsolete { data } = selection {
-            let (effects, kept) = Box::pin(removal.discover(state, &self.desired.hosted, data)).await?;
+            let (effects, kept) = Box::pin(removal.discover(state, (&self.desired.declared, &machines), data)).await?;
             actions.extend(effects);
             outcomes.extend(kept);
         }
@@ -211,17 +192,11 @@ impl Inputs<'_> {
                 .map(|machine| unavailable(Location::Machine((*machine).clone()), RemovalError::refused("the prior allocation needs a machine declaration or a transfer before retirement"))),
         );
         outcomes.extend(declared.union(&prior).filter(|machine| !retiring.contains(**machine)).map(|machine| Outcome::Retained { machine: (*machine).clone(), resource: Retained::Machine }));
-        Ok(Discovery { machines, actions, outcomes, proposals })
+        Ok(Discovery { machines, actions, outcomes })
     }
 }
 
-fn target(machine: &Id<{ Kind::Machine }>, engine: &str, id: &str, stage: Stage) -> OperationTarget {
-    match stage {
-        Stage::Network => OperationTarget::Network { machine: machine.clone(), engine: engine.to_owned(), identity: id.to_owned() },
-        Stage::Workload | Stage::ServiceFrontend | Stage::Service => OperationTarget::Container { machine: machine.clone(), engine: engine.to_owned(), identity: id.to_owned() },
-    }
-}
-
-pub(super) fn operation(state: &Snapshot, target: &OperationTarget, revision: Revision) -> OperationId {
-    state.journal().unsettled_for(target, OperationAction::Retire).map_or_else(|| OperationId { revision, target: target.clone(), action: OperationAction::Retire }, |(id, _)| id.clone())
+fn target(machine: &Id<{ Kind::Machine }>, id: &str, stage: Stage) -> Target {
+    let (machine, id) = (machine.clone(), id.to_owned());
+    if stage == Stage::Network { Target::Network { machine, id } } else { Target::Container { machine, id } }
 }

@@ -6,26 +6,23 @@ use std::process::Output;
 use rstest::rstest;
 use sysexits::ExitCode;
 use tempfile::TempDir;
-use zirbana::literal;
+use zirbana_deployment::development::checkouts::CheckoutDocker;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
-use zirbana_deployment::ownership::checkout;
 
-use super::{Process, engine};
+use super::{Process, engine, register};
 
 fn tended(home: &Path) -> io::Result<Output> { Process::captured(engine(home).arg("prune")) }
 
 fn listed(folder: &Path) -> io::Result<BTreeSet<PathBuf>> { fs_err::read_dir(folder)?.map(|entry| entry.map(|found| found.path())).collect() }
 
 #[rstest]
-#[case::bound_to_an_unreachable_daemon(Some(r#"{"daemon":"original","socket":"unix:///run/original.sock"}"#), ExitCode::DataErr, true)]
+#[case::bound_to_an_unreachable_daemon(Some("unix:///run/original.sock"), ExitCode::DataErr, true)]
 #[case::never_bound_to_a_daemon(None, ExitCode::Ok, false)]
 fn prune_keeps_a_deleted_checkouts_record_while_its_docker_daemon_may_hold_containers(#[case] bound: Option<&str>, #[case] status: ExitCode, #[case] kept: bool) -> io::Result<()> {
     let home = TempDir::new_in("/tmp")?;
     let deleted = home.path().join("deleted");
-    let folder = EngineHome::User(home.path()).path(Location::CheckoutFolder { project: &checkout(&literal!(Name, "tools"), &deleted).name });
-    fs_err::create_dir_all(folder.with_file_name(""))?;
-    fs_err::write(&folder, deleted.as_os_str().as_encoded_bytes())?;
-    bound.map_or(Ok(()), |record| fs_err::write(folder.with_file_name(".docker.json"), record))?;
+    let docker = bound.map(|socket| CheckoutDocker { daemon: "original".to_owned(), socket: socket.to_owned() });
+    let folder = register(home.path(), &deleted, docker)?;
     let output = tended(home.path())?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!((ExitCode::try_from(output.status), output.stdout.as_slice(), stderr.is_empty()), (Ok(status), b"".as_slice(), !kept), "{stderr}");

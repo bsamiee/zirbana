@@ -5,6 +5,9 @@ xtask = "run --locked --package xtask --"
 build-dir = "{workspace-root}/.cache/.build/cargo"
 fingerprint = "content"
 
+[target.'cfg(target_env = "musl")']
+rustflags = ["-Crelocation-model=static"]
+
 [target.'cfg(target_vendor = "apple")']
 rustflags = ["-Zuse-sync-unwind=yes"]
 
@@ -15,6 +18,9 @@ feature-unification = "workspace"
 CLIPPY_CONF_DIR = { value = ".config", relative = true }
 INSTA_UPDATE = "no"
 PROPTEST_DISABLE_FAILURE_PERSISTENCE = "1"
+
+[profile.dev.package.aws-sdk-cloudwatch]
+hint-mostly-unused = true
 
 [profile.dev.package.aws-sdk-costexplorer]
 hint-mostly-unused = true
@@ -32,6 +38,12 @@ hint-mostly-unused = true
 hint-mostly-unused = true
 
 [profile.dev.package.aws-sdk-sso]
+hint-mostly-unused = true
+
+[profile.dist]
+rustflags = ["-Cforce-unwind-tables=no", "-Zinline-mir=yes"]
+
+[profile.dist.package.aws-sdk-cloudwatch]
 hint-mostly-unused = true
 
 [profile.dist.package.aws-sdk-costexplorer]

@@ -17,7 +17,7 @@ use zirbana_state::StateFailure;
 use zirbana_telemetry::storage::StoreError;
 use zirbana_terminal::TerminalError;
 
-use super::{BackupList, Destroy, Inspect, Plan, Repair, Request, Unlock};
+use super::{BackupList, Destroy, Inspect, Plan, Repair, Request, Settle, Unlock};
 use crate::accounts::AccountError;
 use crate::delivery::errors::DeliveryError;
 use crate::delivery::github::GitHubError;
@@ -77,6 +77,7 @@ impl Recovery {
             Self::VerifyBackup => BackupList::NAME,
             Self::InspectState => Inspect::NAME,
             Self::RepairState => Repair::NAME,
+            Self::SettleRequest => Settle::NAME,
         }
     }
 }
@@ -88,7 +89,6 @@ impl DeploymentError {
             Self::Io { source, .. }
             | Self::File(source)
             | Self::Terminal(TerminalError { source, .. })
-            | Self::Checkout(CheckoutError::Record { source, .. })
             | Self::Image(BuildError::Io(source) | BuildError::Source(SourceError::Io(source)))
             | Self::Machine(MachineError::Io(source)) => source.into(),
             Self::Postgres(source) => postgres(source),

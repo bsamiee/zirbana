@@ -25,7 +25,7 @@ use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::placement::{Candidates, Placement, placed};
 use zirbana_placement::resources::Resources;
-use zirbana_placement::services::{Hosting, Instance};
+use zirbana_placement::services::{Hosting, Instance, NativeNames};
 use zirbana_placement_tests::{observed, solved};
 use zirbana_project_tests::{assert_refused, checked, decode};
 
@@ -68,7 +68,7 @@ fn app(name: &str, fields: &str) -> String { format!(r#"{{"id":"app:{name}","sou
 fn process(app: &str, name: &str) -> Result<ProcessReference, InvalidValue> { Ok(ProcessReference { app: format!("app:{app}").parse()?, process: name.parse()? }) }
 
 fn planned(text: &str) -> Result<Result<Vec<Placement<Candidates, Candidates>>, NEVec<Refusal>>, serde_path_to_error::Error<serde_json::Error>> {
-    checked(text).map(|checked| checked.and_then(|document| document.environments.iter().map(|environment| placed(&document, environment)).collect()))
+    checked(text).map(|checked| checked.and_then(|document| document.environments.iter().map(|environment| placed(&document, environment, &NativeNames::default())).collect()))
 }
 
 fn needed<'resources>(document: &Document, resources: &'resources Resources, app: &App) -> Vec<&'resources Instance> {
@@ -107,7 +107,7 @@ fn requests_only_share_a_server_when_the_environment_declares_one(#[case] stated
         .iter()
         .map(|instance| {
             let owners = instance.shares.iter().map(|share| share.owner.to_string()).sorted_unstable().collect::<Vec<_>>();
-            (instance.declared().map(|id| id.name().as_ref()), owners)
+            (instance.declared.as_ref().map(|id| id.name().as_ref()), owners)
         })
         .sorted_unstable()
         .collect::<Vec<_>>();
@@ -122,7 +122,7 @@ fn requests_only_share_a_server_when_the_environment_declares_one(#[case] stated
                 binding.map(|target| {
                     let owner = app.address(key).map_or_default(|address| address.to_string());
                     match target {
-                        Binding::Service(service) => Ok((owner, service.share.owner.to_string(), service.instance.declared().map(|id| id.name().as_ref()))),
+                        Binding::Service(service) => Ok((owner, service.share.owner.to_string(), service.instance.declared.as_ref().map(|id| id.name().as_ref()))),
                         Binding::Process(target_process) => Err((owner, target_process)),
                     }
                 })

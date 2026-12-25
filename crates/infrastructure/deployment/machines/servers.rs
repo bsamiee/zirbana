@@ -5,7 +5,7 @@ use serde_json::Value;
 use zirbana::machine::{Capacity, Machine, Retirement};
 use zirbana::names::Name;
 use zirbana::reference::{Address, Origin};
-use zirbana_accounts::{Identity, Lookup, Observation, Provider, Recorded, Supplier};
+use zirbana_accounts::{Identity, Lookup, Observation, Recorded, Supplier};
 use zirbana_compute::machines::{self, BootDisk, Change, NetworkAttachment, Power, PowerState};
 use zirbana_machine::cloud_init::{CloudInit, wait};
 use zirbana_provisioning::execution::{Outputs, Step};
@@ -55,10 +55,9 @@ pub(crate) async fn observe(connections: &Connections<'_>, machine: &Machine, st
         (Capacity::Ssh(_), _, None) => Ok(Access { instance: None, connection: connections.open(machine, state).await.map(Some), provision: None }),
         (Capacity::Ssh(_), _, Some(_)) => Err(unsupported(machine, "the recorded provider allocation conflicts with direct SSH")),
         (_, origin @ (Origin::Existing(id) | Origin::Adopt(id)), held) => {
-            let instance = located(accounts, &machine.capacity, id).await?;
+            let instance = located(accounts, &machine.capacity, (id, held.as_ref())).await?;
             let (is_managed, is_sized) = (matches!(origin, Origin::Adopt(_)), fits(&machine.capacity, &instance));
             (is_managed || is_sized).ok_or_else(|| unsupported(machine, format!("declared {}, found {}", machine.capacity, instance.observed)))?;
-            held.as_ref().map_or(Ok(()), |held| same(machine, held, &instance))?;
             let provision = match (is_sized, held) {
                 _ if !is_managed => None,
                 (false, _) => Some(Provision::Resize),
@@ -82,9 +81,11 @@ pub(crate) async fn observe(connections: &Connections<'_>, machine: &Machine, st
     }
 }
 
-pub(crate) async fn located(accounts: &Accounts, capacity: &Capacity, id: &str) -> Result<Observation<machines::Machine>, DeploymentError> {
+pub(crate) async fn located(accounts: &Accounts, capacity: &Capacity, (id, held): (&str, Option<&Recorded>)) -> Result<Observation<machines::Machine>, DeploymentError> {
     let account = accounts.compute(capacity, None).await?;
-    account.machines().read(Lookup::Id(id)).await?.ok_or_else(|| AccountError::Unavailable { target: capacity.to_string(), missing: "the recorded machine" }.into())
+    let machines = account.machines();
+    let found = machines.read(Lookup::Id(id)).await?.filter(|found| held.is_none_or(|held| found.is(machines.provider(), &held.identity)));
+    found.ok_or_else(|| AccountError::Unavailable { target: capacity.to_string(), missing: "the recorded machine" }.into())
 }
 
 fn allocated(machine: &Machine, state: &Snapshot) -> Result<Option<Recorded>, DeploymentError> {
@@ -92,18 +93,13 @@ fn allocated(machine: &Machine, state: &Snapshot) -> Result<Option<Recorded>, De
     let scope = state.output::<Value>(&address, SCOPE)?;
     let is_here = scope.is_none_or(|scope| provider_scope(&machine.capacity).is_ok_and(|declared| declared == scope));
     is_here.ok_or_else(|| AccountError::Unavailable { target: machine.capacity.to_string(), missing: "the account or location of the recorded server" })?;
-    state.held(&address)
+    state.acquired(&address, &machine.origin)
 }
 
 async fn compute(accounts: &Accounts, machine: &Machine) -> Result<ComputeAccount, AccountError> { accounts.compute(&machine.capacity, machine.origin.id()).await }
 
 fn launches(machine: &Machine) -> Result<(), DeploymentError> {
     machine.capacity.launches().ok_or_else(|| unsupported(machine, "state the image a new server launches from, or the ID of an existing one as `existing` or `adopt`"))
-}
-
-fn same(machine: &Machine, held: &Recorded, found: &Observation<machines::Machine>) -> Result<(), DeploymentError> {
-    let provider = provider(&machine.capacity).unwrap_or(Provider::Aws);
-    found.is(provider, &held.identity).ok_or_else(|| unsupported(machine, format!("the provider instance changed to {}", found.identity.immutable)))
 }
 
 fn fits(capacity: &Capacity, instance: &Observation<machines::Machine>) -> bool { size(capacity).zip(provider(capacity)).is_some_and(|(size, provider)| size.matches(&instance.observed, provider)) }
@@ -135,13 +131,13 @@ pub(crate) async fn converge(
     let account = compute(connections.accounts, machine).await?;
     let machines = account.machines();
     let held = match (&machine.origin, held) {
-        (Origin::Existing(id), _) => Recorded { identity: located(connections.accounts, &machine.capacity, id).await?.identity, owner: None },
+        (Origin::Existing(id), _) => Recorded { identity: located(connections.accounts, &machine.capacity, (id, None)).await?.identity, owner: None },
         (Origin::Adopt(id), held) => {
             let adopted = usize::from(held.is_none());
             let held = match held {
                 Some(held) => held,
                 None => {
-                    let found = located(connections.accounts, &machine.capacity, id).await?;
+                    let found = located(connections.accounts, &machine.capacity, (id, None)).await?;
                     Recorded { identity: step.adopt(machines, &found.identity).await?.identity, owner: Some(step.request.id) }
                 }
             };
@@ -172,7 +168,7 @@ pub(crate) async fn converge(
             Recorded { identity: step.create(machines, request).await?.identity, owner: Some(step.request.id) }
         }
     };
-    Ok(object(&held)?.with(SCOPE, &provider_scope(&machine.capacity)?)?)
+    Ok(object(&held, &machine.origin)?.with(SCOPE, &provider_scope(&machine.capacity)?)?)
 }
 
 pub(crate) async fn retire(accounts: &Accounts, request: &Retirement, held: &Recorded, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
@@ -216,8 +212,7 @@ pub(crate) async fn first_login(connections: &Connections<'_>, machine: &Machine
     let held = allocated(machine, state)?.ok_or_else(|| unsupported(machine, "the server is awaiting provisioning"))?;
     let Identity { id, .. } = &held.identity;
     let addressed = answered(async || {
-        let current = located(connections.accounts, &machine.capacity, id).await?;
-        same(machine, &held, &current)?;
+        let current = located(connections.accounts, &machine.capacity, (id, Some(&held))).await?;
         address(&policy, &current.observed).map(|_| current).ok_or(BootError::Early)
     })
     .await?;

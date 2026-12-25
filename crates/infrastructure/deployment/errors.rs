@@ -12,6 +12,7 @@ use zirbana::app::process::Signal;
 use zirbana::diagnostics::SourcePosition;
 use zirbana::errors::{InvalidValue, Refusal, Subject};
 use zirbana::names::Name;
+use zirbana::project::DocumentError;
 use zirbana::quantities::Duration;
 use zirbana::reference::{Address, Kind, Segment, reserved};
 use zirbana_accounts::ProviderError;
@@ -239,6 +240,7 @@ pub enum Recovery {
     VerifyBackup,
     InspectState,
     RepairState,
+    SettleRequest,
 }
 
 impl DeploymentError {
@@ -252,6 +254,9 @@ impl DeploymentError {
     }
 
     #[must_use]
+    pub fn contested(&self) -> Option<&str> { self.leaves().find_map(|leaf| if let Self::Store(StateFailure::Held { address, .. }) = leaf { Some(address.as_str()) } else { None }) }
+
+    #[must_use]
     pub fn recovery(&self) -> Option<(Recovery, Option<&str>)> {
         if let Self::At { subject: Subject::Declared(address), source } = self
             && let [Segment::Environment(name)] = address.segments()
@@ -262,7 +267,8 @@ impl DeploymentError {
             Self::Store(StateFailure::Held { environment, .. }) => Some((Recovery::Unlock, Some(environment.as_str()))),
             Self::Store(StateFailure::Changed { environment, .. }) => Some((Recovery::Replan, Some(environment.as_str()))),
             Self::Stale { environment, .. } => Some((Recovery::Replan, Some(environment.as_ref()))),
-            Self::Store(StateFailure::Conflict { .. }) | Self::Change(ChangeError { fault: Fault::Open | Fault::Unresolved(_), .. }) => Some((Recovery::RepairState, None)),
+            Self::Store(StateFailure::Conflict { .. }) | Self::Change(ChangeError { fault: Fault::Open, .. }) => Some((Recovery::RepairState, None)),
+            Self::Change(ChangeError { fault: Fault::Unresolved(_), .. }) => Some((Recovery::SettleRequest, None)),
             Self::Retirement(error) => match error.as_ref() {
                 retirement::RemovalError::ProviderPending => Some((Recovery::ResumeRetirement, None)),
                 retirement::RemovalError::Drift | retirement::RemovalError::DifferentEngine { .. } => Some((Recovery::Replan, None)),
@@ -336,6 +342,15 @@ where Self: From<E>
         match failures.len() {
             NonZero::<usize>::MIN => failures.into_nonempty_iter().next().0.into(),
             _ => Self::Failed(failures.into_nonempty_iter().map(Self::from).collect()),
+        }
+    }
+}
+
+impl From<DocumentError> for DeploymentError {
+    fn from(error: DocumentError) -> Self {
+        match error {
+            DocumentError::Rules { refusals, .. } => Self::Refused { refusals, environment: None },
+            DocumentError::Shape(source) => source.into(),
         }
     }
 }

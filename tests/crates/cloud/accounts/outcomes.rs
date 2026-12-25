@@ -3,12 +3,17 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::thread::{self, JoinHandle};
 
+use aws_smithy_runtime_api::client::result::SdkError;
+use aws_smithy_runtime_api::http::{Response, StatusCode};
+use aws_smithy_types::body::SdkBody;
+use aws_smithy_types::error::ErrorMetadata;
 use futures::TryStreamExt;
 use reqwest::{Method, Url};
 use rstest::rstest;
 use serde_json::{Value, json};
+use zirbana_accounts::aws_sdk::write_error;
 use zirbana_accounts::http::Client;
-use zirbana_accounts::{Provider, ProviderError};
+use zirbana_accounts::{Location, Provider, ProviderError};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -64,6 +69,33 @@ async fn a_read_is_repeated_until_the_provider_answers() -> Result<(), Box<dyn E
     assert_eq!(client.get::<Value>(["droplets", "7"], &[]).await?, json!({ "id": 7 }));
     assert_eq!(served.join().map_err(|_| "the server stopped")??, 3);
     Ok(())
+}
+
+#[tokio::test]
+async fn a_query_sent_with_a_body_is_repeated_as_a_read() -> Result<(), Box<dyn Error>> {
+    let (client, served) = serve(vec![answer("503 Service Unavailable", ""), answer("200 OK", r#"{"rows":[]}"#)])?;
+    let answered = client.query(client.request(Method::POST, ["query"])?.json(&json!({ "type": "ActualCost" }))).await?.decode::<Value>()?;
+    assert_eq!((answered, served.join().map_err(|_| "the server stopped")??), (json!({ "rows": [] }), 2));
+    Ok(())
+}
+
+#[rstest]
+#[case::throttled("RequestLimitExceeded", true)]
+#[case::failed_inside("InternalError", false)]
+fn a_throttled_aws_write_took_no_effect(#[case] code: &str, #[case] rejected: bool) -> Result<(), Box<dyn Error>> {
+    let answer = Response::new(StatusCode::try_from(503)?, SdkBody::empty());
+    let failure = write_error(Provider::Aws, "start the snapshot")(SdkError::service_error(ErrorMetadata::builder().code(code).build(), answer));
+    assert_eq!(failure.rejected(), rejected, "{failure}");
+    Ok(())
+}
+
+#[rstest]
+#[case::region_of_the_zone(Provider::Google, "europe-west1", true)]
+#[case::another_region(Provider::Google, "us-central1", false)]
+#[case::zone_that_names_no_region(Provider::Aws, "us-east-1", true)]
+fn a_zone_selects_the_region_it_names(#[case] provider: Provider, #[case] region: &str, #[case] contained: bool) {
+    let selected = Location { region: None, zone: Some("europe-west1-b".to_owned()) };
+    assert_eq!(selected.contains(provider, &Location { region: Some(region.to_owned()), zone: None }), contained);
 }
 
 #[tokio::test]

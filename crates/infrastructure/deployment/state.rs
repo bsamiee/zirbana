@@ -1,25 +1,33 @@
+use core::cell::RefCell;
 use core::error::Error;
 use core::fmt::Display;
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use futures::future::BoxFuture;
+use gix_hash::ObjectId;
+use itertools::Itertools;
 use jiff::Timestamp;
 use object_store::path::Path;
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize, Serializer};
-use serde_with::{MapPreventDuplicates, SerializeAs, serde_as};
+use serde_json::Value;
+use serde_with::{DisplayFromStr, MapPreventDuplicates, SerializeAs, serde_as};
 use uuid::Uuid;
+use zirbana::errors::grouped;
 use zirbana::literal;
 use zirbana::names::Name;
-use zirbana::project::Document;
-use zirbana::reference::{Address, Id, Kind, LOCAL, Segment};
+use zirbana::project::{Document, Renames};
+use zirbana::reference::{Address, Kind, LOCAL, Origin, Segment};
 use zirbana_accounts::Recorded;
 use zirbana_docker::Project;
+use zirbana_placement::postgres::POOLER;
+use zirbana_placement::services::{NativeNames, reverse_proxy};
 use zirbana_provisioning::execution::{Ledger, Outputs};
-use zirbana_provisioning::record::Record;
+use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::records::{Draft, Fingerprint, Revision};
 use zirbana_state::{Environment, Files, Holder, Readers, Scope, StateFailure, StateKey, Store};
 
@@ -28,12 +36,17 @@ use crate::accounts::credentials::{ROOT_KEY, Secret};
 use crate::accounts::{AccountError, Accounts, Secrets};
 use crate::host::Host;
 use crate::host::paths::{Directory, EngineHome, Location};
-use crate::journal::{Journal, NativeReceipt, OperationAction, OperationId, OperationOutcome, OperationTarget};
-use crate::record::Deployed;
+use crate::ownership::unit;
+use crate::record::{Deployed, Identified};
+use crate::storage::refused;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const OBJECT: &str = "object";
+
+pub(crate) const ORIGIN: &str = "origin";
+
+const ALIASES: &str = "aliases";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -44,6 +57,30 @@ pub(crate) const OBJECT: &str = "object";
 pub struct DeploymentIdentity {
     pub revision: Revision,
     pub fingerprint: Fingerprint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ReleaseSource>,
+}
+
+#[serde_as]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseSource {
+    pub repository: NonZero<u64>,
+    #[serde_as(as = "DisplayFromStr")]
+    pub commit: ObjectId,
+}
+
+#[serde_as]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
+#[serde(deny_unknown_fields)]
+#[display("{}, covering {}", release.revision, covers.iter().format_with(", ", |app, out| out(&format_args!("app:{app}"))))]
+pub struct Committed {
+    pub release: DeploymentIdentity,
+    pub at: Timestamp,
+    #[serde_as(as = "BTreeSet<Identified<{ Kind::App }>>")]
+    pub covers: BTreeSet<Name>,
+    #[serde_as(as = "MapPreventDuplicates<Identified<{ Kind::App }>, _>")]
+    pub apps: BTreeMap<Name, Uuid>,
 }
 
 #[derive(Debug)]
@@ -64,27 +101,63 @@ pub struct Snapshot {
     #[serde_as(as = "MapPreventDuplicates<_, _>")]
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub records: BTreeMap<Address, Record<Address>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pending: Option<DeploymentIdentity>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    releases: Vec<DeploymentIdentity>,
-    #[serde(skip_serializing_if = "Journal::is_empty")]
-    journal: Journal,
+    #[serde_as(as = "MapPreventDuplicates<_, _>")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pending: BTreeMap<Address, DeploymentIdentity>,
+    #[serde_as(as = "MapPreventDuplicates<_, _>")]
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    releases: BTreeMap<Address, Vec<Committed>>,
     #[serde_as(serialize_as = "Option<Exposed>")]
     #[serde(skip_serializing_if = "Option::is_none")]
     release_key: Option<SecretString>,
+    #[serde(skip)]
+    released: BTreeMap<Address, Vec<Request<Address>>>,
+    #[serde(skip)]
+    pub(crate) moving: BTreeMap<Address, Address>,
 }
 
 impl Snapshot {
-    #[must_use]
-    pub const fn journal(&self) -> &Journal { &self.journal }
+    pub fn released(&self) -> impl Iterator<Item = (&Address, &Request<Address>)> { self.released.iter().flat_map(|(app, released)| released.iter().map(move |request| (app, request))) }
 
-    pub const fn journal_mut(&mut self) -> &mut Journal { &mut self.journal }
+    pub(crate) fn replaced(&self) -> impl Iterator<Item = &Request<Address>> {
+        self.released.iter().filter_map(|(app, released)| {
+            let standing = self.record(&app.child(Segment::Release)).and_then(|record| record.standing.as_ref()).map(|request| &request.work);
+            released.iter().find(|request| Some(&request.work) != standing)
+        })
+    }
 
     #[must_use]
     pub fn record(&self, address: &Address) -> Option<&Record<Address>> { self.records.get(address) }
 
     pub(crate) fn standing(&self) -> impl Iterator<Item = &Address> { self.records.iter().filter(|(_, record)| record.standing.is_some()).map(|(address, _)| address) }
+
+    pub(crate) fn forget(&mut self, is_declared: impl Fn(&Address) -> bool) {
+        let is_workload =
+            |address: &Address| matches!(address.segments().first(), Some(Segment::App(_) | Segment::Bucket(_) | Segment::Container(_) | Segment::Daemon(_) | Segment::Queue(_) | Segment::Stream(_)));
+        let is_kept = |record: &Record<Address>| record.open().is_some() || record.standing.as_ref().is_some_and(|request| request.protected);
+        let stored = &self.contents.record;
+        self.records.retain(|address, record| is_kept(record) || !is_workload(address) || is_declared(address) || stored.home(address).is_some());
+    }
+
+    pub(crate) fn protection(&self, address: &Address) -> Option<&Address> {
+        let holds = |held: &Address| address.contains(held) || self.contents.record.home(held).is_some_and(|(instance, _)| self.contents.record.address(instance).contains(address));
+        let protected = self.records.iter().filter(|(_, record)| record.standing.as_ref().is_some_and(|request| request.protected));
+        protected.map(|(held, _)| held).find(|held| holds(held))
+    }
+
+    pub(crate) fn kept_units(&self, project: &Project, is_declared: impl Fn(&Address) -> bool) -> BTreeSet<String> {
+        let is_kept = |address: &Address| !is_declared(address) && self.protection(address).is_some();
+        let containers = self.records.keys().filter_map(|address| if let [Segment::Container(name)] = address.segments() { is_kept(address).then_some(name) } else { None });
+        let instances = self.contents.record.instances.keys().filter(|name| is_kept(&self.contents.record.address(name)));
+        let units = instances.flat_map(|name| [None, Some(POOLER)].into_iter().filter_map(|part| unit(project, name, part).ok()));
+        let proxies = self.proxies(is_kept).into_iter().filter(|proxy| !is_declared(&Segment::Instance(proxy.clone()).into()));
+        containers.map(|name| project.container_name(name)).chain(units).chain(proxies.map(|proxy| project.container_name(proxy))).collect()
+    }
+
+    pub(crate) fn proxies(&self, is_kept: impl Fn(&Address) -> bool) -> BTreeSet<Name> {
+        let fronted = self.contents.record.proxied().filter(|name| is_kept(&self.contents.record.address(name)));
+        fronted.filter_map(|name| Some(reverse_proxy(self.contents.volumes.get(name), |engine| engine).ok()?.name().clone())).collect()
+    }
 
     pub(crate) fn output<T: DeserializeOwned>(&self, address: &Address, name: &str) -> Result<Option<T>, DeploymentError> {
         Ok(self.record(address).and_then(|record| record.outputs()?.values.get(name)).map(serde_path_to_error::deserialize).transpose()?)
@@ -92,25 +165,36 @@ impl Snapshot {
 
     pub fn held(&self, address: &Address) -> Result<Option<Recorded>, DeploymentError> { self.output(address, OBJECT) }
 
+    pub(crate) fn is_borrowed(&self, address: &Address) -> bool { self.held(address).is_ok_and(|held| held.is_some_and(|held| held.owner.is_none())) }
+
+    pub(crate) fn acquired(&self, address: &Address, origin: &Origin) -> Result<Option<Recorded>, DeploymentError> {
+        let Some(held) = self.held(address)? else { return Ok(None) };
+        let stated = self.output::<Origin>(address, ORIGIN)?.unwrap_or_default();
+        match (origin, held.owner) {
+            _ if *origin == stated => Ok(Some(held)),
+            (Origin::Create, owner) => Ok(owner.map(|_| held)),
+            (_, None) => Ok(None),
+            (Origin::Existing(id) | Origin::Adopt(id), Some(_)) if [&held.identity.id, &held.identity.immutable].into_iter().any(|native| native.eq_ignore_ascii_case(id)) =>
+                Ok(matches!(origin, Origin::Adopt(_)).then_some(held)),
+            (Origin::Existing(id) | Origin::Adopt(id), Some(_)) =>
+                Err(refused(address, format!("holds {}, which this environment manages, where the declaration states {id}. Remove the recorded object first", held.identity.id))),
+        }
+    }
+
+    pub(crate) fn native(&self) -> NativeNames {
+        let NativeNames { instances, resources } = self.contents.record.native();
+        let named = self.records.iter().filter_map(|(address, record)| Some((address.clone(), record.standing.as_ref()?.work.get("name")?.as_str()?.to_owned())));
+        NativeNames { instances, resources: resources.into_iter().chain(named).collect() }
+    }
+
     pub fn basis(&self) -> Result<Fingerprint, StateFailure> { Ok(Fingerprint::of(self)?) }
+
+    pub(crate) fn unsettled(&self, scope: &Scope) -> Option<&DeploymentIdentity> { self.pending.iter().find(|(address, _)| scope.covers(address)).map(|(_, release)| release) }
 
     pub(crate) fn parts(&self, scope: &Scope) -> Result<BTreeMap<Address, Fingerprint>, StateFailure> {
         let Self { contents, records, .. } = self.clone();
-        let parts = Self { contents, records, ..Self::default() }.split().into_iter().filter_map(|(target, part)| {
-            let address = match target {
-                OperationTarget::Resource(address) => address,
-                OperationTarget::Machine(machine) => (&machine).into(),
-                OperationTarget::Service(instance) => Segment::Instance(instance).into(),
-                _ => return None,
-            };
-            scope.covers(&address).then_some((address, part))
-        });
-        let joined = parts.fold(BTreeMap::<_, Self>::new(), |mut held, (address, part)| {
-            let joined = held.remove(&address).unwrap_or_default().with(part);
-            held.insert(address, joined);
-            held
-        });
-        Ok(joined.into_iter().map(|(address, part)| Ok((address, Fingerprint::of(&part)?))).collect::<Result<_, serde_json::Error>>()?)
+        let parts = Self { contents, records, ..Self::default() }.split().into_iter().filter(|(address, _)| *address != environment() && scope.covers(address));
+        Ok(parts.map(|(address, part)| Ok((address, Fingerprint::of(&part)?))).collect::<Result<_, serde_json::Error>>()?)
     }
 
     pub(crate) fn key(&self) -> Option<SecretString> { self.release_key.clone() }
@@ -125,149 +209,225 @@ impl Snapshot {
     }
 
     #[must_use]
-    pub const fn pending(&self) -> Option<&DeploymentIdentity> { self.pending.as_ref() }
+    pub fn pending(&self) -> Option<&DeploymentIdentity> { self.pending.values().max_by_key(|pending| pending.revision) }
 
     #[must_use]
-    pub fn applied(&self) -> Option<&DeploymentIdentity> { self.releases.last() }
+    pub fn applied(&self) -> Option<&DeploymentIdentity> { self.releases.values().filter_map(|held| held.last()).max_by_key(|committed| committed.at).map(|committed| &committed.release) }
 
-    pub fn releases(&self) -> impl Iterator<Item = &DeploymentIdentity> { self.pending.iter().chain(self.applied()) }
-
-    pub fn history(&self) -> impl DoubleEndedIterator<Item = &DeploymentIdentity> { self.releases.iter().rev() }
-
-    pub fn abandon_release(&mut self, at: Timestamp) {
-        self.pending = None;
-        self.journal.replace_releases(None, at);
+    pub(crate) fn resumed(&self, covered: &BTreeSet<Address>) -> Option<&DeploymentIdentity> {
+        covered.iter().map(|holder| self.pending.get(holder)).all_equal_value().ok().flatten().or_else(|| self.applied())
     }
 
-    pub fn begin_release(&mut self, identity: DeploymentIdentity, action: OperationAction, receipt: Option<NativeReceipt>, at: Timestamp) -> Result<OperationId, StateFailure> {
-        let revision = identity.revision;
-        let id = OperationId { revision, target: OperationTarget::Release, action };
-        let refused = |reason: &str| StateFailure::Conflict { subject: format!("release {revision}"), reason: reason.to_owned() };
-        let previous = self.journal.for_revision(revision).find(|(prior, _)| prior.target == OperationTarget::Release);
-        let taken = self.releases().any(|held| held.revision == revision && *held != identity);
-        let replay = previous.is_none_or(|(prior, held)| {
-            *prior == id
-                && match held.outcome() {
-                    None => self.pending.as_ref() == Some(&identity),
-                    Some(OperationOutcome::Applied) => self.applied() == Some(&identity),
-                    Some(OperationOutcome::Rejected { .. }) => false,
-                }
+    pub fn history(&self) -> impl DoubleEndedIterator<Item = Committed> + use<> {
+        let committed = self.releases.iter().flat_map(|(holder, held)| held.iter().map(move |committed| (*holder == environment(), committed)));
+        let committed =
+            committed.sorted_by_key(|(is_whole, committed)| (committed.at, !is_whole)).dedup_by(|(_, one), (_, other)| (one.release.revision, one.at) == (other.release.revision, other.at));
+        let running = committed.scan(BTreeMap::new(), |running, (is_whole, committed)| {
+            let earlier = core::mem::take(running);
+            *running = if is_whole { committed.apps.clone() } else { earlier.into_iter().chain(committed.apps.clone()).collect() };
+            Some(Committed { apps: running.clone(), ..committed.clone() })
         });
-        (id.is_release() && !taken && replay).ok_or_else(|| refused("requires a matching pending deployment"))?;
-        (self.applied() == Some(&identity) || self.releases.iter().all(|prior| prior.revision != revision)).ok_or_else(|| refused("was replaced by a later release"))?;
-        if let Some(repair @ NativeReceipt::ReleaseRepair { source }) = &receipt
-            && !previous.is_some_and(|(_, held)| held.receipts().contains(repair))
-        {
-            let repaired = self.releases().any(|prior| prior.revision == *source && prior.fingerprint == identity.fingerprint && prior.revision != revision);
-            repaired.ok_or_else(|| refused("requires the matching release being repaired"))?;
-        }
-        self.journal.begin(&id, at, None, receipt)?;
-        self.journal.replace_releases(Some(revision), at);
-        self.pending = Some(identity);
-        Ok(id)
+        running.collect::<Vec<_>>().into_iter().rev()
     }
 
-    pub fn commit_release(&mut self, id: &OperationId, digest: Fingerprint, at: Timestamp) -> Result<DeploymentIdentity, StateFailure> {
-        let current = self.releases().next().filter(|current| id.is_release() && current.revision == id.revision).cloned();
-        let identity = current.ok_or_else(|| StateFailure::Conflict { subject: id.to_string(), reason: "requires a matching pending deployment".to_owned() })?;
-        self.journal.complete(id, NativeReceipt::ReleaseGuard { digest }, at)?;
-        self.pending = None;
+    pub fn abandon_release(&mut self) { self.pending.clear(); }
+
+    pub fn begin_release(&mut self, identity: &DeploymentIdentity, covered: &BTreeSet<Address>) -> Result<(), StateFailure> {
+        let revision = identity.revision;
+        let taken = self.pending.values().chain(self.releases.values().flatten().map(|committed| &committed.release)).any(|held| held.revision == revision && held != identity);
+        (!taken).ok_or_else(|| StateFailure::Conflict { subject: format!("release {revision}"), reason: "belongs to another deployment".to_owned() })?;
+        self.pending.retain(|holder, _| !covered.contains(&environment()) && !covered.contains(holder));
+        self.pending.extend(covered.iter().map(|holder| (holder.clone(), identity.clone())));
+        Ok(())
+    }
+
+    pub fn commit_release(&mut self, covered: &BTreeSet<Address>) -> Result<DeploymentIdentity, StateFailure> {
+        let missing = || StateFailure::Conflict { subject: "the release".to_owned(), reason: "requires a pending deployment".to_owned() };
+        let pending = covered.iter().map(|holder| self.pending.remove(holder)).collect::<Option<Vec<_>>>();
+        let identity = pending.and_then(|pending| pending.into_iter().all_equal_value().ok()).ok_or_else(missing)?;
+        let is_covered = |address: &Address| covered.contains(&environment()) || covered.iter().any(|holder| holder.contains(address));
         let retiring = self.contents.declared.iter().flat_map(|declared| &declared.retire_machines).map(|request| Address::from(&request.machine)).collect::<BTreeSet<_>>();
-        self.records.retain(|address, record| !record.is_vacant() || retiring.contains(address));
-        self.releases.extend((self.applied() != Some(&identity)).then(|| identity.clone()));
+        self.records.retain(|address, record| !record.is_vacant() || retiring.contains(address) || !is_covered(address));
+        let apps = self.records.iter().filter(|(address, _)| is_covered(address));
+        let apps =
+            apps.filter_map(|(address, record)| if let [Segment::App(name), Segment::Release] = address.segments() { Some((name.clone(), record.basis()?)) } else { None }).collect::<BTreeMap<_, _>>();
+        let committed = Committed { release: identity.clone(), at: Timestamp::now(), covers: apps.keys().cloned().collect(), apps };
+        let is_known = |last: &Committed| {
+            last.release == identity
+                && (committed.apps.iter().all(|(app, request)| last.apps.get(app) == Some(request)))
+                && (!covered.contains(&environment()) || last.apps.len() == committed.apps.len())
+        };
+        if self.history().next().is_some_and(|last| is_known(&last)) {
+            return Ok(identity);
+        }
+        for holder in covered {
+            let held = self.releases.entry(holder.clone()).or_default();
+            match held.last_mut().filter(|last| last.release == identity) {
+                Some(last) if last.apps == committed.apps => (),
+                Some(last) => *last = committed.clone(),
+                None => held.push(committed.clone()),
+            }
+        }
         Ok(identity)
     }
 
-    fn store(self, state: &mut Draft<'_, OperationTarget, Self>) -> Result<(), StateFailure> {
-        let (parts, held) = (self.split(), zirbana_state::Snapshot::clone(state));
-        held.iter().filter(|(target, _)| !parts.contains_key(target)).try_for_each(|(target, _)| state.set(target.clone(), None))?;
-        parts.into_iter().try_for_each(|(target, part)| state.set(target, Some(part)))
+    fn store(self, state: &mut Draft<'_, Address, Self>, (scope, outside): (&Scope, &Self)) -> Result<(), StateFailure> {
+        let (parts, held, mut others) = (self.split(), zirbana_state::Snapshot::clone(state), outside.clone().split());
+        held.iter().filter(|(address, _)| !parts.contains_key(address)).try_for_each(|(address, _)| state.set(address.clone(), None))?;
+        for (address, part) in parts {
+            if scope.covers(&address) {
+                state.set(address, Some(part))?;
+            } else {
+                let known = serde_json::to_vec(&others.remove(&address).unwrap_or_default())?;
+                (serde_json::to_vec(&part)? == known).ok_or_else(|| StateFailure::Conflict { subject: address.to_string(), reason: "is outside the claimed addresses".to_owned() })?;
+            }
+        }
+        Ok(())
     }
 
-    fn split(self) -> BTreeMap<OperationTarget, Self> {
-        let Self { contents, records, pending, releases, journal, release_key } = self;
-        let environment = Self { pending, releases, release_key, ..Self::default() };
-        let contents = contents.split().into_iter().map(|(target, contents)| (target, Self { contents, ..Self::default() }));
-        let journals = journal.split().into_iter().map(|(target, journal)| (target, Self { journal, ..Self::default() }));
-        let records = records.into_iter().map(|(address, record)| (OperationTarget::Resource(address.clone()), Self { records: BTreeMap::from([(address, record)]), ..Self::default() }));
-        contents.chain(journals).chain(records).chain([(OperationTarget::Release, environment)]).fold(BTreeMap::new(), |mut parts, (target, part)| {
-            let held: Self = parts.remove(&target).unwrap_or_default();
-            parts.insert(target, held.with(part));
+    fn split(self) -> BTreeMap<Address, Self> {
+        let Self { contents, records, pending, releases, release_key, released: _, moving: _ } = self;
+        let keyed = (environment(), Self { release_key, ..Self::default() });
+        let pending = pending.into_iter().map(|(holder, held)| (holder.clone(), Self { pending: BTreeMap::from([(holder, held)]), ..Self::default() }));
+        let releases = releases.into_iter().map(|(holder, held)| (holder.clone(), Self { releases: BTreeMap::from([(holder, held)]), ..Self::default() }));
+        let contents = contents.split().into_iter().map(|(address, contents)| (address, Self { contents, ..Self::default() }));
+        let records = records.into_iter().map(|(address, record)| (address.clone(), Self { records: BTreeMap::from([(address, record)]), ..Self::default() }));
+        contents.chain(records).chain(pending).chain(releases).chain([keyed]).fold(BTreeMap::new(), |mut parts, (address, part)| {
+            let held: Self = parts.remove(&address).unwrap_or_default();
+            parts.insert(address, held.with(part));
             parts
         })
     }
 
-    fn with(mut self, Self { contents, records, pending, releases, journal, release_key }: Self) -> Self {
+    fn with(mut self, Self { contents, records, pending, releases, release_key, released, moving }: Self) -> Self {
         self.contents.join(contents);
         self.records.extend(records);
-        self.journal.join(journal);
+        self.pending.extend(pending);
         self.releases.extend(releases);
-        Self { pending: self.pending.or(pending), release_key: self.release_key.or(release_key), ..self }
+        self.released.extend(released);
+        self.moving.extend(moving);
+        Self { release_key: self.release_key.or(release_key), ..self }
     }
 }
 
 // --- [CLAIMS]
 
 #[derive(Debug, Clone)]
-pub struct ClaimStore(Environment);
+pub struct ClaimStore {
+    environments: Environment,
+    renames: Arc<BTreeMap<Name, Renames>>,
+}
 
 impl ClaimStore {
     pub fn new(store: impl Store + 'static, backend: &Name, key: Option<StateKey>) -> Self { Self::over(Arc::new(store), backend, key) }
 
-    fn over(store: Arc<dyn Store>, backend: &Name, key: Option<StateKey>) -> Self { Self(Environment { store, root: Path::from(backend.as_ref()), key: key.map(Arc::new), .. }) }
+    fn over(store: Arc<dyn Store>, backend: &Name, key: Option<StateKey>) -> Self {
+        Self { environments: Environment { store, root: Path::from(backend.as_ref()), key: key.map(Arc::new), .. }, renames: Arc::default() }
+    }
+
+    #[must_use]
+    pub fn renaming(self, document: &Document) -> Self {
+        let named = document.environments.iter().map(|environment| (environment.id.name().clone(), document.renames(Some(environment))));
+        Self { renames: Arc::new(named.chain([(literal!(Name, LOCAL), document.renames(None))]).collect()), ..self }
+    }
 
     pub(crate) async fn declared(document: &Document, host: &Host, held: &Secrets) -> Result<Self, DeploymentError> {
         let key = document.state.as_ref().map(|store| state_key(held, store)).transpose()?;
-        Ok(Self::over(declared(document, host, held).await?, &document.backend, key))
+        Ok(Self::over(declared(document, host, held).await?, &document.backend, key).renaming(document))
     }
 
     pub(crate) async fn unread(document: &Document, host: &Host, held: &Secrets) -> Result<Self, DeploymentError> { Ok(Self::over(declared(document, host, held).await?, &document.backend, None)) }
 
-    pub(crate) fn checkout(host: &Host, project: &Project, backend: &Name) -> Self { Self::new(Files::new(host.records(project)), backend, None) }
+    pub(crate) fn checkout(home: &std::path::Path, project: &str) -> Self {
+        let store = Files::new(EngineHome::User(home).path(Location::Checkout { project }));
+        let root = Path::from(project.split_once('.').map_or(project, |(backend, _)| backend));
+        Self { environments: Environment { store: Arc::new(store), root, .. }, renames: Arc::default() }
+    }
 
     pub async fn read(&self, environment: &Name) -> Result<Snapshot, StateFailure> { Ok(self.inspect(environment).await?.0.unwrap_or_default()) }
 
-    pub async fn inspect(&self, environment: &Name) -> Result<(Option<Snapshot>, Option<Holder>), StateFailure> {
+    pub async fn inspect(&self, environment: &Name) -> Result<(Option<Snapshot>, Vec<Holder>), StateFailure> {
         let held = self.environment(environment).inspect().await?;
-        Ok(((!held.state.is_empty()).then(|| joined(&held.state)), held.claims.into_iter().next().map(|(holder, _)| holder)))
+        let (state, moving) = self.renamed(environment, held.state)?;
+        Ok(((!state.is_empty()).then(|| Snapshot { moving, ..joined(Snapshot::default(), &state, |_| true) }), held.claims.into_iter().map(|(holder, _)| holder).collect()))
     }
 
-    pub async fn open(&self, environment: &Name, holder: &Holder) -> Result<Claim, StateFailure> {
-        let held = self.environment(environment).claim(Scope::everything(), holder).await?;
-        Ok(Claim { environment: environment.clone(), held, joined: Mutex::default() })
+    pub async fn open(&self, environment: &Name, scope: Scope, holder: &Holder) -> Result<Claim, StateFailure> {
+        let named = self.environment(environment);
+        self.settle_renames(environment, holder).await?;
+        let held = named.claim(scope.clone(), holder).await?;
+        let beside = if scope == Scope::everything() { Ok(Snapshot::default()) } else { named.inspect().await.map(|seen| joined(Snapshot::default(), &seen.state, |address| !scope.covers(address))) };
+        match beside {
+            Ok(outside) => Ok(Claim { environment: environment.clone(), scope, outside, held, joined: Mutex::default() }),
+            Err(unread) => held.release().await.and(Err(unread)),
+        }
     }
 
-    pub async fn unlock(&self, environment: &Name) -> Result<Option<Holder>, StateFailure> { Ok(self.environment(environment).take_over(&Scope::everything()).await?.into_iter().next()) }
+    fn renamed(&self, environment: &Name, held: zirbana_state::Snapshot<Address, Snapshot>) -> Result<(zirbana_state::Snapshot<Address, Snapshot>, BTreeMap<Address, Address>), StateFailure> {
+        let Some(renames) = self.renames.get(environment).filter(|renames| renames.iter().next().is_some()) else { return Ok((held, BTreeMap::new())) };
+        let moving = RefCell::new(BTreeMap::new());
+        let current = |address: &Address| {
+            let former = renames.iter().map(|(former, _)| former).find(|former| former.contains(address));
+            moving.borrow_mut().extend(former.map(|former| (former.clone(), renames.current(former))));
+            renames.current(address)
+        };
+        let state = held.renamed(current, |part| serde_path_to_error::deserialize(readdressed(serde_json::to_value(part)?, &current)).map_err(serde_path_to_error::Error::into_inner))?;
+        Ok((state, moving.into_inner()))
+    }
 
-    pub(crate) async fn stored(&self) -> Result<BTreeSet<Name>, StateFailure> { Ok(self.0.stored().await?.iter().filter_map(|root| Name::try_new(root.filename()?).ok()).collect()) }
+    async fn settle_renames(&self, environment: &Name, holder: &Holder) -> Result<(), StateFailure> {
+        let (named, renames) = (self.environment(environment), self.renames.get(environment));
+        if renames.is_none_or(|renames| renames.iter().next().is_none()) || self.renamed(environment, named.inspect().await?.state)?.1.is_empty() {
+            return Ok(());
+        }
+        let claim = named.claim::<Address, Snapshot>(Scope::everything(), holder).await?;
+        let moved = claim.update(|draft| {
+            let (next, moving) = self.renamed(environment, zirbana_state::Snapshot::clone(draft))?;
+            draft.replace(&next).map(|()| moving)
+        });
+        let moved = moved.await;
+        claim.release().await?;
+        moved?.iter().for_each(|(former, current)| tracing::info!(%environment, %former, %current, "renamed"));
+        Ok(())
+    }
+
+    pub async fn unlock(&self, environment: &Name, scope: &Scope) -> Result<Vec<Holder>, StateFailure> { self.environment(environment).take_over(scope).await }
+
+    pub(crate) async fn stored(&self) -> Result<BTreeSet<Name>, StateFailure> { Ok(self.environments.stored().await?.iter().filter_map(|root| Name::try_new(root.filename()?).ok()).collect()) }
 
     pub(crate) async fn readers(&self, environment: &Name) -> Result<Option<Readers>, StateFailure> { self.environment(environment).readers().await }
 
     pub(crate) async fn share(&self, environment: &Name, readers: &Readers, holder: &Holder) -> Result<(), StateFailure> {
-        self.environment(environment).share::<OperationTarget, Snapshot>(readers, holder).await
+        self.environment(environment).share::<Address, Snapshot>(readers, holder).await
     }
 
     pub(crate) async fn transfer(&self, environment: &Name, to: &Self, holder: &Holder) -> Result<(), StateFailure> {
-        self.environment(environment).transfer::<OperationTarget, Snapshot>(&to.environment(environment), holder).await
+        self.environment(environment).transfer::<Address, Snapshot>(&to.environment(environment), holder).await
     }
 
-    fn environment(&self, name: &Name) -> Environment { Environment { root: self.0.root.clone().join(name.as_ref()), ..self.0.clone() } }
+    fn environment(&self, name: &Name) -> Environment { Environment { root: self.environments.root.clone().join(name.as_ref()), ..self.environments.clone() } }
 }
 
 #[derive(Debug)]
 #[must_use]
 pub struct Claim {
     environment: Name,
-    held: zirbana_state::Claim<OperationTarget, Snapshot>,
+    scope: Scope,
+    outside: Snapshot,
+    held: zirbana_state::Claim<Address, Snapshot>,
     joined: Mutex<Option<(u64, Arc<Snapshot>)>>,
 }
 
 impl Ledger<Address> for Claim {
-    fn read(&self, address: &Address) -> Option<Record<Address>> { self.held.state().get(&OperationTarget::Resource(address.clone()))?.records.get(address).cloned() }
+    fn read(&self, address: &Address) -> Option<Record<Address>> { self.held.state().get(address)?.records.get(address).cloned() }
 
     fn write<'write>(&'write self, address: &'write Address, record: Record<Address>) -> BoxFuture<'write, Result<(), Box<dyn Error + Send + Sync>>> {
-        let part = Snapshot { records: BTreeMap::from([(address.clone(), record)]), ..Snapshot::default() };
-        Box::pin(async move { self.held.set(OperationTarget::Resource(address.clone()), Some(part)).await.map_err(Into::into) })
+        let writing = self.held.update(|state| {
+            let mut part = state.get(address).cloned().unwrap_or_default();
+            part.records.insert(address.clone(), record);
+            state.set(address.clone(), Some(part))
+        });
+        Box::pin(async move { writing.await.map_err(|error: StateFailure| error.into()) })
     }
 }
 
@@ -275,10 +435,10 @@ impl Claim {
     #[must_use]
     pub fn state(&self) -> Arc<Snapshot> { self.joined(&self.held.state()) }
 
-    fn joined(&self, held: &zirbana_state::Snapshot<OperationTarget, Snapshot>) -> Arc<Snapshot> {
+    fn joined(&self, held: &zirbana_state::Snapshot<Address, Snapshot>) -> Arc<Snapshot> {
         let mut current = self.joined.lock().unwrap_or_else(PoisonError::into_inner);
         let known = current.as_ref().filter(|(version, _)| *version == held.version()).map(|(_, state)| Arc::clone(state));
-        known.unwrap_or_else(|| Arc::clone(&current.insert((held.version(), Arc::new(joined(held)))).1))
+        known.unwrap_or_else(|| Arc::clone(&current.insert((held.version(), Arc::new(joined(self.outside.clone(), held, |_| true)))).1))
     }
 
     pub async fn update<T, E>(&self, change: impl FnOnce(&mut Snapshot) -> Result<T, E>) -> Result<T, E>
@@ -287,17 +447,23 @@ impl Claim {
             .update(|state| {
                 let mut draft = Snapshot::clone(&self.joined(state));
                 let output = change(&mut draft)?;
-                draft.store(state)?;
+                draft.store(state, (&self.scope, &self.outside))?;
                 Ok(output)
             })
             .await
     }
 
+    pub(crate) async fn record<T>(&self, address: &Address, change: impl FnOnce(&mut Record<Address>) -> T) -> Result<T, StateFailure> {
+        self.update(|state| Ok(change(state.records.entry(address.clone()).or_default()))).await
+    }
+
     pub async fn require_basis(&self, expected: Fingerprint) -> Result<(), StateFailure> {
         self.held.require_current().await?;
         let unchanged = self.state().basis()? == expected;
-        unchanged.ok_or_else(|| StateFailure::Changed { environment: self.environment.to_string(), address: OperationTarget::Release.to_string() })
+        unchanged.ok_or_else(|| StateFailure::Changed { environment: self.environment.to_string(), address: Address::from(Segment::Release).to_string() })
     }
+
+    pub(crate) fn writes(&self, address: &impl Display) -> bool { self.scope.writes(address) }
 
     pub(crate) async fn require_parts(&self, scope: &Scope, expected: &BTreeMap<Address, Fingerprint>) -> Result<(), StateFailure> {
         self.held.require_current().await?;
@@ -308,23 +474,17 @@ impl Claim {
 
     pub async fn require_current(&self) -> Result<(), StateFailure> { self.held.require_current().await }
 
-    pub async fn begin_release(&self, identity: DeploymentIdentity, action: OperationAction, receipt: Option<NativeReceipt>, at: Timestamp) -> Result<OperationId, StateFailure> {
-        self.update(|draft| draft.begin_release(identity, action, receipt, at)).await
+    pub(crate) async fn retain(&self) -> Result<(), StateFailure> {
+        self.held
+            .update(|state| {
+                let standing = state.iter().filter_map(|(address, part)| {
+                    let request = part.records.get(address)?.standing.as_ref().filter(|_| matches!(address.segments(), [Segment::App(_), Segment::Release]) && self.scope.writes(address))?;
+                    Some((Revision { at: request.at, id: request.id }, BTreeSet::from([address.parent()?])))
+                });
+                standing.collect::<Vec<_>>().into_iter().try_for_each(|(revision, app)| state.release(revision, app))
+            })
+            .await
     }
-
-    pub async fn intend(&self, id: &OperationId, at: Timestamp, machine: Option<Id<{ Kind::Machine }>>) -> Result<Uuid, StateFailure> {
-        self.update(|draft| draft.journal.intend(id, at, machine)).await
-    }
-
-    pub async fn dispatch(&self, id: &OperationId, at: Timestamp, machine: Option<Id<{ Kind::Machine }>>, receipt: NativeReceipt) -> Result<Uuid, StateFailure> {
-        self.update(|draft| draft.journal.begin(id, at, machine, Some(receipt))).await
-    }
-
-    pub async fn receive(&self, id: &OperationId, receipt: NativeReceipt) -> Result<(), StateFailure> { self.update(|draft| draft.journal.receive(id, receipt)).await }
-
-    pub async fn finish(&self, id: &OperationId, outcome: OperationOutcome, at: Timestamp) -> Result<(), StateFailure> { self.update(|draft| draft.journal.finish(id, outcome, at)).await }
-
-    pub async fn complete(&self, id: &OperationId, receipt: NativeReceipt, at: Timestamp) -> Result<(), StateFailure> { self.update(|draft| draft.journal.complete(id, receipt, at)).await }
 
     pub async fn release(self) -> Result<(), StateFailure> { self.held.release().await }
 
@@ -340,7 +500,7 @@ impl Claim {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn object(held: &Recorded) -> Result<Outputs, serde_json::Error> { Outputs::default().with(OBJECT, held) }
+pub(crate) fn object(held: &Recorded, origin: &Origin) -> Result<Outputs, serde_json::Error> { Outputs::default().with(OBJECT, held)?.with(ORIGIN, origin) }
 
 async fn declared(document: &Document, host: &Host, held: &Secrets) -> Result<Arc<dyn Store>, DeploymentError> {
     let Some(store) = &document.state else { return Ok(Arc::new(Files::new(EngineHome::User(&host.home).path(Location::Directory(Directory::Store))))) };
@@ -361,6 +521,39 @@ fn named(held: &Secrets, name: &str) -> Option<SecretString> {
     held.names.get(name).cloned().filter(stated).or_else(|| env::var(name).ok().map(SecretString::from).filter(stated))
 }
 
-pub(crate) async fn local(host: &Host, project: &Project, backend: &Name) -> Result<Snapshot, StateFailure> { ClaimStore::checkout(host, project, backend).read(&literal!(Name, LOCAL)).await }
+pub(crate) async fn local(host: &Host, project: &Project, document: &Document) -> Result<Snapshot, StateFailure> {
+    ClaimStore::checkout(&host.home, &project.name).renaming(document).read(&literal!(Name, LOCAL)).await
+}
 
-fn joined(state: &zirbana_state::Snapshot<OperationTarget, Snapshot>) -> Snapshot { state.iter().fold(Snapshot::default(), |held, (_, part)| held.with(part.clone())) }
+pub(crate) fn environment() -> Address { Segment::Release.into() }
+
+fn readdressed(value: Value, current: &impl Fn(&Address) -> Address) -> Value {
+    let moved = |text: String| match text.parse::<Address>() {
+        Ok(address)
+            if let next = current(&address)
+                && next != address =>
+            next.to_string(),
+        _ => text,
+    };
+    match value {
+        Value::String(text) => Value::String(moved(text)),
+        Value::Array(items) => items.into_iter().map(|item| readdressed(item, current)).collect(),
+        Value::Object(fields) => fields.into_iter().map(|(field, held)| (moved(field.clone()), if field == ALIASES { held } else { readdressed(held, current) })).collect(),
+        value => value,
+    }
+}
+
+pub(crate) fn claimed(address: &Address) -> Address {
+    match address.segments() {
+        [Segment::Machine(_) | Segment::Network(_) | Segment::Zone(_), ..] | [] => address.clone(),
+        [root, ..] => root.clone().into(),
+    }
+}
+
+fn joined(beside: Snapshot, state: &zirbana_state::Snapshot<Address, Snapshot>, is_included: impl Fn(&Address) -> bool) -> Snapshot {
+    let requests = state.releases().flat_map(|release| {
+        release.addresses.iter().filter(|app| is_included(app)).filter_map(|app| Some((app.clone(), [release.values.get(&app.child(Segment::Release))?.records.values().next()?.standing.clone()?])))
+    });
+    let released = beside.released.into_iter().chain(grouped(requests)).collect();
+    state.iter().filter(|(address, _)| is_included(address)).fold(Snapshot { released, ..beside }, |held, (_, part)| held.with(part.clone()))
+}

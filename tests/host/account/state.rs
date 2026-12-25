@@ -1,6 +1,7 @@
 use core::assert_matches;
 use core::panic::AssertUnwindSafe;
 use core::time::Duration;
+use std::collections::BTreeSet;
 use std::io;
 use std::panic::resume_unwind;
 use std::process::Stdio;
@@ -18,10 +19,10 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana::names::Name;
-use zirbana_deployment::journal::OperationAction;
+use zirbana::reference::Address;
 use zirbana_deployment::state::{ClaimStore, DeploymentIdentity};
 use zirbana_state::records::{Fingerprint, Revision};
-use zirbana_state::{Holder, StateFailure, StateKey};
+use zirbana_state::{Holder, Scope, StateFailure, StateKey};
 
 use super::variable;
 
@@ -68,7 +69,7 @@ async fn r2_claim_transfer_rejects_the_old_writer_and_keeps_committed_records() 
     };
 
     let attempted = AssertUnwindSafe(Box::pin(async {
-        let (previous, winner, refused) = match tokio::join!(store.open(&environment, &ann), store.open(&environment, &bob)) {
+        let (previous, winner, refused) = match tokio::join!(store.open(&environment, Scope::everything(), &ann), store.open(&environment, Scope::everything(), &bob)) {
             (Ok(held), Err(other)) => (held, &ann, other),
             (Err(other), Ok(held)) => (held, &bob, other),
             other => return Err(io::Error::other(format!("expected one claim on {environment} of {backend}: {other:?}")).into()),
@@ -76,10 +77,11 @@ async fn r2_claim_transfer_rejects_the_old_writer_and_keeps_committed_records() 
         assert_matches!(refused, StateFailure::Held { environment: named, holder, .. } if named == environment.as_ref() && *holder == *winner);
 
         previous.update(|draft| Ok::<_, StateFailure>(draft.contents.hosts.insert(host.clone(), "predecessor".to_owned()))).await?;
+        let whole = BTreeSet::from(["release".parse::<Address>()?]);
         for revision in revisions {
             let fingerprint = Fingerprint::of(&revision)?;
-            let id = previous.begin_release(DeploymentIdentity { revision, fingerprint }, OperationAction::Apply, None, revision.at).await?;
-            previous.update(|draft| draft.commit_release(&id, fingerprint, revision.at)).await?;
+            previous.update(|draft| draft.begin_release(&DeploymentIdentity { revision, fingerprint, source: None }, &whole)).await?;
+            previous.update(|draft| draft.commit_release(&whole)).await?;
         }
         assert_matches!(opened(StateKey::generate().expose_secret())?.read(&environment).await, Err(StateFailure::Key { .. }));
 
@@ -92,17 +94,17 @@ async fn r2_claim_transfer_rejects_the_old_writer_and_keeps_committed_records() 
         let unclaimed = format!("claim on {environment}: absent\n");
         assert_eq!((absent.status.code(), absent.stdout.as_slice(), absent.stderr.as_slice()), (Some(0), unclaimed.as_bytes(), &[][..]));
 
-        let next = store.open(&environment, winner).await?;
+        let next = store.open(&environment, Scope::everything(), winner).await?;
         assert_eq!(next.state().contents.hosts.get(&host).map(String::as_str), Some("predecessor"), "{environment} state after the CLI cleared its claim");
         let late = previous.update(|draft| Ok::<_, StateFailure>(draft.contents.hosts.insert(host.clone(), "stale".to_owned()))).await;
         assert_matches!((late, previous.release().await), (Err(StateFailure::Ended { .. }), Err(StateFailure::Ended { .. })));
         next.update(|draft| Ok::<_, StateFailure>(draft.contents.hosts.insert(host.clone(), "successor".to_owned()))).await?;
         next.release().await?;
 
-        let (state, holder) = store.inspect(&environment).await?;
+        let (state, holders) = store.inspect(&environment).await?;
         let state = state.ok_or_else(|| io::Error::other("the released environment holds no state"))?;
         assert_eq!(state.contents.hosts.get(&host).map(String::as_str), Some("successor"), "{environment} state after release");
-        assert_eq!((state.history().map(|release| release.revision).collect::<Vec<_>>(), holder), (revisions.into_iter().rev().collect(), None), "{environment} revision order");
+        assert_eq!((state.history().map(|committed| committed.release.revision).collect::<Vec<_>>(), holders), (revisions.into_iter().rev().collect(), Vec::new()), "{environment} revision order");
         for found in native.list(Some(&Path::from(backend.as_ref()))).try_collect::<Vec<_>>().await? {
             let stored = native.get(&found.location).await?.bytes().await?;
             assert!(!stored.windows(b"successor".len()).any(|window| window == b"successor"), "{} holds state in the clear", found.location);

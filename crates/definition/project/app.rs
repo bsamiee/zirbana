@@ -104,6 +104,17 @@ impl App {
         processes.chain(requests).chain(settings)
     }
 
+    #[must_use]
+    pub fn stated(&self) -> Self {
+        let resources = self.resources.iter().map(|(key, request)| (key.clone(), request.clone().managed(ResourceOptions::default())));
+        Self { resources: resources.collect(), options: ResourceOptions::default(), ..self.clone() }
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &Name> {
+        let former = self.options.aliases.iter().filter_map(|former| if let [Segment::App(name)] = former.segments() { Some(name) } else { None });
+        iter::chain([self.id.name()], former)
+    }
+
     pub fn processes(&self) -> impl Iterator<Item = (&Name, &Process)> {
         let implied = self.processes.is_empty().then(|| (&IMPLIED.0, &IMPLIED.1));
         iter::chain(implied, &self.processes)

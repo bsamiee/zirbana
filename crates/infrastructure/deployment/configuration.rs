@@ -11,6 +11,7 @@ use zirbana_configuration::{GeneratedFile, SourceTree, Toolchain};
 use zirbana_postgres::schema::read;
 
 use crate::DeploymentError;
+use crate::development::checkouts::register;
 use crate::development::queries::describe;
 use crate::host::{Host, processors};
 use crate::ownership::checkout;
@@ -29,7 +30,7 @@ pub(crate) async fn write_bounded<'app>(backend: &Name, apps: impl IntoIterator<
     let generated = render(host, &host.root, located).await?;
     let files = tree.write(generated.into_iter().map(|(app, path, text)| (app.id.name(), path, text))).await?;
     if !files.is_empty() {
-        host.register(&checkout(backend, &host.root)).await?;
+        register(host, &checkout(backend, &host.root)).await?;
     }
     Ok(files)
 }

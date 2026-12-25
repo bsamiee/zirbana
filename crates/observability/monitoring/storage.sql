@@ -22,9 +22,6 @@ CREATE TABLE IF NOT EXISTS monitoring_alert (
 
 CREATE TRIGGER IF NOT EXISTS monitoring_alert_acknowledged AFTER UPDATE OF settled ON delivery WHEN NEW.topic = 'alerts'
 BEGIN
-    DELETE FROM delivery AS told WHERE (topic, destination, item -> 'alert') = (NEW.topic, NEW.destination, NEW.item -> 'alert') AND settled AND EXISTS (
-        SELECT 1 FROM delivery AS later
-        WHERE (later.topic, later.destination, later.item -> 'alert') = (told.topic, told.destination, told.item -> 'alert')
-            AND later.sequence >= told.sequence AND later.settled AND NOT later.item ->> 'firing'
-    );
+    DELETE FROM delivery WHERE (topic, destination, item -> 'alert') = (NEW.topic, NEW.destination, NEW.item -> 'alert')
+        AND (sequence < NEW.sequence OR sequence = NEW.sequence AND NOT NEW.item ->> 'firing');
 END;

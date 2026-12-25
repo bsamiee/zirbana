@@ -6,11 +6,12 @@ use secrecy::SecretString;
 use strum::VariantArray;
 use zirbana::errors::Site;
 use zirbana::names::Name;
-use zirbana::reference::{Address, Segment};
+use zirbana::reference::{Address, Origin, Segment};
 use zirbana::resource::postgres::{Extension, Limits, Setting};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::{EngineRole, POOLER_PORT, PORT, engine_role, image, parameters};
-use zirbana_postgres::databases::{DatabaseRefusal, ServerSpec};
+use zirbana_placement::services::Share;
+use zirbana_postgres::databases::{Acquisition, DatabaseRefusal, ServerSpec};
 use zirbana_postgres::docker::{Configuration, Container};
 use zirbana_postgres::installation::{Installation, InvalidSettings};
 use zirbana_postgres::roles::RoleNames;
@@ -41,6 +42,7 @@ pub(crate) const RESERVED_SCHEMAS: &[&str] = &[SCHEMA];
 pub(crate) struct DatabaseRequest<'request> {
     pub(crate) owner: &'request Address,
     pub(crate) native_name: &'request str,
+    pub(crate) acquisition: Acquisition,
     pub(crate) roles: RoleNames,
     pub(crate) extensions: BTreeMap<String, Option<String>>,
     pub(crate) settings: BTreeMap<String, String>,
@@ -51,16 +53,33 @@ pub(crate) struct DatabaseRequest<'request> {
 }
 
 impl<'request> DatabaseRequest<'request> {
-    pub(crate) fn new((owner, native_name): (&'request Address, &'request str), (extensions, settings): (&BTreeSet<Extension>, &BTreeMap<String, Setting>), limits: Limits, replicas: usize) -> Self {
+    pub(crate) fn new(share: &'request Share, (extensions, settings): (&BTreeSet<Extension>, &BTreeMap<String, Setting>), limits: Limits) -> Self {
         const NO_QUEUES: &QueueRequest = &QueueRequest { definitions: Vec::new(), relay_targets: 0, producers: BTreeMap::new() };
         let (extensions, settings) = (requested_extensions(extensions), written(settings));
-        Self { owner, native_name, roles: role_names(native_name), extensions, settings, limits, replicas, schema: None, queues: NO_QUEUES }
+        let acquisition = match share.origin {
+            Origin::Create => Acquisition::Create,
+            Origin::Adopt(_) => Acquisition::Adopt,
+            Origin::Existing(_) => Acquisition::Read,
+        };
+        Self {
+            owner: &share.owner,
+            native_name: share.object(),
+            acquisition,
+            roles: role_names(&share.native_name),
+            extensions,
+            settings,
+            limits,
+            replicas: share.replicas,
+            schema: None,
+            queues: NO_QUEUES,
+        }
     }
 
     pub(crate) fn spec(&self) -> DatabaseSpec<'_> {
-        let Self { native_name, roles, extensions, settings, limits: Limits { reserved_connections, temp_file_percent }, replicas, schema, .. } = self;
+        let Self { native_name, acquisition, roles, extensions, settings, limits: Limits { reserved_connections, temp_file_percent }, replicas, schema, .. } = self;
         DatabaseSpec {
             name: native_name,
+            acquisition: *acquisition,
             roles,
             extensions,
             settings,
@@ -119,9 +138,10 @@ pub(crate) fn endpoints(stored: InstanceRecord<'_>) -> Result<Endpoints<'_>, Rec
 }
 
 pub(crate) fn recorded_roles(desired: &[DatabaseRequest<'_>], record: &Instance) -> BTreeMap<String, RoleNames> {
-    let names = desired.iter().map(|request| request.native_name).chain(record.shares.keys().map(String::as_str)).collect::<BTreeSet<_>>();
-    let generated = names.iter().flat_map(|name| EngineRole::VARIANTS.iter().map(move |&role| engine_role(name, role))).collect::<BTreeSet<_>>();
-    names.into_iter().filter(|name| !generated.contains(*name)).map(|name| (name.to_owned(), role_names(name))).collect()
+    let logins = desired.iter().map(|request| request.roles.writer.as_str()).chain(record.shares.keys().map(String::as_str)).collect::<BTreeSet<_>>();
+    let generated = logins.iter().flat_map(|name| EngineRole::VARIANTS.iter().map(move |&role| engine_role(name, role))).collect::<BTreeSet<_>>();
+    let database = |login: &str| desired.iter().find(|request| request.roles.writer == login).map_or(login, |request| request.native_name).to_owned();
+    logins.into_iter().filter(|login| !generated.contains(*login)).map(|login| (database(login), role_names(login))).collect()
 }
 
 pub(crate) fn passwords(record: &Instance) -> BTreeMap<String, &SecretString> {

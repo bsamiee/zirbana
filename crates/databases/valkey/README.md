@@ -48,7 +48,8 @@ async fn run_carts(administrator: &SecretString, former: &SecretString, next: &S
 
 - `Server::reconcile` sets the passwords of each user it is given and leaves every other user alone. An empty list removes the user
 - Users reach keys and channels under their own name and a colon. Commands that read or write without naming a key are refused to them
-- Rotate a password by passing the former and the next one, restarting the clients, then passing the next one alone. Dropping a password ends the user's sessions
+- Rotate a password by passing the former and the next one, restarting the clients, then passing the next one alone
+- Dropping a password ends the user's sessions
 - Rotate `default`, which keeps every command, the same way. Start the container again with the next password before dropping the former
 - Changes the server accepts stay. Each refused one names its user and command, `ACL SAVE` included
 
@@ -60,6 +61,7 @@ async fn run_carts(administrator: &SecretString, former: &SecretString, next: &S
 
 ## [04]-[STATISTICS]
 
-- `ServerSample` holds every field of `INFO`, read over a connection or from text, with the key counts of each database
+- `Server::statistics` reads every field of `INFO` with the key counts of each database
+- `ServerSample::from_info` reads the same from text
 - `ServerSample::get` parses one field by its native name
 - `opentelemetry` maps the sample to metrics

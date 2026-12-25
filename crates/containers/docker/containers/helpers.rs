@@ -1,12 +1,14 @@
 use core::pin::Pin;
 use core::sync::SyncView;
+use std::sync::LazyLock;
 
 use bollard::container::AttachContainerResults;
 use bollard::models::{ContainerCreateBody, ContainerCreateResponse, ExecConfig, HostConfig};
 use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions};
 use oci_spec::image::Platform;
+use serde::Deserialize;
 use tokio::io::AsyncWrite;
-use zirbana_registry::platforms;
+use zirbana_registry::{PinnedImage, platforms};
 
 use crate::client::{Docker, joined};
 use crate::containers::exec::{Attached, Limits, Output};
@@ -14,17 +16,28 @@ use crate::containers::health::unchecked;
 use crate::errors::DockerError;
 use crate::projects::{Namespace, Project, warn};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+#[expect(clippy::expect_used, reason = "The bundled TOML names each image by digest")]
+pub static IMAGES: LazyLock<Images> = LazyLock::new(|| toml::from_str(include_str!("../images.toml")).expect("pinned helper images"));
+
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct Images {
+    pub curl: PinnedImage,
+    pub kube_proxy: PinnedImage,
+}
 
 #[derive(Debug)]
 #[must_use]
-pub struct Temporary {
+pub struct HelperContainer {
     docker: Docker,
     id: String,
     _input: SyncView<Pin<Box<dyn AsyncWrite + Send>>>,
 }
 
-impl Temporary {
+impl HelperContainer {
     pub async fn start(docker: &Docker, namespace: &Namespace, body: ContainerCreateBody, platform: Option<&Platform>) -> Result<Self, DockerError> {
         let body = ContainerCreateBody { entrypoint: Some(vec!["cat".to_owned()]), labels: Some(Project::helper(namespace.clone()).labels()), ..body };
         let options = CreateContainerOptions { platform: platform.map_or_default(|platform| platforms::display(platform).to_string()), ..CreateContainerOptions::default() };
@@ -32,11 +45,26 @@ impl Temporary {
         Ok(Self { docker: docker.clone(), id, _input: SyncView::new(input) })
     }
 
+    pub(crate) async fn with_curl(docker: &Docker, namespace: &Namespace, host: HostConfig) -> Result<Self, DockerError> {
+        let image = docker.acquire(&IMAGES.curl, None).await?.id.to_string();
+        let body = ContainerCreateBody { image: Some(image), user: Some("0".to_owned()), host_config: Some(host), ..ContainerCreateBody::default() };
+        Self::start(docker, namespace, body, None).await
+    }
+
+    pub(crate) async fn in_network(docker: &Docker, namespace: &Namespace, network: String) -> Result<Self, DockerError> {
+        Self::with_curl(docker, namespace, HostConfig { network_mode: Some(network), ..HostConfig::default() }).await
+    }
+
     #[must_use]
     pub fn id(&self) -> &str { &self.id }
 
     pub async fn run(&self, command: Vec<String>, limits: Limits) -> Result<Output, DockerError> {
         self.docker.capture(self.id(), ExecConfig { cmd: Some(command), ..ExecConfig::default() }, None, limits).await
+    }
+
+    pub async fn scoped<T>(self, work: impl AsyncFnOnce(&Self) -> Result<T, DockerError>) -> Result<T, DockerError> {
+        let done = work(&self).await;
+        DockerError::cleaned(done, self.close().await)
     }
 
     pub async fn close(self) -> Result<(), DockerError> { self.docker.remove(self.id()).await }

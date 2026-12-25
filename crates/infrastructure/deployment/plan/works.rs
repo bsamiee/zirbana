@@ -60,9 +60,10 @@ impl Works {
         for app in &document.apps {
             let source = match &app.source {
                 Source::Image(source) => json!({ "image": image(source.reference()) }),
+                Source::Base(_) | Source::Files(_) if let Some((_, restored)) = builds.restored.get(app.id.name()) => json!({ "image": restored.values().next().map(|held| held.digest.to_string()) }),
                 Source::Base(_) | Source::Files(_) => match builds.planned.get(app.id.name()).and_then(Option::as_ref) {
                     Some(planned) => json!({ "source": planned.capture.to_string() }),
-                    None => json!({ "checkout": builds.input.as_ref().map(|input| input.tree().to_string()) }),
+                    None => json!({ "checkout": builds.sources.as_ref().map(|sources| sources.tree().to_string()) }),
                 },
             };
             let overrides = named.overrides.iter().find(|stated| stated.app == app.id);
@@ -74,7 +75,7 @@ impl Works {
             let Hosting::Machine { engine, .. } = &instance.placed.hosting else { continue };
             let service = installed(instance, state).ok().flatten().map_or_else(|| engine.image().clone(), |installation| zirbana_placement::postgres::image(&installation));
             let settings = (*engine == ServiceEngine::Postgres).then_some(&named.postgres);
-            known.insert(instance.address().child(Segment::Runtime), json!({ "image": pinned(&service).reference, "settings": settings }));
+            known.insert(instance.address().child(Segment::Runtime), json!({ "image": pinned(&service).reference, "major": instance.placed.major, "settings": settings }));
         }
         known.extend(schemas.digests().map(|schema| (schema.owner, json!({ "schema": schema.digest }))));
         for container in &placement.resources.containers {

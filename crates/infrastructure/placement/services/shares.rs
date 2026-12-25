@@ -11,7 +11,7 @@ use zirbana::errors::{Refusal, Site, Subject, grouped};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::{Key, Label};
 use zirbana::quantities::{Days, Duration, Size};
-use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::resource::Request;
 use zirbana::resource::bucket::Bucket;
 use zirbana::resource::identity::Identity;
@@ -21,6 +21,7 @@ use zirbana_postgres::installation::{Installation, InvalidSettings};
 
 use crate::catalog::interface;
 use crate::postgres::{MAX_IDENTIFIER_LENGTH, installation};
+use crate::services::NativeNames;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -31,13 +32,21 @@ pub struct Share {
     pub kind: ShareKind,
     #[serde(rename = "name")]
     pub native_name: String,
+    #[serde(flatten)]
+    pub origin: Origin,
     pub replicas: usize,
 }
 
 impl Share {
+    #[must_use]
+    pub fn object(&self) -> &str { self.origin.id().unwrap_or(&self.native_name) }
+
+    #[must_use]
+    pub const fn is_read(&self) -> bool { matches!(self.origin, Origin::Existing(_)) }
+
     pub(crate) fn installation(&self) -> Result<Installation, InvalidSettings> {
         match &self.kind {
-            ShareKind::Database { extensions, .. } => installation([(self.native_name.as_str(), extensions)]),
+            ShareKind::Database { extensions, .. } => installation([(self.object(), extensions)]),
             _ => Ok(Installation::default()),
         }
     }
@@ -125,6 +134,8 @@ pub struct BucketPolicy {
 #[display("{name} {delivery}")]
 pub struct MessageBinding {
     pub name: Address,
+    #[serde(rename = "native")]
+    pub native_name: String,
     #[serde(flatten)]
     pub delivery: DeliveryMode,
 }
@@ -198,7 +209,11 @@ pub(crate) fn owned(app: &App, key: &Key, request: &Request) -> Address {
     request.queue_role().map_or_else(|| request.address(&app.id, key), |_| Address::from(&app.id).child(Segment::Queue(Label::from(key))))
 }
 
-pub(super) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within: &Subject, weight: impl Fn(&App) -> usize) -> (Vec<RequestedShare<'app>>, Vec<Refusal>) {
+pub(super) fn requested<'app>(
+    apps: impl IntoIterator<Item = &'app App>,
+    (within, native): (&Subject, &NativeNames),
+    (origins, weight): (&BTreeMap<Address, Origin>, impl Fn(&App) -> usize),
+) -> (Vec<RequestedShare<'app>>, Vec<Refusal>) {
     let apps = apps.into_iter().collect_vec();
     let needs = apps.iter().flat_map(|&app| {
         let replicas = if matches!(app.source, Source::Files(_)) { 0 } else { weight(app) };
@@ -222,9 +237,10 @@ pub(super) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within:
         let senders = postings.iter().filter(|posting| posting.database.is_none() && posting.kept.is_none()).map(|posting| (posting.need.owner(), posting.need.replicas)).collect();
         let outboxes =
             postings.iter().filter(|posting| posting.kept.is_none() || stream).filter_map(|posting| posting.database.clone()).filter(|outbox| *outbox != home).unique_by(ToString::to_string);
+        let native_name = native.resource(&name, ServiceKind::from(need.request));
         let outboxes = outboxes.map(|outbox| (outbox, DeliveryMode::Forwarded(need.app.id.clone()))).collect_vec();
         let deliveries = iter::once((home, DeliveryMode::Stored { retention, partition, size, senders })).chain(outboxes);
-        Some(deliveries.map(|(database, delivery)| (database, [(need, MessageBinding { name: name.clone(), delivery })])).collect_vec())
+        Some(deliveries.map(|(database, delivery)| (database, [(need, MessageBinding { name: name.clone(), native_name: native_name.clone(), delivery })])).collect_vec())
     });
     let mut messages = grouped::<_, _, Vec<_>>(messages.flatten());
     let declared = needs.clone().filter_map(|need| match need.request {
@@ -259,15 +275,18 @@ pub(super) fn requested<'app>(apps: impl IntoIterator<Item = &'app App>, within:
         Some((category, owner, requests.into_iter().next()?.0, replicas.into_iter().fold(0, usize::saturating_add), consumers))
     });
     let shares = direct.chain(databases).map(|(kind, owner, share, replicas, consumers)| {
-        let native_name = resource_name(&owner, kind.server());
-        RequestedShare { kind, share: Share { owner, kind: share, native_name, replicas }, consumers }
+        let origin = origins.get(&owner).cloned().unwrap_or_default();
+        let native_name = if let Origin::Adopt(id) = &origin { id.clone() } else { native.resource(&owner, kind.server()) };
+        RequestedShare { kind, share: Share { owner, kind: share, native_name, origin, replicas }, consumers }
     });
     let shares = shares.sorted_by(|left, right| (left.kind, &left.share.owner).cmp(&(right.kind, &right.share.owner))).collect_vec();
-    let long = shares.iter().flat_map(|RequestedShare { kind: category, share: Share { owner, kind, native_name, .. }, .. }| {
+    let long = shares.iter().flat_map(|RequestedShare { kind: category, share: stated @ Share { owner, kind, native_name, .. }, .. }| {
+        let share_reads = stated.is_read() && kind.messages().next().is_some();
         let refuse = |named: &Address, limit| Site::from(named.clone()).refuse(format!("its name at the server passes {limit} characters"));
         let share = interface(category.server()).limit.filter(|&limit| native_name.len() > limit).map(|limit| refuse(owner, limit));
         let senders = kind.received_queues().flat_map(|(_, senders)| senders.keys()).filter(|sender| resource_name(sender, ServiceKind::RelationalDatabase).len() > MAX_IDENTIFIER_LENGTH);
-        share.into_iter().chain(senders.map(|sender| refuse(sender, MAX_IDENTIFIER_LENGTH))).collect_vec()
+        let posted = share_reads.then(|| Site::from(owner.clone()).refuse("queues and streams need tables of their own, and `existing` never changes a database. `adopt` takes it over"));
+        share.into_iter().chain(posted).chain(senders.map(|sender| refuse(sender, MAX_IDENTIFIER_LENGTH))).collect_vec()
     });
     let refused = check_sharing(apps.iter().copied(), within).into_iter().chain(unpublished).chain(long).collect();
     (shares, refused)

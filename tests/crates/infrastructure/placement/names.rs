@@ -6,7 +6,7 @@ use zirbana::reference::Address;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::resources::{Os, resolved};
-use zirbana_placement::services::Hosting;
+use zirbana_placement::services::{Hosting, NativeNames};
 use zirbana_project_tests::{assert_refused, decode};
 
 use super::{ONE, app, document, planned, realized};
@@ -17,7 +17,7 @@ use crate::Failure;
 #[test]
 fn each_share_keeps_its_native_name_and_its_independent_instance() -> Result<(), Failure> {
     let document = decode(include_str!("../../../fixtures/definitions/spellings-full/document.json"))?;
-    let resources = resolved(&document, Os::Linux).map_err(PlanError::Refused)?;
+    let resources = resolved(&document, Os::Linux, &NativeNames::default()).map_err(PlanError::Refused)?;
     let shares = resources
         .instances
         .iter()

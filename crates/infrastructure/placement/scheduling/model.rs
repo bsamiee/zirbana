@@ -7,7 +7,7 @@ use microlp::{SolveOptions, TerminationReason};
 use nonempty_collections::{IntoIteratorExt, NonEmptyIterator};
 use strum::VariantArray;
 use zirbana::errors::grouped;
-use zirbana::reference::{Address, Id, Kind, Segment};
+use zirbana::reference::{Address, Id, Kind};
 
 use super::evidence::{Compute, Evidence, Limits, Resource};
 use super::solver::Program;
@@ -142,11 +142,11 @@ impl<'model> Model<'model> {
     fn suitable(&self, demand: &Demand, machine: &Id<{ Kind::Machine }>) -> Result<&'model Limits, PlacementConflict> {
         let (workload, name) = (&demand.workload, machine.name());
         let limits = self.evidence.machines.get(name);
-        let stored = self.evidence.retained.iter().find(|(instance, stored)| matches!(workload.segments(), [Segment::Instance(held)] if held == *instance) && *stored != name);
+        let stored = self.evidence.retained.get(workload).filter(|stored| *stored != name);
         let reason = match (limits, stored) {
             (None, _) => "its availability is unobserved".to_owned(),
             (Some(limits), _) if !limits.available => "the machine is unavailable".to_owned(),
-            (_, Some((_, stored))) => format!("its retained data is on {stored}"),
+            (_, Some(stored)) => format!("its retained data is on {stored}"),
             (Some(limits), None) if limits.incompatible.contains(workload) => "its runtime is incompatible".to_owned(),
             (Some(limits), None) => return Ok(limits),
         };

@@ -64,12 +64,12 @@ impl Vpc {
 
 #[async_trait]
 impl Kind<Team> for Network {
-    const ENDPOINT: Endpoint = Endpoint { names: |_| &["vpcs"], listings: &[("vpcs", &[])], tagged_as: None };
+    const ENDPOINT: Endpoint = Endpoint { collection: |_| "vpcs", listings: &[("vpcs", &[])], tagged_as: None };
     const MARKS: bool = false;
 
-    async fn observe(_: &Team, _: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let Vpc { id, name, region, .. } = PROVIDER.decode(native)?;
-        Ok(Some(observed((&id, &name, Some(&region)), true, Self { region: Some(region.clone()), ..Self::default() })))
+        Ok(observed((&id, &name, Some(&region)), true, Self { region: Some(region.clone()), ..Self::default() }))
     }
 
     async fn create(team: &Team, spec: &NetworkSpec, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -115,14 +115,14 @@ struct NativePeering {
 
 #[async_trait]
 impl Kind<Team> for Peering {
-    const ENDPOINT: Endpoint = Endpoint { names: |_| &["vpc_peerings"], listings: &[("vpc_peerings", &[])], tagged_as: None };
+    const ENDPOINT: Endpoint = Endpoint { collection: |_| "vpc_peerings", listings: &[("vpc_peerings", &[])], tagged_as: None };
     const MARKS: bool = false;
 
-    async fn observe(_: &Team, _: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let NativePeering { id, name, vpc_ids, status } = PROVIDER.decode(native)?;
         let (network, remote) = vpc_ids.into_iter().collect_tuple().unwrap_or_default();
         let state = state(status);
-        Ok(Some(observed((&id, &name, None), state == State::Active, Self { network, remote, state })))
+        Ok(observed((&id, &name, None), state == State::Active, Self { network, remote, state }))
     }
 
     async fn recover(team: &Team, &Connection { network, remote, accepts, .. }: &Connection<'_>, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
@@ -174,16 +174,16 @@ struct PublicGateway {
 
 #[async_trait]
 impl Kind<Team> for NatGateway {
-    const ENDPOINT: Endpoint = Endpoint { names: |_| &["vpc_nat_gateways"], listings: &[("vpc_nat_gateways", &[])], tagged_as: None };
+    const ENDPOINT: Endpoint = Endpoint { collection: |_| "vpc_nat_gateways", listings: &[("vpc_nat_gateways", &[])], tagged_as: None };
     const MARKS: bool = false;
 
-    async fn observe(_: &Team, _: String, native: Value) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let native = PROVIDER.decode::<NativeGateway>(native)?;
         let addresses = native.egresses.public_gateways.into_iter().flat_map(|gateway| gateway.ipv4.into_iter().chain(gateway.ip)).collect();
         let state = state(native.state);
         let ready = state == State::Active;
         let gateway = Self { state, size: native.size, placements: native.vpcs, addresses, timeouts: native.timeouts };
-        Ok(Some(observed((&native.id, &native.name, Some(&native.region)), ready, gateway)))
+        Ok(observed((&native.id, &native.name, Some(&native.region)), ready, gateway))
     }
 
     async fn create(team: &Team, wanted: Translation<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -201,7 +201,7 @@ impl Kind<Team> for NatGateway {
         let (id, held) = (&found.identity.id, &found.observed);
         let size = wanted.size.or(held.size).ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
         let body = settings(found.name.as_deref().unwrap_or_default(), size, &held.placements, wanted.timeouts.or(held.timeouts));
-        team.client.submit(Method::PUT, Team::path::<Self>(id)?, Some(&body)).await.map(|()| None)
+        team.client.submit(Method::PUT, Self::ENDPOINT.at(id), Some(&body)).await.map(|()| None)
     }
 }
 
