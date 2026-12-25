@@ -20,14 +20,14 @@ path = "../../../tests/crates/cloud/accounts/main.rs"
 required-features = ["aws-sdk", "google"]
 
 [features]
-aws = ["aws-sdk", "dep:aws-config", "dep:aws-sdk-sts", "dep:aws-smithy-async", "dep:aws-smithy-types-convert", "dep:aws-types"]
+aws = ["aws-sdk", "dep:aws-config", "dep:aws-sdk-sts", "dep:aws-smithy-async", "dep:aws-smithy-http-client", "dep:aws-smithy-types-convert", "dep:aws-types"]
 aws-pricing = ["aws", "dep:aws-sdk-pricing"]
 aws-compute = ["aws", "dep:aws-sdk-ec2"]
 aws-sdk = ["dep:aws-credential-types", "dep:aws-runtime", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types"]
-azure = ["azure_core/unstable_resource_manager", "dep:azure_core", "dep:azure_identity", "dep:tokio"]
+azure = ["azure_core/unstable_resource_manager", "dep:azure_core", "dep:azure_identity"]
 cloudflare = ["derive_more/deref"]
 digitalocean = ["derive_more/deref"]
-google = ["dep:google-cloud-auth", "dep:google-cloud-gax", "dep:http", "dep:tokio"]
+google = ["dep:google-cloud-auth", "dep:google-cloud-gax", "dep:http"]
 google-compute = ["dep:google-cloud-compute-v1", "google"]
 google-sql = ["dep:google-cloud-sql-v1", "google"]
 hostinger = ["derive_more/deref", "dep:rust_decimal"]
@@ -43,6 +43,7 @@ aws-sdk-sts = { workspace = true, optional = true }
 aws-smithy-runtime-api = { workspace = true, optional = true }
 aws-smithy-types = { workspace = true, optional = true }
 aws-smithy-async = { workspace = true, optional = true }
+aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"], optional = true }
 aws-smithy-types-convert = { workspace = true, optional = true }
 aws-types = { workspace = true, optional = true }
 azure_core = { workspace = true, optional = true }
@@ -67,7 +68,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["sync"], optional = true }
+tokio = { workspace = true, features = ["sync", "time"] }
 uuid = { workspace = true, features = ["serde", "v4"] }
 
 [dev-dependencies]

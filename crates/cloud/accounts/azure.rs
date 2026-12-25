@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use crate::cache::Cache;
 use crate::errors::{Answer, ProviderError, causes, present};
-use crate::http::{self, Response, linked, stating};
+use crate::http::{self, Grant, Issuer, Response, linked, stating};
 use crate::provider::{Operation, Provider};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -63,9 +63,26 @@ pub struct Client(Arc<Connection>);
 struct Connection {
     api: http::Client,
     endpoint: Url,
+    login: Arc<Login>,
+    cache: Cache,
+}
+
+#[derive(Debug)]
+struct Login {
     credential: Arc<dyn TokenCredential>,
     scope: String,
-    cache: Cache,
+}
+
+impl Login {
+    async fn token(&self, scope: &str) -> Result<AccessToken, ProviderError> { self.credential.get_token(&[scope], None).await.map_err(ProviderError::sdk(PROVIDER, "issue an access token")) }
+}
+
+#[async_trait]
+impl Issuer for Login {
+    async fn issue(&self) -> Result<Grant, ProviderError> {
+        let issued = self.token(&self.scope).await?;
+        Grant::new(PROVIDER, "Bearer", issued.token.secret(), Some((issued.expires_on - OffsetDateTime::now_utc()).try_into().unwrap_or_default()))
+    }
 }
 
 impl Client {
@@ -83,8 +100,9 @@ impl Client {
             Credential::WorkloadIdentity { tenant, client, token_file } => workload_identity(client_options, Some((tenant, client, token_file)))?,
             Credential::Environment => environment(client_options)?,
         };
-        let api = http::Client::new(PROVIDER, http::client()?, endpoint.clone())?;
-        Ok(Self(Arc::new(Connection { api, endpoint, credential, scope, cache: Cache::default() })))
+        let login = Arc::new(Login { credential, scope });
+        let api = http::Client::new(PROVIDER, http::client()?, endpoint.clone())?.issued(Arc::clone(&login) as Arc<dyn Issuer>);
+        Ok(Self(Arc::new(Connection { api, endpoint, login, cache: Cache::default() })))
     }
 
     pub fn resolve_url(&self, mut url: Url) -> Result<Url, ProviderError> {
@@ -101,9 +119,7 @@ impl Client {
         }
     }
 
-    pub async fn token(&self, scope: &str) -> Result<String, ProviderError> {
-        self.0.credential.get_token(&[scope], None).await.map(|issued| issued.token.secret().to_owned()).map_err(ProviderError::sdk(PROVIDER, "issue an access token"))
-    }
+    pub async fn token(&self, scope: &str) -> Result<String, ProviderError> { self.0.login.token(scope).await.map(|issued| issued.token.secret().to_owned()) }
 
     #[must_use]
     pub fn blob_endpoint(&self, account: &str) -> String {
@@ -114,15 +130,11 @@ impl Client {
         format!("https://{account}.blob.core.{cloud}")
     }
 
-    async fn request(&self, method: reqwest::Method, url: Url) -> Result<RequestBuilder, ProviderError> {
-        let url = self.resolve_url(url)?;
-        let token = self.token(&self.0.scope).await?;
-        Ok(self.0.api.at(method, url).bearer_auth(token))
-    }
+    fn request(&self, method: reqwest::Method, url: Url) -> Result<RequestBuilder, ProviderError> { Ok(self.0.api.at(method, self.resolve_url(url)?)) }
 
     // --- [QUERIES]
 
-    fn read(&self, url: Url) -> BoxFuture<'_, Result<Response, ProviderError>> { async { self.0.api.send(self.request(reqwest::Method::GET, url).await?).await?.accepted() }.boxed() }
+    fn read(&self, url: Url) -> BoxFuture<'_, Result<Response, ProviderError>> { async { self.0.api.send(self.request(reqwest::Method::GET, url)?).await?.accepted() }.boxed() }
 
     pub async fn get<T: DeserializeOwned>(&self, url: Url) -> Result<T, ProviderError> { self.read(url).await?.decode() }
 
@@ -134,7 +146,7 @@ impl Client {
         response.decode::<Resource<P>>().map(|found| Some(Resource { etag: found.etag.or(header), ..found }))
     }
 
-    pub async fn query(&self, url: Url, body: &impl Serialize) -> Result<Response, ProviderError> { self.0.api.query(self.request(reqwest::Method::POST, url).await?.json(body)).await?.accepted() }
+    pub async fn query(&self, url: Url, body: &impl Serialize) -> Result<Response, ProviderError> { self.0.api.query(self.request(reqwest::Method::POST, url)?.json(body)).await?.accepted() }
 
     pub fn list<T: DeserializeOwned + Send + 'static>(&self, first: Url) -> impl Stream<Item = Result<T, ProviderError>> {
         let pages = linked(PROVIDER, self.resolve_url(first), str::eq_ignore_ascii_case, |page: &mut Page<T>| page.next_link.take(), |url| self.get(url).boxed());
@@ -151,7 +163,7 @@ impl Client {
     pub async fn change(&self, method: Method, url: &Url, revision: Option<Revision<'_>>, attempt: Uuid, body: Option<&impl Serialize>) -> Result<Option<Operation>, ProviderError> {
         let native = method.as_str().parse::<reqwest::Method>().map_err(ProviderError::sdk(PROVIDER, "name the request's method"))?;
         let send = async || {
-            let request = self.request(native.clone(), url.clone()).await?.header("x-ms-client-request-id", attempt.to_string());
+            let request = self.request(native.clone(), url.clone())?.header("x-ms-client-request-id", attempt.to_string());
             let request = match revision {
                 Some(Revision::New) => request.header(IF_NONE_MATCH, "*"),
                 Some(Revision::Match(etag)) => request.header(IF_MATCH, etag),
