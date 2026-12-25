@@ -6,15 +6,17 @@ use bollard::errors::Error;
 use bollard::models::{ContainerState, ContainerStateStatusEnum, DeviceRequest};
 use futures::future::OptionFuture;
 use itertools::{Either, Itertools};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana::app::App;
 use zirbana::app::process::{Process, Ready, Trigger};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
-use zirbana_docker::containers::exec::{Exit, Limits};
+use zirbana_docker::containers::exec::{Exit, ExitCause, Limits};
 use zirbana_docker::containers::labels;
 use zirbana_docker::{Conflict, ConflictOwner, Docker, DockerError, Label};
 use zirbana_provisioning::execution::{Outputs, Step};
@@ -116,6 +118,7 @@ impl Task<'_> {
         spec.name.clone_from(&unique);
         spec.identity.clone_from(&unique);
         step.submit(&attempt).await?;
+        let limit = self.process.timeout.map(Duration::from);
         let missing = || DockerError::Missing { subject: unique.clone() };
         let (id, state) = match docker.container(attempt.container.as_deref().unwrap_or(&unique)).await? {
             Some(found) if project.owns(labels(&found)) && labelled(labels(&found), Label::Name) == Some(&unique) && spec.compare(&found)?.differences.is_empty() =>
@@ -130,12 +133,37 @@ impl Task<'_> {
             Some(ContainerStateStatusEnum::EXITED) => Exit::from(&state),
             Some(ContainerStateStatusEnum::CREATED) => {
                 docker.launch(&id).await?;
-                docker.wait_exit(&id, None).await?
+                finished(docker, &id, limit).await?
             }
-            Some(ContainerStateStatusEnum::RUNNING) => docker.wait_exit(&id, None).await?,
+            Some(ContainerStateStatusEnum::RUNNING) => {
+                let ran = state.started_at.and_then(|began| began.parse().ok()).map_or(Duration::ZERO, |began| Timestamp::now().duration_since(began).unsigned_abs());
+                finished(docker, &id, limit.map(|limit| limit.saturating_sub(ran))).await?
+            }
             status => return Err(refused(address, format!("has an unresolved native status {status:?}"))),
         };
         settle(docker, attempt, exit, step).await
+    }
+}
+
+async fn finished(docker: &Docker, id: &str, limit: Option<Duration>) -> Result<Exit, DeploymentError> {
+    let ended = match limit {
+        Some(limit) => timeout(limit, docker.wait_exit(id, None)).await.ok(),
+        None => Some(docker.wait_exit(id, None).await),
+    };
+    match ended {
+        Some(exit) => Ok(exit?),
+        None => {
+            kill(docker, id).await?;
+            let Exit { status, .. } = docker.wait_exit(id, None).await?;
+            Ok(Exit { status, cause: (status != 0).then(|| ExitCause::Engine("it passed its `timeout`".to_owned())) })
+        }
+    }
+}
+
+async fn kill(docker: &Docker, id: &str) -> Result<(), Error> {
+    match docker.api().kill_container(id, None).await {
+        Err(Error::DockerResponseServerError { status_code: 404 | 409, .. }) => Ok(()),
+        killed => killed,
     }
 }
 
@@ -190,10 +218,7 @@ pub(crate) async fn settle_interrupted(docker: &Docker, claim: &Claim, app: Opti
     let open = state.records.iter().filter(|(address, _)| of_app(address)).filter_map(|(address, record)| Some((address, record.open()?, Attempt::latest(record)?)));
     for (address, request, attempt) in open.filter(|(.., attempt)| attempt.exit != Some(0)) {
         let Some(container) = &attempt.container else { continue };
-        match OptionFuture::from(is_over.then(|| docker.api().kill_container(container, None))).await {
-            None | Some(Ok(()) | Err(Error::DockerResponseServerError { status_code: 404 | 409, .. })) => (),
-            Some(Err(refused)) => return Err(refused.into()),
-        }
+        OptionFuture::from(is_over.then(|| kill(docker, container))).await.transpose()?;
         let held = docker.container(container).await?.and_then(|held| held.state);
         let settled = match held.as_ref().map(|held| (held.status, Exit::from(held))) {
             Some((Some(ContainerStateStatusEnum::EXITED), Exit { status: 0, cause: None })) => Attempt { exit: Some(0), ..attempt },

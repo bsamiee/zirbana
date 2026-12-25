@@ -627,7 +627,7 @@ async fn a_task_runs_once_for_its_release_and_a_seed_once_for_its_database() -> 
     let app = |migration: &str| {
         let processes = json!({
             "serve": { "entry": ENTRY },
-            "migrate": { "entry": ["sh", "-c", migration], "run": "release" },
+            "migrate": { "entry": ["sh", "-c", migration], "run": "release", "timeout": "5m" },
             "fill": { "entry": ["sh", "-c", "exit 0"], "run": { "seed": "db" } }
         });
         json!({ "id": "app:web", "source": source(), "resources": { "db": { "postgres": {} } }, "processes": processes })
@@ -671,6 +671,11 @@ async fn a_task_runs_once_for_its_release_and_a_seed_once_for_its_database() -> 
         assert_eq!((refused, created, reason.contains("refused")), (BTreeSet::new(), [1, 0], true), "{reason}");
         let (repeated, again, kept) = released(trial).await?;
         assert_eq!((repeated, again, kept.contains("refused")), (BTreeSet::new(), [0, 0], true), "a failed migration keeps its result: {kept}");
+
+        stated(failing, "sleep 600")?;
+        stated("5m", "2s")?;
+        let (hanging, started, passed) = released(trial).await?;
+        assert_eq!((hanging, started, passed.contains("it passed its `timeout`")), (BTreeSet::new(), [1, 0], true), "a migration that hangs is ended at its limit: {passed}");
         let serving = trial.workloads().await?;
         let replicas = [1, 2].map(|replica| serving.get(&trial.project.container_name(format_args!("app.web.serve.{replica}"))).map(|held| held.state));
         assert_eq!(replicas, [Some(RUNNING); 2], "the released version keeps serving");
