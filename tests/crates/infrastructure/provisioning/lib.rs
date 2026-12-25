@@ -17,8 +17,8 @@ use zirbana_faults::Line;
 #[debug("Cloud")]
 pub struct Cloud<T: Resource> {
     pub replay: Replay,
-    pub replies: Duration,
-    pub finishes: Duration,
+    replies: Duration,
+    finishes: Duration,
     made: fn(&T::Request<'_>) -> T,
     changed: fn(&T, &T::Change<'_>) -> T,
     held: Arc<Mutex<Held<T>>>,
@@ -29,7 +29,8 @@ struct Held<T> {
     objects: BTreeMap<String, (Observation<T>, Instant)>,
     sent: Vec<Instant>,
     unreadable: Option<Refusal>,
-    fate: Option<Progress>,
+    unwritable: Option<Refusal>,
+    fate: Option<(Progress, bool)>,
 }
 
 impl<T: Resource + Clone> Clone for Cloud<T> {
@@ -39,12 +40,15 @@ impl<T: Resource + Clone> Clone for Cloud<T> {
 impl<T: Resource + Clone> Cloud<T> {
     #[must_use]
     pub fn new(replay: Replay, made: fn(&T::Request<'_>) -> T, changed: fn(&T, &T::Change<'_>) -> T) -> Self {
-        let held = Held { objects: BTreeMap::new(), sent: Vec::new(), unreadable: None, fate: None };
+        let held = Held { objects: BTreeMap::new(), sent: Vec::new(), unreadable: None, unwritable: None, fate: None };
         Self { replay, replies: Duration::ZERO, finishes: Duration::ZERO, made, changed, held: Arc::new(Mutex::new(held)), line: Arc::new(Line::intact()) }
     }
 
     #[must_use]
     pub fn behind(&self, line: &Arc<Line>) -> Self { Self { line: Arc::clone(line), ..self.clone() } }
+
+    #[must_use]
+    pub fn slowed(&self, replies: Duration, finishes: Duration) -> Self { Self { replies, finishes, ..self.clone() } }
 
     #[must_use]
     pub fn objects(&self) -> Vec<Observation<T>> { self.held().objects.values().map(|(found, finished)| Observation { ready: found.failure.is_none() && Instant::now() >= *finished, ..found.clone() }).collect() }
@@ -54,9 +58,15 @@ impl<T: Resource + Clone> Cloud<T> {
 
     pub fn refuse_reads(&self, refusal: impl Into<Option<Refusal>>) { self.held().unreadable = refusal.into(); }
 
-    pub fn end_operations(&self, fate: impl Into<Option<Progress>>) { self.held().fate = fate.into(); }
+    pub fn refuse_changes(&self, refusal: impl Into<Option<Refusal>>) { self.held().unwritable = refusal.into(); }
 
-    pub fn alter(&self, id: &str, change: impl FnOnce(&mut Observation<T>)) { self.held().objects.get_mut(id).map_or((), |(found, _)| change(found)); }
+    pub fn end_operations(&self, fate: Progress, takes_effect: bool) { self.held().fate = Some((fate, takes_effect)); }
+
+    pub fn alter(&self, id: &str, change: impl FnOnce(&mut Observation<T>)) {
+        if let Some((found, _)) = self.held().objects.get_mut(id) {
+            change(found);
+        }
+    }
 
     pub fn place(&self, observed: T, owner: Option<Owner>) -> Recorded {
         let mut held = self.held();
@@ -69,14 +79,16 @@ impl<T: Resource + Clone> Cloud<T> {
 
     fn held(&self) -> MutexGuard<'_, Held<T>> { self.held.lock().unwrap_or_else(PoisonError::into_inner) }
 
-    async fn send<U: Send>(&self, effect: impl FnOnce() -> U + Send) -> Result<(U, Option<Operation>), ProviderError> {
-        let order = {
+    async fn send<U: Send>(&self, effect: impl FnOnce() -> U + Send) -> Result<(Option<U>, Option<Operation>), ProviderError> {
+        let (takes_effect, order) = {
             let mut held = self.held();
+            held.unwritable.map_or(Ok(()), |refusal| Err(self.provider().refuse("the order", refusal)))?;
             held.sent.push(Instant::now());
-            (held.fate.is_some() || !self.finishes.is_zero()).then(|| Operation::new(self.provider(), json!(held.sent.len() - 1)))
+            let order = (held.fate.is_some() || !self.finishes.is_zero()).then(|| Operation::new(self.provider(), json!(held.sent.len() - 1)));
+            (held.fate.as_ref().is_none_or(|(_, takes_effect)| *takes_effect), order)
         };
         let sending = async {
-            let done = effect();
+            let done = takes_effect.then(effect);
             OptionFuture::from((!self.replies.is_zero()).then(|| sleep(self.replies))).await;
             Ok((done, order))
         };
@@ -94,7 +106,11 @@ impl<T: Resource + Clone> Scope for Cloud<T> {
 #[async_trait]
 impl<T: Resource + Clone> Supplier<T> for Cloud<T> {
     fn list(&self) -> Discovery<'_, T> {
-        let listing = self.line.call(async { self.held().unreadable.map_or(Ok(()), |refusal| Err(self.provider().refuse("the listing", refusal))).map(|()| self.objects()) }, lost);
+        let reading = async {
+            let unreadable = self.held().unreadable;
+            unreadable.map_or_else(|| Ok(self.objects()), |refusal| Err(self.provider().refuse("the listing", refusal)))
+        };
+        let listing = self.line.call(reading, lost);
         stream::once(listing).map_ok(|found| stream::iter(found.into_iter().map(Ok))).try_flatten().boxed()
     }
 
@@ -107,25 +123,25 @@ impl<T: Resource + Clone> Supplier<T> for Cloud<T> {
             self.held().objects.get_mut(&id).into_iter().for_each(|(_, finished)| *finished = Instant::now() + self.replies + self.finishes);
             id
         };
-        self.send(order).await.map(|(id, operation)| Submission::new(id, operation))
+        self.send(order).await.map(|(id, operation)| Submission { id, operation })
     }
 
     async fn mark(&self, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.send(|| self.alter(&found.identity.id, |held| held.owner = Some(Owner::Request(owner)))).await.map(|((), operation)| operation)
+        self.send(|| self.alter(&found.identity.id, |held| held.owner = Some(Owner::Request(owner)))).await.map(|(_, operation)| operation)
     }
 
     async fn apply(&self, found: &Observation<T>, change: &T::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        self.send(|| self.alter(&found.identity.id, |held| held.observed = (self.changed)(&held.observed, change))).await.map(|((), operation)| operation)
+        self.send(|| self.alter(&found.identity.id, |held| held.observed = (self.changed)(&held.observed, change))).await.map(|(_, operation)| operation)
     }
 
-    async fn delete(&self, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.send(|| drop(self.held().objects.remove(&found.identity.id))).await.map(|((), operation)| operation) }
+    async fn delete(&self, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> { self.send(|| drop(self.held().objects.remove(&found.identity.id))).await.map(|(_, operation)| operation) }
 
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
         let asking = async {
             let order = operation.receipt::<usize>(self.provider())?;
             let held = self.held();
             let left = held.sent.get(order).map_or(Duration::ZERO, |sent| (*sent + self.replies + self.finishes).saturating_duration_since(Instant::now()));
-            Ok(held.fate.clone().unwrap_or(if left.is_zero() { Progress::Finished } else { Progress::Pending { after: Some(left) } }))
+            Ok(held.fate.as_ref().map_or_else(|| if left.is_zero() { Progress::Finished } else { Progress::Pending { after: Some(left) } }, |(fate, _)| fate.clone()))
         };
         self.line.call(asking, lost).await
     }

@@ -150,7 +150,7 @@ async fn a_graph_cut_at_any_effect_ends_as_an_uninterrupted_one_and_buys_once(
 async fn a_run_stopped_at_any_second_sends_nothing_more_and_keeps_the_late_answer(#[values(Stage::Create, Stage::Resize, Stage::Remove)] stage: Stage) -> Result<(), Failed> {
     for seconds in 0.. {
         let (memory, cloud) = reached(stage, Replay::Mark).await?;
-        let (environment, slow) = (over(memory), Cloud { replies: Duration::from_secs(2), finishes: Duration::from_secs(5), ..cloud.clone() });
+        let (environment, slow) = (over(memory), cloud.slowed(Duration::from_secs(2), Duration::from_secs(5)));
         let (graph, stop, before) = (planned(&environment, stage).await?, CancellationToken::new(), cloud.sent().len());
         let stopped = Instant::now() + Duration::from_millis(seconds * 1_000 + 500);
         let stopping = async {

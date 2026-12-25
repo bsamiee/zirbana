@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use proptest::collection::vec;
-use proptest::prelude::{any, prop_assert_eq};
+use proptest::prelude::{Strategy, any, prop_assert_eq, prop_oneof};
 use proptest::property_test;
 use proptest::sample::Index;
 use rstest::rstest;
@@ -15,6 +15,22 @@ use zirbana_state::{Environment, Files, Scope, StateFailure, StateKey};
 use zirbana_state_tests::{Memory, holder, over};
 
 use crate::{Claim, LEASE, drawn, held, objects};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    Move { from: usize, to: usize },
+    Copy { from: usize, to: usize },
+    Write { at: usize },
+}
+
+#[derive(Debug, Clone)]
+enum Place {
+    Empty,
+    Live { moves: Vec<usize>, value: String },
+    Left { by: usize },
+}
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -31,6 +47,55 @@ async fn standing(environment: &Environment) -> Result<Option<String>, StateFail
         Err(StateFailure::Moved { .. } | StateFailure::Arriving { .. }) => Ok(None),
         found => Ok(found?.state.get(&"web".to_owned()).cloned()),
     }
+}
+
+fn steps() -> impl Strategy<Value = Vec<Step>> {
+    let pair = (0_usize..4, 0_usize..4);
+    vec(prop_oneof![6 => pair.clone().prop_map(|(from, to)| Step::Move { from, to }), 2 => (0_usize..4).prop_map(|at| Step::Write { at }), 1 => pair.prop_map(|(from, to)| Step::Copy { from, to })], 1..12)
+}
+
+async fn follows(steps: Vec<Step>) -> Result<(), StateFailure> {
+    let mut places = ["ann", "bob"].map(|value| Place::Live { moves: Vec::new(), value: value.to_owned() }).into_iter().chain([Place::Empty, Place::Empty]).map(|place| (Memory::default(), place)).collect::<Vec<_>>();
+    for (store, place) in &places {
+        if let Place::Live { value, .. } = place {
+            written(&over(store.clone()), value).await?;
+        }
+    }
+    for (turn, step) in steps.into_iter().enumerate() {
+        match step {
+            Step::Write { at } =>
+                if let Some((store, Place::Live { value, .. })) = places.get_mut(at) {
+                    *value = turn.to_string();
+                    written(&over(store.clone()), value).await?;
+                },
+            Step::Copy { from, to } =>
+                if let Ok([(origin, place @ Place::Live { .. }), (store, copied @ Place::Empty)]) = places.get_disjoint_mut([from, to]) {
+                    (*store, *copied) = (origin.copied().await?, place.clone());
+                },
+            Step::Move { from, to } =>
+                if let Ok([(origin, left), (store, place)]) = places.get_disjoint_mut([from, to]) {
+                    let answer = moved(&over(origin.clone()), &over(store.clone())).await;
+                    match (&*left, &*place) {
+                        (Place::Empty, Place::Empty) => return Ok(()),
+                        (Place::Empty, Place::Left { .. }) => assert_matches!(answer, Err(StateFailure::Moved { .. }), "{step:?} from {left:?} onto {place:?}"),
+                        (Place::Empty | Place::Live { .. }, Place::Live { .. }) => assert_matches!(answer, Err(StateFailure::Conflict { .. }), "{step:?} onto {place:?}"),
+                        (Place::Live { moves, .. }, Place::Left { by }) if !moves.contains(by) => assert_matches!(answer, Err(StateFailure::Moved { .. }), "{step:?} from {left:?} onto {place:?}"),
+                        (Place::Live { moves, value }, Place::Empty | Place::Left { .. }) => {
+                            answer?;
+                            *place = Place::Live { moves: moves.iter().copied().chain([turn]).collect(), value: value.clone() };
+                            *left = Place::Left { by: turn };
+                        }
+                        (Place::Left { by }, Place::Live { moves, .. }) if moves.last() == Some(by) => answer?,
+                        (Place::Left { .. }, _) => assert_matches!(answer, Err(StateFailure::Moved { .. }), "{step:?} from {left:?} onto {place:?}"),
+                    }
+                },
+        }
+        for (store, place) in &places {
+            let value = if let Place::Live { value, .. } = place { Some(value) } else { None };
+            assert_eq!(standing(&over(store.clone())).await?.as_ref(), value, "{place:?} after {step:?} beside {places:?}");
+        }
+    }
+    Ok(())
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -82,6 +147,30 @@ async fn a_move_waits_for_every_claim_and_keeps_an_earlier_holder_fenced() -> Re
     assert_eq!((held(&back.state), back.readers), (vec![("web", "w1")], None), "a store without a key holds it in plain text");
     Ok(())
 }
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn two_computers_that_move_to_one_store_never_lose_a_state(#[values(Fault::KilledBefore, Fault::KilledAfter)] fault: Fault) -> Result<(), Broken<StateFailure>> {
+    sweep(fault, 1, async |line| {
+        let [first, second, bucket] = [Memory::default(), Memory::default(), Memory::default()];
+        written(&over(first.clone()), "first").await?;
+        written(&over(second.clone()), "second").await?;
+        drop(line.until_killed(moved(&over(first.behind(line)), &over(bucket.behind(line)))).await);
+        sleep(LEASE * 2).await;
+        let [first, second, bucket] = [first, second, bucket].map(over);
+        let answers = [moved(&second, &bucket).await, moved(&first, &bucket).await];
+        assert_matches!(answers, [Ok(()), Err(StateFailure::Conflict { .. })] | [Err(StateFailure::Arriving { .. } | StateFailure::Conflict { .. }), Ok(())], "{line}");
+        let mut kept = [standing(&first).await?, standing(&second).await?, standing(&bucket).await?].into_iter().flatten().collect::<Vec<_>>();
+        kept.sort_unstable();
+        assert_eq!(kept, ["first", "second"], "{line}: each state stands in one store");
+        Ok(())
+    })
+    .await
+    .map(drop)
+}
+
+#[property_test]
+fn a_state_lives_in_one_store_whatever_moves_and_a_store_it_left_takes_nothing_older(#[strategy = steps()] steps: Vec<Step>) { drawn(follows(steps))??; }
 
 #[property_test]
 fn a_move_taken_over_at_any_moment_neither_loses_nor_reopens_the_state(#[strategy = vec(any::<Index>(), 0..200)] order: Vec<Index>) {
