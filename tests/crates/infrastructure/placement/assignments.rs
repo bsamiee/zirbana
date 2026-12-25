@@ -50,7 +50,7 @@ struct Work {
 impl Work {
     fn needs(&self, is_new: bool, is_read: bool) -> [u64; 4] {
         let [cpus, gibibytes, gpus] = self.demand;
-        let reserved = self.limit.map_or(gibibytes, |limit| if is_new { limit.max(gibibytes) } else { limit });
+        let reserved = self.limit.map_or(gibibytes, |limit| limit.max(gibibytes));
         [cpus, if is_read { reserved } else { gibibytes }, gpus, u64::from(is_new && is_read)]
     }
 

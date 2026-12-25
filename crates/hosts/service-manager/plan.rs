@@ -27,54 +27,33 @@ pub enum Action {
     Overridden(NEVec<PathBuf>),
 }
 
-impl Action {
-    pub(crate) const fn files(&self) -> Option<&BTreeMap<PathBuf, Entry>> {
-        match self {
-            Self::Start(files) | Self::Restart(files) | Self::Install(files) => Some(files),
-            Self::Unchanged | Self::Remove(_) | Self::Overridden(_) => None,
-        }
-    }
-
-    pub(crate) fn removed(&self) -> impl Iterator<Item = &PathBuf> { if let Self::Remove(paths) = self { Some(paths) } else { None }.into_iter().flatten() }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Change {
     pub service: ServiceId,
     pub action: Action,
-    pub upload: Option<(PathBuf, PathBuf)>,
-    pub readiness: Option<Box<Readiness>>,
+    pub removed: BTreeSet<PathBuf> = BTreeSet::new(),
+    pub upload: Option<(PathBuf, PathBuf)> = None,
+    pub readiness: Option<Box<Readiness>> = None,
 }
 
 impl Change {
-    fn new(service: &ServiceId, action: Action) -> Self { Self { service: service.clone(), action, upload: None, readiness: None } }
-
     pub(crate) const fn is_effective(&self) -> bool { !matches!(self.action, Action::Unchanged | Action::Overridden(_)) }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Plan {
-    pub(crate) owners: BTreeSet<String>,
+    pub(crate) owner: String,
     pub(crate) after: BTreeMap<String, BTreeSet<String>>,
     pub(crate) stages: Vec<Vec<Change>>,
-    pub(crate) interrupted: BTreeSet<PathBuf>,
+    pub(crate) interrupted: BTreeSet<ServiceId>,
 }
 
 impl From<Change> for Plan {
-    fn from(change: Change) -> Self { Self { owners: BTreeSet::from([change.service.name.clone()]), stages: vec![vec![change]], ..Self::default() } }
+    fn from(change: Change) -> Self { Self { owner: change.service.name.clone(), stages: vec![vec![change]], ..Self::default() } }
 }
 
 impl Plan {
     pub fn stages(&self) -> impl Iterator<Item = impl Iterator<Item = &Change>> { self.stages.iter().map(|stage| stage.iter()) }
-
-    #[must_use]
-    pub fn then(mut self, other: Self) -> Self {
-        self.owners.extend(other.owners);
-        self.after.extend(other.after);
-        self.stages.extend(other.stages);
-        self.interrupted.extend(other.interrupted);
-        self
-    }
 
     #[must_use]
     pub fn of(self, is_selected: impl Fn(&ServiceId) -> bool) -> Self {
@@ -82,7 +61,7 @@ impl Plan {
         Self { stages: stages.collect(), ..self }
     }
 
-    pub fn interrupted(&self) -> impl Iterator<Item = &Path> { self.interrupted.iter().map(PathBuf::as_path) }
+    pub fn interrupted(&self) -> impl Iterator<Item = &ServiceId> { self.interrupted.iter() }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
@@ -115,7 +94,7 @@ impl ServiceManager {
     pub fn compare(&self, service: &Service, observation: &Observation) -> Result<Comparison, ServiceError> {
         let Observation { files: held, services, digests, offline, .. } = observation;
         let (id, wanted, status) = (&service.id, self.files(service)?, services.get(&service.id));
-        let settings = |files: &BTreeMap<PathBuf, Entry>| grouped::<_, _, Vec<_>>(self.owned_paths(id).iter().filter_map(|path| Some(settings(path, files.get(path)?))).flatten());
+        let settings = |files: &BTreeMap<PathBuf, Entry>| grouped::<_, _, Vec<_>>(self.owned_paths(id).keys().filter_map(|path| Some(settings(path, files.get(path)?))).flatten());
         let (stated, found) = (settings(&wanted), settings(held));
         let program = PathBuf::from(self.execution(service)?.0);
         let is_copied = service.upload.as_ref().is_none_or(|source| digests.get(source).is_some_and(|sent| digests.get(&program) == Some(sent)));
@@ -145,29 +124,32 @@ impl ServiceManager {
         let (ranks, cycle) = ranks(services);
         NEVec::try_from_vec(unowned.chain(refused).chain(failed).chain(duplicates).chain(cycle).collect()).map_or(Ok(()), Err)?;
 
-        let owned = observation.files.iter().filter_map(|(path, entry)| Some((self.owner(prefix, path)?, Some((path, entry)))));
+        let owned = observation.files.iter().filter_map(|(path, entry)| Some((self.owner(prefix, path).filter(|(_, kind)| *kind != FileKind::Journal)?.0, Some((path, entry)))));
         let listed = observation.services.keys().filter(|id| is_owned(prefix, &id.name)).map(|id| (id.clone(), None));
         let held = grouped::<_, _, BTreeMap<&PathBuf, &Entry>>(owned.chain(listed));
-        let is_former = |id: &ServiceId| stated.get(id.name.as_str()).is_none_or(|&successor| successor != id && self.overrides(successor, observation).is_none());
+        let overrides = |id: &ServiceId| self.overrides(id, observation.services.get(id), &observation.files);
+        let is_former = |id: &ServiceId| stated.get(id.name.as_str()).is_none_or(|&successor| successor != id && overrides(successor).is_none());
         let retired = held.iter().filter(|(id, _)| is_former(id)).map(|(id, former)| {
-            let action = self.overrides(id, observation).map_or_else(|| Action::Remove(former.keys().copied().cloned().collect()), Action::Overridden);
-            Change::new(id, action)
+            let action = overrides(id).map_or_else(|| Action::Remove(former.keys().copied().cloned().collect()), Action::Overridden);
+            Change { service: id.clone(), action, .. }
         });
-        let converged = written.into_iter().flat_map(|(service, files)| match self.overrides(&service.id, observation) {
-            Some(paths) => vec![Change::new(&service.id, Action::Overridden(paths))],
+        let converged = written.into_iter().map(|(service, files)| match overrides(&service.id) {
+            Some(paths) => Change { service: service.id.clone(), action: Action::Overridden(paths), .. },
             None => self.converge(service, files, held.get(&service.id).unwrap_or(&BTreeMap::new()), observation),
         });
         let stages = grouped::<_, _, Vec<_>>(retired.chain(converged).map(|change| (ranks.get(change.service.name.as_str()).copied(), [change])));
         Ok(Plan {
-            owners: BTreeSet::from([prefix.to_owned()]),
+            owner: prefix.to_owned(),
             after: services.iter().map(|service| (service.id.name.clone(), service.after.clone())).collect(),
             stages: stages.into_values().map(|stage| stage.into_iter().sorted_by(|left, right| left.service.name.cmp(&right.service.name)).collect()).collect(),
-            interrupted: observation.files.keys().filter(|path| interruption(prefix, path).is_some()).cloned().collect(),
+            interrupted: observation.files.keys().filter_map(|path| self.owner(prefix, path)).filter(|(_, kind)| *kind == FileKind::Journal).map(|(id, _)| id).collect(),
         })
     }
 
-    fn converge(&self, service: &Service, files: BTreeMap<PathBuf, Entry>, held: &BTreeMap<&PathBuf, &Entry>, Observation { services, digests, offline, .. }: &Observation) -> Vec<Change> {
+    fn converge(&self, service: &Service, files: BTreeMap<PathBuf, Entry>, held: &BTreeMap<&PathBuf, &Entry>, Observation { services, digests, offline, .. }: &Observation) -> Change {
         let Service { id, start, readiness, .. } = service;
+        let kinds = self.owned_paths(id);
+        let is_setting = |path: &Path| matches!(kinds.get(path), Some(FileKind::Plist | FileKind::Service | FileKind::Timer | FileKind::Env));
         let timer = self.unit_path(id, Start::Login).with_extension("timer");
         let is_newly_scheduled = files.contains_key(&timer) && !held.contains_key(&timer);
         let stray = held.keys().copied().filter(|path| is_setting(path) && (is_newly_scheduled || !files.contains_key(*path))).cloned().collect::<BTreeSet<_>>();
@@ -189,9 +171,7 @@ impl ServiceManager {
         let awaited = readiness
             .as_ref()
             .filter(|readiness| matches!((&action, readiness), (Action::Start(_) | Action::Restart(_), Readiness::Check { runner, .. }) if self.manager == Manager::Launchd || runner.is_empty()));
-        let removed = stray.into_iter().chain(is_superseded.then(|| self.uploads(id))).collect::<BTreeSet<_>>();
-        let removal = (!removed.is_empty()).then(|| Change::new(id, Action::Remove(removed)));
-        removal.into_iter().chain([Change { upload, readiness: awaited.cloned().map(Box::new), ..Change::new(id, action) }]).collect()
+        Change { service: id.clone(), action, removed: stray.into_iter().chain(is_superseded.then(|| self.uploads(id))).collect(), upload, readiness: awaited.cloned().map(Box::new) }
     }
 
     fn refused(&self, prefix: &str, service: &Service, named: &BTreeMap<&str, &ServiceId>, observation: &Observation) -> Vec<ServiceError> {
@@ -205,17 +185,18 @@ impl ServiceManager {
             (Field::Logs, logs.map(|logs| logs.max_size.to_string())),
             (Field::After, (!after.is_empty()).then(|| after.iter().join(", "))),
             (Field::Attempts, counted.clone()),
+            (Field::Notify, matches!(readiness, Some(Readiness::Notify { .. })).then(|| "notify".to_owned())),
             (Field::StopSignal, signal.filter(|signal| *signal != Signal::Term).map(|signal| format!("SIG{signal}"))),
         ];
         let dishonored = stated.into_iter().filter_map(|(field, found)| Some((field, found.filter(|_| !self.manager.honors(id.scope, field))?)));
         let limit = observation.open_file_limit.filter(|_| id.scope == Scope::User);
         let absent = after.iter().filter(|before| self.manager.honors(id.scope, Field::After) && is_owned(prefix, before) && !named.contains_key(before.as_str())).join(", ");
-        let guarded = working_directory.as_deref().filter(|folder| self.manager == Manager::Launchd && ["Desktop", "Documents", "Downloads"].iter().any(|name| folder.starts_with(self.home.join(name))));
+        let guarded =
+            working_directory.as_deref().filter(|folder| self.manager == Manager::Launchd && ["Desktop", "Documents", "Downloads"].iter().any(|name| folder.starts_with(self.home.join(name))));
         let conflicting = [
             files.filter(|files| limit.is_some_and(|limit| u64::from(files.get()) > limit)).map(|files| (Field::OpenFiles, files.to_string())),
             (!absent.is_empty()).then_some((Field::After, absent)),
             guarded.map(|folder| (Field::WorkingDirectory, folder.display().to_string())),
-            (self.manager == Manager::Launchd && matches!(readiness, Some(Readiness::Notify { .. }))).then(|| (Field::Readiness, "notify".to_owned())),
             (schedule.is_some() && readiness.is_some()).then(|| (Field::Readiness, "a schedule".to_owned())),
             (schedule.is_some() && *restart == Restart::Always).then(|| (Field::Restart, "always beside a schedule".to_owned())),
             counted.filter(|_| schedule.is_some() && self.manager.honors(id.scope, Field::Attempts)).map(|count| (Field::Attempts, format!("{count} beside a schedule"))),
@@ -229,9 +210,8 @@ impl ServiceManager {
         found.map(|(field, found)| self.unsupported(&id.name, field, found)).collect()
     }
 
-    fn owner(&self, prefix: &str, path: &Path) -> Option<ServiceId> {
-        let name = path.file_stem()?.to_str().filter(|name| is_owned(prefix, name))?;
-        Scope::ALL.into_iter().map(|scope| ServiceId::new(name.to_owned(), scope)).find(|id| self.owned_paths(id).iter().any(|owned| owned == path))
+    pub(crate) fn owner(&self, prefix: &str, path: &Path) -> Option<(ServiceId, FileKind)> {
+        Scope::ALL.into_iter().find_map(|scope| self.identify(scope, path)).filter(|(id, _)| is_owned(prefix, &id.name))
     }
 
     fn uploaded<'entry>(&self, id: &ServiceId, entries: impl Iterator<Item = &'entry Entry>) -> BTreeSet<String> {
@@ -239,14 +219,16 @@ impl ServiceManager {
         entries.filter_map(|entry| self.command(entry)).flatten().filter(|word| Path::new(word).starts_with(&folder)).collect()
     }
 
-    fn overrides(&self, id: &ServiceId, Observation { files, services, .. }: &Observation) -> Option<NEVec<PathBuf>> {
-        let (unit, owned, status) = (self.unit_path(id, Start::Login), self.owned_paths(id), services.get(id).cloned().unwrap_or_default());
-        let units = [unit.clone(), unit.with_extension("timer")];
-        let folders = units.each_ref().map(|path| path.with_added_extension("d"));
-        let drop_ins = status.drop_ins.into_iter().filter(|path| folders.iter().any(|folder| folder.file_name() == path.parent().and_then(Path::file_name)));
-        let masks = units.into_iter().filter(|path| matches!(files.get(path), Some(Entry::Link(target)) if is_mask(target))).collect_vec();
-        let masked = (status.masked && masks.is_empty()).then_some(unit);
-        NEVec::try_from_vec(drop_ins.chain(status.fragment.filter(|path| !owned.contains(path))).chain(masks).chain(masked).unique().collect())
+    pub(crate) fn overrides(&self, id: &ServiceId, status: Option<&ServiceStatus>, files: &BTreeMap<PathBuf, Entry>) -> Option<NEVec<PathBuf>> {
+        let owned = self.owned_paths(id);
+        let units = owned.iter().filter(|(_, kind)| matches!(kind, FileKind::Plist | FileKind::Service | FileKind::Timer)).map(|(path, _)| path).collect_vec();
+        let folders = units.iter().map(|path| path.with_added_extension("d")).collect_vec();
+        let is_drop_in = |path: &Path| folders.iter().any(|folder| folder.file_name() == path.parent().and_then(Path::file_name));
+        let drop_ins = status.into_iter().flat_map(|status| &status.drop_ins).filter(|path| is_drop_in(path));
+        let foreign = status.and_then(|status| status.fragment.as_ref()).filter(|path| !owned.contains_key(*path));
+        let masks = units.iter().copied().filter(|path| matches!(files.get(*path), Some(Entry::Link(target)) if is_mask(target))).collect_vec();
+        let masked = units.first().copied().filter(|_| masks.is_empty() && status.is_some_and(|status| status.masked));
+        NEVec::try_from_vec(drop_ins.chain(foreign).chain(masks).chain(masked).unique().cloned().collect())
     }
 }
 
@@ -285,15 +267,9 @@ fn is_loaded(Service { start, schedule, .. }: &Service, status: &ServiceStatus) 
     }
 }
 
-fn is_setting(path: &Path) -> bool { FileKind::of(path) != Some(FileKind::Logs) && path.parent().and_then(Path::extension).is_none_or(|folder| folder != "wants") }
-
-pub(crate) fn interruption<'path>(prefix: &str, path: &'path Path) -> Option<&'path str> {
-    path.file_stem()?.to_str().filter(|name| FileKind::of(path) == Some(FileKind::Journal) && is_owned(prefix, name))
-}
-
 fn is_owned(prefix: &str, name: &str) -> bool {
     match (prefix.ends_with('.'), name.strip_prefix(prefix).map(str::as_bytes)) {
-        (false, Some([])) => true,
+        (false, Some([])) => name.split('.').all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'@' | b':'))),
         (true, Some([b'a'..=b'z', rest @ ..])) => rest.iter().all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-')),
         _ => false,
     }

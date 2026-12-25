@@ -8,7 +8,6 @@ use bollard::models::{ImageConfig, ImageInspect, ImageSummary};
 use bollard::query_parameters::{CreateImageOptions, ExportImageOptions, ImportImageOptions, InspectImageOptions, ListImagesOptions, RemoveImageOptions, TagImageOptions};
 use futures::{StreamExt, TryStreamExt, future, stream};
 use itertools::Itertools;
-use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
@@ -26,8 +25,8 @@ use {
 };
 
 use crate::client::Docker;
-use crate::containers::instant;
 use crate::errors::{DockerError, all, found};
+use crate::projects::filters;
 #[cfg(feature = "ssh")]
 use crate::{client::Host, errors::ConnectionError};
 
@@ -40,13 +39,12 @@ pub struct Image {
     pub config: Option<ImageConfig>,
     pub names: Vec<String>,
     pub digests: Vec<String>,
-    pub tagged: Option<Timestamp>,
 }
 
 impl Image {
     fn listed(ImageSummary { id, repo_tags, repo_digests, labels, .. }: ImageSummary) -> Result<Self, DockerError> {
         let id = id.parse::<Digest>().map_err(|source| DockerError::malformed(format!("digest of image {id}"), source))?;
-        Ok(Self { id, manifest: None, config: Some(ImageConfig { labels: Some(labels), ..ImageConfig::default() }), names: repo_tags, digests: repo_digests, tagged: None })
+        Ok(Self { id, manifest: None, config: Some(ImageConfig { labels: Some(labels), ..ImageConfig::default() }), names: repo_tags, digests: repo_digests })
     }
 
     fn read(name: &str, platform: Option<&Platform>, held: ImageInspect) -> Result<Self, DockerError> {
@@ -60,8 +58,7 @@ impl Image {
                 (digest(pinned.rsplit('@').next().unwrap_or(pinned))?, Some(selected))
             }
         };
-        let tagged = instant(&format!("last tag time of image {name}"), held.metadata.and_then(|metadata| metadata.last_tag_time).as_deref())?;
-        Ok(Self { id, manifest, config: held.config, names: held.repo_tags.unwrap_or_default(), digests, tagged })
+        Ok(Self { id, manifest, config: held.config, names: held.repo_tags.unwrap_or_default(), digests })
     }
 
     #[must_use]
@@ -191,7 +188,7 @@ impl Docker {
     async fn pull_layout(&self, client: &zirbana_ssh::Client, layout: &Layout, platform: &Platform) -> Result<String, DockerError> {
         let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let listener = TcpListener::bind(loopback).await?;
-        let forward = client.forward_remote(loopback, Some(listener.local_addr()?)).await.map_err(ConnectionError::from)?;
+        let forward = client.forward_remote(loopback, Some(listener.local_addr()?.into())).await.map_err(ConnectionError::from)?;
         let served = format!("{}/{}@{}", forward.address(), layout.digest().digest(), layout.digest());
         tokio::select! {
             Err(stopped) = layout.serve(listener) => Err(stopped.into()),
@@ -209,24 +206,30 @@ impl Docker {
         self.api().tag_image(held, Some(target)).await.map_err(DockerError::operation("tag image", held))
     }
 
-    pub async fn prune_images(&self, keep: impl Fn(&Image) -> bool, bound: NonZero<usize>) -> Result<Vec<Digest>, NEVec<DockerError>> {
-        let summaries = self.api().list_images(None::<ListImagesOptions>).await.map_err(DockerError::from)?;
-        let unused = summaries.into_iter().filter(|summary| summary.containers == 0).map(Image::listed).filter_ok(|listed| !keep(listed));
+    pub async fn prune_images(&self, pattern: Option<&str>, keep: impl Fn(&Image, &str) -> bool, bound: NonZero<usize>) -> Result<Vec<String>, NEVec<DockerError>> {
+        let chosen = ListImagesOptions { filters: pattern.map(|pattern| filters("reference", vec![pattern.to_owned()])), ..ListImagesOptions::default() };
+        let summaries = self.api().list_images(Some(chosen)).await.map_err(DockerError::from)?;
+        let unneeded = |held: &Image| {
+            let names = if held.names.is_empty() { vec![held.id.to_string()] } else { held.names.clone() };
+            names.into_iter().partition::<Vec<_>, _>(|name| !keep(held, name))
+        };
+        let unused = summaries.into_iter().filter(|summary| summary.containers == 0).map(Image::listed).filter_ok(|listed| !unneeded(listed).0.is_empty());
         let unused = unused.collect::<Result<Vec<_>, _>>()?;
-        let removing = stream::iter(unused).map(async |listed| match self.image(listed.id.as_ref(), None).await? {
-            Some(held) if !keep(&held) => self.discard(held).await,
-            _ => Ok(None),
+        let removing = stream::iter(unused).map(async |listed| {
+            let Some(held) = self.image(listed.id.as_ref(), None).await? else { return Ok(Vec::new()) };
+            let (removed, kept) = unneeded(&held);
+            let references = match (kept.as_slice(), held.digests.as_slice()) {
+                ([], []) => vec![format!("moby-dangling@{}", held.id)],
+                ([], digests) => digests.to_vec(),
+                _ => removed.clone(),
+            };
+            let discarding = stream::iter(references).then(async |name| found(self.api().remove_image(&name, None::<RemoveImageOptions>, None).await));
+            match discarding.try_collect::<Vec<_>>().await {
+                Err(used) if used.status() == Some(409) => Ok(Vec::new()),
+                gone => gone.map(|gone| if gone.iter().flatten().next().is_some() { removed } else { Vec::new() }),
+            }
         });
         let (removed, failed): (Vec<_>, Vec<_>) = removing.buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().partition_result();
         all(failed).map(|()| removed.into_iter().flatten().collect())
-    }
-
-    async fn discard(&self, Image { id, digests, .. }: Image) -> Result<Option<Digest>, DockerError> {
-        let seen = if digests.is_empty() { vec![format!("moby-dangling@{id}")] } else { digests };
-        let removing = stream::iter(seen).then(async |name| found(self.api().remove_image(&name, None::<RemoveImageOptions>, None).await));
-        match removing.try_collect::<Vec<_>>().await {
-            Err(used) if used.status() == Some(409) => Ok(None),
-            removed => Ok(removed?.into_iter().flatten().flatten().any(|item| item.deleted.is_some()).then_some(id)),
-        }
     }
 }

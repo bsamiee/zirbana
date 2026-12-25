@@ -27,7 +27,8 @@
     "examples/guestbook/api",
     "sdks/typescript/zirbana/{database,definition}.ts",
     "sdks/typescript/zirbana/providers",
-    "tests/fixtures/definitions/queue-homes/moved/misuse.ts"
+    "tests/fixtures/definitions/queue-homes/moved/misuse.ts",
+    "tests/host/fixtures/queries"
   ],
   "overrides": [
     {

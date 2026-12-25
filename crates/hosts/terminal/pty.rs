@@ -1,5 +1,6 @@
-use core::future::poll_fn;
+use core::future::{poll_fn, ready};
 use core::iter::successors;
+use core::mem::DropGuard;
 use core::pin::pin;
 use core::task::Poll;
 use std::error::Report;
@@ -17,7 +18,7 @@ use rustix::termios::{Winsize, isatty, tcgetpgrp, tcsetwinsize};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::io::AsyncWrite;
 use tokio::net::unix::pipe::Receiver;
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::signal::unix::SignalKind;
 use tokio_util::sync::CancellationToken;
 
@@ -28,8 +29,6 @@ use crate::raw_mode::{Terminal, attributes, resized, set, size, unrestored};
 use crate::standard_streams::{Writer, duplicate};
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-// --- [PSEUDOTERMINALS]
 
 #[derive(Debug)]
 pub struct Pty {
@@ -55,34 +54,31 @@ impl Pty {
         retry_on_intr(|| tcsetwinsize(self, window)).map_err(|source| Operation::Control("resize the pseudoterminal").failure(source))
     }
 
-    pub async fn relay(self, destination: impl AsyncWrite + Unpin, exited: impl Future<Output = ()>) -> Result<(), TerminalError> {
+    pub async fn relay(self, mut destination: impl AsyncWrite + Unpin, exited: impl Future<Output = ()>) -> Result<(), TerminalError> {
         let mut exited = pin!(exited);
-        let ended = |delivered: io::Result<_>| delivered.map(drop).or_else(|error| is_closed(&error).ok_or_else(|| draining(error)));
-        let mut relaying = pin!(async {
-            let mut destination = Ok(destination);
-            let mut deliver = async |bytes: Vec<u8>| {
-                if let Ok(open) = &mut destination
-                    && let Err(error) = write(open, &bytes).await
-                {
-                    destination = Err(error);
+        let mut copying = pin!(async {
+            let mut bytes = Vec::with_capacity(page_size());
+            let mut delivered = Ok(());
+            loop {
+                let is_open = tokio::select! {
+                    biased;
+                    () = &mut exited => self.queued(&mut bytes).map(|()| false),
+                    read = self.receive(&mut bytes) => read,
+                };
+                let is_open = is_open.map_err(draining)?;
+                delivered = match delivered {
+                    Ok(()) => write(&mut destination, &bytes).await,
+                    lost => lost,
+                };
+                if !is_open {
+                    break delivered.or_else(|error| is_closed(&error).ok_or_else(|| draining(error)));
                 }
-            };
-            while let Some(read) = tokio::select! {
-                biased;
-                () = &mut exited => None,
-                read = self.read() => Some(read),
-            } {
-                match read.map_err(draining)? {
-                    None => return ended(destination),
-                    Some(bytes) => deliver(bytes).await,
-                }
+                bytes.clear();
             }
-            deliver(self.queued().map_err(draining)?).await;
-            ended(destination)
         });
         tokio::select! {
-            relayed = &mut relaying => relayed,
-            Some(Err(failure)) = async { Some(self.follow(self.terminal.as_ref()?).await) } => relaying.await.and(Err(failure)),
+            copied = &mut copying => copied,
+            Some(Err(failure)) = async { Some(self.follow(self.terminal.as_ref()?).await) } => copying.await.and(Err(failure)),
         }
     }
 
@@ -97,62 +93,38 @@ impl Pty {
         }
     }
 
-    async fn read(&self) -> io::Result<Option<Vec<u8>>> {
-        let mut bytes = Vec::with_capacity(page_size());
+    async fn receive(&self, bytes: &mut Vec<u8>) -> io::Result<bool> {
         loop {
-            poll_fn(|cx| self.controller.poll_read_ready(cx)).await?;
-            match self.controller.try_read_buf(&mut bytes) {
+            self.controller.readable().await?;
+            match self.controller.try_read_buf(bytes) {
                 Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => (),
-                Err(error) if Errno::from_io_error(&error) == Some(Errno::IO) => return Ok(None),
-                read => return read.map(|length| (length > 0).then_some(bytes)),
+                Err(error) if Errno::from_io_error(&error) == Some(Errno::IO) => return Ok(false),
+                read => return read.map(|length| length > 0),
             }
         }
     }
 
-    fn queued(&self) -> io::Result<Vec<u8>> {
-        let queued = |limit: u64| {
-            let mut bytes = Vec::new();
-            match File::from(duplicate(self.as_fd())?).take(limit).read_to_end(&mut bytes) {
-                Err(error) if error.kind() != ErrorKind::WouldBlock && Errno::from_io_error(&error) != Some(Errno::IO) => Err(error),
-                Ok(_) | Err(_) => Ok(bytes),
-            }
+    fn queued(&self, bytes: &mut Vec<u8>) -> io::Result<()> {
+        let mut drain = |limit: u64| match File::from(duplicate(self.as_fd())?).take(limit).read_to_end(bytes) {
+            Err(error) if error.kind() != ErrorKind::WouldBlock && Errno::from_io_error(&error) != Some(Errno::IO) => Err(error),
+            Ok(_) | Err(_) => Ok(()),
         };
         cfg_select! {
             target_os = "linux" => {
                 let peer = retry_on_intr(|| peer(self))?;
                 let flow = |action| retry_on_intr(|| rustix::termios::tcflow(&peer, action));
                 flow(rustix::termios::Action::OOff)?;
-                let bytes = queued(u64::MAX);
+                let drained = drain(u64::MAX);
                 flow(rustix::termios::Action::OOn)?;
-                bytes
+                drained
             }
-            _ => queued(u64::try_from(page_size()).map_err(io::Error::other)?),
+            _ => drain(u64::try_from(page_size()).map_err(io::Error::other)?),
         }
     }
 }
 
 impl AsFd for Pty {
     fn as_fd(&self) -> BorrowedFd<'_> { self.controller.as_fd() }
-}
-
-// --- [COMMANDS]
-
-struct Running {
-    child: Child,
-    terminal: Option<Terminal>,
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        self.child.id().into_iter().for_each(|command| {
-            end(command);
-            self.recover();
-        });
-    }
-}
-
-impl Running {
-    fn recover(&self) { self.terminal.as_ref().map_or(Ok(()), Terminal::recover).unwrap_or_else(unrestored); }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -162,68 +134,70 @@ impl Running {
 pub async fn run<Stop>(mut command: Command, stopped: impl Future<Output = Stop>) -> Result<Result<ExitStatus, Stop>, TerminalError> {
     let failed = |source: io::Error| Operation::Control("run the command").failure(source);
     let listening = |signal: Signal| listen(SignalKind::from_raw(signal.as_raw())).map(|listener| (signal, listener));
+    let route = |stream: BorrowedFd<'_>| {
+        let opened = isatty(stream).then(|| Ok::<_, TerminalError>((Pty::open(Some(stream))?, Writer::from_fd(stream)?))).transpose()?;
+        Ok::<_, TerminalError>(opened.map_or_else(|| (None, Stdio::inherit()), |((pty, peer), destination)| (Some((pty, destination)), Stdio::from(peer))))
+    };
     let outlives_hangup = Command::new("sh").args(["-c", "kill -HUP $$"]).status().await.is_ok_and(|ended| ended.success());
     let caught = (!outlives_hangup).then_some(Signal::HUP).into_iter().chain([Signal::TERM, Signal::INT, Signal::QUIT]);
     let mut signals = caught.map(listening).collect::<Result<Vec<_>, _>>()?;
     let (stdin, stdout, stderr) = (io::stdin(), io::stdout(), io::stderr());
+    let is_shown = isatty(&stdout);
     let terminal = [stdout.as_fd(), stderr.as_fd(), stdin.as_fd()].into_iter().find_map(|fd| Terminal::open(fd, fd).transpose()).transpose()?;
-    let (output, diagnostics) = (Writer::stdout()?, Writer::stderr()?);
-    let (out, out_peer) = Pty::open(Some(stdout.as_fd()))?;
-    let (err, err_peer) = Pty::open(Some(stderr.as_fd()))?;
-    let mut running = Running { child: start(command.stdout(Stdio::from(out_peer)).stderr(Stdio::from(err_peer))).map_err(failed)?, terminal };
-    let (ended, reason) = {
-        let mut received = async || poll_fn(|cx| signals.iter_mut().find_map(|(signal, listener)| listener.poll_recv(cx).is_ready().then_some(*signal)).map_or(Poll::Pending, Poll::Ready)).await;
-        let (exited, stopping) = (CancellationToken::new(), CancellationToken::new());
-        let child = running.child.id();
-        let forwarding = async {
-            while let (signal, Some(process)) = (received().await, child.filter(|_| !exited.is_cancelled())) {
-                forward(signal, process).unwrap_or_else(|error| tracing::error!(error = %Report::new(error), "could not reach the command"));
-            }
-        };
-        let waiting = async {
-            let _exited = exited.drop_guard_ref();
-            tokio::select! {
-                biased;
-                ended = running.child.wait() => ended,
-                () = stopping.cancelled() => {
-                    child.into_iter().for_each(end);
-                    running.child.start_kill()?;
-                    running.child.wait().await
-                }
-            }
-        };
-        let relayed = async |pty: Pty, destination: Writer| {
-            tokio::select! {
-                biased;
-                relayed = pty.relay(destination, exited.cancelled()) => relayed.unwrap_or_else(|error| tracing::error!(error = %Report::new(error), "could not relay the command's output")),
-                () = async { exited.cancelled().await; stopping.cancelled().await } => (),
-            }
-        };
-        let mut ending = pin!(async { tokio::join!(biased; waiting, relayed(out, output), relayed(err, diagnostics)).0 });
+    let ((output, out), (diagnostics, err)) = (route(stdout.as_fd())?, route(stderr.as_fd())?);
+    let mut child = start(command.stdout(out).stderr(err)).map_err(failed)?;
+    let recovering = DropGuard::new(terminal, |held| held.iter().for_each(|device| device.recover(is_shown).unwrap_or_else(unrestored)));
+    let tree = DropGuard::new(child.id(), |process| process.into_iter().for_each(end));
+    let mut received = async || poll_fn(|cx| signals.iter_mut().find_map(|(signal, listener)| listener.poll_recv(cx).is_ready().then_some(*signal)).map_or(Poll::Pending, Poll::Ready)).await;
+    let exited = CancellationToken::new();
+    let relayed = async |stream: Option<(Pty, Writer)>| {
+        if let Some((pty, destination)) = stream {
+            pty.relay(destination, exited.cancelled()).await.unwrap_or_else(|error| tracing::error!(error = %Report::new(error), "could not relay the command's output"));
+        }
+    };
+    let mut relaying = pin!(async {
+        tokio::join!(relayed(output), relayed(diagnostics));
+        exited.cancelled().await;
+    });
+    let mut stopped = pin!(stopped);
+    let running = loop {
         tokio::select! {
             biased;
-            ended = &mut ending => (ended, None),
-            reason = stopped => {
-                let interrupted = (!exited.is_cancelled()).then_some(reason);
-                stopping.cancel();
-                (ending.await, interrupted)
-            }
-            () = forwarding => {
-                stopping.cancel();
-                (ending.await, None)
-            }
+            ended = child.wait() => break Ok(ExitStatus::from(ended.map_err(failed)?)),
+            reason = &mut stopped => break Err(reason),
+            signal = received() => child.id().into_iter().for_each(|process| {
+                forward(signal, process).unwrap_or_else(|error| tracing::error!(error = %Report::new(error), "could not reach the command"));
+            }),
+            () = &mut relaying => (),
         }
     };
+    match &running {
+        Ok(status) => {
+            _ = DropGuard::dismiss(tree);
+            if matches!(status, ExitStatus::Exited(_)) {
+                drop(DropGuard::dismiss(recovering));
+            }
+            exited.cancel();
+            tokio::select! {
+                biased;
+                () = &mut relaying => (),
+                _ = &mut stopped => (),
+                _ = received() => (),
+            }
+        }
+        Err(_) => {
+            drop(tree);
+            drop(child.kill().await);
+            exited.cancel();
+            tokio::select! {
+                biased;
+                () = &mut relaying => (),
+                () = ready(()) => (),
+            }
+        }
+    }
     drop(command);
-    let ended = match (ended.map_err(failed), reason) {
-        (ended, None) => Ok(ended?.into()),
-        (ended, Some(reason)) => {
-            ended.map_or_else(|error| tracing::error!(error = %Report::new(error), "could not stop the command"), drop);
-            Err(reason)
-        }
-    };
-    matches!(ended, Ok(ExitStatus::Signalled(_)) | Err(_)).then(|| running.recover());
-    Ok(ended)
+    Ok(running)
 }
 
 fn forward(signal: Signal, command: u32) -> Result<(), TerminalError> {
@@ -233,8 +207,8 @@ fn forward(signal: Signal, command: u32) -> Result<(), TerminalError> {
 }
 
 fn end(command: u32) {
-    let suspend = |process: u32| _ = send(process, Signal::STOP);
-    suspend(command);
+    let suspend = |process: &u32| send(*process, Signal::STOP).is_ok();
+    suspend(&command);
     let mut tree = vec![command];
     match System::new() {
         Err(error) => tracing::error!(%error, "could not list the processes the command started"),
@@ -243,22 +217,20 @@ fn end(command: u32) {
             let listed = system.processes();
             let lineage = |process| successors(Some(process), |below| Some(listed.get(&sysinfo::Pid::from_u32(*below))?.parent()?.as_u32())).take(listed.len());
             let started = listed.keys().map(|process| process.as_u32()).filter(|process| !tree.contains(process) && lineage(*process).any(|above| tree.contains(&above))).collect::<Vec<_>>();
-            if started.is_empty() {
+            let suspended = started.iter().filter(|process| suspend(process)).count();
+            tree.extend(started);
+            if suspended == 0 {
                 break;
             }
-            started.iter().copied().for_each(suspend);
-            tree.extend(started);
         },
     }
-    tree.into_iter().for_each(|process| send(process, Signal::KILL).unwrap_or_else(|error| tracing::error!(%error, process, "could not stop a process of the command")));
-}
-
-fn send(process: u32, signal: Signal) -> rustix::io::Result<()> {
-    match Pid::from_raw(process.cast_signed()).map_or(Ok(()), |pid| kill_process(pid, signal)) {
-        Err(Errno::SRCH) => Ok(()),
-        sent => sent,
+    tree.retain(|process| send(*process, Signal::KILL) == Err(Errno::PERM));
+    if !tree.is_empty() {
+        tracing::error!(processes = ?tree, "could not stop processes the command started as another user");
     }
 }
+
+fn send(process: u32, signal: Signal) -> rustix::io::Result<()> { Pid::from_raw(process.cast_signed()).ok_or(Errno::SRCH).and_then(|pid| kill_process(pid, signal)) }
 
 // --- [DEVICES]
 
