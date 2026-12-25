@@ -8,7 +8,7 @@ use zirbana_accounts::{Observation, Operation, Progress};
 
 use crate::errors::DnsError;
 use crate::propagation::{Propagation, deadline, propagation};
-use crate::records::RecordSet;
+use crate::records::{RecordSet, Ttl};
 use crate::zones::{Zone, ZoneClient};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -22,6 +22,13 @@ pub struct Publication {
 }
 
 impl Publication {
+    #[must_use]
+    pub fn outlived_by(&self) -> Option<Duration> {
+        const AUTOMATIC: Duration = Duration::from_mins(5);
+        let replaced = self.previous.iter().filter(|set| !set.is_proxied() && !self.desired.contains(set));
+        replaced.map(|set| if let Ttl::Seconds(seconds) = set.ttl() { Duration::from_secs(seconds.into()) } else { AUTOMATIC }).max()
+    }
+
     fn withdrawn(&self) -> impl Iterator<Item = &RecordSet> {
         let is_plain = |set: &RecordSet| !set.is_proxied() && set.values().iter().all(|data| data.ip_addr().is_some());
         let is_replaced = move |set: &RecordSet| is_plain(set) && self.desired.iter().all(|new| is_plain(new) && new.key() != set.key());

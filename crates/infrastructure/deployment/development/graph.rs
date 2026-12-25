@@ -27,7 +27,7 @@ use crate::worker::exchanges;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn here(part: Option<Segment>) -> Address { machine(&literal!(Name, LOCAL), part) }
+pub(super) fn here(part: Option<Segment>) -> Address { machine(&literal!(Name, LOCAL), part) }
 
 fn order(of: &Wanted, on: &Wanted) -> Option<Order> {
     match (of.address.segments(), on.address.segments()) {
@@ -43,7 +43,7 @@ impl LocalEnvironment<'_> {
     // --- [CHANGES]
 
     pub(super) fn graph(&self, state: &Snapshot, is_docker_used: bool, effects: &BTreeMap<Address, Vec<Effect>>) -> Result<Graph<Address, Value>, DeploymentError> {
-        let (name, resources, works, record) = (&literal!(Name, LOCAL), &self.resources, self.works()?, &state.contents.record);
+        let (name, resources, works, record) = (&literal!(Name, LOCAL), &self.resources, self.works()?, &state.services);
         let instances = resources.instances.iter().filter(|_| is_docker_used).collect::<Vec<_>>();
         let engine = (!self.scopes().is_empty()).then(|| Wanted::step(here(None), Action::Check));
         let supervised = if self.lifetime == Lifetime::Command { Vec::new() } else { engine.into_iter().chain(changes::daemons(name, &resources.daemons)?).collect() };
@@ -113,7 +113,7 @@ impl LocalEnvironment<'_> {
         let (contained, unread) = match engine.as_ref().filter(|_| is_docker_used) {
             None => (Vec::new(), Vec::new()),
             Some(((docker, daemon), observed)) => {
-                let (record, disposable) = (state.contents.record.clone(), self.disposable(observed.clone(), state));
+                let (record, disposable) = (state.services.clone(), self.disposable(observed.clone(), state));
                 let (_, _, operations) = self.operations(&services, docker, daemon, disposable, record, &services.reserved_ports()).await?;
                 let owner = |name: &str| operations.units.get(name).map_or_else(|| here(Some(Segment::Services)), part);
                 let effects = operations.plan.steps.iter().filter_map(|step| Some((owner(step.change.resources().first().name()), Effect::of(&step.change)?)));

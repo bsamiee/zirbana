@@ -1,0 +1,32 @@
+[package]
+name = "zirbana-code-hosts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Read branches and pull requests of a code host and check out an exact commit"
+keywords = ["github", "git", "checkout", "pull-request"]
+categories = ["api-bindings", "development-tools"]
+
+[lib]
+path    = "lib.rs"
+test    = false
+doctest = false
+bench   = false
+
+[dependencies]
+base64.workspace = true
+gix.workspace = true
+jiff = { workspace = true, features = ["serde", "std"] }
+secrecy.workspace = true
+serde.workspace = true
+serde_with.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "process"] }
+url = { workspace = true, features = ["serde"] }
+zirbana-accounts.workspace = true
+zirbana-terminal.workspace = true
+
+[lints]
+workspace = true

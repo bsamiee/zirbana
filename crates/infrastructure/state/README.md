@@ -38,7 +38,7 @@ Any ordered type that prints and serializes can be an address, and any serializa
 - `update` stores the changes of its closure together, or none of them
 - `require_current` refuses once the claim ended. Call it before a change that cannot be repeated
 - `take_over` ends the claims on the given addresses at once. Later writes by their holders are refused
-- `release` ends the claim. Writes that start after it are refused, even when it reports an error and has to run again
+- `release` ends the claim, or reports `Ended` after a takeover. Later writes are refused, even when it reports an error and has to run again
 
 Local claims end with their process. Remote claims renew while their process runs, and `lease` sets how long an unrenewed one holds its addresses by the store's clock.
 
