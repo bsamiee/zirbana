@@ -224,7 +224,7 @@ fn with_large_files(repository: &Repository, tree: ObjectId, prefix: &Path) -> R
 }
 
 fn large_files(repository: &Repository, index: &State) -> Result<Vec<(BString, Mode, ObjectId)>, gix::Error> {
-    let mut attributes = repository.attributes_only(index, Source::IdMapping)?;
+    let mut attributes = repository.attributes_only(index, Source::WorktreeThenIdMapping)?;
     let mut filter = attributes.selected_attribute_matches(["filter"]);
     let mut is_large = |path: &BStr| {
         let is_lfs = |matched: gix::attrs::search::Match<'_>| matched.assignment.state == gix::attrs::StateRef::Value("lfs".into());

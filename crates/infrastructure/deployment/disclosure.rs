@@ -1,8 +1,8 @@
-use core::error::Error;
 use core::fmt;
 use std::collections::BTreeMap;
 
-use secrecy::SecretString;
+use secrecy::SecretBox;
+use secrecy::zeroize::Zeroize;
 use serde::Serialize;
 use url::Url;
 use zirbana::container::Container;
@@ -10,8 +10,9 @@ use zirbana::daemon::Daemon;
 use zirbana::environment::Backups;
 use zirbana::network::{Endpoint, HttpsEndpoint};
 use zirbana::provider::{CompatibleBucket, DatabaseUrl, Store};
-use zirbana_provisioning::execution::Outputs;
-use zirbana_provisioning::record::{Record, Request};
+use zirbana_accounts::ProviderError;
+use zirbana_placement::PlanError;
+use zirbana_telemetry::prometheus::ScrapeError;
 
 use crate::DeploymentError;
 use crate::record;
@@ -21,7 +22,7 @@ use crate::state::Snapshot;
 
 pub auto trait Printable {}
 
-impl !Printable for SecretString {}
+impl<Held: Zeroize + ?Sized> !Printable for SecretBox<Held> {}
 
 impl !Printable for DatabaseUrl {}
 
@@ -35,7 +36,11 @@ impl<Keep, Scope, On> !Printable for Daemon<Keep, Scope, On> {}
 
 impl Printable for DeploymentError {}
 
-impl Printable for dyn Error + Send + Sync {}
+impl Printable for PlanError {}
+
+impl Printable for ProviderError {}
+
+impl Printable for ScrapeError {}
 
 pub trait Disclose {
     #[must_use]
@@ -63,6 +68,10 @@ impl<T> fmt::Debug for Kept<T> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+impl<T: Disclose> Disclose for Option<T> {
+    fn disclosed(self) -> Self { self.map(Disclose::disclosed) }
+}
+
 // --- [DEFINITION]
 
 impl<Keep, On, Image> Disclose for Container<Keep, On, Image> {
@@ -83,36 +92,27 @@ impl Disclose for Endpoint {
     }
 }
 
-impl Disclose for Backups {
+impl Disclose for Store {
     fn disclosed(self) -> Self {
-        let store = match self.store {
-            Store::Compatible(bucket) => Store::Compatible(CompatibleBucket { endpoint: bucket.endpoint.disclosed(), ..bucket }),
+        match self {
+            Self::Compatible(bucket) => Self::Compatible(CompatibleBucket { endpoint: bucket.endpoint.disclosed(), ..bucket }),
             store => store,
-        };
-        Self { store, ..self }
+        }
     }
+}
+
+impl Disclose for Backups {
+    fn disclosed(self) -> Self { Self { store: self.store.disclosed(), ..self } }
 }
 
 fn named<Variable: Ord>(variables: BTreeMap<Variable, String>) -> BTreeMap<Variable, String> { variables.into_keys().map(|name| (name, "<withheld>".to_owned())).collect() }
 
 // --- [STATE]
 
-impl Disclose for Outputs {
-    fn disclosed(self) -> Self { Self { secrets: BTreeMap::new(), ..self } }
-}
-
-impl<Address> Disclose for Request<Address> {
-    fn disclosed(self) -> Self { Self { inputs: self.inputs.disclosed(), outcome: self.outcome.map(|outcome| outcome.map(Disclose::disclosed)), ..self } }
-}
-
-impl<Address> Disclose for Record<Address> {
-    fn disclosed(self) -> Self { Self { standing: self.standing.map(Disclose::disclosed), latest: self.latest.map(Disclose::disclosed) } }
-}
-
 impl Disclose for Snapshot {
     fn disclosed(self) -> Self {
         let instances = self.services.instances.into_iter().map(|(name, held)| (name, record::Instance { secrets: BTreeMap::new(), shares: BTreeMap::new(), ..held }));
-        let (services, records) = (record::Record { instances: instances.collect() }, self.records.into_iter().map(|(address, record)| (address, record.disclosed())).collect());
+        let (services, records) = (record::Record { instances: instances.collect() }, self.records.into_iter().map(|(address, record)| (address, record.redacted())).collect());
         Self { records, services, declared: None, release_key: None, ..self }
     }
 }

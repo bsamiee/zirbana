@@ -111,7 +111,7 @@ pub struct Transfer {
     pub backend: Name,
     pub from: String,
     pub to: String,
-    pub state: Option<Store>,
+    pub state: Withheld<Option<Store>>,
     pub environments: BTreeSet<Name>,
 }
 
@@ -123,7 +123,7 @@ impl fmt::Display for Transfer {
         }
         writeln!(out, "State of {backend} moved from {from} to {to}")?;
         environments.iter().try_for_each(|environment| writeln!(out, "  {environment}"))?;
-        match state {
+        match &**state {
             Some(store) => writeln!(out, "Set `state` in the definition to {}", serde_json::to_string(store).map_err(|_| fmt::Error)?),
             None => writeln!(out, "Remove `state` from the definition"),
         }
@@ -207,7 +207,7 @@ pub async fn transfer(run: &Run, document: &Document, host: &Host, to: Option<St
         Ok(origin.environment(environment).transfer::<Address, Snapshot>(&destination.environment(environment), &host.claimant("state move")).await?)
     });
     let (environments, failure) = moving.await?;
-    Ok((Transfer { backend: document.backend.clone(), from: placed(document.state.as_ref()), to: placed(target.state.as_ref()), state: target.state, environments }, failure))
+    Ok((Transfer { backend: document.backend.clone(), from: placed(document.state.as_ref()), to: placed(target.state.as_ref()), state: target.state.into(), environments }, failure))
 }
 
 pub async fn share(run: &Run, document: &Document, host: &Host, readers: Readers) -> Result<(Shared, Option<DeploymentError>), DeploymentError> {

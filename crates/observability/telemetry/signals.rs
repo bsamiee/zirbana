@@ -278,4 +278,10 @@ pub fn unix_nanos(time: Timestamp) -> u64 { u64::try_from(time.as_nanosecond()).
 pub fn timestamp(nanos: u64) -> Option<Timestamp> { (nanos != 0).then(|| Timestamp::from_nanosecond(nanos.into()).ok()).flatten() }
 
 #[must_use]
+pub fn severity(log: &LogRecord) -> Option<&str> {
+    let number = || log.severity_number().as_str_name().strip_prefix("SEVERITY_NUMBER_").filter(|name| *name != "UNSPECIFIED");
+    Some(log.severity_text.as_str()).filter(|name| !name.is_empty()).or_else(number)
+}
+
+#[must_use]
 pub fn record_time(log: &LogRecord, received: Timestamp) -> Timestamp { timestamp(log.time_unix_nano).or_else(|| timestamp(log.observed_time_unix_nano)).unwrap_or(received) }
