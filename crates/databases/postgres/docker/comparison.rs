@@ -12,14 +12,14 @@ use super::backup::Replica;
 use super::containers::upload;
 use super::programs::{Disposable, Session, WORKING_DIRECTORY, draw};
 use crate::connection::{MAINTENANCE_SETTINGS, Server, literal};
-use crate::{configuration, database_settings};
-use crate::databases::{DatabaseRefusal, Effect, Refusal, DeclaredSchema};
+use crate::databases::{DatabaseRefusal, DeclaredSchema, Effect, Refusal};
 use crate::errors::PostgresError;
 use crate::extensions::ExtensionChange;
 use crate::hazards::HazardKind;
 use crate::installation::RoleNames;
 use crate::schema::changes::{Catalog, Changes, Lock, Step};
 use crate::schema::{Comparison, Pending, digest};
+use crate::{configuration, database_settings};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -103,7 +103,8 @@ ALTER DATABASE :\"target\" OWNER TO :\"owner\";";
             session.psql(b"", &["-c", &restricted].into_iter().chain(run).collect_vec()).await?;
             let noting = b"SELECT coalesce(jsonb_agg(effects ORDER BY place), '[]') FROM \"folder effects\".effects; DROP SCHEMA \"folder effects\" CASCADE;";
             let noted = copy.read::<Vec<Noted>>(noting).await?;
-            let refused = noted.into_iter().map(|Noted { path, statement, effect }| DatabaseRefusal { database: database.to_owned(), reason: Refusal::SchemaStatement { path, statement, effect } }.into());
+            let refused =
+                noted.into_iter().map(|Noted { path, statement, effect }| DatabaseRefusal { database: database.to_owned(), reason: Refusal::SchemaStatement { path, statement, effect } }.into());
             PostgresError::all(refused)?;
             let reserved = self.reserved_schemas.iter().map(|schema| literal(schema)).join(", ");
             let query = Catalog::QUERY.replace("$2", "NULL").replace("$1", &format!("ARRAY[{reserved}]::text[]"));
@@ -131,12 +132,13 @@ impl Changes {
             FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
             WHERE c.relkind IN ('r', 'p', 'm', 'v') AND n.nspname <> 'information_schema' AND NOT starts_with(n.nspname, 'pg_') \\gset";
         const LOCKS: &str = include_str!("../schema/locks.sql");
-        let script = self.steps.iter().map(|step| match step {
-            Step::Alone(statement) => format!(
-                "{HELD}\n\\set ON_ERROR_STOP 0\nBEGIN;\n{statement};\n\\if :ERROR\nROLLBACK;\n\\set ON_ERROR_STOP 1\n{statement};\n\\else\n\\set ON_ERROR_STOP 1\n{LOCKS};\nCOMMIT;\n\\endif\n"
-            ),
-            Step::Transaction(statements) => format!("{HELD}\nBEGIN;\n{};\n{LOCKS};\nCOMMIT;\n", statements.join(";\n")),
-        });
+        let script =
+            self.steps.iter().map(|step| match step {
+                Step::Alone(statement) => format!(
+                    "{HELD}\n\\set ON_ERROR_STOP 0\nBEGIN;\n{statement};\n\\if :ERROR\nROLLBACK;\n\\set ON_ERROR_STOP 1\n{statement};\n\\else\n\\set ON_ERROR_STOP 1\n{LOCKS};\nCOMMIT;\n\\endif\n"
+                ),
+                Step::Transaction(statements) => format!("{HELD}\nBEGIN;\n{};\n{LOCKS};\nCOMMIT;\n", statements.join(";\n")),
+            });
         let script = script.collect_vec().concat();
         Ok(session.read_lines::<Vec<Lock>>(script.as_bytes()).await?.concat())
     }

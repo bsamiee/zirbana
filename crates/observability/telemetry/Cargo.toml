@@ -52,6 +52,7 @@ prometheus = ["signals", "dep:hex", "dep:http-body-util", "dep:itertools", "dep:
 receive = ["export", "storage", "dep:axum", "dep:prometheus-client", "dep:regex", "dep:tracing", "tokio/net", "tonic/router", "tonic/server"]
 schema = ["dep:schemars"]
 signals = [
+    "dep:ciborium",
     "dep:jiff",
     "dep:opentelemetry",
     "dep:opentelemetry-proto",
@@ -62,7 +63,7 @@ signals = [
     "dep:serde_path_to_error",
     "dep:thiserror",
 ]
-storage = ["signals", "dep:flate2", "dep:fs-err", "dep:futures", "dep:hex", "dep:sqlx", "dep:sqlx-core", "dep:sqlx-sqlite", "dep:tokio", "dep:uuid", "fs-err/tokio", "tokio/rt", "tokio/sync"]
+storage = ["signals", "dep:derive_more", "dep:flate2", "dep:fs-err", "dep:futures", "dep:hex", "dep:sqlx", "dep:sqlx-core", "dep:sqlx-sqlite", "dep:tokio", "dep:uuid", "fs-err/tokio", "tokio/rt", "tokio/sync"]
 viewer = ["receive"]
 
 # --- [DEPENDENCIES] ---------------------------------------------------------------------
@@ -70,7 +71,8 @@ viewer = ["receive"]
 [dependencies]
 axum = { workspace = true, features = ["http1", "http2", "json", "query", "tokio"], optional = true }
 backon = { workspace = true, optional = true }
-ciborium.workspace = true
+ciborium = { workspace = true, optional = true }
+derive_more = { workspace = true, features = ["display"], optional = true }
 flate2 = { workspace = true, optional = true }
 fs-err = { workspace = true, optional = true }
 futures = { workspace = true, features = ["alloc"], optional = true }
@@ -78,7 +80,7 @@ hex = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 itertools = { workspace = true, features = ["use_std"], optional = true }
 jiff = { workspace = true, features = ["serde", "std"], optional = true }
-opentelemetry = { workspace = true, features = ["trace"], optional = true }
+opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs", "metrics", "trace", "with-serde"], optional = true }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
 percent-encoding = { workspace = true, optional = true }

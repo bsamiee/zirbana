@@ -1,6 +1,5 @@
-use core::fmt;
 use core::future::pending;
-use core::iter;
+use core::{fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;

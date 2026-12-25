@@ -3,7 +3,7 @@ use core::future::ready;
 
 use async_trait::async_trait;
 use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
-use aws_sdk_s3::types::{DefaultRetention, ObjectLockConfiguration, ObjectLockRetentionMode, ServerSideEncryption};
+use aws_sdk_s3::types::{DefaultRetention, ObjectLockRetentionMode, ServerSideEncryption};
 use futures::{StreamExt, TryStreamExt, stream};
 use reqwest::{Method, RequestBuilder, Url};
 use serde::de::{DeserializeOwned, IgnoredAny, IntoDeserializer, value};
@@ -16,9 +16,8 @@ use zirbana_accounts::http::pages;
 use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Resource, Scope, Submission, Supplier, present};
 
 use super::access::Access;
-use super::retention::enabled;
-use super::{Bucket, BucketChange, CONCURRENT_READS, Retained, in_turn};
-use crate::client::{ObjectStorage, settled};
+use super::{Bucket, BucketChange, CONCURRENT_READS, ObjectLock, Retained, in_turn, replaced};
+use crate::client::ObjectStorage;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -111,38 +110,31 @@ struct LockRule {
 }
 
 impl LockRule {
-    fn retaining(days: u32) -> Self {
-        let condition = json!({ "type": "Age", "maxAgeSeconds": u64::from(days) * DAY });
-        Self { id: RULE.to_owned(), enabled: true, prefix: String::new(), condition, others: Map::new() }
-    }
-
     fn days(&self) -> Option<u32> { self.condition.get("maxAgeSeconds").and_then(Value::as_u64).and_then(|seconds| u32::try_from(seconds / DAY).ok()) }
 
     fn is_owned(&self) -> bool { self.id == RULE && self.prefix.is_empty() && self.days().is_some() }
-
-    fn holds_bucket(&self, now: Option<DateTime>) -> bool {
-        let end = self.condition.get("date").and_then(Value::as_str).and_then(|date| DateTime::from_str(date, DateTimeFormat::DateTimeWithOffset).ok());
-        self.enabled && self.prefix.is_empty() && end.is_none_or(|end| Some(end) > now)
-    }
 }
 
 impl Locks {
-    fn retained_days(&self) -> Option<u32> { self.rules.iter().find(|rule| rule.enabled && rule.is_owned())?.days() }
-
-    fn configuration(&self, now: Option<DateTime>) -> Option<ObjectLockConfiguration> {
-        let holding = self.rules.iter().filter(|rule| rule.holds_bucket(now));
+    fn read(&self, now: Option<DateTime>) -> Option<ObjectLock> {
+        let holding = self.rules.iter().filter(|rule| {
+            let end = rule.condition.get("date").and_then(Value::as_str).and_then(|date| DateTime::from_str(date, DateTimeFormat::DateTimeWithOffset).ok());
+            rule.enabled && rule.prefix.is_empty() && end.is_none_or(|end| Some(end) > now)
+        });
         let held = holding.max_by_key(|rule| (rule.is_owned(), rule.days().is_none(), rule.days()))?;
         let mode = held.is_owned().then_some(ObjectLockRetentionMode::Governance);
         let days = held.days().and_then(|days| i32::try_from(days).ok());
-        Some(enabled(days.map(|days| DefaultRetention::builder().set_mode(mode).days(days).build())))
+        Some(ObjectLock { default_retention: days.map(|days| DefaultRetention::builder().set_mode(mode).days(days).build()) })
     }
 
-    fn merged(&self, name: &str, days: Option<u32>) -> Result<Option<Self>, ProviderError> {
-        let (owned, others): (Vec<_>, Vec<_>) = self.rules.iter().cloned().partition(LockRule::is_owned);
-        let is_taken = days.is_some() && others.iter().any(|rule| rule.id == RULE);
-        (!is_taken).ok_or_else(|| PROVIDER.refuse(name, Refusal::State("its lock rule `retention` holds a part of it, until a date or without end. Rename that rule first")))?;
-        let stated = days.map(LockRule::retaining).into_iter().collect::<Vec<_>>();
-        Ok((owned != stated).then(|| Self { rules: [others, stated].concat() }))
+    fn merged(&self, days: Option<u32>) -> Result<Option<Self>, Refusal> {
+        let is_taken = days.is_some() && self.rules.iter().any(|rule| rule.id == RULE && !rule.is_owned());
+        (!is_taken).ok_or(Refusal::State("its lock rule `retention` holds a part of it, until a date or without end. Rename that rule first"))?;
+        let stated = days.map(|days| {
+            let condition = json!({ "type": "Age", "maxAgeSeconds": u64::from(days) * DAY });
+            LockRule { id: RULE.to_owned(), enabled: true, prefix: String::new(), condition, others: Map::new() }
+        });
+        Ok(replaced(&self.rules, LockRule::is_owned, stated, PartialEq::eq).map(|rules| Self { rules }))
     }
 }
 
@@ -158,14 +150,14 @@ impl Buckets {
         let locks = self.read::<Locks>([name, "lock"]);
         let (native, managed, custom, locks, lifecycle, cors) = futures::join!(native, managed, custom, locks, self.storage.lifecycle(name), self.storage.cors(name));
         let Some(Native { creation_date, location, .. }) = present(native)? else { return Ok(None) };
-        let days = locks.as_ref().ok().and_then(Locks::retained_days);
+        let days = locks.as_ref().ok().and_then(|locks| locks.rules.iter().find(|rule| rule.enabled && rule.is_owned())?.days());
         let served = custom.map(|custom| custom.domains.into_iter().find(|custom| custom.enabled));
         let observed = Bucket {
             access: served.and_then(|served| served.map_or_else(|| managed.map(|managed| Access::Switch(managed.enabled)), |served| Ok(Access::Served(served.name)))),
             versioning: Err(PROVIDER.refuse(name, Refusal::Unsupported("R2 keeps one version of each object"))),
-            lifecycle,
+            lifecycle: lifecycle.map(|(rules, _)| rules),
             cors,
-            object_lock: locks.map(|locks| locks.configuration(self.storage.now())),
+            object_lock: locks.map(|locks| locks.read(self.storage.now())),
             retained: Ok(Retained { default_days: days, days, .. }),
             encryption: Ok([ServerSideEncryption::Aes256.as_str().to_owned()].into()),
             ..
@@ -179,7 +171,7 @@ impl Buckets {
             BucketChange::SetPublic(is_public) => self.put([name, "domains", "managed"], &json!({ "enabled": is_public })).await,
             BucketChange::PutObjectLock { retention_days } => {
                 let write = async |stated: Locks| self.put([name, "lock"], &stated).await;
-                settled(async || self.read([name, "lock"]).await, |held: &Locks| held.merged(name, *retention_days), write).await.map(drop)
+                self.storage.settled(name, || self.read([name, "lock"]), |held: &Locks| held.merged(*retention_days), write).await.map(drop)
             }
             BucketChange::RetainVersions { .. } => Ok(()),
             BucketChange::Expire { .. } | BucketChange::AllowOrigins(_) | BucketChange::PutVersioning(_) => self.storage.change_bucket(name, change).await,

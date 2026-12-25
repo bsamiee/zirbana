@@ -73,9 +73,7 @@ impl ContainerSamples {
             .instances
             .iter()
             .filter(|(_, instance)| instance.postgres.is_some() || instance.ports.contains_key(&POOLER_PORT))
-            .filter_map(|(name, instance)| {
-                Some((unit(project, name, Some(POOLER)).ok()?, ServiceTarget { docker, project, stored: InstanceRecord { name, instance }, bound: sampling.parallel }))
-            })
+            .filter_map(|(name, instance)| Some((unit(project, name, Some(POOLER)).ok()?, ServiceTarget { docker, project, stored: InstanceRecord { name, instance }, bound: sampling.parallel })))
             .collect::<BTreeMap<_, _>>();
         let running = held.into_iter().filter(|container| project.runs_currently(container)).filter_map(|container| Some((container.id.clone()?, container)));
         let sampled = stream::iter(running).map(|(id, container)| read(docker, id, container, &pools, sampling)).buffered(sampling.parallel.get());

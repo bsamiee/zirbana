@@ -1,16 +1,14 @@
 #![cfg_attr(any(feature = "export", feature = "storage"), feature(default_field_values))]
 #![cfg_attr(all(feature = "export", feature = "storage"), feature(error_reporter))]
 
-mod protocol;
+use serde::{Deserialize, Serialize};
 
-pub use protocol::Protocol;
+// --- [MODULES] -------------------------------------------------------------------------
 
 cfg_select! {
     feature = "signals" => {
         #[cfg(feature = "export")]
         pub mod export;
-        #[cfg(any(feature = "export", feature = "prometheus"))]
-        mod http;
         pub mod metrics;
         #[cfg(feature = "prometheus")]
         pub mod prometheus;
@@ -29,4 +27,22 @@ cfg_select! {
         pub use storage::TelemetryStore;
     }
     _ => {}
+}
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, strum::Display, strum::EnumString, strum::VariantArray)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(rename = "OtlpProtocol"))]
+#[strum(ascii_case_insensitive)]
+pub enum Protocol {
+    #[serde(rename = "grpc")]
+    #[strum(serialize = "grpc")]
+    Grpc,
+    #[default]
+    #[serde(rename = "http/protobuf")]
+    #[strum(serialize = "http/protobuf")]
+    HttpProtobuf,
+    #[serde(rename = "http/json")]
+    #[strum(serialize = "http/json")]
+    HttpJson,
 }

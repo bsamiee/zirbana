@@ -2,11 +2,10 @@ use core::num::NonZero;
 use std::collections::BTreeSet;
 
 use aws_sdk_iam::types::StatusType;
-use aws_sdk_s3::operation::get_bucket_lifecycle_configuration::GetBucketLifecycleConfigurationOutput;
 use aws_sdk_s3::types::builders::LifecycleRuleBuilder;
 use aws_sdk_s3::types::{
-    BucketVersioningStatus, CorsRule, DefaultRetention, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, NoncurrentVersionExpiration, ObjectLockConfiguration,
-    ObjectLockEnabled, ObjectLockRetentionMode, ObjectLockRule, PublicAccessBlockConfiguration,
+    BucketVersioningStatus, CorsRule, DefaultRetention, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, NoncurrentVersionExpiration, ObjectLockRetentionMode,
+    PublicAccessBlockConfiguration,
 };
 use proptest::collection::btree_map;
 use proptest::prelude::*;
@@ -21,7 +20,7 @@ use zirbana_object_storage::buckets::access::{Access, public_policies, public_re
 use zirbana_object_storage::buckets::cloudflare::Buckets;
 use zirbana_object_storage::buckets::cors::allowing;
 use zirbana_object_storage::buckets::lifecycle::expiring;
-use zirbana_object_storage::buckets::{Bucket, BucketChange, BucketSpec, Retained};
+use zirbana_object_storage::buckets::{Bucket, BucketChange, BucketSpec, ObjectLock, Retained};
 use zirbana_object_storage::seaweedfs::{Grant, Identity, Tenancy, Tenant, TenantChange};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -40,9 +39,9 @@ struct Settings {
     policy: Option<Value>,
     block: Option<PublicAccessBlockConfiguration>,
     versioning: Option<BucketVersioningStatus>,
-    lifecycle: Option<GetBucketLifecycleConfigurationOutput>,
+    lifecycle: Vec<LifecycleRule>,
     cors: Vec<CorsRule>,
-    lock: Option<ObjectLockConfiguration>,
+    lock: Option<ObjectLock>,
     retained: Retained,
 }
 
@@ -86,7 +85,7 @@ impl Change {
 }
 
 impl Settings {
-    fn retention(&self) -> Option<&DefaultRetention> { self.lock.as_ref()?.rule()?.default_retention() }
+    fn retention(&self) -> Option<&DefaultRetention> { self.lock.as_ref()?.default_retention.as_ref() }
 
     fn held_days(&self) -> Option<i32> { self.retention().and_then(|held| held.days().or_else(|| held.years().map(|years| years * 365))) }
 
@@ -110,9 +109,7 @@ impl Settings {
         is_unversioned || self.states("ForeignRead") || self.states("ForeignDenial") && spec.public || spec.expiration_days.is_some_and(|days| i32::try_from(days.get()).is_err())
     }
 
-    fn rules(&self, is_owned: bool) -> Vec<&LifecycleRule> {
-        self.lifecycle.iter().flat_map(GetBucketLifecycleConfigurationOutput::rules).filter(|rule| (rule.id() == Some("expiration")) == is_owned).collect()
-    }
+    fn rules(&self, is_owned: bool) -> Vec<&LifecycleRule> { self.lifecycle.iter().filter(|rule| (rule.id() == Some("expiration")) == is_owned).collect() }
 
     fn observed(&self) -> Bucket {
         let Self { switch, policy, block, versioning, lifecycle, cors, lock, retained } = self.clone();
@@ -120,12 +117,12 @@ impl Settings {
         Bucket { access, public_access_block: Ok(block), versioning: Ok(versioning), lifecycle: Ok(lifecycle), cors: Ok(cors), object_lock: Ok(lock), retained: Ok(retained), .. }
     }
 
-    fn accept(&mut self, change: BucketChange, provider: Provider) -> Result<(), ProviderError> {
+    fn accept(&mut self, change: BucketChange, provider: Provider) -> Result<(), Refusal> {
         let switched = |block: Option<PublicAccessBlockConfiguration>, are_blocked| public_policies(block.as_ref(), are_blocked).or(block);
         match change {
             BucketChange::SetPublic(public) if self.switch.is_some() => self.switch = Some(public),
             BucketChange::SetPublic(public) => {
-                let merged = public_read(self.policy.as_ref(), "files", public, provider)?;
+                let merged = public_read(self.policy.as_ref(), "files", public)?;
                 self.block = if public { switched(self.block.take(), false) } else { self.block.take() };
                 self.policy = merged.or_else(|| self.policy.take()).filter(|policy| policy.get("Statement").and_then(Value::as_array).is_none_or(|listed| !listed.is_empty()));
                 let is_open = Access::Policy(self.policy.clone()).is_public();
@@ -139,7 +136,7 @@ impl Settings {
                 self.versioning = Some(status);
             }
             BucketChange::PutObjectLock { retention_days: None } => {
-                self.lock = if self.owns_retention() { Some(locked(None)) } else { self.lock.take() };
+                self.lock = if self.owns_retention() { Some(ObjectLock { default_retention: None }) } else { self.lock.take() };
                 self.retained = Retained::default();
             }
             BucketChange::PutObjectLock { retention_days: Some(days) } => {
@@ -148,7 +145,7 @@ impl Settings {
                 let is_ours = self.retention().is_none() || self.owns_retention();
                 let mode = self.retention().and_then(DefaultRetention::mode).cloned().unwrap_or(ObjectLockRetentionMode::Governance);
                 let held_days = self.retained.days.min(self.held_days().map(i32::cast_unsigned)).min(Some(days));
-                self.lock = Some(locked(Some(DefaultRetention::builder().mode(mode).days(days.cast_signed()).build())));
+                self.lock = Some(ObjectLock { default_retention: Some(DefaultRetention::builder().mode(mode).days(days.cast_signed()).build()) });
                 self.retained = Retained { default_days: is_ours.then_some(days), days: held_days, uploads_until: None };
             }
             BucketChange::RetainVersions { days } => {
@@ -156,11 +153,11 @@ impl Settings {
                 self.retained.days = Some(days);
             }
             BucketChange::Expire { days, replaced_days } => {
-                let merged = expiring(self.lifecycle.as_ref(), days, replaced_days, provider)?;
-                self.lifecycle = merged.or_else(|| self.lifecycle.take()).filter(|held| !held.rules().is_empty());
+                let merged = expiring(&self.lifecycle, days, replaced_days)?;
+                self.lifecycle = merged.unwrap_or_else(|| self.lifecycle.clone());
             }
             BucketChange::AllowOrigins(origins) => {
-                self.cors = allowing(&self.cors, &origins, provider)?.unwrap_or_default();
+                self.cors = allowing(&self.cors, &origins)?.unwrap_or_default();
                 self.cors.iter_mut().for_each(|rule| rule.allowed_methods.reverse());
             }
         }
@@ -182,7 +179,7 @@ impl Held {
         is_listed("Action", action) && is_listed("Resource", "arn:aws:s3:::files/*")
     }
 
-    fn accept(&mut self, change: TenantChange<'_>) -> Result<(), ProviderError> {
+    fn accept(&mut self, change: TenantChange<'_>) -> Result<(), Refusal> {
         let key = |user: &mut Option<Identity>, id: &str| user.as_mut().and_then(|user| user.keys.insert(id.to_owned(), StatusType::Active));
         match change {
             TenantChange::CreateBucket => assert!(self.bucket.replace(Settings::default()).is_none(), "the bucket was there"),
@@ -207,11 +204,6 @@ impl Held {
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn locked(retention: Option<DefaultRetention>) -> ObjectLockConfiguration {
-    let rule = retention.map(|retention| ObjectLockRule::builder().default_retention(retention).build());
-    ObjectLockConfiguration::builder().object_lock_enabled(ObjectLockEnabled::Enabled).set_rule(rule).build()
-}
-
 fn mostly<Drawn: Strategy>(drawn: Drawn) -> impl Strategy<Value = Option<Drawn::Value>> { option::weighted(0.8, drawn) }
 
 fn rule(id: &str, prefix: &str) -> LifecycleRuleBuilder { LifecycleRule::builder().id(id).status(ExpirationStatus::Enabled).filter(LifecycleRuleFilter::builder().prefix(prefix).build()) }
@@ -231,17 +223,14 @@ fn policies() -> impl Strategy<Value = Option<Value>> {
     }))
 }
 
-fn lifecycles() -> impl Strategy<Value = Option<GetBucketLifecycleConfigurationOutput>> {
+fn lifecycles() -> impl Strategy<Value = Vec<LifecycleRule>> {
     let days = |days: i32| LifecycleExpiration::builder().days(days).build();
     let foreign = rule("archive", "archive/").expiration(days(90)).build().ok();
     let owned = (select(vec![1, 30]), option::of(select(vec![1, 30]))).prop_map(move |(current, replaced)| {
         let replaced = replaced.map(|noncurrent| NoncurrentVersionExpiration::builder().noncurrent_days(noncurrent).build());
         rule("expiration", "").expiration(days(current)).set_noncurrent_version_expiration(replaced).build().ok()
     });
-    (prop_oneof![Just(None), Just(foreign)], prop_oneof![Just(None), owned]).prop_map(|(foreign, owned)| {
-        let rules = Option::into_iter(foreign).chain(owned).collect::<Vec<_>>();
-        (!rules.is_empty()).then(|| GetBucketLifecycleConfigurationOutput::builder().set_rules(Some(rules)).build())
-    })
+    (prop_oneof![Just(None), Just(foreign)], prop_oneof![Just(None), owned]).prop_map(|(foreign, owned)| Option::into_iter(foreign).chain(owned).collect())
 }
 
 fn pages() -> impl Strategy<Value = Vec<CorsRule>> {
@@ -250,14 +239,14 @@ fn pages() -> impl Strategy<Value = Vec<CorsRule>> {
     subsequence(rules.into_iter().flatten().collect::<Vec<_>>(), 0..=2)
 }
 
-fn versions() -> impl Strategy<Value = (Option<BucketVersioningStatus>, Option<ObjectLockConfiguration>, Retained)> {
+fn versions() -> impl Strategy<Value = (Option<BucketVersioningStatus>, Option<ObjectLock>, Retained)> {
     let retention =
         (select(vec![ObjectLockRetentionMode::Governance, ObjectLockRetentionMode::Compliance]), prop_oneof![2 => select(vec![1, 30]).prop_map(|days| (Some(days), None)), 1 => Just((None, Some(1)))])
             .prop_map(|(mode, (days, years))| DefaultRetention::builder().mode(mode).set_days(days).set_years(years).build());
     let retained = (option::of(select(vec![1, 30])), mostly(select(vec![1, 30]))).prop_map(|(default_days, days)| Retained { default_days, days, uploads_until: None });
     prop_oneof![
         1 => select(vec![None, Some(BucketVersioningStatus::Suspended), Some(BucketVersioningStatus::Enabled)]).prop_map(|status| (status, None, Retained::default())),
-        2 => (mostly(retention), retained).prop_map(|(retention, retained)| (Some(BucketVersioningStatus::Enabled), Some(locked(retention)), retained)),
+        2 => (mostly(retention), retained).prop_map(|(default_retention, retained)| (Some(BucketVersioningStatus::Enabled), Some(ObjectLock { default_retention }), retained)),
     ]
 }
 

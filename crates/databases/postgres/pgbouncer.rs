@@ -38,7 +38,8 @@ impl PoolerLimits {
         let clients = settings.into_iter().find(|(key, _)| key == "max_client_conn").and_then(|(_, value)| value?.parse().ok());
         let users = listed(connection, "SHOW USERS", |row| {
             let pool_size = row.try_get::<Option<&str>, _>("pool_size")?.and_then(|size| size.trim().parse().ok());
-            let limits = pool_size.map(|pool_size| Ok::<_, sqlx::Error>(UserLimits { pool_size, connections: count(row, "max_user_connections")?, clients: count(row, "max_user_client_connections")? }));
+            let limits =
+                pool_size.map(|pool_size| Ok::<_, sqlx::Error>(UserLimits { pool_size, connections: count(row, "max_user_connections")?, clients: count(row, "max_user_client_connections")? }));
             Ok((row.try_get::<String, _>("name")?, limits.transpose()?, count(row, "current_client_connections")? > 0))
         });
         let users = users.await?;

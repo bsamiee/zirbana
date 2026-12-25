@@ -282,9 +282,7 @@ impl Container<'_> {
     }
 }
 
-fn administrator(held: &ContainerInspectResponse) -> Option<SecretString> {
-    held.config.as_ref()?.env.as_ref()?.iter().find_map(|setting| setting.strip_prefix(PASSWORD).map(Into::into))
-}
+fn administrator(held: &ContainerInspectResponse) -> Option<SecretString> { held.config.as_ref()?.env.as_ref()?.iter().find_map(|setting| setting.strip_prefix(PASSWORD).map(Into::into)) }
 
 // --- [DATABASES]
 

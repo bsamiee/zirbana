@@ -1,3 +1,4 @@
+use core::future::ready;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
@@ -5,16 +6,14 @@ use std::path::{Path, PathBuf};
 
 use flate2::Compression;
 use flate2::bufread::{ZlibDecoder, ZlibEncoder};
-use futures::TryStreamExt;
-use futures::future::OptionFuture;
+use futures::{StreamExt, TryStreamExt};
 use jiff::{SignedDuration, Timestamp};
-use opentelemetry::trace::TraceId;
 use prost::bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::types::{Json, Text};
-use sqlx::{AssertSqlSafe, ConnectOptions, FromRow, Row, Transaction};
-use sqlx_sqlite::{Sqlite, SqliteConnectOptions, SqliteConnection, SqliteExecutor, SqliteRow};
+use sqlx::{AssertSqlSafe, FromRow, Row, Transaction};
+use sqlx_sqlite::{Sqlite, SqliteExecutor, SqliteRow};
 use tokio::task::spawn_blocking;
 use uuid::Uuid;
 
@@ -23,11 +22,10 @@ pub use self::errors::{ErrorGroup, Exception};
 #[cfg(feature = "export")]
 pub use self::exports::{Export, ExportFailure, RefusedBatch};
 pub use self::latency::{Latency, LatencyChange, RouteStatistics};
-pub(crate) use self::records::{Record, RecordRow};
-use self::records::{index, placed};
+use self::records::{identifier, index};
 pub use self::series::{Sample, StoredSeries};
+use crate::Protocol;
 use crate::metrics::families;
-use crate::protocol::Protocol;
 use crate::signals::{Batch, ServiceIdentity, Signal, read};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -40,14 +38,6 @@ mod exports;
 mod latency;
 mod records;
 mod series;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const MATCHED: &str = "
-    ifnull(namespace = ?1 ->> 'namespace', ?1 ->> 'namespace' IS NULL) AND ifnull(environment = ?1 ->> 'environment', ?1 ->> 'environment' IS NULL)
-    AND ifnull(service = ?1 ->> 'service', ?1 ->> 'service' IS NULL) AND ifnull(host = ?1 ->> 'host', ?1 ->> 'host' IS NULL)
-    AND (?1 ->> 'deployment' IS NULL OR deployment IN (?1 ->> 'deployment', ?1 ->> 'baseline')) AND ifnull(severity >= ?1 ->> 'severity', ?1 ->> 'severity' IS NULL)
-";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -90,7 +80,7 @@ pub enum Severity {
     Fatal = 21,
 }
 
-#[derive(Debug, Serialize, strum::EnumDiscriminants)]
+#[derive(Debug, Serialize, derive_more::Display, strum::EnumDiscriminants)]
 #[strum_discriminants(name(QueryKind), derive(Default, Deserialize, strum::Display, strum::EnumString, strum::IntoStaticStr, strum::VariantArray))]
 #[strum_discriminants(serde(rename_all = "lowercase"), strum(serialize_all = "lowercase"))]
 #[serde(untagged)]
@@ -155,18 +145,13 @@ impl TelemetryStore {
     pub async fn abandon(&self, destination: &str, now: Timestamp) -> Result<(), StoreError> {
         let mut transaction = self.indexed().await?;
         sqlx::query("UPDATE delivery SET settled = TRUE WHERE topic = 'telemetry' AND destination = ?").bind(destination).execute(&mut *transaction).await?;
-        evict(&mut transaction, now).await?;
-        Ok(transaction.commit().await?)
+        Ok(evicted(transaction, now).await?)
     }
 
-    pub async fn expire(&self, now: Timestamp) -> Result<(), StoreError> {
-        let mut transaction = self.indexed().await?;
-        evict(&mut transaction, now).await?;
-        Ok(transaction.commit().await?)
-    }
+    pub async fn expire(&self, now: Timestamp) -> Result<(), StoreError> { Ok(evicted(self.indexed().await?, now).await?) }
 }
 
-async fn evict(connection: &mut SqliteConnection, now: Timestamp) -> sqlx::Result<()> {
+async fn evicted(mut transaction: Transaction<'_, Sqlite>, now: Timestamp) -> sqlx::Result<()> {
     let expired = sqlx::query(
         "
         DELETE FROM telemetry_batch WHERE sequence IN (
@@ -175,7 +160,8 @@ async fn evict(connection: &mut SqliteConnection, now: Timestamp) -> sqlx::Resul
         )
         ",
     );
-    expired.bind(UnixNanos::from(now)).execute(connection).await.map(drop)
+    expired.bind(UnixNanos::from(now)).execute(&mut *transaction).await?;
+    transaction.commit().await
 }
 
 // --- [WRITES]
@@ -189,31 +175,28 @@ impl TelemetryStore {
         if batch.is_empty() {
             return Ok(None);
         }
-        let compressed = spawn_blocking(move || Ok((read(ZlibEncoder::new(&*message, Compression::new(3)))?, message)));
+        let compressed = spawn_blocking(move || read(ZlibEncoder::new(&*message, Compression::new(3))));
         let rows = batch.rows(received);
-        let (first, last) = placed(&rows).map(|(.., row)| (row.first, row.last)).reduce(|(first, last), (start, end)| (first.min(start), last.max(end))).unzip();
-        let (payload, encoded) = compressed.await.unwrap_or_else(|stopped| Err(stopped.into())).map_err(sqlx::Error::Io)?;
-        let (signal, identity) = (Text(batch.signal()), identity.map(Text));
-        let mut transaction = self.indexed().await?;
-        let held = sqlx::query("SELECT sequence, payload FROM telemetry_batch WHERE (signal, identity) = (?, ?)").bind(signal).bind(identity).fetch_optional(&mut *transaction).await?;
-        let repeated = held.map(|row| Ok::<_, sqlx::Error>((content(&row)? == encoded).then_some(row.try_get::<i64, _>("sequence")?))).transpose()?.flatten();
-        let recorded = sqlx::query_scalar::<_, i64>(
+        let payload = compressed.await.unwrap_or_else(|stopped| Err(stopped.into())).map_err(sqlx::Error::Io)?;
+        let (signal, mut transaction) = (Text(batch.signal()), self.indexed().await?);
+        let stored = sqlx::query_as::<_, (i64, bool)>(
             "
-            UPDATE telemetry_batch SET received = max(received, ?1) WHERE sequence = ?2;
-            DELETE FROM telemetry_batch WHERE sequence IS NOT ?2 AND (signal, identity) = (?3, ?4);
-            INSERT INTO telemetry_batch (received, signal, identity, payload, first, last) SELECT ?1, ?3, ?4, ?5, ?6, ?7 WHERE ?2 IS NULL RETURNING sequence;
+            DELETE FROM telemetry_batch WHERE (signal, identity) = (?1, ?2) AND payload <> ?3;
+            INSERT INTO telemetry_batch (signal, identity, payload, received, first, last) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT (signal, identity) DO UPDATE SET received = max(received, excluded.received)
+            RETURNING sequence, NOT EXISTS (SELECT 1 FROM telemetry_source WHERE batch = sequence);
             ",
         );
-        let recorded = recorded.bind(UnixNanos::from(received)).bind(repeated).bind(signal).bind(identity).bind(payload).bind(first).bind(last);
-        let recorded = recorded.fetch_optional(&mut *transaction).await?;
-        if let Some(sequence) = recorded {
+        let stored = stored.bind(signal).bind(identity.map(Text)).bind(payload).bind(UnixNanos::from(received));
+        let stored = stored.bind(rows.iter().map(|row| row.first).min()).bind(rows.iter().map(|row| row.last).max());
+        let (sequence, is_new) = stored.fetch_one(&mut *transaction).await?;
+        if is_new {
             index(&mut transaction, sequence, &rows).await?;
         }
         let owed = sqlx::query("INSERT OR IGNORE INTO delivery (topic, destination, item) SELECT 'telemetry', value, json_array(?, ?) FROM json_each(?)");
-        owed.bind(signal).bind(recorded.or(repeated)).bind(Json(destinations)).execute(&mut *transaction).await?;
-        evict(&mut transaction, received).await?;
-        transaction.commit().await?;
-        Ok(recorded)
+        owed.bind(signal).bind(sequence).bind(Json(destinations)).execute(&mut *transaction).await?;
+        evicted(transaction, received).await?;
+        Ok(is_new.then_some(sequence))
     }
 
     async fn indexed(&self) -> Result<Transaction<'static, Sqlite>, StoreError> {
@@ -248,6 +231,12 @@ fn encoding(source: serde_json::Error) -> sqlx::Error { sqlx::Error::Encode(sour
 
 // --- [QUERIES]
 
+const MATCHED: &str = "
+    ifnull(namespace = ?1 ->> 'namespace', ?1 ->> 'namespace' IS NULL) AND ifnull(environment = ?1 ->> 'environment', ?1 ->> 'environment' IS NULL)
+    AND ifnull(service = ?1 ->> 'service', ?1 ->> 'service' IS NULL) AND ifnull(host = ?1 ->> 'host', ?1 ->> 'host' IS NULL)
+    AND (?1 ->> 'deployment' IS NULL OR deployment IN (?1 ->> 'deployment', ?1 ->> 'baseline')) AND ifnull(severity >= ?1 ->> 'severity', ?1 ->> 'severity' IS NULL)
+";
+
 impl TelemetryStore {
     pub async fn search(&self, kind: QueryKind, query: &Query, now: Timestamp) -> Result<QueryResult, StoreError> {
         Ok(match kind {
@@ -279,22 +268,19 @@ impl TelemetryStore {
              )
              SELECT sequence, received, signal, payload, (
                  SELECT json_group_array(position) FROM telemetry_source JOIN telemetry_resource AS resource ON resource.id = resource WHERE batch = sequence AND {MATCHED}
-             ) AS sources
+             ) AS sources, iif(?1 ->> 'contains' IS NULL, '[]', (
+                 SELECT json_group_array(rowid & (1 << 28) - 1) FROM telemetry_text
+                 WHERE telemetry_text MATCH ?1 ->> 'contains' AND rowid BETWEEN sequence << 28 AND (sequence + 1 << 28) - 1
+             )) AS positions
              FROM period CROSS JOIN telemetry_batch USING (sequence) WHERE sources <> '[]' ORDER BY sequence DESC"
         );
-        let (mut snapshot, mut left) = (self.snapshot().await?, limit);
-        let words = query.contains.is_some().then(|| SqliteConnectOptions::new().in_memory(true));
-        let mut words = OptionFuture::from(words.as_ref().map(ConnectOptions::connect)).await.transpose()?;
-        let mut rows = sqlx::query(AssertSqlSafe(sql)).bind(Json(stated)).bind(UnixNanos::from(now)).fetch(&mut *snapshot);
-        while left > 0
-            && let Some(row) = rows.try_next().await?
-        {
-            if let Some(stored) = query.held(words.as_mut(), &row).await? {
-                each(stored);
-                left -= 1;
-            }
-        }
-        Ok(period)
+        let mut snapshot = self.snapshot().await?;
+        let rows = sqlx::query(AssertSqlSafe(sql)).bind(Json(stated)).bind(UnixNanos::from(now)).fetch(&mut *snapshot).err_into::<StoreError>();
+        let held = rows.try_filter_map(|row| ready(query.held(&row))).take(limit).try_for_each(|stored| {
+            each(stored);
+            ready(Ok(()))
+        });
+        held.await.map(|()| period)
     }
 
     async fn page<Answer: for<'row> FromRow<'row, SqliteRow>>(&self, query: &Query, now: Timestamp, filters: &[&str], answer: &str) -> Result<Page<Answer>, StoreError> {
@@ -333,8 +319,8 @@ impl Query {
     fn applied(&self, now: Timestamp, filters: &[&str]) -> Result<(Self, Value, [Timestamp; 2]), StoreError> {
         let [since, until] = self.period(now)?;
         let trace = self.trace.as_deref().map(|text| {
-            let trace = TraceId::from_hex(text).ok().filter(|trace| text.len() == 32 && *trace != TraceId::INVALID);
-            trace.map(|trace| trace.to_string()).ok_or_else(|| StoreError::Query(format!("`{text}` is no OpenTelemetry trace ID of 32 hexadecimal characters")))
+            let trace = hex::decode(text).ok().and_then(|bytes| identifier::<16>(&bytes));
+            trace.ok_or_else(|| StoreError::Query(format!("`{text}` is no OpenTelemetry trace ID of 32 hexadecimal characters")))
         });
         let phrase = |text: &str| format!("\"{}\"", text.replace('"', "\"\""));
         let contains = self.contains.as_deref().map(|text| format!("body : {} *", phrase(text)));
@@ -351,34 +337,23 @@ impl Query {
         Ok((query, stated, [since, until]))
     }
 
-    async fn held(&self, words: Option<&mut SqliteConnection>, stored: &SqliteRow) -> Result<Option<StoredBatch>, StoreError> {
+    fn held(&self, stored: &SqliteRow) -> Result<Option<StoredBatch>, StoreError> {
         let (mut batch, received) = (stored_batch(stored)?, stored.try_get::<UnixNanos, _>("received")?.into());
-        let (rows, Json(sources)) = (batch.rows(received), stored.try_get::<Json<BTreeSet<usize>>, _>("sources")?);
-        let mut held = placed(&rows).filter(|(_, source, row)| sources.contains(source) && self.matches(row)).map(|(position, _, row)| (position as u64, row)).collect::<BTreeMap<_, _>>();
-        if let Some((contains, words)) = self.contains.as_ref().zip(words) {
-            let found = sqlx::query_scalar::<_, u64>(
-                "
-                CREATE VIRTUAL TABLE IF NOT EXISTS line USING fts5 (body, content = '');
-                INSERT INTO line (line) VALUES ('delete-all');
-                INSERT INTO line (rowid, body) SELECT value ->> 0, value ->> 1 FROM json_each(?1);
-                SELECT rowid FROM line WHERE line MATCH ?2;
-                ",
-            );
-            let texts = held.iter().filter_map(|(position, row)| Some((position, row.text.as_deref()?))).collect::<Vec<_>>();
-            let found = found.bind(Json(texts)).bind(contains).fetch_all(words).await?.into_iter().collect::<BTreeSet<_>>();
-            held.retain(|position, _| found.contains(position));
-        }
+        let (Json(sources), Json(spoken)) = (stored.try_get::<Json<BTreeSet<usize>>, _>("sources")?, stored.try_get::<Json<BTreeSet<usize>>, _>("positions")?);
+        let rows = batch.rows(received);
+        let held = rows.iter().enumerate().filter(|(position, row)| {
+            sources.contains(&row.source)
+                && (self.contains.is_none() || spoken.contains(position))
+                && self.until.is_none_or(|until| row.first <= until.into())
+                && self.since.is_none_or(|since| row.last >= since.into())
+                && self.trace.as_ref().is_none_or(|trace| row.traces.contains(trace))
+                && self.severity.is_none_or(|least| row.severity.is_some_and(|severity| severity >= least as i32))
+                && self.metric.as_ref().is_none_or(|metric| families(metric).any(|name| row.metric == Some(name)))
+        });
+        let held = held.collect::<BTreeMap<_, _>>();
         let traces = held.values().flat_map(|row| &row.traces).cloned().collect();
         let (positions, mut next) = (held.into_keys().collect::<BTreeSet<_>>(), 0..);
         batch.retain(|| next.next().is_some_and(|position| positions.contains(&position)));
         Ok((!positions.is_empty()).then_some(StoredBatch { sequence: stored.try_get("sequence")?, received, batch, traces }))
-    }
-
-    fn matches(&self, row: &RecordRow<'_>) -> bool {
-        self.until.is_none_or(|until| row.first <= until.into())
-            && self.since.is_none_or(|since| row.last >= since.into())
-            && self.trace.as_ref().is_none_or(|trace| row.traces.contains(trace))
-            && self.severity.is_none_or(|least| row.severity.is_some_and(|severity| severity >= least as i32))
-            && self.metric.as_ref().is_none_or(|metric| families(metric).any(|name| row.metric == Some(name)))
     }
 }

@@ -16,7 +16,7 @@ use zirbana::resource::postgres::{Extension, Limits, Percent, Setting};
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::{EngineRole, engine_role, image};
 use zirbana_placement::services::{self as placed, Share, ShareKind};
-use zirbana_postgres::databases::{Acquisition, DatabaseRefusal, Effect, LiveState, Refusal, DeclaredSchema, SchemaState, ServerPlan, ServerSpec};
+use zirbana_postgres::databases::{Acquisition, DatabaseRefusal, DeclaredSchema, Effect, LiveState, Refusal, SchemaState, ServerPlan, ServerSpec};
 use zirbana_postgres::docker::{Configuration, Container};
 use zirbana_postgres::hazards::HazardKind;
 use zirbana_postgres::installation::{Installation, InvalidSettings, POOLER_PORT, PORT, RoleNames};
@@ -160,7 +160,8 @@ fn refused(failure: PostgresError, instance: &Name, owner: Option<&Address>) -> 
     let at = |field: &str| Site::from(owner.cloned().unwrap_or_else(|| Segment::Instance(instance.clone()).into())).keys(&["postgres", field]);
     match failure {
         PostgresError::Independent(failures) => failures.into_nonempty_iter().map(|cause| refused(cause, instance, owner)).collect::<NEVec<_>>().into(),
-        PostgresError::Database(DatabaseRefusal { reason: Refusal::Connections { available }, .. }) => at("limits").refuse(format!("`{instance}` leaves {available} connections to every replica of it")).into(),
+        PostgresError::Database(DatabaseRefusal { reason: Refusal::Connections { available }, .. }) =>
+            at("limits").refuse(format!("`{instance}` leaves {available} connections to every replica of it")).into(),
         PostgresError::Database(refusal @ DatabaseRefusal { reason: Refusal::SchemaManagement | Refusal::SchemaChanged { .. }, .. }) => at("structure").refuse(refusal.to_string()).into(),
         PostgresError::Database(DatabaseRefusal { reason: Refusal::SchemaFile { path }, .. }) =>
             at("structure").refuse(format!("`{}` is no `.sql` file at the top of the folder, and nothing else runs", path.display())).into(),

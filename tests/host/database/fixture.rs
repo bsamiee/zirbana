@@ -28,10 +28,10 @@ use zirbana_docker::projects::Owner;
 use zirbana_docker::{Docker, Label, Project};
 use zirbana_leases::{Client, Isolation, Lease, LeaseError, LeaseRequest};
 use zirbana_placement::catalog::ServiceEngine;
+use zirbana_postgres::PostgresError;
 use zirbana_postgres::docker::{self, Configuration, Fixture, FixtureDatabase};
 use zirbana_postgres::installation::POOLER;
 use zirbana_postgres::schema::Declaration;
-use zirbana_postgres::PostgresError;
 use zirbana_registry::PinnedImage;
 
 use super::server::{login, sqlstate};

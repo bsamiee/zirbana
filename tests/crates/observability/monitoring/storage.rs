@@ -158,7 +158,7 @@ fn a_destination_is_owed_each_change_of_what_it_was_told_until_it_answers(#[stra
                 Step::End { definition, name, after } => {
                     now += SignedDuration::from_secs(*after);
                     let service = BTreeMap::from([("name".to_owned(), (*name).to_owned())]);
-                    let ended = store.end_subject(&Definition { name: definition, rules: &[], destinations: &[] }, &service, now).await?;
+                    let ended = store.end_subject(definition, &service, now).await?;
                     let left = states.extract_if(.., |alert, (_, [_, through])| alert.definition == *definition && alert.subject == subject(name) && *through <= now);
                     let left = left.map(|(alert, _)| alert).collect::<Vec<_>>();
                     assert_eq!(ended, u64::try_from(left.len())?, "alerts ended at {step:?}");
@@ -216,13 +216,13 @@ async fn a_series_that_left_the_window_is_absent_until_any_release_reports_it() 
         attributes: BTreeMap::new(),
         samples: vec![Sample { at: hour(sampled), value: Some(3.0), rate: None }],
     };
-    let judged = async |definition: &Definition<'_>, window: &[StoredSeries], now: i64| store.evaluate_series(definition, &rule, window, |sample| sample.value, hour(now)).await;
-    assert_eq!(judged(&stated, &[series(1)], 0).await?, [], "a series is not absent before it is first seen");
+    let judged = async |definition: &str, window: &[StoredSeries], now: i64| store.evaluate_series(definition, &rule, window, |sample| sample.value, hour(now)).await;
+    assert_eq!(judged(stated.name, &[series(1)], 0).await?, [], "a series is not absent before it is first seen");
     let mut firing = Vec::new();
     for now in 0..=56 {
         let window = [0, 56].into_iter().filter(|sampled| (now - 5..=now).contains(sampled)).map(series).collect::<Vec<_>>();
-        let alerts = judged(&stated, &window, now).await?;
-        assert_eq!(judged(&Definition { name: "mail", ..stated }, &[], now).await?, [], "another definition knows nothing of the subjects of this one");
+        let alerts = judged(stated.name, &window, now).await?;
+        assert_eq!(judged("mail", &[], now).await?, [], "another definition knows nothing of the subjects of this one");
         assert_matches!(alerts.as_slice(), [alert] if alert.subject.get("metric").is_some_and(|name| name == "jobs"), "hour {now}");
         firing.extend(alerts.iter().filter(|alert| alert.firing == Some(true)).map(|_| now));
         store.record_alerts(&stated, alerts, hour(now)).await?;
@@ -230,10 +230,10 @@ async fn a_series_that_left_the_window_is_absent_until_any_release_reports_it() 
     assert_eq!(firing, (6..=55).collect::<Vec<_>>());
     assert_eq!(owed(&store, None).await?.into_iter().map(|(_, is_firing, _)| is_firing).collect::<Vec<_>>(), [true, false]);
 
-    store.record_alerts(&stated, judged(&stated, &[], 62).await?, hour(62)).await?;
+    store.record_alerts(&stated, judged(stated.name, &[], 62).await?, hour(62)).await?;
     let mail = BTreeMap::from([("service.name".to_owned(), "mail".to_owned())]);
-    assert_eq!(store.end_subject(&stated, &mail, hour(63)).await?, 1);
-    assert_eq!(judged(&stated, &[], 64).await?, [], "a subject that was ended is forgotten");
+    assert_eq!(store.end_subject(stated.name, &mail, hour(63)).await?, 1);
+    assert_eq!(judged(stated.name, &[], 64).await?, [], "a subject that was ended is forgotten");
     assert_eq!(owed(&store, None).await?.into_iter().map(|(_, is_firing, _)| is_firing).collect::<Vec<_>>(), [true, false, true, false]);
     Ok(())
 }
@@ -244,14 +244,15 @@ async fn an_incident_continues_in_a_file_whose_alert_table_an_earlier_release_de
     let path = folder.path().join("checks.sqlite");
     assert_eq!(owed(&store, None).await?, []);
     assert!(!fs_err::exists(&path)?, "reading a store that is absent creates none");
-    store.record_alerts(&SHOP, [alert("availability", "cart", Some(true))], at(24)).await?;
+    let began = at(24) + SignedDuration::from_nanos(5);
+    store.record_alerts(&SHOP, [alert("availability", "cart", Some(true))], began).await?;
     let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path)).await?;
     sqlx::raw_sql("ALTER TABLE monitoring_alert ADD COLUMN note TEXT").execute(&mut file).await?;
     let reopened = MonitoringStore::new(&path);
     let cart = identity("shop", "availability", "cart");
-    assert_eq!(owed(&reopened, None).await?, [(cart.clone(), true, [at(24); 2])], "the notification queued before is read");
+    assert_eq!(owed(&reopened, None).await?, [(cart.clone(), true, [began; 2])], "the notification queued before is read");
     reopened.record_alerts(&SHOP, [alert("availability", "cart", Some(false))], at(25)).await?;
-    assert_eq!(owed(&reopened, None).await?, [(cart.clone(), true, [at(24); 2]), (cart, false, [at(25); 2])]);
+    assert_eq!(owed(&reopened, None).await?, [(cart.clone(), true, [began; 2]), (cart, false, [at(25); 2])]);
     Ok(())
 }
 

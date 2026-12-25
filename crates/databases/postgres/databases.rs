@@ -16,6 +16,7 @@ use crate::connection::{Server, execute, identifier};
 #[cfg(feature = "docker")]
 use crate::docker::Container;
 use crate::errors::PostgresError;
+use crate::extensions::ExtensionChange;
 use crate::hazards::HazardKind;
 use crate::installation::{MAX_IDENTIFIER_LENGTH, RoleNames};
 use crate::maintenance::refresh_collations;
@@ -24,7 +25,6 @@ use crate::pgbouncer::PoolerLimits;
 use crate::roles::connection_limits::ConnectionLimits;
 use crate::roles::privileges::Reach;
 use crate::roles::{self, LoginSpec, Role, RoleChange, RoleState};
-use crate::extensions::ExtensionChange;
 use crate::schema::{Comparison, Declaration, Desired, Pending};
 use crate::{database_settings, extensions};
 
@@ -351,8 +351,8 @@ impl Server<'_> {
     async fn compared_changes(&self, database: &str, changes: Vec<DatabaseChange>, observed: &LiveState) -> Result<Vec<DatabaseChange>, PostgresError> {
         let settings = changes.iter().find_map(|change| if let DatabaseChange::Configure { settings } = change { Some(settings.clone()) } else { None });
         let pending = Pending { extensions: observed.extension_changes.get(database).map_or_default(Vec::as_slice), settings: settings.as_ref() };
-        let is_early = settings.is_some()
-            || changes.iter().any(|change| matches!(change, DatabaseChange::GrantPrivileges { .. } | DatabaseChange::AlterOwner { .. } | DatabaseChange::UpdateExtensions { .. }));
+        let is_early =
+            settings.is_some() || changes.iter().any(|change| matches!(change, DatabaseChange::GrantPrivileges { .. } | DatabaseChange::AlterOwner { .. } | DatabaseChange::UpdateExtensions { .. }));
         let (mut compared, mut is_altered) = (Vec::with_capacity(changes.len()), false);
         for change in changes {
             compared.extend(match change {
