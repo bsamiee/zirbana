@@ -68,7 +68,7 @@ Tailscale's key approves the machine even where the tailnet asks an administrato
 
 Peers are `ready` when they are approved and connected, and Tailscale reports no tailnet lock error. `Observation::failure` holds the reason a control plane gives for keeping a peer out.
 
-`remove` deletes the peer from the control plane, which ends its connections in the mesh. The client on the machine stays installed, and needs a new key to come back. An unused key stays valid, so delete that too. Control planes record no owner, so `remove` deletes any peer you name, also one that somebody else added.
+`remove` deletes the peer from the control plane, which ends its connections in the mesh. The client on the machine stays installed, and needs a new key to come back. Control planes record no owner, so `remove` deletes any peer you name, also one that somebody else added.
 
 ## [04]-[ROUTES_AND_ACCESS]
 
@@ -85,8 +85,8 @@ Access rules decide who reaches whom. The library neither reads nor writes them 
 Every call can be repeated after a lost reply or a stopped program:
 - `create_enrollment_key` with the same request deletes the key nobody received and issues another
 - `delete_enrollment_keys` deletes what is left. Call it on the network that issued the keys, as another one finds none and reports no error
-- `remove` succeeds when the peer is gone
-- `change` reads the routes again and writes the difference If your program stopped after the machine joined, look for its address with `discover` before you issue another key
+
+If your program stopped after the machine joined, look for its address with `discover` before you issue another key.
 
 ## [06]-[CREDENTIALS]
 

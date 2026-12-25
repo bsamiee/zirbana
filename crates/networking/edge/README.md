@@ -93,8 +93,6 @@ Routes lead from a hostname to an origin, which is a scheme, a host and a port. 
 
 Cloudflare replaces the whole configuration of a tunnel with each change. Changes of one process take turns. If processes change a tunnel at the same moment, the later one can remove what the earlier one wrote. The later one then fails and says so, although its own change is in place. Send the other change again.
 
-Tunnels configured in a file beside their connector are read, but changes to them are refused.
-
 To remove a tunnel, delete the DNS records, stop the connector and call `remove`. Connections that are left are closed, so a connector you cannot reach does not hold the removal back.
 
 ## [05]-[CACHE_RULES]
@@ -105,6 +103,5 @@ It writes one rule for each hostname into the cache rules of the zone, and creat
 
 - It covers every path of the hostname. Rules of others are never changed or deleted
 - Cloudflare applies the last rule that matches, so each call moves this one behind later rules with other settings
-- If somebody edits or disables the rule, the next call restores it. What you wrote in its description stays
+- If somebody edits or disables the rule, the next call restores it
 - `withdraw` deletes the rule. Cloudflare limits the number of rules by plan, so withdraw those of old hostnames
-- If a call fails, repeat it. Hostname and owner identify the rule, so a repeat does not add a second one
