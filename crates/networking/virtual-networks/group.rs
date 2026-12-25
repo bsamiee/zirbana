@@ -131,10 +131,11 @@ impl Supplier<Members> for Group<'_> {
 
     fn marks(&self) -> bool { false }
 
-    async fn apply(&self, found: &Observation<Members>, (): &<Members as Resource>::Change<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> { Ok(self.advance(&found.observed.around, request).await?.operation) }
+    async fn apply(&self, found: &Observation<Members>, (): &<Members as Resource>::Change<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+        Ok(self.advance(&found.observed.around, request).await?.operation)
+    }
 
     async fn delete(&self, found: &Observation<Members>, request: Uuid) -> Result<Option<Operation>, ProviderError> { Ok(self.advance(&found.observed.around, request).await?.operation) }
 }
 
-fn named(name: &impl ToString) -> Identity { Identity { id: name.to_string(), immutable: name.to_string() }
-}
+fn named(name: &impl ToString) -> Identity { Identity { id: name.to_string(), immutable: name.to_string() } }

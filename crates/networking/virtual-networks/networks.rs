@@ -4,9 +4,9 @@ use std::collections::BTreeSet;
 use futures::{StreamExt, TryStreamExt, stream};
 #[cfg(any(feature = "aws", feature = "digitalocean"))]
 use itertools::Itertools;
+use zirbana_accounts::{Discovery, Observation, ProviderError, Supplier};
 #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
 use zirbana_accounts::{Owner, Provider, Standing};
-use zirbana_accounts::{Discovery, Observation, ProviderError, Supplier};
 
 use crate::resources::{Firewall, IpForwarding, NatGateway, Network, Peering, Resource, RouteTable, Subnet};
 use crate::topology::NetworkSpec;
@@ -54,7 +54,9 @@ impl dyn Networks + '_ {
         where Resource: From<T> {
             supplier.discover().map_ok(|found| found.map(Resource::from)).boxed()
         }
-        let held = [placed::<Network>(self), placed::<Subnet>(self), placed::<Firewall>(self), placed::<Peering>(self), placed::<RouteTable>(self), placed::<IpForwarding>(self)].into_iter().chain(self.nat_gateways().map(placed));
+        let held = [placed::<Network>(self), placed::<Subnet>(self), placed::<Firewall>(self), placed::<Peering>(self), placed::<RouteTable>(self), placed::<IpForwarding>(self)]
+            .into_iter()
+            .chain(self.nat_gateways().map(placed));
         stream::select_all(held).boxed()
     }
 

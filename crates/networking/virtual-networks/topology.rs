@@ -435,7 +435,7 @@ impl Topology {
             let earlier = previous.places.get(name).map(|place| &place.spec);
             let withdrawn = |(prefix, subnet): (&IpNet, &SubnetSpec)| {
                 let stated = self.routes(name, *prefix).map(|(destination, _)| destination).collect::<BTreeSet<_>>();
-                let dropped = previous.routes(name, *prefix).map(|(destination, _)| (destination, None)).filter(|(destination, _)| !stated.contains(destination));
+                let dropped = previous.routes(name, *prefix).filter(|(destination, _)| !stated.is_empty() && !stated.contains(destination)).map(|(destination, _)| (destination, None));
                 (*prefix, SubnetSpec { routes: dropped.chain(subnet.routes.clone()).collect(), ..subnet.clone() })
             };
             let closed = || earlier.and_then(|earlier| earlier.ingress.as_ref()).map(|_| BTreeSet::new());
@@ -460,7 +460,14 @@ impl Topology {
             Part::Network => Box::new(Declared::<Network, _> { key, supplier: networks, source: &spec.source, owner: spec.owner, request: spec, is_known: true }),
             Part::Subnet(prefix) => {
                 let SubnetSpec { source, location, .. } = stated(prefix)?;
-                Box::new(Declared::<Subnet, _> { key, supplier: networks, source, owner: own, request: Segment { network: network()?, prefix: *prefix, location: location.as_deref() }, is_known: true })
+                Box::new(Declared::<Subnet, _> {
+                    key,
+                    supplier: networks,
+                    source,
+                    owner: own,
+                    request: Segment { network: network()?, prefix: *prefix, location: location.as_deref() },
+                    is_known: true,
+                })
             }
             Part::Firewall | Part::Ingress => {
                 let is_private = |prefix: &IpNet| self.routes(&key.network, *prefix).any(|(destination, via)| destination == INTERNET[0] && via.is_some());

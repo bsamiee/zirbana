@@ -86,8 +86,9 @@ async fn write(project: &Project, wanted: &Routing<'_>, owner: Uuid) -> Result<O
         Some(Step::Withdraw(name)) => withdraw(project, name).await.map(Some),
         Some(Step::Wait) | None => {
             let untagged = untagged(project, wanted, owner).await?;
-            let sent = join_all(untagged.into_iter().map(|machine| assign(project, machine, &tag))).await;
-            sent.into_iter().collect::<Result<Vec<_>, _>>().map(|mut sent| sent.pop())
+            let (mut sent, refused): (Vec<_>, Vec<_>) = join_all(untagged.into_iter().map(|machine| assign(project, machine, &tag))).await.into_iter().partition_result();
+            let last = sent.pop();
+            refused.into_iter().next().map_or(Ok(last.clone()), |error| Err(if last.is_some() { error.unconfirmed() } else { error }))
         }
     }
 }

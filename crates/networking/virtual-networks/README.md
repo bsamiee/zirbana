@@ -70,25 +70,32 @@ pub async fn shop(account: Account, owner: Uuid, office: IpNet) -> Result<Observ
 Callers that record each step run it through [`zirbana-provisioning`](../../infrastructure/provisioning/README.md):
 - `keys` lists the resources of the `Topology`, and `dependencies` names what each one needs first
 - `observe` reads a set of keys with their dependencies, and `changes` returns what remains to do for one network
-- `Group` is a `Supplier` over the keys that one recorded request covers, such as both sides of a peering. Pass it to `Step::create`, `change` or `remove`
+- `Group` is a `Supplier` over the keys that one recorded request covers, such as both sides of a peering
+- `Step::create`, `change` and `remove` of `zirbana-provisioning` take a `Group`
 - `Goal::Stated` brings the keys to their declaration, `Goal::Usable` stops once they serve, and `Goal::Absent` removes them with what they enclose
 - `ProviderError::rejected` is false after a lost reply. The next read decides what is left to do
 
 ## [04]-[FIREWALLS]
 
-- A new firewall holds every stated rule before it filters traffic. `Part::Firewall` opens rules, and `Part::Ingress` then closes those of the owner that are no longer stated
+- New firewalls hold every stated rule before they filter traffic
+- `Part::Firewall` opens rules, and `Part::Ingress` then closes those of the owner that are no longer stated
 - Traffic inside the network and from its peers is admitted. `Topology::ingress` returns the stated rules with the ranges a provider needs for it
-- `Firewall::ingress` holds rules of the owner, and `unmanaged` holds rules of others that reach every machine. A wider rule of another owner satisfies a request
+- `Firewall::ingress` holds rules of the owner, and `unmanaged` holds rules of others that reach every machine
+- Wider rules of another owner satisfy a request
 - `undecoded` describes each rule the package cannot compare. It can open or close more than the listed rules
 - `ingress: None` leaves the firewall alone. After a declaration that had rules, it closes them and keeps the firewall in place
-- AWS attaches an internet gateway with a default route, writes to the default security group and gives subnets public addresses, except those with a default route of their own
+- AWS writes to the default security group and attaches an internet gateway. Public subnets get a route to it and public addresses
+- AWS subnets with a default route of their own get the rules alone
 - Azure writes to one network security group and attaches it to subnets that have none
 - Google Cloud writes one firewall rule per source
-- DigitalOcean writes to a cloud firewall on the tag `vpc:<ID>`. Droplets take the tag from the firewall, or at creation from `zirbana-compute`
+- DigitalOcean writes to a cloud firewall on the tag `vpc:<ID>`. Droplets take the tag from it, or at creation from `zirbana-compute`
+- DigitalOcean firewalls stay while a Droplet would stand without one, and their removal is refused
 
 ## [05]-[ROUTES]
 
 - `SubnetSpec::routes` maps a destination to the machine that forwards it, and `None` removes the route to that destination
 - Pass each forwarding machine to `Topology::new` once it exists. Its routes wait until then
 - NAT gateways and peerings route themselves where the provider needs a route
+- Forwarding of a running machine is turned on at AWS, Azure and Google Cloud. Azure records who did it in the tag `ip-forwarding` of the interface
+- Google Cloud keeps the earlier route for a minute after its replacement was made, until every machine follows the new one
 - DigitalOcean records no owner on a route. State a dropped destination as `None`, or pass the previous `Topology` to `reconcile`

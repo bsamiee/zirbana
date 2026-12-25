@@ -71,7 +71,7 @@ async fn a_created_network_admits_the_stated_rules_and_keeps_those_of_another_ow
     let moved = BTreeSet::from([rule(22, "203.0.113.9/32")?]);
     let changed = topology(&networks, owner, &moved)?;
     let planned = changed.changes(NETWORK, &changed.observe(changed.keys()).await?)?;
-    assert_eq!(planned.iter().map(|(_, action)| *action).collect::<Vec<_>>(), [Action::Update, Action::Update], "the firewall opens rules, and what it no longer states closes after it");
+    assert_eq!(planned.iter().map(|(key, _)| &key.part).collect::<Vec<_>>(), [&Part::Firewall, &Part::Ingress], "the firewall opens rules, and what it no longer states closes after it");
     let settled = changed.reconcile(Some(&wanted), SETTLES).await?;
     assert_eq!(admitted(&settled)?, (&moved, &BTreeSet::from([by_hand])), "rules without a reason close, and another owner's stay");
 

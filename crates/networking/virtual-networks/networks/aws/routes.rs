@@ -96,7 +96,8 @@ impl Kind<Account> for RouteTable {
             ([], false) => Ok(None),
             (held, _) => {
                 let client = &account.writer(&found.location);
-                let detached = held.iter().map(async |association| present(client.disassociate_route_table().association_id(*association).send().await.map_err(write_error("detach the route table"))).map(drop));
+                let detached =
+                    held.iter().map(async |association| present(client.disassociate_route_table().association_id(*association).send().await.map_err(write_error("detach the route table"))).map(drop));
                 each(false, detached).await.map(|_| None)
             }
         }
