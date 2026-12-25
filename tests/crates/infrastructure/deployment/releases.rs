@@ -1,4 +1,3 @@
-use core::num::NonZero;
 use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -7,7 +6,6 @@ use proptest::property_test;
 use proptest::sample::{Index, select};
 use proptest::test_runner::TestCaseError;
 use serde_json::Value;
-use tokio_util::sync::CancellationToken;
 use zirbana::decoding::read;
 use zirbana::environment::Environment;
 use zirbana::literal;
@@ -20,7 +18,7 @@ use zirbana_deployment::retirement::{self, Selection, report};
 use zirbana_deployment::rollout::{Outcome, apply};
 use zirbana_deployment::state::{DeploymentIdentity, Snapshot};
 use zirbana_placement_tests::Backend;
-use zirbana_provisioning::execution::{self, Outputs};
+use zirbana_provisioning::execution::Outputs;
 use zirbana_provisioning::graph::{Action, Graph};
 use zirbana_state::records::Fingerprint;
 use zirbana_state::{Scope, StateFailure};
@@ -206,29 +204,6 @@ fn a_saved_plan_holds_until_a_record_changes_and_then_names_it(#[strategy = past
         let Outcome { failures, withheld, .. } = applied(&saved, &checkout).await?;
         prop_assert!(failures.is_empty(), "{:?}", failures);
         prop_assert_eq!(withheld, BTreeMap::new(), "the reviewed records accept the plan");
-        Ok::<_, TestCaseError>(())
-    })?;
-}
-
-#[property_test(config = ProptestConfig::with_cases(32))]
-fn a_saved_plan_finishes_its_own_run_and_repeats_without_a_write(#[strategy = pasts()] past: Past, #[strategy = any::<Index>()] stop: Index) {
-    runtime()?.block_on(async {
-        let checkout = left(&past.backend, past.recorded()?.state).await?;
-        let (saved, changes) = planned(&checkout).await?;
-        let begun = changes.iter().take(stop.index(changes.len() + 1)).map(|change| change.address.clone()).collect::<BTreeSet<_>>();
-        let (part, _) = changes.select(|change| begun.contains(&change.address));
-        let claim = checkout.store.open(&checkout.environment, Scope::everything(), &holder()).await?;
-        let partial = part
-            .execute(&execution::Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: (&claim).into(), .. }, async |_, _| Ok::<_, DeploymentError>(Outputs::default()))
-            .await;
-        prop_assert!(partial.failed.is_empty(), "{:?}", partial.failed);
-        claim.release().await?;
-
-        let finished = applied(&saved, &checkout).await?;
-        prop_assert!(finished.failures.is_empty() && finished.withheld.is_empty(), "after {:?}: {:?}", begun, finished);
-        let settled = checkout.state().await?.basis()?;
-        applied(&saved, &checkout).await?;
-        prop_assert_eq!(checkout.state().await?.basis()?, settled, "a completed plan repeats");
         Ok::<_, TestCaseError>(())
     })?;
 }

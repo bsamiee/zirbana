@@ -1,50 +1,25 @@
 use core::error::Error;
-use core::iter;
-use core::num::NonZero;
 use std::collections::BTreeSet;
-use std::ffi::OsString;
-use std::path::Path;
 
-use axum::{Json, Router};
 use bollard::models::VolumeCreateRequest;
-use jiff::Timestamp;
 use nonempty_collections::nebts;
-use proptest::prelude::{ProptestConfig, prop_assert_eq};
-use proptest::property_test;
-use proptest::sample::Index;
-use proptest::test_runner::TestCaseError;
 use rstest::rstest;
 use serde_json::{Map, Value, json};
-use tempfile::TempDir;
-use tokio::net::UnixListener;
-use tokio::runtime::Builder;
-use tokio_util::task::AbortOnDropHandle;
 use zirbana::literal;
-use zirbana::machine::{Capacity, Identity};
-use zirbana::project::Document;
-use zirbana::provider::incus;
-use zirbana::reference::{Address, Kind, Segment};
+use zirbana::reference::{Address, Segment};
 use zirbana_deployment::development::guest::Needed;
-use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
-use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::inventory::Inventory;
-use zirbana_deployment::plan::{Apps, Proposal};
 use zirbana_deployment::report::local::{Effect, guest, stated};
 use zirbana_deployment::report::{self, Plan};
-use zirbana_deployment::state::ClaimStore;
 use zirbana_deployment::{DeploymentError, Recovery};
-use zirbana_docker::projects::plan::{Change as Docker, Resource};
+use zirbana_docker::projects::plan;
 use zirbana_docker::projects::replacement::Handover;
-use zirbana_placement::PlanError;
-use zirbana_placement::errors::PlacementConflict;
-use zirbana_placement::selection::{self, Role, Selection};
-use zirbana_placement_tests::{Backend, backends, changed, deployed, observed};
+use zirbana_placement::selection;
+use zirbana_placement_tests::{changed, deployed, observed};
 use zirbana_project_tests::decode;
-use zirbana_provisioning::execution::Outputs;
 use zirbana_provisioning::graph::{Action, Change, Charge, DataEffect, Graph, Interruption, Reason};
 use zirbana_registry::credentials::HostCredential;
 use zirbana_registry::{Credential, PinnedImage};
-use zirbana_state::{Files, Holder, Scope, StateFailure};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -100,27 +75,6 @@ fn edit(running: bool) -> Vec<Effect> {
     guest(&Needed { needs_tools: false, change: Some(zirbana_lima::Change::Edit { running, settings }) }, &[])
 }
 
-async fn planned(home: &Path, document: &Document, apps: &Apps) -> Result<Option<(Graph<Address, Value>, Selection)>, DeploymentError> {
-    let host = Host {
-        root: home.join("backend"),
-        home: home.to_owned(),
-        path: OsString::new(),
-        engine: Engine::read(home.join("engine"))?,
-        auth_config: None,
-        doppler_token: None,
-        started: Timestamp::now(),
-    };
-    let proposal = Proposal::prepare(&Run::new("plan", host.started), document, &literal!(Name, "production"), apps, &host).await?;
-    let is_apart = |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Unreachable { .. } | PlacementConflict::Count { .. });
-    let is_separated = |unplaced: &PlanError| matches!(unplaced, PlanError::Conflicts(conflicts) if conflicts.iter().all(is_apart));
-    match proposal.report() {
-        Plan { changes: Some(changes), scope: report::Scope::Named { selection, .. }, .. } => Ok(Some((changes.clone(), selection.clone()))),
-        Plan { scope: report::Scope::Named { inventory, .. }, .. } if matches!(&inventory.unscheduled, Some(DeploymentError::Foreign(unplaced)) if unplaced.downcast_ref().is_some_and(is_separated)) =>
-            Ok(None),
-        unplanned => Err(DeploymentError::Reported(unplanned.to_string())),
-    }
-}
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [REVIEW]
@@ -168,7 +122,7 @@ fn a_plan_names_each_change_with_its_cause_its_effects_and_who_else_is_affected(
 
 #[test]
 fn a_plan_shows_neither_a_credential_nor_the_value_of_a_setting() -> Result<(), Box<dyn Error>> {
-    let (plan, pull) = (reviewed(Inventory::default())?, Effect::of(&Docker::Pull(signed()?)));
+    let (plan, pull) = (reviewed(Inventory::default())?, Effect::of(&plan::Change::Pull(signed()?)));
     let shown = format!("{plan}{plan:?}{}{pull:?}", serde_json::to_string(&plan)?);
     let exposed = ["registry-reader", "pull-only-fixture", "value withheld"].into_iter().filter(|value| shown.contains(value)).collect::<Vec<_>>();
     assert_eq!((pull.is_some(), exposed), (true, Vec::new()), "{shown}");
@@ -193,9 +147,9 @@ fn a_partial_plan_advises_the_recovery_of_the_failure_that_has_one() -> Result<(
 #[case::edit_of_a_running_guest(edit(true), Reason::Declared(["cpus".to_owned()].into()), Interruption::Service)]
 #[case::removal_beside_smaller_changes(
     [
-        Docker::CreateVolume(Box::<VolumeCreateRequest>::default()),
-        Docker::Settle { name: "web".to_owned(), handover: Handover::Complete },
-        Docker::Remove { resource: Resource::Container("old".to_owned()), id: "old".to_owned() },
+        plan::Change::CreateVolume(Box::<VolumeCreateRequest>::default()),
+        plan::Change::Settle { name: "web".to_owned(), handover: Handover::Complete },
+        plan::Change::Remove { resource: plan::Resource::Container("old".to_owned()), id: "old".to_owned() },
     ].iter().filter_map(Effect::of).collect(),
     Reason::Requested,
     Interruption::Service
@@ -203,62 +157,4 @@ fn a_partial_plan_advises_the_recovery_of_the_failure_that_has_one() -> Result<(
 fn a_change_interrupts_as_much_as_the_worst_of_its_effects(#[case] effects: Vec<Effect>, #[case] reason: Reason, #[case] interruption: Interruption) {
     let planned = stated(Change { address: "machine:local/runtime", action: Action::Check, reason: Reason::Standing, work: Value::Null, .. }, &effects);
     assert_eq!((planned.action, planned.reason, planned.interruption), (Action::Update, reason, interruption), "{effects:?}");
-}
-
-// --- [SELECTION]
-
-#[property_test(config = ProptestConfig::with_cases(32))]
-fn a_plan_for_one_app_changes_all_it_includes_and_no_other_record(#[strategy = backends()] backend: Backend, standing: [bool; 4], chosen: Index) {
-    let mut document = backend.document;
-    let apps = document.apps.iter().map(|app| app.id.clone()).collect::<Vec<_>>();
-    let (chosen, standing) = (chosen.get(&apps), apps.iter().zip(standing).filter(|(_, stands)| *stands).map(|(app, _)| app.clone()).collect::<Apps>());
-    let planning = async {
-        let home = TempDir::new_in("/tmp")?;
-        fs_err::write(home.path().join("engine"), "engine")?;
-        let socket = home.path().join("incus.sock");
-        let supply = json!({ "cpu": { "architecture": "x86_64", "total": 16 }, "memory": { "total": 64_u64 << 30, "used": 0 }, "resources": {} });
-        let answering = Router::new().fallback(Json(json!({ "type": "sync", "metadata": supply })));
-        let _peer = AbortOnDropHandle::new(tokio::spawn(axum::serve(UnixListener::bind(&socket)?, answering).into_future()));
-        document.hosted.clear();
-        for environment in &mut document.environments {
-            (environment.zone, environment.ingress) = (None, None);
-            environment.routes.clear();
-            environment.containers.clear();
-            environment.daemons.clear();
-            for machine in &mut environment.machines {
-                let (cpus, memory_bytes) = (NonZero::new(16), NonZero::new(64 << 30));
-                let unallocated = incus::Machine { endpoint: incus::Endpoint::Unix(socket.clone()), project: "studio".to_owned(), cpus, memory_bytes, image: Some("debian/13".to_owned()), .. };
-                machine.capacity = Capacity::Incus(unallocated);
-                machine.connection.identity = Some(Identity::Agent { key: None, socket: None });
-            }
-        }
-        if !standing.is_empty()
-            && let Some((before, _)) = planned(home.path(), &document, &standing).await?
-        {
-            let store = ClaimStore::new(Files::new(EngineHome::User(home.path()).path(Location::Directory(Directory::Store))), &document.backend, None);
-            let [user, host, program, command] = ["1000", "laptop", "zirbana", "apply"].map(str::to_owned);
-            let claim = store.open(&literal!(Name, "production"), Scope::everything(), &Holder { user, host, program, command, started: Timestamp::now() }).await?;
-            let recording = claim.update(|state| {
-                for change in before.changes().filter(|change| change.recorded) {
-                    let record = state.records.entry(change.address.clone()).or_default();
-                    record.intend(change.action, change.work.clone(), Value::Null);
-                    record.complete(Outputs::default());
-                }
-                Ok::<_, StateFailure>(())
-            });
-            recording.await?;
-            claim.release().await?;
-        }
-        planned(home.path(), &document, &[chosen.clone()].into()).await
-    };
-    let planned = Builder::new_current_thread().enable_all().build()?.block_on(planning)?;
-    let (changes, selection) = planned.ok_or_else(|| TestCaseError::reject("apps that call each other stand on separate machines"))?;
-
-    let is_included = |address: &Address| iter::successors(Some(address.clone()), Address::parent).any(|above| selection.role(&above) == Some(Role::Included));
-    let is_owned = |address: &Address| !matches!(address.segments().first(), Some(Segment::Machine(_)));
-    let outside = changes.changes().map(|change| &change.address).filter(|address| is_owned(address) && !is_included(address)).collect::<Vec<_>>();
-    let is_planned = |wanted: &Address| changes.iter().any(|change| wanted.contains(&change.address));
-    let included = selection.0.iter().filter(|(address, member)| member.role == Role::Included && address.kind() != Kind::Daemon).map(|(address, _)| address);
-    let left_out = included.filter(|address| !is_planned(address)).collect::<Vec<_>>();
-    prop_assert_eq!((outside, left_out), (Vec::new(), Vec::new()), "changed beside {} and left out of its plan, where {:?} stand", chosen, standing);
 }

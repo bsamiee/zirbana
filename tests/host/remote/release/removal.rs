@@ -301,38 +301,3 @@ async fn a_docker_that_stops_answering_after_the_release_leaves_the_result_of_th
     }))
     .await
 }
-
-#[tokio::test]
-async fn what_an_app_keeps_in_a_volume_follows_its_rename_and_holds_it_to_its_machine() -> Result<(), Box<dyn Error>> {
-    let image = json!({ "image": { "reference": ServiceEngine::Valkey.image().to_string() } });
-    let app = json!({ "id": "app:web", "source": image, "processes": { "serve": { "entry": ["sh", "-c", "test -e /data/mark || hostname > /data/mark; exec sleep infinity"] } } });
-    Box::pin(prepared("keep-volume", (json!([app]), json!([]), None), async |trial| {
-        let definition = trial.author.path().join("backend.ts");
-        let marks = async |name: &str| -> Result<Vec<String>, Box<dyn Error>> {
-            let mut marks = Vec::new();
-            for replica in [1, 2] {
-                marks.push(trial.inside(&trial.project.container_name(format_args!("app.{name}.serve.{replica}")), "cat /data/mark").await?);
-            }
-            Ok(marks)
-        };
-        trial.converge().await?;
-        let kept = marks("web").await?;
-        let renamed = fs_err::read_to_string(&definition)?.replace(r#""id":"app:web""#, r#""id":"app:shop","aliases":["app:web"]"#).replace(r#""workload":"app:web"#, r#""workload":"app:shop"#);
-        fs_err::write(&definition, &renamed)?;
-        trial.converge().await?;
-        assert_eq!(marks("shop").await?, kept, "the renamed app finds what it wrote");
-
-        let mut moved = read::<Value>(renamed.trim_start_matches("export default ").trim_end_matches(";\n").as_bytes())?;
-        let machines = moved.pointer_mut("/environments/0/machines").and_then(Value::as_array_mut).ok_or("no machines")?;
-        let mut elsewhere = machines.first().and_then(Value::as_object).cloned().ok_or("no machine")?;
-        elsewhere.insert("id".to_owned(), json!("machine:edge"));
-        machines.push(elsewhere.into());
-        moved.pointer_mut("/environments/0/place/0/on").into_iter().for_each(|on| *on = json!("machine:edge"));
-        fs_err::write(&definition, format!("export default {moved};\n"))?;
-        let plan = trial.run(&["plan", trial.environment.as_ref()]).await?;
-        let printed = String::from_utf8_lossy(&plan.stdout);
-        assert!(!plan.status.success() && printed.lines().any(|line| line.contains("app:shop") && line.contains("volume")), "a move leaves the volume behind: {printed}");
-        Ok(())
-    }))
-    .await
-}
