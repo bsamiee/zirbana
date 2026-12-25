@@ -123,7 +123,7 @@ impl Machine {
                 Limits {
                     available: is_expected && (!needs_offer || offered.is_none_or(|offer| !offer.is_unavailable())),
                     cpus: known().find_map(|held| held.vcpus),
-                    memory_bytes: known().find_map(|held| held.memory_bytes),
+                    memory_bytes: known().find_map(|held| held.memory_bytes).or_else(|| Some(offered?.host_resources.as_ref()?.memory_bytes)),
                     gpus: self.provision.and_then(|_| known().find_map(|held| held.gpus)),
                     disk_bytes: disk.flatten().or_else(|| self.host.as_ref()?.limits().disk_bytes),
                     ..Limits::default()
