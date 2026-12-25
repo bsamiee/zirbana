@@ -3,26 +3,33 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use gix::ObjectId;
 use gix::bstr::{BString, ByteSlice};
-use gix::{ObjectId, Repository};
+use gix::index::entry::Flags;
 use tokio::process::Command;
 use zirbana_filesystem::existing;
 
-use crate::source::{Captured, Refusal, SourceError};
+use crate::source::{Captured, Refusal, SourceError, bare, git};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 pub(super) struct WorkingCopy {
-    pub(super) store: PathBuf,
+    store: PathBuf,
+    root: PathBuf,
+    folder: PathBuf,
     commit: ObjectId,
     conflicted: Vec<(BString, Refusal)>,
-    prefix: PathBuf,
 }
 
 impl WorkingCopy {
-    pub(super) fn capture(self, repository: &Repository) -> Result<Captured, SourceError> {
+    pub(super) fn capture(self) -> Result<Captured, SourceError> {
+        let mut repository = gix::open(self.store)?;
+        repository.set_workdir(self.root)?;
         let tree = repository.find_commit(self.commit)?.tree_id()?.detach();
-        Ok(Captured { tree, prefix: self.prefix, refused: self.conflicted })
+        let mut index = repository.index_from_tree(&tree)?;
+        index.entries_mut().iter_mut().for_each(|entry| entry.flags.insert(Flags::ASSUME_VALID));
+        let (storage, _) = bare(repository.object_hash())?;
+        git::write(storage, repository, index.into(), &self.folder, self.conflicted)
     }
 }
 
@@ -30,15 +37,14 @@ impl WorkingCopy {
 
 pub(super) async fn working_copy(folder: &Path) -> Result<Option<WorkingCopy>, SourceError> {
     let Some(root) = workspace(folder)? else { return Ok(None) };
-    let working = ask(root, &["log", "--revisions", "@", "--no-graph", "--template", r#"commit_id ++ conflicted_files().map(|file| "\0" ++ file.path()).join("")"#]).await?;
+    let working = ask(root, &["log", "--revisions", "@", "--no-graph", "--template", r#"commit_id ++ self.conflicted_files().map(|file| "\0" ++ file.path()).join("")"#]).await?;
     let store = ask(root, &["--ignore-working-copy", "git", "root"]).await?;
     let (commit, conflicted) = match working.split_once_str("\0") {
         Some((commit, paths)) => (commit, paths.split(|&byte| byte == 0).map(|path| (BString::from(path), Refusal::Conflicted)).collect()),
         None => (working.as_slice(), Vec::new()),
     };
     let commit = ObjectId::from_hex(commit.trim_ascii())?;
-    let prefix = folder.strip_prefix(root).unwrap_or_else(|_| Path::new("")).to_owned();
-    Ok(Some(WorkingCopy { store: root.join(OsStr::from_bytes(store.trim_ascii_end())), commit, conflicted, prefix }))
+    Ok(Some(WorkingCopy { store: root.join(OsStr::from_bytes(store.trim_ascii_end())), root: root.to_owned(), folder: folder.to_owned(), commit, conflicted }))
 }
 
 fn workspace(folder: &Path) -> Result<Option<&Path>, SourceError> {

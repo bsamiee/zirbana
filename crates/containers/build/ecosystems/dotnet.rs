@@ -97,7 +97,8 @@ fn select(path: &str, Sdk { version, roll_forward, allow_prerelease }: Sdk) -> R
     let band = |version: &Version| [version.major, version.minor, version.patch / 100];
     let admits = |held: &Version| match roll {
         RollForward::Disable => *held == wanted,
-        RollForward::Nearest(level) | RollForward::Latest(level) => held.cmp_precedence(&wanted).is_ge() && iter::zip(band(held), band(&wanted)).take(level as usize).all(|(held, wanted)| held == wanted),
+        RollForward::Nearest(level) | RollForward::Latest(level) =>
+            held.cmp_precedence(&wanted).is_ge() && iter::zip(band(held), band(&wanted)).take(level as usize).all(|(held, wanted)| held == wanted),
     };
     let previews = allow_prerelease.unwrap_or(true) || !wanted.pre.is_empty();
     let satisfying = releases::<Version>(&IMAGES.dotnet_sdk).filter(|(held, _)| (previews || held.pre.is_empty()) && admits(held));
@@ -152,7 +153,8 @@ fn linked(workspace: &Workspace<'_>, folders: &BTreeSet<String>, stated: &[PathB
     let outside = |path: &String| !folders.iter().any(|folder| Path::new(path).starts_with(folder));
     let (patterns, paths): (Vec<_>, Vec<_>) = stated.iter().filter_map(|path| from_repository(path).ok()).filter(outside).partition(|path| path.contains(['*', '?']));
     let patterns = patterns.into_iter().map(|pattern| pattern.replace('[', r"\[")).collect::<Vec<_>>();
-    let matched = workspace.held.keys().filter(|path| outside(path) && patterns.iter().any(|pattern| wildmatch(pattern.as_str().into(), path.as_str().into(), wildmatch::Mode::NO_MATCH_SLASH_LITERAL)));
+    let matched =
+        workspace.held.keys().filter(|path| outside(path) && patterns.iter().any(|pattern| wildmatch(pattern.as_str().into(), path.as_str().into(), wildmatch::Mode::NO_MATCH_SLASH_LITERAL)));
     let named = paths.into_iter().filter(|path| workspace.held.contains_key(path));
     named.chain(matched.cloned()).collect()
 }
