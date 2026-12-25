@@ -1,15 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
-    <Description>Typed connections a .NET app reads from its Zirbana environment</Description>
-    <Authors>Bardia Samiee</Authors>
-    <PackageTags>configuration;connection;postgresql</PackageTags>
-    <PackageLicenseExpression>MIT</PackageLicenseExpression>
-    <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageProjectUrl>https://github.com/bsamiee/zirbana</PackageProjectUrl>
-    <RepositoryUrl>$(PackageProjectUrl)</RepositoryUrl>
-    <DeterministicTimestamp>$(SOURCE_DATE_EPOCH)</DeterministicTimestamp>
-    <Nullable>enable</Nullable>
+    <Description>Typed connections a .NET app reads from its Zirbana environment, and jobs it sends in its own transactions</Description>
+    <PackageTags>configuration;connection;postgresql;queue;outbox</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <None Update="$(PackageReadmeFile)" Pack="true" PackagePath="" />

@@ -3,6 +3,7 @@ use core::num::NonZero;
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::{Mutex, PoisonError};
 
 use bollard::models::{ContainerCreateBody, EndpointSettings, ExecConfig, HostConfig, NetworkingConfig, PortBinding};
 use nonempty_collections::NonEmptyArrayExt;
@@ -40,17 +41,18 @@ pub(crate) struct Shared {
     pub(crate) port: NonZero<u16>,
     docker: Docker,
     project: Project,
-    _held: Client<UnixStream>,
 }
 
 impl Shared {
-    async fn start(name: &str, image: PinnedImage, port: NonZero<u16>, body: ContainerCreateBody, check: Check, uploads: Vec<Upload>) -> Result<Self, Box<dyn Error>> {
+    pub(crate) async fn start(name: &str, image: PinnedImage, port: NonZero<u16>, body: ContainerCreateBody, check: Check, uploads: Vec<Upload>) -> Result<Self, Box<dyn Error>> {
+        static HELD: Mutex<Vec<Client<UnixStream>>> = Mutex::new(Vec::new());
         let (docker, engine, key) = (local_docker().await?, Engine::read(ENGINE.into())?, LeaseKey::try_new(name)?);
         let folder = PathBuf::from(format!("/tmp/zirbana-host-{}", rustix::process::getuid().as_raw()));
         let (home, version) = (EngineHome::User(&folder), engine.version.as_str());
         let endpoint =
             Endpoint { socket: home.path(Location::Socket { version }), socket_lock: home.path(Location::SocketLock { version }), session_lock: home.path(Location::SessionLock { version }) };
         let held = endpoint.hold_or_start(&key, Ready::within().into(), async |report| leases(&folder)?.stdout(report).stderr(Stdio::null()).spawn()).await?;
+        HELD.lock().unwrap_or_else(PoisonError::into_inner).push(held);
 
         let project = Project::new(NAMESPACE, format!("host-{name}-{}", version.replace('+', "-"))).owned_by(session(home, version, name)?);
         let binding = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some(String::new()) };
@@ -63,7 +65,7 @@ impl Shared {
         let id = Box::pin(docker.converge(&spec)).await.map_err(|failures| format!("{failures:?}"))?;
         drop(starting);
         let bound = published(docker.container(&id).await?.as_slice()).into_iter().next();
-        Ok(Self { port: bound.ok_or_else(|| io::Error::other(format!("Docker published no port of {}", spec.name)))?, docker, project, _held: held })
+        Ok(Self { port: bound.ok_or_else(|| io::Error::other(format!("Docker published no port of {}", spec.name)))?, docker, project })
     }
 
     pub(crate) fn login(&self, database: &str) -> PgConnectOptions {
