@@ -152,7 +152,7 @@ impl Machine<'_> {
         let server = service.map(ServiceTarget::postgres).transpose()?;
         let (parameters, reviewed) = tokio::join!(
             OptionFuture::from(server.zip(desired.as_ref()).map(async |(live, installed)| live.setting_changes(&installed.configuration()).await)),
-            Review::of(instance, self.schemas, is_compatible, is_included, reached),
+            Review::of(instance, (self.schemas, self.state), is_compatible, is_included, reached),
         );
         let pull = answer(cached, &mut failures).map(|cached| !cached);
         let parameters = answer(parameters.transpose(), &mut failures).flatten();
