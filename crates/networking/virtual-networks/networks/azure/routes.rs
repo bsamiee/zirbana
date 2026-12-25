@@ -11,8 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{COMPUTE_API, NetworkInterface, Reference, Resource as Native, ResourceType, Subscription};
-use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Discovery, Observation, Operation, ProviderError, Refusal, Submission, Supplier};
+use zirbana_accounts::{Discovery, Kind, Observation, Operation, ProviderError, Refusal, Submission, Supplier};
 
 use super::{NETWORKS, PROVIDER, SUBNETS, attached, detach, edit, observed, parent, sibling};
 use crate::networks::{named, part_name};
@@ -63,9 +62,11 @@ struct NetworkProfile {
 
 #[async_trait]
 impl Kind<Subscription> for RouteTable {
+    type Native = Native<Value>;
+
     const ENDPOINT: ResourceType = TABLES;
 
-    fn id(account: &Subscription, owner: Uuid) -> Result<Option<String>, ProviderError> { sibling(account, TABLES, owner).map(Some) }
+    fn id(account: &Subscription, _: &Routing<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { sibling(account, TABLES, owner).map(Some) }
 
     async fn observe(_: &Subscription, native: Native<Value>) -> Result<Observation<Self>, ProviderError> {
         let Table { provisioning_state, resource_guid, routes, subnets } = native.decode()?;

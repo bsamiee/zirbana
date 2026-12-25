@@ -22,7 +22,7 @@ use hyper::rt::{Read, Write};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, PKCS_RSA_SHA256};
+use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, DnType, IsCa, KeyPair, PKCS_RSA_SHA256};
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 use tokio::runtime::{Builder, Runtime};
@@ -290,7 +290,9 @@ impl Internet {
 
     fn acceptor(&self, host: String) -> Result<TlsAcceptor, Box<dyn Error + Send + Sync>> {
         let key = KeyPair::generate()?;
-        let certificate = CertificateParams::new([host])?.signed_by(&key, &self.authority)?;
+        let mut leaf = CertificateParams::new([host.clone()])?;
+        leaf.distinguished_name.push(DnType::CommonName, host);
+        let certificate = leaf.signed_by(&key, &self.authority)?;
         let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider())).with_safe_default_protocol_versions()?.with_no_client_auth().with_single_cert(vec![certificate.der().clone()], PrivateKeyDer::try_from(key.serialize_der())?)?;
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
