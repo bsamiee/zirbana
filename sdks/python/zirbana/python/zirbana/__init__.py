@@ -27,6 +27,7 @@ __all__ = [
     "Cache",
     "Capacity",
     "Container",
+    "Cpus",
     "Daemon",
     "DatabaseUrl",
     "Days",
@@ -96,7 +97,6 @@ __all__ = [
     "ReadyHttp",
     "ReadyTcp",
     "Receive",
-    "Renew",
     "Replicas",
     "Request",
     "RequestProcess",
@@ -107,7 +107,6 @@ __all__ = [
     "Route",
     "Rust",
     "S3Compatible",
-    "Scheduling",
     "SchemaRisk",
     "Scope",
     "Scrape",
@@ -235,12 +234,16 @@ type Capacity = Ssh | digitalocean.Droplet | aws.Ec2 | azure.VirtualMachine | go
 """Server at a provider, or an existing machine reached over SSH."""
 
 
+type Cpus = float
+"""CPUs from 0.01 up, whole or in thousandths, such as `2` or `0.5`."""
+
+
 type DatabaseUrl = str
 """PostgreSQL connection URI without a password, such as `postgresql://zirbana@state.internal/deployments?sslmode=verify-full`."""
 
 
 type Days = str
-"""Positive duration in whole 24-hour days, for policies such as bucket expiration."""
+"""Whole days from 1 to 65535, such as `30d`. A day is 24 hours, so `720h` and `P30D` state the same."""
 
 
 type Delivery = github.Delivery
@@ -286,14 +289,14 @@ type DockerStart = Literal["login"]
 
 
 type Duration = str
-"""Positive duration with microsecond precision. Accepts compact values such as `2d`, `30s`, and `1h 30m`, as well as ISO 8601 values such as `PT30S`. A day is 24 hours. Use fixed units such as days or hours."""
+"""Time above zero, such as `30s`, `1h 30m` or `2d`, or in ISO 8601 such as `PT30S`. Units run from weeks to microseconds. A day is 24 hours."""
 
 
 type Edge = cloudflare.Tunnel
 
 
 type Extension = str | ExtensionNameVersion
-"""An extension name from the server catalog, optionally pinned to a PostgreSQL extension version."""
+"""An extension name from the server catalog, optionally pinned to one of its versions."""
 
 
 class ExtensionNameVersion(TypedDict):
@@ -390,7 +393,7 @@ class MachineConnection(TypedDict):
     port: NotRequired[int]
     """SSH port on a provider's server. Defaults to 22."""
     private: NotRequired[bool]
-    """Use a private address reachable from the engine. Defaults to the kind of address the server has."""
+    """Use a private address reachable from the engine. Defaults to the kind a new server launches with. On a server that exists, a public address comes before a private one."""
     sessions: NotRequired[int]
     """Maximum concurrent commands and streams on the connection. Defaults to workload demand, subject to the server's session limit."""
     timeout: NotRequired[Duration]
@@ -431,8 +434,8 @@ class PostgresLimits(TypedDict):
 class Process(TypedDict):
     """Application process or one-time task. Continuous processes restart after exit."""
 
-    cpus: NotRequired[int]
-    """CPUs requested and limited per replica. Omit for no limit."""
+    cpus: NotRequired[Cpus]
+    """CPUs requested and limited per replica, such as `2` or `0.5`. Omit for no limit."""
     entry: NotRequired[ListOf[str]]
     """Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command."""
     gpus: NotRequired[int]
@@ -445,6 +448,8 @@ class Process(TypedDict):
     """Listening port used by routes and portless readiness probes. Static file servers default to 8787. Tasks cannot listen on a port."""
     run: NotRequired[Literal["continuous", "release"] | ProcessRunSeed]
     """What runs the command: `continuous`, `release` for once before each release starts, or `seed` for once on a new database of this app."""
+    timeout: NotRequired[Duration]
+    """Time one run of a task may take before it is stopped and counts as failed. Omit for no limit. Continuous processes take none."""
 
 
 type ProcessReference = App | ProcessHandle
@@ -480,10 +485,6 @@ class ReadyTcp(TypedDict):
     within: NotRequired[Duration]
 
 
-type Renew = Literal["activity"]
-"""Events that renew the lifetime of an expiring container."""
-
-
 type Replicas = Literal["each"] | int
 """Number of copies, or `each` for one on every eligible machine."""
 
@@ -504,10 +505,6 @@ type ResourceKind = Literal["postgres", "bucket", "cache", "kv", "stream", "iden
 
 type Restart = Literal["never", "on-failure", "always"]
 """Restart policy after a daemon or container exits."""
-
-
-type Scheduling = Literal["machine", "cluster"]
-"""Scheduling mode for environment workloads."""
 
 
 type SchemaRisk = Literal["drop-schema", "drop-table", "drop-column", "drop-sequence", "drop-type", "alter-column-type", "restart-sequence"]
@@ -534,7 +531,7 @@ type Signal = Literal["HUP", "INT", "QUIT", "KILL", "USR1", "USR2", "TERM", "WIN
 
 
 type Size = str
-"""Positive byte count. Accepts bytes or SI and IEC units such as `50 MB` and `8GiB`."""
+"""Bytes above zero and below 8 EiB, as a plain count or with an SI or IEC unit such as `50 MB` or `8GiB`."""
 
 
 type SnapshotSource = Disk | Machine
@@ -609,7 +606,7 @@ type Visibility = Literal["public", "private"]
 
 
 type Zone = cloudflare.Zone | digitalocean.Zone | aws.Route53 | google.Dns | azure.Dns | ExternalZone
-"""DNS zone at its provider. Without `existing` or `adopt`, the engine reads the zone the account serves for this domain."""
+"""DNS zone at its provider. Without `existing` or `adopt`, the engine reads the one public zone the account holds for this domain."""
 
 
 class ProcessHandle(Declaration):
@@ -660,7 +657,7 @@ def app(
     """Deployable application with a source, processes, resource requests, and settings.
 
     Args:
-        name: Unique app name within the backend other than `pg`. The document writes it as `app:<name>`.
+        name: Unique app name within the backend. The document writes it as `app:<name>`.
         source: Application build input, static files, or prebuilt image.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         processes: Processes by name. Reference the app for its only process or select one by name. Omit to use the implicit web process.
@@ -746,7 +743,7 @@ def backups(store: Store, /, *, schedule: BackupSchedule | None = None) -> Backu
 
 
 class Node(Declaration):
-    """A package folder of a Node project locked by pnpm, npm, Yarn or Bun."""
+    """A package folder of a Node project locked by pnpm, npm, Yarn or Bun. A process without an `entry` runs `npm start`."""
 
     __slots__ = ()
 
@@ -759,7 +756,7 @@ def node(
     cache: ListOf[str] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> Node:
-    """A package folder of a Node project locked by pnpm, npm, Yarn or Bun.
+    """A package folder of a Node project locked by pnpm, npm, Yarn or Bun. A process without an `entry` runs `npm start`.
 
     Args:
         path: Package folder, or a .NET project file, relative to the repository root.
@@ -771,7 +768,7 @@ def node(
 
 
 class Python(Declaration):
-    """A project folder of a uv workspace."""
+    """A project folder of a uv workspace. Each process states its `entry`."""
 
     __slots__ = ()
 
@@ -784,7 +781,7 @@ def python(
     cache: ListOf[str] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> Python:
-    """A project folder of a uv workspace.
+    """A project folder of a uv workspace. Each process states its `entry`.
 
     Args:
         path: Package folder, or a .NET project file, relative to the repository root.
@@ -796,7 +793,7 @@ def python(
 
 
 class Dotnet(Declaration):
-    """A .NET project file."""
+    """A .NET project file. A process without an `entry` runs the executable named after the file, unless `build` replaces the build."""
 
     __slots__ = ()
 
@@ -809,7 +806,7 @@ def dotnet(
     cache: ListOf[str] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> Dotnet:
-    """A .NET project file.
+    """A .NET project file. A process without an `entry` runs the executable named after the file, unless `build` replaces the build.
 
     Args:
         path: Package folder, or a .NET project file, relative to the repository root.
@@ -821,7 +818,7 @@ def dotnet(
 
 
 class Rust(Declaration):
-    """A crate folder of a Cargo workspace."""
+    """A crate folder of a Cargo workspace. A process without an `entry` runs `bin`, unless `build` replaces the build."""
 
     __slots__ = ()
 
@@ -835,11 +832,11 @@ def rust(
     cache: ListOf[str] | None = None,
     env: Mapping[str, str] | None = None,
 ) -> Rust:
-    """A crate folder of a Cargo workspace.
+    """A crate folder of a Cargo workspace. A process without an `entry` runs `bin`, unless `build` replaces the build.
 
     Args:
         path: Package folder, or a .NET project file, relative to the repository root.
-        bin: Name of the executable to run in the image.
+        bin: Cargo binary to build, and to run in a process without an `entry`. Omit to build every binary of the crate.
         build: Custom build command run after installing dependencies. Replaces the default build command.
         cache: Cache directories relative to the repository root, preserved between builds.
         env: Build environment. Every environment deploys the same build, so state values that differ between them as app settings.
@@ -852,13 +849,13 @@ def rust(
 
 
 class BinaryFile(Declaration):
-    """Upload an executable from the specified file path."""
+    """Upload an executable from a path relative to the project. It gets the name the daemon's command starts with."""
 
     __slots__ = ()
 
 
 def binary(file: str, /) -> BinaryFile:
-    """Upload an executable from the specified file path."""
+    """Upload an executable from a path relative to the project. It gets the name the daemon's command starts with."""
     return build(BinaryFile, {"file": file})
 
 
@@ -905,7 +902,7 @@ def container(
 
     Args:
         name: Unique container name within its environment. The document writes it as `container:<name>`.
-        image: Container image reference.
+        image: Container image by tag or digest, such as `busybox:1.37.0`. Each deployment resolves a tag to the digest it names at that time.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         command: Command arguments replacing the image's default command. The image entry point still runs.
@@ -965,7 +962,7 @@ def daemon(
 
     Args:
         name: Unique daemon name within its environment. The document writes it as `daemon:<name>`.
-        command: Executable and command arguments.
+        command: Program and its arguments. The program is a name on the search path of the host, a path from `/`, or the name an uploaded `binary` gets there.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         after: Daemons that must start before this one.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
@@ -1080,7 +1077,7 @@ def disk_snapshot(
         name: Unique snapshot name within its environment. The document writes it as `snapshot:<name>`.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-        credential: Credential variable prefix for the snapshot. Omit to use the account selected by `source`.
+        credential: Credential variable prefix for a snapshot that a machine locates. Omit to use the account selected by `source`. A snapshot of a disk is in the account of the disk.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
@@ -1113,7 +1110,6 @@ def environment(
     label: str | None = None,
     postgres: Mapping[str, SettingValue] | None = None,
     registry: ImageRepository | None = None,
-    scheduling: Scheduling | None = None,
     secret_config: str | None = None,
     self_hosted: ListOf[SelfHostedService] | None = None,
     zone: Zone | None = None,
@@ -1122,12 +1118,11 @@ def environment(
 
     Args:
         name: Unique environment name within the backend other than `local`. The document writes it as `environment:<name>`.
-        apps: Nonempty list of apps to run in this environment. Omit to run every app in the backend.
+        apps: Apps to run in this environment. Omit to run every app in the backend. An empty list runs none, beside the containers and daemons.
         hosted: Hosted service overrides by resource category. Categories omitted here inherit the backend defaults.
         label: Label added to route subdomains so environments can share a DNS zone.
         postgres: Startup settings for self-hosted PostgreSQL servers in this environment. Idle transactions time out after one minute by default.
         registry: Repository that receives images built for this environment and the source of each. Defaults to the backend's `registry`.
-        scheduling: Scheduling mode. The current engine supports `machine`, which runs workloads on Docker Engine.
         secret_config: Secrets configuration name. Defaults to the environment name.
         self_hosted: Overrides for default self-hosted service implementations.
         zone: Default DNS zone for routes that omit their own zone. The only process that listens in this environment answers at the zone itself until a route names it.
@@ -1141,7 +1136,6 @@ def environment(
             "label": label,
             "postgres": postgres,
             "registry": registry,
-            "scheduling": scheduling,
             "secretConfig": secret_config,
             "selfHosted": self_hosted,
             "zone": zone,
@@ -1185,8 +1179,8 @@ def ingress(
 
     Args:
         machine: The machine holding the stable route endpoint.
-        addresses: Stable IPv4 and IPv6 addresses. An empty list asks for the machine's observed public addresses.
-        ttl: Time to live for managed DNS records, in seconds.
+        addresses: Stable IPv4 and IPv6 addresses that DNS records lead to. Omit to use the IP address the engine reaches the machine at.
+        ttl: Time to live for managed DNS records, in seconds. Amazon Route 53, Cloud DNS, Azure DNS and DigitalOcean need one.
     """
     return build(
         Ingress,
@@ -1224,10 +1218,10 @@ def instance(
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
-        hosted: Hosted service that runs this instance. Omit to use the environment's hosted service for the category, or its machines.
+        hosted: Hosted service that runs this instance. Omit to use the hosted service of the environment or backend for the category, or a machine.
         major: Requested major version. Self-hosted instances support the pinned catalog major. Managed PostgreSQL uses a version available from its provider.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
-        serves: Apps and named queues assigned to this instance. Omit to accept requests in this category without an explicit assignment. Named queues with their own database can be assigned to PostgreSQL.
+        serves: Apps and named queues assigned to this instance. Omit to accept requests in this category without an explicit assignment. A PostgreSQL instance takes a named queue whose receiving app has no database.
         volume: Volume holding the data of a self-hosted instance. Selecting a volume is unavailable.
     """
     return build(
@@ -1248,17 +1242,17 @@ def instance(
 
 
 class Expiring(Declaration):
-    """Remove when the lifetime expires. The renewal rule can extend it."""
+    """Remove once the time has passed."""
 
     __slots__ = ()
 
 
-def expiring(time: Duration, /, *, renew: Renew | None = None) -> Expiring:
-    """Remove when the lifetime expires. The renewal rule can extend it.
+def expiring(time: Duration, /, *, renew: bool | None = None) -> Expiring:
+    """Remove once the time has passed.
 
     Args:
         time: Lifetime before automatic removal.
-        renew: Event that renews the container's lifetime.
+        renew: Start the time again at each new connection from outside the container's network. By default the time runs out regardless of use.
     """
     return build(Expiring, {"time": time, "renew": renew}, tag="expiring")
 
@@ -1449,7 +1443,7 @@ def override(
 
 
 class Place(Declaration):
-    """Placement rule for a workload or service instance, including its eligible machines and replica count."""
+    """Placement rule for a workload or service instance, including its eligible machines, replica count and process size."""
 
     __slots__ = ()
 
@@ -1458,17 +1452,26 @@ def place(
     workload: ResourceKind | App | ProcessHandle | Container | Daemon | Instance,
     /,
     *,
+    cpus: Cpus | None = None,
+    gpus: int | None = None,
+    memory: Size | None = None,
     on: Machine | ListOf[Machine] | None = None,
     replicas: Replicas | None = None,
 ) -> Place:
-    """Placement rule for a workload or service instance, including its eligible machines and replica count.
+    """Placement rule for a workload or service instance, including its eligible machines, replica count and process size.
 
     Args:
         workload: Process, container, daemon, named instance, or resource category to place.
-        on: Eligible machines. Omit to use every machine in the environment.
+        cpus: CPUs requested and limited per replica of a process here. Omit to use what the process states for every environment.
+        gpus: GPUs required per replica of a process here. Omit to use what the process states for every environment.
+        memory: Memory requested and limited per replica of a process here. Omit to use what the process states for every environment.
+        on: Eligible machines. Omit to use every machine in the environment. An instance with `hosted` takes no machine.
         replicas: Copies of a continuous process. Defaults to 1. Other workloads support one copy. Hosted services manage their own replicas.
     """
-    return build(Place, {"workload": sole(workload), "on": on, "replicas": replicas})
+    return build(
+        Place,
+        {"workload": sole(workload), "cpus": cpus, "gpus": gpus, "memory": memory, "on": on, "replicas": replicas},
+    )
 
 
 class Postgres(Declaration):
@@ -1491,7 +1494,7 @@ def postgres(
 
     Args:
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
-        extensions: PostgreSQL extensions to install. List each extension once.
+        extensions: PostgreSQL extensions to install. List each extension once, by its name or with one version.
         limits: Limits for this database's use of its PostgreSQL server.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
         queries: Folder of named SQL statements relative to the Node or Python app. Generation describes them in an isolated PostgreSQL database.
@@ -1535,7 +1538,7 @@ def bucket(
         name: Shared bucket name. Omit to create a bucket private to the app.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         expire: Expire objects after this many whole days. Omit to keep objects until deleted.
-        lock: Prevent app credentials from deleting or replacing stored objects. Defaults to `False`.
+        lock: Keep app credentials from deleting or replacing stored objects. Each stays held until `expire`, for 36,500 days at most, even after `lock` is turned off. Defaults to `False`.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
         public: Allow unauthenticated object reads. Listing and writes still require credentials. Defaults to `False`.
     """
@@ -1588,7 +1591,7 @@ def stream(
     *,
     aliases: ListOf[Address] | None = None,
     database: str | Postgres | None = None,
-    partition: int | None = None,
+    entries_per_partition: int | None = None,
     protect: bool | None = None,
     retention: Duration | None = None,
     size: Size | None = None,
@@ -1598,7 +1601,7 @@ def stream(
     Args:
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         database: The app's PostgreSQL request it publishes from. Omit to use the app's only PostgreSQL request.
-        partition: Entries per partition. Retention removes whole partitions. Defaults to 200,000.
+        entries_per_partition: Entries stored together in one partition. Retention and `size` remove whole partitions. Defaults to 200,000.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
         retention: Retention for unread entries. Defaults to 7 days.
         size: Maximum retained bytes. The stream removes its oldest partitions to meet this limit. Omit for no size limit.
@@ -1608,7 +1611,7 @@ def stream(
         {
             "aliases": aliases,
             "database": database,
-            "partition": partition,
+            "entriesPerPartition": entries_per_partition,
             "protect": protect,
             "retention": retention,
             "size": size,
@@ -1754,6 +1757,7 @@ def retire_machine(
     Args:
         capacity: Account and location of the server to retire.
         provider_id: Provider-assigned ID of the server to retire. The environment must already manage it.
+        storage: What becomes of its disks. DigitalOcean and Incus delete the root disk with the server, so state `delete` there.
     """
     return build(
         RetireMachine,
@@ -1785,10 +1789,12 @@ def route(
     Args:
         target: Process, container, or identity endpoint that receives matching requests.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
+        edge: Edge network that publishes the route without opening a port of the ingress machine. Every public route of one hostname states the same edge.
         path: URL path prefix that matches the path and its descendants. Defaults to `/`.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
         subdomain: Subdomain within the DNS zone. Defaults to the zone apex for workloads and `auth` for identity.
-        timeout: Time the reverse proxy waits for an upstream response. Omit to use the proxy's default.
+        timeout: Time the reverse proxy waits for an upstream response. Omit for no limit.
+        visibility: Who the route answers. `public` publishes its hostname in the DNS zone. `private` answers only at the ingress machine's addresses in the environment's networks.
         zone: DNS zone override for this route. Defaults to the environment's zone.
     """
     return build(
@@ -1818,9 +1824,9 @@ def scrape(endpoint: str, service: str, /, *, maximum: Size | None = None, timeo
 
     Args:
         endpoint: Exact HTTP or HTTPS metrics endpoint, including its path.
-        service: Name identifying the service in the captured metrics.
-        maximum: Maximum response size to ingest from this endpoint.
-        timeout: Time allowed for one scrape before recording the endpoint as unavailable.
+        service: Service name in the captured metrics, and any name for a service outside this environment. Use an app's own name to read its metrics beside its containers.
+        maximum: Maximum response size to ingest from this endpoint. Defaults to 16 MiB.
+        timeout: Time allowed for one scrape before recording the endpoint as unavailable. Defaults to the backend's `timeout`, then to one minute.
     """
     return build(Scrape, {"endpoint": endpoint, "service": service, "maximum": maximum, "timeout": timeout})
 
@@ -1923,6 +1929,8 @@ def s3_compatible(bucket: str, /, *, endpoint: str, region: str, credential: str
     """Existing S3-compatible bucket. Remote state requires conditional `PutObject` with `If-Match` and `If-None-Match`.
 
     Args:
+        endpoint: URL of the S3 API without the bucket, such as `https://fra1.digitaloceanspaces.com`.
+        region: Region that signs the requests, as the store documents it.
         credential: Credential variable prefix for the S3-compatible store.
     """
     return build(
@@ -1967,10 +1975,12 @@ def subnet(
     """Declaration that `subnet()` makes.
 
     Args:
+        cidr: Range of the subnet inside a block of its network. New subnets take `/16` to `/28` at AWS and DigitalOcean, and up to `/29` at Azure and Google Cloud.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
-        location: Provider availability zone or region for this subnet.
+        location: AWS Availability Zone or Google Cloud region of the subnet, required for a new one. Omit it at other providers.
+        machines: Machines with an address in the subnet. A provider's machine joins one subnet.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
     return build(
@@ -2011,9 +2021,12 @@ def telemetry(
 
     Args:
         endpoint: Collector base URL. HTTP exporters append the path for each signal.
+        logs: Destination of logs. Defaults to the collector.
+        metrics: Destination of metrics. Defaults to the collector.
         protocol: Export transport. Defaults to OTLP over HTTP with binary protobuf.
         request: Maximum export request size. Defaults to 64 MiB.
         response: Maximum collector response size. Defaults to 4 MiB.
+        traces: Destination of traces. Defaults to the collector.
     """
     return build(
         Telemetry,
@@ -2030,7 +2043,7 @@ def telemetry(
 
 
 class Volume(Declaration):
-    """Docker volume that outlives the containers using it. Declared volumes are unavailable."""
+    """Docker volume for the data of a service instance. It outlives the containers using it. Declared volumes are unavailable."""
 
     __slots__ = ()
 
@@ -2045,14 +2058,14 @@ def volume(
     on: Machine | None = None,
     protect: bool | None = None,
 ) -> Volume:
-    """Docker volume that outlives the containers using it. Declared volumes are unavailable.
+    """Docker volume for the data of a service instance. It outlives the containers using it. Declared volumes are unavailable.
 
     Args:
         name: Unique volume name within its environment. The document writes it as `volume:<name>`.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
-        on: Machine holding the volume. Omit to use the machine of the workload that mounts it.
+        on: Machine holding the volume. Omit to use the machine of the service instance that keeps its data there.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
     return build(
@@ -2091,13 +2104,14 @@ def vpc(
 
     Args:
         name: Unique network name within its environment. The document writes it as `network:<name>`.
-        blocks: Nonoverlapping IPv4 or IPv6 CIDR blocks for the network.
+        blocks: Nonoverlapping IPv4 or IPv6 CIDR blocks for the network. A new AWS VPC takes IPv4 blocks from `/16` to `/28`.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
         operators: Source CIDRs for public SSH on a virtual network this environment creates. Required when a machine in the network exposes SSH.
         peers: Other networks in this environment to peer with. Declare each peering once.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
+        provider: Provider, account and location of the network. Omit it for a private network that already connects the machines.
     """
     return build(
         Vpc,

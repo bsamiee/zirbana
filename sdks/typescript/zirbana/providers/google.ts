@@ -15,22 +15,30 @@ export type CloudSql = {
     readonly tier: string;
 };
 
-/** A Compute Engine instance in a Google Cloud project and zone. Without `image`, the plan prices the offering and creates nothing. */
+/** A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing. */
 export type Compute = {
     /** Credential variable prefix for Google Cloud. */
     readonly credential?: string;
-    readonly externalIp?: boolean;
-    /** The source image resource path for the boot disk. */
-    readonly image?: string;
+    /** Image and network of the instance to create. */
+    readonly launch?: Launch;
     /** The Compute Engine machine type name. */
     readonly machineType: string;
-    /** An existing network resource path. Omit when a subnetwork identifies its network. */
-    readonly network?: string;
     /** The Google Cloud project ID. */
     readonly project: string;
-    readonly subnetwork?: string;
     /** The Compute Engine zone. */
     readonly zone: string;
+};
+
+/** Image and network of a Compute Engine instance to create. */
+export type Launch = {
+    /** Assign a public IPv4 address. */
+    readonly externalIp?: boolean;
+    /** The source image resource path for the boot disk. */
+    readonly image: string;
+    /** An existing network resource path. Omit when a subnetwork identifies its network. */
+    readonly network?: string;
+    /** An existing subnetwork resource path. Omit when a declared subnet assigns this machine. */
+    readonly subnetwork?: string;
 };
 
 export type Zone = {
@@ -48,7 +56,7 @@ export type Zone = {
     readonly protect?: boolean;
 };
 
-/** A Compute Engine instance in a Google Cloud project and zone. Without `image`, the plan prices the offering and creates nothing. */
+/** A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing. */
 function compute(options: Compute): {
     readonly "google.compute": Compute;
 };
@@ -89,7 +97,7 @@ function storage(...stated: unknown[]): unknown {
 }
 
 /**
- * Cloud DNS managed zone in its Google Cloud project. State the managed zone name or ID as `existing` or `adopt`.
+ * Cloud DNS public managed zone in its Google Cloud project. State its name or ID as `existing` or `adopt` when the project holds several zones of the domain.
  *
  * @param domain Domain of the zone. The document writes it as `zone:<domain>`.
  */

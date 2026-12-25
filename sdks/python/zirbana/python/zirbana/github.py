@@ -12,7 +12,7 @@ __all__ = ["Cron", "Delivery", "PreviewPolicy", "Repository", "delivery"]
 
 
 type Cron = str
-"""A five-field GitHub Actions cron expression."""
+"""Cron expression of GitHub Actions in UTC: minute, hour, day, month and weekday, such as `30 5 * * MON-FRI`."""
 
 
 class PreviewPolicy(TypedDict):
