@@ -23,6 +23,7 @@ use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Scope, StateFailure};
 
 use crate::development::checkouts::Checkout;
+use crate::disclosure::Disclose;
 use crate::ownership::unit;
 use crate::storage::refused;
 use crate::{DeploymentError, record};
@@ -95,7 +96,7 @@ pub struct Snapshot {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     releases: BTreeMap<Address, Vec<Committed>>,
     #[serde_as(serialize_as = "Option<Exposed>")]
-    pub(crate) release_key: Option<SecretString>,
+    release_key: Option<SecretString>,
     #[serde(skip)]
     released: BTreeMap<Address, Vec<Request<Address>>>,
     #[serde(skip)]
@@ -103,6 +104,14 @@ pub struct Snapshot {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Disclose for Snapshot {
+    fn disclosed(self) -> Self {
+        let instances = self.services.instances.into_iter().map(|(name, held)| (name, record::Instance { secrets: BTreeMap::new(), shares: BTreeMap::new(), ..held }));
+        let (services, records) = (record::Record { instances: instances.collect() }, self.records.into_iter().map(|(address, record)| (address, record.redacted())).collect());
+        Self { records, services, declared: self.declared.map(|environment| Box::new(environment.disclosed())), release_key: None, ..self }
+    }
+}
 
 impl Snapshot {
     // --- [RECORDS]

@@ -7,16 +7,24 @@ use serde::Serialize;
 use url::Url;
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;
-use zirbana::environment::Backups;
+use zirbana::environment::{Backups, Environment};
 use zirbana::network::{Endpoint, HttpsEndpoint};
 use zirbana::provider::{CompatibleBucket, DatabaseUrl, Store};
+use zirbana::route::{Acme, Ingress};
+use zirbana::telemetry::Scrape;
 use zirbana_accounts::ProviderError;
+use zirbana_docker::DockerError;
+use zirbana_docker::statistics::SampleError;
+use zirbana_machine::MachineError;
 use zirbana_placement::PlanError;
+use zirbana_postgres::PostgresError;
+use zirbana_registry::PinnedImage;
+use zirbana_telemetry::export::DeliveryError;
 use zirbana_telemetry::prometheus::ScrapeError;
+use zirbana_valkey::ValkeyError;
 
 use crate::DeploymentError;
-use crate::record;
-use crate::state::Snapshot;
+use crate::accounts::AccountError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -34,13 +42,11 @@ impl<Keep, On, Image> !Printable for Container<Keep, On, Image> {}
 
 impl<Keep, Scope, On> !Printable for Daemon<Keep, Scope, On> {}
 
-impl Printable for DeploymentError {}
+macro_rules! printed_as_errors {
+    ($($error:ty),+ $(,)?) => { $(impl Printable for $error {})+ };
+}
 
-impl Printable for PlanError {}
-
-impl Printable for ProviderError {}
-
-impl Printable for ScrapeError {}
+printed_as_errors! { AccountError, DeliveryError, DeploymentError, DockerError, MachineError, PlanError, PostgresError, ProviderError, SampleError, ScrapeError, ValkeyError }
 
 pub trait Disclose {
     #[must_use]
@@ -83,13 +89,19 @@ impl<Keep, Scope, On> Disclose for Daemon<Keep, Scope, On> {
 }
 
 impl Disclose for Endpoint {
-    fn disclosed(self) -> Self {
-        let mut shown = Url::clone(self.as_ref());
-        shown.set_query(None);
-        shown.set_fragment(None);
-        let is_shown = shown.set_username("").and_then(|()| shown.set_password(None)).is_ok();
-        shown.as_str().parse().ok().filter(|_| is_shown).unwrap_or(self)
-    }
+    fn disclosed(self) -> Self { address(self.as_ref()).parse().unwrap_or(self) }
+}
+
+impl Disclose for HttpsEndpoint {
+    fn disclosed(self) -> Self { address(self.as_ref()).parse().unwrap_or(self) }
+}
+
+impl Disclose for Ingress {
+    fn disclosed(self) -> Self { Self { certificates: self.certificates.map(|acme| Acme { directory: acme.directory.disclosed(), ..acme }), ..self } }
+}
+
+impl Disclose for PinnedImage {
+    fn disclosed(self) -> Self { Self { credential: None, ..self } }
 }
 
 impl Disclose for Store {
@@ -101,18 +113,28 @@ impl Disclose for Store {
     }
 }
 
+impl Disclose for Scrape {
+    fn disclosed(self) -> Self { Self { endpoint: self.endpoint.disclosed(), ..self } }
+}
+
+impl Disclose for Environment {
+    fn disclosed(self) -> Self {
+        let Self { containers, daemons, prometheus, backup, ingress, .. } = self.clone();
+        Self {
+            containers: containers.into_iter().map(Disclose::disclosed).collect(),
+            daemons: daemons.into_iter().map(Disclose::disclosed).collect(),
+            prometheus: prometheus.into_iter().map(Disclose::disclosed).collect(),
+            backup: backup.disclosed(),
+            ingress: ingress.disclosed(),
+            ..self
+        }
+    }
+}
+
 impl Disclose for Backups {
     fn disclosed(self) -> Self { Self { store: self.store.disclosed(), ..self } }
 }
 
+fn address(url: &Url) -> String { format!("{}{}", url.origin().ascii_serialization(), url.path()) }
+
 fn named<Variable: Ord>(variables: BTreeMap<Variable, String>) -> BTreeMap<Variable, String> { variables.into_keys().map(|name| (name, "<withheld>".to_owned())).collect() }
-
-// --- [STATE]
-
-impl Disclose for Snapshot {
-    fn disclosed(self) -> Self {
-        let instances = self.services.instances.into_iter().map(|(name, held)| (name, record::Instance { secrets: BTreeMap::new(), shares: BTreeMap::new(), ..held }));
-        let (services, records) = (record::Record { instances: instances.collect() }, self.records.into_iter().map(|(address, record)| (address, record.redacted())).collect());
-        Self { records, services, declared: None, release_key: None, ..self }
-    }
-}
