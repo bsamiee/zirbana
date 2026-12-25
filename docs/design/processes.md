@@ -140,7 +140,7 @@ When a machine restarts, Docker starts everything at once. No task runs, no chec
 
 Routes lead to the address each copy had when it was released. When a container starts again, Docker can give it another address, or another port if the proxy is on a different machine. If a route fails after a crash or a reboot, run `apply`, which reads the addresses again. `plan` does not show the difference.
 
-Declared containers are replaced like processes, but their old version is removed. With `lifetime: 'ephemeral'` or `keep: { start: 'manual' }`, Zirbana creates the container and leaves its start to you. Restart `on-failure` needs `manual`, as Docker does not start such a container after a reboot.
+Declared containers are replaced like processes, but their old version is removed. What the image keeps under `VOLUME` stays through new versions and a rename through `aliases`. It is deleted when the container leaves the definition or moves to another machine. With `lifetime: 'ephemeral'` or `keep: { start: 'manual' }`, Zirbana creates the container and leaves its start to you. Restart `on-failure` needs `manual`, as Docker does not start such a container after a reboot.
 
 ## [07]-[NOT_BUILT]
 
