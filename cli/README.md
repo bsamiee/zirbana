@@ -28,7 +28,7 @@ zirbana rollback production
 |  [05]   | `apply`                      | Installs services, containers and daemons that outlast a session       | Apps, which only `up` starts  |
 |  [06]   | `prune`                      | Removes what ended sessions, unused engines and deleted checkouts left | Volumes, which it lists       |
 
-[Development](../docs/design/development.md) explains sessions and how to delete local data. On a machine you deploy to, `prune --system` cleans the engine installed there.
+`prune` prints the engines and checkouts it removed. [Development](../docs/design/development.md) explains sessions and how to delete local data. On a machine you deploy to, `prune --system` cleans the engine installed there.
 
 ### [01.2]-[RELEASES]
 
@@ -118,7 +118,7 @@ Take `main` and `shop_db` from `backup list`, and select one database for `creat
 
 ### [01.7]-[PROGRAMS_AND_AGENTS]
 
-`config` prints the evaluated definition as JSON, and `config --schema` the schema behind it. `mcp` serves the commands of this page to an agent over standard input and output, without `prune` and `telemetry serve`. There, `up` answers once the apps run, and they stay until the server ends or `up` is called again. Agents cannot pass `--apply` to `rollback` or `destroy`. They save the plan with `out` and give the file to `apply`, where your client can ask you. `internal` holds commands that services and libraries start.
+`config` prints the evaluated definition as JSON, and `config --schema` the schema behind it. `mcp` serves the commands of this page to an agent over standard input and output, without `telemetry serve`. There, `up` answers once the apps run, and they stay until `down`, the next `up` or the end of the server. Agents cannot pass `--apply` to `rollback` or `destroy`. They save the plan with `out` and give the file to `apply`, where your client can ask you. `internal` holds commands that services and libraries start.
 
 ## [02]-[OPTIONS]
 
@@ -131,6 +131,14 @@ Take `main` and `shop_db` from `backup list`, and select one database for `creat
 |  [05]   | `--parallel <number>`  | Your processors        | Limits steps at once on each machine, but not apps released at once |
 
 Both time limits bound only the start of `up`, `exec`, `connect`, `logs --follow` and `telemetry probe --watch`. After that, these run until they end or you stop them. `prune` reads no definition, so `--timeout` alone limits it.
+
+Installed in a Python virtual environment, `zirbana` runs `backend.py` with that environment's Python, also before you activate it. To complete commands, options and files with Tab, add the line of your shell to its start file, in `zsh` after `compinit`:
+
+```sh
+source <(ZIRBANA_COMPLETE=bash zirbana)
+source <(ZIRBANA_COMPLETE=zsh zirbana)
+ZIRBANA_COMPLETE=fish zirbana | source
+```
 
 Commands read credentials from their environment, and `plan` names each one that is missing.
 

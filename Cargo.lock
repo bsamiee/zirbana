@@ -192,12 +192,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
-name = "ascii"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d92bec98840b8f03a5ff5413de5293bfcd8bf96467cf5452609f939ec6f5de16"
-
-[[package]]
 name = "asn1-rs"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1573,12 +1567,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "chunked_transfer"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e4de3bc4ea267985becf712dc6d9eed8b04c953b3fcfb339ebc87acd9804901"
-
-[[package]]
 name = "cipher"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1619,6 +1607,18 @@ dependencies = [
  "anstyle",
  "clap_lex",
  "strsim",
+]
+
+[[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
+ "clap_lex",
+ "is_executable",
+ "shlex",
 ]
 
 [[package]]
@@ -2298,6 +2298,15 @@ dependencies = [
  "crypto-common 0.2.2",
  "ctutils",
  "zeroize",
+]
+
+[[package]]
+name = "digest-io"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2de63d600bc7fab91180bc17385f29b342468dc8ef2af09dceba450a293de3da"
+dependencies = [
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -4401,12 +4410,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "http-range-header"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b9da4ef94fe6551507165b22e3685e13c3bb5fbcabb64d38615c80b44c85d2be"
-
-[[package]]
 name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4722,6 +4725,15 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 dependencies = [
  "schemars 1.2.3",
  "serde",
+]
+
+[[package]]
+name = "is_executable"
+version = "1.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82cb6a9f675da968c63b6208c641b9dca58fc0133ae53375736b1767b0cab8bd"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8046,18 +8058,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tiny_http"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "389915df6413a2e74fb181895f933386023c71110878cd0825588928e64cdc82"
-dependencies = [
- "ascii",
- "chunked_transfer",
- "httpdate",
- "log",
-]
-
-[[package]]
 name = "tinystr"
 version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9446,6 +9446,7 @@ dependencies = [
  "strum 0.28.0",
  "thiserror 2.0.24",
  "url",
+ "zirbana-service-manager",
 ]
 
 [[package]]
@@ -9603,6 +9604,7 @@ dependencies = [
  "jsonc-parser",
  "nodejs-semver",
  "nonempty-collections",
+ "nutype",
  "oci-spec",
  "prost",
  "rstest",
@@ -9621,7 +9623,7 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tonic",
  "tonic-health",
- "tower-service",
+ "tower",
  "tracing",
  "url",
  "uuid",
@@ -9645,6 +9647,7 @@ dependencies = [
  "bollard",
  "clap",
  "clap-verbosity-flag",
+ "clap_complete",
  "derive_more",
  "flate2",
  "fs-err",
@@ -9671,13 +9674,13 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "shlex",
  "sqlx",
  "sysexits",
  "tar",
  "temp-env",
  "tempfile",
  "thiserror 2.0.24",
- "tiny_http",
  "tokio",
  "tokio-util",
  "toml 1.2.3+spec-1.1.0",
@@ -9951,6 +9954,7 @@ dependencies = [
  "azure_core",
  "base64 0.23.1",
  "derive_more",
+ "fs-err",
  "futures",
  "google-cloud-dns-v1",
  "google-cloud-gax",
@@ -9963,6 +9967,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
+ "tempfile",
  "thiserror 2.0.24",
  "tokio",
  "uuid",
@@ -9995,7 +10000,6 @@ dependencies = [
  "petgraph",
  "procfs-core",
  "proptest",
- "regex-syntax",
  "rstest",
  "rustix",
  "secrecy",
@@ -10281,11 +10285,13 @@ dependencies = [
  "derive_more",
  "fs-err",
  "futures",
+ "itertools 0.16.0",
  "jiff 1.1.1",
  "rmcp",
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
@@ -10424,7 +10430,9 @@ name = "zirbana-postgres"
 version = "0.0.0"
 dependencies = [
  "backon",
+ "base64 0.23.1",
  "bollard",
+ "bytesize",
  "derive_more",
  "fs-err",
  "futures",
@@ -10436,6 +10444,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry-semantic-conventions",
+ "pbkdf2",
  "petgraph",
  "proptest",
  "rand 0.10.5",
@@ -10444,9 +10453,11 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "sha2",
  "sqlx",
  "sqlx-core",
  "sqlx-postgres",
+ "stringprep",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
@@ -10529,24 +10540,26 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "derive_more",
+ "digest-io",
  "docker_credential",
  "flate2",
  "fs-err",
  "futures",
  "hex",
- "hmac-sha256",
- "http-range-header",
+ "http",
+ "http-auth",
  "hyper",
- "hyper-util",
  "itertools 0.16.0",
  "oci-client",
  "oci-spec",
+ "reqwest",
  "rstest",
  "secrecy",
  "serde",
  "serde_jcs",
  "serde_json",
  "serde_path_to_error",
+ "sha2",
  "tar",
  "tempfile",
  "thiserror 2.0.24",
@@ -10555,7 +10568,6 @@ dependencies = [
  "uuid",
  "zirbana-docker-tests",
  "zirbana-faults",
- "zirbana-filesystem",
 ]
 
 [[package]]
@@ -10585,6 +10597,7 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "url",
  "zirbana-docker-tests",
+ "zirbana-faults",
 ]
 
 [[package]]

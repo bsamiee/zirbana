@@ -115,7 +115,9 @@ pub async fn scrape(client: &Client, endpoint: &Url, timeout: Duration, max_byte
     let response = request.send().await.map_err(reqwest::Error::without_url)?;
     let (status, media) = (response.status(), response.headers().get(CONTENT_TYPE).cloned());
     let body = read_body(response, usize::try_from(max_bytes.get()).unwrap_or(usize::MAX)).await.map(|read| read.map(Collected::to_bytes));
-    let message = || body.as_ref().ok().and_then(Option::as_deref).map(String::from_utf8_lossy).map_or_default(|text| text.split_at(text.floor_char_boundary(4096)).0.trim().to_owned());
+    let is_plain = endpoint.query().is_none() && endpoint.username().is_empty() && endpoint.password().is_none();
+    let answered = || body.as_ref().ok().and_then(Option::as_deref).filter(|_| is_plain).map(String::from_utf8_lossy);
+    let message = || answered().map_or_default(|text| text.split_at(text.floor_char_boundary(4096)).0.trim().to_owned());
     status.is_success().ok_or_else(|| ScrapeError::Status { status, message: message() })?;
     let format = media.as_ref().map(exposition_format).transpose()?;
     let exposition = body?.ok_or(ScrapeError::Size(max_bytes.get()))?;
