@@ -10044,6 +10044,7 @@ dependencies = [
  "zirbana-monitoring",
  "zirbana-object-storage",
  "zirbana-placement",
+ "zirbana-placement-tests",
  "zirbana-postgres",
  "zirbana-provisioning",
  "zirbana-registry",
