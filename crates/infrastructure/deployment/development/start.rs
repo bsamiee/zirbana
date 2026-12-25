@@ -219,7 +219,7 @@ impl<'run> Starting<'run> {
             drawing.await?;
             let mut session = self.session.lock();
             session.moved = replaced.into_iter().chain(core::mem::take(&mut session.moved)).collect();
-            Ok((record, operations))
+            Ok(operations)
         };
         start(docker, project, *bound, &services.reserved_ports(), prepare, self.claim, step).await
     }
