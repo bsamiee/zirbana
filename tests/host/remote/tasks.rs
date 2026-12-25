@@ -126,7 +126,8 @@ async fn a_failed_task_holds_its_app_back_until_it_is_settled_and_then_runs_agai
 #[case::running("sleep 8")]
 #[tokio::test]
 async fn a_task_of_an_app_that_moved_ends_where_it_started_before_the_next_release_runs_its_own(#[case] script: &str) -> Result<(), Box<dyn Error>> {
-    let (web, edge) = tokio::try_join!(Machine::start("leaving"), Machine::start("entering"))?;
+    let (web, edge) = tokio::join!(Machine::start("leaving"), Machine::start("entering"));
+    let (web, edge) = (web?, edge?);
     edge.exec(&["sh", "-ec", "cat /proc/sys/kernel/random/uuid > /etc/boot && mount --bind /etc/boot /proc/sys/kernel/random/boot_id"])?;
     let define = |command: &str, on: &str| {
         let environment = json!({ "machines": [web.named("machine:web"), edge.named("machine:edge")], "place": [{ "workload": "app:web/process:work", "on": on }] });

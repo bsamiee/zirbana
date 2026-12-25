@@ -80,12 +80,12 @@ impl Inventory {
             differences("large object", &expected_objects, &objects, |count| json!(count)),
             differences("database setting", &self.locale, &restored.locale, |setting| json!(setting)),
             differences("position of sequence", &self.sequences, &reached, |position| json!(position)),
-            differences("rows of", &expected, &rows, |rows| json!(rows)),
+            differences("rows of", &expected, &rows, |count| json!(count)),
         ];
         NEVec::try_from_vec(lost.concat()).map_or(Ok(()), |differences| Err(PostgresError::Restore(differences)))?;
         let changed = [
             differences("extension", &self.extensions, &restored.extensions, |(version, definition)| json!({ "version": version, "definition": definition })),
-            differences("extension rows of", &expected_supplied, &supplied, |rows| json!(rows)),
+            differences("extension rows of", &expected_supplied, &supplied, |count| json!(count)),
             differences("materialized view", &self.views, &restored.views, |populated| json!({ "populated": populated })),
             differences("subscription", &self.subscriptions, &restored.subscriptions, |slot| json!({ "slot": slot })),
         ];
