@@ -84,8 +84,8 @@ async fn a_migration_that_failed_or_is_lost_is_not_run_again_and_the_released_ve
     repeats("a migration that exits 3").await?;
 
     release("hanging", "sleep 600", "2s")?;
-    let ended = repeats("a migration that takes longer than it may").await?;
-    assert!(ended.iter().any(|failure| failure.contains("it passed its `timeout`")), "{ended:?}");
+    let overdue = repeats("a migration that takes longer than it may").await?;
+    assert!(overdue.iter().any(|failure| failure.contains("it passed its `timeout`")), "{overdue:?}");
 
     release("lost", "mkfifo /gate && read _ < /gate", "5m")?;
     let ended = until_awaited(&machine)?.until_killed(machine.engine(&["apply", "production"]).output()).await;
