@@ -3,19 +3,18 @@ use std::os::unix::process::CommandExt;
 use std::process::ExitCode;
 use std::{env, io};
 
-use futures::future::LocalBoxFuture;
 use jiff::Timestamp;
 use secrecy::SecretString;
 use zirbana::project::Document;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::development::Session;
 use zirbana_deployment::host::{Engine, Host, Run, STARTED};
-use zirbana_deployment::requests::{Connect, Exec, Logs, Request, answer, defined};
+use zirbana_deployment::requests::{self, Request, defined};
 use zirbana_machine::docker::{GROUP, with_group};
 use zirbana_terminal::program::{Runtime, log};
 
 use crate::arguments::{Arguments, Command, Project, Report, Requested};
-use crate::errors::{Action, CliError};
+use crate::errors::CliError;
 use crate::output::{Output, print};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -29,7 +28,7 @@ impl Project {
     fn host(self) -> Result<Host, CliError> {
         let credential = |name| env::var(name).ok().filter(|value| !value.is_empty()).map(SecretString::from);
         Ok(Host {
-            root: fs_err::canonicalize(self.directory.unwrap_or_else(|| ".".into())).map_err(|source| CliError::Io { action: Action::Directory, source })?,
+            root: fs_err::canonicalize(self.directory.unwrap_or_else(|| ".".into())).map_err(CliError::during("resolve the project directory"))?,
             home: self.home.ok_or(CliError::MissingHome)?.components().collect(),
             path: self.path,
             engine: engine()?,
@@ -39,25 +38,27 @@ impl Project {
         })
     }
 
-    fn run(self, command: &'static str, operation: Box<dyn for<'run> FnOnce(&'run Run, &'run Host) -> LocalBoxFuture<'run, Result<ExitCode, DeploymentError>>>) -> Result<ExitCode, CliError> {
+    fn run(self, command: &'static str, operation: impl AsyncFnOnce(&Run, &Host) -> Result<ExitCode, DeploymentError>) -> Result<ExitCode, CliError> {
         let within = self.within;
         let host = self.host()?;
         blocked(async {
             let run = Run::new(command, host.started).with_signals()?.within(within);
-            Ok(operation(&run, &host).await?)
+            Ok(Box::pin(operation(&run, &host)).await?)
         })
     }
 
     pub(crate) fn answer<R: Request>(self, Report { request, format }: Report<R>) -> Result<ExitCode, CliError> {
-        self.run(R::NAME, Box::new(|run, host| Box::pin(async move { answer(request, run, host, &mut Output::from(format)).await.map(|()| ExitCode::SUCCESS) })))
+        self.run(R::NAME, async |run, host| request.answer(run, host, &mut Output::from(format)).await.map(|()| ExitCode::SUCCESS))
     }
+
+    pub(crate) fn attach<C: requests::Command>(self, command: C) -> Result<ExitCode, CliError> { self.run(C::NAME, async |run, host| command.attach(run, host).await.map(Into::into)) }
 }
 
 pub(crate) fn execute(Arguments { command, project, verbosity, log: directives }: Arguments) -> Result<ExitCode, CliError> {
     log(verbosity.tracing_level_filter(), directives.as_deref())?;
     let started = project.started.unwrap_or_else(Timestamp::now);
     match dispatch(command, Project { started: Some(started), ..project }) {
-        Err(CliError::Deployment(DeploymentError::Regroup)) => Err(CliError::Io { action: Action::Regroup, source: regroup(started) }),
+        Err(CliError::Deployment(DeploymentError::Regroup)) => Err(CliError::during("restart under the Docker group")(regroup(started))),
         finished => finished,
     }
 }
@@ -65,13 +66,9 @@ pub(crate) fn execute(Arguments { command, project, verbosity, log: directives }
 fn dispatch(command: Command, project: Project) -> Result<ExitCode, CliError> {
     match command {
         Command::Request(Requested(request)) => request(project),
-        Command::Connect(connect) => project.run(Connect::NAME, Box::new(|run, host| Box::pin(async move { connect.attach(run, host).await.map(Into::into) }))),
-        Command::Exec(exec) => project.run(Exec::NAME, Box::new(|run, host| Box::pin(async move { exec.attach(run, host).await.map(Into::into) }))),
-        Command::Logs(logs) =>
-            project.run(Logs::NAME, Box::new(|run, host| Box::pin(async move { logs.read(run, host, (tokio::io::stdout(), tokio::io::stderr())).await.map(|()| ExitCode::SUCCESS) }))),
         Command::Up => up(project),
         Command::Config { schema: true } => Ok(print(format!("{}\n", serde_json::json!(Document::schema())).as_bytes())?).map(|()| ExitCode::SUCCESS),
-        Command::Config { schema: false } => project.run("config", Box::new(|run, host| Box::pin(defined(run, host, async |_, definition| print(definition.bytes()).map(|()| ExitCode::SUCCESS))))),
+        Command::Config { schema: false } => project.run("config", async |run, host| defined(run, host, async |_, definition| print(definition.bytes()).map(|()| ExitCode::SUCCESS)).await),
         Command::Mcp => serve::mcp(project),
         Command::Prune { system } => internal::prune(project, system),
         Command::Internal(command) => internal::execute(project, command),
@@ -79,21 +76,19 @@ fn dispatch(command: Command, project: Project) -> Result<ExitCode, CliError> {
 }
 
 fn up(project: Project) -> Result<ExitCode, CliError> {
-    project.run(
-        "up",
-        Box::new(|lifetime, host| {
-            Box::pin(defined(lifetime, host, async |run, definition| {
-                let session = Box::pin(Session::start(run, definition.document(), host)).await?;
-                print(session.to_string().as_bytes())?;
-                session.hold(run).await.map(|()| ExitCode::SUCCESS)
-            }))
-        }),
-    )
+    project.run("up", async |lifetime, host| {
+        defined(lifetime, host, async |run, definition| {
+            let session = Box::pin(Session::start(run, definition.document(), host)).await?;
+            print(session.to_string().as_bytes())?;
+            session.hold(run).await.map(|()| ExitCode::SUCCESS)
+        })
+        .await
+    })
 }
 
-fn blocked<T>(work: impl Future<Output = Result<T, CliError>>) -> Result<T, CliError> { Runtime::Current.block_on(work).map_err(|source| CliError::Io { action: Action::Runtime, source })? }
+fn blocked<T>(work: impl Future<Output = Result<T, CliError>>) -> Result<T, CliError> { Runtime::Current.block_on(work).map_err(CliError::during("start a runtime"))? }
 
-fn engine() -> Result<Engine, CliError> { env::current_exe().and_then(Engine::read).map_err(|source| CliError::Io { action: Action::Engine, source }) }
+fn engine() -> Result<Engine, CliError> { env::current_exe().and_then(Engine::read).map_err(CliError::during("locate the engine executable")) }
 
 #[expect(clippy::disallowed_methods, reason = "The process restarts with the arguments it was given")]
 fn regroup(started: Timestamp) -> io::Error {

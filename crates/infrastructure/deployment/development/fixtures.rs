@@ -1,3 +1,4 @@
+use core::time::Duration;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,20 +8,24 @@ use secrecy::SecretString;
 use zirbana::hosting::ServiceKind;
 use zirbana::resource::Request;
 use zirbana::resource::connection::Property;
+use zirbana::resource::postgres::Postgres;
 use zirbana_docker::{Docker, projects};
-use zirbana_leases::{Isolation, LeaseRequest};
+use zirbana_leases::{Isolation, LeaseKey, LeaseRequest, ReleaseMode};
 use zirbana_placement::catalog::{ServiceEngine, instance};
 use zirbana_placement::connection::{Connection, outputs};
 use zirbana_placement::postgres::{POOLER_PORT, PORT, installation};
 use zirbana_postgres::docker::{self, Fixture, FixtureDatabase};
 use zirbana_postgres::schema::read;
+use zirbana_postgres::statements::Description;
 
 use crate::development::checkouts::registered;
 use crate::development::cleanup::entries;
+use crate::development::{guest, sessions};
+use crate::host::Host;
 use crate::host::paths::{Directory, EngineHome, Location, path_digest};
 use crate::services::postgres::schemas::SchemaInput;
 use crate::services::postgres::{self, InstalledServer, RESERVED_SCHEMAS, requested_extensions, written};
-use crate::{DeploymentError, ownership};
+use crate::{DeploymentError, Exchange, ownership};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -79,4 +84,24 @@ pub(crate) async fn source_root(home: &Path) -> Result<PathBuf, DeploymentError>
         }
     }
     Ok(working)
+}
+
+pub async fn describe(root: &Path, host: &Host, postgres: &Postgres, statements: BTreeMap<String, String>) -> Result<Vec<(String, Description)>, DeploymentError> {
+    if statements.is_empty() {
+        return Ok(Vec::new());
+    }
+    let home = EngineHome::User(&host.home);
+    let docker = guest::connect(home).await?;
+    let key = LeaseKey::of_this_process().map_err(|source| DeploymentError::Session { exchange: Exchange::Hold, source })?;
+    let owner = ownership::session(home, &host.engine.version, key.as_ref())?;
+    let mut holding = sessions::held(&host.home, &host.engine, &key).await?;
+    let result = async {
+        let mut fixture = lease(&docker, home, &owner, root, LeaseRequest::new(Request::Postgres(postgres.clone()), Isolation::Shared)).await?;
+        let lock_timeout = postgres.structure.as_ref().map_or(Duration::from_secs(3), |structure| structure.lock_timeout.into());
+        let described = fixture.describe(statements, lock_timeout).await.map_err(DeploymentError::from);
+        DeploymentError::cleaned(described, fixture.release().await.map_err(DeploymentError::from))
+    }
+    .await;
+    let release = holding.release(&key, ReleaseMode::Immediate).await.map_err(|source| DeploymentError::Session { exchange: Exchange::Fixture, source });
+    DeploymentError::cleaned(result, release)
 }

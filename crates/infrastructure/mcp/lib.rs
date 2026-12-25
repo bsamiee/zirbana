@@ -1,6 +1,5 @@
 #![feature(error_reporter)]
 
-mod resources;
 mod server;
 mod tools;
 

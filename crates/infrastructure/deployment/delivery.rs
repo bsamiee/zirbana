@@ -24,7 +24,8 @@ use crate::definition::packages::{Installed, install};
 use crate::definition::{Definition, DefinitionError};
 use crate::host::{Host, Run};
 use crate::plan::{Apps, Proposal, Target};
-use crate::requests::{Reply, deployed};
+use crate::requests::Reply;
+use crate::requests::releases::deployed;
 use crate::rollout::Promotion;
 use crate::state::{ClaimStore, ReleaseSource};
 
