@@ -176,14 +176,14 @@ Streams and unnamed queues are stored under the app and key, here `shop_events`.
 
 ## [08]-[RETENTION_AND_REMOVAL]
 
-| [INDEX] | [STORED]              | [KEPT]                                                                |
-| :-----: | :-------------------- | :-------------------------------------------------------------------- |
-|  [01]   | Unfinished job        | Until it ends                                                         |
-|  [02]   | Ended job, payload    | `retention` of the queue from its end, 7 days by default              |
-|  [03]   | Dead letter           | `retention` of the queue from its end                                 |
-|  [04]   | Signal                | `retention` of the queue, longer while an older job is unfinished     |
-|  [05]   | Stream record         | `retention` of the stream from its send, 7 days by default, or `size` |
-|  [06]   | Message in the outbox | Until delivered, and 1 day after                                      |
+| [INDEX] | [STORED]              | [KEPT]                                                                     |
+| :-----: | :-------------------- | :------------------------------------------------------------------------- |
+|  [01]   | Unfinished job        | Until it ends                                                              |
+|  [02]   | Ended job, payload    | `retention` of the queue from its end, 7 days by default                   |
+|  [03]   | Dead letter           | `retention` of the queue from its end                                      |
+|  [04]   | Signal                | `retention` of the queue, longer while an older job or dead letter is kept |
+|  [05]   | Stream record         | `retention` of the stream from its send, 7 days by default, or `size`      |
+|  [06]   | Message in the outbox | Until delivered, and 1 day after                                           |
 
 Restoring one database takes it back in time alone, and the other keeps what came later:
 - Receiving database: jobs that ended after the backup run again. The relay sends again what it delivered within the last day
