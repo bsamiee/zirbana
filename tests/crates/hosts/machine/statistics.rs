@@ -7,7 +7,8 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use opentelemetry_proto::tonic::metrics::v1::metric::Data;
 use zirbana_machine::Machine;
-use zirbana_machine::facts::{Activity, Fact, FilesystemUsage, Host, Memory, Swap};
+use zirbana_machine::facts::storage::Filesystem;
+use zirbana_machine::facts::{Activity, Fact, Host, Memory, Swap};
 use zirbana_telemetry::metrics::points;
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -17,10 +18,19 @@ async fn the_states_of_a_capacity_add_up_to_its_limit_and_an_unread_fact_is_no_m
     let (machine, observed) = (Machine::Local, "2026-12-23T10:00:00Z".parse::<Timestamp>()?);
     let capacity = |bytes| NonZero::new(bytes).ok_or("a capacity holds a byte");
     let memory = Memory { total: capacity(8_192)?, available: Some(2_048), swap: Some(Swap { total: capacity(4_096)?, free: 1_024 }) };
-    let disk =
-        |mount: &str, used_bytes| FilesystemUsage { device: "/dev/vdb".into(), kind: "ext4".into(), mount: mount.into(), read_only: false, capacity_bytes: 1_000, used_bytes, available_bytes: 350 };
+    let disk = |mount: &str, free_bytes| Filesystem {
+        device: "/dev/vdb".into(),
+        kind: "ext4".into(),
+        mount: mount.into(),
+        options: "rw".into(),
+        capacity_bytes: 1_000,
+        free_bytes,
+        available_bytes: 350,
+        total_inodes: 0,
+        free_inodes: 0,
+    };
     let host = Host::observe(&machine).await?;
-    let host = Host { memory: Fact(Ok(memory)), activity: Activity { filesystems: Fact(Ok(vec![disk("/", 600), disk("/srv", 650)])), ..host.activity }, ..host };
+    let host = Host { memory: Fact(Ok(memory)), activity: Activity { filesystems: Fact(Ok(vec![disk("/", 400), disk("/srv", 350)])), ..host.activity }, ..host };
     let metrics = host.metrics(observed).collect::<Vec<_>>();
     let sums = |name: &str| {
         let held = metrics.iter().filter(|metric| metric.name == name).flat_map(points).map(|point| {
