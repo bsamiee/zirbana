@@ -28,6 +28,7 @@ use zirbana_accounts::{Provider, ProviderError};
 use zirbana::reference::{Address, Segment};
 use zirbana_deployment::record::{CredentialKind, CredentialRequest, Instance, Record, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
 use zirbana_deployment::{Cancel, DeploymentError, FailureClass, RecordError, site_configuration};
+use zirbana_docker::containers::ports;
 use zirbana_placement::catalog::Generated;
 use zirbana_provisioning::execution::{ChangeError, Fault, Pending};
 use zirbana_state::StateFailure;
@@ -209,7 +210,12 @@ fn a_wanted_port_moves_only_when_docker_a_stranger_or_a_neighbor_has_it(
     }
     let asked = wanted.into_iter().map(parsed).collect::<Result<BTreeSet<_>, _>>()?;
 
-    let (assigned, replaced) = assign_ports(record, asked.iter().map(|(name, port)| (name, *port)), &among(&[Holder::Published, Holder::Refused]), &among(&[Holder::Refused]))?;
+    let reserve = async |port: Option<NonZero<u16>>| match port {
+        Some(port) => ports::reserve(port).map(|held| held.map(|held| (port, held))),
+        None => ports::unused(&BTreeSet::new()).next().transpose(),
+    };
+    let (published, refused) = (among(&[Holder::Published, Holder::Refused]), among(&[Holder::Refused]));
+    let (assigned, replaced, _) = futures::executor::block_on(assign_ports(record, asked.iter().map(|(name, port)| (name, *port)), &published, &refused, reserve))?;
     let after = assigned.instances.iter().flat_map(|(name, held)| held.ports.iter().map(move |(port, native)| ((name.clone(), *port), *native))).collect::<BTreeMap<_, _>>();
     prop_assert_eq!(after.keys().collect::<BTreeSet<_>>(), before.keys().chain(&asked).collect::<BTreeSet<_>>(), "each recorded or wanted slot has a port");
     let moved = before.iter().filter(|(slot, native)| after.get(*slot) != Some(*native)).map(|(slot, native)| (slot.clone(), *native)).collect::<BTreeMap<_, _>>();
