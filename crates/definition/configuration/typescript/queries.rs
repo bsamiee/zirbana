@@ -1,3 +1,5 @@
+use core::iter;
+
 use genco::lang::js;
 use genco::quote;
 use genco::tokens::static_literal;
@@ -36,25 +38,26 @@ pub(crate) fn render(queries: &[Query<'_>], typed: bool) -> Result<js::Tokens, Q
 }
 
 fn operation(query: &Query<'_>, typed: bool) -> js::Tokens {
-    let (Description { name, columns, .. }, parameters) = (&query.description, &query.parameters('$'));
-    let listed = |Values { node, is_array, .. }: &Values| node.map(|held| if *is_array { format!("List<{held}>") } else { held.to_owned() });
+    let Description { name, parameters, columns } = &query.description;
+    let listed = |Values { node, is_array, .. }: Values| node.map(|held| if is_array { format!("List<{held}>") } else { held.to_owned() });
+    let numbered = &(1..=parameters.len()).map(|index| format!("${index}")).collect::<Vec<_>>();
     let statement = query.statement.replace('\\', r"\\").replace('`', r"\`").replace("${", r"\${").replace('\r', r"\r");
     quote! {
         $name: $(if typed { <Client extends postgres.ISql<{}>> })(
             sql$(if typed { : Client }),
-            $(for (number, values) in parameters =>
-                $(let [accepted, _] = listed(values))
+            $(for (number, data_type) in iter::zip(numbered, parameters) =>
+                $(let [accepted, _] = listed(data_type.into()))
                 $number$(if typed { : $accepted | postgres.Parameter<unknown> | null }),
                 $['\r']
             )
         )$(if typed =>
             : Query<Client, {
                 $(for column in columns =>
-                    $(let [_, returned] = listed(&(&column.data_type).into()))
+                    $(let [_, returned] = listed((&column.data_type).into()))
                     readonly $(Value::from(column.name.as_str()).to_string()): $returned$(if column.is_nullable { $[' ']| null });
                     $['\r']
                 )
             }>
-        ) => query(sql, [$(parameters.iter().map(|(number, _)| number).join(", "))], $(format!("`\\\n{statement}`")))
+        ) => query(sql, [$(numbered.join(", "))], $(format!("`\\\n{statement}`")))
     }
 }

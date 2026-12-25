@@ -145,9 +145,9 @@ try
         Action<Job<JsonElement>, Exception> failed = (job, error) => { lock (seen) seen.Add($"{job.Id} {error.GetType().Name}"); };
         await (args[1] is "subscribe"
             ? engine.SubscribeAsync(
-                new StreamConnection<Order>(new("postgres", "postgresql://direct", "postgresql://pool", "shop_events", "shop", false)), "thumbnails", handle, new() { From = InitialPosition.At(12), Json = JsonSerializerOptions.Web }, stop.Token)
+                new MessageConnection<StreamConnection, Order>(new("postgres", "postgresql://direct", "postgresql://pool", "shop_events", "shop", false)), "thumbnails", handle, new() { From = InitialPosition.At(12), Json = JsonSerializerOptions.Web }, stop.Token)
             : engine.WorkAsync(
-                new QueueReceiverConnection<Order>(new("postgres", "postgresql://direct", "postgresql://pool", "receipts", false)),
+                new MessageConnection<QueueReceiverConnection, Order>(new("postgres", "postgresql://direct", "postgresql://pool", "receipts", false)),
                 handle,
                 new() { Json = JsonSerializerOptions.Web, Failed = failed, Schedules = args[1] is "schedule" ? [new("0 4 * * * [Europe/Vienna]", "digest", MissedTimes.Skip), new("@hourly")] : [] },
                 stop.Token));

@@ -7,7 +7,6 @@ pub mod postgres;
 #[cfg(feature = "resources")]
 pub mod resources;
 
-mod duration;
 mod errors;
 mod job;
 mod memory;
@@ -15,7 +14,6 @@ mod schedule;
 mod worker;
 mod workflow;
 
-pub use duration::{DurationError, PositiveDuration};
 pub use errors::{ErrorCode, JobsError, StepError};
 pub use job::{
     Cancellation, CancellationReason, Completion, DeadLetter, DeadLetterCause, DeadLetterFilter, Envelope, GroupChange, InitialPosition, JobStatus, Lease, NewJob, Outcome, Replay, StreamOrigin,
@@ -23,6 +21,6 @@ pub use job::{
 pub use memory::MemoryQueue;
 #[cfg(feature = "postgres")]
 pub use postgres::Postgres;
-pub use schedule::{Cron, DstRule, MissedTimes, Schedule, ScheduleError};
+pub use schedule::{Cron, DstRule, DurationError, MissedTimes, PositiveDuration, Schedule, ScheduleError};
 pub use worker::{RetryPolicy, Worker, WorkerConfig, WorkerEvent};
 pub use workflow::{Delivery, Operation, OperationKind, SignalResult};

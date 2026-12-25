@@ -34,7 +34,7 @@ pub(crate) trait Store: Send + Sync + 'static {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Worker {
-    pub(crate) fn spawn(store: impl Store, mut notified: watch::Receiver<()>, config: WorkerConfig) -> Self {
+    pub(crate) fn spawn(store: impl Store, mut notified: watch::Receiver<impl Send + Sync + 'static>, config: WorkerConfig) -> Self {
         let (config, stopping) = (Arc::new(config), CancellationToken::new());
         let (inputs, mut received) = mpsc::unbounded_channel();
         let (delivered, events) = mpsc::channel(1);

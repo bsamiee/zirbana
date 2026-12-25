@@ -83,7 +83,7 @@ def place_order(order: str) -> None:
 
 On an `AsyncConnection`, await `send`. On a connection with `autocommit`, open a transaction first, or the job stays when a later statement fails.
 
-State the JSON Schema of the messages as `message` of the queue or stream in the definition. For a type checker, `send` then accepts that type alone, and `job.payload` of a `Job[Receipts]` has it. The types check your code, not the jobs a queue already holds. Without a schema, both are `object`.
+State the JSON Schema of the messages as `message` of the queue or stream in the definition. For a type checker, `send` then accepts that type alone, and `job.payload` of a `Job[ReceiptsMessage]` has it. The types check your code, not the jobs a queue already holds. Without a schema, both are `object`.
 
 `work` runs an async handler for each job of a queue the app receives. Here `deliver` is a function of the app.
 

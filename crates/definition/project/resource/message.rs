@@ -1,3 +1,4 @@
+use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
@@ -11,30 +12,39 @@ use crate::schema::{record, words};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
-#[serde(try_from = "Keywords", into = "Keywords")]
-#[schemars(description = "JSON Schema of a value. State one type: `type` with its `properties` or `items`, `enum`, `const`, `anyOf` or `oneOf`.")]
+#[serde(try_from = "Keywords")]
+#[schemars(with = "Keywords", description = "JSON Schema of a value. State one type: `type` with its `properties` or `items`, `enum`, `const`, `anyOf` or `oneOf`.")]
 pub struct Message {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    #[serde(flatten)]
     pub form: Form,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
 pub enum Form {
-    Object(BTreeMap<String, Property>),
-    Array(Box<Message>),
+    Object {
+        properties: BTreeMap<String, Message>,
+        required: BTreeSet<String>,
+    },
+    Array {
+        items: Box<Message>,
+    },
     String,
     Number,
     Integer,
     Boolean,
     Null,
-    Constant(NEVec<Setting>),
-    Union(NEVec<Message>),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Property {
-    pub is_required: bool,
-    pub message: Message,
+    #[serde(untagged)]
+    Constant {
+        r#enum: NEVec<Setting>,
+    },
+    #[serde(untagged)]
+    Union {
+        #[serde(rename = "anyOf")]
+        any_of: NEVec<Message>,
+    },
 }
 
 impl TryFrom<Keywords> for Message {
@@ -43,23 +53,13 @@ impl TryFrom<Keywords> for Message {
     fn try_from(Keywords { description, r#type, properties, required, items, r#enum, r#const, any_of, one_of }: Keywords) -> Result<Self, Self::Error> {
         let is_declared = required.iter().all(|name| properties.as_ref().is_some_and(|fields| fields.contains_key(name)));
         is_declared.ok_or("lists a name under `required` that its `properties` lack")?;
-        let property = |(name, message): (String, Self)| {
-            let is_required = required.contains(&name);
-            (name, Property { is_required, message })
-        };
-        let stated = [
-            properties.map(|fields| Form::Object(fields.into_iter().map(property).collect())),
-            items.map(Form::Array),
-            r#enum.map(Form::Constant),
-            r#const.map(NEVec::new).map(Form::Constant),
-            any_of.map(Form::Union),
-            one_of.map(Form::Union),
-        ];
-        let stated = stated.into_iter().flatten().at_most_one().map_err(|_| "states more than one type. Give each its own schema under `anyOf`")?;
+        let composed = iter::chain(properties.map(|properties| Form::Object { properties, required }), items.map(|items| Form::Array { items }));
+        let constants = iter::chain(r#enum, r#const.map(NEVec::new)).map(|r#enum| Form::Constant { r#enum });
+        let unions = iter::chain(any_of, one_of).map(|any_of| Form::Union { any_of });
+        let stated = composed.chain(constants).chain(unions).at_most_one().map_err(|_| "states more than one type. Give each its own schema under `anyOf`")?;
         let form = match (r#type, stated) {
-            (None | Some(JsonType::Object), Some(form @ Form::Object(_))) | (None | Some(JsonType::Array), Some(form @ Form::Array(_))) | (None, Some(form @ (Form::Constant(_) | Form::Union(_)))) =>
-                Ok(form),
-            (Some(word), Some(Form::Constant(values))) if values.iter().all(|value| word.admits(value)) => Ok(Form::Constant(values)),
+            (word, Some(form)) if word.is_none_or(|word| word.admits(&form)) => Ok(form),
+            (_, Some(_)) => Err("states a `type` that its other keywords contradict"),
             (Some(JsonType::String), None) => Ok(Form::String),
             (Some(JsonType::Number), None) => Ok(Form::Number),
             (Some(JsonType::Integer), None) => Ok(Form::Integer),
@@ -67,8 +67,7 @@ impl TryFrom<Keywords> for Message {
             (Some(JsonType::Null), None) => Ok(Form::Null),
             (Some(JsonType::Object), None) => Err("is an object of any fields. State its `properties`"),
             (Some(JsonType::Array), None) => Err("is an array of any items. State its `items`"),
-            (Some(_), Some(_)) => Err("states a `type` that its other keywords contradict"),
-            (None, _) => Err("states no type. State `type`, `enum`, `const`, `anyOf` or `oneOf`"),
+            (None, None) => Err("states no type. State `type`, `enum`, `const`, `anyOf` or `oneOf`"),
         };
         Ok(Self { description, form: form? })
     }
@@ -95,27 +94,6 @@ struct Keywords {
     one_of: Option<NEVec<Message>> = None,
 }
 
-impl From<Message> for Keywords {
-    fn from(Message { description, form }: Message) -> Self {
-        let typed = |word| Self { r#type: Some(word), .. };
-        let stated = match form {
-            Form::Object(fields) => {
-                let required = fields.iter().filter(|(_, property)| property.is_required).map(|(name, _)| name.clone()).collect();
-                Self { properties: Some(fields.into_iter().map(|(name, property)| (name, property.message)).collect()), required, ..typed(JsonType::Object) }
-            }
-            Form::Array(items) => Self { items: Some(items), ..typed(JsonType::Array) },
-            Form::String => typed(JsonType::String),
-            Form::Number => typed(JsonType::Number),
-            Form::Integer => typed(JsonType::Integer),
-            Form::Boolean => typed(JsonType::Boolean),
-            Form::Null => typed(JsonType::Null),
-            Form::Constant(values) => Self { r#enum: Some(values), .. },
-            Form::Union(members) => Self { any_of: Some(members), .. },
-        };
-        Self { description, ..stated }
-    }
-}
-
 #[words]
 #[schemars(description = "Type of a JSON value.")]
 enum JsonType {
@@ -129,7 +107,12 @@ enum JsonType {
 }
 
 impl JsonType {
-    const fn admits(self, value: &Setting) -> bool {
-        matches!((self, value), (Self::String, Setting::Text(_)) | (Self::Number | Self::Integer, Setting::Integer(_)) | (Self::Boolean, Setting::Boolean(_)))
+    fn admits(self, form: &Form) -> bool {
+        match (self, form) {
+            (Self::Object, Form::Object { .. }) | (Self::Array, Form::Array { .. }) => true,
+            (_, Form::Constant { r#enum }) =>
+                r#enum.iter().all(|value| matches!((self, value), (Self::String, Setting::Text(_)) | (Self::Number | Self::Integer, Setting::Integer(_)) | (Self::Boolean, Setting::Boolean(_)))),
+            _ => false,
+        }
     }
 }

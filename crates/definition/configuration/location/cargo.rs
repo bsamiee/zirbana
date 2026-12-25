@@ -3,7 +3,13 @@ use std::path::Path;
 use cargo_metadata::{DependencyKind, Metadata, MetadataCommand};
 use itertools::Itertools;
 
-use super::{GeneratedFile, Library, ProjectError, Target, Workspace, refused, unread};
+use super::{GeneratedFile, Library, Target, Workspace};
+use crate::errors::{ProjectError, refused, unread};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const MODULE: &str = "resources";
+const LIBRARY: &str = "zirbana-resources";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -29,14 +35,15 @@ pub(super) async fn locate(workspace: &Workspace<'_>, folder: &Path, bin: Option
     let target = target.map_err(|reason| refused(&manifest, format_args!("{reason}. Its binaries are: {}", binaries.iter().map(|binary| &binary.name).format(", "))))?;
 
     let mut dependencies = package.dependencies.iter().filter(|dependency| dependency.kind == DependencyKind::Normal);
-    let is_taken = |name: &str| name.replace('-', "_") == "resources";
-    let (path, file) = (target.src_path.with_file_name("resources/mod.rs").into(), target.src_path.with_file_name("resources.rs"));
-    let library = library.filter(|library| is_taken(&library.name)).map(|_| "its library".to_owned());
-    let dependency = dependencies.clone().find(|dependency| is_taken(dependency.rename.as_deref().unwrap_or(&dependency.name))).map(|dependency| format!("its dependency `{}`", dependency.name));
+    let named = |name: &str| name.replace('-', "_") == MODULE;
+    let directory = target.src_path.with_file_name(MODULE);
+    let (written, file) = (directory.join("mod.rs").into(), directory.with_extension("rs"));
+    let library = library.filter(|library| named(&library.name)).map(|_| "its library".to_owned());
+    let dependency = dependencies.clone().find(|dependency| named(dependency.rename.as_deref().unwrap_or(&dependency.name))).map(|dependency| format!("its dependency `{}`", dependency.name));
     let module = fs_err::tokio::try_exists(&file).await.map_err(unread(file.as_std_path()))?.then(|| format!("its own module `{file}`"));
-    let is_shared = dependencies.any(|held| held.name == "zirbana-resources" && held.rename.is_none() && held.target.is_none() && !held.optional);
+    let shared = dependencies.any(|held| held.name == LIBRARY && held.rename.is_none() && held.target.is_none() && !held.optional);
     match library.or(dependency).or(module) {
-        Some(holder) => Err(ProjectError::Taken { target: path, holder }),
-        None => Ok(GeneratedFile { path, target: Target::Rust { library: if is_shared { Library::Referenced } else { Library::Embedded } } }),
+        Some(holder) => Err(ProjectError::Taken { target: written, holder }),
+        None => Ok(GeneratedFile { path: written, target: Target::Rust { library: if shared { Library::Referenced } else { Library::Embedded } } }),
     }
 }

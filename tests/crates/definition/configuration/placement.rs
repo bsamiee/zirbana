@@ -10,7 +10,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana::app::App;
-use zirbana_configuration::{GeneratedFile, Library, ProjectError, SourceTree, Target, Written};
+use zirbana_configuration::{GeneratedFile, Library, ProjectError, SourceTree, Target, Toolchain, Written};
 
 use super::{Failure, ROOT, passed};
 
@@ -43,7 +43,7 @@ fn tree(files: &[(&str, &str)]) -> io::Result<(TempDir, PathBuf)> {
     Ok((temp, root))
 }
 
-fn source_tree(root: &Path) -> SourceTree<'_> { SourceTree { root, compiler_root: Some(Path::new(ROOT)), .. } }
+fn source_tree(root: &Path) -> SourceTree<'_> { SourceTree { root, toolchain: Toolchain { compiler_root: Some(Path::new(ROOT)), .. }, .. } }
 
 fn beside<'file>(project: (&'file str, &'file str), files: &[&'file str]) -> Vec<(&'file str, &'file str)> { iter::once(project).chain(files.iter().map(|file| (*file, ""))).collect() }
 
@@ -264,7 +264,7 @@ async fn a_rust_app_that_uses_the_name_of_the_module_is_told_who_holds_it(#[case
 async fn a_missing_tool_is_named_with_the_way_to_get_it(#[case] project: &str, #[case] text: &str, #[case] path: Option<&str>, #[case] advice: &str) -> Result<(), Failure> {
     let (_temp, root) = tree(&[(project, text)])?;
     let app = app("portfolio", &source(project))?;
-    let located = SourceTree { root: &root, search_path: path.map(OsStr::new), .. }.locate([&app]).await?;
+    let located = SourceTree { root: &root, toolchain: Toolchain { path: path.map(OsStr::new), .. }, .. }.locate([&app]).await?;
     assert_matches!(located.as_slice(), [(_, Err(ProjectError::Unavailable { reason, .. }))] if reason.contains(advice));
     Ok(())
 }

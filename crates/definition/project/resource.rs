@@ -112,11 +112,11 @@ impl Request {
         }
     }
 
-    pub(crate) const fn sharing(&self) -> Option<Sharing<'_>> {
+    pub(crate) fn sharing(&self) -> Option<Self> {
         match self {
-            Self::Queue(Queue { name: Some(_), retention, message, options, .. }) | Self::Receive(Receive { queue: Received { retention, message, options, .. }, .. }) =>
-                Some(Sharing::Queue(*retention, message.as_ref(), options)),
-            Self::Bucket(options @ Bucket { name: Some(_), .. }) => Some(Sharing::Bucket(options)),
+            Self::Queue(queue) => Received::try_from(queue.clone()).ok().map(|queue| Receive { queue, database: None }.into()),
+            Self::Receive(Receive { queue, .. }) => Some(Receive { queue: queue.clone(), database: None }.into()),
+            Self::Bucket(Bucket { name: Some(_), .. }) => Some(self.clone()),
             _ => None,
         }
     }
@@ -135,12 +135,6 @@ impl From<&Request> for ServiceKind {
             Request::Process(_) => Self::Process,
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Sharing<'request> {
-    Queue(Duration, Option<&'request Message>, &'request ResourceOptions),
-    Bucket(&'request Bucket),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

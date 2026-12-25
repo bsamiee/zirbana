@@ -183,7 +183,7 @@ fn sent(queue: &str, from: &str) -> String { format!("SELECT count(*)::text FROM
 fn signaled(queue: &str, from: &str) -> String { format!("SELECT count(*)::text FROM jobs.signal('{queue}', '{from}', '{{}}')") }
 
 fn consumed(queue: &str) -> String {
-    format!("SELECT message->>'from' FROM jobs.lease('{queue}', ARRAY(SELECT uuidv7() FROM generate_series(1, 10)), 5, '1 min', NULL) WHERE jobs.complete(id, delivery) ORDER BY message->>'from'")
+    format!("SELECT payload->>'from' FROM jobs.lease('{queue}', ARRAY(SELECT uuidv7() FROM generate_series(1, 10)), 5, '1 min', NULL) WHERE jobs.complete(id, delivery) ORDER BY payload->>'from'")
 }
 
 fn staged(queue: &str, from: &str, end: &str) -> String { format!("BEGIN; INSERT INTO upload SELECT '{from}', jobs.send('{queue}', json_build_object('from', '{from}')); {end}") }

@@ -1,106 +1,105 @@
 use core::iter;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use genco::lang::Lang;
+use genco::{Tokens, quote};
 use heck::AsUpperCamelCase;
-use strum::VariantArray;
-use zirbana::resource::connection::{Encoding, Interface};
+use itertools::Itertools;
+use zirbana::reference::{Address, Segment};
+use zirbana::resource::connection::Encoding;
 use zirbana::resource::message::{Form, Message};
 use zirbana::resource::postgres::Setting;
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const RESERVED: &str = "Annotated Any Array Bool Callable ClassVar Decode Entry False Fault Fixture Float Func Function IReadOnlyList Int JsonElement List Literal Mapping None NotRequired Object \
-    Parsed Port Promise Query Read Readonly ReadonlyArray Record RequestInit Resource ResourceValues Resources Response Scalars Secret Statement Str True TypedDict Values Variables";
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-pub(crate) enum Type<'app> {
-    Scalar(Encoding),
-    Number,
-    Null,
-    Constant(Vec<&'app Setting>),
-    List(Box<Self>),
-    Union(Vec<Self>),
-    Record(String),
-    Alias { name: String, target: Box<Self> },
+pub(crate) trait Syntax: Lang<Item: Clone> {
+    const NUMBER: &'static str;
+    const NULL: &'static str;
+
+    fn scalar(encoding: Encoding) -> &'static str;
+
+    fn constant(values: &[Setting]) -> Tokens<Self>;
+
+    fn list(item: Tokens<Self>) -> Tokens<Self>;
+
+    fn union(members: Vec<Tokens<Self>>, is_nullable: bool) -> Tokens<Self> {
+        let members = members.into_iter().chain(is_nullable.then(|| quote!($(Self::NULL))));
+        quote!($(for member in members join ($[' ']|$[' ']) => $member))
+    }
+
+    fn definition(name: &str, description: Option<String>, body: Body<'_, Self>) -> Option<Tokens<Self>>;
 }
 
-pub(crate) struct Definition<'app> {
-    pub(crate) name: String,
-    pub(crate) description: Option<String>,
-    pub(crate) body: Body<'app>,
+pub(crate) enum Body<'app, L: Lang> {
+    Record(Vec<Field<'app, L>>),
+    Alias(Tokens<L>),
 }
 
-pub(crate) enum Body<'app> {
-    Record(Vec<Field<'app>>),
-    Alias(Type<'app>),
-}
-
-pub(crate) struct Field<'app> {
+pub(crate) struct Field<'app, L: Lang> {
     pub(crate) key: &'app str,
     pub(crate) is_required: bool,
     pub(crate) description: Option<String>,
-    pub(crate) typed: Type<'app>,
+    pub(crate) typed: Tokens<L>,
 }
 
-impl Field<'_> {
+impl<L: Lang> Field<'_, L> {
     pub(crate) fn is_identifier(&self) -> bool { self.key.starts_with(|first: char| first.is_ascii_alphabetic()) && self.key.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') }
 }
 
-pub(crate) struct Messages<'app> {
-    taken: HashSet<String>,
-    defined: Vec<(String, &'app Message, Type<'app>)>,
-    pub(crate) definitions: Vec<Definition<'app>>,
+pub(crate) struct Messages<L: Lang> {
+    names: BTreeSet<String>,
+    defined: BTreeMap<Address, Tokens<L>>,
+    pub(crate) definitions: Vec<Tokens<L>>,
 }
 
-impl Default for Messages<'_> {
-    fn default() -> Self {
-        let taken = iter::chain(Interface::VARIANTS.iter().map(ToString::to_string), RESERVED.split_whitespace().map(ToOwned::to_owned)).collect();
-        Self { taken, defined: Vec::new(), definitions: Vec::new() }
-    }
+impl<L: Lang> Default for Messages<L> {
+    fn default() -> Self { Self { names: BTreeSet::new(), defined: BTreeMap::new(), definitions: Vec::new() } }
 }
 
-impl<'app> Messages<'app> {
-    pub(crate) fn define(&mut self, named: &str, message: &'app Message) -> Type<'app> {
-        let key = AsUpperCamelCase(named).to_string();
-        let earlier = self.defined.iter().find(|(owner, stated, _)| *owner == key && *stated == message).map(|(.., typed)| typed.clone());
-        earlier.unwrap_or_else(|| {
-            let owner = if self.taken.contains(&key) { format!("{key}Message") } else { key.clone() };
-            let typed = if let Form::Object(_) = message.form {
+impl<L: Syntax> Messages<L> {
+    pub(crate) fn annotate(&mut self, (address, message): &(Address, &Message)) -> Tokens<L> {
+        self.defined.get(address).cloned().unwrap_or_else(|| {
+            let queue = address.segments().last().and_then(Segment::name).map_or_default(ToString::to_string);
+            let owner = format!("{}Message", AsUpperCamelCase(queue));
+            let typed = if let Form::Object { .. } = message.form {
                 self.typed(&owner, message)
             } else {
-                let name = distinct(&mut self.taken, &owner);
+                let name = distinct(&mut self.names, &owner);
                 let target = self.typed(&name, message);
-                self.definitions.push(Definition { name: name.clone(), description: described(message), body: Body::Alias(target.clone()) });
-                Type::Alias { name, target: target.into() }
+                let alias = L::definition(&name, described(message), Body::Alias(target.clone()));
+                let typed = if alias.is_some() { quote!($name) } else { target };
+                self.definitions.extend(alias);
+                typed
             };
-            self.defined.push((key, message, typed.clone()));
+            self.defined.insert(address.clone(), typed.clone());
             typed
         })
     }
 
-    fn typed(&mut self, owner: &str, message: &'app Message) -> Type<'app> {
+    fn typed(&mut self, owner: &str, message: &Message) -> Tokens<L> {
         match &message.form {
-            Form::String => Type::Scalar(Encoding::Text),
-            Form::Number => Type::Number,
-            Form::Integer => Type::Scalar(Encoding::Integer),
-            Form::Boolean => Type::Scalar(Encoding::Flag),
-            Form::Null => Type::Null,
-            Form::Constant(values) => Type::Constant(values.iter().collect()),
-            Form::Array(item) => Type::List(self.typed(&format!("{owner}Item"), item).into()),
-            Form::Union(members) => Type::Union(members.iter().map(|member| self.typed(owner, member)).collect()),
-            Form::Object(properties) => {
-                let name = distinct(&mut self.taken, owner);
+            Form::String => quote!($(L::scalar(Encoding::Text))),
+            Form::Number => quote!($(L::NUMBER)),
+            Form::Integer => quote!($(L::scalar(Encoding::Integer))),
+            Form::Boolean => quote!($(L::scalar(Encoding::Flag))),
+            Form::Null => quote!($(L::NULL)),
+            Form::Constant { r#enum } => L::constant(r#enum.as_ref()),
+            Form::Array { items } => L::list(self.typed(&format!("{owner}Item"), items)),
+            Form::Union { any_of } => {
+                let (nulls, stated): (Vec<_>, Vec<_>) = any_of.iter().partition(|member| member.form == Form::Null);
+                L::union(stated.into_iter().map(|member| self.typed(owner, member)).collect(), !nulls.is_empty())
+            }
+            Form::Object { properties, required } => {
+                let name = distinct(&mut self.names, owner);
                 let fields = properties.iter().map(|(key, property)| Field {
                     key,
-                    is_required: property.is_required,
-                    description: described(&property.message),
-                    typed: self.typed(&format!("{name}{}", AsUpperCamelCase(key)), &property.message),
+                    is_required: required.contains(key),
+                    description: described(property),
+                    typed: self.typed(&format!("{name}{}", AsUpperCamelCase(key)), property),
                 });
                 let body = Body::Record(fields.collect());
-                self.definitions.push(Definition { name: name.clone(), description: described(message), body });
-                Type::Record(name)
+                self.definitions.extend(L::definition(&name, described(message), body));
+                quote!($name)
             }
         }
     }
@@ -108,9 +107,9 @@ impl<'app> Messages<'app> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn distinct(taken: &mut HashSet<String>, name: &str) -> String {
+pub(crate) fn distinct(taken: &mut BTreeSet<String>, name: &str) -> String {
     let numbered = (2_usize..).map(|number| format!("{name}{number}"));
     iter::chain([name.to_owned()], numbered).find(|name| taken.insert(name.clone())).unwrap_or_default()
 }
 
-fn described(message: &Message) -> Option<String> { message.description.as_deref().map(|text| text.split_whitespace().collect::<Vec<_>>().join(" ")) }
+fn described(message: &Message) -> Option<String> { message.description.as_deref().map(|text| text.split_whitespace().join(" ")) }

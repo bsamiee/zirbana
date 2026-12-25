@@ -9,7 +9,8 @@ use tokio::task::spawn_blocking;
 use toml::Value;
 use zirbana_filesystem::existing;
 
-use super::{GeneratedFile, ProjectError, Target, refused, unread};
+use super::{GeneratedFile, Target};
+use crate::errors::{ProjectError, refused, unread};
 
 // --- [VALUES] --------------------------------------------------------------------------
 

@@ -7,7 +7,8 @@ use itertools::Itertools;
 use serde::Deserialize;
 use tokio::task::spawn_blocking;
 
-use super::{GeneratedFile, ProjectError, Target, Workspace, unread};
+use super::{GeneratedFile, Target, Workspace};
+use crate::errors::{ProjectError, unread};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -35,7 +36,7 @@ pub(super) async fn locate(workspace: &Workspace<'_>, folder: &Path) -> Result<G
     let configs = spawn_blocking(move || discover(&start, &root)).await.map_err(io::Error::from).flatten().map_err(unread(folder))?;
     let Some(config) = configs.first() else { return Ok(script(folder, false)) };
     let javascript = configs.iter().all(|path| path.ends_with("jsconfig.json"));
-    let compiler = std::path::absolute(workspace.tree.compiler_root.unwrap_or(&workspace.root)).map_err(unread(folder))?;
+    let compiler = std::path::absolute(workspace.toolchain.compiler_root.unwrap_or(&workspace.root)).map_err(unread(folder))?;
     let mut command = Command::new("node");
     command.current_dir(&workspace.root).args(["--input-type=module-typescript", "-e", include_str!("typescript.mts"), "--"]);
     command.args([&compiler, &script(Path::new(""), javascript).path, folder]).args(configs.iter().filter(|path| javascript || !path.ends_with("jsconfig.json")));
