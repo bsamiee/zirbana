@@ -27,6 +27,11 @@ pub enum Hold {
     Indefinite,
 }
 
+impl Hold {
+    #[must_use]
+    pub fn is_active(self, now: Timestamp) -> bool { self > Self::Until(now) }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Object {
     pub version: Option<String>,

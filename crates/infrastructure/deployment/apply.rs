@@ -22,7 +22,6 @@ use zirbana::errors::grouped;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana::route::Target;
-use zirbana_code_hosts::Commit;
 use zirbana_placement::connection::HostedEndpoint;
 use zirbana_placement::services::{Hosting, ServicePlacement};
 use zirbana_provisioning::execution::{Event, Execution, Outputs, Run as Execute, Step};
@@ -114,13 +113,13 @@ pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>,
         if deployment.reviewed.is_some() && state.pending().is_none() && graph.changes().next().is_none() {
             return Ok(Outcome { release: state.applied().cloned(), ..Outcome::default() });
         }
-        Box::pin(deploy(run, &deployment, &plan, graph, promotion.and_then(|promotion| promotion.source), claim)).await
+        Box::pin(deploy(run, &deployment, &plan, graph, promotion, claim)).await
     });
     let outcome = applying.await?;
     Ok(Applied { plan, outcome })
 }
 
-async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Graph<Address, Value>, source: Option<Commit>, claim: &Claim) -> Result<Outcome, DeploymentError> {
+async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Graph<Address, Value>, promotion: Option<Promotion>, claim: &Claim) -> Result<Outcome, DeploymentError> {
     let Deployment { assignment, refusals, .. } = deployment;
     let Assignment { planner: Planner { operator, named, apps, .. }, placement, contents, .. } = assignment;
     let host = crate::host::Host { auth_config: operator.held.docker_auth_config.clone(), ..operator.host.clone() };
@@ -128,7 +127,7 @@ async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Grap
     let planning = Planning::new(assignment, plan.inventory().ok_or_else(|| DeploymentError::Unplanned { name: named.id.name().clone() })?, &state)?;
     let hosts = named.machines.iter().map(|machine| (machine.id.name(), Host::new(machine, assignment, &planning, refusals))).collect::<BTreeMap<_, _>>();
     let covered = if apps.is_empty() { BTreeSet::from([environment()]) } else { apps.iter().map(Address::from).collect() };
-    let release = begin(&planning, deployment, &graph, source, &covered, claim).await?;
+    let release = begin(&planning, deployment, &graph, promotion, &covered, claim).await?;
     let begun = claim.state();
     let releases = planning.deployed().filter_map(|app| Some((app.id.name().clone(), Some(app), Some(contents.get(app.id.name())?))));
     let releases = releases.chain(planning.undeclared().into_iter().map(|name| (name, None, None)));
@@ -376,12 +375,13 @@ async fn begin(
     planning: &Planning<'_>,
     deployment: &Deployment<'_>,
     graph: &Graph<Address, Value>,
-    source: Option<Commit>,
+    promotion: Option<Promotion>,
     covered: &BTreeSet<Address>,
     claim: &Claim,
 ) -> Result<DeploymentIdentity, DeploymentError> {
     let Assignment { planner: Planner { operator, named, .. }, placement, contents, .. } = &deployment.assignment;
     let (document, artifacts) = (operator.document, &deployment.artifacts);
+    let (source, restores) = promotion.map_or_default(|promotion| (promotion.source, promotion.restores));
     let images = artifacts.images.iter().map(|(reference, image)| (reference.to_string(), &image.digest)).collect::<BTreeMap<_, _>>();
     let schemas = artifacts.schemas.digests().collect::<Vec<_>>();
     let beginning = claim.update(|state| {
@@ -402,9 +402,11 @@ async fn begin(
         let fingerprint = state.fingerprint(&(stated, identities, artifacts.builds.repository.map(ToString::to_string)))?;
         let held = match deployment.reviewed {
             Some(reviewed) => state.release(reviewed),
-            None => state.resumed(covered).filter(|held| held.fingerprint == fingerprint && source.is_none_or(|source| held.source == Some(source))),
+            None => state
+                .resumed(covered)
+                .filter(|held| held.fingerprint == fingerprint && source.is_none_or(|source| held.source == Some(source)) && restores.is_none_or(|restores| held.restores == Some(restores))),
         };
-        let identity = held.cloned().unwrap_or_else(|| DeploymentIdentity { revision: deployment.reviewed.unwrap_or_else(|| Revision::new(operator.host.started)), fingerprint, source });
+        let identity = held.cloned().unwrap_or_else(|| DeploymentIdentity { revision: deployment.reviewed.unwrap_or_else(|| Revision::new(operator.host.started)), fingerprint, source, restores });
         for (address, record) in state.records.iter_mut().filter(|(address, _)| covers(covered, address) && claim.writes(address)) {
             let [Segment::App(app), Segment::Release] = address.segments() else { continue };
             if !is_resumed(record, contents.get(app))? && !is_switched(record)? {

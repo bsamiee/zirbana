@@ -16,13 +16,13 @@ use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
 use zirbana_docker::{Docker, Label, Project};
 use zirbana_postgres::pgbouncer;
-use zirbana_provisioning::execution::{ChangeError, Execution, Outputs};
+use zirbana_provisioning::execution::{ChangeError, Execution, Fault, Outputs};
 use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::record::{Record, Request};
 
 use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
-use crate::application::task::Attempt;
+use crate::application::task::{self, Attempt, TaskRun};
 use crate::apply::{completed, execute};
 use crate::changes::{self, acquisition, change, made, taken};
 use crate::host::{Host, Run};
@@ -75,7 +75,7 @@ impl fmt::Display for Decision {
         let Self { address, request, object, pending, .. } = self;
         match object {
             Some(object) => writeln!(out, "Request {request} of {address} made {object}")?,
-            None => writeln!(out, "Request {request} of {address} made nothing. The next `apply` orders again")?,
+            None => writeln!(out, "Request {request} of {address} made nothing, so it can be sent again")?,
         }
         pending.iter().try_for_each(|reason| writeln!(out, "{address} pending ({reason})"))
     }
@@ -197,7 +197,7 @@ fn unfinished(state: &Snapshot, named: &Environment, selected: Option<&Name>) ->
             let serves = |(held, publication): &(Address, Publication)| Some(held) == owner.as_ref() && (publication.gateway.name() == name || publication.backends.contains_key(name));
             published.iter().any(serves) || record.live().filter_map(|request| Running::read(request).ok()?).any(|running| running.on(name).next().is_some())
         }
-        [Segment::App(_), Segment::Process(_)] => Attempt::latest(record).and_then(|attempt| attempt.machine).is_some_and(|machine| machine.name() == name),
+        [Segment::App(_), Segment::Process(_)] => TaskRun::latest(record).and_then(|run| run.machine).is_some_and(|machine| machine.name() == name),
         [Segment::Route(_)] | [Segment::Zone(_), Segment::Tunnel] => published.is_empty() || published.iter().any(|(_, publication)| publication.gateway.name() == name),
         [.., Segment::Backup] => address.parent().is_some_and(|owner| state.services.home(&owner).is_some_and(|(instance, _)| state.volumes.get(instance) == Some(name))),
         _ => located(address).is_some_and(|machine| machine.name() == name),
@@ -218,7 +218,6 @@ fn supplied(address: &Address, record: &Record<Address>) -> Result<(), Deploymen
             Err(refused(address, format!("{between}. Run `apply` to finish it, or to replace it with the definition as it is now")))
         }
         [Segment::Container(_), Segment::Ingress] => Err(refused(address, "has routes that nothing confirmed. Run `apply` to finish them")),
-        [.., Segment::Backup] => Err(refused(address, "has an archive that nothing confirmed. Run `backup create` to finish it")),
         _ => Ok(()),
     }
 }
@@ -287,8 +286,14 @@ pub async fn decide(run: &Run, document: &Document, host: &Host, environment: &N
     }?;
     let scope = zirbana_state::Scope::write([claimed(address)]).reading([crate::state::environment()]);
     let settling = operator.claimed(run, scope, format!("state settle {environment} {request}"), async |claim| {
-        let decided = claim.record(address, |held| held.decide(request, object)).await?;
-        decided.map_err(|fault| ChangeError { address: address.clone(), request: Some(request), fault })?;
+        let faulty = |fault| ChangeError { address: address.clone(), request: Some(request), fault };
+        if let [Segment::App(_), Segment::Process(_)] = address.segments() {
+            object.is_none().ok_or_else(|| refused(address, "is a task, which makes no object. Settle it as absent to run it again"))?;
+            let current = claim.state();
+            let sent = current.record(address).and_then(Record::open).filter(|held| held.id == request).ok_or_else(|| faulty(Fault::Stale))?;
+            return task::run_again(claim, address, sent, Attempt::read(sent)?.as_ref(), Some(&document.apps)).await.map(|()| BTreeMap::new());
+        }
+        claim.record(address, |held| held.decide(request, object)).await?.map_err(faulty)?;
         settle(run, &operator, named, claim, &BTreeSet::from([address.clone()]), &BTreeMap::new()).await
     });
     let pending = settling.await?.into_values().find_map(Result::err).map(reason);
