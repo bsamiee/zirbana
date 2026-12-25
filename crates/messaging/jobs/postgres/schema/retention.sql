@@ -57,10 +57,12 @@ begin
     with due as (select h.name as stream, r.position from jobs.stream h join jobs.queue q on q.name = h.name cross join lateral (
                      select a.position from (
                          select r.position, count(*) filter (where r.sent_at >= statement_timestamp() - q.retention) over (order by r.position) as retained from jobs.stream_record r
-                         where r.stream = h.name and r.position >= (select max(p.first_position) from jobs.stream_partition p where p.stream = h.name and p.first_position <= h.next_position)) a
-                     where a.retained < 1 limit 1000) r)
-    delete from jobs.stream_record r using due d where r.stream = d.stream and r.position = d.position;
-    get diagnostics deleted_records = row_count;
+                         where r.stream = h.name and r.position >= (select p.first_position from jobs.stream_partition p where p.stream = h.name and h.next_position between p.first_position and p.end_position - 1)) a
+                     where a.retained < 1 limit 1000) r),
+         gone as (delete from jobs.stream_record r using due d where r.stream = d.stream and r.position = d.position returning r.stream, r.position),
+         trimmed as (update jobs.stream_partition p set first_position = g.position + 1 from (select stream, max(position) as position from gone group by stream) g
+                     where p.stream = g.stream and g.position between p.first_position and p.end_position - 1)
+    select count(*) into deleted_records from gone;
 end $$;
 
 create or replace function jobs.maintain() returns interval language plpgsql security definer set search_path = pg_catalog, pg_temp set lock_timeout = '1s' as $$
@@ -89,10 +91,6 @@ begin
                    or (select r.position from jobs.stream_record r where r.stream = z.stream and r.position >= z.first_position and r.position < z.end_position
                          and r.sent_at >= statement_timestamp() - z.retention order by r.position desc limit 1) is null));
         perform jobs.drop_partitions(expired);
-        update jobs.stream_partition p set first_position = kept.position
-            from (select c.relation, coalesce((select min(r.position) from jobs.stream_record r where r.stream = c.stream and r.position >= c.first_position), h.next_position) as position
-                  from jobs.stream_partition c join jobs.stream h on h.name = c.stream) kept
-            where p.relation = kept.relation and p.first_position < kept.position;
     exception when lock_not_available then
         null;
     end;
