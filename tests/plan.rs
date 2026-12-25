@@ -37,7 +37,6 @@ use zirbana_deployment::plan::{Apps, Proposal, Target, inspect};
 use zirbana_deployment::report::local::{Effect, guest, stated};
 use zirbana_deployment::report::{self, Plan};
 use zirbana_deployment::state::ClaimStore;
-use zirbana::reference::Address;
 use zirbana_deployment::DeploymentError;
 use zirbana_docker::projects::plan;
 use zirbana_docker::projects::replacement::Handover;
