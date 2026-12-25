@@ -85,13 +85,13 @@ impl Subscription {
         self.client.change(Method::Patch, &url, found.revision.as_deref().map(Revision::Match), request, Some(&stated(body))).await
     }
 
-    pub async fn edit<P>(&self, kind: ResourceType, id: &str, attempt: Uuid, change: impl Fn(&mut P) -> Result<(), ProviderError> + Send + Sync) -> Result<Option<Operation>, ProviderError>
+    pub async fn edit<P>(&self, kind: ResourceType, id: &str, attempt: Uuid, change: impl Fn(&mut Resource<P>) -> Result<(), ProviderError> + Send + Sync) -> Result<Option<Operation>, ProviderError>
     where P: DeserializeOwned + Serialize + Send {
-        let (url, missing) = (self.url(kind, id)?, || ProviderError::incomplete(PROVIDER, id));
+        let url = self.url(kind, id)?;
         let send = async || {
             let mut native = self.client.resource::<P>(&url).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
-            change(native.properties.as_mut().ok_or_else(missing)?)?;
-            let etag = native.etag.clone().ok_or_else(missing)?;
+            let etag = native.etag.clone().ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
+            change(&mut native)?;
             self.client.change(Method::Put, &url, Some(Revision::Match(&etag)), attempt, Some(&stated(json!(native)))).await
         };
         send.retry(ExponentialBuilder::default().with_jitter()).when(|error| error.status() == Some(StatusCode::PRECONDITION_FAILED)).await
