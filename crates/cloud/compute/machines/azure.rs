@@ -89,7 +89,6 @@ struct ImageSource {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct VirtualMachine {
     vm_id: Option<String>,
-    provisioning_state: Option<PollerStatus>,
     #[serde(default)]
     hardware_profile: HardwareProfile,
     #[serde(default)]
@@ -204,7 +203,7 @@ impl Kind<Subscription> for Machine {
         let machine = native.decode::<VirtualMachine>()?;
         let (disks, interfaces) = (machine.disks().collect(), machine.interfaces());
         let removal = if machine.storage_profile.os_disk.diff_disk_settings.is_some() { Removal::Running } else { Removal::Stopped };
-        let VirtualMachine { vm_id, provisioning_state, hardware_profile, instance_view, addresses: listed, .. } = machine;
+        let VirtualMachine { vm_id, hardware_profile, instance_view, addresses: listed, .. } = machine;
         let (size, view) = (hardware_profile.size.ok_or_else(|| native.incomplete())?, instance_view.unwrap_or_default());
         let reached = async {
             match listed {
@@ -214,7 +213,7 @@ impl Kind<Subscription> for Machine {
         };
         let (reached, sku) = join(reached, sku(subscription, native.location.as_deref().unwrap_or_default(), &size)).await;
         let (public, private) = reached?;
-        let power = match (&provisioning_state, view.power()) {
+        let power = match (native.provisioning(), view.power()) {
             (Some(PollerStatus::UnknownValue(step)), _) if step.eq_ignore_ascii_case("deleting") => PowerState::Deleting,
             (_, "creating" | "starting") => PowerState::Starting,
             (_, "running") => PowerState::Running,
@@ -228,7 +227,7 @@ impl Kind<Subscription> for Machine {
         let vcpus = hardware_profile.details.get("vCPUsAvailable").and_then(|count| u32::try_from(count.as_u64()?).ok()).filter(|&count| count > 0).or(hardware.vcpus);
         let label = native.tag("Name").filter(|name| !name.is_empty()).map(str::to_owned);
         let observed = Self { state: view.power().to_owned(), power, size, hardware: Hardware { vcpus, ..hardware }, disks, interfaces, public, private, removal };
-        let found = native.observe(vm_id, provisioning_state.as_ref(), observed)?;
+        let found = native.observe(vm_id, observed)?;
         let mut reasons = view.statuses.into_iter().filter(|status| status.code.starts_with("ProvisioningState/failed")).filter_map(|status| status.message);
         let failure = found.failure.map(|ended| reasons.find(|reason| !reason.is_empty()).unwrap_or(ended));
         Ok(Observation { name: label.or(found.name), ready: found.ready && power.is_settled(), failure, ..found })

@@ -2,7 +2,6 @@ use core::num::NonZero;
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use azure_core::http::poller::PollerStatus;
 use bytesize::TIB;
 use futures::stream::BoxStream;
 use itertools::Itertools;
@@ -26,7 +25,6 @@ use crate::offers::azure::STANDARD_DISK;
 #[serde(rename_all = "camelCase")]
 struct ManagedDisk {
     unique_id: Option<String>,
-    provisioning_state: Option<PollerStatus>,
     time_created: Option<Timestamp>,
     #[serde(rename = "diskSizeGB")]
     gibibytes: Option<u64>,
@@ -61,14 +59,6 @@ struct CopyFailure {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ManagedImage {
-    provisioning_state: Option<PollerStatus>,
-    #[serde(default)]
-    storage_profile: Value,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct Source {
     #[serde(default)]
     security_profile: Value,
@@ -96,7 +86,7 @@ impl Kind<Subscription> for Disk {
             None => attachments(&native, &read(subscription, VIRTUAL_MACHINES, Some(users(&native).collect()), None).await?),
         };
         let kind = native.sku.as_ref().and_then(|sku| Some(DiskKind { name: sku.name.clone()?, iops: managed.iops, throughput: managed.throughput }));
-        native.observe(managed.unique_id, managed.provisioning_state.as_ref(), Self { bytes: bytes(managed.gibibytes), kind, attached })
+        native.observe(managed.unique_id, Self { bytes: bytes(managed.gibibytes), kind, attached })
     }
 
     async fn create(subscription: &Subscription, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -153,7 +143,7 @@ impl Kind<Subscription> for Snapshot {
     async fn observe(_: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
         let taken = native.decode::<ManagedDisk>()?;
         let observed = Self { bytes: bytes(taken.gibibytes), source: taken.creation_data.and_then(|data| data.source_resource_id), created_at: taken.time_created };
-        let found = native.observe(taken.unique_id, taken.provisioning_state.as_ref(), observed)?;
+        let found = native.observe(taken.unique_id, observed)?;
         let failure = found.failure.or_else(|| taken.copy_completion_error.map(|failure| failure.error_message));
         Ok(Observation { ready: found.ready && taken.snapshot_access_state != Some(SnapshotAccess::Pending), failure, ..found })
     }
@@ -181,11 +171,10 @@ impl Kind<Subscription> for Image {
     const ENDPOINT: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "images", version: COMPUTE_API };
 
     async fn observe(_: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
-        let image = native.decode::<ManagedImage>()?;
-        let size = image.storage_profile.pointer("/osDisk/diskSizeGB").and_then(Value::as_u64);
+        let size = native.properties.as_ref().and_then(|image| image.pointer("/storageProfile/osDisk/diskSizeGB")?.as_u64());
         let observed = Self { architecture: Some(Arch::Amd64), minimum_disk_bytes: bytes(size), created_at: None };
         let id = native.id.clone();
-        native.observe(id, image.provisioning_state.as_ref(), observed)
+        native.observe(id, observed)
     }
 
     async fn create(subscription: &Subscription, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {

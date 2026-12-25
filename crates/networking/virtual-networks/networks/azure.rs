@@ -36,13 +36,6 @@ const PEERINGS: ResourceType = ResourceType { name: "virtualNetworks/virtualNetw
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Provisioned {
-    provisioning_state: Option<PollerStatus>,
-    resource_guid: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct VirtualNetwork {
     address_space: Option<AddressSpace>,
     #[serde(default)]
@@ -286,9 +279,8 @@ async fn occupant(account: &Subscription, interface: &str) -> Result<Occupant, P
 }
 
 fn observed<T>(native: Native<Value>, observed: T) -> Result<Observation<T>, ProviderError> {
-    let Provisioned { provisioning_state, resource_guid } = native.decode()?;
     let id = native.path()?.to_ascii_lowercase();
-    let guid = resource_guid.or_else(|| Some(id.clone()));
-    let found = Native { id: Some(id), ..native }.observe(guid, provisioning_state.as_ref(), observed)?;
+    let guid = native.properties.as_ref().and_then(|properties| properties.get("resourceGuid")?.as_str()).unwrap_or(&id).to_owned();
+    let found = Native { id: Some(id), ..native }.observe(Some(guid), observed)?;
     Ok(Observation { owner: found.owner.or_else(|| owner_of(&found.identity.id)), ..found })
 }

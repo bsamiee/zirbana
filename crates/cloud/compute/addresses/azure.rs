@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use azure_core::http::Method;
-use azure_core::http::poller::PollerStatus;
 use futures::future::OptionFuture;
 use futures::stream::BoxStream;
 use itertools::Itertools;
@@ -24,7 +23,6 @@ use crate::machines::azure::{PROVIDER, cards, joined, public, read};
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PublicIp {
     resource_guid: Option<String>,
-    provisioning_state: Option<PollerStatus>,
     pub ip_address: Option<IpAddr>,
     delete_option: Option<DeleteOption>,
     ip_configuration: Option<Reference>,
@@ -68,7 +66,7 @@ impl Kind<Subscription> for Address {
             Some(assigned) => assigned.clone(),
             None => address.assignments(&read(subscription, NETWORK_INTERFACES, Some(address.holders().filter_map(interface_of).collect()), None).await?),
         };
-        native.observe(address.resource_guid, address.provisioning_state.as_ref(), Self { ip: address.ip_address, assigned })
+        native.observe(address.resource_guid, Self { ip: address.ip_address, assigned })
     }
 
     async fn create(subscription: &Subscription, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
