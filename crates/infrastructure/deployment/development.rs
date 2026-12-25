@@ -313,7 +313,7 @@ impl<'run> LocalEnvironment<'run> {
         let observed = Observation { home: Some(owner.home.clone()), retain_others, ..observed };
         let image = |reference: &_| {
             let resolved = images.get(reference).ok_or_else(|| DockerError::Missing { subject: ToString::to_string(reference) })?;
-            resolved.clone().map_err(DeploymentError::from)
+            Ok(resolved.clone()?)
         };
         let operations =
             services.changes(&ContainerHost { files: host, docker, daemon, declared: &resources.containers, ingress: None, private: None, lifetime }, &record, unusable, observed, image).await?;

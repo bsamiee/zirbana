@@ -15,5 +15,4 @@ mod relay;
 mod roles;
 pub(crate) mod server;
 mod settings;
-mod worker;
 mod worker_process;
