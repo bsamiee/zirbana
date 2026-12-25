@@ -31,11 +31,6 @@ pub use endpoints::{Access, HostedEndpoint, NamedPool, PostgresPool, ServiceEndp
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
-pub enum Connection<'share> {
-    Database { native_name: &'share str, login: &'share str, password: &'share SecretString, reader: &'share SecretString },
-}
-
-#[derive(Debug, Clone, Copy)]
 pub enum Credential<'kept> {
     Password(&'kept SecretString),
     Key { id: &'kept SecretString, secret: &'kept SecretString },
@@ -179,17 +174,15 @@ impl<P: ServicePlacement> Bindings<'_, P> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn outputs(
-    connection: Connection<'_>,
     category: ServiceKind,
     instance: &Name,
     engine: ServiceEngine,
     loopback: &BTreeMap<NonZero<u16>, NonZero<u16>>,
+    (login, object): (&str, &str),
+    credentials: &BTreeMap<&str, Credential<'_>>,
 ) -> Result<Vec<(Property, SecretString)>, PlanError> {
-    let Connection::Database { native_name, login, password, reader } = connection;
-    let reading = engine_role(login, EngineRole::Reader);
-    let credentials = BTreeMap::from([(login, Credential::Password(password)), (reading.as_str(), Credential::Password(reader))]);
     let endpoint = Cow::Owned(Access::Loopback.service(category, instance, engine, loopback)?);
-    let account = Account { instance, category, endpoint, provider: None, credentials: &credentials, login, object: native_name, message: None, app: None };
+    let account = Account { instance, category, endpoint, provider: None, credentials, login, object, message: None, app: None };
     properties(category).iter().map(|&property| account.value(property).map(|value| (property, value))).collect()
 }
 

@@ -186,7 +186,7 @@ impl Snapshot {
 
     pub(crate) fn proxies(&self, is_kept: impl Fn(&Address) -> bool) -> BTreeSet<Name> {
         let fronted = self.services.proxied().filter(|name| is_kept(&self.services.address(name)));
-        fronted.filter_map(|name| Some(reverse_proxy(self.volumes.get(name), |engine| engine).ok()?.name().clone())).collect()
+        fronted.map(|name| reverse_proxy(self.volumes.get(name), |engine| engine).name).collect()
     }
 
     pub(crate) fn kept_units(&self, project: &Project, is_declared: impl Fn(&Address) -> bool) -> BTreeSet<String> {

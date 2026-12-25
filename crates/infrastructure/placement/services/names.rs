@@ -53,10 +53,9 @@ pub(crate) fn sender_role(sender: &Address) -> String { resource_name(sender, Se
 fn companion(category: ServiceKind) -> Option<&'static str> { (category == ServiceKind::Resource(ResourceKind::Postgres)).then_some(pgbouncer::NAME) }
 
 #[expect(clippy::expect_used, reason = "A category's word, `-` and the 32 digits of a digest are a name, with room for the pooler's suffix")]
-pub(super) fn derived(category: ServiceKind, owner: &Address) -> Name {
-    let claim = format!("{}-{}", owner.parent().map_or("shared", |_| "app"), spelled(owner, "-"));
-    Name::derived(&instance(category), &claim, companion(category)).expect("a category's word and a digest")
-}
+pub(super) fn derived(category: ServiceKind, claim: &str) -> Name { Name::derived(&instance(category), claim, companion(category)).expect("a category's word and a digest") }
+
+pub(super) fn server(category: ServiceKind, owner: &Address) -> Name { derived(category, &format!("{}-{}", owner.parent().map_or("shared", |_| "app"), spelled(owner, "-"))) }
 
 // --- [REFUSALS]
 

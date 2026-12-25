@@ -186,7 +186,6 @@ impl Inventory {
             running: grouped(observed.running.into_iter().chain(recorded.running)),
             compute: compute(reached),
             addresses: private.filter(|(_, held)| !held.is_empty()).chain(observed.addresses).collect(),
-            pending_network: starting.clone(),
             overlay_addresses: observed.overlay_addresses,
             allocating: starting,
             quotas,

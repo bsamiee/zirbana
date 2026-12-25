@@ -185,8 +185,7 @@ impl Schedule {
         let (solved, termination) = self.model(&candidates).solve(search, options)?;
         let mut instances = instances.into_iter().filter_map(|instance| instance.assigned(|address| solved.machine(address))).collect_vec();
         let storing = instances.iter().filter(|instance| is_proxied(instance)).filter_map(|instance| instance.placed.machine()).collect::<BTreeSet<_>>();
-        let proxies = storing.into_iter().map(|on| reverse_proxy(Some(on.name()), |engine| InstancePlacement { hosting: Hosting::Machine { engine, on: on.clone() }, major: None }));
-        let proxies = proxies.collect::<Result<Vec<_>, _>>().map_err(|refused| PlanError::Refused(NEVec::new(refused)))?;
+        let proxies = storing.into_iter().map(|on| reverse_proxy(Some(on.name()), |engine| InstancePlacement { hosting: Hosting::Machine { engine, on: on.clone() }, major: None })).collect_vec();
         instances.extend(proxies);
         none(collisions(&instances, &self.within)).map_err(PlanError::Refused)?;
         Ok(Assignment { change, candidates, solved, instances, termination })
