@@ -8,21 +8,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use futures::future::join_all;
+use nonempty_collections::{NEVec, nev};
 use proptest::prelude::*;
 use proptest::sample::select;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::TestRunner;
-use nonempty_collections::NEVec;
 use rstest::rstest;
-use serde_json::Value;
 use tokio::time::timeout;
 use zirbana_faults::abandoned;
 use zirbana_machine::Machine;
 use zirbana_machine::commands::{Privilege, shell};
-use zirbana_machine::files::{Content, Placement};
-use zirbana_service_manager::plan::Action;
+use zirbana_service_manager::plan::{Action, Difference};
 use zirbana_service_manager::supervision::{Check, Restart, Scope, Start};
-use zirbana_service_manager::{ProcessState, Readiness, Service, ServiceError, ServiceId, ServiceManager};
+use zirbana_service_manager::{Control, ProcessState, Readiness, Service, ServiceError, ServiceId, ServiceManager};
 use zirbana_ssh::{Client, ClientConfig};
 use zirbana_ssh_tests::Container;
 
@@ -35,6 +33,12 @@ const DEADLINE: Duration = Duration::from_secs(60);
 const ENDING: &str = "/usr/bin/true";
 
 const ENDED: &str = r#"manager=$1; shift; for unit do until test "$(systemctl "$manager" show --property=ActiveState --value "$unit")" = inactive; do sleep 0.05; done; done"#;
+
+const MARK: &str = "/tmp/ready";
+
+fn marked() -> Readiness {
+    Readiness::Check { check: Check::Command(nev!["sh".to_owned(), "-c".to_owned(), format!("test -e {MARK} && sleep 6")]), within: Duration::from_mins(5), runner: Vec::new() }
+}
 
 fn service() -> impl Strategy<Value = Service> {
     let stated = (
@@ -56,6 +60,15 @@ fn service() -> impl Strategy<Value = Service> {
         arguments: (!argument.is_empty()).then(|| argument.to_owned()).into_iter().collect(),
         ..sleeper("drawn", scope, "600")
     })
+}
+
+async fn cut(container: &Container, changing: impl Future<Output = Result<(), NEVec<ServiceError>>>) -> Result<(), Box<dyn Error>> {
+    const STARTED: &str = "until pgrep -fx '/usr/bin/sleep 700'; do sleep 0.05; done";
+    let watcher = Machine::from(container.connect().await?);
+    tokio::select! {
+        ended = changing => Err(format!("the change ended before its service was ready: {ended:?}").into()),
+        started = timeout(DEADLINE, watcher.exec(shell(STARTED, [""; 0]), &[], Privilege::User)) => Ok(started?.map(drop)?),
+    }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -106,43 +119,54 @@ async fn a_change_that_fails_in_both_scopes_is_reverted_over_a_client_of_three_s
 }
 
 #[rstest]
-#[case::live(false, "/usr/bin/sleep 700\n")]
-#[case::placed_beside_the_former_process(true, "/usr/bin/sleep 600\n")]
+#[case::ready_by_then(true, "/usr/bin/sleep 700\n")]
+#[case::never_ready(false, "/usr/bin/sleep 600\n")]
 #[tokio::test]
-async fn a_change_cut_before_its_journal_went_stays_once_it_is_live_and_is_undone_otherwise(#[case] is_former: bool, #[case] want: &str) -> Result<(), Box<dyn Error>> {
-    const KEEP: &str = r#"cp -an "$1" "$1.kept" && cp -an "$2" "$2.kept""#;
-    const RETURN: &str = r#"mv "$1.kept" "$1" && mv "$2.kept" "$2""#;
-    let (_container, client) = Container::start().await?;
+async fn a_cut_change_stays_where_its_service_is_live_and_is_undone_where_it_never_started(#[case] is_ready: bool, #[case] want: &str) -> Result<(), Box<dyn Error>> {
+    let (container, client) = Container::start().await?;
     let services = manager(Machine::from(client)).await?;
-    let state = services.folders(Scope::System).state.clone();
-    let paths = ["journal", "backup"].map(|kind| state.join(format!("{PREFIX}web.{kind}")));
-    let script = async |script: &str| services.machine.exec(shell(script, &paths), &[], Privilege::Root).await;
-    let words = async || {
-        let ProcessState::Running { pid } = services.status(Scope::System, &format!("{PREFIX}web")).await?.unwrap_or_default().process else { return Err("the service runs".into()) };
+    let named = |name, seconds| sleeper(name, Scope::System, seconds);
+    let words = async |name: &str| {
+        let ProcessState::Running { pid } = services.status(Scope::System, &format!("{PREFIX}{name}")).await?.unwrap_or_default().process else { return Err(format!("{name} runs").into()) };
         Ok::<_, Box<dyn Error>>(services.machine.exec(["ps", "-o", "args=", "-p", &pid.to_string()], &[], Privilege::User).await.map(String::from_utf8_lossy_owned)?)
     };
-    services.reconcile(PREFIX, &[sleeper("web", Scope::System, "600")], PARALLEL).await.map_err(first)?;
-    let keeping = shell(KEEP, &paths).into_iter().map(|word| word.into_string().map_err(|word| format!("{word:?}"))).collect::<Result<Vec<_>, _>>()?;
-    let check = Check::Command(NEVec::try_from_vec(keeping).ok_or("a check has words")?);
-    let web = Service { readiness: Some(Readiness::Check { check, within: Duration::from_secs(20), runner: Vec::new() }), ..sleeper("web", Scope::System, "700") };
-    services.reconcile(PREFIX, slice::from_ref(&web), PARALLEL).await.map_err(first)?;
-    script(RETURN).await?;
-    if is_former {
-        let [journal, _] = &paths;
-        let mut unit = serde_json::from_slice::<Value>(&services.machine.read(journal, Privilege::Root).await?.ok_or("the journal is back")?)?;
-        unit["since"] = serde_json::to_value(services.status(Scope::System, &web.id.name).await?.unwrap_or_default().since)?;
-        let content = Content::File { bytes: serde_json::to_vec(&unit)?, mode: 0o600 };
-        services.machine.place(vec![Placement { path: journal.clone(), content }], Privilege::Root).await?;
+    let export = Service { program: ENDING.to_owned(), arguments: Vec::new(), restart: Restart::Never, schedule: Some(HOURLY), ..named("export", "") };
+    services.reconcile(PREFIX, &[named("api", "600"), named("db", "600"), export.clone(), named("web", "600")], PARALLEL).await.map_err(first)?;
+    services.control(&export.id, Control::Start).await?;
+
+    let wanted = [Service { readiness: Some(marked()), ..named("api", "700") }, named("db", "700"), named("export", "700"), named("web", "700")];
+    cut(&container, services.reconcile(PREFIX, &wanted, NonZero::<usize>::MIN)).await?;
+    container.exec(&["systemctl", "restart", "example.db.service"])?;
+    if is_ready {
+        container.exec(&["touch", MARK])?;
     }
-    let observed = services.observe(PREFIX, slice::from_ref(&web)).await.map_err(first)?;
-    let plan = services.plan(PREFIX, slice::from_ref(&web), &observed).map_err(first)?;
-    let differences = services.compare(&web, &observed)?.differences;
-    assert_eq!((actions(&plan), differences.iter().map(ToString::to_string).collect::<Vec<_>>()), (vec![Action::Unchanged], vec!["interrupted change".to_owned()]));
-    let applied = services.apply(&plan, PARALLEL).await.map_err(first);
-    assert!(if is_former { matches!(applied, Err(ServiceError::Interrupted { .. })) } else { applied.is_ok() }, "{applied:?}");
+    let observed = services.observe(PREFIX, &wanted).await.map_err(first)?;
+    let plan = services.plan(PREFIX, &wanted, &observed).map_err(first)?;
+    let differing = wanted.iter().map(|service| services.compare(service, &observed).map(|compared| compared.differences.contains(&Difference::Interrupted))).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!((actions(&plan), differing), (vec![Action::Unchanged; 4], vec![true; 4]));
+    let refused = services.apply(&plan, PARALLEL).await.err().into_iter().flatten();
+    let open = refused.filter_map(|failure| if let ServiceError::Interrupted { service } = failure { Some(service) } else { None }).collect::<Vec<_>>();
+    assert_eq!(open, [&wanted[0], &wanted[2], &wanted[3]].into_iter().skip(usize::from(is_ready)).map(|service| service.id.clone()).collect::<Vec<_>>());
+
     services.recover(PREFIX, PARALLEL).await.map_err(first)?;
-    assert_eq!(words().await?, want);
-    assert_eq!(services.observe(PREFIX, &[]).await.map_err(first)?.files.keys().filter(|path| path.extension().is_some_and(|kind| kind == "journal")).count(), 0);
+    assert_eq!([words("api").await?, words("db").await?, words("web").await?], [want, "/usr/bin/sleep 700\n", "/usr/bin/sleep 600\n"]);
+    assert!(services.status(Scope::System, &export.id.name).await?.unwrap_or_default().next.is_some(), "the timer is back");
+    let left = services.observe(PREFIX, &[]).await.map_err(first)?;
+    assert_eq!(services.plan(PREFIX, &[], &left).map_err(first)?.interrupted().count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cut_move_to_another_scope_returns_the_service_to_its_former_one() -> Result<(), Box<dyn Error>> {
+    let (container, client) = Container::start().await?;
+    let services = manager(Machine::from(client)).await?;
+    let former = sleeper("web", Scope::User, "600");
+    services.reconcile(PREFIX, slice::from_ref(&former), PARALLEL).await.map_err(first)?;
+    let moved = Service { readiness: Some(marked()), ..sleeper("web", Scope::System, "700") };
+    cut(&container, services.reconcile(PREFIX, slice::from_ref(&moved), PARALLEL)).await?;
+    services.recover(PREFIX, PARALLEL).await.map_err(first)?;
+    let [user, system] = Scope::ALL.map(async |scope| services.status(scope, &former.id.name).await.map(|status| status.unwrap_or_default().process));
+    assert_matches!((user.await?, system.await?), (ProcessState::Running { .. }, ProcessState::NotLoaded));
     Ok(())
 }
 

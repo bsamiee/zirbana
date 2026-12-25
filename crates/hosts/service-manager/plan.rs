@@ -127,7 +127,7 @@ impl ServiceManager {
         let (ranks, cycle) = ranks(services);
         NEVec::try_from_vec(unowned.chain(refused).chain(failed).chain(duplicates).chain(cycle).collect()).map_or(Ok(()), Err)?;
 
-        let owned = observation.files.iter().filter_map(|(path, entry)| Some((self.owner(prefix, path).filter(|(_, kind)| *kind != FileKind::Journal)?.0, Some((path, entry)))));
+        let owned = observation.files.iter().filter_map(|(path, entry)| self.owner(prefix, path).map(|(id, kind)| (id, (kind != FileKind::Journal).then_some((path, entry)))));
         let listed = observation.services.keys().filter(|id| is_owned(prefix, &id.name)).map(|id| (id.clone(), None));
         let held = grouped::<_, _, BTreeMap<&PathBuf, &Entry>>(owned.chain(listed));
         let overrides = |id: &ServiceId| self.overrides(id, observation.services.get(id), &observation.files);

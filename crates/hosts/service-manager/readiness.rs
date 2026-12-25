@@ -5,6 +5,7 @@ use core::time::Duration;
 use std::io;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
+use futures::TryFutureExt;
 use futures::future::{self, OptionFuture};
 use http::header::HOST;
 use http::uri::PathAndQuery;
@@ -88,7 +89,7 @@ pub(crate) async fn wait_unless(ended: impl Future<Output = ()>, machine: &Machi
         match check {
             Check::Tcp(port) => listening(machine, *port, None, within).await,
             Check::Http { port, path } => listening(machine, *port, Some(PathAndQuery::try_from(path.as_str()).map_err(http::Error::from)?), within).await,
-            Check::Command(words) => repeated(machine, within, async |left| run(machine, scope, words, left).await).await,
+            Check::Command(words) => repeated(machine, within, async |left| Ok(run(machine, scope, words, left).await?)).await,
         }
     };
     let settled = tokio::select! {
@@ -99,12 +100,15 @@ pub(crate) async fn wait_unless(ended: impl Future<Output = ()>, machine: &Machi
     settled.map_err(|source| ServiceError::NotReady { service: name.to_owned(), check: check.clone(), within, source: Box::new(source) })
 }
 
-pub(crate) async fn answers(machine: &Machine, scope: Scope, name: &str, readiness: &Readiness) -> bool {
-    let once = match readiness {
-        Readiness::Notify { within } => Readiness::Notify { within: *within },
-        Readiness::Check { check, within, .. } => Readiness::Check { check: check.clone(), within: look(*within), runner: Vec::new() },
+pub(crate) async fn answers(machine: &Machine, scope: Scope, name: &str, readiness: &Readiness) -> Result<bool, ServiceError> {
+    let asked = match readiness {
+        Readiness::Check { check: Check::Command(words), within, .. } => time::timeout(*within, run(machine, scope, words, *within).map_err(ServiceError::from)).await,
+        Readiness::Notify { within } | Readiness::Check { within, .. } => time::timeout(look(*within), wait_unless(pending(), machine, scope, name, readiness)).await,
     };
-    wait_unless(pending(), machine, scope, name, &once).await.is_ok()
+    match asked {
+        Ok(Err(lost)) if lost.is_connection_lost() => Err(lost),
+        answered => Ok(matches!(answered, Ok(Ok(())))),
+    }
 }
 
 fn look(within: Duration) -> Duration { (within / 4).clamp(Duration::from_millis(250), Duration::from_secs(5)) }
@@ -145,13 +149,13 @@ async fn process_end() {
 
 // --- [COMMANDS]
 
-async fn run(machine: &Machine, scope: Scope, words: &NEVec<String>, left: Duration) -> Result<(), CheckError> {
+async fn run(machine: &Machine, scope: Scope, words: &NEVec<String>, left: Duration) -> Result<(), MachineError> {
     let reaper = match machine {
         Machine::Local => None,
         Machine::Ssh(_) => Some(["timeout".to_owned(), "-s".to_owned(), "KILL".to_owned(), left.as_secs().saturating_add(1).to_string()]),
     };
     let command = reaper.into_iter().flatten().chain(words.iter().cloned());
-    Ok(machine.exec(command, &[], scope.into()).await.map(drop)?)
+    machine.exec(command, &[], scope.into()).await.map(drop)
 }
 
 // --- [PORTS]
