@@ -50,7 +50,7 @@ async fn an_upgrade_cut_at_any_statement_leaves_the_former_schema_serving_and_it
     let (id, delivery) = sqlx::query_as::<_, (String, String)>("SELECT id::text, delivery::text FROM jobs.lease('orders', 5, 1, '10 min', NULL)").fetch_one(&pool).await?;
     let mut open = pool.begin().await?;
     sqlx::query(SEND).bind("open").execute(&mut *open).await?;
-    let refused = reconcile(&mut owner, &SchemaObjects { lock_timeout: Duration::from_nanos(1), ..next.schema_objects() }).await;
+    let refused = reconcile(&mut *pool.acquire().await?, &SchemaObjects { lock_timeout: Duration::from_nanos(1), ..next.schema_objects() }).await;
     assert_eq!(refused.as_ref().err().and_then(PostgresError::code), Some("55P03"), "{refused:?} behind an open send");
     open.commit().await?;
     let serving = async |cut: &str| {

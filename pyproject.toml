@@ -28,7 +28,7 @@ analysis = { return-type-inference = "always", strict-equality-semantics = true,
 rules    = { all = "error" }
 
 [tool.ty.src]
-exclude = ["tests/host/fixtures/{bases,queries}", "tests/host/fixtures/borrow.py"]
+exclude = ["tests/host/fixtures/bases", "tests/host/fixtures/queries", "tests/host/fixtures/borrow.py"]
 
 # --- [TESTS] ----------------------------------------------------------------------------
 

@@ -183,11 +183,8 @@ async fn comes_back_whole(title: &str) -> Result<(), Box<dyn Error>> {
 
 // --- [NAMES]
 
-#[rstest]
-#[case::quotes_and_letters(r#"It's "Näh" \ $1"#)]
-#[case::format_specifiers("5% %I")]
 #[tokio::test]
-async fn a_database_dropped_with_its_roles_comes_back_from_its_archive_whole(#[case] title: &str) -> Result<(), Box<dyn Error>> { comes_back_whole(title).await }
+async fn a_database_dropped_with_its_roles_comes_back_from_its_archive_whole() -> Result<(), Box<dyn Error>> { comes_back_whole(r#"It's "Näh" \ $1"#).await }
 
 #[rstest]
 #[tokio::test]
@@ -364,5 +361,8 @@ async fn a_timer_with_nothing_but_its_variable_keeps_the_latest_rows_and_the_com
 
 // --- [DEFECTS]
 
+#[rstest]
+#[case::a_connection_string("host=nowhere")]
+#[case::format_specifiers("5% %I")]
 #[tokio::test]
-async fn a_database_named_like_a_connection_string_comes_back_from_its_archive_whole() -> Result<(), Box<dyn Error>> { comes_back_whole("host=nowhere").await }
+async fn a_name_that_means_something_to_a_tool_comes_back_from_its_archive_whole(#[case] title: &str) -> Result<(), Box<dyn Error>> { comes_back_whole(title).await }

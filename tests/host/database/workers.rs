@@ -303,7 +303,7 @@ async fn a_client_that_leaves_spends_the_attempt_it_held_and_no_other(#[case] le
 }
 
 #[rstest]
-#[case::whose_database_is_gone(true, Vec::new(), ExitCode::TempFail)]
+#[case::whose_database_is_gone(true, Vec::new(), ExitCode::Unavailable)]
 #[case::whose_queue_is_unknown(false, vec![json!("shutdown")], ExitCode::DataErr)]
 #[tokio::test]
 async fn a_worker_tells_a_lost_database_from_a_refusal(#[case] is_lost: bool, #[case] announced: Vec<Value>, #[case] exit: ExitCode) -> Result<(), Box<dyn Error>> {
