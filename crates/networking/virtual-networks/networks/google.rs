@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
+use futures::future::join_all;
 use futures::{StreamExt, TryStreamExt, stream};
 use google_cloud_compute_v1::model::network_peering::State as PeeringState;
 use google_cloud_compute_v1::model::networks::{AddPeeringRequest, RemovePeeringRequest};
@@ -59,6 +60,22 @@ fn by_network<N: Native, T: zirbana_accounts::Resource>(project: &Project, netwo
         stream::iter(networks.into_iter().flat_map(|(id, held)| observe(&id, &held)).map(Ok).collect_vec())
     });
     grouped.try_flatten().boxed()
+}
+
+async fn together(writes: impl IntoIterator<Item = impl Future<Output = Result<Option<Operation>, ProviderError>>> + Send) -> Result<Option<Operation>, ProviderError> {
+    let (sent, refused): (Vec<_>, Vec<_>) = join_all(writes).await.into_iter().partition_result();
+    match (refused.into_iter().min_by_key(ProviderError::rejected), sent.into_iter().flatten().next_back()) {
+        (None, operation) => Ok(operation),
+        (Some(error), None) => Err(error),
+        (Some(error), Some(_)) => Err(error.unconfirmed()),
+    }
+}
+
+fn unless_made(answer: Result<Operation, ProviderError>) -> Result<Option<Operation>, ProviderError> {
+    match answer {
+        Err(error) if error.status().is_some_and(|status| status.as_u16() == 409) => Ok(None),
+        made => made.map(Some),
+    }
 }
 
 fn is_contended(error: &ProviderError) -> bool {
