@@ -27,7 +27,7 @@ use crate::application::configuration::{self, Configuration, inherited};
 use crate::application::container::{Mode, Workload, gpu_request, process_name};
 use crate::application::image::{Runnable, Sources, built, built_app, image};
 use crate::application::process::Launch;
-use crate::application::task::{Purpose, Task, data, data_identity, settle_interrupted};
+use crate::application::task::{Purpose, Task, data_identity, data_shares, settle_interrupted};
 use crate::application::{AppHost, application, launching};
 use crate::disclosure::Kept;
 use crate::errors::both;
@@ -263,7 +263,7 @@ impl<'run> Starting<'run> {
                     let sources = self.sources.get_or_try_init(async || Sources::open(host, &apps, *bound).await).await?;
                     let written = sources.write(app).await?;
                     self.session.lock().files.extend(written);
-                    Some(sources.capture(&self.project, app, nev![daemon.platform.clone()], Some((docker, &daemon.platform))).await?)
+                    Some(sources.capture(&document.backend, app, nev![daemon.platform.clone()], Some((docker, &daemon.platform))).await?)
                 }
             };
             let source = capture.as_ref().map(|capture| capture.definition().digest());
@@ -291,19 +291,20 @@ impl<'run> Starting<'run> {
     }
 
     async fn run(&self, step: &mut Step<'_, Address, DeploymentError>, held: &LocalApp<'run>, name: &Name, process: &Process) -> Result<Outputs, DeploymentError> {
-        let task = Task { host: self.host()?, app: held.app, name, process, machine: None, device: process.gpus.map(gpu_request) };
+        let last = self.claim.state().last_runs.get(&step.change.address).cloned();
+        let task = Task { host: self.host()?, app: held.app, name, process, machine: None, device: process.gpus.map(gpu_request), last };
         let prepare = async { self.configured(held).await.map(|(image, configuration)| (image, configuration.clone())) };
         Box::pin(task.run(self.purpose(held, process), prepare, step)).await
     }
 
     async fn purpose(&self, held: &LocalApp<'run>, process: &Process) -> Result<Purpose, DeploymentError> {
-        let LocalEnvironment { document, resources, project, .. } = self.environment;
+        let LocalEnvironment { document, resources, .. } = self.environment;
         let settings = inherited(held.app)?.into_iter().map(|(name, value)| (name, OsString::into_encoded_bytes(value))).collect::<BTreeMap<_, _>>();
-        let (docker, state) = (Some(&self.engine()?.docker), self.claim.state());
-        let shares = data(&resources.dependencies(document), &resources.instances, &held.app.id).into_iter().map(|(instance, share)| (instance.name(), share, docker));
+        let state = self.claim.state();
         let key = state.key().ok_or(DeploymentError::Unresolved("keys of the checkout's state"))?;
-        let contents = sealed(&key, &(process, settings, &held.acquired()?.source))?;
-        Ok(Purpose::Release { contents, data: data_identity(&state.services, project, shares).await? })
+        let shares = data_shares(&resources.dependencies(document), &resources.instances, &held.app.id);
+        let data = data_identity(&state.services, &self.project, shares, |_| Ok(Some(&self.engine()?.docker))).await?;
+        Ok(Purpose::Release { contents: sealed(&key, &(process, settings, &held.acquired()?.source))?, data })
     }
 
     async fn retire(&self, is_leaving: impl Fn(&Name) -> bool) -> Result<(), DeploymentError> {

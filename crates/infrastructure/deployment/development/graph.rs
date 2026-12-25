@@ -98,7 +98,7 @@ impl LocalEnvironment<'_> {
     }
 
     fn apps(&self) -> Result<Vec<Wanted>, DeploymentError> {
-        let wanted = changes::apps(&self.resources.dependencies(self.document), &self.document.apps, &runs(&self.document.apps, Start::Manual).collect::<Vec<_>>(), |_| Ok(true))?;
+        let wanted = changes::apps(&self.resources.dependencies(self.document), &self.document.apps, &runs(&self.document.apps, Start::Manual).collect::<Vec<_>>(), |_| true)?;
         let released = self.document.apps.iter().map(|app| Address::from(&app.id).child(Segment::Release)).chain([here(Some(Segment::Release))]);
         Ok(wanted.into_iter().chain(released.map(|address| Wanted::step(address, Action::Remove))).collect())
     }
@@ -187,7 +187,7 @@ impl LocalEnvironment<'_> {
                 (Some((_, observed, _)), _) if observed.lacks_volume(&unit) => Reached::New,
                 (Some(_), _) => Reached::Silent("its server does not run"),
             };
-            let reviewed = Review::of(instance, inputs, is_compatible, |_| true, server).await;
+            let reviewed = Review::of(instance, (inputs, state), is_compatible, |_| true, server).await;
             reviewed.unwrap_or_else(|error| Review { failures: vec![(instance.address(), error)], ..Review::default() })
         });
         let read = join_all(read).await.into_iter().map(|Review { live, failures, .. }| (live, failures));

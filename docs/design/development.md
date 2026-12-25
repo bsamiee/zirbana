@@ -29,12 +29,12 @@ Another `up` in the same checkout waits until the first has started, then shares
 
 ## [02]-[WHAT_STAYS]
 
-| [INDEX] | [EVENT]                                    | [RESULT]                                                         |
-| :-----: | :----------------------------------------- | :--------------------------------------------------------------- |
-|  [01]   | Ctrl+C, a closed terminal or a killed `up` | Containers go after 10 seconds. An `up` before that keeps them   |
-|  [02]   | Sleep                                      | Session continues after waking                                   |
-|  [03]   | Restart of Docker                          | `up` ends with a failure. Run it again                           |
-|  [04]   | Power loss                                 | Next `up` removes what is left of the old session and starts new |
+| [INDEX] | [EVENT]                                    | [RESULT]                                                             |
+| :-----: | :----------------------------------------- | :------------------------------------------------------------------- |
+|  [01]   | Ctrl+C, a closed terminal or a killed `up` | Containers are stopped 10 seconds later. `up` before that keeps them |
+|  [02]   | Sleep                                      | Session continues after waking                                       |
+|  [03]   | Restart of Docker                          | `up` ends with a failure. Run it again                               |
+|  [04]   | Power loss                                 | Next `up` removes what is left of the old session and starts new     |
 
 Databases, key-value stores and buckets keep their data in Docker volumes. No end of a session deletes them, and the next `up` opens them with the same passwords. Cache entries go with the session, and so do files an app wrote in its container. Services of `apply`, daemons and containers with the default lifetime `stable` keep running. Finished `release` tasks do not run again until [something they use changes](../../crates/infrastructure/deployment/README.md#02-local_apply), also after a killed `up`.
 
@@ -44,7 +44,7 @@ Images of an app go when a newer one replaces them, and the last one with the se
 
 ### [02.1]-[DELETE_DATA]
 
-Removing a database from the definition keeps its data. To start over with one database, drop it and run `up`, which creates it again and runs its seeds.
+Removing a database from the definition keeps its data. To start over with one database, drop it from a second terminal while `up` runs, as `connect` needs its server. Then run `up` there, which creates the database again, empty, and runs its seeds.
 
 ```sh
 zirbana connect instance:main-app-api-db -- psql -U postgres -c 'DROP DATABASE api_db WITH (FORCE)'
@@ -54,8 +54,8 @@ zirbana up
 To start over with a whole server, end the session and delete its volume. The next `up` or `apply` warns that the data is gone and starts an empty server on the same port, with new passwords. Docker keeps a volume while a container uses it, so remove a server that `apply` started first. These commands empty all servers of the current folder:
 
 ```sh
-docker rm --force $(docker ps --all --quiet --filter "label=zirbana.folder=$(pwd -P)")
-docker volume rm $(docker volume ls --quiet --filter "label=zirbana.folder=$(pwd -P)")
+docker ps --all --quiet --filter "label=zirbana.folder=$(pwd -P)" | xargs -r docker rm --force
+docker volume ls --quiet --filter "label=zirbana.folder=$(pwd -P)" | xargs -r docker volume rm
 ```
 
 To remove a whole checkout, end its sessions, delete the folder and run `zirbana prune` elsewhere. That removes its containers, daemons and images. It prints the names of the volumes and leaves them. Delete them with `docker volume rm`, and the next `prune` forgets the checkout. Every `up` prunes as well, so deleting a folder ends its services at the next `up` anywhere.

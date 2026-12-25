@@ -2,8 +2,6 @@
 
 Zirbana is one executable built from Rust libraries. The executable reads a team's definition and changes the environments it describes. Each library also works in a program that has no definition.
 
-This page follows a definition to its effect, names the package behind each decision, and gives the rules that every package keeps.
-
 ## [01]-[FROM_DEFINITION_TO_EFFECT]
 
 [CLI](../cli/README.md) and [MCP server](../crates/infrastructure/mcp/README.md) run the same requests of [`deployment`](../crates/infrastructure/deployment/README.md). The TypeScript, Python and .NET SDKs start the `zirbana` executable for commands, queue workers and test databases, so that each behavior exists once.
@@ -56,7 +54,7 @@ Change a decision in the package that owns it. Paths start at [`crates/`](../cra
 |  [11]   | Whether an object of a supplier is ours             | `cloud/accounts`              | `supplier.rs`                                      |
 |  [12]   | Arguments of a command and an MCP tool              | `infrastructure/deployment`   | `requests.rs`                                      |
 
-After a change to the definition model, run `cargo xtask generate`. It writes the SDK builders and the connection types that Rust and .NET share.
+After a change to the definition model, run `cargo xtask generate`, which writes the SDK builders.
 
 ## [03]-[RULES]
 
@@ -74,19 +72,21 @@ Prove that an object is ours before you change it. Somebody else can own an obje
 
 Check the claim before an effect that cannot be repeated. Another run can take over after `state unlock`, or when a claim in a shared store was not renewed for a minute. The former holder learns of it at its next write to `state`, or from `require_current`. An order that a supplier accepted goes on, and the new holder finds it open in the records.
 
+Pass what a change makes to the next one as an output of the graph, such as the native identity of a new machine. State from earlier runs is read once, when the run starts. A step that reads it again can meet a value of another change, and the plan cannot show what it waits for.
+
 ### [03.3]-[OUTCOMES]
 
 Keep what you could not read apart from what does not exist. If a failed read counted as absence, the engine would create a second object, and a missing price would look free. What depends on the unread object waits, and the rest continues. `apply` removes undeclared apps, routes and containers only in a run for the whole environment that could read everything.
 
 Return completed, failed and waiting work together. One failure holds back what needs it, and its report says what was done and what waits.
 
-Removing a declaration deletes no data. It can be a mistake, and data does not come back. Databases, buckets and key-value stores go when an operator names them with `destroy --delete`, and [protected objects](design/definition.md#02-identity) stay until the team clears the protection.
+Removing a declaration deletes [no data](design/definition.md#022-protection), as it can be a mistake and data does not come back. An operator has to name what goes.
 
 Keep a cache entry, an image or an engine copy while something refers to it. A limit on size or count deletes what a rollback needs, or keeps what nothing needs.
 
 ### [03.4]-[SECRETS]
 
-State holds the passwords the engine generated, as later runs connect with them. A shared store holds them encrypted, and the files of one computer hold them as text. The plan of a named environment shows a keyed digest, so that a rotated secret appears as a change without its value. Pass a secret as `SecretString` or in `Outputs::secrets`. Everything in the `work` of a change is printed.
+Pass a secret as `SecretString` or in `Outputs::secrets`, as everything in the `work` of a change is printed. [Readers](design/security.md#02-readers) lists where secrets end up.
 
 ## [04]-[LIBRARIES]
 
