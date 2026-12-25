@@ -140,7 +140,6 @@ async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Grap
     let planning = Planning::new(assignment, plan.inventory().ok_or_else(|| DeploymentError::Unplaced { environment: named.id.name().clone() })?, &state)?;
     let hosts = named.machines.iter().map(|machine| (machine.id.name(), Host::new(machine, assignment, &planning, refusals))).collect::<BTreeMap<_, _>>();
     let covered = if apps.is_empty() { BTreeSet::from([environment()]) } else { apps.iter().map(Address::from).collect() };
-    claim.retain().await?;
     let release = begin(&planning, deployment, Revision::new(host.started), source, &covered, claim).await?;
     let begun = claim.state();
     let releases = planning.deployed().filter_map(|app| Some((app.id.name().clone(), Some(app), Some(contents.get(app.id.name())?))));

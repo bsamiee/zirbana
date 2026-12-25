@@ -32,6 +32,7 @@ futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
 hmac-sha256.workspace = true
 http.workspace = true
+itertools = { workspace = true, features = ["use_alloc"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 jiff-sqlx = { workspace = true, optional = true }
 object_store.workspace = true
@@ -45,7 +46,7 @@ sqlx = { workspace = true, optional = true }
 sqlx-core = { workspace = true, optional = true, features = ["_tls-rustls-aws-lc-rs"] }
 sqlx-postgres = { workspace = true, optional = true, features = ["uuid"] }
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 uuid = { workspace = true, features = ["v4", "v8", "serde"] }
 walkdir.workspace = true
 zirbana-filesystem.workspace = true
