@@ -19,7 +19,6 @@ use zirbana::reference::Address;
 use zirbana_accounts::Provider;
 use zirbana_accounts::http::Client;
 use zirbana_code_hosts::{Commit, GitHub, GitHubError, PullRequest};
-use zirbana_provisioning::graph::Graph;
 
 use self::preview::{Active, Preview, State};
 use self::workflow::Workflow;
@@ -364,7 +363,7 @@ impl Delivery<'_> {
             let inspected = crate::plan::inspect(&applied.run, document, &Target::Named(self.environment.clone()), &Apps::new(), &applied.host, false).await;
             let plan = inspected.map_err(|error| applied.definition.with_source(error))?;
             reply.send_partial(plan, |plan| {
-                let changes = plan.changes.iter().flat_map(Graph::changes).map(|change| change.address.clone()).collect();
+                let changes = plan.changes.iter().flat_map(|graph| graph.changes()).map(|change| change.address.clone()).collect();
                 match NEVec::try_from_vec(changes) {
                     _ if plan.partial() => Some(DeploymentError::PartialPlan(Box::new(plan))),
                     changes => changes.map(|changes| ReconcileError::Drifted { environment: self.environment.clone(), commit: applied.source, changes }.into()),
