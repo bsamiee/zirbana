@@ -22,8 +22,7 @@ use zirbana_placement::catalog::{ServiceEngine, instance};
 use zirbana_placement::connection::{Credential, outputs};
 use zirbana_placement::postgres::{EngineRole, engine_role, installation};
 use zirbana_postgres::docker::{self, Fixture, FixtureDatabase};
-use zirbana_postgres::installation::PORT;
-use zirbana_postgres::pgbouncer;
+use zirbana_postgres::installation::{POOLER_PORT, PORT};
 use zirbana_postgres::schema::{Declaration, read};
 use zirbana_postgres::statements::Description;
 use zirbana_state::records::Fingerprint;
@@ -61,7 +60,7 @@ pub(crate) fn lock(home: EngineHome<'_>, engine: &str, session: &str) -> PathBuf
 async fn schema(root: impl Future<Output = Result<PathBuf, DeploymentError>>, postgres: &Postgres) -> Result<Option<CapturedSchema>, DeploymentError> {
     let reading = postgres.structure.as_ref().map(async |structure| {
         let files = read(&root.await?.join(&*structure.folder)).await?;
-        Ok::<_, DeploymentError>(CapturedSchema::new(Arc::new(files), structure))
+        Ok::<_, DeploymentError>(CapturedSchema { files: Arc::new(files), source: structure.clone() })
     });
     OptionFuture::from(reading).await.transpose()
 }
@@ -93,7 +92,7 @@ async fn database(docker: &Docker, home: EngineHome<'_>, owner: &Owner, postgres
 
 fn values(fixture: &Fixture) -> Result<BTreeMap<String, String>, DeploymentError> {
     let category = ServiceKind::Resource(ResourceKind::Postgres);
-    let ports = [(PORT, fixture.ports.server), (pgbouncer::PORT, fixture.ports.pooler)].into();
+    let ports = [(PORT, fixture.ports.server), (POOLER_PORT, fixture.ports.pooler)].into();
     let (login, reader) = (fixture.database.as_str(), engine_role(&fixture.database, EngineRole::Reader));
     let credentials = [(login, Credential::Password(&fixture.password)), (reader.as_str(), Credential::Password(&fixture.reader_password))].into();
     let supplied = outputs(category, &instance(category), ServiceEngine::Postgres, &ports, (login, login), &credentials)?;

@@ -38,7 +38,7 @@ use crate::host::paths::{EngineHome, Location};
 use crate::record::{InstanceRecord, Record};
 use crate::requests::Reply;
 use crate::services::ServiceTarget;
-use crate::services::postgres::queues::unblocked;
+use crate::services::postgres::queues::session;
 use crate::services::postgres::recorded_roles;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -127,11 +127,8 @@ async fn observed<'record>(
     let reading = stream::iter(databases).map(async |(stored, name)| {
         let work = async {
             let endpoints = ServiceTarget { docker, project, stored, bound }.postgres()?.endpoints;
-            let read = async || {
-                let asked = endpoints.with_session(&name, async |connection| Ok(held_work(connection, &engine_role(&name, EngineRole::Mover)).await)).await?;
-                asked.map_err(|source| DeploymentError::Queues { database: name.clone(), source })
-            };
-            Box::pin(unblocked(read)).await
+            let mover = engine_role(&name, EngineRole::Mover);
+            Box::pin(session(endpoints, &name, async |connection| held_work(connection, &mover).await)).await
         };
         let work = work.await;
         (Database { instance: stored.name.clone(), name }, work)

@@ -192,7 +192,7 @@ impl Accounts {
 
     pub(crate) async fn database_account(&self, target: impl fmt::Display, offering: &HostedService) -> Result<Arc<dyn Cloud>, AccountError> {
         let place = Place::of_service(offering).ok_or_else(|| AccountError::Unavailable { target: offering.to_string(), missing: "managed databases" })?;
-        self.scope(offering.credential_scope()).cloud(place, target).await
+        self.scope(offering.terms().credential).cloud(place, target).await
     }
 
     pub(crate) fn pooling_account(&self, target: impl fmt::Display, offering: &HostedService) -> Result<Option<digitalocean::Team>, AccountError> {
@@ -201,7 +201,7 @@ impl Accounts {
     }
 
     pub(crate) async fn database_offer(&self, offering: &HostedService, major: Option<NonZero<u16>>, at: Timestamp) -> Result<Option<Offer>, AccountError> {
-        let Some(size) = offering.size() else { return Ok(None) };
+        let Some(size) = offering.terms().size else { return Ok(None) };
         let tier = if let HostedService::AzurePostgres(spec) = offering { Some(spec.tier.as_ref()) } else { None };
         let catalog: Arc<dyn Catalog> = self.database_account(offering, offering).await?;
         Ok(Some(catalog.offer(&Terms { engine: Engine::Postgres, size, tier, major, at }).await?))

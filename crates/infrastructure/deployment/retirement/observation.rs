@@ -10,7 +10,7 @@ use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana_docker::containers::{labels, name_of, ports};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Label, Project};
-use zirbana_postgres::pgbouncer;
+use zirbana_postgres::installation::POOLER;
 
 use super::discovery::Inputs;
 use super::report::{Effect, Outcome, Reason, Stage, Target};
@@ -142,7 +142,7 @@ impl<'run> Observing<'run> {
     }
 
     fn unit(&self, slot: &Id<{ Kind::Container }>, is_service: bool) -> (Address, Stage, bool) {
-        let parts = |instance| [(None, Stage::Service), (Some(pgbouncer::NAME), Stage::ServiceFrontend)].map(|(part, stage)| (instance, part, stage));
+        let parts = |instance| [(None, Stage::Service), (Some(POOLER), Stage::ServiceFrontend)].map(|(part, stage)| (instance, part, stage));
         let mut units = self.state.services.instances.keys().chain(self.instances).flat_map(parts).filter(|(.., stage)| is_service || *stage == Stage::ServiceFrontend);
         match units.find(|(instance, part, _)| unit_name(instance, *part).is_ok_and(|unit| unit == *slot.name())) {
             Some((instance, _, stage)) => (self.state.services.address(instance), stage, self.instances.contains(instance)),

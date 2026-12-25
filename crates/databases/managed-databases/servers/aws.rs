@@ -14,31 +14,14 @@ use zirbana_accounts::aws::{Account, home_region, items, read_error, write_error
 use zirbana_accounts::aws_sdk::ThrottledAlone;
 use zirbana_accounts::{Discovery, Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission, Supplier, http, present};
 
-use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Origin, Request, Role, Server, Software, Source, State, States, check_engine, has_standby, reachable};
+use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Origin, Point, Request, Role, Server, Software, Source, State, admitted, check_engine};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Aws;
 
-const STATES: States = States {
-    ready: &["available", "storage-initialization", "storage-optimization"],
-    ended: &[
-        "failed",
-        "inaccessible-encryption-credentials",
-        "inaccessible-encryption-credentials-recoverable",
-        "incompatible-create",
-        "incompatible-network",
-        "incompatible-option-group",
-        "incompatible-parameters",
-        "incompatible-restore",
-        "insufficient-capacity",
-        "restore-error",
-        "stopped",
-        "storage-full",
-        "upgrade-failed",
-    ],
-    deleting: &["delete-precheck", "deleting"],
-};
+const UNABLE: [&str; 8] =
+    ["failed", "inaccessible-encryption-credentials", "incompatible-create", "incompatible-network", "incompatible-restore", "insufficient-capacity", "restore-error", "upgrade-failed"];
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -55,8 +38,7 @@ impl Supplier<Server> for Account {
         check_engine(&request, PROVIDER)?;
         let Request { name, origin, capacity, network, sources, .. } = request;
         let (client, zone) = (writer(self, self.location()), self.location().zone.clone());
-        let storage = capacity.storage_bytes.map(|bytes| PROVIDER.gibibytes(bytes)).transpose()?;
-        let (standby, groups) = (has_standby(capacity, PROVIDER)?, sources.map(security_groups).transpose()?);
+        let ((standby, storage), groups) = (capacity.difference(None, PROVIDER)?, sources.map(security_groups).transpose()?);
         macro_rules! submit {
             ($call:expr, $operation:literal) => {{
                 let call = $call.engine("postgres").db_instance_class(&capacity.size).set_multi_az(standby).set_availability_zone(zone).copy_tags_to_snapshot(true).tags(tag(owner));
@@ -71,13 +53,13 @@ impl Supplier<Server> for Account {
                 let call = call.master_username(user.unwrap_or("administrator")).manage_master_user_password(password.is_none()).set_master_user_password(password);
                 submit!(call, "create the RDS instance")
             }
-            Origin::Backup { backup, .. } => {
+            Origin::Restored { point: Point::Backup(backup), .. } => {
                 let call = client.restore_db_instance_from_db_snapshot().db_instance_identifier(name).db_snapshot_identifier(backup).set_allocated_storage(storage);
                 submit!(call, "restore the RDS snapshot")
             }
-            Origin::Time { server, at } => {
+            Origin::Restored { server, point: Point::Time(at) } => {
                 let call = client.restore_db_instance_to_point_in_time().source_db_instance_identifier(server).target_db_instance_identifier(name);
-                let call = call.restore_time(DateTime::from_jiff(at)).set_allocated_storage(storage);
+                let call = call.restore_time(DateTime::from_jiff(*at)).set_allocated_storage(storage);
                 submit!(call, "restore the RDS instance to a time")
             }
         }
@@ -92,10 +74,10 @@ impl Supplier<Server> for Account {
         let call = writer(self, &found.location).modify_db_instance().db_instance_identifier(&found.identity.id).apply_immediately(true);
         let call = match change {
             Change::Resize(capacity) => {
-                let grown = capacity.growth(found).map(|bytes| PROVIDER.gibibytes(bytes)).transpose()?;
+                let (standby, grown) = capacity.difference(found.observed.capacity.as_ref(), PROVIDER)?;
                 let held = instance(self, found).await?;
                 let iops = held.iops.filter(|iops| matches!((held.storage_type(), iops), (Some("io1" | "io2"), _) | (Some("gp3"), 3001..)));
-                call.db_instance_class(&capacity.size).set_multi_az(has_standby(capacity, PROVIDER)?).set_allocated_storage(grown).set_iops(grown.and(iops))
+                call.db_instance_class(&capacity.size).set_multi_az(standby).set_allocated_storage(grown).set_iops(grown.and(iops))
             }
             Change::Admit(sources) => call.set_vpc_security_group_ids(Some(security_groups(sources)?)),
         };
@@ -104,10 +86,9 @@ impl Supplier<Server> for Account {
 
     async fn delete(&self, found: &Observation<Server>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let call = writer(self, &found.location).delete_db_instance().db_instance_identifier(&found.identity.id);
-        let state = if let Some(State::Native(state)) = &found.observed.state { state.as_str() } else { "" };
-        let is_repairable = matches!(state, "inaccessible-encryption-credentials-recoverable" | "incompatible-option-group" | "incompatible-parameters" | "stopped" | "storage-full");
+        let is_unable = |state: &State| matches!(state, State::Native(state) if state == "creating" || UNABLE.contains(&state.as_str()));
         let call = match found.observed.role {
-            Role::Primary if state == "creating" || (found.failure.is_some() && !is_repairable) => call.skip_final_snapshot(true).delete_automated_backups(false),
+            Role::Primary if found.observed.state.as_ref().is_some_and(is_unable) => call.skip_final_snapshot(true).delete_automated_backups(false),
             Role::Primary => call.final_db_snapshot_identifier(Owner::name("final", request)),
             Role::Replica | Role::Unknown => call.skip_final_snapshot(true),
         };
@@ -117,8 +98,8 @@ impl Supplier<Server> for Account {
 
 #[async_trait]
 impl Access for Account {
-    async fn connection(&self, server: &Observation<Server>, private: bool) -> Result<Connection, ProviderError> {
-        let (endpoint, config, native) = (reachable(server, PROVIDER, private)?, self.at(&server.location), instance(self, server).await?);
+    async fn sign_in(&self, server: &Observation<Server>, connection: Connection) -> Result<Connection, ProviderError> {
+        let (config, native) = (self.at(&server.location), instance(self, server).await?);
         let login = match native.master_user_secret.and_then(|secret| secret.secret_arn).zip(native.master_username) {
             None => None,
             Some((arn, user)) => {
@@ -128,9 +109,7 @@ impl Access for Account {
                 Some(Login { user, password: password.ok_or_else(|| ProviderError::incomplete(PROVIDER, &arn))? })
             }
         };
-        let database = (server.observed.engine == Software::Known(Engine::Postgres)).then(|| "postgres".to_owned());
-        let authority = Some(authority(config.region().map_or("", AsRef::as_ref)).await?);
-        Ok(Connection { endpoint, login, database, authority })
+        Ok(Connection { login, authority: Some(authority(config.region().map_or("", AsRef::as_ref)).await?), ..connection })
     }
 
     async fn backups(&self, server: &str) -> Result<Vec<Backup>, ProviderError> {
@@ -153,11 +132,7 @@ fn tag(owner: Uuid) -> Tag { Tag::builder().key(Owner::KEY).value(owner).build()
 
 fn security_groups(sources: &BTreeSet<Source>) -> Result<Vec<String>, ProviderError> {
     (!sources.is_empty()).ok_or_else(|| PROVIDER.refuse("an empty set of sources", Refusal::Unsupported("an RDS instance always has a security group")))?;
-    let of = |source: &Source| match source {
-        Source::SecurityGroup(id) => Ok(id.clone()),
-        source => Err(PROVIDER.refuse(source, Refusal::Unsupported("RDS admits the members of its security groups"))),
-    };
-    sources.iter().map(of).collect()
+    admitted(sources, PROVIDER, "RDS admits the members of its security groups", |source| if let Source::SecurityGroup(id) = source { Some(id.clone()) } else { None })
 }
 
 async fn instance(account: &Account, server: &Observation<Server>) -> Result<DbInstance, ProviderError> {
@@ -181,7 +156,8 @@ async fn authority(region: &str) -> Result<String, ProviderError> {
 fn describe(native: &DbInstance) -> Result<Observation<Server>, ProviderError> {
     let missing = || ProviderError::incomplete(PROVIDER, native.db_instance_identifier().unwrap_or("an RDS instance"));
     let (id, immutable) = native.db_instance_identifier().zip(native.dbi_resource_id()).ok_or_else(missing)?;
-    let (state, ready, failure) = STATES.read(native.db_instance_status());
+    let status = native.db_instance_status().unwrap_or_default();
+    let is_ended = matches!(status, "inaccessible-encryption-credentials-recoverable" | "incompatible-option-group" | "incompatible-parameters" | "stopped" | "storage-full");
     let origins = [native.db_cluster_identifier(), native.read_replica_source_db_instance_identifier(), native.read_replica_source_db_cluster_identifier()];
     let role = match origins.map(Option::unwrap_or_default) {
         ["", "", ""] => Role::Primary,
@@ -196,7 +172,10 @@ fn describe(native: &DbInstance) -> Result<Observation<Server>, ProviderError> {
         },
         version: native.engine_version().map(str::to_owned),
         capacity: native.db_instance_class().map(|size| Capacity::observed(size.to_owned(), native.multi_az() == Some(true), native.allocated_storage())),
-        state,
+        state: native.db_instance_status().map(|reported| match reported {
+            "delete-precheck" | "deleting" => State::Deleting,
+            reported => State::Native(reported.to_owned()),
+        }),
         role,
         zone: native.availability_zone().map(str::to_owned),
         network: native.db_subnet_group().and_then(|group| group.db_subnet_group_name()).map(str::to_owned),
@@ -205,5 +184,7 @@ fn describe(native: &DbInstance) -> Result<Observation<Server>, ProviderError> {
         ..
     };
     let owner = Owner::among(native.tag_list().iter().filter_map(|tag| tag.key().zip(tag.value())));
+    let failure = (is_ended || UNABLE.contains(&status)).then(|| format!("the server is {status}"));
+    let ready = matches!(status, "available" | "storage-initialization" | "storage-optimization");
     Ok(Observation { name: Some(id.to_owned()), failure, ..Observation::new(id, immutable, owner, ready, observed) })
 }

@@ -5,7 +5,7 @@ use futures::{StreamExt, stream};
 use itertools::Itertools;
 use serde::Serialize;
 use zirbana::project::Document;
-use zirbana::reference::{Address, Origin};
+use zirbana::reference::Address;
 use zirbana_placement::services::{Instance, ServicePlacement, ShareKind};
 use zirbana_postgres::extensions::ExtensionChange;
 use zirbana_postgres::maintenance::ExtensionIndex;
@@ -53,11 +53,7 @@ impl fmt::Display for OutdatedIndexes {
 pub(crate) struct Rebuilt {
     databases: BTreeMap<String, OutdatedIndexes>,
     #[serde(skip)]
-    failures: Vec<DeploymentError>,
-}
-
-impl Rebuilt {
-    pub(crate) fn failures(self) -> Vec<DeploymentError> { self.failures }
+    pub(crate) failures: Vec<DeploymentError>,
 }
 
 impl fmt::Display for Rebuilt {
@@ -102,6 +98,6 @@ pub(crate) async fn rebuild(run: &Run, document: &Document, target: &Target, hos
 
 fn owned(instances: &[Instance<impl ServicePlacement>], selected: Option<&Database>) -> BTreeMap<Database, Address> {
     let held = continuity::databases(instances).filter(|(database, _)| selected.is_none_or(|selected| selected == database));
-    let owned = held.filter(|(_, share)| matches!(share.kind, ShareKind::Database { .. }) && !matches!(share.origin, Origin::Existing(_)));
+    let owned = held.filter(|(_, share)| matches!(share.kind, ShareKind::Database { .. }) && !share.is_read());
     owned.map(|(database, share)| (database, share.owner.clone())).collect()
 }

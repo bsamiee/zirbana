@@ -11,7 +11,7 @@ zirbana-postgres = { version = "0.0.0", features = ["docker"] }
 zirbana-registry = "0.0.0"
 ```
 
-Feature `docker` adds servers in containers, archives, declared schemas and test databases. Feature `opentelemetry` turns samples of a server into metrics. Feature `client`, on by default, holds sessions with a server. Without it, `installation`, `pgbouncer` and `hazards` still state names, ports, limits, libraries and the kinds of loss a schema change can bring. Feature `schema` adds the JSON Schema of those kinds. The package needs a nightly Rust toolchain, and a server of a provider needs PostgreSQL 17 or later.
+Feature `docker` adds servers in containers, archives, declared schemas and test databases. Feature `opentelemetry` turns samples of a server into metrics. Feature `client`, on by default, holds sessions with a server. Without it, `installation` and `hazards` still state names, ports, libraries and the kinds of loss a schema change can bring. Feature `schema` adds the JSON Schema of those kinds. The package needs a nightly Rust toolchain, and a server of a provider needs PostgreSQL 17 or later.
 
 ## [01]-[SERVER_ON_DOCKER]
 

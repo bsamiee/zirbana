@@ -31,7 +31,7 @@ with recursive available(name, version) as materialized (
     left join held h on (h.database, h.name) = (s.database, q.name)
 ) cycle database, name set is_cycle using visited
 select database, name, installed, version, min(depth) > 0 as dependency,
-       case when version = '' then 'is unavailable or has no default version on this server'
+       'extension ' || name || ' ' || case when version = '' then 'is unavailable or has no default version on this server'
             when installed is null and (name, version) not in (select name, version from installable)
                 then format('has no installation path for version %s on this server', version)
             when installed is not null and (name, installed, version) not in (select name, source, target from updates)

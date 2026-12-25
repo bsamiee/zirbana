@@ -14,14 +14,14 @@ use sqlx::types::Json;
 use sqlx::{Connection, PgConnection};
 use walkdir::WalkDir;
 
-use self::changes::{Catalog, Changes, Lock, Online};
-use crate::connection::{execute, milliseconds};
-use crate::databases::{Database, DatabaseChange};
+use self::changes::{Catalog, Changes, Lock, Step};
+use crate::connection::{Server, execute, milliseconds};
+use crate::databases::{Database, DeclaredSchema};
 use crate::errors::PostgresError;
 use crate::extensions::ExtensionChange;
 use crate::hazards::HazardKind;
 use crate::installation::LOCK_TIMEOUT;
-use crate::server::Server;
+use crate::maintenance::change;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -119,7 +119,7 @@ impl Catalog {
 
 #[cfg(not(feature = "docker"))]
 impl Server<'_> {
-    fn compare(&self, database: &str, _: &str, _: &[(PathBuf, Vec<u8>)], _: &BTreeSet<HazardKind>, _: Option<(Pending<'_>, Option<&str>)>) -> Ready<Result<Option<Comparison>, PostgresError>> {
+    fn compare(&self, database: &str, _: &DeclaredSchema, _: Option<(Pending<'_>, Option<&str>)>) -> Ready<Result<Option<Comparison>, PostgresError>> {
         self.incomparable(database)
     }
 
@@ -134,10 +134,10 @@ impl Server<'_> {
 }
 
 impl Server<'_> {
-    pub(crate) async fn compared(&self, mut change: DatabaseChange, held: Option<&Database>, pending: Pending<'_>, is_early: bool) -> Result<Option<DatabaseChange>, PostgresError> {
-        if let (DatabaseChange::ApplySchema { database, roles, files, allowed_hazards, digest, compared, .. }, Some(held)) = (&mut change, held) {
-            let known = held.schema_basis.as_deref().filter(|_| held.schema.digest() == Some(digest.as_str()));
-            *compared = match self.compare(database, &roles.owner, files, allowed_hazards, Some((pending, known))).await {
+    pub(crate) async fn compared(&self, database: &str, mut change: DeclaredSchema, held: Option<&Database>, pending: Pending<'_>, is_early: bool) -> Result<Option<DeclaredSchema>, PostgresError> {
+        if let Some(held) = held {
+            let known = held.schema_basis.as_deref().filter(|_| held.schema.digest() == Some(change.digest.as_str()));
+            change.compared = match self.compare(database, &change, Some((pending, known))).await {
                 Ok(None) => return Ok(None),
                 Ok(Some(found)) => Some(Ok(Box::new(found))),
                 Err(failure) if is_early && !matches!(failure, PostgresError::Hazards { .. } | PostgresError::Database(_) | PostgresError::Independent(_)) =>
@@ -148,14 +148,13 @@ impl Server<'_> {
         Ok(Some(change))
     }
 
-    pub(crate) async fn apply_schema<'credentials>(&self, change: &DatabaseChange, credential: &(dyn Fn(&str) -> Option<&'credentials SecretString> + Sync)) -> Result<(), PostgresError> {
-        let DatabaseChange::ApplySchema { database, roles, files, allowed_hazards, digest, lock_timeout, compared } = change else { return Ok(()) };
+    pub(crate) async fn apply_schema(&self, database: &str, change: &DeclaredSchema, password: &SecretString) -> Result<(), PostgresError> {
+        let DeclaredSchema { roles, allowed_hazards, digest, lock_timeout, compared, .. } = change;
         let owner = roles.owner.as_str();
-        let password = credential(owner).ok_or_else(|| PostgresError::refused(format_args!("role `{owner}`"), "has no recorded password"))?;
         let planned = compared.as_ref().and_then(|planned| planned.as_deref().ok());
         let evaluated = match planned {
             Some(_) => None,
-            None => Box::pin(self.compare(database, owner, files, allowed_hazards, None)).await?,
+            None => Box::pin(self.compare(database, change, None)).await?,
         };
         let comparison = planned.or(evaluated.as_ref());
         let Comparison { desired, .. } = comparison.ok_or_else(|| PostgresError::refused(format_args!("database `{database}`"), "was not compared with its declared schema"))?;
@@ -177,26 +176,21 @@ impl Server<'_> {
 
     async fn change_schema(&self, (owner, password): (&str, &SecretString), database: &str, changes: &Changes, lock_timeout: Duration) -> Result<(), PostgresError> {
         let formats = self.formats(database, owner).await?;
-        let bounded = format!("SET LOCAL lock_timeout = {}; ", milliseconds(lock_timeout));
         let options = self.endpoints.maintaining(owner, password, (database, Duration::ZERO))?.options([("check_function_bodies", "off")]).extra_float_digits(None);
         let changing = self.endpoints.opened(options, async |connection| {
-            let run = async |held: &mut PgConnection, bound: &str, statement: &String| {
-                let ran = execute(held, format!("{bound}{statement}")).await;
-                ran.map_err(|source| PostgresError::SchemaApply { database: database.to_owned(), statement: statement.clone(), source: Box::new(source.into()) })
-            };
             execute(connection, formats).await?;
-            for statement in &changes.before {
-                run(connection, "", statement).await?;
-            }
-            for statements in &changes.transactions {
-                let mut transaction = connection.begin().await?;
-                for statement in statements {
-                    run(&mut transaction, &bounded, statement).await?;
+            for step in &changes.steps {
+                match step {
+                    Step::Alone(statement) => change(connection, database, statement.clone()).await?,
+                    Step::Transaction(statements) => {
+                        let mut transaction = connection.begin().await?;
+                        execute(&mut transaction, format!("SET LOCAL lock_timeout = {}", milliseconds(lock_timeout))).await?;
+                        for statement in statements {
+                            change(&mut transaction, database, statement.clone()).await?;
+                        }
+                        transaction.commit().await?;
+                    }
                 }
-                transaction.commit().await?;
-            }
-            for Online { statement, blocks } in &changes.online {
-                run(connection, if *blocks { &bounded } else { "" }, statement).await?;
             }
             Ok(())
         });

@@ -1,13 +1,12 @@
 use core::iter;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use itertools::Itertools;
 
-use crate::databases::{DatabaseSpec, ServerSpec};
+use crate::databases::{DatabaseSpec, LiveState, ServerSpec};
 use crate::installation::ADMINISTRATOR;
 use crate::pgbouncer::{PoolerLimits, UserLimits};
-use crate::server::LiveState;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -17,12 +16,13 @@ const PROBES: u64 = 1;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-pub(crate) struct ConnectionLimits<'spec> {
+#[derive(Debug)]
+pub struct ConnectionLimits<'spec> {
     pub(crate) roles: BTreeMap<&'spec str, i32>,
     pub(crate) pooler: PoolerLimits,
     pub(crate) temp_files: BTreeMap<&'spec str, i32>,
-    pub(crate) pooled: Vec<(&'spec str, u64)>,
-    pub(crate) unserved: BTreeMap<&'spec str, u64>,
+    pub pooled: BTreeMap<&'spec str, u64>,
+    pub unserved: BTreeMap<&'spec str, u64>,
     pub(crate) available: i32,
 }
 
@@ -49,7 +49,8 @@ impl<'spec> DatabaseSpec<'spec> {
 }
 
 impl<'spec> ConnectionLimits<'spec> {
-    pub(crate) fn divide(spec: &ServerSpec<'spec>, observed: &LiveState, concurrency: NonZero<usize>) -> Self {
+    #[must_use]
+    pub fn divide(spec: &ServerSpec<'spec>, observed: &LiveState, concurrency: NonZero<usize>) -> Self {
         let administrator = observed.administrator.as_deref().unwrap_or(ADMINISTRATOR);
         let maximum = u64::from(observed.max_connections);
         let poolers = u64::from(observed.open_files.is_some());
@@ -107,6 +108,17 @@ impl<'spec> ConnectionLimits<'spec> {
     }
 }
 
+impl ServerSpec<'_> {
+    #[must_use]
+    pub fn connections_for_release(&self, observed: &LiveState, concurrency: NonZero<usize>) -> Option<u32> {
+        const HIGHEST_BIT: u32 = 17;
+        let is_served = |max_connections| ConnectionLimits::divide(self, &LiveState { max_connections, ..observed.clone() }, concurrency).unserved.is_empty();
+        let steps = (0..=HIGHEST_BIT).rev().map(|bit| 1 << bit);
+        let refused = steps.fold(observed.max_connections.saturating_sub(1), |refused, step| if is_served(refused + step) { refused } else { refused + step });
+        (refused < (2 << HIGHEST_BIT) - 1).then_some(refused + 1)
+    }
+}
+
 fn portions(amount: u64, weights: impl Iterator<Item = u64> + Clone) -> impl Iterator<Item = u64> + Clone {
     let total = u128::from(weights.clone().sum::<u64>().max(1));
     weights.scan((0, 0), move |(preceding, given), weight| {
@@ -115,9 +127,4 @@ fn portions(amount: u64, weights: impl Iterator<Item = u64> + Clone) -> impl Ite
         *given += portion;
         Some(portion)
     })
-}
-
-pub(crate) fn required_roles<'spec>(spec: &ServerSpec<'spec>) -> BTreeSet<&'spec str> {
-    let own = spec.databases.iter().flat_map(|database| database.roles.runtime().into_iter().chain(database.schema.map(|_| database.roles.owner.as_str())));
-    own.chain(spec.logins.iter().map(|login| login.role)).collect()
 }

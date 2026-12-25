@@ -1,31 +1,20 @@
-use core::fmt::{self, Write};
-use std::borrow::Cow;
+use core::fmt;
+use std::collections::HashMap;
 use std::error::Report;
 use std::path::Path;
 use std::sync::Arc;
 
-use itertools::Either;
+use itertools::Itertools;
 use jiff::Timestamp;
+use percent_encoding::{AsciiSet, CONTROLS, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use uuid::Uuid;
 use zirbana_accounts::ProviderError;
 use zirbana_accounts::http::parse;
 
-use crate::errors::RepositoryError;
+use crate::repository::RepositoryError;
 use crate::stores::{Hold, Object};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const DIGEST: &str = "sha256";
-
-const CAPTURED: &str = "captured";
-
-const SCHEDULED: &str = "scheduled";
-
-const CONTENT_TYPE: &str = "content-type";
-
-const ENCODED: char = '=';
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -103,21 +92,17 @@ pub struct ArchiveFormat {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Subject {
-    pub(crate) fn path(&self) -> String { format!("{}/{}/", segment(&self.service), hex::encode(&self.name)) }
+    pub(crate) fn path(&self) -> String {
+        const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_');
+        format!("{}/{}/", utf8_percent_encode(&self.service, ESCAPED), utf8_percent_encode(&self.name, ESCAPED)).replace('%', "=")
+    }
 
     pub(crate) fn from_key(key: &str) -> Option<(Self, Uuid)> {
-        let (service, rest) = key.split_once('/')?;
-        let (name, id) = rest.split_once('/')?;
-        let decoded = |encoded| String::from_utf8(hex::decode(encoded).ok()?).ok();
-        let stated = service.strip_prefix(ENCODED).map_or_else(|| Some(service.to_owned()), decoded)?;
-        let (subject, id) = (Self { service: stated, name: decoded(name)? }, id.parse::<Uuid>().ok()?);
+        let [service, name, id] = key.split('/').collect_array()?;
+        let decoded = |part: &str| String::from_utf8(percent_decode_str(&part.replace('=', "%")).collect()).ok();
+        let (subject, id) = (Self { service: decoded(service)?, name: decoded(name)? }, id.parse::<Uuid>().ok()?);
         (format!("{}{id}", subject.path()) == key).then_some((subject, id))
     }
-}
-
-fn segment(service: &str) -> Cow<'_, str> {
-    let is_plain = !matches!(service, "" | "." | "..") && service.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
-    if is_plain { Cow::Borrowed(service) } else { Cow::Owned(format!("{ENCODED}{}", hex::encode(service))) }
 }
 
 impl Archive {
@@ -129,35 +114,28 @@ impl Archive {
 }
 
 impl ArchiveFormat {
-    pub(crate) fn fields(&self, Archive { captured, is_scheduled, sha256, .. }: &Archive, description: String) -> [(&'static str, String); 4] {
-        [(self.metadata_name, description), (DIGEST, sha256.clone()), (CAPTURED, captured.to_string()), (SCHEDULED, is_scheduled.to_string())]
+    pub(crate) fn metadata(&self, Archive { captured, is_scheduled, sha256, .. }: &Archive, description: &str) -> [(&'static str, String); 4] {
+        const UNPRINTABLE: &AsciiSet = &CONTROLS.add(b'%');
+        let description = utf8_percent_encode(description, UNPRINTABLE).to_string();
+        [(self.metadata_name, description), ("sha256", sha256.clone()), ("captured", captured.to_string()), ("scheduled", is_scheduled.to_string())]
     }
 
-    pub(crate) fn read(&self, subject: &Subject, id: Uuid, Object { version, bytes, content_type, metadata, hold }: Object) -> Either<Archive, Unread> {
+    pub(crate) fn read(&self, subject: &Subject, id: Uuid, Object { version, bytes, content_type, metadata, hold }: Object) -> Result<Archive, RepositoryError> {
         let subject = subject.clone();
-        let stated = |name: &str| metadata.iter().find(|(held, _)| held.eq_ignore_ascii_case(name)).map(|(_, value)| value);
         let fields = || {
-            (content_type.as_deref() == Some(self.content_type)).ok_or(CONTENT_TYPE)?;
-            let captured = stated(CAPTURED).and_then(|text| text.parse().ok()).ok_or(CAPTURED)?;
-            let is_scheduled = stated(SCHEDULED).and_then(|text| text.parse().ok()).ok_or(SCHEDULED)?;
-            let description = stated(self.metadata_name).and_then(|text| parse(text.as_bytes()).ok()).ok_or(self.metadata_name)?;
-            Ok((captured, is_scheduled, stated(DIGEST).cloned().ok_or(DIGEST)?, description))
+            (content_type.as_deref() == Some(self.content_type)).ok_or("content-type")?;
+            let captured = stated(&metadata, "captured", |text| text.parse().ok())?;
+            let is_scheduled = stated(&metadata, "scheduled", |text| text.parse().ok())?;
+            let description = stated(&metadata, self.metadata_name, |text| parse(&percent_decode_str(text).collect::<Vec<_>>()).ok())?;
+            Ok((captured, is_scheduled, stated(&metadata, "sha256", |text| Some(text.to_owned()))?, description))
         };
         match fields() {
-            Ok((captured, is_scheduled, sha256, description)) => Either::Left(Archive { subject, id, captured, is_scheduled, version, bytes, sha256, hold, description }),
-            Err(field) => Either::Right(Unread { subject, id, defect: Defect::Field { version, bytes, hold, field } }),
+            Ok((captured, is_scheduled, sha256, description)) => Ok(Archive { subject, id, captured, is_scheduled, version, bytes, sha256, hold, description }),
+            Err(field) => Err(RepositoryError::Unread(Box::new(Unread { subject, id, defect: Defect::Field { version, bytes, hold, field } }))),
         }
     }
 }
 
-pub(crate) fn encode(description: &(impl Serialize + ?Sized)) -> Result<(String, Value), serde_path_to_error::Error<serde_json::Error>> {
-    let json = serde_path_to_error::serialize(description, serde_json::value::Serializer)?.to_string();
-    let ascii = fmt::from_fn(|line| {
-        json.chars().try_for_each(|character| match character {
-            ' '..='~' => line.write_char(character),
-            _ => character.encode_utf16(&mut [0; 2]).iter().try_for_each(|unit| write!(line, "\\u{unit:04x}")),
-        })
-    });
-    let text = ascii.to_string();
-    parse(text.as_bytes()).map(|stated| (text, stated))
+fn stated<T>(metadata: &HashMap<String, String>, name: &'static str, read: impl FnOnce(&str) -> Option<T>) -> Result<T, &'static str> {
+    metadata.iter().find(|(held, _)| held.eq_ignore_ascii_case(name)).and_then(|(_, text)| read(text)).ok_or(name)
 }

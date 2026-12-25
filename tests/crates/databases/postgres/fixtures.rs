@@ -1,15 +1,13 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use zirbana_postgres::databases::LiveState;
 use zirbana_postgres::installation::RoleNames;
-use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{DatabaseSpec, ServerSpec};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-pub(super) fn roles(database: &str) -> RoleNames {
-    RoleNames { writer: database.to_owned(), reader: format!("{database}_read"), owner: format!("{database}_owner"), additional: vec![format!("{database}_relay")] }
-}
+pub(super) fn roles(database: &str) -> RoleNames { RoleNames { additional: vec![format!("{database}_relay")], ..RoleNames::derived(database) } }
 
 pub(super) fn requested(roles: &RoleNames) -> DatabaseSpec<'_> {
     DatabaseSpec { name: &roles.writer, roles, extensions: const { &BTreeMap::new() }, settings: const { &BTreeMap::new() }, schema: None, replicas: 1, .. }

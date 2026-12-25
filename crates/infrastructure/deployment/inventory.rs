@@ -558,8 +558,9 @@ impl Inventory {
         for (instance, change) in observed {
             let Some(change) = self.settle(instance.address(), change) else { continue };
             let runtime = instance.address().child(Segment::Runtime);
-            self.live.extend(change.live().map(|live| (runtime.clone(), live)));
-            self.notes.extend(change.notes().map(|note| format!("{} {note}", instance.address())));
+            let (live, notes) = change.shown();
+            self.live.extend(live.map(|live| (runtime.clone(), live)));
+            self.notes.extend(notes.map(|note| format!("{} {note}", instance.address())));
             self.standing.extend((change.action == Action::Keep).then_some(runtime));
             self.managed.insert(instance.name().clone(), change);
         }

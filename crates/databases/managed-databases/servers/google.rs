@@ -1,4 +1,3 @@
-use core::num::NonZero;
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
@@ -21,9 +20,9 @@ use secrecy::ExposeSecret;
 use uuid::Uuid;
 use zirbana_accounts::cloud_sql::Mutation;
 use zirbana_accounts::google::{Project, items, optional};
-use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier, present};
+use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission, Supplier, present};
 
-use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Origin, Request, Role, Server, Software, Source, State, check_engine, has_standby, networks, reachable};
+use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Origin, Point, Request, Role, Server, Software, Source, State, admitted, check_engine};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -54,8 +53,6 @@ impl Supplier<Server> for Project {
         }
     }
 
-    fn replay(&self) -> Replay { Replay::Name }
-
     async fn create(&self, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         check_engine(&request, PROVIDER)?;
         let operation = match request.origin {
@@ -72,30 +69,26 @@ impl Supplier<Server> for Project {
                     .set_root_password(administrator.map_or_default(|login| login.password.expose_secret().to_owned()));
                 SqlInstancesInsertRequest::new().set_body(body).submit(self).await.map(Some)
             }
-            Origin::Backup { .. } | Origin::Time { .. } if let Some(held) = Supplier::<Server>::find(self, Lookup::Id(request.name)).await? =>
+            Origin::Restored { .. } if let Some(held) = Supplier::<Server>::find(self, Lookup::Id(request.name)).await? =>
                 held.is_owned_by(owner).then_some(None).ok_or_else(|| PROVIDER.refuse(request.name, Refusal::State("it exists, and a restore would replace its data"))),
-            Origin::Backup { server, backup } => Box::pin(restore(self, &request, owner, server, backup)).await.map(Some),
-            Origin::Time { server, at } => Box::pin(rewind(self, &request, owner, server, at)).await.map(Some),
+            Origin::Restored { server, point: Point::Backup(backup) } => Box::pin(restore(self, &request, owner, server, backup)).await.map(Some),
+            Origin::Restored { server, point: Point::Time(at) } => Box::pin(rewind(self, &request, owner, server, *at)).await.map(Some),
         };
         Ok(Submission::new(request.name, operation?))
     }
 
     async fn mark(&self, found: &Observation<Server>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let body = DatabaseInstance::new().set_settings(Settings::new().set_user_labels(marks(&found.identity.id, owner)));
-        SqlInstancesPatchRequest::new().set_instance(&found.identity.id).set_body(body).submit(self).await.map(Some)
+        patch(self, &found.identity.id, Settings::new().set_user_labels(marks(&found.identity.id, owner))).await.map(Some)
     }
 
     async fn apply(&self, found: &Observation<Server>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &found.identity.id;
         match change {
-            Change::Resize(capacity) => {
-                let body = DatabaseInstance::new().set_settings(sized(capacity, capacity.growth(found))?);
-                SqlInstancesPatchRequest::new().set_instance(id).set_body(body).submit(self).await.map(Some)
-            }
+            Change::Resize(capacity) => patch(self, id, sized(capacity, found.observed.capacity.as_ref())?).await.map(Some),
             Change::Admit(sources) => {
                 let held = native(self, id).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
                 let settings = held.settings.unwrap_or_default();
-                let access = settings.ip_configuration.clone().unwrap_or_default().set_authorized_networks(admitted(sources)?);
+                let access = settings.ip_configuration.clone().unwrap_or_default().set_authorized_networks(networks(sources)?);
                 let body = DatabaseInstance::new().set_database_version(held.database_version).set_settings(settings.set_ip_configuration(access));
                 SqlInstancesUpdateRequest::new().set_instance(id).set_body(body).submit(self).await.map(Some)
             }
@@ -112,13 +105,11 @@ impl Supplier<Server> for Project {
 
 #[async_trait]
 impl Access for Project {
-    async fn connection(&self, server: &Observation<Server>, private: bool) -> Result<Connection, ProviderError> {
-        let endpoint = reachable(server, PROVIDER, private)?;
+    async fn sign_in(&self, server: &Observation<Server>, connection: Connection) -> Result<Connection, ProviderError> {
         let client = self.client.open(SqlConnectService::builder()).await?;
         let answer = client.get_connect_settings().set_project(&self.id).set_instance(&server.identity.id).send().await;
         let settings = answer.map_err(ProviderError::sdk(PROVIDER, "read the certificate authorities of the Cloud SQL instance"))?;
-        let database = (server.observed.engine == Software::Known(Engine::Postgres)).then(|| "postgres".to_owned());
-        Ok(Connection { endpoint, login: None, database, authority: settings.server_ca_cert.map(|authority| authority.cert) })
+        Ok(Connection { authority: settings.server_ca_cert.map(|authority| authority.cert), ..connection })
     }
 
     async fn backups(&self, server: &str) -> Result<Vec<Backup>, ProviderError> {
@@ -132,6 +123,10 @@ impl Access for Project {
         });
         copies.try_collect().await.map_err(ProviderError::sdk(PROVIDER, "list the Cloud SQL backups"))
     }
+}
+
+async fn patch(project: &Project, id: &str, settings: Settings) -> Result<Operation, ProviderError> {
+    SqlInstancesPatchRequest::new().set_instance(id).set_body(DatabaseInstance::new().set_settings(settings)).submit(project).await
 }
 
 async fn native(project: &Project, id: &str) -> Result<Option<DatabaseInstance>, ProviderError> {
@@ -164,8 +159,7 @@ async fn rewind(project: &Project, request: &Request<'_>, owner: Uuid, server: &
     let [earliest, latest] = [window.earliest_recovery_time, window.latest_recovery_time].map(|end| end.and_then(moment));
     let is_logged = earliest.is_none_or(|earliest| earliest <= at) && latest.is_some_and(|latest| at <= latest);
     is_logged.ok_or_else(|| PROVIDER.refuse(format_args!("{server} at {at}"), Refusal::State("the server keeps no log that reaches that time")))?;
-    let labelled = DatabaseInstance::new().set_settings(Settings::new().set_user_labels([(mark(request.name), owner.to_string())]));
-    let marking = SqlInstancesPatchRequest::new().set_instance(server).set_body(labelled).submit(project).await?;
+    let marking = patch(project, server, Settings::new().set_user_labels([(mark(request.name), owner.to_string())])).await?;
     let copy = CloneContext::new()
         .set_destination_instance_name(request.name)
         .set_point_in_time(google_cloud_wkt::Timestamp::clamp(at.as_second(), at.subsec_nanosecond()))
@@ -184,23 +178,25 @@ fn stated(project: &Project, request: &Request<'_>, owner: Uuid, access: IpConfi
         None => access,
     };
     let access = match request.sources {
-        Some(sources) => access.set_authorized_networks(admitted(sources)?),
+        Some(sources) => access.set_authorized_networks(networks(sources)?),
         None => access,
     };
-    Ok(sized(request.capacity, request.capacity.storage_bytes)?
+    Ok(sized(request.capacity, None)?
         .set_user_labels(marks(request.name, owner))
         .set_or_clear_location_preference(project.location.zone.as_ref().map(|zone| LocationPreference::new().set_zone(zone)))
         .set_ip_configuration(access))
 }
 
-fn sized(capacity: &Capacity, storage: Option<NonZero<u64>>) -> Result<Settings, ProviderError> {
+fn sized(capacity: &Capacity, held: Option<&Capacity>) -> Result<Settings, ProviderError> {
     let edition = if matches!(capacity.size.split('-').nth(1), Some("custom" | "f1" | "g1" | "n1")) { Edition::Enterprise } else { Edition::EnterprisePlus };
-    let availability = has_standby(capacity, PROVIDER)?.map_or_default(|is_kept| if is_kept { SqlAvailabilityType::Regional } else { SqlAvailabilityType::Zonal });
-    let storage = storage.map(|bytes| PROVIDER.gibibytes::<i64>(bytes)).transpose()?;
+    let (standby, storage) = capacity.difference::<i64>(held, PROVIDER)?;
+    let availability = standby.map_or_default(|is_kept| if is_kept { SqlAvailabilityType::Regional } else { SqlAvailabilityType::Zonal });
     Ok(Settings::new().set_tier(&capacity.size).set_edition(edition).set_availability_type(availability).set_or_clear_data_disk_size_gb(storage))
 }
 
-fn admitted(sources: &BTreeSet<Source>) -> Result<Vec<AclEntry>, ProviderError> { Ok(networks(sources, PROVIDER)?.into_iter().map(|network| AclEntry::new().set_value(network.to_string())).collect()) }
+fn networks(sources: &BTreeSet<Source>) -> Result<Vec<AclEntry>, ProviderError> {
+    admitted(sources, PROVIDER, "the provider admits networks alone", |source| if let Source::Network(network) = source { Some(AclEntry::new().set_value(network.to_string())) } else { None })
+}
 
 fn describe(native: DatabaseInstance) -> Result<Observation<Server>, ProviderError> {
     let (family, version) = native.database_version.name().and_then(|name| name.split_once('_')).ok_or_else(|| ProviderError::incomplete(PROVIDER, &native.name))?;
