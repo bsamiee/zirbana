@@ -69,8 +69,10 @@ impl Sources {
                 fs_err::tokio::symlink(&installed, &destination).await?;
             }
         }
-        let located = crate::configuration::source_tree(host, view_root, bound).locate(apps.iter().copied()).await?;
-        let located = located.into_iter().map(|(app, file)| (app.id.name().clone(), (file, OnceCell::new()))).collect();
+        let (evaluated, served): (Vec<&App>, Vec<&App>) = apps.iter().copied().partition(|app| app.source.base().is_some());
+        let evaluated = crate::configuration::source_tree(host, view_root, bound).locate(evaluated).await?;
+        let served = crate::configuration::source_tree(host, canonical_root, bound).locate(served).await?;
+        let located = evaluated.into_iter().chain(served).map(|(app, file)| (app.id.name().clone(), (file, OnceCell::new()))).collect();
         Ok(Self {
             host: host.clone(),
             working,
