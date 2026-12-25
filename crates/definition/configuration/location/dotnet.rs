@@ -1,3 +1,4 @@
+use core::iter;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -14,7 +15,7 @@ use crate::errors::{ProjectError, refused, unread};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const FILE: &str = "zirbana/Zirbana.g.cs";
-const LIBRARY: &str = "Zirbana";
+const LIBRARIES: [&str; 2] = ["Zirbana", "Zirbana.Engine"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -48,9 +49,8 @@ struct Items {
 
 impl Items {
     fn library(&self) -> Library {
-        let packaged = self.packages.iter().any(|package| package.identity.eq_ignore_ascii_case(LIBRARY));
-        let built = self.projects.iter().any(|project| project.filename.eq_ignore_ascii_case(LIBRARY));
-        if packaged || built { Library::Referenced } else { Library::Embedded }
+        let mut named = iter::chain(self.packages.iter().map(|package| &package.identity), self.projects.iter().map(|project| &project.filename));
+        if named.any(|name| LIBRARIES.iter().any(|library| name.eq_ignore_ascii_case(library))) { Library::Referenced } else { Library::Embedded }
     }
 }
 

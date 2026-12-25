@@ -254,6 +254,7 @@ async fn csharp_namespaces_allow_an_app_to_reference_the_binding() -> Result<(),
 #[case::cargo_dependency_of_tests(&[(MANIFEST, cargo!("[dev-dependencies]\nzirbana-resources = \"1\"")), MAIN], Library::Embedded)]
 #[case::nuget_package(&[(CSPROJ, csproj!(r#"<ItemGroup><PackageReference Include="Zirbana" Version="1.0.0" /></ItemGroup>"#))], Library::Referenced)]
 #[case::csharp_project(&[(CSPROJ, csproj!(r#"<ItemGroup><ProjectReference Include="../Zirbana/Zirbana.csproj" /></ItemGroup>"#))], Library::Referenced)]
+#[case::csharp_engine_which_brings_it(&[(CSPROJ, csproj!(r#"<ItemGroup><PackageReference Include="Zirbana.Engine" Version="1.0.0" /></ItemGroup>"#))], Library::Referenced)]
 #[case::nuget_package_of_every_framework(&[(CSPROJ, frameworks!(r#"<ItemGroup><PackageReference Include="Zirbana" Version="1.0.0" /></ItemGroup>"#))], Library::Referenced)]
 #[case::nuget_package_of_one_framework(
     &[(CSPROJ, frameworks!(r#"<ItemGroup Condition="'$(TargetFramework)' == 'net11.0'"><PackageReference Include="Zirbana" Version="1.0.0" /></ItemGroup>"#))],
