@@ -45,7 +45,7 @@ type Reply =
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 const attach = (engine: Engine) => {
-    const { child, closed, messages, send } = exchange<Reply>(engine, 'hold');
+    const { child, closed, messages, send } = exchange(engine, 'hold');
     const waiting = new Map<Reply['id'], (reply: Reply) => void>();
     const attend = (): void => {
         const refer = waiting.size > 0 ? process.ref : process.unref;
@@ -54,13 +54,13 @@ const attach = (engine: Engine) => {
     attend();
     let asked = 0;
     const answer = async (): Promise<never> => {
-        for await (const reply of messages) {
+        for await (const reply of messages as AsyncIterable<Reply>) {
             if ('error' in reply && reply.id === null) throw new FixtureError(reply.error);
             waiting.get(reply.id)?.(reply);
             waiting.delete(reply.id);
             attend();
         }
-        throw new Error(`The engine ended with ${await closed ?? 'status 0'}`);
+        throw new Error(`The engine ended with ${await closed}`);
     };
     const ended = answer().finally(() => {
         sessions.delete(engine);

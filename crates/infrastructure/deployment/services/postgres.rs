@@ -206,11 +206,17 @@ pub(crate) enum Reached<'target> {
 }
 
 impl Review {
-    pub(crate) async fn of<P>(instance: &placed::Instance<P>, inputs: &SchemaInputs, is_compatible: bool, includes: impl Fn(&Address) -> bool, reached: Reached<'_>) -> Result<Self, DeploymentError> {
+    pub(crate) async fn of<P>(
+        instance: &placed::Instance<P>,
+        (inputs, state): (&SchemaInputs, &Snapshot),
+        is_compatible: bool,
+        includes: impl Fn(&Address) -> bool,
+        reached: Reached<'_>,
+    ) -> Result<Self, DeploymentError> {
         let databases = instance.shares.iter().filter(|share| includes(&share.owner)).filter_map(|share| match &share.kind {
             ShareKind::Database { structure, extensions, settings, limits, .. } => {
                 let schema = structure.as_ref().map_or(Some(None), |structure| inputs.get(instance.name(), &share.owner, structure).map(Some))?;
-                Some((DatabaseRequest::new(share, (extensions, settings), *limits), schema))
+                Some((DatabaseRequest::new(share, (extensions, settings), *limits).beside(state), schema))
             }
             ShareKind::Bucket(_) | ShareKind::Identity(_) | ShareKind::Prefix => None,
         });

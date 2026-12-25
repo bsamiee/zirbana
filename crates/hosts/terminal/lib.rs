@@ -1,4 +1,4 @@
-#![feature(error_reporter, nonpoison_mutex, panic_update_hook, reentrant_lock, sync_nonpoison)]
+#![feature(error_reporter, nonpoison_mutex, panic_update_hook, sync_nonpoison)]
 
 pub mod capture;
 pub mod console;

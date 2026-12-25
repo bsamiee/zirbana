@@ -120,7 +120,7 @@ Schemas change before the new version of an app starts. Its former version runs 
 |  [02]   | While an index was built         | New schema with an invalid index. Unique ones can already refuse duplicates |
 |  [03]   | While a constraint was validated | New schema with a constraint that binds new rows and not the old ones       |
 
-In each case the new version of the app does not start. Correct the rows or the files, then repeat the apply. It compares again and does what is left, which includes building an invalid index anew. Apply ends with one more comparison and fails if any object still differs.
+All schema changes of one server have 45 minutes together, after which the apply fails. In each case the new version of the app does not start. Correct the rows or the files, then repeat the apply. It compares again and does what is left, which includes building an invalid index anew. Apply ends with one more comparison and fails if any object still differs.
 
 ## [04]-[SERVER]
 

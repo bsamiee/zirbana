@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream};
-use ipnet::{IpNet, Ipv4Net};
+use ipnet::IpNet;
 use itertools::Itertools;
 use reqwest::Method;
 use serde::Deserialize;
@@ -32,16 +32,15 @@ const PROVIDER: Provider = Provider::Digitalocean;
 
 impl Networks for Team {
     fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
-        let is_placed = made(spec).all(|range| private_range(range).is_some()) && (spec.source != Source::Create || default_range(spec).is_some());
-        is_placed.ok_or_else(|| {
-            let ranges = made(spec).chain(spec.prefixes.iter().copied()).format(", ");
-            PROVIDER.refuse(ranges, Refusal::Unsupported("a new network or subnet needs a private IPv4 range between /16 and /28"))
-        })?;
-        let mut gateways = spec.subnets.iter().filter_map(|(prefix, subnet)| Some((prefix, subnet.nat.as_ref().filter(|nat| nat.source == Source::Create)?)));
-        let gateway = gateways.find(|(_, nat)| nat.size.is_none() || nat.addresses.len() > 1);
-        gateway.map_or(Ok(()), |(prefix, _)| Err(PROVIDER.refuse(format_args!("the NAT gateway of {prefix}"), Refusal::Invalid("a new one needs a size and takes one fixed address"))))?;
+        let is_placed = made(spec).all(|range| is_private(&range)) && (spec.source != Source::Create || default_range(spec).is_some());
+        let ranges = made(spec).chain(spec.prefixes.iter().copied()).format(", ");
+        let unplaced = (!is_placed).then(|| PROVIDER.refuse(ranges, Refusal::Unsupported("a new network or subnet needs a private IPv4 range between /16 and /28")));
+        let mut gateways = spec.subnets.iter().filter_map(|(prefix, subnet)| Some((prefix, subnet.nat.as_ref()?)));
+        let gateway = gateways.find(|(_, nat)| nat.source == Source::Create && (nat.size.is_none() || nat.addresses.len() > 1));
+        let gateway = gateway.map(|(prefix, _)| PROVIDER.refuse(format_args!("the NAT gateway of {prefix}"), Refusal::Invalid("a new one needs a size and takes one fixed address")));
         let route = spec.subnets.values().flat_map(|subnet| subnet.routes.keys()).find(|destination| destination.addr().is_ipv6());
-        route.map_or(Ok(()), |destination| Err(PROVIDER.refuse(format_args!("the route to {destination}"), Refusal::Unsupported("a route leads to an IPv4 range"))))
+        let route = route.map(|destination| PROVIDER.refuse(format_args!("the route to {destination}"), Refusal::Unsupported("a route leads to an IPv4 range")));
+        unplaced.or(gateway).or(route).map_or(Ok(()), Err)
     }
 
     fn nat_gateways(&self) -> Option<&dyn Supplier<NatGateway>> { Some(self) }
@@ -205,33 +204,26 @@ impl Kind<Team> for NatGateway {
     }
 
     async fn create(team: &Team, wanted: Translation<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let placement = Placement { network: wanted.network.to_owned(), subnet: Some(wanted.subnet.to_owned()), default_gateway: false };
-        let gateway = Self { state: State::Pending, size: wanted.size, placements: [placement].into(), addresses: wanted.addresses.clone(), timeouts: wanted.timeouts };
-        team.post(&["vpc_nat_gateways"], settings(Some(&named(owner)), Some(team.region()?), &gateway)).await
+        let TimeoutSeconds { tcp, udp, icmp } = wanted.timeouts;
+        let egresses = wanted.addresses.first().map(|address| json!({ "public_gateways": [{ "ipv4": address }] }));
+        let body = json!({
+            "name": named(owner), "type": "PUBLIC", "region": team.region()?, "size": wanted.size, "egresses": egresses,
+            "vpcs": [{ "vpc_uuid": wanted.network, "subnet_uuid": wanted.subnet }],
+            "tcp_timeout_seconds": tcp, "udp_timeout_seconds": udp, "icmp_timeout_seconds": icmp,
+        });
+        team.post(&["vpc_nat_gateways"], body).await
     }
 
     async fn apply(team: &Team, found: &Observation<Self>, wanted: &Translation<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let held = &found.observed;
-        let gateway = Self { size: wanted.size.or(held.size), addresses: BTreeSet::new(), timeouts: wanted.timeouts.or(held.timeouts), ..held.clone() };
-        let body = stated(settings(found.name.as_deref(), found.location.region.as_deref(), &gateway));
-        team.client.submit(Method::PUT, Self::ENDPOINT.at(&found.identity.id), Some(&body)).await.map(|()| None)
+        let TimeoutSeconds { tcp, udp, icmp } = wanted.timeouts.or(held.timeouts);
+        let vpcs = held.placements.iter().map(|Placement { network, subnet, default_gateway }| json!({ "vpc_uuid": network, "subnet_uuid": subnet, "default_gateway": default_gateway }));
+        let body = json!({
+            "name": found.name, "size": wanted.size.or(held.size), "vpcs": vpcs.collect_vec(),
+            "tcp_timeout_seconds": tcp, "udp_timeout_seconds": udp, "icmp_timeout_seconds": icmp,
+        });
+        team.client.submit(Method::PUT, Self::ENDPOINT.at(&found.identity.id), Some(&stated(body))).await.map(|()| None)
     }
-}
-
-fn settings(name: Option<&str>, region: Option<&str>, NatGateway { size, placements, addresses, timeouts, .. }: &NatGateway) -> Value {
-    let vpcs = placements.iter().map(|Placement { network, subnet, default_gateway }| json!({ "vpc_uuid": network, "subnet_uuid": subnet, "default_gateway": default_gateway }));
-    let egresses = addresses.first().map(|address| json!({ "public_gateways": [{ "ipv4": address }] }));
-    json!({
-        "name": name,
-        "type": "PUBLIC",
-        "region": region,
-        "size": size,
-        "vpcs": vpcs.collect_vec(),
-        "egresses": egresses,
-        "tcp_timeout_seconds": timeouts.tcp,
-        "udp_timeout_seconds": timeouts.udp,
-        "icmp_timeout_seconds": timeouts.icmp,
-    })
 }
 
 // --- [OBSERVATIONS]
@@ -252,11 +244,6 @@ fn observed<T>(id: &str, name: String, region: Option<String>, ready: bool, reso
 
 fn made(spec: &NetworkSpec) -> impl Iterator<Item = IpNet> { spec.subnets.iter().filter(|(_, subnet)| subnet.source == Source::Create).map(|(range, _)| *range) }
 
-fn default_range(spec: &NetworkSpec) -> Option<Ipv4Net> { made(spec).chain(spec.prefixes.iter().copied()).find_map(private_range) }
+fn default_range(spec: &NetworkSpec) -> Option<IpNet> { made(spec).chain(spec.prefixes.iter().copied()).find(is_private) }
 
-fn private_range(range: IpNet) -> Option<Ipv4Net> {
-    match range {
-        IpNet::V4(prefix) if (16..=28).contains(&prefix.prefix_len()) && prefix.network().is_private() => Some(prefix),
-        IpNet::V4(_) | IpNet::V6(_) => None,
-    }
-}
+fn is_private(range: &IpNet) -> bool { matches!(range, IpNet::V4(prefix) if (16..=28).contains(&prefix.prefix_len()) && prefix.network().is_private()) }
