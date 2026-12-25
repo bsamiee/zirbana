@@ -137,7 +137,9 @@ impl<'run> AppRelease<'run> {
     async fn complete(&self, claim: &Claim, containers: BTreeMap<String, Replica>) -> Result<Outputs, DeploymentError> {
         let running = self.running.lock().await;
         let receipt = serde_json::to_value(&*running)?;
-        let outputs = Running { images: self.images(), containers, routes: running.routes.clone().filter(|held| !held.is_empty()), last_runs: claim.state().runs_of(&self.name), volumes: running.volumes.clone() }.outputs()?;
+        let outputs =
+            Running { images: self.images(), containers, routes: running.routes.clone().filter(|held| !held.is_empty()), last_runs: claim.state().runs_of(&self.name), volumes: running.volumes.clone() }
+                .outputs()?;
         let settling = claim.record(&self.address, |held| {
             let is_recorded = held.open().is_none() && held.outputs() == Some(&outputs) && held.standing.as_ref().is_some_and(|standing| standing.work == self.work);
             if !is_recorded {

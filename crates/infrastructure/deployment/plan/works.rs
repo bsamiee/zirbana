@@ -67,9 +67,7 @@ pub(super) async fn read(
         let settings = (instance.placed.engine() == Some(ServiceEngine::Postgres)).then_some(&named.postgres);
         Some((instance.address().child(Segment::Runtime), json!({ "image": pinned(&service).reference, "major": instance.placed.major, "settings": settings })))
     });
-    let containers = resources.containers.iter().map(|container| {
-        Ok((Address::from(&container.id), json!({ "image": image(&container.image), "environment": sealed(key, &container.env)? })))
-    });
+    let containers = resources.containers.iter().map(|container| Ok((Address::from(&container.id), json!({ "image": image(&container.image), "environment": sealed(key, &container.env)? }))));
     let daemons = resources.daemons.iter().map(async |daemon| {
         let program = match &daemon.binary {
             Binary::Present => None,
@@ -132,7 +130,10 @@ pub(crate) fn unusable(placement: &Placement, state: &Snapshot, topology: &Topol
         let (kept, placed) = (volumes.iter().filter(|(_, held)| held.process == run.process), run.on.keys().into_iter().map(Id::name).collect::<BTreeSet<_>>());
         let to = placed.iter().find(|on| kept.clone().all(|(_, held)| held.machine != ***on))?;
         let (volume, held) = kept.clone().find(|(_, held)| !placed.contains(&held.machine))?;
-        let reason = format!("{} keeps `{}` in volume {volume} on {}. Moving it to {to} requires a volume transfer. An app that leaves the definition first starts there with an empty one", held.process, held.path, held.machine);
+        let reason = format!(
+            "{} keeps `{}` in volume {volume} on {}. Moving it to {to} requires a volume transfer. An app that leaves the definition first starts there with an empty one",
+            held.process, held.path, held.machine
+        );
         Some((address, DeploymentError::Reported(reason)))
     });
     let (_, misplaced) = state.services.clone().place(owned(placement));
