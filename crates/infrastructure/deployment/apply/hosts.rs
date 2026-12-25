@@ -327,7 +327,7 @@ impl<'run> Deploying<'run> {
                 let released = release_pools(change, &unclaimed, &self.operator.accounts).await;
                 both(DeploymentError::all(failures), released).map(drop)
             }
-            (Hosting::Provider(_), _) => Ok(()),
+            (Hosting::Provider(_) | Hosting::Unserved(_), _) => Ok(()),
         }
     }
 

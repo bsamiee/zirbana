@@ -1,20 +1,28 @@
 use core::fmt;
-use std::collections::BTreeMap;
+use core::future::ready;
+use core::num::NonZero;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use futures::{StreamExt, stream};
+use itertools::{Either, Itertools};
 use nonempty_collections::NEVec;
+use oci_spec::image::Platform;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 use zirbana::app::App;
+use zirbana::app::source::Source;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, ResourceOptions, Segment};
 use zirbana::resource::queue::Role;
+use zirbana_docker::Docker;
 use zirbana_provisioning::graph::Graph;
 use zirbana_provisioning::record::Request;
 use zirbana_state::records::{Fingerprint, Revision};
 
 use crate::accounts::requirements::Scope;
+use crate::application::image::Builds;
 use crate::disclosure::Kept;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
@@ -23,7 +31,7 @@ use crate::release::{Contents, Running, without_apps};
 use crate::report::Plan;
 use crate::rollout::{Applied, Promotion};
 use crate::services::postgres::schemas::applied;
-use crate::state::{Snapshot, claimed, environment};
+use crate::state::{Snapshot, claimed, covers, environment};
 use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -36,6 +44,7 @@ pub struct Rollback {
     release: Option<Revision>,
     basis: Fingerprint,
     apps: BTreeMap<Name, Restored>,
+    selected: Apps,
     #[serde(skip)]
     pub(crate) reviewed: Kept<Option<Box<Executable>>>,
     #[serde(skip)]
@@ -72,7 +81,7 @@ pub enum RestoreError {
     Unapplied,
     #[error("there is no earlier release")]
     NoHistory,
-    #[error("release {0} is absent from the history")]
+    #[error("the state holds no release {0}. An `apply` forgets a release once no machine and no registry has its image")]
     Unknown(Uuid),
     #[error("{0} ran a task after that release. It may have changed data or produced effects that require recovery")]
     UnresolvedEffects(Box<Address>),
@@ -92,14 +101,14 @@ impl From<RestoreError> for DeploymentError {
 
 pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Host, requested: Option<Uuid>) -> Result<Rollback, DeploymentError> {
     let state = recorded(run, document, environment, host).await?;
-    let (release, chosen) = chosen(&state, requested)?;
+    let (release, chosen, covered) = chosen(&state, requested)?;
     let running = state.running();
     let apps = running.keys().chain(chosen.keys()).map(|app| (app.clone(), Restored { from: running.get(app).copied(), to: chosen.get(app).copied() })).collect();
-    let selected = selected(&state, release, &apps)?;
+    let selected = selected(&state, release, &apps, &covered)?;
     let (restored, contents) = declared(document, environment, &state, (&chosen, &selected))?;
     let mut plan = Proposal::restoring(run, &restored, environment, host, &contents, &selected, Review::Capture).await?.into_report();
     let reviewed = plan.executable.take().map(|Kept(executable)| executable);
-    Ok(Rollback { backend: document.backend.clone(), environment: environment.clone(), release, basis: state.basis()?, apps, reviewed: Kept(reviewed), plan: Some(Box::new(plan)) })
+    Ok(Rollback { backend: document.backend.clone(), environment: environment.clone(), release, basis: state.basis()?, apps, selected, reviewed: Kept(reviewed), plan: Some(Box::new(plan)) })
 }
 
 impl Rollback {
@@ -107,11 +116,10 @@ impl Rollback {
     pub fn is_partial(&self) -> bool { self.plan.as_ref().is_some_and(|plan| plan.is_partial()) }
 
     pub async fn restore(self, run: &Run, document: &Document, host: &Host) -> Result<Applied, DeploymentError> {
-        let Self { backend, environment, release, basis, apps, reviewed: Kept(reviewed), .. } = self;
+        let Self { backend, environment, release, basis, apps, selected, reviewed: Kept(reviewed), .. } = self;
         (backend == document.backend).ok_or_else(|| RestoreError::Changed(environment.clone()))?;
         let state = recorded(run, document, &environment, host).await?;
         (reviewed.is_some() || basis == state.basis()?).ok_or_else(|| RestoreError::Changed(environment.clone()))?;
-        let selected = reviewed.as_ref().map_or_else(|| selected(&state, release, &apps), |saved| Ok(saved.apps.clone()))?;
         let chosen = apps.iter().filter_map(|(name, app)| Some((name.clone(), app.to?))).collect();
         let (document, contents) = declared(document, &environment, &state, (&chosen, &selected))?;
         let source = release.and_then(|revision| state.history().find(|committed| committed.release.revision == revision)?.release.source);
@@ -121,8 +129,7 @@ impl Rollback {
             return saved.resume(run, &document, host, Some(&contents), promotion).await;
         }
         let proposal = Proposal::restoring(run, &document, &environment, host, &contents, &selected, Review::Direct).await?;
-        let (proposal, promotion) = Box::pin(proposal.admitted(run, promotion)).await?;
-        if proposal.report().is_partial() { Err(DeploymentError::PartialPlan(Box::new(proposal.into_report()))) } else { Box::pin(proposal.apply(run, promotion)).await }
+        Box::pin(proposal.apply_resolved(run, promotion)).await
     }
 }
 
@@ -141,24 +148,30 @@ async fn recorded(run: &Run, document: &Document, environment: &Name, host: &Hos
 
 // --- [SELECTION]
 
-fn chosen(state: &Snapshot, requested: Option<Uuid>) -> Result<(Option<Revision>, BTreeMap<Name, Uuid>), RestoreError> {
-    let current = state.history().next().ok_or(RestoreError::Unapplied)?;
-    let committed = match requested.or_else(|| state.pending()?.restores) {
-        None if state.pending().is_some() => current,
-        None => state.earlier().ok_or(RestoreError::NoHistory)?,
-        Some(wanted) => match state.history().find(|committed| committed.release.revision.id == wanted) {
-            Some(committed) => committed,
-            None => {
-                let (app, _) = requests(state).find(|(_, request)| request.id == wanted).ok_or(RestoreError::Unknown(wanted))?;
-                return Ok((None, state.running().into_iter().chain([(app.clone(), wanted)]).collect()));
-            }
-        },
+fn chosen(state: &Snapshot, requested: Option<Uuid>) -> Result<(Option<Revision>, BTreeMap<Name, Uuid>, BTreeSet<Address>), RestoreError> {
+    let (current, whole) = (state.history().next().ok_or(RestoreError::Unapplied)?, || BTreeSet::from([environment()]));
+    let Some((wanted, covered)) = requested.map(|wanted| (wanted, whole())).or_else(|| state.returning()) else {
+        let committed = if state.pending().is_some() { current } else { state.earlier().ok_or(RestoreError::NoHistory)? };
+        return Ok((Some(committed.release.revision), committed.apps, whole()));
     };
-    Ok((Some(committed.release.revision), committed.apps))
+    let is_covered = |app: &Name| covers(&covered, &Segment::App(app.clone()).into());
+    let (release, returned) = match state.history().find(|committed| committed.release.revision.id == wanted) {
+        Some(committed) => (Some(committed.release.revision), committed.apps.into_iter().filter(|(app, _)| is_covered(app)).collect()),
+        None => {
+            let (app, _) = requests(state).find(|(_, request)| request.id == wanted).ok_or(RestoreError::Unknown(wanted))?;
+            (None, BTreeMap::from([(app.clone(), wanted)]))
+        }
+    };
+    let beside = state.running().into_iter().filter(|(app, _)| release.is_none() || !is_covered(app));
+    let apps = beside.chain(returned).collect();
+    Ok((release, apps, covered))
 }
 
-fn selected(state: &Snapshot, release: Option<Revision>, apps: &BTreeMap<Name, Restored>) -> Result<Apps, DeploymentError> {
-    let is_open = |app: &Name| state.record(&Address::from(Segment::App(app.clone())).child(Segment::Release)).is_some_and(|record| record.open().is_some());
+fn selected(state: &Snapshot, release: Option<Revision>, apps: &BTreeMap<Name, Restored>, covered: &BTreeSet<Address>) -> Result<Apps, DeploymentError> {
+    let is_open = |app: &Name| {
+        let address = Address::from(Segment::App(app.clone())).child(Segment::Release);
+        covers(covered, &address) && state.record(&address).is_some_and(|record| record.open().is_some())
+    };
     let moved = apps.iter().filter(|(app, Restored { from, to })| from != to || release.is_some() && is_open(app));
     let moved = moved.map(|(app, Restored { to, .. })| to.map(|_| Id::try_from(app.clone())).transpose()).collect::<Result<Option<Apps>, _>>()?;
     Ok(moved.unwrap_or_default())
@@ -167,6 +180,41 @@ fn selected(state: &Snapshot, release: Option<Revision>, apps: &BTreeMap<Name, R
 fn requests(state: &Snapshot) -> impl Iterator<Item = (&Name, &Request<Address>)> {
     let standing = state.records.iter().filter_map(|(address, record)| Some((address, record.standing.as_ref()?)));
     standing.chain(state.released()).filter_map(|(address, request)| if let [Segment::App(app)] | [Segment::App(app), Segment::Release] = address.segments() { Some((app, request)) } else { None })
+}
+
+// --- [RETENTION]
+
+pub(crate) async fn needed(state: &Snapshot, builds: &Builds<'_>, engines: &BTreeMap<&Name, Option<(Docker, &Platform)>>, bound: NonZero<usize>) -> Result<BTreeSet<Uuid>, DeploymentError> {
+    let places = |running: &Running, source: Source| {
+        let published = match source {
+            Source::Image(image) => vec![image.reference.reference],
+            Source::Base(_) | Source::Files(_) => running.images.values().filter_map(|digest| Some(builds.repository?.clone_with_digest(digest.to_string()))).collect(),
+        };
+        let machines = running.images.iter().map(|(machine, digest)| Either::Left((machine.clone(), digest.clone())));
+        machines.chain(published.into_iter().map(Either::Right)).collect::<Vec<_>>()
+    };
+    let ran = |request: &Request<Address>| Ok::<_, DeploymentError>(Running::read(request)?.map(|running| (request.id, running)));
+    let live = state.releasing().map(ran).filter_map(Result::transpose).collect::<Result<Vec<_>, _>>()?;
+    let released = state.released().map(|(_, request)| {
+        let read = |(id, running): (Uuid, Running)| Ok::<_, DeploymentError>((places(&running, Contents::read(request)?.app.source), (id, running)));
+        ran(request)?.map(read).transpose()
+    });
+    let released = released.filter_map(Result::transpose).collect::<Result<Vec<_>, _>>()?;
+    let asking = stream::iter(released.iter().flat_map(|(images, _)| images).unique()).map(async |place| {
+        let is_held = match place {
+            Either::Left((machine, digest)) => match engines.get(machine) {
+                Some(Some((docker, platform))) => !matches!(docker.image(digest.as_ref(), Some(platform)).await, Ok(None)),
+                Some(None) => true,
+                None => state.hosts.contains_key(machine),
+            },
+            Either::Right(reference) => !matches!(builds.registry.find(reference).await, Ok(None)),
+        };
+        is_held.then_some(place)
+    });
+    let held = asking.buffer_unordered(bound.get()).filter_map(ready).collect::<HashSet<_>>().await;
+    let imaged = released.iter().filter(|(images, _)| images.iter().any(|place| held.contains(place))).map(|(_, (id, _))| *id);
+    let mounted = released.iter().rev().map(|(_, run)| run).chain(&live).flat_map(|(id, running)| running.volumes.keys().map(move |point| (point, *id))).collect::<BTreeMap<_, _>>();
+    Ok(imaged.chain(mounted.into_values()).chain(state.releasing().map(|request| request.id)).collect())
 }
 
 // --- [DEFINITION]

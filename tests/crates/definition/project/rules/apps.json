@@ -65,6 +65,7 @@
             "resources": { "load": { "refused": { "cache": {} } } },
             "settings": { "toString": { "refused": "x" }, "queueSenderConnection": { "refused": "x" }, "loader": "x", "limit": 9223372036854775807, "toJSON": "x" }
         },
+        { "id": { "refused": "app:pg" }, "source": { "node": { "path": "./pg" } }, "resources": { "db": { "postgres": {} } } },
         { "id": "app:press", "source": { "dotnet": { "path": { "refused": "./services/press" } } } },
         { "id": "app:guide", "source": { "refused": { "files": { "folder": "shop" } } } },
         { "id": "app:resize", "source": { "rust": { "path": "./media", "bin": "resize" } } },

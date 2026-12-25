@@ -69,12 +69,22 @@ Disks arrive in the server as raw block devices. Zirbana does not format or moun
 
 `plan` chooses a machine for each workload and prints what ruled the others out. `place` limits the choice. These rules apply in order:
 1. Machine runs the platform of the image, reaches what the workload calls, and holds the service's data if there is any
-2. Processors, memory, GPUs, disk, public ports and quota suffice for everything on it
+2. Processors, memory, GPUs, disk, ports and quota suffice for everything on it, beside what other projects and programs hold
 3. Copies that run stay where they are
 4. Copies spread over zones or regions, then over machines
 5. Cheapest machines win. Unknown prices or mixed currencies turn this rule off
 
 Processes and daemons reserve the memory and processors they state, and each service a fixed amount of memory. `place(api, { memory: '2GiB', cpus: 1.5 })` gives a process another size in one environment. PostgreSQL servers [share what is left](postgresql.md#041-memory). What states no memory reserves none, and containers never do. Old and new copies of a process run side by side in a release and count once, so leave memory free for the second set.
+
+Other projects, programs and the system of a server hold ports and memory too, which `plan` reads over SSH:
+- Ports count as taken while anybody else listens there. Processes without a route need theirs at `127.0.0.1`
+- Ingress needs 80 at every address, and 443 with `acme(...)`. Port 8081 of private routes is not compared, so `apply` can still find it taken
+- Memory in use counts, without that of this project's containers and units. Containers with a limit count with all of it
+- Neither stops what runs. Where a release no longer fits, `plan` names the machine with the port or the missing memory
+- Without Docker or an answer, nothing counts as held, and `plan` says that it is unknown
+- Orders are planned with the memory in the catalog. Leave some for the system, or `apply` refuses the workloads once the server runs
+
+Servers that no deployment can run, such as the one behind `identity()`, take no machine, memory or port. `plan` prints that beside their name.
 
 ## [07]-[LOSS]
 

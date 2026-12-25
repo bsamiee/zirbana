@@ -1,3 +1,4 @@
+use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::ops::RangeInclusive;
 use std::collections::BTreeMap;
@@ -6,7 +7,7 @@ use itertools::{Either, Itertools};
 use microlp::{SolveOptions, TerminationReason};
 use nonempty_collections::NEVec;
 use strum::VariantArray;
-use zirbana::errors::{Site, grouped};
+use zirbana::errors::{Site, Subject, grouped};
 use zirbana::reference::{Address, Id, Kind};
 
 use super::evidence::{Evidence, Limits, Price, Resource};
@@ -41,7 +42,7 @@ impl<'model> Eligible<'model> {
     fn refusals(&self) -> impl Iterator<Item = PlacementConflict> {
         let (copies, assigned) = (self.demand.copies, self.total());
         let count = (assigned < copies).then(|| PlacementConflict::Count { workload: self.demand.workload.clone(), copies, assigned });
-        self.omitted.values().filter(move |(required, _)| *required || assigned < copies).map(|(_, reason)| reason.clone()).chain(count)
+        self.omitted.values().filter(move |(required, _)| *required || assigned < copies).map(|(_, reason)| reason.clone()).dedup().chain(count)
     }
 }
 
@@ -88,15 +89,20 @@ impl<'model> Model<'model> {
             needed: amounts(limits, demands.iter().copied(), resource),
             held: amounts(limits, self.neighbors(machine), resource),
             observed: limits.capacity(resource),
+            others: Some(limits.reserved_bytes).filter(|bytes| resource == Resource::Memory && *bytes > 0),
         });
         let stated = |demand: &Demand| Site::from(demand.workload.clone()).key("port");
-        let ports = grouped::<_, _, Vec<_>>(demands.iter().flat_map(|&(demand, _)| demand.ports.iter().map(move |&port| (port, [stated(demand)]))));
+        let wanted = demands.iter().flat_map(move |&(demand, _)| demand.ports.iter().map(move |&port| (port, stated(demand))));
+        let ports = grouped::<_, _, Vec<_>>(wanted.clone().map(|(port, claim)| (port, [claim])));
         let occupied = ports.into_iter().filter_map(move |(port, claims)| {
             let held = self.neighbors(machine).filter(|(demand, _)| demand.ports.contains(&port)).map(|(demand, _)| stated(demand));
             let claims = NEVec::try_from_vec(claims.into_iter().chain(held).chain(self.ports.get(&(machine.clone(), port)).cloned()).collect())?;
             (claims.len() > NonZero::<usize>::MIN).then(|| PlacementConflict::Port { machine: machine.name().clone(), port, claims })
         });
-        resources.chain(occupied)
+        let limits = self.evidence.machines.get(machine.name());
+        let is_taken = move |port| limits.is_some_and(|limits| limits.is_taken(port, |address| address.is_unspecified() || address == Ipv4Addr::LOCALHOST));
+        let taken = wanted.filter(move |&(port, _)| is_taken(port)).map(move |(port, claim)| PlacementConflict::Taken { machine: machine.name().clone(), port, claim });
+        resources.chain(occupied).chain(taken)
     }
 
     pub(super) fn charged<'used>(&self, used: impl Iterator<Item = &'used Id<{ Kind::Machine }>> + Clone) -> impl Iterator<Item = PlacementConflict>
@@ -131,7 +137,15 @@ impl<'model> Model<'model> {
 
     fn missing(&self, edge: &Prerequisite, source: &Id<{ Kind::Machine }>) -> Option<PlacementConflict> {
         let destination = || self.workloads.get(&edge.target).map_or_else(|| format!("{} (not running)", edge.target), |_| edge.target.to_string());
-        self.reached(edge, source).next().is_none().then(|| PlacementConflict::Unreachable { workload: edge.workload.clone(), machine: source.name().clone(), destination: destination() })
+        let unreached = || PlacementConflict::Unreachable { workload: edge.workload.clone(), machine: source.name().clone(), destination: destination() };
+        self.barred(edge).or_else(|| self.reached(edge, source).next().is_none().then(unreached))
+    }
+
+    fn barred(&self, edge: &Prerequisite) -> Option<PlacementConflict> {
+        let is_entrance = |machine: &Id<{ Kind::Machine }>, claim: &Site| Address::from(machine) == edge.target && claim.subject != Subject::from(edge.target.clone());
+        let is_taken = |machine: &Id<{ Kind::Machine }>, port| self.evidence.machines.get(machine.name()).is_some_and(|limits| limits.is_taken(port, |_| true));
+        let ((machine, port), claim) = self.ports.iter().find(|((machine, port), claim)| is_entrance(machine, claim) && is_taken(machine, *port))?;
+        Some(PlacementConflict::Taken { machine: machine.name().clone(), port: *port, claim: claim.clone() })
     }
 
     pub(super) fn misplaced(&self) -> impl Iterator<Item = PlacementConflict> {

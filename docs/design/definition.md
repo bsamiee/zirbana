@@ -22,9 +22,11 @@ Each declaration and each recorded part has one address, written as `<kind>:<nam
 |  [06]   | Service and workload     | `instance:primary`, `container:search`            |
 |  [07]   | Domain                   | `zone:example.com`, `route:shop.example.com`      |
 
+PostgreSQL reserves logins that begin with `pg_`, and each login of an app begins with the app's name. An app called `pg` is therefore refused once it asks for a database, queue or stream.
+
 Changing an address declares something new. A database under a new name is a new, empty database, and the old one stays behind with its data. So does a bucket without a name once you name it. `aliases` ties the new name to the old one.
 
-Backend and environment names have no alias, as they are part of every record and container name. Another name there starts a second deployment, and the first one keeps running without a definition. Previews of a renamed production environment end with its next [scheduled run](releases.md#061-previews).
+Backend and environment names have no alias, as they are part of every record and container name. Another name there starts a second deployment, and the first one keeps running without a definition. [Previews](releases.md#061-previews) of a renamed production environment run on, and deliveries under its new name take them over.
 
 ### [02.1]-[ALIASES]
 
@@ -103,7 +105,7 @@ export default backend('studio', orders, environment('production', web, primary,
 
 `existing` gives each app that uses the database a login of its own, which reads and writes the rows of every table. Tables made later need another `apply` before the app can use them. Once the app no longer reads the database, an `apply` of the whole environment ends that access after the release. This login cannot create tables, and a request with `structure`, `extensions`, `settings` or `tempFilePercent` is refused at that field. Queues and streams need tables of their own and therefore `adopt`. An existing bucket keeps its policies, and the app gets a key for its objects.
 
-`adopt` takes the database with its tables. Its login of the same name gets a new password, unless this environment already holds one for it. All tables go to that login, and their former owners lose access. Programs that used the database before stop working until they have the new password. The declared schema, extensions and settings then apply as to any other database.
+`adopt` takes the database with its tables. Its login of the same name gets a new password, unless this environment already holds one for it. All tables go to that login, and their former owners lose access. Programs that used the database before stop working until they have the new password. The declared schema, extensions and settings then apply as to any other database. `adopt` refuses `postgres` and names that begin with `pg_`, as PostgreSQL reserves these logins. `existing` takes such a database.
 
 Apps that already have a database of their own under that key cannot switch to another one. Use a new key, or remove the request and delete its data first.
 
@@ -149,8 +151,10 @@ Printed records show `<hidden>` for credentials. A field on its own prints its r
 
 ## [07]-[NOT_BUILT]
 
-- References to outputs of another project name its project, environment and recorded revision
-- Producers keep such an object while a consumer refers to it, as they cannot see who still needs it
+- References to outputs of another project are written `studio/production/app:shop/database:db@<revision>`, `RecordedAddress` in Rust
+- Fields of a definition take such a reference, and its values come from the producer's state at that revision
+- Such a reference stays at its revision until its own definition changes, so that no release of the producer reaches a consumer unseen
+- Producers keep object and revision while a consumer refers to them, as they cannot see who needs them. Until then, state `protect` there
 - Builds take public outputs alone, as images show them
 - Plans show an output that does not exist yet as its expression and type, and the changes that need it wait for its value
 - Definitions in C# and Rust write the same document and source positions as the present ones, so that one decoder finds the faults

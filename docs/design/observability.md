@@ -7,7 +7,7 @@ Zirbana samples machines, containers and databases, probes addresses and sends a
 |  [01]   | `metrics`             | Samples an environment once, and keeps or sends the sample when asked     |
 |  [02]   | `telemetry query`     | Reads the history on this computer                                        |
 |  [03]   | `telemetry serve`     | Receives OTLP into that history and shows it on a page, until interrupted |
-|  [04]   | `telemetry releases`  | Copies release operations from the state into the history                 |
+|  [04]   | `telemetry releases`  | Copies the release operations the state still holds into the history      |
 |  [05]   | `telemetry probe`     | Checks one address, once or at an interval                                |
 |  [06]   | `telemetry slo`       | Judges stored checks and sends alerts to a webhook                        |
 |  [07]   | `telemetry retention` | Shows or changes how long the history keeps each signal                   |
