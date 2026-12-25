@@ -28,7 +28,8 @@ fn retail(request: &Request<Bytes>) -> Option<Value> {
     ];
     let address = Url::parse("https://prices.azure.com").ok()?.join(&request.uri().to_string()).ok()?;
     let (_, filter) = address.query_pairs().find(|(name, _)| name == "$filter")?;
-    let rows = listed.into_iter().filter(|(product, ..)| filter.contains(&format!("'{}'", product.to_ascii_lowercase()))).map(|(product, meter, unit, price)| {
+    let asked = listed.into_iter().filter(|(product, meter, ..)| [product, meter].into_iter().all(|name| filter.contains(&format!("'{}'", name.to_ascii_lowercase()))));
+    let rows = asked.map(|(product, meter, unit, price)| {
         json!({
             "productName": product, "skuName": meter, "skuId": meter, "meterName": meter, "meterId": meter, "armSkuName": "", "effectiveStartDate": "2019-09-01T00:00:00Z",
             "currencyCode": "USD", "unitOfMeasure": unit, "tierMinimumUnits": 0.0, "retailPrice": price,

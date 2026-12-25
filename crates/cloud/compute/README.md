@@ -165,7 +165,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::{Kind, Observation, Operation, Owner, ProviderError, Submission};
 use zirbana_compute::hardware::Hardware;
-use zirbana_compute::machines::{Change, Machine, Power, PowerState, Removal, Request};
+use zirbana_compute::machines::{Change, Machine, Power, PowerState, Request};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Berth {
@@ -190,8 +190,7 @@ impl Kind<Harbor> for Machine {
     async fn observe(_: &Harbor, native: Value) -> Result<Observation<Self>, ProviderError> {
         let Native { name, uid, owner, size, is_running } = HARBOR.decode(native)?;
         let power = if is_running { PowerState::Running } else { PowerState::Stopped };
-        let (disks, interfaces, public, private) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let machine = Self { state: power.to_string(), power, size, hardware: Hardware::default(), disks, interfaces, public, private, removal: Removal::Stopped };
+        let machine = Self { state: power.to_string(), power, size, hardware: Hardware::default(), .. };
         Ok(Observation::new(name, uid, owner, true, machine))
     }
 
@@ -217,5 +216,5 @@ impl Kind<Harbor> for Machine {
 - Any type with `Debug` and `PartialEq` can be `launch`
 - `Request::launch` refuses the settings or the network of another company, so call it before you send the order
 - `Request::user_data` writes the login, its key and the SSH port for cloud-init
-- Report the disks of a machine in `Machine::disks`, or nothing can tell what its removal deletes
+- Report the disks of a machine in `Machine::disks`, which is empty by default, or nothing can tell what its removal deletes
 - For `survey` of a whole account, implement `Compute`, and `Catalog` and `Allowance` for its prices and quotas

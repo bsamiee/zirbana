@@ -17,29 +17,27 @@ impl ObjectStorage {
     pub fn list_objects<'storage>(&'storage self, bucket: &str, prefix: &str) -> impl Stream<Item = Result<Object, ProviderError>> + Send + use<'storage> {
         const LIST: &str = "list the objects of the bucket";
         let request = self.s3.list_objects_v2().bucket(bucket).prefix(prefix);
-        let listed = pages(self.provider, None::<String>, move |token| {
+        pages(self.provider, None::<String>, move |token| {
             let answer = request.clone().set_continuation_token(token).send();
             async move {
                 let page = answer.await.map_err(self.read_error(LIST))?;
                 let next = page.next_continuation_token.filter(|next| !next.is_empty()).map(Some);
                 Ok((page.contents.unwrap_or_default(), self.next(LIST, page.is_truncated, next)))
             }
-        });
-        listed.map_ok(|objects| stream::iter(objects.into_iter().map(Ok))).try_flatten()
+        })
     }
 
     pub fn list_uploads<'storage>(&'storage self, bucket: &str, prefix: &str) -> impl Stream<Item = Result<MultipartUpload, ProviderError>> + Send + use<'storage> {
         const LIST: &str = "list the unfinished uploads of the bucket";
         let request = self.s3.list_multipart_uploads().bucket(bucket).prefix(prefix);
-        let listed = pages(self.provider, (None::<String>, None::<String>), move |(key, upload)| {
+        pages(self.provider, (None::<String>, None::<String>), move |(key, upload)| {
             let answer = request.clone().set_key_marker(key).set_upload_id_marker(upload).send();
             async move {
                 let page = answer.await.map_err(self.read_error(LIST))?;
                 let next = page.next_key_marker.filter(|marker| !marker.is_empty()).map(|marker| (Some(marker), page.next_upload_id_marker));
                 Ok((page.uploads.unwrap_or_default(), self.next(LIST, page.is_truncated, next)))
             }
-        });
-        listed.map_ok(|uploads| stream::iter(uploads.into_iter().map(Ok))).try_flatten()
+        })
     }
 
     pub async fn abort_uploads(

@@ -15,7 +15,7 @@ use zirbana::project::{Document, Project, Version};
 use zirbana::reference::Address;
 use zirbana_accounts::digitalocean::{Client, owner_tag};
 use zirbana_accounts::{Owner, hostinger};
-use zirbana_accounts_tests::{Outcome, Shelf, connected};
+use zirbana_accounts_tests::{Objects, Outcome, Shelf, connected};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::plan::{Apps, Proposal};
@@ -99,6 +99,20 @@ fn standing(at: Timestamp, work: Value, outputs: &[(&str, Value)]) -> Outcome<Re
     Ok(Record { standing: Some(request), latest: None, .. })
 }
 
+fn object(id: &str, owner: Option<Uuid>) -> Value { json!({ "identity": { "id": id, "immutable": id }, "owner": owner, "account": "token" }) }
+
+fn droplet() -> Value { json!({ "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1" } }) }
+
+fn stock_droplet(objects: &mut Objects) { objects.stock("droplets", "droplets/7", &json!({ "id": 7, "status": "off", "region": { "slug": "fra1" }, "tags": [owner_tag(ORDER)] })); }
+
+fn retired(capacity: &Value) -> Value { json!([{ "machine": "machine:web", "capacity": capacity, "providerId": "7", "storage": "delete" }]) }
+
+fn record_machine(state: &mut Snapshot, at: Timestamp, object: Value, location: &Value) -> Outcome {
+    let scope = json!({ "credential": null, "location": location });
+    state.records.insert("machine:web".parse()?, standing(at, Value::Null, &[("object", object), ("scope", scope)])?);
+    Ok(())
+}
+
 fn ordered() -> Value {
     json!({ "instance": "main", "resource": "db-0", "provider": { "digitalocean.postgres": { "size": "db-s-1vcpu-1gb", "region": "fra1" } }, "major": 18, "machines": [], "origin": {} })
 }
@@ -107,20 +121,10 @@ fn ordered() -> Value {
 
 #[test]
 fn a_machine_of_another_account_is_never_taken_for_a_removed_one() -> Outcome {
-    let shelf = Shelf::digitalocean(|objects| {
-        objects.stock("droplets", "droplets/7", &json!({ "id": 7, "status": "off", "region": { "slug": "fra1" }, "tags": [owner_tag(ORDER)] }));
-    });
-    connected(shelf, |_, runtime| {
-        let droplet = json!({ "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1" } });
-        let retired = json!({ "retireMachines": [{ "machine": "machine:web", "capacity": droplet, "providerId": "7", "storage": "delete" }] });
+    connected(Shelf::digitalocean(stock_droplet), |_, runtime| {
         let machine = "machine:web".parse::<Address>()?;
-        let recorded = |state: &mut Snapshot, at| {
-            let object = json!({ "identity": { "id": "7", "immutable": "7" }, "owner": ORDER, "account": "token" });
-            let scope = json!({ "credential": null, "location": { "digitalocean": { "region": "fra1" } } });
-            state.records.insert(machine.clone(), standing(at, Value::Null, &[("object", object), ("scope", scope)])?);
-            Ok(())
-        };
-        let trial = runtime.block_on(Trial::of(retired, recorded))?;
+        let recorded = |state: &mut Snapshot, at| record_machine(state, at, object("7", Some(ORDER)), &json!({ "digitalocean": { "region": "fra1" } }));
+        let trial = runtime.block_on(Trial::of(json!({ "retireMachines": retired(&droplet()) }), recorded))?;
         let left = temp_env::with_var("DIGITALOCEAN_TOKEN", Some("another"), || runtime.block_on(trial.destroy(&[])))?;
         let stands = runtime.block_on(trial.holds(&machine))?;
         assert!(stands && matches!(left.as_slice(), [Settlement::Unavailable(_)]), "the login of another account: {left:?}, recorded {stands}");
@@ -131,24 +135,22 @@ fn a_machine_of_another_account_is_never_taken_for_a_removed_one() -> Outcome {
 }
 
 #[rstest]
-#[case::machine("droplets", "machine:web", json!({ "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1" } } }), &[])]
+#[case::machine("droplets", "machine:web", json!({ "capacity": droplet() }), &[])]
 #[case::database("databases", "instance:main/runtime", ordered(), &["instance:main/runtime"])]
 fn a_removal_deletes_what_a_failed_order_left(#[case] kind: &str, #[case] address: &str, #[case] work: Value, #[case] named: &[&str]) -> Outcome {
     let shelf = Shelf::digitalocean(|objects| {
-        objects.stock("droplets", "droplets/7", &json!({ "id": 7, "status": "off", "region": { "slug": "fra1" }, "tags": [owner_tag(ORDER)] }));
+        stock_droplet(objects);
         objects.stock("databases", "databases/7", &json!({ "id": "7", "engine": "pg", "version": "18", "status": "online", "region": "fra1", "tags": [owner_tag(ORDER)] }));
     });
     connected(shelf, |_, runtime| {
-        let droplet = json!({ "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1" } });
-        let (retired, target) = (json!([{ "machine": "machine:web", "capacity": droplet, "providerId": "7", "storage": "delete" }]), address.parse::<Address>()?);
+        let target = address.parse::<Address>()?;
         let recorded = |state: &mut Snapshot, at| {
-            let object = json!({ "identity": { "id": "7", "immutable": "7" }, "owner": ORDER, "account": "token" });
-            let receipt = json!({ "call": 1, "sent": at, "account": "token", "submission": null, "object": object });
+            let receipt = json!({ "call": 1, "sent": at, "account": "token", "submission": null, "object": object("7", Some(ORDER)) });
             let failed = |order| Request { outcome: Some(Err("no capacity".to_owned())), receipt: Some(receipt), ..order };
             state.records.insert(target.clone(), Record { standing: standing(at, work, &[])?.standing.map(failed), latest: None, .. });
             Ok(())
         };
-        let trial = runtime.block_on(Trial::of(if named.is_empty() { json!({ "retireMachines": retired }) } else { json!({}) }, recorded))?;
+        let trial = runtime.block_on(Trial::of(if named.is_empty() { json!({ "retireMachines": retired(&droplet()) }) } else { json!({}) }, recorded))?;
         let removed = temp_env::with_var("DIGITALOCEAN_TOKEN", Some("token"), || runtime.block_on(trial.destroy(named)))?;
         let left = runtime.block_on(Client::connect("token")?.list::<Value>([kind], []))?;
         assert_eq!((removed, left.len(), runtime.block_on(trial.holds(&target))?), (vec![Settlement::Removed], 0, false));
@@ -165,14 +167,9 @@ fn a_retired_prepaid_server_loses_its_renewal_and_runs_on() -> Outcome {
     connected(shelf, |_, runtime| {
         let vps = json!({ "hostinger.vps": { "plan": "KVM 2", "dataCenter": 521 } });
         let machine = "machine:web".parse::<Address>()?;
-        let recorded = |state: &mut Snapshot, at| {
-            let object = json!({ "identity": { "id": "7", "immutable": "7" }, "owner": ORDER, "account": null });
-            let scope = json!({ "credential": null, "location": { "hostinger": { "dataCenter": 521 } } });
-            state.records.insert(machine.clone(), standing(at, Value::Null, &[("object", object), ("scope", scope)])?);
-            Ok(())
-        };
-        let retired = json!({ "retireMachines": [{ "machine": "machine:web", "capacity": vps, "providerId": "7", "storage": "delete" }] });
-        let trial = runtime.block_on(Trial::of(retired, recorded))?;
+        let unnamed = json!({ "identity": { "id": "7", "immutable": "7" }, "owner": ORDER, "account": null });
+        let recorded = |state: &mut Snapshot, at| record_machine(state, at, unnamed, &json!({ "hostinger": { "dataCenter": 521 } }));
+        let trial = runtime.block_on(Trial::of(json!({ "retireMachines": retired(&vps) }), recorded))?;
         let (plan, settled) = temp_env::with_var("HOSTINGER_API_TOKEN", Some("token"), || runtime.block_on(trial.reviewed(&[])))?;
         assert!(plan.contains("machine:web: turn off the renewal of Hostinger server 7."), "{plan}");
         assert!(matches!(settled.as_slice(), [Settlement::Kept(Reason::Stated(_))]), "{settled:?}");
@@ -189,8 +186,7 @@ fn a_network_of_another_account_is_never_ordered_a_second_time() -> Outcome {
     connected(Shelf::digitalocean(|_| ()), |_, runtime| {
         let network = json!({ "id": "network:main", "blocks": ["10.0.0.0/16"], "provider": { "digitalocean.vpc": { "region": "fra1" } } });
         let recorded = |state: &mut Snapshot, at| {
-            let object = json!({ "identity": { "id": "vpc-1", "immutable": "vpc-1" }, "owner": ORDER, "account": "token" });
-            state.records.insert("network:main".parse()?, standing(at, Value::Null, &[("object", object)])?);
+            state.records.insert("network:main".parse()?, standing(at, Value::Null, &[("object", object("vpc-1", Some(ORDER)))])?);
             Ok(())
         };
         let trial = runtime.block_on(Trial::of(json!({ "networks": [network] }), recorded))?;
@@ -211,7 +207,7 @@ fn a_network_of_another_account_is_never_ordered_a_second_time() -> Outcome {
 fn a_subnet_outlasts_a_removal_while_somebody_else_is_in_it(#[case] members: &[&str], #[case] stranger: Option<&str>, #[values(&["10.30.1.0/24"], &[])] beside: &[&str]) -> Outcome {
     let shelf = Shelf::digitalocean(|objects| {
         objects.publish("subnets", &json!({ "region": "fra1" }));
-        objects.stock("droplets", "droplets/7", &json!({ "id": 7, "status": "off", "region": { "slug": "fra1" }, "tags": [owner_tag(ORDER)] }));
+        stock_droplet(objects);
     });
     connected(shelf, |_, runtime| {
         let leaving = "10.30.2.0/24";
@@ -238,16 +234,9 @@ fn a_subnet_outlasts_a_removal_while_somebody_else_is_in_it(#[case] members: &[&
                 supplier.submit(Method::POST, ["vpcs", &network, "subnets", &subnet, "members"], Some(&json!({ "urn": format!("do:{member}") }))).await?;
             }
 
-            let droplet = json!({ "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1" } });
             let networks = (!beside.is_empty()).then(|| office(beside)).into_iter().collect::<Vec<_>>();
-            trial.document = document(json!({ "networks": networks, "retireMachines": [{ "machine": "machine:web", "capacity": droplet, "providerId": "7", "storage": "delete" }] }))?;
-            let recorded = |state: &mut Snapshot, at| {
-                let object = json!({ "identity": { "id": "7", "immutable": "7" }, "owner": ORDER, "account": "token" });
-                let scope = json!({ "credential": null, "location": { "digitalocean": { "region": "fra1" } } });
-                state.records.insert("machine:web".parse()?, standing(at, Value::Null, &[("object", object), ("scope", scope)])?);
-                Ok(())
-            };
-            trial.record(recorded).await?;
+            trial.document = document(json!({ "networks": networks, "retireMachines": retired(&droplet()) }))?;
+            trial.record(|state, at| record_machine(state, at, object("7", Some(ORDER)), &json!({ "digitalocean": { "region": "fra1" } }))).await?;
             let settled = trial.destroy(&[]).await?;
             let kept = settled.iter().filter_map(|settlement| if let Settlement::Kept(reason) = settlement { Some(reason.to_string()) } else { None }).collect::<Vec<_>>();
             assert_eq!(subnets().await?.len(), usize::from(stranger.is_some()), "subnets left at the provider: {settled:?}");
@@ -274,13 +263,11 @@ fn a_deleted_database_takes_its_connection_pool_with_it(#[case] owner: Option<Uu
     });
     connected(shelf, |_, runtime| {
         let recorded = |state: &mut Snapshot, at| {
-            let work = ordered();
-            let object = json!({ "identity": { "id": SERVER, "immutable": SERVER }, "owner": owner, "account": "token" });
             let shares = json!({ "shop_db": "app:shop/database:db", "blog_db": "app:blog/database:db" });
             let served = json!({ "ownership": { "category": "postgres", "engine": "postgres", "declared": null, "shares": shares }, "secrets": {}, "ports": {}, "shares": {} });
             state.services = read(json!({ "instances": { "main": served } }).to_string().as_bytes())?;
             let databases = ["app:shop/database:db", "app:blog/database:db"].map(|database| (database, standing(at, Value::Null, &[])));
-            for (address, record) in databases.into_iter().chain([("instance:main/runtime", standing(at, work, &[("object", object)]))]) {
+            for (address, record) in databases.into_iter().chain([("instance:main/runtime", standing(at, ordered(), &[("object", object(SERVER, owner))]))]) {
                 state.records.insert(address.parse()?, record?);
             }
             Ok(())

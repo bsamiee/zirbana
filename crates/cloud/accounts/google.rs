@@ -22,27 +22,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::cache::Cache;
-#[cfg(feature = "google-dns")]
-use crate::cloud_dns;
-#[cfg(feature = "google-sql")]
-use crate::cloud_sql;
 #[cfg(feature = "google-compute")]
 use crate::compute_engine;
 use crate::errors::{Answer, ProviderError, causes, is_unconnected, present};
-use crate::http::{REPEATS, parse, retry_after};
+use crate::http::{REPEATS, look, parse, reached, retry_after, unreached};
 use crate::provider::{Operation, Progress, Provider};
-use crate::reach::{look, reached, unreached};
 use crate::resource::Location;
-use crate::supplier::Scope;
+use crate::supplier::{Cache, Scope};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const HOST: &str = "googleapis.com";
 
 const SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
-
-const EMAIL_SCOPE: &str = "https://www.googleapis.com/auth/userinfo.email";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -64,23 +56,23 @@ pub struct Client {
     credentials: Credentials,
     login: Login,
     desk: Arc<str>,
-    cache: Cache,
+    pub cache: Cache,
 }
 
 impl Client {
     pub fn connect(credential: Credential<'_>) -> Result<Self, ProviderError> {
-        let decode = |json: &str| parse(json.as_bytes()).map_err(ProviderError::sdk(Provider::Google, "decode credential"));
+        let decode = |json: &str| parse::<Value>(json.as_bytes()).map_err(ProviderError::sdk(Provider::Google, "decode credential"));
         let (built, login) = match credential {
             Credential::ServiceAccount(json) => {
-                let key: Value = decode(json)?;
-                let login = Login::Stated(key.get("client_email").and_then(Value::as_str).map(str::to_owned));
-                (service_account::Builder::new(key).with_access_specifier(service_account::AccessSpecifier::from_scopes([SCOPE])).build(), login)
+                let key = decode(json)?;
+                let email = key.get("client_email").and_then(Value::as_str).map(str::to_owned);
+                (service_account::Builder::new(key).with_access_specifier(service_account::AccessSpecifier::from_scopes([SCOPE])).build(), Login::Stated(email))
             }
             Credential::ExternalAccount(json) => {
-                let source: Value = decode(json)?;
-                let impersonated = source.get("service_account_impersonation_url").and_then(|url| url.as_str()?.rsplit_once("/serviceAccounts/")?.1.strip_suffix(":generateAccessToken"));
-                let login = Login::Stated(impersonated.map(str::to_owned));
-                (external_account::Builder::new(source).with_scopes([SCOPE]).build(), login)
+                let source = decode(json)?;
+                let impersonated =
+                    source.get("service_account_impersonation_url").and_then(|url| url.as_str()?.rsplit_once("/serviceAccounts/")?.1.strip_suffix(":generateAccessToken")).map(str::to_owned);
+                (external_account::Builder::new(source).with_scopes([SCOPE]).build(), Login::Stated(impersonated))
             }
             Credential::ApplicationDefault => (credentials::Builder::default().with_scopes([SCOPE]).build(), Login::Ambient),
         };
@@ -93,15 +85,14 @@ impl Client {
         const NAME: &str = "name the signed-in account";
         let ambient = async || match credentials::Builder::default().with_scopes([SCOPE]).build_signer() {
             Err(unsigned) if unsigned.is_not_supported() => {
-                let login = credentials::Builder::default().with_scopes([EMAIL_SCOPE]).build().map_err(ProviderError::sdk(Provider::Google, NAME))?;
+                let login = credentials::Builder::default().with_scopes(["https://www.googleapis.com/auth/userinfo.email"]).build().map_err(ProviderError::sdk(Provider::Google, NAME))?;
                 let client = crate::http::Client::hosted(Provider::Google, "https://openidconnect.googleapis.com/v1")?.authorized("Bearer", &bearer(&login).await?)?;
-                let profile = client.get::<Value>(["userinfo"], &[]).await?;
-                Ok(profile.get("email").and_then(Value::as_str).map(str::to_owned))
+                Ok(client.get::<Value>(["userinfo"], &[]).await?.get("email").and_then(Value::as_str).map(str::to_owned))
             }
             signer => signer.map_err(ProviderError::sdk(Provider::Google, NAME))?.client_email().await.map(Some).map_err(ProviderError::sdk(Provider::Google, NAME)),
         };
         match &self.login {
-            Login::Ambient => self.cached("account", ambient).await,
+            Login::Ambient => self.cache.get("account", ambient).await,
             Login::Stated(account) => Ok(account.clone()),
         }
     }
@@ -112,33 +103,16 @@ impl Client {
         T: Clone + Send + Sync + 'static,
     {
         [HOST, &self.desk].into_iter().filter_map(look).collect::<Result<(), _>>()?;
-        let retries = Looking { desk: Arc::clone(&self.desk), policy: Unthrottled.with_time_limit(Duration::from_mins(2)) };
+        let retries = Looking { desk: Arc::clone(&self.desk), policy: Aip194Strict.with_time_limit(Duration::from_mins(2)) };
         let builder = builder.with_credentials(self.credentials.clone()).with_retry_policy(retries).with_retry_throttler(Answered(AdaptiveThrottler::default()));
-        self.cached("", async || builder.build().await.map_err(ProviderError::sdk(Provider::Google, "open a Google Cloud client"))).await
-    }
-
-    pub async fn cached<T>(&self, key: &str, load: impl AsyncFnOnce() -> Result<T, ProviderError>) -> Result<T, ProviderError>
-    where T: Clone + Send + Sync + 'static {
-        self.cache.get(key, load).await
-    }
-}
-
-#[derive(Debug)]
-struct Unthrottled;
-
-impl RetryPolicy for Unthrottled {
-    fn on_error(&self, state: &RetryState, error: Error) -> RetryResult {
-        match status(&error) {
-            Some(StatusCode::TOO_MANY_REQUESTS) => RetryResult::Continue(error),
-            _ => Aip194Strict.on_error(state, error),
-        }
+        self.cache.get("", async || builder.build().await.map_err(ProviderError::sdk(Provider::Google, "open a Google Cloud client"))).await
     }
 }
 
 #[derive(Debug)]
 struct Looking {
     desk: Arc<str>,
-    policy: LimitedElapsedTime<Unthrottled>,
+    policy: LimitedElapsedTime<Aip194Strict>,
 }
 
 impl RetryPolicy for Looking {
@@ -150,12 +124,21 @@ impl RetryPolicy for Looking {
         if error.http_status_code().is_some() || error.status().is_some() {
             reached(host);
         }
-        match (look(host), self.policy.on_error(state, error)) {
+        let flow = match self.policy.on_error(state, error) {
+            RetryResult::Permanent(limited) if status(&limited) == Some(StatusCode::TOO_MANY_REQUESTS) =>
+                if self.policy.remaining_time(state).is_some_and(|left| left.is_zero()) {
+                    RetryResult::Exhausted(limited)
+                } else {
+                    RetryResult::Continue(limited)
+                },
+            flow => flow,
+        };
+        match (look(host), flow) {
             (Some(Ok(())), flow) => flow,
             (_, flow) if !is_unanswered => flow,
-            (None, RetryResult::Continue(error)) if usize::try_from(state.attempt_count).is_ok_and(|attempts| attempts <= REPEATS) => RetryResult::Continue(error),
-            (_, RetryResult::Continue(error) | RetryResult::Exhausted(error) | RetryResult::Permanent(error)) => {
-                let failure = unreached(Provider::Google, host, ProviderError::sdk(Provider::Google, "connect")(error));
+            (None, RetryResult::Continue(unanswered)) if usize::try_from(state.attempt_count).is_ok_and(|attempts| attempts <= REPEATS) => RetryResult::Continue(unanswered),
+            (_, RetryResult::Continue(unanswered) | RetryResult::Exhausted(unanswered) | RetryResult::Permanent(unanswered)) => {
+                let failure = unreached(Provider::Google, host, ProviderError::sdk(Provider::Google, "connect")(unanswered));
                 RetryResult::Permanent(if is_unsent { Error::connect(failure) } else { Error::timeout(failure) })
             }
         }
@@ -180,9 +163,9 @@ impl RetryThrottler for Answered {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) enum Service {
+pub enum Service {
     #[cfg(feature = "google-compute")]
     Compute(compute_engine::Location),
     #[cfg(feature = "google-dns")]
@@ -209,14 +192,76 @@ impl Scope for Project {
     async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
         match operation.receipt::<(String, Service, String)>(Provider::Google)? {
             #[cfg(feature = "google-compute")]
-            (project, Service::Compute(location), name) => compute_engine::progress(&self.client, &project, location, &name).await,
+            (project, Service::Compute(location), name) => {
+                use google_cloud_compute_v1::model::operation::Status;
+                let found = compute_engine::operation(&self.client, project, location, &name).await?;
+                let found = found.map(|held| held.to_result().map(|held| held.status).map_err(|failure| failure.to_string()));
+                progress("read the Compute Engine operation", &name, found, &Some(Status::Done), &[Some(Status::Pending), Some(Status::Running)])
+            }
             #[cfg(feature = "google-dns")]
-            (project, Service::Dns { zone }, name) => cloud_dns::progress(&self.client, &project, &zone, &name).await,
+            (project, Service::Dns { zone }, change) => {
+                use google_cloud_dns_v1::model::change::Status;
+                let changes = self.client.open(google_cloud_dns_v1::client::Changes::builder()).await?;
+                let found = changes.get().set_project(project).set_managed_zone(zone).set_change_id(&change).send().await;
+                progress("read the Cloud DNS change", &change, found.map(|held| Ok(held.status)), &Some(Status::Done), &[Some(Status::Pending)])
+            }
             #[cfg(feature = "google-sql")]
-            (project, Service::Sql, name) => cloud_sql::progress(&self.client, &project, &name).await,
+            (project, Service::Sql, name) => {
+                use google_cloud_sql_v1::model::operation::SqlOperationStatus;
+                let operations = self.client.open(google_cloud_sql_v1::client::SqlOperationsService::builder()).await?;
+                let found = operations.get().set_project(project).set_operation(&name).send().await.map(|held| {
+                    let problems = held.error.into_iter().flat_map(|problems| problems.errors).map(|problem| format!("{}: {}", problem.code, problem.message)).collect::<Vec<_>>();
+                    if problems.is_empty() { Ok(held.status) } else { Err(problems.join(", ")) }
+                });
+                progress("read the Cloud SQL operation", &name, found, &SqlOperationStatus::Done, &[SqlOperationStatus::Pending, SqlOperationStatus::Running])
+            }
         }
     }
 }
+
+impl Project {
+    pub fn submitted(&self, service: &Service, name: impl Into<Option<String>>) -> Result<Operation, ProviderError> {
+        let missing = || ProviderError::sdk(Provider::Google, "follow the operation")("the answer omitted its name").unconfirmed();
+        name.into().filter(|name| !name.is_empty()).map(|name| Operation::new(Provider::Google, serde_json::json!((&self.id, service, name)))).ok_or_else(missing)
+    }
+}
+
+#[async_trait]
+pub trait Mutation: Sized + Send {
+    async fn submit(self, project: &Project) -> Result<Operation, ProviderError>;
+}
+
+#[cfg(any(feature = "google-compute", feature = "google-sql"))]
+macro_rules! mutations {
+    ($held:ident, $client:ty, $api:expr, $service:expr, $($call:ident $request:ty),+) => {$(
+        #[async_trait]
+        impl Mutation for $request {
+            async fn submit($held, project: &Project) -> Result<Operation, ProviderError> {
+                let service = $service;
+                let call = project.client.open(<$client>::builder()).await?.$call().with_request($held.set_project(&project.id));
+                let started = google_cloud_gax::options::RequestOptionsBuilder::with_idempotency(call, false).send().await;
+                project.submitted(&service, started.map_err(write_error(concat!("call ", $api, ".", stringify!($call))))?.name)
+            }
+        }
+    )+};
+}
+
+#[cfg(feature = "google-compute")]
+pub(crate) use mutations;
+
+#[cfg(feature = "google-sql")]
+mutations!(
+    self,
+    google_cloud_sql_v1::client::SqlInstancesService,
+    "sqladmin.instances",
+    Service::Sql,
+    clone google_cloud_sql_v1::model::SqlInstancesCloneRequest,
+    delete google_cloud_sql_v1::model::SqlInstancesDeleteRequest,
+    insert google_cloud_sql_v1::model::SqlInstancesInsertRequest,
+    patch google_cloud_sql_v1::model::SqlInstancesPatchRequest,
+    restore_backup google_cloud_sql_v1::model::SqlInstancesRestoreBackupRequest,
+    update google_cloud_sql_v1::model::SqlInstancesUpdateRequest
+);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -242,9 +287,15 @@ pub fn write_error(operation: &'static str) -> impl Fn(Error) -> ProviderError {
 }
 
 #[cfg(any(feature = "google-compute", feature = "google-dns", feature = "google-sql"))]
-pub(crate) fn submitted(project: &str, service: &Service, name: Option<String>) -> Result<Operation, ProviderError> {
-    let missing = || ProviderError::sdk(Provider::Google, "follow the operation")("the answer omitted its name").unconfirmed();
-    name.filter(|name| !name.is_empty()).map(|name| Operation::new(Provider::Google, serde_json::json!((project, service, name)))).ok_or_else(missing)
+fn progress<Status>(reading: &'static str, name: &str, found: Result<Result<Status, String>, Error>, done: &Status, underway: &[Status]) -> Result<Progress, ProviderError>
+where Status: core::fmt::Debug + PartialEq {
+    match optional(found, reading)? {
+        None => Ok(Progress::Expired),
+        Some(Err(reason)) => Ok(Progress::Failed { reason }),
+        Some(Ok(status)) if status == *done => Ok(Progress::Finished),
+        Some(Ok(status)) if underway.contains(&status) => Ok(Progress::Pending { after: None }),
+        Some(Ok(status)) => Err(ProviderError::sdk(Provider::Google, reading)(format!("the status of {name} is {status:?}"))),
+    }
 }
 
 pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {

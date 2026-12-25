@@ -6,6 +6,8 @@ use std::error::Report;
 use itertools::Itertools;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+#[cfg(any(feature = "aws-prices", feature = "azure", feature = "digitalocean", feature = "google"))]
+use zirbana_accounts::Provider;
 use zirbana_accounts::ProviderError;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -49,21 +51,32 @@ impl Price {
 
     #[must_use]
     pub fn of_bytes(self, bytes: NonZero<u64>) -> Option<Self> {
-        let count = match self.measure {
-            Measure::Item => 1,
-            Measure::Gibibyte => bytes.get().div_ceil(1 << 30),
-            Measure::Gigabyte => bytes.get().div_ceil(1_000_000_000),
-        };
+        let count = if self.measure == Measure::Item { 1 } else { bytes.get().div_ceil(self.measure.size()) };
         let total = |amount: Decimal| amount.checked_mul(count.into());
         Some(Self { amount: total(self.amount)?, measure: Measure::Item, first_amount: self.first_amount.and_then(total), ..self })
     }
 
-    #[cfg(any(feature = "aws-prices", feature = "azure", feature = "digitalocean"))]
-    fn read(provider: zirbana_accounts::Provider, product: String, currency: String, amount: Decimal, measured: Option<(Measure, Period)>, unit: fmt::Arguments<'_>) -> Result<Self, ProviderError> {
-        match measured {
-            Some((measure, period)) => Ok(Self { product, currency, amount, measure, period, .. }),
-            None => Err(ProviderError::sdk(provider, "read a price")(format!("{product}: {amount} {currency} per {unit}"))),
-        }
+    #[cfg(any(feature = "aws-prices", feature = "azure", feature = "digitalocean", feature = "google"))]
+    fn read(provider: Provider, product: String, (amount, currency): (Decimal, String), unit: &str, limits: &str) -> Result<Self, ProviderError> {
+        let words = unit.to_ascii_lowercase();
+        let words = words.split(|letter: char| !letter.is_ascii_alphanumeric()).filter(|word| !matches!(*word, "" | "1" | "item" | "per")).collect::<Vec<_>>();
+        let (period, measure) = words.split_last().unwrap_or((&"", &[]));
+        let measure = match (measure, provider) {
+            ([], _) => Some(Measure::Item),
+            (["gib" | "giby"], _) | (["gb"], Provider::Aws) => Some(Measure::Gibibyte),
+            (["gby"], _) | (["gb"], Provider::Digitalocean) => Some(Measure::Gigabyte),
+            _ => None,
+        };
+        let period = match *period {
+            "s" | "second" | "seconds" => Some(Period::Second),
+            "h" | "hr" | "hrs" | "hour" | "hours" => Some(Period::Hour),
+            "d" | "day" | "days" => Some(Period::Day),
+            "mo" | "month" | "months" => Some(Period::Month),
+            _ => None,
+        };
+        let unread = || ProviderError::sdk(provider, "read a price")(format!("{product}: {amount} {currency} per {unit}{limits}"));
+        let (measure, period) = measure.zip(period).filter(|_| limits.is_empty()).ok_or_else(unread)?;
+        Ok(Self { product, currency, amount, measure, period, .. })
     }
 }
 
@@ -89,6 +102,17 @@ pub enum Measure {
     Gibibyte,
     #[display(" per GB")]
     Gigabyte,
+}
+
+impl Measure {
+    #[must_use]
+    pub const fn size(self) -> u64 {
+        match self {
+            Self::Item => 1,
+            Self::Gibibyte => 1 << 30,
+            Self::Gigabyte => 1_000_000_000,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]

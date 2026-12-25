@@ -25,7 +25,7 @@ On AWS, Azure and Google Cloud, the boot disk, public address and traffic are bi
 - New servers take free slots of a matching reservation at AWS or Google Cloud before they count. At AWS, it must be open to every matching server
 - When an AWS server states no zone, a free slot in any zone of its region counts, and AWS can still place the server elsewhere
 - Boot disks and public addresses of new servers, growing disks, IOPS, throughput and images are not compared with a quota
-- A quota or reservation that the supplier does not report is a note, so the supplier can still refuse the order
+- Quotas and reservations that the supplier does not report become notes, so the supplier can still refuse the order
 - Hostinger can hold an order until you pay it, or until you finish a failed setup in hPanel. Do that, then run `apply` again
 - Hostinger orders that are refunded or cancelled bring nothing, and the next `apply` buys again
 - Google Cloud projects with `enable-oslogin` in their metadata, which organizations can enforce, admit no key from the metadata of a server
@@ -113,7 +113,7 @@ When a supplier no longer holds a server, `plan` says that it does not exist. Cr
 2. Run `destroy production --apply` with `--delete app:shop/database:db` for each lost database, bucket and key-value store, which forgets them
 3. Run `apply`. The apps start on the new machine, and their databases are empty until you [load an archive](backup-and-movement.md#05-recovery)
 
-A server you own only has to leave the definition. `destroy` deletes nothing on a machine that left it, so a volume stays there if the machine still exists.
+Servers you own only have to leave the definition. `destroy` deletes nothing on a machine that left it, so a volume stays there if the machine still exists.
 
 Data under `protect: true` is kept. Once its machine left the definition, set `protect` to `false` on the declaration of the data or of its `instance`, and `destroy --delete` forgets it without an `apply` in between. While the machine is declared and only its volume is gone, apply `protect: false`. This `apply` lifts the protection, although it cannot start the service.
 

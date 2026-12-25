@@ -103,8 +103,6 @@ pub struct Unplugged;
 impl Cloud for Unplugged {
     async fn answer(&self, _: Request<Bytes>) -> Reply { reply(StatusCode::NOT_FOUND, "") }
 
-    async fn reset(&self) -> Outcome { Ok(()) }
-
     fn is_reached(&self) -> bool { false }
 }
 
@@ -120,10 +118,7 @@ impl Moto {
     pub fn ec2(address: String) -> Self { Self { address, is_enveloped: false, tokens: Mutex::default() } }
 
     #[must_use]
-    pub fn route53(address: String) -> Self { Self { is_enveloped: true, ..Self::ec2(address) } }
-
-    #[must_use]
-    pub fn rds(address: String) -> Self { Self::route53(address) }
+    pub fn enveloped(address: String) -> Self { Self { is_enveloped: true, ..Self::ec2(address) } }
 
     fn tokens(&self) -> MutexGuard<'_, BTreeMap<String, Bytes>> { self.tokens.lock() }
 }

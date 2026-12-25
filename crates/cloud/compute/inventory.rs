@@ -2,13 +2,13 @@ use core::fmt;
 use core::num::NonZero;
 
 use async_trait::async_trait;
-use futures::future::{OptionFuture, join};
+use futures::future::{OptionFuture, join, join3};
+use itertools::Itertools;
 use serde::Serialize;
-use zirbana_accounts::{Declaration, Observation, Provider, ProviderError, Records, Supplier, Survey, is_same};
+use zirbana_accounts::{Declaration, Observation, ProviderError, Records, Resource, Supplier, Survey, is_same};
 
 use crate::addresses::{self, Address};
-use crate::disks::{self, Attachment, Disk, Placement, Snapshot};
-use crate::images::Image;
+use crate::disks::{self, Attachment, Disk, Image, Placement, Snapshot};
 use crate::machines::Machine;
 use crate::offers::Catalog;
 
@@ -34,8 +34,8 @@ pub trait Compute: Catalog {
 pub struct Declared<'input> {
     pub machines: Vec<Declaration<'input, Machine>>,
     pub disks: Vec<(Placed<'input>, Option<NonZero<u64>>)>,
-    pub snapshots: Vec<&'input str>,
-    pub images: Vec<&'input str>,
+    pub snapshots: Vec<Declaration<'input, Snapshot>>,
+    pub images: Vec<Declaration<'input, Image>>,
     pub addresses: Vec<Placed<'input>>,
 }
 
@@ -43,15 +43,6 @@ pub struct Declared<'input> {
 pub struct Placed<'input> {
     pub id: &'input str,
     pub attachment: Option<&'input Attachment> = None,
-}
-
-impl<'input> Placed<'input> {
-    fn on<'place>(&self, machines: &'place Survey<Machine>, provider: Provider) -> Option<Placement<'place>>
-    where 'input: 'place {
-        let held = self.attachment?;
-        let machine = machines.resources.iter().find(|machine| is_same(provider, &machine.found.identity.id, &held.machine))?;
-        Some(Placement { machine: &machine.found, interface: held.interface.as_deref() })
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -76,39 +67,40 @@ impl fmt::Display for Inventory {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl dyn Compute + '_ {
-    pub async fn survey(&self, records: &Records, declared: &Declared<'_>) -> Inventory {
+    pub async fn survey<'input>(&self, records: &Records, declared: &Declared<'input>) -> Inventory {
         let (stock, provider) = (self.stock(), self.provider());
         let placed = async {
             let machines = stock.machines.survey(records, &declared.machines).await;
+            let place = |attachment: Option<&'input Attachment>| {
+                let held = attachment?;
+                let machine = machines.resources.iter().map(|machine| &machine.found).find(|machine| is_same(provider, &machine.identity.id, &held.machine));
+                let unread = || provider.refuse(&held.machine, "the survey read no such machine, so what attaches to it is not compared");
+                Some(machine.map(|machine| Placement { machine, interface: held.interface.as_deref() }).ok_or_else(unread))
+            };
             let disks = declared.disks.iter().map(|(wanted, bytes)| {
-                let changes = [bytes.map(disks::Change::Grow), wanted.on(&machines, provider).map(disks::Change::Attach)];
-                Declaration { id: wanted.id, changes: changes.into_iter().flatten().collect() }
+                let attached = place(wanted.attachment).map(|place| place.map(disks::Change::Attach));
+                (wanted.id, bytes.map(disks::Change::Grow).map(Ok).into_iter().chain(attached).collect())
             });
-            let addresses = declared.addresses.iter().map(|wanted| Declaration { id: wanted.id, changes: wanted.on(&machines, provider).map(addresses::Change::Assign).into_iter().collect() });
-            let (grown, assigned) = (disks.collect::<Vec<_>>(), addresses.collect::<Vec<_>>());
-            let surveyed =
-                join(OptionFuture::from(stock.disks.map(|supplier| supplier.survey(records, &grown))), OptionFuture::from(stock.addresses.map(|supplier| supplier.survey(records, &assigned))));
-            let (volumes, reserved) = surveyed.await;
-            let volumes = volumes.map(|held| unplaced(held, declared.disks.iter().map(|(wanted, _)| wanted), &machines, provider));
-            let reserved = reserved.map(|held| unplaced(held, &declared.addresses, &machines, provider));
-            (machines, volumes, reserved)
+            let addresses = declared.addresses.iter().map(|wanted| (wanted.id, place(wanted.attachment).map(|place| place.map(addresses::Change::Assign)).into_iter().collect()));
+            let (disks, addresses) = join(surveyed(stock.disks, records, disks.collect()), surveyed(stock.addresses, records, addresses.collect())).await;
+            (machines, disks, addresses)
         };
-        let named = (unchanging(&declared.snapshots), unchanging(&declared.images));
-        let taken = join(OptionFuture::from(stock.snapshots.map(|supplier| supplier.survey(records, &named.0))), OptionFuture::from(stock.images.map(|supplier| supplier.survey(records, &named.1))));
-        let ((machines, disks, addresses), (snapshots, images)) = join(placed, taken).await;
+        let snapshots = OptionFuture::from(stock.snapshots.map(|supplier| supplier.survey(records, &declared.snapshots)));
+        let images = OptionFuture::from(stock.images.map(|supplier| supplier.survey(records, &declared.images)));
+        let ((machines, disks, addresses), snapshots, images) = join3(placed, snapshots, images).await;
         Inventory { machines, disks, snapshots, images, addresses }
     }
 }
 
-fn unchanging<'input, T>(ids: &[&'input str]) -> Vec<Declaration<'input, T>>
-where T: zirbana_accounts::Resource {
-    ids.iter().map(|id| Declaration { id, changes: Vec::new() }).collect()
-}
-
-fn unplaced<'input, T>(survey: Survey<T>, wanted: impl IntoIterator<Item = &'input Placed<'input>>, machines: &Survey<Machine>, provider: Provider) -> Survey<T> {
-    let missing = wanted.into_iter().filter(|wanted| wanted.on(machines, provider).is_none()).filter_map(|wanted| wanted.attachment);
-    let failures = missing.map(|held| provider.refuse(&held.machine, "the survey read no such machine, so what attaches to it is not compared"));
-    Survey { failures: survey.failures.into_iter().chain(failures).collect(), ..survey }
+async fn surveyed<'input, T: Resource>(supplier: Option<&dyn Supplier<T>>, records: &Records, wanted: Vec<(&'input str, Vec<Result<T::Change<'input>, ProviderError>>)>) -> Option<Survey<T>>
+where T::Change<'input>: Copy + Into<&'static str> {
+    let resolved = wanted.into_iter().map(|(id, changes)| {
+        let (changes, unplaced): (Vec<_>, Vec<_>) = changes.into_iter().partition_result();
+        (Declaration { id, changes }, unplaced)
+    });
+    let (declared, unplaced): (Vec<_>, Vec<_>) = resolved.unzip();
+    let survey = supplier?.survey(records, &declared).await;
+    Some(Survey { failures: survey.failures.into_iter().chain(unplaced.into_iter().flatten()).collect(), ..survey })
 }
 
 // --- [COMPOSITION] ---------------------------------------------------------------------

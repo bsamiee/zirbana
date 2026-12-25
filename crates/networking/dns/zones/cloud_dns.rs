@@ -8,8 +8,7 @@ use google_cloud_gax::options::RequestOptionsBuilder;
 use hickory_resolver::proto::rr::Name;
 use serde_json::json;
 use uuid::Uuid;
-use zirbana_accounts::cloud_dns::submitted;
-use zirbana_accounts::google::{Project, items, optional, write_error};
+use zirbana_accounts::google::{Project, Service, items, optional, write_error};
 use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Submission, Supplier};
 
 use super::{Visibility, Zone, ZoneProvider, apex, made, owned, sought_rows, unused};
@@ -92,7 +91,7 @@ impl ZoneProvider for Project {
         let requests = native_batches(changes, held, TextForm::ZONE)?.map(async |(deleted, created)| {
             let body = Change::new().set_deletions(deleted.into_iter().map(native)).set_additions(created.into_iter().map(native));
             let change = client.create().set_project(&self.id).set_managed_zone(id).set_body(body).send().await.map_err(write_error("change Cloud DNS record sets"))?;
-            Ok(Some(submitted(self, id, change)?))
+            Ok(Some(self.submitted(&Service::Dns { zone: id.clone() }, change.id)?))
         });
         sequence(vec![requests.collect()]).await
     }

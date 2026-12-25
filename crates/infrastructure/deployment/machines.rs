@@ -3,7 +3,6 @@ use core::time::Duration;
 use std::collections::BTreeSet;
 
 use itertools::{Either, Itertools};
-use semver::Version;
 use zirbana::app::process::{Lifecycle, Ready, Supervision};
 use zirbana::app::source::RegistryConnection;
 use zirbana::container::{Container, Lifetime};
@@ -48,10 +47,6 @@ impl Target {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn required_release(installation: &Installation, failure: &DockerError) -> Version {
-    installation.release.clone().filter(|_| !matches!(failure, DockerError::Outdated { .. })).unwrap_or(RELEASE)
-}
-
 pub(crate) async fn engine(connection: zirbana_ssh::Client, within: Duration) -> Result<(zirbana_ssh::Client, Docker, Daemon), DeploymentError> {
     let answered = async |client: zirbana_ssh::Client| {
         let docker = Docker::connect(zirbana_docker::Host::from(&client))?;
@@ -65,7 +60,7 @@ pub(crate) async fn engine(connection: zirbana_ssh::Client, within: Duration) ->
             let preparing = async {
                 let mut prepared = machine.clone();
                 let installation = Installation::observe(&prepared, GROUP).await?;
-                let release = required_release(&installation, &failure);
+                let release = installation.release.clone().filter(|_| !matches!(failure, DockerError::Outdated { .. })).unwrap_or(RELEASE);
                 prepare(&mut prepared, &installation.changes(&release), &release, GROUP, within).await?;
                 Ok(answered(prepared.into_client()?).await?)
             };

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use async_trait::async_trait;
 use futures::{TryStreamExt, future};
@@ -17,7 +17,6 @@ use zirbana_accounts::google::{Project, items};
 use zirbana_accounts::{ProviderError, Refusal, Scope};
 
 use super::{Allowance, Order, Quota, QuotaScope, Reservation};
-use crate::disks::DiskKind;
 use crate::machines::Size;
 use crate::machines::google::PROVIDER;
 use crate::offers::google::{bundled_gibibytes, chips, hardware, machine_type};
@@ -25,9 +24,9 @@ use crate::offers::google::{bundled_gibibytes, chips, hardware, machine_type};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Demand {
+    everywhere: &'static str,
     family: Option<&'static str>,
     name: String,
-    everywhere: &'static str,
     count: Option<u64>,
 }
 
@@ -37,25 +36,22 @@ struct Recorded {
 }
 
 impl Recorded {
-    async fn everywhere(project: &Project) -> Result<Self, ProviderError> {
-        let found = project.client.open(Projects::builder()).await?.get().set_project(&project.id).send().await.map_err(ProviderError::sdk(PROVIDER, "read project-wide quotas"))?;
-        Ok(Self { scope: within(project, None), rows: found.quotas })
+    async fn read(project: &Project, region: Option<&str>) -> Result<Self, ProviderError> {
+        let (rows, operation) = match region {
+            None => (project.client.open(Projects::builder()).await?.get().set_project(&project.id).send().await.map(|found| found.quotas), "read project-wide quotas"),
+            Some(region) => (project.client.open(Regions::builder()).await?.get().set_project(&project.id).set_region(region).send().await.map(|found| found.quotas), "read regional quotas"),
+        };
+        let scope = QuotaScope { provider: PROVIDER, account: project.id.clone(), region: region.map(str::to_owned) };
+        Ok(Self { scope, rows: rows.map_err(ProviderError::sdk(PROVIDER, operation))? })
     }
 
-    async fn regional(project: &Project) -> Result<Self, ProviderError> {
-        let region = project.region()?;
-        let found = project.client.open(Regions::builder()).await?.get().set_project(&project.id).set_region(region).send().await.map_err(ProviderError::sdk(PROVIDER, "read regional quotas"))?;
-        Ok(Self { scope: within(project, Some(region)), rows: found.quotas })
-    }
-
-    fn find(&self, metric: &str, required: Option<u64>) -> Option<Quota<Option<u64>>> {
+    fn find(&self, metric: &str, required: Option<u64>) -> Option<Result<Quota, ProviderError>> {
         let row = self.rows.iter().find(|row| row.metric.as_ref().and_then(Metric::name) == Some(metric))?;
-        let (used, limit) = (row.usage.and_then(|usage| usage.ceil().to_u64()), row.limit.and_then(|limit| limit.to_u64()));
-        Some(Quota { scope: self.scope.clone(), name: metric.to_owned(), used, limit, required, observed: None, counts_reservations: false })
+        Some(self.scope.quota(metric, row.usage.and_then(|usage| usage.ceil().to_u64()), row.limit.and_then(|limit| limit.to_u64()), required))
     }
 
-    fn quota(&self, metric: &str, required: Option<u64>) -> Result<Quota<Option<u64>>, ProviderError> {
-        self.find(metric, required).ok_or_else(|| ProviderError::sdk(PROVIDER, "read recorded quotas")(format!("{} lists no {metric}", self.scope)))
+    fn quota(&self, metric: &str, required: Option<u64>) -> Result<Quota, ProviderError> {
+        self.find(metric, required).unwrap_or_else(|| Err(ProviderError::sdk(PROVIDER, "read recorded quotas")(format!("{} lists no {metric}", self.scope))))
     }
 }
 
@@ -67,11 +63,20 @@ impl Allowance for Project {
         match order {
             Order::Machine(size) => Box::pin(machine_quotas(self, size.name(PROVIDER)?, at)).await,
             Order::Disk(disk) => {
-                let (regional, gibibytes) = (Recorded::regional(self).await?, PROVIDER.gibibytes(disk.bytes).ok());
-                Ok(pools(disk.kind).iter().map(|metric| regional.quota(metric, gibibytes)?.complete()).collect())
+                let pools: &[_] = match disk.kind.map_or("pd-standard", |kind| kind.name.as_str()) {
+                    "pd-standard" => &["DISKS_TOTAL_GB"],
+                    "pd-balanced" | "pd-ssd" => &["SSD_TOTAL_GB"],
+                    "hyperdisk-balanced" => &["HDB_TOTAL_GB"],
+                    "hyperdisk-extreme" => &["HDX_TOTAL_GB", "SSD_TOTAL_GB"],
+                    "hyperdisk-ml" => &["HDML_TOTAL_GB"],
+                    "hyperdisk-throughput" => &["HDT_TOTAL_GB", "DISKS_TOTAL_GB"],
+                    _ => &[],
+                };
+                let regional = Recorded::read(self, Some(self.region()?)).await?;
+                Ok(pools.iter().map(|metric| regional.quota(metric, PROVIDER.gibibytes(disk.bytes).ok())).collect())
             }
-            Order::Snapshot => Ok(vec![Recorded::everywhere(self).await?.quota("SNAPSHOTS", Some(1))?.complete()]),
-            Order::Address(_) => Ok(vec![Recorded::regional(self).await?.quota("STATIC_ADDRESSES", Some(1))?.complete()]),
+            Order::Snapshot => Ok(vec![Recorded::read(self, None).await?.quota("SNAPSHOTS", Some(1))]),
+            Order::Address(_) => Ok(vec![Recorded::read(self, Some(self.region()?)).await?.quota("STATIC_ADDRESSES", Some(1))]),
         }
     }
 
@@ -109,78 +114,53 @@ async fn machine_quotas(project: &Project, name: &str, at: Timestamp) -> Result<
     let measured = async {
         let machine = machine_type(project, zone, name).await?.ok_or_else(|| PROVIDER.refuse(name, Refusal::Unsupported("the zone lists no such machine type")))?;
         let demand = demand(&machine);
-        let families = demand.family.map(|metric| (metric, demand.name.clone(), demand.count)).into_iter().chain(local_disks(&machine));
+        let gigabytes = bundled_gibibytes(&machine);
+        let disks = (machine.accelerators.is_empty() && gigabytes != Some(0)).then(|| ("local_ssd_total_storage_per_vm_family", series(name), gigabytes));
+        let families = demand.family.map(|metric| (metric, demand.name.clone(), demand.count)).into_iter().chain(disks);
         let read = future::join_all(families.map(|family| family_quotas(project, [region, zone], family, at))).await;
         Ok::<_, ProviderError>((demand, read.into_iter().flat_map(|quotas| quotas.unwrap_or_else(|error| vec![Err(error)])).collect::<Vec<_>>()))
     };
-    let (everywhere, regional, measured) = future::join3(Recorded::everywhere(project), Recorded::regional(project), measured).await;
+    let (everywhere, regional, measured) = future::join3(Recorded::read(project, None), Recorded::read(project, Some(region)), measured).await;
     let (demand, measured) = measured?;
-    let reserved = |quota: Quota<Option<u64>>| Quota { counts_reservations: true, ..quota }.complete();
-    let shared = everywhere.map(|held| held.find(demand.everywhere, demand.count).map(reserved)).transpose().map(Result::flatten);
+    let reserved = |quota: Quota| Quota { counts_reservations: true, ..quota };
+    let shared = everywhere.map(|held| held.find(demand.everywhere, demand.count)).transpose().map(|quota| quota.flatten().map(reserved));
     let regional = match regional {
         Err(error) => vec![Err(error)],
         Ok(held) => {
-            let pool = demand.family.is_none().then(|| held.quota(&demand.name, demand.count).and_then(reserved));
-            held.find("INSTANCES", Some(1)).map(Quota::complete).into_iter().chain(pool).collect()
+            let pool = demand.family.is_none().then(|| held.quota(&demand.name, demand.count).map(reserved));
+            held.find("INSTANCES", Some(1)).into_iter().chain(pool).collect()
         }
     };
     Ok(shared.into_iter().chain(regional).chain(measured).collect())
 }
 
-fn within(project: &Project, region: Option<&str>) -> QuotaScope { QuotaScope { provider: PROVIDER, account: project.id.clone(), region: region.map(str::to_owned) } }
-
-fn pools(kind: Option<&DiskKind>) -> &'static [&'static str] {
-    match kind.map_or("pd-standard", |kind| kind.name.as_str()) {
-        "pd-standard" => &["DISKS_TOTAL_GB"],
-        "pd-balanced" | "pd-ssd" => &["SSD_TOTAL_GB"],
-        "hyperdisk-balanced" => &["HDB_TOTAL_GB"],
-        "hyperdisk-extreme" => &["HDX_TOTAL_GB", "SSD_TOTAL_GB"],
-        "hyperdisk-ml" => &["HDML_TOTAL_GB"],
-        "hyperdisk-throughput" => &["HDT_TOTAL_GB", "DISKS_TOTAL_GB"],
-        _ => &[],
-    }
-}
+fn series(name: &str) -> String { name.split('-').next().unwrap_or_default().to_ascii_uppercase() }
 
 fn demand(machine: &MachineType) -> Demand {
     let size = machine.name.as_deref().unwrap_or_default();
     let words = size.split('-').collect::<Vec<_>>();
-    let series = words.first().copied().unwrap_or_default().to_ascii_uppercase();
+    let series = series(size);
     let card = machine.accelerators.iter().filter_map(|unit| unit.guest_accelerator_type.as_deref()).find(|kind| kind.starts_with("nvidia-"));
-    match (chips(size), card) {
-        (Some(chips), _) => {
-            let (family, name) = match words.as_slice() {
-                ["ct4p", ..] => (None, "TPU_PODSLICE_V4".to_owned()),
-                ["ct5l", ..] => (None, "TPU_LITE_DEVICE_V5".to_owned()),
-                ["ct5lp", ..] => (None, "TPU_LITE_PODSLICE_V5".to_owned()),
-                _ => (Some("tpus_per_tpu_family"), series),
-            };
-            Demand { family, name, everywhere: "GPUS_ALL_REGIONS", count: Some(chips.into()) }
-        }
+    let regional = match (card, words.as_slice()) {
+        (_, ["ct4p", ..]) => Some("TPU_PODSLICE_V4".to_owned()),
+        (_, ["ct5l", ..]) => Some("TPU_LITE_DEVICE_V5".to_owned()),
+        (_, ["ct5lp", ..]) => Some("TPU_LITE_PODSLICE_V5".to_owned()),
+        (Some("nvidia-tesla-a100"), _) => Some("NVIDIA_A100_GPUS".to_owned()),
+        (Some("nvidia-a100-80gb"), _) => Some("NVIDIA_A100_80GB_GPUS".to_owned()),
+        (None, ["n1", "megamem" | "ultramem", ..]) => Some("M1_CPUS".to_owned()),
+        (None, ["custom" | "e2" | "f1" | "g1" | "n1", ..]) => Some("CPUS".to_owned()),
+        (None, ["c2" | "c2d" | "c3" | "m1" | "m2" | "m3" | "n2" | "n2d" | "t2a" | "t2d", ..]) => Some(format!("{series}_CPUS")),
+        _ => None,
+    };
+    let (everywhere, family, name, count) = match (chips(size), card) {
+        (Some(chips), _) => ("GPUS_ALL_REGIONS", "tpus_per_tpu_family", series, Some(chips.into())),
         (None, Some(card)) => {
-            let (family, name) = match card {
-                "nvidia-tesla-a100" => (None, "NVIDIA_A100_GPUS".to_owned()),
-                "nvidia-a100-80gb" => (None, "NVIDIA_A100_80GB_GPUS".to_owned()),
-                _ => (Some("gpus_per_gpu_family"), card.split('-').filter(|word| !word.ends_with("gb")).join("_").to_ascii_uppercase()),
-            };
-            Demand { family, name, everywhere: "GPUS_ALL_REGIONS", count: hardware(machine).gpus.map(u64::from) }
+            let name = card.split('-').filter(|word| !word.ends_with("gb")).join("_").to_ascii_uppercase();
+            ("GPUS_ALL_REGIONS", "gpus_per_gpu_family", name, hardware(machine).gpus.map(u64::from))
         }
-        (None, None) => {
-            let (family, name) = match words.as_slice() {
-                ["n1", "megamem" | "ultramem", ..] => (None, "M1_CPUS".to_owned()),
-                ["custom" | "e2" | "f1" | "g1" | "n1", ..] => (None, "CPUS".to_owned()),
-                ["c2" | "c2d" | "c3" | "m1" | "m2" | "m3" | "n2" | "n2d" | "t2a" | "t2d", ..] => (None, format!("{series}_CPUS")),
-                ["m4n", ..] => (Some("cpus_per_vm_family"), "M4".to_owned()),
-                _ => (Some("cpus_per_vm_family"), series),
-            };
-            Demand { family, name, everywhere: "CPUS_ALL_REGIONS", count: machine.guest_cpus.and_then(|count| count.try_into().ok()) }
-        }
-    }
-}
-
-fn local_disks(machine: &MachineType) -> Option<(&'static str, String, Option<u64>)> {
-    let series = machine.name.as_deref()?.split('-').next()?.to_ascii_uppercase();
-    let gigabytes = bundled_gibibytes(machine);
-    (machine.accelerators.is_empty() && gigabytes != Some(0)).then_some(("local_ssd_total_storage_per_vm_family", series, gigabytes))
+        (None, None) => ("CPUS_ALL_REGIONS", "cpus_per_vm_family", if series == "M4N" { "M4".to_owned() } else { series }, machine.guest_cpus.and_then(|count| count.try_into().ok())),
+    };
+    Demand { everywhere, family: regional.is_none().then_some(family), name: regional.unwrap_or(name), count }
 }
 
 async fn family_quotas(
@@ -212,16 +192,16 @@ async fn family_quotas(
     let (limits, usage) = (limits?, usage?);
     let missing = || ProviderError::sdk(PROVIDER, "read Compute Engine family quota metrics")(format!("Cloud Monitoring holds no {metric} limit of {family} in {region}"));
     (!limits.is_empty()).ok_or_else(missing)?;
+    let scope = QuotaScope { provider: PROVIDER, account: project.id.clone(), region: Some(region.to_owned()) };
     let quotas = limits.into_iter().sorted().map(|(name, (_, limit))| {
         let (seconds, used) = usage.get(&name).copied().unwrap_or((at.as_second(), 0));
-        let name = format!("{metric}/{family}/{name}");
-        let (used, limit, observed) = (used.try_into().ok(), limit.try_into().ok(), Timestamp::from_second(seconds).ok());
-        Quota { scope: within(project, Some(region)), name, used, limit, required, observed, counts_reservations: true }.complete()
+        let quota = scope.quota(&format!("{metric}/{family}/{name}"), used.try_into().ok(), limit.try_into().ok(), required)?;
+        Ok(Quota { observed: Timestamp::from_second(seconds).ok(), counts_reservations: true, ..quota })
     });
     Ok(quotas.collect())
 }
 
-fn card_counts<'spec>(cards: impl IntoIterator<Item = (Option<&'spec str>, Option<i32>)>) -> BTreeMap<Option<&'spec str>, i32> {
+fn card_counts<'spec>(cards: impl IntoIterator<Item = (Option<&'spec str>, Option<i32>)>) -> HashMap<Option<&'spec str>, i32> {
     let named = cards.into_iter().map(|(kind, count)| (kind.and_then(|kind| kind.rsplit('/').next()), count.unwrap_or_default()));
-    named.filter(|(_, count)| *count > 0).into_grouping_map().sum().into_iter().collect()
+    named.filter(|(_, count)| *count > 0).into_grouping_map().sum()
 }

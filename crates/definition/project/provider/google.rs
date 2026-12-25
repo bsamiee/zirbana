@@ -56,7 +56,10 @@ pub struct Launch {
 }
 
 #[record(PartialOrd, Ord)]
-#[schemars(rename = "google.CloudSql", description = "Cloud SQL for PostgreSQL in a Google Cloud project and region. New servers require databases without extensions, schema files, queues or streams.")]
+#[schemars(
+    rename = "google.CloudSql",
+    description = "Cloud SQL for PostgreSQL in a Google Cloud project and region. New servers require databases without extensions, schema files, queues or streams."
+)]
 pub struct CloudSql {
     #[schemars(description = "The Google Cloud project ID.")]
     pub project: ProviderName,

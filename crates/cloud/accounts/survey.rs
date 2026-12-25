@@ -101,9 +101,8 @@ impl<T> Survey<T> {
 impl<T: Resource> dyn Supplier<T> + '_ {
     #[must_use]
     pub fn holder(&self, found: &Observation<T>, records: &Records) -> Holder {
-        let is_own = |request| records.requests.contains(&request) || records.objects.iter().any(|held| held.owner == Some(request));
         match &found.owner {
-            Some(Owner::Request(request)) if is_own(*request) => Holder::Project,
+            Some(Owner::Request(request)) if records.requests.contains(request) || records.objects.iter().any(|held| held.owner == Some(*request)) => Holder::Project,
             Some(Owner::Request(request)) => Holder::Another(*request),
             Some(Owner::Other(mark)) => Holder::Other(mark.clone()),
             None if self.marks() => Holder::Nobody,
@@ -126,11 +125,14 @@ impl<T: Resource> dyn Supplier<T> + '_ {
         let (answered, unread): (Vec<_>, Vec<_>) = answered.await.into_iter().partition_result();
         let (named, absent): (Vec<_>, Vec<_>) = answered.into_iter().partition_map(|(wanted, found)| found.map_or_else(|| Either::Right(wanted.id.to_owned()), |found| Either::Left((wanted, found))));
         listed.retain(|held| !named.iter().any(|(_, found)| found.is(self.provider(), &held.identity)));
-        let others = listed.into_iter().map(|found| (self.holder(&found, records), found)).map(|(holder, found)| Surveyed { found, holder, declared: Vec::new() });
+        let others = listed.into_iter().map(|found| {
+            let holder = self.holder(&found, records);
+            Surveyed { found, holder, declared: Vec::new() }
+        });
         let named = named.into_iter().map(|(wanted, found)| {
             let holder = self.holder(&found, records);
             let changes = wanted.changes.iter().map(|change| ((*change).into(), T::compare(&found, change, self.provider())));
-            let standings = iter::once(("owner", holder.adoption())).chain(changes).collect();
+            let standings = iter::chain([("owner", holder.adoption())], changes).collect();
             Surveyed { found, holder, declared: standings }
         });
         Survey { managed: T::MANAGED.iter().copied().collect(), resources: named.chain(others).collect(), absent, failures: unlisted.into_iter().chain(unread).collect() }

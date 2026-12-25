@@ -1,5 +1,4 @@
 use core::assert_matches;
-use core::error::Error;
 use core::time::Duration;
 
 use jiff::Timestamp;
@@ -16,8 +15,16 @@ use zirbana_deployment::accounts::{AccountError, Accounts, BillingScope};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn production(exports: &Value) -> Result<Environment, serde_path_to_error::Error<serde_json::Error>> {
-    serde_path_to_error::deserialize(json!({ "id": "environment:production", "billingExports": exports }))
+fn accounts<'stated>(stated: impl IntoIterator<Item = (&'stated str, &'stated str)>, native: bool) -> Accounts {
+    Accounts::new(&stated.into_iter().map(|(name, value)| (name.to_owned(), SecretString::from(value))).collect(), native)
+}
+
+async fn bill(accounts: &Accounts, capacity: &Value, exports: &Value) -> Outcome<(usize, Vec<String>)> {
+    let machine: Capacity = serde_path_to_error::deserialize(capacity)?;
+    let production: Environment = serde_path_to_error::deserialize(json!({ "id": "environment:production", "billingExports": exports }))?;
+    let scope = BillingScope::of(&machine, &production).ok_or("the machine has a billing account")?;
+    let statement = accounts.statement(scope, date(2026, 2, 1)..date(2026, 2, 2), Timestamp::constant(1_770_000_000, 0)).await?;
+    Ok((statement.charges.len(), statement.warnings))
 }
 
 fn azure_host(request: &Request<Bytes>) -> Option<Value> {
@@ -43,15 +50,11 @@ fn exported(request: &Request<Bytes>) -> Option<Value> {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_named_credential_that_is_incomplete_never_reads_the_bill_of_the_default_account() -> Result<(), Box<dyn Error>> {
-    let stated = [("AWS_ACCESS_KEY_ID", "default-id"), ("AWS_SECRET_ACCESS_KEY", "default-key"), ("CAPACITY_AWS_ACCESS_KEY_ID", "capacity-id")];
-    let accounts = Accounts::new(&stated.map(|(name, value)| (name.into(), SecretString::from(value))).into(), true);
-    let machine: Capacity = serde_path_to_error::deserialize(json!({ "aws.ec2": { "instanceType": "c8g.large", "region": "us-east-1", "credential": "CAPACITY" } }))?;
-    let production = production(&json!({}))?;
-    let scope = BillingScope::of(&machine, &production).ok_or("a machine on EC2 has a billing account")?;
-    let bill = accounts.statement(scope, date(2026, 2, 1)..date(2026, 2, 2), Timestamp::constant(1_770_000_000, 0)).await;
-    assert_matches!(bill.map(drop), Err(AccountError::MissingCredential { credential, .. }) if credential.variables().all(|variable| variable.starts_with("CAPACITY_AWS_")));
-    Ok(())
+async fn a_named_credential_that_is_incomplete_never_reads_the_bill_of_the_default_account() {
+    let accounts = accounts([("AWS_ACCESS_KEY_ID", "default-id"), ("AWS_SECRET_ACCESS_KEY", "default-key"), ("CAPACITY_AWS_ACCESS_KEY_ID", "capacity-id")], true);
+    let bill = bill(&accounts, &json!({ "aws.ec2": { "instanceType": "c8g.large", "region": "us-east-1", "credential": "CAPACITY" } }), &json!({})).await;
+    let refused = bill.map_err(|error| error.downcast::<AccountError>().map(|refused| *refused));
+    assert_matches!(refused, Err(Ok(AccountError::MissingCredential { credential, .. })) if credential.variables().all(|variable| variable.starts_with("CAPACITY_AWS_")));
 }
 
 #[rstest]
@@ -70,14 +73,11 @@ fn a_command_looks_once_at_a_supplier_nobody_reaches(#[case] capacity: Value, #[
         ("GOOGLE_SERVICE_ACCOUNT_JSON", &key),
         ("HOSTINGER_API_TOKEN", "trial"),
     ];
-    let accounts = Accounts::new(&stated.map(|(name, value)| (name.into(), SecretString::from(value))).into(), false);
-    let machine: Capacity = serde_path_to_error::deserialize(capacity)?;
-    let production = production(&json!({}))?;
-    let scope = BillingScope::of(&machine, &production).ok_or("the machine has a billing account")?;
+    let accounts = accounts(stated, false);
     online(Unplugged, async |_| {
         let ask = async || {
-            let (began, bill) = (Instant::now(), accounts.statement(scope, date(2026, 2, 1)..date(2026, 2, 2), Timestamp::constant(1_770_000_000, 0)).await);
-            (bill.map_or_else(|error| error.to_string(), |statement| statement.warnings.join("\n")), began.elapsed())
+            let (began, bill) = (Instant::now(), bill(&accounts, &capacity, &json!({})).await);
+            (bill.map_or_else(|error| error.to_string(), |(_, warnings)| warnings.join("\n")), began.elapsed())
         };
         let [(first, waited), (second, repeated)] = look_once(async { [ask().await, ask().await] }).await;
         assert!(first.contains(want) && first == second, "{first}\n{second}");
@@ -93,14 +93,10 @@ fn a_command_looks_once_at_a_supplier_nobody_reaches(#[case] capacity: Value, #[
 fn a_client_id_alone_signs_in_as_that_identity_of_the_host(#[case] prefix: Option<&str>, #[case] native: bool) -> Outcome {
     connected(Answers(azure_host), |internet, runtime| {
         let name = prefix.map_or_else(|| "AZURE_CLIENT_ID".to_owned(), |prefix| format!("{prefix}_AZURE_CLIENT_ID"));
-        let accounts = Accounts::new(&[(name, SecretString::from("identity-a"))].into(), native);
-        let machine: Capacity = serde_path_to_error::deserialize(json!({ "azure.virtualMachine": { "subscription": "prod", "region": "westus2", "size": "B1s", "credential": prefix } }))?;
-        let production = production(&json!({}))?;
-        let scope = BillingScope::of(&machine, &production).ok_or("the machine has a billing account")?;
-        let bill = accounts.statement(scope, date(2026, 2, 1)..date(2026, 2, 2), Timestamp::constant(1_770_000_000, 0));
+        let (accounts, machine) = (accounts([(&*name, "identity-a")], native), json!({ "azure.virtualMachine": { "subscription": "prod", "region": "westus2", "size": "B1s", "credential": prefix } }));
         let host = [("IDENTITY_ENDPOINT", Some(internet.address.as_str())), ("IDENTITY_HEADER", Some("trial")), ("IDENTITY_SERVER_THUMBPRINT", None)];
-        let statement = temp_env::with_vars(host, || runtime.block_on(bill))?;
-        assert_eq!(statement.warnings, Vec::<String>::new());
+        let (_, warnings) = temp_env::with_vars(host, || runtime.block_on(bill(&accounts, &machine, &json!({}))))?;
+        assert_eq!(warnings, Vec::<String>::new());
         Ok(())
     })
 }
@@ -111,12 +107,9 @@ fn a_client_id_alone_signs_in_as_that_identity_of_the_host(#[case] prefix: Optio
 fn the_bill_of_a_google_project_comes_from_the_export_its_environment_names(#[case] exports: Value, #[case] charges: usize, #[case] warnings: usize) -> Outcome {
     let key = google_key("shop")?;
     online(Answers(exported), async |_| {
-        let accounts = Accounts::new(&[("GOOGLE_SERVICE_ACCOUNT_JSON".to_owned(), SecretString::from(key))].into(), false);
-        let machine: Capacity = serde_path_to_error::deserialize(json!({ "google.compute": { "project": "shop", "zone": "us-east1-b", "machineType": "e2-small" } }))?;
-        let production = production(&exports)?;
-        let scope = BillingScope::of(&machine, &production).ok_or("the machine has a billing account")?;
-        let statement = accounts.statement(scope, date(2026, 2, 1)..date(2026, 2, 2), Timestamp::constant(1_770_000_000, 0)).await?;
-        assert_eq!((statement.charges.len(), statement.warnings.len()), (charges, warnings), "{:?}", statement.warnings);
+        let accounts = accounts([("GOOGLE_SERVICE_ACCOUNT_JSON", key.as_str())], false);
+        let (billed, unread) = bill(&accounts, &json!({ "google.compute": { "project": "shop", "zone": "us-east1-b", "machineType": "e2-small" } }), &exports).await?;
+        assert_eq!((billed, unread.len()), (charges, warnings), "{unread:?}");
         Ok(())
     })
 }

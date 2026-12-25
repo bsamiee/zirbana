@@ -45,5 +45,5 @@ pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
         Some(Error::Precondition { .. }) => Some(StatusCode::PRECONDITION_FAILED),
         _ => cause.downcast_ref().and_then(RetryError::status),
     };
-    status.map(|_| Answer { status, ..Answer::default() })
+    status.map(|_| Answer { status, .. })
 }

@@ -14,13 +14,12 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::resources::is_name;
-use super::{Client, PROVIDER, Resource, Revision};
-use crate::errors::{ProviderError, Refusal};
+use super::{Client, PROVIDER, Report, Resource, Revision, is_pending};
+use crate::errors::{ProviderError, Refusal, present};
 use crate::http::stated;
-use crate::kind::{Kind, Natives};
 use crate::provider::{Operation, Progress, Provider, Submission};
 use crate::resource::{Location, Lookup, Observation, Owner};
-use crate::supplier::Scope;
+use crate::supplier::{Kind, Natives, Scope};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -41,7 +40,7 @@ pub struct Subscription {
 
 impl Subscription {
     pub fn resource_url<'path>(&'path self, path: impl IntoIterator<Item = &'path str>, version: &str) -> Result<Url, ProviderError> {
-        let mut url = self.client.0.api.url(["subscriptions", &self.id].into_iter().chain(path))?;
+        let mut url = self.client.api.url(["subscriptions", &self.id].into_iter().chain(path))?;
         url.query_pairs_mut().append_pair("api-version", version);
         Ok(url)
     }
@@ -107,7 +106,15 @@ impl Scope for Subscription {
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.id.clone())) }
 
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
+    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
+        let Some(response) = present(self.client.read(&operation.receipt::<String>(PROVIDER)?).await)? else { return Ok(Progress::Expired) };
+        let report = Report::of(&response)?;
+        Ok(match report.state() {
+            Some(state @ (PollerStatus::Failed | PollerStatus::Canceled)) => Progress::Failed { reason: format!("it ended as {state:?}: {}", report.error) },
+            state if state.map_or(response.status == StatusCode::ACCEPTED, is_pending) => Progress::Pending { after: response.retry_after() },
+            _ => Progress::Finished,
+        })
+    }
 }
 
 impl Resource<Value> {
@@ -122,6 +129,8 @@ impl Resource<Value> {
 }
 
 impl<P> Resource<P> {
+    pub fn tag(&self, tag: &str) -> Option<&str> { self.tags.as_ref()?.iter().find_map(|(key, value)| key.eq_ignore_ascii_case(tag).then_some(value.as_str())) }
+
     #[must_use]
     pub fn owner(&self) -> Option<Owner> { self.tag(Owner::KEY).map(|mark| mark.to_owned().into()) }
 

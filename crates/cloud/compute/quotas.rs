@@ -1,4 +1,3 @@
-use core::fmt;
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
@@ -47,39 +46,38 @@ pub enum Order<'input> {
     Address(AddressFamily),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
-pub struct Quota<Count = u64> {
+#[display("{name} ({scope}) {used}/{limit} in use{}, {required} required", observed.map_or_default(|at| format!(" at {at}")))]
+pub struct Quota {
     pub scope: QuotaScope,
     pub name: String,
-    pub used: Count,
-    pub limit: Count,
-    pub required: Count,
+    pub used: u64,
+    pub limit: u64,
+    pub required: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed: Option<Timestamp>,
     #[serde(default)]
     pub counts_reservations: bool,
 }
 
-impl Quota<Option<u64>> {
-    pub fn complete(self) -> Result<Quota, ProviderError> {
-        let Self { scope, name, used, limit, required, observed, counts_reservations } = self;
-        match (used, limit, required) {
-            (Some(used), Some(limit), Some(required)) => Ok(Quota { scope, name, used, limit, required, observed, counts_reservations }),
-            _ => {
-                let count = |held: Option<u64>| held.map_or_else(|| "unreported".to_owned(), |count| count.to_string());
-                let evidence = format!("{name} ({scope}) has usage {}, limit {} and demand {}", count(used), count(limit), count(required));
-                Err(ProviderError::sdk(scope.provider, "read a quota")(evidence))
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
+#[display("{provider} {account}{}", region.as_ref().map_or_default(|region| format!("/{region}")))]
 pub struct QuotaScope {
     pub provider: Provider,
     pub account: String,
     pub region: Option<String>,
+}
+
+impl QuotaScope {
+    pub fn quota(&self, name: &str, used: Option<u64>, limit: Option<u64>, required: Option<u64>) -> Result<Quota, ProviderError> {
+        let unread = || {
+            let [usage, ceiling, demand] = [used, limit, required].map(|count| count.map_or_else(|| "unreported".to_owned(), |count| count.to_string()));
+            ProviderError::sdk(self.provider, "read a quota")(format!("{name} ({self}) has usage {usage}, limit {ceiling} and demand {demand}"))
+        };
+        let (used, limit, required) = (used.ok_or_else(unread)?, limit.ok_or_else(unread)?, required.ok_or_else(unread)?);
+        Ok(Quota { scope: self.clone(), name: name.to_owned(), used, limit, required, observed: None, counts_reservations: false })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
@@ -101,21 +99,6 @@ pub struct Charge<'reading, Id> {
     pub required: BTreeMap<Id, u64>,
 }
 
-impl fmt::Display for Quota {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{} ({}) {}/{} in use", self.name, self.scope, self.used, self.limit)?;
-        self.observed.iter().try_for_each(|at| write!(formatter, " at {at}"))?;
-        write!(formatter, ", {} required", self.required)
-    }
-}
-
-impl fmt::Display for QuotaScope {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{} {}", self.provider, self.account)?;
-        self.region.iter().try_for_each(|region| write!(formatter, "/{region}"))
-    }
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[must_use]
@@ -125,19 +108,18 @@ pub fn charges<'reading, Id: Ord + Clone>(orders: impl IntoIterator<Item = (Id, 
         let mut slots = reservations.iter().map(|held| ((&held.account, &held.zone, &held.id), held.available));
         let slot = slots.find_map(|(slot, available)| (taken.get(&slot).copied().unwrap_or_default() < available).then_some(slot));
         slot.into_iter().for_each(|slot| *taken.entry(slot).or_default() += 1);
-        let charged = quotas.iter().filter(move |quota| slot.is_none() || !quota.counts_reservations);
-        Some(charged.map(move |quota| ((&quota.scope, quota.name.as_str()), (id.clone(), quota))))
+        Some(quotas.iter().filter(move |quota| slot.is_none() || !quota.counts_reservations).map(move |quota| (id.clone(), quota)))
     });
-    let readings = charged.flatten().fold(BTreeMap::<_, Vec<_>>::new(), |mut readings, (quota, reading)| {
-        readings.entry(quota).or_default().push(reading);
-        readings
-    });
-    let totals = readings.into_iter().map(|((scope, name), readings)| Charge {
-        scope,
-        name,
-        remaining: readings.iter().map(|(_, quota)| quota.limit.saturating_sub(quota.used)).min().unwrap_or_default(),
-        is_steady: readings.iter().map(|(_, quota)| (quota.limit, quota.used)).all_equal(),
-        required: readings.into_iter().map(|(id, quota)| (id, quota.required)).collect(),
+    let charged = charged.flatten().sorted_by_key(|(_, quota)| (&quota.scope, &quota.name)).collect_vec();
+    let totals = charged.chunk_by(|(_, left), (_, right)| (&left.scope, &left.name) == (&right.scope, &right.name)).filter_map(|readings| {
+        let (_, Quota { scope, name, .. }) = readings.first()?;
+        Some(Charge {
+            scope,
+            name,
+            remaining: readings.iter().map(|(_, quota)| quota.limit.saturating_sub(quota.used)).min()?,
+            is_steady: readings.iter().map(|(_, quota)| (quota.limit, quota.used)).all_equal(),
+            required: readings.iter().map(|(id, quota)| (id.clone(), quota.required)).collect(),
+        })
     });
     totals.collect()
 }

@@ -8,7 +8,7 @@ use zirbana_accounts::Provider;
 use zirbana_accounts::aws::products;
 use zirbana_accounts::http::gather;
 
-use super::{Listing, Measure, Period, Price, Product};
+use super::{Listing, Price, Product};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -59,18 +59,8 @@ fn product(Listed { product: Described { attributes }, terms }: Listed) -> Produ
     let dimensions = terms.on_demand.into_values().flat_map(|term| term.dimensions);
     let rates = dimensions.flat_map(|(code, Rate { description, unit, begin_range, end_range, price_per_unit })| {
         let product = format!("{description} ({code})");
-        let flat = measured(&unit).filter(|_| begin_range == "0" && end_range == "Inf");
-        price_per_unit.into_iter().map(move |(currency, amount)| Price::read(Provider::Aws, product.clone(), currency, amount, flat, format_args!("{unit} from {begin_range} to {end_range}")))
+        let limits = if (&*begin_range, &*end_range) == ("0", "Inf") { String::new() } else { format!(" from {begin_range} to {end_range}") };
+        price_per_unit.into_iter().map(move |(currency, amount)| Price::read(Provider::Aws, product.clone(), (amount, currency), &unit, &limits))
     });
     Product { attributes, rates: rates.collect() }
-}
-
-fn measured(unit: &str) -> Option<(Measure, Period)> {
-    match unit.to_ascii_lowercase().trim_end_matches('s') {
-        "hr" | "hour" => Some((Measure::Item, Period::Hour)),
-        "mo" | "month" => Some((Measure::Item, Period::Month)),
-        "gb-hr" | "gb-hour" => Some((Measure::Gibibyte, Period::Hour)),
-        "gb-mo" | "gb-month" => Some((Measure::Gibibyte, Period::Month)),
-        _ => None,
-    }
 }

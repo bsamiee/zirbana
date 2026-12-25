@@ -1,4 +1,5 @@
 #![cfg(target_os = "linux")]
+#![feature(default_field_values)]
 
 use core::net::IpAddr;
 use core::num::NonZero;
@@ -18,12 +19,11 @@ use zirbana_accounts::{
 };
 use zirbana_accounts_tests::{Answers, Bytes, Cloud, Internet, Outcome, Reply, Request, Shelf, bought, google_key, keeps_the_contract, online};
 use zirbana_compute::addresses::{self, Address, AddressFamily};
-use zirbana_compute::disks::{self, Attachment, Disk, Placement, Snapshot};
+use zirbana_compute::disks::{self, Attachment, Disk, Image, Placement, Snapshot};
 use zirbana_compute::hardware::Hardware;
-use zirbana_compute::images::Image;
 use zirbana_compute::inventory::{Compute, Stock};
 use zirbana_compute::machines::incus::{InstanceSnapshot, SnapshotRequest};
-use zirbana_compute::machines::{self, BootDisk, Change, Launch, Machine, NetworkAttachment, Power, PowerState, Removal, Size};
+use zirbana_compute::machines::{self, BootDisk, Change, Launch, Machine, NetworkAttachment, Power, PowerState, Size};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -47,6 +47,12 @@ impl Server {
             launch: self.launch.as_ref(),
         }
     }
+}
+
+fn vps(post_install_script: Option<NonZero<u64>>) -> Outcome<(machines::hostinger::Account, Server)> {
+    let (price, template) = ("hostingercom-vps-kvm2-usd-1m".to_owned(), const { NonZero::new(6523).unwrap() });
+    let server = Server::new("hostingercom-vps-kvm2", machines::hostinger::Launch { price, template, payment_method: None, post_install_script });
+    Ok((machines::hostinger::Account::new(hostinger::Client::connect("token")?, NonZero::new(521)), server))
 }
 
 const DISK: disks::Request<'static> = disks::Request { bytes: NonZero::<u64>::MIN, kind: None, snapshot: None };
@@ -173,8 +179,7 @@ impl Kind<Harbor> for Machine {
 
     async fn observe(_: &Harbor, native: Moored) -> Result<Observation<Self>, ProviderError> {
         let (power, size) = (native.power.unwrap_or(PowerState::Unknown), native.size.clone().unwrap_or_default());
-        let (disks, interfaces, public, private) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        Ok(native.observed(Self { state: power.to_string(), power, size, hardware: Hardware::default(), disks, interfaces, public, private, removal: Removal::Stopped }))
+        Ok(native.observed(Self { state: power.to_string(), power, size, hardware: Hardware::default(), .. }))
     }
 
     async fn create(harbor: &Harbor, request: machines::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -316,17 +321,9 @@ fn hostinger_keeps_the_contract() -> Outcome {
         objects.stock("virtual-machines", "api/vps/v1/virtual-machines/7000", &json!({ "id": 7000 }));
     });
     online(shelf, async |internet| {
-        let account = machines::hostinger::Account::new(hostinger::Client::connect("token")?, NonZero::new(521));
-        let launch = machines::hostinger::Launch {
-            price: "hostingercom-vps-kvm2-usd-1m".to_owned(),
-            template: const { NonZero::new(6523).unwrap() },
-            payment_method: None,
-            post_install_script: NonZero::new(1),
-        };
-        let server = &Server::new("hostingercom-vps-kvm2", launch.clone());
-        let unset = Server::new("hostingercom-vps-kvm2", machines::hostinger::Launch { post_install_script: None, ..launch });
-        assert!((&account as &dyn Supplier<Machine>).create(unset.request(), Uuid::new_v4()).await.is_err_and(|refused| refused.is_rejected()), "no script sets the port");
-        keeps_the_contract::<Machine, _>(internet, &account, async || Ok(server), |server| server.request()).await
+        let ((account, server), (_, unset)) = (&vps(NonZero::new(1))?, vps(None)?);
+        assert!((account as &dyn Supplier<Machine>).create(unset.request(), Uuid::new_v4()).await.is_err_and(|refused| refused.is_rejected()), "no script sets the port");
+        keeps_the_contract::<Machine, _>(internet, account, async || Ok(server), |server| server.request()).await
     })
 }
 
@@ -387,14 +384,7 @@ fn a_company_these_packages_do_not_name_keeps_the_contract_and_takes_every_chang
 fn a_paid_machine_whose_setup_failed_waits_for_a_person_and_is_no_new_order() -> Outcome {
     let shelf = Shelf::hostinger(|objects| objects.publish("virtual-machines", &json!({ "state": "error" })));
     online(shelf, async |_| {
-        let account = &machines::hostinger::Account::new(hostinger::Client::connect("token")?, NonZero::new(521));
-        let launch = machines::hostinger::Launch {
-            price: "hostingercom-vps-kvm2-usd-1m".to_owned(),
-            template: const { NonZero::new(6523).unwrap() },
-            payment_method: None,
-            post_install_script: NonZero::new(1),
-        };
-        let (server, owner) = (Server::new("hostingercom-vps-kvm2", launch), Uuid::new_v4());
+        let ((account, server), owner) = (&vps(NonZero::new(1))?, Uuid::new_v4());
         let machines: &dyn Supplier<Machine> = account;
         let operation = machines.create(server.request(), owner).await?.operation.ok_or("the purchase names no order")?;
         let progress = machines.status(&operation).await?;

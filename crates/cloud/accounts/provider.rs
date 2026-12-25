@@ -74,7 +74,7 @@ impl Provider {
     }
 
     pub fn unique<T>(self, resource: impl fmt::Display, found: impl IntoIterator<Item = T>) -> Result<Option<T>, ProviderError> {
-        found.into_iter().at_most_one().map_err(|_| ProviderError::ambiguous(self, resource))
+        found.into_iter().at_most_one().map_err(|_| ProviderError::Unusable { provider: self, defect: "more than one resource", resource: resource.to_string() })
     }
 }
 

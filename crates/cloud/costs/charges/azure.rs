@@ -2,7 +2,7 @@ use core::iter;
 use core::ops::Range;
 
 use async_trait::async_trait;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::StreamExt;
 use jiff::Timestamp;
 use jiff::civil::Date;
 use reqwest::StatusCode;
@@ -15,10 +15,6 @@ use zirbana_accounts::http::pages;
 use zirbana_accounts::{Provider, ProviderError};
 
 use super::{Billing, Charge, ChargeCategory, Statement};
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const PROVIDER: Provider = Provider::Azure;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -62,7 +58,7 @@ struct Row {
 impl Billing for Subscription {
     async fn statement(&self, period: Range<Date>, _: Timestamp) -> Result<Statement, ProviderError> {
         let first = self.resource_url(["providers", "Microsoft.CostManagement", "query"], "2026-06-01")?;
-        let last = period.end.yesterday().map_err(ProviderError::sdk(PROVIDER, "form the inclusive billing period"))?;
+        let last = period.end.yesterday().map_err(ProviderError::sdk(Provider::Azure, "form the inclusive billing period"))?;
         let payload = json!({
             "type": "ActualCost",
             "timeframe": "Custom",
@@ -79,20 +75,20 @@ impl Billing for Subscription {
             let charges = page.rows.iter().map(|row| charge(&page.columns, row)).collect::<Vec<_>>();
             Ok((charges, Ok(page.next_link.filter(|next| !next.is_empty()))))
         };
-        let charges = pages(PROVIDER, String::from(first), read).map_ok(stream::iter).try_flatten().collect::<Vec<_>>().await;
-        Ok(Statement::new(PROVIDER, Some(self.id.clone()), period, charges))
+        let charges = pages(Provider::Azure, String::from(first), read).map(Result::flatten).collect::<Vec<_>>().await;
+        Ok(Statement::new(Provider::Azure, Some(self.id.clone()), period, charges))
     }
 }
 
 fn charge(columns: &[Column], cells: &[Value]) -> Result<Charge, ProviderError> {
     let fields = iter::zip(columns, cells).map(|(column, cell)| (column.name.as_str(), cell));
-    let row = serde_path_to_error::deserialize::<_, Row>(MapDeserializer::new(fields)).map_err(ProviderError::sdk(PROVIDER, "read a Cost Management row"))?;
+    let row = serde_path_to_error::deserialize::<_, Row>(MapDeserializer::new(fields)).map_err(ProviderError::sdk(Provider::Azure, "read a Cost Management row"))?;
     let stated = |text: Option<String>| text.filter(|text| !matches!(text.as_str(), "" | "Unassigned" | "Unknown"));
     let resource_id = stated(row.resource_id);
     let mut segments = resource_id.iter().flat_map(|id| id.split('/').skip(3));
     let resource_group = segments.next().filter(|segment| segment.eq_ignore_ascii_case("resourceGroups")).and_then(|_| segments.next()).map(str::to_owned);
     Ok(Charge {
-        period_start: row.usage_date.to_string().trim_matches('"').parse().map_err(ProviderError::sdk(PROVIDER, "read a Cost Management date"))?,
+        period_start: row.usage_date.to_string().trim_matches('"').parse().map_err(ProviderError::sdk(Provider::Azure, "read a Cost Management date"))?,
         category: match row.charge_type.as_deref() {
             Some("Purchase") => ChargeCategory::Purchase,
             Some("Tax") => ChargeCategory::Tax,

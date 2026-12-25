@@ -50,7 +50,8 @@ impl Cloud for Digitalocean {
             let reached = with(connection.clone(), &json!({ "database": body.get("db") }));
             with(body.clone(), &json!({ "name": name, "connection": reached }))
         };
-        let cluster = |ordered: &Value| with(with(json!({ "rules": [] }), ordered), &json!({ "id": CLUSTER, "engine": "pg", "version": "19", "num_nodes": 1, "status": "online", "connection": connection }));
+        let cluster =
+            |ordered: &Value| with(with(json!({ "rules": [] }), ordered), &json!({ "id": CLUSTER, "engine": "pg", "version": "19", "num_nodes": 1, "status": "online", "connection": connection }));
         let path = request.uri().path().trim_start_matches("/v2/").split('/').collect::<Vec<_>>();
         let answer = match (request.method().as_str(), path.as_slice()) {
             ("GET", ["", ""]) => Some("198.51.100.9\n".into()),

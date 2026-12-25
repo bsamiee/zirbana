@@ -79,8 +79,6 @@ impl Cloud for Google {
         };
         reply(StatusCode::OK, body.to_string())
     }
-
-    async fn reset(&self) -> Outcome { Ok(()) }
 }
 
 fn machines() -> [(Value, &'static [&'static str], Option<&'static str>); 13] {
@@ -138,9 +136,13 @@ fn shelf() -> Shelf {
     })
 }
 
-fn project(key: &str) -> Outcome<Project> {
+fn project(cloud: impl Cloud + 'static, key: &str, run: impl AsyncFnOnce(&Project) -> Outcome) -> Outcome {
     let location = Location { region: None, zone: Some("us-central1-a".to_owned()) };
-    Ok(Project { client: Client::connect(Credential::ServiceAccount(key))?, id: "shop".to_owned(), location })
+    online(cloud, async |_| run(&Project { client: Client::connect(Credential::ServiceAccount(key))?, id: "shop".to_owned(), location }).await)
+}
+
+fn priced(want: Option<(&str, Measure, Period)>) -> Outcome<Option<(Decimal, String, Measure, Period)>> {
+    Ok(want.map(|(amount, measure, period)| amount.parse::<Decimal>().map(|amount| (amount, "USD".to_owned(), measure, period))).transpose()?)
 }
 
 async fn taken_over_and_removed<T: Resource>(supplier: &dyn Supplier<T>, id: &str, change: Option<T::Change<'_>>) -> Outcome<T> {
@@ -159,12 +161,11 @@ async fn taken_over_and_removed<T: Resource>(supplier: &dyn Supplier<T>, id: &st
 
 fn assert_offers(key: &str, google: Google, case: &str, is_priced: impl Fn(&[&str]) -> bool) -> Outcome {
     let want = machines().into_iter().map(|(machine, meters, published)| {
-        let price = published.filter(|_| is_priced(meters)).map(str::parse::<Decimal>).transpose()?.map(|amount| (amount, "USD".to_owned(), Measure::Item, Period::Hour));
+        let price = priced(published.filter(|_| is_priced(meters)).map(|amount| (amount, Measure::Item, Period::Hour)))?;
         Ok((machine.get("name").and_then(Value::as_str).unwrap_or_default().to_owned(), (price.is_none(), price.into_iter().collect::<Vec<_>>())))
     });
     let want = want.collect::<Outcome<BTreeMap<_, _>>>()?;
-    online(google, async |_| {
-        let project = project(key)?;
+    project(google, key, async |project| {
         let listed = project.offers(None, Timestamp::UNIX_EPOCH).await?;
         let custom = project.offer(&Size::Named(CUSTOM.to_owned()), Timestamp::UNIX_EPOCH).await?;
         let found = listed.into_iter().chain([custom]).map(|offer| (offer.name, (!offer.price_warnings.is_empty(), offer.prices.into_iter().map(rate).collect::<Vec<_>>())));
@@ -191,8 +192,7 @@ fn assert_offers(key: &str, google: Google, case: &str, is_priced: impl Fn(&[&st
 #[case::unknown_period("count", &[(0, Some(20_000_000))], None)]
 fn a_meter_has_a_price_only_if_everybody_pays_one_rate_past_the_free_allowance(#[case] unit: &str, #[case] tiers: &[(u32, Option<u64>)], #[case] want: Option<(&str, Measure, Period)>) -> Outcome {
     let sku = serde_path_to_error::deserialize::<_, Sku>(json!({ "pricingInfo": pricing(unit, tiers) }))?;
-    let want = want.map(|(amount, measure, period)| Ok::<_, rust_decimal::Error>((amount.parse::<Decimal>()?, "USD".to_owned(), measure, period))).transpose()?;
-    assert_eq!(price(&sku).ok().map(rate), want, "{tiers:?} per {unit}");
+    assert_eq!(price(&sku).ok().map(rate), priced(want)?, "{tiers:?} per {unit}");
     Ok(())
 }
 
@@ -219,13 +219,10 @@ fn a_machine_costs_the_published_sum_of_its_billed_parts() -> Outcome {
 #[case::billed_by_its_size_alone("pd-ssd", Some(("1.7", Measure::Item, Period::Month)))]
 #[case::billed_by_its_rates_too("hyperdisk-balanced", None)]
 fn a_disk_has_a_price_only_if_its_size_decides_it(#[case] name: &str, #[case] want: Option<(&str, Measure, Period)>) -> Outcome {
-    let key = google_key("shop")?;
-    online(Google { skus: catalog(|_, rate| vec![Some(rate)]), is_whole: true }, async |_| {
-        let project = project(&key)?;
+    project(Google { skus: catalog(|_, rate| vec![Some(rate)]), is_whole: true }, &google_key("shop")?, async |project| {
         let kind = DiskKind { name: name.to_owned(), iops: None, throughput: None };
         let found = project.disk_price(Some(&kind), NonZero::new(10 << 30).ok_or("a size")?, Timestamp::UNIX_EPOCH).await?;
-        let want = want.map(|(amount, measure, period)| Ok::<_, rust_decimal::Error>((amount.parse::<Decimal>()?, "USD".to_owned(), measure, period))).transpose()?;
-        assert_eq!(found.map(rate), want, "10 GiB of {name}");
+        assert_eq!(found.map(rate), priced(want)?, "10 GiB of {name}");
         Ok(())
     })
 }
@@ -253,9 +250,8 @@ fn a_catalog_read_in_part_prices_no_machine_and_hides_none() -> Outcome {
 #[case::in_a_zone("logs")]
 #[case::in_a_region("projects/shop/regions/us-central1/disks/copied")]
 fn a_disk_is_taken_over_grown_and_removed_by_the_id_it_is_listed_by(#[case] id: &str) -> Outcome {
-    let key = google_key("shop")?;
-    online(shelf(), async |_| {
-        let grown = taken_over_and_removed::<Disk>(&project(&key)?, id, NonZero::new(20 << 30).map(disks::Change::Grow)).await?;
+    project(shelf(), &google_key("shop")?, async |project| {
+        let grown = taken_over_and_removed::<Disk>(project, id, NonZero::new(20 << 30).map(disks::Change::Grow)).await?;
         assert_eq!(grown.bytes, Some(20 << 30), "{id}");
         Ok(())
     })
@@ -265,15 +261,14 @@ fn a_disk_is_taken_over_grown_and_removed_by_the_id_it_is_listed_by(#[case] id: 
 #[case::in_a_region("web")]
 #[case::in_every_region("projects/shop/global/addresses/entry")]
 fn an_address_is_taken_over_and_removed_by_the_id_it_is_listed_by(#[case] id: &str) -> Outcome {
-    let key = google_key("shop")?;
-    online(shelf(), async |_| taken_over_and_removed::<Address>(&project(&key)?, id, None).await.map(drop))
+    project(shelf(), &google_key("shop")?, async |project| taken_over_and_removed::<Address>(project, id, None).await.map(drop))
 }
 
 #[test]
 fn a_machine_taken_back_by_its_lost_mark_brings_its_boot_disk_along() -> Outcome {
     const PLACE: &str = "projects/shop/zones/us-central1-a";
     const LOST: Uuid = Uuid::from_u128(3);
-    let (owner, key) = (Uuid::from_u128(7), google_key("shop")?);
+    let owner = Uuid::from_u128(7);
     let shelf = Shelf::google(|objects| {
         let boot = json!({ "boot": true, "autoDelete": true, "deviceName": "boot", "source": format!("{PLACE}/disks/root") });
         let marks = json!({ "owning-request": LOST });
@@ -281,8 +276,7 @@ fn a_machine_taken_back_by_its_lost_mark_brings_its_boot_disk_along() -> Outcome
         let disk = json!({ "name": "root", "id": "7000", "labels": marks, "status": "READY", "sizeGb": "10", "users": [format!("{PLACE}/instances/web")] });
         [("instances", "web", server), ("disks", "root", disk)].iter().for_each(|(kind, name, stated)| objects.stock(kind, &format!("compute/v1/{PLACE}/{kind}/{name}"), stated));
     });
-    online(shelf, async |_| {
-        let project = &project(&key)?;
+    project(shelf, &google_key("shop")?, async |project| {
         let (machines, disks): (&dyn Supplier<Machine>, &dyn Supplier<Disk>) = (project, project);
         let found = machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
         let held = Recorded { identity: found.identity, owner: Some(owner), account: None };
@@ -315,13 +309,11 @@ fn a_project_with_os_login_takes_the_key_into_the_account_and_names_its_user() -
             _ => None,
         }
     });
-    let key = google_key("shop")?;
-    online(GOVERNED, async |_| {
-        let project = project(&key)?;
+    project(GOVERNED, &google_key("shop")?, async |project| {
         let launch = machines::google::Launch { image: "debian".to_owned(), network: Some("global/networks/default".to_owned()), subnetwork: None, external_ip: true, user: "deploy".to_owned() };
         let size = Size::Named("e2-small".to_owned());
         let order = machines::Request { name: "web", size: &size, boot: BootDisk::default(), network: None, public_key: "ssh-ed25519 AAAA web", port: None, launch: &launch };
-        let machines: &dyn Supplier<Machine> = &project;
+        let machines: &dyn Supplier<Machine> = project;
         machines.create(order, Uuid::new_v4()).await?;
         let web = machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
         let users = (project.user(&web, "ssh-ed25519 AAAA another-comment").await?, project.user(&web, "ssh-ed25519 BBBB web").await?);

@@ -1,6 +1,5 @@
 use core::num::NonZero;
 use core::slice;
-use std::error::Report;
 
 use async_trait::async_trait;
 use bytesize::GIB;
@@ -14,7 +13,7 @@ use zirbana_accounts::digitalocean::Team;
 use zirbana_costs::prices::digitalocean::skus;
 use zirbana_costs::prices::{Charge, Period, Price};
 
-use super::{Availability, Catalog, Location, LocationKind, Offer, Storage};
+use super::{Availability, Catalog, Location, LocationKind, Offer, Storage, notes};
 use crate::hardware::Hardware;
 use crate::machines;
 use crate::machines::digitalocean::{Gpus, PROVIDER};
@@ -42,9 +41,26 @@ impl Catalog for Team {
         let name = size.map(|size| size.name(PROVIDER)).transpose()?;
         let (sizes, account) = future::join(self.client.list::<Size>(["sizes"], []), self.client.account()).await;
         let is_locked = account.as_ref().is_ok_and(|account| account.status == "locked");
-        let notes = account.err().iter().map(|error| Report::new(error).to_string()).collect::<Vec<_>>();
-        let listed = sizes?.into_iter().filter(|listed| name.is_none_or(|name| listed.slug == name));
-        Ok(listed.map(|listed| Offer { notes: notes.clone(), ..listed.offer(self.location.region.as_ref(), is_locked) }).collect())
+        let notes = notes([account.as_ref().err()]);
+        let selected = self.location.region.as_ref();
+        let offers = sizes?.into_iter().filter(|listed| name.is_none_or(|name| listed.slug == name)).map(|listed| {
+            let locations = selected.map_or(listed.regions.as_slice(), slice::from_ref).iter().map(|region| {
+                let is_sold = !is_locked && listed.available && listed.regions.contains(region);
+                Location { kind: LocationKind::Region, id: region.clone(), availability: if is_sold { Availability::Offered } else { Availability::Unavailable } }
+            });
+            let prices = listed.prices();
+            Offer {
+                provider: PROVIDER,
+                name: listed.slug,
+                hardware: Hardware { gpus: listed.gpu_info.as_ref().map_or(Some(0), |gpu| gpu.count), architectures: vec![Arch::Amd64], ..Hardware::sized(Some(listed.vcpus), Some(listed.memory)) },
+                storage: listed.disk.checked_mul(GIB).filter(|&bytes| bytes > 0).map(Storage::Included),
+                locations: locations.collect(),
+                prices,
+                notes: notes.clone(),
+                ..
+            }
+        });
+        Ok(offers.collect())
     }
 
     async fn storage_prices(&self, kind: Option<&str>, _: NonZero<u64>, _: Timestamp) -> Result<Vec<Price>, ProviderError> {
@@ -63,22 +79,5 @@ impl Size {
         let cap = usage.as_ref().zip(dollars(self.price_monthly)).filter(|(hourly, monthly)| within_a_month(*monthly / hourly.amount));
         let cap = cap.map(|(hourly, amount)| Price { amount, charge: Charge::Cap, period: Period::Month, ..hourly.clone() });
         usage.into_iter().chain(cap).collect()
-    }
-
-    fn offer(self, selected: Option<&String>, is_locked: bool) -> Offer {
-        let locations = selected.map_or(self.regions.as_slice(), slice::from_ref).iter().map(|region| {
-            let is_sold = !is_locked && self.available && self.regions.contains(region);
-            Location { kind: LocationKind::Region, id: region.clone(), availability: if is_sold { Availability::Offered } else { Availability::Unavailable } }
-        });
-        let prices = self.prices();
-        Offer {
-            provider: PROVIDER,
-            name: self.slug,
-            hardware: Hardware { gpus: self.gpu_info.as_ref().map_or(Some(0), |gpu| gpu.count), architectures: vec![Arch::Amd64], ..Hardware::sized(Some(self.vcpus), Some(self.memory)) },
-            storage: self.disk.checked_mul(GIB).filter(|&bytes| bytes > 0).map(Storage::Included),
-            locations: locations.collect(),
-            prices,
-            ..
-        }
     }
 }

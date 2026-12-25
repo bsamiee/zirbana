@@ -14,6 +14,7 @@ use aws_smithy_types::body::SdkBody;
 use aws_smithy_types::error::ErrorMetadata;
 use bytes::Bytes;
 use futures::TryStreamExt;
+use futures::future::OptionFuture;
 use google_cloud_gax::error;
 use google_cloud_gax::error::rpc::Status;
 use reqwest::header::{HeaderMap, RETRY_AFTER};
@@ -58,12 +59,13 @@ fn limited(body: &'static str) -> error::Error {
 }
 
 #[derive(Debug, Default)]
-struct Desk(AtomicUsize);
+struct Desk(AtomicUsize, Option<Client>);
 
 #[async_trait]
 impl Issuer for Desk {
     async fn issue(&self) -> Result<Grant, ProviderError> {
         let issued = self.0.fetch_add(1, Ordering::Relaxed);
+        OptionFuture::from(self.1.as_ref().map(|office| office.get::<Value>(["token"], &[]))).await.transpose()?;
         Grant::new(Provider::Tailscale, "Bearer", &issued.to_string(), Some(Duration::from_hours(1)))
     }
 }
@@ -224,21 +226,9 @@ async fn a_credential_is_issued_again_only_when_it_ended(#[case] answers: &[&str
     Ok(())
 }
 
-#[derive(Debug)]
-struct Vault(AtomicUsize, String);
-
-#[async_trait]
-impl Issuer for Vault {
-    async fn issue(&self) -> Result<Grant, ProviderError> {
-        self.0.fetch_add(1, Ordering::Relaxed);
-        let token = reqwest::get(&self.1).await.map_err(ProviderError::sdk(Provider::Azure, "issue an access token"))?;
-        Grant::new(Provider::Azure, "Bearer", token.status().as_str(), None)
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn an_issuer_nobody_reaches_is_asked_once_and_closes_the_provider_to_no_other_login() -> Result<(), Box<dyn Error>> {
-    let vault = Arc::new(Vault(AtomicUsize::default(), format!("http://{}", TcpListener::bind("127.0.0.1:0")?.local_addr()?)));
+    let vault = Arc::new(Desk(AtomicUsize::default(), Some(client(TcpListener::bind("127.0.0.1:0")?.local_addr()?)?)));
     let (client, served) = serve(vec![answer("200 OK", r#"{"id":7}"#)])?;
     let signed = client.clone().issued(Arc::clone(&vault) as Arc<dyn Issuer>);
     look_once(async {
@@ -253,14 +243,6 @@ async fn an_issuer_nobody_reaches_is_asked_once_and_closes_the_provider_to_no_ot
     Ok(())
 }
 
-#[derive(Debug)]
-struct Office(Client);
-
-#[async_trait]
-impl Issuer for Office {
-    async fn issue(&self) -> Result<Grant, ProviderError> { Grant::new(Provider::Tailscale, "Bearer", &self.0.get::<String>(["token"], &[]).await?, None) }
-}
-
 #[rstest]
 #[case::gone("404 Not Found", None)]
 #[case::broken("501 Not Implemented", None)]
@@ -269,7 +251,7 @@ impl Issuer for Office {
 async fn a_token_endpoint_says_nothing_about_the_resource(#[case] reply: &str, #[case] status: Option<u16>) -> Result<(), Box<dyn Error>> {
     let (office, issued) = serve(vec![answer(reply, "{}"), answer(reply, "{}")])?;
     let (client, served) = serve(Vec::new())?;
-    let signed = client.issued(Arc::new(Office(office)));
+    let signed = client.issued(Arc::new(Desk(AtomicUsize::default(), Some(office))));
     let removed = signed.delete(["devices", "1"]).await.err().ok_or("the device counts as removed")?;
     let found = signed.find::<Value>(["devices", "1"]).await.err().ok_or("the device counts as absent")?;
     assert_eq!([&removed, &found].map(|error| (error.status().as_ref().map(StatusCode::as_u16), error.is_rejected())), [(status, true); 2], "nothing was sent to the device");
@@ -316,8 +298,8 @@ async fn a_listing_that_returns_to_a_page_it_gave_is_refused() -> Result<(), Box
     let pages = [r#"{"items":[1],"next":"/v2/droplets?page=2"}"#, r#"{"items":[2],"next":"/v2/droplets?page=1"}"#];
     let (client, served) = serve(pages.map(|page| answer("200 OK", page)).to_vec())?;
     let first = client.request(Method::GET, ["droplets"])?.query(&[("page", "1")]).build()?;
-    let listed = client.follow(first.url().clone(), |page: &mut Value| page.get("next")?.as_str().map(str::to_owned));
-    let listed: Result<Vec<Value>, _> = listed.try_collect().await;
+    let listed = client.follow(first.url().clone(), |page: Value| (page.get("items").cloned().into_iter().collect(), page.get("next").and_then(Value::as_str).map(str::to_owned)));
+    let listed = listed.try_collect::<Vec<_>>().await;
     assert!(listed.is_err(), "{listed:?}");
     assert_eq!(served.join().map_err(|_| "the server stopped")??, 2);
     Ok(())

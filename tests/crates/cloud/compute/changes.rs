@@ -1,3 +1,5 @@
+#![feature(default_field_values)]
+
 use rstest::rstest;
 use zirbana_accounts::{Observation, Provider, Refusal, Resource, Standing};
 use zirbana_compute::hardware::Hardware;
@@ -16,17 +18,7 @@ struct Condition {
 }
 
 fn machine(power: PowerState, condition: Condition) -> Observation<Machine> {
-    let observed = Machine {
-        state: power.to_string(),
-        power,
-        size: "small".to_owned(),
-        hardware: Hardware::default(),
-        disks: Vec::new(),
-        interfaces: Vec::new(),
-        public: Vec::new(),
-        private: Vec::new(),
-        removal: Removal::Stopped,
-    };
+    let observed = Machine { state: power.to_string(), power, size: "small".to_owned(), hardware: Hardware::default(), .. };
     Observation { failure: condition.failure.map(str::to_owned), ..Observation::new("web", "web", None, condition.is_ready, observed) }
 }
 

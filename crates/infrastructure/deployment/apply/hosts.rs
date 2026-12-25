@@ -189,7 +189,7 @@ impl<'run> Deploying<'run> {
             let destination = destination(&connection.clone().into(), name).await?;
             self.claim.admit().await?;
             let version = install_remote(&connection, name, &destination, &self.host.engine, &self.checksums, &scopes).await?;
-            Ok::<_, DeploymentError>(version.map(|version| (destination, version)))
+            Ok::<_, DeploymentError>((destination, version))
         }));
         let settling = async {
             let (is_replacing, bridge) = (!observed.replacing(project).is_empty(), project.network());
@@ -203,7 +203,7 @@ impl<'run> Deploying<'run> {
             Ok::<_, DeploymentError>(if is_replacing || !is_joined { docker.observe_project(project, self.bound).await? } else { observed })
         };
         let (joined, placed) = tokio::join!(Box::pin(settling), Box::pin(installing));
-        let (current, installed) = both(joined, placed.transpose().map(Option::flatten))?;
+        let (current, installed) = both(joined, placed.transpose())?;
         let ready = kept(&state)?.iter().flat_map(|running| running.on(name)).map(str::to_owned).collect();
         let released = state.releasing().filter(|request| request.outcome.is_some()).filter_map(|request| Running::read(request).transpose()).collect::<Result<Vec<_>, _>>()?;
         let serving = released.iter().flat_map(|running| running.on(name)).map(str::to_owned).chain(retained_backends(&state)?.remove(name).unwrap_or_default()).collect();

@@ -1,4 +1,5 @@
 use core::error::Error;
+use core::future::ready;
 use core::{assert_matches, mem};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -6,14 +7,17 @@ use std::sync::Arc;
 use std::sync::nonpoison::{Mutex, MutexGuard};
 use std::{env, io};
 
-use axum::body::Bytes;
-use axum::http::{Method, StatusCode, Uri};
-use axum::response::Response;
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::http::{Method, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use futures::stream;
 use jiff::{SignedDuration, Timestamp};
 use rstest::rstest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::net::UnixListener;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::{Uuid, uuid};
 use zirbana::decoding::read;
@@ -37,7 +41,7 @@ use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::{Files, Scope, StateFailure};
 
 use super::environments::holder;
-use super::incus;
+use super::retirement::joined;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -62,30 +66,11 @@ struct Volume {
 }
 
 impl Volume {
-    fn visible(&self, created: Timestamp) -> Reply { Reply::Found(json!({"name": self.name, "content_type": self.content_type, "config": self.config, "created_at": created, "description": ""})) }
+    fn visible(&self, created: Timestamp) -> Value { json!({"name": self.name, "content_type": self.content_type, "config": self.config, "created_at": created, "description": ""}) }
 }
 
-#[derive(Default)]
-enum Reply {
-    #[default]
-    Absent,
-    Forbidden,
-    Found(Value),
-}
-
-impl Reply {
-    fn answer(&self) -> Response {
-        match self {
-            Self::Absent => incus::refused(StatusCode::NOT_FOUND, "Resource not found"),
-            Self::Forbidden => incus::refused(StatusCode::FORBIDDEN, "Forbidden"),
-            Self::Found(metadata) => incus::found(metadata),
-        }
-    }
-}
-
-#[derive(Default)]
 struct Incus {
-    volume: Reply,
+    volume: Result<Value, StatusCode>,
     sought: BTreeSet<String>,
     writes: Vec<(Method, Uri, Bytes)>,
 }
@@ -94,23 +79,25 @@ impl Incus {
     fn answer(&mut self, method: Method, uri: Uri, body: Bytes) -> Response {
         let address = uri.to_string();
         let path = address.strip_prefix("/1.0/").and_then(|path| path.strip_suffix("?project=studio")).unwrap_or_default().split('/').collect::<Vec<_>>();
-        match (method, path.as_slice()) {
-            (Method::GET, ["resources"]) => incus::found(&json!({"cpu": {"architecture": "x86_64", "total": 8}, "memory": {"total": 34_359_738_368_u64, "used": 1_073_741_824}})),
-            (Method::GET, ["projects", "studio", "state"]) => incus::found(&json!({"resources": {}})),
+        let read = match (method, path.as_slice()) {
+            (Method::GET, ["resources"]) => Ok(json!({"cpu": {"architecture": "x86_64", "total": 8}, "memory": {"total": 34_359_738_368_u64, "used": 1_073_741_824}})),
+            (Method::GET, ["projects", "studio", "state"]) => Ok(json!({"resources": {}})),
             (Method::GET, ["storage-pools", "fast", "volumes", "custom", name]) => {
                 self.sought.insert((*name).to_owned());
-                self.volume.answer()
+                self.volume.clone()
             }
-            (Method::GET, ["storage-pools", "fast", "volumes", "custom", _, "snapshots", _]) => Reply::Absent.answer(),
-            (Method::GET, _) if address == format!("{VOLUMES}?project=studio&recursion=1") => match &self.volume {
-                Reply::Found(volume) => incus::found(&json!([volume])),
-                held => held.answer(),
-            },
-            (Method::GET, _) => incus::refused(StatusCode::NOT_IMPLEMENTED, "Unexpected read"),
+            (Method::GET, ["storage-pools", "fast", "volumes", "custom", _, "snapshots", _]) => Err(StatusCode::NOT_FOUND),
+            (Method::GET, _) if address == format!("{VOLUMES}?project=studio&recursion=1") => self.volume.clone().map(|volume| json!([volume])),
+            (Method::GET, _) => Err(StatusCode::NOT_IMPLEMENTED),
             (change, _) => {
                 self.writes.push((change, uri, body));
-                incus::submitted(None)
+                let lost = stream::iter([Err::<Bytes, _>(io::Error::from(io::ErrorKind::ConnectionReset))]);
+                return (StatusCode::ACCEPTED, Body::from_stream(lost)).into_response();
             }
+        };
+        match read {
+            Ok(metadata) => ([(header::ETAG, "\"v1\"")], json!({"type": "sync", "metadata": metadata}).to_string()).into_response(),
+            Err(status) => (status, json!({"type": "error", "error_code": status.as_u16(), "error": status.canonical_reason()}).to_string()).into_response(),
         }
     }
 }
@@ -137,13 +124,11 @@ impl Studio {
     }
 
     fn declaring(home: &Path, disk: Option<&Value>) -> Result<Project, DocumentError> {
-        let stated = disk.iter().flat_map(|stated| stated.as_object().into_iter().flatten()).map(|(field, value)| (field.clone(), value.clone()));
         let placed = json!({"id": "disk:data", "on": "machine:web", "detached": true});
-        let data = placed.as_object().into_iter().flatten().map(|(field, value)| (field.clone(), value.clone())).chain(stated).collect::<Value>();
-        let (disks, first) = (disk.iter().map(|_| data.clone()).collect::<Vec<_>>(), json!({"id": "snapshot:first", "source": "disk:data"}));
-        let snapshots = disk.iter().filter(|disk| disk.get("size").is_some()).map(|_| first.clone()).collect::<Vec<_>>();
-        let production = json!({"id": "environment:production", "machines": [Self::machine(home, "machine:web")], "disks": disks, "snapshots": snapshots});
-        Self::reading(&production)
+        let disks = disk.iter().map(|stated| joined(&placed, stated)).collect::<Vec<_>>();
+        let sized = disk.iter().filter(|stated| stated.get("size").is_some());
+        let snapshots = sized.map(|_| json!({"id": "snapshot:first", "source": "disk:data"})).collect::<Vec<_>>();
+        Self::reading(&json!({"id": "environment:production", "machines": [Self::machine(home, "machine:web")], "disks": disks, "snapshots": snapshots}))
     }
 
     fn reading(production: &Value) -> Result<Project, DocumentError> {
@@ -161,10 +146,11 @@ impl Studio {
             doppler_token: None,
             started: Timestamp::now(),
         };
-        let incus = Arc::<Mutex<Incus>>::default();
+        let incus = Arc::new(Mutex::new(Incus { volume: Err(StatusCode::NOT_FOUND), sought: BTreeSet::new(), writes: Vec::new() }));
         let endpoint = Arc::clone(&incus);
         let project = Self::declaring(home.path(), Some(&json!({"size": "20GiB"})))?;
-        let peer = incus::serve(&home.path().join("incus.socket"), move |method, uri, body| endpoint.lock().answer(method, uri, body))?;
+        let router = Router::new().fallback(move |method, uri, body| ready(endpoint.lock().answer(method, uri, body)));
+        let peer = AbortOnDropHandle::new(tokio::spawn(axum::serve(UnixListener::bind(home.path().join("incus.socket"))?, router).into_future()));
         Ok(Self { incus, project, host, environment: literal!(Name, "production"), disk: Segment::Disk(literal!(Name, "data")).into(), _peer: peer, _home: home })
     }
 
@@ -254,11 +240,11 @@ fn unconfirmed(result: Result<Applied, DeploymentError>, target: &Address) -> Re
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::absent(|_| Reply::Absent)]
-#[case::unreadable(|_| Reply::Forbidden)]
-#[case::foreign_owner(|disk: Volume| Volume { config: Config { owner: uuid!("9ef941d1-8d13-4a98-94b7-4e58ea3c86bb"), ..disk.config }, ..disk }.visible(CREATED))]
+#[case::absent(|_| Err(StatusCode::NOT_FOUND))]
+#[case::unreadable(|_| Err(StatusCode::FORBIDDEN))]
+#[case::foreign_owner(|disk: Volume| Ok(Volume { config: Config { owner: uuid!("9ef941d1-8d13-4a98-94b7-4e58ea3c86bb"), ..disk.config }, ..disk }.visible(CREATED)))]
 #[tokio::test]
-async fn repair_keeps_the_original_request_open_without_its_disk(#[case] listing: fn(Volume) -> Reply) -> Result<(), Box<dyn Error>> {
+async fn repair_keeps_the_original_request_open_without_its_disk(#[case] listing: fn(Volume) -> Result<Value, StatusCode>) -> Result<(), Box<dyn Error>> {
     let studio = Studio::new()?;
     let (pending, disk) = studio.lost_reply().await?;
     let ordered = BTreeSet::from([disk.name.clone()]);
@@ -276,18 +262,18 @@ async fn only_the_recovered_disk_releases_its_snapshot() -> Result<(), Box<dyn E
     assert_matches!(studio.peer().writes.as_slice(), [first, second] if first == second, "the same request and name go out again, so its supplier can hold one disk at most");
     assert_eq!(studio.recorded().await?.id, pending.id);
 
-    studio.peer().volume = disk.visible(CREATED);
+    studio.peer().volume = Ok(disk.visible(CREATED));
     assert_eq!(studio.repair().await?, [(studio.disk.clone(), Ok(()))]);
     let recovered = studio.recorded().await?;
     assert_eq!((recovered.id, matches!(recovered.outcome, Some(Ok(_)))), (pending.id, true));
 
-    studio.peer().volume = disk.visible(CREATED + SignedDuration::from_secs(1));
+    studio.peer().volume = Ok(disk.visible(CREATED + SignedDuration::from_secs(1)));
     let changed = studio.apply(&studio.project).await?;
     assert!(changed.plan.is_partial(), "the plan names the disk with another identity");
     assert_matches!(refusal(Ok(changed), &studio.disk)?, DeploymentError::Reported(_));
     assert_eq!(studio.peer().writes.len(), 2, "the replacement cannot supply the requested snapshot");
 
-    studio.peer().volume = disk.visible(CREATED);
+    studio.peer().volume = Ok(disk.visible(CREATED));
     let snapshot = Segment::Snapshot(literal!(Name, "first")).into();
     let applied = studio.apply(&studio.project).await?;
     assert!(applied.plan.to_string().contains("  disk:data: `object` of disk:data\n"), "the plan says what the snapshot takes: {}", applied.plan);
@@ -307,7 +293,7 @@ async fn a_repair_settles_a_lost_resize_by_what_was_sent_and_not_by_a_later_decl
     let mut studio = Studio::new()?;
     let sized = |held: &Studio, size: &str| Studio::declaring(&held.host.home, Some(&json!({ "size": size })));
     let (_, disk) = studio.lost_reply().await?;
-    studio.peer().volume = disk.visible(CREATED);
+    studio.peer().volume = Ok(disk.visible(CREATED));
     assert_eq!(studio.repair().await?, [(studio.disk.clone(), Ok(()))]);
     studio.project = sized(&studio, "37GiB")?;
     unconfirmed(studio.apply(&studio.project).await, &studio.disk)?;
@@ -315,7 +301,7 @@ async fn a_repair_settles_a_lost_resize_by_what_was_sent_and_not_by_a_later_decl
 
     studio.project = sized(&studio, "53GiB")?;
     assert_matches!(refusal(studio.apply(&studio.project).await, &studio.disk)?, DeploymentError::Change(ChangeError { fault: Fault::Open, .. }));
-    studio.peer().volume = Volume { config: Config { size: "37GiB".to_owned(), ..disk.config }, ..disk }.visible(CREATED);
+    studio.peer().volume = Ok(Volume { config: Config { size: "37GiB".to_owned(), ..disk.config }, ..disk }.visible(CREATED));
     let (repaired, settled) = (studio.repair().await?, studio.recorded().await?);
     assert_eq!((repaired, settled.id, matches!(settled.outcome, Some(Ok(_)))), (vec![(studio.disk.clone(), Ok(()))], resize.id, true), "the disk holds the 37 GiB it was sent");
     assert_eq!(studio.peer().writes.len(), 2, "a repair orders nothing");
@@ -336,7 +322,7 @@ async fn an_operator_decides_a_lost_order_and_the_next_apply_follows_the_decisio
     assert_ne!(second.id, lost.id, "an absent order goes out again as a request of its own");
     let missing = studio.decide(second.id, Some("fast/elsewhere")).await?;
     assert!(missing.pending.is_some(), "an object its supplier does not show leaves the request open: {missing}");
-    studio.peer().volume = disk.visible(CREATED);
+    studio.peer().volume = Ok(disk.visible(CREATED));
     let named = studio.decide(second.id, Some(&format!("fast/{}", disk.name))).await?;
     let settled = studio.recorded().await?;
     assert_eq!((named.pending, settled.id, matches!(settled.outcome, Some(Ok(_)))), (None, second.id, true));
@@ -358,7 +344,7 @@ async fn a_disk_made_elsewhere_is_read_then_adopted_and_never_removed_unnamed(#[
     let declaring = |disk: Option<Value>| Studio::declaring(&studio.host.home, disk.as_ref());
     let shown = |owner: Option<Uuid>| {
         let config = owner.map_or_else(|| json!({"size": "20GiB"}), |owner| json!({"size": "20GiB", "user.owning-request": owner}));
-        Reply::Found(json!({"name": "ledger", "content_type": "block", "config": config, "created_at": CREATED, "description": ""}))
+        Ok(json!({"name": "ledger", "content_type": "block", "config": config, "created_at": CREATED, "description": ""}))
     };
     let owner = async || -> Result<Option<Uuid>, Box<dyn Error>> { Ok(studio.state().await?.held(&studio.disk)?.ok_or("the disk is not recorded")?.owner) };
     studio.peer().volume = shown(Some(ELSEWHERE));

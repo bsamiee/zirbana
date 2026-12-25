@@ -6,7 +6,7 @@ use std::time::SystemTime;
 use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::DateTime;
 use aws_sdk_s3::types::{DefaultRetention, DeleteMarkerEntry, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetention, ObjectLockRetentionMode, ObjectLockRule, ObjectVersion, Tag, Tagging};
-use futures::{Stream, TryStreamExt, stream};
+use futures::{Stream, TryStreamExt};
 use itertools::Either;
 use zirbana_accounts::http::pages;
 use zirbana_accounts::{Provider, ProviderError, Refusal, present};
@@ -171,7 +171,7 @@ impl ObjectStorage {
 
     fn versions<'storage>(&'storage self, bucket: &str) -> impl Stream<Item = Result<Either<ObjectVersion, DeleteMarkerEntry>, ProviderError>> + use<'storage> {
         let request = self.s3.list_object_versions().bucket(bucket);
-        let listed = pages(self.provider, (None::<String>, None::<String>), move |(key, version)| {
+        pages(self.provider, (None::<String>, None::<String>), move |(key, version)| {
             let answer = request.clone().set_key_marker(key).set_version_id_marker(version).send();
             async move {
                 let page = answer.await.map_err(self.read_error(LIST_VERSIONS))?;
@@ -179,8 +179,7 @@ impl ObjectStorage {
                 let listed = page.versions.into_iter().flatten().map(Either::Left).chain(page.delete_markers.into_iter().flatten().map(Either::Right));
                 Ok((listed.collect::<Vec<_>>(), self.next(LIST_VERSIONS, page.is_truncated, marker)))
             }
-        });
-        listed.map_ok(|listed| stream::iter(listed.into_iter().map(Ok))).try_flatten()
+        })
     }
 
     pub async fn empty(&self, bucket: &str) -> Result<(), ProviderError> {

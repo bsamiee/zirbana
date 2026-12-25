@@ -38,11 +38,11 @@ pub struct Machine {
     pub size: String,
     #[serde(flatten)]
     pub hardware: Hardware,
-    pub disks: Vec<MachineDisk>,
-    pub interfaces: Vec<NetworkInterface>,
-    pub public: Vec<IpAddr>,
-    pub private: Vec<IpAddr>,
-    pub removal: Removal,
+    pub disks: Vec<MachineDisk> = Vec::new(),
+    pub interfaces: Vec<NetworkInterface> = Vec::new(),
+    pub public: Vec<IpAddr> = Vec::new(),
+    pub private: Vec<IpAddr> = Vec::new(),
+    pub removal: Removal = Removal::Stopped,
 }
 
 impl Resource for Machine {
@@ -124,15 +124,10 @@ pub enum Removal {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineDisk {
-    pub id: Option<String>,
-    pub interface: Option<String>,
+    pub id: Option<String> = None,
+    pub interface: Option<String> = None,
     pub retention: DiskRetention,
     pub boot: bool,
-}
-
-impl MachineDisk {
-    #[cfg(any(feature = "aws", feature = "digitalocean", feature = "hostinger"))]
-    pub(crate) const fn ephemeral() -> Self { Self { id: None, interface: None, retention: DiskRetention::Delete, boot: true } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -167,6 +162,36 @@ impl<'input> Request<'input> {
             (Some(declared), Some(prepared)) if !names(declared, prepared) => Err(provider.refuse(declared, "the declared network differs from the prepared one")),
             (declared, prepared) => Ok(prepared.or(declared)),
         }
+    }
+
+    #[must_use]
+    pub fn user_data(&self, user: &str) -> String {
+        let settings = stated(serde_json::json!({
+            "disable_root": user != "root",
+            "users": [{
+                "name": user,
+                "lock_passwd": true,
+                "sudo": "ALL=(ALL) NOPASSWD:ALL",
+                "ssh_authorized_keys": [self.public_key]
+            }],
+            "runcmd": self.listens().map(|script| [script]),
+        }));
+        format!("#cloud-config\n{settings}\n")
+    }
+
+    pub(crate) fn listens(&self) -> Option<String> {
+        let port = self.port?;
+        Some(format!(
+            r"echo '(allow sshd_t port_type (tcp_socket (name_bind)))' > /run/sshd-port.cil
+semodule -i /run/sshd-port.cil
+firewall-cmd --permanent --service=ssh --add-port={port}/tcp
+firewall-cmd --reload
+test -e /etc/ssh/sshd_config || cp /usr/etc/ssh/sshd_config /etc/ssh/
+sed -i '/^\s*port\b/Id' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf
+sed -i '1i Port {port}' /etc/ssh/sshd_config
+systemctl daemon-reload
+systemctl try-restart 'ssh.s*' 'sshd.s*'"
+        ))
     }
 }
 
@@ -273,38 +298,4 @@ pub struct DiskDisposition {
 impl DiskDisposition {
     #[must_use]
     pub const fn for_disk(self, disk: &MachineDisk) -> DiskRetention { if disk.boot { self.boot } else { self.data } }
-}
-
-// --- [FIRST_BOOT]
-
-impl Request<'_> {
-    #[must_use]
-    pub fn user_data(&self, user: &str) -> String {
-        let settings = stated(serde_json::json!({
-            "disable_root": user != "root",
-            "users": [{
-                "name": user,
-                "lock_passwd": true,
-                "sudo": "ALL=(ALL) NOPASSWD:ALL",
-                "ssh_authorized_keys": [self.public_key]
-            }],
-            "runcmd": self.listens().map(|script| [script]),
-        }));
-        format!("#cloud-config\n{settings}\n")
-    }
-
-    pub(crate) fn listens(&self) -> Option<String> {
-        let port = self.port?;
-        Some(format!(
-            r"echo '(allow sshd_t port_type (tcp_socket (name_bind)))' > /run/sshd-port.cil
-semodule -i /run/sshd-port.cil
-firewall-cmd --permanent --service=ssh --add-port={port}/tcp
-firewall-cmd --reload
-test -e /etc/ssh/sshd_config || cp /usr/etc/ssh/sshd_config /etc/ssh/
-sed -i '/^\s*port\b/Id' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf
-sed -i '1i Port {port}' /etc/ssh/sshd_config
-systemctl daemon-reload
-systemctl try-restart 'ssh.s*' 'sshd.s*'"
-        ))
-    }
 }

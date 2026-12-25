@@ -15,7 +15,7 @@ use tokio::sync::{Mutex, OnceCell};
 use tokio::time::timeout;
 use zirbana::environment::Environment;
 use zirbana::machine::{Algorithms, Connection, HostIdentity, Identity, Machine, Reach, ServerConnection};
-use zirbana::names::{Host, Name};
+use zirbana::names::{Host, Name, UserName};
 use zirbana::reference::{Id, Kind};
 use zirbana_accounts::Observation;
 use zirbana_compute::machines::{self, PowerState};
@@ -86,19 +86,24 @@ impl<'environment> Connections<'environment> {
         (observed.power == PowerState::Running).ok_or_else(|| unsupported(machine, format!("server {reference} is {}", observed.state)))?;
         let policy = login(machine)?;
         let account = self.accounts.compute(&machine.capacity, None).await?;
-        let policy = match account.stock().user(instance, &self.public_key(machine).await?).await? {
-            Some(user) => ServerConnection { user: user.parse()?, ..policy },
-            None => policy,
+        let user = account.stock().user(instance, &self.public_key(machine).await?).await?.map(|user| user.parse::<UserName>()).transpose()?;
+        let is_routable = |ip: &IpAddr| {
+            let is_link_local = match ip {
+                IpAddr::V4(ip) => ip.is_link_local(),
+                IpAddr::V6(ip) => ip.is_unicast_link_local(),
+            };
+            !(is_link_local || ip.is_unspecified() || ip.is_loopback() || ip.is_multicast())
         };
-        let family = match policy.private {
-            Some(true) => "private ",
-            Some(false) => "public ",
-            None => "",
+        let first = |family: &[IpAddr]| family.iter().map(IpAddr::to_canonical).filter(is_routable).min();
+        let (family, host) = match policy.private {
+            Some(true) => ("private ", first(&observed.private)),
+            Some(false) => ("public ", first(&observed.public)),
+            None => ("", first(&observed.public).or_else(|| first(&observed.private))),
         };
         let unaddressed =
             || SshError::Unreached { host: reference.clone(), port: policy.port, source: io::Error::new(io::ErrorKind::AddrNotAvailable, format!("its provider lists no {family}address for it")) };
-        let host = address(&policy, observed).ok_or_else(unaddressed)?;
-        self.dial(machine, &host.to_string().parse()?, &policy, identities).await
+        let host = host.ok_or_else(unaddressed)?.to_string().parse::<Host>()?;
+        self.dial(machine, &host, &ServerConnection { user: user.unwrap_or(policy.user), ..policy }, identities).await
     }
 
     async fn dial(&self, machine: &Machine, host: &Host, login: &ServerConnection, identities: Identities<'_>) -> Result<Client, DeploymentError> {
@@ -209,20 +214,6 @@ pub(crate) fn login(machine: &Machine) -> Result<ServerConnection, DeploymentErr
     match machine.reach() {
         Reach::Created(login) | Reach::Found(login) => Ok(login),
         Reach::Direct(..) | Reach::Priced => Err(unsupported(machine, "the provider server has no SSH connection policy")),
-    }
-}
-
-fn address(policy: &ServerConnection, instance: &machines::Machine) -> Option<IpAddr> {
-    let is_link_local = |ip: &IpAddr| match ip {
-        IpAddr::V4(ip) => ip.is_link_local(),
-        IpAddr::V6(ip) => ip.is_unicast_link_local(),
-    };
-    let is_routable = |ip: &IpAddr| !(ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || is_link_local(ip));
-    let first = |family: &[IpAddr]| family.iter().map(IpAddr::to_canonical).filter(is_routable).min();
-    match policy.private {
-        Some(true) => first(&instance.private),
-        Some(false) => first(&instance.public),
-        None => first(&instance.public).or_else(|| first(&instance.private)),
     }
 }
 

@@ -58,7 +58,7 @@ pub(crate) fn required<'declared>(named: &'declared Environment, instances: &[In
 pub(crate) fn service(Operator { document, project, held, .. }: &Operator<'_>, named: &Environment, instances: &[Instance], record: &Record) -> Result<Option<Service>, DeploymentError> {
     let wanted = required(named, instances).map(|(store, schedule, databases)| {
         let secret = Secret::from(store);
-        let variables = secret.variables().chain(secret.ancillary_variables());
+        let variables = secret.variables();
         let sources = databases.iter().map(|database| &database.instance).collect::<BTreeSet<_>>().into_iter().map(|instance| {
             let stored = record.stored(instance)?;
             let engine = stored.ownership()?.engine;
