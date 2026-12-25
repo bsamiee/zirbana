@@ -9,6 +9,7 @@ use serde_with::SetPreventDuplicates;
 
 use crate::app::process::{Http, Probe, Ready, Restart, Start, Supervision};
 use crate::container::Logs;
+use crate::decoding::variables;
 use crate::errors::{InvalidValue, Refusal, Site, Subject};
 use crate::names::{UserName, VariableName, text};
 use crate::quantities::Size;
@@ -36,7 +37,7 @@ pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
     #[serde(default)]
     pub scope: S,
     #[schemars(description = "Process environment. The default `PATH` is used unless overridden here.")]
-    #[serde(default)]
+    #[serde(default, deserialize_with = "variables")]
     pub env: BTreeMap<VariableName, String> = BTreeMap::new(),
     #[schemars(description = "Working directory. Defaults to the engine directory for the service's scope.")]
     pub cwd: Option<WorkingDirectory> = None,
