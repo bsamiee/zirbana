@@ -9,11 +9,11 @@ use uuid::Uuid;
 use zirbana_postgres::errors::Cause;
 
 use crate::job::Lease;
+use crate::workflow::OperationKind;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 #[display(rename_all = "kebab-case")]
 pub enum ErrorCode {
@@ -52,8 +52,10 @@ pub enum JobsError {
     LeaseLost { id: Uuid, delivery: Uuid },
     #[error("job {id} completed before it read all of its recorded operations")]
     UnreadSteps { id: Uuid },
-    #[error("step `{step}` of job {id} did not finish")]
-    UnfinishedStep { id: Uuid, step: String },
+    #[error("step `{step}` did not finish{}", reason.as_ref().map_or_default(|reason| format!(": {reason}")))]
+    UnfinishedStep { step: String, reason: Option<String> },
+    #[error("the effect of step `{step}` asks for a {kind}. Ask for it after the step")]
+    PauseInStep { step: String, kind: OperationKind },
     #[error("the worker task ended before answering")]
     WorkerStopped { source: Option<Arc<JoinError>> },
     #[error("the worker stopped before the store confirmed all operations ({} outstanding deliveries)", leases.len())]
@@ -82,7 +84,7 @@ impl JobsError {
         match self {
             Self::UnreadSteps { .. } => Some(ErrorCode::NonDeterministic),
             Self::LeaseLost { .. } => Some(ErrorCode::LeaseExpired),
-            Self::UnfinishedStep { .. } | Self::UnsupportedOperation { .. } | Self::Payload { .. } => Some(ErrorCode::InvalidArgument),
+            Self::UnfinishedStep { .. } | Self::PauseInStep { .. } | Self::UnsupportedOperation { .. } | Self::Payload { .. } => Some(ErrorCode::InvalidArgument),
             #[cfg(feature = "postgres")]
             Self::UnknownDestination { .. } => Some(ErrorCode::Refused),
             #[cfg(feature = "postgres")]

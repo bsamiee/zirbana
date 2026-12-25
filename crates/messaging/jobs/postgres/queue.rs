@@ -81,8 +81,8 @@ impl Store for QueueConsumer {
         Ok(Occurrence { last: last.map(jiff_sqlx::Timestamp::to_jiff), clock: clock.to_jiff() })
     }
 
-    async fn record_step(&self, request: StepRequest) -> Recorded {
-        until_answered(async || ask(self.postgres.leases(), REQUEST_LIMIT, async |connection| self.postgres.schema().record_step(connection, &request).await).await).await
+    async fn record_step(&self, step: &StepRequest) -> Recorded {
+        until_answered(async || ask(self.postgres.leases(), REQUEST_LIMIT, async |connection| self.postgres.schema().record_step(connection, step).await).await).await
     }
 }
 

@@ -180,7 +180,7 @@ create or replace function jobs.update_deliveries(ids uuid[], deliveries uuid[],
         select j.id, a.delay, a.reason,
                case when a.change in ('renew', 'retry', 'release') then a.change
                     when j.ordering_key is not null and not pg_try_advisory_xact_lock(jobs.ordering_lock(j.queue, j.stream_group, j.ordering_key)) then 'busy'
-                    when a.change = 'done' and exists (select from jobs.workflow_step o where o.job = j.id and o.delivery <> j.delivery and not o.is_concurrent) then 'diverged'
+                    when a.change = 'done' and exists (select from jobs.workflow_step o where o.job = j.id and o.delivery <> j.delivery and o.within is null) then 'diverged'
                     else a.change end as change
         from jobs.job j join asked a on a.id = j.id and a.delivery = j.delivery for update of j skip locked
     ), kept as (
@@ -219,7 +219,7 @@ begin
         return false;
     end if;
     perform jobs.open_operation(complete.id, complete.delivery);
-    if exists (select from jobs.job j join jobs.workflow_step o on o.job = j.id and o.delivery <> j.delivery and not o.is_concurrent where j.id = complete.id) then
+    if exists (select from jobs.job j join jobs.workflow_step o on o.job = j.id and o.delivery <> j.delivery and o.within is null where j.id = complete.id) then
         raise exception 'job % completes before it replayed all of its recorded operations', complete.id using errcode = 'JB004';
     end if;
     perform jobs.finish(array[complete.id], '{done}', null);

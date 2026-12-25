@@ -78,7 +78,6 @@ struct Step {
     operation: Operation,
     number: u32,
     delivery: Uuid,
-    is_concurrent: bool,
     deadline: Option<Duration>,
     result: Option<String>,
 }
@@ -102,7 +101,7 @@ impl Job {
 
     fn is_suspended(&self) -> bool { self.state == State::Waiting && self.steps.iter().any(|step| step.result.is_none() && step.operation.kind != OperationKind::Step) }
 
-    fn is_unread_by(&self, delivery: Uuid) -> bool { self.steps.iter().any(|step| !step.is_concurrent && step.delivery != delivery) }
+    fn is_unread_by(&self, delivery: Uuid) -> bool { self.steps.iter().any(|step| step.delivery != delivery) }
 
     fn returned(&mut self, due: Duration) { (self.state, self.due) = (State::Waiting, due); }
 
@@ -196,7 +195,7 @@ impl Model {
         Ok(())
     }
 
-    fn operate(&mut self, delivery: Uuid, (operation, number): (&Operation, u32), is_concurrent: bool, delay: Duration, result: Option<String>) -> Result<Option<String>, ErrorCode> {
+    fn operate(&mut self, delivery: Uuid, (operation, number): (&Operation, u32), delay: Duration, result: Option<String>) -> Result<Option<String>, ErrorCode> {
         let (now, signal) = (self.now, NAMES.into_iter().find(|name| *name == operation.name).and_then(|name| self.signals.get(name)).copied());
         let job = self.holder(delivery).ok_or(ErrorCode::LeaseExpired)?;
         let place = job.steps.iter().position(|step| (&step.operation, step.number) == (operation, number));
@@ -205,7 +204,7 @@ impl Model {
         }
         let mut step = match place {
             Some(place) => job.steps.swap_remove(place),
-            None => Step { operation: operation.clone(), number, delivery, is_concurrent, deadline: (operation.kind != OperationKind::Step).then_some(now + delay), result: None },
+            None => Step { operation: operation.clone(), number, delivery, deadline: (operation.kind != OperationKind::Step).then_some(now + delay), result: None },
         };
         step.delivery = delivery;
         let is_past = step.deadline.is_some_and(|deadline| deadline <= now);
@@ -371,6 +370,10 @@ impl<S: Store> Run<'_, S> {
         let steps = self.model.holder(lease.delivery).map_or_default(|job| job.steps.clone());
         let recorded = steps.iter().find(|step| step.delivery != lease.delivery).map(|step| step.operation.clone());
         let (operation, delay) = (recorded.filter(|_| is_replaying).unwrap_or(stated.0), STEP * (stated.1 + 1));
+        let is_open = self.unfinished.get(&lease.delivery).is_some_and(|open| !open.is_empty());
+        if operation.kind != OperationKind::Step && is_open && self.in_hand.contains(&lease.delivery) {
+            return Ok(());
+        }
         let number = steps.iter().filter(|step| step.operation == operation && step.delivery == lease.delivery).fold(NonZero::<u32>::MIN, |number, _| number.saturating_add(1));
         let Some(client) = self.workers.get(worker) else { return Ok(()) };
         let recording = result.as_deref().map(to_raw_value).transpose()?;
@@ -385,19 +388,16 @@ impl<S: Store> Run<'_, S> {
             }),
         };
         let unfinished = self.unfinished.entry(lease.delivery).or_default();
-        let is_passing = operation.kind != OperationKind::Step && !unfinished.is_empty();
-        let is_concurrent = unfinished.iter().any(|step| *step != operation.name);
         let expected = match self.in_hand.contains(&lease.delivery) {
             false => Err(ErrorCode::LeaseExpired),
-            true if is_passing => Err(ErrorCode::InvalidArgument),
-            true => self.model.operate(lease.delivery, (&operation, number.get()), is_concurrent, delay, result),
+            true => self.model.operate(lease.delivery, (&operation, number.get()), delay, result),
         };
         match &expected {
             Ok(None) if operation.kind == OperationKind::Step => _ = unfinished.insert(operation.name.clone()),
             Ok(Some(_)) if operation.kind == OperationKind::Step => _ = unfinished.remove(&operation.name),
             Ok(_) | Err(_) => {}
         }
-        if !is_passing && self.model.holder(lease.delivery).is_none() {
+        if self.model.holder(lease.delivery).is_none() {
             self.in_hand.remove(&lease.delivery);
         }
         agreed(&answer.map_err(|error| error.code()), &expected.map_err(Some), format_args!("{operation} {number} of {lease:?}"))

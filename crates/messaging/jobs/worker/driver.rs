@@ -3,6 +3,7 @@ use core::iter::repeat_with;
 use core::num::NonZero;
 use core::ops::ControlFlow;
 use core::pin::pin;
+use core::sync::atomic::AtomicU32;
 use std::sync::Arc;
 
 use futures::future::{BoxFuture, FutureExt, OptionFuture};
@@ -28,7 +29,7 @@ pub(crate) trait Store: Send + Sync + 'static {
 
     fn enqueue_scheduled(&self, name: &str, due: Option<Timestamp>) -> impl Future<Output = Result<Occurrence, JobsError>> + Send;
 
-    fn record_step(&self, request: StepRequest) -> impl Future<Output = Recorded> + Send;
+    fn record_step(&self, step: &StepRequest) -> impl Future<Output = Recorded> + Send;
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -51,7 +52,7 @@ impl Worker {
             };
             let mut state = WorkerState::new(Arc::clone(&settings), Instant::now());
             let mut requests = FuturesUnordered::<BoxFuture<'_, Input>>::new();
-            let mut sent = stream::poll_fn(|context| received.poll_recv(context)).chain(stream::once(ready(Input::Abandoned)));
+            let mut sent = stream::poll_fn(move |context| received.poll_recv(context)).chain(stream::once(ready(Input::Abandoned)));
             let mut stop_requested = pin!(stopped.cancelled().fuse());
             let mut input = Input::Tick;
             loop {
@@ -71,9 +72,9 @@ impl Worker {
                             Input::Updated { changes, result }
                         })),
                         Command::EnqueueScheduled { schedule, name, due } => requests.push(Box::pin(async move { Input::Scheduled { schedule, result: store.enqueue_scheduled(&name, due).await } })),
-                        Command::RecordStep(request, reply) => requests.push(Box::pin(async move {
-                            let (delivery, operation, number) = (request.lease.delivery, request.operation.clone(), request.number);
-                            Input::StepRecorded { delivery, operation, number, recorded: store.record_step(request).await, reply }
+                        Command::RecordStep(step, reply) => requests.push(Box::pin(async move {
+                            let recorded = store.record_step(&step).await;
+                            Input::StepRecorded { step, recorded, reply }
                         })),
                     }
                 }
@@ -95,6 +96,7 @@ impl Worker {
         });
         Self {
             inputs,
+            requests: AtomicU32::new(1),
             slots,
             events: Mutex::new(events),
             stopping,

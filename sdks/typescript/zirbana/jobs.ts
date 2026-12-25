@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { addAbortListener, once } from 'node:events';
+import { addAbortListener } from 'node:events';
 import { format, inspect } from 'node:util';
 import type { Duration } from '#definition';
 import { Engine } from '#engine';
@@ -102,7 +102,7 @@ export type Outcome =
     | { readonly failed: { readonly reason?: string | undefined } }
     | { readonly retry: { readonly delay?: Duration | undefined; readonly reason?: string | undefined } };
 
-/** Handles one job. Returning nothing completes it and a throw retries it. The signal aborts with `timeout`, `shutdown`, `lost`, `suspended` or the code of a refused step when the attempt is over. */
+/** Handles one job. Returning nothing completes it and a throw retries it. The signal aborts with `timeout`, `shutdown`, `lost` or `suspended` when the attempt is over. */
 export type Handler<Message = Payload> = (job: Job<Message>, signal: AbortSignal) => void | Outcome | Promise<void | Outcome>;
 
 // --- [WORKERS]
@@ -163,13 +163,14 @@ interface Answer {
     readonly delivery: string;
     readonly request: number;
     readonly result?: unknown;
+    readonly reason?: string;
 }
 
 interface Line {
     readonly work?: Delivered;
     readonly recorded?: Answer;
     readonly cancel?: { readonly delivery: string; readonly reason: string };
-    readonly refused?: { readonly delivery: string; readonly code: string };
+    readonly refused?: Answer;
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -248,14 +249,6 @@ export const signal = async (transaction: Transaction, queue: QueueProducer<neve
 
 // --- [ATTEMPTS]
 
-interface Scope {
-    readonly step?: string;
-    readonly unfinished: Set<Promise<unknown>>;
-    ready: Promise<unknown>;
-}
-
-const performing = new AsyncLocalStorage<Scope>();
-
 const settlement = (answer: unknown) => {
     const { failed, retry }: { failed?: { reason?: string }; retry?: { delay?: Duration; reason?: string } } = answer === 'failed' ? { failed: {} } : { ...answer as object };
     return typeof failed === 'object' ? { failed: { reason: failed.reason?.toWellFormed() } }
@@ -266,84 +259,61 @@ const settlement = (answer: unknown) => {
 const attempted = (queue: string, delivered: Delivered, handler: Handler<never>, write: (message: unknown) => void) => {
     const { headers, payload, ...entry } = { ...delivered, enqueued: new Date(delivered.enqueued) };
     const { id, delivery, attempt } = entry;
-    const subject = `Job ${id} attempt ${attempt} of ${queue}`;
     const controller = new AbortController();
     const { signal: over } = controller;
-    const { promise: suspended, resolve: suspend } = Promise.withResolvers<void>();
-    const replies = new EventTarget();
-    const handling: Scope = { unfinished: new Set(), ready: Promise.resolve() };
-    let requests = 0;
+    const performing = new AsyncLocalStorage<number>();
+    const answers = new Map<number, PromiseWithResolvers<Answer>>();
+    const calls: Promise<unknown>[] = [];
 
-    const perform = (kind: 'step' | 'sleep' | 'wait', terms: { name: string; timeout?: Duration } | { duration: Duration }, effect: () => unknown): Promise<unknown> => {
-        const scope = performing.getStore() ?? handling;
-        const isStep = kind === 'step';
-        if (!isStep && scope.step !== undefined) return Promise.reject(new TypeError(`The effect of step ${scope.step} asks for ${kind} ${'name' in terms ? terms.name : terms.duration}. Ask for it after the step`));
-        requests += 1;
-        const request = requests;
-        const ask = async (result?: { readonly result: unknown }): Promise<Answer> => {
-            write({ [kind]: { delivery, request, ...terms, ...result } });
-            const [{ detail }] = await once(replies, String(request), { signal: over }) as [CustomEvent<Answer>];
-            return detail;
-        };
-        const taken = (isStep ? scope.ready : Promise.all(scope.unfinished)).then(async () => {
-            over.throwIfAborted();
-            const replayed = await ask();
-            const { result } = 'result' in replayed ? replayed : await ask({ result: recordable(await effect()) });
-            return result;
-        });
-        scope.unfinished.add(taken);
-        if (!isStep) scope.ready = taken;
-        void taken.then(() => scope.unfinished.delete(taken), () => { scope.ready = taken; });
-        return taken;
+    const ask = async (call: { readonly request: number; readonly result?: unknown }): Promise<Answer> => {
+        over.throwIfAborted();
+        const asked = Promise.withResolvers<Answer>();
+        answers.set(call.request, asked);
+        write({ ask: call });
+        const answer = await asked.promise;
+        if (answer.reason !== undefined) throw new Error(answer.reason);
+        return answer;
     };
-    const performed = async <Result>(step: string, effect: () => Result | PromiseLike<Result>) => {
-        const scope: Scope = { step, unfinished: new Set(), ready: Promise.resolve() };
-        const running = performing.run(scope, () => Promise.try(effect));
-        await Promise.allSettled([running]);
-        await Promise.allSettled(scope.unfinished);
-        await Promise.all([running, ...scope.unfinished]);
-        return running;
+    const perform = async (request: number, operation: object, { delay, effect }: { delay?: Duration; effect?: () => unknown }): Promise<unknown> => {
+        const call = { delivery, request, within: performing.getStore(), operation, delay };
+        try {
+            const recorded = await ask(call);
+            if ('result' in recorded || effect === undefined) return recorded.result;
+            return (await ask({ ...call, result: recordable(await performing.run(request, effect)) })).result;
+        } catch (error) {
+            if (!over.aborted) write({ failed: { delivery, request, reason: explained(error).toWellFormed() } });
+            throw error;
+        }
     };
-    const pause = (): Promise<never> => {
-        controller.abort('suspended');
-        suspend();
-        return Promise.withResolvers<never>().promise;
+    const called = (kind: 'step' | 'sleep' | 'wait', name: string, terms: Parameters<typeof perform>[2]): Promise<unknown> => {
+        const performed = perform(calls.length + 1, { kind, name }, terms);
+        calls.push(performed.then(() => null, () => null));
+        return performed;
     };
     const methods = {
-        step: <Result>(name: string, effect: () => Result | PromiseLike<Result>) => perform('step', { name }, () => performed(name, effect)) as Promise<Recorded<Result>>,
-        sleep: async (duration: Duration) => { await perform('sleep', { duration }, pause); },
-        wait: (name: string, { timeout }: { readonly timeout: Duration }) => perform('wait', { name, timeout }, pause) as ReturnType<Job['wait']>,
+        step: <Result>(name: string, effect: () => Result | PromiseLike<Result>) => called('step', name, { effect }) as Promise<Recorded<Result>>,
+        sleep: async (duration: Duration) => { await called('sleep', 'sleep', { delay: duration }); },
+        wait: (name: string, { timeout }: { readonly timeout: Duration }) => called('wait', name, { delay: timeout }) as ReturnType<Job['wait']>,
         toJSON: () => entry,
         [inspect.custom]: () => entry,
     };
     const job: Job<never> = Object.assign(Object.create(methods) as typeof methods, entry, { headers, payload });
 
-    const handled = async () => {
-        try {
-            const outcome = settlement(await handler(job, over));
-            if (outcome !== undefined) return outcome;
-            await Promise.allSettled(handling.unfinished);
-            await Promise.all(handling.unfinished);
-            over.throwIfAborted();
-            return 'completed';
-        } catch (error) {
-            if (over.aborted && (error === over.reason || (Error.isError(error) && error.name === 'AbortError'))) return settlement({ retry: {} });
-            console.error(`${subject} failed:`, error);
-            return settlement({ retry: { reason: explained(error) } });
-        }
-    };
     const settle = async (): Promise<void> => {
-        const outcome = await handled();
-        await Promise.allSettled(handling.unfinished);
-        write({ complete: { id, delivery, outcome } });
+        const stated = await Promise.try(handler, job, over).then(settlement, (error: unknown) => {
+            if (over.aborted && (error === over.reason || (Error.isError(error) && error.name === 'AbortError'))) return settlement({ retry: {} });
+            console.error(`Job ${id} attempt ${attempt} of ${queue} failed:`, error);
+            return settlement({ retry: { reason: explained(error) } });
+        });
+        await Promise.all(calls);
+        write({ complete: { id, delivery, outcome: stated ?? (over.aborted ? settlement({ retry: {} }) : 'completed') } });
     };
     return {
-        settled: Promise.race([suspended, settle()]),
-        answer: (detail: Answer): void => { replies.dispatchEvent(new CustomEvent(String(detail.request), { detail })); },
-        cancel: (reason: string): void => { controller.abort(reason); },
-        refuse: (code: string): void => {
-            console.error(`${subject} was refused: ${code}`);
-            controller.abort(code);
+        settled: settle(),
+        answer: (answer: Answer): void => { answers.get(answer.request)?.resolve(answer); },
+        cancel: (reason: string): void => {
+            controller.abort(reason);
+            if (reason !== 'suspended') answers.forEach(({ reject }) => { reject(over.reason); });
         },
     };
 };
@@ -396,15 +366,17 @@ const run = async (
         const handle = await traced(handler);
         for await (const message of messages) {
             if (message === 'shutdown') return message;
-            const { work: delivered, recorded, cancel, refused } = { ...message as Line };
+            const { work: delivered, recorded, refused, cancel } = { ...message as Line };
+            const answer = recorded ?? refused;
             if (delivered) {
                 const attempt = attempted(name, delivered, handle, write);
                 running.set(delivered.delivery, attempt);
                 void attempt.settled.then(() => running.delete(delivered.delivery));
-            } else if (recorded) running.get(recorded.delivery)?.answer(recorded);
-            else if (cancel) running.get(cancel.delivery)?.cancel(cancel.reason);
-            else if (refused) running.get(refused.delivery)?.refuse(refused.code);
-            else throw new TypeError(`The engine wrote ${inspect(message)}, which is no line of the worker protocol`);
+            } else if (answer) running.get(answer.delivery)?.answer(answer);
+            else if (cancel) {
+                running.get(cancel.delivery)?.cancel(cancel.reason);
+                if (cancel.reason === 'suspended') running.delete(cancel.delivery);
+            } else throw new TypeError(`The engine wrote ${inspect(message)}, which is no line of the worker protocol`);
         }
         return 'lost';
     };

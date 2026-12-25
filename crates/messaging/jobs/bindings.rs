@@ -3,20 +3,19 @@ use core::iter;
 use core::num::NonZero;
 use core::pin::pin;
 use core::sync::atomic::Ordering;
-use core::time::Duration;
 use std::collections::BTreeMap;
 use std::env;
 use std::error::Report;
 use std::io::{Error, ErrorKind};
 use std::path::PathBuf;
 
-use futures::stream::{self, StreamExt};
+use futures::future::FutureExt;
+use futures::stream::{self, FuturesUnordered, StreamExt};
 use md5::{Digest, Md5};
 use schemars::schema_for;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::value::{RawValue, to_raw_value};
-use serde_with::As;
+use serde_json::value::RawValue;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 use tokio::sync::mpsc;
 use tokio::time;
@@ -24,11 +23,10 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::errors::{ErrorCode, JobsError};
-use crate::job::{Cancellation, Completion, InitialPosition, Outcome};
+use crate::job::{Cancellation, CancellationReason, Completion, InitialPosition, Outcome};
 use crate::postgres::Postgres;
-use crate::schedule::{FixedLength, PositiveDuration};
 use crate::worker::{Worker, WorkerConfig, WorkerEvent};
-use crate::workflow::Delivery;
+use crate::workflow::{Answer, Ask, Call, Delivery};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -77,26 +75,8 @@ impl Source {
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Request {
     Complete(Completion),
-    Step {
-        delivery: Uuid,
-        request: u32,
-        name: String,
-        #[serde(default, deserialize_with = "serde_with::rust::unwrap_or_skip::deserialize")]
-        result: Option<Box<RawValue>>,
-    },
-    Sleep {
-        delivery: Uuid,
-        request: u32,
-        #[serde(deserialize_with = "As::<FixedLength>::deserialize")]
-        #[schemars(with = "String")]
-        duration: Duration,
-    },
-    Wait {
-        delivery: Uuid,
-        request: u32,
-        name: String,
-        timeout: PositiveDuration,
-    },
+    Ask(Ask),
+    Failed { delivery: Uuid, request: u32, reason: Option<String> },
     Shutdown,
 }
 
@@ -121,7 +101,8 @@ pub enum Response {
     },
     Refused {
         delivery: Uuid,
-        code: ErrorCode,
+        request: u32,
+        reason: String,
     },
     #[serde(untagged)]
     Event(WorkerEvent),
@@ -217,8 +198,7 @@ async fn read(
                 stop.cancel();
                 continue;
             }
-            Ok(request @ (Request::Complete(Completion { delivery, .. }) | Request::Step { delivery, .. } | Request::Sleep { delivery, .. } | Request::Wait { delivery, .. })) =>
-                (delivery, Ok(request)),
+            Ok(request @ (Request::Complete(Completion { delivery, .. }) | Request::Ask(Ask { delivery, .. }) | Request::Failed { delivery, .. })) => (delivery, Ok(request)),
             Err(malformed) => match decoded::<BTreeMap<String, Addressed>>(&line).ok().and_then(|stated| stated.into_values().next()) {
                 Some(Addressed { delivery }) => (delivery, Err(malformed)),
                 None => return Err(malformed.into()),
@@ -254,43 +234,43 @@ async fn handle(
     let respond = |response: Response| drop(lines.send(serde_json::to_vec(&response)));
     drop(starting.send((lease.delivery, handler)));
     drop(lines.send(serde_json::to_vec(&BTreeMap::from([("work", delivery.envelope())]))));
+    let cancel = |reason| respond(Response::Event(WorkerEvent::Cancel(Cancellation { lease, reason })));
     let cancelling = async {
-        respond(Response::Event(WorkerEvent::Cancel(Cancellation { lease, reason: delivery.reason().await })));
+        cancel(delivery.reason().await);
         pending().await
     };
     let answering = async {
-        let mut numbers = BTreeMap::new();
+        let told = |call| delivery.worker.call((lease.id, lease.delivery), call);
+        let mut asked = FuturesUnordered::new();
         loop {
-            let (request, recorded) = match requests.recv().await {
-                Some(Ok(Request::Complete(Completion { outcome, .. }))) => break outcome,
-                Some(Ok(Request::Step { request, name, result, .. })) => {
-                    let number = numbers.get(&request).copied().map_or_else(|| delivery.begin_step(&name).inspect(|&number| _ = numbers.insert(request, number)), Ok);
-                    (request, match number {
-                        Ok(number) => delivery.worker.step(&lease, &name, number, result).await,
-                        Err(refused) => Err(refused),
-                    })
-                }
-                Some(Ok(Request::Sleep { request, duration, .. })) => (request, delivery.sleep(duration).await.and_then(|woke| Ok(woke.then(|| to_raw_value(&true)).transpose()?))),
-                Some(Ok(Request::Wait { request, name, timeout, .. })) => (request, delivery.wait(&name, timeout).await.and_then(|received| Ok(received.as_ref().map(to_raw_value).transpose()?))),
-                Some(Err(malformed)) => {
-                    let reason = Report::new(&malformed).to_string();
-                    tracing::error!(job = %lease.id, delivery = %lease.delivery, reason, "Worker client sent a message that cannot be read");
-                    respond(Response::Refused { delivery: lease.delivery, code: ErrorCode::InvalidArgument });
-                    break Outcome::Failed { reason: Some(reason) };
-                }
-                Some(Ok(Request::Shutdown)) | None => break Err::<(), _>(ServeError::from(Error::from(ErrorKind::ConnectionAborted))).into(),
-            };
-            match recorded {
-                Ok(result) => {
-                    respond(Response::Recorded { delivery: lease.delivery, request, result });
-                    if delivery.released.load(Ordering::Relaxed) {
+            tokio::select! {
+                biased;
+                Some((request, answer)) = asked.next() => match answer {
+                    Ok(Answer::Recorded(result)) => respond(Response::Recorded { delivery: lease.delivery, request, result: Some(result) }),
+                    Ok(Answer::Unrecorded(_)) => respond(Response::Recorded { delivery: lease.delivery, request, result: None }),
+                    Ok(Answer::Settled) => {
+                        cancel(CancellationReason::Suspended);
+                        delivery.released.store(true, Ordering::Relaxed);
                         break Outcome::Completed;
                     }
-                }
-                Err(failure) => {
-                    respond(Response::Refused { delivery: lease.delivery, code: failure.code().unwrap_or(ErrorCode::Refused) });
-                    break Err::<(), _>(failure).into();
-                }
+                    Err(failure) if JobsError::code(&failure) == Some(ErrorCode::LeaseExpired) => {}
+                    Err(failure) => respond(Response::Refused { delivery: lease.delivery, request, reason: Report::new(failure).to_string() }),
+                },
+                line = requests.recv() => match line {
+                    Some(Ok(Request::Ask(ask))) => {
+                        let request = ask.request;
+                        asked.push(told(Call::Ask(ask, None)).map(move |answer| (request, answer)));
+                    }
+                    Some(Ok(Request::Failed { request, reason, .. })) => drop(told(Call::Fail { request, reason })),
+                    Some(Ok(Request::Complete(Completion { outcome, .. }))) => break outcome,
+                    Some(Err(malformed)) => {
+                        let reason = Report::new(malformed).to_string();
+                        tracing::error!(job = %lease.id, delivery = %lease.delivery, reason, "Worker client sent a message that cannot be read");
+                        cancel(CancellationReason::Lost);
+                        break Outcome::Failed { reason: Some(reason) };
+                    }
+                    Some(Ok(Request::Shutdown)) | None => break Err::<(), _>(ServeError::from(Error::from(ErrorKind::ConnectionAborted))).into(),
+                },
             }
         }
     };

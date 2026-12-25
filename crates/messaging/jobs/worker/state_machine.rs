@@ -2,7 +2,7 @@ use core::num::NonZero;
 use core::ops::ControlFlow;
 use core::time::Duration;
 use core::{iter, mem};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use jiff::{SignedDuration, Timestamp};
@@ -12,17 +12,17 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::{RetryPolicy, WorkerConfig, WorkerEvent};
-use crate::errors::JobsError;
-use crate::job::{Cancellation, CancellationReason, Completion, DeadLetterCause, Envelope, Lease, Outcome};
+use crate::errors::{ErrorCode, JobsError};
+use crate::job::{Cancellation, CancellationReason, DeadLetterCause, Envelope, Lease, Outcome};
 use crate::schedule::{MissedTimes, PositiveDuration, Schedule};
-use crate::workflow::{Operation, OperationKind, StepRequest};
+use crate::workflow::{Answer, Ask, Call, OperationKind, StepRequest, Steps};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [EXCHANGE]
 
 pub(crate) type Recorded = Result<Option<Box<RawValue>>, JobsError>;
-pub(crate) type Reply = oneshot::Sender<Recorded>;
+pub(crate) type Reply = oneshot::Sender<Result<Answer, JobsError>>;
 
 #[derive(Debug, Clone)]
 pub(crate) struct LeaseRequest {
@@ -90,9 +90,8 @@ pub(crate) enum Input {
     ShutdownRequested,
     Abandoned,
     Polled(Option<u16>),
-    Completed(Completion, Reply),
-    StepRequested(StepRequest, Reply),
-    StepRecorded { delivery: Uuid, operation: Operation, number: NonZero<u32>, recorded: Recorded, reply: Reply },
+    Called { delivery: Uuid, call: Call, reply: Reply },
+    StepRecorded { step: StepRequest, recorded: Recorded, reply: Reply },
     Leased { request: LeaseRequest, result: Result<Leased, JobsError> },
     Updated { changes: Vec<(Lease, DeliveryChange)>, result: Result<Vec<LeaseStatus>, JobsError> },
     Scheduled { schedule: usize, result: Result<Occurrence, JobsError> },
@@ -101,7 +100,7 @@ pub(crate) enum Input {
 #[derive(Debug)]
 pub(crate) enum Command {
     Deliver(Result<WorkerEvent, JobsError>),
-    Answer(Reply, Recorded),
+    Answer(Reply, Result<Answer, JobsError>),
     RecordStep(StepRequest, Reply),
     Lease(NonZero<u16>),
     RepeatLease(LeaseRequest),
@@ -125,10 +124,7 @@ struct HeldJob {
     is_streamed: bool,
     stage: Stage,
     next_update: Instant,
-    unanswered: usize = 0,
-    is_pausing: bool = false,
-    passed: BTreeMap<Operation, NonZero<u32>> = BTreeMap::new(),
-    unfinished: BTreeSet<(String, NonZero<u32>)> = BTreeSet::new(),
+    steps: Steps,
     #[cfg_attr(not(feature = "postgres"), expect(dead_code))]
     refusals: u32 = 0,
 }
@@ -144,7 +140,9 @@ impl HeldJob {
         }
     }
 
-    fn settle(&mut self, change: DeliveryChange, reply: Option<Reply>, now: Instant) { (self.stage, self.next_update, self.refusals) = (Stage::Settling { change, reply }, now, 0); }
+    fn settle(&mut self, change: DeliveryChange, reply: Option<Reply>, now: Instant) {
+        (self.stage, self.steps, self.next_update, self.refusals) = (Stage::Settling { change, reply }, Steps::default(), now, 0);
+    }
 
     fn give_back(&mut self, retry: &RetryPolicy, now: Instant) {
         let change = match self.stage {
@@ -214,7 +212,6 @@ pub(crate) struct WorkerState {
     cursors: Vec<Cursor>,
     commands: Vec<Command> = Vec::new(),
     held: BTreeMap<Uuid, HeldJob> = BTreeMap::new(),
-    waiting: Vec<(StepRequest, Reply)> = Vec::new(),
     notices: VecDeque<Cancellation> = VecDeque::new(),
     failure: Option<JobsError> = None,
     slots: Option<u16> = None,
@@ -283,20 +280,52 @@ impl WorkerState {
                 self.notices.clear();
                 self.held.values_mut().filter(|held| held.is_handled()).for_each(|held| held.give_back(&self.config.retry, now));
             }
-            Input::Completed(completion, reply) => self.complete(completion, reply, now),
-            Input::StepRequested(request, reply) => self.request_step(request, reply),
-            Input::StepRecorded { delivery, operation, number, recorded, reply } => {
-                self.recorded(delivery, (operation, number), &recorded);
-                self.commands.push(Command::Answer(reply, recorded));
-                let waiting = self.waiting.extract_if(.., |(request, _)| request.lease.delivery == delivery).collect::<Vec<_>>();
-                waiting.into_iter().for_each(|(request, asker)| self.request_step(request, asker));
-            }
+            Input::Called { delivery, call, reply } =>
+                if let Some(held) = handled(&mut self.held, delivery) {
+                    match call {
+                        Call::Ask(ask, number) => self.commands.extend(held.steps.ask(held.lease, Ask { delay: ask.delay.map(storable), ..ask }, number, reply)),
+                        Call::Fail { request, reason } => held.steps.fail(request, reason),
+                        Call::Check { within } => self.commands.push(Command::Answer(reply, held.steps.unfinished(within).map_or(Ok(Answer::Settled), Err))),
+                        Call::Complete(outcome) => {
+                            let (outcome, reply) = match held.steps.unfinished(None).filter(|_| outcome == Outcome::Completed) {
+                                None => (outcome, Some(reply)),
+                                Some(unfinished) => {
+                                    let reason = Some(unfinished.to_string());
+                                    self.commands.push(Command::Answer(reply, Err(unfinished)));
+                                    (Outcome::Retry { delay: None, reason }, None)
+                                }
+                            };
+                            held.settle(DeliveryChange::settling(outcome, &held.lease, &self.config.retry), reply, now);
+                            self.next_update = Some(now);
+                        }
+                    }
+                    self.commands.extend(held.steps.advance());
+                },
+            Input::StepRecorded { step, recorded, reply } =>
+                if let Some(held) = handled(&mut self.held, step.lease.delivery) {
+                    let answer = match recorded {
+                        Ok(Some(result)) => {
+                            self.commands.extend(held.steps.record(&step));
+                            Ok(Answer::Recorded(result))
+                        }
+                        Ok(None) if step.operation.kind == OperationKind::Step => Ok(Answer::Unrecorded(step)),
+                        Ok(None) => {
+                            drop(self.held.remove(&step.lease.delivery));
+                            Ok(Answer::Settled)
+                        }
+                        Err(failure) => {
+                            (failure.code() == Some(ErrorCode::LeaseExpired)).then(|| self.end(step.lease, Err(step.lease.lost()), now));
+                            Err(failure)
+                        }
+                    };
+                    self.commands.push(Command::Answer(reply, answer));
+                },
             Input::Leased { result: Ok(Leased { envelopes, deadline, again }), .. } => {
                 (self.leasing, self.next_update) = (Leasing::Idle, Some(now));
                 self.lease_by(if envelopes.is_empty() { again } else { Some(now) });
                 self.held.extend(envelopes.into_iter().map(|envelope| {
                     let (lease, is_streamed) = (envelope.lease, envelope.position.is_some());
-                    (lease.delivery, HeldJob { lease, is_streamed, stage: Stage::Unread(envelope), next_update: deadline - self.config.lease.get() / 2, .. })
+                    (lease.delivery, HeldJob { lease, is_streamed, stage: Stage::Unread(envelope), next_update: deadline - self.config.lease.get() / 2, steps: Steps::default(), .. })
                 }));
             }
             Input::Leased { request, result: Err(failure) } => {
@@ -315,7 +344,7 @@ impl WorkerState {
                             (held.next_update, held.refusals) = (retry.min(now + wait), held.refusals + 1);
                         }),
                         LeaseStatus::Applied if change == DeliveryChange::Renew => {}
-                        LeaseStatus::Applied => self.end(lease, Ok(None), now),
+                        LeaseStatus::Applied => self.end(lease, Ok(Answer::Settled), now),
                         LeaseStatus::Diverged => self.end(lease, Err(JobsError::UnreadSteps { id: lease.id }), now),
                         LeaseStatus::Lost => self.end(lease, Err(lease.lost()), now),
                     }
@@ -362,25 +391,7 @@ impl WorkerState {
 
     // --- [DELIVERIES]
 
-    fn complete(&mut self, Completion { id, delivery, outcome }: Completion, reply: Reply, now: Instant) {
-        self.next_update = Some(now);
-        match handled(&mut self.held, delivery) {
-            None => self.commands.push(Command::Answer(reply, Err(JobsError::LeaseLost { id, delivery }))),
-            Some(held) => {
-                let (outcome, reply) = match held.unfinished.pop_first().filter(|_| outcome == Outcome::Completed) {
-                    None => (outcome, Some(reply)),
-                    Some((step, _)) => {
-                        let reason = Some(format!("step `{step}` did not finish"));
-                        self.commands.push(Command::Answer(reply, Err(JobsError::UnfinishedStep { id: held.lease.id, step })));
-                        (Outcome::Retry { delay: None, reason }, None)
-                    }
-                };
-                held.settle(DeliveryChange::settling(outcome, &held.lease, &self.config.retry), reply, now);
-            }
-        }
-    }
-
-    fn end(&mut self, lease: Lease, answer: Recorded, now: Instant) {
+    fn end(&mut self, lease: Lease, answer: Result<Answer, JobsError>, now: Instant) {
         match self.held.remove(&lease.delivery) {
             Some(HeldJob { stage: Stage::Settling { change, reply }, is_streamed, .. }) => {
                 self.lease_by(if let DeliveryChange::Retry { delay, .. } = change { Some(now + delay) } else { is_streamed.then_some(now) });
@@ -388,38 +399,6 @@ impl WorkerState {
             }
             Some(HeldJob { stage: Stage::Running { .. } | Stage::Cancelled { .. }, .. }) => self.notices.push_back(Cancellation { lease, reason: CancellationReason::Lost }),
             Some(HeldJob { stage: Stage::Unread(_), .. }) | None => {}
-        }
-    }
-
-    // --- [STEPS]
-
-    fn request_step(&mut self, request: StepRequest, reply: Reply) {
-        let is_pause = request.operation.kind != OperationKind::Step;
-        match handled(&mut self.held, request.lease.delivery) {
-            None => self.commands.push(Command::Answer(reply, Err(request.lease.lost()))),
-            Some(held) if held.is_pausing || is_pause && held.unanswered > 0 => self.waiting.push((request, reply)),
-            Some(held) => match held.unfinished.first().filter(|_| is_pause) {
-                Some((step, _)) => self.commands.push(Command::Answer(reply, Err(JobsError::UnfinishedStep { id: held.lease.id, step: step.clone() }))),
-                None => {
-                    let number = if is_pause { held.passed.get(&request.operation).map_or(NonZero::<u32>::MIN, |passed| passed.saturating_add(1)) } else { request.number };
-                    let is_concurrent = held.unfinished.iter().any(|(name, unfinished)| (name, *unfinished) != (&request.operation.name, number));
-                    (held.unanswered, held.is_pausing) = (held.unanswered + 1, is_pause);
-                    self.commands.push(Command::RecordStep(StepRequest { number, is_concurrent, delay: request.delay.map(storable), ..request }, reply));
-                }
-            },
-        }
-    }
-
-    fn recorded(&mut self, delivery: Uuid, (operation, number): (Operation, NonZero<u32>), recorded: &Recorded) {
-        if let Some(held) = handled(&mut self.held, delivery) {
-            (held.unanswered, held.is_pausing) = (held.unanswered - 1, false);
-            match (operation.kind, recorded) {
-                (OperationKind::Step, Ok(Some(_))) => _ = held.unfinished.remove(&(operation.name, number)),
-                (OperationKind::Sleep | OperationKind::Wait, Ok(Some(_))) => _ = held.passed.insert(operation, number),
-                (OperationKind::Sleep | OperationKind::Wait, Ok(None)) => drop(self.held.remove(&delivery)),
-                (OperationKind::Step, Ok(None)) => _ = held.unfinished.insert((operation.name, number)),
-                (_, Err(_)) => {}
-            }
         }
     }
 

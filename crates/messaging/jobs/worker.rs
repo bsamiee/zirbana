@@ -6,11 +6,11 @@ use core::mem;
 use core::num::NonZero;
 use core::panic::AssertUnwindSafe;
 use core::pin::pin;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::error::Report;
-use std::sync::{Arc, nonpoison};
+use std::sync::Arc;
 
 use futures::future::{BoxFuture, FutureExt, Shared, TryFutureExt};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -23,17 +23,18 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use uuid::Uuid;
 
-use self::state_machine::{Input, Recorded, Reply};
+use self::state_machine::Input;
 use crate::errors::JobsError;
 use crate::job::{Cancellation, CancellationReason, Completion, Envelope, Outcome};
 use crate::schedule::{PositiveDuration, Schedule};
-use crate::workflow::Delivery;
+use crate::workflow::{Answer, Call, Delivery};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub struct Worker {
     inputs: UnboundedSender<Input>,
+    requests: AtomicU32,
     slots: watch::Sender<Option<u16>>,
     events: Mutex<Receiver<Result<WorkerEvent, JobsError>>>,
     pub(crate) stopping: CancellationToken,
@@ -101,14 +102,19 @@ impl Worker {
         }
     }
 
-    pub async fn complete(&self, completion: Completion) -> Result<(), JobsError> { self.answered(|reply| Input::Completed(completion, reply)).await.map(drop) }
+    pub async fn complete(&self, Completion { id, delivery, outcome }: Completion) -> Result<(), JobsError> { self.call((id, delivery), Call::Complete(outcome)).await.map(drop) }
 
-    pub(crate) async fn answered(&self, input: impl FnOnce(Reply) -> Input) -> Recorded {
+    pub(crate) fn request(&self) -> u32 { self.requests.fetch_add(1, Ordering::Relaxed) }
+
+    pub(crate) fn call(&self, (id, delivery): (Uuid, Uuid), call: Call) -> impl Future<Output = Result<Answer, JobsError>> {
         let (reply, answer) = oneshot::channel();
-        drop(self.inputs.send(input(reply)));
-        match answer.await {
-            Ok(answered) => answered,
-            Err(_ended) => self.stopped.clone().await.and(Err(JobsError::WorkerStopped { source: None })),
+        drop(self.inputs.send(Input::Called { delivery, call, reply }));
+        async move {
+            match answer.await {
+                Ok(answered) => answered,
+                Err(_dropped) if self.inputs.is_closed() => self.stopped.clone().await.and(Err(JobsError::WorkerStopped { source: None })),
+                Err(_dropped) => Err(JobsError::LeaseLost { id, delivery }),
+            }
         }
     }
 
@@ -161,7 +167,7 @@ impl Worker {
     }
 
     async fn handle<R: Into<Outcome>>(&self, envelope: Envelope, cancelled: watch::Receiver<Option<CancellationReason>>, process: &impl AsyncFn(&Delivery<'_>) -> R) -> Option<Completion> {
-        let delivery = Delivery { worker: self, envelope, cancelled, steps: nonpoison::Mutex::default(), released: AtomicBool::default(), cooperative: AtomicBool::default() };
+        let delivery = Delivery { worker: self, envelope, cancelled, released: AtomicBool::default(), cooperative: AtomicBool::default() };
         let lease = delivery.envelope.lease;
         let span = tracing::info_span!(
             "process work",

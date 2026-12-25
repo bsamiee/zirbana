@@ -8,6 +8,7 @@
   "outcomes": {
     "completed": "completed",
     "failed": { "retry": { "delay": null, "reason": { "failure": true } } },
+    "refused": { "retry": { "delay": null, "reason": { "failure": true } } },
     "cancelled": { "retry": { "delay": null } },
     "postponed": { "retry": { "delay": "1000us" } },
     "rejected": { "failed": {} },
@@ -176,10 +177,10 @@
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "step": "quote", "returns": { "amount": 9 } }, { "step": "mail", "returns": null }]] } }],
-          "worker": [{ "step": { "delivery": "a1", "request": 1, "name": "quote" } }]
+          "worker": [{ "ask": { "delivery": "a1", "request": 1, "operation": { "kind": "step", "name": "quote" } } }]
         },
-        { "engine": [{ "recorded": { "delivery": "a1", "request": 1, "result": { "amount": 7 } } }], "worker": [{ "step": { "delivery": "a1", "request": 2, "name": "mail" } }] },
-        { "engine": [{ "recorded": { "delivery": "a1", "request": 2 } }], "worker": [{ "step": { "delivery": "a1", "request": 2, "name": "mail", "result": null } }] },
+        { "engine": [{ "recorded": { "delivery": "a1", "request": 1, "result": { "amount": 7 } } }], "worker": [{ "ask": { "delivery": "a1", "request": 2, "operation": { "kind": "step", "name": "mail" } } }] },
+        { "engine": [{ "recorded": { "delivery": "a1", "request": 2 } }], "worker": [{ "ask": { "delivery": "a1", "request": 2, "operation": { "kind": "step", "name": "mail" }, "result": null } }] },
         { "engine": [{ "recorded": { "delivery": "a1", "request": 2, "result": null } }], "worker": [{ "id": "a", "delivery": "a1", "outcome": "completed" }] },
         { "engine": ["shutdown"], "worker": [] }
       ],
@@ -191,9 +192,12 @@
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "step": "charge", "fails": true }, { "step": "mail", "returns": null }]] } }],
-          "worker": [{ "step": { "delivery": "a1", "request": 1, "name": "charge" } }]
+          "worker": [{ "ask": { "delivery": "a1", "request": 1, "operation": { "kind": "step", "name": "charge" } } }]
         },
-        { "engine": [{ "recorded": { "delivery": "a1", "request": 1 } }], "worker": [{ "id": "a", "delivery": "a1", "outcome": "failed" }] },
+        {
+          "engine": [{ "recorded": { "delivery": "a1", "request": 1 } }],
+          "worker": [{ "failed": { "delivery": "a1", "request": 1, "reason": "failed" } }, { "id": "a", "delivery": "a1", "outcome": "failed" }]
+        },
         { "engine": ["shutdown"], "worker": [] }
       ],
       "effects": ["charge"]
@@ -203,15 +207,15 @@
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "wait": "approved", "timeout": "3600000000us" }, { "wait": "paid", "timeout": "3600000000us" }, { "sleep": "3600000000us" }]] } }],
-          "worker": [{ "wait": { "delivery": "a1", "request": 1, "name": "approved", "timeout": "3600000000us" } }]
+          "worker": [{ "ask": { "delivery": "a1", "request": 1, "operation": { "kind": "wait", "name": "approved" }, "delay": "3600000000us" } }]
         },
         {
           "engine": [{ "recorded": { "delivery": "a1", "request": 1, "result": { "signal": { "by": "ada" } } } }],
-          "worker": [{ "wait": { "delivery": "a1", "request": 2, "name": "paid", "timeout": "3600000000us" } }]
+          "worker": [{ "ask": { "delivery": "a1", "request": 2, "operation": { "kind": "wait", "name": "paid" }, "delay": "3600000000us" } }]
         },
         {
           "engine": [{ "recorded": { "delivery": "a1", "request": 2, "result": "timeout" } }],
-          "worker": [{ "sleep": { "delivery": "a1", "request": 3, "duration": "3600000000us" } }]
+          "worker": [{ "ask": { "delivery": "a1", "request": 3, "operation": { "kind": "sleep", "name": "sleep" }, "delay": "3600000000us" } }]
         },
         { "engine": [{ "recorded": { "delivery": "a1", "request": 3, "result": true } }], "worker": [{ "id": "a", "delivery": "a1", "outcome": "completed" }] },
         { "engine": ["shutdown"], "worker": [] }
@@ -223,33 +227,68 @@
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "sleep": "3600000000us" }, { "step": "mail", "returns": null }]] } }],
-          "worker": [{ "sleep": { "delivery": "a1", "request": 1, "duration": "3600000000us" } }]
+          "worker": [{ "ask": { "delivery": "a1", "request": 1, "operation": { "kind": "sleep", "name": "sleep" }, "delay": "3600000000us" } }]
         },
         {
-          "engine": [{ "recorded": { "delivery": "a1", "request": 1 } }, { "work": { "id": "b", "delivery": "b1", "attempt": 1, "enqueued": "2026-12-24T08:00:02Z", "headers": {}, "payload": [[]] } }],
+          "engine": [{ "cancel": { "id": "a", "delivery": "a1", "attempt": 1, "reason": "suspended" } }, { "work": { "id": "b", "delivery": "b1", "attempt": 1, "enqueued": "2026-12-24T08:00:02Z", "headers": {}, "payload": [[]] } }],
           "worker": [{ "id": "b", "delivery": "b1", "outcome": "completed" }]
         },
         { "engine": ["shutdown"], "worker": [] }
       ]
     },
     {
-      "name": "a refused step cancels its attempt and leaves the one beside it alone",
+      "name": "a refused call fails its attempt with the reason and leaves the next job alone",
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "step": "quote", "returns": null }, { "step": "mail", "returns": null }]] } }],
-          "worker": [{ "step": { "delivery": "a1", "request": 1, "name": "quote" } }]
+          "worker": [{ "ask": { "delivery": "a1", "request": 1, "operation": { "kind": "step", "name": "quote" } } }]
         },
         {
-          "engine": [{ "refused": { "delivery": "a1", "code": "non-deterministic" } }],
-          "worker": [{ "id": "a", "delivery": "a1", "outcome": "cancelled" }]
+          "engine": [{ "refused": { "delivery": "a1", "request": 1, "reason": "no such upload" } }],
+          "worker": [{ "failed": { "delivery": "a1", "request": 1, "reason": "refused" } }, { "id": "a", "delivery": "a1", "outcome": "refused" }]
         },
         {
           "engine": [{ "work": { "id": "b", "delivery": "b1", "attempt": 1, "enqueued": "2026-12-24T08:00:02Z", "headers": {}, "payload": [[]] } }],
           "worker": [{ "id": "b", "delivery": "b1", "outcome": "completed" }]
         },
         { "engine": ["shutdown"], "worker": [] }
+      ]
+    },
+    {
+      "name": "a call in the effect of a step names the step around it, and a refusal there fails both",
+      "turns": [
+        {
+          "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "step": "order", "asks": [{ "step": "mail", "returns": 7 }, { "sleep": "3600000000us" }] }]] } }],
+          "worker": [{ "ask": { "delivery": "a1", "request": 1, "operation": { "kind": "step", "name": "order" } } }]
+        },
+        { "engine": [{ "recorded": { "delivery": "a1", "request": 1 } }], "worker": [{ "ask": { "delivery": "a1", "request": 2, "within": 1, "operation": { "kind": "step", "name": "mail" } } }] },
+        { "engine": [{ "recorded": { "delivery": "a1", "request": 2 } }], "worker": [{ "ask": { "delivery": "a1", "request": 2, "within": 1, "operation": { "kind": "step", "name": "mail" }, "result": 7 } }] },
+        { "engine": [{ "recorded": { "delivery": "a1", "request": 2, "result": 7 } }], "worker": [{ "ask": { "delivery": "a1", "request": 3, "within": 1, "operation": { "kind": "sleep", "name": "sleep" }, "delay": "3600000000us" } }] },
+        {
+          "engine": [{ "refused": { "delivery": "a1", "request": 3, "reason": "no such upload" } }],
+          "worker": [
+            { "failed": { "delivery": "a1", "request": 3, "reason": "refused" } },
+            { "failed": { "delivery": "a1", "request": 1, "reason": "refused" } },
+            { "id": "a", "delivery": "a1", "outcome": "refused" }
+          ]
+        },
+        {
+          "engine": [{ "work": { "id": "b", "delivery": "b1", "attempt": 1, "enqueued": "2026-12-24T08:00:02Z", "headers": {}, "payload": [[{ "step": "order", "asks": [{ "wait": "paid", "timeout": "3600000000us" }] }]] } }],
+          "worker": [{ "ask": { "delivery": "b1", "request": 1, "operation": { "kind": "step", "name": "order" } } }]
+        },
+        { "engine": [{ "recorded": { "delivery": "b1", "request": 1 } }], "worker": [{ "ask": { "delivery": "b1", "request": 2, "within": 1, "operation": { "kind": "wait", "name": "paid" }, "delay": "3600000000us" } }] },
+        {
+          "engine": [{ "refused": { "delivery": "b1", "request": 2, "reason": "no such upload" } }],
+          "worker": [
+            { "failed": { "delivery": "b1", "request": 2, "reason": "refused" } },
+            { "failed": { "delivery": "b1", "request": 1, "reason": "refused" } },
+            { "id": "b", "delivery": "b1", "outcome": "refused" }
+          ]
+        },
+        { "engine": ["shutdown"], "worker": [] }
       ],
-      "reasons": ["non-deterministic"]
+      "effects": ["order", "mail", "order"],
+      "results": [7]
     },
     {
       "name": "a handler states a delay, or that its job failed, with a reason or without",

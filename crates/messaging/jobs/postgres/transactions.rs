@@ -10,22 +10,22 @@ use zirbana_postgres::errors::Cause;
 use super::{Postgres, REQUEST_LIMIT, ask, bounded, until_answered, within};
 use crate::errors::{ErrorCode, JobsError, StepError};
 use crate::job::{Lease, Outcome};
-use crate::workflow::Delivery;
+use crate::workflow::{Answer, Call, Delivery, OperationKind, StepRequest};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Delivery<'_> {
     pub async fn step_in_transaction<R: Serialize + DeserializeOwned, E>(&self, name: &str, effect: impl AsyncFnOnce(&mut PgConnection) -> Result<R, E>) -> Result<R, StepError<E>> {
         let lease = &self.envelope.lease;
-        self.once(name, async |number| {
+        self.once(name, async |request, step| {
             let (postgres, mut transaction) = self.begin().await?;
             let result = effect(&mut transaction).await.map_err(StepError::Handler)?;
-            let text = to_raw_value(&result).map_err(JobsError::from)?;
-            let is_concurrent = self.steps.lock().unfinished().count() > 1;
-            bounded(postgres.schema().step(&mut *transaction, lease, (name, number), is_concurrent, Some(&text))).await?;
+            self.worker.call((lease.id, lease.delivery), Call::Check { within: Some(request) }).await?;
+            let step = StepRequest { result: Some(to_raw_value(&result).map_err(JobsError::from)?), ..step };
+            bounded(postgres.schema().record_step(&mut *transaction, &step)).await?;
             let committed = within(REQUEST_LIMIT, transaction.commit()).await;
-            let recorded = self.worker.step(lease, name, number, None).await;
-            confirmed(committed, recorded.map(|recorded| recorded.is_some()))?;
+            let recorded = self.worker.ask(lease, request, (OperationKind::Step, name), None, None).await;
+            confirmed(committed, recorded.map(|recorded| matches!(recorded, Answer::Recorded(_))))?;
             Ok(result)
         })
         .await
@@ -33,8 +33,7 @@ impl Delivery<'_> {
 
     pub async fn complete_in_transaction<E>(&self, effect: impl AsyncFnOnce(&mut PgConnection) -> Result<(), E>) -> Result<(), StepError<E>> {
         let lease = &self.envelope.lease;
-        let unfinished = self.steps.lock().unfinished().next().map(str::to_owned);
-        unfinished.map_or(Ok(()), |step| Err(JobsError::UnfinishedStep { id: lease.id, step }))?;
+        self.worker.call((lease.id, lease.delivery), Call::Check { within: None }).await?;
         let (postgres, mut transaction) = self.begin().await?;
         effect(&mut transaction).await.map_err(StepError::Handler)?;
         match bounded(postgres.schema().complete(&mut *transaction, lease)).await {

@@ -72,7 +72,7 @@ struct Dead {
 #[derive(Debug)]
 struct Record {
     delivery: Uuid,
-    is_concurrent: bool,
+    within: Option<String>,
     deadline: Option<Instant>,
     result: Option<Box<RawValue>>,
 }
@@ -86,24 +86,24 @@ impl Job {
 impl Held {
     fn record(
         &mut self,
-        StepRequest { lease, operation, number, is_concurrent, result, delay }: StepRequest,
+        StepRequest { lease, operation, number, within, result, delay }: &StepRequest,
         signal: Option<&(Instant, Box<RawValue>)>,
         now: Instant,
     ) -> Result<(Option<Box<RawValue>>, Option<Instant>), JobsError> {
-        let (kind, step) = (operation.kind, (operation, number));
+        let (kind, step) = (operation.kind, (operation.clone(), *number));
         let record = match self.job.steps.get_mut(&step) {
             Some(record) => record,
             None if kind == OperationKind::Step && result.is_none() => return Ok((None, None)),
             None => {
                 self.job.run_version.clone_from(&self.version);
-                self.job.steps.entry(step).or_insert(Record { delivery: lease.delivery, is_concurrent, deadline: delay.map(|delay| now + delay), result: None })
+                self.job.steps.entry(step).or_insert(Record { delivery: lease.delivery, within: within.clone(), deadline: delay.map(|delay| now + delay), result: None })
             }
         };
         record.delivery = lease.delivery;
         let is_due = record.deadline.is_some_and(|due| due <= now);
         record.result = match (record.result.take(), kind) {
             (Some(recorded), _) => Some(recorded),
-            (None, OperationKind::Step) => result,
+            (None, OperationKind::Step) => result.clone(),
             (None, OperationKind::Sleep) => is_due.then(|| to_raw_value(&true)).transpose()?,
             (None, OperationKind::Wait) => {
                 let received = signal.filter(|(sent, _)| record.deadline >= Some(*sent)).map(|(_, payload)| SignalResult::Signal(payload.clone()));
@@ -176,7 +176,7 @@ impl Store for MemoryQueue {
         ready(self.locked(|state, now| state.enqueue_scheduled(name, due, now)))
     }
 
-    fn record_step(&self, request: StepRequest) -> impl Future<Output = Recorded> + Send { ready(self.locked(|state, now| state.record_step(request, now.at))) }
+    fn record_step(&self, step: &StepRequest) -> impl Future<Output = Recorded> + Send { ready(self.locked(|state, now| state.record_step(step, now.at))) }
 }
 
 impl State {
@@ -281,7 +281,7 @@ impl State {
 
     fn update(&mut self, lease: &Lease, change: &DeliveryChange, config: &WorkerConfig, now: Moment) -> LeaseStatus {
         let Some(held) = self.held.remove(&lease.delivery) else { return LeaseStatus::Lost };
-        let is_unread = held.job.steps.values().any(|record| !record.is_concurrent && record.delivery != lease.delivery);
+        let is_unread = held.job.steps.values().any(|record| record.within.is_none() && record.delivery != lease.delivery);
         match change {
             DeliveryChange::Renew => {
                 let until = now.at + config.lease.get();
@@ -302,14 +302,14 @@ impl State {
 
     // --- [WORKFLOWS]
 
-    fn record_step(&mut self, request: StepRequest, now: Instant) -> Recorded {
-        let lease = request.lease;
-        if request.operation.kind == OperationKind::Wait {
+    fn record_step(&mut self, step: &StepRequest, now: Instant) -> Recorded {
+        let lease = step.lease;
+        if step.operation.kind == OperationKind::Wait {
             self.delete_expired_signals(now);
         }
         let held = self.held.get_mut(&lease.delivery).ok_or_else(|| lease.lost())?;
-        let signal = self.signals.get(&request.operation.name);
-        let (recorded, deadline) = held.record(request, signal, now)?;
+        let signal = self.signals.get(&step.operation.name);
+        let (recorded, deadline) = held.record(step, signal, now)?;
         if recorded.is_none()
             && let Some(visible) = deadline
             && let Some(Held { job, .. }) = self.held.remove(&lease.delivery)

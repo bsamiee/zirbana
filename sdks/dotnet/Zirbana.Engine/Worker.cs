@@ -1,9 +1,9 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
-using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -25,7 +25,7 @@ public sealed record Outcome
 
     internal string Json { get; }
 
-    public static Outcome Retry(TimeSpan? delay = null, string? reason = null) => new(new JsonObject { ["retry"] = Explained(new() { ["delay"] = delay is { } length ? Line.Ahead(length) : null }, reason) });
+    public static Outcome Retry(TimeSpan? delay = null, string? reason = null) => new(new JsonObject { ["retry"] = Explained(new() { ["delay"] = delay is { } length ? Line.Text(length) : null }, reason) });
 
     public static Outcome Failed(string? reason = null) => new(new JsonObject { ["failed"] = Explained([], reason) });
 
@@ -123,24 +123,22 @@ internal static class Line
     internal static JsonObject Stated(params IEnumerable<(string Name, JsonNode? Value)> fields) =>
         new(from field in fields where field.Value is not null select KeyValuePair.Create(field.Name, field.Value));
 
-    internal static JsonNode Ahead(TimeSpan length) => $"{long.Max(1, length.Ticks / TimeSpan.TicksPerMicrosecond)}us";
+    internal static JsonNode Text(TimeSpan length) => $"{length.Ticks / TimeSpan.TicksPerMicrosecond}us";
 
     internal static JsonNode? Duration(TimeSpan? stated, [CallerArgumentExpression(nameof(stated))] string? name = null)
     {
         if (stated is not { } length) return null;
         ArgumentOutOfRangeException.ThrowIfLessThan(length, TimeSpan.FromMicroseconds(1), name);
-        return Ahead(length);
+        return Text(length);
     }
 }
 
-internal sealed record Recorded(string Delivery, int Request, JsonElement Result = default);
-
-internal sealed record Refused(string Delivery, string Code);
+internal sealed record Answer(string Delivery, int Request, JsonElement Result = default, string? Reason = null);
 
 internal sealed record Cancellation(string Delivery, string Reason);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-internal sealed record WorkerEvent(Job<JsonElement>? Work = null, Recorded? Recorded = null, Refused? Refused = null, Cancellation? Cancel = null);
+internal sealed record WorkerEvent(Job<JsonElement>? Work = null, Answer? Recorded = null, Answer? Refused = null, Cancellation? Cancel = null);
 
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web, MaxDepth = int.MaxValue, RespectNullableAnnotations = true, RespectRequiredConstructorParameters = true)]
 [JsonSerializable(typeof(WorkerEvent))]
@@ -161,19 +159,19 @@ public sealed record Job<TMessage>(string Id, int Attempt, DateTimeOffset Enqueu
     }
 
     public async Task<TResult> StepAsync<TResult>(string name, Func<Task<TResult>> effect) => Operations.Read<TResult>(
-        await Operations.PerformAsync("step", ("name", name), async () => Operations.Node(await effect().ConfigureAwait(false))).ConfigureAwait(false));
+        await Operations.CallAsync("step", name, async () => Operations.Node(await effect().ConfigureAwait(false))).ConfigureAwait(false));
 
-    public async Task StepAsync(string name, Func<Task> effect) => await Operations.PerformAsync("step", ("name", name), async () =>
+    public async Task StepAsync(string name, Func<Task> effect) => await Operations.CallAsync("step", name, async () =>
     {
         await effect().ConfigureAwait(false);
         return null;
     }).ConfigureAwait(false);
 
-    public async Task SleepAsync(TimeSpan duration) => await Operations.PerformAsync("sleep", ("duration", Line.Ahead(duration))).ConfigureAwait(false);
+    public async Task SleepAsync(TimeSpan duration) => await Operations.CallAsync("sleep", "sleep", delay: duration).ConfigureAwait(false);
 
     public async Task<TSignal> WaitAsync<TSignal>(string name, TimeSpan timeout)
     {
-        JsonElement answer = await Operations.PerformAsync("wait", ("name", name), timeout: Line.Ahead(timeout)).ConfigureAwait(false);
+        JsonElement answer = await Operations.CallAsync("wait", name, delay: timeout).ConfigureAwait(false);
         return answer.ValueKind is JsonValueKind.Object ? Operations.Read<TSignal>(answer.GetProperty("signal")) : throw new TimeoutException($"No signal {name} arrived within {timeout}");
     }
 
@@ -182,24 +180,14 @@ public sealed record Job<TMessage>(string Id, int Attempt, DateTimeOffset Enqueu
 
 internal sealed class Operations(Job<JsonElement> delivered, WorkerOptions options, ChannelWriter<JsonNode> requests)
 {
-    private readonly Dictionary<int, TaskCompletionSource<JsonElement>> asked = [];
+    private readonly ConcurrentDictionary<int, TaskCompletionSource<Answer>> asked = new();
+    private readonly ConcurrentBag<Task> calls = [];
+    private readonly Lock ending = new();
     private readonly CancellationTokenSource cancellation = new();
-    private readonly AsyncLocal<Scope?> performing = new();
-    private readonly Scope handling = new();
+    private readonly AsyncLocal<int?> performing = new();
     private Task cancelling = Task.CompletedTask;
-    private Exception? failure;
-    private Exception? over;
-    private bool isSuspended;
+    private string? over;
     private int count;
-
-    private sealed class Scope(string? step = null)
-    {
-        internal string? Step => step;
-
-        internal Task Ready { get; set; } = Task.CompletedTask;
-
-        internal Task Unfinished { get; set; } = Task.CompletedTask;
-    }
 
     internal async Task RunAsync<TMessage>(string source, Func<Job<TMessage>, CancellationToken, Task<Outcome>> handler)
     {
@@ -211,8 +199,6 @@ internal sealed class Operations(Job<JsonElement> delivered, WorkerOptions optio
         {
             Job<TMessage> job = new(delivered.Id, delivered.Attempt, delivered.Enqueued, delivered.Headers, Read<TMessage>(delivered.Payload), delivered.Position) { Delivery = delivered.Delivery, Operations = this };
             outcome = await handler(job, cancellation.Token).ConfigureAwait(false);
-            await handling.Unfinished.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-            if (outcome == Outcome.Completed && (over ?? failure) is { } unfinished) ExceptionDispatchInfo.Throw(unfinished);
         }
         catch (OperationCanceledException) when (over is not null)
         {
@@ -220,57 +206,45 @@ internal sealed class Operations(Job<JsonElement> delivered, WorkerOptions optio
         }
         catch (Exception error)
         {
-            outcome = Outcome.Retry(reason: $"{error.GetType()}: {error.Message}");
+            outcome = Outcome.Retry(reason: Explained(error));
             Report(error, activity);
         }
 
-        await handling.Unfinished.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-        if (over?.InnerException is { } refusal) Report(refusal, activity);
-        lock (asked)
+        await Task.WhenAll(calls).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        string? reason;
+        lock (ending)
         {
-            over ??= new InvalidOperationException($"The handler of job {delivered} has ended");
+            reason = over;
+            over ??= "its handler has returned";
         }
 
-        if (!isSuspended) requests.TryWrite(Line.Stated(("complete", Line.Stated(("id", delivered.Id), ("delivery", delivered.Delivery), ("outcome", JsonNode.Parse(outcome.Json))))));
+        if (reason is not null && outcome == Outcome.Completed) outcome = Outcome.Retry();
+        if (reason is not "suspended") requests.TryWrite(Line.Stated(("complete", Line.Stated(("id", delivered.Id), ("delivery", delivered.Delivery), ("outcome", JsonNode.Parse(outcome.Json))))));
         await cancelling.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         cancellation.Dispose();
     }
 
-    internal Task<JsonElement> PerformAsync(string kind, (string Name, JsonNode? Value) subject, Func<Task<JsonNode?>>? effect = null, JsonNode? timeout = null)
+    internal Task<JsonElement> CallAsync(string kind, string name, Func<Task<JsonNode?>>? effect = null, TimeSpan? delay = null)
     {
-        Scope scope = performing.Value ?? handling;
-        if (effect is null && scope.Step is { } step) throw new InvalidOperationException($"The effect of step {step} asks for {kind} {subject.Value}. Ask for it after the step");
-        lock (asked)
-        {
-            int request = ++count;
-            JsonObject line = new() { [kind] = Line.Stated(("delivery", delivered.Delivery), ("request", request), subject, ("timeout", timeout)) };
-            Task<JsonElement> operation = OperateAsync(line, kind, request, effect is null ? scope.Unfinished : scope.Ready, effect is null ? SuspendAsync : () => PerformedAsync($"{subject.Value}", effect));
-            scope.Unfinished = Task.WhenAll(scope.Unfinished, operation);
-            if (effect is null) scope.Ready = operation;
-            return operation;
-        }
+        int request = Interlocked.Increment(ref count);
+        Task<JsonElement> call = PerformAsync(request, effect, Line.Stated(
+            ("delivery", delivered.Delivery),
+            ("request", request),
+            ("within", performing.Value),
+            ("operation", Line.Stated(("kind", kind), ("name", name))),
+            ("delay", delay is { } length ? Line.Text(length) : null)));
+        calls.Add(call);
+        return call;
     }
 
-    internal void Answer(int request, JsonElement result)
-    {
-        lock (asked)
-        {
-            if (asked.Remove(request, out TaskCompletionSource<JsonElement>? answer)) answer.SetResult(result);
-        }
-    }
+    internal void Receive(Answer answer) => asked.GetValueOrDefault(answer.Request)?.TrySetResult(answer);
 
-    internal void End(string reason, Exception? refusal = null)
+    internal void End(string reason)
     {
-        lock (asked)
+        lock (ending)
         {
             if (over is not null) return;
-            over = new OperationCanceledException($"The attempt is over: {reason}", refusal, cancellation.Token);
-            foreach (TaskCompletionSource<JsonElement> answer in asked.Values)
-            {
-                answer.SetException(over);
-            }
-
-            asked.Clear();
+            over = reason;
             cancelling = cancellation.CancelAsync();
         }
     }
@@ -283,52 +257,32 @@ internal sealed class Operations(Job<JsonElement> delivered, WorkerOptions optio
     [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "An app compiled ahead of time reads types from the resolver of its options alone, and any other type is refused by name")]
     internal JsonNode? Node<TValue>(TValue value) => JsonSerializer.SerializeToNode(value, options.Json);
 
-    private async Task<JsonElement> OperateAsync(JsonObject line, string kind, int request, Task earlier, Func<Task<JsonNode?>> effect)
+    private static string Explained(Exception error) => $"{error.GetType()}: {error.Message}";
+
+    private async Task<JsonElement> PerformAsync(int request, Func<Task<JsonNode?>>? effect, JsonObject call)
     {
-        await earlier.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         try
         {
-            if (failure is { } failed) ExceptionDispatchInfo.Throw(failed);
-            JsonElement recorded = await AskAsync(line, request).ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
-            if (recorded.ValueKind is not JsonValueKind.Undefined) return recorded;
-            JsonObject finished = (JsonObject)line.DeepClone();
-            finished[kind]!["result"] = await effect().ConfigureAwait(false);
-            return await AskAsync(finished, request).ConfigureAwait(false);
+            JsonElement recorded = await AskAsync(request, call.DeepClone()).ConfigureAwait(false);
+            if (effect is null || recorded.ValueKind is not JsonValueKind.Undefined) return recorded;
+            performing.Value = request;
+            call["result"] = await effect().ConfigureAwait(false);
+            return await AskAsync(request, call).ConfigureAwait(false);
         }
         catch (Exception error)
         {
-            Interlocked.CompareExchange(ref failure, error, null);
+            if (over is null) requests.TryWrite(Line.Stated(("failed", Line.Stated(("delivery", delivered.Delivery), ("request", request), ("reason", Explained(error))))));
             throw;
         }
     }
 
-    private Task<JsonElement> AskAsync(JsonObject line, int request)
+    private async Task<JsonElement> AskAsync(int request, JsonNode call)
     {
-        lock (asked)
-        {
-            if (over is not null) ExceptionDispatchInfo.Throw(over);
-            TaskCompletionSource<JsonElement> answer = asked[request] = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            requests.TryWrite(line);
-            return answer.Task;
-        }
-    }
-
-    private async Task<JsonNode?> PerformedAsync(string step, Func<Task<JsonNode?>> effect)
-    {
-        Scope scope = performing.Value = new(step);
-        Task<JsonNode?> running = effect();
-        await ((Task)running).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-        await scope.Unfinished.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
-        JsonNode? result = await running.ConfigureAwait(false);
-        await scope.Unfinished.ConfigureAwait(false);
-        return result;
-    }
-
-    private Task<JsonNode?> SuspendAsync()
-    {
-        isSuspended = true;
-        End("suspended");
-        return Task.FromResult<JsonNode?>(null);
+        if (over is { } reason) throw new OperationCanceledException($"The attempt is over: {reason}");
+        TaskCompletionSource<Answer> received = asked[request] = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        requests.TryWrite(Line.Stated(("ask", call)));
+        Answer answer = await received.Task.WaitAsync(cancellation.Token).ConfigureAwait(false);
+        return answer.Reason is { } refusal ? throw new EngineException(refusal) : answer.Result;
     }
 
     private void Report(Exception error, Activity? activity)
@@ -420,11 +374,8 @@ public sealed partial class Engine
                         Operations operations = new(job, options, requests.Writer);
                         held[job.Delivery] = (Task.Run(() => operations.RunAsync(source.Name, handler), CancellationToken.None), operations);
                         break;
-                    case { Recorded: { } recorded }:
-                        held.GetValueOrDefault(recorded.Delivery).Operations?.Answer(recorded.Request, recorded.Result);
-                        break;
-                    case { Refused: { } refused }:
-                        held.GetValueOrDefault(refused.Delivery).Operations?.End(refused.Code, new EngineException($"The engine refused an operation of the job: {refused.Code}"));
+                    case { Recorded: var recorded, Refused: var refused } when (recorded ?? refused) is { } answer:
+                        held.GetValueOrDefault(answer.Delivery).Operations?.Receive(answer);
                         break;
                     case { Cancel: { } cancelled }:
                         held.GetValueOrDefault(cancelled.Delivery).Operations?.End(cancelled.Reason);

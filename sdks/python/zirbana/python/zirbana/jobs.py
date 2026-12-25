@@ -7,7 +7,6 @@ from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from functools import partial
 from importlib import import_module
 from itertools import count
 import json
@@ -26,7 +25,7 @@ from zirbana.engine import Engine
 
 # --- [VALUES] ---------------------------------------------------------------------------
 
-_handling: Final[ContextVar[_Scope | None]] = ContextVar("handling", default=None)
+_performing: Final[ContextVar[tuple[_Attempt, int | None] | None]] = ContextVar("performing", default=None)
 
 # --- [TYPES] ----------------------------------------------------------------------------
 
@@ -153,11 +152,11 @@ class Job[Message = object]:
 
     async def step[Result](self, name: str, effect: Callable[[], Awaitable[Result]], /) -> Result:
         """Run an effect once for the job and return its result as JSON gives it back. Steps run side by side, also inside the effect of another."""
-        return cast("Result", await _Scope.of(self).perform("step", effect, name=name))
+        return cast("Result", await _perform(self, "step", name, effect))
 
     async def sleep(self, duration: timedelta, /) -> None:
         """Suspend the job once the steps before are recorded. This attempt is cancelled, and one after the duration passes the sleep."""
-        await _Scope.of(self).perform("sleep", duration=_ahead(duration))
+        await _perform(self, "sleep", delay=duration)
 
     async def wait(self, name: str, /, *, timeout: timedelta) -> Any:
         """Suspend the job as `sleep` does, until its queue receives a signal of this name.
@@ -168,7 +167,7 @@ class Job[Message = object]:
         Raises:
             TimeoutError: If no signal arrived in time.
         """
-        match await _Scope.of(self).perform("wait", name=name, timeout=_ahead(timeout)):
+        match await _perform(self, "wait", name, delay=timeout):
             case {"signal": payload}:
                 return payload
             case _:
@@ -178,128 +177,89 @@ class Job[Message = object]:
 type Handler[Message = object] = Callable[[Job[Message]], Awaitable[Retry | Failed | None]]
 
 
-class _Scope:
-    """The operations of a handler, or of the effect of one of its steps. Steps run side by side, and a sleep or wait runs alone."""
-
-    def __init__(self, attempt: _Attempt, step: str | None = None) -> None:
-        self.attempt = attempt
-        self.step = step
-        self.unfinished: dict[asyncio.Future[None], bool] = {}
-        self.failure: BaseException | None = None
-
-    @staticmethod
-    def of(job: Job[Any]) -> _Scope:
-        match _handling.get():
-            case _Scope() as scope if scope.attempt.job.delivery == job.delivery:
-                return scope
-            case _:
-                raise RuntimeError(f"Job {job.id} can only be suspended or take a step in its own handler")
-
-    async def run[Result](self, body: Callable[[], Awaitable[Result]]) -> Result:
-        """Return after the last operation the body asked for."""
-        with _handling.set(self):
-            try:
-                return await body()
-            finally:
-                while self.unfinished:
-                    await asyncio.wait(self.unfinished)
-
-    async def perform(self, kind: str, effect: Callable[[], Awaitable[object]] | None = None, **terms: str) -> Any:
-        """Ask for a recorded result, or run the effect and record its own. Without an effect, the engine has suspended the job."""
-        if effect is None and self.step is not None:
-            raise RuntimeError(f"The effect of step {self.step} asks for {kind} {terms}. Ask for it after the step")
-        earlier = [operation for operation, is_alone in self.unfinished.items() if is_alone or effect is None]
-        finished = asyncio.get_running_loop().create_future()
-        self.unfinished[finished] = effect is None
-        request = self.attempt.requested()
-        try:
-            if earlier:
-                await asyncio.wait(earlier)
-            if self.failure is not None:
-                raise self.failure
-            answer = await self.attempt.ask(kind, request=request, **terms)
-            if "result" not in answer:
-                result = await (self.attempt.suspend() if effect is None else self.recordable(terms["name"], effect))
-                answer = await self.attempt.ask(kind, request=request, **terms, result=result)
-            return answer["result"]
-        except BaseException as failure:
-            is_cut = isinstance(failure, asyncio.CancelledError)
-            self.failure = self.failure or (RuntimeError(f"The {kind} {terms} was cancelled before it finished") if is_cut else failure)
-            raise
-        finally:
-            del self.unfinished[finished]
-            finished.set_result(None)
-
-    async def recordable(self, step: str, effect: Callable[[], Awaitable[object]]) -> object:
-        """Return the result of an effect whose own steps all passed."""
-        scope = _Scope(self.attempt, step)
-        result = await scope.run(effect)
-        if scope.failure is not None:
-            raise scope.failure
-        return result
-
-
 class _Attempt:
-    """A delivery in its handler's task, and the requests that wait for an answer of the engine."""
+    """A delivery in its handler's task, and its calls to the engine."""
 
     def __init__(self, job: Job[Any], write: Callable[[object], None]) -> None:
         self.job = job
         self.write = write
-        self.numbers = count(1)
+        self.requests = count(1)
         self.answers: dict[int, asyncio.Future[Mapping[str, Any]]] = {}
+        self.calls: set[asyncio.Future[None]] = set()
         self.tasks: WeakSet[asyncio.Task[Any]] = WeakSet()
         self.cut: asyncio.CancelledError | None = None
-        self.is_suspended = False
 
     async def run(self, handler: Handler[Any]) -> None:
-        """Send the outcome of the delivery, however its handler ends."""
+        """Send the outcome of the delivery once its last call has ended."""
         task = cast("asyncio.Task[None]", asyncio.current_task())
         self.tasks.add(task)
-        scope = _Scope(self)
+        _performing.set((self, None))
         try:
             if "opentelemetry.trace" in sys.modules:
                 context = import_module("opentelemetry.context")
                 context.attach(import_module("opentelemetry.propagate").extract(self.job.headers, context.Context()))
-            outcome = await scope.run(partial(handler, self.job))
-            if not isinstance(outcome, Retry | Failed) and (self.cut or scope.failure or task.cancelling()):
-                raise self.cut or scope.failure or asyncio.CancelledError
+            try:
+                outcome = await handler(self.job)
+            finally:
+                while self.calls:
+                    await asyncio.wait(self.calls)
+            if not isinstance(outcome, Retry | Failed) and (self.cut or task.cancelling()):
+                raise self.cut or asyncio.CancelledError
             settled = _settled(outcome)
         except KeyboardInterrupt, SystemExit:
             raise
         except BaseException as failure:
             is_cut = isinstance(failure, asyncio.CancelledError) and task.cancelling()
-            settled = _settled(Retry(reason=None if is_cut else "".join(format_exception_only(failure, show_group=True)).strip()))
+            settled = _settled(Retry(reason=None if is_cut else _explained(failure)))
             if not is_cut:
                 logging.getLogger(__name__).exception("Job %s attempt %s failed", self.job.id, self.job.attempt)
-        if not self.is_suspended:
+        if str(self.cut) != "suspended":
             self.write({"complete": {"id": self.job.id, "delivery": self.job.delivery, "outcome": settled}})
 
-    def requested(self) -> int:
-        """Number a request, and let the end of the attempt reach the task that makes it."""
-        self.tasks.add(cast("asyncio.Task[Any]", asyncio.current_task()))
-        return next(self.numbers)
-
-    async def ask(self, kind: str, *, request: int, **terms: object) -> Mapping[str, Any]:
+    async def ask(self, request: int, call: object) -> Mapping[str, Any]:
+        """Return the engine's answer to a call, or raise its refusal."""
         if self.cut is not None:
             raise self.cut
-        self.write({kind: {"delivery": self.job.delivery, "request": request, **terms}})
-        self.answers[request] = asyncio.get_running_loop().create_future()
-        try:
-            return await self.answers[request]
-        finally:
-            del self.answers[request]
-
-    async def suspend(self) -> None:
-        self.is_suspended = True
-        self.end("suspended")
-        await asyncio.sleep(0)
+        self.write({"ask": call})
+        asked = self.answers[request] = asyncio.get_running_loop().create_future()
+        answer = await asked
+        if "reason" in answer:
+            raise RuntimeError(answer["reason"])
+        return answer
 
     def end(self, reason: str) -> None:
-        """Cancel the handler and its operations once, so that a second reason leaves their cleanup alone."""
+        """Cancel the handler and its calls once, so that a second reason leaves their cleanup alone."""
         if self.cut is None:
             self.cut = asyncio.CancelledError(reason)
             for task in self.tasks:
                 task.cancel(reason)
+
+
+async def _perform(job: Job[Any], kind: str, name: str = "sleep", effect: Callable[[], Awaitable[object]] | None = None, /, *, delay: timedelta | None = None) -> Any:
+    """Ask for a recorded result, or run the effect and record its own. The engine hears of a call that raises."""
+    attempt, within = _performing.get() or (None, None)
+    if attempt is None or attempt.job.delivery != job.delivery:
+        raise RuntimeError(f"Job {job.id} can only be suspended or take a step in its own handler")
+    request, ended = next(attempt.requests), asyncio.get_running_loop().create_future()
+    terms = {"within": within, "operation": {"kind": kind, "name": name}, "delay": None if delay is None else _duration(delay)}
+    call = {"delivery": job.delivery, "request": request, **{term: value for term, value in terms.items() if value is not None}}
+    attempt.calls.add(ended)
+    attempt.tasks.add(cast("asyncio.Task[Any]", asyncio.current_task()))
+    try:
+        answer = await attempt.ask(request, call)
+        if effect is not None and "result" not in answer:
+            with _performing.set((attempt, request)):
+                result = await effect()
+            answer = await attempt.ask(request, {**call, "result": result})
+        return answer["result"]
+    except BaseException as failure:
+        if attempt.cut is None:
+            reason = None if isinstance(failure, asyncio.CancelledError) else _explained(failure)
+            attempt.write({"failed": {"delivery": job.delivery, "request": request, **_reason(reason)}})
+        raise
+    finally:
+        attempt.calls.discard(ended)
+        ended.set_result(None)
 
 
 # --- [OPERATIONS] -----------------------------------------------------------------------
@@ -351,15 +311,14 @@ def _duration(value: timedelta, /) -> str:
     return f"{value // timedelta.resolution}us"
 
 
-def _ahead(value: timedelta, /) -> str:
-    """Encode the time until a moment. One that has passed is the shortest time ahead."""
-    return _duration(max(value, timedelta.resolution))
+def _explained(failure: BaseException, /) -> str:
+    return "".join(format_exception_only(failure, show_group=True)).strip()
 
 
 def _settled(outcome: object, /) -> object:
     match outcome:
         case Retry(delay, reason):
-            return {"retry": {"delay": None if delay is None else _ahead(delay), **_reason(reason)}}
+            return {"retry": {"delay": None if delay is None else _duration(delay), **_reason(reason)}}
         case Failed(reason):
             return {"failed": _reason(reason)}
         case _:
@@ -399,17 +358,13 @@ async def _serve(engine: Engine, opening: Mapping[str, Any], handler: Handler[An
                         case {"work": {"delivery": str(token), "enqueued": str(enqueued), **delivered}}:
                             attempts[token] = _Attempt(Job(**delivered, delivery=token, enqueued=datetime.fromisoformat(enqueued)), write)
                             handlers.create_task(attempts[token].run(handler), eager_start=True).add_done_callback(lambda _, token=token: attempts.pop(token))
-                        case {"recorded": {"delivery": token, "request": request, **answer}}:
-                            asked = attempts[token].answers.get(request) if token in attempts else None
+                        case {"recorded": {"delivery": token, "request": request, **answer}} | {"refused": {"delivery": token, "request": request, **answer}}:
+                            asked = attempts[token].answers.pop(request, None) if token in attempts else None
                             if asked is not None and not asked.done():
                                 asked.set_result(answer)
                         case {"cancel": {"delivery": token, "reason": reason}}:
                             if token in attempts:
                                 attempts[token].end(reason)
-                        case {"refused": {"delivery": token, "code": code}}:
-                            logging.getLogger(__name__).error("%s was refused: %s", attempts[token].job if token in attempts else f"Delivery {token}", code)
-                            if token in attempts:
-                                attempts[token].end(code)
                         case _:
                             raise ValueError("The line is outside the worker protocol")
             except (TypeError, ValueError) as cause:

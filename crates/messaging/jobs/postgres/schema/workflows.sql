@@ -2,7 +2,7 @@ create or replace function jobs.signal_lock(queue text, name text) returns bigin
     select hashtextextended(jsonb_build_array('jobs.signal', signal_lock.queue, signal_lock.name)::text, 0)
 $$;
 
-create or replace function jobs.record_step(id uuid, delivery uuid, kind jobs.operation_kind, name text, number bigint, is_concurrent boolean, result jsonb default null, delay interval default null)
+create or replace function jobs.record_step(id uuid, delivery uuid, kind jobs.operation_kind, name text, number bigint, within text, result jsonb default null, delay interval default null)
     returns jsonb language plpgsql set lock_timeout = '1s' as $$
 declare
     got record;
@@ -29,8 +29,8 @@ begin
     if reading is null and record_step.kind = 'step' then
         return null;
     end if;
-    insert into jobs.workflow_step (job, kind, name, number, delivery, is_concurrent, deadline, result)
-        select record_step.id, record_step.kind, record_step.name, record_step.number, record_step.delivery, record_step.is_concurrent, due, reading where met.result is null
+    insert into jobs.workflow_step (job, kind, name, number, delivery, within, deadline, result)
+        select record_step.id, record_step.kind, record_step.name, record_step.number, record_step.delivery, record_step.within, due, reading where met.result is null
         on conflict on constraint workflow_step_pkey do update set result = excluded.result;
     update jobs.job j set run_version = j.lease_version where j.id = record_step.id and met.job is null;
     if reading is null then

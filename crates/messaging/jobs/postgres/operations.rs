@@ -138,15 +138,14 @@ impl Schema {
         Ok(sqlx::query_scalar(self.sql("SELECT jobs.complete($1, $2)")).bind(lease.id).bind(lease.delivery).fetch_one(executor).await?)
     }
 
-    pub async fn step(&self, executor: impl PgExecutor<'_>, lease: &Lease, step: (&str, NonZero<u32>), is_concurrent: bool, result: Option<&RawValue>) -> Result<Option<Box<RawValue>>, JobsError> {
-        let (name, number) = step;
+    pub async fn step(&self, executor: impl PgExecutor<'_>, lease: &Lease, (name, number): (&str, NonZero<u32>), result: Option<&RawValue>) -> Result<Option<Box<RawValue>>, JobsError> {
         let operation = Operation { kind: OperationKind::Step, name: name.to_owned() };
-        self.record_step(executor, &StepRequest { lease: *lease, operation, number, is_concurrent, result: result.map(ToOwned::to_owned), delay: None }).await
+        self.record_step(executor, &StepRequest { lease: *lease, operation, number, within: None, result: result.map(ToOwned::to_owned), delay: None }).await
     }
 
-    pub(super) async fn record_step(&self, executor: impl PgExecutor<'_>, StepRequest { lease, operation, number, is_concurrent, result, delay }: &StepRequest) -> Recorded {
+    pub(super) async fn record_step(&self, executor: impl PgExecutor<'_>, StepRequest { lease, operation, number, within, result, delay }: &StepRequest) -> Recorded {
         let recorded = sqlx::query_scalar::<_, Option<Json<Box<RawValue>>>>(self.sql("SELECT jobs.record_step($1, $2, $3::jobs.operation_kind, $4, $5, $6, $7, $8)"));
-        let recorded = recorded.bind(lease.id).bind(lease.delivery).bind(operation.kind).bind(&operation.name).bind(NonZero::<i64>::from(*number)).bind(is_concurrent);
+        let recorded = recorded.bind(lease.id).bind(lease.delivery).bind(operation.kind).bind(&operation.name).bind(NonZero::<i64>::from(*number)).bind(within);
         Ok(recorded.bind(result.as_deref().map(Json)).bind(*delay).fetch_one(executor).await?.map(|Json(value)| value))
     }
 
