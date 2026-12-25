@@ -104,7 +104,7 @@ What the change needs and `Evidence` does not list becomes part of the change. A
 
 ## [03]-[CHOICES]
 
-[Machines](../../../docs/design/machines.md#06-placement) lists the rules that rank machines. `Placement::choices` states the outcome for each workload: the machines with their copies, and for each other machine the reason, such as a shortage, a missing path, fewer copies kept running or a higher price.
+[Machines](../../../docs/design/machines.md#06-placement) lists the rules that rank machines. `Placement::choices` states for each workload its machines, and for each other machine the reason.
 
 Copies spread over the machines whose `Limits::failure_domain` you state, and one without it adds no domain. Prices decide only among machines on which nothing else runs, and not at all while one of these has no price or another currency.
 
@@ -138,7 +138,7 @@ Pass the names that servers and databases already have as `NativeNames`. The lib
 
 `connection::Bindings` finds the server or process behind each request. `Bindings::connect` turns the requests of an app into its environment variables, once you pass the published ports or endpoint of each server and its passwords. `Bindings::authorities` returns the certificate files that the URLs of managed databases refer to.
 
-Self-hosted servers run the images pinned in [`images.toml`](images.toml). A definition that states another `major` for one of them is refused. So is a database name with `/`, `?`, `#` or a line break, as clients read such a connection URL in different ways. `postgres::image` and `postgres::parameters` give the image and settings for the extensions its databases request.
+Self-hosted servers run the images pinned in [`images.toml`](images.toml). `postgres::image` and `postgres::parameters` give the image and settings for the extensions its databases request.
 
 ## [06]-[THIS_COMPUTER]
 
