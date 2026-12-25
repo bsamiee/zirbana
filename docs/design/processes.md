@@ -43,14 +43,14 @@ In a named environment, a path that the image declares as `VOLUME` is kept in a 
 
 Routes send requests to a new copy once it is ready.
 
-| [INDEX] | [READY]                    | [PASSES]                                      | [AFTERWARDS]                 |
-| :-----: | :------------------------- | :-------------------------------------------- | :--------------------------- |
-|  [01]   | `{ http: '/health' }`      | Request to `port` gets a status below 400     | Not asked after the release  |
-|  [02]   | `{ tcp: 8080 }`            | Port accepts a connection                     | Not asked after the release  |
-|  [03]   | `{ exec: ['./ready.sh'] }` | Command in the container exits with 0         | Docker repeats it            |
-|  [04]   | Nothing, image has a check | Check of the image passes                     | Docker repeats it            |
-|  [05]   | Nothing, with a `port`     | Port accepts a connection                     | Not asked after the release  |
-|  [06]   | Nothing, without a `port`  | Program started                               | Not asked after the release  |
+| [INDEX] | [READY]                    | [PASSES]                                  | [AFTERWARDS]                |
+| :-----: | :------------------------- | :---------------------------------------- | :-------------------------- |
+|  [01]   | `{ http: '/health' }`      | Request to `port` gets a status below 400 | Not asked after the release |
+|  [02]   | `{ tcp: 8080 }`            | Port accepts a connection                 | Not asked after the release |
+|  [03]   | `{ exec: ['./ready.sh'] }` | Command in the container exits with 0     | Docker repeats it           |
+|  [04]   | Nothing, image has a check | Check of the image passes                 | Docker repeats it           |
+|  [05]   | Nothing, with a `port`     | Port accepts a connection                 | Not asked after the release |
+|  [06]   | Nothing, without a `port`  | Program started                           | Not asked after the release |
 
 State `ready` for each process that has to load something before it can answer. With a `port` alone, a copy gets requests as soon as that port accepts a connection. A worker without a port counts as ready once it runs, also when it ends right after. To ask on another port, write it before the path, as in `:9100/health`. Requests and connections reach the container through its network address, which a program that listens on `127.0.0.1` alone does not answer.
 
@@ -140,7 +140,7 @@ When nothing declares a daemon any more, it is stopped, and its unit, variables 
 | :-----: | :---------------- | :--------------------------------------------------- | :------------------------------------------ |
 |  [01]   | Process           | Starts again after 100 ms, doubling up to one minute | Starts with Docker                          |
 |  [02]   | Task              | Stays ended                                          | Stays ended                                 |
-|  [03]   | Container         | Like a process, unless `keep.restart` differs        | Starts with Docker, with restart `always`   |
+|  [03]   | Container         | Like a process                                       | Starts with Docker                          |
 |  [04]   | Daemon, `systemd` | After a failure, 1 second doubling up to 32          | Starts at boot, or at login in user scope   |
 |  [05]   | Daemon, `launchd` | After a failure, every 10 seconds at most            | Starts at login, or at boot in system scope |
 
@@ -150,7 +150,7 @@ When a machine restarts, Docker starts everything at once. No task runs, no chec
 
 Routes lead to the address each copy had when it was released. When a container starts again, Docker can give it another address, or another port if the proxy is on a different machine. If a route fails after a crash or a reboot, run `apply`, which reads the addresses again. `plan` does not show the difference.
 
-Declared containers are replaced like processes, but their old version is removed. With `lifetime: 'ephemeral'` or `keep: { start: 'manual' }`, Zirbana creates the container and leaves its start to you. Restart `on-failure` needs `manual`, as Docker does not start such a container after a reboot.
+Declared containers are replaced like processes, but their old version is removed. Everything declared runs from the end of `apply` or the start of `up`, until its declaration goes or its `lifetime` ends.
 
 ## [07]-[NOT_BUILT]
 

@@ -8,7 +8,7 @@ use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zirbana::app::App;
-use zirbana::app::process::{Restart, Start, Supervision, Trigger};
+use zirbana::app::process::{Lifecycle, Restart, Start, Supervision, Trigger};
 use zirbana::container::Container;
 use zirbana::daemon::{Daemon, Scope};
 use zirbana::environment::Environment;
@@ -359,7 +359,7 @@ pub(crate) fn joined(left: Value, right: Value) -> Value {
 pub(crate) fn services<'held, P: 'held, On: Serialize + 'held>(
     on: &Name,
     instances: &[&Instance<P>],
-    containers: impl IntoIterator<Item = &'held Container<Supervision<Start, Restart, NonZero<u16>>, On>>,
+    containers: impl IntoIterator<Item = &'held Container<Lifecycle<NonZero<u16>>, On>>,
     record: &Services,
     includes: &impl Fn(&Address) -> bool,
 ) -> Result<Vec<Wanted>, DeploymentError> {

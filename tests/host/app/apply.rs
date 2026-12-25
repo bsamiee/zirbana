@@ -21,34 +21,20 @@ async fn apply_changes_only_declared_containers_and_converges_to_an_empty_projec
                 "env":{"REVISION":revision}, "keep":{"ready":{"exec":["test","-s","/tmp/loaded"],"within":"20s"}}
             })
         };
-        let cache = |restart| {
-            json!({
-                "id":"container:cache", "image":BASE, "command":["sleep","3600"], "keep":{"start":"manual","restart":restart}
-            })
-        };
-        let first = json!([
-            search("amber"), cache("always"),
-            {"id":"container:old","image":BASE,"command":["sleep","3600"]},
-            {"id":"container:temp","image":BASE,"command":["sleep","3600"],"lifetime":"ephemeral","keep":{"restart":"never"}}
-        ]);
-        let next = json!([search("indigo"), cache("never")]);
-        case.apply(first).await?;
-        let (serving, manual, old, temp) = tokio::join!(case.inspect("search"), case.inspect("cache"), case.inspect("old"), case.inspect("temp"));
-        let (serving, manual, old, temp) = (serving?, manual?, old?, temp?);
+        let sleeping = |name| json!({"id":format!("container:{name}"),"image":BASE,"command":["sleep","3600"]});
+        let next = json!([search("indigo"), sleeping("cache")]);
+        case.apply(json!([search("amber"), sleeping("cache"), sleeping("old")])).await?;
+        let (serving, cache, old) = tokio::join!(case.inspect("search"), case.inspect("cache"), case.inspect("old"));
+        let (serving, cache, old) = (serving?, cache?, old?);
         let policy = |held: &ContainerInspectResponse| held.host_config.as_ref().and_then(|host| host.restart_policy.as_ref()).and_then(|policy| policy.name);
-        assert_eq!([&serving, &manual, &old, &temp].map(running), [Some(true), Some(false), Some(true), Some(false)]);
-        assert_eq!(policy(&manual), Some(RestartPolicyNameEnum::UNLESS_STOPPED));
-        assert_eq!(temp.host_config.as_ref().and_then(|host| host.auto_remove), Some(true));
+        assert_eq!([&serving, &cache, &old].map(|held| (running(held), policy(held))), [(Some(true), Some(RestartPolicyNameEnum::UNLESS_STOPPED)); 3]);
         assert_eq!(native(&["exec", id(&serving)?, "cat", "/tmp/loaded"]).await?, "amber");
-        case.docker.api().start_container(id(&temp)?, None).await?;
 
         case.apply(next.clone()).await?;
-        let (replacement, updated) = tokio::join!(case.inspect("search"), case.inspect("cache"));
-        let (replacement, updated) = (replacement?, updated?);
-        assert_eq!((id(&updated)?, running(&updated), policy(&updated)), (id(&manual)?, Some(false), Some(RestartPolicyNameEnum::NO)));
+        let replacement = case.inspect("search").await?;
         assert_ne!(id(&replacement)?, id(&serving)?);
         assert_eq!(native(&["exec", id(&replacement)?, "cat", "/tmp/loaded"]).await?, "indigo");
-        removed(&case.docker, [&serving, &old, &temp].into_iter().map(|held| id(held).map(str::to_owned)).collect::<Result<_, _>>()?).await?;
+        removed(&case.docker, [&serving, &old].into_iter().map(|held| id(held).map(str::to_owned)).collect::<Result<_, _>>()?).await?;
         let (search_name, cache_name) = (case.name("search"), case.name("cache"));
         assert_eq!(case.containers().await?, BTreeSet::from([search_name.clone(), cache_name.clone()]));
 
@@ -61,8 +47,8 @@ async fn apply_changes_only_declared_containers_and_converges_to_an_empty_projec
         );
         assert!(changes.iter().any(|change| matches!(change, Change::Keep { spec, update: None, run: None, .. } if spec.name == cache_name)), "{plan:?}");
         case.execute(plan).await.map_err(|errors| format!("{errors:?}"))?;
-        let (kept, stopped) = tokio::join!(case.inspect("search"), case.inspect("cache"));
-        assert_eq!((id(&kept?)?, id(&stopped?)?), (id(&replacement)?, id(&manual)?));
+        let kept = tokio::join!(case.inspect("search"), case.inspect("cache"));
+        assert_eq!((id(&kept.0?)?, id(&kept.1?)?), (id(&replacement)?, id(&cache)?));
 
         case.apply(json!([])).await?;
         let empty = case.plan(json!([])).await?;
@@ -132,11 +118,11 @@ async fn acquisition_rejects_a_pulled_image_that_lacks_the_planned_digest() -> R
 }
 
 #[tokio::test]
-async fn a_stale_plan_recreates_an_auto_removed_container_and_leaves_its_deleted_sibling_gone() -> Result<(), Box<dyn Error>> {
+async fn a_stale_plan_recreates_a_container_that_is_gone_and_leaves_its_deleted_sibling_gone() -> Result<(), Box<dyn Error>> {
     Box::pin(trial("apply-gone", async |case| {
         let row = |name, revision| {
             json!({
-                "id":format!("container:{name}"), "image":BASE, "command":["true"], "env":{"REVISION":revision}, "lifetime":"ephemeral"
+                "id":format!("container:{name}"), "image":BASE, "command":["sleep","3600"], "env":{"REVISION":revision}
             })
         };
         case.apply(json!([row("changed", "amber"), row("dropped", "violet")])).await?;
@@ -147,15 +133,12 @@ async fn a_stale_plan_recreates_an_auto_removed_container_and_leaves_its_deleted
         let (changed_id, dropped_id) = (id(&changed)?, id(&dropped)?);
         assert!(changes(&plan).into_iter().any(|change| matches!(change, Change::Install(members) if members.first().predecessor.as_deref() == Some(changed_id))), "{plan:?}");
         assert!(changes(&plan).into_iter().any(|change| matches!(change, Change::Remove { id, .. } if id == dropped_id)), "{plan:?}");
-        case.docker.api().start_container(changed_id, None).await?;
-        case.docker.api().start_container(dropped_id, None).await?;
-        removed(&case.docker, vec![changed_id.to_owned(), dropped_id.to_owned()]).await?;
+        native(&["rm", "--force", changed_id, dropped_id]).await?;
 
         case.execute(plan).await.map_err(|errors| format!("apply with both predecessors removed: {errors:?}"))?;
         let held = case.inspect("changed").await?;
         assert_ne!(id(&held)?, changed_id);
-        assert_eq!(running(&held), Some(false));
-        assert_eq!(held.host_config.as_ref().and_then(|config| config.auto_remove), Some(true));
+        assert_eq!(running(&held), Some(true));
         assert!(held.config.and_then(|config| config.env).is_some_and(|env| env.iter().any(|value| value == "REVISION=indigo")));
         assert_eq!(case.containers().await?, BTreeSet::from([case.name("changed")]), "the removed sibling remains absent");
         let retry = case.plan(declaration).await?;

@@ -111,12 +111,29 @@ impl Trigger {
 }
 
 #[record(Default)]
-#[schemars(description = "Readiness and shutdown settings for an application process.")]
-pub struct Lifecycle {
-    #[schemars(description = "Readiness probe. By default the health check of the image decides, then a connection to `port`. A process with neither is ready once it runs.")]
-    pub ready: Option<Ready> = None,
+#[schemars(description = "Readiness and shutdown settings for an application process or container.", rename = "Lifecycle", bound = "P: Default, Ready<P>: JsonSchema")]
+#[serde(bound(deserialize = "Lifecycle<P>: Default, Ready<P>: Deserialize<'de>", serialize = "Ready<P>: Serialize"))]
+#[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
+pub struct Lifecycle<P = Option<NonZero<u16>>> {
+    #[schemars(description = "Readiness probe. By default the health check of the image decides, then a connection to `port`. Without either, it is ready once it runs.")]
+    pub ready: Option<Ready<P>> = None,
     #[schemars(description = "Shutdown signal and grace period.")]
     pub stop: Stop = Stop { .. },
+}
+
+impl Lifecycle {
+    #[must_use]
+    pub fn at(self, port: Option<NonZero<u16>>) -> Lifecycle<NonZero<u16>> { Lifecycle { ready: self.ready.and_then(|ready| ready.at(port)), stop: self.stop } }
+}
+
+impl<P> fmt::Display for Lifecycle<P>
+where Ready<P>: fmt::Display
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { ready, stop: Stop { signal, within } } = self;
+        let ready = ready.as_ref().map_or(Either::Left("ready by default"), Either::Right);
+        write!(f, "{ready}{}, stop within {within}", led(", stop with ", *signal))
+    }
 }
 
 // --- [SCHEDULES]
@@ -295,19 +312,18 @@ text! {
 // --- [SUPERVISION]
 
 #[record(Default)]
-#[schemars(description = "Startup, restart, readiness, and shutdown settings for a daemon or container.", rename = "Supervision")]
+#[schemars(description = "Startup, restart, readiness, and shutdown settings for a daemon.", rename = "Supervision")]
 #[schemars(bound = "S: JsonSchema + Default, R: JsonSchema + Default, P: Default, Ready<P>: JsonSchema")]
 #[serde(bound(deserialize = "S: Deserialize<'de>, R: Deserialize<'de>, Supervision<S, R, P>: Default, Ready<P>: Deserialize<'de>", serialize = "S: Serialize, R: Serialize, Ready<P>: Serialize"))]
 #[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
 pub struct Supervision<S = Option<Start>, R = Option<Restart>, P = Option<NonZero<u16>>> {
-    #[schemars(description = "Start automatically at login for user daemons and at boot for system daemons and persistent containers. Ephemeral containers start on request.")]
+    #[schemars(description = "Start automatically at login for user daemons and at boot for system daemons.")]
     pub start: S,
-    #[schemars(description = "Restart policy after exit. Daemons restart after failure, persistent containers restart after any exit, and ephemeral containers run \
-        once by default.")]
+    #[schemars(description = "Restart policy after exit. Daemons restart after failure by default.")]
     pub restart: R,
     #[schemars(description = "Maximum number of start attempts. Unlimited by default.")]
     pub attempts: Attempts = Attempts::Unlimited,
-    #[schemars(description = "Readiness probe. A daemon is ready at startup by default. For a container the health check of its image decides, then a connection to its `port`.")]
+    #[schemars(description = "Readiness probe. A daemon is ready at startup by default.")]
     pub ready: Option<Ready<P>> = None,
     #[schemars(description = "Shutdown signal and grace period.")]
     pub stop: Stop = Stop { .. },
@@ -319,13 +335,13 @@ where Ready<P>: fmt::Display
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { start, restart, attempts, ready, stop: Stop { signal, within } } = self;
         let limit = if let Attempts::Count(count) = attempts { Some(format!("{count} starts")) } else { None };
-        let ready = ready.as_ref().map_or(Either::Left("ready by default"), Either::Right);
+        let ready = ready.as_ref().map_or(Either::Left("ready when started"), Either::Right);
         write!(f, "start {start}, restart {restart}{}, {ready}{}, stop within {within}", led(" with at most ", limit), led(", stop with ", *signal))
     }
 }
 
 #[words]
-#[schemars(description = "When a daemon or container starts.")]
+#[schemars(description = "When a daemon starts.")]
 pub enum Start {
     #[schemars(description = "Start at system boot.")]
     Boot,
@@ -336,7 +352,7 @@ pub enum Start {
 }
 
 #[words]
-#[schemars(description = "Restart policy after a daemon or container exits.")]
+#[schemars(description = "Restart policy after a daemon exits.")]
 pub enum Restart {
     #[schemars(description = "Leave it stopped after exit.")]
     Never,

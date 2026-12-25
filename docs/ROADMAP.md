@@ -207,7 +207,7 @@ Within reach: `Schedule::Calendar` in `hosts/service-manager/schedule.rs` runs a
 Missing:
 - Schedules for processes and daemons, with a time limit and rules for overlap and missed runs
 - One record per due time with exit status and output, readable after its container is gone
-- Processes that run on request, with the same record
+- Processes and containers that run on request, with the same record
 
 Done when an export runs at 02:00 in Vienna with no client, a run missed during a reboot follows it once, and one command lists the last ten runs with their output.
 
@@ -363,7 +363,7 @@ Missing:
 - `up app:shop` with what it depends on
 - Builds, pulls and starts as they happen, then the logs of all apps, crashes and restarts
 - Traces, logs and errors of each app in the dashboard, with checkout, session and process
-- Containers of `local(...)` reachable from the browser
+- Containers of `local(...)` reachable from the browser, and some that end with the session
 
 Done when a new developer sees at every moment what `up` waits for, and finds the exception of a failed request in the dashboard.
 

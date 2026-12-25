@@ -11,6 +11,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
+use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_deployment::development::Session;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::host::{Engine, Run};
@@ -22,7 +23,7 @@ use zirbana_leases::{Client, LeaseError, LeaseKey, LeaseState};
 use zirbana_registry::PinnedImage;
 
 use crate::support::endpoint::{docker_host, local_docker};
-use crate::support::services::{LocalServices, decoded};
+use crate::support::services::{LocalServices, decoded, shared};
 use crate::support::{BUSYBOX, ENGINE, home, own, session, unique};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -123,8 +124,7 @@ async fn pruning_ends_the_sessions_of_engines_that_are_gone_and_no_others() -> R
 async fn a_session_starts_while_the_former_one_of_its_checkout_ends() -> Result<(), Box<dyn Error>> {
     let services = LocalServices::new("host-restart").await?;
     let (host, project) = (&services.host, &services.project);
-    let web = json!({ "containers": [{ "id": "container:web", "image": BUSYBOX, "command": ["sleep", "600"], "lifetime": "ephemeral" }] });
-    let (document, run) = (decoded(&services.document(&json!({}), &web))?, Run::new("up", host.started));
+    let (document, run) = (decoded(&services.document(&json!({}), &shared(ResourceKind::Cache, &[])))?, Run::new("up", host.started));
     let (home, key) = (EngineHome::User(&host.home), LeaseKey::try_new(&project.name)?);
     let _server = session(&host.home).await?;
     let mut observer = Client::new(UnixStream::connect(home.path(Location::Socket { version: &host.engine.version })).await?);
@@ -134,7 +134,7 @@ async fn a_session_starts_while_the_former_one_of_its_checkout_ends() -> Result<
         }
         Ok(())
     };
-    let started = async || Ok::<_, Box<dyn Error>>(services.docker.container(&project.container_name("web")).await?.and_then(|held| held.id));
+    let started = async || Ok::<_, Box<dyn Error>>(services.docker.container(&services.container(ServiceKind::Resource(ResourceKind::Cache))).await?.and_then(|held| held.id));
 
     drop(Box::pin(Session::start(&run, &document, host)).await?);
     let former = started().await?.ok_or("the former session started no container")?;

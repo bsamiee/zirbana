@@ -9,7 +9,7 @@ use futures::{StreamExt, TryStreamExt, stream};
 use itertools::{Either, Itertools};
 use nonempty_collections::NEBTreeSet;
 use tokio::sync::{Mutex, OnceCell};
-use zirbana::app::process::{Restart, Start, Stop, Supervision};
+use zirbana::app::process::{Lifecycle, Stop};
 use zirbana::container::Container;
 use zirbana::environment::Environment;
 use zirbana::errors::{Subject, grouped};
@@ -59,7 +59,7 @@ pub(crate) struct Backend {
 
 #[derive(Clone, Copy)]
 enum Served<'placement> {
-    Container(&'placement Container<Supervision<Start, Restart, NonZero<u16>>, Id<{ Kind::Machine }>>),
+    Container(&'placement Container<Lifecycle<NonZero<u16>>, Id<{ Kind::Machine }>>),
     Process(&'placement Run),
 }
 

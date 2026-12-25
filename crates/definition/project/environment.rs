@@ -345,7 +345,7 @@ pub(crate) fn check_workloads(root: &Site, containers: &[Container], daemons: &[
         let ordered = unordered.chain(circular).map(|reason| at.key("after").refuse(reason));
         ordered.chain(daemon.check(&at)).collect_vec()
     });
-    root.rows("containers", containers).flat_map(|(at, container)| container.check(&at)).chain(daemons)
+    root.rows("containers", containers).filter_map(|(at, container)| container.check(&at)).chain(daemons)
 }
 
 fn check_reserved(Scope { environment, site, .. }: &Scope<'_>) -> impl Iterator<Item = Refusal> {

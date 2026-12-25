@@ -10,7 +10,7 @@ use serde::{Serialize, Serializer};
 use serde_json::Value;
 use serde_with::{DisplayFromStr, SerializeAs, serde_as};
 use zirbana::app::App;
-use zirbana::app::process::{Ready, Restart, Start, Supervision};
+use zirbana::app::process::{Lifecycle, Ready, Restart, Start, Supervision};
 use zirbana::app::source::Source;
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;
@@ -75,7 +75,7 @@ pub struct Plan {
     pub changes: Option<Graph<Address, Value>>,
     pub applications: BTreeMap<Name, Application>,
     pub instances: BTreeMap<Name, Service>,
-    pub containers: Vec<Container<Supervision<Start, Restart, NonZero<u16>>, Option<Id<{ Kind::Machine }>>>>,
+    pub containers: Vec<Container<Lifecycle<NonZero<u16>>, Option<Id<{ Kind::Machine }>>>>,
     pub daemons: Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, zirbana::daemon::Scope, Option<Id<{ Kind::Machine }>>>>,
     #[serde(flatten)]
     pub scope: Scope,
@@ -258,7 +258,7 @@ impl Plan {
     }
 
     pub fn local(document: &Document, resources: &Resources, changes: Graph<Address, Value>, seen: Option<&Observation>) -> Self {
-        let runs = runs(&document.apps, Start::Manual).map(|run| Run { on: BTreeMap::new(), ..run });
+        let runs = runs(&document.apps).map(|run| Run { on: BTreeMap::new(), ..run });
         let dependencies = resources.dependencies(document);
         let needed = |app: &App| {
             let needed = dependencies.needed(&app.id);

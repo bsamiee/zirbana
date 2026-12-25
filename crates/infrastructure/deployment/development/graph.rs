@@ -3,7 +3,6 @@ use std::error::Report;
 
 use futures::future::join_all;
 use serde_json::{Value, json};
-use zirbana::app::process::Start;
 use zirbana::daemon::OUTBOX_RELAY;
 use zirbana::errors::{Subject, grouped};
 use zirbana::literal;
@@ -98,7 +97,7 @@ impl LocalEnvironment<'_> {
     }
 
     fn apps(&self) -> Result<Vec<Wanted>, DeploymentError> {
-        let wanted = changes::apps(&self.resources.dependencies(self.document), &self.document.apps, &runs(&self.document.apps, Start::Manual).collect::<Vec<_>>(), |_| Ok(true))?;
+        let wanted = changes::apps(&self.resources.dependencies(self.document), &self.document.apps, &runs(&self.document.apps).collect::<Vec<_>>(), |_| Ok(true))?;
         let released = self.document.apps.iter().map(|app| Address::from(&app.id).child(Segment::Release)).chain([here(Some(Segment::Release))]);
         Ok(wanted.into_iter().chain(released.map(|address| Wanted::step(address, Action::Remove))).collect())
     }
