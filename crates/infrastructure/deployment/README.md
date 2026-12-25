@@ -51,23 +51,23 @@ Linux and macOS are supported, with a nightly Rust toolchain.
 
 ## [01]-[OPERATIONS]
 
-| [INDEX] | [CALL]                                       | [RETURNS]                     | [AFTER_AN_INTERRUPTION]                     |
-| :-----: | :------------------------------------------- | :---------------------------- | :------------------------------------------ |
-|  [01]   | `plan::inspect`                              | `Plan`                        | Repeat it                                   |
-|  [02]   | `plan::Proposal::prepare`, then `apply`      | `Plan`, then `Applied`        | Prepare and apply again                     |
-|  [03]   | `rollout::apply`                             | `Applied`, without a review   | Repeat it                                   |
-|  [04]   | `plan::Executable::apply`                    | `Applied`                     | Apply the same plan again                   |
-|  [05]   | `rollback::plan`, then `Rollback::restore`   | `Rollback`, then `Applied`    | Plan again with the ID of the same release  |
-|  [06]   | `retirement::plan`, then `Retirement::apply` | `Retirement`, then `Applied`  | Apply the same plan again                   |
-|  [07]   | `development::Session::start`, then `hold`   | `Session` of this computer    | Start again                                 |
-|  [08]   | `continuity::backup`                         | `Backups`                     | Repeat it. An uploaded archive is completed |
-|  [09]   | `continuity::verify`, `continuity::recover`  | `Recovery` of a trial restore | Repeat it                                   |
-|  [10]   | `inspection::repair`                         | `RepairReport`                | Repeat it                                   |
+| [INDEX] | [CALL]                                       | [AFTER_AN_INTERRUPTION]                     |
+| :-----: | :------------------------------------------- | :------------------------------------------ |
+|  [01]   | `plan::inspect`                              | Repeat it                                   |
+|  [02]   | `plan::Proposal::prepare`, then `apply`      | Prepare and apply again                     |
+|  [03]   | `rollout::apply`                             | Repeat it                                   |
+|  [04]   | `plan::Executable::apply`                    | Apply the same plan again                   |
+|  [05]   | `rollback::plan`, then `Rollback::restore`   | Plan again with the ID of the same release  |
+|  [06]   | `retirement::plan`, then `Retirement::apply` | Apply the same plan again                   |
+|  [07]   | `development::Session::start`, then `hold`   | Start again                                 |
+|  [08]   | `continuity::backup`                         | Repeat it. An uploaded archive is completed |
+|  [09]   | `continuity::verify`, `continuity::recover`  | Repeat it                                   |
+|  [10]   | `inspection::repair`                         | Repeat it                                   |
 
 [Releases](../../../docs/design/releases.md) describes what these operations do to an environment, and [backups](../../../docs/design/backup-and-movement.md) what an archive covers. `continuity::recover` restores a fresh copy of a live database into a temporary server. No operation here puts an archive back into service.
 
 `Ok` does not mean that everything was done. `Err` means that an operation was refused before its first change. After that, `apply` returns `Applied`, and its `outcome` says how far it came:
-- `released` and `removed` name the apps that are finished
+- `released` names the apps whose release changed, and `removed` the apps that are gone
 - `failures` holds the errors, each with its address. A run that was stopped adds `DeploymentError::Ended`
 - `withheld` names each change that did not run and what it waited for. An empty set means that the run ended first
 
@@ -77,9 +77,11 @@ Linux and macOS are supported, with a nightly Rust toolchain.
 
 To review now and apply elsewhere, call `inspect` with `true` and serialize `Plan::executable`. This uploads the source of each app to the declared `registry`. There is no executable plan for `Target::Local`, nor while `Plan::partial` is true, which means that something could not be read or placed. The first one of an environment holds the key that hides secrets in plans, so store it like a secret. `Executable::apply` returns `DeploymentError::Stale` with the address once something changed that is not its own work. `Rollback` and `Retirement` serialize as well.
 
-Stop a run through its `Run`: with a signal, `within`, or the token of `with_cancellation`. It then [ends in order](../../../docs/design/releases.md#03-interruption). If you drop its future, it leaves what a killed process leaves.
+Stop a run through its `Run`: with a signal, `within`, or the token of `with_cancellation`. It then [ends in order](../../../docs/design/releases.md#03-interruption). A second signal ends the time that orders under way have for their reply. If you drop its future, it leaves what a killed process leaves.
 
-`requests` has these operations as commands with arguments, description and printable answer. The command line and the [MCP server](../mcp/README.md) read them from `requests::each`. Implement `Visitor` and `Reply` to offer them in another way. `up` answers once its apps run, and its future ends with the session. `tokio::spawn` cannot take the future of `Request::answer`, as it stays on its thread.
+`Plan::changes` leaves out logins and variables, which `Plan::graph` holds for `apply`. Neither the graph nor `Plan::executable` is in the JSON.
+
+`requests` has these operations as commands with arguments, description and `Printable` answer. Put a value that can hold a secret into `Withheld`, which removes it, or `Kept`, which leaves the value out. The command line and the [MCP server](../mcp/README.md) read them from `requests::each`. Implement `Visitor` and `Reply` to offer them in another way. `up` answers once its apps run, and its future ends with the session. `tokio::spawn` cannot take the future of `Request::answer`, as it stays on its thread.
 
 ## [02]-[LOCAL_APPLY]
 
@@ -97,38 +99,14 @@ Sessions run a `release` task again when one of these differs from its last succ
 
 Tasks that failed or were cut off run again in any case.
 
-On Linux, a local operation installs Docker if there is none and adds the user to the group `docker`. Your process is not in that group yet and gets `DeploymentError::Regroup` inside an `At`. Start your program again with `zirbana_machine::docker::with_group`, or after a new login.
+On Linux, a local operation installs Docker if there is none and adds the user to the group `docker`. Your process is not in that group yet, and `DeploymentError::needs_group` answers true for the error it gets. Start your program again with `zirbana_machine::docker::with_group`, or after a new login.
 
 ## [03]-[ORDER_AND_TIME]
 
-Plans hold one [graph](../provisioning/README.md) with a change for each address. A change starts as soon as those it needs are done, so machines, databases and apps proceed side by side. If one fails, only what needs it is withheld. `Plan::changes` prints the order of a real plan. These rules make it:
+Plans hold one [graph](../provisioning/README.md) with a change for each address. A change starts as soon as those it needs are done, so machines, databases and apps proceed side by side. If one fails, only what needs it is withheld. `Plan::changes` prints the order of a real plan.
 
-| [INDEX] | [ADDRESS]                                         | [STARTS_AFTER]                                            | [TIME]     |
-| :-----: | :------------------------------------------------ | :-------------------------------------------------------- | :--------- |
-|  [01]   | `network:main`, its subnets and peerings          | Networks they belong to                                   | 10 minutes |
-|  [02]   | `network:main/ingress`, the firewall              | Network                                                   | 5 minutes  |
-|  [03]   | `…/gateway` of a subnet                           | Subnet                                                    | 15 minutes |
-|  [04]   | `…/route-table` of a subnet                       | Subnet, gateway, peerings, forwarding machine             | 5 minutes  |
-|  [05]   | `disk:data`, `address:edge`                       | Snapshot of the disk                                      | 10 and 5   |
-|  [06]   | `snapshot:data`, `image:base`                     | Disk or machine it copies                                 | 1 hour     |
-|  [07]   | `machine:web`                                     | Its subnets                                               | 15 minutes |
-|  [08]   | `disk:data/attachment`, `address:edge/attachment` | Object and machine. Moved address: workloads there        | 10 minutes |
-|  [09]   | `machine:web/runtime`, Docker                     | Machine, jump host, firewall, route table, attachments    | 15 minutes |
-|  [10]   | `instance:main/runtime` at a provider             | Nothing                                                   | 45 minutes |
-|  [11]   | `machine:web/services`, servers and containers    | Runtime                                                   | Own checks |
-|  [12]   | `instance:main`, its databases and queues         | Server, and servers it exchanges messages with            | 45 minutes |
-|  [13]   | `machine:web/daemons`                             | Services of that machine                                  | Own checks |
-|  [14]   | `app:shop/artifacts`, the image                   | Runtime of its machines                                   | None       |
-|  [15]   | `app:shop/process:web`, tasks included            | Image, resources, processes it calls, earlier tasks       | Own checks |
-|  [16]   | `app:shop/ingress`, routes at the proxy           | Processes of the app, proxy                               | Own checks |
-|  [17]   | `zone:example.com/tunnel`, then its connector     | Nothing, then the proxy                                   | 5 and 15   |
-|  [18]   | `route:shop.example.com`, DNS and certificate     | Routes at the proxy, connector, moved address             | 15 minutes |
-|  [19]   | `app:shop/release`                                | Every part and hostname of the app, finished or failed    | None       |
-|  [20]   | `…/release` of a machine or server, `…/artifacts` | Releases of the apps, then removes what none of them uses | None       |
-
-- Time counts from the start of a change. When it is over, the change fails, and the next run continues it
-- Databases of one server share 45 minutes, schema changes included
-- Own checks are the `ready` and `stop` times of the declaration. Tasks have no limit
+- Each change has a time limit of its own, counted from its start. When it is over, the change fails, and the next run continues it
+- Builds have no limit, and tasks only the `timeout` they state
 - `timeout` and `Run::within` limit the whole run
 - `Run::with_parallel` limits the changes at work on `machine:` addresses, for each machine. Apps, databases and orders at a supplier are not counted
 - On this computer, daemons do not wait for services, and there are no routes
@@ -145,6 +123,6 @@ Plans hold one [graph](../provisioning/README.md) with a change for each address
 |  [04]   | `Forbidden`   | Credential is missing or rejected, or a machine shows another host key             | Correct the access            |
 |  [05]   | `Defect`      | Fault of the engine                                                                | Report it                     |
 
-`recovery` returns the operation that helps, with the environment, and `Recovery::request` its command. For `Unlock`, `contested` names the address. End that claim only when its holder has stopped, as [another run holds an address](../../../cli/README.md#042-another_run_holds_an_address) explains. For `SettleRequest`, an order got no reply and somebody has to [look at the supplier](../../../cli/README.md#043-order_without_answer) before a second one is sent.
+`recovery` returns the operation that helps, with the environment, and `Recovery::request` its command. For an address that another run holds it is `InspectState`, which names the holder and ends nothing. Release that claim only when its holder has stopped, as [another run holds an address](../../../cli/README.md#042-another_run_holds_an_address) explains. For `SettleRequest`, an order got no reply and somebody has to [look at the supplier](../../../cli/README.md#043-order_without_answer) before a second one is sent.
 
 `At` and `During` wrap an error with its address or operation, and `Failed` holds more than one. Errors of other packages are in `Foreign`, where `downcast_ref` finds the original, such as `rollback::RestoreError`.

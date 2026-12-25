@@ -69,7 +69,7 @@ pub fn declared(
     (observed, deadlines): (&[ContainerInspectResponse], &BTreeMap<String, Deadline>),
 ) -> Result<ContainerSpec, DeploymentError> {
     let name = project.container_name(container.id.name());
-    let labels = expiry(container.lifetime)?.map(|lifetime| lifetime.deadline(project, &name, observed, deadlines, now).map(|deadline| lifetime.labels(&project.namespace, deadline))).transpose()?;
+    let labels = expiry(container.lifetime)?.map(|lifetime| lifetime.labels(&project.namespace, lifetime.deadline(project, &name, observed, deadlines, now)));
     spec(project, container, ContainerCreateBody { labels, ..ContainerCreateBody::default() }, gateway, image, &nev![format!("{NAMESPACE}.{project}")])
 }
 
@@ -125,7 +125,7 @@ pub(crate) fn spec<I>(
 
 pub fn expiry(lifetime: Lifetime) -> Result<Option<zirbana_docker::expiry::Lifetime>, DockerError> {
     match lifetime {
-        Lifetime::Expiring { time, renew } => zirbana_docker::expiry::Lifetime::new(*time.as_ref(), renew.is_some()).map(Some),
+        Lifetime::Expiring { time, renew } => zirbana_docker::expiry::Lifetime::new(*time.as_ref(), renew).map(Some),
         Lifetime::Ephemeral | Lifetime::Stable => Ok(None),
     }
 }
@@ -161,7 +161,7 @@ pub(crate) async fn planned(
     let handed = serving.filter_map(|container| slot(project, container)).collect::<BTreeSet<_>>();
     let now = Timestamp::now();
     let specified = |container: &Container<_>| {
-        let mut row = declared(project, container, daemon.gateway, &images(&container.image)?, now, (&observed.containers, &deadlines))?;
+        let mut row = declared(project, container, daemon.gateway, &images(container.image.as_ref())?, now, (&observed.containers, &deadlines))?;
         let routed = ingress.filter(|routed| routed.containers.contains(&container.id));
         if routed.is_some() || handed.contains(&container.id) {
             row.retention = Retention::KeepRunning;
@@ -197,8 +197,8 @@ pub(crate) async fn resolve_images<'read>(
         .map(async |reference| {
             if reference.digest().is_some() {
                 let pinned = PinnedImage::parse(&reference.whole())?;
-                if docker.image(&pinned.reference, Some(platform)).await?.is_some_and(|image| image.has_digest(&pinned.digest)) {
-                    return Ok(Either::Left((reference, Ok(registry.authorize(pinned).await?))));
+                if docker.image(pinned.digest.as_ref(), Some(platform)).await?.is_some() {
+                    return Ok(Either::Left((reference, Ok(pinned))));
                 }
             }
             Ok::<_, DeploymentError>(Either::Right(reference))

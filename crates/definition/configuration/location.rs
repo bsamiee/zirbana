@@ -6,7 +6,7 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use futures::future::{OptionFuture, join_all};
+use futures::future::join_all;
 use itertools::Itertools;
 use serde::de::DeserializeOwned;
 use tokio::io::empty;
@@ -45,15 +45,20 @@ impl SourceTree<'_> {
         let workspace = &Workspace { root, toolchain: self.toolchain, slots };
         let at = |package: &Package| workspace.root.join(&*package.path);
         let located = join_all(apps.iter().map(async |app| {
-            let file = match (app.source.base(), &app.source) {
-                (Some(Base::Node(package)), _) => typescript::locate(workspace, &at(package)).await,
-                (Some(Base::Python(package)), _) => python::locate(at(package)).await,
-                (Some(Base::Rust(krate)), _) => cargo::locate(workspace, &at(&krate.package), krate.bin.as_deref()).await,
-                (Some(Base::Dotnet(package)), _) => dotnet::locate(workspace, &at(package)).await,
-                (None, Source::Files(Files { folder, .. })) => Ok(Some(typescript::script(&workspace.root.join(&**folder), true))),
-                _ => Ok(None),
+            let file = match &app.source {
+                Source::Image(_) => return Ok(None),
+                Source::Files(Files { folder, from: None }) => {
+                    let folder = workspace.root.join(&**folder);
+                    fs_err::tokio::read_dir(&folder).await.map_err(unread(&folder)).map(|_| typescript::script(&folder, true))
+                }
+                Source::Base(base) | Source::Files(Files { from: Some(base), .. }) => match base {
+                    Base::Node(package) => typescript::locate(workspace, &at(package)).await,
+                    Base::Python(package) => python::locate(at(package)).await,
+                    Base::Rust(krate) => cargo::locate(workspace, &at(&krate.package), krate.bin.as_ref().map(AsRef::as_ref)).await,
+                    Base::Dotnet(package) => dotnet::locate(workspace, &at(package)).await,
+                },
             }?;
-            OptionFuture::from(file.map(|file| workspace.inside(file))).await.transpose()
+            workspace.inside(file).await.map(Some)
         }))
         .await;
         let mut holders = BTreeMap::new();

@@ -1,33 +1,31 @@
-use core::fmt;
 use core::num::NonZero;
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
-use serde::{Deserialize, Deserializer, de};
+use serde::de::Error;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_untagged::UntaggedEnumVisitor;
 use serde_with::DeserializeAs;
 
 use crate::decoding::Either;
-use crate::names::Folder;
+use crate::errors::{InvalidValue, Refusal, Site, grouped};
+use crate::names::{Folder, VariableName, text};
 use crate::quantities::Duration;
 use crate::reference::ResourceOptions;
 use crate::schema::{record, words};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const LOCK_TIMEOUT: Duration = Duration::from_secs(NonZero::new(3).unwrap());
+const EXTENSION: &str = r"[^-/\x00]+(?:-[^-/\x00]+)*";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[record(Default)]
 #[schemars(description = "PostgreSQL database with its own connection settings, schema, and limits.")]
 pub struct Postgres {
-    #[schemars(description = "PostgreSQL extensions to install. List each extension once.")]
-    #[serde(deserialize_with = "extensions", skip_serializing_if = "BTreeSet::is_empty")]
+    #[schemars(description = "PostgreSQL extensions to install. List each extension once, by its name or with one version.")]
     pub extensions: BTreeSet<Extension> = BTreeSet::new(),
     #[schemars(description = "Database-wide connection defaults. Omitted settings inherit the PostgreSQL server configuration.")]
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub settings: BTreeMap<String, Setting> = BTreeMap::new(),
     #[schemars(description = "Desired schema, specified by a SQL folder path or a schema configuration with allowed changes.", with = "Option<Either<Folder, Structure>>")]
     #[serde_as(deserialize_as = "Option<FolderOrStructure>")]
@@ -35,10 +33,19 @@ pub struct Postgres {
     #[schemars(description = "Folder of named SQL statements relative to the Node or Python app. Generation describes them in an isolated PostgreSQL database.")]
     pub queries: Option<Folder> = None,
     #[schemars(description = "Limits for this database's use of its PostgreSQL server.")]
-    #[serde(skip_serializing_if = "is_default")]
     pub limits: Limits = Limits { .. },
     #[serde(flatten)]
     pub options: ResourceOptions = ResourceOptions { .. },
+}
+
+impl Postgres {
+    #[must_use]
+    pub fn check(&self, at: &Site) -> Vec<Refusal> {
+        let repeated = self.extensions.iter().map(Extension::name).duplicates();
+        let repeated = repeated.map(|name| at.key("extensions").refuse(format!("`{name}` is listed more than once. State one version of it, or none")));
+        let settings = check_settings(&self.settings).map(|(name, reason)| at.keys(&["settings", name]).refuse(reason));
+        repeated.chain(settings).collect()
+    }
 }
 
 #[record(Default, Copy, PartialOrd, Ord)]
@@ -47,24 +54,46 @@ pub struct Limits {
     #[schemars(description = "Extra direct connections reserved beyond one per app replica. Defaults to one.")]
     pub reserved_connections: u32 = 1,
     #[schemars(description = "Percentage of free disk space available for temporary query files, divided among sessions. By default, all databases share half of the \
-        free space.", range(max = 100))]
-    #[serde(deserialize_with = "percent")]
-    pub temp_file_percent: Option<NonZero<u8>> = None,
+        free space.", with = "Option<NonZero<u8>>", range(max = 100))]
+    pub temp_file_percent: Option<Percent> = None,
 }
 
-#[record(PartialOrd, Ord)]
-#[schemars(description = "An extension name from the server catalog, optionally pinned to a PostgreSQL extension version.")]
-#[serde(untagged)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display)]
+#[serde(try_from = "u8")]
+pub struct Percent(NonZero<u8>);
+
+impl Percent {
+    #[must_use]
+    pub const fn get(self) -> NonZero<u8> { self.0 }
+}
+
+impl TryFrom<u8> for Percent {
+    type Error = InvalidValue;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        NonZero::new(value).filter(|percent| percent.get() <= 100).map(Self).ok_or_else(|| InvalidValue::new("a percentage from 1 to 100", value.to_string()))
+    }
+}
+
+text! {
+    ExtensionName(named "the name of an extension such as `vector` or `uuid-ossp`: at most 63 characters, with no `/` and single hyphens between other characters", EXTENSION, 63);
+    ExtensionVersion(named "the version of an extension such as `0.8.1`: any text with no `/` and single hyphens between other characters", EXTENSION);
+}
+
+#[record(PartialOrd, Ord, derive_more::Display, derive_more::From)]
+#[schemars(description = "An extension name from the server catalog, optionally pinned to one of its versions.")]
+#[serde(untagged, expecting = "expected an extension such as `vector`, or `{ name, version }`, both as the server's catalog spells them")]
 pub enum Extension {
-    Name(String),
-    Version { name: String, version: String },
+    Name(ExtensionName),
+    #[display("{name} {version}")]
+    Version { name: ExtensionName, version: ExtensionVersion },
 }
 
 impl Extension {
     #[must_use]
     pub fn name(&self) -> &str {
         match self {
-            Self::Name(name) | Self::Version { name, .. } => name,
+            Self::Name(name) | Self::Version { name, .. } => name.as_ref(),
         }
     }
 
@@ -72,25 +101,21 @@ impl Extension {
     pub fn version(&self) -> Option<&str> {
         match self {
             Self::Name(_) => None,
-            Self::Version { version, .. } => Some(version),
+            Self::Version { version, .. } => Some(version.as_ref()),
         }
     }
 }
 
-impl From<&str> for Extension {
-    fn from(name: &str) -> Self { Self::Name(name.to_owned()) }
-}
-
-impl fmt::Display for Extension {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.name()) }
-}
-
-#[record(PartialOrd, Ord, derive_more::Display)]
+#[record(PartialOrd, Ord, strum::IntoStaticStr, derive_more::Display, derive_more::From)]
 #[schemars(rename = "SettingValue", description = "Text, a whole number or a boolean.")]
-#[serde(untagged, expecting = "expected text, a whole number or a boolean")]
+#[serde(untagged, expecting = "expected text, a whole number or a boolean. Write a fraction as text, such as `\"1.1\"`")]
 pub enum Setting {
+    #[from(&str, String)]
+    #[strum(serialize = "text")]
     Text(String),
+    #[strum(serialize = "a whole number")]
     Integer(i64),
+    #[strum(serialize = "a boolean")]
     Boolean(bool),
 }
 
@@ -101,9 +126,13 @@ pub struct Structure {
     pub folder: Folder,
     #[schemars(description = "Kinds of potentially destructive changes permitted when reconciling this database.")]
     pub allow: BTreeSet<SchemaRisk> = BTreeSet::new(),
-    #[schemars(description = "Maximum wait to acquire a statement lock before retrying. Defaults to 3 seconds.")]
-    #[serde(default = "lock_timeout", skip_serializing_if = "is_default_timeout")]
+    #[schemars(description = "Longest wait of one statement for a lock that blocks the app. Defaults to 3 seconds.")]
+    #[serde(default = "lock_timeout")]
     pub lock_timeout: Duration,
+}
+
+impl From<Folder> for Structure {
+    fn from(folder: Folder) -> Self { Self { folder, lock_timeout: lock_timeout(), .. } }
 }
 
 struct FolderOrStructure;
@@ -113,7 +142,7 @@ impl<'de> DeserializeAs<'de, Structure> for FolderOrStructure {
     fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Structure, D::Error> {
         UntaggedEnumVisitor::new()
             .expecting("a folder of SQL, or `{ folder, allow, lockTimeout }`")
-            .string(|word| Folder::try_new(word.into()).map(|folder| Structure { folder, allow: BTreeSet::new(), lock_timeout: LOCK_TIMEOUT }).map_err(de::Error::custom))
+            .string(|folder| Folder::try_new(folder).map(Structure::from).map_err(Error::custom))
             .map(|options| options.deserialize())
             .deserialize(deserializer)
     }
@@ -128,54 +157,24 @@ pub enum SchemaRisk {
     DropType,
     AlterColumnType,
     RestartSequence,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("PostgreSQL setting `{name}` {reason}")]
-pub struct InvalidSetting {
-    pub name: String,
-    pub reason: Cow<'static, str>,
+    ExposeRows,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub fn check_settings(settings: &BTreeMap<String, Setting>) -> impl Iterator<Item = InvalidSetting> {
+pub fn check_settings(settings: &BTreeMap<String, Setting>) -> impl Iterator<Item = (&str, String)> {
     const OWNED: &[&str] =
         &["port", "listen_addresses", "unix_socket_directories", "data_directory", "config_file", "hba_file", "ident_file", "include", "include_if_exists", "include_dir", "configuration.revision"];
-    let is_identifier = |segment: &str| segment.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_') && segment.bytes().all(|ch| ch.is_ascii_alphanumeric() || ch == b'_');
-    let spelled = settings.keys().map(|name| name.to_ascii_lowercase()).counts();
-    settings
-        .keys()
-        .flat_map(move |name| {
-            let lowercase = name.to_ascii_lowercase();
-            [
-                (spelled.get(&lowercase).is_some_and(|&count| count > 1)).then_some("is stated more than once"),
-                (!name.split('.').all(is_identifier)).then_some("is not the name of a setting"),
-                OWNED.contains(&lowercase.as_str()).then_some("belongs to the PostgreSQL service"),
-            ]
-            .map(|refused| refused.map(|reason| InvalidSetting { name: name.clone(), reason: reason.into() }))
-        })
-        .flatten()
+    let spellings = grouped::<_, _, Vec<_>>(settings.keys().map(|name| (name.to_ascii_lowercase(), [name.as_str()])));
+    spellings.into_iter().flat_map(|(setting, names)| {
+        let reason = match names.as_slice() {
+            _ if OWNED.contains(&setting.as_str()) => Some("belongs to the PostgreSQL service, which the engine configures".to_owned()),
+            _ if setting.split('.').any(|part| part.parse::<VariableName>().is_err()) => Some("is not the name of a setting, such as `work_mem` or `auto_explain.log_min_duration`".to_owned()),
+            [_, _, ..] => Some(format!("is stated in more than one spelling. PostgreSQL ignores case, so state `{setting}` once")),
+            _ => None,
+        };
+        names.into_iter().filter_map(move |name| Some((name, reason.clone()?)))
+    })
 }
 
-fn extensions<'de, D: Deserializer<'de>>(deserializer: D) -> Result<BTreeSet<Extension>, D::Error> {
-    let extensions = Vec::<Extension>::deserialize(deserializer)?;
-    let unnamed =
-        extensions.iter().any(|extension| extension.name().is_empty() || extension.version().is_some_and(str::is_empty)).then(|| "an extension's name and version cannot be empty".to_owned());
-    let twice = extensions.iter().map(Extension::name).duplicates().next().map(|name| format!("extension {name} is named more than once"));
-    unnamed.or(twice).map_or(Ok(()), |reason| Err(de::Error::custom(reason)))?;
-    Ok(extensions.into_iter().collect())
-}
-
-fn percent<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<NonZero<u8>>, D::Error> {
-    match Option::<NonZero<u8>>::deserialize(deserializer)? {
-        Some(stated) if stated.get() > 100 => Err(de::Error::invalid_value(de::Unexpected::Unsigned(stated.get().into()), &"a percentage from 1 to 100")),
-        stated => Ok(stated),
-    }
-}
-
-fn is_default<T: Default + PartialEq>(value: &T) -> bool { *value == T::default() }
-
-const fn lock_timeout() -> Duration { LOCK_TIMEOUT }
-
-fn is_default_timeout(timeout: &Duration) -> bool { *timeout == LOCK_TIMEOUT }
+const fn lock_timeout() -> Duration { const { Duration::from_secs(NonZero::new(3).unwrap()) } }

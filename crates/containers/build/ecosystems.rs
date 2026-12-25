@@ -4,6 +4,8 @@ mod node;
 mod python;
 pub(crate) mod rust;
 
+pub use self::node::PackageManager;
+
 use core::fmt;
 use core::str::FromStr;
 use std::borrow::Cow;
@@ -14,8 +16,10 @@ use std::sync::LazyLock;
 use itertools::Itertools;
 use nodejs_semver::{Range, Version};
 use nonempty_collections::NEVec;
+use nutype::nutype;
 use oci_spec::distribution::Reference;
 use serde::Deserialize;
+use serde_with::{DeserializeFromStr, SerializeDisplay};
 use zirbana_registry::PinnedImage;
 
 use self::dotnet::RollForward;
@@ -57,14 +61,28 @@ impl Ecosystem {
     }
 }
 
+#[nutype(
+    validate(with = VariableName::check, error = EcosystemError),
+    derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, AsRef, Borrow, Display, FromStr),
+    derive_unchecked(DeserializeFromStr, SerializeDisplay)
+)]
+pub struct VariableName(String);
+
+impl VariableName {
+    fn check(name: &str) -> Result<(), EcosystemError> {
+        let is_name = !name.is_empty() && !name.starts_with(|first: char| first.is_ascii_digit()) && name.bytes().all(|byte| byte == b'_' || byte.is_ascii_alphanumeric());
+        is_name.ok_or_else(|| EcosystemError::Variable { name: name.to_owned() })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Application {
     pub project: String,
     pub ecosystem: Ecosystem,
     pub command: Option<NEVec<String>> = None,
     pub cache: Vec<PathBuf> = Vec::new(),
-    pub arguments: BTreeMap<String, String> = BTreeMap::new(),
-    pub secrets: BTreeSet<String> = BTreeSet::new(),
+    pub arguments: BTreeMap<VariableName, String> = BTreeMap::new(),
+    pub secrets: BTreeSet<VariableName> = BTreeSet::new(),
     pub images: Option<BaseImages> = None,
 }
 
@@ -73,12 +91,9 @@ impl Application {
     where E: From<EcosystemError> {
         match &self.ecosystem {
             Ecosystem::Node { folder } => Ok(node::read(self, &Workspace::new(folder, &node::LOCKS, manifests)?)?),
-            Ecosystem::Python { folder } => python::read(self, &Workspace::new(folder, &[python::LOCK], manifests)?, run).await,
+            Ecosystem::Python { folder } => Ok(python::read(self, &Workspace::new(folder, &[python::LOCK], manifests)?)?),
             Ecosystem::Rust { folder, binary } => rust::read(self, binary.as_deref(), &Workspace::new(folder, &[rust::LOCK], manifests)?, run).await,
-            Ecosystem::Dotnet { project } => {
-                let connected = async |evaluation: Evaluation<'_>| run(Evaluation { network: true, ..evaluation }).await;
-                dotnet::read(self, &Workspace::new(project, &[dotnet::GLOBAL], manifests)?, connected).await
-            }
+            Ecosystem::Dotnet { project } => dotnet::read(self, &Workspace::new(project, &[dotnet::GLOBAL], manifests)?, run).await,
         }
     }
 
@@ -100,6 +115,7 @@ pub(crate) struct Images {
     pub(crate) debian: PinnedImage,
     pub(crate) dotnet_runtime: Vec<PinnedImage>,
     pub(crate) dotnet_sdk: Vec<PinnedImage>,
+    pub(crate) dotnet_sdk_aot: Vec<PinnedImage>,
     pub(crate) node: Vec<PinnedImage>,
     pub(crate) rust: PinnedImage,
     pub(crate) static_web_server: PinnedImage,
@@ -113,7 +129,6 @@ pub struct BuildInputs {
     pub manifests: BTreeSet<String>,
     pub sources: BTreeSet<String>,
     pub placeholders: BTreeSet<String> = BTreeSet::new(),
-    pub installed: bool = true,
     pub images: BaseImages,
     pub package_manager: Option<Version> = None,
     pub(crate) steps: Steps,
@@ -121,21 +136,25 @@ pub struct BuildInputs {
 
 #[derive(Debug, thiserror::Error)]
 pub enum EcosystemError {
+    #[error("`{name}` is no name of a build argument or a secret, which holds ASCII letters, digits and `_` and starts with no digit")]
+    Variable { name: String },
     #[error("cannot quote a build argument for the shell")]
     Argument(#[from] shlex::QuoteError),
     #[error("the source holds no {} at or above `{}`. Write one with the package manager, and do not ignore it in version control", lockfiles.iter().format(" or "), named(folder))]
     Unlocked { folder: PathBuf, lockfiles: &'static [&'static str] },
+    #[error("`{}` holds {}, each written by another package manager. Keep the one you install with", named(folder), lockfiles.iter().format(" and "))]
+    Contested { folder: PathBuf, lockfiles: Vec<&'static str> },
     #[error("`{}` is no member of the workspace at `{}`", named(folder), named(root))]
     Unlisted { folder: PathBuf, root: PathBuf },
     #[error("`{}` is outside the repository", path.display())]
     Outside { path: PathBuf },
     #[error("could not read {input}")]
     Malformed { input: String, source: Box<dyn core::error::Error + Send + Sync> },
-    #[error("`{}` states {tool} {range}, which no {tool} on offer satisfies. State `images` or lock another version", path.display())]
+    #[error("`{}` states {tool} {range}, which no {tool} on offer satisfies. State another range or an exact version", path.display())]
     Unsatisfied { path: PathBuf, tool: &'static str, range: Box<Range> },
     #[error("`{}` pins no exact release of its package manager at `{field}`", path.display())]
     Unmanaged { path: PathBuf, field: &'static str },
-    #[error("`{}` states SDK {version} under `rollForward` {roll}, which no pinned SDK satisfies. State `images` to choose one", path.display())]
+    #[error("`{}` states SDK {version} under `rollForward` {roll}, which no SDK on offer satisfies. State another version or `rollForward`", path.display())]
     Unrolled { path: PathBuf, version: semver::Version, roll: RollForward },
 }
 
@@ -163,8 +182,8 @@ impl<'held> Workspace<'held> {
     }
 
     fn lock(&self, lockfiles: &'static [&'static str]) -> Result<(&'static str, &'held [u8]), EcosystemError> {
-        let found = lockfiles.iter().find_map(|&lockfile| Some((lockfile, text(self.held.get(&join(&self.root, lockfile))?))));
-        found.ok_or_else(|| EcosystemError::Unlocked { folder: PathBuf::from(&self.folder), lockfiles })
+        let found = lockfiles.iter().filter_map(|&lockfile| Some((lockfile, text(self.held.get(&join(&self.root, lockfile))?))));
+        uncontested(Path::new(&self.root), found)?.ok_or_else(|| EcosystemError::Unlocked { folder: PathBuf::from(&self.folder), lockfiles })
     }
 
     fn unlisted(&self) -> EcosystemError { EcosystemError::Unlisted { folder: PathBuf::from(&self.folder), root: PathBuf::from(&self.root) } }
@@ -178,17 +197,10 @@ impl<'held> Workspace<'held> {
 
     fn quoted(&self) -> Result<Cow<'_, str>, shlex::QuoteError> { shlex::try_quote(if self.member.is_empty() { "." } else { &self.member }) }
 
-    async fn ask<E>(
-        &self,
-        run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>,
-        image: &str,
-        reads: impl Fn(&Path) -> bool,
-        script: &str,
-        arguments: impl IntoIterator<Item = String>,
-    ) -> Result<Vec<u8>, E> {
+    fn evaluation<'asked>(&'asked self, image: &'asked PinnedImage, reads: impl Fn(&Path) -> bool, script: &str, arguments: impl IntoIterator<Item = String>) -> Evaluation<'asked> {
         let files = self.held.iter().filter(|(path, _)| reads(Path::new(path))).map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect();
         let command = ["sh", "-ec", script, "sh"].map(str::to_owned).into_iter().chain(arguments).collect();
-        run(Evaluation { image, files, folder: in_repository(&self.root), command, .. }).await
+        Evaluation { image, files, folder: in_repository(&self.root), command, .. }
     }
 }
 
@@ -197,6 +209,10 @@ impl<'held> Workspace<'held> {
 // --- [PATHS]
 
 pub(crate) fn is_manifest(path: &Path) -> bool { node::is_input(path) || python::is_input(path) || rust::is_input(path) || dotnet::is_input(path) }
+
+fn uncontested<Held>(folder: &Path, found: impl Iterator<Item = (&'static str, Held)>) -> Result<Option<(&'static str, Held)>, EcosystemError> {
+    found.at_most_one().map_err(|several| EcosystemError::Contested { folder: folder.to_owned(), lockfiles: several.map(|(lockfile, _)| lockfile).collect() })
+}
 
 fn named(path: &Path) -> impl fmt::Display { if path.as_os_str().is_empty() { Path::new(".") } else { path }.display() }
 
@@ -216,7 +232,7 @@ fn from_repository(path: &Path) -> Result<String, EcosystemError> { join_within(
 // --- [IMAGES]
 
 fn releases<V: FromStr + Ord>(pinned: &'static [PinnedImage]) -> impl DoubleEndedIterator<Item = (V, &'static PinnedImage)> {
-    let version = |image: &PinnedImage| image.reference.parse::<Reference>().ok()?.tag()?.trim_end_matches("-trixie-slim").parse::<V>().ok();
+    let version = |image: &PinnedImage| image.reference.parse::<Reference>().ok()?.tag()?.trim_end_matches("-trixie-slim").trim_end_matches("-aot").parse::<V>().ok();
     pinned.iter().filter_map(|image| Some((version(image)?, image))).sorted_by(|(one, _), (other, _)| one.cmp(other))
 }
 

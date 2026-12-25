@@ -124,18 +124,17 @@ impl<'deployment> Gateway<'deployment> {
         certificates: Option<&Acme>,
         account: Option<&[u8]>,
     ) -> Result<(String, LoadedConfiguration), DeploymentError> {
+        let proxy = Box::pin(self.container(observed, addresses, certificates)).await?;
         let answered = async {
-            let proxy = self.container(observed, addresses, certificates).await?;
             if let Some(account) = account.filter(|_| certificates.is_some()) {
                 self.adopt(&proxy, account).await?;
             }
-            let loaded = serving(self.docker, &proxy).answering(LOADS_WITHIN).await?;
-            Ok((proxy, loaded))
+            serving(self.docker, &proxy).answering(LOADS_WITHIN).await
         };
         match Box::pin(answered).await {
-            Ok(listening) if observed.replacing(self.project).is_empty() && self.held(observed).is_some_and(|held| held.id.as_ref() == Some(&listening.0)) => Ok(listening),
-            Ok(listening) => Ok(self.docker.settle(self.project, &self.name, Handover::Complete).await.map(|()| listening)?),
-            Err(error) => DeploymentError::cleaned(Err(error), Box::pin(self.docker.settle(self.project, &self.name, Handover::RollBack)).await.map_err(DeploymentError::from)),
+            Ok(loaded) if observed.replacing(self.project).is_empty() && self.held(observed).is_some_and(|held| held.id.as_ref() == Some(&proxy)) => Ok((proxy, loaded)),
+            Ok(loaded) => Ok(self.docker.settle(self.project, &proxy, Handover::Complete).await.map(|()| (proxy, loaded))?),
+            Err(error) => DeploymentError::cleaned(Err(error), Box::pin(self.docker.settle(self.project, &proxy, Handover::RollBack)).await.map_err(DeploymentError::from)),
         }
     }
 
@@ -172,13 +171,13 @@ impl<'deployment> Gateway<'deployment> {
             .into_iter()
             .filter_map(|(entry, addresses)| Some((NonZero::new(entry?.port())?, addresses)))
             .flat_map(|(port, addresses)| addresses.iter().map(move |&address| PublishedPort::tcp(port, address, Some(port))));
-        let directory = certificates.and_then(|account| account.directory.as_ref()).map(ToString::to_string);
+        let directory = certificates.and_then(|account| account.directory.as_ref()).map(|directory| directory.as_ref().to_string());
         let startup = Startup {
             administration: ADMINISTRATION,
             routes: DIRECTORY,
             entry_points: &[Some(Entry::Private), Some(Entry::Edge), http, https].into_iter().flatten().map(EntryPoint::from).collect::<Vec<_>>(),
             ping: None,
-            resolver: certificates.map(|account| Resolver { name: RESOLVER, email: account.email.as_str(), directory: directory.as_deref(), http: Entry::Public.into(), https: Entry::Tls.into() }),
+            resolver: certificates.map(|account| Resolver { name: RESOLVER, email: account.email.as_ref(), directory: directory.as_deref(), http: Entry::Public.into(), https: Entry::Tls.into() }),
         };
         let body = ContainerCreateBody {
             cmd: Some(core::iter::once("traefik".to_owned()).chain(startup.arguments()).collect()),

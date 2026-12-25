@@ -43,10 +43,12 @@ __all__ = [
 class BackupSchedule(TypedDict):
     """An explicit schedule and retention policy for database recovery copies in the selected bucket."""
 
-    every: zirbana.Duration
+    every: zirbana.Interval
     """Time between scheduled backup attempts for one database."""
     keep: int
     """Number of completed recovery copies kept for each database."""
+    within: NotRequired[zirbana.Duration]
+    """Longest time one run may take before it is ended, so that it holds no later one back. Defaults to `every`, which it cannot exceed."""
 
 
 class DiskPlacementResourceGroup(TypedDict):
@@ -138,7 +140,7 @@ class MachineConnection(TypedDict):
     port: NotRequired[int]
     """SSH port on a provider's server. Defaults to 22."""
     private: NotRequired[bool]
-    """Use a private address reachable from the engine. Defaults to the kind of address the server has."""
+    """Use a private address reachable from the engine. Defaults to the kind a new server launches with. On a server that exists, a public address comes before a private one."""
     sessions: NotRequired[int]
     """Maximum concurrent commands on the connection. Defaults to 10, the limit of an OpenSSH server that states none."""
     timeout: NotRequired[zirbana.Duration]
@@ -168,8 +170,8 @@ class PostgresLimits(TypedDict):
 class Process(TypedDict):
     """Application process or one-time task. Continuous processes restart after exit."""
 
-    cpus: NotRequired[int]
-    """CPUs requested and limited per replica. Omit for no limit."""
+    cpus: NotRequired[zirbana.Cpus]
+    """CPUs requested and limited per replica, such as `2` or `0.5`. Omit for no limit."""
     entry: NotRequired[ListOf[str]]
     """Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command."""
     gpus: NotRequired[int]
@@ -182,6 +184,8 @@ class Process(TypedDict):
     """Listening port used by routes and portless readiness probes. Static file servers default to 8787. Tasks cannot listen on a port."""
     run: NotRequired[Literal["continuous", "release"] | zirbana.ProcessRunSeed]
     """What runs the command: `continuous`, `release` for once before each release starts, or `seed` for once on a new database of this app."""
+    timeout: NotRequired[zirbana.Duration]
+    """Time one run of a task may take before it is stopped and counts as failed. Omit for no limit. Continuous processes take none."""
 
 
 class ProcessRunSeed(TypedDict):
@@ -242,7 +246,7 @@ class Structure(TypedDict):
     folder: str
     """SQL directory relative to the application source."""
     lockTimeout: NotRequired[zirbana.Duration]
-    """Maximum wait to acquire a statement lock before retrying. Defaults to 3 seconds."""
+    """Longest wait of one statement for a lock that blocks the app. Defaults to 3 seconds."""
 
 
 class Supervision(TypedDict):

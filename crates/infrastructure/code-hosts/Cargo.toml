@@ -21,6 +21,7 @@ path = "../../../tests/crates/infrastructure/code-hosts/main.rs"
 [dependencies]
 base64.workspace = true
 gix.workspace = true
+http.workspace = true
 jiff = { workspace = true, features = ["serde", "std"] }
 secrecy.workspace = true
 serde.workspace = true
@@ -34,7 +35,6 @@ zirbana-terminal.workspace = true
 
 [dev-dependencies]
 fs-err.workspace = true
-http.workspace = true
 rstest.workspace = true
 temp-env.workspace = true
 walkdir.workspace = true

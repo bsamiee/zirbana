@@ -169,7 +169,7 @@ impl Inputs<'_> {
     }
 
     async fn asset(&self, state: &Snapshot, target: &Address) -> Result<Result<Option<String>, Reason>, DeploymentError> {
-        let found = AssetWork::open(target, &self.recorded, &self.accounts, state).await?.look().await?;
+        let found = AssetWork::open(target, &self.recorded, &self.accounts, state.into()).await?.look().await?;
         let retiring = self.named.retire_machines.iter().map(|request| Ok(provider(&request.capacity).zip(state.held(&(&request.machine).into())?)));
         let retiring = retiring.filter_map(Result::transpose).collect::<Result<Vec<_>, DeploymentError>>()?;
         let described = found.map(|found| {
@@ -258,7 +258,7 @@ fn serves(state: &Snapshot, machine: &Id<{ Kind::Machine }>) -> Result<bool, Dep
 
 fn owned(Retirement { machine, capacity, provider_id, .. }: &Retirement, state: &Snapshot) -> Result<Recorded, DeploymentError> {
     let address = Address::from(machine);
-    let held = state.held(&address)?.filter(|held| held.owner.is_some() && held.identity.id == *provider_id).ok_or_else(unmatched)?;
+    let held = state.held(&address)?.filter(|held| held.owner.is_some() && held.identity.id == provider_id.as_ref()).ok_or_else(unmatched)?;
     let is_here = state.output::<Value>(&address, SCOPE)? == Some(provider_scope(capacity)?);
     Ok(is_here.then_some(held).ok_or_else(unmatched)?)
 }

@@ -8,7 +8,7 @@ use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgExecutor, SqlSafeStr, SqlStr};
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::roles::privileges::SchemaGrant;
-use zirbana_postgres::schema::installation::{self, SchemaChange, SchemaObjects};
+use zirbana_postgres::schema::installation::{self, IdentityColumn, SchemaChange, SchemaObjects};
 use zirbana_postgres::server::MAX_IDENTIFIER_LENGTH;
 
 use crate::duration::PositiveDuration;
@@ -43,7 +43,8 @@ impl Definition {
     #[must_use]
     pub fn schema_objects(&self) -> SchemaObjects<'_> {
         let Self { name, declaration, rows } = self;
-        SchemaObjects { name, declaration, rows, private_functions: true, identity_column: Some(("installation", "origin", "uuid")), .. }
+        let identity_column = Some(IdentityColumn { table: "installation", name: "origin", data_type: "uuid" });
+        SchemaObjects { name, declaration, rows, private_functions: true, identity_column, .. }
     }
 }
 

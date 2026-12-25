@@ -124,7 +124,6 @@ impl Removing<'_> {
 
     async fn discard(&self, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
         let runtime = self.runtime(&step.change.address)?;
-        self.suppliers.claim.require_current().await?;
         let ids = self.members(&step.change.address).map(|member| member.id).collect::<BTreeSet<_>>();
         let (independent, dependent): (Vec<_>, Vec<_>) = self.members(&step.change.address).partition(|member| member.before.iter().all(|user| !ids.contains(user.as_str())));
         let mut failures = Vec::new();
@@ -168,13 +167,13 @@ impl Removing<'_> {
     // --- [RESOURCES]
 
     async fn clear(&self, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
-        let (state, address) = (self.suppliers.claim.state(), &step.change.address);
+        let (state, address) = (self.suppliers.state, &step.change.address);
         let named = self.plan.actions.iter().filter_map(|(target, effect)| match target {
-            Target::Resource(owner) if self.inputs.server(&state, owner).is_some_and(|server| server.address == *address) => Some(self.confirmed(target, effect).map(|_| owner)),
+            Target::Resource(owner) if self.inputs.server(state, owner).is_some_and(|server| server.address == *address) => Some(self.confirmed(target, effect).map(|_| owner)),
             _ => None,
         });
         let named = named.collect::<Result<BTreeSet<_>, _>>()?;
-        let Some(server) = named.first().and_then(|owner| self.inputs.server(&state, owner)) else { return Ok(()) };
+        let Some(server) = named.first().and_then(|owner| self.inputs.server(state, owner)) else { return Ok(()) };
         let Cleared { settled, unnamed } = server.clear(&named, self.machines, self.is_blocked, self.bound).await?;
         settled.into_iter().for_each(|(owner, result)| step.settle_part(&owner, result));
         if !unnamed.is_empty() {
@@ -190,8 +189,7 @@ impl Removing<'_> {
         let is_powered = matches!(self.reviewed(address)?, Effect::Machine(found) if found.power.is_some());
         (!(self.is_blocked && is_powered)).ok_or_else(in_use)?;
         if let Selection::Obsolete { data } = &self.plan.selection {
-            let state = self.suppliers.claim.state();
-            let unnamed = self.inputs.unnamed(&state, address, data, self.bound).await?;
+            let unnamed = self.inputs.unnamed(self.suppliers.state, address, data, self.bound).await?;
             unnamed.map_or(Ok(()), |reason| Err(RemovalError::refused(reason)))?;
         }
         if is_powered && let Some(left) = dns::expiry(&self.suppliers.claim.state(), |_| true)? {

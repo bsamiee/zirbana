@@ -3,13 +3,13 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use itertools::{Either, Itertools};
+use itertools::Itertools;
 use serde::Deserialize;
 use zirbana_machine::files::Entry;
 
 use crate::errors::{ServiceError, duration};
 use crate::manager::ServiceManager;
-use crate::schedule::{Recurrence, Schedule};
+use crate::schedule::{Recurrence, Schedule, Timing};
 use crate::service::{FileKind, Readiness, Service, ServiceId};
 use crate::supervision::{Attempts, Field, Limits, Restart, Scope, Start, Stop};
 
@@ -24,9 +24,9 @@ pub(crate) fn service(manager: &ServiceManager, service: &Service) -> Result<BTr
     let Stop { signal, within } = stop;
     let (program, folder) = manager.execution(service)?;
     let held = manager.variables(service).map(|variables| (manager.state_path(id, "env"), quoted(variables)));
-    let activation = schedule.as_ref().map(|schedule| timer(manager, id, schedule)).transpose()?;
+    let activation = schedule.as_ref().map(|schedule| timer(manager, id, &schedule.timing)).transpose()?;
     let gate = match readiness {
-        _ if schedule.is_some() => "Type=oneshot".to_owned(),
+        _ if let Some(Schedule { within: run, .. }) = schedule => format!("Type=oneshot\nTimeoutStartSec={}", span(*run)),
         Some(Readiness::Notify { within: ready }) => format!("Type=notify\nTimeoutStartSec={}", span(*ready)),
         Some(Readiness::Check { within: ready, runner, .. }) if let [checker, options @ ..] = runner.as_slice() =>
             format!("Type=exec\nExecStartPost={}\nTimeoutStartSec={}", line(manager, id, checker, options)?, span(ready.saturating_add(<Stop>::GRACE))),
@@ -69,19 +69,14 @@ pub(crate) fn service(manager: &ServiceManager, service: &Service) -> Result<BTr
     Ok(written.chain(held).chain(enabled.map(|link| (link, Entry::Link(activated)))).collect())
 }
 
-fn timer(manager: &ServiceManager, id: &ServiceId, schedule: &Schedule) -> Result<String, ServiceError> {
-    const SETTLED: Duration = Duration::from_mins(15);
-    let zone = match schedule {
-        Schedule::Calendar { zone, .. } => zone.as_ref().map(|zone| zone.iana_name().ok_or_else(|| manager.unsupported(&id.name, Field::TimeZone, format!("{zone:?}")))).transpose()?,
-        Schedule::Interval(_) => Some("UTC"),
+fn timer(manager: &ServiceManager, id: &ServiceId, timing: &Timing) -> Result<String, ServiceError> {
+    let zone = match timing {
+        Timing::Calendar { zone, .. } => zone.as_ref().map(|zone| zone.iana_name().ok_or_else(|| manager.unsupported(&id.name, Field::TimeZone, format!("{zone:?}")))).transpose()?,
+        Timing::Interval(_) => Some("UTC"),
     };
-    Ok(match schedule.timing(manager, &id.name, |recurrence| Some([recurrence]))? {
-        Either::Left(recurrences) => {
-            let accuracy = if recurrences.iter().all(|recurrence| recurrence.seconds == [0]) { "" } else { "AccuracySec=1us\n" };
-            format!("{}{accuracy}Persistent=true\n", recurrences.iter().format_with("", |recurrence, write| write(&format_args!("OnCalendar={}\n", event(recurrence, zone)))))
-        }
-        Either::Right(every) => format!("OnActiveSec={}\nOnUnitActiveSec={}\nAccuracySec=1us\n", span(every.min(SETTLED)), span(every)),
-    })
+    let recurrences = timing.rows(manager, &id.name, |recurrence| Some([recurrence]))?;
+    let accuracy = if recurrences.iter().all(|recurrence| recurrence.seconds == [0]) { "" } else { "AccuracySec=1us\n" };
+    Ok(format!("{}{accuracy}Persistent=true\n", recurrences.iter().format_with("", |recurrence, write| write(&format_args!("OnCalendar={}\n", event(recurrence, zone))))))
 }
 
 pub(crate) fn link(unit: &Path, scope: Scope) -> PathBuf { unit.with_file_name(format!("{}.wants", target(unit, scope))).join(unit.file_name().unwrap_or_default()) }

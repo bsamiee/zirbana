@@ -23,6 +23,8 @@ use crate::support::{own_project, unique};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
+const SITE: &str = "apps/![slug] $x/public";
+
 const STALE_MODULES: &str = "import main, importlib.util, pathlib, struct, sys
 
 def is_stale(path):
@@ -82,13 +84,13 @@ async fn an_app_is_built_from_its_own_closure_and_its_image_runs(
 async fn a_folder_is_served_with_each_byte_mode_and_link_and_nothing_beside_it() -> Result<(), Box<dyn Error>> {
     let (docker, project) = (local_docker().await?, Project::new(NAMESPACE, unique("host-files")));
     own_project(&docker, &project.to_string())?;
-    let content = Content::Files { folder: "./apps/docs/public".into(), from: None };
+    let content = Content::Files { folder: SITE.into(), from: None };
     let image = Box::pin(built(&docker, "files", content, &[])).await?;
     let probe = Probe { check: Some(Check::Http { port: const { NonZero::new(80).unwrap() }, path: "/index.html".to_owned() }), .. };
     let body = ContainerCreateBody { env: Some(vec!["SERVER_ROOT=/public".to_owned()]), ..ContainerCreateBody::default() };
     let spec = ContainerSpec { identity: "files".to_owned(), name: project.container_name("files"), project, image, body, probe, .. };
     let id = docker.converge(&spec).await.map_err(|failures| format!("{failures:?}"))?;
-    let words = include_bytes!("../fixtures/bases/files/apps/docs/public/words.bin");
+    let words = fs_err::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/host/fixtures/bases/files").join(SITE).join("words.bin"))?;
     assert_eq!(docker.read_file(&id, "/public/words.bin", Limits { .. }).await?.as_deref(), Some(words.as_slice()), "a file longer than one chunk of the transfer");
     let mode = async |path: &str| docker.file_status(&id, path).await.map(|held| held.map(|held| (held.file_mode & 0o777, held.link_target.is_empty())));
     assert_eq!((mode("/public/index.html").await?, mode("/public/words.bin").await?), (Some((0o644, true)), Some((0o755, true))));
@@ -99,9 +101,9 @@ async fn a_folder_is_served_with_each_byte_mode_and_link_and_nothing_beside_it()
 #[tokio::test]
 async fn a_folder_of_thousands_of_small_files_is_built() -> Result<(), Box<dyn Error>> {
     let (docker, run) = (local_docker().await?, unique("page"));
-    let pages = (0..8_000).map(|page| (format!("apps/docs/public/pages/{page}.html"), format!("{run} {page}"))).collect::<Vec<_>>();
+    let pages = (0..8_000).map(|page| (format!("{SITE}/pages/{page}.html"), format!("{run} {page}"))).collect::<Vec<_>>();
     let pages = pages.iter().map(|(path, text)| (path.as_str(), text.as_str())).collect::<Vec<_>>();
-    let image = Box::pin(built(&docker, "files", Content::Files { folder: "./apps/docs/public".into(), from: None }, &pages)).await?;
+    let image = Box::pin(built(&docker, "files", Content::Files { folder: SITE.into(), from: None }, &pages)).await?;
     assert!(docker.acquire(&image, None).await?.has_digest(&image.digest));
     Ok(())
 }
@@ -128,7 +130,7 @@ async fn a_build_ends_with_its_image_while_another_home_removes_images_without_a
     let (docker, bound, key) = (local_docker().await?, const { NonZero::new(4).unwrap() }, NAMESPACE.key("build"));
     for _ in 0..4 {
         let repository = repository(&docker)?;
-        let capture = captured(&docker, "files", Content::Files { folder: "./apps/docs/public".into(), from: None }, &[], repository.repository()).await?;
+        let capture = captured(&docker, "files", Content::Files { folder: SITE.into(), from: None }, &[], repository.repository()).await?;
         let is_needed = |held: &Image, _: &str| held.label(&key) != Some(repository.repository()) || !held.names.is_empty();
         let pruning = pin!(async {
             loop {

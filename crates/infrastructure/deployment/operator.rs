@@ -1,10 +1,11 @@
 use core::fmt::Display;
+use std::error::Report;
 
 use tokio::sync::OnceCell;
 use zirbana::environment::Environment;
 use zirbana::errors::Refusal;
 use zirbana::literal;
-use zirbana::machine::Machine;
+use zirbana::machine::{Machine, Reach};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::LOCAL;
@@ -23,6 +24,7 @@ use crate::machines::servers;
 use crate::network::Topology;
 use crate::ownership::{checkout, project};
 use crate::state::{Claim, ClaimStore, Snapshot};
+use crate::suppliers::Suppliers;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -68,11 +70,25 @@ impl<'project> Operator<'project> {
 
     pub(crate) async fn state(&self) -> Result<Snapshot, DeploymentError> { Ok(self.store().await?.read(&self.name()).await?) }
 
+    pub(crate) async fn known_state(&self) -> Result<Snapshot, DeploymentError> {
+        match (self.environment, self.state().await) {
+            (None, Err(error)) => {
+                tracing::warn!(error = %Report::new(error), "could not read the records of local services, so they answer without their credentials");
+                Ok(Snapshot::default())
+            }
+            (_, state) => state,
+        }
+    }
+
     pub(crate) async fn claimed<T>(&self, run: &Run, scope: zirbana_state::Scope, command: impl Display, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         run.bounded(async || self.store().await).await?.claimed(&self.name(), scope, &self.host.claimant(command), work).await
     }
 
     pub(crate) fn connections<'opened>(&'opened self, named: &'opened Environment) -> Connections<'opened> { Connections::new(&self.host.home, &self.project, named, &self.accounts, &self.held.names) }
+
+    pub(crate) const fn suppliers<'opened>(&'opened self, connections: &'opened Connections<'opened>, claim: &'opened Claim, state: &'opened Snapshot) -> Suppliers<'opened> {
+        Suppliers { backend: &self.document.backend, connections, claim, state, .. }
+    }
 
     pub(crate) const fn topology<'opened>(&'opened self, named: &'opened Environment) -> Topology<'opened> {
         Topology { backend: &self.document.backend, environment: named, accounts: &self.accounts }
@@ -96,8 +112,8 @@ impl<'project> Operator<'project> {
 
 impl Connections<'_> {
     pub(crate) async fn client(&self, machine: &Machine, state: &Snapshot) -> Result<zirbana_ssh::Client, DeploymentError> {
-        machine.uses_ssh().ok_or_else(|| servers::unsupported(machine, format!("{} has no SSH transport", machine.capacity)))?;
-        self.open(machine, state).await
+        (machine.reach() != Reach::Priced).ok_or_else(|| servers::unsupported(machine, format!("{} has no SSH transport", machine.capacity)))?;
+        self.open(machine, state.into()).await
     }
 
     pub(crate) async fn docker(&self, machine: &Machine, state: &Snapshot) -> Result<Docker, DeploymentError> { Ok(Docker::connect(zirbana_docker::Host::from(&self.client(machine, state).await?))?) }

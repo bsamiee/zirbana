@@ -45,6 +45,7 @@
             "hosted": { "azure.flexibleServer": { "subscription": "data-team", "region": "westus2", "tier": "GeneralPurpose", "size": "Standard_D2s_v3" } }
         }],
         "place": [{ "workload": "app:billing/process:work", "on": "machine:primary" }],
+        "ingress": { "machine": "machine:primary" },
         "routes": [{ "target": "app:shop/process:web" }]
     }]
 }
