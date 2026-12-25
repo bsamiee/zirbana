@@ -49,6 +49,8 @@ Files in the volume of an image move to the new version when it declares the sam
 |  [02]   | `Command`       | Command exits with status 0                  | Engine repeats the command       |
 |  [03]   | `Http` or `Tcp` | Helper container in its network reaches it   | No further checks, unless stated |
 
+Containers have their name once they were ready, so a second plan of a running one starts no probe. It probes again while a container that restarted could still be starting.
+
 Results the engine recorded before the wait do not count. A failure names the command, its status and the first and last lines it printed.
 
 Set `healthcheck` in the request to change the interval, timeout or retries, or to add a command beside an HTTP probe.

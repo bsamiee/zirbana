@@ -174,13 +174,14 @@ fn inherit_storage(spec: &ContainerSpec, body: &mut ContainerCreateBody, declare
 
 impl Docker {
     async fn perform(&self, replacement: &Replacement, abandoned: &CancellationToken) -> Result<Vec<String>, NEVec<DockerError>> {
-        let Replacement { project, transaction, retention, .. } = replacement;
+        let Replacement { project, transaction, retention, candidates, .. } = replacement;
+        let leaves = *retention == Retention::Remove && candidates.iter().any(|candidate| candidate.predecessor.is_some());
         let settle = async |handover| {
             let performed = self.transactions(project).await?.into_iter().find(|held| held.id == transaction.id);
             OptionFuture::from(performed.as_ref().map(|performed| self.settled(project, performed, handover))).await.unwrap_or(Ok(()))
         };
         match self.install(replacement, abandoned).await {
-            Ok(installed) if *retention == Retention::Remove => settle(Handover::Complete).await.map(|()| installed),
+            Ok(installed) if leaves => settle(Handover::Complete).await.map(|()| installed),
             Ok(installed) => Ok(installed),
             Err(mut failures) => {
                 failures.extend(settle(Handover::RollBack).await.err().into_iter().flatten());

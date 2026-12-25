@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use bollard::models::{ContainerInspectResponse, ContainerSummary, Network, NetworkCreateRequest, Volume};
 use bollard::query_parameters::ListNetworksOptions;
 use futures::{StreamExt, TryFutureExt, future, stream};
+use jiff::Timestamp;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use validated::Validated;
 
@@ -154,6 +155,7 @@ impl Project {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Observation {
+    pub time: Timestamp,
     pub containers: Vec<ContainerInspectResponse>,
     pub networks: Vec<Network>,
     pub network_members: BTreeMap<String, BTreeSet<String>>,
@@ -191,7 +193,7 @@ impl Docker {
     }
 
     pub async fn observe_project(&self, project: &Project, bound: NonZero<usize>) -> Result<Observation, NEVec<DockerError>> {
-        let prefix = regex_syntax::escape(&project.container_name(""));
+        let (time, prefix) = (Timestamp::now(), regex_syntax::escape(&project.container_name("")));
         let inspecting = async {
             let owned = self.project_containers(project).await?;
             let ids = owned.iter().map(|held| summary_id(held).map(str::to_owned)).collect::<Result<BTreeSet<_>, _>>()?;
@@ -216,7 +218,7 @@ impl Docker {
         let remaining = |membership: Membership| (membership.id, membership.members.into_keys().filter(|member| !gone.contains(member)).collect());
         let network_members = memberships.into_iter().map(remaining).collect::<BTreeMap<_, _>>();
         networks.retain(|held| !project.owns(held.labels.as_ref()) || held.id.as_ref().is_some_and(|id| network_members.contains_key(id)));
-        Ok(Observation { containers, networks, network_members, helpers, listed, volumes, volumes_complete: is_complete, ..Observation::default() })
+        Ok(Observation { time, containers, networks, network_members, helpers, listed, volumes, volumes_complete: is_complete, ..Observation::default() })
     }
 }
 

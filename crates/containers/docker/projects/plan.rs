@@ -1,4 +1,5 @@
 use core::num::NonZero;
+use core::time::Duration;
 use core::{iter, mem, slice};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -6,6 +7,7 @@ use bollard::models::{ContainerInspectResponse, ContainerStateStatusEnum, Contai
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use itertools::{Either, Itertools};
+use jiff::{SignedDuration, Timestamp};
 use nonempty_collections::{NEVec, NonEmptyIterator, nev};
 use petgraph::algo::tarjan_scc;
 use petgraph::graphmap::DiGraphMap;
@@ -14,7 +16,7 @@ use zirbana_registry::PinnedImage;
 
 use crate::client::Docker;
 use crate::containers::comparison::{Comparison, Difference};
-use crate::containers::{ContainerSpec, auto_removes, id_of, is_active, is_completed, is_running, labels, name_of};
+use crate::containers::{ContainerSpec, auto_removes, id_of, instant, is_active, is_completed, is_running, labels, name_of};
 use crate::errors::{Conflict, ConflictOwner, DockerError, unclaimed};
 use crate::networks;
 use crate::projects::replacement::{Handover, Member, Named, Occupancy, Phase, Record, Transaction};
@@ -326,7 +328,8 @@ impl<'plan> Index<'plan> {
         ];
         let reasons = differences.into_iter().chain(additional.into_iter().flatten()).collect::<Vec<_>>();
         Ok(if reasons.is_empty() {
-            Change::Keep { id, spec: Box::new(spec.clone()), update: update.map(Box::new), run: run(spec, held, standing.is_restored) }
+            let run = if standing.is_restored { None } else { run(spec, held, self.observed.time)? };
+            Change::Keep { id, spec: Box::new(spec.clone()), update: update.map(Box::new), run }
         } else {
             Change::Install(nev![Member { spec: spec.clone(), predecessor: Some(id), reasons }])
         })
@@ -415,20 +418,27 @@ fn attached(held: &ContainerInspectResponse) -> impl Iterator<Item = &String> { 
 
 fn status(held: &ContainerInspectResponse) -> Option<ContainerStateStatusEnum> { held.state.as_ref()?.status }
 
-fn run(spec: &ContainerSpec, held: &ContainerInspectResponse, is_restored: bool) -> Option<Run> {
+fn run(spec: &ContainerSpec, held: &ContainerInspectResponse, now: Timestamp) -> Result<Option<Run>, DockerError> {
     let stated = spec.request().healthcheck;
     let recorded = held.config.as_ref().and_then(|config| config.healthcheck.as_ref());
     let test = [stated.as_ref(), recorded].into_iter().flatten().find_map(|health| health.test.as_deref());
-    let is_probed = spec.probe.check.is_some() || test.and_then(<[String]>::first).is_some_and(|word| word != "NONE");
+    let is_checked = test.and_then(<[String]>::first).is_some_and(|word| word != "NONE");
     let is_healthy = held.state.as_ref().and_then(|state| state.health.as_ref()?.status) == Some(HealthStatusEnum::HEALTHY);
-    let probe = (is_probed && !is_healthy).then_some(Run::Probe);
-    match status(held) {
+    let is_unproven = if is_checked { !is_healthy } else { spec.probe.check.is_some() && has_restarted_within(spec.probe.within, held, now)? };
+    Ok(match status(held) {
         _ if !spec.started => None,
-        _ if is_restored => probe,
         Some(ContainerStateStatusEnum::CREATED | ContainerStateStatusEnum::STOPPED | ContainerStateStatusEnum::EXITED) => Some(Run::Start),
-        Some(ContainerStateStatusEnum::RUNNING | ContainerStateStatusEnum::RESTARTING | ContainerStateStatusEnum::PAUSED) => probe,
+        Some(ContainerStateStatusEnum::RESTARTING | ContainerStateStatusEnum::PAUSED) => Some(Run::Probe),
+        Some(ContainerStateStatusEnum::RUNNING) => is_unproven.then_some(Run::Probe),
         _ => None,
-    }
+    })
+}
+
+fn has_restarted_within(time: Duration, held: &ContainerInspectResponse, now: Timestamp) -> Result<bool, DockerError> {
+    let state = held.state.as_ref();
+    let ended = instant("end of a container", state.and_then(|state| state.finished_at.as_deref()))?;
+    let started = instant("start of a container", state.and_then(|state| state.started_at.as_deref()))?;
+    Ok(ended.and(started).is_some_and(|started| now.duration_since(started) < SignedDuration::try_from(time).unwrap_or(SignedDuration::MAX)))
 }
 
 // --- [PLANS]
@@ -587,14 +597,7 @@ impl Docker {
             Change::Pull(image) => Ok(vec![self.acquire(&image, None).await?.id.to_string()]),
             Change::CreateNetwork(request) => Ok(vec![self.ensure_network(&project.namespace, *request).await?]),
             Change::CreateVolume(request) => Ok(vec![self.ensure_volume(&project.namespace, *request).await?.name]),
-            Change::Install(members) => match members.as_ref().as_slice() {
-                [Member { spec, predecessor: None, .. }] if spec.uploads.is_empty() => {
-                    let id = self.create(spec).await?;
-                    self.start(spec, &id).await?;
-                    Ok(vec![id])
-                }
-                _ => self.replace(members).await,
-            },
+            Change::Install(members) => self.replace(members).await,
             Change::Keep { id, spec, update, run } => {
                 if let Some(body) = update {
                     self.api().update_container(&id, *body).await.map_err(DockerError::operation("update", &spec.name))?;
