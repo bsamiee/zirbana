@@ -131,3 +131,19 @@ await test('an engine that ends fails every waiting fixture by its status, and t
     assert.equal(database.database, 'studio');
     await assert.rejects(fixture(postgres(), { engine: new Engine({ executable: `${executable}-absent` }) }), { code: 'ENOENT' });
 });
+
+await test('a fixture, a worker and a command name the lack of a free file descriptor', limit, () => {
+    const program = `
+        import { openSync } from 'node:fs';
+        import { Engine } from 'zirbana/engine';
+        import { work } from 'zirbana/jobs';
+        import { fixture } from 'zirbana/testing';
+        const engine = new Engine({ executable: '/bin/sh' });
+        const queue = { name: 'mail', role: 'receiver', url: 'postgres://mail', poolUrl: 'postgres://mail' };
+        const hold = () => { for (;;) openSync('/dev/null'); };
+        try { hold(); } catch {}
+        for (const ask of [() => fixture({ postgres: {} }, { engine }), () => work(queue, () => {}, { engine }), () => engine.run([])]) await ask().catch((error) => { console.log(error.message); });
+    `;
+    const { status, stdout } = spawnSync('/bin/sh', ['-c', 'ulimit -n 64; exec "$0" "$@"', process.execPath, '--input-type=module', '--eval', program], { cwd: import.meta.dirname, encoding: 'utf8', timeout: 20_000 });
+    assert.deepEqual([status, stdout.trimEnd().split('\n')], [0, ['spawn /bin/sh EMFILE', 'The worker of mail could not start: spawn /bin/sh EMFILE', 'spawn /bin/sh EMFILE']]);
+});
