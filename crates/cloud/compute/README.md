@@ -135,11 +135,9 @@ pub async fn can_order(account: &dyn Catalog, size: &Size) -> Result<bool, Provi
 
 - `warnings` and `price_warnings` name each fact the provider left out. No price and a warning is not free of charge
 - `Availability::Offered` says that the size is sold there, and not that a server is free at this moment
-- Quotas that the provider reports in part are errors within the list. Hostinger reports none and refuses the call
 - Google Cloud samples the use of newer machine families, and `Quota::observed` says when. Later machines are missing
 - `reservations` reads free capacity reservations on AWS and Google Cloud. From others, an empty list says nothing
 - Hostinger prices are prepaid terms without VAT, with the price of the first term in `first_amount`
-- Google Cloud needs a zone. Sizes without a public price on demand are listed there without one, as are some on Azure
 
 ## [06]-[SURVEY]
 
@@ -166,7 +164,6 @@ AWS:
 - Removed images leave their snapshots, which are billed until you remove them too
 
 Azure:
-- `Subscription::group` is needed to create. Reads and changes work in any group of the subscription
 - Machines on a `NetworkAttachment` get a public address unless `Launch::private` is true. It is deleted with them
 - Images need an x64 machine that you generalized in the guest, which never starts again, and launched with `Security::Standard`
 - Without `Launch::security`, Azure chooses Trusted Launch where image and size allow it. No image can be taken of such a machine
@@ -190,6 +187,4 @@ Hostinger:
 Incus:
 - IDs of volumes are `<pool>/<name>`. State a pool in `Project::new` to create one
 - Volumes of kind `filesystem` are attached with `disks::incus::mount`, which takes the path in the guest
-- Volumes with snapshots are not removed. Remove the snapshots first
 - Regions are cluster members. New machines and volumes start on the one you select
-- Snapshots from before you adopted a machine restore with `Restore::Disk` alone, which needs Incus 6.0.6
