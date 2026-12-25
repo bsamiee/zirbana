@@ -1,11 +1,20 @@
-# --- [DECLARATIONS] ---------------------------------------------------------------------
+"""Builders of a definition, and the types they accept.
 
-from typing import cast
-import zirbana
-import zirbana._values
+`zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
+where the schema declares it, and the form of this file in the generator's `python.rs`.
+"""
 
-__all__ = ["project"]
+from zirbana._values import Declaration, build
 
-def project() -> zirbana.HostedServiceDopplerProject:
+__all__ = ["Project", "project"]
+
+
+class Project(Declaration):
     """A Doppler project named for the backend with one config per environment."""
-    return cast(zirbana.HostedServiceDopplerProject, zirbana._values.build({"builder":"doppler.project","kind":"HostedService","tag":"doppler.project"}, {}))
+
+    __slots__ = ()
+
+
+def project() -> Project:
+    """A Doppler project named for the backend with one config per environment."""
+    return build(Project, {}, tag="doppler.project")

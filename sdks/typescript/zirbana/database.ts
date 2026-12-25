@@ -1,84 +1,120 @@
-// --- [RESOURCES] -----------------------------------------------------------------------
+// Resources of app `fixture`, written by `zirbana generate`. Change the app's definition in place of this file.
 
-type Values = Readonly<Record<string, string | undefined>>;
+/** PostgreSQL database. */
+export type RelationalDatabase = Parsed<typeof relationalDatabaseFields>;
 
-type Form = "text" | "port" | "integer" | "flag" | Fields;
-
-interface Fields {
-    readonly [property: string]: string | readonly [variable: string, form: Form, hidden?: true];
-}
-
-interface Reader {
-    readonly forms: Readonly<Record<Exclude<Form, Fields>, readonly [expected: string, parse: (value: string) => unknown]>>;
-    readonly decode: (values: Values, refused: string[], name: string, form: Form) => any;
-    readonly read: <Found>(app: string, values: Values, name: string, form: Form) => Found;
-}
-
-const reader: Reader = {
-    forms: {
-        text: ["text", (value) => value],
-        port: ["a port from 1 to 65535", (value) => (/^[1-9]\d{0,4}$/u.test(value) && Number(value) < 65_536 ? Number(value) : undefined)],
-        integer: ["a whole number", (value) => (Number.isSafeInteger(Number(value)) && String(Number(value)) === value ? Number(value) : undefined)],
-        flag: ["true or false", (value) => value === "true" || (value === "false" ? false : undefined)],
-    },
-    decode: (values, refused, name, form) => {
-        if (typeof form === "string") {
-            const value = Object.hasOwn(values, name) ? values[name] : undefined;
-            const [expected, parse] = reader.forms[form];
-            const found = value === undefined ? undefined : parse(value);
-            if (found === undefined) refused.push(value === undefined ? `${name} is not set` : `${name} holds ${JSON.stringify(value)}, not ${expected}`);
-            return found;
-        }
-        const rows = Object.entries(form);
-        const fields = Object.fromEntries(rows.map(([property, row]) => [property, typeof row === "string" ? row : reader.decode(values, refused, name + row[0], row[1])]));
-        const hidden = new Set(rows.filter(([, row]) => typeof row !== "string" && row[2]).map(([property]) => property));
-        const printed = { value: () => Object.fromEntries(Object.entries(fields).map(([property, field]) => [property, hidden.has(property) ? "<hidden>" : field])) };
-        return Object.freeze(Object.defineProperties(fields, { toJSON: printed, [Symbol.for("nodejs.util.inspect.custom")]: printed }));
-    },
-    read: (app, values, name, form) => {
-        const refused = new Array();
-        const found = reader.decode(values, refused, name, form);
-        if (refused.length > 0) throw new Error(`app ${app} cannot read its resources: ${refused.join(", ")}: start it with \`zirbana exec app:${app} -- <command>\``);
-        return found;
-    },
-};
-
-declare const process: { readonly env: Values };
-
-export type RelationalDatabase = {
-    readonly host: string;
-    readonly port: number;
-    readonly user: string;
-    readonly password: string;
-    readonly database: string;
-    readonly url: string;
-    readonly poolUrl: string;
-    readonly readUrl: string;
-    readonly tls: boolean;
-};
-
-const relationalDatabaseFields: Fields = {
+const relationalDatabaseFields = {
     host: ["HOST", "text"],
     port: ["PORT", "port"],
     user: ["USER", "text"],
-    password: ["PASSWORD", "text", true],
+    password: ["PASSWORD", "secret"],
     database: ["DATABASE", "text"],
-    url: ["URL", "text", true],
-    poolUrl: ["POOL_URL", "text", true],
-    readUrl: ["READ_URL", "text", true],
+    /** Direct connection, for session state, `LISTEN` and advisory locks. */
+    url: ["URL", "secret"],
+    /** Connection through the transaction pool, for request handlers and workers. */
+    poolUrl: ["POOL_URL", "secret"],
+    /** Connection of a role that only reads, to the reader endpoint or the primary. */
+    readUrl: ["READ_URL", "secret"],
+    /** Whether the server proves its name with a certificate. */
     tls: ["TLS", "flag"],
-};
+} as const;
 
+/** Resources and settings of app `fixture`. */
 export type Resources = {
     readonly database: RelationalDatabase;
 };
 
-export const getDatabase = (values: Values = process.env): RelationalDatabase => reader.read("fixture", values, "ZIRBANA_DATABASE_", relationalDatabaseFields);
+const entries = {
+    database: ["ZIRBANA_DATABASE_", relationalDatabaseFields],
+} as const;
 
-export const resources = (values: Values = process.env): Resources => reader.read("fixture", values, "ZIRBANA_", {
-    database: ["DATABASE_", relationalDatabaseFields],
-});
+export const resources = (values: Values = process.env): Resources => reader.read(values, ["", entries]);
+
+export const getDatabase = (values: Values = process.env): RelationalDatabase =>
+    reader.read(values, entries.database);
 
 export const fixtures = {
-    database: { request: {"postgres":{}}, read: (values: Values): RelationalDatabase => reader.read("fixture", values, "", relationalDatabaseFields) },
+    database: {
+        request: {
+            postgres: {},
+        },
+        read: (values: Values): RelationalDatabase => reader.read(values, ["", relationalDatabaseFields]),
+    },
 } as const;
+
+type Values = Readonly<Record<string, string | undefined>>;
+
+type Scalars = {
+    readonly text: string;
+    readonly secret: string;
+    readonly port: number;
+    readonly integer: number;
+    readonly flag: boolean;
+};
+
+type Fields = { readonly [name: string]: string | Entry };
+
+type Form = keyof Scalars | Fields;
+
+type Entry<Of extends Form = Form> = readonly [variable: string, form: Of];
+
+type Parsed<Of> = Of extends keyof Scalars
+    ? Scalars[Of]
+    : { readonly [Name in keyof Of]: Of[Name] extends Entry<infer Held> ? Parsed<Held> : Of[Name] };
+
+type Parser<Held> = readonly [expected: string, parse: (text: string) => Held | undefined];
+
+type Reader = {
+    readonly parsers: { readonly [Name in keyof Scalars]: Parser<Scalars[Name]> };
+    readonly faults: (values: Values, entry: Entry) => readonly string[];
+    readonly value: (values: Values, entry: Entry) => any;
+    readonly read: <Of extends Form>(values: Values, entry: Entry<Of>) => Parsed<Of>;
+};
+
+declare const process: { readonly env: Values };
+
+const app = "fixture";
+
+const reader: Reader = {
+    parsers: {
+        text: ["text", (text) => text],
+        secret: ["text", (text) => text],
+        port: [
+            "a port from 1 to 65535",
+            (text) => (/^[1-9]\d{0,4}$/u.test(text) && Number(text) < 65_536 ? Number(text) : undefined),
+        ],
+        integer: [
+            "a whole number",
+            (text) => (Number.isSafeInteger(Number(text)) && String(Number(text)) === text ? Number(text) : undefined),
+        ],
+        flag: ["true or false", (text) => text === "true" || (text === "false" ? false : undefined)],
+    },
+    faults: (values, [variable, form]) => {
+        if (typeof form === "object") {
+            const entries = Object.values(form).filter((field) => typeof field !== "string");
+            return entries.flatMap(([suffix, held]) => reader.faults(values, [variable + suffix, held]));
+        }
+        const text = values[variable];
+        const [expected, parse] = reader.parsers[form];
+        if (text === undefined) return [`${variable} is not set`];
+        return parse(text) === undefined ? [`${variable} holds ${JSON.stringify(text)}, not ${expected}`] : [];
+    },
+    value: (values, [variable, form]) => {
+        if (typeof form === "string") return reader.parsers[form][1](values[variable] ?? "");
+        const fields = Object.entries(form).map(([name, field]) => {
+            if (typeof field === "string") return { name, value: field, shown: field };
+            const value = reader.value(values, [variable + field[0], field[1]]);
+            return { name, value, shown: field[1] === "secret" ? "<hidden>" : value };
+        });
+        const held = Object.fromEntries(fields.map(({ name, value }) => [name, value]));
+        const printed = { value: () => Object.fromEntries(fields.map(({ name, shown }) => [name, shown])) };
+        const custom = Symbol.for("nodejs.util.inspect.custom");
+        return Object.freeze(Object.defineProperties(held, { toJSON: printed, [custom]: printed }));
+    },
+    read: (values, entry) => {
+        const faults = reader.faults(values, entry).join(", ");
+        if (faults === "") return reader.value(values, entry);
+        const command = `zirbana exec app:${app} -- <command>`;
+        throw new Error(`app ${app} cannot read its resources: ${faults}: start it with \`${command}\``);
+    },
+};

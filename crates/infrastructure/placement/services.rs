@@ -52,9 +52,10 @@ impl<P> Instance<P> {
 
 impl Instance<InstancePlacement<Candidates>> {
     pub(crate) fn assigned(self, machine: impl FnOnce(&Address) -> Option<Id<{ Kind::Machine }>>) -> Option<Instance<InstancePlacement>> {
-        let hosting = match &self.placed.hosting {
-            Hosting::Provider(offering) => Hosting::Provider(offering.clone()),
-            Hosting::Machine { engine, .. } => Hosting::Machine { engine: *engine, on: machine(&self.address())? },
+        let address = self.address();
+        let hosting = match self.placed.hosting {
+            Hosting::Provider(offering) => Hosting::Provider(offering),
+            Hosting::Machine { engine, .. } => Hosting::Machine { engine, on: machine(&address)? },
         };
         Some(Instance { placed: InstancePlacement { hosting, ..self.placed }, ..self })
     }
@@ -114,14 +115,11 @@ impl<Machine> ServicePlacement for InstancePlacement<Machine> {
 
 impl<P: ServicePlacement> Instance<P> {
     pub fn postgres_installation(&self) -> Result<Option<Installation>, InvalidSettings> {
-        (self.placed.engine() == Some(ServiceEngine::Postgres))
-            .then(|| {
-                installation(self.shares.iter().filter_map(|share| match &share.kind {
-                    ShareKind::Database { extensions, .. } => Some((share.native_name.as_str(), extensions)),
-                    _ => None,
-                }))
-            })
-            .transpose()
+        let databases = self.shares.iter().filter_map(|share| match &share.kind {
+            ShareKind::Database { extensions, .. } => Some((share.object(), extensions)),
+            ShareKind::Bucket(_) | ShareKind::Prefix | ShareKind::Identity(_) => None,
+        });
+        (self.placed.engine() == Some(ServiceEngine::Postgres)).then(|| installation(databases)).transpose()
     }
 }
 

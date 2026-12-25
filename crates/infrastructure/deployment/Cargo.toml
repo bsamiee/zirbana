@@ -42,7 +42,6 @@ nonempty-collections.workspace = true
 aws-credential-types.workspace = true
 object_store = { workspace = true, features = ["aws", "azure", "gcp"] }
 oci-spec.workspace = true
-percent-encoding.workspace = true
 opentelemetry.workspace = true
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs", "metrics", "trace", "with-serde"] }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"] }
@@ -50,11 +49,11 @@ rand = { workspace = true, features = ["sys_rng"] }
 reqwest = { workspace = true, features = ["rustls", "json"] }
 russh.workspace = true
 rustix = { workspace = true, features = ["net", "system", "termios"] }
+rust_decimal.workspace = true
 schemars = { workspace = true, features = ["derive", "std", "url2", "uuid1"] }
 secrecy = { workspace = true, features = ["serde"] }
 semver.workspace = true
 serde.workspace = true
-serde_jcs.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_with.workspace = true

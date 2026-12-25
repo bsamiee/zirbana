@@ -11,7 +11,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
-use super::ExitStatus;
+use super::{ExitStatus, is_closed, start};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -49,7 +49,7 @@ impl Drop for Group {
 
 impl Group {
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
-        let child = command.process_group(0).kill_on_drop(true).spawn()?;
+        let child = start(command.process_group(0))?;
         let running = child.id().and_then(|pid| Pid::from_raw(pid.cast_signed()));
         Ok(Self { child, running, is_elevated: command.as_std().get_program() == "sudo" })
     }
@@ -116,14 +116,12 @@ impl Group {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn feed(input: Option<(ChildStdin, &[u8])>, exited: &CancellationToken) -> io::Result<()> {
-    let Some((mut pipe, mut remaining)) = input else { return Ok(()) };
-    tokio::select! {
-        biased;
-        () = exited.cancelled() => remaining.is_empty().then_some(()).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::BrokenPipe, format!("{} input bytes remained after the command exited", remaining.len()))
-        }),
-        result = async { pipe.write_all_buf(&mut remaining).await?; pipe.shutdown().await } => result,
-    }
+    let Some((mut pipe, bytes)) = input else { return Ok(()) };
+    let sending = async {
+        pipe.write_all(bytes).await?;
+        pipe.shutdown().await
+    };
+    exited.run_until_cancelled(sending).await.unwrap_or(Ok(())).or_else(|source| is_closed(&source).ok_or(source))
 }
 
 async fn drain(reader: Option<impl AsyncRead + Unpin>, mut output: impl AsyncWrite + Unpin, closed: &CancellationToken) -> io::Result<()> {
