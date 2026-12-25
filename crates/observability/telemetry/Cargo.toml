@@ -104,14 +104,19 @@ tracing = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
+derive_more = { workspace = true, features = ["display", "error", "from"] }
+fs-err.workspace = true
+futures = { workspace = true, features = ["std"] }
 hex.workspace = true
+proptest.workspace = true
+prost = { workspace = true, features = ["derive"] }
 rcgen.workspace = true
-tokio-rustls = { workspace = true, features = ["aws_lc_rs"] }
-opentelemetry-proto = { workspace = true, features = ["gen-tonic"] }
-reqwest = { workspace = true, features = ["json"] }
+reqwest = { workspace = true, features = ["json", "stream"] }
+rstest.workspace = true
 tempfile.workspace = true
-tiny_http.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs"] }
+zirbana-faults.workspace = true
 
 # --- [LINTS] ----------------------------------------------------------------------------
 

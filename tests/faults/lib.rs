@@ -50,6 +50,9 @@ impl Line {
     #[must_use]
     pub fn intact() -> Self { Self::new(Fault::Unsent, usize::MAX) }
 
+    #[must_use]
+    pub fn met(&self) -> usize { self.calls.load(Ordering::Relaxed) }
+
     pub async fn call<T, E>(&self, effect: impl Future<Output = Result<T, E>>, lost: impl FnOnce() -> E) -> Result<T, E> {
         yield_now().await;
         let call = self.calls.fetch_add(1, Ordering::Relaxed);
@@ -76,7 +79,7 @@ pub async fn sweep<E>(fault: Fault, width: usize, run: impl AsyncFn(&Arc<Line>) 
     let cut = async |at| {
         let line = Arc::new(Line::new(fault, at));
         run(&line).await.map_err(|source| Broken { line: Arc::clone(&line), source })?;
-        Ok(line.calls.load(Ordering::Relaxed) > at)
+        Ok(line.met() > at)
     };
     let mut met = 0;
     loop {

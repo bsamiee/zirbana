@@ -5,6 +5,9 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+use aws_smithy_runtime_api::client::http::{HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpClient, SharedHttpConnector, http_client_fn};
+use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
+use aws_smithy_runtime_api::client::result::ConnectorError;
 use futures::future::{Either, select};
 use hyper::body::Incoming;
 use hyper::client::conn::http1 as client;
@@ -53,6 +56,30 @@ async fn forwarded(upstream: &Path, mut request: Request<Incoming>) -> io::Resul
         });
     }
     Ok(response)
+}
+
+// --- [AWS_SDK] -------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct Cut {
+    held: SharedHttpConnector,
+    line: Arc<Line>,
+}
+
+impl HttpConnector for Cut {
+    fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
+        let (held, line) = (self.held.clone(), Arc::clone(&self.line));
+        HttpConnectorFuture::new(async move {
+            let is_counted = !matches!(request.method(), "GET" | "HEAD");
+            let sending = async { held.call(request).await };
+            if is_counted { line.call(sending, || ConnectorError::io(io::Error::from(io::ErrorKind::ConnectionReset).into())).await } else { sending.await }
+        })
+    }
+}
+
+pub fn sdk(client: SharedHttpClient, line: &Arc<Line>) -> SharedHttpClient {
+    let line = Arc::clone(line);
+    http_client_fn(move |settings, components| SharedHttpConnector::new(Cut { held: client.http_connector(settings, components), line: Arc::clone(&line) }))
 }
 
 // --- [POSTGRESQL] ----------------------------------------------------------------------
