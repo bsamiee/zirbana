@@ -157,7 +157,9 @@ List an extension by name, or as `{ name, version }`. Dependencies come with it.
 
 - Extensions without a version follow the server's default. Newer images update them, and the plan calls the interruption `unknown`
 - After such an update, indexes and stored values that the extension computed stay as they were. Read its release notes for what to rebuild
-- [PostGIS 3.7.1](https://github.com/postgis/postgis/blob/3.7.1/NEWS), which the image holds, asks for a `REINDEX` of affected `geography` indexes. Lines and areas with a vertex at ±180° or a pole need `UPDATE t SET g = g::geometry::geography` before it. Its notes also name expression indexes, generated columns and materialized views
+- The image holds PostGIS 3.7.1. Its [notes](https://github.com/postgis/postgis/blob/3.7.1/NEWS) ask for a `REINDEX` of affected `geography` indexes
+- Lines and areas with a vertex at ±180° or a pole need `UPDATE t SET g = g::geometry::geography` before that `REINDEX`
+- Those notes also name expression and partial indexes, generated columns and materialized views
 - `pg_trgm`, `pg_textsearch` and `rum` search text, `vector` and `vchord` compare embeddings
 - `pg_cron` and `pg_net` work in one database of a server. Another database is refused, also after the first one stopped asking
 - Extensions you no longer list stay installed with their data and libraries
