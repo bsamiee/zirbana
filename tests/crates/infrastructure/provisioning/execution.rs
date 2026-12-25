@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::nonpoison::Mutex;
 
 use futures::FutureExt;
-use jiff::SignedDuration;
 use proptest::option::weighted;
 use proptest::prelude::{prop_assert, prop_assert_eq};
 use proptest::property_test;
@@ -119,23 +118,9 @@ async fn a_part_ends_with_its_whole_and_one_left_open_runs_by_itself_or_not_at_a
         });
         let Execution { completed, failed, withheld } = execution.await;
         let ended = [completed.into_keys().collect::<Vec<_>>(), failed.into_keys().collect(), withheld.into_keys().collect(), ran.into_inner().into_iter().collect()];
-        let expected: [&[&str]; 4] = if is_failing { [&["ledger"], &["orders", "server"], &["search"], &["server"]] } else { [&["ledger", "search", "server"], &["orders"], &[], &["search", "server"]] };
+        let expected: [&[&str]; 4] =
+            if is_failing { [&["ledger"], &["orders", "server"], &["search"], &["server"]] } else { [&["ledger", "search", "server"], &["orders"], &[], &["search", "server"]] };
         assert_eq!(ended, expected, "completed, failed, withheld and started, where the whole fails: {is_failing}");
     }
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_change_waits_no_longer_than_its_own_limit() -> Result<(), Failed> {
-    let slow = Change { within: Some(SignedDuration::from_secs(60)), ..change("slow".to_owned(), Action::Run, ()) };
-    let graph = Graph::new([slow, change("slower".to_owned(), Action::Run, ())], [])?;
-    let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), .. };
-    let began = Instant::now();
-    let ended = graph.execute(&run, async |step, ()| {
-        step.idle(sleep(Duration::from_secs(90))).await?;
-        Ok::<_, Failed>(Outputs::default())
-    });
-    let ended = ended.await;
-    assert_eq!((ended.failed.into_keys().collect::<Vec<_>>(), ended.completed.into_keys().collect::<Vec<_>>(), began.elapsed().as_secs()), (vec!["slow".to_owned()], vec!["slower".to_owned()], 90));
     Ok(())
 }

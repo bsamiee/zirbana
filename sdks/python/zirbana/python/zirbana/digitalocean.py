@@ -73,7 +73,7 @@ def postgres(
     Args:
         region: The DigitalOcean region slug.
         size: The database plan size slug.
-        operators: Source CIDRs that can connect to a cluster this environment creates. Include the computer that runs the engine and the machines of the apps it serves. Omit to admit every address.
+        operators: IPv4 ranges that can connect to the cluster. Include the computer that runs the engine and the machines of the apps it serves. Omit to leave its rules as they are. A new cluster admits every address.
     """
     return build(
         Postgres,

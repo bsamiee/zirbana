@@ -27,7 +27,7 @@ use zirbana_provisioning::graph::Action;
 use zirbana_state::StateKey;
 
 use super::mcp::Client;
-use super::{Answer, Project, answering};
+use super::{Answer, Project, answering, parsed};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -125,7 +125,7 @@ fn declared(peer: SocketAddr, state: &Value) -> Value {
             "instances": [{ "id": "instance:main", "service": "postgres", "serves": ["app:shop"] }],
             "daemons": [{ "id": "daemon:sync", "command": ["/bin/sh", "-c", "exit"], "env": { "TOKEN": format!("{MARK}daemon") } }],
             "backup": { "store": store("archives") },
-            "prometheus": [{ "endpoint": format!("http://{peer}/metrics"), "service": "web" }]
+            "prometheus": [{ "endpoint": format!("http://trial:{MARK}scrape@{peer}/metrics"), "service": "web" }]
         }]
     });
     if let Some(members) = document.as_object_mut().filter(|_| state.as_bool() == Some(true)) {
@@ -237,10 +237,48 @@ fn every_tool_is_asked_with_secrets() -> io::Result<()> {
 }
 
 #[rstest]
+#[case::before_the_first_apply(false)]
+#[case::beside_the_key_of_the_state(true)]
+fn a_saved_plan_without_readers_holds_no_recorded_secret_and_applies(#[case] is_recorded: bool) -> Result<(), Box<dyn Error>> {
+    let project = Project::declaring(r#"environments: [{ id: "environment:production" }]"#)?;
+    is_recorded.then(|| project.record("production", recorded)).transpose()?;
+    let planned = Answer::of(&mut project.engine(&["plan", "production", "--json", "--out", "release.json"]))?;
+    assert_eq!((planned.status, marked(planned.stdout.as_bytes()), marked(&fs_err::read(project.path("release.json"))?)), (Some(0), BTreeSet::new(), BTreeSet::new()), "{}", planned.stderr);
+    let applied = Answer::of(&mut project.engine(&["apply", "--plan", "release.json"]))?;
+    assert_eq!(applied.status, Some(0), "{}", applied.stderr);
+    Ok(())
+}
+
+#[test]
+fn one_secret_in_two_checkouts_has_no_digest_in_common() -> io::Result<()> {
+    let digests = || {
+        let project = Project::declaring(r#"local: { containers: [{ id: "container:cache", image: "busybox:1.37.0", env: { TOKEN: "guess" } }] }"#)?;
+        let planned = Answer::of(&mut project.engine(&["plan", "--json"]))?;
+        let changes = parsed(&planned.stdout)?.get("changes").and_then(Value::as_array).cloned().unwrap_or_default();
+        let work = changes.iter().find(|change| change.get("address").and_then(Value::as_str) == Some("container:cache")).and_then(|change| change.get("work"));
+        work.map(Value::to_string).ok_or_else(|| io::Error::other(planned.stdout.clone()))
+    };
+    assert_ne!(digests()?, digests()?, "whoever reads a report can try each value until its digest fits");
+    Ok(())
+}
+
+#[rstest]
 #[case::store_address(
     json!({ "state": { "s3Compatible": { "bucket": "journal", "endpoint": "http://trial:confidential-word@state.invalid", "region": "here" } } }),
     &["state", "inspect", "production"],
     "journal"
+)]
+#[case::store_url(json!({ "state": { "postgresStore": { "url": "postgresql://trial:confidential-word/x@state.invalid/studio" } } }), &["plan"], "state.postgresStore.url")]
+#[case::login_in_a_repository(json!({ "registry": "trial:confidential-word@registry.invalid/shop" }), &["plan"], "registry")]
+#[case::secret_in_place_of_its_reference(
+    json!({ "apps": [{ "id": "app:web", "source": { "node": { "path": "./web" } }, "settings": { "stripeKey": { "secret": "confidential-word" } } }] }),
+    &["plan"],
+    "settings.stripeKey"
+)]
+#[case::variable_no_process_can_hold(
+    json!({ "local": { "containers": [{ "id": "container:cache", "image": "busybox", "env": { "TOKEN": "confidential-word\0" } }] } }),
+    &["plan"],
+    "env.TOKEN"
 )]
 fn what_is_refused_or_explained_names_the_place_of_a_secret_and_never_its_value(#[case] declared: Value, #[case] arguments: &[&str], #[case] place: &str) -> io::Result<()> {
     let project = Project::declaring(&format!("...{declared}"))?;

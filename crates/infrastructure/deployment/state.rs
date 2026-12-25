@@ -22,6 +22,7 @@ use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Scope, StateFailure};
 
+use crate::application::task::Attempt;
 use crate::development::checkouts::Checkout;
 use crate::ownership::unit;
 use crate::storage::refused;
@@ -160,6 +161,7 @@ impl Snapshot {
             addresses: current.addresses.iter().chain(prior.addresses.iter().filter(|address| held(Asset::Address(address)))).cloned().collect(),
             images: current.images.iter().chain(prior.images.iter().filter(|image| held(Asset::Image(image)))).cloned().collect(),
             routes: zoned.into_iter().chain(routes).collect(),
+            retire_machines: current.retire_machines.clone(),
             zone: current.zone.clone().or_else(|| prior.zone.clone().filter(|zone| live(&zone.id().into()))),
             id: current.id.clone(),
             ..
@@ -180,7 +182,7 @@ impl Snapshot {
     }
 
     pub(crate) fn guard(&mut self, protected: &BTreeSet<Address>, is_written: impl Fn(&Address) -> bool) {
-        let guarded = self.records.iter_mut().filter(|(address, _)| is_written(address) && protected.iter().any(|held| held.contains(address)));
+        let guarded = self.records.iter_mut().filter(|(address, _)| address.kind() != Kind::Backup && is_written(address) && protected.iter().any(|held| held.contains(address)));
         guarded.for_each(|(_, record)| record.protect(true));
     }
 
@@ -218,8 +220,12 @@ impl Snapshot {
     pub(crate) fn forget(&mut self, is_declared: impl Fn(&Address) -> bool) {
         let is_workload =
             |address: &Address| matches!(address.segments(), [Segment::App(_) | Segment::Bucket(_) | Segment::Container(_) | Segment::Daemon(_) | Segment::Queue(_) | Segment::Stream(_), ..]);
-        let services = &self.services;
-        self.records.retain(|address, record| record.open().is_some() || record.is_protected() || !is_workload(address) || is_declared(address) || services.home(address).is_some());
+        let (services, released) = (&self.services, self.running().into_keys().chain(self.releases.values().flatten().flat_map(|committed| committed.apps.keys().cloned())).collect::<BTreeSet<_>>());
+        let has_run =
+            |address: &Address, record: &Record<Address>| matches!(address.segments(), [Segment::App(app), Segment::Process(_)] if released.contains(app)) && Attempt::last_run(record).is_some();
+        self.records.retain(|address, record| {
+            record.open().is_some() || record.is_protected() || !is_workload(address) || is_declared(address) || services.home(address).is_some() || has_run(address, record)
+        });
     }
 
     pub(crate) fn prune(&mut self, is_settled: impl Fn(&Address) -> bool) {
@@ -244,8 +250,7 @@ impl Snapshot {
     pub(crate) fn keep_key(&mut self, key: &SecretString) { _ = self.release_key.get_or_insert_with(|| key.clone()); }
 
     pub fn fingerprint(&mut self, inputs: &impl Serialize) -> Result<Fingerprint, StateFailure> {
-        let key = self.release_key.get_or_insert_with(Self::fresh_key);
-        Ok(Fingerprint::of(&(key.expose_secret(), inputs))?)
+        Ok(sealed(self.release_key.get_or_insert_with(Self::fresh_key), inputs)?)
     }
 
     // --- [RELEASES]
@@ -257,6 +262,12 @@ impl Snapshot {
 
     #[must_use]
     pub fn applied(&self) -> Option<&DeploymentIdentity> { self.releases.values().filter_map(|held| held.last()).max_by_key(|committed| committed.at).map(|committed| &committed.release) }
+
+    pub(crate) fn release(&self, revision: Revision) -> Option<&DeploymentIdentity> {
+        self.pending.values().chain(self.releases.values().flatten().map(|committed| &committed.release)).find(|held| held.revision == revision)
+    }
+
+    pub(crate) fn is_releasing(&self, revision: Revision) -> bool { self.pending.values().any(|held| held.revision == revision) }
 
     pub(crate) fn resumed(&self, covered: &BTreeSet<Address>) -> Option<&DeploymentIdentity> {
         covered.iter().map(|holder| self.pending.get(holder)).all_equal_value().ok().flatten().or_else(|| self.applied())
@@ -351,6 +362,8 @@ impl Snapshot {
         self.moving.extend(moving);
     }
 }
+
+pub(crate) fn sealed(key: &SecretString, inputs: &impl Serialize) -> Result<Fingerprint, serde_json::Error> { Fingerprint::of(&(key.expose_secret(), inputs)) }
 
 pub(crate) fn environment() -> Address { Segment::Release.into() }
 

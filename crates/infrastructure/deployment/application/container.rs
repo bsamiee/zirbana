@@ -99,7 +99,7 @@ impl Workload<'_> {
                 ..ServiceIdentity::new(document.backend.as_ref(), environment.id.name().as_ref(), app.id.name().as_ref())
             };
             let described = |service: &ServiceIdentity| {
-                let settings = environment.telemetry.as_ref().or(document.telemetry.as_ref());
+                let settings = crate::observation::settings(document, Some(environment));
                 instrumentation(service, Some(&address), settings, &app.source)
                     .into_iter()
                     .filter(|(variable, _)| !variables.contains_key(*variable))

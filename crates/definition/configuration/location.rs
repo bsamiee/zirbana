@@ -1,7 +1,7 @@
 use core::convert::identity;
 use core::iter;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -10,11 +10,13 @@ use std::process::Command;
 use futures::future::{OptionFuture, join_all};
 use itertools::Itertools;
 use serde::de::DeserializeOwned;
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::io::empty;
+use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
 use zirbana::app::App;
 use zirbana::app::source::{Base, Files, Package, Source};
 use zirbana::decoding::read;
+use zirbana_filesystem::existing;
 use zirbana_terminal::process::{CommandOutput, ExitStatus, Process};
 
 use crate::errors::{ProjectError, refused, unread};
@@ -43,11 +45,9 @@ impl SourceTree<'_> {
         let slots = Semaphore::new(self.bound.or_else(|| std::thread::available_parallelism().ok()).map_or(1, NonZero::get));
         let workspace = &Workspace { root, toolchain: self.toolchain, slots };
         let at = |package: &Package| workspace.root.join(&*package.path);
-        let folders = &apps.iter().filter_map(|app| if let Some(Base::Node(package)) = app.source.base() { Some(at(package)) } else { None }).collect::<BTreeSet<_>>();
-        let scripts = &OnceCell::new();
-        let located = join_all(apps.iter().map(|app| &app.source).map(async |source| {
-            let file = match (source.base(), source) {
-                (Some(Base::Node(package)), _) => scripts.get_or_init(|| typescript::locate(workspace, folders.clone())).await.get(&at(package)).cloned().unwrap_or(Ok(None)),
+        let located = join_all(apps.iter().map(async |app| {
+            let file = match (app.source.base(), &app.source) {
+                (Some(Base::Node(package)), _) => typescript::locate(workspace, &at(package)).await,
                 (Some(Base::Python(package)), _) => python::locate(at(package)).await,
                 (Some(Base::Rust(krate)), _) => cargo::locate(workspace, &at(&krate.package), krate.bin.as_ref().map(AsRef::as_ref)).await,
                 (Some(Base::Dotnet(package)), _) => dotnet::locate(workspace, &at(package)).await,
@@ -59,11 +59,9 @@ impl SourceTree<'_> {
         .await;
         let mut holders = BTreeMap::new();
         let files = iter::zip(apps, located).filter_map(|(app, located)| {
-            let file = located.transpose()?.and_then(|file| match *holders.entry(file.path.clone()).or_insert(app.id.name()) {
-                holder if holder == app.id.name() => Ok(file),
-                holder if matches!(file.target, Target::Rust { .. }) =>
-                    Err(refused(&file.path, format_args!("belongs to app `{holder}` too. Give each binary a folder of its own, as in `src/bin/<name>/main.rs`"))),
-                holder => Err(ProjectError::Taken { target: file.path, holder: format!("app `{holder}`") }),
+            let file = located.transpose()?.and_then(|file| match holders.insert(file.path.clone(), app.id.name()) {
+                Some(holder) => Err(ProjectError::Taken { target: file.path, holder: format!("app `{holder}`") }),
+                None => Ok(file),
             });
             Some((app, file.map_err(|error| error.within(&workspace.root))))
         });
@@ -79,13 +77,17 @@ struct Workspace<'root> {
 
 impl Workspace<'_> {
     async fn inside(&self, GeneratedFile { path, target }: GeneratedFile) -> Result<GeneratedFile, ProjectError> {
-        let folder = path.parent().unwrap_or(&path).to_owned();
-        let folder = spawn_blocking(move || real(&folder)).await.map_err(io::Error::from).flatten().map_err(unread(&path))?;
-        let inside = folder.strip_prefix(&self.root).map_err(|_| refused(&path, "is outside the source tree"))?;
-        Ok(GeneratedFile { path: inside.join(path.file_name().unwrap_or_default()), target })
+        let file = path.clone();
+        let resolved = spawn_blocking(move || {
+            let held = file.ancestors().skip(1).find(|folder| !matches!(existing(fs_err::symlink_metadata(folder)), Ok(None))).unwrap_or(&file);
+            fs_err::canonicalize(held).map(|real| real.join(file.strip_prefix(held).unwrap_or(&file)))
+        });
+        let real = resolved.await.map_err(io::Error::from).flatten().map_err(unread(&path))?;
+        let inside = real.strip_prefix(&self.root).map_err(|_| refused(&path, "is outside the source tree"))?;
+        Ok(GeneratedFile { path: inside.to_owned(), target })
     }
 
-    async fn evaluated<T: DeserializeOwned>(&self, command: Command, project: &Path, tool: &'static str, input: &[u8]) -> Result<T, ProjectError> {
+    async fn evaluated<T: DeserializeOwned>(&self, command: Command, project: &Path, tool: &'static str) -> Result<T, ProjectError> {
         let unavailable = |reason: String| ProjectError::Unavailable { tool, project: project.into(), reason };
         let _permit = self.slots.acquire().await.map_err(|error| unread(project)(io::Error::other(error)))?;
         let mut command = tokio::process::Command::from(command);
@@ -94,7 +96,7 @@ impl Workspace<'_> {
             ErrorKind::NotFound => unavailable(format!("{source}. Install `{}`, or add its folder to the search path", command.as_std().get_program().display())),
             _ => unread(project)(source),
         })?;
-        let CommandOutput { status, stdout, stderr } = process.output(input).await.map_err(unread(project))?;
+        let CommandOutput { status, stdout, stderr } = process.output(empty()).await.map_err(unread(project))?;
         let printed = || [&stdout, &stderr].map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned()).into_iter().filter(|text| !text.is_empty()).format("\n").to_string();
         (status == ExitStatus::Exited(0)).ok_or_else(|| refused(project, format_args!("is refused by {tool}, which {status}: {}", printed())))?;
         read(&stdout).map_err(|source| unavailable(format!("its answer has another form: {source}")))
@@ -140,13 +142,4 @@ impl Target {
 pub struct Toolchain<'root> {
     pub path: Option<&'root OsStr> = None,
     pub compiler_root: Option<&'root Path> = None,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn real(path: &Path) -> io::Result<PathBuf> {
-    match (fs_err::canonicalize(path), path.parent(), path.file_name()) {
-        (Err(absent), Some(parent), Some(name)) if absent.kind() == ErrorKind::NotFound && fs_err::symlink_metadata(path).is_err() => Ok(real(parent)?.join(name)),
-        (found, ..) => found,
-    }
 }

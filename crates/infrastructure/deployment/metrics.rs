@@ -14,14 +14,16 @@ use opentelemetry_proto::tonic::metrics::v1::{Metric, ResourceMetrics};
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::transform::common::tonic::Attributes;
 use opentelemetry_semantic_conventions::attribute::{CONTAINER_ID, CONTAINER_NAME};
+use reqwest::{Client, Url};
 use serde::Serialize;
 use serde_with::serde_as;
 use tokio::sync::{AcquireError, Semaphore, SemaphorePermit};
 use tokio::time::{Instant, timeout_at};
+use url::Position;
 use zirbana::app::process::Ready;
 use zirbana::environment::Environment;
 use zirbana::literal;
-use zirbana::names::{Endpoint, Name};
+use zirbana::names::Name;
 
 use zirbana::project::Document;
 use zirbana::reference::LOCAL;
@@ -83,7 +85,7 @@ impl HostSample {
 #[derive(Debug, Serialize)]
 struct EndpointSample {
     service: Name,
-    endpoint: Endpoint,
+    endpoint: String,
     #[serde_as(serialize_as = "Outcome")]
     outcome: Result<Batch, Arc<ScrapeError>>,
     #[serde_as(serialize_as = "Vec<ErrorReport>")]
@@ -255,21 +257,22 @@ async fn remote_machines(run: &Run, document: &Document, environment: &Environme
 
 async fn endpoints(document: &Document, environment: &Environment, sampling: &Sampling) -> Vec<EndpointSample> {
     const LIMIT: NonZero<u64> = NonZero::new(16 * 1024 * 1024).unwrap();
-    if environment.prometheus.is_empty() {
-        return Vec::new();
-    }
-    let client = reqwest::Client::builder().user_agent(concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"))).build().map_err(|source| Arc::new(ScrapeError::from(source)));
     let scraping = stream::iter(&environment.prometheus).map(async |target| {
+        let endpoint: &Url = target.endpoint.as_ref();
         let scraped = async {
             let attributes = Attributes::from(ServiceIdentity::new(document.backend.as_ref(), environment.id.name().as_ref(), target.service.as_ref()).attributes()).0;
             let resource = Resource { attributes, ..Resource::default() };
             let timeout = Duration::from(target.timeout.or(document.timeout).unwrap_or_else(Ready::within));
             let remaining = sampling.until.map_or(timeout, |until| timeout.min(until.saturating_duration_since(Instant::now())));
             let limit = target.maximum.map_or(LIMIT, |size| size.0);
-            scrape(client.as_ref().map_err(Arc::clone)?, target.endpoint.as_ref(), remaining, limit, resource).await.map_err(Arc::new)
+            let client = Client::builder().user_agent(concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION")));
+            let is_local = matches!(endpoint.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+            let client = if is_local { client.no_proxy() } else { client }.build()?;
+            scrape(&client, endpoint, remaining, limit, resource).await
         };
-        let (outcome, refused) = scraped.await.map_or_else(|error| (Err(error), Vec::new()), |Scrape { batch, refused }| (Ok(batch), refused));
-        EndpointSample { service: target.service.clone(), endpoint: target.endpoint.clone(), outcome, refused }
+        let (outcome, refused) = scraped.await.map_or_else(|error| (Err(Arc::new(error)), Vec::new()), |Scrape { batch, refused }| (Ok(batch), refused));
+        let address = format!("{}://{}", endpoint.scheme(), &endpoint[Position::BeforeHost..Position::AfterQuery]);
+        EndpointSample { service: target.service.clone(), endpoint: address, outcome, refused }
     });
     scraping.buffered(sampling.parallel.get()).collect().await
 }

@@ -30,8 +30,8 @@ export type Launch = {
 /** DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams. */
 export type Postgres = {
     readonly credential?: string;
-    /** Source CIDRs that can connect to a cluster this environment creates. Include the computer that runs the engine and the machines of the apps it serves. Omit to admit every address. */
-    readonly operators?: ReadonlyArray<import("#/definition").IpNet>;
+    /** IPv4 ranges that can connect to the cluster. Include the computer that runs the engine and the machines of the apps it serves. Omit to leave its rules as they are. A new cluster admits every address. */
+    readonly operators?: ReadonlyArray<import("#definition").IpNet>;
     /** The DigitalOcean region slug. */
     readonly region: string;
     /** The database plan size slug. */
@@ -86,7 +86,7 @@ function vpc(region: string, options?: {
     };
 };
 function vpc(...stated: unknown[]): unknown {
-    return build({"builder":"digitalocean.vpc","kind":"NetworkProvider","tag":"digitalocean.vpc","arguments":["region"]}, stated);
+    return build({"arguments":["region"],"builder":"digitalocean.vpc","kind":"NetworkProvider","tag":"digitalocean.vpc"}, stated);
 }
 
 /**
@@ -104,7 +104,7 @@ function zone(domain: string, options?: Pick<Zone,
     readonly "digitalocean.zone": Zone;
 };
 function zone(...stated: unknown[]): unknown {
-    return build({"builder":"digitalocean.zone","kind":"Zone","tag":"digitalocean.zone","arguments":["id"],"identity":["id","zone"]}, stated);
+    return build({"arguments":["id"],"builder":"digitalocean.zone","identity":["id","zone"],"kind":"Zone","tag":"digitalocean.zone"}, stated);
 }
 
 export const digitalocean = { droplet, postgres, spaces, vpc, zone };

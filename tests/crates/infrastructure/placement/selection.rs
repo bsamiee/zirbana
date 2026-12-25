@@ -148,7 +148,7 @@ fn arrivals() -> impl Strategy<Value = Release> {
                 let sent = received.into_iter().filter_map(|(key, request)| {
                     let (Request::Receive(receive), database) = (request, Key::try_new("db").ok()?) else { return None };
                     let Received { name, retention, options } = receive.queue.clone();
-                    let queue = Queue { name: Some(name), retention, database: Some(database.clone()), options };
+                    let queue = Queue { name: Some(name), retention, options, database: Some(database.clone()) };
                     Some([(database, Request::Postgres(Postgres { .. })), (key.clone(), Request::Queue(queue))])
                 });
                 last.resources.extend(others.iter().filter_map(web).chain(sent.flatten()));

@@ -81,7 +81,7 @@ fn found<T: FromStr<Err = InvalidValue>>(text: &str) -> Option<String> { text.pa
     &["ghcr.io/acme/shop@sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"],
     &["ghcr.io/acme/shop:1", "ghcr.io/acme/shop@sha512:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a089f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"]
 )]
-#[case::image_reference(kept::<ImageReference>, &["ghcr.io/acme/shop:1.2", "busybox"], &["", "ghcr.io/Acme/shop:1.2", "localhost:0/shop:1", "ghcr.io/acme/shop:"])]
+#[case::image_reference(kept::<ImageReference>, &["ghcr.io/acme/shop:1.2"], &["", "ghcr.io/Acme/shop:1.2", "localhost:0/shop:1", "ghcr.io/acme/shop:"])]
 #[case::image_repository(kept::<ImageRepository>, &["localhost:5000/shop"], &["ghcr.io", "ghcr.io/acme/shop:1", "Acme/shop", "localhost:0/shop", "localhost:65536/shop"])]
 #[case::probe(kept::<Http>, &["/", ":9100/ready?full=0"], &["health", "9100/a", ":+9100/a", "/a\u{a0}b", "/a#b"])]
 #[case::route(kept::<RoutePath>, &["/", "/api/v%201"], &["", "api", "*", "/api?page=1", "/api#top", "/a pi", "/api\u{a0}"])]

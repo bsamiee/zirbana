@@ -82,7 +82,7 @@ function vpc(project: string, options?: {
     };
 };
 function vpc(...stated: unknown[]): unknown {
-    return build({"builder":"google.vpc","kind":"NetworkProvider","tag":"google.vpc","arguments":["project"]}, stated);
+    return build({"arguments":["project"],"builder":"google.vpc","kind":"NetworkProvider","tag":"google.vpc"}, stated);
 }
 
 /**
@@ -94,7 +94,7 @@ function storage(bucket: string, options?: Pick<import("#definition").AccountBuc
     readonly "google.storage": import("#definition").AccountBucket;
 };
 function storage(...stated: unknown[]): unknown {
-    return build({"builder":"google.storage","kind":"Store","tag":"google.storage","arguments":["bucket"]}, stated);
+    return build({"arguments":["bucket"],"builder":"google.storage","kind":"Store","tag":"google.storage"}, stated);
 }
 
 /**
@@ -113,7 +113,7 @@ function dns(domain: string, options: Pick<Zone,
     readonly "google.dns": Zone;
 };
 function dns(...stated: unknown[]): unknown {
-    return build({"builder":"google.dns","kind":"Zone","tag":"google.dns","arguments":["id"],"identity":["id","zone"]}, stated);
+    return build({"arguments":["id"],"builder":"google.dns","identity":["id","zone"],"kind":"Zone","tag":"google.dns"}, stated);
 }
 
 export const google = { compute, cloudSql, vpc, storage, dns };

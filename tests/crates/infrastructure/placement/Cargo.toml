@@ -32,7 +32,6 @@ secrecy.workspace = true
 serde_path_to_error.workspace = true
 thiserror.workspace = true
 url.workspace = true
-uuid = { workspace = true, features = ["std"] }
 zirbana-project-tests.workspace = true
 
 [lints]

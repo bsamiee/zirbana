@@ -30,7 +30,7 @@ export type Machine = {
     /** Image and network of the VM to create. */
     readonly launch?: Launch;
     /** Memory limit of the VM. */
-    readonly memory?: import("#/definition").Size;
+    readonly memory?: import("#definition").Size;
     /** Storage pool of the machine's independent disks. */
     readonly pool?: string;
     readonly project: string;

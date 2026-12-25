@@ -3,6 +3,7 @@
 use core::cell::LazyCell;
 use core::num::NonZero;
 
+use ipnet::IpNet;
 use nonempty_collections::NEVec;
 
 use crate::app::App;
@@ -12,6 +13,7 @@ use crate::decoding::{Either, OneOrMore};
 use crate::environment::Scope;
 use crate::errors::{Refusal, Site, grouped, listed, repeated};
 use crate::names::VariableName;
+use crate::network::canonical;
 use crate::provider::{ObjectStorage, aws, azure, digitalocean, google};
 use crate::quantities::Size;
 use crate::reference::{Address, Id, Kind, Origin, ProcessReference, ResourceOptions, Segment};
@@ -112,6 +114,16 @@ pub enum HostedService {
 }
 
 impl HostedService {
+    fn check(&self, root: &Site) -> Vec<Refusal> {
+        let operators = if let Self::DigitaloceanPostgres(digitalocean::Postgres { operators, .. }) = self { operators.as_slice() } else { &[] };
+        let ranges = root.key("digitalocean.postgres").rows("operators", operators);
+        let refused = ranges.filter_map(|(at, range)| match range {
+            IpNet::V4(_) => canonical((at, range)),
+            IpNet::V6(_) => Some(at.refuse(format!("DigitalOcean admits IPv4 ranges alone to a database, and `{range}` is IPv6"))),
+        });
+        refused.collect()
+    }
+
     #[must_use]
     pub const fn serves(&self) -> ServiceKind {
         match self {
@@ -214,7 +226,9 @@ impl Default for Replicas {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn check_hosted(root: &Site, hosted: &[HostedService]) -> Vec<Refusal> {
-    repeated(root.rows("hosted", hosted).map(|(at, offering)| (offering.serves(), at)), |service| format!("another hosted service already supplies `{service}`"))
+    let rows = root.rows("hosted", hosted);
+    let twice = repeated(rows.clone().map(|(at, offering)| (offering.serves(), at)), |service| format!("another hosted service already supplies `{service}`"));
+    twice.into_iter().chain(rows.flat_map(|(at, offering)| offering.check(&at))).collect()
 }
 
 pub(crate) fn check_instances<'app>(
@@ -272,9 +286,10 @@ pub(crate) fn check(scope: &Scope<'_>) -> Vec<Refusal> {
         let offering = hosted.as_ref().filter(|offering| offering.serves() != ServiceKind::from(*service).server())?;
         Some(at.key("hosted").refuse(format!("{offering} supplies `{}`, and `{id}` serves `{service}`", offering.serves())))
     });
+    let ranges = root.rows("instances", &environment.instances).flat_map(|(at, instance)| instance.hosted.iter().flat_map(|offering| offering.check(&at.key("hosted"))).collect::<Vec<_>>());
     let places = root.rows("place", &environment.place);
     let twice = repeated(places.clone().map(|(at, place)| (&place.workload, at)), |workload| format!("another rule already places {workload}"));
-    instances.into_iter().chain(mismatched).chain(places.flat_map(|(at, place)| check_place(scope, &at, place))).chain(twice).collect()
+    instances.into_iter().chain(mismatched).chain(ranges).chain(places.flat_map(|(at, place)| check_place(scope, &at, place))).chain(twice).collect()
 }
 
 fn check_place(scope: &Scope<'_>, at: &Site, Place { workload, on, replicas, memory, cpus, gpus }: &Place) -> Vec<Refusal> {

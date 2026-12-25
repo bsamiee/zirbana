@@ -12,6 +12,7 @@ import { inspect } from 'node:util';
 import { context as contexts, createContextKey, propagation, ROOT_CONTEXT, type Context } from '@opentelemetry/api';
 import { Engine } from 'zirbana/engine';
 import { send, signal, subscribe, work, type Handler, type Job, type Outcome, type SubscribeOptions } from 'zirbana/jobs';
+import { protocol } from '../../../../sdks/typescript/zirbana/protocol.ts';
 import contract from '../../jobs.json' with { type: 'json' };
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -116,12 +117,12 @@ await Promise.all(rows.map(({ name, reasons = [], effects = [], results = [], fa
         else return outcomes[word.answers];
         return undefined;
     };
-    const { failure, answers } = await exchanged(context, exchange, async (job, over, { stop }) => {
+    const { failure, answers } = await exchanged(context, exchange, (job, over, { stop }) => {
         const words = (job.payload as readonly (readonly Word[])[])[job.attempt - 1] ?? [];
         return words.reduce<Promise<Outcome | undefined>>(async (earlier, word) => await earlier ?? follow(word, job, over, stop), Promise.resolve(undefined));
     });
     const expected = exchange.turns.map(({ worker }) => worker.map((answer) => settled(answer))).filter((worker) => worker.length > 0);
-    assert.deepEqual(answers.map((turn) => new Set(turn)), [[contract.opening], ...expected].map((turn) => new Set<unknown>(turn)));
+    assert.deepEqual(answers.map((turn) => new Set(turn)), [[{ protocol, ...contract.opening }], ...expected].map((turn) => new Set<unknown>(turn)));
     const reported = report.mock.calls.flatMap((call) => call.arguments).filter((part) => Error.isError(part));
     assert.deepEqual({ ...observed, raised: reported, fails: failure instanceof Error }, { reasons, effects, results, raised: observed.raised, fails }, String(failure));
 })));
@@ -256,7 +257,7 @@ await test('a consumer of a stream reads with the group of its app, and a record
         const entry = { id: 'a', delivery: 'a1', attempt: 1, enqueued: new Date(record.enqueued), position: 12 };
         assert.deepEqual(printed, [inspect(entry), JSON.stringify(entry)]);
         const group = { name: 'media/thumbnails', ...(sent === undefined ? {} : { from: sent }) };
-        assert.deepEqual((await answers())[0], [{ source: { ...contract.opening.source, group }, worker: { grace_period: '20s' } }]);
+        assert.deepEqual((await answers())[0], [{ protocol, source: { ...contract.opening.source, group }, worker: { grace_period: '20s' } }]);
     })));
 });
 

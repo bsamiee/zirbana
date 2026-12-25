@@ -426,7 +426,7 @@ fn unpeered(network: &Vpc, remote: &Vpc) -> Vec<String> {
     apart.into_iter().chain(shared.map(|(own, other)| format!("`{own}` overlaps `{other}` of `{far}`"))).collect()
 }
 
-fn canonical((at, range): (Site, &IpNet)) -> Option<Refusal> { (*range != range.trunc()).then(|| at.refuse(format!("`{range}` has host bits set. Use `{}`", range.trunc()))) }
+pub(crate) fn canonical((at, range): (Site, &IpNet)) -> Option<Refusal> { (*range != range.trunc()).then(|| at.refuse(format!("`{range}` has host bits set. Use `{}`", range.trunc()))) }
 
 fn overlap(left: &IpNet, right: &IpNet) -> bool { left.contains(right) || right.contains(left) }
 

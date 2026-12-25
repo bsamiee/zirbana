@@ -53,8 +53,8 @@ pub struct Postgres {
     pub region: ProviderName,
     #[schemars(description = "The database plan size slug.")]
     pub size: ProviderName,
-    #[schemars(description = "Source CIDRs that can connect to a cluster this environment creates. Include the computer that runs the engine and the machines of the apps it serves. \
-        Omit to admit every address.")]
+    #[schemars(description = "IPv4 ranges that can connect to the cluster. Include the computer that runs the engine and the machines of the apps it serves. Omit to leave its rules as they are. \
+        A new cluster admits every address.")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub operators: Vec<IpNet> = Vec::new(),
     pub credential: Option<VariableName> = None,

@@ -62,6 +62,12 @@
                 },
                 { "id": "instance:files", "service": "postgres", "hosted": { "refused": { "aws.objectStorage": { "region": "us-east-2" } } } },
                 { "id": "instance:events", "service": "stream", "hosted": { "aws.rds": { "region": "eu-west-1", "class": "db.t4g.medium" } } },
+                {
+                    "id": "instance:ledger",
+                    "service": "postgres",
+                    "serves": ["app:mail"],
+                    "hosted": { "digitalocean.postgres": { "region": "fra1", "size": "db-s-1vcpu-1gb", "operators": ["203.0.113.0/24", { "refused": "203.0.113.7/24" }, { "refused": "2001:db8::/32" }] } }
+                },
                 { "id": "instance:keys", "service": "bucket", "hosted": { "aws.objectStorage": { "region": "us-east-2" } }, "volume": { "refused": "volume:ghost" } },
                 { "id": "instance:sessions", "service": "kv", "volume": "volume:data" },
                 { "id": "instance:fast", "service": "cache", "volume": { "refused": "volume:ghost" } },

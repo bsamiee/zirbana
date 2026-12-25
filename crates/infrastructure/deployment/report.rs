@@ -68,7 +68,7 @@ impl<T: Serialize, E: Error> SerializeAs<Result<T, E>> for Outcome {
 #[derive(Debug, Serialize)]
 pub struct Plan {
     pub backend: Name,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip)]
     pub executable: Option<Box<crate::plan::Executable>>,
     pub environment: Name,
     #[serde(skip_serializing_if = "Option::is_none")]

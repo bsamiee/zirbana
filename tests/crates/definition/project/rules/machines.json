@@ -49,7 +49,7 @@
                     "connection": { "user": "deploy" }
                 },
                 {
-                    "id": "machine:unnamed",
+                    "id": "machine:nameless",
                     "capacity": { "google.compute": { "project": "p", "zone": "us-east1-b", "machineType": "e2-small", "launch": { "image": "i", "network": "n" } } },
                     "connection": { "refused": {} }
                 },

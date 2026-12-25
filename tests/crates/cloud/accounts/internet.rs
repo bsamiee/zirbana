@@ -48,7 +48,7 @@ pub type Reply = Response<Bytes>;
 pub trait Cloud: Debug + Send + Sync {
     async fn answer(&self, request: Request<Bytes>) -> Reply;
 
-    async fn reset(&self) -> Outcome;
+    async fn reset(&self) -> Outcome { Ok(()) }
 
     fn is_near(&self) -> bool { true }
 
@@ -70,19 +70,12 @@ impl Loss {
         [(Fault::Unanswered, Self::Closed), (Fault::Unanswered, Self::Garbled), (Fault::Unsent, Self::Closed), (Fault::Unsent, Self::Throttled), (Fault::Unsent, Self::Denied)];
 }
 
-#[derive(Debug, Clone)]
-struct Cut {
-    line: Arc<Line>,
-    loss: Loss,
-    spares_reads: bool,
-}
-
 #[derive(derive_more::Debug)]
 pub struct Internet {
     cloud: Box<dyn Cloud>,
     #[debug(skip)]
     authority: CertifiedIssuer<'static, KeyPair>,
-    cut: Mutex<Option<Cut>>,
+    cut: Mutex<Option<(Arc<Line>, Loss, bool)>>,
     written: AtomicUsize,
     pub address: String,
 }
@@ -99,23 +92,24 @@ impl Cloud for Answers {
             Some(body) => reply(StatusCode::OK, body.to_string()),
         }
     }
-
-    async fn reset(&self) -> Outcome { Ok(()) }
 }
 
 #[derive(Debug)]
 pub struct Moto {
     address: String,
-    is_rest: bool,
+    is_enveloped: bool,
     tokens: Mutex<BTreeMap<String, Bytes>>,
 }
 
 impl Moto {
     #[must_use]
-    pub fn ec2(address: String) -> Self { Self { address, is_rest: false, tokens: Mutex::default() } }
+    pub fn ec2(address: String) -> Self { Self { address, is_enveloped: false, tokens: Mutex::default() } }
 
     #[must_use]
-    pub fn route53(address: String) -> Self { Self { is_rest: true, ..Self::ec2(address) } }
+    pub fn route53(address: String) -> Self { Self { is_enveloped: true, ..Self::ec2(address) } }
+
+    #[must_use]
+    pub fn rds(address: String) -> Self { Self::route53(address) }
 
     fn tokens(&self) -> MutexGuard<'_, BTreeMap<String, Bytes>> { self.tokens.lock() }
 }
@@ -124,7 +118,8 @@ impl Moto {
 impl Cloud for Moto {
     async fn answer(&self, request: Request<Bytes>) -> Reply {
         let (head, body) = request.into_parts();
-        let token = str::from_utf8(&body).ok().and_then(|form| form.split('&').find_map(|field| field.strip_prefix("ClientToken="))).map(str::to_owned);
+        let mut form = str::from_utf8(&body).unwrap_or_default().split('&');
+        let token = form.next().zip(form.find(|field| field.starts_with("ClientToken="))).map(|(action, token)| format!("{action}&{token}"));
         if let Some(answered) = token.as_ref().and_then(|token| self.tokens().get(token).cloned()) {
             return reply(StatusCode::OK, answered);
         }
@@ -150,11 +145,11 @@ impl Cloud for Moto {
     fn refusal(&self, status: StatusCode) -> Reply {
         let (status, code) = if status == StatusCode::TOO_MANY_REQUESTS { (StatusCode::SERVICE_UNAVAILABLE, "RequestLimitExceeded") } else { (status, "AccessDenied") };
         let error = format!("<Error><Code>{code}</Code><Message>{code}</Message></Error>");
-        reply(status, if self.is_rest { format!("<ErrorResponse>{error}</ErrorResponse>") } else { format!("<Response><Errors>{error}</Errors></Response>") })
+        reply(status, if self.is_enveloped { format!("<ErrorResponse>{error}</ErrorResponse>") } else { format!("<Response><Errors>{error}</Errors></Response>") })
     }
 
     fn writes(&self, request: &Request<Bytes>) -> bool {
-        let is_read = if self.is_rest { request.method() == Method::GET || request.uri().path().ends_with("/tags/hostedzone") } else { request.body().starts_with(b"Action=Describe") };
+        let is_read = request.method() == Method::GET || request.uri().path().ends_with("/tags/hostedzone") || request.body().starts_with(b"Action=Describe");
         !is_read
     }
 }
@@ -211,11 +206,11 @@ pub fn connected(cloud: impl Cloud + 'static, run: impl FnOnce(&Internet, &Runti
 }
 
 impl Internet {
-    pub async fn losing<T>(&self, line: &Arc<Line>, loss: Loss, work: impl Future<Output = T>) -> T { self.cutting(Cut { line: Arc::clone(line), loss, spares_reads: false }, work).await }
+    pub async fn losing<T>(&self, line: &Arc<Line>, loss: Loss, work: impl Future<Output = T>) -> T { self.cutting((Arc::clone(line), loss, false), work).await }
 
-    pub async fn losing_writes<T>(&self, line: &Arc<Line>, loss: Loss, work: impl Future<Output = T>) -> T { self.cutting(Cut { line: Arc::clone(line), loss, spares_reads: true }, work).await }
+    pub async fn losing_writes<T>(&self, line: &Arc<Line>, loss: Loss, work: impl Future<Output = T>) -> T { self.cutting((Arc::clone(line), loss, true), work).await }
 
-    async fn cutting<T>(&self, cut: Cut, work: impl Future<Output = T>) -> T {
+    async fn cutting<T>(&self, cut: (Arc<Line>, Loss, bool), work: impl Future<Output = T>) -> T {
         *self.cut() = Some(cut);
         let answer = work.await;
         *self.cut() = None;
@@ -239,7 +234,7 @@ impl Internet {
         Ok(())
     }
 
-    fn cut(&self) -> MutexGuard<'_, Option<Cut>> { self.cut.lock() }
+    fn cut(&self) -> MutexGuard<'_, Option<(Arc<Line>, Loss, bool)>> { self.cut.lock() }
 
     fn serve(self: Arc<Self>, stream: impl Read + Write + Send + Unpin + 'static) -> BoxFuture<'static, ()> {
         let service = service_fn(move |request| Arc::clone(&self).respond(request));
@@ -262,15 +257,14 @@ impl Internet {
         let (head, body) = request.into_parts();
         let whole = Request::from_parts(head, body.collect().await.map_err(io::Error::other)?.to_bytes());
         let is_write = self.cloud.writes(&whole);
-        let cut = self.cut().clone().filter(|cut| is_write || !cut.spares_reads);
+        let cut = self.cut().clone().filter(|(.., spares_reads)| is_write || !spares_reads);
         let answering = async {
             self.written.fetch_add(usize::from(is_write), Ordering::Relaxed);
-            let answer = self.cloud.answer(whole).await;
-            Ok::<_, Option<Reply>>(answer)
+            Ok::<_, Option<Reply>>(self.cloud.answer(whole).await)
         };
         let answer = match cut {
             None => answering.await,
-            Some(Cut { line, loss, .. }) => line.call(answering, || self.lost(loss)).await,
+            Some((line, loss, _)) => line.call(answering, || self.lost(loss)).await,
         };
         answer.or_else(|lost| lost.ok_or_else(|| io::ErrorKind::ConnectionAborted.into())).map(|answer| answer.map(Full::new))
     }
@@ -293,7 +287,10 @@ impl Internet {
         let mut leaf = CertificateParams::new([host.clone()])?;
         leaf.distinguished_name.push(DnType::CommonName, host);
         let certificate = leaf.signed_by(&key, &self.authority)?;
-        let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider())).with_safe_default_protocol_versions()?.with_no_client_auth().with_single_cert(vec![certificate.der().clone()], PrivateKeyDer::try_from(key.serialize_der())?)?;
+        let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.der().clone()], PrivateKeyDer::try_from(key.serialize_der())?)?;
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
 }

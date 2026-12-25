@@ -5,10 +5,10 @@
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
-from json import dumps
+from json import dumps, loads
 from os import environ
 from re import fullmatch
-from typing import Any, Final, cast, override
+from typing import Any, cast, override
 
 
 class Secret(str):
@@ -61,8 +61,6 @@ def get_database(values: Mapping[str, str] | None = None, /) -> RelationalDataba
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Fixture[Record]:
-    """Request for a database of its own, and the record that holds its connection."""
-
     app: str
     request: Mapping[str, object]
     record: type[Record]
@@ -76,29 +74,25 @@ class fixtures:
 
     database = Fixture(
         app="fixture",
-        request={
-            "postgres": {
-                "extensions": [],
-                "limits": {
-                    "reservedConnections": 1,
-                },
-                "settings": {},
-            },
-        },
+        request=loads(r"""{
+  "postgres": {
+    "extensions": [],
+    "limits": {
+      "reservedConnections": 1
+    },
+    "settings": {}
+  }
+}"""),
         record=RelationalDatabase,
     )
 
 
-def _whole(allowed: range, /) -> Callable[[str], int | None]:
-    return lambda text: int(text) if fullmatch(r"0|-?[1-9][0-9]{0,18}", text) and int(text) in allowed else None
-
-
-_FORMS: Final[Mapping[Any, tuple[str, Callable[[str], object]]]] = {
+_FORMS: Mapping[Any, tuple[str, Callable[[str], object]]] = {
     str: ("text", str),
     Secret: ("text", Secret),
     bool: ("true or false", {"true": True, "false": False}.get),
-    int: ("a whole number", _whole(range(-(2**63), 2**63))),
-    Port: ("a port from 1 to 65535", _whole(range(1, 65536))),
+    int: ("a whole number", lambda text: int(text) if fullmatch(r"0|-?[1-9][0-9]{0,18}", text) and -(2**63) <= int(text) < 2**63 else None),
+    Port: ("a port from 1 to 65535", lambda text: int(text) if fullmatch(r"[1-9][0-9]{0,4}", text) and int(text) < 65536 else None),
 }
 
 

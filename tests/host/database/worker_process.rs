@@ -15,6 +15,7 @@ use sysexits::ExitCode;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::time::timeout;
+use zirbana_jobs::bindings::protocol;
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_jobs::{DeadLetterCause, NewJob, WorkerConfig};
 
@@ -177,7 +178,7 @@ async fn queued(case: &str, attempts: u32, grace: &str, run: impl AsyncFnOnce(&J
         stored(server, case, async |pool| {
             let mut url = pool.connect_options().to_url_lossy();
             url.query_pairs_mut().append_pair("application_name", PROCESS);
-            let options = json!({ "source": { "url": url.as_str(), "name": QUEUE }, "worker": { "retry": { "attempts": attempts }, "grace_period": grace } });
+            let options = json!({ "protocol": protocol(), "source": { "url": url.as_str(), "name": QUEUE }, "worker": { "retry": { "attempts": attempts }, "grace_period": grace } });
             let job = Job::send(pool, &options, 17).await?;
             run(&job, job.worker(1).await?).await
         })
