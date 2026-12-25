@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana::machine::Docker;
+use zirbana::local::Docker;
 use zirbana::quantities::Size;
 use zirbana_deployment::development::guest::configuration;
 use zirbana_deployment::host::paths::{Directory, EngineHome, LIMA_INSTANCE, Location};
@@ -60,9 +60,9 @@ fn guest_is_started_or_edited_for_each_setting_its_template_lacks(
 }
 
 #[test]
-fn a_size_left_unstated_keeps_the_one_the_guest_has() -> Result<(), Box<dyn core::error::Error>> {
+fn a_size_that_left_the_definition_returns_to_the_default_of_lima() -> Result<(), Box<dyn core::error::Error>> {
     let kept = held(Status::Running, &docker(Some(const { NonZero::new(6).unwrap() }), None), &[]);
-    assert_eq!(configuration(&Docker::default()).change(LIMA_INSTANCE, Some(&kept))?, Change::Unchanged);
+    assert_eq!(configuration(&Docker::default()).change(LIMA_INSTANCE, Some(&kept))?, edited(true, &[("cpus", Value::Null)]));
     assert_eq!(configuration(&Docker::default()).change(LIMA_INSTANCE, None)?, Change::Create);
     Ok(())
 }

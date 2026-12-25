@@ -15,6 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
+use tokio_io_timeout::TimeoutStream;
 use tokio_util::either::Either;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
@@ -104,10 +105,15 @@ impl Client {
         }
     }
 
-    pub async fn disconnect(&self) -> Result<(), SshError> {
-        self.0.handle.disconnect(Disconnect::ByApplication, "", "").await.map_err(|source| self.failure("disconnect", source))?;
-        self.0.state.ended.cancelled().await;
-        Ok(())
+    pub async fn disconnect(&self) {
+        let leaving = async {
+            drop(self.0.handle.disconnect(Disconnect::ByApplication, "", "").await);
+            self.0.state.ended.cancelled().await;
+        };
+        if timeout(self.0.options.timeout.unwrap_or(Duration::MAX), leaving).await.is_err() {
+            self.0.transport.cancel();
+            self.0.state.ended.cancelled().await;
+        }
     }
 
     pub(crate) fn failure(&self, operation: &'static str, source: russh::Error) -> SshError { self.0.state.context(operation, source) }
@@ -131,17 +137,19 @@ impl Client {
     }
 
     async fn connect(mut options: ClientConfig, stream: impl AsyncRead + AsyncWrite + Send + 'static, caller_stream: bool) -> Result<Self, SshError> {
-        let keep = CancellationToken::new();
-        let initializing = keep.clone().drop_guard();
+        let transport = CancellationToken::new();
+        let initializing = transport.clone().drop_guard();
         let state = Arc::new(SessionState::new(options.host.clone()));
         let remote = Handler { host_keys: options.host_keys.clone(), state: state.clone(), _lifetime: state.ended.clone().drop_guard() };
         let mut config = client::Config::default();
         config.preferred = options.host_keys.preferred(options.preferred.clone());
+        let mut stream = TimeoutStream::new(stream);
         if let Some((interval, retries)) = options.keepalive {
             config.keepalive_interval = Some(interval);
             config.keepalive_max = retries.get();
+            stream.set_write_timeout(Some(interval.saturating_mul(u32::try_from(retries.get()).unwrap_or(u32::MAX))));
         }
-        let stream = CancellableStream::new(stream, keep);
+        let stream = CancellableStream::new(stream, transport.clone());
         let mut handle = client::connect_stream(Arc::new(config), stream, remote).await.map_err(|error| match error {
             SshError::Ssh(source) => state.context("negotiate the connection", *source),
             error => error,
@@ -163,7 +171,7 @@ impl Client {
         options.host_keys = options.host_keys.learned(&key);
         let sessions = options.max_sessions.map(|limit| Arc::new(Semaphore::new(limit.get().min(Semaphore::MAX_PERMITS))));
         drop(initializing.disarm());
-        Ok(Self(Arc::new(Inner { options, key, handle, state, sessions, caller_stream })))
+        Ok(Self(Arc::new(Inner { options, key, handle, state, sessions, transport, caller_stream })))
     }
 }
 
@@ -173,6 +181,7 @@ pub(crate) struct Inner {
     pub(crate) handle: Handle<Handler>,
     pub(crate) state: Arc<SessionState>,
     pub(crate) sessions: Option<Arc<Semaphore>>,
+    transport: CancellationToken,
     caller_stream: bool,
 }
 

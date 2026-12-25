@@ -22,8 +22,7 @@ pub struct SchemaGrant<'schema> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reach<'previous> {
-    Managed,
-    Transferred(&'previous [&'previous str]),
+    Managed(&'previous [&'previous str]),
     Adopted,
     Access,
 }
@@ -44,8 +43,8 @@ impl Server<'_> {
             .bind(managed)
             .bind(role_mark(self.owner))
             .bind(match reach {
-                Reach::Managed | Reach::Access => Some(&[][..]),
-                Reach::Transferred(previous) => Some(previous),
+                Reach::Managed(previous) => Some(previous),
+                Reach::Access => Some(&[][..]),
                 Reach::Adopted => None,
             })
             .bind(self.reserved_schemas)
@@ -70,7 +69,7 @@ impl Server<'_> {
     pub(crate) async fn grant_privileges(&self, connection: &mut PgConnection, database: &str, roles: &RoleNames, (declared_schema, adopts): (bool, bool)) -> Result<(), sqlx::Error> {
         let mut transaction = connection.begin().await?;
         super::assume(&mut transaction, &roles.iter().collect::<Vec<_>>()).await?;
-        self.reconcile_privileges(&mut transaction, roles, if adopts { Reach::Adopted } else { Reach::Managed }).await?;
+        self.reconcile_privileges(&mut transaction, roles, if adopts { Reach::Adopted } else { Reach::Managed(&[]) }).await?;
         let mark = Mark::read(&mut transaction, database, self.owner).await?;
         let schema = mark.as_ref().and_then(|held| held.schema.clone()).or_else(|| declared_schema.then_some(SchemaState::Pending));
         let updated = Mark { schema, ..mark.clone().unwrap_or_else(|| Mark::new(self.owner)) };
@@ -84,7 +83,7 @@ impl Server<'_> {
         self.endpoints
             .with_session(database, async |connection| {
                 let mut transaction = connection.begin().await?;
-                self.reconcile_privileges(&mut transaction, roles, Reach::Managed).await?;
+                self.reconcile_privileges(&mut transaction, roles, Reach::Managed(&[])).await?;
                 let mark = Mark::read(&mut transaction, database, self.owner).await?.unwrap_or_else(|| Mark::new(self.owner));
                 Mark { schema: Some(SchemaState::Applied(digest.to_owned())), ..mark }.write(&mut transaction, database).await?;
                 Ok(transaction.commit().await?)

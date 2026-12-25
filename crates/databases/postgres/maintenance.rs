@@ -1,7 +1,9 @@
-use serde::Serialize;
-use sqlx::{AssertSqlSafe, FromRow, PgConnection};
+use core::time::Duration;
 
-use crate::connection::execute_formatted;
+use serde::Serialize;
+use sqlx::{FromRow, PgConnection};
+
+use crate::connection::{execute, execute_formatted, milliseconds};
 use crate::errors::PostgresError;
 use crate::server::Server;
 
@@ -19,9 +21,13 @@ pub struct VacuumPriority {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Server<'_> {
-    pub async fn repack(&self, database: &str, table: &str, index: Option<&str>) -> Result<(), PostgresError> {
+    pub async fn repack(&self, database: &str, table: &str, index: Option<&str>, lock_timeout: Duration) -> Result<(), PostgresError> {
         let statement = sqlx::query_scalar("SELECT concat('REPACK (CONCURRENTLY, ANALYZE) ', $1::text::regclass, ' USING INDEX ' || quote_ident($2::text))").bind(table).bind(index);
-        self.endpoints.with_session(database, async |connection| Ok(execute_formatted(connection, statement).await?)).await
+        let repacking = self.endpoints.with_session(database, async |connection| {
+            execute(connection, format!("SET lock_timeout = {}", milliseconds(lock_timeout))).await?;
+            Ok(execute_formatted(connection, statement).await?)
+        });
+        repacking.await
     }
 
     pub async fn vacuum_priorities(&self, database: &str) -> Result<Vec<VacuumPriority>, PostgresError> {
@@ -35,7 +41,7 @@ impl Server<'_> {
 
 pub(crate) async fn refresh_collations(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
     for statement in sqlx::query_scalar::<_, String>(include_str!("maintenance/collations.sql")).fetch_all(&mut *connection).await? {
-        sqlx::raw_sql(AssertSqlSafe(statement)).execute(&mut *connection).await?;
+        execute(connection, statement).await?;
     }
     Ok(())
 }

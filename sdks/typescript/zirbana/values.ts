@@ -24,7 +24,7 @@ export interface Declaration {
 
 export type Undeclared = { readonly [declaration]?: never };
 
-export type Keyed<Rows, Row> = { readonly [Key in keyof Rows]?: Row & (Rows[Key] extends Row ? Rows[Key] : unknown) };
+export type Keyed<Rows, Row> = { readonly [Key in keyof Rows]?: Row & (Rows[Key] extends Row & { valueOf(): infer Plain } ? Plain : unknown) };
 
 type Rows<Row> = { readonly [key: string]: Row };
 
