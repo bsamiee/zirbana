@@ -120,12 +120,15 @@ impl Answer {
     pub(crate) fn of(source: &(dyn error::Error + 'static)) -> Self {
         let readers: [fn(&(dyn error::Error + 'static)) -> Option<Self>; _] = [
             Self::unconnected,
+            Self::told,
             #[cfg(feature = "aws-sdk")]
             crate::aws_sdk::answer,
             #[cfg(feature = "azure")]
             crate::azure::answer,
             #[cfg(feature = "google")]
             crate::google::answer,
+            #[cfg(feature = "object-store")]
+            crate::object_store::answer,
         ];
         causes(source).find_map(|cause| readers.iter().find_map(|read| read(cause))).unwrap_or_default()
     }
@@ -133,6 +136,12 @@ impl Answer {
     fn unconnected(cause: &(dyn error::Error + 'static)) -> Option<Self> {
         let is_unsent = cause.downcast_ref().is_some_and(reqwest::Error::is_builder) || cause.downcast_ref().is_some_and(legacy::Error::is_connect);
         is_unsent.then(|| Self { is_unsent, ..Self::default() })
+    }
+
+    fn told(cause: &(dyn error::Error + 'static)) -> Option<Self> {
+        let error = cause.downcast_ref::<ProviderError>()?;
+        let is_unsent = matches!(error.origin(), ProviderError::Unissued(_));
+        (is_unsent || error.status().is_some()).then(|| Self { status: error.status(), after: error.retry_after(), is_unsent })
     }
 
     #[cfg(any(feature = "aws-sdk", feature = "azure", feature = "google"))]

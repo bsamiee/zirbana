@@ -75,7 +75,7 @@ Connections stay open until their last `Client`, process, forward and stream is 
 - `process` and `subsystem` return a [`Process`](../terminal/README.md#03-run_with_pipes) with open streams
 - `attach` joins the local terminal to a login shell or a command
 
-Commands are lists of words, quoted for POSIX shells and `fish`, so start `sh -c` for a pipeline. Words with a NUL byte are refused, and a login shell of the C family cannot take a line break. `run` and `exec` hold stdout whole in memory and keep the first and last 512 KiB of stderr.
+Commands are lists of words, quoted for POSIX shells and `fish`, so start `sh -c` for a pipeline. `run` and `exec` hold stdout whole in memory and keep the first and last 512 KiB of stderr.
 
 Dropping a call sends `TERM` to its command, closes its input and closes the session after at most 5 seconds. `disconnect` waits for that. Commands that ignore `TERM` run on. OpenSSH delivers the signal from release 7.9.
 

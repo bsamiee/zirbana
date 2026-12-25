@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, TryStreamExt, stream};
-use itertools::Itertools;
+use itertools::{Itertools, iproduct};
 use nonempty_collections::{NEVec, NonEmptyIterator};
 use oci_spec::image::Digest;
 use serde_json::Value;
@@ -19,7 +19,7 @@ use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana_docker::{Docker, DockerError};
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_provisioning::graph::Action;
-use zirbana_provisioning::record::Record;
+use zirbana_provisioning::record::{Record, Request};
 use zirbana_registry::platforms;
 use zirbana_state::StateFailure;
 use zirbana_state::records::Fingerprint;
@@ -29,13 +29,13 @@ use super::graph::Assignment;
 use super::hosts::{self, Host};
 use crate::DeploymentError;
 use crate::application::configuration::{self, Configuration};
-use crate::application::container::{Mode, Workload, process_name};
+use crate::application::container::{Mode, Workload, process_name, volume_name};
 use crate::application::image::{Engine, Runnable};
 use crate::application::process::Launch;
 use crate::application::task::{Attempt, Purpose, Task, data_identity, data_shares};
 use crate::application::{AppHost, Runtime};
 use crate::ingress::{self, Backend, Gateway, Ingress, Publication, Published, ROUTES, origin, publications, routed};
-use crate::release::{Contents, Replica, Running};
+use crate::release::{Contents, MountPoint, Replica, Running, volumes};
 use crate::state::{Claim, Snapshot};
 use crate::storage::refused;
 use crate::suppliers::Identities;
@@ -142,12 +142,20 @@ impl<'run> AppRelease<'run> {
         Published { standing, open }
     }
 
-    async fn complete(&self, claim: &Claim, containers: BTreeMap<String, Replica>) -> Result<Outputs, DeploymentError> {
+    async fn complete(&self, claim: &Claim, containers: BTreeMap<Replica, String>) -> Result<Outputs, DeploymentError> {
         let running = self.running.lock().await;
         let receipt = serde_json::to_value(&*running)?;
-        let outputs = Running { images: self.images(), containers, routes: running.routes.clone().filter(|held| !held.is_empty()), last_runs: claim.state().runs_of(&self.name) }.outputs()?;
+        let released = Running {
+            images: self.images(),
+            containers,
+            routes: running.routes.clone().filter(|held| !held.is_empty()),
+            last_runs: claim.state().runs_of(&self.name),
+            volumes: running.volumes.clone(),
+        };
+        let outputs = released.outputs()?;
         let settling = claim.record(&self.address, |held| {
-            let is_recorded = held.open().is_none() && held.outputs() == Some(&outputs) && held.standing.as_ref().is_some_and(|standing| standing.work == self.work);
+            let is_same = |standing: &Request<Address>| standing.work == self.work && Running::read(standing).is_ok_and(|recorded| recorded.as_ref() == Some(&released));
+            let is_recorded = held.open().is_none() && held.standing.as_ref().is_some_and(is_same);
             if !is_recorded {
                 held.intend(self.action, self.work.clone(), receipt);
                 held.complete(outputs.clone());
@@ -181,7 +189,7 @@ impl<'run> Deploying<'run> {
         });
         let engines = engines.collect::<Result<Vec<_>, DeploymentError>>()?;
         let declared = match &app.source {
-            Source::Image(source) => Some(self.deployment.artifacts.images.get(source.reference()).ok_or_else(|| DockerError::Missing { subject: source.reference().to_string() })?),
+            Source::Image(source) => Some(self.deployment.artifacts.images.get(&source.reference.reference).ok_or_else(|| DockerError::Missing { subject: source.reference.to_string() })?),
             Source::Base(_) | Source::Files(_) => None,
         };
         let is_shared = declared.is_some() || self.deployment.artifacts.builds.repository.is_some();
@@ -239,16 +247,25 @@ impl<'run> Deploying<'run> {
             .into_values()
             .flatten()
             .any(|route| matches!(&route.route.target, zirbana::route::Target::Declared(address) if *address == Address::from(reference)));
-        let running = Runtime { machine: on.name(), is_routed, origin: self.paths(|paths| origin(paths, on))?, devices: &runtime.devices, release: self.release.revision };
-        let mode = Mode::Release { runtime: &running, document: self.operator.document, environment: self.named };
         let replicas = (1..=copies.get()).map(NonZero::new).collect::<Vec<_>>();
+        let recorded = volumes(&self.claim.state())?;
+        let mounted = iproduct!(&replicas, &image.volumes).map(|(&number, path)| {
+            let point = MountPoint { replica: Replica { machine: on.name().clone(), process: reference.clone(), number }, path: path.clone() };
+            volume_name(&self.operator.project, &point, &recorded).map(|volume| (point, volume))
+        });
+        let mounted = mounted.collect::<Result<BTreeMap<_, _>, _>>()?;
+        let own = recorded.into_iter().filter(|(point, _)| point.replica.process.app == app.id).chain(mounted.clone());
+        held.advance(self.claim, |next| next.volumes.extend(own)).await?;
+        let running = Runtime { machine: on.name(), is_routed, origin: self.paths(|paths| origin(paths, on))?, devices: &runtime.devices, release: self.release.revision, volumes: &mounted };
+        let mode = Mode::Release { runtime: &running, document: self.operator.document, environment: self.named };
         let (name, process) = app.processes().find(|(declared, _)| **declared == reference.process).ok_or_else(|| DeploymentError::Unplanned { name: reference.process.clone() })?;
-        let workload = Workload { app, name, process, mode, image, configuration: &configuration };
+        let process = self.named.sized(reference, process);
+        let workload = Workload { app, name, process: &process, mode, image, configuration: &configuration };
         let desired = self.wanted().map(|(.., unit)| unit).collect();
         let (started, failed) = self.apps_on(runtime, &runtime.docker).launch(&workload, &replicas, &desired).await?;
         let placed = started.iter().filter_map(|launch| replica(on.name(), launch)).collect::<BTreeMap<_, _>>();
         let advancing = held.advance(self.claim, |next| {
-            if placed.iter().any(|(unit, replica)| next.containers.get(unit) != Some(replica)) {
+            if placed.iter().any(|(replica, id)| next.containers.get(replica) != Some(id)) {
                 next.containers.extend(placed);
                 next.images = held.images();
             }
@@ -264,8 +281,10 @@ impl<'run> Deploying<'run> {
         let (name, process) = app.processes().find(|(declared, _)| *declared == name).ok_or_else(|| DeploymentError::Unplanned { name: name.clone() })?;
         let sent = step.receipt::<Attempt>()?.filter(|sent| sent.container.is_some());
         sent.is_none_or(|sent| sent.machine.as_ref() == Some(on)).ok_or_else(|| refused(&step.change.address, "was started on a different machine"))?;
-        let device = runtime.devices.get(&(ProcessReference { app: app.id.clone(), process: name.clone() }, NonZero::<usize>::MIN)).cloned();
-        let task = Task { host: self.apps_on(runtime, &runtime.docker), app, name, process, machine: Some(on.clone()), device, last: self.claim.state().last_runs.get(&step.change.address).cloned() };
+        let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
+        let process = self.named.sized(&reference, process);
+        let device = runtime.devices.get(&(reference, NonZero::<usize>::MIN)).cloned();
+        let task = Task { host: self.apps_on(runtime, &runtime.docker), app, name, process: &process, machine: Some(on.clone()), device, last: self.claim.state().last_runs.get(&step.change.address).cloned() };
         let prepare = async { Ok((held.runnable(on.name())?, self.configured(held, host).await?)) };
         let purpose = async {
             let (contents, state) = (held.identity.ok_or_else(|| DeploymentError::Unplanned { name: held.name.clone() })?, self.claim.state());
@@ -421,6 +440,6 @@ impl<'run> Deploying<'run> {
     }
 }
 
-fn replica(machine: &Name, Launch { reference, replica, id, name, .. }: &Launch) -> Option<(String, Replica)> {
-    Some((name.clone(), Replica { machine: machine.clone(), process: reference.clone(), number: *replica, id: id.clone()? }))
+fn replica(machine: &Name, Launch { reference, replica, id, .. }: &Launch) -> Option<(Replica, String)> {
+    Some((Replica { machine: machine.clone(), process: reference.clone(), number: *replica }, id.clone()?))
 }

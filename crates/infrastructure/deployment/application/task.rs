@@ -7,15 +7,17 @@ use bollard::errors::Error;
 use bollard::models::{ContainerState, ContainerStateStatusEnum, DeviceRequest};
 use futures::future::{OptionFuture, join_all};
 use itertools::{Either, Itertools};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana::app::App;
 use zirbana::app::process::{Process, Ready, Trigger};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
-use zirbana_docker::containers::exec::{Exit, Limits};
+use zirbana_docker::containers::exec::{Exit, ExitCause, Limits};
 use zirbana_docker::containers::labels;
 use zirbana_docker::{Conflict, ConflictOwner, Docker, DockerError, Label, Project};
 use zirbana_placement::dependencies::{Dependencies, Relation};
@@ -24,6 +26,7 @@ use zirbana_postgres::docker::{Identity, identity};
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_provisioning::graph::Action;
 use zirbana_state::records::Fingerprint;
+use zirbana_terminal::process::{CommandError, ExitStatus};
 
 use super::AppHost;
 use super::configuration::Configuration;
@@ -55,11 +58,12 @@ pub(crate) struct Attempt {
     pub(crate) machine: Option<Id<{ Kind::Machine }>>,
     pub(crate) name: Option<String>,
     pub(crate) container: Option<String>,
-    pub(crate) exit: Option<i64>,
+    pub(crate) exit: Option<u32>,
+    pub(crate) cause: Option<String>,
 }
 
 impl Attempt {
-    pub(crate) const fn new(purpose: Purpose, machine: Option<Id<{ Kind::Machine }>>) -> Self { Self { purpose, machine, name: None, container: None, exit: None } }
+    pub(crate) const fn new(purpose: Purpose, machine: Option<Id<{ Kind::Machine }>>) -> Self { Self { purpose, machine, name: None, container: None, exit: None, cause: None } }
 
     pub(crate) fn latest(record: &zirbana_provisioning::record::Record<Address>) -> Option<Self> {
         let held = match &record.latest {
@@ -74,6 +78,8 @@ impl Attempt {
     }
 
     pub(crate) fn has_finished(&self, contents: Fingerprint) -> bool { self.exit == Some(0) && matches!(self.purpose, Purpose::Release { contents: held, .. } if held == contents) }
+
+    fn after(self, Exit { status, cause }: Exit) -> Self { Self { exit: Some(status), cause: cause.map(|cause| cause.to_string()), ..self } }
 
     fn renewed(self) -> Self { Self::new(self.purpose, self.machine) }
 }
@@ -158,7 +164,7 @@ impl Task<'_> {
     ) -> Result<Outputs, DeploymentError> {
         let (address, AppHost { docker, project, .. }) = (&step.change.address.clone(), self.host);
         if let Some(status) = attempt.exit {
-            return ended(docker, address, &attempt, Exit { status, cause: None }).await;
+            return ended(docker, address, &attempt, status).await;
         }
         let (image, configuration) = prepare.await?;
         let workload = Workload { app: self.app, name: self.name, process: self.process, mode: Mode::Task(self.device.as_ref()), image: image.borrow(), configuration: &configuration };
@@ -167,6 +173,7 @@ impl Task<'_> {
         spec.name.clone_from(&unique);
         spec.identity.clone_from(&unique);
         step.submit(&attempt).await?;
+        let limit = self.process.timeout.map(Duration::from);
         let missing = || DockerError::Missing { subject: unique.clone() };
         let (id, state) = match docker.container(attempt.container.as_deref().unwrap_or(&unique)).await? {
             Some(found) if project.owns(labels(&found)) && labelled(labels(&found), Label::Name) == Some(&unique) && spec.compare(&found)?.differences.is_empty() =>
@@ -181,12 +188,37 @@ impl Task<'_> {
             Some(ContainerStateStatusEnum::EXITED) => Exit::from(&state),
             Some(ContainerStateStatusEnum::CREATED) => {
                 docker.launch(&id).await?;
-                docker.wait_exit(&id, None).await?
+                finished(docker, &id, limit).await?
             }
-            Some(ContainerStateStatusEnum::RUNNING) => docker.wait_exit(&id, None).await?,
+            Some(ContainerStateStatusEnum::RUNNING) => {
+                let ran = state.started_at.and_then(|began| began.parse().ok()).map_or(Duration::ZERO, |began| Timestamp::now().duration_since(began).unsigned_abs());
+                finished(docker, &id, limit.map(|limit| limit.saturating_sub(ran))).await?
+            }
             status => return Err(refused(address, format!("has an unresolved native status {status:?}"))),
         };
         settle(docker, attempt, exit, step).await
+    }
+}
+
+async fn finished(docker: &Docker, id: &str, limit: Option<Duration>) -> Result<Exit, DeploymentError> {
+    let ended = match limit {
+        Some(limit) => timeout(limit, docker.wait_exit(id, None)).await.ok(),
+        None => Some(docker.wait_exit(id, None).await),
+    };
+    match ended {
+        Some(exit) => Ok(exit?),
+        None => {
+            kill(docker, id).await?;
+            let Exit { status, .. } = docker.wait_exit(id, None).await?;
+            Ok(Exit { status, cause: (status != 0).then(|| ExitCause::Engine("it passed its `timeout`".to_owned())) })
+        }
+    }
+}
+
+async fn kill(docker: &Docker, id: &str) -> Result<(), Error> {
+    match docker.api().kill_container(id, None).await {
+        Err(Error::DockerResponseServerError { status_code: 404 | 409, .. }) => Ok(()),
+        killed => killed,
     }
 }
 
@@ -212,7 +244,7 @@ pub(crate) async fn observe(docker: &Docker, step: &mut Step<'_, Address, Deploy
     let address = &step.change.address.clone();
     let attempt = step.receipt::<Attempt>()?.ok_or_else(|| refused(address, "has no recorded attempt"))?;
     if let Some(status) = attempt.exit {
-        return ended(docker, address, &attempt, Exit { status, cause: None }).await;
+        return ended(docker, address, &attempt, status).await;
     }
     let id = attempt.container.as_deref().ok_or_else(|| lost(address))?;
     let state = docker.container(id).await?.ok_or_else(|| lost(address))?.state.unwrap_or_default();
@@ -228,10 +260,7 @@ pub(crate) async fn settle_interrupted(docker: &Docker, claim: &Claim, app: Opti
     let open = state.records.iter().filter(|(address, _)| of_app(address)).filter_map(|(address, record)| Some((address, record.open()?, Attempt::latest(record)?)));
     for (address, request, attempt) in open.filter(|(.., attempt)| attempt.exit != Some(0)) {
         let Some(container) = &attempt.container else { continue };
-        match OptionFuture::from(is_over.then(|| docker.api().kill_container(container, None))).await {
-            None | Some(Ok(()) | Err(Error::DockerResponseServerError { status_code: 404 | 409, .. })) => (),
-            Some(Err(refused)) => return Err(refused.into()),
-        }
+        OptionFuture::from(is_over.then(|| kill(docker, container))).await.transpose()?;
         let held = docker.container(container).await?.and_then(|held| held.state);
         let settled = match held.as_ref().map(|held| (held.status, Exit::from(held))) {
             Some((Some(ContainerStateStatusEnum::EXITED), Exit { status: 0, cause: None })) => Attempt { exit: Some(0), ..attempt },
@@ -249,7 +278,8 @@ async fn finish_earlier(docker: &Docker, address: &Address, attempt: &Attempt) -
     let Attempt { container: Some(id), exit: None, .. } = attempt else { return Ok(()) };
     docker.container(id).await?.ok_or_else(|| lost(address))?;
     let exit = docker.wait_exit(id, None).await?;
-    match ended(docker, address, attempt, exit).await {
+    let status = exit.status;
+    match ended(docker, address, &attempt.clone().after(exit), status).await {
         Err(error) => tracing::warn!(%address, error = %Report::new(error), "the task of the earlier release failed"),
         Ok(_) => tracing::info!(%address, "the task of the earlier release finished"),
     }
@@ -257,22 +287,21 @@ async fn finish_earlier(docker: &Docker, address: &Address, attempt: &Attempt) -
 }
 
 async fn settle(docker: &Docker, attempt: Attempt, exit: Exit, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
-    let attempt = Attempt { exit: Some(exit.status), ..attempt };
+    let status = exit.status;
+    let attempt = attempt.after(exit);
     step.submit(&attempt).await?;
-    ended(docker, &step.change.address, &attempt, exit).await
+    ended(docker, &step.change.address, &attempt, status).await
 }
 
-async fn ended(docker: &Docker, address: &Address, attempt: &Attempt, exit: Exit) -> Result<Outputs, DeploymentError> {
+async fn ended(docker: &Docker, address: &Address, attempt: &Attempt, status: u32) -> Result<Outputs, DeploymentError> {
     let id = attempt.container.as_deref().unwrap_or_default();
-    let held = docker.container(id).await?;
-    if exit == (Exit { status: 0, cause: None }) {
-        OptionFuture::from(held.map(|_| docker.stop_and_remove(id))).await.transpose()?;
-        return Ok(Outputs::default().with(ATTEMPT, &Attempt { exit: Some(0), ..attempt.clone() })?);
+    if status == 0 && attempt.cause.is_none() {
+        docker.stop_and_remove(id).await?;
+        return Ok(Outputs::default().with(ATTEMPT, attempt)?);
     }
-    let cause = exit.cause.or_else(|| Exit::from(held?.state.as_ref()?).cause);
     let logs = docker.tail_logs(id, 10, Limits { within: Duration::from(Ready::within()) / 16, bytes: 8192 }).await.unwrap_or_default();
-    let stderr = cause.map(|cause| cause.to_string()).into_iter().chain([logs]).filter(|line| !line.is_empty()).join("\n");
-    Err(DockerError::Exited { container: attempt.name.as_deref().unwrap_or(id).to_owned(), command: address.to_string(), status: exit.status, stderr }.into())
+    let diagnostic = attempt.cause.iter().chain([&logs]).filter(|line| !line.is_empty()).join("\n");
+    Err(DockerError::exited(attempt.name.as_deref().unwrap_or(id))(CommandError { command: address.to_string(), status: ExitStatus::Exited(status), diagnostic }).into())
 }
 
 fn lost(address: &Address) -> DeploymentError { refused(address, "was started, and its container is gone. Its effects are unknown") }

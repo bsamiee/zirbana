@@ -12,6 +12,7 @@ use oci_spec::image::Digest;
 use zirbana_registry::RegistryError;
 #[cfg(feature = "ssh")]
 use zirbana_ssh::SshError;
+use zirbana_terminal::process::CommandError;
 
 use crate::containers::health::NotReady;
 use crate::containers::ports;
@@ -105,11 +106,8 @@ pub enum DockerError {
     PortAllocated { port: NonZero<u16>, source: Error },
     #[error("container `{name}` is not ready: {reason}")]
     NotReady { name: String, reason: NotReady },
-    #[error("`{command}` in container `{container}` exited {status}{}", fmt::from_fn(|out| match stderr.trim_end() {
-        "" => Ok(()),
-        written => write!(out, ": {written}"),
-    }))]
-    Exited { container: String, command: String, status: i64, stderr: String },
+    #[error("a command in container `{container}` failed")]
+    Exited { container: String, source: CommandError },
     #[error("Docker could not {operation} `{subject}`")]
     Operation { operation: &'static str, subject: String, source: Error },
     #[error("output of container `{container}` exceeded {limit} bytes")]
@@ -148,6 +146,8 @@ impl DockerError {
 
     #[must_use]
     pub fn is_stopped(&self) -> bool { matches!(self, Self::Unreachable(ConnectionError::Socket { source, .. }) if matches!(source.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)) }
+
+    pub fn exited(container: &str) -> impl Fn(CommandError) -> Self { move |source| Self::Exited { container: container.to_owned(), source } }
 
     pub(crate) fn missing(subject: impl Into<String>) -> Self { Self::Missing { subject: subject.into() } }
 

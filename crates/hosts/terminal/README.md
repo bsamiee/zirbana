@@ -73,7 +73,6 @@ To talk to a program while it runs, read and write the `Process` as a stream, al
 
 - Programs get a process group of their own, so Ctrl+C does not reach them. Drop the `Process` to stop one
 - Commands that start with `sudo` are killed through `sudo -n`, which cannot ask for a password
-- Input that the program did not read is no error, as its exit status decides
 - When your own input cannot be read to its end, the call fails and the program is killed
 - What a process left behind writes after the program ended is not read
 
@@ -97,4 +96,4 @@ Other programs that share a stream keep its blocking mode. If one of them takes 
 
 Feature `program` adds `program::run`, the `main` of a command line tool. It parses arguments with `clap`, prints an error with its causes and the next command, and returns an exit status of `sysexits`: 64 for wrong usage, and for a failure what its type implements in `Failure`. `program::Runtime` bounds how long the end of the process waits for blocking work, such as a started read of standard input.
 
-`process::detach` starts a new session, so a daemon outlives its terminal. It fails in the leader of a process group, which a program started from a shell is. Call it in a child process. `process::raise_file_limit` raises the limit of open files as far as the system allows.
+`process::detach` starts a new session, so a daemon outlives its terminal. It fails in the leader of a process group, which a program started from a shell is. Call it in a child process.

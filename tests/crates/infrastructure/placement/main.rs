@@ -13,7 +13,7 @@ use zirbana::app::App;
 use zirbana::errors::{InvalidValue, Refusal};
 use zirbana::project::DocumentError;
 use zirbana_placement::PlanError;
-use zirbana_placement::placement::{Candidates, Placement, placed};
+use zirbana_placement::placement::{Intent, Placement, placed};
 use zirbana_placement::services::NativeNames;
 use zirbana_placement_tests::{observed, solved};
 use zirbana_project_tests::{checked, decode};
@@ -52,7 +52,7 @@ fn backend(stated: &str, machines: &[&str], apps: &[String], fields: &str) -> St
 
 fn production(apps: &[String], fields: &str) -> String { backend("", &["web"], apps, fields) }
 
-fn planned(text: &str) -> Result<Result<Placement<Candidates, Candidates>, NEVec<Refusal>>, Failure> {
+fn planned(text: &str) -> Result<Result<Intent, NEVec<Refusal>>, Failure> {
     let document = match checked(text)? {
         Ok(document) => document,
         Err(refusals) => return Ok(Err(refusals)),

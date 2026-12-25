@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
 use zirbana::environment::Environment;
-use zirbana::machine::{Capacity, Machine};
+use zirbana::machine::{Capacity, Machine, Reach};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
@@ -117,7 +117,7 @@ pub async fn repair(run: &Run, document: &Document, host: &Host, environment: &N
     let targets = match selected {
         Some(name) if named.retire_machines.iter().any(|retired| retired.machine.name() == name) => Vec::new(),
         Some(name) => vec![declared_machine(named, name)?],
-        None => named.machines.iter().filter(|machine| machine.uses_ssh()).collect(),
+        None => named.machines.iter().filter(|machine| machine.reach() != Reach::Priced).collect(),
     };
     let operator = Operator::open(run, document, Some(named), host, Scope::Repair).await?;
     let (state, unrecorded, observed) = run
@@ -207,7 +207,7 @@ fn supplied(address: &Address, record: &Record<Address>) -> Result<(), Deploymen
         [Segment::App(_), Segment::Release] => {
             let read = |request: Option<&Request<Address>>| Ok::<_, DeploymentError>(request.map(Running::read).transpose()?.flatten().unwrap_or_default());
             let [standing, open] = [record.standing.as_ref(), record.open()].try_map(read)?;
-            let started = open.containers.values().filter(|replica| standing.containers.values().all(|held| held.id != replica.id)).count();
+            let started = open.containers.values().filter(|id| standing.containers.values().all(|held| held != *id)).count();
             let switched = open.routes.filter(|routes| standing.routes.as_ref() != Some(routes));
             let routes = switched.map_or_else(|| "unchanged".to_owned(), |routes| format!("sent to {}", routes.gateway));
             let between = format!("is between two releases (new containers: {started}, routes: {routes})");
@@ -322,6 +322,6 @@ pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Na
 }
 
 fn declared_machine<'definition>(environment: &'definition Environment, name: &Name) -> Result<&'definition Machine, DeploymentError> {
-    let declared = environment.machines.iter().find(|machine| machine.id.name() == name && machine.uses_ssh());
+    let declared = environment.machines.iter().find(|machine| machine.id.name() == name && machine.reach() != Reach::Priced);
     declared.ok_or_else(|| DeploymentError::Unsupported { target: name.clone(), reason: format!("{} has no declared server or direct SSH host with this name", environment.id) })
 }

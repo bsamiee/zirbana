@@ -76,7 +76,6 @@ One key can have many holders, and its resource goes after the last one.
 - `ReleaseMode::Immediate` skips the grace. When nobody else holds the key, it returns after the cleanup, with its failure
 - `ReleaseMode::Timed` ends a timed hold, from any connection
 - Holds that arrive during a cleanup wait for its end, and their callers create the resource anew
-- Dropped calls are cancelled. A hold granted in that moment stays until release or the end of the connection
 
 Paused processes keep their connection and their leases.
 
@@ -90,17 +89,17 @@ A key that failed does not keep an idle server alive. When the server ends, `Out
 
 `hold_or_start` connects, or starts one server for the endpoint however many callers arrive at once. Its time covers both. `start` has to return the server's own process, which `report_ready` answers through the given descriptor. When a wrapper starts the server as its own child, the call fails and kills the wrapper alone. Give the server a process group of its own, or Ctrl+C ends it together with its callers.
 
-| [INDEX] | [SERVER_ENDS]                   | [LEASES]                                              |
-| :-----: | :------------------------------ | :---------------------------------------------------- |
-|  [01]   | Idle for `Policy::idle`         | None, except keys with a failed cleanup               |
+| [INDEX] | [SERVER_ENDS]                   | [LEASES]                                                                                     |
+| :-----: | :------------------------------ | :------------------------------------------------------------------------------------------- |
+|  [01]   | Idle for `Policy::idle`         | None, except keys with a failed cleanup                                                      |
 |  [02]   | Its `shutdown` future completes | Due cleanups run, and all others with `clean_on_shutdown`. `Outcome::remaining` has the rest |
-|  [03]   | Killed, or machine loses power  | Forgotten, and nothing is cleaned                     |
+|  [03]   | Killed, or machine loses power  | Forgotten, and nothing is cleaned                                                            |
 
 After a kill, `Client::closed` returns to each holder. The next caller starts a new server, which knows none of the earlier leases. Remove what is left between `Endpoint::claim` and `report_ready`: no other server of the endpoint runs then, and no caller has a lease. The same work belongs after `serve` while you keep the returned `Claim`, which holds back the next server. When resources must not wait for a next caller, give them a second owner that outlives the server.
 
 `connect` reaches a running server without starting one, for `status`. State a `connection_timeout` to close a connection that asks for no hold, or a silent one keeps the server running. Without `idle`, the server runs until its shutdown. `try_reclaim` returns the locks of an endpoint whose server is gone.
 
-When the server has no file descriptor left, it runs on and new callers wait. Raise its limit, as every connection takes one. Unix limits the path of a socket to about 100 bytes, and `claim` refuses a longer one.
+Every connection takes a file descriptor of the server. When none is left, new callers wait, so raise its limit for many of them.
 
 ## [05]-[EXCLUSIVE_LEASES]
 
@@ -113,7 +112,7 @@ When the server has no file descriptor left, it runs on and new callers wait. Ra
 
 If this process is killed, nothing is released. Let it hold a shared lease whose cleanup removes all its resources, and pass `Client::closed` of that lease as `lost`. When the other server goes, `serve` then releases everything and ends with `LeaseError::LeaseLost`.
 
-In Rust, `Client::attach` reads the key the server announces, `acquire` asks for any number of leases together and returns a lease or a refusal for each in their order, and `return_lease` gives one back. `acquire` fails as a whole if one request cannot be encoded, before any is sent, or if the connection breaks.
+In Rust, `Client::attach` reads the key the server announces, `acquire` asks for any number of leases together and returns a lease or a refusal for each in their order, and `return_lease` gives one back.
 
 ## [06]-[PROTOCOL]
 
@@ -129,4 +128,4 @@ Clients in other languages exchange JSON-RPC 2.0, one message for each line of a
 |  [06]   | `fixture` | Exclusive | `request`, optional `instance`: `shared`, `own`, `ttl_ms` | `handle`, `values`      |
 |  [07]   | `release` | Exclusive | `handle`                                                  | `null`                  |
 
-Exclusive servers start with an unasked answer to request 0, whose result is their key. Notification `$/cancel` with an `id` cancels a waiting request, which is answered with code -32800. A connection can have `max_pending` unanswered requests, 1,024 by default. Beyond that, the server reads nothing until one is answered, cancellations and releases included.
+Exclusive servers start with an unasked answer to request 0, whose result is their key. Notification `$/cancel` with an `id` cancels a waiting request, which is answered with code -32800.
