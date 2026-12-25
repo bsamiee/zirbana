@@ -41,7 +41,7 @@ async fn a_closed_fence_keeps_every_write_from_the_engine_and_lets_reads_pass() 
     let home = TempDir::new_in("/tmp")?;
     let socket = home.path().join("docker.sock");
     let listener = UnixListener::bind(&socket)?;
-    let docker = Docker::connect(Host::socket(&socket))?.fenced(|| ready(Err("the claim ended".into())))?.with_request_timeout(Duration::from_secs(10));
+    let docker = Docker::connect(Host::socket(&socket))?.fenced(|| Box::pin(ready(Err("the claim ended".into())))).with_request_timeout(Duration::from_secs(10));
     let serving = async {
         let (mut reading, _) = listener.accept().await?;
         reading.read_buf(&mut Vec::with_capacity(4096)).await?;

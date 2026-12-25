@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use bollard::errors::Error;
 use bollard::{API_DEFAULT_VERSION, BollardRequest};
 use futures::TryFutureExt;
-use futures::future::OptionFuture;
+use futures::future::{BoxFuture, OptionFuture};
 use http::{Method, Uri};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{Connected, Connection};
@@ -42,6 +42,13 @@ where Self: AsyncRead + AsyncWrite + Send + Unpin
         }
         connected
     }
+}
+
+#[derive(Clone, Default, derive_more::Debug)]
+pub(super) struct Terms {
+    pub(super) limit: Option<Duration>,
+    #[debug(skip)]
+    pub(super) fence: Option<Arc<dyn Fn() -> BoxFuture<'static, Result<(), Box<dyn core::error::Error + Send + Sync>>> + Send + Sync>>,
 }
 
 impl Connection for Box<dyn Duplex> {
@@ -101,23 +108,20 @@ impl Dialer {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn connect<F>(dialer: Dialer, fence: impl Fn() -> F + Send + Sync + 'static) -> Result<bollard::Docker, Error>
-where F: Future<Output = Result<(), Box<dyn core::error::Error + Send + Sync>>> + Send + 'static {
+pub(super) fn connect(dialer: Dialer) -> Result<bollard::Docker, Error> {
     let client = Client::builder(TokioExecutor::new()).pool_timer(TokioTimer::new()).build(service_fn(move |_: Uri| {
         let dialer = dialer.clone();
         Box::pin(async move { dialer.dial().await.map(TokioIo::new) })
     }));
     let send = move |request: BollardRequest| {
-        let limited = request.extensions().get::<Duration>().map(|&limit| (limit, request.uri().path().to_owned()));
-        let passing = (!matches!(*request.method(), Method::GET | Method::HEAD)).then(&fence);
-        let sending = client.request(request).map_err(|error| Error::from(io::Error::other(error)));
-        let sent = async move {
-            OptionFuture::from(passing).await.transpose().map_err(|refused| io::Error::other(DockerError::Fenced(refused)))?;
-            sending.await
-        };
+        let Terms { limit, fence } = request.extensions().get::<Terms>().cloned().unwrap_or_default();
+        let (writes, path) = (!matches!(*request.method(), Method::GET | Method::HEAD), request.uri().path().to_owned());
+        let sent = client.request(request).map_err(|error| Error::from(io::Error::other(error)));
         async move {
-            match limited {
-                Some((limit, path)) => within(limit, &path, sent).await.map_err(|failure| io::Error::other(failure).into()),
+            let passing = fence.filter(|_| writes).map(|fence| fence());
+            OptionFuture::from(passing).await.transpose().map_err(|refused| io::Error::other(DockerError::Fenced(refused)))?;
+            match limit {
+                Some(limit) => within(limit, &path, sent).await.map_err(|failure| io::Error::other(failure).into()),
                 None => sent.await,
             }
         }

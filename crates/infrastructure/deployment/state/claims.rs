@@ -14,7 +14,7 @@ use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::{Document, Renames};
 use zirbana::reference::{Address, LOCAL, Segment};
-use zirbana_docker::{Docker, DockerError, Project};
+use zirbana_docker::{Docker, Project};
 use zirbana_provisioning::execution::Ledger;
 use zirbana_provisioning::record::Record;
 use zirbana_state::records::{Draft, Fingerprint, Revision};
@@ -203,9 +203,9 @@ impl Claim {
 
     pub(crate) async fn admit(&self) -> Result<(), StateFailure> { self.held.fence()().await }
 
-    pub(crate) fn fenced(&self, docker: Docker) -> Result<Docker, DockerError> {
+    pub(crate) fn fenced(&self, docker: Docker) -> Docker {
         let fence = self.held.fence();
-        docker.fenced(move || fence().map_err(Into::into))
+        docker.fenced(move || Box::pin(fence().map_err(Into::into)))
     }
 
     pub async fn require_basis(&self, expected: Fingerprint) -> Result<(), StateFailure> {

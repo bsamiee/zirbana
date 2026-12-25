@@ -163,7 +163,7 @@ impl<'run> Deploying<'run> {
                 (connection, (docker, daemon, observed), Some(facts))
             }
         };
-        let docker = self.claim.fenced(docker)?;
+        let docker = self.claim.fenced(docker);
         for (address, publication) in self.unfinished()?.into_iter().filter(|(_, publication)| publication.gateway == *id) {
             match Gateway::new(&docker, project, id).restore(&publication).await {
                 Ok(()) => self.claim.record(&address, |held| held.reject(format!("release {} replaced it", self.release.revision))).await?,

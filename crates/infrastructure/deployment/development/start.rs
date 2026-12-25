@@ -151,7 +151,7 @@ impl<'run> Starting<'run> {
         }
         let reached = if needs { Some(guest::docker(home).await?) } else { guest::observe(home).await? };
         let Some((docker, daemon)) = reached else { return Ok(()) };
-        let docker = self.claim.fenced(docker)?;
+        let docker = self.claim.fenced(docker);
         let (id, checkout) = (daemon.info.id.as_deref(), self.claim.state().checkout.clone());
         let rebound = checkout.clone().map(|checkout| checkout.bound(&docker, id)).transpose()?.filter(|next| checkout.as_ref() != Some(next));
         if *lifetime == Lifetime::Session && !document.apps.is_empty() {

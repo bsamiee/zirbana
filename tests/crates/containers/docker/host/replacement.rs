@@ -1,6 +1,7 @@
 use core::assert_matches;
 use core::net::Ipv4Addr;
 use core::pin::pin;
+use core::slice::from_ref;
 use core::time::Duration;
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -166,9 +167,9 @@ async fn a_kept_predecessor_stays_until_its_handover_ends_as_asked_though_it_is_
         let trial = Trial { retention: Retention::Keep, ..Trial::new(BESIDE)? };
         let [first, second] = trial.kept().await?;
         trial.recover().await?;
-        assert_eq!(trial.engine.predecessors(&trial.project, &second).await?, core::slice::from_ref(&first), "recovery leaves a kept predecessor");
+        assert_eq!(trial.engine.predecessors(&trial.project, &second).await?, from_ref(&first), "recovery leaves a kept predecessor");
         let listed = trial.engine.project_containers(&trial.project).await?;
-        assert_eq!(listed.into_iter().filter(|held| trial.project.runs_currently(held)).filter_map(|held| held.id).collect::<Vec<_>>(), [second.clone()], "a predecessor is not the current version");
+        assert_eq!(listed.into_iter().filter(|held| trial.project.runs_currently(held)).filter_map(|held| held.id).collect::<Vec<_>>(), from_ref(&second), "a predecessor is not the current version");
         let (docker, _wire) = cut(trial.home.path(), line)?;
         drop(line.until_killed(docker.settle(&trial.project, &second, handover)).await);
         trial.engine.settle(&trial.project, &second, handover).await.map_err(shown)?;

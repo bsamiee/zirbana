@@ -12,7 +12,6 @@ use serde_with::serde_as;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Segment};
-use zirbana_docker::DockerError;
 use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::record::Record;
 use zirbana_state::records::{Fingerprint, Revision};
@@ -296,7 +295,7 @@ impl Retirement {
 
     async fn execute(&self, run: &Run, inputs: &Inputs<'_>, Discovery { machines, actions, mut outcomes }: Discovery, graph: Graph<Address, Value>, claim: &Claim) -> Result<Applied, DeploymentError> {
         let connections = inputs.operator.connections(&inputs.recorded);
-        let machines = machines.into_iter().map(|(name, runtime)| Ok((name, Runtime { docker: claim.fenced(runtime.docker)?, ..runtime }))).collect::<Result<BTreeMap<_, _>, DockerError>>()?;
+        let machines = machines.into_iter().map(|(name, runtime)| (name, Runtime { docker: claim.fenced(runtime.docker), ..runtime })).collect::<BTreeMap<_, _>>();
         let ids = inputs.named.machines.iter().filter_map(|machine| Some((machine.id.clone(), machines.get(machine.id.name())?.docker.clone()))).collect();
         let (reviewed, retiring) = (self.actions.iter().map(|(target, _)| target).collect::<BTreeSet<_>>(), inputs.retiring());
         outcomes.extend(actions.iter().filter(|(target, _)| !reviewed.contains(target)).map(|(target, _)| unavailable(target.clone(), RemovalError::Drift)));

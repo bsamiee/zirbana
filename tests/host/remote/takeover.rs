@@ -5,18 +5,18 @@ use std::process::Output;
 use std::sync::Arc;
 
 use hyper::{Method, Uri};
-use jiff::Timestamp;
 use rstest::rstest;
 use serde_json::json;
 use zirbana_faults::{Fault, Line};
 
-use crate::support::machine::{Machine, answering, app, routed};
+use crate::support::machine::{Machine, app, routed};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn release(machine: &Machine, word: &str) -> io::Result<()> {
-    let processes = json!({ "serve": answering(word), "migrate": { "entry": ["true"], "run": "release" } });
-    machine.define(&json!([app("web", &json!({}), &processes)]), &routed("app:web/process:serve"))
+    let serving = format!("mkdir /www && printf {word} > /www/index.html && exec httpd -f -p 8080 -h /www");
+    let serve = json!({ "entry": ["sh", "-c", serving], "port": 8080, "keep": { "ready": { "http": "/" }, "stop": { "signal": "KILL" } } });
+    machine.define(&json!([app("web", &json!({}), &json!({ "serve": serve, "migrate": { "entry": ["true"], "run": "release" } }))]), &routed("app:web/process:serve"))
 }
 
 async fn succeeds(machine: &Machine, arguments: &[&str]) -> Result<(), Box<dyn Error>> {
@@ -26,15 +26,15 @@ async fn succeeds(machine: &Machine, arguments: &[&str]) -> Result<(), Box<dyn E
 
 fn waits_for_a_task(_: &Method, uri: &Uri) -> bool { uri.path().ends_with("/wait") }
 
-fn creates_a_candidate(method: &Method, uri: &Uri) -> bool { *method == Method::POST && uri.query().is_some_and(|query| query.contains("name=zirbana.replacement.") && query.contains(".app.web.serve.")) }
+fn creates_a_candidate(_: &Method, uri: &Uri) -> bool { uri.path().ends_with("/containers/create") && uri.query().is_some_and(|query| query.contains(".incoming.") && query.contains(".app.web.serve.")) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
 #[case::in_its_migration(waits_for_a_task)]
-#[case::before_a_candidate(creates_a_candidate)]
+#[case::while_it_creates_a_candidate(creates_a_candidate)]
 #[tokio::test]
-async fn a_run_that_lost_its_environment_touches_nothing_its_successor_released(#[case] is_held: fn(&Method, &Uri) -> bool) -> Result<(), Box<dyn Error>> {
+async fn a_run_that_lost_its_environment_touches_only_what_it_made(#[case] is_held: fn(&Method, &Uri) -> bool) -> Result<(), Box<dyn Error>> {
     let machine = Machine::start("takeover").await?;
     release(&machine, "first")?;
     machine.converge().await?;
@@ -48,12 +48,15 @@ async fn a_run_that_lost_its_environment_touches_nothing_its_successor_released(
     succeeds(&machine, &["state", "unlock", "production"]).await?;
     release(&machine, "third")?;
     machine.converge().await?;
-    let (running, since) = (machine.running().await?, Timestamp::now());
 
+    let standing = async || Ok::<_, Box<dyn Error>>(machine.docker.project_containers(&machine.project).await?.into_iter().map(|held| (held.id, held.names, held.state)).collect::<Vec<_>>());
+    let released = standing().await?;
     line.release();
-    let Output { status, stderr, .. } = former.await?;
-    assert!(!status.success(), "the former run reports a release: {}", String::from_utf8_lossy(&stderr));
-    assert_eq!((machine.changes(since)?, machine.running().await?), (Vec::new(), running), "what the former run said:\n{}", String::from_utf8_lossy(&stderr));
-    assert_eq!(machine.served("example.org").await?, "third");
+    let (Output { status, stderr, .. }, changes) = machine.changes(async { Ok(former.await?) }).await?;
+    let said = String::from_utf8_lossy(&stderr);
+    assert!(!status.success(), "the former run reports a release: {said}");
+    assert_eq!(standing().await?, released, "{changes:?}\n{said}");
+    let touched = changes.iter().filter(|change| released.iter().any(|(id, ..)| id.as_ref().is_some_and(|id| change.contains(id.as_str())))).collect::<Vec<_>>();
+    assert_eq!((touched, machine.served("example.org").await?.as_str()), (Vec::new(), "third"), "{said}");
     machine.converge().await
 }

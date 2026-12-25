@@ -14,7 +14,7 @@ use zirbana::machine::{Capacity, Machine};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
-use zirbana_docker::{Docker, DockerError, Label, Project};
+use zirbana_docker::{Docker, Label, Project};
 use zirbana_postgres::pgbouncer;
 use zirbana_provisioning::execution::{ChangeError, Execution, Outputs};
 use zirbana_provisioning::graph::{Action, Change, Graph};
@@ -228,7 +228,7 @@ async fn settle(
     engines: &BTreeMap<Id<{ Kind::Machine }>, Engine>,
 ) -> Result<BTreeMap<Address, Result<(), DeploymentError>>, DeploymentError> {
     let state = claim.state();
-    let dockers = engines.iter().map(|(machine, engine)| Ok((machine.clone(), claim.fenced(engine.docker.clone())?))).collect::<Result<BTreeMap<_, _>, DockerError>>()?;
+    let dockers = engines.iter().map(|(machine, engine)| (machine.clone(), claim.fenced(engine.docker.clone()))).collect::<BTreeMap<_, _>>();
     let declared = state.declared.as_deref().unwrap_or(named);
     let adopting = named.machines.iter().filter(|machine| declared.machines.iter().all(|held| held.id != machine.id));
     let recorded = Environment { machines: declared.machines.iter().chain(adopting).cloned().collect(), ..declared.clone() };

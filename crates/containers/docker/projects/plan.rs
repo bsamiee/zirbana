@@ -601,7 +601,7 @@ impl Docker {
                 [Member { spec, predecessor: None, .. }] if spec.uploads.is_empty() => {
                     let id = self.create(spec).await?;
                     match self.start(spec, &id).await {
-                        Err(failure) => Ok(DockerError::cleaned(Err(failure), self.stop_and_remove(&id).await)?),
+                        Err(failure) => Ok(DockerError::cleaned(Err(failure), self.unfenced().stop_and_remove(&id).await)?),
                         Ok(()) => Ok(vec![id]),
                     }
                 }

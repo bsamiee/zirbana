@@ -2,10 +2,10 @@ pub mod hosts;
 mod transport;
 
 use core::error::Error;
-use core::future::ready;
 use core::net::IpAddr;
 use core::time::Duration;
 use std::io;
+use std::sync::Arc;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
 use bollard::models::{NetworkInspect, SystemInfo};
@@ -19,7 +19,7 @@ use tracing::Instrument;
 use zirbana_registry::platforms;
 
 pub use self::hosts::Host;
-use self::transport::Dialer;
+use self::transport::{Dialer, Terms};
 use crate::errors::DockerError;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -45,6 +45,7 @@ pub struct Daemon {
 pub struct Docker {
     api: bollard::Docker,
     dialer: Dialer,
+    terms: Terms,
     effects: TaskTracker,
 }
 
@@ -52,7 +53,7 @@ impl Docker {
     pub fn connect(host: Host) -> Result<Self, DockerError> {
         let (dialer, effects) = (Dialer::new(host), TaskTracker::new());
         effects.close();
-        Ok(Self { api: transport::connect(dialer.clone(), || ready(Ok(())))?, dialer, effects })
+        Ok(Self { api: transport::connect(dialer.clone())?, dialer, terms: Terms::default(), effects })
     }
 
     #[must_use]
@@ -63,18 +64,27 @@ impl Docker {
 
     pub(crate) fn allows_idle(&self) -> bool { self.dialer.allows_idle() }
 
-    pub fn fenced<F>(self, fence: impl Fn() -> F + Send + Sync + 'static) -> Result<Self, DockerError>
-    where F: Future<Output = Result<(), Box<dyn Error + Send + Sync>>> + Send + 'static {
-        Ok(Self { api: transport::connect(self.dialer.clone(), fence)?, ..self })
+    #[must_use]
+    pub fn fenced(self, fence: impl Fn() -> BoxFuture<'static, Result<(), Box<dyn Error + Send + Sync>>> + Send + Sync + 'static) -> Self {
+        let terms = Terms { limit: self.terms.limit, fence: Some(Arc::new(fence)) };
+        self.on(terms)
     }
+
+    pub(crate) fn unfenced(&self) -> Self { self.clone().on(Terms { limit: self.terms.limit, fence: None }) }
 
     #[must_use]
     pub fn with_request_timeout(self, limit: Duration) -> Self {
+        let terms = Terms { limit: Some(limit), fence: self.terms.fence.clone() };
+        self.on(terms)
+    }
+
+    fn on(self, terms: Terms) -> Self {
+        let sent = terms.clone();
         let api = self.api.with_request_modifier(move |mut request| {
-            request.extensions_mut().insert(limit);
+            request.extensions_mut().insert(sent.clone());
             request
         });
-        Self { api, ..self }
+        Self { api, terms, ..self }
     }
 
     pub(crate) async fn finishing<T, E>(&self, effect: BoxFuture<'static, Result<T, E>>) -> Result<T, E>

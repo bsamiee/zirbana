@@ -173,15 +173,15 @@ fn inherit_storage(spec: &ContainerSpec, body: &mut ContainerCreateBody, declare
 impl Docker {
     async fn perform(&self, replacement: &Replacement, abandoned: &CancellationToken) -> Result<Vec<String>, NEVec<DockerError>> {
         let Replacement { project, transaction, retention, .. } = replacement;
-        let settle = async |handover| {
-            let performed = self.transactions(project).await?.into_iter().find(|held| held.id == transaction.id);
-            OptionFuture::from(performed.as_ref().map(|performed| self.settled(project, performed, handover))).await.unwrap_or(Ok(()))
+        let settle = async |docker: &Self, handover| {
+            let performed = docker.transactions(project).await?.into_iter().find(|held| held.id == transaction.id);
+            OptionFuture::from(performed.as_ref().map(|performed| docker.settled(project, performed, handover))).await.unwrap_or(Ok(()))
         };
         match self.install(replacement, abandoned).await {
-            Ok(installed) if *retention == Retention::Remove => settle(Handover::Complete).await.map(|()| installed),
+            Ok(installed) if *retention == Retention::Remove => settle(self, Handover::Complete).await.map(|()| installed),
             Ok(installed) => Ok(installed),
             Err(mut failures) => {
-                failures.extend(settle(Handover::RollBack).await.err().into_iter().flatten());
+                failures.extend(settle(&self.unfenced(), Handover::RollBack).await.err().into_iter().flatten());
                 if abandoned.is_cancelled() {
                     let causes = failures.iter().map(|failure| Report::new(failure).to_string()).collect::<Vec<_>>();
                     tracing::warn!(?causes, "went back to the earlier containers, as nobody waits for their replacement");
