@@ -54,4 +54,4 @@ Python then calls `server("web", ports=[80])`, and TypeScript `server('web', { p
 - Refused are `null`, words that are no text, `allOf`, open maps, and fields beside variants or a map, which `#[serde(flatten)]` makes
 - Refused as well are an undefined `$ref`, a position that names no field, builders that share a name and an annotation whose target has no builder
 
-Generated functions call `build` of a runtime module, `#/values` in TypeScript and `_values` in Python. This package leaves it out. Take it from the SDKs, [`values.ts`](../../../sdks/typescript/zirbana/values.ts) and [`_values.py`](../../../sdks/python/zirbana/python/zirbana/_values.py).
+Generated functions call `build` of a runtime module, `#values` in TypeScript and `_values` in Python. This package leaves it out. Take it from the SDKs, [`values.ts`](../../../sdks/typescript/zirbana/values.ts) and [`_values.py`](../../../sdks/python/zirbana/python/zirbana/_values.py).
