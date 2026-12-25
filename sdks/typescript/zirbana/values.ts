@@ -18,7 +18,7 @@ export interface Declaration {
 
 export type Undeclared = { readonly [declaration]?: never };
 
-export type Keyed<Given, Row> = { readonly [Key in keyof Given as Extract<Given[Key], Row> extends never ? never : Key]?: Extract<Given[Key], Row> extends { valueOf(): infer Plain } ? Plain : never };
+export type Keyed<Table, Row> = { readonly [Key in keyof Table as Extract<Table[Key], Row> extends never ? never : Key]?: Extract<Table[Key], Row> extends { valueOf(): infer Plain } ? Plain : never };
 
 type Rows<Row> = { readonly [key: string]: Row };
 

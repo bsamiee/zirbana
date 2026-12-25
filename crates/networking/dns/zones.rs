@@ -1,6 +1,5 @@
 use core::fmt;
 use core::future::ready;
-use core::net::IpAddr;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -9,7 +8,6 @@ use futures::TryStreamExt;
 use futures::future::{join, join_all};
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
 use futures::{Stream, StreamExt, stream};
-use hickory_resolver::TokioResolver;
 use hickory_resolver::proto::rr::rdata::NS;
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use itertools::Itertools;
@@ -18,7 +16,7 @@ use uuid::Uuid;
 use zirbana_accounts::{Discovery, Fixed, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Resource, Standing, Submission, Supplier};
 
 use crate::changes::{Capabilities, Record, RecordChange};
-use crate::delegation::{Delegation, delegation, name_servers, resolver};
+use crate::delegation::{addresses, delegation, name_servers, resolver};
 use crate::errors::DnsError;
 use crate::records::presentation::TextForm;
 use crate::records::{RecordKey, RecordSet, Ttl, absolute};
@@ -79,19 +77,24 @@ impl Zone {
     pub fn delegation(&self, ttl: Ttl) -> Result<RecordSet, DnsError> { RecordSet::new(self.apex()?, ttl, self.servers()?.into_iter().map(|server| RData::NS(NS(server)))) }
 
     pub async fn is_delegated(&self) -> Result<bool, DnsError> {
-        let resolver = resolver()?;
-        let delegation = delegation(&resolver, &self.apex()?).await.map_err(DnsError::exchange("read the delegation of the zone"))?;
-        let own = (!delegation.servers.is_empty()).then(|| self.servers()).transpose()?.unwrap_or_default();
-        let shares_address = async {
-            let (listed, delegated) = join(addresses(&resolver, &delegation, &own), addresses(&resolver, &delegation, &delegation.servers)).await;
-            Ok::<_, DnsError>(!listed?.is_disjoint(&delegated?))
-        };
-        Ok(!own.is_disjoint(&delegation.servers) || shares_address.await?)
+        let (resolver, unread) = (resolver()?, DnsError::protocol("read the delegation of the zone"));
+        let delegated = delegation(&resolver, &self.apex()?).await.map_err(&unread)?;
+        let own = if delegated.is_empty() { BTreeSet::new() } else { self.servers()? };
+        if own.iter().any(|server| delegated.contains_key(server)) {
+            return Ok(true);
+        }
+        let listed = join_all(own.iter().map(|server| addresses(&resolver, server))).await;
+        let [listed, serving] = [listed, delegated.into_values().collect()].map(|found| found.into_iter().flatten_ok().collect::<Result<BTreeSet<_>, _>>());
+        Ok(!listed.map_err(&unread)?.is_disjoint(&serving.map_err(&unread)?))
     }
 
     fn servers(&self) -> Result<BTreeSet<Name>, DnsError> {
         (!self.name_servers.is_empty()).ok_or_else(|| DnsError::refused(&self.domain, "its provider lists no name servers for it"))?;
         self.name_servers.iter().map(|server| absolute(server)).collect()
+    }
+
+    pub(crate) fn check_public(&self) -> Result<(), DnsError> {
+        (self.visibility != Some(Visibility::Private)).ok_or_else(|| DnsError::refused(&self.domain, "public name servers do not serve a private zone"))
     }
 
     pub(crate) fn apex(&self) -> Result<Name, DnsError> { absolute(&self.domain) }
@@ -141,17 +144,18 @@ pub struct ZoneClient {
 
 impl ZoneClient {
     pub async fn open(provider: Arc<dyn ZoneProvider>, domain: &str, id: Option<&str>) -> Result<Self, DnsError> {
+        let supplier = provider.provider();
         let found = match id {
             Some(id) => provider.find(Lookup::Id(id)).await?,
             None => {
                 let zones = public_zones(&*provider, domain).await?;
-                provider.provider().unique(identified(domain, &zones), zones)?
+                supplier.unique(identified(domain, &zones), zones)?
             }
         };
         match found {
             Some(zone) if zone.observed.serves(domain) => Ok(Self { zone, provider: Some(provider) }),
             Some(zone) => Err(DnsError::refused(format_args!("zone {} of {}", zone.identity.id, zone.observed.domain), "it does not serve the selected domain")),
-            None => Err(provider.provider().refuse(id.unwrap_or(domain), id.map_or(Refusal::State("the account has no public zone for it"), |_| Refusal::Absent)).into()),
+            None => Err(supplier.refuse(id.unwrap_or(domain), id.map_or(Refusal::State("the account has no public zone for it"), |_| Refusal::Absent)).into()),
         }
     }
 
@@ -180,9 +184,7 @@ impl ZoneClient {
         Ok(self.managed()?.records(&self.zone, keys).await?.into_iter().filter(is_relevant).collect())
     }
 
-    pub async fn other_records(&self, known: &BTreeSet<RecordKey>) -> Result<BTreeSet<RecordKey>, DnsError> {
-        Ok(&contents(self.managed()?, &self.zone).await? - known)
-    }
+    pub async fn other_records(&self, known: &BTreeSet<RecordKey>) -> Result<BTreeSet<RecordKey>, DnsError> { Ok(&contents(self.managed()?, &self.zone).await? - known) }
 
     pub fn managed(&self) -> Result<&dyn ZoneProvider, DnsError> {
         self.provider.as_deref().ok_or_else(|| DnsError::refused(&self.zone.observed.domain, "its records are managed outside the selected providers"))
@@ -200,6 +202,11 @@ pub async fn made(provider: &dyn ZoneProvider, domain: &str, owner: Uuid) -> Res
     }
 }
 
+#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+async fn owned(provider: &dyn ZoneProvider, domain: &str, owner: Uuid) -> Result<Option<Observation<Zone>>, ProviderError> {
+    Ok(public_zones(provider, domain).await?.into_iter().find(|zone| zone.is_owned_by(owner)))
+}
+
 pub async fn unused(provider: &dyn ZoneProvider, found: &Observation<Zone>) -> Result<(), ProviderError> {
     let (supplier, zone) = (provider.provider(), &found.observed);
     let unread = |error: DnsError| match error {
@@ -214,8 +221,8 @@ pub async fn unused(provider: &dyn ZoneProvider, found: &Observation<Zone>) -> R
 }
 
 async fn public_zones(provider: &dyn ZoneProvider, domain: &str) -> Result<Vec<Observation<Zone>>, ProviderError> {
-    let name = TextForm::ZONE.name(&apex(provider.provider(), domain)?);
-    let zones = provider.serving(name.trim_end_matches('.')).try_filter(|found| ready(found.observed.visibility != Some(Visibility::Private) && found.observed.serves(&name)));
+    let name = bare_name(provider.provider(), domain)?;
+    let zones = provider.serving(&name).try_filter(|found| ready(found.observed.visibility != Some(Visibility::Private) && found.observed.serves(&name)));
     zones.try_collect().await
 }
 
@@ -223,31 +230,19 @@ fn identified(domain: &str, zones: &[Observation<Zone>]) -> String { format!("{d
 
 fn apex(provider: Provider, domain: &str) -> Result<Name, ProviderError> { absolute(domain).map_err(ProviderError::sdk(provider, "read the domain")) }
 
+fn bare_name(provider: Provider, domain: &str) -> Result<String, ProviderError> { apex(provider, domain).map(|name| TextForm::ZONE.name(&name).trim_end_matches('.').to_owned()) }
+
 async fn contents(provider: &dyn ZoneProvider, zone: &Observation<Zone>) -> Result<BTreeSet<RecordKey>, DnsError> {
     let apex = zone.observed.apex()?;
     let is_own = |key: &RecordKey| key.name == apex && matches!(key.kind, RecordType::NS | RecordType::SOA);
     Ok(provider.records(zone, None).await?.into_iter().map(|row| row.observed.key).filter(|key| !is_own(key)).collect())
 }
 
-async fn addresses(resolver: &TokioResolver, delegation: &Delegation, servers: &BTreeSet<Name>) -> Result<BTreeSet<IpAddr>, DnsError> {
-    let found = join_all(servers.iter().map(|server| delegation.addresses(resolver, server))).await;
-    Ok(found.into_iter().collect::<Result<Vec<_>, _>>().map_err(DnsError::exchange("resolve the name servers of the zone"))?.into_iter().flatten().collect())
-}
-
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-async fn sought_rows<T, Place: Ord, Rows>(
-    places: Option<BTreeSet<Place>>,
-    listing: impl FnOnce(usize) -> usize,
-    whole: impl Stream<Item = Result<T, ProviderError>>,
-    read: impl Fn(Place) -> Rows,
-) -> Result<Vec<T>, ProviderError>
+async fn sought_rows<T, Place, Rows>(places: Option<BTreeSet<Place>>, page: usize, whole: impl Stream<Item = Result<T, ProviderError>>, read: impl Fn(Place) -> Rows) -> Result<Vec<T>, ProviderError>
 where Rows: Future<Output = Result<Vec<T>, ProviderError>> {
     const CONCURRENT_READS: usize = 8;
-    let limit = match &places {
-        None => usize::MAX,
-        Some(places) if places.len() < 2 => 0,
-        Some(places) => listing(places.len().div_ceil(CONCURRENT_READS)),
-    };
+    let limit = places.as_ref().map_or(usize::MAX, |places| page * (places.len().saturating_sub(1) / CONCURRENT_READS));
     let listed = whole.take(limit).try_collect::<Vec<_>>().await?;
     match places {
         Some(places) if listed.len() == limit => {
