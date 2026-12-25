@@ -9,7 +9,6 @@ use zirbana::app::source::Source;
 use zirbana::container::Container;
 use zirbana::daemon::{Daemon, Scope};
 use zirbana::errors::{Refusal, Site, Subject, repeated};
-use zirbana::local::Local;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
@@ -67,9 +66,8 @@ impl<Assignment> Run<Assignment> {
 }
 
 impl Run<()> {
-    pub fn local(app: &App, name: &Name, process: &Process) -> Result<Self, PlanError> { Ok(Self::of(app, name, process, Start::Manual)) }
-
-    fn of(app: &App, name: &Name, process: &Process, start: Start) -> Self {
+    #[must_use]
+    pub fn of(app: &App, name: &Name, process: &Process, start: Start) -> Self {
         let port = app.serving_port(process);
         let (start, restart) = if process.run.is_task() { (Start::Manual, Restart::Never) } else { (start, Restart::Always) };
         let listening = || Some(Ready::Probe { probe: Probe::Tcp(app.source.default_port().and(port)?), .. });
@@ -91,13 +89,13 @@ impl Run<()> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn runs<'app>(apps: impl IntoIterator<Item = &'app App>, start: Start) -> impl Iterator<Item = Run<()>> {
+pub fn runs<'app>(apps: impl IntoIterator<Item = &'app App>, start: Start) -> impl Iterator<Item = Run<()>> {
     apps.into_iter().flat_map(move |app| app.processes().map(move |(name, process)| Run::of(app, name, process, start)))
 }
 
 pub fn resolved(document: &Document, system: Os, native: &NativeNames) -> Result<Resources, NEVec<Refusal>> {
-    let Local { containers, daemons, .. } = &document.local;
-    let supervised = daemons.iter().map(|stated| daemon(stated, daemons, system, Scope::User));
+    let local = &document.local;
+    let supervised = local.daemons.iter().map(|stated| daemon(stated, &local.daemons, system, Scope::User));
     let ports = runs(&document.apps, Start::Manual).filter_map(|run| Some((run.published?, Site::from(&run.process).key("port"))));
     let ports = repeated(ports, |port| format!("port {port} is stated more than once on this computer"));
     let (mut instances, unavailable) = local_instances(document, native);
@@ -106,5 +104,5 @@ pub fn resolved(document: &Document, system: Os, native: &NativeNames) -> Result
     instances.extend(front.iter().flatten().cloned());
     let refused = unavailable.into_iter().chain(ports).chain(front.err()).chain(collisions(&instances, &Subject::Local));
     let refused = refused.map(Err).collect::<Validated<(), _>>();
-    refused.map2(supervised.collect(), |(), daemons| Resources { containers: containers.iter().map(container).collect(), daemons, instances }).ok()
+    refused.map2(supervised.collect(), |(), daemons| Resources { containers: local.containers.iter().map(container).collect(), daemons, instances }).ok()
 }

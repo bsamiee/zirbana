@@ -1,11 +1,11 @@
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
 
 use itertools::Itertools;
 use microlp::{ComparisonOp, OptimizationDirection, Problem, SolveOptions, SolveOutcome, TerminationReason, VarDomain};
 use rust_decimal::prelude::ToPrimitive;
 use strum::VariantArray;
+use tokio::time::Instant;
 use zirbana::errors::grouped;
 use zirbana::reference::{Address, Id, Kind};
 
@@ -34,8 +34,8 @@ struct Slot<'model> {
 
 #[derive(Default)]
 struct Tier {
-    costs: BTreeMap<usize, f64>,
     nodes: Option<u64> = None,
+    costs: BTreeMap<usize, f64>,
 }
 
 struct Program {
@@ -243,7 +243,7 @@ pub(super) fn assign<'model>(
         Search::Nearest => {
             let (broken, short): (BTreeMap<_, _>, BTreeMap<_, _>) = program.shortages.iter().map(|&(broken, short)| ((broken, 1.0), (short, 1.0))).unzip();
             program.add(broken.keys().map(|&broken| (broken, 1)), ComparisonOp::Ge, 1);
-            vec![Tier { nodes: None, costs: broken }, Tier { nodes: u64::try_from(slots.len().saturating_mul(short.len())).ok(), costs: short }]
+            vec![Tier { costs: broken, .. }, Tier { nodes: u64::try_from(slots.len().saturating_mul(short.len())).ok(), costs: short }]
         }
     };
     let mut tiers = tiers.into_iter();

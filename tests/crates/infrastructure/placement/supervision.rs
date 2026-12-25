@@ -120,7 +120,7 @@ fn a_process_runs_its_entry_or_the_default_of_its_source(#[case] source: &str, #
     let document = decode(&production(&[program("shop", source, processes)], ""))?;
     let app = document.apps.first().ok_or(Failure::Missing("app"))?;
     let (name, process) = app.processes().next().ok_or(Failure::Missing("process"))?;
-    let command = Run::local(app, name, process)?.command(&app.source);
+    let command = Run::of(app, name, process, Start::Manual).command(&app.source);
     let got = command.map_err(|error| if let PlanError::Unconnected { subject, .. } = error { subject.to_string() } else { error.to_string() });
     assert_eq!(got, want, "{source} {processes}");
     Ok(())

@@ -158,7 +158,7 @@ impl Schedule {
         });
         let held = held.chain(gateway.map(|gateway| (gateway.workload.clone(), gateway.clone()))).collect();
         let requested = covered.into_iter().filter(|_| !change.removed).map(|(workload, demand)| (workload, demand.observed(evidence))).collect();
-        Ok((Workloads { requested, held, prerequisites: candidates.prerequisites(kept) }.yielding(evidence, &standing), instances))
+        Ok((Workloads { requested, held, prerequisites: candidates.prerequisites(&present, kept) }.yielding(evidence, &standing), instances))
     }
 
     fn faults(&self, instance: &Instance<InstancePlacement<Candidates>>) -> Vec<PlacementConflict> {

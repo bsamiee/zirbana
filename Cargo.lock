@@ -10497,6 +10497,7 @@ dependencies = [
  "serde",
  "strum 0.28.0",
  "thiserror 2.0.24",
+ "tokio",
  "toml 1.2.3+spec-1.1.0",
  "url",
  "validated",

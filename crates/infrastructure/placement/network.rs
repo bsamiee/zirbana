@@ -125,8 +125,8 @@ impl Routes {
 
     pub(super) fn new(document: &Document, environment: &Environment, evidence: &Evidence, provisional: bool) -> Self {
         let attachments = Attachments::new(document, environment, evidence, provisional);
-        let pairs = attachments.ends.values().flatten().tuple_combinations().filter(|(one, other)| one.machine != other.machine);
-        let opened = pairs.filter_map(|(one, other)| Some([(one, other, attachments.path(one, other)?), (other, one, attachments.path(other, one)?)]));
+        let pairs = attachments.ends.values().flatten().array_combinations().filter(|[one, other]| one.machine != other.machine);
+        let opened = pairs.filter_map(|[one, other]| Some([(one, other, attachments.path(one, other)?), (other, one, attachments.path(other, one)?)]));
         let paths = grouped::<_, _, BTreeSet<_>>(opened.flatten().map(|(from, to, path)| ((from.machine, to.machine), [path])));
         Self(grouped(paths.into_iter().map(|((source, destination), paths)| (source.clone(), [(destination.clone(), paths.into_iter().collect())]))))
     }

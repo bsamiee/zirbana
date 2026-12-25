@@ -80,14 +80,13 @@ impl<'model> Model<'model> {
     }
 
     pub(super) fn crowded(&self, machine: &Id<{ Kind::Machine }>, demands: &[(&Demand, usize)]) -> impl Iterator<Item = PlacementConflict> {
-        let resources = self.room(machine).filter_map(move |(limits, resource, room)| {
-            (required(limits, demands.iter().copied(), resource) > room.into()).then(|| PlacementConflict::Capacity {
-                machine: machine.name().clone(),
-                resource,
-                needed: amounts(limits, demands.iter().copied(), resource),
-                held: amounts(limits, self.neighbors(machine), resource),
-                observed: limits.capacity(resource),
-            })
+        let short = self.room(machine).filter(move |&(limits, resource, room)| required(limits, demands.iter().copied(), resource) > room.into());
+        let resources = short.map(move |(limits, resource, _)| PlacementConflict::Capacity {
+            machine: machine.name().clone(),
+            resource,
+            needed: amounts(limits, demands.iter().copied(), resource),
+            held: amounts(limits, self.neighbors(machine), resource),
+            observed: limits.capacity(resource),
         });
         let ports = grouped::<_, _, Vec<_>>(demands.iter().flat_map(|&(demand, _)| demand.ports.iter().map(move |&port| (port, [&demand.workload]))));
         let occupied = ports.into_iter().filter_map(move |(port, claims)| {
@@ -121,17 +120,22 @@ impl<'model> Model<'model> {
     }
 
     fn unreachable(&self, demand: &Demand, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = PlacementConflict> {
-        let conflict = move |destination| PlacementConflict::Unreachable { workload: demand.workload.clone(), machine: machine.name().clone(), destination };
         let edges = self.workloads.prerequisites.iter();
-        let needed = edges.clone().filter(move |edge| edge.workload == demand.workload && self.reached(edge, machine).next().is_none());
-        let providers = needed.map(move |edge| conflict(self.workloads.get(&edge.target).map_or_else(|| format!("{} (not running)", edge.target), |_| edge.target.to_string())));
+        let providers = edges.clone().filter(move |edge| edge.workload == demand.workload).filter_map(move |edge| self.missing(edge, machine));
         let callers = edges.filter(move |edge| edge.target == demand.workload && self.workloads.held.contains_key(&edge.workload));
         let isolated = callers.filter(move |edge| self.candidates(&edge.workload).any(|source| !self.reached(edge, source).any(|target| demand.copies > 1 || target == machine)));
-        providers.chain(isolated.map(move |edge| conflict(edge.workload.to_string())))
+        providers.chain(isolated.map(move |edge| PlacementConflict::Unreachable { workload: demand.workload.clone(), machine: machine.name().clone(), destination: edge.workload.to_string() }))
+    }
+
+    fn missing(&self, edge: &Prerequisite, source: &Id<{ Kind::Machine }>) -> Option<PlacementConflict> {
+        let destination = || self.workloads.get(&edge.target).map_or_else(|| format!("{} (not running)", edge.target), |_| edge.target.to_string());
+        self.reached(edge, source).next().is_none().then(|| PlacementConflict::Unreachable { workload: edge.workload.clone(), machine: source.name().clone(), destination: destination() })
     }
 
     pub(super) fn misplaced(&self) -> impl Iterator<Item = PlacementConflict> {
-        self.placed().flat_map(move |(demand, machine, _)| self.suitable(demand, machine).err().into_iter().chain(self.unreachable(demand, machine)))
+        let joined = self.workloads.prerequisites.iter().filter(|edge| edge.is_new && [&edge.workload, &edge.target].iter().all(|end| self.workloads.held.contains_key(*end)));
+        let parted = joined.flat_map(move |edge| self.candidates(&edge.workload).filter_map(move |source| self.missing(edge, source)));
+        self.placed().flat_map(move |(demand, machine, _)| self.suitable(demand, machine).err().into_iter().chain(self.unreachable(demand, machine))).chain(parted)
     }
 
     fn conflicts(&self) -> Vec<PlacementConflict> { self.overcommitted(self.placed()).into_iter().chain(self.misplaced()).collect() }

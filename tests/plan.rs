@@ -252,7 +252,7 @@ fn local_plan_prints_each_change_in_the_order_apply_takes() -> Result<(), Box<dy
         stated(check, effects.get(address).map_or(&[][..], Vec::as_slice))
     };
     let ordered = [updated(&engine_here, None), updated(&daemons_here, Some(&engine_here)), updated(&runtime, Some(&daemons_here)), updated(&containers_here, Some(&runtime))];
-    let plan = Plan::local(&document, &resources, Graph::new(ordered, [])?, None)?;
+    let plan = Plan::local(&document, &resources, Graph::new(ordered, [])?, None);
     let (text, report) = (plan.to_string(), serde_json::to_value(&plan)?);
     let rows = report.to_string();
     let exposed = [&text, &rows].iter().any(|printed| printed.contains("registry-reader") || printed.contains("pull-only-fixture"));
@@ -327,39 +327,30 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
     )?;
     let resources = resolved(&document, SYSTEM, &NativeNames::default()).map_err(Failure::Refused)?;
     let nothing = || Graph::new([], []).map_err(|_| Failure::Missing("an empty graph"));
-    let plan = Plan::local(&document, &resources, nothing()?, None)?;
+    let plan = Plan::local(&document, &resources, nothing()?, None);
     let rows = serde_json::to_value(&plan)?;
-    assert_fields(
-        &rows,
-        &[
-            ("/observed", Value::Null),
-            ("/changes", json!([])),
-            ("/exec/web", json!(["main-app-jobs-db", "main-app-web-db"])),
-            ("/applications/web/resources/db/instance", json!("main-app-web-db")),
-            ("/applications/web/resources/messages/role", json!("sender")),
-            ("/applications/jobs/resources/messages/role", json!("receiver")),
-            ("/applications/web/settings/ZIRBANA_PRIVATE/input", json!("ZIRBANA_APP_WEB__PRIVATE")),
-            ("/applications/web/processes/web/keep/ready/http", json!(":4000/ready")),
-            ("/applications/jobs/processes/web/unavailable", json!("`app:jobs/process:web` needs an `entry`")),
-        ],
-    );
+    assert_fields(&rows, &[
+        ("/observed", Value::Null),
+        ("/changes", json!([])),
+        ("/exec/web", json!(["main-app-jobs-db", "main-app-web-db"])),
+        ("/applications/web/resources/db/instance", json!("main-app-web-db")),
+        ("/applications/web/resources/messages/role", json!("sender")),
+        ("/applications/jobs/resources/messages/role", json!("receiver")),
+        ("/applications/web/settings/ZIRBANA_PRIVATE/input", json!("ZIRBANA_APP_WEB__PRIVATE")),
+        ("/applications/web/processes/web/keep/ready/http", json!(":4000/ready")),
+        ("/applications/jobs/processes/web/unavailable", json!("`app:jobs/process:web` needs an `entry`")),
+    ]);
     let home = rows.pointer("/instances/main-app-jobs-db").ok_or(Failure::Missing("the receiver's database"))?;
     let forwarding = rows.pointer("/instances/main-app-web-db").ok_or(Failure::Missing("the sender's database"))?;
-    assert_fields(
-        home,
-        &[
-            ("/shares/0/owner", json!("app:jobs/database:db")),
-            ("/shares/0/queues", json!([{"name":"queue:inbox","native":"inbox","stored":{"retention":"168h","partition":null,"size":null,"senders":{}}}])),
-        ],
-    );
-    assert_fields(
-        forwarding,
-        &[
-            ("/shares/0/owner", json!("app:web/database:db")),
-            ("/shares/0/queues", json!([{"name":"queue:inbox","native":"inbox","forwarded":"app:jobs"}])),
-            ("/roles/web_db/mover", json!(["web_db_mover"])),
-        ],
-    );
+    assert_fields(home, &[
+        ("/shares/0/owner", json!("app:jobs/database:db")),
+        ("/shares/0/queues", json!([{"name":"queue:inbox","native":"inbox","stored":{"retention":"168h","partition":null,"size":null,"senders":{}}}])),
+    ]);
+    assert_fields(forwarding, &[
+        ("/shares/0/owner", json!("app:web/database:db")),
+        ("/shares/0/queues", json!([{"name":"queue:inbox","native":"inbox","forwarded":"app:jobs"}])),
+        ("/roles/web_db/mover", json!(["web_db_mover"])),
+    ]);
     let text = plan.to_string();
     assert!(text.contains("Up selects [jobs, web]") && text.contains("are planned once it does") && text.contains("main-app-web-db:5432"));
     assert!(!text.contains("value withheld") && !rows.to_string().contains("value withheld"));
@@ -378,20 +369,17 @@ fn local_plan_whose_docker_does_not_answer_plans_its_containers_once_it_does() -
         ]))?,
         ..Observation::default()
     };
-    let answer = Plan::local(&document, &resources, nothing()?, Some(&observed))?;
+    let answer = Plan::local(&document, &resources, nothing()?, Some(&observed));
     let answer_text = answer.to_string();
     let observed_lines = answer_text.lines().skip_while(|line| *line != "Observed Docker containers").skip(1).take_while(|line| *line != "Desired topology");
     assert_eq!(observed_lines.collect::<Vec<_>>(), ["  previous-task exited, exit 17", "  web.web running, health healthy", "    4000/tcp at 127.0.0.1:42001, [::1]:42002"]);
-    assert_fields(
-        &serde_json::to_value(answer)?,
-        &[(
-            "/observed",
-            json!({
-                "web.web":{"status":"running","health":"healthy","exitCode":null,"ports":{"4000/tcp":["127.0.0.1:42001","[::1]:42002"]}},
-                "previous-task":{"status":"exited","health":null,"exitCode":17,"ports":{}}
-            }),
-        )],
-    );
+    assert_fields(&serde_json::to_value(answer)?, &[(
+        "/observed",
+        json!({
+            "web.web":{"status":"running","health":"healthy","exitCode":null,"ports":{"4000/tcp":["127.0.0.1:42001","[::1]:42002"]}},
+            "previous-task":{"status":"exited","health":null,"exitCode":17,"ports":{}}
+        }),
+    )]);
     Ok(())
 }
 
@@ -457,50 +445,44 @@ fn named_plan_reports_only_placements_supported_by_capacity_and_private_paths() 
     assert_eq!(partial.recovery(), Some((Recovery::Replan, Some("production"))), "a failed observation keeps the recovery its error advises");
     assert_eq!(DeploymentError::IncompleteBackup.at(&environment.id).recovery(), Some((Recovery::VerifyBackup, Some("production"))), "an environment names itself where its error does not");
     let main = plan.instances.get("main").ok_or(Failure::Missing("the declared PostgreSQL instance"))?;
-    assert_fields(
-        &serde_json::to_value(main)?,
-        &[
-            ("/declared", json!("instance:main")),
-            ("/placed/machine/on", json!("machine:box")),
-            ("/ready/6432/exec/0", json!("psql")),
-            ("/shares/0/extensions", json!([{"name":"vector","version":"0.8.7"}])),
-            ("/shares/0/settings", json!({"statement_timeout":"2s","jit":false})),
-        ],
-    );
-    assert_fields(
-        &rendered,
-        &[
-            ("/scope", json!("named")),
-            ("/applications/portfolio/resources/db/instance", json!("main")),
-            ("/applications/portfolio/resources/db/owner", json!("app:portfolio/database:db")),
-            ("/applications/portfolio/settings/ZIRBANA_BANNER", json!("environment")),
-            ("/applications/portfolio/processes/web/on", json!({"machine:box":2,"machine:web":1})),
-            ("/applications/portfolio/processes/web/port", json!(3000)),
-            ("/applications/portfolio/processes/web/unavailable", Value::Null),
-            ("/applications/portfolio/processes/work/on", json!({"machine:box":1})),
-            ("/applications/portfolio/processes/work/gpus", json!(1)),
-            ("/applications/portfolio/processes/work/run", json!("release")),
-            ("/applications/portfolio/processes/work/entry", json!(["node", "dist/work.js", "--queue", "mail jobs"])),
-            (
-                "/privatePaths",
-                json!({"machine:web":{"machine:box":[
-                    {"network":"office","source":"10.20.1.0/24","destination":"10.20.2.0/24","observed":"10.20.2.8"},
-                    {"network":"service","source":"10.21.3.0/24","destination":"10.21.4.0/24","observed":"10.21.4.10"}
-                ]}}),
-            ),
-            (
-                "/routes",
-                json!([
-                    {"address":{"zone":"zone:example.com","subdomain":"prod-search","fqdn":"prod-search.example.com"},"target":"container:search","subdomain":"search",
-                     "visibility":"public"},
-                    {"address":{"zone":"zone:example.com","subdomain":"prod-api","fqdn":"prod-api.example.com"},"target":"app:portfolio/process:web","subdomain":"api","path":"/v1",
-                     "visibility":"public"},
-                ]),
-            ),
-            ("/images", json!([busybox, format!("{index}@sha256:{} with the credential of ghcr.io", "9".repeat(64))])),
-            ("/daemons/0/on", json!("machine:web")),
-        ],
-    );
+    assert_fields(&serde_json::to_value(main)?, &[
+        ("/declared", json!("instance:main")),
+        ("/placed/machine/on", json!("machine:box")),
+        ("/ready/6432/exec/0", json!("psql")),
+        ("/shares/0/extensions", json!([{"name":"vector","version":"0.8.7"}])),
+        ("/shares/0/settings", json!({"statement_timeout":"2s","jit":false})),
+    ]);
+    assert_fields(&rendered, &[
+        ("/scope", json!("named")),
+        ("/applications/portfolio/resources/db/instance", json!("main")),
+        ("/applications/portfolio/resources/db/owner", json!("app:portfolio/database:db")),
+        ("/applications/portfolio/settings/ZIRBANA_BANNER", json!("environment")),
+        ("/applications/portfolio/processes/web/on", json!({"machine:box":2,"machine:web":1})),
+        ("/applications/portfolio/processes/web/port", json!(3000)),
+        ("/applications/portfolio/processes/web/unavailable", Value::Null),
+        ("/applications/portfolio/processes/work/on", json!({"machine:box":1})),
+        ("/applications/portfolio/processes/work/gpus", json!(1)),
+        ("/applications/portfolio/processes/work/run", json!("release")),
+        ("/applications/portfolio/processes/work/entry", json!(["node", "dist/work.js", "--queue", "mail jobs"])),
+        (
+            "/privatePaths",
+            json!({"machine:web":{"machine:box":[
+                {"network":"office","source":"10.20.1.0/24","destination":"10.20.2.0/24","observed":"10.20.2.8"},
+                {"network":"service","source":"10.21.3.0/24","destination":"10.21.4.0/24","observed":"10.21.4.10"}
+            ]}}),
+        ),
+        (
+            "/routes",
+            json!([
+                {"address":{"zone":"zone:example.com","subdomain":"prod-search","fqdn":"prod-search.example.com"},"target":"container:search","subdomain":"search",
+                 "visibility":"public"},
+                {"address":{"zone":"zone:example.com","subdomain":"prod-api","fqdn":"prod-api.example.com"},"target":"app:portfolio/process:web","subdomain":"api","path":"/v1",
+                 "visibility":"public"},
+            ]),
+        ),
+        ("/images", json!([busybox, format!("{index}@sha256:{} with the credential of ghcr.io", "9".repeat(64))])),
+        ("/daemons/0/on", json!("machine:web")),
+    ]);
     assert_eq!(
         plan.containers.iter().map(|container| (container.id.name().as_ref(), container.on.as_ref().map(|on| on.name().as_ref()))).collect::<BTreeMap<_, _>>(),
         BTreeMap::from([("index", Some("web")), ("search", Some("box")),])

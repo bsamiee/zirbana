@@ -142,5 +142,5 @@ fn list(document: &Document) -> Result<(), NEVec<Refusal>> {
 }
 ```
 
-- `Run::local` gives the port, readiness probe and restart policy of one process, and `Run::command` its command
+- `runs` lists the processes of all apps with their port, readiness probe and restart policy. `Run::command` gives the command
 - `Resources::dependencies` answers what an app needs here, and `Dependencies::select` what a change of it touches

@@ -114,15 +114,15 @@ pub fn placed(document: &Document, environment: &Environment, native: &NativeNam
         let held = daemon(stated, &environment.daemons, Os::Linux, Scope::System);
         held.map2(Validated::from(on((&stated.id).into())), |held, on| Daemon { on, ..held })
     });
-    let processes = runs(here.iter().copied(), Start::Boot).map(|run| on((&run.process).into()).map(|on| Run { on, ..run })).collect::<Validated<Vec<_>, _>>();
-    let copies = grouped::<_, _, Vec<_>>(processes.iter().flatten().map(|run| (&run.process.app, [(&run.trigger, run.on.count())])));
+    let running = runs(here.iter().copied(), Start::Boot).map(|run| on((&run.process).into()).map(|on| Run { on, ..run })).collect::<Validated<Vec<_>, _>>();
+    let copies = grouped::<_, _, Vec<_>>(running.iter().flatten().map(|run| (&run.process.app, [(&run.trigger, run.on.count())])));
     let (instances, placing) = instances(document, environment, native, here.iter().copied(), |app| connection_copies(copies.get(&app.id).into_iter().flatten().copied()));
     let (routes, unaddressed) = environment.addressed_routes(&document.apps);
     let routes = routes.into_iter().map(|(_, routed)| routed).collect_vec();
     let clustered = (environment.scheduling == Scheduling::Cluster).then(|| Site::from(&environment.id).key("scheduling").refuse("this release schedules on `machine` alone"));
     let refused = placing.into_iter().chain(clustered).chain(unaddressed).chain(collisions(&instances, &Subject::from(&environment.id)));
     let refused = refused.map(Err).collect::<Validated<(), _>>();
-    let resolved = refused.map4(containers.collect(), daemons.collect(), processes, |(), containers, daemons, processes| (Resources { containers, daemons, instances }, processes));
+    let resolved = refused.map4(containers.collect(), daemons.collect(), running, |(), containers, daemons, processes| (Resources { containers, daemons, instances }, processes));
     let (resources, processes) = resolved.ok()?;
     let ingress = environment.ingress.as_ref().map(|edge| edge.machine.clone());
     let mut dependencies = Dependencies::new(here, &resources);

@@ -92,8 +92,8 @@ impl<'link> Graph<'link> {
 
     fn needs(&self, address: &'link Address) -> (&'link Address, Extent) {
         let unit = self.incoming.of(address).find(|link| link.relation == Relation::Runs).map_or(address, |link| &link.from);
-        let absent = Some(unit).filter(|&unit| !self.removed && ![address, unit].iter().any(|held| self.present.contains(held)));
-        absent.map_or((address, Extent::Needed), |unit| (unit, Extent::Included))
+        let is_absent = !self.removed && ![address, unit].iter().any(|held| self.present.contains(held));
+        if is_absent { (unit, Extent::Included) } else { (address, Extent::Needed) }
     }
 
     fn follow(&self, reached: &BTreeSet<(&'link Address, Extent)>, (address, extent): (&'link Address, Extent)) -> Vec<(&'link Address, Extent)> {
