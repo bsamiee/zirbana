@@ -79,6 +79,11 @@ pub enum Effect {
     Run,
 }
 
+impl Effect {
+    #[must_use]
+    pub const fn is_read(self) -> bool { matches!(self, Self::Read | Self::ReadLocal) }
+}
+
 pub trait Visitor {
     fn request<R: Request>(&mut self);
 
@@ -177,7 +182,7 @@ operations! {
         "logs" Read Logs, "Read the standard output and errors of every container of an app, process or service";
     }
     requests {
-        "up" Run Up => development::up, "Run apps and their services locally until interrupted", Answers::Held;
+        "up" Change Up => development::up, "Run apps and their services locally until interrupted", Answers::Held;
         "config" Read Config => development::config, "Print the evaluated definition as JSON", Answers::Stated(Document::schema);
         "generate" Change Generate => development::generate, "Write each app's typed interface and list the files";
         "plan" Read Plan => releases::plan, "Show placement, observed resources and proposed changes without applying them";
