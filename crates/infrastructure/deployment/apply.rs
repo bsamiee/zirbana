@@ -45,7 +45,7 @@ use crate::plan::{Deployment, Opening, Planner};
 use crate::release::{Contents, is_resumed, is_switched, without_apps};
 use crate::report::Plan;
 use crate::rollout::{Applied, MachineApplied, Outcome, Promotion, PublishedService};
-use crate::state::{Claim, DeploymentIdentity, Snapshot, covers, environment};
+use crate::state::{Claim, DeploymentIdentity, Progress, Snapshot, covered, covers, environment};
 use crate::suppliers::{Suppliers, failed};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -120,10 +120,12 @@ pub(crate) async fn apply(run: &Run, plan: Plan, deployment: Deployment<'_>, pro
         if let Some(expected) = promotion.and_then(|promotion| promotion.expected) {
             claim.require_basis(expected).await?;
         }
-        claim.require_parts(&deployment.basis).await?;
+        claim.require_parts(&deployment.basis, |_| false).await?;
         let state = claim.state();
-        if deployment.reviewed.is_some() && state.pending().is_none() && graph.changes().next().is_none() {
-            return Ok(Outcome { release: state.applied().cloned(), ..Outcome::default() });
+        if let Some(reviewed) = deployment.reviewed.filter(|_| graph.changes().next().is_none())
+            && (state.pending().is_none() || matches!(state.progress(reviewed), Progress::Applied(_)))
+        {
+            return Ok(Outcome { release: state.release(reviewed).or_else(|| state.applied()).cloned(), ..Outcome::default() });
         }
         Box::pin(deploy(run, &deployment, &plan, graph, promotion.and_then(|promotion| promotion.source), claim)).await
     });
@@ -138,8 +140,8 @@ async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Grap
     let (state, protected) = (claim.state(), protected(operator.document, Some(named)));
     let planning = Planning::new(assignment, plan.inventory().ok_or_else(|| DeploymentError::Unplaced { environment: named.id.name().clone() })?, &state)?;
     let hosts = named.machines.iter().map(|machine| (machine.id.name(), Host::new(machine, assignment, &planning, refusals))).collect::<BTreeMap<_, _>>();
-    let covered = if apps.is_empty() { BTreeSet::from([environment()]) } else { apps.iter().map(Address::from).collect() };
-    let release = begin(&planning, deployment, &protected, Revision::new(host.started), source, &covered, claim).await?;
+    let covered = covered(apps);
+    let release = begin(&planning, deployment, &protected, deployment.reviewed.unwrap_or_else(|| Revision::new(host.started)), source, &covered, claim).await?;
     let begun = claim.state();
     let releases = planning.deployed().filter_map(|app| Some((app.id.name().clone(), Some(app), Some(contents.get(app.id.name())?))));
     let releases = releases.chain(planning.undeclared().into_iter().map(|name| (name, None, None)));
@@ -368,7 +370,7 @@ async fn begin(
             Some(reviewed) => state.release(reviewed),
             None => state.resumed(covered).filter(|held| held.fingerprint == fingerprint && source.is_none_or(|source| held.source == Some(source))),
         };
-        let identity = held.cloned().unwrap_or(DeploymentIdentity { revision: deployment.reviewed.unwrap_or(revision), fingerprint, source });
+        let identity = held.cloned().unwrap_or(DeploymentIdentity { revision, fingerprint, source });
         for (address, record) in state.records.iter_mut().filter(|(address, _)| covers(covered, address) && claim.writes(address)) {
             let [Segment::App(app), Segment::Release] = address.segments() else { continue };
             if !is_resumed(record, contents.get(app))? && !is_switched(record)? {

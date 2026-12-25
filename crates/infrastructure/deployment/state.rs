@@ -66,6 +66,15 @@ pub struct Committed {
     pub covers: BTreeSet<Name>,
     #[serde_as(as = "MapPreventDuplicates<TryFromInto<Id<{ Kind::App }>>, _>")]
     pub apps: BTreeMap<Name, Uuid>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) basis: BTreeMap<Address, Fingerprint>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Progress<'state> {
+    Unstarted,
+    Pending,
+    Applied(&'state Committed),
 }
 
 // --- [SNAPSHOTS]
@@ -236,6 +245,10 @@ impl Snapshot {
         Ok(parts.map(|(address, part)| Ok((address, Fingerprint::of(&part)?))).collect::<Result<_, serde_json::Error>>()?)
     }
 
+    pub(crate) fn parts_of(&self, covered: &BTreeSet<Address>) -> Result<BTreeMap<Address, Fingerprint>, StateFailure> {
+        self.parts(&if covered.contains(&environment()) { Scope::everything() } else { Scope::write(covered) })
+    }
+
     pub(crate) fn key(&self) -> Option<SecretString> { self.release_key.clone() }
 
     pub(crate) fn fresh_key() -> SecretString { format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()).into() }
@@ -260,7 +273,11 @@ impl Snapshot {
         self.pending.values().chain(self.releases.values().flatten().map(|committed| &committed.release)).find(|held| held.revision == revision)
     }
 
-    pub(crate) fn is_releasing(&self, revision: Revision) -> bool { self.pending.values().any(|held| held.revision == revision) }
+    pub(crate) fn progress(&self, revision: Revision) -> Progress<'_> {
+        let last = self.releases.values().filter_map(|held| held.last()).find(|last| last.release.revision == revision);
+        let is_pending = || self.pending.values().any(|held| held.revision == revision);
+        last.map_or_else(|| if is_pending() { Progress::Pending } else { Progress::Unstarted }, Progress::Applied)
+    }
 
     pub(crate) fn resumed(&self, covered: &BTreeSet<Address>) -> Option<&DeploymentIdentity> {
         covered.iter().map(|holder| self.pending.get(holder)).all_equal_value().ok().flatten().or_else(|| self.applied())
@@ -283,7 +300,7 @@ impl Snapshot {
         let running = committed.scan(BTreeMap::new(), |running, (is_whole, committed)| {
             let earlier = core::mem::take(running).into_iter().filter(|_| !is_whole);
             *running = earlier.chain(committed.apps.clone()).collect();
-            Some(Committed { apps: running.clone(), ..committed.clone() })
+            Some(Committed { apps: running.clone(), basis: BTreeMap::new(), ..committed.clone() })
         });
         running.collect::<Vec<_>>().into_iter().rev().unique_by(|held| held.release.revision).collect::<Vec<_>>().into_iter()
     }
@@ -314,10 +331,11 @@ impl Snapshot {
             last.release == identity && apps.iter().all(|(app, request)| last.apps.get(app) == Some(request)) && (!covered.contains(&environment()) || last.apps.len() == apps.len())
         };
         if self.history().next().is_none_or(|last| !is_known(&last)) {
-            let committed = Committed { release: identity.clone(), at: Timestamp::now(), covers: apps.keys().cloned().collect(), apps };
+            let committed = Committed { release: identity.clone(), at: Timestamp::now(), covers: apps.keys().cloned().collect(), basis: self.parts_of(covered)?, apps };
             covered.iter().for_each(|holder| {
                 let held = self.releases.entry(holder.clone()).or_default();
                 held.pop_if(|last| last.release == committed.release);
+                held.iter_mut().for_each(|earlier| earlier.basis.clear());
                 held.push(committed.clone());
             });
         }
@@ -358,7 +376,13 @@ impl Snapshot {
 
 pub(crate) fn sealed(key: &SecretString, inputs: &impl Serialize) -> Result<Fingerprint, serde_json::Error> { Fingerprint::of(&(key.expose_secret(), inputs)) }
 
+pub(crate) fn differing<'held, K: Ord, V: PartialEq>(left: &'held BTreeMap<K, V>, right: &'held BTreeMap<K, V>) -> impl Iterator<Item = &'held K> {
+    left.keys().chain(right.keys()).filter(move |key| left.get(*key) != right.get(*key))
+}
+
 pub(crate) fn environment() -> Address { Segment::Release.into() }
+
+pub(crate) fn covered(apps: &BTreeSet<Id<{ Kind::App }>>) -> BTreeSet<Address> { if apps.is_empty() { BTreeSet::from([environment()]) } else { apps.iter().map(Address::from).collect() } }
 
 pub(crate) fn covers(covered: &BTreeSet<Address>, address: &Address) -> bool { covered.contains(&environment()) || covered.iter().any(|holder| holder.contains(address)) }
 

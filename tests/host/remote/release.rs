@@ -628,6 +628,9 @@ async fn an_interrupted_release_resumes_from_another_checkout_on_the_database_it
         let replicas = [trial.name(Role::Replica(1), database)?, trial.name(Role::Replica(2), database)?].map(|name| workloads.remove(&name).map(|held| held.state));
         assert_eq!((replicas, workloads), ([Some(RUNNING); 2], services), "each replica runs once beside the original services");
         assert_eq!(trial.pooled_rows().await?, [(cluster, trial.project.name.clone())], "resumption kept the cluster and row through PgBouncer");
+        trial.machine.written();
+        let (repeated, _) = trial.applied(&trial.runner).await?;
+        assert_eq!((&repeated.release, trial.machine.written()), (&resumed.release, Vec::new()), "the finished plan repeats without a change");
         Ok(())
     })
     .await
@@ -833,6 +836,13 @@ async fn a_rollback_returns_the_changed_app_alone_and_another_returns_it_forward
             (Vec::new(), words(&first)),
             "one app returns by its own release"
         );
+
+        let saved = trial.path("back.json").display().to_string();
+        succeeded(timeout(WITHIN, trial.command(&trial.author, &["rollback", "--out", &saved, &environment]).output()).await??)?;
+        let applying = ["apply", "--json", "--plan", &saved];
+        assert_eq!((run(&applying).await?.failures, words(&running().await?)), (Vec::new(), words(&second)), "a saved rollback returns the release before the current one");
+        let fourth = running().await?;
+        assert_eq!((run(&applying).await?.failures, running().await?), (Vec::new(), fourth), "a finished rollback repeats without a change");
         Ok(())
     }))
     .await

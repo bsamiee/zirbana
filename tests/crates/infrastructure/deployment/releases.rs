@@ -22,7 +22,7 @@ use zirbana_deployment::state::{DeploymentIdentity, Snapshot};
 use zirbana_placement_tests::Backend;
 use zirbana_provisioning::execution::{self, Outputs};
 use zirbana_provisioning::graph::{Action, Graph};
-use zirbana_state::records::Fingerprint;
+use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Scope, StateFailure};
 
 use crate::Failure;
@@ -33,6 +33,8 @@ use crate::environments::{Checkout, Past, Recorded, Step, holder, pasts, runtime
 const WHOLE: Step = Step::Apply { chosen: Vec::new(), changed: Vec::new(), unfinished: Vec::new() };
 
 const EDITS: [Edit; 7] = [Edit::Added, Edit::Enrolled, Edit::Forgotten, Edit::Interrupted, Edit::Protected, Edit::Replaced, Edit::Stored];
+
+const ADDITIONS: [Edit; 4] = [Edit::Added, Edit::Enrolled, Edit::Interrupted, Edit::Stored];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -90,6 +92,10 @@ async fn planned(Checkout { document, environment, host, .. }: &Checkout) -> Res
 
 async fn applied(saved: &Executable, Checkout { document, host, .. }: &Checkout) -> Result<Outcome, DeploymentError> {
     Ok(Box::pin(saved.apply(&Run::new("apply", host.started), document, host)).await?.outcome)
+}
+
+fn is_refused_at(applied: &Result<Outcome, DeploymentError>, changed: &Address) -> bool {
+    matches!(applied, Err(DeploymentError::Stale { reason, .. }) if reason.split_whitespace().any(|word| word == changed.to_string()))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -201,7 +207,7 @@ fn a_saved_plan_holds_until_a_record_changes_and_then_names_it(#[strategy = past
         let changed = checkout.update(|state| edit.make(at, state)).await?;
         let edited = checkout.state().await?.basis()?;
         let refused = applied(&saved, &checkout).await;
-        assert_matches!(&refused, Err(DeploymentError::Stale { reason, .. }) if reason.split_whitespace().any(|word| word == changed.to_string()), "{edit:?} of {changed}");
+        prop_assert!(is_refused_at(&refused, &changed), "{:?} of {}: {:?}", edit, changed, refused);
         prop_assert_eq!(checkout.state().await?.basis()?, edited, "a refusal after {:?} of {} writes nothing", edit, changed);
 
         checkout.update(|state| *state = before).await?;
@@ -213,12 +219,19 @@ fn a_saved_plan_holds_until_a_record_changes_and_then_names_it(#[strategy = past
 }
 
 #[property_test(config = ProptestConfig::with_cases(32))]
-fn a_saved_plan_finishes_its_own_run_and_repeats_without_a_write(#[strategy = pasts()] past: Past, #[strategy = any::<Index>()] stop: Index) {
+fn a_saved_plan_finishes_its_own_run_repeats_without_a_write_and_names_a_later_change(
+    #[strategy = pasts()] past: Past,
+    #[strategy = any::<Index>()] stop: Index,
+    #[strategy = select(&ADDITIONS[..])] edit: Edit,
+) {
     runtime()?.block_on(async {
         let checkout = left(&past.backend, past.recorded()?.state).await?;
         let (saved, changes) = planned(&checkout).await?;
         let begun = changes.iter().take(stop.index(changes.len() + 1)).map(|change| change.address.clone()).collect::<BTreeSet<_>>();
         let (part, _) = changes.select(|change| begun.contains(&change.address));
+        let revision = serde_json::from_value::<Revision>(serde_json::to_value(&saved)?.get("revision").cloned().unwrap_or_default())?;
+        let identity = DeploymentIdentity { revision, fingerprint: Fingerprint::of(&begun)?, source: None };
+        checkout.update(|state| state.begin_release(&identity, &BTreeSet::from([Segment::Release.into()]))).await??;
         let claim = checkout.store.open(&checkout.environment, Scope::everything(), &holder()).await?;
         let partial = part
             .execute(&execution::Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: (&claim).into(), .. }, async |_, _| Ok::<_, DeploymentError>(Outputs::default()))
@@ -229,8 +242,12 @@ fn a_saved_plan_finishes_its_own_run_and_repeats_without_a_write(#[strategy = pa
         let finished = applied(&saved, &checkout).await?;
         prop_assert!(finished.failures.is_empty() && finished.withheld.is_empty(), "after {:?}: {:?}", begun, finished);
         let settled = checkout.state().await?.basis()?;
-        applied(&saved, &checkout).await?;
-        prop_assert_eq!(checkout.state().await?.basis()?, settled, "a completed plan repeats");
+        let repeated = applied(&saved, &checkout).await?;
+        prop_assert_eq!((checkout.state().await?.basis()?, finished.release, repeated.release), (settled, Some(identity.clone()), Some(identity)), "a completed plan repeats");
+
+        let changed = checkout.update(|state| edit.make(stop, state)).await?;
+        let refused = applied(&saved, &checkout).await;
+        prop_assert!(is_refused_at(&refused, &changed), "{:?} of {} after the release: {:?}", edit, changed, refused);
         Ok::<_, TestCaseError>(())
     })?;
 }
@@ -256,6 +273,10 @@ fn a_saved_removal_holds_through_the_release_of_an_app_beside_it(#[strategy = pa
         checkout.update(|state| *state = beside.state).await?;
         let removed = Box::pin(saved.apply(&run, document, host)).await?;
         prop_assert!(!removed.partial(), "beside a release of {:?}: {}", chosen, removed);
+        let left = checkout.state().await?.basis()?;
+        let repeated = Box::pin(saved.apply(&run, document, host)).await?;
+        prop_assert!(!repeated.partial(), "a finished removal repeats: {}", repeated);
+        prop_assert_eq!(checkout.state().await?.basis()?, left, "a finished removal repeats without a write");
         Ok::<_, TestCaseError>(())
     })?;
 }

@@ -262,6 +262,19 @@ fn one_secret_in_two_checkouts_has_no_digest_in_common() -> io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn two_saved_plans_of_one_definition_have_no_digest_of_it_in_common() -> io::Result<()> {
+    let digest = || {
+        let local = r#"local: { containers: [{ id: "container:cache", image: "busybox:1.37.0", env: { TOKEN: "guess" } }] }"#;
+        let project = Project::declaring(&format!(r#"{local}, environments: [{{ id: "environment:production" }}]"#))?;
+        let planned = Answer::of(&mut project.engine(&["plan", "production", "--out", "release.json"]))?;
+        let saved = parsed(&fs_err::read_to_string(project.path("release.json"))?)?;
+        saved.pointer("/deployment/definition").cloned().ok_or_else(|| io::Error::other(planned.stderr))
+    };
+    assert_ne!(digest()?, digest()?, "whoever knows the rest of the definition can try each value until the digest fits");
+    Ok(())
+}
+
 #[rstest]
 #[case::store_address(
     json!({ "state": { "s3Compatible": { "bucket": "journal", "endpoint": "http://trial:confidential-word@state.invalid", "region": "here" } } }),

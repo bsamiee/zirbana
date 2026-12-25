@@ -330,7 +330,7 @@ fn taken_over(address: &Address, held: Option<&Value>, work: &Value) -> Option<S
     Some(format!("gives login `{login}` a new password, so clients that hold the present one can no longer connect"))
 }
 
-fn fields(held: &Value, work: &Value) -> BTreeSet<String> {
+pub(crate) fn fields(held: &Value, work: &Value) -> BTreeSet<String> {
     match (held, work) {
         (Value::Object(held), Value::Object(work)) => held.keys().chain(work.keys()).filter(|field| held.get(*field) != work.get(*field)).cloned().collect(),
         (held, work) => (held != work).then(|| "its settings".to_owned()).into_iter().collect(),

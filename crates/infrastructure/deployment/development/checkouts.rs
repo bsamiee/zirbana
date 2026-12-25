@@ -20,7 +20,7 @@ use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, released};
 use crate::machines::daemons::{manager, service_prefix};
 use crate::ownership::NAMESPACE;
-use crate::state::{Claim, ClaimStore};
+use crate::state::{Claim, ClaimStore, Snapshot};
 use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -82,14 +82,12 @@ pub(crate) async fn locked(home: &Path, project: &str) -> io::Result<Lock> { Loc
 pub(crate) async fn claimed(host: &Host, project: &Project, store: ClaimStore) -> Result<(Lock, Claim), DeploymentError> {
     let holding = locked(&host.home, &project.name).await?;
     let claim = store.open(&literal!(Name, LOCAL), Scope::everything(), &host.claimant("run the local environment")).await?;
-    if claim.state().checkout.is_none() {
-        let checkout = Checkout { folder: host.root.clone().into_os_string(), docker: None };
-        let registering = claim.update(|state| {
-            state.checkout = Some(checkout);
-            Ok::<_, DeploymentError>(())
-        });
-        registering.await?;
-    }
+    let registering = claim.update(|state| {
+        _ = state.checkout.get_or_insert_with(|| Checkout { folder: host.root.clone().into_os_string(), docker: None });
+        state.keep_key(&Snapshot::fresh_key());
+        Ok::<_, DeploymentError>(())
+    });
+    registering.await?;
     Ok((holding, claim))
 }
 

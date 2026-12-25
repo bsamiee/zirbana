@@ -12,13 +12,13 @@ use zirbana::reference::{Address, Id, Kind, ResourceOptions, Segment};
 use zirbana::resource::queue::Role;
 use zirbana_provisioning::graph::Graph;
 use zirbana_provisioning::record::{Record, Request};
-use zirbana_state::records::{Fingerprint, Revision};
+use zirbana_state::records::Revision;
 
 use crate::accounts::requirements::Scope;
 use crate::application::task::{Attempt, Purpose};
 use crate::host::{Host, Run};
 use crate::operator::Operator;
-use crate::plan::{Apps, Proposal};
+use crate::plan::{Apps, Executable, Proposal, Review};
 use crate::release::{Contents, Running, without_apps};
 use crate::report::Plan;
 use crate::rollout::{Applied, Promotion};
@@ -34,8 +34,9 @@ pub struct Rollback {
     backend: Name,
     pub(crate) environment: Name,
     release: Option<Revision>,
-    basis: BTreeMap<Address, Fingerprint>,
     apps: BTreeMap<Name, Restored>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reviewed: Option<Box<Executable>>,
     #[serde(skip)]
     plan: Option<Box<Plan>>,
 }
@@ -94,9 +95,8 @@ pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Hos
     let apps = running.keys().chain(chosen.keys()).map(|app| (app.clone(), Restored { from: running.get(app).copied(), to: chosen.get(app).copied() })).collect();
     let selected = selected(&state, release, &apps)?;
     let (restored, contents) = declared(document, environment, &state, (&chosen, &selected))?;
-    let proposal = Proposal::restoring(run, &restored, environment, host, &contents, &selected).await?;
-    let basis = proposal.basis().cloned().unwrap_or_default();
-    Ok(Rollback { backend: document.backend.clone(), environment: environment.clone(), release, basis, apps, plan: Some(Box::new(proposal.into_report())) })
+    let mut plan = Proposal::restoring(run, &restored, environment, host, &contents, &selected, Review::Capture).await?.into_report();
+    Ok(Rollback { backend: document.backend.clone(), environment: environment.clone(), release, apps, reviewed: plan.executable.take(), plan: Some(Box::new(plan)) })
 }
 
 impl Rollback {
@@ -104,19 +104,23 @@ impl Rollback {
     pub fn partial(&self) -> bool { self.plan.as_ref().is_some_and(|plan| plan.partial()) }
 
     pub async fn restore(self, run: &Run, document: &Document, host: &Host) -> Result<Applied, DeploymentError> {
-        let changed = || RestoreError::Changed(self.environment.clone());
-        (self.backend == document.backend).ok_or_else(changed)?;
-        let state = recorded(run, document, &self.environment, host).await?;
-        let selected = selected(&state, self.release, &self.apps)?;
-        let chosen = self.apps.iter().filter_map(|(name, app)| Some((name.clone(), app.to?))).collect();
-        let (document, contents) = declared(document, &self.environment, &state, (&chosen, &selected))?;
-        let source = self.release.and_then(|revision| state.history().find(|committed| committed.release.revision == revision)?.release.source);
-        let proposal = Proposal::restoring(run, &document, &self.environment, host, &contents, &selected).await?;
-        if proposal.report().partial() {
-            return Err(DeploymentError::PartialPlan(Box::new(proposal.into_report())));
+        let Self { backend, environment, release, apps, reviewed, plan } = self;
+        (backend == document.backend).ok_or_else(|| RestoreError::Changed(environment.clone()))?;
+        let state = recorded(run, document, &environment, host).await?;
+        let selected = reviewed.as_ref().map_or_else(|| selected(&state, release, &apps), |saved| Ok(saved.apps.clone()))?;
+        let chosen = apps.into_iter().filter_map(|(name, app)| Some((name, app.to?))).collect();
+        let (document, contents) = declared(document, &environment, &state, (&chosen, &selected))?;
+        let source = release.and_then(|revision| state.history().find(|committed| committed.release.revision == revision)?.release.source);
+        let promotion = Some(Promotion { source, expected: None });
+        match (reviewed, plan) {
+            (Some(saved), _) => saved.resume(run, &document, host, Some(&contents), promotion).await,
+            (None, Some(plan)) if plan.partial() => Err(DeploymentError::PartialPlan(plan)),
+            (None, Some(_)) => {
+                let proposal = Proposal::restoring(run, &document, &environment, host, &contents, &selected, Review::Direct).await?;
+                Box::pin(proposal.apply(run, promotion)).await
+            }
+            (None, None) => Err(DeploymentError::Unresolved("rollback observations")),
         }
-        proposal.basis().is_none_or(|basis| *basis == self.basis).ok_or_else(changed)?;
-        Box::pin(proposal.apply(run, Some(Promotion { source, expected: None }))).await
     }
 }
 
