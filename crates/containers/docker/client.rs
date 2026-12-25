@@ -1,9 +1,11 @@
 pub mod hosts;
 mod transport;
 
+use core::error::Error;
 use core::net::IpAddr;
 use core::time::Duration;
 use std::io;
+use std::sync::Arc;
 
 use bollard::models::{NetworkInspect, SystemInfo};
 use futures::future;
@@ -16,7 +18,7 @@ use tracing::Instrument;
 use zirbana_registry::platforms;
 
 pub use self::hosts::Host;
-use self::transport::Dialer;
+use self::transport::{Dialer, Terms};
 use crate::errors::DockerError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -38,6 +40,7 @@ pub struct Daemon {
 pub struct Docker {
     api: bollard::Docker,
     dialer: Dialer,
+    terms: Terms,
     effects: TaskTracker,
 }
 
@@ -45,7 +48,7 @@ impl Docker {
     pub fn connect(host: Host) -> Result<Self, DockerError> {
         let (dialer, effects) = (Dialer::new(host), TaskTracker::new());
         effects.close();
-        Ok(Self { api: transport::connect(dialer.clone())?, dialer, effects })
+        Ok(Self { api: transport::connect(dialer.clone())?, dialer, terms: Terms::default(), effects })
     }
 
     #[must_use]
@@ -55,12 +58,26 @@ impl Docker {
     pub const fn host(&self) -> &Host { &self.dialer.host }
 
     #[must_use]
+    pub fn fenced(self, fence: impl Fn() -> BoxFuture<'static, Result<(), Box<dyn Error + Send + Sync>>> + Send + Sync + 'static) -> Self {
+        let terms = Terms { limit: self.terms.limit, fence: Some(Arc::new(fence)) };
+        self.on(terms)
+    }
+
+    pub(crate) fn unfenced(&self) -> Self { self.clone().on(Terms { limit: self.terms.limit, fence: None }) }
+
+    #[must_use]
     pub fn with_request_timeout(self, limit: Duration) -> Self {
+        let terms = Terms { limit: Some(limit), fence: self.terms.fence.clone() };
+        self.on(terms)
+    }
+
+    fn on(self, terms: Terms) -> Self {
+        let sent = terms.clone();
         let api = self.api.with_request_modifier(move |mut request| {
-            request.extensions_mut().insert(limit);
+            request.extensions_mut().insert(sent.clone());
             request
         });
-        Self { api, ..self }
+        Self { api, terms, ..self }
     }
 
     pub(crate) async fn finishing<T, E>(&self, effect: BoxFuture<'static, Result<T, E>>) -> Result<T, E>

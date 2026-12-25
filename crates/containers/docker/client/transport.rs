@@ -5,7 +5,8 @@ use std::sync::{Arc, OnceLock};
 use bollard::errors::Error;
 use bollard::{API_DEFAULT_VERSION, BollardRequest};
 use futures::TryFutureExt;
-use http::Uri;
+use futures::future::{BoxFuture, OptionFuture};
+use http::{Method, Uri};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -20,7 +21,7 @@ use zirbana_ssh::{SshError, forwarding::Target};
 #[cfg(feature = "ssh")]
 use crate::client::hosts::SYSTEM_SOCKET;
 use crate::client::{Host, within};
-use crate::errors::ConnectionError;
+use crate::errors::{ConnectionError, DockerError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -41,6 +42,13 @@ where Self: AsyncRead + AsyncWrite + Send + Unpin
         }
         connected
     }
+}
+
+#[derive(Clone, Default, derive_more::Debug)]
+pub(super) struct Terms {
+    pub(super) limit: Option<Duration>,
+    #[debug(skip)]
+    pub(super) fence: Option<Arc<dyn Fn() -> BoxFuture<'static, Result<(), Box<dyn core::error::Error + Send + Sync>>> + Send + Sync>>,
 }
 
 impl Connection for Box<dyn Duplex> {
@@ -110,11 +118,14 @@ pub(super) fn connect(dialer: Dialer) -> Result<bollard::Docker, Error> {
         Box::pin(async move { dialer.dial().await.map(TokioIo::new) })
     }));
     let send = move |request: BollardRequest| {
-        let limited = request.extensions().get::<Duration>().map(|&limit| (limit, request.uri().path().to_owned()));
+        let Terms { limit, fence } = request.extensions().get::<Terms>().cloned().unwrap_or_default();
+        let (writes, path) = (!matches!(*request.method(), Method::GET | Method::HEAD), request.uri().path().to_owned());
         let sent = client.request(request).map_err(|error| Error::from(io::Error::other(error)));
         async move {
-            match limited {
-                Some((limit, path)) => within(limit, &path, sent).await.map_err(|failure| io::Error::other(failure).into()),
+            let passing = fence.filter(|_| writes).map(|fence| fence());
+            OptionFuture::from(passing).await.transpose().map_err(|refused| io::Error::other(DockerError::Fenced(refused)))?;
+            match limit {
+                Some(limit) => within(limit, &path, sent).await.map_err(|failure| io::Error::other(failure).into()),
                 None => sent.await,
             }
         }

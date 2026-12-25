@@ -63,7 +63,7 @@ pub enum Change {
     CreateVolume(Box<VolumeCreateRequest>),
     Install(NEVec<Member>),
     Keep { id: String, spec: Box<ContainerSpec>, update: Option<Box<ContainerUpdateBody>>, run: Option<Run> },
-    Settle { name: String, handover: Handover },
+    Settle { name: String, transactions: BTreeMap<String, Handover> },
     Remove { resource: Resource, id: String },
 }
 
@@ -391,8 +391,8 @@ impl Plan {
         let orphans = index.orphans(&releases)?;
         releases.extend(orphans.iter().cloned());
 
-        let settling = settlements.iter().unique_by(|(transaction, _)| transaction.name());
-        let settling = settling.map(|(transaction, handover)| Step { change: Change::Settle { name: transaction.name().to_owned(), handover: *handover }, .. });
+        let settling = settlements.iter().map(|(transaction, handover)| (transaction.name().to_owned(), (transaction.id.clone(), *handover))).into_grouping_map().collect::<BTreeMap<_, _>>();
+        let settling = settling.into_iter().sorted_by(|(one, _), (other, _)| one.cmp(other)).map(|(name, transactions)| Step { change: Change::Settle { name, transactions }, .. });
         let waiting = settling.chain(planned).map(|step| Step { needs: &step.needs | &index.occupants(&step.change, &releases), ..step });
         let steps = ordered(waiting.collect());
         let provisions = index.specs.iter().flat_map(|spec| index.missing(spec)).map(|change| (change.resources().first().clone(), change)).collect::<BTreeMap<_, _>>();
@@ -545,8 +545,8 @@ impl Docker {
                 }
                 Ok(vec![id])
             }
-            Change::Settle { name, handover } => {
-                self.settle(project, &name, handover).await?;
+            Change::Settle { name, transactions } => {
+                self.settle_each(project, |held| transactions.get(&held.id).copied()).await?;
                 Ok(vec![name])
             }
             Change::Remove { resource, id } => {

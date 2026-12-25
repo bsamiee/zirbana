@@ -8,6 +8,7 @@ use bollard::models::ContainerSummaryStateEnum;
 use bollard::query_parameters::{ListContainersOptions, ListNetworksOptions};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
+use sysexits::ExitCode;
 use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -166,6 +167,47 @@ fn a_preview_follows_its_pull_request_beside_production_until_it_closes() -> Res
         assert_eq!(pages(delivery).await?, [vec!["seven again".to_owned(); 2], Vec::new(), vec!["eight".to_owned(); 2]], "a merge that also takes the template out of the definition");
         delivery.delivered("schedule", None).await?;
         assert_eq!(delivery.pages("pr-8-").await?, Vec::<String>::new(), "the schedule retires a preview whose close was never delivered");
+        Ok(())
+    })
+}
+
+#[test]
+fn the_schedule_fails_where_production_differs_from_its_source_and_changes_nothing() -> Result<(), Box<dyn Error>> {
+    delivering("previews-drift", async |delivery| {
+        let differs = format!("production differs from commit {} in ", git(&delivery.hosts.repository("acme/shop"), &["rev-parse", "main"])?);
+        let refused = async |held: &mut Delivery<'_>, change: &str, withheld: Option<&str>| {
+            let served = held.served().await?;
+            held.trial.machine.written();
+            let mut looking = held.command("schedule", None)?;
+            withheld.into_iter().for_each(|variable| _ = looking.env_remove(variable));
+            let Output { status, stderr, .. } = timeout(WITHIN, looking.output()).await??;
+            let told = String::from_utf8(stderr)?;
+            let status = ExitCode::try_from(status).map_err(|status| format!("{change}: {status}\n{told}"))?;
+            let is_named = told.split_once(&differs).is_some_and(|(_, changes)| changes.contains("app:web/process:serve"));
+            let want = if withheld.is_some() { (ExitCode::Unavailable, false) } else { (ExitCode::DataErr, true) };
+            assert_eq!(((status, is_named), held.trial.machine.written(), held.served().await?), (want, Vec::new(), served), "{change}: {told}");
+            Ok::<_, Box<dyn Error>>(())
+        };
+        delivery.delivered("push", None).await?;
+        delivery.delivered("schedule", None).await?;
+        refused(delivery, "a machine that cannot be read", Some("ZIRBANA_MACHINE_WEB_KEY")).await?;
+        let (serving, _) = delivery.served().await?.into_values().next().ok_or("production serves")?;
+        delivery.trial.docker.remove(&serving).await?;
+        refused(delivery, "a container that is gone", None).await?;
+
+        let (author, shop) = (delivery.trial.author.path(), delivery.hosts.repository("acme/shop"));
+        git(author, &["init", "--quiet"])?;
+        fs_err::create_dir(author.join("public"))?;
+        fs_err::copy(shop.join("backend.ts"), author.join("backend.ts"))?;
+        for page in ["from a laptop", "main"] {
+            fs_err::write(delivery.trial.author.path().join("public/index.html"), page)?;
+            let applying = delivery.trial.command(&delivery.trial.author, &["apply", "--json", "production"]).output();
+            succeeded(timeout(WITHIN, applying).await??)?;
+            match page {
+                "main" => delivery.delivered("schedule", None).await?,
+                _ => refused(delivery, "another page", None).await?,
+            }
+        }
         Ok(())
     })
 }
