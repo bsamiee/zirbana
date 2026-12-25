@@ -1,183 +1,274 @@
+use core::hash::BuildHasher;
 use core::net::{IpAddr, SocketAddr};
-use core::slice;
-use core::time::Duration;
+use core::{fmt, iter, slice};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::RandomState;
 
-use futures::future::join_all;
 use futures::{StreamExt, stream};
-use hickory_resolver::TokioResolver;
 use hickory_resolver::net::NetError;
 use hickory_resolver::proto::op::{DnsResponse, Query, ResponseCode};
-use hickory_resolver::proto::rr::{Name, RData, RecordType};
+use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
+use itertools::{Itertools, iproduct};
 use serde::Serialize;
-use tokio::time::{Instant, timeout_at};
 use zirbana_accounts::Provider;
 
 use crate::delegation::{delegation, exchange, resolver};
 use crate::errors::DnsError;
-use crate::records::{RecordSet, absolute, absolute_data};
+use crate::records::presentation::{TextForm, presentation};
+use crate::records::{RecordSet, Ttl, absolute_data};
 use crate::zones::{Visibility, Zone, ZoneClient};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize)]
+// --- [ANSWERS]
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum Answer {
-    Exact { ttl: u32, values: BTreeSet<RData> },
-    Proxied(BTreeSet<IpAddr>),
+    Served { ttl: u32, values: BTreeSet<RData> },
+    Wildcard { ttl: u32, values: BTreeSet<RData> },
     Absent { code: ResponseCode, negative_ttl: Option<u32> },
-    Lame,
-    Different(BTreeSet<RData>),
-    NonAuthoritative(ResponseCode),
+    Lame(ResponseCode),
     Unavailable(String),
 }
+
+impl Answer {
+    fn of(authority: Option<&Name>, query: &Query, reply: &DnsResponse) -> Self {
+        let code = reply.metadata.response_code;
+        let cites = |owner: &Name, kind: RecordType| reply.authorities.iter().any(|record| record.name == *owner && record.record_type() == kind);
+        let is_delegating = |apex: &Name| query.query_type == RecordType::NS && query.name != *apex && cites(&query.name, RecordType::NS);
+        let is_authoritative = authority.is_none_or(|apex| reply.metadata.authoritative || is_delegating(apex));
+        let is_denied = || authority.is_none_or(|apex| cites(apex, RecordType::SOA));
+        let is_asked = |record: &&Record| record.name == query.name && [query.query_type, RecordType::CNAME].contains(&record.record_type());
+        let held = reply.answers.iter().chain(&reply.authorities).filter(is_asked);
+        match (code, held.clone().map(|record| record.ttl).min()) {
+            (ResponseCode::NoError | ResponseCode::NXDomain, Some(ttl)) if is_authoritative => {
+                let values = held.map(|record| absolute_data(record.data.clone())).collect::<Result<BTreeSet<_>, _>>();
+                values.map_or_else(|error| Self::Unavailable(error.to_string()), |values| Self::Served { ttl, values })
+            }
+            (ResponseCode::NoError | ResponseCode::NXDomain, None) if is_authoritative && is_denied() => Self::Absent { code, negative_ttl: reply.negative_ttl() },
+            _ => Self::Lame(code),
+        }
+    }
+
+    fn with(self, other: Self) -> Self {
+        match (self, other) {
+            (unproven @ (Self::Lame(_) | Self::Unavailable(_)), _) | (_, unproven @ (Self::Lame(_) | Self::Unavailable(_))) => unproven,
+            (Self::Served { ttl, values }, Self::Served { ttl: other, values: others }) => Self::Served { ttl: ttl.min(other), values: &values | &others },
+            (held @ (Self::Served { .. } | Self::Wildcard { .. }), _) | (_, held @ (Self::Served { .. } | Self::Wildcard { .. })) => held,
+            (absent @ Self::Absent { .. }, Self::Absent { .. }) => absent,
+        }
+    }
+
+    #[must_use]
+    pub fn serves(&self, records: &RecordSet) -> bool {
+        self.held().is_some_and(|(_, values)| stands_in(records, values) || !records.is_proxied() && values == records.values())
+    }
+
+    const fn held(&self) -> Option<(u32, &BTreeSet<RData>)> {
+        match self {
+            Self::Served { ttl, values } | Self::Wildcard { ttl, values } => Some((*ttl, values)),
+            Self::Absent { .. } | Self::Lame(_) | Self::Unavailable(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for Answer {
+    fn fmt(&self, line: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Served { ttl, values } => write!(line, "{}", presented(values, Some(*ttl))),
+            Self::Wildcard { ttl, values } => write!(line, "{} from a wildcard", presented(values, Some(*ttl))),
+            Self::Absent { code: ResponseCode::NXDomain, .. } => line.write_str("that no such name exists"),
+            Self::Absent { .. } => line.write_str("that no such record exists"),
+            Self::Lame(code) => write!(line, "without authority for the zone ({code})"),
+            Self::Unavailable(reason) => write!(line, "nothing ({reason})"),
+        }
+    }
+}
+
+// --- [NAME_SERVERS]
 
 #[derive(Debug, Serialize)]
 pub struct NameServerAnswers {
     pub server: Name,
-    pub answers: BTreeMap<IpAddr, Answer>,
-    pub unavailable: Option<String>,
+    pub answers: Result<BTreeMap<IpAddr, Answer>, String>,
 }
+
+impl NameServerAnswers {
+    fn decisive(&self) -> Vec<(&IpAddr, &Answer)> {
+        let (silent, heard) = self.answers.iter().flatten().partition::<Vec<_>, _>(|(_, answer)| matches!(answer, Answer::Unavailable(_)));
+        if heard.is_empty() { silent } else { heard }
+    }
+}
+
+impl fmt::Display for NameServerAnswers {
+    fn fmt(&self, line: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { server, answers } = self;
+        match answers {
+            Err(reason) => write!(line, "the address of {server} is unknown ({reason})"),
+            Ok(answers) if answers.is_empty() => write!(line, "{server} has no address"),
+            Ok(_) => {
+                let decisive = self.decisive();
+                let alike = decisive.chunk_by(|(_, left), (_, right)| left == right).filter_map(|alike| Some((alike, alike.first()?.1)));
+                let stated = alike.format_with("; ", |(alike, answer), put| put(&format_args!("{server} at {} answers {answer}", alike.iter().map(|(ip, _)| ip).format(", "))));
+                write!(line, "{stated}")
+            }
+        }
+    }
+}
+
+// --- [PROPAGATION]
 
 #[derive(Debug, Serialize)]
 pub struct Propagation {
+    pub records: RecordSet,
     pub delegated: Result<BTreeSet<Name>, String>,
     pub name_servers: Vec<NameServerAnswers>,
 }
 
 impl Propagation {
     #[must_use]
-    pub fn is_published(&self) -> bool { self.reached(|answer| matches!(answer, Answer::Exact { .. } | Answer::Proxied(_))) }
-
-    #[must_use]
-    pub fn is_withdrawn(&self) -> bool { self.reached(|answer| matches!(answer, Answer::Absent { .. })) }
-
-    #[must_use]
-    pub fn contains(&self, values: &BTreeSet<RData>) -> bool {
-        self.reached(|answer| match answer {
-            Answer::Exact { values: found, .. } | Answer::Different(found) => values.is_subset(found),
-            _ => false,
-        })
+    pub fn is_published(&self) -> bool {
+        let is_replaced = |values: &BTreeSet<RData>| values != self.records.values() || self.records.key().kind == RecordType::NS;
+        let is_lasting = |(ttl, values): (u32, &BTreeSet<RData>)| is_replaced(values) || [Ttl::Automatic, Ttl::Seconds(ttl)].contains(&self.records.ttl());
+        self.everywhere(|answer| answer.serves(&self.records) && answer.held().is_some_and(is_lasting))
     }
 
-    fn reached(&self, predicate: impl Fn(&Answer) -> bool) -> bool {
-        self.delegated.as_ref().is_ok_and(|delegated| {
-            delegated.len() == self.name_servers.len()
-                && !self.name_servers.is_empty()
-                && self.name_servers.iter().all(|answered| {
-                    delegated.contains(&answered.server)
-                        && answered.answers.values().any(&predicate)
-                        && answered.answers.values().all(|answer| matches!(answer, Answer::Unavailable(_)) || predicate(answer))
-                })
-        })
+    #[must_use]
+    pub fn is_withdrawn(&self) -> bool {
+        let is_gone = |answer: &Answer| match answer {
+            Answer::Absent { .. } | Answer::Wildcard { .. } => true,
+            Answer::Served { values, .. } => !self.records.is_proxied() && !stands_in(&self.records, values) && values.is_disjoint(self.records.values()),
+            Answer::Lame(_) | Answer::Unavailable(_) => false,
+        };
+        self.delegated.as_ref().is_ok_and(BTreeSet::is_empty) || self.everywhere(is_gone)
+    }
+
+    #[must_use]
+    pub fn contains(&self, values: &BTreeSet<RData>) -> bool { self.everywhere(|answer| answer.held().is_some_and(|(_, held)| values.is_subset(held))) }
+
+    fn everywhere(&self, holds: impl Fn(&Answer) -> bool) -> bool {
+        let is_reached = |server: &NameServerAnswers| {
+            let decisive = server.decisive();
+            !decisive.is_empty() && decisive.iter().all(|(_, answer)| holds(answer))
+        };
+        !self.name_servers.is_empty() && self.name_servers.iter().all(is_reached)
+    }
+}
+
+impl fmt::Display for Propagation {
+    fn fmt(&self, line: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { records, delegated, name_servers } = self;
+        let ttl = if let Ttl::Seconds(seconds) = records.ttl() { Some(seconds) } else { None };
+        let proxy = if records.is_proxied() { " behind the proxy" } else { "" };
+        write!(line, "{} {}{proxy}: ", records.key(), presented(records.values(), ttl))?;
+        match delegated {
+            Err(reason) => line.write_str(reason),
+            Ok(servers) if servers.is_empty() => line.write_str("the parent zone delegates to no name server"),
+            Ok(_) => write!(line, "{}", name_servers.iter().format("; ")),
+        }
+    }
+}
+
+// --- [QUESTIONS]
+
+struct Question<'set> {
+    records: &'set RecordSet,
+    kinds: &'set [RecordType],
+    beside: Option<Name>,
+}
+
+impl<'set> Question<'set> {
+    fn new(apex: &Name, unused: &str, flattens: bool, records: &'set RecordSet) -> Self {
+        let key = records.key();
+        let kinds: &[RecordType] = match key.kind {
+            _ if records.is_proxied() => &[RecordType::A, RecordType::AAAA],
+            RecordType::CNAME if flattens => &[RecordType::CNAME, RecordType::A, RecordType::AAAA],
+            _ => slice::from_ref(&key.kind),
+        };
+        let owner = if key.name.is_wildcard() { key.name.base_name() } else { key.name.clone() };
+        let beside = Some(owner).filter(|owner| owner != apex).and_then(|owner| owner.base_name().prepend_label(unused).ok());
+        Self { records, kinds, beside }
+    }
+
+    fn queries(&self) -> impl Iterator<Item = Query> {
+        iproduct!(iter::once(&self.records.key().name).chain(&self.beside), self.kinds).map(|(name, kind)| Query::query(name.clone(), *kind))
+    }
+
+    fn answer(&self, apex: &Name, ip: IpAddr, replies: &HashMap<(IpAddr, Query), Result<DnsResponse, NetError>>) -> Option<Answer> {
+        let answer = |name: &Name| {
+            let asked = self.kinds.iter().filter_map(|kind| replies.get_key_value(&(ip, Query::query(name.clone(), *kind))));
+            let read = |((_, query), reply): (&(IpAddr, Query), &Result<DnsResponse, NetError>)| match reply {
+                Ok(reply) => Answer::of(Some(apex), query, reply),
+                Err(error) => Answer::Unavailable(error.to_string()),
+            };
+            asked.map(read).reduce(Answer::with)
+        };
+        match (answer(&self.records.key().name)?, self.beside.as_ref().and_then(answer)) {
+            (Answer::Served { ttl, values }, Some(Answer::Served { ttl: other, values: others })) if ttl == other && values == others => Some(Answer::Wildcard { ttl, values }),
+            (answer, _) => Some(answer),
+        }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl ZoneClient {
-    pub async fn private_resolution(&self, resolver: SocketAddr, records: &RecordSet, limit: Duration) -> Result<Answer, DnsError> {
-        let zone = &self.zone.observed;
-        let key = records.key();
-        let apex = zone.holding(key)?;
-        let unresolved = "resolve a private DNS record";
+    pub async fn private_resolution(&self, server: SocketAddr, records: &RecordSet) -> Result<Answer, DnsError> {
+        let (zone, key) = (&self.zone.observed, records.key());
+        zone.holding(key)?;
         (zone.visibility == Some(Visibility::Private)).ok_or_else(|| DnsError::refused(&zone.domain, "a private resolver answers for a private zone"))?;
-        let deadline = deadline(limit)?;
-        let query = Query::query(key.name.clone(), key.kind);
-        let response = timeout_at(deadline, exchange(resolver, query, true, deadline)).await.map_err(DnsError::protocol(unresolved))?.map_err(DnsError::protocol(unresolved))?;
-        Ok(answer(&apex, records, false, false, vec![response]))
+        let (limit, query) = (resolver()?.options().timeout, Query::query(key.name.clone(), key.kind));
+        let reply = exchange(limit, server, query.clone(), true).await.map_err(DnsError::exchange(format!("ask {server} for {key}")))?;
+        Ok(Answer::of(None, &query, &reply))
     }
 }
 
-pub async fn propagation(zone: &Zone, sets: &[RecordSet], limit: Duration) -> Result<Vec<Propagation>, DnsError> {
-    let Some(first) = sets.first() else { return Ok(Vec::new()) };
-    let apex = zone.holding(first.key())?;
+pub async fn propagation(zone: &Zone, sets: &[RecordSet]) -> Result<Vec<Propagation>, DnsError> {
+    let apex = zone.apex()?;
     sets.iter().try_for_each(|set| zone.holding(set.key()).map(drop))?;
     (zone.visibility != Some(Visibility::Private)).ok_or_else(|| DnsError::refused(&zone.domain, "public name servers do not serve a private zone"))?;
-    let (resolver, deadline) = (resolver()?, deadline(limit)?);
-    let names = zone.name_servers.iter().map(|name| absolute(name)).collect::<Result<BTreeSet<_>, _>>()?;
-    let (delegated, glue) = match delegation(resolver, &apex, deadline).await {
-        Ok((delegated, glue)) => (Ok(delegated), glue),
-        Err(reason) => (Err(reason), HashMap::new()),
-    };
-    let concurrent = resolver.options().num_concurrent_reqs.max(1);
-    let served = stream::iter(sets).then(async |records| {
-        let key = records.key();
-        let synthesized = zone.provider == Some(Provider::Cloudflare) && (records.is_proxied() || key.kind == RecordType::CNAME && key.name == apex);
-        let answered = names.iter().map(|server| sample(resolver, server.clone(), glue.get(server), &apex, records, synthesized, deadline));
-        Propagation { delegated: delegated.clone(), name_servers: stream::iter(answered).buffered(concurrent).collect().await }
+    let [_, ..] = sets else { return Ok(Vec::new()) };
+    let resolver = resolver()?;
+    let (limit, concurrent) = (resolver.options().timeout, resolver.options().max_active_requests);
+    let found = delegation(&resolver, &apex).await;
+    let delegated = found.as_ref().map(|found| found.servers.clone()).map_err(Clone::clone);
+    let delegation = found.unwrap_or_default();
+    let places = stream::iter(delegation.servers.iter().cloned())
+        .map(async |server| {
+            let addresses = delegation.addresses(&resolver, &server).await.map_err(|error| error.to_string());
+            (server, addresses)
+        })
+        .buffered(concurrent)
+        .collect::<Vec<_>>()
+        .await;
+    let (unused, flattens) = (format!("{:x}", RandomState::new().hash_one(&apex)), zone.provider == Some(Provider::Cloudflare));
+    let questions = sets.iter().map(|records| Question::new(&apex, &unused, flattens, records)).collect::<Vec<_>>();
+    let queries = questions.iter().flat_map(Question::queries).unique().collect::<Vec<_>>();
+    let ips = places.iter().filter_map(|(_, addresses)| addresses.as_ref().ok()).flatten().copied().unique().collect::<Vec<_>>();
+    let replies = stream::iter(iproduct!(queries, ips))
+        .map(async |(query, ip)| {
+            let reply = exchange(limit, SocketAddr::new(ip, 53), query.clone(), false).await;
+            ((ip, query), reply)
+        })
+        .buffer_unordered(concurrent)
+        .collect::<HashMap<_, _>>()
+        .await;
+    let seen = questions.iter().map(|question| {
+        let answered = |addresses: BTreeSet<IpAddr>| addresses.into_iter().filter_map(|ip| Some((ip, question.answer(&apex, ip, &replies)?))).collect();
+        let name_servers = places.iter().cloned().map(|(server, addresses)| NameServerAnswers { server, answers: addresses.map(answered) });
+        Propagation { records: question.records.clone(), delegated: delegated.clone(), name_servers: name_servers.collect() }
     });
-    Ok(served.collect().await)
+    Ok(seen.collect())
 }
 
-async fn sample(resolver: &TokioResolver, server: Name, glue: Option<&BTreeSet<IpAddr>>, apex: &Name, records: &RecordSet, synthesized: bool, deadline: Instant) -> NameServerAnswers {
-    let destinations = match glue {
-        Some(addresses) => Ok(addresses.clone()),
-        None => timeout_at(deadline, resolver.lookup_ip(server.clone()))
-            .await
-            .map_err(|source| source.to_string())
-            .and_then(|result| result.map(|addresses| addresses.iter().collect()).map_err(|source| source.to_string())),
-    };
-    match destinations {
-        Ok(addresses) => {
-            let concurrent = resolver.options().num_concurrent_reqs.max(1);
-            let answers = stream::iter(addresses.into_iter().map(async |ip| (ip, query(ip, apex, records, synthesized, deadline).await))).buffered(concurrent).collect::<Vec<_>>().await;
-            NameServerAnswers { server, answers: answers.into_iter().collect(), unavailable: None }
-        }
-        Err(source) => NameServerAnswers { server, answers: BTreeMap::new(), unavailable: Some(source) },
-    }
+fn stands_in(records: &RecordSet, values: &BTreeSet<RData>) -> bool {
+    let is_replaced = records.is_proxied() || records.key().kind == RecordType::CNAME;
+    is_replaced && values.iter().all(|value| value.ip_addr().is_some()) && values.is_disjoint(records.values())
 }
 
-async fn query(ip: IpAddr, apex: &Name, records: &RecordSet, synthesized: bool, deadline: Instant) -> Answer {
-    let key = records.key();
-    let address = SocketAddr::new(ip, 53);
-    let query = |kind| exchange(address, Query::query(key.name.clone(), kind), false, deadline);
-    let result = timeout_at(deadline, async {
-        let kinds = if synthesized && key.kind == RecordType::CNAME { &[RecordType::A, RecordType::AAAA, RecordType::CNAME] } else { slice::from_ref(&key.kind) };
-        let replies = join_all(kinds.iter().copied().map(query)).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        Ok::<_, NetError>(answer(apex, records, synthesized, true, replies))
+fn presented(values: &BTreeSet<RData>, ttl: Option<u32>) -> impl fmt::Display {
+    fmt::from_fn(move |line| {
+        write!(line, "{}", values.iter().map(|value| presentation(value, TextForm::Zone)).format(", "))?;
+        ttl.iter().try_for_each(|ttl| write!(line, " (TTL {ttl})"))
     })
-    .await;
-    match result {
-        Ok(Ok(answer)) => answer,
-        Ok(Err(source)) => Answer::Unavailable(source.to_string()),
-        Err(source) => Answer::Unavailable(source.to_string()),
-    }
-}
-
-pub(crate) fn deadline(limit: Duration) -> Result<Instant, DnsError> { Instant::now().checked_add(limit).ok_or_else(|| DnsError::refused("the DNS query deadline", "it exceeds the host clock range")) }
-
-fn answer(apex: &Name, records: &RecordSet, synthesized: bool, require_authority: bool, responses: Vec<DnsResponse>) -> Answer {
-    let declined = responses.iter().find_map(|answer| {
-        let code = answer.metadata.response_code;
-        (require_authority && !answer.metadata.authoritative || !matches!(code, ResponseCode::NoError | ResponseCode::NXDomain)).then_some(code)
-    });
-    match declined {
-        Some(code) => Answer::NonAuthoritative(code),
-        None => {
-            let negative = responses.iter().all(|response| response.authorities.iter().any(|record| &record.name == apex && record.record_type() == RecordType::SOA));
-            let code = if responses.iter().all(|response| response.metadata.response_code == ResponseCode::NXDomain) { ResponseCode::NXDomain } else { ResponseCode::NoError };
-            let negative_ttl = responses.iter().filter_map(DnsResponse::negative_ttl).max();
-            let key = records.key();
-            let records_found = responses
-                .into_iter()
-                .flat_map(|response| {
-                    let kind = response.queries.first().map(Query::query_type);
-                    response.into_message().answers.into_iter().filter(move |answer| answer.name == key.name && (Some(answer.record_type()) == kind || answer.record_type() == RecordType::CNAME))
-                })
-                .collect::<Vec<_>>();
-            let ttl = records_found.iter().map(|record| record.ttl).min().unwrap_or_default();
-            let values = match records_found.into_iter().map(|record| absolute_data(record.data)).collect::<Result<BTreeSet<_>, _>>() {
-                Ok(values) => values,
-                Err(error) => return Answer::Unavailable(error.to_string()),
-            };
-            let ips = synthesized.then(|| values.iter().filter_map(RData::ip_addr).collect::<BTreeSet<_>>());
-            match ips {
-                _ if values.is_empty() && negative => Answer::Absent { code, negative_ttl },
-                _ if values.is_empty() => Answer::Lame,
-                Some(ips) if ips.len() == values.len() => Answer::Proxied(ips),
-                None if values == *records.values() => Answer::Exact { ttl, values },
-                _ => Answer::Different(values),
-            }
-        }
-    }
 }

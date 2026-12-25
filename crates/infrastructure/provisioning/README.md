@@ -100,9 +100,11 @@ Every change starts once the changes it needs are done. A failure withholds its 
 - `Run::limit` bounds the changes at work in each scope, and `limits` holds exceptions
 - `Step::settle_part` completes or fails one part. A part that its change leaves open runs by itself afterwards, or is withheld when the change failed
 - `Step::idle` waits for something else to finish. It gives up its place in the scope while it waits
+- `Step::pause` does the same for a length of time, cut to what is left of the change
 - `Step::bounded` keeps the place, for work that can be dropped when the run stops or the time of the change ends
+- `Step::remaining` returns the time that is left, or refuses once the run stopped or that time is over. Ask it before an order that cannot be taken back
 - `Change::within` limits how long one change waits
-- Any type can be the failure of a change. A run that keeps records needs an `Error`, whose text it records
+- Any type that converts from `ChangeError` can be the failure of a change. A run that keeps records needs an `Error`, whose text it records
 - Cancelling `Run::stop` starts nothing new and ends each wait. Submissions under way still get their reply recorded
 - `Run::settles` records what suppliers show as finished, and submits and waits for nothing. Unrecorded changes still run
 - Supplier calls borrow their inputs, so run an execution on the task that made it, or on a `LocalSet`
@@ -139,7 +141,7 @@ Creations are found again by their owner, which is the request ID. After a lost 
 | :-----: | :----------- | :------------------------------------------------------------- | :--------------------------------------------- |
 |  [01]   | `Stale`      | Record or live resource changed since the review               | Plan again                                     |
 |  [02]   | `Open`       | Another order of the address may exist at its supplier         | Finish or settle that one                      |
-|  [03]   | `Unfinished` | Supplier accepted it, and the run or its time limit ended      | Execute again                                  |
+|  [03]   | `Unfinished` | Its result is open, and `Pending` tells why                    | Execute again                                  |
 |  [04]   | `Unresolved` | No answer, no visible object, and a repeat could make a second | `Record::decide` with the object, or as absent |
 |  [05]   | `Rejected`   | Supplier refused it after accepting it                         | Correct the change                             |
 |  [06]   | `Unrecorded` | Claim ended or its store cannot be written                     | Claim again, then execute again                |
