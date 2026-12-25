@@ -37,6 +37,8 @@ pub enum Refusal {
 pub enum ProviderError {
     #[error(transparent)]
     Unconfirmed(Box<Self>),
+    #[error("no credential was issued: {0}")]
+    Unissued(#[source] Box<Self>),
     #[error("{provider} cannot use {resource}: {refusal}")]
     Refused { provider: Provider, resource: String, refusal: Refusal },
     #[error("{provider} returned {defect} for {resource}")]
@@ -85,10 +87,14 @@ impl ProviderError {
     #[must_use]
     pub fn mutation(self) -> Self {
         let is_rejected = match &self {
-            Self::Unconfirmed(_) | Self::Client(_) | Self::Refused { .. } => true,
+            Self::Unconfirmed(_) | Self::Unissued(_) | Self::Client(_) | Self::Refused { .. } => true,
             Self::Exchange { source, .. } if Answer::of(source).is_unsent => true,
             Self::Sdk { source, .. } if Answer::of(source.as_ref()).is_unsent => true,
-            _ => self.status().is_some_and(|status| status == StatusCode::NOT_IMPLEMENTED || status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT),
+            _ => self.status().is_some_and(|status| match status.as_u16() {
+                408 | 499 => false,
+                301 | 307 | 308 | 400..=499 | 501 | 521 | 523 | 525 | 526 => true,
+                _ => false,
+            }),
         };
         if is_rejected { self } else { self.unconfirmed() }
     }
@@ -97,6 +103,7 @@ impl ProviderError {
     pub fn status(&self) -> Option<StatusCode> {
         match self.origin() {
             Self::Answered { status, .. } => Some(*status),
+            Self::Unissued(source) => source.status().filter(|status| matches!(status.as_u16(), 400 | 401 | 403)).map(|_| StatusCode::UNAUTHORIZED),
             Self::Sdk { status, .. } => *status,
             _ => None,
         }
