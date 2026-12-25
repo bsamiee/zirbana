@@ -1,21 +1,10 @@
 # [MANAGED_DATABASES]
 
-`zirbana-managed-databases` manages database servers a cloud runs, from the offer to the final backup. PostgreSQL and Valkey share one server model.
+`zirbana-managed-databases` orders, resizes, restores and removes database servers at AWS, Azure, Google Cloud and DigitalOcean through one interface. It runs PostgreSQL at all four, and Valkey at DigitalOcean.
 
-Each server and connection pool follows the `Supplier` contract of [`zirbana-accounts`](../../cloud/accounts/README.md), so finding, adopting, creating, changing and removing one works as it does for a machine or a disk.
+No operation was ever sent to a real account. Tests run against simulated suppliers, so try an order, a restore and a removal in an account of your own before you depend on them.
 
-## [01]-[PROVIDERS]
-
-Each provider is a feature. No feature is on by default.
-
-| [INDEX] | [FEATURE]      | [ACCOUNT]             | [SERVICE]                               | [POOLS] | [RESTORES_FROM]       |
-| :-----: | :------------- | :-------------------- | :-------------------------------------- | :-----: | :-------------------- |
-|  [01]   | `aws`          | `aws::Account`        | RDS                                     |   No    | Backup, point in time |
-|  [02]   | `azure`        | `azure::Subscription` | Database for PostgreSQL Flexible Server |   No    | Backup, point in time |
-|  [03]   | `digitalocean` | `digitalocean::Team`  | Managed Databases                       |   Yes   | Backup, point in time |
-|  [04]   | `google`       | `google::Project`     | Cloud SQL                               |   No    | Backup                |
-
-## [02]-[CREATE_A_SERVER]
+## [01]-[ORDER]
 
 ```toml
 [dependencies]
@@ -25,15 +14,20 @@ zirbana-accounts = { version = "0.0.0", features = ["digitalocean"] }
 zirbana-managed-databases = { version = "0.0.0", features = ["digitalocean"] }
 ```
 
+Order a PostgreSQL server that one Droplet can reach, and wait until it accepts connections:
+
 ```rust
 use std::collections::BTreeSet;
-use tokio::time::{Duration, sleep};
+use std::error::Error;
+use std::time::Duration;
+
+use tokio::time::sleep;
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Client, Team};
-use zirbana_accounts::{Lookup, ProviderError, Supplier};
+use zirbana_accounts::{Lookup, Observation, Supplier};
 use zirbana_managed_databases::servers::{Access, Capacity, Connection, Engine, Origin, Request, Server, Source};
 
-pub async fn orders(token: &str, droplet: &str, owner: Uuid) -> Result<Connection, ProviderError> {
+pub async fn order(token: &str, droplet: &str, owner: Uuid) -> Result<Connection, Box<dyn Error>> {
     let team = Team::new(Client::connect(token)?, Some("fra1".to_owned()));
     let servers: &dyn Supplier<Server> = &team;
     let capacity = Capacity { size: "db-s-2vcpu-4gb".to_owned(), nodes: None, storage_bytes: None };
@@ -46,39 +40,91 @@ pub async fn orders(token: &str, droplet: &str, owner: Uuid) -> Result<Connectio
         network: None,
         sources: Some(&sources),
     };
-    servers.create(request, owner).await?;
+    if servers.made(&request, owner).await?.is_none() {
+        servers.create(request, owner).await?;
+    }
     loop {
         match servers.read(Lookup::Owner(owner)).await? {
-            Some(server) if server.ready => break team.connection(&server, true).await,
+            Some(server) if server.ready => break Ok(team.connection(&server, true).await?),
+            Some(Observation { failure: Some(failure), .. }) => break Err(failure.into()),
             _ => sleep(Duration::from_secs(15)).await,
         }
     }
 }
 ```
 
-`Connection` holds the endpoint, the maintenance database, the administrator where the provider keeps one, and the authorities that verify the server. Without an authority, the certificate chains to a public root.
+Draw `owner` once for each order and store it before you call. Servers are tagged with it, so the same call after an interruption finds the server and buys no second one. `create` returns when the supplier has accepted the order, and billing begins. The server takes minutes until `ready`, and longer when it restores a large backup. DigitalOcean reports no `failure`, so limit the wait yourself.
 
-## [03]-[OPERATIONS]
+`Connection` holds the endpoint, a database to connect to and the certificate authority. Without an authority, the certificate chains to a public root. It holds a login only where the supplier keeps one, at DigitalOcean and for a password that RDS drew. Create databases and roles with [`zirbana-postgres`](../postgres/README.md).
 
-Fields you leave out keep what the provider has or chooses. Fields you state are applied exactly or refused.
+## [02]-[SUPPLIERS]
 
-- `Origin::Empty` makes a new server. `Origin::Backup` and `Origin::Time` copy data, version and logins of another one by its ID
-- Cloud SQL restores backups alone, and RDS restores to a time while the source exists
-- `Origin::Empty` takes the administrator. Azure requires one, Cloud SQL accepts `postgres`, and DigitalOcean issues its own
-- Without an administrator, RDS keeps a generated password in Secrets Manager, where `Access::connection` reads it
-- Without an administrator, Cloud SQL leaves `postgres` without a password
-- `Request::network` places the server on a private network, and `sources` is the exact set that can reach it
-- With an empty set of sources, nobody reaches the server. RDS and DigitalOcean cannot do that and refuse it
-- DigitalOcean clusters without rules are open to every address, and read as `0.0.0.0/0`
-- Azure takes no sources with the order. Send `Change::Admit` once the server is ready.
-- On a private network, Azure servers have no firewall and refuse any set
-- `Change::Resize` sets size, nodes and storage. Storage never shrinks, and a standby stays while `Capacity::nodes` is `None`
-- `Supplier::survey` lists the servers of an account with their holders before you adopt one
-- `Engine::Other` names a server of another engine, which can be read and not created
-- `Server::zone` is where the primary runs now. A failover changes it
-- `Access::backups` lists what `Origin::Backup` accepts, on RDS and Cloud SQL also for a server that is gone
-- Removal on RDS and Cloud SQL takes a final backup first, except of a replica. RDS cannot copy a failed server, and keeps its automated backups
-- Azure restores a removed server for five days, with `Origin::Time` at the time of removal. Give the copy another name
-- DigitalOcean destroys the backups with the cluster
-- `Pool` takes the server, database and user it serves. Its change is its size. `pools::held` reads the pools of one server
-- `offers::Catalog::offer` reads versions, zones, storage, extensions and the price of one node for a size. `warnings` lists what the provider left out
+Each supplier is a feature, and none is on by default. They differ in what a team can lose or leave open:
+
+| [INDEX] | [SUBJECT]       | [AWS]                    | [AZURE]                  | [GOOGLE]           | [DIGITALOCEAN]           |
+| :-----: | :-------------- | :----------------------- | :----------------------- | :----------------- | :----------------------- |
+|  [01]   | Account         | `aws::Account`           | `azure::Subscription`    | `google::Project`  | `digitalocean::Team`     |
+|  [02]   | Service         | RDS                      | Flexible Server          | Cloud SQL          | Managed Databases        |
+|  [03]   | Administrator   | Yours, or drawn by RDS   | Yours, required          | `postgres`         | Drawn by the supplier    |
+|  [04]   | Nodes           | 1 or 2                   | 1 or 2                   | 1 or 2             | As the size offers       |
+|  [05]   | `sources`       | Security groups          | IPv4 networks            | Networks           | Networks, Droplets, tags |
+|  [06]   | None stated     | Default group of the VPC | Closed                   | Closed             | Open to every address    |
+|  [07]   | Restore to time | While the source exists  | Yes                      | No                 | While the source exists  |
+|  [08]   | After removal   | Final snapshot stays     | Restorable for five days | Final backup stays | Backups are deleted      |
+
+- RDS draws a password when you state no administrator, and keeps it in Secrets Manager
+- Cloud SQL leaves `postgres` without a password when you state none. Set one before you connect. It needs a stated version
+- Azure refuses `sources` in the order. Send `Change::Admit` once the server is ready. A server on a private network has no firewall
+- Empty `sources` close a server at Azure and Google. RDS and DigitalOcean refuse it, as they cannot close one
+- DigitalOcean servers without rules read as `0.0.0.0/0`
+- `Request::network` puts a server on a private network. At RDS it is a subnet group, at Azure a delegated subnet with its DNS zone
+- RDS gets 20 GiB when you state no storage. Elsewhere the supplier chooses
+- `Engine::Other` is refused everywhere but at DigitalOcean, which gets the name as you wrote it
+
+## [03]-[CHANGES]
+
+`Supplier::change` reads the server, compares it, and sends the change only if it differs. Pass what you recorded, the identity and the owner. The [accounts package](../../cloud/accounts/README.md#03-operations) explains how to record, adopt and list servers, which works here as for a machine.
+
+- `Change::Resize` starts at once and not in a maintenance window. Expect sessions to end while the server restarts
+- It never shrinks storage. A smaller number is left out, and a standby stays when `nodes` is `None`
+- `Change::Admit` replaces the whole set of `sources`. Azure opens new rules before it closes old ones, so an interruption leaves both
+- Servers busy with an earlier change refuse the next one. Read them until they are `ready`
+
+When a reply is lost, `ProviderError::rejected` is false and the supplier may have done the work:
+
+| [INDEX] | [LOST_REPLY_OF] | [WHAT_TO_DO]                                                                             |
+| :-----: | :-------------- | :--------------------------------------------------------------------------------------- |
+|  [01]   | `create`        | Ask `made` with the same request and owner. If it finds nothing, send the order again    |
+|  [02]   | `change`        | Send it again. It does nothing if the server has the change, and is refused during it    |
+|  [03]   | `remove`        | Send it again with the same request ID. It does nothing once the server is gone or going |
+
+Suppliers accept a name once, so an order repeated under its name buys no second server.
+
+## [04]-[RESTORE_AND_REMOVE]
+
+Restoring creates another server and leaves the source as it is. Order it with `Origin::Backup` and an ID from `Access::backups`, or with `Origin::Time`. It has data, version and logins of its source, and the size you state.
+
+- Google and RDS list the backups of a server that is gone, so its final copy can be restored
+- For a server removed at Azure, pass `Origin::Time` with the time of removal, within five days
+- At Azure, a restored server starts with the storage of its source and without standby. Resize it afterwards
+- At DigitalOcean, the copy gets the `sources` of its source unless you state others
+- Cloud SQL refuses to restore over a server that exists, as that would replace its data
+
+`Supplier::remove` deletes the server with its data. RDS names the final snapshot `final-<request ID>`, and you pay for it until you delete it. RDS cannot copy a server that failed or is still being created, and keeps its automated backups instead. Replicas are removed without a copy. Copy what you need out of a DigitalOcean server first, as nothing of it stays.
+
+## [05]-[POOLS_AND_OFFERS]
+
+DigitalOcean has connection pools for PostgreSQL. `Supplier<Pool>` creates one in transaction mode for a server, database and user. Its size is the one thing you can change. Pools take no tag, and their name holds the owner instead. `pools::held` lists the pools of one server.
+
+`offers::Catalog::offer` describes a size before you order it: versions, zones, storage, extensions and price of one node. Suppliers leave gaps, which `Offer::warnings` names. Cloud SQL lists neither price nor zones.
+
+## [06]-[PERMISSIONS]
+
+| [INDEX] | [SUPPLIER]     | [CREDENTIAL_NEEDS]                                                                                               |
+| :-----: | :------------- | :--------------------------------------------------------------------------------------------------------------- |
+|  [01]   | `aws`          | Describe, create, restore, modify, delete and tag in RDS, `secretsmanager:GetSecretValue`, `pricing:GetProducts` |
+|  [02]   | `azure`        | Contributor on the resource group, and Reader on the subscription to list servers                                |
+|  [03]   | `google`       | Cloud SQL Admin on the project                                                                                   |
+|  [04]   | `digitalocean` | All `database` scopes with `database:view_credentials`, and `tag:create` to adopt a server                       |
+
+When RDS draws the password, it uses the caller's right to create secrets in Secrets Manager. `pricing:GetProducts` is for offers alone.

@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use core::net::SocketAddr;
 use std::process::ExitCode;
 
 use futures::FutureExt;
@@ -7,6 +7,7 @@ use tokio::net::TcpListener;
 use tokio::signal::unix::SignalKind;
 use zirbana::app::process::Stop;
 use zirbana_deployment::DeploymentError;
+use zirbana_deployment::requests::Reply;
 use zirbana_mcp::Server;
 use zirbana_telemetry::receive::Limits;
 use zirbana_telemetry::{OtlpReceiver, TelemetryStore};
@@ -15,7 +16,14 @@ use zirbana_terminal::program::Runtime;
 
 use crate::arguments::{Project, Serve};
 use crate::errors::CliError;
-use crate::output::{Output, print};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, serde::Serialize, derive_more::Display)]
+#[display("Observation dashboard at http://{http}\n")]
+struct Dashboard {
+    http: SocketAddr,
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -28,7 +36,7 @@ pub(super) fn mcp(project: Project) -> Result<ExitCode, CliError> {
     })
 }
 
-pub(crate) fn telemetry(project: Project, Serve { history, bind, request_bytes, in_flight, request_timeout, format }: Serve) -> Result<ExitCode, CliError> {
+pub(crate) fn telemetry(project: Project, Serve { history, bind, request_bytes, in_flight, request_timeout, mut output }: Serve) -> Result<ExitCode, CliError> {
     let host = project.host()?;
     serving(async {
         let stopped = wait_for_signal([SignalKind::interrupt(), SignalKind::terminate()])?;
@@ -37,10 +45,7 @@ pub(crate) fn telemetry(project: Project, Serve { history, bind, request_bytes, 
         let listening = CliError::during("listen for telemetry");
         let listener = TcpListener::bind(bind).await.map_err(listening)?;
         let address = listener.local_addr().map_err(listening)?;
-        match format.into() {
-            Output::Json => print(format!("{}\n", serde_json::json!({ "http": address })).as_bytes())?,
-            Output::Text => writeln!(io::stderr(), "Observation dashboard at http://{address}").map_err(listening)?,
-        }
+        output.send(&Dashboard { http: address })?;
         let limits = Limits { body_bytes: request_bytes, requests: in_flight, timeout: request_timeout.map_or_else(|| Limits::default().timeout, Into::into) };
         OtlpReceiver::new(store, limits).serve(listener, stopped.map(|_| ())).await.map_err(CliError::during("serve the telemetry receiver"))
     })

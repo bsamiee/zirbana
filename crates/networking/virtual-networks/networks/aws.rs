@@ -38,9 +38,8 @@ impl Networks for Account {
             (!ranges.iter().filter_map(private_block).all_equal()).then_some(Refusal::Unsupported("a VPC holds ranges of one private block, 10/8, 172.16/12 or 192.168/16")),
         ];
         let fault = faults.into_iter().flatten().next().filter(|_| spec.source == Source::Create).map(|refusal| PROVIDER.refuse(ranges.iter().format(", "), refusal));
-        let mut subnets = spec.subnets.iter().filter(|(_, subnet)| subnet.source == Source::Create).map(|(range, _)| range);
-        let misfit = subnets.find(|range| !is_block(range));
-        let misfit = misfit.map(|range| PROVIDER.refuse(range, Refusal::Invalid("a subnet is a /16 to a /28 that starts at its first address, or an IPv6 /44 to /64 in steps of four")));
+        let misfit = spec.subnets.iter().find(|(range, subnet)| subnet.source == Source::Create && !is_block(range));
+        let misfit = misfit.map(|(range, _)| PROVIDER.refuse(range, Refusal::Invalid("a subnet is a /16 to a /28 that starts at its first address, or an IPv6 /44 to /64 in steps of four")));
         fault.or(misfit).or_else(|| looped(PROVIDER, spec)).map_or(Ok(()), Err)
     }
 
@@ -100,19 +99,17 @@ impl Kind<Account> for Network {
     }
 
     async fn create(account: &Account, spec: &NetworkSpec, owner: Uuid) -> Result<Submission, ProviderError> {
-        let primary = spec.prefixes.iter().min_by_key(|range| private_block(range).is_none()).ok_or_else(|| PROVIDER.refuse(owner, "a VPC needs an IPv4 range"))?;
-        let creation = account.writer(account.location()).create_vpc().cidr_block(primary.to_string()).tag_specifications(owner_tags(ResourceType::Vpc, owner));
+        let primary = spec.prefixes.iter().min_by_key(|range| private_block(range).is_none()).map(ToString::to_string);
+        let creation = account.writer(account.location()).create_vpc().set_cidr_block(primary).tag_specifications(owner_tags(ResourceType::Vpc, owner));
         made(creation.send().await.map_err(write_error("create the VPC"))?.vpc.and_then(|vpc| vpc.vpc_id), owner)
     }
 
     async fn apply(account: &Account, found: &Observation<Self>, spec: &&NetworkSpec, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let client = account.writer(&found.location);
-        let additions = spec.prefixes.difference(&found.observed.prefixes).map(async |range| match range {
-            IpNet::V4(range) => {
-                let addition = client.associate_vpc_cidr_block().vpc_id(&found.identity.id).cidr_block(range.to_string());
-                addition.send().await.map(drop).map_err(write_error("add an address range to the VPC"))
-            }
-            IpNet::V6(_) => Err(PROVIDER.refuse(range, Refusal::Unsupported("the provider assigns the IPv6 ranges of a VPC"))),
+        let additions = spec.prefixes.difference(&found.observed.prefixes).map(async |range| {
+            range.addr().is_ipv4().ok_or_else(|| PROVIDER.refuse(range, Refusal::Unsupported("the provider assigns the IPv6 ranges of a VPC")))?;
+            let addition = client.associate_vpc_cidr_block().vpc_id(&found.identity.id).cidr_block(range.to_string());
+            addition.send().await.map(drop).map_err(write_error("add an address range to the VPC"))
         });
         each(false, additions).await.map(|_| None)
     }
