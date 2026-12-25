@@ -19,6 +19,6 @@
         { "id": "app:pages", "source": { "files": { "folder": "./pages" } }, "aliases": [{ "refused": "app:guide" }] }
     ],
     "environments": [
-        { "id": "environment:production", "zone": { "refused": { "cloudflare.zone": { "id": "zone:example.com", "aliases": ["zone:example.org"] } } } }
+        { "id": "environment:production", "apps": ["app:shop"], "zone": { "refused": { "cloudflare.zone": { "id": "zone:example.com", "aliases": ["zone:example.org"] } } } }
     ]
 }
