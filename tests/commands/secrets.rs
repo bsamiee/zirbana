@@ -243,6 +243,7 @@ fn every_tool_is_asked_with_secrets() -> io::Result<()> {
     &["state", "inspect", "production"],
     "journal"
 )]
+#[case::duty_of_a_service(json!({}), &["internal", "maintain", "--help"], "ZIRBANA_MAINTENANCE")]
 fn what_is_refused_or_explained_names_the_place_of_a_secret_and_never_its_value(#[case] declared: Value, #[case] arguments: &[&str], #[case] place: &str) -> io::Result<()> {
     let project = Project::declaring(&format!("...{declared}"))?;
     let answer = Answer::of(project.engine(arguments).args(PROBED.iter().filter(|_| arguments.first() == Some(&"telemetry"))).env("ZIRBANA_MAINTENANCE", "confidential-word"))?;
