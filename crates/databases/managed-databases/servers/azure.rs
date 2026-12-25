@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use azure_core::http::{Method, Url};
+use futures::future::{OptionFuture, join};
 use futures::{StreamExt, TryStreamExt, stream};
 use ipnet::{IpNet, Ipv4Subnets};
-use itertools::Itertools;
 use jiff::Timestamp;
 use secrecy::ExposeSecret;
 use serde::de::DeserializeOwned;
@@ -14,10 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{Resource, ResourceType, Subscription};
-use zirbana_accounts::{Kind, Location, Observation, Operation, Provider, ProviderError, Refusal, Submission};
+use zirbana_accounts::{Kind, Observation, Operation, Provider, ProviderError, Refusal, Submission, present};
 
-use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Origin, Request, Role, Server, Source, State, check_engine, has_standby, reachable};
-use crate::offers::azure::{SERVERS, Sku, compute, regional_capabilities};
+use super::{Access, Backup, Capacity, Change, Connection, Endpoint, Engine, Login, Origin, Request, Role, Server, Source, State, check_engine, has_standby, reachable};
+use crate::offers::azure::{SERVERS, compute, regional_capabilities};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -81,12 +81,8 @@ impl FirewallRule {
             Ipv4Subnets::new(self.start, self.end, 0).map(|network| Source::Network(network.into())).collect()
         }
     }
-}
 
-impl TryFrom<&Source> for FirewallRule {
-    type Error = ProviderError;
-
-    fn try_from(source: &Source) -> Result<Self, ProviderError> {
+    fn admitting(source: &Source) -> Result<Self, ProviderError> {
         match source {
             Source::Tag(tag) if tag == EVERY_AZURE_ADDRESS => Ok(Self { start: Ipv4Addr::UNSPECIFIED, end: Ipv4Addr::UNSPECIFIED }),
             Source::Network(IpNet::V4(network)) if network.addr() == network.network() && !network.broadcast().is_unspecified() => Ok(Self { start: network.network(), end: network.broadcast() }),
@@ -103,15 +99,15 @@ impl Kind<Subscription> for Server {
 
     const ENDPOINT: ResourceType = SERVERS;
 
-    fn id(_: &Subscription, _: &Request<'_>, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(None) }
+    fn id(_: &Subscription, request: &Request<'_>, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(request.name.to_owned())) }
 
     async fn observe(subscription: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
         let (id, server) = (native.path()?, native.decode::<FlexibleServer>()?);
         let sources = match server.network.delegated_subnet_resource_id {
             Some(_) => None,
-            None => Some(rules(subscription, id).await?.into_values().flat_map(FirewallRule::sources).collect()),
+            None => present(rules(subscription, id).await)?.map(|held| held.into_values().flatten().collect()),
         };
-        let standby = server.high_availability.mode.filter(|mode| mode != "Disabled");
+        let is_replicated = server.high_availability.mode.is_some_and(|mode| mode != "Disabled");
         let private = server.network.public_network_access.map(|access| access == "Disabled");
         let role = match server.replication_role.as_deref() {
             Some("Primary" | "None") => Role::Primary,
@@ -124,7 +120,7 @@ impl Kind<Subscription> for Server {
             engine: Engine::Postgres,
             edition: None,
             version: server.version.map(|major| server.minor_version.map_or_else(|| major.clone(), |minor| format!("{major}.{minor}"))),
-            capacity: native.sku.as_ref().and_then(|sku| sku.name.clone()).map(|size| Capacity::observed(size, standby.is_some(), server.storage.gibibytes)),
+            capacity: native.sku.as_ref().and_then(|sku| sku.name.clone()).map(|size| Capacity::observed(size, is_replicated, server.storage.gibibytes)),
             state: server.state.map(|state| if state == "Dropping" { State::Deleting } else { State::Native(state) }),
             role,
             zone: server.availability_zone.filter(|zone| !zone.is_empty()),
@@ -133,55 +129,50 @@ impl Kind<Subscription> for Server {
             endpoints: server.fully_qualified_domain_name.map(|host| Endpoint { host, port: 5432, role, private, tls: None }).into_iter().collect(),
             connection_name: None,
         };
-        let created = native.rest.get("systemData").and_then(|system| system.get("createdAt")?.as_str()).or(native.id.as_deref()).map(str::to_owned);
-        let found = native.observe(created, None, observed)?;
-        Ok(Observation { location: Location { zone: None, ..found.location }, ready, failure, ..found })
+        let created = native.rest.get("systemData").and_then(|system| system.get("createdAt")?.as_str()).unwrap_or(id).to_owned();
+        Ok(Observation { ready, failure, ..native.observe(Some(created), None, observed)? })
     }
 
     async fn create(subscription: &Subscription, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         check_engine(&request, PROVIDER)?;
         let Request { name, origin, capacity, network, sources, .. } = request;
-        sources.is_none_or(BTreeSet::is_empty).ok_or_else(|| PROVIDER.refuse(name, Refusal::Unsupported("a server admits networks once it exists")))?;
-        let (version, administrator, restored) = match origin {
+        let is_closed = sources.is_none_or(|stated| stated.is_empty() && network.is_none());
+        is_closed.ok_or_else(|| PROVIDER.refuse(name, Refusal::Unsupported("a public server admits networks once it exists, and a private one has no firewall")))?;
+        let restored = |server: &str, at: Value| {
+            let source = subscription.url(SERVERS, server)?;
+            Ok::<_, ProviderError>((vec![("sourceServerResourceId", source.path().into()), ("pointInTimeUTC", at)], Some(source)))
+        };
+        let (stated, source) = match origin {
             Origin::Empty { administrator: None, .. } => Err(PROVIDER.refuse(name, "creating a server needs its administrator")),
             Origin::Empty { edition: Some(edition), .. } => Err(PROVIDER.refuse(edition, Refusal::Unsupported("Azure has one edition of PostgreSQL, and the size selects its tier"))),
-            Origin::Empty { version, administrator, .. } => Ok((version, administrator, None)),
+            Origin::Empty { version, administrator: Some(Login { user, password }), .. } =>
+                Ok((vec![("version", json!(version)), ("administratorLogin", json!(user)), ("administratorLoginPassword", json!(password.expose_secret()))], None)),
             _ if capacity.storage_bytes.is_some() || has_standby(capacity, PROVIDER)? == Some(true) =>
                 Err(PROVIDER.refuse(capacity, Refusal::Unsupported("a restored server starts with the storage of its source and no standby"))),
-            Origin::Backup { server, backup } => Ok((None, None, Some((subscription.url(SERVERS, server)?, backup.to_owned())))),
-            Origin::Time { server, at } => Ok((None, None, Some((subscription.url(SERVERS, server)?, at.to_string())))),
+            Origin::Backup { server, backup } => restored(server, json!(backup)),
+            Origin::Time { server, at } => restored(server, json!(at)),
         }?;
-        let mode = match &restored {
-            None => "Create",
-            Some((source, _)) => subscription.client.find::<Value>(source).await?.map_or("ReviveDropped", |_| "PointInTimeRestore"),
-        };
-        let (tier, sku) = compute(subscription, regional_capabilities(subscription)?, &capacity.size).await?;
-        let body = json!({
-            "sku": { "name": capacity.size, "tier": tier },
-            "properties": {
-                "createMode": mode,
-                "sourceServerResourceId": restored.as_ref().map(|(source, _)| source.path()),
-                "pointInTimeUTC": restored.as_ref().map(|(_, at)| at),
-                "version": version,
-                "administratorLogin": administrator.map(|login| &login.user),
-                "administratorLoginPassword": administrator.map(|login| login.password.expose_secret()),
-                "storage": storage(capacity.storage_bytes)?,
-                "highAvailability": availability(capacity, &sku)?,
-                "availabilityZone": subscription.location.zone,
-                "network": network.map(|network| json!({ "delegatedSubnetResourceId": network.id, "privateDnsZoneArmResourceId": network.dns_zone })),
-            }
-        });
-        subscription.put::<Self>(name, owner, body).await
+        let original = OptionFuture::from(source.as_ref().map(|url| subscription.client.find::<Value>(url)));
+        let (original, sizing) = join(original, sized(subscription, regional_capabilities(subscription)?, capacity, None)).await;
+        let mode = original.transpose()?.map_or("Create", |held| held.map_or("ReviveDropped", |_| "PointInTimeRestore"));
+        let (sku, standby) = sizing?;
+        let properties = stated.into_iter().chain([
+            ("createMode", json!(mode)),
+            ("storage", json!(storage(capacity.storage_bytes)?)),
+            ("highAvailability", json!(standby)),
+            ("availabilityZone", json!(subscription.location.zone)),
+            ("network", json!(network.map(|network| json!({ "delegatedSubnetResourceId": network.id, "privateDnsZoneArmResourceId": network.dns_zone })))),
+        ]);
+        subscription.put::<Self>(name, owner, json!({ "sku": sku, "properties": properties.collect::<Value>() })).await
     }
 
     async fn apply(subscription: &Subscription, found: &Observation<Self>, change: &Change<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         match change {
             Change::Resize(capacity) => {
-                let (tier, sku) = compute(subscription, child(subscription, &found.identity.id, &["capabilities"])?, &capacity.size).await?;
-                let keeps_nodes = found.observed.capacity.as_ref().is_some_and(|held| held.nodes == capacity.nodes);
-                let standby = if keeps_nodes { None } else { availability(capacity, &sku)? };
+                let capabilities = child(subscription, &found.identity.id, &["capabilities"])?;
+                let (sku, standby) = sized(subscription, capabilities, capacity, found.observed.capacity.as_ref()).await?;
                 let properties = json!({ "highAvailability": standby, "storage": storage(capacity.growth(found))? });
-                subscription.patch(found, request, json!({ "sku": { "name": capacity.size, "tier": tier }, "properties": properties })).await
+                subscription.patch(found, request, json!({ "sku": sku, "properties": properties })).await
             }
             Change::Admit(sources) => admit(subscription, found, sources, request).await,
         }
@@ -203,10 +194,15 @@ impl Access for Subscription {
 
 fn storage(bytes: Option<NonZero<u64>>) -> Result<Option<Value>, ProviderError> { bytes.map(|bytes| Ok(json!({ "storageSizeGB": PROVIDER.gibibytes::<u32>(bytes)? }))).transpose() }
 
-fn availability(capacity: &Capacity, sku: &Sku) -> Result<Option<Value>, ProviderError> {
-    let unsupported = || PROVIDER.refuse(capacity, Refusal::Unsupported("Azure keeps no standby of this size there"));
-    let mode = has_standby(capacity, PROVIDER)?.map(|standby| if standby { sku.standby() } else { Some("Disabled") });
-    mode.map(|mode| mode.map(|mode| json!({ "mode": mode })).ok_or_else(unsupported)).transpose()
+async fn sized(subscription: &Subscription, capabilities: Url, capacity: &Capacity, held: Option<&Capacity>) -> Result<(Option<Value>, Option<Value>), ProviderError> {
+    let standby = has_standby(capacity, PROVIDER)?.filter(|_| held.is_none_or(|held| held.nodes != capacity.nodes));
+    let is_read = standby == Some(true) || held.is_none_or(|held| !held.size.eq_ignore_ascii_case(&capacity.size));
+    let (tier, supported) = OptionFuture::from(is_read.then(|| compute(subscription, capabilities, &capacity.size))).await.transpose()?.unzip();
+    let mode = match standby {
+        Some(true) => Some(supported.flatten().ok_or_else(|| PROVIDER.refuse(capacity, Refusal::Unsupported("Azure keeps no standby of this size there")))?),
+        stated => stated.map(|_| "Disabled"),
+    };
+    Ok((tier.map(|tier| json!({ "name": capacity.size, "tier": tier })), mode.map(|mode| json!({ "mode": mode }))))
 }
 
 fn child(subscription: &Subscription, server: &str, path: &[&str]) -> Result<Url, ProviderError> {
@@ -220,28 +216,24 @@ where P: DeserializeOwned + Send + 'static {
     subscription.client.list(child(subscription, server, &[kind])?).try_collect().await
 }
 
-async fn rules(subscription: &Subscription, server: &str) -> Result<BTreeMap<String, FirewallRule>, ProviderError> {
+async fn rules(subscription: &Subscription, server: &str) -> Result<BTreeMap<String, BTreeSet<Source>>, ProviderError> {
     let held = children::<FirewallRule>(subscription, server, "firewallRules").await?;
-    held.into_iter().map(|rule| rule.name.clone().zip(rule.properties).ok_or_else(|| rule.incomplete())).collect()
+    held.into_iter().map(|rule| rule.name.clone().zip(rule.properties.map(FirewallRule::sources)).ok_or_else(|| rule.incomplete())).collect()
 }
 
 async fn admit(subscription: &Subscription, found: &Observation<Server>, sources: &BTreeSet<Source>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
     let server = &found.identity.id;
     found.observed.network.is_none().ok_or_else(|| PROVIDER.refuse(server, Refusal::Unsupported("a server on a private network has no firewall")))?;
-    let (kept, closed) = rules(subscription, server).await?.into_iter().partition::<BTreeMap<_, _>, _>(|(_, rule)| rule.sources().is_subset(sources));
-    let admitted = kept.into_values().flat_map(FirewallRule::sources).collect::<BTreeSet<_>>();
-    let opened = sources.difference(&admitted).map(|source| {
-        let rule = FirewallRule::try_from(source)?;
-        Ok((format!("admit-{}-{}", rule.start.to_bits(), rule.end.to_bits()), Some(rule)))
-    });
-    let opened = opened.collect::<Result<Vec<_>, ProviderError>>()?;
-    let changes = closed.into_keys().map(|name| (name, None)).chain(opened).collect::<BTreeMap<_, _>>();
-    let ordered = changes.into_iter().sorted_by_key(|(_, rule)| rule.is_none());
-    stream::iter(ordered)
+    let (kept, closed) = rules(subscription, server).await?.into_iter().partition::<BTreeMap<_, _>, _>(|(_, admitted)| admitted.is_subset(sources));
+    let admitted = kept.into_values().flatten().collect::<BTreeSet<_>>();
+    let opened = sources.difference(&admitted).map(|source| FirewallRule::admitting(source).map(|rule| (format!("admit-{}-{}", rule.start.to_bits(), rule.end.to_bits()), Some(rule))));
+    let opened = opened.collect::<Result<BTreeMap<_, _>, _>>()?;
+    let closed = closed.into_keys().filter(|name| !opened.contains_key(name)).map(|name| (name, None)).collect::<Vec<_>>();
+    stream::iter(opened.into_iter().chain(closed))
         .map(Ok)
         .try_fold(None, async |earlier, (name, rule)| {
-            let (url, body) = (child(subscription, server, &["firewallRules", &name])?, rule.map(|rule| json!({ "properties": rule })));
-            let method = if body.is_some() { Method::Put } else { Method::Delete };
+            let url = child(subscription, server, &["firewallRules", &name])?;
+            let (method, body) = rule.map_or((Method::Delete, None), |rule| (Method::Put, Some(json!({ "properties": rule }))));
             subscription.client.change(method, &url, None, request, body.as_ref()).await.map(|started| started.or(earlier))
         })
         .await
