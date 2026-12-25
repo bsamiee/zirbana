@@ -51,7 +51,7 @@ async fn deploy(image: PinnedImage) -> Result<Option<SocketAddr>, NEVec<DockerEr
 
 After a failure, independent steps still finish. `apply_plan` returns the failures alone, and `advance_plan` also what completed. Observe and plan again to continue.
 
-Nothing locks a project. Another process, or a second run of yours beside one that still runs, takes a replacement under way for an interrupted one and can undo it. Let one change a project at a time.
+Nothing locks a project. Another process, or a second run of yours beside one that still runs, takes a replacement under way for an interrupted one and can undo it. Let one change a project at a time. If you keep a lock or lease for that, pass a closure that asks for it to `Docker::fenced`. It is asked before each write, and its error stops that write as `DockerError::Fenced`. Reads pass, and a replacement that fails is still undone.
 
 ## [02]-[REPLACEMENT]
 
@@ -85,7 +85,7 @@ A dropped replacement goes on in the runtime, so await `Docker::finished` before
 
 ### [02.2]-[KEEP_THE_OLD_VERSION]
 
-`Retention::Keep` leaves the old container until `Docker::settle` decides. `KeepRunning` refuses a replacement that would have to stop it.
+`Retention::Keep` leaves the old container until `Docker::settle` decides. It takes the ID of the new container, so a version that somebody installed since stays as it is. `KeepRunning` refuses a replacement that would have to stop it.
 
 - `Complete` drains and removes the old container, and `RollBack` returns to it and removes the new one
 - `Archive` drains and stops it, and renames it to `<namespace>.retained.<id>`. `Docker::launch` starts it again, with its aliases

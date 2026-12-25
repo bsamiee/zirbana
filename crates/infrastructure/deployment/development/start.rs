@@ -165,6 +165,7 @@ impl<'run> Starting<'run> {
             }
         };
         let Some((docker, daemon)) = reached else { return Ok(()) };
+        let docker = self.claim.fenced(docker);
         let checkout = self.claim.state().checkout.clone().map(|checkout| checkout.bound(&docker, daemon.info.id.as_deref())).transpose()?;
         let binding = self.claim.update(|state| {
             state.checkout = checkout;

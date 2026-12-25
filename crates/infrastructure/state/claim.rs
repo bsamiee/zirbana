@@ -5,6 +5,7 @@ use core::ops::Bound::{Included, Unbounded};
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, MutexGuard, watch};
@@ -139,9 +140,19 @@ impl<A: Address, V: Value> Claim<A, V> {
         if is_written || requires_current { self.require_current().await } else { Ok(()) }
     }
 
-    pub async fn require_current(&self) -> Result<(), StateFailure> {
-        let head = self.environment.open().await?;
-        head.is_some_and(|(_, head)| head.is_held(self.id)).ok_or_else(|| self.environment.ended())
+    pub async fn require_current(&self) -> Result<(), StateFailure> { self.environment.require_held(self.id).await }
+
+    pub fn fence(&self) -> impl Fn() -> BoxFuture<'static, Result<(), StateFailure>> + Send + Sync + use<A, V> {
+        let (environment, id) = (self.environment.clone(), self.id);
+        move || {
+            let environment = environment.clone();
+            Box::pin(async move {
+                match environment.require_held(id).await {
+                    Err(ended @ StateFailure::Ended { .. }) => Err(ended),
+                    Ok(()) | Err(_) => Ok(()),
+                }
+            })
+        }
     }
 
     pub async fn require_basis(&self, planned: &BTreeMap<A, Fingerprint>, carried: impl Fn(&A, &V) -> bool) -> Result<(), StateFailure> {
