@@ -12,7 +12,7 @@ use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{Mutation, Native, Path, resource_path};
 use zirbana_accounts::google::Project;
-use zirbana_accounts::{Discovery, Observation, Operation, Owner, Progress, ProviderError, Refusal, Resource, Standing, Submission, Supplier};
+use zirbana_accounts::{Discovery, Observation, Operation, Owner, ProviderError, Refusal, Resource, Standing, Submission, Supplier};
 
 use super::PROVIDER;
 use crate::networks::{named, part_name};
@@ -53,20 +53,18 @@ impl Supplier<RouteTable> for Project {
         Ok(Some(found).filter(|found| found.owner.is_some() || RouteTable::compare(found, wanted, PROVIDER) == Standing::Settled))
     }
 
-    async fn create(&self, wanted: Routing<'_>, owner: Uuid) -> Result<Submission, ProviderError> { Ok(Submission::new(named(owner), write(self, &wanted, owner, Uuid::new_v4()).await?)) }
+    async fn create(&self, wanted: Routing<'_>, owner: Uuid) -> Result<Submission, ProviderError> { Ok(Submission::new(named(owner), write(self, &wanted, owner).await?)) }
 
-    async fn apply(&self, found: &Observation<RouteTable>, wanted: &Routing<'_>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
-        write(self, wanted, found.owning_request().ok_or_else(|| PROVIDER.refuse(&found.identity.id, "its routes need an owner"))?, attempt).await
+    async fn apply(&self, found: &Observation<RouteTable>, wanted: &Routing<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        write(self, wanted, found.owning_request().ok_or_else(|| PROVIDER.refuse(&found.identity.id, "its routes need an owner"))?).await
     }
 
-    async fn delete(&self, found: &Observation<RouteTable>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn delete(&self, found: &Observation<RouteTable>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         match found.observed.routes.iter().find(|route| route.owned) {
-            Some(route) => withdraw(self, &route.id, attempt).await.map(Some),
+            Some(route) => withdraw(self, &route.id).await.map(Some),
             None => Ok(None),
         }
     }
-
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
 
 async fn candidates(account: &Project, network: &str, tag: &str, owner: Uuid) -> Result<Vec<(Route, u32)>, ProviderError> {
@@ -75,7 +73,7 @@ async fn candidates(account: &Project, network: &str, tag: &str, owner: Uuid) ->
     Ok(candidates.sorted_by(|(left, first), (right, second)| (!left.ready, first, &left.id).cmp(&(!right.ready, second, &right.id))).collect())
 }
 
-async fn write(account: &Project, wanted: &Routing<'_>, owner: Uuid, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
+async fn write(account: &Project, wanted: &Routing<'_>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
     let tag = named(owner);
     let refused = |reason| Err(PROVIDER.refuse(&tag, Refusal::State(reason)));
     let held = candidates(account, wanted.network, &tag, owner).await?;
@@ -87,14 +85,14 @@ async fn write(account: &Project, wanted: &Routing<'_>, owner: Uuid, attempt: Uu
             (_, _, others) if others.iter().any(|(route, _)| !route.owned) => return refused("a route to the destination has another owner"),
             (None, _, []) => {}
             (Some(_), [(route, _)], []) if route.ready => {}
-            (None, _, [(previous, _), ..]) => return withdraw(account, &previous.id, attempt).await.map(Some),
-            (Some(_), [(route, _)], [(previous, _), ..]) if route.ready => return withdraw(account, &previous.id, attempt).await.map(Some),
+            (None, _, [(previous, _), ..]) => return withdraw(account, &previous.id).await.map(Some),
+            (Some(_), [(route, _)], [(previous, _), ..]) if route.ready => return withdraw(account, &previous.id).await.map(Some),
             (Some(NextHop::Address(address)), [], [] | [_]) => {
                 let priority = if other.first().is_some_and(|(_, priority)| *priority == DEFAULT_PRIORITY) { DEFAULT_PRIORITY - 1 } else { DEFAULT_PRIORITY };
                 let body = model::Route::new().set_description(owner).set_network(wanted.network).set_dest_range(destination.to_string()).set_tags([&tag]);
                 let name = part_name(owner, format_args!("{destination} via {address} at {priority}"));
                 let call = body.set_next_hop_ip(address.to_string()).set_priority(priority).insert(Path { place: "", name: &name });
-                return call.submit(account, Uuid::new_v5(&attempt, name.as_bytes())).await.map(Some);
+                return call.submit(account).await.map(Some);
             }
             (Some(NextHop::Address(_)), ..) => return refused("the static routes of one destination are not ready"),
             (Some(_), ..) => return Err(PROVIDER.refuse(&tag, Refusal::Unsupported("a static route needs the address of its next hop"))),
@@ -104,11 +102,11 @@ async fn write(account: &Project, wanted: &Routing<'_>, owner: Uuid, attempt: Uu
     let tags = instance(account, machine).await?.tags.unwrap_or_default();
     let body = Tags::new().set_or_clear_fingerprint(tags.fingerprint).set_items(tags.items.into_iter().chain([tag]));
     let call = SetTagsRequest::new().set_zone(machine.zone.as_deref().unwrap_or_default()).set_instance(&machine.identity.id).set_body(body);
-    call.submit(account, Uuid::new_v5(&attempt, machine.identity.immutable.as_bytes())).await.map(Some)
+    call.submit(account).await.map(Some)
 }
 
-async fn withdraw(account: &Project, name: &str, attempt: Uuid) -> Result<Operation, ProviderError> {
-    model::Route::delete(Path { place: "", name }).submit(account, Uuid::new_v5(&attempt, name.as_bytes())).await
+async fn withdraw(account: &Project, name: &str) -> Result<Operation, ProviderError> {
+    model::Route::delete(Path { place: "", name }).submit(account).await
 }
 
 async fn untagged<'machine>(account: &Project, tag: &str, wanted: &Routing<'machine>) -> Result<Vec<&'machine Machine>, ProviderError> {
