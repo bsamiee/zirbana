@@ -90,17 +90,18 @@ Some work cannot run beside writes and stays in the transaction: exclusion const
 
 Apply refuses a change that loses data, or shows rows to more readers, until `allow` names its kind. That refusal lists each object, as in `requires approval of drop-column at public.orders.note`. Nothing changes in the database or the apps that use it.
 
-| [INDEX] | [ALLOW]             | [PERMITS]                                                          |
-| :-----: | :------------------ | :----------------------------------------------------------------- |
-|  [01]   | `drop-table`        | Drop a table with its rows                                         |
-|  [02]   | `drop-column`       | Drop a column, or an attribute of a composite type                 |
-|  [03]   | `drop-schema`       | Drop a schema. Its tables need `drop-table` too                    |
-|  [04]   | `drop-sequence`     | Drop a sequence, or the identity of a column that stays            |
-|  [05]   | `drop-type`         | Drop an enum, domain, range or composite type                      |
-|  [06]   | `alter-column-type` | Cast every value of a column to another type                       |
-|  [07]   | `restart-sequence`  | Restart a sequence when its position lies outside its new limits   |
-|  [08]   | `expose-rows`       | Disable or no longer force row security, drop a restrictive policy |
+| [INDEX] | [ALLOW]             | [PERMITS]                                                        |
+| :-----: | :------------------ | :--------------------------------------------------------------- |
+|  [01]   | `drop-table`        | Drop a table with its rows                                       |
+|  [02]   | `drop-column`       | Drop a column, or an attribute of a composite type               |
+|  [03]   | `drop-schema`       | Drop a schema. Its tables need `drop-table` too                  |
+|  [04]   | `drop-sequence`     | Drop a sequence, or the identity of a column that stays          |
+|  [05]   | `drop-type`         | Drop an enum, domain, range or composite type                    |
+|  [06]   | `alter-column-type` | Cast every value of a column to another type                     |
+|  [07]   | `restart-sequence`  | Restart a sequence when its position lies outside its new limits |
+|  [08]   | `expose-rows`       | Show rows to more readers                                        |
 
+- Rows show to more readers when row security goes or is no longer forced, a restrictive policy goes or changes, a permissive one that reads comes or changes, or a view loses `security_invoker`
 - Allowed kinds cover every object of the database, at every apply, until you remove them from `allow`
 - Renamed tables and columns count as a drop and a new, empty object. Allowing the drop deletes the values
 - Casts cut values without an error: `varchar(10)` keeps 10 characters, and `date` loses the time
