@@ -1,6 +1,6 @@
 use core::num::NonZero;
 
-use crate::machine::{Offering, ProviderLocation, ProviderScope};
+use crate::machine::{Login, Offering, ProviderLocation, ProviderScope};
 use crate::names::VariableName;
 use crate::provider::ProviderName;
 use crate::schema::record;
@@ -25,6 +25,10 @@ impl Vps {
             scope: ProviderScope { credential: self.credential.as_ref(), location: ProviderLocation::Hostinger { data_center: self.data_center } },
             launches: self.order.is_some(),
             lacks: self.data_center.is_none().then_some("a Hostinger data center"),
+            login: match self.order {
+                Some(Order { post_install_script: Some(_), .. }) => Login::Any,
+                _ => Login::Root,
+            },
             assets: &[],
             ..
         }

@@ -6,18 +6,27 @@
             "id": "environment:production",
             "machines": [
                 { "id": "machine:quote", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } } },
-                { "id": "machine:buy", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1", "launch": { "image": "ubuntu-26-04-x64" } } } },
-                { "id": "machine:nowhere", "capacity": { "refused": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "launch": { "image": "ubuntu-26-04-x64" } } } } },
+                { "id": "machine:buy", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1", "launch": { "image": "ubuntu-26-04-x64" } } }, "connection": { "user": "deploy" } },
+                {
+                    "id": "machine:nowhere",
+                    "capacity": { "refused": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "launch": { "image": "ubuntu-26-04-x64" } } } },
+                    "connection": { "refused": {} }
+                },
                 { "id": "machine:kept", "existing": "481516234", "capacity": { "refused": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1", "launch": { "image": "ubuntu-26-04-x64" } } } } },
                 {
                     "id": "machine:unpaired",
-                    "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1", "launch": { "image": "ubuntu-26-04-x64", "subnet": { "refused": "subnet-1" } } } }
+                    "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1", "launch": { "image": "ubuntu-26-04-x64", "subnet": { "refused": "subnet-1" } } } },
+                    "connection": { "user": "deploy" }
                 },
-                { "id": "machine:paired", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1", "launch": { "image": "ubuntu-26-04-x64", "vpc": "vpc-1", "subnet": "subnet-1" } } } },
+                {
+                    "id": "machine:paired",
+                    "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1", "launch": { "image": "ubuntu-26-04-x64", "vpc": "vpc-1", "subnet": "subnet-1" } } },
+                    "connection": { "user": "deploy" }
+                },
                 {
                     "id": "machine:joined",
                     "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1", "launch": { "image": "ubuntu-26-04-x64", "subnet": "subnet-1" } } },
-                    "connection": { "private": true }
+                    "connection": { "user": "deploy", "private": true }
                 },
                 { "id": "machine:own", "capacity": { "ssh": { "host": "own.internal" } } },
                 { "id": "machine:issued", "adopt": "1", "capacity": { "refused": { "ssh": { "host": "issued.internal" } } } },
@@ -59,6 +68,16 @@
                     "connection": { "user": "deploy" }
                 },
                 { "id": "machine:hostinger", "capacity": { "refused": { "hostinger.vps": { "plan": "kvm-1", "order": { "price": "kvm-1-usd-1y", "template": 1 } } } } },
+                {
+                    "id": "machine:prepaid",
+                    "capacity": { "hostinger.vps": { "plan": "kvm-1", "dataCenter": 1, "order": { "price": "kvm-1-usd-1y", "template": 1 } } },
+                    "connection": { "user": { "refused": "deploy" } }
+                },
+                {
+                    "id": "machine:scripted",
+                    "capacity": { "hostinger.vps": { "plan": "kvm-1", "dataCenter": 1, "order": { "price": "kvm-1-usd-1y", "template": 1, "postInstallScript": 1 } } },
+                    "connection": { "user": "deploy" }
+                },
                 { "id": "machine:incus", "capacity": { "incus.machine": { "endpoint": { "unix": "/run/incus.socket" }, "project": "studio" } } },
                 { "id": "machine:member", "capacity": { "aws.ec2": { "region": "us-east-1", "instanceType": "t3.small", "launch": { "ami": "ami-1", "publicIp": false } } }, "connection": { "user": "ubuntu" } },
                 {

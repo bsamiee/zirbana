@@ -114,7 +114,7 @@ impl Ssh {
 #[record(Default)]
 #[schemars(rename = "MachineConnection", description = "SSH authentication, host verification, and connection settings.")]
 pub struct Connection {
-    #[schemars(description = "Login on a provider's server. Defaults to `root`. AWS, Azure and Google need the login their image or launch supplies.")]
+    #[schemars(description = "Login on a provider's server. Defaults to `root`. AWS needs it stated. Azure, DigitalOcean and Google need one other than `root`, which Hostinger creates only by a post-install script.")]
     pub user: Option<UserName> = None,
     #[schemars(description = "SSH port on a provider's server. Defaults to 22.")]
     pub port: Option<NonZero<u16>> = None,
@@ -273,16 +273,19 @@ pub(crate) struct Offering<'machine> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Login {
     Any,
+    Root,
     Stated,
     Unprivileged,
 }
 
 impl Login {
     fn refused(self, user: Option<&UserName>) -> Option<&'static str> {
-        match (self, user) {
-            (Self::Stated | Self::Unprivileged, None) => Some("needs the login its image or launch supplies, such as `ubuntu`"),
-            (Self::Unprivileged, Some(user)) if *user == UserName::default() => Some("launches with a login that is not `root`. State another name, such as `deploy`"),
-            (Self::Any, _) | (Self::Stated | Self::Unprivileged, Some(_)) => None,
+        let is_root = user.is_none_or(|user| *user == UserName::default());
+        match self {
+            Self::Any => None,
+            Self::Root => (!is_root).then_some("launches with `root` alone. Another login needs a post-install script in the order that creates it"),
+            Self::Stated => user.is_none().then_some("needs the login its image or launch supplies, such as `ubuntu`"),
+            Self::Unprivileged => is_root.then_some("needs a login other than `root`, such as `deploy`, as a new server of this provider accepts no `root`"),
         }
     }
 }

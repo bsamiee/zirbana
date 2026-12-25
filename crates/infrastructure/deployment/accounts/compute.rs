@@ -110,7 +110,7 @@ pub(crate) fn launch(capacity: &Capacity, login: &ServerConnection) -> Option<La
         }
         Capacity::Digitalocean(spec) => {
             let digitalocean::Launch { image, vpc, subnet, ipv6 } = spec.launch.as_ref()?;
-            machines::digitalocean::Launch { image: image.to_string(), vpc: text(vpc), subnet: text(subnet), ipv6: *ipv6 }.into()
+            machines::digitalocean::Launch { image: image.to_string(), vpc: text(vpc), subnet: text(subnet), ipv6: *ipv6, user }.into()
         }
         Capacity::Google(spec) => {
             let google::Launch { image, network, subnetwork, external_ip } = spec.launch.as_ref()?;

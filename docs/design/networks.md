@@ -7,8 +7,8 @@ import { app, backend, environment, machine, node, subnet, vpc } from 'zirbana';
 import { digitalocean } from 'zirbana/digitalocean';
 
 const launch = { image: 'ubuntu-26-04-x64' };
-const front = machine('front', digitalocean.droplet({ region: 'fra1', size: 's-1vcpu-1gb', launch }));
-const data = machine('data', digitalocean.droplet({ region: 'fra1', size: 's-2vcpu-4gb', launch }));
+const front = machine('front', digitalocean.droplet({ region: 'fra1', size: 's-1vcpu-1gb', launch }), { connection: { user: 'deploy' } });
+const data = machine('data', digitalocean.droplet({ region: 'fra1', size: 's-2vcpu-4gb', launch }), { connection: { user: 'deploy' } });
 const main = vpc('main', ['10.20.0.0/16'], subnet('10.20.1.0/24', { machines: [front, data] }), {
     provider: digitalocean.vpc('fra1'),
     operators: ['198.51.100.0/24'],
@@ -26,7 +26,7 @@ After an `apply`, these programs listen on a machine:
 | [INDEX] | [PROGRAM]                       | [ADDRESS]                                               |
 | :-----: | :------------------------------ | :------------------------------------------------------ |
 |  [01]   | Proxy, port 80                  | Every address, once a public route has no tunnel        |
-|  [02]   | Proxy, port 443                 | The same, with `acme`                                   |
+|  [02]   | Proxy, port 443                 | Same, with `acme`                                       |
 |  [03]   | Proxy, port 8081                | Private addresses in subnets of a `vpc`                 |
 |  [04]   | Process                         | `127.0.0.1`                                             |
 |  [05]   | Database or other service       | `127.0.0.1`                                             |
@@ -74,7 +74,7 @@ Servers join their subnet when they are created. If you declare a running server
 
 `nat({ size, address })` gives a DigitalOcean subnet its way out. With `address`, an unassigned IPv4 address of your account, others always see that one. Plans show its cost as unknown.
 
-AWS networks get an internet gateway, and new machines in them a public IPv4 address unless `publicIp` is `false`. Only DigitalOcean has a NAT gateway here. At the others, a machine without a public address needs an exit of your own, as the engine installs Docker and pulls images on it.
+AWS networks get an internet gateway, and new machines in them a public IPv4 address unless `publicIp` is `false`. The route to that gateway stands in the main route table, so subnets that somebody else adds to the network reach the internet too. Only DigitalOcean has a NAT gateway here. At the others, a machine without a public address needs an exit of your own, as the engine installs Docker and pulls images on it.
 
 ## [04]-[PRIVATE_PATHS]
 
