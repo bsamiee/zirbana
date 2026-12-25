@@ -41,7 +41,7 @@ Each app commits by itself. If one fails, its previous containers and routes com
 
 ## [03]-[INTERRUPTION]
 
-Ctrl-C, `SIGTERM` and the end of `timeout` stop a run in order. No further change starts, orders under way get ten seconds to record their reply, and each unreleased app returns to its previous version. Runs that are killed, or lose their power or terminal, cannot do this. Start long ones in `tmux` or on a runner.
+Ctrl-C, `SIGTERM` and the end of `timeout` stop a run in order. No further change starts, orders under way get ten seconds to record their reply, and each unreleased app returns to its previous version. Commands that still run on a server get `TERM`, and the engine waits for that before it exits, at most the `connection.timeout` of the machine. Another signal ends this wait. Runs that are killed, or lose their power or terminal, cannot do this. Start long ones in `tmux` or on a runner.
 
 | [INDEX] | [PART]                  | [LEFT_BEHIND]                | [NEXT_APPLY]                                      |
 | :-----: | :---------------------- | :--------------------------- | :------------------------------------------------ |
@@ -158,17 +158,18 @@ Take a declaration out of the definition to remove it. `apply` for the whole env
 |  [05]   | Network, subnet, tunnel, reserved address | Stays                      | Removed                      |
 |  [06]   | Managed server, disk, snapshot, image     | Stays                      | With `--delete`              |
 |  [07]   | Machine at a provider                     | Stays, and costs money     | With `retireMachine`         |
-|  [08]   | Object under `existing`                   | Forgotten, never touched   | Never touched                |
-|  [09]   | Object under `adopt`                      | Stays                      | With `--delete`              |
-|  [10]   | Object under `protect`                    | Stays                      | Stays until `protect` is off |
+|  [08]   | Server you own                            | Stays                      | Emptied, and runs on         |
+|  [09]   | Object under `existing`                   | Forgotten, never touched   | Never touched                |
+|  [10]   | Object under `adopt`                      | Stays                      | With `--delete`              |
+|  [11]   | Object under `protect`                    | Stays                      | Stays until `protect` is off |
 
-Provider machines are deleted once [`retireMachine`](machines.md#08-retirement) names them. If DNS records led to one, `destroy` first waits until their TTL has passed.
+Servers you own [run on after they are emptied](machines.md#09-servers_you_keep). Provider machines are deleted once [`retireMachine`](machines.md#08-retirement) names them. If DNS records led to one, `destroy` first waits until their TTL has passed.
 
 `destroy --workloads` stops an environment, removes the images of its releases and keeps its machines, managed servers and volumes. It also gives an unfinished release up, which every other `destroy` refuses to touch.
 
 `destroy --apply` and saved removals leave alone what changed since they were planned. The `next:` line then names the `destroy` that plans the same removal again, with its `--workloads` or each `--delete`.
 
-Keep a machine in the definition until nothing is left on it. If you took it out too early, `destroy` names what it holds, keeps service containers and provider machines, and exits with status 69. Declare the machine again to continue.
+Keep an ordered machine in the definition until nothing is left on it. If you took it out too early, `destroy` names what it holds, keeps service containers and provider machines, and exits with status 69. Declare the machine again to continue.
 
 To close an environment for good, take out its apps, delete their data and retire its machines, in this order. Take `environment(...)` itself out last. No command can reach an environment that the definition does not name, and nothing reports what still runs there.
 

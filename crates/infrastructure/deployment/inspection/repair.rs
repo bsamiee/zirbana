@@ -27,7 +27,7 @@ use crate::apply::{completed, execute};
 use crate::changes::{self, acquisition, change, made, taken};
 use crate::host::{Host, Run};
 use crate::ingress::{Publication, publications};
-use crate::machines::connections::{Connections, enrolled};
+use crate::machines::connections::Connections;
 use crate::machines::servers;
 use crate::operator::Operator;
 use crate::ownership::{WorkloadLabel, labelled, unit_name};
@@ -326,7 +326,7 @@ pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Na
             _ => {
                 let identities = Identities::of(state, step);
                 let opening = async { if is_direct { connections.open(machine, identities).await } else { servers::first_login(connections, machine, identities).await } };
-                let ssh_host_key = enrolled(machine, state, &step.bounded(Box::pin(opening)).await??)?;
+                let ssh_host_key = connections.enrolled(machine, state, &step.bounded(Box::pin(opening)).await??).await?;
                 let is_known = state.hosts.get(name) == Some(&ssh_host_key);
                 if !is_known {
                     servers::record_host(claim, name, ssh_host_key.clone()).await?;

@@ -13,7 +13,12 @@ Programs that use it need nightly Rust and a Tokio runtime with I/O and time ena
 |  [03]   | `process::Group::capture` | Pipes, copied to writers of the caller   | `TERM` to its process group, `KILL` after `grace` |
 |  [04]   | `console::Console`        | User's terminal, for a remote program    | Decided by the transport                          |
 
-Use `Group::capture` for a program that needs time to clean up. When a program ends by itself, the processes it left behind run on. If your own process is killed with `SIGKILL`, nothing stops the program.
+Use `Group::capture` for a program that needs time to clean up. When a program ends by itself, the processes it left behind run on.
+
+`run` and `Group::capture` also end the program when your own process is killed with `SIGKILL`. A shell they start beside it then sends `TERM` to the processes of the table, and `KILL` after `grace`. This needs `sh`, and for `run` on macOS also `ps`.
+
+- `run` tells that shell the ID of the program once it has started. A kill in the instant before leaves the program running
+- Nothing stops the programs of `Process` and `Group::spawn` after such a kill
 
 ## [02]-[RUN_ON_A_TERMINAL]
 
@@ -29,14 +34,14 @@ use zirbana_terminal::process::{ExitStatus, run};
 async fn test() -> Result<ExitStatus, Box<dyn std::error::Error>> {
     let mut command = Command::new("cargo");
     command.args(["test", "--workspace"]);
-    match run(command, sleep(Duration::from_mins(10))).await? {
+    match run(command, Duration::from_secs(10), sleep(Duration::from_mins(10))).await? {
         Ok(status) => Ok(status),
         Err(()) => Err("the tests took longer than ten minutes".into()),
     }
 }
 ```
 
-`run` returns the status of the program, or the value of the future if that completes first. The program gets your standard streams, or those the `Command` states. In a terminal it runs in the foreground beside your own process, so keys, sizes and job control reach it as from a shell.
+`run` returns the status of the program, or the value of the future if that completes first. Its `grace`, here ten seconds, counts only when your own process is killed. The program gets your standard streams, or those the `Command` states. In a terminal it runs in the foreground beside your own process, so keys, sizes and job control reach it as from a shell.
 
 - Ctrl+C reaches the program and its children. `TERM` and `HUP` sent to your process reach the program alone
 - After the first `run`, these signals no longer end your own process. Wait for them with `process::wait_for_signal`

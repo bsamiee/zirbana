@@ -15,6 +15,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use tokio::process::Command;
 use zirbana_accounts::aws_sdk::AccessKey;
+use zirbana_deployment::machines::daemons::service_prefix;
 use zirbana_docker_tests::{Store, docker as native, store};
 use zirbana_faults::{Broken, Fault, Line, sweep};
 use zirbana_object_storage::{AddressingStyle, ObjectStorage};
@@ -425,6 +426,33 @@ async fn a_docker_that_stops_answering_after_the_release_leaves_the_result_of_th
     machine.disconnect()?;
     let report = applying.await?;
     assert_eq!((&report.released, report.failures.is_empty()), (&BTreeSet::from(["web".to_owned()]), false), "{report:?}");
+    Ok(())
+}
+
+// --- [MACHINES]
+
+#[tokio::test]
+async fn a_server_of_the_team_that_left_the_definition_is_emptied_and_keeps_data_until_it_is_named() -> Result<(), Box<dyn Error>> {
+    const DATA: &str = "app:web/database:db";
+    let machine = Machine::start("departed").await?;
+    let units = || machine.exec(&["find", "/etc/systemd/system", "-name", &format!("{}*", service_prefix(&machine.project))]);
+    machine.define(&json!([holding("web", &json!({ "db": { "postgres": {} } }))]), &json!({ "daemons": [{ "id": "daemon:agent", "command": ["sleep", "infinity"] }] }))?;
+    machine.converge().await?;
+    let stored = machine.volumes().await?;
+    assert_eq!((units()?.is_empty(), stored.len()), (false, 1));
+
+    machine.define(&json!([]), &json!({ "machines": [] }))?;
+    machine.converge().await?;
+    let review = printed(&machine.engine(&["destroy", "production"]).output().await?);
+    assert!(review.contains(&format!("unit {}agent", service_prefix(&machine.project))) && review.contains("Docker stays, as the engine did not install it"), "{review}");
+    assert_eq!((units()?.is_empty(), machine.running().await?.is_empty()), (false, false), "a review changes nothing");
+
+    for (named, left) in [(&[][..], &stored), (&[DATA], &BTreeSet::new())] {
+        let removed = removal(&machine, named).output().await?;
+        let is_recorded = !machine.state().await?.hosts.is_empty();
+        let found = (removed.status.success(), units()?, machine.running().await?.len(), machine.volumes().await?, is_recorded);
+        assert_eq!(found, (true, String::new(), 0, left.clone(), !left.is_empty()), "after {named:?} was named: {}", printed(&removed));
+    }
     Ok(())
 }
 

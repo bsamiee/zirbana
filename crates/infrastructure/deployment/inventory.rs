@@ -123,6 +123,8 @@ pub enum Stays {
     Protected(Address),
     #[display(" as it is, and the next complete `apply` forgets it")]
     Read,
+    #[display(" as it is until `destroy` empties it")]
+    Former,
 }
 
 impl Stays {

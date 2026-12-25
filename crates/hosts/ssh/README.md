@@ -56,9 +56,10 @@ After `SshError::HostKey`, compare the presented fingerprint with the host over 
 
 `Auth` signs in with a key, with an OpenSSH certificate and its key, or with an identity of an SSH agent. Passwords, one-time codes and the file `~/.ssh/config` are not supported.
 
+- `open` tries the next address of a host name after 250 ms, or at once when one fails, and uses the first that connects
 - `jump` connects through another `Client`
 - `max_sessions` is 10, and further commands wait. State `MaxSessions` of the server when it is lower
-- `hold` starts a command that stays, such as `journalctl --follow`, so that it does not take the last session from others
+- `hold` starts a command that stays, such as `journalctl --follow`, on another connection when no second session is free
 
 Connections stay open until their last `Client`, process, forward and stream is dropped.
 
@@ -70,7 +71,7 @@ Connections stay open until their last `Client`, process, forward and stream is 
 
 Commands are lists of words, quoted for POSIX shells and `fish`, so start `sh -c` for a pipeline. `run` and `exec` hold stdout whole in memory and shorten stderr in the middle.
 
-Dropping a call sends `TERM` to its command. Commands that ignore it run on, and so does every command on OpenSSH before 7.9, which does not deliver the signal. Call `disconnect` before your program ends, because it waits for these signals.
+Dropping a call sends `TERM` to its command. Commands that ignore it run on, and so does every command on OpenSSH before 7.9, which does not deliver the signal. Call `disconnect` before your program ends, because it waits for these signals. State one `ConnectionGroup` as `group` of all your clients to call it once for all of them, with the connections that `reconnect`, `hold` and `jump` open themselves.
 
 ## [05]-[LOST_CONNECTION]
 
@@ -82,6 +83,8 @@ After `SshError::NoExitStatus` with the reason `NoExitStatus::Missing`, the comm
 
 - `direct` opens one stream to a TCP address or a Unix socket that the host reaches
 - `forward_local` listens here and connects there
-- `forward_remote` listens on the host and connects to an address or Unix socket that this computer reaches
+- `forward_remote` listens on the host at a TCP address or Unix socket, and connects to one that this computer reaches
 
 Keep the `Forward` for as long as you need it, because dropping it ends the listener and its connections. Forwards also end with their connection, which completes `Forward::ended`. `reconnect` does not open them again.
+
+On OpenSSH, only the login user and `root` can connect to a forwarded socket, unless `StreamLocalBindMask` admits others. Released versions leave its file behind and refuse a path that exists. `close` does not delete the file, as another program can have taken the path. Delete it before you forward there again, or set `StreamLocalBindUnlink yes` on the server.

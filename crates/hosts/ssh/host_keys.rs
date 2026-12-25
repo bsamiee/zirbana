@@ -46,6 +46,9 @@ impl HostKeyPolicy {
         reading.await.map_err(io::Error::from)?
     }
 
+    #[must_use]
+    pub fn revokes(&self, key: &KeyData) -> bool { self.revoked.iter().any(|revoked| revoked.key_data() == key) }
+
     pub(crate) const fn accepts_any(&self) -> bool { self.accepts_new && self.keys.is_empty() && self.authorities.is_empty() }
 
     pub(crate) fn preferred(&self, preferred: Preferred) -> Preferred {
@@ -58,10 +61,9 @@ impl HostKeyPolicy {
 
     pub(crate) fn verify(&self, host: &str, presented: &PublicKeyOrCertificate) -> Result<(), SshError> {
         let (key, certificate) = (presented.public_key(), presented.certificate());
-        let among = |keys: &[PublicKey], stated: &KeyData| keys.iter().any(|held| held.key_data() == stated);
-        let is_revoked = iter::chain([key.key_data()], certificate.map(Certificate::signature_key)).any(|stated| among(&self.revoked, stated));
+        let is_revoked = iter::chain([key.key_data()], certificate.map(Certificate::signature_key)).any(|stated| self.revokes(stated));
         let certified = certificate.map(|certificate| self.certified(host, certificate));
-        let is_trusted = matches!(certified, Some(Ok(()))) || among(&self.keys, key.key_data()) || self.accepts_any();
+        let is_trusted = matches!(certified, Some(Ok(()))) || self.keys.iter().any(|held| held.key_data() == key.key_data()) || self.accepts_any();
         (is_trusted && !is_revoked).ok_or_else(|| SshError::HostKey {
             host: host.to_owned(),
             presented: Box::new(key.fingerprint(HashAlg::Sha256)),

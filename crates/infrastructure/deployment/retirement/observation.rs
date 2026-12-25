@@ -200,14 +200,16 @@ impl<'run> Observing<'run> {
         let claimed = self.runtime.view.volumes.iter().filter(|volume| self.project().owns(Some(&volume.labels))).map(|volume| (volume.name.as_str(), labelled(Some(&volume.labels), Label::Name)));
         let staying = judged.iter().filter(|held| held.verdict.is_err()).flat_map(|held| self.runtime.view.storage(held.container).removed.into_iter().map(|volume| (volume, Some(held.name))));
         let kept = claimed.chain(staying).collect::<BTreeMap<_, _>>().into_iter().map(|(name, owner)| {
-            let reason = self.stored(name).map_or_else(|| Reason::Unrecorded(owner.map(str::to_owned)), Reason::Data);
+            let reason = self.inputs.owners(self.state, name).map_or_else(|| Reason::Unrecorded(owner.map(str::to_owned)), Reason::Data);
             Outcome::kept(Target::Volume { machine: self.machine.clone(), name: name.to_owned() }, reason)
         });
         kept.collect()
     }
+}
 
-    fn stored(&self, volume: &str) -> Option<BTreeSet<Address>> {
-        let (name, held) = self.state.services.instances.iter().find(|(name, _)| self.project().container_name(name) == volume)?;
+impl Inputs<'_> {
+    pub(super) fn owners(&self, state: &Snapshot, volume: &str) -> Option<BTreeSet<Address>> {
+        let (name, held) = state.services.instances.iter().find(|(name, _)| self.operator.project.container_name(name) == volume)?;
         let owners = held.ownership.iter().flat_map(|held| held.shares.values()).cloned().collect::<BTreeSet<_>>();
         let whole = owners.is_empty().then(|| held.address(name).child(Segment::Runtime));
         Some(whole.into_iter().chain(owners).collect())

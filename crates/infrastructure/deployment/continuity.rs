@@ -228,14 +228,16 @@ impl fmt::Display for Recovery {
             Rehearsal::Postgres { source, restored: VerifiedRestore { relations, rows, large_objects, changed } } => {
                 writeln!(
                     out,
-                    "Restored `{database}` as captured on cluster {} at {}{place}. It holds {relations} relations, {rows} rows and {large_objects} large objects. Rows, large objects, sequences and locale match the source, and PostgreSQL consistency checks passed.",
+                    "Restored `{database}` as captured on cluster {} at {}{place}. It holds {relations} relations, {rows} rows and {large_objects} large objects. \
+                     Rows, large objects, sequences and locale match the source, and PostgreSQL consistency checks passed.",
                     source.system, source.captured
                 )?;
                 changed.iter().try_for_each(|difference| writeln!(out, "{difference}"))
             }
             Rehearsal::Valkey { source: Dataset { engine, captured, .. }, keys } => writeln!(
                 out,
-                "Restored `{database}` as captured on {engine} at {captured}{place}. The checksum of the copy matches, and the server loaded {keys} keys. Their number at the source is unknown, as apps went on writing."
+                "Restored `{database}` as captured on {engine} at {captured}{place}. \
+                 The checksum of the copy matches, and the server loaded {keys} keys. Their number at the source is unknown, as apps went on writing."
             ),
         }
     }
