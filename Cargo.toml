@@ -124,7 +124,6 @@ shlex               = { version = "2.0.1", default-features = false, features = 
 
 bollard                = { version = "0.22.0", default-features = false }
 bollard-buildkit-proto = { version = "0.10.0", default-features = false }
-bollard-stubs          = { version = "1.57.0-rc.29.10.0", default-features = false }
 docker_credential      = { version = "1.4.0", default-features = false }
 oci-client             = { version = "0.20.0", default-features = false, features = ["rustls-tls"] }
 oci-spec               = { version = "0.10.0", default-features = false, features = ["distribution", "image"] }
