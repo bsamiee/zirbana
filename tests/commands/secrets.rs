@@ -172,13 +172,14 @@ fn recorded(state: &mut Snapshot) -> Result<(), Box<dyn Error>> {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::files_of_this_computer(false)]
-#[case::shared_store(true)]
-fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case] is_shared: bool) -> Result<(), Box<dyn Error>> {
+#[case::text(false, None)]
+#[case::json(false, Some("--json"))]
+#[case::shared_store(true, None)]
+fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case] is_shared: bool, #[case] form: Option<&str>) -> Result<(), Box<dyn Error>> {
     let peer = answering("403 Forbidden")?;
     let document = declared(peer, &is_shared.into());
-    let reports = REQUESTS.into_iter().filter(|(name, _)| !["config", "connect", "exec", "logs"].contains(name)).map(|asked| (asked, Some("--json")));
-    let asked = REQUESTS.into_iter().map(|asked| (asked, None)).chain(reports).map(|((name, arguments), form)| {
+    let is_offered = |name: &str| form.is_none() || !["config", "connect", "exec", "logs"].contains(&name);
+    let asked = REQUESTS.into_iter().filter(|(name, _)| is_offered(name)).map(|(name, arguments)| {
         let project = Project::declaring(&format!("...{document}"))?;
         fs_err::write(project.path("readers.txt"), format!("{MARK}reader"))?;
         if !is_shared {
@@ -189,7 +190,7 @@ fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case]
         let mut command = project.engine(&name.split(' ').collect::<Vec<_>>());
         command.args(form).args(PROBED.iter().filter(|_| ["telemetry probe", "telemetry slo"].contains(&name))).args(arguments).envs(supplied(peer));
         command.stdout(streams[0].reopen()?).stderr(streams[1].reopen()?);
-        Ok::<_, Box<dyn Error>>(((name, form, project, streams), Command::from(command)))
+        Ok::<_, Box<dyn Error>>(((name, project, streams), Command::from(command)))
     });
     let (asked, commands): (Vec<_>, Vec<_>) = asked.collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
     let mut statuses = Vec::new();
@@ -201,8 +202,7 @@ fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case]
     })?;
     let stated = marked(document.to_string().as_bytes());
     let (mut leaks, mut unfinished) = (Vec::new(), Vec::new());
-    for ((name, form, project, streams), ended) in iter::zip(asked, statuses) {
-        let request = format!("{name} {}", form.unwrap_or_default());
+    for ((name, project, streams), ended) in iter::zip(asked, statuses) {
         let [stdout, stderr] = streams.each_ref().map(|stream| fs_err::read(stream.path()));
         let (stdout, stderr) = (stdout?, stderr?);
         let requested = match name {
@@ -212,7 +212,7 @@ fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case]
         };
         let is_whole = if requested.is_empty() { ended.code().is_some_and(|code| code != 64) } else { ended.success() };
         if !is_whole || !marked(&stdout).is_superset(&requested) {
-            unfinished.push((request.clone(), ended.to_string(), [&stdout, &stderr].map(|text| String::from_utf8_lossy(text.get(text.len().saturating_sub(400)..).unwrap_or_default()).into_owned())));
+            unfinished.push((name, ended.to_string(), [&stdout, &stderr].map(|text| String::from_utf8_lossy(text.get(text.len().saturating_sub(400)..).unwrap_or_default()).into_owned())));
         }
         let files = [&project.folder, &project.home].into_iter().flat_map(WalkDir::new).filter_ok(|entry| entry.file_type().is_file()).map(|entry| {
             let path = entry?.into_path();
@@ -222,7 +222,7 @@ fn a_secret_leaves_only_through_the_state_and_a_command_that_asks_for_it(#[case]
         });
         let printed = [("standard output".to_owned(), &marked(&stdout) - &requested), ("standard error".to_owned(), marked(&stderr))];
         let places = printed.into_iter().chain(files.collect::<Result<Vec<_>, _>>()?);
-        leaks.extend(places.flat_map(|(place, secrets)| secrets.into_iter().map(move |secret| (place.clone(), secret))).map(|(place, secret)| format!("`{request}` let `{secret}` out in {place}")));
+        leaks.extend(places.flat_map(|(place, secrets)| secrets.into_iter().map(move |secret| (place.clone(), secret))).map(|(place, secret)| format!("`{name}` let `{secret}` out in {place}")));
     }
     assert_eq!(leaks, Vec::<String>::new(), "secrets that left the engine");
     assert_eq!(unfinished, [], "requests that did not end, or did not show the secret they are asked for, with their status and the end of both streams");

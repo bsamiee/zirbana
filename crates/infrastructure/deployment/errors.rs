@@ -225,7 +225,7 @@ impl DeploymentError {
                 _ => None,
             },
             Self::PartialPlan(plan) => plan.inventory()?.failures.iter().find_map(Self::recovery),
-            Self::Repository(RepositoryError::Missing { .. }) | Self::NoArchive(_) | Self::IncompleteBackup => Some((Recovery::VerifyBackup, None)),
+            Self::Repository(RepositoryError::Missing { .. } | RepositoryError::Unread(_)) | Self::NoArchive(_) | Self::IncompleteBackup => Some((Recovery::VerifyBackup, None)),
             _ => None,
         }
     }

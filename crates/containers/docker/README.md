@@ -47,9 +47,11 @@ Files in the volume of an image move to the new version when it declares the sam
 | :-----: | :-------------- | :------------------------------------------- | :------------------------------- |
 |  [01]   | None            | Running, and healthy if the image has checks | Engine repeats the image's check |
 |  [02]   | `Command`       | Command exits with status 0                  | Engine repeats the command       |
-|  [03]   | `Http` or `Tcp` | Helper container in its network reaches it   | No further checks, unless stated |
+|  [03]   | `Http` or `Tcp` | Helper container in its network reaches it   | Next plan asks, unless recorded  |
 
 Results the engine recorded before the wait do not count. A failure names the command, its status and the first and last lines it printed.
+
+Each plan of a running container with an HTTP or TCP probe asks it again, `converge` included. A caller that saw it ready can record its ID and state it in `Observation::ready`. The plan then asks only if the container restarted and could still be starting. State a command as probe, or watch the server from outside, to learn that it stopped answering.
 
 Set `healthcheck` in the request to change the interval, timeout or retries, or to add a command beside an HTTP probe.
 
@@ -59,7 +61,7 @@ Requests wait for the engine to answer. A deadline of the caller ends them, or `
 
 Images live in the containerd store. `Docker::daemon` refuses an engine that still uses a graph driver and names the setting that moves it.
 
-`export_image` returns an image as an OCI layout that holds its name. `import_image` gives another engine the content it lacks and that name. An engine reached over SSH pulls the layers it lacks through that connection. Where its server forwards no port, it receives the whole image. `prune_images` removes each name its caller does not keep from the images no container uses, and the image with its last name.
+`export_image` returns an image as an OCI layout that holds its name. `import_image` gives another engine the content it lacks and that name. An engine reached over SSH pulls the layers it lacks through that connection. Where its server forwards no port, it receives the whole image. `prune_images` removes each name its caller does not keep from the images no container uses, and the image with its last name. It asks the caller by what the list of images says, and again with the time of the last tag for those left.
 
 - `usage` samples a container at an interval, with its state and limits. `statistics` takes one sample, at once if given the previous one
 - `UploadChange::Keep` lets a caller update file contents in place. The destination, mode and ownership still take effect through replacement
