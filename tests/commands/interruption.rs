@@ -87,7 +87,7 @@ fn the_command_a_refused_claim_advises_ends_that_claim(#[case] definition: &str,
 #[rstest]
 fn a_command_ends_with_the_exec_that_started_it(#[values(Signal::TERM)] signal: Signal) -> io::Result<()> {
     let project = Project::declaring(HOLDING)?;
-    let lifeline = Lifeline::new(project.folder.path())?;
+    let lifeline = Lifeline::new(&project.path("site"))?;
     let engine = project.engine(&["exec", "app:site", "--", "sh", "-c", "exec 3>alive; echo holding >&3; exec sleep 600"]).spawn()?;
     let holders = lifeline.held()?;
     send(&engine, signal)?;
