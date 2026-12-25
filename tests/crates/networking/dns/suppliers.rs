@@ -379,9 +379,9 @@ fn a_proof_of_two_lifetimes_is_taken_back_whole(#[values(Provider::Cloudflare, P
             place(zone, &held, Some(SHOP)).await
         };
         runtime.block_on(async {
-            let zone = opened(zones).await?;
-            stage(&zone).await?;
-            let taken = zone.clean_up_challenge(SHOP, &proof).await?.publication().clone().settled(Timestamp::UNIX_EPOCH);
+            let staged = opened(zones).await?;
+            stage(&staged).await?;
+            let taken = staged.clean_up_challenge(SHOP, &proof).await?.publication().clone().settled(Timestamp::UNIX_EPOCH);
             assert_eq!(taken.cached_until(), Some(Timestamp::UNIX_EPOCH + held[1].ttl().lifetime()), "resolvers keep each value as long as its own TTL");
             leaves(internet, zones, stage, async |client, _| client.clean_up_challenge(SHOP, &proof).await, stored([&other])).await
         })

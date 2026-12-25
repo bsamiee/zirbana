@@ -119,7 +119,7 @@ Rules somebody else made are never changed or closed. `Firewall` reports them be
 
 `blocked` also holds stated rules that no run has written yet. `reconcile` refuses a stated rule in it and names the denials, before it writes anything. Denials of a part, such as single addresses of a wider range, stop no run. Neither do those for single machines, so read `undecoded` before you rely on the rest.
 
-Your rules have priority 1000 at Google Cloud. At Azure, each takes the lowest free priority from 100 up and keeps it. At DigitalOcean, a denial wins over every rule. Some denials are never read: network ACLs at AWS, firewall policies at Google Cloud, and security groups of network interfaces at Azure.
+Your rules have priority 1000 at Google Cloud. At Azure, each takes the lowest free priority from 100 up and keeps it. At DigitalOcean, a denial wins over every rule. Some denials are never read: network ACLs at AWS, firewall policies at Google Cloud, and security groups of network interfaces at Azure. A denial from the service tag `Internet` at Azure is read as one of every address, so it also refuses a stated private range.
 
 If an unmanaged rule covers one of yours, yours is not written. When its owner deletes it, that traffic is shut out until your next run.
 

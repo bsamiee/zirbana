@@ -16,6 +16,7 @@ use serde_json::json;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgExecutor};
 use tokio::process::Command;
 use tokio::time::timeout;
+use uuid::Uuid;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_deployment::continuity;
@@ -363,12 +364,20 @@ async fn a_timer_with_nothing_but_its_variable_keeps_the_latest_rows_and_the_com
         "record": Record { instances: BTreeMap::from([(name.clone(), held.clone())]) },
         "credentials": {"S3_ACCESS_KEY_ID": KEY.id, "S3_SECRET_ACCESS_KEY": KEY.secret},
     }});
-    for statement in ["INSERT INTO note VALUES (38)", "INSERT INTO note VALUES (39)"] {
-        sqlx::raw_sql(statement).execute(&mut app).await?;
+    let fired = async || {
         let mut engine = Command::new(ENGINE);
         engine.args(["internal", "maintain"]).env_clear().env(VARIABLE, scheduled.to_string()).stdin(Stdio::null()).kill_on_drop(true);
         let output = timeout(Duration::from_mins(2), engine.output()).await??;
-        assert!(output.status.success(), "{} after {statement}", String::from_utf8_lossy(&output.stderr));
+        Ok::<_, Box<dyn Error>>((output.status.code(), String::from_utf8(output.stderr)?))
+    };
+    let unread = format!("{}/{environment}/backups/{name}/{}/{}", case.backend, hex::encode("docs_db"), Uuid::nil());
+    storage.s3().put_object().bucket("archives").key(&unread).send().await?;
+    for (statement, expected) in [("INSERT INTO note VALUES (38)", 69), ("INSERT INTO note VALUES (39)", 0)] {
+        sqlx::raw_sql(statement).execute(&mut app).await?;
+        let (status, failure) = fired().await?;
+        let is_told = ["`backup remove`".to_owned(), format!("backup list {environment}")].map(|command| failure.contains(&command));
+        assert_eq!((status, is_told), (Some(expected), [expected != 0; 2]), "{failure} after {statement}");
+        storage.s3().delete_object().bucket("archives").key(&unread).send().await?;
     }
     let kept = storage.list_objects("archives", &format!("{}/{environment}/backups/", case.backend)).try_collect::<Vec<_>>().await?;
     let [object] = kept.as_slice() else { return Err(format!("{kept:?} where the schedule keeps one archive").into()) };

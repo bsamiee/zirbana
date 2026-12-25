@@ -37,7 +37,8 @@ pub(super) static IMPLIED: LazyLock<(Name, Process)> = LazyLock::new(|| (literal
 #[record(Default)]
 #[schemars(description = "Application process or one-time task. Continuous processes restart after exit.")]
 pub struct Process {
-    #[schemars(description = "Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command.", with = "Option<Vec<String>>", length(min = 1))]
+    #[schemars(description = "Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command.")]
+    #[schemars(with = "Option<Vec<String>>", length(min = 1))]
     pub entry: Option<NEVec<String>> = None,
     #[schemars(description = "Listening port used by routes and portless readiness probes. Static file servers default to 8787. Tasks cannot listen on a port.")]
     pub port: Option<NonZero<u16>> = None,
@@ -142,7 +143,9 @@ impl FromStr for CronExpression {
         let schedule = GRAMMAR.is_match(&written).then(|| written.to_ascii_uppercase().replace("SUN", "0"));
         let parsed = schedule.and_then(|stated| CronParser::builder().sloppy_ranges(true).build().parse(&stated).ok());
         let occurs = parsed.is_some_and(|cron| cron.find_next_occurrence(&ZonedDateTime::new(Timestamp::UNIX_EPOCH, TimeZone::UTC), false).is_ok());
-        occurs.then_some(Self(written)).ok_or_else(|| InvalidValue::new("a cron expression such as `30 5 * * MON-FRI`: minute, hour, day, month and weekday from `0` or `SUN` to `6` or `SAT`, on a date that exists", text))
+        occurs
+            .then_some(Self(written))
+            .ok_or_else(|| InvalidValue::new("a cron expression such as `30 5 * * MON-FRI`: minute, hour, day, month and weekday from `0` or `SUN` to `6` or `SAT`, on a date that exists", text))
     }
 }
 

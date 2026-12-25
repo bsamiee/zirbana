@@ -2,6 +2,7 @@ use core::fmt::{self, Write};
 use std::borrow::Cow;
 use std::path::Path;
 
+use itertools::Either;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -66,6 +67,7 @@ pub struct Unread {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     pub bytes: u64,
+    pub hold: Option<Hold>,
     pub field: &'static str,
 }
 
@@ -108,14 +110,19 @@ impl ArchiveFormat {
         [(self.metadata_name, description), (DIGEST, sha256.clone()), (CAPTURED, captured.to_string())]
     }
 
-    pub(crate) fn read(&self, subject: &Subject, id: Uuid, Object { version, bytes, content_type, metadata, hold }: Object) -> Result<Archive, Unread> {
-        let unread = |field| Unread { subject: subject.clone(), id, version: version.clone(), bytes, field };
+    pub(crate) fn read(&self, subject: &Subject, id: Uuid, Object { version, bytes, content_type, metadata, hold }: Object) -> Either<Archive, Unread> {
+        let subject = subject.clone();
         let stated = |name: &str| metadata.iter().find(|(held, _)| held.eq_ignore_ascii_case(name)).map(|(_, value)| value);
-        (content_type.as_deref() == Some(self.content_type)).ok_or_else(|| unread(CONTENT_TYPE))?;
-        let captured = stated(CAPTURED).and_then(|text| text.parse().ok()).ok_or_else(|| unread(CAPTURED))?;
-        let sha256 = stated(DIGEST).cloned().ok_or_else(|| unread(DIGEST))?;
-        let description = stated(self.metadata_name).and_then(|text| parse(text.as_bytes()).ok()).ok_or_else(|| unread(self.metadata_name))?;
-        Ok(Archive { subject: subject.clone(), id, captured, version, bytes, sha256, hold, description })
+        let fields = || {
+            (content_type.as_deref() == Some(self.content_type)).ok_or(CONTENT_TYPE)?;
+            let captured = stated(CAPTURED).and_then(|text| text.parse().ok()).ok_or(CAPTURED)?;
+            let description = stated(self.metadata_name).and_then(|text| parse(text.as_bytes()).ok()).ok_or(self.metadata_name)?;
+            Ok((captured, stated(DIGEST).cloned().ok_or(DIGEST)?, description))
+        };
+        match fields() {
+            Ok((captured, sha256, description)) => Either::Left(Archive { subject, id, captured, version, bytes, sha256, hold, description }),
+            Err(field) => Either::Right(Unread { subject, id, version, bytes, hold, field }),
+        }
     }
 }
 

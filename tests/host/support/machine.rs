@@ -65,7 +65,7 @@ pub(crate) struct Machine {
     folder: TempDir,
     backend: Name,
     connection: Value,
-    key: String,
+    pub(crate) key: String,
     relay: Mutex<Option<Relay>>,
 }
 

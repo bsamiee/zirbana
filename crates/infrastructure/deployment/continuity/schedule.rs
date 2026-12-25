@@ -41,7 +41,7 @@ use crate::worker::{Duty, VARIABLE};
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Scheduled {
     backend: Name,
-    environment: Name,
+    pub(crate) environment: Name,
     store: Store,
     schedule: BackupSchedule,
     databases: BTreeSet<Database>,

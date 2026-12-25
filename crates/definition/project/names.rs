@@ -105,21 +105,8 @@ impl Default for UserName {
 impl Key {
     #[must_use]
     pub fn is_dotnet_member(&self) -> bool {
-        const MEMBERS: &[&str] = &[
-            "Clone",
-            "Deconstruct",
-            "EqualityContract",
-            "Equals",
-            "GetHashCode",
-            "GetType",
-            "Load",
-            "MemberwiseClone",
-            "PrintMembers",
-            "ReferenceEquals",
-            "ResourceValues",
-            "Resources",
-            "ToString",
-        ];
+        const MEMBERS: &[&str] =
+            &["Clone", "Deconstruct", "EqualityContract", "Equals", "GetHashCode", "GetType", "Load", "MemberwiseClone", "PrintMembers", "ReferenceEquals", "ResourceValues", "Resources", "ToString"];
         let name = AsUpperCamelCase(&self.0).to_string();
         MEMBERS.contains(&name.as_str()) || Interface::VARIANTS.iter().any(|interface| name == format!("{interface}Connection"))
     }

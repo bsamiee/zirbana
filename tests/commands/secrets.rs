@@ -35,10 +35,11 @@ const MARK: &str = "confidential-";
 
 const PROBED: [&str; 8] = ["--name", "cart", "--location", "office", "--namespace", "tools", "--environment", "production"];
 
-const REQUESTS: [(&str, &[&str]); 32] = [
+const REQUESTS: [(&str, &[&str]); 33] = [
     ("apply", &["production"]),
     ("backup create", &["production"]),
     ("backup list", &["production"]),
+    ("backup remove", &["production", "main", "shop_db", "0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55"]),
     ("backup test", &["production", "main", "shop_db"]),
     ("config", &[]),
     ("connect", &["machine:web", "production"]),

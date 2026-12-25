@@ -21,11 +21,8 @@ use crate::schema::{builder, record};
 
 pub const INTERNET: [IpNet; 2] = [IpNet::new_assert(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0), IpNet::new_assert(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)];
 
-const DIGITALOCEAN_RESERVED: [IpNet; 3] = [
-    IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(10, 229, 0, 0)), 16),
-    IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(10, 244, 0, 0)), 15),
-    IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(10, 246, 0, 0)), 24),
-];
+const DIGITALOCEAN_RESERVED: [IpNet; 3] =
+    [IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(10, 229, 0, 0)), 16), IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(10, 244, 0, 0)), 15), IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(10, 246, 0, 0)), 24)];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -378,7 +375,8 @@ fn check_nat(network: &Vpc, Subnet { routes, nat, .. }: &Subnet, root: &Site) ->
         (Some(Provider::Digitalocean(_)), Some(Nat { size, origin, .. })) => {
             let [everywhere, _] = INTERNET;
             let sizeless = (*origin == Origin::Create && size.is_none()).then(|| at.key("size").refuse("a new NAT gateway needs a size"));
-            let replaced = routes.iter().find(|route| route.to == everywhere).map(|route| at.refuse(format!("the subnet routes `{everywhere}` through `{}` already. State that route or the gateway", route.via)));
+            let replaced =
+                routes.iter().find(|route| route.to == everywhere).map(|route| at.refuse(format!("the subnet routes `{everywhere}` through `{}` already. State that route or the gateway", route.via)));
             sizeless.into_iter().chain(replaced).collect()
         }
         (_, Some(_)) => vec![at.refuse("the engine creates NAT gateways at DigitalOcean alone. Route `0.0.0.0/0` through a machine instead")],

@@ -1,7 +1,6 @@
 use core::error::Error;
 use std::collections::BTreeMap;
 use std::env;
-use std::process::Stdio;
 use std::sync::nonpoison::Mutex;
 use std::sync::{Arc, OnceLock};
 
@@ -12,13 +11,13 @@ use http::StatusCode;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
-use tempfile::TempDir;
-use tokio::process::Command;
+use tokio::time::timeout;
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, online, reply};
 use zirbana_placement::catalog::ServiceEngine;
 
-use super::settings::Own;
-use crate::support::{BUSYBOX, ENGINE, Report, home, unique};
+use crate::database::settings::Own;
+use crate::support::Report;
+use crate::support::machine::{Machine, WITHIN, app};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -101,18 +100,15 @@ fn an_app_given_a_database_of_its_own_on_a_managed_cluster_leaves_the_one_it_rea
         }
         sqlx::raw_sql("ALTER DATABASE ledger OWNER TO doadmin").execute(&mut own.login(port, "postgres").await?).await?;
 
-        let (author, folder, backend) = (TempDir::new_in(env!("CARGO_TARGET_TMPDIR"))?, home()?, unique("managed"));
+        let machine = Machine::start("managed").await?;
         let applied = async |readers: &[&str]| -> Result<Vec<String>, Box<dyn Error>> {
-            let apps = ["shop", "desk"].map(|name| json!({ "id": format!("app:{name}"), "source": { "image": { "reference": BUSYBOX } }, "resources": { "db": { "postgres": {} } } }));
+            let apps = ["shop", "desk"].map(|name| app(name, &json!({ "db": { "postgres": {} } }), &json!({ "serve": { "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } } })));
             let overrides = readers.iter().map(|name| json!({ "app": format!("app:{name}"), "resources": { "db": { "existing": "ledger" } } })).collect::<Vec<_>>();
-            let cluster = json!({ "service": "postgres", "id": "instance:rows", "existing": CLUSTER, "hosted": { "digitalocean.postgres": { "region": "nyc3", "size": "db-s-1vcpu-1gb" } } });
-            let production = json!({ "id": "environment:production", "instances": [cluster], "overrides": overrides });
-            let definition = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": backend, "apps": apps, "environments": [production] });
-            fs_err::write(author.path().join("backend.ts"), format!("export default {definition};\n"))?;
-            let mut command = Command::new(ENGINE);
-            command.args(["apply", "--json", "production"]).current_dir(&author).env_clear().envs(["PATH", "HTTPS_PROXY", "SSL_CERT_FILE"].map(|name| (name, env::var_os(name).unwrap_or_default())));
-            command.env("HOME", folder.path()).env("DIGITALOCEAN_TOKEN", "token").stdin(Stdio::null()).kill_on_drop(true);
-            Report::read(&command.output().await?)?.whole()?;
+            let cluster = json!({ "service": "postgres", "id": "instance:rows", "serves": ["app:shop", "app:desk"], "existing": CLUSTER, "hosted": { "digitalocean.postgres": { "region": "nyc3", "size": "db-s-1vcpu-1gb" } } });
+            machine.define(&json!(apps), &json!({ "instances": [cluster], "overrides": overrides }))?;
+            let mut command = machine.engine(&["apply", "--json", "production"]);
+            command.envs(["HTTPS_PROXY", "SSL_CERT_FILE"].map(|name| (name, env::var_os(name).unwrap_or_default()))).env("DIGITALOCEAN_TOKEN", "token");
+            Report::read(&timeout(WITHIN, command.output()).await??)?.whole()?;
             let entering = "SELECT rolname::text FROM pg_roles WHERE rolname IN ('shop_db', 'desk_db') AND has_database_privilege(rolname, 'ledger', 'CONNECT') ORDER BY 1";
             Ok(sqlx::query_scalar(entering).fetch_all(&mut own.login(port, "postgres").await?).await?)
         };
