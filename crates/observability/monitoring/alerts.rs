@@ -1,3 +1,4 @@
+use core::cmp::Ordering;
 use core::fmt;
 use core::str::FromStr;
 use core::time::Duration;
@@ -99,12 +100,12 @@ impl BurnRateRule {
     pub(crate) fn evaluate(&self, objective: &ServiceLevelObjective, recent: impl Fn(Duration) -> Availability) -> BurnRateState {
         let (long, short) = (recent(self.long), recent(self.short));
         let errors = objective.errors(self.budget);
-        let firing = match (long.within(errors), short.within(errors * Decimal::from(short.expected) / Decimal::from(long.expected))) {
+        let firing = match (long.within(errors), short.within(errors * Decimal::from(short.expected()) / Decimal::from(long.expected()))) {
             (Some(false), Some(false)) => Some(true),
             (Some(true), _) | (_, Some(true)) => Some(false),
             _ => None,
         };
-        let limit = errors / (Decimal::from(long.expected) * objective.error_budget());
+        let limit = errors / (Decimal::from(long.expected()) * objective.error_budget());
         BurnRateState { rule: self.clone(), limit, burn_rate: objective.burn_rate(long).min(objective.burn_rate(short)), long, short, firing }
     }
 }
@@ -125,16 +126,18 @@ impl ThresholdRule {
         samples.sort_by_key(|(at, _)| *at);
         let latest = samples.last().copied();
         let age = |at: Timestamp| through.duration_since(at).unsigned_abs();
-        let run = |fresh_for: Duration, breaches: &dyn Fn(f64) -> bool| {
-            let before = samples.iter().rposition(|(_, value)| !breaches(*value));
-            let began = samples.get(before.map_or(0, |last| last + 1)).copied();
-            let is_held = began.zip(latest).map(|((began, _), (latest, _))| latest.duration_since(began).unsigned_abs() >= self.held);
-            let firing = is_held.map_or(Some(false), |is_held| (is_held || before.is_some()).then_some(is_held));
-            (began, latest.filter(|(at, _)| age(*at) <= fresh_for).and(firing))
+        let breached = |side: Ordering, limit: f64, fresh_for: Duration| {
+            let run = samples.rsplit(|(_, value)| value.partial_cmp(&limit) != Some(side)).next().unwrap_or_default();
+            let firing = match run {
+                [] => Some(false),
+                [(began, _), ..] if latest.is_some_and(|(last, _)| last.duration_since(*began).unsigned_abs() >= self.held) => Some(true),
+                _ => (run.len() < samples.len()).then_some(false),
+            };
+            (run.first().copied(), latest.filter(|(at, _)| age(*at) <= fresh_for).and(firing))
         };
         let (began, firing) = match self.bound {
-            Bound::Above { limit, fresh_for } => run(fresh_for, &|value| value > limit),
-            Bound::Below { limit, fresh_for } => run(fresh_for, &|value| value < limit),
+            Bound::Above { limit, fresh_for } => breached(Ordering::Greater, limit, fresh_for),
+            Bound::Below { limit, fresh_for } => breached(Ordering::Less, limit, fresh_for),
             Bound::Absent => (latest, Some(latest.is_none_or(|(at, _)| age(at) >= self.held))),
         };
         let evidence = ThresholdState { rule: self.clone(), since: began.map(|(at, _)| at), latest };

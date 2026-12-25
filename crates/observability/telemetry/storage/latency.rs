@@ -5,7 +5,7 @@ use opentelemetry_semantic_conventions::attribute::{HTTP_REQUEST_METHOD, HTTP_RE
 use serde::{Deserialize, Serialize};
 
 use super::errors::is_failed;
-use super::{Page, Query, RECORD, ServiceIdentity, StoreError, TelemetryStore};
+use super::{Page, Query, ServiceIdentity, StoreError, TelemetryStore};
 use crate::signals::{attribute, text};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -75,20 +75,20 @@ impl TelemetryStore {
         self.page(
             query,
             now,
-            "SELECT kind, route, method, failed, record.last - record.first AS duration, namespace, service, environment, deployment, iif(?1 ->> 'baseline' IS NULL, version, NULL) AS version,
-                    json_array(namespace, service, environment, kind, route, method, iif(?1 ->> 'baseline' IS NULL, version, NULL)) AS identity
-             FROM telemetry_latest AS record",
-            "kind IS NOT NULL AND record.last BETWEEN ?1 ->> 'since' AND ?1 ->> 'until'",
-            &[&RECORD, &[("baseline", "TRUE")]],
-            "ranked AS (
-                 SELECT *, row_number() OVER (whole ORDER BY duration) AS rank, count(*) OVER whole AS requests FROM selected WINDOW whole AS (PARTITION BY identity, deployment)
+            &["trace", "severity", "contains", "baseline"],
+            "selected AS (
+                 SELECT kind, route, method, failed, last - first AS duration, namespace, service, environment, deployment, iif(?1 ->> 'baseline' IS NULL, version, NULL) AS version,
+                        json_array(namespace, service, environment, kind, route, method, iif(?1 ->> 'baseline' IS NULL, version, NULL)) AS identity
+                 FROM record WHERE kind IS NOT NULL AND last BETWEEN ?1 ->> 'since' AND ?1 ->> 'until'
+             ), grouped AS (
+                 SELECT *, count(*) AS requests, sum(failed) AS failures, jsonb_group_array(duration ORDER BY duration) AS durations FROM selected GROUP BY identity, deployment
              ), timed AS (
-                 SELECT *, json_object('requests', requests, 'failed', sum(failed), 'p50_ns', min(duration) FILTER (WHERE rank * 100 >= requests * 50),
-                                       'p95_ns', min(duration) FILTER (WHERE rank * 100 >= requests * 95), 'p99_ns', min(duration) FILTER (WHERE rank * 100 >= requests * 99)) AS timing
-                 FROM ranked GROUP BY identity, deployment
+                 SELECT *, json_object('requests', requests, 'failed', failures, 'p50_ns', durations ->> ((requests * 50 + 99) / 100 - 1),
+                                       'p95_ns', durations ->> ((requests * 95 + 99) / 100 - 1), 'p99_ns', durations ->> ((requests * 99 + 99) / 100 - 1)) AS timing
+                 FROM grouped
              ), compared AS (
                  SELECT namespace, service, environment, kind, route, method, ifnull(?1 ->> 'deployment', deployment) AS deployment, version,
-                        max(timing) FILTER (WHERE ?1 ->> 'baseline' IS NULL OR deployment = ?1 ->> 'deployment') AS latency, max(timing) FILTER (WHERE deployment = ?1 ->> 'baseline') AS baseline
+                        max(timing) FILTER (WHERE deployment IS ifnull(?1 ->> 'deployment', deployment)) AS latency, max(timing) FILTER (WHERE deployment = ?1 ->> 'baseline') AS baseline
                  FROM timed GROUP BY identity, iif(?1 ->> 'baseline' IS NULL, deployment, NULL)
              )
              SELECT *, count(*) OVER () AS total, iif(latency IS NULL OR baseline IS NULL, NULL, json_object(
