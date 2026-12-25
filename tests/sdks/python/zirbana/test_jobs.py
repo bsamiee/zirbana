@@ -12,7 +12,7 @@ import signal
 from typing import Any, ClassVar, Final, Literal, Never
 import pytest
 from zirbana.engine import Engine
-from zirbana.jobs import Failed, Job, Retry, subscribe, work
+from zirbana.jobs import Failed, Job, PROTOCOL, Retry, subscribe, work
 
 # --- [FIXTURES] -------------------------------------------------------------------------
 
@@ -159,7 +159,7 @@ def test_the_worker_keeps_the_contract(tmp_path: Path, caplog: pytest.LogCapture
 
     assert observed == {name: row.get(name, []) for name in observed}
     assert [record.exc_info[1] for record in caplog.records if record.name == work.__module__ and isinstance(record.exc_info, tuple)] == raised
-    assert list(map(told, answers(tmp_path))) == [told(turn) for turn in ([CONTRACT["opening"]], *(turn["worker"] for turn in row["turns"])) if turn]
+    assert list(map(told, answers(tmp_path))) == [told(turn) for turn in ([{"protocol": PROTOCOL, **CONTRACT["opening"]}], *(turn["worker"] for turn in row["turns"])) if turn]
     with pytest.raises(ChildProcessError):
         os.waitpid(process(tmp_path), os.WNOHANG)
 

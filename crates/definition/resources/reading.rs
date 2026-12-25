@@ -1,4 +1,3 @@
-use core::cell::Cell;
 use core::error::Error;
 use core::fmt;
 use core::marker::PhantomData;
@@ -15,6 +14,28 @@ use std::ffi::OsString;
 pub trait Value: Sized {
     fn read(variables: &mut Variables<'_>) -> Option<Self>;
 }
+
+#[macro_export]
+macro_rules! record {
+    ($($(#[$about:meta])* pub struct $name:ident {
+        $($(#[$note:meta])* $field:ident: $typed:ty = $property:literal,)*
+    })*) => {$(
+        $(#[$about])*
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub struct $name {
+            $($(#[$note])* pub $field: $typed,)*
+        }
+
+        impl Value for $name {
+            fn read(variables: &mut Variables<'_>) -> Option<Self> {
+                $(let $field = variables.property($property);)*
+                Some(Self { $($field: $field?,)* })
+            }
+        }
+    )*};
+}
+
+pub(crate) use record;
 
 #[derive(Debug)]
 pub struct Resource<T> {
@@ -34,27 +55,31 @@ impl<T: Value> Resource<T> {
     }
 
     pub fn read(&self) -> Result<T, Unset> {
-        self.read_from(|name| env::var_os(name))
-            .map_err(|unset| Unset {
-                is_environment: true,
-                ..unset
-            })
+        self.find(&|name| env::var_os(name), true)
     }
 
     pub fn read_from<S: Into<OsString>>(
         &self,
         source: impl Fn(&str) -> Option<S>,
     ) -> Result<T, Unset> {
+        self.find(&|name| source(name).map(Into::into), false)
+    }
+
+    fn find(
+        &self,
+        source: &dyn Fn(&str) -> Option<OsString>,
+        is_environment: bool,
+    ) -> Result<T, Unset> {
         let mut faults = Vec::new();
         let found = T::read(&mut Variables {
-            source: &|name| source(name).map(Into::into),
+            source,
             name: self.variable.to_owned(),
             faults: &mut faults,
         });
         found.ok_or(Unset {
             app: self.app,
             faults,
-            is_environment: false,
+            is_environment,
         })
     }
 }
@@ -67,15 +92,11 @@ pub struct Variables<'read> {
 
 impl Variables<'_> {
     pub fn property<T: Value>(&mut self, property: &str) -> Option<T> {
-        T::read(&mut self.at(property))
-    }
-
-    pub fn at(&mut self, property: &str) -> Variables<'_> {
-        Variables {
+        T::read(&mut Variables {
             source: self.source,
             name: format!("{}_{property}", self.name),
             faults: self.faults,
-        }
+        })
     }
 
     pub fn parsed<T>(
@@ -96,21 +117,15 @@ impl Variables<'_> {
     }
 
     fn refused<T>(&mut self, reason: Reason) -> Option<T> {
-        self.faults.push(Fault {
-            variable: self.name.clone(),
-            reason,
-        });
+        let variable = self.name.clone();
+        self.faults.push(Fault { variable, reason });
         None
     }
 }
 
 impl fmt::Debug for Variables<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut shown = formatter.debug_struct("Variables");
-        shown
-            .field("name", &self.name)
-            .field("faults", &self.faults)
-            .finish_non_exhaustive()
+        write!(formatter, "Variables({})", self.name)
     }
 }
 
@@ -120,12 +135,6 @@ impl fmt::Debug for Variables<'_> {
 pub struct Fault {
     pub variable: String,
     pub reason: Reason,
-}
-
-impl fmt::Display for Fault {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{} {}", self.variable, self.reason)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,13 +148,14 @@ pub enum Reason {
     },
 }
 
-impl fmt::Display for Reason {
+impl fmt::Display for Fault {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Missing => formatter.write_str("is not set"),
-            Self::NotUnicode => formatter.write_str("is not UTF-8 text"),
-            Self::Malformed { value, expected } => {
-                formatter.write_str("holds ")?;
+        let variable = &self.variable;
+        match &self.reason {
+            Reason::Missing => write!(formatter, "{variable} is not set"),
+            Reason::NotUnicode => write!(formatter, "{variable} is not UTF-8 text"),
+            Reason::Malformed { value, expected } => {
+                write!(formatter, "{variable} holds ")?;
                 fmt::Debug::fmt(value, formatter)?;
                 write!(formatter, ", not {expected}")
             }
@@ -163,12 +173,8 @@ pub struct Unset {
 impl fmt::Display for Unset {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let app = self.app;
-        let faults = self
-            .faults
-            .iter()
-            .map(Fault::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
+        let faults: Vec<_> = self.faults.iter().map(Fault::to_string).collect();
+        let faults = faults.join(", ");
         write!(formatter, "app {app} cannot read its resources: {faults}")?;
         if self.is_environment {
             write!(
@@ -240,25 +246,6 @@ impl Value for i64 {
 impl Value for bool {
     fn read(variables: &mut Variables<'_>) -> Option<Self> {
         variables.parsed("true or false", canonical)
-    }
-}
-
-impl<T: Value> Value for Option<T> {
-    fn read(variables: &mut Variables<'_>) -> Option<Self> {
-        let is_set = Cell::new(false);
-        let mut faults = Vec::new();
-        let found = T::read(&mut Variables {
-            source: &|name| (variables.source)(name).inspect(|_| is_set.set(true)),
-            name: variables.name.clone(),
-            faults: &mut faults,
-        });
-        match found {
-            None if !is_set.get() => Some(None),
-            found => {
-                variables.faults.append(&mut faults);
-                found.map(Some)
-            }
-        }
     }
 }
 

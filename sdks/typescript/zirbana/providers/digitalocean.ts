@@ -77,7 +77,7 @@ function vpc(region: string, options?: {
     };
 };
 function vpc(...stated: unknown[]): unknown {
-    return build({"builder":"digitalocean.vpc","kind":"NetworkProvider","tag":"digitalocean.vpc","arguments":["region"]}, stated);
+    return build({"arguments":["region"],"builder":"digitalocean.vpc","kind":"NetworkProvider","tag":"digitalocean.vpc"}, stated);
 }
 
 /**
@@ -95,7 +95,7 @@ function zone(domain: string, options?: Pick<Zone,
     readonly "digitalocean.zone": Zone;
 };
 function zone(...stated: unknown[]): unknown {
-    return build({"builder":"digitalocean.zone","kind":"Zone","tag":"digitalocean.zone","arguments":["id"],"identity":["id","zone"]}, stated);
+    return build({"arguments":["id"],"builder":"digitalocean.zone","identity":["id","zone"],"kind":"Zone","tag":"digitalocean.zone"}, stated);
 }
 
 export const digitalocean = { droplet, postgres, spaces, vpc, zone };
