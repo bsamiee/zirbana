@@ -21,19 +21,25 @@ pub(crate) struct Order {
 }
 
 #[derive(Clone)]
-enum Point {
+pub(crate) enum Point {
     Backup(String),
     Time(Timestamp),
+}
+
+impl From<&str> for Point {
+    fn from(backup: &str) -> Self { Self::Backup(backup.to_owned()) }
+}
+
+impl From<Timestamp> for Point {
+    fn from(at: Timestamp) -> Self { Self::Time(at) }
 }
 
 impl Order {
     pub(crate) fn new(size: &str, administrator: Option<Login>) -> Self { Self { capacity: capacity(size, Some(2), Some(100)), administrator, source: None } }
 
-    pub(crate) fn copy(&self, server: &str, backup: &str) -> Self { self.restored(server, Point::Backup(backup.to_owned())) }
-
-    pub(crate) fn past(&self, server: &str, at: Timestamp) -> Self { self.restored(server, Point::Time(at)) }
-
-    fn restored(&self, server: &str, point: Point) -> Self { Self { capacity: capacity(&self.capacity.size, None, None), administrator: None, source: Some((server.to_owned(), point)) } }
+    pub(crate) fn restored(&self, server: &str, point: impl Into<Point>) -> Self {
+        Self { capacity: capacity(&self.capacity.size, None, None), administrator: None, source: Some((server.to_owned(), point.into())) }
+    }
 
     pub(crate) fn request(&self) -> Request<'_> {
         let (name, origin) = match &self.source {
@@ -112,7 +118,7 @@ pub(crate) async fn leaves_one_copy(internet: &Internet, servers: &dyn Access, o
     let left = async |_: &Recorded| {
         let copies = servers.backups("orders").await?.into_iter().map(|held| held.id).collect::<Vec<_>>();
         assert_eq!(copies, [copy], "backups of a server that was removed");
-        Ok(bought::<Server>(servers, order.copy("orders", copy).request(), Uuid::new_v4()).await?.name)
+        Ok(bought::<Server>(servers, order.restored("orders", copy).request(), Uuid::new_v4()).await?.name)
     };
     converges(internet, opened, async |held| Ok(supplier.remove(held, REMOVAL).await.map(drop)?), left).await
 }

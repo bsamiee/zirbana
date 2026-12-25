@@ -4,6 +4,7 @@ use std::sync::mpsc::{Sender, channel};
 
 use async_trait::async_trait;
 use itertools::Itertools;
+use jiff::Timestamp;
 use reqwest::{StatusCode, Url};
 use rstest::rstest;
 use secrecy::SecretString;
@@ -93,7 +94,7 @@ fn cloud_sql_keeps_the_contract_and_never_restores_over_a_server_that_stands() -
         let client = google::Client::connect(google::Credential::ServiceAccount(&google_key("shop")?))?;
         let project = &google::Project { client, id: "shop".to_owned(), location: Location { region: None, zone: Some("europe-west1-b".to_owned()) } };
         let (servers, order): (&dyn Supplier<Server>, _) = (project, &Order::new("db-custom-2-7680", None));
-        let (copy, past) = (&order.copy("legacy", BACKUP), &order.past("other", "2026-12-24T00:00:00Z".parse()?));
+        let (copy, past) = (&order.restored("legacy", BACKUP), &order.restored("other", "2026-12-24T00:00:00Z".parse::<Timestamp>()?));
         for &(fault, loss) in internet.losses() {
             for (restore, writes) in [(copy, 1), (past, 2)] {
                 let restored = async |line: &_| {
@@ -115,7 +116,7 @@ fn cloud_sql_keeps_the_contract_and_never_restores_over_a_server_that_stands() -
             keeps_the_contract::<Server, _>(internet, project, async || Ok(restore.clone()), Order::request).await?;
         }
         internet.reset().await?;
-        for refused in [Order::new("db-custom-4-15360", None).past("other", "2026-12-24T00:00:00Z".parse()?), order.past("other", "2026-12-19T00:00:00Z".parse()?)] {
+        for refused in [Order::new("db-custom-4-15360", None).restored("other", "2026-12-24T00:00:00Z".parse::<Timestamp>()?), order.restored("other", "2026-12-19T00:00:00Z".parse::<Timestamp>()?)] {
             let refusal = servers.create(refused.request(), Uuid::new_v4()).await.err().and_then(|error| error.refusal());
             assert_eq!((refusal.is_some(), internet.written()), (true, 0), "a size that is not the source's, or a time before its log: {refusal:?}");
         }
@@ -130,7 +131,7 @@ fn digitalocean_keeps_the_contract() -> Outcome {
     online(Shelf::digitalocean(clusters), async |internet| {
         let (team, order) = (&team()?, &Order::new("db-s-1vcpu-1gb", None));
         keeps_the_contract::<Server, _>(internet, team, async || Ok(order.clone()), Order::request).await?;
-        let copied = async || Ok(order.copy(&bought::<Server>(team, order.request(), Uuid::new_v4()).await?.identity.id, "2026-12-24T00:00:00Z"));
+        let copied = async || Ok(order.restored(&bought::<Server>(team, order.request(), Uuid::new_v4()).await?.identity.id, "2026-12-24T00:00:00Z"));
         keeps_the_contract::<Server, _>(internet, team, copied, Order::request).await?;
         let admitted = json!([[{ "network": "10.0.0.0/16" }, { "network": "203.0.113.7/32" }, { "machine": "163973392" }, { "tag": "web" }], [{ "network": "0.0.0.0/0" }]]);
         let refused = json!([[], [{ "securityGroup": "sg-1" }]]);
@@ -153,7 +154,7 @@ fn azure_keeps_the_contract() -> Outcome {
         let subscription = &azure::Subscription { client, id: "prod".to_owned(), group: Some("shop".to_owned()), location: Location { region: Some("westus".to_owned()), zone: None } };
         let order = &Order::new("Standard_D2s_v3", Some(Login { user: "deploy".to_owned(), password: SecretString::from("secret") }));
         keeps_the_contract::<Server, _>(internet, subscription, async || Ok(order.clone()), Order::request).await?;
-        let copied = async || Ok(order.copy(&bought::<Server>(subscription, order.request(), Uuid::new_v4()).await?.identity.id, "2026-12-24T00:00:00Z"));
+        let copied = async || Ok(order.restored(&bought::<Server>(subscription, order.request(), Uuid::new_v4()).await?.identity.id, "2026-12-24T00:00:00Z"));
         keeps_the_contract::<Server, _>(internet, subscription, copied, Order::request).await?;
         let admitted = json!([[{ "network": "1.2.3.0/31" }, { "network": "203.0.113.0/24" }], []]);
         let refused = json!([[{ "network": "10.0.0.7/16" }], [{ "tag": "AzureCloud" }], [{ "network": "2001:db8::/32" }], [{ "securityGroup": "sg-1" }]]);

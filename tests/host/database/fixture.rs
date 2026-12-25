@@ -1,4 +1,5 @@
 use core::error::Error;
+use core::iter;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -147,8 +148,8 @@ impl Library {
     async fn new(home: &Path) -> Result<Self, Box<dyn Error>> {
         let (docker, image) = (local_docker().await?, ServiceEngine::Postgres.image());
         let owner = Owner { home: own_home(&docker, home)?, session: "library".to_owned(), engine: "tests".to_owned() };
-        let (home, project) = (owner.home.clone(), Project::new(NAMESPACE, unique("fixture")).owned_by(owner));
-        Ok(Self { docker, project, image: PinnedImage::new(&image.reference, image.digest.clone(), None), home })
+        let (own, project) = (owner.home.clone(), Project::new(NAMESPACE, unique("fixture")).owned_by(owner));
+        Ok(Self { docker, project, image: PinnedImage::new(&image.reference, image.digest.clone(), None), home: own })
     }
 
     async fn lease(&self, declared: &FixtureDatabase<'_>, isolation: docker::Isolation<'_>) -> Result<Fixture, PostgresError> {
@@ -294,7 +295,7 @@ async fn twenty_four_leases_at_once_of_a_schema_with_three_hundred_tables_each_g
     let files = (0..300).map(table).collect::<BTreeMap<_, _>>();
     let schema = Declaration { files: &files, allowed_hazards: const { &BTreeSet::new() }, .. };
     let (declared, lock) = (FixtureDatabase { name: "stock", schema: Some(schema), .. }, home.path().join("lock"));
-    let leased = join_all((0..24).map(|_| library.lease(&declared, docker::Isolation::Shared { lock: &lock }))).await;
+    let leased = join_all(iter::repeat_with(|| library.lease(&declared, docker::Isolation::Shared { lock: &lock })).take(24)).await;
     let mut fixtures = leased.into_iter().collect::<Result<Vec<_>, _>>()?;
     let counted = join_all(fixtures.iter().map(async |fixture| {
         let tables = read::<i64>(fixture, fixture.ports.server, "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'").await?;
