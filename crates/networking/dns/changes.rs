@@ -270,11 +270,11 @@ fn check_unchanged(expected: &[Observation<Record>], now: &[Observation<Record>]
 }
 
 fn merged<'set>(parts: impl IntoIterator<Item = &'set RecordSet>) -> Vec<RecordSet> {
-    let join = |left: RecordSet, right: RecordSet| {
+    let join = |left: Box<RecordSet>, right: Box<RecordSet>| {
         let both = left.with_values(left.values() | right.values());
-        (right.is_part_of([&both]) && left.values().is_disjoint(right.values())).then_some(both).ok_or((left, right))
+        (right.is_part_of([&both]) && left.values().is_disjoint(right.values())).then(|| Box::new(both)).ok_or((left, right))
     };
-    parts.into_iter().cloned().sorted().coalesce(join).collect()
+    parts.into_iter().cloned().sorted().map(Box::new).coalesce(join).map(|set| *set).collect()
 }
 
 // --- [REQUESTS]

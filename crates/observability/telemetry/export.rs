@@ -184,15 +184,15 @@ impl OtlpExporter {
                 Entry::Occupied(shared) => shared.get().clone(),
                 Entry::Vacant(missing) => missing.insert(settings.client(protocol, &endpoint)?).clone(),
             };
-            let is_compressed = settings.read("COMPRESSION", |stated| match stated.map(str::to_ascii_lowercase).as_deref() {
+            let is_compressed = settings.read("COMPRESSION", |text| match text.map(str::to_ascii_lowercase).as_deref() {
                 None | Some("none") => Ok(false),
                 Some("gzip") => Ok(true),
                 Some(other) => Err(unsupported(other)),
             })?;
-            let timeout = settings.read("TIMEOUT", |stated| Ok(stated.map_or(Ok(destinations.timeout), |text| text.parse::<u64>().map(Duration::from_millis))?))?;
+            let timeout = settings.read("TIMEOUT", |text| Ok(text.map_or(Ok(destinations.timeout), |limit| limit.parse::<u64>().map(Duration::from_millis))?))?;
             let mut headers = HeaderMap::from_iter([(USER_AGENT, HeaderValue::from_static(concat!(env!("CARGO_PKG_NAME"), "-rust/", env!("CARGO_PKG_VERSION"))))]);
             headers.extend(destinations.headers.clone());
-            headers.extend(settings.read("HEADERS", |stated| header_list(stated.unwrap_or_default()))?);
+            headers.extend(settings.read("HEADERS", |text| header_list(text.unwrap_or_default()))?);
             headers.insert(CONTENT_TYPE, HeaderValue::from_static(protocol.content_type()));
             let encoding = if protocol == Protocol::Grpc {
                 headers.insert(TE, HeaderValue::from_static("trailers"));
