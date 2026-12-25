@@ -74,7 +74,7 @@ Each package lists the rights its kinds need. Connecting asks the provider nothi
 
 `discover` streams everything at the location. `read` finds one object by ID or UUID, and returns `None` only when the provider says that it does not exist. `survey` lists every object with its holder and what you would change.
 
-`create` sends one order, marked with the UUID you pass. `adopt` marks an object that has no mark, or one that still has the mark you pass as `lost`. `change` sends only what differs. `remove` deletes the object you recorded. `release` marks an object of yours as nobody's, so that any owner can adopt it.
+`create` sends one order, marked with the UUID you pass. `adopt` marks an object that has no mark, or one that still has the mark you pass as `lost`. `change` sends only what differs. `remove` deletes the object you recorded, and is done when that one is already gone. `release` marks an object of yours as nobody's, so that any owner can adopt it.
 
 None of these calls waits for the provider. They return a `Submission`, which you can store as JSON. When it holds an operation, ask `status` until that is `Finished`. Then `read` until the object is `ready`, or until `failure` says why it never will be.
 
@@ -83,7 +83,8 @@ None of these calls waits for the provider. They return a `Submission`, which yo
 - `Progress::Awaiting` needs a person, as for an unpaid order
 - `Progress::Ending` needs nobody. The object goes by itself when its paid term ends
 - Failed objects stay, and can cost money until you remove them
-- Regions that fail are errors within the stream of `discover`. `try_next` ends at the first one, `survey` keeps the rest
+- Regions that fail are errors within the stream of `discover`, after what was read before them
+- `try_next` ends at the first such error, and `survey` keeps the rest
 - `adopt` does not compare the object with what you want, so look at it first
 
 Marks are tags or labels with the key `owning-request`. `adopt`, `change` and `remove` refuse an object with another mark. After you lost the record of an object, pass the UUID in its mark to `adopt` as `lost`, and yours takes its place. `change` and `remove` also refuse one without a mark. Some kinds take none, and `Supplier::marks` is false for them. Only your record then names the owner, and a second program can take the same object.
@@ -174,7 +175,8 @@ pub fn certificates(team: &Team) -> &dyn Supplier<Certificate> { team }
 Certificates take no tag at DigitalOcean, so the name holds the owner and `MARKS` is false. A mistake in these points buys twice or changes the wrong object:
 - `REPLAY` is `Name` unless you state another. Keep it only if the provider refuses a second object of the same name
 - `Observation::identity` needs an `immutable` value that no later object gets, such as a UUID or the creation time
-- `ready` must be false while the provider still works
+- `ready` must be false while the provider still works. For Azure, `Resource::observe` reads that from `provisioningState`
+- `observe` runs for up to 16 objects at once. Do a read that they share in `discover`, and pass the rest to `observed`
 - Send orders with `Team::post` or the like, or end the call with `map_err(ProviderError::mutation)`. Otherwise a lost reply counts as rejected
 
 ## [06]-[ADD_A_SUPPLIER]

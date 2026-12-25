@@ -52,7 +52,7 @@ Each provider is a feature, and no feature is on by default. `statement` covers 
 |  [02]   | `azure`        | `azure::Subscription`     | Resource, region, service and meter, before tax          |
 |  [03]   | `digitalocean` | `digitalocean::Client`    | Product and region, as estimates                         |
 |  [04]   | `google`       | `charges::google::Export` | What your BigQuery export holds, less discounts          |
-|  [05]   | `hostinger`    | `hostinger::Client`       | No charges. Subscriptions with renewal price and date    |
+|  [05]   | `hostinger`    | `hostinger::Client`       | Subscriptions with renewal price and date, and a warning |
 
 Credentials need these rights to read charges:
 - AWS: `ce:GetCostAndUsage`, `ce:GetCostAndUsageWithResources`
@@ -60,6 +60,8 @@ Credentials need these rights to read charges:
 - DigitalOcean: scopes `billing:read` and `account:read`
 - Google Cloud: `resourcemanager.projects.get`, `bigquery.jobs.create`, `bigquery.tables.getData`
 - Hostinger: any API token, which can also buy
+
+Hostinger reports what each subscription costs and not what it charged, so `charges` stays empty there and `warnings` says so.
 
 Taxes, purchases, credits and adjustments are charges too, told apart by `Charge::category`. Credits are negative.
 
@@ -82,4 +84,4 @@ Reading charges is tested with answers written from the API references. Compare 
 
 AWS, Azure and DigitalOcean return a `Listing`. `Listing::quote` returns the prices of the products you select, with a warning for each rate it could not read. `Listing::prices` returns all of them or fails. For Google Cloud, `prices::google::price` reads one SKU.
 
-Prices are public rates without the discounts of your account. Rates that depend on the amount used are not supported, and are named as errors. `Price::of_bytes` turns a rate per GiB or GB into the price of a size. `Charge::Cap` is not a further cost, but the most a month of the same product can cost.
+Prices are public rates without the discounts of your account. A rate that depends on the amount used, or has a unit other than an item, a GiB or a GB for a time, gives no `Price`. Its error states the rate as published, for an estimate of your own. `Price::of_bytes` turns a rate per GiB or GB into the price of a size. `Charge::Cap` is not a further cost, but the most a month of the same product can cost.

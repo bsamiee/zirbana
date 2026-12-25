@@ -74,7 +74,8 @@ impl Price {
             "mo" | "month" | "months" => Some(Period::Month),
             _ => None,
         };
-        let unread = || ProviderError::sdk(provider, "read a price")(format!("{product}: {amount} {currency} per {unit}{limits}"));
+        let unread =
+            || ProviderError::sdk(provider, "read a price")(format!("{product} costs {amount} {currency} per {unit}{limits}. The total depends on how much you use, so add an estimate of your own"));
         let (measure, period) = measure.zip(period).filter(|_| limits.is_empty()).ok_or_else(unread)?;
         Ok(Self { product, currency, amount, measure, period, .. })
     }
