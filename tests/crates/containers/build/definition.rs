@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::Path;
 
-use nonempty_collections::nev;
+use nonempty_collections::{NEVec, nev};
 use oci_spec::image::Platform;
 use rstest::rstest;
 use tempfile::TempDir;
@@ -95,6 +95,23 @@ async fn a_path_a_build_writes_outside_the_repository_is_refused(#[case] change:
     let home = TempDir::new()?;
     source(home.path(), "").await?;
     assert_matches!(captured(home.path(), change).await, Err(BuildError::Ecosystem(EcosystemError::Outside { path })) if path == Path::new("../x"));
+    Ok(())
+}
+
+#[rstest]
+#[case::its_own_command(Some(nev!["make".to_owned()]), "make")]
+#[case::the_build_of_uv(None, "uv sync --project /repo --locked")]
+#[tokio::test]
+async fn a_python_app_keeps_its_folders_for_the_step_that_builds_it(#[case] command: Option<NEVec<String>>, #[case] step: &str) -> Result<(), Box<dyn Error>> {
+    const PROJECT: &str = "echo '[project]' > pyproject.toml; echo 'version = 1' > uv.lock; echo 'serve()' > main.py";
+    const METADATA: &str = r#"{"members":[{"path":"/repo","id":"shop"}],"resolution":{"shop":{"source":{"editable":"/repo"}}}}"#;
+    let home = TempDir::new()?;
+    shell(home.path(), PROJECT, &[]).await?;
+    let application = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Python { folder: "./".into() }, command, cache: vec!["target".into()], .. };
+    let capture = WorkingTree::read(home.path()).await?.capture(&image(application), async |_: Evaluation<'_>| Ok::<_, BuildError>(METADATA.into())).await?;
+    let dockerfile = &capture.definition().dockerfile;
+    let kept = dockerfile.lines().filter(|line| line.contains("target=$KEPT_0")).collect::<Vec<_>>();
+    assert!(matches!(kept.as_slice(), [line] if line.contains(step)), "{dockerfile}");
     Ok(())
 }
 

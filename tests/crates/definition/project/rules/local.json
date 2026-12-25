@@ -37,10 +37,9 @@
             { "id": "instance:events", "service": "stream", "serves": ["app:shop", { "refused": "queue:mail" }] },
             { "related": { "id": "instance:rest", "service": "cache" } },
             { "refused": { "id": "instance:more", "service": "cache" } },
-            { "id": "instance:kept", "service": "kv", "volume": { "refused": "volume:ghost" } },
+            { "id": "instance:kept", "service": "kv" },
             { "id": "instance:cloud", "service": "postgres", "hosted": { "refused": { "aws.rds": { "region": "eu-west-1", "class": "db.t4g.medium" } } } }
         ],
-        "volumes": [{ "id": "volume:own" }, { "id": "volume:lost", "on": { "refused": "machine:web" } }],
         "containers": [
             { "id": "container:told", "image": "busybox:1.37.0", "keep": { "ready": { "refused": "notify" } } },
             { "id": "container:silent", "image": "busybox:1.37.0", "keep": { "ready": { "refused": { "http": "/health" } } } },

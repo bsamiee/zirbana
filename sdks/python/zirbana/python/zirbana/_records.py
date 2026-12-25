@@ -94,10 +94,10 @@ class HostIdentityHostKey(TypedDict):
 
 
 class Lifecycle(TypedDict):
-    """Readiness and shutdown settings for an application process."""
+    """Readiness and shutdown settings for an application process or container."""
 
     ready: NotRequired[zirbana.Ready]
-    """Readiness probe. A running process is ready by default unless its source supplies a probe."""
+    """Readiness probe. By default the health check of the image decides, then a connection to `port`. Without either, it is ready once it runs."""
     stop: NotRequired[zirbana.Stop]
     """Shutdown signal and grace period."""
 
@@ -179,7 +179,7 @@ class Process(TypedDict):
     memory: NotRequired[zirbana.Size]
     """Memory requested and limited per replica. Omit for no limit."""
     port: NotRequired[int]
-    """Listening port used by routes and portless readiness probes. Static file servers default to 8787. Tasks cannot listen on a port."""
+    """Listening port used by routes and readiness. Static file servers default to 8787. Tasks cannot listen on a port."""
     run: NotRequired[Literal["continuous", "release"] | zirbana.ProcessRunSeed]
     """What runs the command: `continuous`, `release` for once before each release starts, or `seed` for once on a new database of this app."""
     timeout: NotRequired[zirbana.Duration]
@@ -248,15 +248,15 @@ class Structure(TypedDict):
 
 
 class Supervision(TypedDict):
-    """Startup, restart, readiness, and shutdown settings for a daemon or container."""
+    """Startup, restart, readiness, and shutdown settings for a daemon."""
 
     attempts: NotRequired[zirbana.Attempts]
     """Maximum number of start attempts. Unlimited by default."""
     ready: NotRequired[zirbana.Ready]
-    """Readiness probe. A daemon or container is ready at startup by default."""
+    """Readiness probe. A daemon is ready at startup by default."""
     restart: NotRequired[zirbana.Restart]
-    """Restart policy after exit. Daemons restart after failure, persistent containers restart after any exit, and ephemeral containers run once by default."""
+    """Restart policy after exit. Daemons restart after failure by default."""
     start: NotRequired[zirbana.Start]
-    """Start automatically at login for user daemons and at boot for system daemons and persistent containers. Ephemeral containers start on request."""
+    """Start automatically at login for user daemons and at boot for system daemons."""
     stop: NotRequired[zirbana.Stop]
     """Shutdown signal and grace period."""

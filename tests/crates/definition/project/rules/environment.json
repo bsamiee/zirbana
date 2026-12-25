@@ -53,7 +53,6 @@
                 { "refused": { "machine": "machine:gone", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb" } }, "providerId": "4", "storage": "delete" } }
             ],
             "ingress": { "machine": { "refused": "machine:ghost" }, "certificates": { "email": "ops@example.com" } },
-            "volumes": [{ "id": "volume:data", "on": "machine:web" }, { "id": "volume:lost", "on": { "refused": "machine:ghost" } }],
             "instances": [
                 {
                     "id": "instance:main",
@@ -68,10 +67,10 @@
                     "serves": ["app:mail"],
                     "hosted": { "digitalocean.postgres": { "region": "fra1", "size": "db-s-1vcpu-1gb", "operators": ["203.0.113.0/24", { "refused": "203.0.113.7/24" }, { "refused": "2001:db8::/32" }] } }
                 },
-                { "id": "instance:keys", "service": "bucket", "hosted": { "aws.objectStorage": { "region": "us-east-2" } }, "volume": { "refused": "volume:ghost" } },
-                { "id": "instance:sessions", "service": "kv", "volume": "volume:data" },
-                { "id": "instance:fast", "service": "cache", "volume": { "refused": "volume:ghost" } },
-                { "id": "instance:media", "service": "bucket", "serves": ["app:mail"], "hosted": { "cloudflare.objectStorage": {} }, "volume": { "refused": "volume:data" } }
+                { "id": "instance:keys", "service": "bucket", "hosted": { "aws.objectStorage": { "region": "us-east-2" } } },
+                { "id": "instance:sessions", "service": "kv" },
+                { "id": "instance:fast", "service": "cache" },
+                { "id": "instance:media", "service": "bucket", "serves": ["app:mail"], "hosted": { "cloudflare.objectStorage": {} } }
             ],
             "containers": [{ "id": "container:search", "image": "busybox:1.37.0" }],
             "daemons": [

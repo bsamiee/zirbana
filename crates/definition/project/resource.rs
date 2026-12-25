@@ -42,7 +42,7 @@ pub enum Request {
     Queue(Queue),
     #[schemars(description = "Receive and process jobs from a named queue. Exactly one app can receive from each named queue.", transform = builder(&["queue"]))]
     Receive(Receive),
-    #[schemars(description = "Request sign-in for an app or native client. Identity provider deployment is unavailable.", transform = builder(&[]))]
+    #[schemars(description = "Request sign-in for an app. Identity provider deployment is unavailable.", transform = builder(&[]))]
     Identity(Identity),
     #[schemars(description = "Another app's process, reached through its address.")]
     Process(ProcessReference),

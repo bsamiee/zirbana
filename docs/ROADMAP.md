@@ -355,7 +355,7 @@ Done when an edit in a Node, Python, .NET and Rust app answers without a new ima
 
 ### [03.2]-[SESSIONS]
 
-Works: `up` prints the addresses once everything has ended, and nothing before. It reports no later crash and no logs. Apps get no telemetry variables in a session (`deployment/application/container.rs`).
+Works: `up` prints the addresses once everything has ended, and nothing before. It reports no later crash and no logs.
 
 Within reach: `Dependencies::needed` selects what one app uses, as `exec` does. `Build.observer` reports each build step. `OtlpReceiver`, its store and its viewer in `observability/telemetry` form a local dashboard that `up` never starts. `Client::status` in `hosts/leases` lists every session and its holders.
 

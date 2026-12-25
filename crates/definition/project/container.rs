@@ -71,18 +71,6 @@ impl FromStr for ImageReference {
     fn from_str(text: &str) -> Result<Self, Self::Err> { referenced(text).map(|(reference, _)| Self(reference)) }
 }
 
-#[record]
-#[schemars(description = "Docker volume for the data of a service instance. It outlives the containers using it. Declared volumes are unavailable.", transform = builder(&["id"]))]
-pub struct Volume {
-    pub id: Id<{ Kind::Volume }>,
-    #[schemars(description = "Machine holding the volume. Omit to use the machine of the service instance that keeps its data there.")]
-    pub on: Option<Id<{ Kind::Machine }>> = None,
-    #[serde(flatten)]
-    pub origin: Origin = Origin::Create,
-    #[serde(flatten)]
-    pub options: ResourceOptions = ResourceOptions { .. },
-}
-
 #[record(Copy, Default)]
 #[schemars(description = "When the engine removes a container.")]
 pub enum Lifetime {

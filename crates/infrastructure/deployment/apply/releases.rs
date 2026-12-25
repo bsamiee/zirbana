@@ -154,7 +154,7 @@ impl<'run> Deploying<'run> {
     fn app(&self, name: &Name) -> Result<&AppRelease<'run>, DeploymentError> { self.apps.get(name).ok_or_else(|| DeploymentError::Unplaced { environment: name.clone() }) }
 
     fn apps_on<'host>(&'host self, runtime: &'host hosts::Runtime, docker: &'host Docker) -> AppHost<'host> {
-        AppHost { docker, daemon: &runtime.daemon, project: &self.operator.project, observed: &runtime.settled, bound: self.bound }
+        AppHost { docker, daemon: &runtime.daemon, project: &self.operator.project, observed: &runtime.settled, document: self.operator.document, environment: Some(self.named), bound: self.bound }
     }
 
     // --- [ARTIFACTS]
@@ -228,7 +228,7 @@ impl<'run> Deploying<'run> {
             .flatten()
             .any(|route| matches!(&route.route.target, zirbana::route::Target::Declared(address) if *address == Address::from(reference)));
         let running = Runtime { machine: on.name(), is_routed, origin: self.paths(|paths| origin(paths, on))?, devices: &runtime.devices, release: self.release.revision };
-        let mode = Mode::Release { runtime: &running, document: self.operator.document, environment: self.named };
+        let mode = Mode::Release(&running);
         let replicas = (1..=copies.get()).map(NonZero::new).collect::<Vec<_>>();
         let (name, process) = app.processes().find(|(declared, _)| **declared == reference.process).ok_or_else(|| DeploymentError::Unplaced { environment: reference.process.clone() })?;
         let process = self.named.sized(reference, process);

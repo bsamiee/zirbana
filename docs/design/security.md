@@ -123,7 +123,7 @@ To avoid the shared key, let each person sign in with their own SSH key: state `
 
 - Replace a generated password by letting both work until each app has moved. PostgreSQL has one password per role, so it takes a second role
 - Offer that replacement when `state share` removes a reader. A new data key does not take back the passwords they saw
-- Derive the redirect addresses of `identity()` from routes and `native`. A list kept by hand lets a removed host keep receiving logins
+- Derive the redirect addresses of `identity()` from routes, and state those of a native app beside them. A list kept by hand lets a removed host keep receiving logins
 - Tie app users to issuer and subject, so that they survive a change of directory. Passkeys are bound to a domain, and their owners enroll again
 - Keep each authorization model while a rollback can reach a release that uses it. The older release checks access against the model it was built for
 - Show how long an endpoint caches the check of a customer API key. A revoked key works that long
