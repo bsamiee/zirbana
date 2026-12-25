@@ -18,13 +18,10 @@ use tokio_util::sync::CancellationToken;
 use zirbana::app::process::Signal;
 use zirbana::project::Version;
 use zirbana::quantities::Duration;
-use zirbana_docker::Project;
-use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_placement::resources::Os;
 use zirbana_registry::AuthConfig;
 use zirbana_state::Holder;
 
-use crate::host::paths::{EngineHome, Location};
 use crate::state::Claim;
 use crate::{Cancel, DeploymentError};
 
@@ -83,10 +80,6 @@ pub struct Host {
 
 impl Host {
     pub(crate) fn registries(&self, stated: Option<&SecretString>) -> AuthConfig { AuthConfig { document: stated.or(self.auth_config.as_ref()).cloned(), ..AuthConfig::user(&self.home) } }
-
-    pub(crate) async fn lock(&self, project: &Project) -> io::Result<Lock> {
-        Lock::acquire_async(EngineHome::User(&self.home).path(Location::CheckoutLock { project: &project.name }), Access::Exclusive).await
-    }
 
     pub(crate) fn claimant(&self, command: impl Display) -> Holder { claimant(command, self.started) }
 }

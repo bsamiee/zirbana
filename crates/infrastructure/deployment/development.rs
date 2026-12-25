@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::path::PathBuf;
 
+use futures::future::OptionFuture;
 use itertools::Itertools;
 use serde_json::Value;
 use tokio::net::UnixStream;
@@ -20,13 +21,14 @@ use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Daemon, Docker, DockerError, Label, Project};
 use zirbana_jobs::postgres::RelayGroup;
-use zirbana_leases::Client;
+use zirbana_leases::{Client, LeaseKey};
 use zirbana_machine::Machine;
 use zirbana_placement::resources::Resources;
 use zirbana_provisioning::graph::Graph;
 use zirbana_service_manager::ServiceId;
 use zirbana_service_manager::plan::Plan as Supervision;
 
+use self::graph::here;
 use self::start::Starting;
 use crate::application::process::Launch;
 use crate::apply::execute;
@@ -187,7 +189,7 @@ impl<'run> LocalEnvironment<'run> {
                 Ok::<_, DeploymentError>(())
             });
             forgetting.await?;
-            let session = self.converge(run, claim, graph).await?;
+            let session = self.converge(run, claim, graph, None).await?;
             Ok(Applied { plan, outcome: session.outcome })
         })
         .await
@@ -197,7 +199,19 @@ impl<'run> LocalEnvironment<'run> {
         if self.lifetime == Lifetime::Command && !self.needs_docker() {
             return Ok(Session { home: self.host.home.clone(), ..Session::default() });
         }
-        self.claimed(run, async |claim| self.converge(run, claim, self.graph(&claim.state(), self.needs_docker(), &BTreeMap::new())?).await).await
+        let lease = OptionFuture::from(self.needs_docker().then(|| run.bounded(async || self.lease().await.map_err(|source| source.at(here(Some(Segment::Runtime))))))).await.transpose()?;
+        self.claimed(run, async |claim| self.converge(run, claim, self.graph(&claim.state(), self.needs_docker(), &BTreeMap::new())?, lease).await).await
+    }
+
+    async fn lease(&self) -> Result<Client<UnixStream>, DeploymentError> {
+        let Self { document, host, project, bound, .. } = self;
+        tracing::info!(project = project.name, "waiting for the session");
+        guest::converge(document, host, true, *bound).await?;
+        let (_, daemon) = guest::docker(EngineHome::User(&host.home)).await?;
+        checkouts::registered(&host.home, &project.name).await?.map_or(Ok(()), |checkout| checkout.require(daemon.info.id.as_deref()))?;
+        #[expect(clippy::expect_used, reason = "A backend project's text holds its backend's name, which is never empty")]
+        let key = LeaseKey::try_new(&project.name).expect("a project's text");
+        sessions::held(&host.home, &host.engine, &key).await
     }
 
     async fn claimed<T>(&self, run: &Run, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
@@ -206,8 +220,8 @@ impl<'run> LocalEnvironment<'run> {
         released(claim, worked).await
     }
 
-    async fn converge(&self, run: &Run, claim: &Claim, graph: Graph<Address, Value>) -> Result<Session, DeploymentError> {
-        let starting = Starting::new(self, claim).await?;
+    async fn converge(&self, run: &Run, claim: &Claim, graph: Graph<Address, Value>, lease: Option<Client<UnixStream>>) -> Result<Session, DeploymentError> {
+        let starting = Starting::new(self, claim, lease).await?;
         let interrupted = async {
             tokio::select! {
                 biased;

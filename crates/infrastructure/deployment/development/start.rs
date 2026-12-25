@@ -1,3 +1,4 @@
+use core::future::pending;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -7,7 +8,7 @@ use futures::future::{OptionFuture, join_all};
 use nonempty_collections::nev;
 use serde_json::Value;
 use tokio::net::UnixStream;
-use tokio::sync::{OnceCell, SetOnce};
+use tokio::sync::OnceCell;
 use zirbana::app::App;
 use zirbana::app::process::{Process, Trigger};
 use zirbana::app::source::Source;
@@ -15,14 +16,14 @@ use zirbana::names::Name;
 use zirbana::reference::{Address, ProcessReference, Segment};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
-use zirbana_leases::{Client, LeaseKey};
+use zirbana_leases::Client;
 use zirbana_machine::Machine;
 use zirbana_placement::dependencies::Relation;
 use zirbana_placement::services::{Instance, Share, ShareKind};
 use zirbana_provisioning::execution::{Execution, Outputs, Step};
 use zirbana_state::records::Fingerprint;
 
-use super::{Lifetime, LocalEnvironment, Session, cleanup, guest, sessions};
+use super::{Lifetime, LocalEnvironment, Session, cleanup, guest};
 use crate::application::configuration::{self, Configuration, inherited};
 use crate::application::container::{Mode, Workload, gpu_request, process_name};
 use crate::application::image::{Runnable, Sources, image};
@@ -58,7 +59,7 @@ pub(super) struct Starting<'run> {
     refused: BTreeSet<Address>,
     unread: Mutex<Vec<(Address, DeploymentError)>>,
     engine: OnceCell<Engine>,
-    lease: SetOnce<tokio::sync::Mutex<Client<UnixStream>>>,
+    lease: Option<tokio::sync::Mutex<Client<UnixStream>>>,
     sources: OnceCell<Sources>,
     images: BTreeMap<&'run Name, (&'run App, OnceCell<Runnable>)>,
     proxies: tokio::sync::Mutex<()>,
@@ -68,7 +69,7 @@ pub(super) struct Starting<'run> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<'run> Starting<'run> {
-    pub(super) async fn new(environment: &'run LocalEnvironment<'run>, claim: &'run Claim) -> Result<Self, DeploymentError> {
+    pub(super) async fn new(environment: &'run LocalEnvironment<'run>, claim: &'run Claim, lease: Option<Client<UnixStream>>) -> Result<Self, DeploymentError> {
         let (project, (inputs, uncaptured)) = (environment.owned()?, environment.schemas().await);
         let unread = uncaptured.into_iter().chain(environment.resolved(&inputs).1).collect::<Vec<_>>();
         Ok(Self {
@@ -79,7 +80,7 @@ impl<'run> Starting<'run> {
             refused: unread.iter().map(|(owner, _)| owner.clone()).collect(),
             unread: Mutex::new(unread),
             engine: OnceCell::new(),
-            lease: SetOnce::new(),
+            lease: lease.map(tokio::sync::Mutex::new),
             sources: OnceCell::new(),
             images: environment.document.apps.iter().map(|app| (app.id.name(), (app, OnceCell::new()))).collect(),
             proxies: tokio::sync::Mutex::default(),
@@ -88,7 +89,8 @@ impl<'run> Starting<'run> {
     }
 
     pub(super) async fn lost(&self) -> DeploymentError {
-        let source = self.lease.wait().await.lock().await.closed().await;
+        let Some(lease) = &self.lease else { return pending().await };
+        let source = lease.lock().await.closed().await;
         DeploymentError::Session { exchange: Exchange::Hold, source }
     }
 
@@ -129,14 +131,7 @@ impl<'run> Starting<'run> {
         });
         let mut launched = session.processes;
         launched.sort_by(|left, right| left.reference.app.cmp(&right.reference.app));
-        Session {
-            held: self.lease.into_inner().map(tokio::sync::Mutex::into_inner),
-            processes: released.chain(launched).collect(),
-            ports,
-            record,
-            outcome: Outcome::unfinished(failed, withheld, ended),
-            ..session
-        }
+        Session { held: self.lease.map(tokio::sync::Mutex::into_inner), processes: released.chain(launched).collect(), ports, record, outcome: Outcome::unfinished(failed, withheld, ended), ..session }
     }
 
     fn app(&self, name: &Name) -> Result<&(&'run App, OnceCell<Runnable>), DeploymentError> { self.images.get(name).ok_or_else(|| missing(name)) }
@@ -153,16 +148,13 @@ impl<'run> Starting<'run> {
     async fn prepare(&self) -> Result<(), DeploymentError> {
         let LocalEnvironment { document, host, project, lifetime, bound, .. } = self.environment;
         let (home, needs) = (EngineHome::User(&host.home), self.environment.needs_docker());
-        guest::converge(document, host, needs, *bound).await?;
+        if self.lease.is_none() {
+            guest::converge(document, host, needs, *bound).await?;
+        }
         let reached = if needs { Some(guest::docker(home).await?) } else { guest::observe(home).await? };
         let Some((docker, daemon)) = reached else { return Ok(()) };
         let (id, checkout) = (daemon.info.id.as_deref(), self.claim.state().contents.checkout.clone());
         let rebound = checkout.clone().map(|checkout| checkout.bound(&docker, id)).transpose()?.filter(|next| checkout.as_ref() != Some(next));
-        if *lifetime != Lifetime::Kept {
-            #[expect(clippy::expect_used, reason = "A backend project's text holds its backend's name, which is never empty")]
-            let label = LeaseKey::try_new(&project.name).expect("a project's text");
-            drop(self.lease.set(tokio::sync::Mutex::new(sessions::held(&host.home, &host.engine, &label).await?)));
-        }
         if *lifetime == Lifetime::Session && !document.apps.is_empty() {
             docker.recover_replacements(&self.project, |_| true).await?;
             docker.ensure_network(&project.namespace, self.project.network()).await?;
