@@ -165,7 +165,7 @@ impl Delivery<'_> {
 fn delivering(case: &str, beside: Option<Value>, template: &Value, run: impl AsyncFnOnce(&mut Delivery<'_>) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
     let (folder, inherited) = (TempDir::new()?, ["https_proxy", "HTTPS_PROXY", "SSL_CERT_FILE", "NO_PROXY", "no_proxy"].map(|name| (name, env::var_os(name))));
     let hosts = CodeHosts::new(folder.path(), State { repositories: vec![("acme/shop", REPOSITORY)], ..State::default() });
-    let zones = Arc::new(Shelf::cloudflare(|objects| objects.stock("zones", "zones/shop", &json!({ "id": "shop", "name": "shop.test" }))));
+    let zones = Arc::new(Shelf::cloudflare(|objects| objects.stock("zones", "zones/shop", &json!({ "id": "shop", "name": "example.com" }))));
     connected(Suppliers { hosts: hosts.clone(), zones: Arc::clone(&zones) }, |internet, runtime| {
         let trusted = env::var_os("SSL_CERT_FILE").ok_or("the internet states its authority")?;
         let network = [("https_proxy", internet.address.clone().into()), ("SSL_CERT_FILE", trusted.clone()), ("GIT_SSL_CAINFO", trusted), ("CLOUDFLARE_API_TOKEN", "token".into())];
@@ -403,7 +403,7 @@ fn the_schedule_ends_the_previews_of_a_production_that_left_the_definition() -> 
 #[test]
 fn a_preview_ends_with_the_name_that_a_killed_delivery_was_publishing() -> Result<(), Box<dyn Error>> {
     let entrance = json!({ "machine": "machine:edge", "addresses": ["203.0.113.7"] });
-    let public = json!({ "zone": { "cloudflare.zone": { "id": "zone:shop.test" } }, "ingress": entrance, "routes": [{ "target": "app:web/process:serve" }] });
+    let public = json!({ "zone": { "cloudflare.zone": { "id": "zone:example.com" } }, "ingress": entrance, "routes": [{ "target": "app:web/process:serve" }] });
     delivering("previews-named", None, &public, async |delivery| {
         let head = delivery.push("next", "next")?;
         delivery.states(7, [(&head, Some(REPOSITORY), json!({}))]);
