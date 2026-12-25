@@ -1,9 +1,7 @@
-use core::error::Error;
 use core::fmt;
 use core::future::pending;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
 use std::sync::nonpoison::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -20,7 +18,7 @@ use zirbana_state::{Scope, StateFailure};
 use self::discovery::{Discovery, Inputs};
 use self::execution::Removing;
 use self::observation::Runtime;
-use self::report::{Effect, Outcome, Settlement, Stage, Target};
+use self::report::{Effect, Outcome, Stage, Target};
 use crate::DeploymentError;
 use crate::apply::execute;
 use crate::changes::{self, change};
@@ -46,6 +44,10 @@ pub(crate) mod resources;
 pub enum Selection {
     Obsolete { data: BTreeSet<String> },
     Workloads,
+}
+
+impl Selection {
+    const fn is_whole(&self) -> bool { matches!(self, Self::Workloads) }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -83,6 +85,8 @@ pub enum RemovalError {
     DifferentEngine { expected: String, actual: String },
     #[error("the observed dependencies or ownership changed")]
     Drift,
+    #[error("{0} changed after the removal was planned")]
+    Changed(Box<Address>),
     #[error("{0}")]
     Refused(Cow<'static, str>),
 }
@@ -181,21 +185,28 @@ fn ordered(inputs: &Inputs<'_>, steps: &BTreeSet<Address>) -> Result<Graph<Addre
             ..removal
         })
     });
-    linked(state, changes.collect::<Result<_, DeploymentError>>()?)
+    linked(inputs, state, changes.collect::<Result<_, DeploymentError>>()?)
 }
 
-fn linked(state: &Snapshot, changes: Vec<Change<Address, Value>>) -> Result<Graph<Address, Value>, DeploymentError> {
+fn linked(inputs: &Inputs<'_>, state: &Snapshot, changes: Vec<Change<Address, Value>>) -> Result<Graph<Address, Value>, DeploymentError> {
     let removed = changes.iter().filter(|change| change.action != Action::Run).map(|change| change.address.clone()).collect::<BTreeSet<_>>();
-    Ok(Graph::new(changes, state.records.iter().filter(|(address, _)| removed.contains(*address)))?)
+    let judged = state.records.iter().filter(|(address, _)| removed.contains(*address)).map(|(address, record)| {
+        let mut record = record.clone();
+        record.protect(inputs.protection(state, address).is_some());
+        (address, record)
+    });
+    let judged = judged.collect::<BTreeMap<_, _>>();
+    Ok(Graph::new(changes, judged.iter().map(|(address, record)| (*address, record)))?)
 }
 
 // --- [REVIEW]
 
 pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Host, selection: Selection) -> Result<Retirement, DeploymentError> {
     let inputs = Inputs::read(run, document, environment, host, &selection).await?;
-    let Discovery { machines, actions, outcomes } = run.bounded(async || inputs.discover(&inputs.state, &selection, run.parallel).await).await?;
-    let gateways = machines.keys().filter(|_| matches!(selection, Selection::Workloads)).map(|machine| changes::machine(machine, Some(Segment::Ingress)));
-    let steps = actions.iter().map(|(target, effect)| changed(target, effect)).chain(gateways).collect::<BTreeSet<_>>();
+    let Discovery { machines, actions, outcomes } = run.observing(async || inputs.discover(&inputs.state, &selection, run.parallel).await).await?;
+    let emptied = machines.keys().filter(|_| selection.is_whole());
+    let emptied = emptied.flat_map(|machine| [Segment::Ingress, Segment::Release].map(|part| changes::machine(machine, Some(part))));
+    let steps = actions.iter().map(|(target, effect)| changed(target, effect)).chain(emptied).collect::<BTreeSet<_>>();
     let planned = Retirement {
         backend: document.backend.clone(),
         environment: environment.clone(),
@@ -216,7 +227,7 @@ impl Retirement {
     #[must_use]
     pub fn partial(&self) -> bool { self.outcomes.iter().any(Outcome::is_unresolved) }
 
-    const fn is_whole(&self) -> bool { matches!(self.selection, Selection::Workloads) }
+    fn gives_up(&self) -> bool { !self.actions.is_empty() && self.actions.iter().all(|(_, effect)| matches!(effect, Effect::Abandoned(_))) }
 
     fn scope(&self, state: &Snapshot) -> Scope {
         let touched = self.actions.iter().map(|(target, effect)| match effect {
@@ -225,7 +236,7 @@ impl Retirement {
         });
         let servers = self.graph.iter().filter_map(|change| change.part_of.clone());
         let released = state.records.keys().filter(|address| is_released(address)).map(claimed).chain(state.holders().cloned()).chain([environment()]);
-        Scope::write(touched.chain(servers).chain(self.basis.keys().cloned()).chain(released.filter(|_| self.is_whole()))).reading([environment()])
+        Scope::write(touched.chain(servers).chain(self.basis.keys().cloned()).chain(released.filter(|_| self.selection.is_whole()))).reading([environment()])
     }
 
     fn gone(&self, inputs: &Inputs<'_>, state: &Snapshot) -> BTreeSet<&Address> {
@@ -234,22 +245,22 @@ impl Retirement {
     }
 
     fn require_settled(&self, state: &Snapshot, scope: &Scope) -> Result<(), RemovalError> {
-        state.unsettled(scope).filter(|_| !self.is_whole()).map_or(Ok(()), |pending| Err(RemovalError::Deploying(pending.revision)))
+        state.unsettled(scope).filter(|_| !(self.selection.is_whole() || self.gives_up())).map_or(Ok(()), |pending| Err(RemovalError::Deploying(pending.revision)))
     }
 
-    fn require_reviewed(&self, state: &Snapshot, scope: &Scope, gone: &BTreeSet<&Address>) -> Result<(), StateFailure> {
+    fn require_reviewed(&self, state: &Snapshot, scope: &Scope, gone: &BTreeSet<&Address>) -> Result<(), DeploymentError> {
         let is_begun = |change: &Change<Address, Value>| {
             let latest = state.record(&change.address).and_then(|record| record.latest.as_ref());
             latest.is_some_and(|request| request.action == Action::Remove && request.basis == change.basis)
         };
         let ours = self.graph.iter().filter(|change| gone.contains(&change.address) || change.recorded && is_begun(change)).collect::<Vec<_>>();
         let is_ours = |part: &Address| {
-            let is_forgotten = self.is_whole() && is_released(part) && state.record(part).is_none();
+            let is_forgotten = self.selection.is_whole() && is_released(part) && state.record(part).is_none();
             is_forgotten || ours.iter().any(|change| [Some(&change.address), change.part_of.as_ref()].into_iter().flatten().any(|above| above.contains(part)))
         };
         let current = state.parts(scope)?;
         let changed = current.keys().chain(self.basis.keys()).find(|part| current.get(*part) != self.basis.get(*part) && !is_ours(part));
-        changed.map_or(Ok(()), |part| Err(StateFailure::Changed { environment: self.environment.to_string(), address: part.to_string() }))
+        changed.map_or(Ok(()), |part| Err(RemovalError::Changed(Box::new(part.clone())).into()))
     }
 }
 
@@ -265,20 +276,20 @@ impl Retirement {
             let gone = self.gone(&inputs, &state);
             self.require_reviewed(&state, &scope, &gone)?;
             self.require_settled(&state, &scope)?;
-            let graph = self.remaining(&state, &gone)?;
-            let discovery = run.bounded(async || self.discovery(run, &inputs, &state, &gone).await).await?;
+            let graph = self.remaining(&inputs, &state, &gone)?;
+            let discovery = run.observing(async || self.discovery(run, &inputs, &state, &gone).await).await?;
             Box::pin(self.execute(run, &inputs, discovery, graph, claim)).await
         });
         removing.await
     }
 
-    fn remaining(&self, state: &Snapshot, gone: &BTreeSet<&Address>) -> Result<Graph<Address, Value>, DeploymentError> {
+    fn remaining(&self, inputs: &Inputs<'_>, state: &Snapshot, gone: &BTreeSet<&Address>) -> Result<Graph<Address, Value>, DeploymentError> {
         let left = self
             .graph
             .iter()
             .filter(|change| !gone.contains(&change.address))
             .map(|change| Change { dependencies: change.dependencies.iter().filter(|needed| !gone.contains(*needed)).cloned().collect(), ..change.clone() });
-        linked(state, left.collect())
+        linked(inputs, state, left.collect())
     }
 
     async fn discovery(&self, run: &Run, inputs: &Inputs<'_>, state: &Snapshot, gone: &BTreeSet<&Address>) -> Result<Discovery, DeploymentError> {
@@ -298,7 +309,7 @@ impl Retirement {
         let machines = machines.into_iter().map(|(name, runtime)| (name, Runtime { docker: claim.fenced(runtime.docker), ..runtime })).collect::<BTreeMap<_, _>>();
         let ids = inputs.named.machines.iter().filter_map(|machine| Some((machine.id.clone(), machines.get(machine.id.name())?.docker.clone()))).collect();
         let (reviewed, retiring) = (self.actions.iter().map(|(target, _)| target).collect::<BTreeSet<_>>(), inputs.retiring());
-        outcomes.extend(actions.iter().filter(|(target, _)| !reviewed.contains(target)).map(|(target, _)| unavailable(target.clone(), RemovalError::Drift)));
+        outcomes.extend(actions.iter().filter(|(target, _)| !reviewed.contains(target)).map(|(target, _)| Outcome::unavailable(target.clone(), RemovalError::Drift)));
         let removing = Removing {
             plan: self,
             inputs,
@@ -311,7 +322,7 @@ impl Retirement {
         };
         let (execution, ended) = execute(run, graph, BTreeMap::new(), claim, false, pending(), async |step| removing.perform(step).await).await;
         let mut applied = removing.report(outcomes, execution, ended);
-        let is_finished = self.is_whole() && !applied.partial();
+        let is_finished = self.selection.is_whole() && !applied.partial();
         let left = claim.state();
         let concluding = claim.update(|draft| {
             if is_finished {
@@ -343,7 +354,7 @@ impl fmt::Display for Retirement {
         writeln!(out, "Retirement plan for {}.{}", self.backend, self.environment)?;
         self.actions.iter().try_for_each(|(target, effect)| writeln!(out, "  {target}: {effect}"))?;
         self.outcomes.iter().try_for_each(|item| writeln!(out, "  {item}"))?;
-        writeln!(out, "Removing a Docker container preserves its mounts. The disks of a retired machine follow their declared disposition. State history stays in place.")
+        writeln!(out, "Every other volume stays. State history stays in place.")
     }
 }
 
@@ -353,6 +364,4 @@ impl fmt::Display for Applied {
 
 fn in_use() -> RemovalError { RemovalError::refused("cannot retire a service while another workload could still be using it") }
 
-fn protected(held: &Address) -> String { format!("{held} is protected. Declare it with `protect` set to `false` and apply that before it can go") }
-
-fn unavailable(target: Target, error: impl Error) -> Outcome { Outcome { target, settlement: Settlement::Unavailable(Report::new(error).to_string()) } }
+pub(crate) fn protected(held: &Address) -> String { format!("{held} is protected. Declare it with `protect` set to `false` and apply that before it can go") }

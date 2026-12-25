@@ -53,7 +53,7 @@ zirbana apply --plan release.json
 - Plans of chosen apps stay valid when other apps are released
 - After an interruption, the same file continues
 - `--out` replaces a plan saved before, and refuses to write over any other file
-- `rollback --out` and `destroy --out` save such a file too. After an interruption, plan the rollback again
+- `rollback --out`, `destroy --out` and `backup remove --out` save such a file too. After an interruption, plan the rollback again
 
 ### [01.3]-[RUNNING_SYSTEM]
 
@@ -76,11 +76,11 @@ State records what the engine made, which releases an environment had and who ch
 
 `state --help` lists the commands that read, repair and move it. None of them touches your data, and only `state repair` touches containers. Before a second person or a runner deploys, [move the state to a store](#047-teammate_needs_access).
 
-`state inspect local` and `state unlock local` concern the state of this checkout, which lies in `~/.zirbana/checkouts`.
+`inspect`, `history` and `unlock` take `local` for the state of this checkout, which lies in `~/.zirbana/checkouts`.
 
 ### [01.5]-[OTHER_COMMANDS]
 
-- `backup` archives the PostgreSQL databases on your machines and tests that an archive loads. [Backups](../docs/design/backup-and-movement.md)
+- `backup` archives the PostgreSQL databases on your machines, tests that an archive loads and removes one by its ID. [Backups](../docs/design/backup-and-movement.md)
 - `cost`, `metrics` and `telemetry` read prices and bills, sample an environment and check endpoints. [Observability](../docs/design/observability.md)
 - `mcp` serves these commands to an [agent](../crates/infrastructure/mcp/README.md)
 ## [02]-[OPTIONS]
@@ -145,16 +145,16 @@ zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --absent
 zirbana apply production
 ```
 
-For a failed `seed` task, the same command releases the app without its rows. [Tasks](../docs/design/processes.md#04-tasks) explains both.
+To run a failed `seed` task again, use the same command. [Tasks](../docs/design/processes.md#04-tasks) explains both.
 
 ### [04.2]-[ANOTHER_RUN_HOLDS_AN_ADDRESS]
 
 ```text
 error: app:shop in `production` is claimed since 2026-12-24T10:12:07Z by 1000 on runner-7, running `apply production app:shop` in zirbana-deployment 0.0.0
-next: zirbana state unlock production app:shop
+next: zirbana state inspect production
 ```
 
-Another run works on that address. Your command changed nothing and does not wait. `next:` appears also when that run is healthy, so look at the named host first.
+Another run works on that address. Your command changed nothing and does not wait. The error names no address when both runs need the whole environment. `state inspect` lists each holder and ends nothing.
 
 - It works -> wait for its end and repeat your command
 - It was killed, and state lies in a store -> its claim ends within a minute. Repeat your command then
@@ -191,7 +191,7 @@ Without `--apply`, the command shows which app returns to which release. Then re
 
 - Another `rollback` goes forward to the release you left
 - `--to <id>` takes a release from `state history production`. IDs under `apps` in its `--json` report return one app alone
-- Interrupted rollback -> repeat it with `--to` and the same release. Without `--to` it returns to the bad one
+- Interrupted rollback -> repeat it. It returns to the same release, also without `--to`
 
 If the rollback is refused, [Rollback](../docs/design/releases.md#05-rollback) says why and what to do.
 

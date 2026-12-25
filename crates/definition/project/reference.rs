@@ -61,7 +61,7 @@ segments! {
         Database(Key), Cache(Key), Kv(Key), Stream(Key), Identity(Key), Setting(Key), Bucket(Label), Queue(Label),
         Environment(Name), Machine(Name), Disk(Name), Snapshot(Name), Address(Name), Image(Name),
         Network(Name), Subnet(IpNet), Peering(Name),
-        Instance(Name), Volume(Name), Container(Name), Daemon(Name), Zone(Domain), Route(Domain),
+        Instance(Name), Container(Name), Daemon(Name), Zone(Domain), Route(Domain),
     }
     single { Ingress, Forwarding, Gateway, RouteTable, Attachment, Tunnel, Runtime, Services, Daemons, Artifacts, Backup, Release }
 }
@@ -208,7 +208,7 @@ macro_rules! identified {
     )+};
 }
 
-identified!(App, Environment, Machine, Disk, Snapshot, Address, Image, Network, Instance, Volume, Container, Daemon);
+identified!(App, Environment, Machine, Disk, Snapshot, Address, Image, Network, Instance, Container, Daemon);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
 #[schemars(description = "Domain of the zone. The document writes it as `zone:<domain>`.")]

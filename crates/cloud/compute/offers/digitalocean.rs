@@ -41,9 +41,9 @@ impl Catalog for Team {
         let name = size.map(|size| size.name(PROVIDER)).transpose()?;
         let (sizes, account) = future::join(self.client.list::<Size>(["sizes"], []), self.client.account()).await;
         let is_locked = account.as_ref().is_ok_and(|account| account.status == "locked");
-        let warnings = account.err().iter().map(|error| Report::new(error).to_string()).collect::<Vec<_>>();
+        let notes = account.err().iter().map(|error| Report::new(error).to_string()).collect::<Vec<_>>();
         let listed = sizes?.into_iter().filter(|listed| name.is_none_or(|name| listed.slug == name));
-        Ok(listed.map(|listed| Offer { warnings: warnings.clone(), ..listed.offer(self.location.region.as_ref(), is_locked) }).collect())
+        Ok(listed.map(|listed| Offer { notes: notes.clone(), ..listed.offer(self.location.region.as_ref(), is_locked) }).collect())
     }
 
     async fn storage_prices(&self, kind: Option<&str>, _: Timestamp) -> Result<Vec<Price>, ProviderError> {

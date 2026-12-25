@@ -1,4 +1,5 @@
 use core::fmt;
+use core::net::IpAddr;
 use std::error::Report;
 
 use itertools::Itertools;
@@ -36,6 +37,13 @@ impl AssetDetails {
             Self::Snapshot(_) | Self::Image(_) => &[],
         }
     }
+
+    pub(crate) const fn ip(&self) -> Option<IpAddr> {
+        match self {
+            Self::Address(address) => address.ip,
+            Self::Disk(_) | Self::Snapshot(_) | Self::Image(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,7 +78,7 @@ impl Accounts {
         let (reservations, unreserved) = reservations.map_or_else(|error| (Vec::new(), Some(unread("reservations", &error))), |held| (held, None));
         let offer = offer?;
         Ok(Some(Offering {
-            offer: Offer { warnings: offer.warnings.into_iter().chain(uncounted.iter().map(|error| unread("quotas", error))).chain(unreserved).collect(), ..offer },
+            offer: Offer { notes: offer.notes.into_iter().chain(uncounted.iter().map(|error| unread("quotas", error))).chain(unreserved).collect(), ..offer },
             quotas,
             reservations,
         }))
@@ -132,11 +140,10 @@ pub(crate) fn provider(capacity: &Capacity) -> Option<Provider> { Place::of_capa
 
 pub(crate) const fn is_ordered(capacity: &Capacity) -> bool { matches!(capacity, Capacity::Hostinger(_)) }
 
-pub(crate) const fn deletes_boot_disk(capacity: &Capacity) -> bool { matches!(capacity, Capacity::Digitalocean(_) | Capacity::Hostinger(_) | Capacity::Incus(_)) }
-
 pub(crate) const fn retention(storage: StorageDisposition) -> DiskDisposition {
-    DiskDisposition::uniform(match storage {
+    let boot = match storage {
         StorageDisposition::Retain => DiskRetention::Retain,
         StorageDisposition::Delete => DiskRetention::Delete,
-    })
+    };
+    DiskDisposition { boot, data: DiskRetention::Retain }
 }

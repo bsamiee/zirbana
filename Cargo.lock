@@ -1567,6 +1567,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "ciborium"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42e69ffd6f0917f5c029256a24d0161db17cea3997d185db0d35926308770f0e"
+dependencies = [
+ "ciborium-io",
+ "ciborium-ll",
+ "serde",
+]
+
+[[package]]
+name = "ciborium-io"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05afea1e0a06c9be33d539b876f1ce3692f4afea2cb41f740e7743225ed1c757"
+
+[[package]]
+name = "ciborium-ll"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57663b653d948a338bfb3eeba9bb2fd5fcfaecb9e199e87e1eda4d9e8b240fd9"
+dependencies = [
+ "ciborium-io",
+ "half",
+]
+
+[[package]]
 name = "cipher"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1931,6 +1958,12 @@ name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
+
+[[package]]
+name = "crunchy"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "crypto-bigint"
@@ -2553,6 +2586,12 @@ dependencies = [
  "event-listener",
  "pin-project-lite",
 ]
+
+[[package]]
+name = "fallible-iterator"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4443176a9f2c162692bd3d352d745ef9413eec5782a80d8fd6f8a1ac692a07f7"
 
 [[package]]
 name = "faster-hex"
@@ -4157,6 +4196,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "half"
+version = "2.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6ea2d84b969582b4b1864a92dc5d27cd2b77b622a8d79306834f1be5ba20d84b"
+dependencies = [
+ "cfg-if",
+ "crunchy",
+ "zerocopy",
+]
+
+[[package]]
 name = "hash32"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4334,12 +4384,6 @@ checksum = "6303bc9732ae41b04cb554b844a762b4115a61bfaa81e3e83050991eeb56863f"
 dependencies = [
  "digest 0.11.3",
 ]
-
-[[package]]
-name = "hmac-sha256"
-version = "1.1.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85cee263a262c89b17538eb1e14bda909041bd04697952806b2e5511afa42fc6"
 
 [[package]]
 name = "hpke"
@@ -5339,12 +5383,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
 
 [[package]]
-name = "negotiator"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f3527dd5f9e904b119418f5246d2701ba72ec5f8381223a455fa27a0c2df80d"
-
-[[package]]
 name = "new_zealand"
 version = "1.0.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6068,6 +6106,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
 dependencies = [
  "portable-atomic",
+]
+
+[[package]]
+name = "postgres-protocol"
+version = "0.6.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "66fa7b6325c7a79f4910bff926c57c858fd5fcd64ce0d8e8da19ab0719466ce0"
+dependencies = [
+ "base64 0.23.1",
+ "byteorder",
+ "bytes",
+ "fallible-iterator",
+ "hmac",
+ "md-5",
+ "memchr",
+ "rand 0.10.5",
+ "sha2",
+ "stringprep",
 ]
 
 [[package]]
@@ -9670,6 +9726,7 @@ dependencies = [
  "plist",
  "proptest",
  "rand 0.10.5",
+ "rcgen",
  "redis",
  "reqwest",
  "rmcp",
@@ -9907,6 +9964,7 @@ dependencies = [
  "shlex",
  "sqlx",
  "strum 0.28.0",
+ "temp-env",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
@@ -10070,11 +10128,13 @@ name = "zirbana-faults"
 version = "0.0.0"
 dependencies = [
  "aws-smithy-runtime-api",
+ "axum",
  "derive_more",
  "futures",
  "hyper",
  "hyper-util",
  "proptest",
+ "tempfile",
  "tokio",
  "tokio-util",
 ]
@@ -10444,7 +10504,7 @@ dependencies = [
  "fs-err",
  "futures",
  "hex",
- "hmac-sha256",
+ "hmac",
  "itertools 0.16.0",
  "jiff 1.1.1",
  "nonempty-collections",
@@ -10453,6 +10513,7 @@ dependencies = [
  "opentelemetry-semantic-conventions",
  "pbkdf2",
  "petgraph",
+ "postgres-protocol",
  "proptest",
  "rand 0.10.5",
  "rstest",
@@ -10669,6 +10730,7 @@ version = "0.0.0"
 dependencies = [
  "derive_more",
  "fs-err",
+ "futures",
  "hmac",
  "nix 0.32.0",
  "russh",
@@ -10763,7 +10825,7 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "backon",
- "derive_more",
+ "ciborium",
  "flate2",
  "fs-err",
  "futures",
@@ -10771,7 +10833,6 @@ dependencies = [
  "http-body-util",
  "itertools 0.16.0",
  "jiff 1.1.1",
- "negotiator",
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry-semantic-conventions",
@@ -10781,6 +10842,7 @@ dependencies = [
  "proptest",
  "prost",
  "rcgen",
+ "regex",
  "reqwest",
  "rstest",
  "serde",
@@ -10800,6 +10862,7 @@ dependencies = [
  "tonic-types",
  "tracing",
  "uuid",
+ "zirbana-docker-tests",
  "zirbana-faults",
 ]
 

@@ -186,11 +186,11 @@ google-cloud-wkt           = { version = "1.12.0", default-features = false }
 # --- [HASHING]
 
 hmac        = { version = "0.13.0", default-features = false }
-hmac-sha256 = { version = "1.1.17", default-features = false }
 digest-io = "0.1.0"
 sha2        = { version = "0.11.3", default-features = false }
 md-5        = { version = "0.11.0", default-features = false }
 pbkdf2      = { version = "0.13.0", default-features = false, features = ["hmac"] }
+postgres-protocol = { version = "0.6.13", default-features = false }
 sha1        = { version = "0.11.0", default-features = false }
 
 # --- [HTTP]
@@ -201,7 +201,6 @@ http-auth         = { version = "0.1.10", default-features = false }
 http-body-util    = { version = "0.1.5", default-features = false }
 hyper             = { version = "1.13.1", default-features = false }
 hyper-util        = { version = "0.1.22", default-features = false }
-negotiator        = { version = "0.1.0", default-features = false }
 reqwest           = { version = "0.13.5", default-features = false }
 tower             = { version = "0.5.3", default-features = false, features = ["util"] }
 url               = { version = "2.5.9", default-features = false, features = ["std"] }
@@ -264,6 +263,7 @@ secrecy          = { version = "0.10.3", default-features = false }
 
 # --- [SERIALIZATION]
 
+ciborium            = "0.2.2"
 erased-serde        = { version = "0.4.12", default-features = false, features = ["std"] }
 jsonc-parser        = { version = "0.34.2", default-features = false }
 plist               = { version = "1.11.0", default-features = false, features = ["serde"] }
@@ -507,7 +507,7 @@ trim-paths  = "all"
 [profile.dev.package."*"]
 debug = false
 
-[profile.dev.package.hmac-sha256]
+[profile.dev.package.libsqlite3-sys]
 opt-level = 3
 
 [profile.dev.package.sha2]

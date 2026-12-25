@@ -9,11 +9,23 @@ CREATE TABLE IF NOT EXISTS telemetry_resource (
     version TEXT GENERATED ALWAYS AS (nullif(attributes ->> 'service.version', ''))
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS telemetry_source (
+    batch INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    resource INTEGER NOT NULL,
+    severity INTEGER,
+    PRIMARY KEY (batch, position)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS telemetry_source_resource
+    ON telemetry_source (resource);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS telemetry_text
+    USING fts5 (body, keys, content = '', contentless_delete = 1);
+
 CREATE TABLE IF NOT EXISTS telemetry_record (
     id INTEGER PRIMARY KEY,
     batch INTEGER GENERATED ALWAYS AS (id >> 28),
-    position INTEGER NOT NULL,
-    count INTEGER NOT NULL,
     resource INTEGER NOT NULL,
     first INTEGER NOT NULL,
     last INTEGER NOT NULL,
@@ -23,25 +35,18 @@ CREATE TABLE IF NOT EXISTS telemetry_record (
     kind TEXT,
     route TEXT,
     method TEXT,
-    failed INTEGER,
-    metric TEXT
+    failed INTEGER
 ) STRICT;
 
-CREATE INDEX IF NOT EXISTS telemetry_record_resource
-    ON telemetry_record (resource);
-
-CREATE INDEX IF NOT EXISTS telemetry_record_trace
-    ON telemetry_record (trace, span) WHERE trace IS NOT NULL;
+CREATE INDEX IF NOT EXISTS telemetry_record_span
+    ON telemetry_record (first, trace, span) WHERE span IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS telemetry_record_request
     ON telemetry_record (last) WHERE kind IS NOT NULL;
 
 CREATE VIEW IF NOT EXISTS telemetry_latest AS
 SELECT * FROM telemetry_record AS record
-WHERE NOT EXISTS (SELECT 1 FROM telemetry_record AS later WHERE (later.trace, later.span) = (record.trace, record.span) AND later.id > record.id);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS telemetry_text
-    USING fts5 (body, content = '', contentless_delete = 1);
+WHERE NOT EXISTS (SELECT 1 FROM telemetry_record AS later WHERE (later.first, later.trace, later.span) = (record.first, record.trace, record.span) AND later.id > record.id);
 
 CREATE TABLE IF NOT EXISTS telemetry_error (
     id INTEGER PRIMARY KEY,
@@ -49,6 +54,7 @@ CREATE TABLE IF NOT EXISTS telemetry_error (
     event INTEGER,
     at INTEGER NOT NULL,
     exception INTEGER,
+    name TEXT,
     message TEXT
 ) STRICT;
 
@@ -67,9 +73,10 @@ BEGIN
     WHERE id IN (SELECT exception FROM telemetry_error WHERE record BETWEEN OLD.sequence << 28 AND (OLD.sequence + 1 << 28) - 1)
         AND NOT EXISTS (SELECT 1 FROM telemetry_error WHERE exception = telemetry_exception.id AND record NOT BETWEEN OLD.sequence << 28 AND (OLD.sequence + 1 << 28) - 1);
     DELETE FROM telemetry_error WHERE record BETWEEN OLD.sequence << 28 AND (OLD.sequence + 1 << 28) - 1;
-    DELETE FROM telemetry_text WHERE OLD.signal = 'logs' AND rowid BETWEEN OLD.sequence << 28 AND (OLD.sequence + 1 << 28) - 1;
-    DELETE FROM telemetry_resource
-    WHERE id IN (SELECT resource FROM telemetry_record WHERE id BETWEEN OLD.sequence << 28 AND (OLD.sequence + 1 << 28) - 1)
-        AND NOT EXISTS (SELECT 1 FROM telemetry_record WHERE resource = telemetry_resource.id AND id NOT BETWEEN OLD.sequence << 28 AND (OLD.sequence + 1 << 28) - 1);
     DELETE FROM telemetry_record WHERE id BETWEEN OLD.sequence << 28 AND (OLD.sequence + 1 << 28) - 1;
+    DELETE FROM telemetry_text WHERE rowid BETWEEN OLD.sequence << 28 AND (OLD.sequence + 1 << 28) - 1;
+    DELETE FROM telemetry_resource
+    WHERE id IN (SELECT resource FROM telemetry_source WHERE batch = OLD.sequence)
+        AND NOT EXISTS (SELECT 1 FROM telemetry_source WHERE resource = telemetry_resource.id AND batch <> OLD.sequence);
+    DELETE FROM telemetry_source WHERE batch = OLD.sequence;
 END;

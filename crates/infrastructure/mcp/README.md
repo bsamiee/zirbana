@@ -40,9 +40,9 @@ Each tool carries a hint, by which a client can decide whether to ask you:
 | :-----: | :---------- | :-------------------------------------------------------------------------------------------------------------------------------------------------- |
 |  [01]   | Read-only   | `config`, `logs`, `cost`, `daemon-status`, and those that list, inspect or query, such as `backup-list`                                             |
 |  [02]   | Destructive | `apply`, `delivery`, `backup-create`, `connect`, `exec`, `daemon-restart`, `prune`, `telemetry-retention`, and `state-unlock`, `-move` and `-share` |
-|  [03]   | Neither     | All others, such as `plan`, `rollback`, `destroy`, `up`, `down`, `generate` and `state-repair`                                                      |
+|  [03]   | Neither     | All others, such as `plan`, `rollback`, `destroy`, `backup-remove`, `up`, `down`, `generate` and `state-repair`                                     |
 
-`rollback` and `destroy` only plan here, and refuse `apply: true`. To carry one out, the agent saves its plan with `out: "rollback.json"` and passes that file to `apply` as `plan`, without `environment` or `apps`. Your client can ask you at that call. `plan` saves in the same way, and passing its file again resumes an unfinished deployment. `out` takes a new or empty file, or one that holds a saved plan, and refuses any other before it plans.
+`rollback`, `destroy` and `backup-remove` only plan here, and refuse `apply: true`. To carry one out, the agent saves its plan with `out: "rollback.json"` and passes that file to `apply` as `plan`, without `environment` or `apps`. Your client can ask you at that call. `plan` saves in the same way, and passing its file again resumes an unfinished deployment. `out` takes a new or empty file, or one that holds a saved plan, and refuses any other before it plans.
 
 These hints guide a client and confine nobody:
 - `exec` and `connect` run any command, so an agent that may call them without a question can do everything else as well
@@ -54,6 +54,8 @@ The shortest of `within`, the limit of the server and the `timeout` of the defin
 ## [02]-[RUNNING_WORK]
 
 Operations end with their client. When the agent cancels a call or closes the connection, or you stop the server, the server interrupts each operation as Ctrl+C does in the CLI and waits until it has recorded its state. Call `apply` again to continue. [Interruption](../../../docs/design/releases.md#03-interruption) says what stands until then.
+
+Servers cannot restart themselves in the group `docker`. When a local operation has added your user to it, or your login is older than the membership, the call fails with a message that names the group, and without a partial report. Log in again and start the client from there.
 
 `up` answers with the ports and addresses once the apps run, and the server holds the [session](../../../docs/design/development.md#01-sessions) from then on:
 - Call `up` again after a change to the code or the definition. `within` limits the start alone
@@ -71,7 +73,7 @@ Failures are results with `isError`, or failed tasks with the same fields under 
 - `partial` holds the report of what was done before the failure
 - `next` is a call that can help, with its arguments
 
-Agents tend to follow `next`. It names `state-unlock` also while another run is healthy, so [look at that run first](../../../cli/README.md#042-another_run_holds_an_address).
+Agents tend to follow `next`. For an address that another run holds it is `state-inspect`, which ends nothing. Before `state-unlock`, [look at that run](../../../cli/README.md#042-another_run_holds_an_address).
 
 `exec`, `connect` and `logs` return exit code or signal and both streams. Streams over 512 KiB keep their first and last 256 KiB, and `omittedBytes` counts the rest.
 

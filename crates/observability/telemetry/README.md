@@ -48,7 +48,7 @@ pub async fn report_queue(depth: u64) -> Result<(), Box<dyn Error>> {
 
     let query = Query { metric: Some("queue.depth".to_owned()), step: Some("5m".parse()?), ..Query::default() };
     for series in store.series(&query, now).await?.records {
-        println!("{series}: {:?}", series.samples);
+        println!("{series}");
     }
     Ok(())
 }
@@ -95,7 +95,7 @@ Processes on one computer can share a file. They write in turn, and a write that
 - Waiting batches stay past their age while you keep recording for that destination, so the file grows for as long as a collector is away
 - When nothing was recorded for a destination during that age, its expired batches are deleted unsent
 
-`OtlpExporter::new` prefers the endpoints of `Destinations` to `OTEL_EXPORTER_OTLP_ENDPOINT`, and without either sends to `http://localhost:4318`. Headers, compression, certificates and timeout come from the other variables of that family. Pass `[]` in place of `vars_os` to ignore the environment. `OtlpExporter::send` works without a store. It keeps no copy, so after an error the batch exists only in your program.
+`OtlpExporter::new` prefers the endpoints of `Destinations` to `OTEL_EXPORTER_OTLP_ENDPOINT`, and without either sends to `http://localhost:4318`. Headers, compression, certificates and timeout come from the other variables of that family. Pass `[]` in place of `vars_os` to ignore the environment. `OtlpExporter::send` works without a store. It keeps no copy, so after an error the batch exists only in your program. `DeliveryError::disposition` tells whether to drop it, send it again or wait for a change.
 
 ## [04]-[RECEIVER]
 
@@ -117,7 +117,7 @@ pub async fn collect(shutdown: impl Future<Output = ()> + Send + 'static) -> Res
 
 This needs the feature `receive`, and `tokio` with `net`. One listener accepts OTLP over HTTP, as protobuf or JSON, and over gRPC. It has no login and no TLS, and answers queries at `/query/<kind>`: whoever reaches the address reads and writes the store. For another address than loopback, put `OtlpReceiver::router` behind a login in your own `axum` server.
 
-Senders get a success once their batch is stored. Batches are stored or refused as a whole, and OTLP states what the sender does then:
+Senders get a success once their batch is stored. Text that is not UTF-8 is repaired with U+FFFD. Records that cannot be read are left out, and the answer tells the sender how many and why. Any other failure refuses the whole batch, and OTLP states what the sender does then:
 
 | [INDEX] | [HTTP] | [GRPC]               | [CAUSE]                                                             | [SENDER]        |
 | :-----: | :----: | :------------------- | :------------------------------------------------------------------ | :-------------- |
@@ -159,7 +159,7 @@ Steps without a measurement have no sample. The store fills in no value, and it 
 
 - Without `step`, a series holds its latest value alone
 - Histograms and summaries become the series `<name>_count` and `<name>_sum`
-- Copies of a span count once in `errors` and `latencies`, and copies of a measurement do not change its series
+- Copies of a span count once in `errors` and `latencies`, the latest report with the same start. Copies of a measurement do not change its series
 - `latencies` counts the server and consumer spans it holds. When apps sample their traces, it counts the sample
 
 ## [07]-[PROMETHEUS]

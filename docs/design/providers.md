@@ -29,6 +29,7 @@ Credentials are environment variables of the process that runs `zirbana`. The en
 
 - `GOOGLE_*_JSON` and both Incus variables hold the text itself. `INCUS_CLIENT_IDENTITY` is a certificate with its key, in PEM
 - `R2_ENDPOINT` is `https://<account>.r2.cloudflarestorage.com`
+- `hosted` with R2 also needs `CLOUDFLARE_API_TOKEN`, as Cloudflare's own API alone tells who reads a bucket
 - `AZURE_AUTHORITY_HOST` selects the Azure cloud of the US government or of China
 
 When none of its variables is set, these suppliers use the login of the computer. One variable of a pair alone turns that off.
@@ -69,11 +70,13 @@ Definitions also accept RDS, Azure Flexible Server, Cloud SQL and hosted buckets
 
 ## [03]-[OWNERSHIP]
 
-Objects that the engine creates or adopts carry `owning-request` with the ID of their order. AWS, Azure and Google Cloud hold it as a tag or label, DigitalOcean as the tag `owning-request:<id>`, and Incus as `user.owning-request`. Hostinger has no tags, and the server gets the host name `vm-<id>.internal`. DNS records hold it in their comment at Cloudflare, and in their metadata at Azure.
+Objects that the engine creates or adopts carry `owning-request` with the ID of their order. AWS, Azure and Google Cloud hold it as a tag or label, DigitalOcean as the tag `owning-request:<id>`, and Incus as `user.owning-request`. Hostinger has no tags, and the server gets the host name `vm-<id>.internal`. DNS records hold it in their comment at Cloudflare, and in their metadata at Azure. When an environment lets go of an object, the ID in its mark becomes all zeros, which names nobody.
+
+The record of an object also names the account it was made in. When a credential opens another account, the object is not there, and `destroy` answers with a failure and keeps the record. It forgets an object only when its own account no longer has it. `plan` refuses a network whose record names another account, as `apply` would order a second one there. Hostinger names no account to its callers, so with a token of another Hostinger account a server looks deleted.
 
 Leave the mark in place, and the host name at Hostinger too. The engine changes and removes only an object that still has the recorded ID and mark, as anything else can belong to somebody else.
 
-Some objects take no mark, such as reserved addresses of DigitalOcean and networks of Google Cloud. Their recorded ID alone identifies them. When you adopt such an address, `destroy` never deletes it.
+Some objects take no mark, such as reserved addresses of DigitalOcean and networks of Google Cloud. Their recorded ID alone identifies them. Make sure that no other project uses such an object before you name it with `destroy --delete`.
 
 ## [04]-[LOST_REPLIES]
 

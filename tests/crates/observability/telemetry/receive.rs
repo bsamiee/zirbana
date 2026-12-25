@@ -2,15 +2,26 @@ use core::future::pending;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
+use std::collections::BTreeMap;
+use std::io;
 
+use axum::body::to_bytes;
+use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{CONTENT_ENCODING, CONTENT_TYPE};
+use axum::middleware::map_request_with_state;
 use futures::future::join_all;
 use futures::{FutureExt, StreamExt, stream};
+use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+use opentelemetry_proto::tonic::logs::v1::LogRecord;
+use opentelemetry_proto::tonic::metrics::v1::NumberDataPoint;
 use opentelemetry_proto::tonic::metrics::v1::metric::Data;
 use opentelemetry_proto::tonic::metrics::v1::number_data_point::Value;
 use opentelemetry_proto::tonic::resource::v1::Resource;
 use opentelemetry_proto::tonic::trace::v1::Span;
+use proptest::collection::vec;
+use proptest::property_test;
+use proptest::sample::select;
 use prost::Message;
 use reqwest::{Body, Client};
 use rstest::rstest;
@@ -18,51 +29,120 @@ use serde::Deserialize;
 use serde_json::Deserializer;
 use sqlx::Connection;
 use sqlx_sqlite::{SqliteConnectOptions, SqliteConnection};
+use strum::VariantArray;
+use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
-use zirbana_telemetry::export::{Delivery, DeliveryError, Destination, Destinations};
+use zirbana_faults::ran;
+use zirbana_faults::wire::served;
+use zirbana_telemetry::export::{Delivery, Destination, Destinations, Disposition};
+use zirbana_telemetry::metrics::{Instrument, Series, number};
 use zirbana_telemetry::prometheus::scrape;
 use zirbana_telemetry::receive::Limits;
 use zirbana_telemetry::signals::text;
 use zirbana_telemetry::storage::Query;
-use zirbana_telemetry::{Batch, OtlpExporter, OtlpReceiver, Protocol, TelemetryStore};
+use zirbana_telemetry::{Batch, OtlpExporter, OtlpReceiver, Protocol, Signal, TelemetryStore};
 
-use crate::fixtures::{Failure, SECOND, at, attributes, gauge, history, line, logs, served, traces};
+use crate::fixtures::{Failure, at, attributes, emptied, gauge, history, line, logs, metrics, request, traces};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const LIMIT: NonZero<u32> = NonZero::new(4096).unwrap();
 const PROTOBUF: &str = "application/x-protobuf";
+const TORN: &str = "caf~~";
 
 const fn limits() -> Limits { Limits { body_bytes: LIMIT, requests: NonZero::<u16>::MIN, timeout: Duration::from_secs(8) } }
+
+async fn receiving(limits: Limits) -> Result<(TempDir, TelemetryStore, String, JoinSet<io::Result<()>>), Failure> {
+    let (folder, store) = history()?;
+    let (endpoint, serving) = served(OtlpReceiver::new(store.clone(), limits).router()).await?;
+    Ok((folder, store, endpoint, serving))
+}
+
+fn exporter(endpoint: &str, protocol: Protocol, variable: (&str, &str)) -> Result<OtlpExporter, Failure> {
+    let destinations = Destinations::from(Destination { endpoint: endpoint.parse()?, protocol: Some(protocol) });
+    Ok(OtlpExporter::new(&destinations, [(variable.0.into(), variable.1.into())])?)
+}
 
 async fn held(store: &TelemetryStore) -> Result<Vec<String>, Failure> {
     let page = store.batches(&Query { since: Some(at(0)), ..Query::default() }, jiff::Timestamp::now()).await?;
     Ok(page.records.iter().rev().map(|held| format!("{:?}", held.batch)).collect())
 }
 
+// --- [DAMAGE] --------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Content {
+    Whole,
+    Torn,
+    Unreadable,
+}
+
+fn batch(signal: Signal, service: &str, torn: &str, records: &[(u64, Content)]) -> Batch {
+    let described = |content: Content| {
+        let double = |key: &str, number| KeyValue { key: key.to_owned(), value: Some(AnyValue { value: Some(any_value::Value::DoubleValue(number)) }), ..KeyValue::default() };
+        let text = attributes(&[("text", if content == Content::Torn { torn } else { "whole" })]);
+        let odd = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY].map(|number| double("odd", number));
+        text.into_iter().chain(odd).chain((content == Content::Unreadable).then(|| double("ratio", 7.5))).collect()
+    };
+    let resource = [("service.name", service)];
+    match signal {
+        Signal::Logs => logs(&resource, records.iter().map(|&(second, content)| LogRecord { attributes: described(content), ..line(second, "declined") }).collect()),
+        Signal::Traces => traces(&resource, records.iter().map(|&(id, content)| Span { attributes: described(content), ..request(id, "/pay", 5, false) }).collect()),
+        Signal::Metrics => {
+            let point = |&(second, content): &(u64, Content)| {
+                let (series, point) = Series { time: at(second), start: None, name: "jobs", unit: "{job}", instrument: Instrument::Gauge }.point(number(second), []);
+                (series, NumberDataPoint { attributes: described(content), ..point })
+            };
+            metrics(&resource, zirbana_telemetry::metrics::metrics(records.iter().map(point)))
+        }
+    }
+}
+
+fn damaged(protocol: Protocol, body: &[u8]) -> Vec<u8> {
+    let (torn, ratio, unreadable) = match protocol {
+        Protocol::HttpJson => (r"caf\ud83d~", "7.5", r#""7,5""#),
+        Protocol::Grpc | Protocol::HttpProtobuf => ("caf\u{ff}~", "\u{21}\0\0\0\0\0\0\u{1e}\u{40}", "\u{27}\0\0\0\0\0\0\u{1e}\u{40}"),
+    };
+    let text = body.iter().map(|byte| char::from(*byte)).collect::<String>();
+    text.replacen(TORN, "caf\u{ff}~", 1).replace(TORN, torn).replace(ratio, unreadable).chars().filter_map(|byte| u8::try_from(byte).ok()).collect()
+}
+
+async fn damaging(State(protocol): State<Protocol>, request: Request) -> Result<Request, StatusCode> {
+    let (head, body) = request.into_parts();
+    let body = to_bytes(body, usize::MAX).await.map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(Request::from_parts(head, damaged(protocol, &body).into()))
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[rstest]
-#[tokio::test]
-async fn every_signal_arrives_as_it_was_sent_or_is_refused_for_its_size(
-    #[values(Protocol::Grpc, Protocol::HttpProtobuf, Protocol::HttpJson)] protocol: Protocol,
-    #[values("none", "gzip")] compression: &str,
-) -> Result<(), Failure> {
-    let (_folder, store) = history()?;
-    let (endpoint, _serving) = served(OtlpReceiver::new(store.clone(), limits()).router()).await?;
-    let destinations = Destinations::from(Destination { endpoint: endpoint.parse()?, protocol: Some(protocol) });
-    let exporter = OtlpExporter::new(&destinations, [("OTEL_EXPORTER_OTLP_COMPRESSION".into(), compression.into())])?;
-    let span = Span { trace_id: vec![7; 16], span_id: vec![9; 8], name: "checkout".to_owned(), start_time_unix_nano: SECOND, end_time_unix_nano: 2 * SECOND, ..Span::default() };
-    let sent = [gauge(&[("service.name", "shop")]), logs(&[], vec![line(1, "declined")]), traces(&[], vec![span])];
-    for batch in &sent {
-        assert_eq!(exporter.send(batch).await?, Delivery::Accepted { warning: None });
-    }
-    let refused = exporter.send(&logs(&[], vec![line(1, &"x".repeat(LIMIT.get() as usize))])).await;
-    assert!(refused.as_ref().is_err_and(DeliveryError::refuses_batch), "a batch over the limit is never sent again, not even packed: {refused:?}");
-    assert_eq!(held(&store).await?, sent.map(|batch| format!("{batch:?}")));
-    Ok(())
+#[property_test]
+fn a_batch_is_stored_without_the_records_nobody_can_read_and_its_sender_hears_of_them(
+    #[strategy = select(Signal::VARIANTS)] signal: Signal,
+    #[strategy = select(Protocol::VARIANTS)] protocol: Protocol,
+    #[strategy = select(vec!["none", "gzip"])] compression: &'static str,
+    #[strategy = select(vec!["shop", TORN])] service: &'static str,
+    #[strategy = vec(select(vec![Content::Whole, Content::Torn, Content::Unreadable]), 1..6)] contents: Vec<Content>,
+) {
+    ran(async {
+        let records = (1..).zip(contents).collect::<Vec<_>>();
+        let (readable, unreadable) = records.iter().copied().partition::<Vec<_>, _>(|(_, content)| *content != Content::Unreadable);
+        let is_sound = service != TORN && records.iter().all(|(_, content)| *content == Content::Whole);
+        let store = emptied().await?;
+        let router = OtlpReceiver::new(store.clone(), Limits::default()).router().layer(map_request_with_state(protocol, damaging));
+        let (endpoint, _serving) = served(router).await?;
+        let exporter = exporter(&endpoint, protocol, ("OTEL_EXPORTER_OTLP_COMPRESSION", if is_sound { compression } else { "none" }))?;
+        let reported = match exporter.send(&batch(signal, service, TORN, &records)).await? {
+            Delivery::Accepted { warning } => (0, warning.is_some()),
+            Delivery::Rejected { records: rejected, reason } => (rejected, !reason.is_empty()),
+        };
+        assert_eq!(reported, (unreadable.len() as u64, !is_sound));
+        let repaired = "caf\u{FFFD}~";
+        let stored = batch(signal, if service == TORN { repaired } else { service }, repaired, &readable);
+        assert_eq!(held(&store).await?, if readable.is_empty() { Vec::new() } else { vec![format!("{stored:?}")] });
+        Ok(())
+    })?;
 }
 
 #[rstest]
@@ -72,8 +152,7 @@ async fn every_signal_arrives_as_it_was_sent_or_is_refused_for_its_size(
 #[case::encoding(PROTOBUF, "br", Vec::new(), StatusCode::UNSUPPORTED_MEDIA_TYPE)]
 #[tokio::test]
 async fn a_refused_body_stores_nothing_and_answers_in_the_type_of_its_request(#[case] media: &str, #[case] encoding: &str, #[case] body: Vec<u8>, #[case] expected: StatusCode) -> Result<(), Failure> {
-    let (_folder, store) = history()?;
-    let (endpoint, _serving) = served(OtlpReceiver::new(store.clone(), limits()).router()).await?;
+    let (_folder, store, endpoint, _serving) = receiving(limits()).await?;
     let answer = Client::new().post(format!("{endpoint}/v1/logs")).header(CONTENT_TYPE, media).header(CONTENT_ENCODING, encoding).body(body).send().await?;
     let stated = if media == "application/json" { media } else { PROTOBUF };
     assert_eq!((answer.status(), answer.headers()[CONTENT_TYPE].to_str()?), (expected, stated));
@@ -85,6 +164,19 @@ async fn a_refused_body_stores_nothing_and_answers_in_the_type_of_its_request(#[
     };
     assert_eq!(described, usize::from(expected == StatusCode::BAD_REQUEST), "bad data alone is described");
     assert_eq!(held(&store).await?, [""; 0]);
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_batch_over_the_limit_is_refused_for_good_however_it_is_packed(
+    #[values(Protocol::Grpc, Protocol::HttpProtobuf, Protocol::HttpJson)] protocol: Protocol,
+    #[values("none", "gzip")] compression: &str,
+) -> Result<(), Failure> {
+    let (_folder, _store, endpoint, _serving) = receiving(limits()).await?;
+    let batch = logs(&[], vec![line(1, &"x".repeat(LIMIT.get() as usize))]);
+    let refused = exporter(&endpoint, protocol, ("OTEL_EXPORTER_OTLP_COMPRESSION", compression))?.send(&batch).await;
+    core::assert_matches!(refused, Err(failure) if matches!(failure.disposition(), Disposition::Refused));
     Ok(())
 }
 
@@ -118,8 +210,7 @@ async fn exports_that_wait_leave_their_connection_to_the_one_in_work() -> Result
     let endpoint = format!("http://{}", listener.local_addr()?);
     let limits = Limits { body_bytes: Limits::default().body_bytes, ..limits() };
     let _serving = JoinSet::from_iter([OtlpReceiver::new(store, limits).serve(listener, pending())]);
-    let short = ("OTEL_EXPORTER_OTLP_TIMEOUT".into(), "7000".into());
-    let exporter = OtlpExporter::new(&Destinations::from(Destination { endpoint: endpoint.parse()?, protocol: Some(Protocol::Grpc) }), [short])?;
+    let exporter = exporter(&endpoint, Protocol::Grpc, ("OTEL_EXPORTER_OTLP_TIMEOUT", "7000"))?;
     let batch = logs(&[], vec![line(1, &"declined ".repeat(200_000))]);
     for sent in join_all([(); 4].map(|()| exporter.send(&batch))).await {
         assert_eq!(sent?, Delivery::Accepted { warning: None });
@@ -149,51 +240,39 @@ async fn a_batch_that_arrived_is_stored_though_its_sender_left_and_the_receiver_
 
 #[tokio::test]
 async fn the_receiver_counts_what_it_accepted_and_refused() -> Result<(), Failure> {
-    let (_folder, store) = history()?;
-    let (endpoint, _serving) = served(OtlpReceiver::new(store, limits()).router()).await?;
+    let (_folder, _store, endpoint, _serving) = receiving(limits()).await?;
     let client = Client::new();
-    let two = logs(&[], vec![line(1, "first"), line(2, "second")]).encode(Protocol::HttpProtobuf)?;
-    for body in [two, vec![0x0F]] {
+    let records = [(1, Content::Whole), (2, Content::Unreadable), (3, Content::Whole)];
+    let torn = damaged(Protocol::HttpProtobuf, &batch(Signal::Logs, "shop", TORN, &records).encode(Protocol::HttpProtobuf)?);
+    for body in [torn, vec![0x0F]] {
         client.post(format!("{endpoint}/v1/logs")).header(CONTENT_TYPE, PROTOBUF).body(body).send().await?;
     }
-    let resource = Resource { attributes: attributes(&[("service.name", "receiver")]), ..Resource::default() };
-    let scraped = scrape(&client, &format!("{endpoint}/metrics").parse()?, Duration::from_secs(8), NonZero::<u64>::MAX, resource).await?;
-    let Batch::Metrics(_) = &scraped.batch else { return Err("a scrape holds metrics".into()) };
+    let scraped = scrape(&client, &format!("{endpoint}/metrics").parse()?, Duration::from_secs(8), NonZero::<u64>::MAX, Resource::default()).await?;
     let counts = scraped.batch.metrics().filter_map(|(_, metric)| match metric.data.as_ref()? {
-        Data::Sum(sum) => sum.data_points.first().and_then(|point| Some((metric.name.as_str(), point.value?, text(&point.attributes, "reason")))),
+        Data::Sum(sum) => sum.data_points.first().and_then(|point| Some((metric.name.as_str(), (point.value?, text(&point.attributes, "reason"))))),
         _ => None,
     });
-    assert_eq!(counts.collect::<Vec<_>>(), [("otlp_receiver_accepted_records_total", Value::AsInt(2), None), ("otlp_receiver_refused_batches_total", Value::AsInt(1), Some("content"))]);
+    let expected = [("accepted_records", 2, None), ("rejected_records", 1, None), ("refused_batches", 1, Some("content"))]
+        .map(|(name, count, reason)| (format!("otlp_receiver_{name}_total"), (Value::AsInt(count), reason)));
+    assert_eq!(counts.collect::<BTreeMap<_, _>>(), expected.iter().map(|(name, count)| (name.as_str(), *count)).collect());
     Ok(())
 }
 
 #[rstest]
-#[case::found("/query/batches?since=1970-01-01T00:00:00Z&service=shop", StatusCode::OK, 1)]
-#[case::of_another("/query/batches?since=1970-01-01T00:00:00Z&service=mail", StatusCode::OK, 0)]
-#[case::beyond_the_report("/query/series?contains=card", StatusCode::BAD_REQUEST, 0)]
+#[case::found("batches?since=1970-01-01T00:00:00Z&service=shop", 8, StatusCode::OK, 1)]
+#[case::of_another("batches?since=1970-01-01T00:00:00Z&service=mail", 8, StatusCode::OK, 0)]
+#[case::beyond_the_report("series?contains=card", 8, StatusCode::BAD_REQUEST, 0)]
+#[case::late("errors", 0, StatusCode::SERVICE_UNAVAILABLE, 0)]
 #[tokio::test]
-async fn a_query_answers_as_json_or_names_what_it_cannot_apply(#[case] path: &str, #[case] status: StatusCode, #[case] records: usize) -> Result<(), Failure> {
-    let (_folder, store) = history()?;
+async fn queries_wait_for_their_turn_and_answer_as_json_or_say_what_is_wrong(#[case] query: &str, #[case] seconds: u64, #[case] status: StatusCode, #[case] records: usize) -> Result<(), Failure> {
+    let (_folder, store, endpoint, _serving) = receiving(Limits { timeout: Duration::from_secs(seconds), ..limits() }).await?;
     store.record(&gauge(&[("service.name", "shop")]), at(1), None, &[]).await?;
-    let (endpoint, _serving) = served(OtlpReceiver::new(store, limits()).router()).await?;
-    let answer = Client::new().get(format!("{endpoint}{path}")).send().await?;
-    assert_eq!(answer.status(), status);
-    let held = answer.json::<serde_json::Value>().await.ok().and_then(|page| page.get("records")?.as_array().map(Vec::len));
-    assert_eq!(held.unwrap_or_default(), records);
-    Ok(())
-}
-
-#[rstest]
-#[case::for_their_turn(Duration::from_secs(8), StatusCode::OK)]
-#[case::no_longer_than_the_limit(Duration::ZERO, StatusCode::SERVICE_UNAVAILABLE)]
-#[tokio::test]
-async fn queries_wait(#[case] timeout: Duration, #[case] expected: StatusCode) -> Result<(), Failure> {
-    let (_folder, store) = history()?;
-    store.record(&gauge(&[]), at(1), None, &[]).await?;
-    let (endpoint, _serving) = served(OtlpReceiver::new(store, Limits { timeout, ..limits() }).router()).await?;
     let client = Client::new();
-    for answer in join_all([(); 8].map(|()| client.get(format!("{endpoint}/query/errors")).send())).await {
-        assert_eq!(answer?.status(), expected);
+    for answer in join_all([(); 8].map(|()| client.get(format!("{endpoint}/query/{query}")).send())).await {
+        let answer = answer?;
+        assert_eq!(answer.status(), status);
+        let page = answer.json::<serde_json::Value>().await.ok();
+        assert_eq!(page.and_then(|held| held.get("records")?.as_array().map(Vec::len)).unwrap_or_default(), records);
     }
     Ok(())
 }

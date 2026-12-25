@@ -3,9 +3,11 @@ use std::ffi::{OsStr, OsString};
 use std::{env, process};
 
 use async_trait::async_trait;
+use itertools::Itertools;
 use secrecy::ExposeSecret;
 use tokio::process::Command;
 use zirbana::app::process::Stop;
+use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Kind, LOCAL};
@@ -13,16 +15,16 @@ use zirbana_placement::connection::{Access, Bindings};
 use zirbana_placement::resources::Resources;
 use zirbana_telemetry::ServiceIdentity;
 use zirbana_terminal::process::{ExitStatus, Group};
-use zirbana_terminal::pty;
 
 use crate::accounts::credentials::is_app_variable;
+use crate::application::container::listening;
 use crate::development::{Lifetime, LocalEnvironment, Session};
 use crate::host::{Host, Run};
-use crate::observation::{EXPORT_PREFIX, instrumentation};
-use crate::ownership::checkout;
+use crate::observation::{EXPORT_PREFIX, identity, instrumentation};
 use crate::plan::local_resources;
 use crate::requests::access::Exec;
 use crate::requests::{self, Streams, defined};
+use crate::state::ClaimStore;
 use crate::{Cancel, DeploymentError};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -39,7 +41,7 @@ impl requests::Command for Exec {
                     cancel = open.cancelled() => open.ended(cancel),
                 }
             };
-            let ended = Box::pin(pty::run(command, interrupted)).await;
+            let ended = Box::pin(zirbana_terminal::process::run(command, interrupted)).await;
             session.finish(ended.map_err(DeploymentError::from).flatten()).await
         })
         .await
@@ -68,13 +70,9 @@ impl requests::Command for Exec {
 
 async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString], host: &Host) -> Result<(Command, Session), DeploymentError> {
     let (program, arguments) = command.split_first().ok_or_else(|| DeploymentError::Destination { name: app.to_string(), reason: "state the command to run in it".to_owned() })?;
-    let app = document.apps.iter().find(|held| held.id.name() == app).ok_or_else(|| DeploymentError::Undeclared {
-        kind: Kind::App,
-        name: app.clone(),
-        held: document.apps.iter().map(|held| held.id.name().clone()).collect(),
-    })?;
+    let app = document.app(app).ok_or_else(|| DeploymentError::Undeclared { kind: Kind::App, name: app.clone(), held: document.apps.iter().map(|held| held.id.name().clone()).collect() })?;
     let settings = crate::application::configuration::inherited(app)?;
-    let recorded = crate::state::local(host, &checkout(&document.backend, &host.root), document).await?;
+    let recorded = ClaimStore::local(document, host).read(&literal!(Name, LOCAL)).await?;
     let declared = local_resources(document, &recorded.native())?;
     let dependencies = declared.dependencies(document);
     let addresses = dependencies.needed(&app.id);
@@ -89,8 +87,8 @@ async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString
         Ok(shares) => shares,
         Err(error) => return session.finish(Err(error)).await,
     };
-    let service = app.id.name().as_ref();
-    let identity = ServiceIdentity { instance: Some(format!("{service}.{}", process::id())), ..ServiceIdentity::new(document.backend.as_ref(), LOCAL, service) };
+    let identity = ServiceIdentity { instance: Some(format!("{}.{}", app.id.name(), process::id())), ..identity(document, None, app) };
+    let folder = app.source.folder().map_or_else(|| host.root.clone(), |folder| host.root.join(&*folder).components().collect());
     let mut spawned = Command::new(program);
     let exports = |name: &OsStr| name.as_encoded_bytes().starts_with(EXPORT_PREFIX.as_bytes());
     env::vars_os().map(|(name, _)| name).filter(|name| is_app_variable(name) || exports(name)).for_each(|name| {
@@ -98,9 +96,11 @@ async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString
     });
     spawned
         .args(arguments)
-        .current_dir(&host.root)
+        .current_dir(&folder)
+        .env("PWD", &folder)
         .env("PATH", &host.path)
-        .envs(instrumentation(&identity, None, document.telemetry.as_ref(), &app.source).into_iter().filter(|(name, _)| exports(name.as_ref()) || env::var_os(name).is_none()))
+        .envs(instrumentation(&identity, None, crate::observation::settings(document, None), &app.source).into_iter().filter(|(name, _)| exports(name.as_ref()) || env::var_os(name).is_none()))
+        .envs(app.processes().filter_map(|(_, process)| app.serving_port(process)).exactly_one().map(listening))
         .envs(settings.iter().map(|(name, value)| (name.as_ref(), value)))
         .envs(shares.iter().map(|(name, value)| (name.as_ref(), value.expose_secret())));
     Ok((spawned, session))

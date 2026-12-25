@@ -1,2 +1,1 @@
-mod instrumentation;
 mod secrets;

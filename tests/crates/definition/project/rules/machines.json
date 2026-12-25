@@ -71,12 +71,12 @@
                 {
                     "id": "machine:prepaid",
                     "capacity": { "hostinger.vps": { "plan": "kvm-1", "dataCenter": 1, "order": { "price": "kvm-1-usd-1y", "template": 1 } } },
-                    "connection": { "user": { "refused": "deploy" } }
+                    "connection": { "user": { "refused": "deploy" }, "port": { "refused": 2222 } }
                 },
                 {
                     "id": "machine:scripted",
                     "capacity": { "hostinger.vps": { "plan": "kvm-1", "dataCenter": 1, "order": { "price": "kvm-1-usd-1y", "template": 1, "postInstallScript": 1 } } },
-                    "connection": { "user": "deploy" }
+                    "connection": { "user": "deploy", "port": 2222 }
                 },
                 { "id": "machine:incus", "capacity": { "incus.machine": { "endpoint": { "unix": "/run/incus.socket" }, "project": "studio" } } },
                 { "id": "machine:member", "capacity": { "aws.ec2": { "region": "us-east-1", "instanceType": "t3.small", "launch": { "ami": "ami-1", "publicIp": false } } }, "connection": { "user": "ubuntu" } },
@@ -110,7 +110,8 @@
                 { "id": "disk:aside", "on": "machine:azure", "size": "10 GB", "slot": { "lun": 1 }, "detached": true },
                 { "id": "disk:copy", "on": "machine:east", "size": "10 GB", "snapshot": "snapshot:before" },
                 { "id": "disk:afar", "on": "machine:west", "size": "10 GB", "snapshot": { "refused": "snapshot:before" } },
-                { "id": "disk:foreign", "on": "machine:east", "size": "10 GB", "credential": "OTHER", "snapshot": { "refused": "snapshot:before" } },
+                { "id": "disk:foreign", "on": "machine:east", "size": "10 GB", "credential": "OTHER", "detached": true, "snapshot": { "refused": "snapshot:before" } },
+                { "id": "disk:stray", "on": "machine:east", "size": "10 GB", "credential": { "refused": "OTHER" } },
                 { "id": "disk:absent", "on": "machine:east", "size": "10 GB", "snapshot": { "refused": "snapshot:ghost" } },
                 { "id": "disk:held", "on": "machine:east", "existing": "vol-2", "snapshot": { "refused": "snapshot:before" } },
                 { "id": "disk:egg", "on": "machine:east", "size": "10 GB", "snapshot": { "refused": "snapshot:hen" } }
@@ -124,6 +125,7 @@
             ],
             "addresses": [
                 { "id": "address:edge", "on": "machine:buy" },
+                { "id": "address:stray", "on": "machine:buy", "credential": { "refused": "OTHER" } },
                 { "id": "address:nic", "on": "machine:east", "interface": "eni-1", "family": "ipv6", "existing": "eipalloc-1" },
                 { "id": "address:incus", "on": { "refused": "machine:incus" } },
                 { "id": "address:group", "on": "machine:buy", "resourceGroup": { "refused": "studio" }, "interface": { "refused": "eni-1" } },

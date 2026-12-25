@@ -2,6 +2,7 @@ use core::iter;
 use core::num::NonZero;
 use core::ops::RangeInclusive;
 use core::time::Duration;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use http_body_util::Collected;
@@ -20,7 +21,7 @@ use opentelemetry_proto::transform::common::tonic::Attributes;
 use opentelemetry_semantic_conventions::attribute::{SERVICE_INSTANCE_ID, SERVICE_NAME};
 use prometheus_scraper::borrowed::{self, BucketCount, LabelPair, MetricFamily, MetricValue, NativeHistogram};
 use prometheus_scraper::owned::{self, BucketSpan, MetricType, NativeCounts, Number, UnsignedNumber};
-use prometheus_scraper::{Format, ParseError, TextFormat, parse_payload};
+use prometheus_scraper::{Format, ParseError, TextFormat, parse_payload, text_parse_family};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
 use reqwest::{Client, StatusCode, Url};
 use tokio::task::{JoinError, spawn_blocking};
@@ -40,6 +41,13 @@ const FORMATS: [(&str, Format); 5] = [
 ];
 
 const SCHEMAS: RangeInclusive<i32> = -4..=8;
+
+const UNITS: [&[(&str, &str)]; 4] = [
+    &[("days", "d"), ("hours", "h"), ("minutes", "min"), ("seconds", "s"), ("milliseconds", "ms"), ("microseconds", "us"), ("nanoseconds", "ns")],
+    &[("bytes", "By"), ("kibibytes", "KiBy"), ("mebibytes", "MiBy"), ("gibibytes", "GiBy"), ("tebibytes", "TiBy")],
+    &[("kilobytes", "kBy"), ("megabytes", "MBy"), ("gigabytes", "GBy"), ("terabytes", "TBy")],
+    &[("meters", "m"), ("volts", "V"), ("amperes", "A"), ("joules", "J"), ("watts", "W"), ("grams", "g"), ("celsius", "Cel"), ("hertz", "Hz"), ("percent", "%")],
+];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -112,7 +120,7 @@ pub async fn scrape(client: &Client, endpoint: &Url, timeout: Duration, max_byte
     let answered = || body.as_ref().ok().and_then(Option::as_deref).filter(|_| is_plain).map(String::from_utf8_lossy);
     let message = || answered().map_or_default(|text| text.split_at(text.floor_char_boundary(4096)).0.trim().to_owned());
     status.is_success().ok_or_else(|| ScrapeError::Status { status, message: message() })?;
-    let format = media.as_ref().map_or(Ok(Format::Text(TextFormat::Guess)), exposition_format)?;
+    let format = media.as_ref().map(exposition_format).transpose()?;
     let exposition = body?.ok_or(ScrapeError::Size(max_bytes.get()))?;
     let address = endpoint.authority().rsplit('@').next().filter(|_| resource.attributes.iter().all(|held| held.key != SERVICE_INSTANCE_ID));
     let attributes = iter::chain(resource.attributes, attributes(address.map(|address| (SERVICE_INSTANCE_ID, address)))).collect();
@@ -125,8 +133,10 @@ fn exposition_format(header: &HeaderValue) -> Result<Format, ScrapeError> {
     FORMATS.iter().find(|(offered, _)| media(offered) == answered).map(|(_, format)| *format).ok_or_else(|| ScrapeError::ContentType(header.clone()))
 }
 
-fn converted(exposition: &[u8], format: Format, received: u64, resource: &Resource) -> Scrape {
-    let (families, malformed): (Vec<_>, Vec<_>) = parse_payload(exposition, format).partition_result();
+fn converted(exposition: &[u8], announced: Option<Format>, received: u64, resource: &Resource) -> Scrape {
+    let format = announced.unwrap_or_else(|| Format::Text(if exposition.trim_ascii_end().ends_with(b"# EOF") { TextFormat::OpenMetrics } else { TextFormat::Prometheus }));
+    let typed = if let Format::Text(dialect) = format { declared(exposition, dialect) } else { exposition.into() };
+    let (families, malformed): (Vec<_>, Vec<_>) = parse_payload(&typed, format).partition_result();
     let (targets, families): (Vec<_>, Vec<_>) = families.into_iter().partition(|family| family.name == "target_info" || (family.name == "target" && family.r#type == MetricType::Info));
     let targets = targets.iter().flat_map(|family| &family.metric).map(|sample| origin(sample, resource)).map(|(origin, labels)| (origin.target, labels)).into_group_map();
     let (metrics, lost): (Vec<_>, Vec<_>) = families.iter().map(|family| family_metrics(family, format, received, resource)).unzip();
@@ -142,6 +152,35 @@ fn converted(exposition: &[u8], format: Format, received: u64, resource: &Resour
     Scrape { batch, refused: malformed.into_iter().map(FamilyError::Syntax).chain(lost.into_iter().flatten()).collect() }
 }
 
+fn declared(exposition: &[u8], dialect: TextFormat) -> Cow<'_, [u8]> {
+    let mut family = (Cow::Borrowed(""), MetricType::Untyped);
+    let lines = exposition.split_inclusive(|byte| *byte == b'\n').flat_map(|line| {
+        let read = str::from_utf8(line).ok().and_then(|text| text_parse_family(text, dialect).ok()).filter(|read| !read.name.is_empty());
+        let unstated = read.and_then(|MetricFamily { name, r#type, metric, .. }| {
+            let is_sample = !metric.is_empty();
+            let is_known = if is_sample { name.strip_prefix(&*family.0).is_some_and(|suffix| suffixes(family.1).contains(&suffix)) } else { r#type == MetricType::Untyped && name == family.0 };
+            let stated = (is_sample && !is_known).then(|| format!("# TYPE {} unknown\n", serde_json::Value::from(&*name)));
+            if !is_known {
+                family = (name, r#type);
+            }
+            stated
+        });
+        [unstated.map_or_default(String::into_bytes).into(), Cow::Borrowed(line)]
+    });
+    lines.collect::<Vec<_>>().concat().into()
+}
+
+const fn suffixes(kind: MetricType) -> &'static [&'static str] {
+    match kind {
+        MetricType::Counter => &["", "_total", "_created"],
+        MetricType::Gauge | MetricType::StateSet | MetricType::Untyped => &[""],
+        MetricType::GaugeHistogram => &["_bucket", "_gcount", "_gsum"],
+        MetricType::Histogram | MetricType::NativeHistogram | MetricType::HybridHistogram => &["_bucket", "_count", "_sum", "_created"],
+        MetricType::Info => &["", "_info"],
+        MetricType::Summary => &["", "_count", "_sum", "_created"],
+    }
+}
+
 fn scope_metrics(mut labels: BTreeMap<&str, &str>, metrics: Vec<Metric>) -> ScopeMetrics {
     let is_stated = !labels.is_empty();
     let [name, version, schema_url] = ["name", "version", "schema_url"].map(|label| labels.remove(label).unwrap_or_default().to_owned());
@@ -150,12 +189,23 @@ fn scope_metrics(mut labels: BTreeMap<&str, &str>, metrics: Vec<Metric>) -> Scop
 }
 
 fn family_metrics<'scrape>(family: &'scrape MetricFamily<'_>, format: Format, received: u64, resource: &Resource) -> (Vec<(Origin<'scrape>, Metric)>, Vec<FamilyError>) {
-    let is_suffixed = format == Format::Text(TextFormat::OpenMetrics) && family.r#type == MetricType::Counter && !family.name.ends_with("_total");
+    let (kind, suffix) = match family.r#type {
+        MetricType::Counter => ("counter", "_total"),
+        MetricType::Gauge => ("gauge", ""),
+        MetricType::GaugeHistogram => ("gaugehistogram", ""),
+        MetricType::Histogram | MetricType::NativeHistogram | MetricType::HybridHistogram => ("histogram", ""),
+        MetricType::Info => ("info", "_info"),
+        MetricType::StateSet => ("stateset", ""),
+        MetricType::Summary => ("summary", ""),
+        MetricType::Untyped => ("unknown", ""),
+    };
+    let suffix = if format == Format::Text(TextFormat::OpenMetrics) { suffix } else { "" };
+    let unit = family.unit.as_deref().unwrap_or_default();
     let described = Metric {
-        name: format!("{}{}", family.name, if is_suffixed { "_total" } else { "" }),
+        name: format!("{}{suffix}", family.name.strip_suffix(suffix).unwrap_or(&family.name)),
         description: family.help.as_deref().unwrap_or_default().to_owned(),
-        unit: family.unit.as_deref().map_or_default(unit_name).to_owned(),
-        metadata: attributes([("prometheus.type", type_name(family.r#type))]),
+        unit: UNITS.iter().copied().flatten().find(|(word, _)| *word == unit).map_or(unit, |(_, code)| *code).to_owned(),
+        metadata: attributes([("prometheus.type", kind)]),
         data: None,
     };
     let converted = family.metric.iter().map(|sample| {
@@ -208,52 +258,46 @@ fn attributes<'label>(labels: impl IntoIterator<Item = (&'label str, &'label str
 
 fn sample_data(name: &str, sample: &borrowed::Metric<'_>, received: u64, labels: &BTreeMap<&str, &str>) -> Result<Data, SeriesFault> {
     let time = sample.timestamp.as_ref().map_or(Some(received), nanos).ok_or(SeriesFault::Time)?;
-    let (measured, created) = match &sample.value {
-        MetricValue::Gauge(value) | MetricValue::Untyped(value) => (Some(value.as_f64()), None),
-        MetricValue::Counter(held) => (Some(held.value.as_f64()), held.created_timestamp.as_ref()),
-        MetricValue::Summary(held) => (held.sample_sum.map(Number::as_f64), held.created_timestamp.as_ref()),
-        MetricValue::NativeHistogram(held) => (held.sample_sum.map(Number::as_f64), held.created_timestamp.as_ref()),
-        MetricValue::Histogram(held) | MetricValue::GaugeHistogram(held) | MetricValue::HybridHistogram { classic: held, .. } => (held.sample_sum.map(Number::as_f64), held.created_timestamp.as_ref()),
-        MetricValue::StateSet(_) | MetricValue::Info(_) => (None, None),
-    };
-    let is_stale = measured.is_some_and(|value| value.to_bits() == 0x7FF0_0000_0000_0002);
+    let is_marker = |value: f64| value.to_bits() == 0x7FF0_0000_0000_0002;
     let aggregation_temporality = AggregationTemporality::Cumulative.into();
-    let sum = |is_monotonic, data_points| Data::Sum(Sum { data_points, aggregation_temporality, is_monotonic });
-    let point = |value| NumberDataPoint { value: (!is_stale).then_some(value), ..NumberDataPoint::default() };
+    let point = |value| NumberDataPoint { value: Some(value), ..NumberDataPoint::default() };
     let gauge = |value| Data::Gauge(Gauge { data_points: vec![point(value)] });
-    let exponential = |held: &NativeHistogram<'_>, exemplars| {
-        let counted = if is_stale { ExponentialHistogramDataPoint::default() } else { exponential_point(held, measured)? };
-        Ok::<_, SeriesFault>(Data::ExponentialHistogram(ExponentialHistogram { data_points: vec![ExponentialHistogramDataPoint { exemplars, ..counted }], aggregation_temporality }))
-    };
-    let mut data = match &sample.value {
-        MetricValue::Gauge(Number::Int(value)) | MetricValue::Untyped(Number::Int(value)) => gauge(number_data_point::Value::AsInt(*value)),
-        MetricValue::Gauge(Number::Float(value)) | MetricValue::Untyped(Number::Float(value)) => gauge(number_data_point::Value::AsDouble(*value)),
-        MetricValue::Info(_) => sum(false, vec![point(number(1))]),
+    let sum = |is_monotonic, data_points| Data::Sum(Sum { data_points, aggregation_temporality, is_monotonic });
+    let exponential = |held| Data::ExponentialHistogram(ExponentialHistogram { data_points: vec![held], aggregation_temporality });
+    let (mut data, measured, created) = match &sample.value {
+        MetricValue::Gauge(Number::Int(value)) | MetricValue::Untyped(Number::Int(value)) => (gauge(number_data_point::Value::AsInt(*value)), None, None),
+        MetricValue::Gauge(Number::Float(value)) | MetricValue::Untyped(Number::Float(value)) => (gauge(number_data_point::Value::AsDouble(*value)), Some(*value), None),
+        MetricValue::Info(_) => (sum(false, vec![point(number(1))]), None, None),
         MetricValue::StateSet(set) => {
             let states = set.states.iter().map(|state| NumberDataPoint { attributes: attributes([(name, &*state.name)]), ..point(number(state.enabled.into())) });
-            sum(false, states.collect())
+            (sum(false, states.collect()), None, None)
         }
-        MetricValue::Counter(counter) => {
-            let value = match counter.value {
-                UnsignedNumber::Uint(value) => Ok(number(value)),
-                UnsignedNumber::Float(value) if value >= 0.0 || is_stale => Ok(number_data_point::Value::AsDouble(value)),
-                UnsignedNumber::Float(_) => Err(SeriesFault::Counter),
+        MetricValue::Counter(held) => {
+            let value = match held.value {
+                UnsignedNumber::Uint(value) => number(value),
+                UnsignedNumber::Float(value) if value >= 0.0 || is_marker(value) => number_data_point::Value::AsDouble(value),
+                UnsignedNumber::Float(_) => return Err(SeriesFault::Counter),
             };
-            sum(true, vec![NumberDataPoint { exemplars: exemplars(&counter.exemplar, time), ..point(value?) }])
+            (sum(true, vec![NumberDataPoint { exemplars: exemplars(&held.exemplar, time), ..point(value) }]), Some(held.value.as_f64()), held.created_timestamp.as_ref())
         }
-        MetricValue::Summary(summary) => Data::Summary(Summary { data_points: vec![if is_stale { SummaryDataPoint::default() } else { summary_point(summary)? }] }),
+        MetricValue::Summary(held) => (Data::Summary(Summary { data_points: vec![summary_point(held)?] }), held.sample_sum.map(Number::as_f64), held.created_timestamp.as_ref()),
         MetricValue::GaugeHistogram(_) => return Err(SeriesFault::GaugeHistogram),
-        MetricValue::NativeHistogram(native) => exponential(native, exemplars(&native.exemplars, time))?,
+        MetricValue::NativeHistogram(held) => (exponential(exponential_point(held, time)?), held.sample_sum.map(Number::as_f64), held.created_timestamp.as_ref()),
         MetricValue::HybridHistogram { native, classic } if is_exponential(native) => {
-            let held = if native.exemplars.is_empty() { bucket_exemplars(&classic.counts, time) } else { exemplars(&native.exemplars, time) };
-            exponential(native, held)?
+            let held = exponential_point(native, time)?;
+            let exemplars = if held.exemplars.is_empty() { classic_point(classic, time).map_or_default(|other| other.exemplars) } else { held.exemplars };
+            (exponential(ExponentialHistogramDataPoint { exemplars, ..held }), native.sample_sum.map(Number::as_f64), native.created_timestamp.as_ref())
         }
-        MetricValue::Histogram(classic) | MetricValue::HybridHistogram { classic, .. } => {
-            let counted = if is_stale { HistogramDataPoint::default() } else { histogram_point(&classic.counts, measured)? };
-            Data::Histogram(Histogram { data_points: vec![HistogramDataPoint { exemplars: bucket_exemplars(&classic.counts, time), ..counted }], aggregation_temporality })
+        MetricValue::Histogram(held) | MetricValue::HybridHistogram { classic: held, .. } => {
+            let data_points = vec![classic_point(held, time)?];
+            (Data::Histogram(Histogram { data_points, aggregation_temporality }), held.sample_sum.map(Number::as_f64), held.created_timestamp.as_ref())
         }
     };
+    let is_stale = measured.is_some_and(is_marker);
     metric_points!(&mut data, series => series.data_points.iter_mut().for_each(|held| {
+        if is_stale {
+            *held = <_>::default();
+        }
         held.attributes.extend(attributes(labels.iter().map(|(label, value)| (*label, *value))));
         held.time_unix_nano = time;
         held.start_time_unix_nano = created.and_then(nanos).filter(|start| *start <= time).unwrap_or_default();
@@ -263,27 +307,35 @@ fn sample_data(name: &str, sample: &borrowed::Metric<'_>, received: u64, labels:
 }
 
 fn summary_point(summary: &owned::Summary) -> Result<SummaryDataPoint, SeriesFault> {
-    let mut quantile_values = summary.quantile.iter().map(|held| ValueAtQuantile { quantile: held.quantile, value: held.value }).collect::<Vec<_>>();
-    quantile_values.sort_by(|first, second| first.quantile.total_cmp(&second.quantile));
+    let shares = summary.quantile.iter().map(|held| ValueAtQuantile { quantile: held.quantile, value: held.value });
+    let quantile_values = shares.sorted_by(|first, second| first.quantile.total_cmp(&second.quantile)).collect::<Vec<_>>();
     let is_valid = quantile_values.iter().all(|held| (0.0..=1.0).contains(&held.quantile)) && quantile_values.array_windows().all(|[first, second]| first.quantile < second.quantile);
     is_valid.ok_or(SeriesFault::Distribution)?;
     Ok(SummaryDataPoint { count: summary.sample_count.ok_or(SeriesFault::Count)?, sum: summary.sample_sum.map_or(0.0, Number::as_f64), quantile_values, ..SummaryDataPoint::default() })
 }
 
-fn histogram_point(counts: &BucketCount<'_>, sum: Option<f64>) -> Result<HistogramDataPoint, SeriesFault> {
-    let (count, stated) = match counts {
-        BucketCount::Int { sample_count, buckets } => (*sample_count, buckets.iter().map(|held| (held.upper_bound, held.cumulative_count)).collect::<Vec<_>>()),
-        BucketCount::Float { sample_count, buckets } =>
-            (sample_count.map(whole).transpose()?, buckets.iter().map(|held| Ok((held.upper_bound, whole(held.cumulative_count)?))).collect::<Result<_, SeriesFault>>()?),
+fn classic_point(histogram: &borrowed::Histogram<'_>, time: u64) -> Result<HistogramDataPoint, SeriesFault> {
+    let (count, stated) = match &histogram.counts {
+        BucketCount::Int { sample_count, buckets } => (*sample_count, buckets.iter().map(|held| (held.upper_bound, held.cumulative_count, held.exemplar.as_ref())).collect::<Vec<_>>()),
+        BucketCount::Float { sample_count, buckets } => {
+            let counted = buckets.iter().map(|held| Ok((held.upper_bound, whole(held.cumulative_count)?, held.exemplar.as_ref())));
+            (sample_count.map(whole).transpose()?, counted.collect::<Result<_, SeriesFault>>()?)
+        }
     };
     let count = count.ok_or(SeriesFault::Count)?;
-    let unstated = stated.iter().all(|(bound, _)| *bound < f64::INFINITY).then_some((f64::INFINITY, count));
-    let buckets = iter::chain(stated, unstated).sorted_by(|(first, _), (second, _)| first.total_cmp(second)).collect::<Vec<_>>();
-    let is_ordered = buckets.last() == Some(&(f64::INFINITY, count)) && buckets.array_windows().all(|[(first, _), (second, _)]| first < second);
-    let totals = buckets.iter().map(|(_, total)| *total);
-    let bucket_counts = iter::chain([0], totals.clone()).zip(totals).map(|(before, total)| total.checked_sub(before)).collect::<Option<_>>();
-    let explicit_bounds = buckets.iter().map(|(bound, _)| *bound).filter(|bound| *bound < f64::INFINITY).collect();
-    Ok(HistogramDataPoint { count, sum, bucket_counts: bucket_counts.filter(|_| is_ordered).ok_or(SeriesFault::Distribution)?, explicit_bounds, ..HistogramDataPoint::default() })
+    let unstated = stated.iter().all(|(bound, ..)| *bound < f64::INFINITY).then_some((f64::INFINITY, count, None));
+    let buckets = iter::chain(stated, unstated).sorted_by(|(first, ..), (second, ..)| first.total_cmp(second)).collect::<Vec<_>>();
+    let is_ordered = matches!(buckets.last(), Some((f64::INFINITY, total, _)) if *total == count) && buckets.array_windows().all(|[(first, ..), (second, ..)]| first < second);
+    let totals = iter::chain([0], buckets.iter().map(|(_, total, _)| *total));
+    let bucket_counts = totals.tuple_windows().map(|(before, total)| total.checked_sub(before)).collect::<Option<Vec<_>>>();
+    Ok(HistogramDataPoint {
+        count,
+        sum: histogram.sample_sum.map(Number::as_f64),
+        bucket_counts: bucket_counts.filter(|_| is_ordered).ok_or(SeriesFault::Distribution)?,
+        explicit_bounds: buckets.iter().map(|(bound, ..)| *bound).filter(|bound| *bound < f64::INFINITY).collect(),
+        exemplars: exemplars(buckets.iter().filter_map(|(.., held)| *held), time),
+        ..HistogramDataPoint::default()
+    })
 }
 
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "Only exact nonnegative integers strictly below 2^64 are converted")]
@@ -294,30 +346,28 @@ fn is_exponential(histogram: &NativeHistogram<'_>) -> bool {
         if SCHEMAS.contains(&histogram.schema) && (histogram.zero_threshold > 0.0 || *zero_count > 0 || !positive_spans.is_empty() || !negative_spans.is_empty()))
 }
 
-fn exponential_point(histogram: &NativeHistogram<'_>, sum: Option<f64>) -> Result<ExponentialHistogramDataPoint, SeriesFault> {
-    let NativeHistogram { schema: scale, zero_threshold, .. } = *histogram;
-    match &histogram.counts {
-        _ if !SCHEMAS.contains(&scale) => Err(SeriesFault::Schema(scale)),
-        NativeCounts::Float { .. } => Err(SeriesFault::Fraction),
-        NativeCounts::Int { sample_count, zero_count, positive_spans, positive_deltas, negative_spans, negative_deltas } => {
-            let sides = exponential_buckets(scale, positive_spans, positive_deltas).zip(exponential_buckets(scale, negative_spans, negative_deltas));
-            let ((positive, above), (negative, below)) = sides.ok_or(SeriesFault::Distribution)?;
-            let counts = iter::chain(&positive.bucket_counts, &negative.bucket_counts).chain([zero_count, &above, &below]);
-            let observed = counts.copied().try_fold(0, u64::checked_add).ok_or(SeriesFault::Distribution)?;
-            let is_counted = sample_count.unwrap_or_default().checked_sub(observed).is_some_and(|missing| missing == 0 || sum.is_some_and(f64::is_nan));
-            (is_counted && (0.0..f64::INFINITY).contains(&zero_threshold)).ok_or(SeriesFault::Distribution)?;
-            Ok(ExponentialHistogramDataPoint {
-                count: observed - above - below,
-                sum,
-                scale,
-                zero_count: *zero_count,
-                positive: Some(positive),
-                negative: Some(negative),
-                zero_threshold,
-                ..ExponentialHistogramDataPoint::default()
-            })
-        }
-    }
+fn exponential_point(histogram: &NativeHistogram<'_>, time: u64) -> Result<ExponentialHistogramDataPoint, SeriesFault> {
+    let NativeHistogram { schema: scale, zero_threshold, sample_sum, .. } = *histogram;
+    SCHEMAS.contains(&scale).ok_or(SeriesFault::Schema(scale))?;
+    let NativeCounts::Int { sample_count, zero_count, positive_spans, positive_deltas, negative_spans, negative_deltas } = &histogram.counts else { return Err(SeriesFault::Fraction) };
+    let sum = sample_sum.map(Number::as_f64);
+    let sides = exponential_buckets(scale, positive_spans, positive_deltas).zip(exponential_buckets(scale, negative_spans, negative_deltas));
+    let ((positive, above), (negative, below)) = sides.ok_or(SeriesFault::Distribution)?;
+    let counts = iter::chain(&positive.bucket_counts, &negative.bucket_counts).chain([zero_count, &above, &below]);
+    let observed = counts.copied().try_fold(0, u64::checked_add).ok_or(SeriesFault::Distribution)?;
+    let is_counted = sample_count.unwrap_or_default().checked_sub(observed).is_some_and(|missing| missing == 0 || sum.is_some_and(f64::is_nan));
+    (is_counted && (0.0..f64::INFINITY).contains(&zero_threshold)).ok_or(SeriesFault::Distribution)?;
+    Ok(ExponentialHistogramDataPoint {
+        count: observed - above - below,
+        sum,
+        scale,
+        zero_count: *zero_count,
+        positive: Some(positive),
+        negative: Some(negative),
+        exemplars: exemplars(&histogram.exemplars, time),
+        zero_threshold,
+        ..ExponentialHistogramDataPoint::default()
+    })
 }
 
 fn exponential_buckets(scale: i32, spans: &[BucketSpan], deltas: &[i64]) -> Option<(exponential_histogram_data_point::Buckets, u64)> {
@@ -338,13 +388,6 @@ fn exponential_buckets(scale: i32, spans: &[BucketSpan], deltas: &[i64]) -> Opti
     Some((exponential_histogram_data_point::Buckets { offset: i32::try_from(first - 1).ok()?, bucket_counts }, infinite))
 }
 
-fn bucket_exemplars(counts: &BucketCount<'_>, time: u64) -> Vec<Exemplar> {
-    match counts {
-        BucketCount::Int { buckets, .. } => exemplars(buckets.iter().filter_map(|held| held.exemplar.as_ref()), time),
-        BucketCount::Float { buckets, .. } => exemplars(buckets.iter().filter_map(|held| held.exemplar.as_ref()), time),
-    }
-}
-
 fn exemplars<'scrape, 'text: 'scrape>(stated: impl IntoIterator<Item = &'scrape borrowed::Exemplar<'text>>, time: u64) -> Vec<Exemplar> {
     let converted = |held: &borrowed::Exemplar<'_>| {
         let labels = held.label.iter().map(|label| (&*label.name, &*label.value));
@@ -360,49 +403,3 @@ fn exemplars<'scrape, 'text: 'scrape>(stated: impl IntoIterator<Item = &'scrape 
 }
 
 fn nanos(time: &owned::Timestamp) -> Option<u64> { u64::try_from(i128::from(time.seconds) * 1_000_000_000 + i128::from(time.nanos)).ok() }
-
-// --- [NAMES]
-
-const fn type_name(kind: MetricType) -> &'static str {
-    match kind {
-        MetricType::Counter => "counter",
-        MetricType::Gauge => "gauge",
-        MetricType::Summary => "summary",
-        MetricType::Untyped => "unknown",
-        MetricType::Histogram | MetricType::NativeHistogram | MetricType::HybridHistogram => "histogram",
-        MetricType::GaugeHistogram => "gaugehistogram",
-        MetricType::StateSet => "stateset",
-        MetricType::Info => "info",
-    }
-}
-
-fn unit_name(unit: &str) -> &str {
-    match unit {
-        "days" => "d",
-        "hours" => "h",
-        "minutes" => "min",
-        "seconds" => "s",
-        "milliseconds" => "ms",
-        "microseconds" => "us",
-        "nanoseconds" => "ns",
-        "bytes" => "By",
-        "kibibytes" => "KiBy",
-        "mebibytes" => "MiBy",
-        "gibibytes" => "GiBy",
-        "tebibytes" => "TiBy",
-        "kilobytes" => "kBy",
-        "megabytes" => "MBy",
-        "gigabytes" => "GBy",
-        "terabytes" => "TBy",
-        "meters" => "m",
-        "volts" => "V",
-        "amperes" => "A",
-        "joules" => "J",
-        "watts" => "W",
-        "grams" => "g",
-        "celsius" => "Cel",
-        "hertz" => "Hz",
-        "percent" => "%",
-        _ => unit,
-    }
-}

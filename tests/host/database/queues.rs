@@ -9,13 +9,14 @@ use itertools::iproduct;
 use rstest::rstest;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, RemoteDatabase, RemoteQueue, Schema, StreamStorage};
 use zirbana_jobs::{ErrorCode, JobsError, NewJob, Outcome, Postgres, Schedule, WorkerConfig};
+use zirbana_jobs_tests::versions::an_older_version_finishes_its_runs_and_takes_no_new_job;
 use zirbana_jobs_tests::work;
 use zirbana_postgres::roles::privileges::grant_schema;
 
-use super::queue::{installed, local, remote, stream};
+use super::queue::{Held, installed, local, remote, stream};
 use super::server::{sqlstate, until};
 use crate::support::shared;
 
@@ -40,7 +41,7 @@ async fn pid(connection: &mut PgConnection) -> Result<i32, sqlx::Error> { sqlx::
 // --- [PURPOSE]
 
 #[tokio::test]
-async fn a_queue_changes_its_purpose_once_no_send_remains_and_its_destination_once_none_is_open() -> Result<(), Box<dyn Error>> {
+async fn a_queue_changes_its_purpose_only_once_no_open_or_committed_send_remains() -> Result<(), Box<dyn Error>> {
     let (server, schema) = (shared::postgres().await?, Schema::default());
     let pool = installed(&server, "purpose", &[]).await?;
     let rows = iproduct!(0..4_usize, 0..4_usize, [true, false]).filter(|(from, to, _)| from != to);
@@ -65,9 +66,8 @@ async fn a_queue_changes_its_purpose_once_no_send_remains_and_its_destination_on
             }
             change.await
         };
-        let is_refused = commits && ![&held, &wanted].iter().all(|queue| matches!(queue.location, QueueLocation::Remote { .. }));
-        assert_eq!(code(answer), is_refused.then_some(ErrorCode::WrongQueueKind), "{held:?} to {wanted:?} where committing is {commits}");
-        assert_eq!(defined(&pool, &name).await?, Some(if is_refused { held } else { wanted }), "the definition afterwards");
+        assert_eq!(code(answer), commits.then_some(ErrorCode::WrongQueueKind), "{held:?} to {wanted:?} where committing is {commits}, as a relay of the old destination can still deliver what waits");
+        assert_eq!(defined(&pool, &name).await?, Some(if commits { held } else { wanted }), "the definition afterwards");
         Ok::<_, Box<dyn Error>>(())
     });
     for outcome in changed.buffer_unordered(3).collect::<Vec<_>>().await {
@@ -173,11 +173,17 @@ async fn a_started_workflow_stays_with_its_version_until_it_is_routed_to_another
     second.step(&started.lease, "charge", Some(serde_json::value::to_raw_value(&1)?)).await?;
     second.complete(started.lease.completion(Outcome::Retry { delay: Some(Duration::from_millis(1)), reason: None })).await?;
     schema.send(&pool, ORDERS, &NewJob::new(&"fresh")?).await?;
-    let taken = work(&first).await?;
-    assert_eq!(taken.decode::<&str>()?, "fresh", "an older version passes a run it cannot read");
-    first.complete(taken.lease.completion(Outcome::Completed)).await?;
     schema.route_to_version(&pool, ORDERS, "v1").await?;
     assert_eq!(work(&first).await?.lease.id, started.lease.id, "the run after it was routed to v1");
+    assert_eq!(work(&second).await?.decode::<&str>()?, "fresh", "a new job beside it");
+    Ok(server.dropped(&pool).await?)
+}
+
+#[tokio::test]
+async fn an_older_version_in_postgresql_finishes_its_runs_and_takes_no_new_job() -> Result<(), Box<dyn Error>> {
+    let server = shared::postgres().await?;
+    let pool = installed(&server, "draining", &[local(ORDERS)]).await?;
+    an_older_version_finishes_its_runs_and_takes_no_new_job(&Held { pool: pool.clone(), jobs: Postgres::new(pool.clone(), Schema::default()), name: ORDERS.to_owned() }).await?;
     Ok(server.dropped(&pool).await?)
 }
 
@@ -299,6 +305,29 @@ async fn a_stream_past_its_size_drops_its_oldest_records_and_tells_the_reader_ho
     let groups = schema.statistics(&pool).await?.consumer_groups;
     let dropped = groups.iter().map(|group| group.dropped).sum::<u64>();
     assert_eq!((dropped, positions), (10, (1..10).chain(20..25).collect()), "the records the group never read, and the positions it read after its first");
+    Ok(server.dropped(&pool).await?)
+}
+
+#[tokio::test]
+async fn a_group_opened_while_its_stream_stores_its_first_records_misses_none() -> Result<(), Box<dyn Error>> {
+    const OPEN: &str = "SELECT count(*) FROM jobs.lease($1, ARRAY[uuidv7()], 5, '1 minute', NULL, 'mail', true, NULL)";
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let names = (0..150).map(|number| format!("events-{number}")).collect::<Vec<_>>();
+    let pool =
+        installed(&server, "opening", &names.iter().map(|name| stream(name, StreamStorage { partition_size: const { NonZero::new(10).unwrap() }, max_bytes: None })).collect::<Vec<_>>()).await?;
+    let job = NewJob::new(&1)?;
+    schema.send_batch(&pool, names.iter().map(|name| (name.as_str(), &job))).await?;
+    for (name, delay) in names.iter().zip((0..8).map(|step| Duration::from_micros(250 * step)).cycle()) {
+        let opening = async {
+            sleep(delay).await;
+            sqlx::query(OPEN).bind(name).execute(&pool).await
+        };
+        let (stored, opened) = tokio::join!(sqlx::query("SELECT jobs.append_records($1)").bind(name).execute(&pool), opening);
+        stored.and(opened)?;
+        sqlx::query(OPEN).bind(name).execute(&pool).await?;
+    }
+    let missed = "SELECT count(*) FROM jobs.queue q WHERE NOT EXISTS (SELECT FROM jobs.job j WHERE j.queue = q.name AND j.stream_position = 0)";
+    assert_eq!(sqlx::query_scalar::<_, i64>(missed).fetch_one(&pool).await?, 0, "groups that began behind the first record of {} streams", names.len());
     Ok(server.dropped(&pool).await?)
 }
 

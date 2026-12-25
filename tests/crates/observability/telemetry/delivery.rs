@@ -3,18 +3,18 @@ use core::iter;
 use core::net::SocketAddr;
 use core::num::NonZero;
 use core::time::Duration;
+use std::collections::BTreeMap;
 use std::io::{self, Read};
-use std::sync::nonpoison::Mutex;
 use std::sync::Arc;
+use std::sync::nonpoison::Mutex;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
-use axum::http::StatusCode;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
+use axum::http::{StatusCode, Uri};
 use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
 use axum::serve::Listener;
 use flate2::Compression;
 use flate2::read::ZlibEncoder;
@@ -40,13 +40,14 @@ use tonic::codec::{CompressionEncoding, EncodeBody, SingleMessageCompressionOver
 use tonic::{Code, Status};
 use tonic_prost::ProstEncoder;
 use tonic_types::{ErrorDetails, StatusExt};
+use zirbana_faults::wire::served;
 use zirbana_faults::{Fault, sweep};
 use zirbana_telemetry::export::{Delivery, DeliveryError, Destination, Destinations};
 use zirbana_telemetry::receive::Limits;
 use zirbana_telemetry::storage::Query;
-use zirbana_telemetry::{Batch, OtlpExporter, OtlpReceiver, Protocol};
+use zirbana_telemetry::{Batch, OtlpExporter, OtlpReceiver, Protocol, Signal};
 
-use crate::fixtures::{Failure, at, gauge, history, line, logs, served};
+use crate::fixtures::{Failure, at, gauge, history, line, logs};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -56,6 +57,8 @@ const LATER: Duration = Duration::from_mins(1);
 fn note(text: &str) -> Batch { logs(&[], vec![line(1, text), line(2, text)]) }
 
 fn over(endpoint: &str, protocol: Protocol) -> Result<Destinations, Failure> { Ok(Destination { endpoint: endpoint.parse()?, protocol: Some(protocol) }.into()) }
+
+fn exporter(endpoint: &str, protocol: Protocol) -> Result<OtlpExporter, Failure> { Ok(OtlpExporter::new(&over(endpoint, protocol)?, [])?) }
 
 fn receipt(rejected_log_records: i64, error_message: &str) -> ExportLogsServiceResponse {
     ExportLogsServiceResponse { partial_success: Some(ExportLogsPartialSuccess { rejected_log_records, error_message: error_message.to_owned() }) }
@@ -81,17 +84,16 @@ fn broken_off() -> Response {
     Body::from_stream(stream::iter([Ok::<_, io::Error>("half")]).chain(ended)).into_response()
 }
 
-fn grpc(code: Code) -> Response { Status::new(code, "answered").into_http::<Body>() }
-
-fn oversized() -> Response { Status::out_of_range("Error, decoded message length too large: found 9 bytes, the limit is: 4 bytes").into_http::<Body>() }
-
-fn throttled() -> Response { Status::with_error_details(Code::ResourceExhausted, "quota", ErrorDetails::with_retry_info(Some(LATER))).into_http::<Body>() }
-
-type Answers = Arc<Mutex<Vec<Response>>>;
-
 async fn answering(first: Response) -> io::Result<(String, JoinSet<io::Result<()>>)> {
-    let answer = async |State(answers): State<Answers>| answers.lock().pop().unwrap_or_default();
-    served(Router::new().route("/v1/metrics", post(async || ())).fallback(answer).with_state(Arc::new(Mutex::new(vec![first])))).await
+    let answer = async |State(held): State<Arc<(Mutex<Vec<Response>>, Barrier)>>, uri: Uri| {
+        let (is_metrics, (answers, both)) = (uri.path().contains("metrics"), &*held);
+        let planned = if is_metrics { None } else { answers.lock().pop() };
+        if is_metrics || planned.is_some() {
+            both.wait().await;
+        }
+        planned.unwrap_or_else(|| Status::new(Code::Ok, "").into_http())
+    };
+    served(Router::new().fallback(answer).with_state(Arc::new((Mutex::new(vec![first]), Barrier::new(2))))).await
 }
 
 struct Secured(TcpListener, TlsAcceptor);
@@ -115,87 +117,53 @@ impl Listener for Secured {
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 enum Outcome {
-    Accepted,
-    Refused(u64),
+    Accepted { warnings: usize },
+    Refused { records: u64 },
     Waiting,
 }
 
 #[rstest]
-#[case::accepted(Protocol::HttpProtobuf, http(StatusCode::OK), Outcome::Accepted)]
-#[case::accepted_with_a_warning(Protocol::HttpProtobuf, partial(0, "retention shortened"), Outcome::Accepted)]
-#[case::accepted_in_part(Protocol::HttpProtobuf, partial(1, "series limit"), Outcome::Refused(1))]
-#[case::accepted_in_part_counted_otherwise(Protocol::HttpProtobuf, partial(3, "series limit"), Outcome::Refused(3))]
-#[case::broken_off_and_sent_again(Protocol::HttpProtobuf, broken_off(), Outcome::Accepted)]
+#[case::accepted(Protocol::HttpProtobuf, http(StatusCode::OK), Outcome::Accepted { warnings: 0 })]
+#[case::accepted_with_a_warning(Protocol::HttpProtobuf, partial(0, "retention shortened"), Outcome::Accepted { warnings: 1 })]
+#[case::accepted_in_part(Protocol::HttpProtobuf, partial(3, "series limit"), Outcome::Refused { records: 3 })]
+#[case::broken_off_and_sent_again(Protocol::HttpProtobuf, broken_off(), Outcome::Accepted { warnings: 0 })]
+#[case::reply_over_the_limit(Protocol::HttpProtobuf, partial(0, &"x".repeat(4 << 20)), Outcome::Refused { records: 2 })]
 #[case::page_of_a_proxy(Protocol::HttpProtobuf, "welcome".into_response(), Outcome::Waiting)]
-#[case::malformed(Protocol::HttpProtobuf, http(StatusCode::BAD_REQUEST), Outcome::Refused(2))]
-#[case::too_large(Protocol::HttpProtobuf, http(StatusCode::PAYLOAD_TOO_LARGE), Outcome::Refused(2))]
-#[case::failed_for_good(Protocol::HttpProtobuf, http(StatusCode::INTERNAL_SERVER_ERROR), Outcome::Refused(2))]
+#[case::malformed(Protocol::HttpProtobuf, http(StatusCode::BAD_REQUEST), Outcome::Refused { records: 2 })]
+#[case::too_large(Protocol::HttpProtobuf, http(StatusCode::PAYLOAD_TOO_LARGE), Outcome::Refused { records: 2 })]
+#[case::failed_for_good(Protocol::HttpProtobuf, http(StatusCode::INTERNAL_SERVER_ERROR), Outcome::Refused { records: 2 })]
 #[case::credentials(Protocol::HttpProtobuf, http(StatusCode::UNAUTHORIZED), Outcome::Waiting)]
 #[case::path(Protocol::HttpProtobuf, http(StatusCode::NOT_FOUND), Outcome::Waiting)]
 #[case::throttled(Protocol::HttpProtobuf, http(StatusCode::TOO_MANY_REQUESTS), Outcome::Waiting)]
-#[case::overloaded(Protocol::HttpProtobuf, http(StatusCode::SERVICE_UNAVAILABLE), Outcome::Waiting)]
+#[case::overloaded_and_sent_again(Protocol::HttpProtobuf, StatusCode::SERVICE_UNAVAILABLE.into_response(), Outcome::Accepted { warnings: 0 })]
 #[case::overloaded_until_a_date(Protocol::HttpProtobuf, overloaded_until(Timestamp::now() + LATER), Outcome::Waiting)]
-#[case::grpc_accepted_in_part_and_packed(Protocol::Grpc, grpc_partial(1, "series limit"), Outcome::Refused(1))]
-#[case::grpc_malformed(Protocol::Grpc, grpc(Code::InvalidArgument), Outcome::Refused(2))]
-#[case::grpc_too_large(Protocol::Grpc, grpc(Code::ResourceExhausted), Outcome::Refused(2))]
-#[case::grpc_too_large_for_tonic(Protocol::Grpc, oversized(), Outcome::Refused(2))]
-#[case::grpc_failed_for_good(Protocol::Grpc, grpc(Code::Internal), Outcome::Refused(2))]
+#[case::grpc_accepted_in_part_and_packed(Protocol::Grpc, grpc_partial(1, "series limit"), Outcome::Refused { records: 1 })]
+#[case::grpc_malformed(Protocol::Grpc, Status::invalid_argument("answered").into_http(), Outcome::Refused { records: 2 })]
+#[case::grpc_too_large(Protocol::Grpc, Status::resource_exhausted("answered").into_http(), Outcome::Refused { records: 2 })]
+#[case::grpc_too_large_for_tonic(Protocol::Grpc, Status::out_of_range("Error, decoded message length too large: found 9 bytes, the limit is: 4 bytes").into_http(), Outcome::Refused { records: 2 })]
+#[case::grpc_failed_for_good(Protocol::Grpc, Status::internal("answered").into_http(), Outcome::Refused { records: 2 })]
+#[case::grpc_overloaded_and_sent_again(Protocol::Grpc, Status::unavailable("answered").into_http(), Outcome::Accepted { warnings: 0 })]
 #[case::grpc_page_of_a_proxy(Protocol::Grpc, "welcome".into_response(), Outcome::Waiting)]
-#[case::grpc_throttled(Protocol::Grpc, throttled(), Outcome::Waiting)]
-#[case::grpc_credentials(Protocol::Grpc, grpc(Code::Unauthenticated), Outcome::Waiting)]
+#[case::grpc_throttled(Protocol::Grpc, Status::with_error_details(Code::ResourceExhausted, "quota", ErrorDetails::with_retry_info(Some(LATER))).into_http(), Outcome::Waiting)]
+#[case::grpc_credentials(Protocol::Grpc, Status::unauthenticated("answered").into_http(), Outcome::Waiting)]
 #[tokio::test]
-async fn an_answer_decides_whether_a_batch_is_settled_or_waits(#[case] protocol: Protocol, #[case] answer: Response, #[case] expected: Outcome) -> Result<(), Failure> {
-    let (_folder, store) = history()?;
-    store.record(&note("first"), at(9), None, &["collector"]).await?;
-    let (endpoint, _serving) = answering(answer).await?;
-    let exporter = OtlpExporter::new(&over(&endpoint, protocol)?, [])?;
-    let export = store.deliver(&exporter, "collector").await?;
-    let outcome = match (export.accepted, export.refused.as_slice(), export.pending) {
-        (1, [], 0) => Outcome::Accepted,
-        (0, [refused], 0) => Outcome::Refused(refused.records),
-        (0, [], 1) => Outcome::Waiting,
-        _ => return Err(format!("{export:?}").into()),
-    };
-    assert_eq!(outcome, expected);
-    if protocol != Protocol::Grpc {
-        let again = store.deliver(&exporter, "collector").await?;
-        assert_eq!(again.accepted, u64::from(expected == Outcome::Waiting), "a waiting batch is sent again, and no other");
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_signal_that_waits_holds_back_no_other() -> Result<(), Failure> {
+async fn an_answer_settles_a_batch_or_holds_back_its_signal_alone(#[case] protocol: Protocol, #[case] answer: Response, #[case] expected: Outcome) -> Result<(), Failure> {
     let (_folder, store) = history()?;
     for batch in [note("first"), note("second"), gauge(&[])] {
         store.record(&batch, at(9), None, &["collector"]).await?;
     }
-    let (endpoint, _serving) = answering(http(StatusCode::SERVICE_UNAVAILABLE)).await?;
-    let exporter = OtlpExporter::new(&over(&endpoint, Protocol::HttpProtobuf)?, [])?;
-    let [first, second] = [store.deliver(&exporter, "collector").await?, store.deliver(&exporter, "collector").await?];
-    assert_eq!([(first.accepted, first.pending), (second.accepted, second.pending)], [(1, 2), (2, 0)]);
-    Ok(())
-}
-
-#[tokio::test]
-async fn signals_are_sent_at_the_same_time() -> Result<(), Failure> {
-    let (_folder, store) = history()?;
-    for batch in [note("first"), gauge(&[])] {
-        store.record(&batch, at(9), None, &["collector"]).await?;
-    }
-    let both = Arc::new(Barrier::new(2));
-    let answer = move || {
-        let both = Arc::clone(&both);
-        async move {
-            both.wait().await;
-        }
+    let (endpoint, _serving) = answering(answer).await?;
+    let exporter = exporter(&endpoint, protocol)?;
+    let runs = [store.deliver(&exporter, "collector").await?, store.deliver(&exporter, "collector").await?];
+    let seen = runs.each_ref().map(|run| (run.accepted, run.warnings.len(), run.refused.iter().map(|batch| batch.records).collect::<Vec<_>>(), run.pending));
+    let expected = match expected {
+        Outcome::Accepted { warnings } => [(3, warnings, vec![], 0), (0, 0, vec![], 0)],
+        Outcome::Refused { records } => [(2, 0, vec![records], 0), (0, 0, vec![], 0)],
+        Outcome::Waiting => [(1, 0, vec![], 2), (2, 0, vec![], 0)],
     };
-    let (endpoint, _serving) = served(Router::new().fallback(answer)).await?;
-    let short = ("OTEL_EXPORTER_OTLP_TIMEOUT".into(), "2000".into());
-    let export = store.deliver(&OtlpExporter::new(&over(&endpoint, Protocol::HttpProtobuf)?, [short])?, "collector").await?;
-    assert_eq!((export.accepted, export.pending), (2, 0), "each is answered once the other has arrived");
+    assert_eq!(seen, expected, "accepted, warnings, refused records and pending of two runs: {runs:?}");
     Ok(())
 }
 
@@ -212,37 +180,42 @@ async fn a_batch_is_passed_on_as_it_is_stored() -> Result<(), Failure> {
     let arrived = Arc::<Mutex<Vec<Bytes>>>::default();
     let answer = async |State(taken): State<Arc<Mutex<Vec<Bytes>>>>, body: Bytes| taken.lock().push(body);
     let (endpoint, _serving) = served(Router::new().fallback(answer).with_state(Arc::clone(&arrived))).await?;
-    let export = store.deliver(&OtlpExporter::new(&over(&endpoint, Protocol::HttpProtobuf)?, [])?, "collector").await?;
+    let export = store.deliver(&exporter(&endpoint, Protocol::HttpProtobuf)?, "collector").await?;
     assert_eq!((export.accepted, arrived.lock().as_slice()), (1, [Bytes::from(stored)].as_slice()), "a batch that is read into messages loses the field");
     Ok(())
 }
 
 #[tokio::test]
-async fn a_page_in_place_of_a_reason_is_kept_in_part() -> Result<(), Failure> {
-    let (_folder, store) = history()?;
-    store.record(&note("first"), at(9), None, &["collector"]).await?;
-    let (endpoint, _serving) = answering((StatusCode::BAD_REQUEST, "page ".repeat(4096)).into_response()).await?;
-    let export = store.deliver(&OtlpExporter::new(&over(&endpoint, Protocol::HttpProtobuf)?, [])?, "collector").await?;
-    let kept = export.refused.iter().map(|refused| refused.reason.matches("page").count()).collect::<Vec<_>>();
-    assert_eq!(kept, [819], "4 KiB of it");
+async fn a_refused_batch_is_named_with_its_reason_though_the_store_fails_after_it() -> Result<(), Failure> {
+    let (folder, store) = history()?;
+    for batch in [note("first"), gauge(&[])] {
+        store.record(&batch, at(9), None, &["collector"]).await?;
+    }
+    let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(folder.path().join("history.sqlite"))).await?;
+    sqlx::raw_sql("CREATE TRIGGER failing BEFORE UPDATE OF settled ON delivery BEGIN SELECT RAISE(ABORT, 'disk full'); END").execute(&mut file).await?;
+    let (endpoint, _serving) = served(Router::new().fallback(async || (StatusCode::BAD_REQUEST, "page ".repeat(100_000)))).await?;
+    let export = store.deliver(&exporter(&endpoint, Protocol::HttpProtobuf)?, "collector").await?;
+    assert!(export.refused.iter().all(|batch| batch.reason.contains("page page") && batch.reason.len() < 65_536), "{:?}", export.refused);
+    assert_eq!((export.refused.len(), export.failures.len(), export.pending), (2, 2, 2), "both are named, and both are asked again");
     Ok(())
 }
 
-#[tokio::test]
-async fn a_file_that_is_no_certificate_is_named_by_its_variable() -> Result<(), Failure> {
+#[rstest]
+#[case::of_the_client(&["OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE", "OTEL_EXPORTER_OTLP_CLIENT_KEY"])]
+#[case::of_an_authority(&["OTEL_EXPORTER_OTLP_CERTIFICATE"])]
+fn a_file_that_is_no_certificate_is_named_by_its_variable(#[case] variables: &[&str]) -> Result<(), Failure> {
     let (folder, _store) = history()?;
     let file = folder.path().join("client.pem");
     fs_err::write(&file, "no certificate")?;
-    let variables = ["OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE", "OTEL_EXPORTER_OTLP_CLIENT_KEY"].map(|name| (name.into(), file.clone().into_os_string()));
-    let refused = OtlpExporter::new(&Destinations::default(), variables).err();
-    core::assert_matches!(refused, Some(DeliveryError::Setting { name, .. }) if name == "OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE");
+    let refused = OtlpExporter::new(&Destinations::default(), variables.iter().map(|name| (name.into(), file.clone().into()))).err();
+    core::assert_matches!(refused, Some(DeliveryError::Setting { name, .. }) if variables.first() == Some(&name.as_str()));
     Ok(())
 }
 
 #[rstest]
 #[tokio::test]
 async fn a_delivery_cut_at_any_request_loses_no_batch(#[values(Fault::Unsent, Fault::Unanswered, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault) -> Result<(), Failure> {
-    let cut = sweep(fault, 4, async |line| -> Result<(), DeliveryFailure> {
+    let cut = sweep(fault, 4, async |line| -> Result<(), Failure> {
         let ((_near, store), (_far, collected)) = (history()?, history()?);
         let sent = ["first", "second", "third"].map(note);
         for batch in &sent {
@@ -256,28 +229,18 @@ async fn a_delivery_cut_at_any_request_loses_no_batch(#[values(Fault::Unsent, Fa
             async move { wire.call(async { Ok(next.run(request).await) }, || http(StatusCode::SERVICE_UNAVAILABLE)).await.unwrap_or_else(|lost| lost) }
         });
         let (torn, _torn) = served(receiver.router().layer(cutting)).await?;
-        let exporter = |endpoint: &str| Ok::<_, Failure>(OtlpExporter::new(&over(endpoint, Protocol::HttpProtobuf)?, [])?);
-        let ended = line.until_killed(store.deliver(&exporter(&torn)?, "collector")).await;
-        let whole = exporter(&sound)?;
+        let ended = line.until_killed(store.deliver(&exporter(&torn, Protocol::HttpProtobuf)?, "collector")).await;
+        let whole = exporter(&sound, Protocol::HttpProtobuf)?;
         store.deliver(&whole, "collector").await?;
         assert_eq!(store.deliver(&whole, "collector").await?.accepted, 0, "a settled batch is not sent again");
-        let mut arrived =
-            collected.batches(&Query { since: Some(at(0)), ..Query::default() }, jiff::Timestamp::now()).await?.records.into_iter().rev().map(|held| format!("{:?}", held.batch)).collect::<Vec<_>>();
+        let held = collected.batches(&Query { since: Some(at(0)), ..Query::default() }, Timestamp::now()).await?.records;
+        let mut arrived = held.iter().rev().map(|stored| format!("{:?}", stored.batch)).collect::<Vec<_>>();
         arrived.dedup();
         assert_eq!(arrived, sent.map(|batch| format!("{batch:?}")), "batches in the order they were owed after {ended:?}");
         Ok(())
     });
-    cut.await?;
+    cut.await.map_err(|broken| broken.to_string())?;
     Ok(())
-}
-
-#[derive(Debug, derive_more::Display, derive_more::Error, derive_more::From)]
-enum DeliveryFailure {
-    Store(zirbana_telemetry::storage::StoreError),
-    Io(io::Error),
-    #[display("{_0}")]
-    #[error(ignore)]
-    Other(Failure),
 }
 
 #[tokio::test]
@@ -297,31 +260,32 @@ async fn a_stated_destination_wins_over_the_collector_of_the_environment() -> Re
         ("OTEL_EXPORTER_OTLP_HEADERS", "authorization=a%20token".to_owned()),
     ];
     let variables = variables.map(|(name, value)| (name.into(), value.into()));
-    for destinations in [over(&format!("{stated}/base"), Protocol::HttpProtobuf)?, Destinations::default()] {
+    let own = Destination { endpoint: format!("{stated}/logs/").parse()?, protocol: None };
+    let of_logs = Destinations { signals: BTreeMap::from([(Signal::Logs, own)]), ..Destinations::default() };
+    for destinations in [over(&format!("{stated}/base"), Protocol::HttpProtobuf)?, of_logs, Destinations::default()] {
         let exporter = OtlpExporter::new(&destinations, variables.clone())?;
         for batch in [note("first"), gauge(&[])] {
             assert_eq!(exporter.send(&batch).await?, Delivery::Accepted { warning: None });
         }
     }
     let token = Some("a token".to_owned());
-    let expected = [("stated", "/base/v1/logs"), ("stated", "/base/v1/metrics"), ("inherited", "/own"), ("inherited", "/shared/v1/metrics")];
+    let expected = [("stated", "/base/v1/logs"), ("stated", "/base/v1/metrics"), ("stated", "/logs/"), ("inherited", "/shared/v1/metrics"), ("inherited", "/own"), ("inherited", "/shared/v1/metrics")];
     assert_eq!(*seen.lock(), expected.map(|(name, path)| (name, path.to_owned(), token.clone())));
     Ok(())
 }
 
 #[tokio::test]
-async fn a_batch_or_reply_over_its_limit_is_named_with_the_limit() -> Result<(), Failure> {
-    let (endpoint, _serving) = answering(partial(0, "retention shortened")).await?;
-    let batch = note("first");
-    let whole = batch.encode(Protocol::HttpProtobuf)?.len();
-    let export = async |request_bytes, response_bytes| {
-        let (request_bytes, response_bytes) = NonZero::new(request_bytes).zip(NonZero::new(response_bytes)).ok_or("a limit")?;
-        OtlpExporter::new(&Destinations { request_bytes, response_bytes, ..over(&endpoint, Protocol::HttpProtobuf)? }, [])?.send(&batch).await.map_err(Failure::from)
+async fn a_limit_holds_to_the_byte_and_is_named() -> Result<(), Failure> {
+    let (batch, warning) = (note("first"), "retention shortened");
+    let [whole, reply] = [batch.encode(Protocol::HttpProtobuf)?.len(), receipt(0, warning).encoded_len()];
+    let (endpoint, _serving) = served(Router::new().fallback(async move || partial(0, warning))).await?;
+    let sent = async |request, response| {
+        let (request_bytes, response_bytes) = NonZero::new(request).zip(NonZero::new(response)).ok_or("a limit")?;
+        Ok::<_, Failure>(OtlpExporter::new(&Destinations { request_bytes, response_bytes, ..over(&endpoint, Protocol::HttpProtobuf)? }, [])?.send(&batch).await)
     };
-    let limit = async |request, response| export(request, response).await.err().and_then(|failure| failure.downcast::<DeliveryError>().ok());
-    core::assert_matches!(limit(whole - 1, 9).await.as_deref(), Some(DeliveryError::RequestSize { limit }) if *limit == whole - 1);
-    core::assert_matches!(limit(whole, 9).await.as_deref(), Some(error @ DeliveryError::ResponseSize { limit: 9 }) if error.refuses_batch(), "a reply too large to read is not asked for again");
-    assert_eq!(export(whole, 9).await?, Delivery::Accepted { warning: None }, "the limits themselves pass");
+    core::assert_matches!(sent(whole - 1, reply).await?, Err(DeliveryError::RequestSize { limit }) if limit == whole - 1);
+    core::assert_matches!(sent(whole, reply - 1).await?, Err(DeliveryError::ResponseSize { limit }) if limit == reply - 1);
+    assert_eq!(sent(whole, reply).await??, Delivery::Accepted { warning: Some(warning.to_owned()) });
     Ok(())
 }
 

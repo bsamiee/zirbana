@@ -31,13 +31,13 @@ After `zirbana apply production`, `web` answers at `https://example.com` and `ap
 
 Hostnames are the `subdomain` of the route in front of the `zone`. Environments with `label: 'staging'` answer at `staging-api.example.com` and, without a subdomain, at `staging.example.com`. That way environments can share a zone.
 
-If one process of the environment listens, it needs no route and answers at the zone. That ends when a route names it or takes its hostname. If more than one listens, state a route for each one the outside reaches.
+If one process of the environment listens, it needs no route and answers at the zone. That ends when a route names it or takes its hostname. If more than one listens, state a route for each one the outside reaches. Environments with routes need an `ingress`, and evaluation refuses them without one.
 
 Routes can share a hostname and differ in `path`. `/api` matches `/api` and `/api/users` but not `/apis`. Longest paths win, and the app receives the path unchanged.
 
 Routes serve HTTP, WebSockets included. Toward the app, the proxy speaks HTTP/1.1, so gRPC does not pass, nor do other TCP or UDP protocols. It waits for an answer as long as the app takes, unless the route states a `timeout`. `X-Forwarded-For` and `X-Forwarded-Proto` come from the proxy, and what a client sent in them is dropped.
 
-`visibility: 'private'` publishes neither a DNS record nor a certificate. Such a route answers plain HTTP on port 8081 of the ingress machine, at its addresses in the subnets of a [`vpc`](networks.md#03-provider_networks). Callers need the hostname in the request, so add it to your own resolver.
+`visibility: 'private'` publishes neither a DNS record nor a certificate. Such a route answers plain HTTP on port 8081 of the ingress machine, at its addresses in the subnets of a [`vpc`](networks.md#03-provider_networks) and in the [mesh](networks.md#04-private_paths). Without such an address nobody could reach it, and the plan refuses the app. Callers need the hostname in the request, so add it to your own resolver.
 
 ## [02]-[CERTIFICATES]
 
@@ -53,9 +53,9 @@ Every `apply` checks that a valid certificate covers each hostname and orders an
 
 Zirbana creates no zone. It finds one in your account and writes a record for each public hostname: `A` or `AAAA` with the addresses of the ingress, or `CNAME` for a tunnel. With `externalZone`, you write the records. Do it first, as `apply` waits up to 15 minutes for them and then fails.
 
-State `ttl` of `ingress` in seconds unless the zone is at Cloudflare. Without it, `apply` fails late, when the routes of the app already moved, and the app returns to its previous version.
+State `ttl` of `ingress` in seconds unless the zone is at Cloudflare. Evaluation refuses a public route without it.
 
-State `addresses` of `ingress` unless the engine reaches the machine over SSH at its public IP address. Otherwise the record gets the address that SSH uses, also a private one.
+Without `addresses` of `ingress`, the records get every public address, IPv4 and IPv6, that the machine or its supplier reports, and the one SSH uses if it is public. State them for a machine behind address translation, as the plan refuses public routes when it sees none. `plan` prints `routes enter at` with the addresses, and shows a route whose records have to change.
 
 - Records at other names, or of another type, are never touched. Delete an old `AAAA`, or IPv6 visitors go elsewhere
 - Records of that name and type from somebody else stop `apply`, even with the right address, as does a `CNAME`. Delete them first
@@ -67,7 +67,7 @@ State `addresses` of `ingress` unless the engine reaches the machine over SSH at
 
 Requests are spread evenly over the copies of a process. No visitor is bound to one copy, and no share of the traffic can be set. Copies that stopped answering keep their share, and a [restarted copy](processes.md#06-restarts_and_reboots) can need an `apply`.
 
-Proxies are replaced when their public ports, their `acme` settings or the Traefik version of the engine change. Old and new one need the same ports and files, so the old one stops first. Every route of the environment is down until the new one answers, and `plan` does not show that. Adding the first public route or the first `acme` causes it.
+Proxies are replaced when their public ports, their `acme` settings or the Traefik version of the engine change. Old and new one need the same ports and files, so the old one stops first. Every route of the environment is down until the new one answers, and `plan` prints `interruption: service` for the ingress of the machine. Adding the first public or private route or the first `acme` causes it.
 
 ## [05]-[TUNNELS]
 
@@ -81,7 +81,7 @@ route(shop.processes.web, { edge: cloudflare.tunnel({ cache: true }) })
 - `cache: true` caches what `Cache-Control` of the app permits. Responses without that header are not cached
 - Apps see `X-Forwarded-Proto: http`. Redirects to HTTPS on that value never end. `CF-Connecting-IP` holds the visitor's address
 
-Changing a hostname between tunnel and direct route interrupts it. Its former entrance closes in the same `apply`, and visitors whose resolver holds the old answer get no response until its TTL has passed. Lower `ttl` in an earlier `apply` and wait for the old one to pass.
+Changing a hostname between tunnel and direct route interrupts it. Its former entrance closes in the same `apply`, and visitors whose resolver holds the old answer get no response until its TTL has passed. `plan` prints `interruption: service` for the hostname. Lower `ttl` in an earlier `apply` and wait for the old one to pass.
 
 ## [06]-[MOVES_AND_REMOVAL]
 

@@ -21,11 +21,8 @@ use crate::schema::{builder, record};
 
 pub const INTERNET: [IpNet; 2] = [IpNet::new_assert(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0), IpNet::new_assert(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)];
 
-const DIGITALOCEAN_RESERVED: [IpNet; 3] = [
-    IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(10, 229, 0, 0)), 16),
-    IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(10, 244, 0, 0)), 15),
-    IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(10, 246, 0, 0)), 24),
-];
+const DIGITALOCEAN_RESERVED: [IpNet; 3] =
+    [IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(10, 229, 0, 0)), 16), IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(10, 244, 0, 0)), 15), IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(10, 246, 0, 0)), 24)];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -67,10 +64,6 @@ impl Vpc {
         }?;
         let overriding = near.routes.iter().filter(|route| route.to.contains(&destination) && route.to.prefix_len() >= local.prefix_len());
         overriding.max_by_key(|route| route.to.prefix_len()).map(|route| &route.via)
-    }
-
-    pub fn ingress_ports(&self, ingress: Option<&Ingress>) -> impl Iterator<Item = u16> + Clone + use<> {
-        ingress.filter(|gateway| self.contains(&gateway.machine)).map(Ingress::ports).into_iter().flatten()
     }
 }
 
@@ -290,7 +283,7 @@ pub fn check_operators(root: &Site, environment: &Environment, ingress: Option<&
             (false, [_, ..], _) => refuse("the engine opens SSH only on a network it creates at a provider. Omit the ranges, and open SSH where the network is managed".to_owned()),
             (true, [], [(machine, _), ..]) => refuse(format!("`{}` takes SSH at a public address. State the source ranges that reach it, such as `203.0.113.0/24`", machine.id)),
             (true, [_, ..], _) if IpNet::aggregate(&network.operators) != INTERNET => {
-                let clashing = exposed.iter().filter(|(_, port)| network.ingress_ports(ingress).contains(&port.get()));
+                let clashing = exposed.iter().filter(|(_, port)| environment.ingress_ports(network, ingress).contains(&port.get()));
                 let refused = clashing.map(|(machine, port)| {
                     let reason = format!("public routes open TCP port {port} on `{}` to every IPv4 and IPv6 address, and its `operators` name fewer. Use another port for SSH", network.id);
                     Site::from(&machine.id).keys(&["connection", "port"]).refuse(reason)
@@ -382,7 +375,8 @@ fn check_nat(network: &Vpc, Subnet { routes, nat, .. }: &Subnet, root: &Site) ->
         (Some(Provider::Digitalocean(_)), Some(Nat { size, origin, .. })) => {
             let [everywhere, _] = INTERNET;
             let sizeless = (*origin == Origin::Create && size.is_none()).then(|| at.key("size").refuse("a new NAT gateway needs a size"));
-            let replaced = routes.iter().find(|route| route.to == everywhere).map(|route| at.refuse(format!("the subnet routes `{everywhere}` through `{}` already. State that route or the gateway", route.via)));
+            let replaced =
+                routes.iter().find(|route| route.to == everywhere).map(|route| at.refuse(format!("the subnet routes `{everywhere}` through `{}` already. State that route or the gateway", route.via)));
             sizeless.into_iter().chain(replaced).collect()
         }
         (_, Some(_)) => vec![at.refuse("the engine creates NAT gateways at DigitalOcean alone. Route `0.0.0.0/0` through a machine instead")],
