@@ -10704,6 +10704,7 @@ dependencies = [
  "zirbana-faults",
  "zirbana-filesystem",
  "zirbana-machine",
+ "zirbana-ssh",
  "zirbana-ssh-tests",
  "zirbana-terminal",
 ]
