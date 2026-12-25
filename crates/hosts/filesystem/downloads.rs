@@ -1,3 +1,4 @@
+use core::mem::DropGuard;
 use core::time::Duration;
 use std::io::{self, BufReader, ErrorKind, Seek};
 use std::os::unix::fs::PermissionsExt;
@@ -13,7 +14,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
 use walkdir::WalkDir;
 
 use crate::locks::{Access, Lock};
-use crate::replacement::{Staged, clear, parent};
+use crate::replacement::{clear, parent, swap};
 use crate::{blocking, digest, directories, existing, replacement};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -55,32 +56,43 @@ impl DownloadError {
 }
 
 struct Release {
+    _lock: Lock,
+    staged: PathBuf,
     root: PathBuf,
     executable: PathBuf,
     sha256: [u8; 32],
 }
 
 impl Release {
-    fn is_installed(&self) -> io::Result<bool> {
-        let receipt = existing(fs_err::read(self.root.join(".sha256")))?;
-        Ok(receipt.is_some_and(|held| held == self.sha256) && has_executable(&self.root, &self.executable)?)
+    fn settle(&self) -> io::Result<bool> {
+        let receipt = |folder: &Path| Ok::<_, io::Error>(existing(fs_err::read(folder.join(".sha256")))?.and_then(|held| <[u8; 32]>::try_from(held).ok()));
+        let held = match receipt(&self.root)? {
+            None if receipt(&self.staged)?.is_some() => self.publish().and_then(|()| receipt(&self.root))?,
+            held => held,
+        };
+        let is_installed = held == Some(self.sha256) && has_executable(&self.root, &self.executable)?;
+        clear(&self.staged).or_else(|left| is_installed.ok_or(left)).map(|()| is_installed)
     }
 
     fn place(self, mut archive: std::fs::File) -> io::Result<bool> {
-        let staged = Staged { beside: self.root.with_added_extension("staged"), path: self.root };
-        clear(&staged.beside)?;
+        let unfinished = DropGuard::new(&self.staged, |staged| drop(clear(staged)));
         archive.rewind()?;
-        Archive::new(MultiGzDecoder::new(BufReader::new(archive))).unpack(&staged.beside)?;
-        if !has_executable(&staged.beside, &self.executable)? {
+        Archive::new(MultiGzDecoder::new(BufReader::new(archive))).unpack(&self.staged)?;
+        if !has_executable(&self.staged, &self.executable)? {
             return Ok(false);
         }
-        fs_err::write(staged.beside.join(".sha256"), self.sha256)?;
-        WalkDir::new(&staged.beside).contents_first(true).into_iter().try_for_each(|entry| match entry? {
+        WalkDir::new(&self.staged).contents_first(true).into_iter().try_for_each(|entry| match entry? {
             held if held.file_type().is_symlink() => Ok(()),
             held => directories::sync(held.path()),
         })?;
-        staged.commit(Some(&fs_err::metadata(&staged.beside)?))?;
-        directories::sync(parent(&staged.path)).map(|()| true)
+        replacement::replace(&self.staged.join(".sha256"), 0o644, self.sha256.as_slice())?;
+        DropGuard::dismiss(unfinished);
+        self.publish().map(|()| true)
+    }
+
+    fn publish(&self) -> io::Result<()> {
+        swap(&self.staged, &self.root, Some(&fs_err::metadata(&self.staged)?), || existing(fs_err::remove_file(self.root.join(".sha256"))))?;
+        directories::sync(parent(&self.root)).map(|()| drop(clear(&self.staged)))
     }
 }
 
@@ -102,16 +114,12 @@ impl Download<'_> {
             Artifact::Archive { root, executable } => {
                 let root = path::absolute(root)?;
                 root.file_name().ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "the archive needs its own directory"))?;
-                let lock = Lock::acquire_async(root.with_added_extension("lock"), Access::Exclusive).await?;
-                let wanted = Release { root, executable: executable.to_owned(), sha256 };
-                let looking = blocking(move || Ok((!wanted.is_installed()?).then(|| tempfile::tempfile_in(parent(&wanted.root))).transpose()?.map(|archive| (archive, wanted))));
-                let Some((archive, release)) = looking.await? else { return Ok(()) };
+                let [lock, staged] = ["lock", "staged"].map(|name| root.with_added_extension(name));
+                let wanted = Release { _lock: Lock::acquire_async(lock, Access::Exclusive).await?, staged, root, executable: executable.to_owned(), sha256 };
+                let settling = blocking(move || Ok((!wanted.settle()?).then(|| tempfile::tempfile_in(parent(&wanted.root))).transpose()?.map(|archive| (archive, wanted))));
+                let Some((archive, release)) = settling.await? else { return Ok(()) };
                 self.fetch(&archive).await?;
-                let placing = blocking(move || {
-                    let _installing = lock;
-                    release.place(archive)
-                });
-                placing.await?.ok_or_else(|| DownloadError::MissingExecutable { url: self.url.to_owned(), executable: executable.to_owned() })
+                blocking(move || release.place(archive)).await?.ok_or_else(|| DownloadError::MissingExecutable { url: self.url.to_owned(), executable: executable.to_owned() })
             }
         }
     }

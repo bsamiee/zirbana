@@ -96,7 +96,7 @@ fn a_batch_reads_what_was_there_and_is_placed_whole_or_not_at_all(#[strategy = v
 }
 
 #[test]
-fn a_batch_reaches_nothing_through_a_link_it_places() -> io::Result<()> {
+fn a_batch_reaches_nothing_through_a_link_it_places_and_loses_nothing_it_moves() -> io::Result<()> {
     let root = TempDir::new()?;
     let at = |path: &str| root.path().join(path);
     replace(&at("kept/one"), 0o600, b"kept".as_slice())?;
@@ -104,6 +104,11 @@ fn a_batch_reaches_nothing_through_a_link_it_places() -> io::Result<()> {
     assert_matches!(through(Content::File { bytes: b"leak".to_vec(), mode: 0o600 }), Err(refused) if refused.kind() == ErrorKind::NotADirectory);
     through(Content::Copy(at("absent")))?;
     assert_eq!((opened(&at("kept/one"))?.1.as_str(), fs_err::read_link(at("way"))?), ("kept", "kept".into()));
+    replace(&at("one"), 0o600, b"moved".as_slice())?;
+    let moved = [("kept", Content::Absent), ("one", Content::Absent), ("way/one", Content::Copy(at("one")))];
+    assert_matches!(place(moved.map(|(path, content)| Placement { path: at(path), content })), Err(cut) if cut.kind() == ErrorKind::NotFound);
+    let left = entries(root.path())?;
+    assert!(left.values().any(|entry| *entry == Entry::Leaf(Content::File { bytes: b"moved".to_vec(), mode: 0o600 })), "{left:?}");
     Ok(())
 }
 
