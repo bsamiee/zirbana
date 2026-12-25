@@ -188,9 +188,9 @@ impl Client {
         let named = match self.find(tag).await? {
             Some(named) => Ok(named),
             None => {
-                let made = make().await?;
+                let digest = make().await?;
                 let naming = self.write(tag, async |target| {
-                    let image = target.read(&target.at(&made)).await?;
+                    let image = target.read(&target.at(&digest)).await?;
                     match self.find(tag).await? {
                         Some(named) => Ok(named),
                         None => target.write(tag.tag(), &image).await.map(|()| target.pinned(image.digest)),
