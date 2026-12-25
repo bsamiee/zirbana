@@ -112,11 +112,10 @@ pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_
 
 // --- [APPLICATION]
 
-pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>, promotion: Option<Promotion>) -> Result<Applied, DeploymentError> {
+pub(crate) async fn apply(run: &Run, plan: Plan, deployment: Deployment<'_>, promotion: Option<Promotion>) -> Result<Applied, DeploymentError> {
     let Planner { operator, named, apps, .. } = &deployment.assignment.planner;
     let target = named.id.name();
     let command = format_args!("apply {target}{}", apps.iter().format_with("", |app, out| out(&format_args!(" {app}")))).to_string();
-    let is_reviewed = plan.executable.take().is_some();
     let graph = plan.changes.clone().ok_or_else(|| DeploymentError::Unplaced { environment: target.clone() })?;
     let applying = operator.claimed(run, deployment.scope.clone(), command, async |claim| {
         if let Some(expected) = promotion.and_then(|promotion| promotion.expected) {
@@ -124,7 +123,7 @@ pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>,
         }
         claim.require_parts(&deployment.basis).await?;
         let state = claim.state();
-        if is_reviewed && state.pending().is_none() && graph.changes().next().is_none() {
+        if deployment.reviewed.is_some() && state.pending().is_none() && graph.changes().next().is_none() {
             return Ok(Outcome { release: state.applied().cloned(), ..Outcome::default() });
         }
         Box::pin(deploy(run, &deployment, &plan, graph, promotion.and_then(|promotion| promotion.source), claim)).await
@@ -366,8 +365,11 @@ async fn begin(
         }
         let stated = (declared, services, &placement.ingress, &schemas, &images);
         let fingerprint = state.fingerprint(&(stated, identities, artifacts.builds.repository.map(ToString::to_string)))?;
-        let held = state.resumed(covered).filter(|held| held.fingerprint == fingerprint && source.is_none_or(|source| held.source == Some(source)));
-        let identity = held.cloned().unwrap_or(DeploymentIdentity { revision, fingerprint, source });
+        let held = match deployment.reviewed {
+            Some(reviewed) => state.release(reviewed),
+            None => state.resumed(covered).filter(|held| held.fingerprint == fingerprint && source.is_none_or(|source| held.source == Some(source))),
+        };
+        let identity = held.cloned().unwrap_or(DeploymentIdentity { revision: deployment.reviewed.unwrap_or(revision), fingerprint, source });
         for (address, record) in state.records.iter_mut().filter(|(address, _)| covers(covered, address) && claim.writes(address)) {
             let [Segment::App(app), Segment::Release] = address.segments() else { continue };
             if !is_resumed(record, contents.get(app))? && !is_switched(record)? {
