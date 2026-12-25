@@ -9,7 +9,7 @@ use bollard::models::{
 };
 use bollard::query_parameters::StatsOptions;
 use bytesize::ByteSize;
-use futures::{Stream, TryStreamExt, future, stream};
+use futures::{Stream, TryFutureExt, TryStreamExt, future, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Serialize;
@@ -59,14 +59,14 @@ impl ContainerState {
         let finished = instant("end time of a container", state.finished_at.as_deref())?.filter(|at| Some(*at) >= started);
         Ok(Self {
             time: received,
-            status: state.status.filter(|status| *status != ContainerStateStatusEnum::EMPTY).ok_or_else(|| DockerError::missing("state of a container"))?,
+            status: state.status.ok_or_else(|| DockerError::missing("state of a container"))?,
             started,
             finished,
             exit_code: state.exit_code.filter(|code| finished.is_some() || *code != 0),
             oom_killed: state.oom_killed,
             start_error: state.error.filter(|error| !error.is_empty()),
             restarts: inspection.restart_count,
-            health: health.status.filter(|status| !matches!(status, HealthStatusEnum::EMPTY | HealthStatusEnum::NONE)),
+            health: health.status,
             failing_streak: health.failing_streak,
             cpu_limit: cpu_limit(&host),
             memory_limit_bytes: limit(host.memory),
@@ -170,7 +170,8 @@ impl Docker {
 
     pub async fn statistics(&self, id: &str, previous: Option<&Measurements>, deadline: Instant) -> ContainerUsage {
         const WINDOW: Duration = Duration::from_secs(1);
-        let (container, sampled) = future::join(self.inspected_state(id, deadline), self.frame(id, deadline)).await;
+        let inspecting = within(deadline.saturating_duration_since(Instant::now()), id, self.api().inspect_container(id, None));
+        let (container, sampled) = future::join(inspecting.and_then(async |inspection| ContainerState::new(inspection, Timestamp::now())), self.frame(id, deadline)).await;
         let held = container.as_ref().ok();
         let sample = match (sampled.and_then(|frame| Measurements::new(frame, held, previous)), previous) {
             (Ok(Some(first)), None) if held.is_some() && Instant::now() + WINDOW < deadline => {
@@ -181,11 +182,6 @@ impl Docker {
             (sample, _) => sample,
         };
         ContainerUsage { container, sample }
-    }
-
-    async fn inspected_state(&self, id: &str, deadline: Instant) -> Result<ContainerState, DockerError> {
-        let inspection = within(deadline.saturating_duration_since(Instant::now()), id, self.api().inspect_container(id, None)).await?;
-        ContainerState::new(inspection, Timestamp::now())
     }
 
     async fn frame(&self, id: &str, deadline: Instant) -> Result<ContainerStatsResponse, DockerError> {

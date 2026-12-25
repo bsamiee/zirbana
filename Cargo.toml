@@ -150,6 +150,7 @@ base64           = { version = "0.23.1", default-features = false, features = ["
 hex              = { version = "0.4.3", default-features = false, features = ["alloc"] }
 hex-literal      = { version = "1.1.0", default-features = false }
 percent-encoding = { version = "2.3.2", default-features = false }
+stringprep       = { version = "0.1.5", default-features = false }
 
 # --- [ERRORS]
 
@@ -186,22 +187,23 @@ google-cloud-wkt           = { version = "1.12.0", default-features = false }
 
 hmac        = { version = "0.13.0", default-features = false }
 hmac-sha256 = { version = "1.1.17", default-features = false }
+digest-io = "0.1.0"
 sha2        = { version = "0.11.3", default-features = false }
 md-5        = { version = "0.11.0", default-features = false }
+pbkdf2      = { version = "0.13.0", default-features = false, features = ["hmac"] }
 sha1        = { version = "0.11.0", default-features = false }
 
 # --- [HTTP]
 
 axum              = { version = "0.8.9", default-features = false }
 http              = { version = "1.6.0", default-features = false, features = ["std"] }
+http-auth         = { version = "0.1.10", default-features = false }
 http-body-util    = { version = "0.1.5", default-features = false }
-http-range-header = "1.1.0"
 hyper             = { version = "1.13.1", default-features = false }
 hyper-util        = { version = "0.1.22", default-features = false }
 negotiator        = { version = "0.1.0", default-features = false }
 reqwest           = { version = "0.13.5", default-features = false }
 tower             = { version = "0.5.3", default-features = false, features = ["util"] }
-tower-service     = { version = "0.3.3", default-features = false }
 url               = { version = "2.5.9", default-features = false, features = ["std"] }
 
 # --- [IDENTIFIERS]
@@ -296,7 +298,6 @@ zbus_systemd = { version = "0.26201.0", default-features = false }
 proptest  = { version = "1.12.0", default-features = false, features = ["std"] }
 rstest    = { version = "0.29.1", default-features = false }
 temp-env  = { version = "0.3.6", default-features = false }
-tiny_http = { version = "0.12.0", default-features = false }
 
 # --- [TEXT]
 
@@ -304,7 +305,6 @@ email_address = { version = "0.3.1", default-features = false }
 genco         = { version = "0.20.2", default-features = false, features = ["alloc"] }
 heck          = { version = "0.5.0", default-features = false }
 regex         = { version = "1.13.2", default-features = false, features = ["std"] }
-regex-syntax  = { version = "0.8.12", default-features = false }
 syn           = { version = "3.0.10", default-features = false, features = ["parsing"] }
 
 # --- [TIME]
