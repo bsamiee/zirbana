@@ -291,7 +291,7 @@ async fn a_comparison_states_its_statements_and_what_waits_for_their_locks() -> 
 #[case::a_policy_for_a_role_of_the_database(Change {
     first: "CREATE TABLE note (body text); ALTER TABLE note ENABLE ROW LEVEL SECURITY; CREATE POLICY own ON note TO WRITER USING (body > 'a');",
     edits: &[("'a'", "'b'")],
-    losses: &[],
+    losses: &[(HazardKind::ExposeRows, "public.note.own")],
     impossible: &[],
     rows: "INSERT INTO note VALUES ('kept')",
     kept: ("SELECT string_agg(body, ' ') FROM note", "kept"),
@@ -364,6 +364,20 @@ async fn an_unchanged_folder_compares_nothing_until_somebody_changes_the_databas
     assert!(differences.is_empty(), "{differences}");
     sqlx::raw_sql("ALTER TABLE event ADD COLUMN note text").execute(&pool).await?;
     assert_eq!(named(declared.plan(first.spec(&declared)).await)?, [("drop-column".to_owned(), "public.event.note".to_owned())].into(), "a column added by hand");
+    Ok(declared.dropped().await?)
+}
+
+#[tokio::test]
+async fn a_folder_of_two_thousand_tables_is_applied_and_compared() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let declared = Declared::new(&shared, "tests", &password);
+    let tables = (0..2_000).map(|index| format!("CREATE TABLE stock_{index} (id bigint PRIMARY KEY, name text NOT NULL, note text DEFAULT 'none');")).collect::<String>();
+    let [first, second] = [tables.clone(), format!("{tables} ALTER TABLE stock_7 ADD COLUMN size int;")].map(|sql| Folder::new(&sql, BTreeSet::new()));
+    declared.reconcile(first.spec(&declared)).await?;
+    let plan = declared.plan(second.spec(&declared)).await?;
+    let compared = plan.changes.into_iter().find_map(|change| if let DatabaseChange::ApplySchema { compared, .. } = change { compared } else { None });
+    let statements = compared.ok_or("the changed folder was not compared")??.changes.statements().cloned().collect::<Vec<_>>();
+    assert!(matches!(statements.as_slice(), [statement] if statement.contains("stock_7") && statement.contains("size")), "{statements:?}");
     Ok(declared.dropped().await?)
 }
 
