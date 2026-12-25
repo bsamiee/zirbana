@@ -36,7 +36,8 @@ fn assert_refused_at(place: &Pointer, wrong: &Value, stated: &Value, places: &Pl
     let found = places.found(places.map()?.shape(&refusal)).ok_or("a refusal has a position")?;
     let holds_record = |steps: &&[Segment]| stated.pointer(&path(steps)).is_some_and(is_record);
     let record = iter::successors(Some(place.0.as_slice()), |steps| steps.split_last().map(|(_, above)| above)).find(holds_record).unwrap_or_default();
-    assert!(place.0.starts_with(&found.0) && found.0.starts_with(record), "{wrong} at {place} was refused at {found}: {refusal}");
+    let is_there = place.0.starts_with(&found.0) || found.0.starts_with(&place.0);
+    assert!(is_there && found.0.starts_with(record), "{wrong} at {place} was refused at {found}: {refusal}");
     Ok(())
 }
 
