@@ -111,7 +111,6 @@ fn a_repeated_removal_sends_nothing() {
 fn held(failure: Option<&str>, state: Option<State>, ready: bool) -> Observation<Server> {
     let capacity = Some(size("large", Some(2), Some(100)));
     let sources = Some([Source::SecurityGroup("sg-1".to_owned())].into());
-    let server =
-        Server { engine: Engine::Postgres, edition: None, version: None, capacity, state, role: Role::Primary, zone: None, network: None, sources, endpoints: Vec::new(), connection_name: None };
+    let server = Server { engine: Engine::Postgres, version: None, capacity, state, role: Role::Primary, zone: None, network: None, sources, endpoints: Vec::new(), connection_name: None };
     Observation { failure: failure.map(str::to_owned), ..Observation::new("orders", "orders", None, ready, server) }
 }
