@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team};
 use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Location, Observation, Operation, ProviderError, Replay, Submission};
+use zirbana_accounts::{Location, Observation, Operation, ProviderError, Replay, Scope, Submission};
 
 use super::{Address, AddressFamily, Change, Request};
 use crate::disks::Attachment;

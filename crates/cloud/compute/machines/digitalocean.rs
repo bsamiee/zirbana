@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team, marked, network_tag, owner_tag};
 use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Location, Observation, Operation, Provider, ProviderError, Refusal, Replay, Submission};
+use zirbana_accounts::{Location, Observation, Operation, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, Power, PowerState, Request, user_data};
 use crate::hardware::Hardware;

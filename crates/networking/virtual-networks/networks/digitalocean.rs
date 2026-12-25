@@ -15,7 +15,7 @@ use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Answer, Endpoint, Team};
 use zirbana_accounts::http::stated;
 use zirbana_accounts::rest::Kind;
-use zirbana_accounts::{Discovery, Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Submission, Supplier};
+use zirbana_accounts::{Discovery, Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier};
 
 use super::{Networks, named, named_owner};
 use crate::resources::{Connection, NatGateway, Network, Peering, Placement, Segment, State, Subnet, TimeoutSeconds, Translation};
