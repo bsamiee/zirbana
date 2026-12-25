@@ -264,8 +264,11 @@ async fn handle(
             let (request, recorded) = match requests.recv().await {
                 Some(Ok(Request::Complete(Completion { outcome, .. }))) => break outcome,
                 Some(Ok(Request::Step { request, name, result, .. })) => {
-                    let number = *numbers.entry(request).or_insert_with(|| delivery.steps.lock().begin(&name));
-                    (request, delivery.worker.step(&lease, &name, number, result).await)
+                    let number = numbers.get(&request).copied().map_or_else(|| delivery.begin_step(&name).inspect(|&number| _ = numbers.insert(request, number)), Ok);
+                    (request, match number {
+                        Ok(number) => delivery.worker.step(&lease, &name, number, result).await,
+                        Err(refused) => Err(refused),
+                    })
                 }
                 Some(Ok(Request::Sleep { request, duration, .. })) => (request, delivery.sleep(duration).await.and_then(|woke| Ok(woke.then(|| to_raw_value(&true)).transpose()?))),
                 Some(Ok(Request::Wait { request, name, timeout, .. })) => (request, delivery.wait(&name, timeout).await.and_then(|received| Ok(received.as_ref().map(to_raw_value).transpose()?))),

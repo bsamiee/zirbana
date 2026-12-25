@@ -4,6 +4,7 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::panic::resume_unwind;
 
+use futures::future::OptionFuture;
 use opentelemetry::global::set_text_map_propagator;
 use opentelemetry::trace::{TraceContextExt, TraceId, TracerProvider};
 use opentelemetry_sdk::propagation::TraceContextPropagator;
@@ -16,7 +17,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use zirbana_faults::abandoned;
-use zirbana_jobs::{CancellationReason, DeadLetterCause, Delivery, JobsError, MemoryQueue, NewJob, Outcome, PositiveDuration, RetryPolicy, SignalResult, WorkerConfig, WorkerEvent};
+use zirbana_jobs::{CancellationReason, DeadLetterCause, Delivery, JobsError, MemoryQueue, NewJob, Outcome, PositiveDuration, RetryPolicy, SignalResult, StepError, WorkerConfig, WorkerEvent};
 use zirbana_jobs_tests::versions::an_older_version_finishes_its_runs_and_takes_no_new_job;
 use zirbana_jobs_tests::{Failed, work};
 
@@ -308,19 +309,26 @@ async fn steps_side_by_side_and_inside_another_each_read_their_own_result_back()
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_failed_step_repeats_in_its_attempt_and_refuses_a_sleep_until_it_succeeds() -> Result<(), Failed> {
+async fn a_failed_step_refuses_the_later_calls_of_its_attempt_and_the_next_attempt_runs_them_all() -> Result<(), Failed> {
     let (queue, stop, seen) = (MemoryQueue::new(PositiveDuration::week()), Notify::new(), RefCell::new(Vec::new()));
     let _id = queue.send(NewJob::new(&1)?);
     let run = queue.worker(config()).run(ONE, stop.notified(), async |delivery| {
-        let failed = delivery.step("charge", async || Err::<u32, _>(JobsError::UnsupportedOperation { operation: "charge" })).await;
-        let paused = delivery.sleep(Duration::from_secs(1)).await;
-        let charged = delivery.step("charge", async || Ok::<_, JobsError>(41)).await;
-        seen.borrow_mut().push((failed.is_err(), matches!(paused, Err(JobsError::UnfinishedStep { .. })), charged.ok()));
-        stop.notify_one();
+        let attempt = delivery.envelope().lease.attempt.get();
+        let mail = async |to: u32| {
+            let effect = async || if (attempt, to) == (1, 1) { Err(JobsError::UnsupportedOperation { operation: "reach the mail server" }) } else { Ok(to) };
+            delivery.step("mail", effect).await
+        };
+        let first = mail(1).await;
+        let paused = OptionFuture::from(first.is_err().then(|| delivery.sleep(Duration::from_secs(1)))).await;
+        let second = mail(2).await;
+        let is_refused = [paused.is_some_and(|paused| matches!(paused, Err(JobsError::UnfinishedStep { .. }))), matches!(second, Err(StepError::Worker(JobsError::UnfinishedStep { .. })))];
+        seen.borrow_mut().push((attempt, first.ok(), second.ok(), is_refused));
+        (attempt > 1).then(|| stop.notify_one());
         Outcome::Completed
     });
     run.await?;
-    assert_eq!((seen.into_inner(), queue.dead_letters().len()), (vec![(true, true, Some(41))], 0), "one attempt, which completes the job");
+    let attempts = vec![(1, None, None, [true, true]), (2, Some(1), Some(2), [false, false])];
+    assert_eq!((seen.into_inner(), queue.dead_letters().len()), (attempts, 0), "what each attempt read of both mails, and whether its sleep and its second mail were refused");
     Ok(())
 }
 
