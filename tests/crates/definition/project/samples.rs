@@ -83,6 +83,7 @@ fn text(node: &Value, name: &str) -> String {
         "Address" | "target" | "workload" | "ProcessReference" => "app:app/process:web",
         "Duration" => "1h 30m",
         "Days" => "30d",
+        "Interval" => "6h",
         "Size" => "50 MB",
         "HttpProbe" => ":9100/metrics?full=1",
         "callback" => "/orders",

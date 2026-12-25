@@ -239,12 +239,11 @@ async fn settle(
     let interrupted = engines.iter().filter(|(_, engine)| !engine.interrupted.is_empty()).map(|(machine, _)| changes::machine(machine.name(), Some(Segment::Runtime))).collect::<BTreeSet<_>>();
     let recovering = interrupted.iter().map(|runtime| Change { recorded: false, basis: None, ..change(&state, runtime.clone(), Action::Run, Value::Null) });
     let graph = Graph::new(resumed.into_iter().map(|order| Change { after: interrupted.clone(), ..order }).chain(recovering), [])?;
+    let connections = operator.connections(&recorded);
     let suppliers = Suppliers {
-        backend: &operator.document.backend,
-        connections: &operator.connections(&recorded),
-        claim,
         ingress: named.public_ingress(named.addressed_routes(&operator.document.apps).0.iter().map(|(_, route)| route)),
         dockers: &engines.iter().map(|(machine, engine)| (machine.clone(), engine.docker.clone())).collect(),
+        ..operator.suppliers(&connections, claim, &state)
     };
     let settling = execute(run, graph, BTreeMap::new(), claim, true, pending(), async |step| match step.change.address.segments() {
         [Segment::Machine(name), Segment::Runtime] if let Some(engine) = engines.get(name) => {
@@ -305,13 +304,12 @@ pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Na
         let (connections, state) = (&operator.connections(named), claim.state());
         let is_held = is_direct || state.acquired(&address, &machine.origin)?.is_some();
         if !is_held {
-            let suppliers = Suppliers { backend: &document.backend, connections, claim, .. };
             let protected = changes::protected(document, Some(named)).contains(&address);
             let order = change(&state, address.clone(), acquisition(&machine.origin), servers::work(machine)?);
-            suppliers.settle(run, Change { protected, ..order }).await?;
+            operator.suppliers(connections, claim, &state).settle(run, Change { protected, ..order }).await?;
         }
         let current = claim.state();
-        let connection = run.bounded(async || if is_direct { connections.client(machine, &current).await } else { servers::first_login(connections, machine, &current).await }).await?;
+        let connection = run.bounded(async || if is_direct { connections.client(machine, &current).await } else { servers::first_login(connections, machine, (&*current).into()).await }).await?;
         let ssh_host_key = enrolled(machine, &current, &connection)?;
         let is_known = current.hosts.get(name) == Some(&ssh_host_key);
         if !is_known {

@@ -1,4 +1,3 @@
-use std::io::ErrorKind;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -6,7 +5,7 @@ use std::sync::Arc;
 use zirbana_filesystem::existing;
 
 use crate::client::Docker;
-use crate::errors::{ConnectionError, DockerError};
+use crate::errors::DockerError;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -37,12 +36,8 @@ impl Host {
 
     pub async fn answer(self) -> Result<Docker, DockerError> {
         let docker = Docker::connect(self)?;
-        match docker.api().ping().await.map_err(DockerError::from) {
-            Err(DockerError::Unreachable(ConnectionError::Socket { socket, source })) if matches!(source.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) =>
-                Err(DockerError::Stopped { socket, source }),
-            Err(failure) if failure.status().is_none() => Err(failure),
-            Ok(_) | Err(_) => Ok(docker),
-        }
+        let unanswered = docker.api().ping().await.map_err(DockerError::from).err().filter(|failure| failure.status().is_none());
+        unanswered.map_or(Ok(docker), Err)
     }
 }
 

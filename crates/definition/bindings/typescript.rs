@@ -4,11 +4,11 @@ use std::path::PathBuf;
 use genco::lang::js;
 use genco::quote;
 use genco::tokens::quoted;
-use heck::ToUpperCamelCase;
+use heck::{ToLowerCamelCase, ToUpperCamelCase};
 use itertools::{Either, Itertools};
 use serde_json::{Value, json};
 
-use crate::builders::{Builder, Language, Parameter, ParameterKind, Site, formatted, function_name, homed};
+use crate::builders::{Builder, Language, Parameter, ParameterKind, Site, formatted, function_name, homed, is_identifier};
 use crate::schema::{Field, SchemaNode, SchemaType};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -94,7 +94,7 @@ fn shape(site: Site<'_, '_>, local: &str, name: &str, node: &SchemaNode<'_>, bui
             $['\n']
             $described
             declare class $(local)With<$(for (key, row) in kept join (, ) => $(bound(site, key, row)))> extends $local {
-                $(for (key, row) in kept join ($['\r']) => readonly $(*key): $(keyed(key, row, &annotated(site, row)));)
+                $(for (key, row) in kept join ($['\r']) => readonly $(property(key)): $(keyed(key, row, &annotated(site, row)));)
             }
             export type { $(local)With };
         )
@@ -133,12 +133,14 @@ fn annotated(site: Site<'_, '_>, typed: &SchemaNode<'_>) -> js::Tokens {
     }
 }
 
+fn property(key: &str) -> js::Tokens { if is_identifier(key) { quote!($key) } else { quote!($(quoted(key))) } }
+
 fn record<'key>(members: impl IntoIterator<Item = (&'key str, Option<&'key str>, bool, js::Tokens)>) -> js::Tokens {
     quote! {
         {
             $(for (key, doc, required, value) in members =>
                 $(comment(doc.unwrap_or_default()))
-                readonly $(if key.contains('.') { $(quoted(key)) } else { $key })$(if !required { ? }): $value;$['\r']
+                readonly $(property(key))$(if !required { ? }): $value;$['\r']
             )
         }
     }
@@ -177,11 +179,11 @@ fn options<'description>(site: Site<'_, 'description>, built: &Builder<'descript
 fn returned(site: Site<'_, '_>, built: &Builder<'_>, is_named: bool) -> js::Tokens {
     let shape = site.read.returned(built);
     let payload = shape.shape.record().and_then(|fields| Some((built.leading().filter(|_| is_named)?, fields.first_key_value()?)));
-    payload.map_or_else(|| annotated(site, &shape), |(name, (tag, field))| quote!({ readonly $(*tag): $(annotated(site, &field.node)) & { readonly $(name.key): string } }))
+    payload.map_or_else(|| annotated(site, &shape), |(name, (tag, field))| quote!({ readonly $(property(tag)): $(annotated(site, &field.node)) & { readonly $(property(name.key)): string } }))
 }
 
 fn documented(built: &Builder<'_>, arguments: &[&Parameter<'_>], is_composed: bool) -> js::Tokens {
-    let described = arguments.iter().filter_map(|parameter| parameter.node.doc.map(|text| format!("@param {} {text}", parameter.argument())));
+    let described = arguments.iter().filter_map(|parameter| parameter.node.doc.map(|text| format!("@param {} {text}", parameter.argument().to_lower_camel_case())));
     let described = described.chain(is_composed.then(|| "@param declarations What it holds, as the builders return it, and one object with its options.".to_owned())).join("\n");
     comment(&built.node.doc.into_iter().chain((!described.is_empty()).then_some(described.as_str())).join("\n\n"))
 }
@@ -233,10 +235,10 @@ fn function<'description>(site: Site<'_, 'description>, built: &Builder<'descrip
     };
     let signatures = forms.into_iter().map(|(taken, is_named)| {
         let parameters = taken.iter().map(|&argument| match given {
-            Some((key, ..)) if *key == argument.key => quote!($(*key): Given),
+            Some((key, ..)) if *key == argument.key => quote!($(key.to_lower_camel_case()): Given),
             _ => {
                 let accepted = read.copied(&argument.node).map_or_else(|| annotated(site, &read.accepted(built, argument)), |source| returned(site, source, true));
-                quote!($(argument.argument())$(if !argument.required && !is_named { ? }): $accepted)
+                quote!($(argument.argument().to_lower_camel_case())$(if !argument.required && !is_named { ? }): $accepted)
             }
         });
         let generics = (!generics.is_empty()).then(|| quote!(<$(for generic in &generics join (, ) => $generic)>));
