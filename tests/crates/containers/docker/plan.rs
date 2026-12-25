@@ -3,7 +3,7 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 
-use bollard::models::{ContainerCreateBody, ContainerInspectResponse, HostConfig, PortBinding};
+use bollard::models::{ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, EndpointSettings, HostConfig, NetworkingConfig, PortBinding};
 use nonempty_collections::NEVec;
 use proptest::collection::{btree_map, vec};
 use proptest::prelude::{Strategy, prop_assert_eq};
@@ -44,7 +44,8 @@ fn spec(name: &str, Service { port, revision }: Service) -> io::Result<Container
     let project = project();
     let binding = |fixed: u16| HashMap::from([("80/tcp".to_owned(), Some(vec![PortBinding { host_ip: None, host_port: Some(fixed.to_string()) }]))]);
     let host_config = Some(HostConfig { port_bindings: port.map(binding), ..HostConfig::default() });
-    let body = ContainerCreateBody { env: Some(vec![format!("REVISION={revision}")]), host_config, ..ContainerCreateBody::default() };
+    let networking_config = Some(NetworkingConfig { endpoints_config: Some(HashMap::from([(project.network().name, EndpointSettings::default())])) });
+    let body = ContainerCreateBody { env: Some(vec![format!("REVISION={revision}")]), host_config, networking_config, ..ContainerCreateBody::default() };
     Ok(ContainerSpec { identity: name.to_owned(), name: project.container_name(name), project, image: PinnedImage::parse(IMAGE).map_err(io::Error::other)?, body, .. })
 }
 
@@ -55,7 +56,7 @@ fn running(name: &str, service: Service) -> io::Result<ContainerInspectResponse>
     let report = json!({
         "Id": name, "Name": spec.name, "Image": spec.image.digest, "State": { "Running": true, "Status": "running" }, "Mounts": [],
         "Config": { "Labels": spec.labels().map_err(io::Error::other)?, "Env": spec.body.env, "Healthcheck": health },
-        "HostConfig": spec.body.host_config, "NetworkSettings": { "Ports": ports },
+        "HostConfig": spec.body.host_config, "NetworkSettings": { "Ports": ports, "Networks": { (spec.project.network().name): { "NetworkID": "network" } } },
     });
     serde_path_to_error::deserialize(report).map_err(io::Error::other)
 }
@@ -67,7 +68,10 @@ fn observed(services: &Services) -> io::Result<Observation> {
         serde_path_to_error::deserialize(json!({ "Id": namespace.key(label), "Name": namespace.key(label), "Config": { "Labels": labels } })).map_err(io::Error::other)
     });
     let containers = services.iter().map(|(name, &service)| running(name, service)).chain(separate).collect::<io::Result<_>>()?;
-    Ok(Observation { containers, ..Observation::default() })
+    let network = project().network();
+    let network = json!({ "Id": "network", "Name": network.name, "Labels": network.labels, "Driver": network.driver, "Options": network.options });
+    let networks = (!services.is_empty()).then(|| serde_path_to_error::deserialize(network).map_err(io::Error::other)).into_iter().collect::<io::Result<_>>()?;
+    Ok(Observation { containers, networks, ..Observation::default() })
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -123,10 +127,10 @@ fn a_plan_reaches_the_declared_services_and_starts_none_beside_one_that_holds_it
 )]
 #[case::it_has_a_limit_nobody_states(|held: &mut ContainerInspectResponse| held.host_config.get_or_insert_default().memory = Some(67_108_864), Difference::Field("HostConfig.Memory".into()))]
 fn a_container_that_no_update_can_repair_is_replaced(#[case] edit: fn(&mut ContainerInspectResponse), #[case] reason: Difference) -> Result<(), Box<dyn core::error::Error>> {
-    let services = Services::from([("web", Service { port: None, folder: None, revision: 0 })]);
+    let services = Services::from([("web", Service { port: None, revision: 0 })]);
     let mut held = observed(&services)?;
     held.containers.iter_mut().filter(|held| held.id.as_deref() == Some("web")).for_each(edit);
-    let wanted = services.iter().map(|(name, service)| spec(name, service)).collect::<io::Result<Vec<_>>>()?;
+    let wanted = services.iter().map(|(name, &service)| spec(name, service)).collect::<io::Result<Vec<_>>>()?;
     let changes = Plan::new(&project(), &wanted, &[], &held)?.steps.into_iter().map(|step| step.change);
     let reasons = changes.filter_map(|change| if let Change::Install(members) = change { Some(members.first().reasons.clone()) } else { None }).collect::<Vec<_>>();
     assert_eq!(reasons, [[reason]]);
