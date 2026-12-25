@@ -39,7 +39,7 @@
             "containers": [
                 {
                     "admitted": { "id": "container:data", "image": "busybox:1.37.0", "existing": "data" },
-                    "excluded": [{ "id": "container:data", "image": "busybox:1.37.0", "existing": "data", "adopt": "data" }, { "id": "container:data", "image": "busybox:1.37.0", "existing": "" }, { "id": "container:data", "image": "busybox:1.37.0", "adopt": "" }]
+                    "excluded": [{ "id": "container:data", "image": "busybox:1.37.0", "existing": "data", "adopt": "data" }, { "id": "container:data", "image": "busybox:1.37.0", "existing": "" }, { "id": "container:data", "image": "busybox:1.37.0", "adopt": "" }, { "id": "container:data", "image": "busybox:1.37.0", "mark": "0198c0de-0000-7000-8000-000000000001" }]
                 }
             ],
             "place": [{ "workload": "app:shop/process:web", "on": { "admitted": ["machine:socket"], "excluded": [[]] } }],

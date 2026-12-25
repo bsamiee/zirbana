@@ -11,8 +11,9 @@ use zirbana::project::Document;
 use zirbana::reference::LOCAL;
 use zirbana_docker::{Docker, Project};
 use zirbana_placement::PlanError;
-use zirbana_registry::AuthConfig;
+use zirbana_registry::Client;
 use zirbana_ssh::ConnectionGroup;
+use zirbana_registry::credentials::InvalidHost;
 
 use crate::DeploymentError;
 use crate::accounts::requirements::{Scope, load_inputs, required};
@@ -60,7 +61,7 @@ impl<'project> Operator<'project> {
 
     pub(crate) fn name(&self) -> Name { self.environment.map_or_else(|| literal!(Name, LOCAL), |named| named.id.name().clone()) }
 
-    pub(crate) fn registries(&self) -> AuthConfig { self.host.registries(self.held.docker_auth_config.as_ref()) }
+    pub(crate) fn registry(&self) -> Result<Client, InvalidHost> { self.host.registry(self.document, self.held.docker_auth_config.as_ref()) }
 
     pub(crate) async fn store(&self) -> Result<&ClaimStore, DeploymentError> {
         let opened = self.store.get_or_try_init(async || match self.environment {

@@ -53,7 +53,10 @@ fn server_of<'state>(state: &'state Snapshot, owner: &Address) -> Option<&'state
 fn volume_of<'state>(state: &'state Snapshot, address: &Address) -> Option<&'state Name> { state.volumes.keys().find(|name| state.services.address(name).child(Segment::Runtime) == *address) }
 
 impl Inputs<'_> {
-    pub(super) fn is_abandoned(&self, state: &Snapshot, owner: &Address) -> bool { server_of(state, owner).and_then(|name| state.volumes.get(name)).is_some_and(|on| self.has_left(on)) }
+    pub(super) fn is_abandoned(&self, state: &Snapshot, owner: &Address) -> bool {
+        let server = state.services.stored_in(owner).or_else(|| state.volumes.keys().find(|name| state.services.address(name).contains(owner)));
+        server.and_then(|name| state.volumes.get(name)).is_some_and(|on| self.has_left(on))
+    }
 
     pub(super) fn server<'held>(&'held self, state: &'held Snapshot, owner: &Address) -> Option<Server<'held>> {
         let name = server_of(state, owner)?;

@@ -22,7 +22,7 @@ use zirbana_state::StateFailure;
 use crate::accounts::Accounts;
 use crate::accounts::compute::{is_ordered, launch, provider, retention, size};
 use crate::inventory::Provision;
-use crate::machines::connections::{Connections, login, login_key};
+use crate::machines::connections::{Connections, login};
 use crate::network::Topology;
 use crate::state::{Claim, Snapshot, object};
 use crate::suppliers::{Identities, obtain, unsupported_by};
@@ -99,7 +99,8 @@ fn retains(machine: &Machine, recorded: &Capacity) -> Result<(), DeploymentError
         held.keys().chain(wanted.keys()).unique().filter_map(move |option| {
             let changed = held.iter().filter(|(name, _)| *name != option).chain(wanted.get_key_value(option)).collect::<BTreeMap<_, _>>();
             let changed = Capacity::deserialize(json!({ kind.as_str(): changed }));
-            changed.map(|changed| (launched(&changed) != launched(recorded)).then_some(option)).transpose()
+            let is_kept = |next: &Capacity| launched(recorded).is_none_or(|former| launched(next).is_some_and(|next| next.is_same(former.as_ref())));
+            changed.map(|changed| (!is_kept(&changed)).then_some(option)).transpose()
         })
     });
     let fixed = fixed.collect::<Result<Vec<_>, _>>()?;
@@ -154,7 +155,7 @@ pub(crate) async fn converge(
         let (attachment, login) = (topology.attachment(&machine.id, Identities::of(state, ordering))?, login(machine)?);
         let launch = launch(&machine.capacity, &login);
         let launch = launch.ok_or_else(|| unsupported(machine, "state the image a new server launches from, or the ID of an existing one as `existing` or `adopt`"))?;
-        let public = login_key(&connections.login(machine).await?).to_openssh().map_err(|error| unsupported(machine, error.to_string()))?;
+        let public = connections.public_key(machine).await?;
         let label = format!("{}.{}", machine.id.name(), connections.project);
         let request = machines::Request {
             name: &label,
@@ -163,7 +164,7 @@ pub(crate) async fn converge(
             network: attachment.as_ref(),
             public_key: &public,
             port: Some(login.port).filter(|port| *port != Ssh::default_port()),
-            launch: &launch,
+            launch: launch.as_ref(),
         };
         Ok(ordering.create(machines, request).await?)
     };
@@ -193,7 +194,7 @@ pub(crate) async fn retire(accounts: &Accounts, request: &Retirement, held: &Rec
     let account = accounts.compute(&request.capacity, None).await?;
     let machines = account.machines();
     let Some(found) = standing(machines, held).await? else { return Ok(Outputs::default()) };
-    if !found.observed.is_removed_running {
+    if found.observed.removal == machines::Removal::Stopped {
         step.change(machines, held, Change::Power(Power::Off), Some(Change::Power(Power::Cut))).await?;
     }
     step.change(machines, held, Change::Retain(retention(request.storage)), None).await?;

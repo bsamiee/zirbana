@@ -17,7 +17,7 @@ use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Prov
 
 use super::access::Access;
 use super::retention::enabled;
-use super::{Bucket, BucketChange, BucketSpec, CONCURRENT_READS, Retained, in_turn};
+use super::{Bucket, BucketChange, CONCURRENT_READS, Retained, in_turn};
 use crate::client::{ObjectStorage, settled};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -155,7 +155,8 @@ impl Buckets {
             domains: Vec<Domain>,
         }
         let (managed, custom) = (self.read::<Domain>([name, "domains", "managed"]), self.read::<Custom>([name, "domains", "custom"]));
-        let (native, managed, custom, locks, lifecycle) = futures::join!(native, managed, custom, self.read::<Locks>([name, "lock"]), self.storage.lifecycle(name));
+        let locks = self.read::<Locks>([name, "lock"]);
+        let (native, managed, custom, locks, lifecycle, cors) = futures::join!(native, managed, custom, locks, self.storage.lifecycle(name), self.storage.cors(name));
         let Some(Native { creation_date, location, .. }) = present(native)? else { return Ok(None) };
         let days = locks.as_ref().ok().and_then(Locks::retained_days);
         let served = custom.map(|custom| custom.domains.into_iter().find(|custom| custom.enabled));
@@ -163,6 +164,7 @@ impl Buckets {
             access: served.and_then(|served| served.map_or_else(|| managed.map(|managed| Access::Switch(managed.enabled)), |served| Ok(Access::Served(served.name)))),
             versioning: Err(PROVIDER.refuse(name, Refusal::Unsupported("R2 keeps one version of each object"))),
             lifecycle,
+            cors,
             object_lock: locks.map(|locks| locks.configuration(self.storage.now())),
             retained: Ok(Retained { default_days: days, days, .. }),
             encryption: Ok([ServerSideEncryption::Aes256.as_str().to_owned()].into()),
@@ -180,7 +182,7 @@ impl Buckets {
                 settled(async || self.read([name, "lock"]).await, |held: &Locks| held.merged(name, *retention_days), write).await.map(drop)
             }
             BucketChange::RetainVersions { .. } => Ok(()),
-            BucketChange::Expire { .. } | BucketChange::PutVersioning(_) => self.storage.change_bucket(name, change).await,
+            BucketChange::Expire { .. } | BucketChange::AllowOrigins(_) | BucketChange::PutVersioning(_) => self.storage.change_bucket(name, change).await,
         }
     }
 
@@ -237,9 +239,9 @@ impl Supplier<Bucket> for Buckets {
         }
     }
 
-    async fn recover(&self, (name, _): &(&str, BucketSpec), _: Uuid) -> Result<Option<Observation<Bucket>>, ProviderError> { self.find(Lookup::Id(name)).await }
+    async fn recover(&self, (name, _): &<Bucket as Resource>::Request<'_>, _: Uuid) -> Result<Option<Observation<Bucket>>, ProviderError> { self.find(Lookup::Id(name)).await }
 
-    async fn create(&self, (name, _): (&str, BucketSpec), _: Uuid) -> Result<Submission, ProviderError> {
+    async fn create(&self, (name, _): <Bucket as Resource>::Request<'_>, _: Uuid) -> Result<Submission, ProviderError> {
         self.api.write::<IgnoredAny>(self.request(Method::POST, [])?.json(&json!({ "name": name }))).await.map(|_| Submission::new(name, None))
     }
 
@@ -247,7 +249,7 @@ impl Supplier<Bucket> for Buckets {
 
     async fn apply(&self, found: &Observation<Bucket>, spec: &<Bucket as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let name = &found.identity.id;
-        in_turn(&found.observed.required(name, *spec, PROVIDER)?, |change| self.change_bucket(name, change)).await.map(|()| None)
+        in_turn(&found.observed.required(name, spec, PROVIDER)?, |change| self.change_bucket(name, change)).await.map(|()| None)
     }
 
     async fn delete(&self, found: &Observation<Bucket>, _: Uuid) -> Result<Option<Operation>, ProviderError> {

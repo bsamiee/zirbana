@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::app::App;
 use crate::app::process::RoutePath;
 use crate::environment::{Environment, Scope, divided};
-use crate::errors::{InvalidValue, Refusal, Site, led, repeated};
+use crate::errors::{InvalidValue, Refusal, Site, contested, led, repeated};
 use crate::names::{Domain, HttpsEndpoint, text};
 use crate::provider::{DnsZone, cloudflare};
 use crate::quantities::Duration;
@@ -263,12 +263,16 @@ fn check_routes(scope: &Scope<'_>) -> Vec<Refusal> {
 fn check_hosts(Scope { routes, .. }: &Scope<'_>) -> Vec<Refusal> {
     let directories = routes.iter().filter(|(_, held)| held.route.target == Target::Identity).map(|(_, held)| claim(held)).collect::<BTreeSet<_>>();
     let claims = routes.iter().map(|(at, held)| {
-        let path = held.route.path.as_ref().map(AsRef::<str>::as_ref).filter(|path| *path != "/" && !directories.contains(&claim(held)));
-        ((claim(held), path), at.clone())
+        let path = held.route.path.as_ref().filter(|path| AsRef::<str>::as_ref(path) != "/" && !directories.contains(&claim(held)));
+        ((claim(held), path.map(|path| path.segments().collect_vec())), at.clone())
     });
-    let claimed = repeated(claims, |(host @ (_, name), path)| match path {
-        None if directories.contains(host) => format!("`identity` takes all of `{name}`. Give the other route a subdomain of its own"),
-        path => format!("another route already answers at `{name}{}`", path.unwrap_or_default()),
+    let claimed = contested(claims, |(host @ (_, name), _), first| {
+        let earlier = routes.iter().find(|(at, _)| at == first).map(|(_, held)| held);
+        if directories.contains(host) {
+            format!("`identity` takes all of `{name}`. Give the other route a subdomain of its own")
+        } else {
+            format!("has the same path as the {}, at {}", led("", earlier), first.field)
+        }
     });
     let public = routes.iter().filter(|(_, held)| held.route.visibility == Visibility::Public);
     let entrances = public.clone().map(|(at, held)| (&held.address.fqdn, (held.address.zone.id(), &held.route.edge), at.clone()));

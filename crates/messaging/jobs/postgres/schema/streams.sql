@@ -29,7 +29,8 @@ begin
 end $$;
 
 create or replace function jobs.finished_through(held jobs.consumer_group) returns bigint language sql stable as $$
-    select coalesce(min(j.stream_position), held.position) from jobs.job j where j.queue = held.stream and j.stream_group = held.name and j.stream_group <> '' and j.finished_at is null
+    select coalesce(min(j.stream_position), held.position) from jobs.job j
+    where j.queue = held.stream and j.stream_group = held.name and j.stream_group <> '' and j.stream_position >= held.unfinished_from and j.finished_at is null
 $$;
 
 create or replace function jobs.has_unread(held jobs.consumer_group) returns boolean language sql stable as $$
@@ -56,6 +57,7 @@ create or replace function jobs.feed_group(stream text, group_name text, wanted 
 #variable_conflict use_column
 declare
     held jobs.consumer_group;
+    unfinished bigint;
     batch int;
 begin
     insert into jobs.consumer_group (stream, name, position)
@@ -67,10 +69,11 @@ begin
     if not found then
         return;
     end if;
+    unfinished := jobs.finished_through(held);
     perform jobs.append_records(h.name) from jobs.stream h where h.name = held.stream and held.position + feed_group.wanted > h.next_position;
     batch := (select least(case when exists (select from jobs.job j join jobs.stream_record r on r.stream = held.stream and r.position = held.position
                                              where j.queue = held.stream and j.stream_group = held.name and j.ordering_key = r.key and j.finished_at is null)
-                                then greatest(feed_group.wanted, 1000) else feed_group.wanted * 10 end, s.partition_size - held.position + jobs.finished_through(held))
+                                then greatest(feed_group.wanted, 1000) else feed_group.wanted * 10 end, s.partition_size - held.position + unfinished)
               from jobs.stream s where s.name = held.stream);
     with unread as (
         select r.*, r.key is not null and r.position > min(r.position) over (partition by r.key) as is_behind
@@ -88,7 +91,7 @@ begin
             from unread u cross join (select jobs.now() as at) clock order by u.position
     )
     update jobs.consumer_group g
-        set position = advanced.position, dropped_records = g.dropped_records + (advanced.position - held.position - advanced.retained)
+        set position = advanced.position, unfinished_from = unfinished, dropped_records = g.dropped_records + (advanced.position - held.position - advanced.retained)
         from (select coalesce(max(u.position) + 1, (select greatest(held.position, coalesce((select min(p.first_position) from jobs.stream_partition p where p.stream = s.name and p.end_position > held.position), s.next_position))
                                                     from jobs.stream s where s.name = held.stream)) as position, count(*) as retained
               from unread u) advanced
@@ -111,7 +114,7 @@ begin
     delete from jobs.job j where j.id = any(idle);
     delete from jobs.job j where j.queue = move_group.stream and j.stream_group = move_group.group_name and (j.outcome < 'failed' or j.outcome >= 'failed')
                              and j.stream_position >= coalesce(move_group.target, 0);
-    update jobs.consumer_group g set position = move_group.target where g.stream = move_group.stream and g.name = move_group.group_name and move_group.target is not null;
+    update jobs.consumer_group g set position = move_group.target, unfinished_from = move_group.target where g.stream = move_group.stream and g.name = move_group.group_name and move_group.target is not null;
     delete from jobs.consumer_group g where g.stream = move_group.stream and g.name = move_group.group_name and move_group.target is null;
     perform jobs.notify_workers(move_group.stream);
     return 'applied';

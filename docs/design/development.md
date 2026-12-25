@@ -118,7 +118,7 @@ In each test process, the first fixture starts a server with its connection pool
 
 Ask for a server of its own (`instance: 'own'`) in tests that count connections or change logins.
 
-Servers of fixtures hold their data in memory with `fsync` off and are deleted when they stop. A fixture cannot test a restart or recovery after a crash.
+Servers of fixtures hold their data in memory with `fsync` off and are deleted when they stop. To test a restart or a crash, lease a server on a volume [from Rust](../../crates/databases/postgres/README.md#05-test_databases).
 
 ## [06]-[DOCKER]
 

@@ -28,6 +28,8 @@ const BUCKET: &str = "app:shop/bucket:media";
 
 const DATABASE: &str = "app:shop/database:db";
 
+const SERVER: &str = "instance:store";
+
 const ZONE: &str = "zone:example.com";
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -92,16 +94,17 @@ fn record(state: &mut Snapshot, address: &str, protected: bool, (work, outputs):
 
 fn object(id: &str, owner: Option<Uuid>) -> Value { json!({ "identity": { "id": id, "immutable": id }, "owner": owner }) }
 
-fn data_on(state: &mut Snapshot, machine: &str, (address, is_protected): (&str, bool)) -> Result<(), Box<dyn Error>> {
+fn data_on(state: &mut Snapshot, machine: &str, (address, protected): (&str, Option<&str>)) -> Result<(), Box<dyn Error>> {
     let (category, engine) = if address == BUCKET { ("bucket", "seaweedfs") } else { ("postgres", "postgres") };
     let held = json!({ "store": {
         "secrets": {}, "ports": {}, "shares": {}, "system_identifier": 7,
-        "ownership": { "category": category, "engine": engine, "declared": null, "shares": { "shop": address } },
+        "ownership": { "category": category, "engine": engine, "declared": protected.filter(|held| *held == SERVER), "shares": { "shop": address } },
     } });
     state.services = serde_path_to_error::deserialize(json!({ "instances": held }))?;
     state.volumes = BTreeMap::from([(literal!(Name, "store"), machine.parse()?)]);
     state.hosts.insert(machine.parse()?, "ssh-ed25519 AAAA".to_owned());
-    record(state, address, is_protected, (json!({ "name": "shop" }), &[]))
+    record(state, address, protected == Some(address), (json!({ "name": "shop" }), &[]))?;
+    record(state, &format!("{SERVER}/runtime"), protected == Some(SERVER), (Value::Null, &[]))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -140,7 +143,7 @@ async fn a_public_route_left_out_stays_recorded_and_each_plan_names_it() -> Resu
 #[tokio::test]
 async fn a_complete_apply_forgets_each_machine_it_no_longer_uses_unless_it_holds_data_or_was_made_here() -> Result<(), Box<dyn Error>> {
     let studio = Studio::holding(|state| {
-        data_on(state, "store", (DATABASE, false))?;
+        data_on(state, "store", (DATABASE, None))?;
         for name in ["old", "read", "made"] {
             state.hosts.insert(name.parse()?, "ssh-ed25519 AAAA".to_owned());
         }
@@ -175,21 +178,26 @@ async fn a_server_of_the_team_that_left_the_definition_stays_recorded_until_it_a
 }
 
 #[rstest]
-#[case::a_database(DATABASE, |protect| json!({ "db": { "postgres": { "protect": protect } } }))]
-#[case::a_bucket_of_one_app(BUCKET, |protect| json!({ "media": { "bucket": { "protect": protect } } }))]
+#[case::a_database(DATABASE, DATABASE, |protect| (json!({ "db": { "postgres": { "protect": protect } } }), json!([])))]
+#[case::a_bucket_of_one_app(BUCKET, BUCKET, |protect| (json!({ "media": { "bucket": { "protect": protect } } }), json!([])))]
+#[case::a_database_of_a_protected_server(DATABASE, SERVER, |protect| (json!({ "db": { "postgres": {} } }), json!([{ "service": "postgres", "id": SERVER, "serves": ["app:shop"], "protect": protect }])))]
 #[tokio::test]
-async fn data_on_a_machine_that_is_gone_is_given_up_by_name_once_nothing_protects_it(#[case] data: &str, #[case] requested: fn(bool) -> Value) -> Result<(), Box<dyn Error>> {
-    let studio = Studio::holding(|state| data_on(state, "old", (data, true))).await?;
-    let released = declaring(&shop(&requested(false)), on("new"))?;
+async fn data_on_a_machine_that_is_gone_is_given_up_by_name_once_nothing_protects_it(#[case] data: &str, #[case] protected: &str, #[case] requested: fn(bool) -> (Value, Value)) -> Result<(), Box<dyn Error>> {
+    let studio = Studio::holding(|state| data_on(state, "old", (data, Some(protected)))).await?;
+    let stated = |protect: bool, machine: &str| {
+        let (resources, instances) = requested(protect);
+        declaring(&shop(&resources), json!({ "machines": on(machine).get("machines"), "instances": instances }))
+    };
+    let released = stated(false, "new")?;
     let refusing = [
-        ("protected", declaring(&shop(&requested(true)), on("new"))?),
+        ("protected", stated(true, "new")?),
         ("left out of its app", declaring(&shop(&json!({})), on("new"))?),
         ("left out with its app", declaring(&json!([]), on("new"))?),
-        ("on its machine", declaring(&shop(&requested(false)), on("old"))?),
+        ("on its machine", stated(false, "old")?),
     ];
-    for (stated, project) in &refusing {
+    for (reason, project) in &refusing {
         let kept = studio.destroy(project, &[data]).await;
-        assert!(matches!(&kept, Err(DeploymentError::Destination { name, .. }) if name == data), "recorded as protected and {stated}: {kept:?}");
+        assert!(matches!(&kept, Err(DeploymentError::Destination { name, .. }) if name == data), "recorded as protected and {reason}: {kept:?}");
     }
     let unnamed = studio.destroy(&released, &[]).await?;
     assert_eq!(studio.state().await?.volumes.len(), 1, "data nobody named stays: {unnamed}");

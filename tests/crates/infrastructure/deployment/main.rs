@@ -28,7 +28,7 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Segment};
 use zirbana_accounts::{Provider, ProviderError};
-use zirbana_deployment::continuity::{Database, Recovery};
+use zirbana_deployment::continuity::{Database, Recovery, Rehearsal};
 use zirbana_deployment::record::{CredentialKind, CredentialRequest, Instance, Record, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
 use zirbana_deployment::{Cancel, DeploymentError, FailureClass, RecordError, site_configuration};
 use zirbana_docker::containers::ports;
@@ -128,10 +128,12 @@ fn a_tested_backup_names_each_object_that_came_back_different() {
     let changed = vec![difference("extension postgis", json!(["3.5", null]), json!(["3.6", null])), difference("subscription orders", json!("orders"), Value::Null)];
     let recovery = Recovery {
         database: Database { instance: literal!(Name, "main"), name: "shop_db".to_owned() },
-        source: Snapshot { database: "shop_db".to_owned(), captured: CREATED, system: 7, image: "postgres".to_owned(), settings: BTreeMap::new() },
         archive: None,
         machine: None,
-        restored: VerifiedRestore { relations: 1, rows: 2, large_objects: 0, changed },
+        rehearsal: Rehearsal::Postgres {
+            source: Snapshot { database: "shop_db".to_owned(), captured: CREATED, system: 7, image: "postgres".to_owned(), settings: BTreeMap::new() },
+            restored: VerifiedRestore { relations: 1, rows: 2, large_objects: 0, changed },
+        },
     };
     let printed = recovery.to_string();
     let named = printed.lines().skip(1).collect::<Vec<_>>();

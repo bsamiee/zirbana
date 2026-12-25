@@ -61,6 +61,8 @@ live.test deaf.test mute.test {
 const PARENT: &str = "
 ns       A  127.0.0.2
 held.ns  A  127.0.0.3
+cdn      A  104.16.0.1
+cdn      A  104.16.0.2
 other.ns A  127.0.0.4
 whole    NS held.ns
 deaf     NS ns.deaf
@@ -85,7 +87,7 @@ edge         A     104.16.0.1
 own.any      A     203.0.113.9
 ";
 
-const ANSWERS: [(&str, &str, Option<u32>, &[&str], [bool; 2]); 13] = [
+const ANSWERS: [(&str, &str, Option<u32>, &[&str], [bool; 2]); 15] = [
     ("www", "A", Some(300), &["203.0.113.9"], [true, false]),
     ("www", "A", Some(300), &["203.0.113.7"], [false, true]),
     ("www", "A", Some(300), &["203.0.113.7", "203.0.113.9"], [false, false]),
@@ -95,7 +97,9 @@ const ANSWERS: [(&str, &str, Option<u32>, &[&str], [bool; 2]); 13] = [
     ("own.any", "A", Some(300), &["203.0.113.9"], [true, false]),
     ("late", "A", Some(300), &["203.0.113.9"], [false, false]),
     ("alias", "CNAME", Some(300), &["www.example.net."], [false, false]),
-    ("edge", "CNAME", Some(60), &["origin.example.net."], [true, false]),
+    ("edge", "CNAME", Some(60), &["cdn.test."], [true, false]),
+    ("edge", "CNAME", Some(60), &["held.ns.test."], [false, false]),
+    ("edge", "CNAME", Some(60), &["none.test."], [false, false]),
     ("sub", "NS", Some(300), &["ns.example.net."], [true, false]),
     ("edge", "A", None, &["203.0.113.7"], [true, false]),
     ("www", "A", None, &["203.0.113.9"], [false, false]),
@@ -170,12 +174,14 @@ async fn the_answers_of_the_delegated_servers_alone_prove_a_set_published_or_wit
 async fn a_change_settles_once_the_address_that_answers_serves_it() -> Outcome {
     among_name_servers("propagation::a_change_settles_once_the_address_that_answers_serves_it", async |home| {
         let client = ZoneClient::external("live.test").await?;
-        let sets = |address: Option<&str>| address.iter().map(|address| RecordSet::parse("www.live.test", "A", Ttl::Seconds(300), [*address])).collect::<Result<Vec<_>, _>>();
-        for (serial, previous, desired) in [(2, Some("203.0.113.7"), Some("203.0.113.9")), (3, Some("203.0.113.9"), None)] {
-            let publication = Publication { previous: sets(previous)?, ..Publication::new(client.zone().clone(), Uuid::nil(), sets(desired)?) };
+        let direct = |address: &str| Ok::<_, DnsError>(vec![RecordSet::parse("www.live.test", "A", Ttl::Seconds(300), [address])?]);
+        let proxied = vec![RecordSet::parse("www.live.test", "CNAME", Ttl::Automatic, ["origin.example.net."])?.proxied()?];
+        let changes = [(2, direct("203.0.113.7")?, direct("203.0.113.9")?, Some("203.0.113.9")), (3, direct("203.0.113.9")?, proxied.clone(), Some("104.16.0.1")), (4, proxied, Vec::new(), None)];
+        for (serial, previous, desired, served) in changes {
+            let publication = Publication { previous, ..Publication::new(client.zone().clone(), Uuid::nil(), desired) };
             let early = client.confirm(&publication, &[], WITHIN).await;
-            assert_matches!(early, Err(DnsError::Unconfirmed { .. }), "{previous:?} is still served beside a silent address");
-            let records = desired.map_or_default(|address| format!("www A {address}"));
+            assert_matches!(early, Err(DnsError::Unconfirmed { .. }), "{:?} is still served beside a silent address", publication.previous);
+            let records = served.map_or_default(|address| format!("www A {address}"));
             fs_err::write(home.join("live"), zone("held.ns.test.", serial, &records))?;
             client.settle(&client.plan(&publication, false).await?, WITHIN).await?;
         }

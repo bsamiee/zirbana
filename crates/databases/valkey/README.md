@@ -76,29 +76,31 @@ When `ACL SAVE` is among the failures, the changes are lost at the next restart.
 
 `copy_dataset` writes all keys of one moment with their expirations, while clients go on writing. When it fails, delete the file, as it holds only a part. The copy holds no users.
 
-To restore, start a new server with that file in place:
+With the feature `docker`, `Dataset` describes such a copy. `rehearse` starts a server without network from it, which checks the checksum, and returns the number of loaded keys. `Engine::recover` puts the copy into the container of a durable server:
 
 ```rust
-#![feature(default_field_values)]
-
 use std::error::Error;
 use std::path::Path;
 
-use zirbana_docker::containers::files::Upload;
-use zirbana_docker::{Docker, Project};
-use zirbana_registry::PinnedImage;
-use zirbana_valkey::container::{SNAPSHOT, ServerConfig};
+use jiff::Timestamp;
+use tokio::fs::File;
+use zirbana_docker::Docker;
+use zirbana_docker::projects::Namespace;
+use zirbana_valkey::container::{Dataset, Engine};
 
-async fn restore(docker: &Docker, project: &Project, config: &ServerConfig<'_>, image: PinnedImage, copy: &Path) -> Result<(), Box<dyn Error>> {
-    let mut container = config.container(project, "carts-restored", image, None);
-    container.uploads.push(Upload { path: SNAPSHOT.to_owned(), bytes: tokio::fs::read(copy).await?.into(), .. });
-    docker.converge(&container).await.map_err(|failures| failures.first().to_string())?;
+async fn recover(docker: &Docker, namespace: &Namespace, image: &str, captured: Timestamp, copy: &Path) -> Result<(), Box<dyn Error>> {
+    let dataset = Dataset { engine: Engine::Valkey, captured, image: image.to_owned() };
+    let keys = dataset.rehearse(docker, namespace, image, File::open(copy).await?).await?;
+    println!("{keys} keys");
+    dataset.engine.recover(docker, namespace, "example.shop.carts", File::open(copy).await?).await?;
     Ok(())
 }
 ```
 
-- Use `Storage::Durable` and a new name. A cache never reads the file, and neither does a server whose volume holds data
-- Reconcile the users, then point the clients at the new server. Writes since the copy stay on the old one
-- Uploads hold the whole copy in memory
+- `recover` receives the file while the server answers, then restarts it with the copy in place of its data. Clients reconnect
+- Users and passwords of the server stay. What it held before is in `/data/replaced` until the next `recover`
+- `rehearse` needs `image` on the Docker host. State the image of the server that wrote the copy
+- For a server that does not exist yet, pass the copy as an `Upload` to `SNAPSHOT` in the `uploads` of its container. Uploads hold the whole copy in memory
+- Use `Storage::Durable`. A cache never reads the file, and neither does a server that starts with data in its volume
 - Restore with the same engine, in the same or a later version. Only the same version is tested
 - Servers of this package have database 0 alone, and do not start from a copy with keys in another one

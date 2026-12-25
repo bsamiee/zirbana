@@ -10,7 +10,7 @@ use zirbana::machine::StorageDisposition;
 use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind};
 use zirbana_accounts::Provider;
-use zirbana_compute::machines::{DiskRetention, MachineDisk, PowerState};
+use zirbana_compute::machines::{DiskRetention, MachineDisk, PowerState, Removal};
 use zirbana_dns::records::RecordSet;
 
 use crate::machines::removal::Emptying;
@@ -52,7 +52,7 @@ pub struct ProviderImpact {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Allocation {
     pub power: PowerState,
-    pub is_removed_running: bool,
+    pub removal: Removal,
     pub disks: Vec<MachineDisk>,
 }
 
@@ -219,8 +219,10 @@ impl fmt::Display for Effect {
             Self::Network { .. } => out.write_str("remove it"),
             Self::Units => out.write_str("stop and remove what the supervisor runs for it"),
             Self::Machine(ProviderImpact { provider, id, allocation: None, .. }) => write!(out, "forget {provider} server {id}, which its provider no longer holds"),
+            Self::Machine(ProviderImpact { provider, id, allocation: Some(Allocation { removal: Removal::TermEnd, .. }), .. }) =>
+                write!(out, "turn off the renewal of {provider} server {id}. It runs until its paid term ends, and its disk goes with it"),
             Self::Machine(ProviderImpact { provider, id, allocation: Some(held), .. }) => {
-                let removal = if held.is_removed_running || held.power == PowerState::Stopped { "delete" } else { "stop and delete" };
+                let removal = if held.removal == Removal::Running || held.power == PowerState::Stopped { "delete" } else { "stop and delete" };
                 write!(out, "{removal} {provider} server {id} ({})", held.power)?;
                 held.disks_to(DiskRetention::Delete).try_for_each(|disk| match &disk.id {
                     Some(disk) => write!(out, ", and erase its boot disk {disk}"),

@@ -96,9 +96,11 @@ fn a_tool_answers_what_the_command_prints(#[case] arguments: &[&str], #[case] to
 #[case::reads("backup-list", [true, false])]
 #[case::saves_a_plan("plan", [false, false])]
 #[case::saves_a_way_back("rollback", [false, false])]
+#[case::saves_another_run_of_a_task("repeat", [false, false])]
 #[case::saves_a_removal("destroy", [false, false])]
 #[case::saves_the_removal_of_an_archive("backup-remove", [false, false])]
-#[case::deletes_what_a_schedule_no_longer_keeps("backup-create", [false, true])]
+#[case::adds_an_archive("backup-create", [false, false])]
+#[case::ends_the_claim_of_another("state-unlock", [false, true])]
 #[case::gives_up_an_engine_with_its_data("rebind", [false, true])]
 fn a_tool_says_whether_it_writes_and_whether_it_destroys(#[case] tool: &str, #[case] hints: [bool; 2]) -> io::Result<()> {
     let listed = Client::start(&Project::declaring("")?)?.request("tools/list", &json!({}))?;
@@ -110,6 +112,7 @@ fn a_tool_says_whether_it_writes_and_whether_it_destroys(#[case] tool: &str, #[c
 
 #[rstest]
 #[case::rollback("rollback", json!({ "environment": "production" }))]
+#[case::repeat("repeat", json!({ "task": "app:web/process:migrate", "environment": "production" }))]
 #[case::destroy("destroy", json!({ "environment": "production" }))]
 #[case::archive("backup-remove", json!({ "environment": "production", "instance": "main", "database": "shop_db", "archive": "0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55" }))]
 fn a_tool_that_only_plans_cannot_be_told_to_apply(#[case] tool: &str, #[case] mut arguments: Value) -> io::Result<()> {

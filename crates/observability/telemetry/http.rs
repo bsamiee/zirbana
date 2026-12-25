@@ -1,21 +1,21 @@
 #[cfg(any(feature = "export", feature = "prometheus"))]
 use http_body_util::{BodyExt, Collected, Limited};
 use prost::bytes::Bytes;
-#[cfg(any(feature = "export", feature = "receive"))]
+#[cfg(feature = "export")]
 use prost::bytes::{Buf, BufMut};
 #[cfg(any(feature = "export", feature = "prometheus"))]
 use reqwest::{Body, Response};
-#[cfg(any(feature = "export", feature = "receive"))]
+#[cfg(feature = "export")]
 use tonic::Status;
-#[cfg(any(feature = "export", feature = "receive"))]
+#[cfg(feature = "export")]
 use tonic::codec::{DecodeBuf, Decoder, EncodeBuf, Encoder};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[cfg(any(feature = "export", feature = "receive"))]
+#[cfg(feature = "export")]
 pub(crate) struct EncodedMessage;
 
-#[cfg(any(feature = "export", feature = "receive"))]
+#[cfg(feature = "export")]
 impl Encoder for EncodedMessage {
     type Error = Status;
     type Item = Bytes;
@@ -26,7 +26,7 @@ impl Encoder for EncodedMessage {
     }
 }
 
-#[cfg(any(feature = "export", feature = "receive"))]
+#[cfg(feature = "export")]
 impl Decoder for EncodedMessage {
     type Error = Status;
     type Item = Bytes;

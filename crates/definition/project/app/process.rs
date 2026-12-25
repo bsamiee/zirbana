@@ -10,6 +10,7 @@ use itertools::{Either, Itertools};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
 use nonempty_collections::NEVec;
+use percent_encoding::percent_decode_str;
 use regex::Regex;
 use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::de::{Error, Unexpected};
@@ -318,6 +319,10 @@ where P: Copy + Into<Option<NonZero<u16>>>
 
 text! {
     RoutePath(withheld "a path such as `/api`, with no query, fragment or space", "/[^?#]*") where |path: &str| !path.contains(char::is_whitespace) && path.parse::<PathAndQuery>().is_ok();
+}
+
+impl RoutePath {
+    pub fn segments(&self) -> impl Iterator<Item = Cow<'_, [u8]>> { self.0.split('/').map(|segment| percent_decode_str(segment).into()) }
 }
 
 // --- [SUPERVISION]

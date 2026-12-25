@@ -8,6 +8,7 @@ mod objectives;
 mod outcomes;
 mod prune;
 mod rebind;
+mod restores;
 mod secrets;
 mod session;
 

@@ -8,9 +8,9 @@ use itertools::Itertools;
 use serde_json::{Value, json};
 use zirbana::names::Name;
 use zirbana::reference::Address;
-use zirbana::resource::postgres::{SchemaRisk, Structure};
+use zirbana::resource::postgres::Structure;
 use zirbana_placement::services::{Instance, ShareKind};
-use zirbana_postgres::schema::changes::HazardKind;
+use zirbana_postgres::hazards::HazardKind;
 use zirbana_postgres::schema::{Declaration, Desired, read};
 use zirbana_provisioning::graph::{DataEffect, Interruption};
 
@@ -25,25 +25,12 @@ use crate::state::Snapshot;
 pub(crate) struct CapturedSchema {
     files: Arc<BTreeMap<PathBuf, Vec<u8>>>,
     source: Structure,
-    allowed_hazards: BTreeSet<HazardKind>,
 }
 
 impl CapturedSchema {
-    pub(crate) fn new(files: Arc<BTreeMap<PathBuf, Vec<u8>>>, structure: &Structure) -> Self {
-        let allowed_hazards = structure.allow.iter().map(|risk| match risk {
-            SchemaRisk::DropSchema => HazardKind::DropSchema,
-            SchemaRisk::DropTable => HazardKind::DropTable,
-            SchemaRisk::DropColumn => HazardKind::DropColumn,
-            SchemaRisk::DropSequence => HazardKind::DropSequence,
-            SchemaRisk::DropType => HazardKind::DropType,
-            SchemaRisk::AlterColumnType => HazardKind::AlterColumnType,
-            SchemaRisk::RestartSequence => HazardKind::RestartSequence,
-            SchemaRisk::ExposeRows => HazardKind::ExposeRows,
-        });
-        Self { files, source: structure.clone(), allowed_hazards: allowed_hazards.collect() }
-    }
+    pub(crate) fn new(files: Arc<BTreeMap<PathBuf, Vec<u8>>>, structure: &Structure) -> Self { Self { files, source: structure.clone() } }
 
-    pub(crate) fn declared(&self) -> Declaration<'_> { Declaration { files: &self.files, allowed_hazards: &self.allowed_hazards, lock_timeout: self.source.lock_timeout.into() } }
+    pub(crate) fn declared(&self) -> Declaration<'_> { Declaration { files: &self.files, allowed_hazards: &self.source.allow, lock_timeout: self.source.lock_timeout.into() } }
 }
 
 #[derive(Debug, Clone)]
@@ -67,7 +54,7 @@ impl SchemaInput {
         }
     }
 
-    pub(crate) fn may_lose(&self) -> bool { if let Self::Captured(captured) = self { captured.allowed_hazards.iter().any(|hazard| *hazard != HazardKind::ExposeRows) } else { false } }
+    pub(crate) fn may_lose(&self) -> bool { if let Self::Captured(captured) = self { captured.source.allow.iter().any(|hazard| *hazard != HazardKind::ExposeRows) } else { false } }
 
     fn digest(&self) -> String {
         match self {

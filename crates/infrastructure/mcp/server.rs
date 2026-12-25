@@ -42,7 +42,7 @@ const DOCUMENT: &str = "zirbana://document";
 const SESSIONS: &str = "zirbana://sessions";
 
 const INSTRUCTIONS: &str = "Operate a backend from its definition. `directory` selects a project by path. \
-    `plan`, `rollback` and `destroy` change nothing deployed: save their plan with `out` and pass that file to `apply` as `plan`. \
+    `plan`, `rollback`, `repeat` and `destroy` change nothing deployed: save their plan with `out` and pass that file to `apply` as `plan`. \
     `up` answers once the apps run, also when a terminal already runs them, follows your edits, and `down` ends what it holds. \
     zirbana://sessions holds the ports of each session `up` holds, with the `failures` of the last edit and the `earlier` processes that still serve, \
     or the failure that ended it. Call `up` again to restore one. \

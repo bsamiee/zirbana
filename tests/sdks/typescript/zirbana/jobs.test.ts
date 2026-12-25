@@ -96,32 +96,41 @@ await test('a worker names the line that ended it, and a queue whose engine cann
 
 // --- [WORKFLOWS]
 
-await test('steps asked for at once run one after another, and a job ends after the one its handler left', { timeout: 10_000 }, async (context) => {
-    const order: string[] = [];
+await test('steps run side by side and inside one another, and a sleep and the end of the job come after them', { timeout: 10_000 }, async (context) => {
     const paid = new Date(0);
-    const effect = (name: string, result?: unknown) => async () => {
-        order.push(`${name} starts`);
-        await setImmediate();
-        order.push(`${name} ends`);
-        return result;
-    };
     const { answers } = await exchanged(context, played(
-        { engine: [], worker: [null] },
-        { engine: [asked('recorded', {})], worker: [null] },
+        { engine: [], worker: [null, null] },
+        { engine: [asked('recorded', {})], worker: [null, null] },
+        { engine: [asked('recorded', { request: 5 })], worker: [null] },
+        { engine: [asked('recorded', { request: 4 }), asked('recorded', { request: 2 })], worker: [null, null] },
+        { engine: [5, 4, 2].map((request) => asked('recorded', { request, result: null })), worker: [null] },
         { engine: [asked('recorded', { result: null })], worker: [null] },
-        { engine: [asked('recorded', {})], worker: [null] },
-        { engine: [asked('recorded', { result: null })], worker: [null] },
-    ), ({ step }) => {
-        void Promise.all([step('mail', effect('mail')), step('charge', effect('charge', { id: 9_007_199_254_740_993n, paid }))]);
+        { engine: [asked('recorded', { request: 3, result: true })], worker: [null] },
+    ), ({ step, sleep }) => {
+        const order = () => Promise.all([step('mail', () => null), step('charge', () => ({ id: 9_007_199_254_740_993n, paid }))]);
+        void Promise.all([step('order', order), step('audit', () => setImmediate()), sleep('1h')]);
     });
-    assert.deepEqual(order, ['mail starts', 'mail ends', 'charge starts', 'charge ends']);
-    assert.deepEqual(answers.slice(1).flat(), [
-        asked('step', { name: 'mail' }),
-        asked('step', { name: 'mail', result: null }),
-        asked('step', { name: 'charge' }),
-        asked('step', { name: 'charge', result: { id: 9_007_199_254_740_993n, paid: paid.toISOString() } }),
-        { complete: { id: 'a', delivery: 'a1', outcome: 'completed' } },
-    ]);
+    assert.deepEqual(answers.slice(1).map((turn) => new Set(turn)), [
+        [asked('step', { name: 'order' }), asked('step', { request: 2, name: 'audit' })],
+        [asked('step', { request: 4, name: 'mail' }), asked('step', { request: 5, name: 'charge' })],
+        [asked('step', { request: 5, name: 'charge', result: { id: 9_007_199_254_740_993n, paid: paid.toISOString() } })],
+        [asked('step', { request: 4, name: 'mail', result: null }), asked('step', { request: 2, name: 'audit', result: null })],
+        [asked('step', { name: 'order', result: [null, null] })],
+        [asked('sleep', { request: 3, duration: '1h' })],
+        [{ complete: { id: 'a', delivery: 'a1', outcome: 'completed' } }],
+    ].map((turn) => new Set<unknown>(turn)));
+});
+
+await test('a step that fails leaves the one beside it time to be recorded', { timeout: 10_000 }, async (context) => {
+    context.mock.method(console, 'error', () => null);
+    const { answers } = await exchanged(context, played(
+        { engine: [], worker: [null, null] },
+        { engine: [asked('recorded', {}), asked('recorded', { request: 2 })], worker: [null] },
+        { engine: [asked('recorded', { request: 2, result: null })], worker: [null] },
+    ), async ({ step }) => {
+        await Promise.all([step('charge', () => { throw new RangeError(contract.failure); }), step('mail', () => setImmediate())]);
+    });
+    assert.deepEqual(answers.slice(2), [[asked('step', { request: 2, name: 'mail', result: null })], [{ complete: { id: 'a', delivery: 'a1', outcome: outcomes.failed } }]]);
 });
 
 await test('a handler that catches a failed step can fail the job but neither pass the step nor complete', async (context) => {
@@ -140,12 +149,12 @@ await test('a handler that catches a failed step can fail the job but neither pa
     })));
 });
 
-await test('an effect that asks for another step is refused in place of waiting for itself', { timeout: 10_000 }, async (context) => {
+await test('an effect that asks for a sleep is refused, as the suspension would cut it off', { timeout: 10_000 }, async (context) => {
     context.mock.method(console, 'error', () => null);
-    const { answers } = await exchanged(context, played({ engine: [], worker: [null] }, { engine: [asked('recorded', {})], worker: [null] }), async ({ step }) => {
-        await step('mail', () => step('nested', () => null));
+    const { answers } = await exchanged(context, played({ engine: [], worker: [null] }, { engine: [asked('recorded', {})], worker: [null] }), async ({ step, sleep }) => {
+        await step('mail', () => sleep('1h'));
     });
-    assert.match(inspect(answers.at(-1), { depth: null }), /effect of step mail asks for step nested/u);
+    assert.match(inspect(answers.at(-1), { depth: null }), /effect of step mail asks for sleep 1h/u);
 });
 
 await test('a suspended handler reaches no catch, and its signal tells it to let go', { timeout: 10_000 }, async (context) => {

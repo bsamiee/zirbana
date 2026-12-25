@@ -41,7 +41,7 @@ pub trait Native = PartialEq + Resource + Serialize where for<'input> <Self as R
 
 enum Wanted<'input, T: Resource> {
     Created(T::Request<'input>),
-    Adopted(&'input Identity),
+    Adopted { identity: &'input Identity, lost: Option<Uuid> },
     Released(&'input Recorded),
     Changed { held: &'input Recorded, change: T::Change<'input>, forced: Option<T::Change<'input>> },
     Removed(&'input Recorded),
@@ -63,7 +63,7 @@ impl<T: Native> Wanted<'_, T> {
                 let standing = found.as_ref().map_or(Standing::Differs, |found| if found.ready { Standing::Settled } else { Standing::Underway });
                 (found, standing)
             }
-            Self::Adopted(identity) => {
+            Self::Adopted { identity, .. } => {
                 let found = supplier.read(Lookup::Id(&identity.id)).await?;
                 let is_owned = found.as_ref().is_some_and(|found| found.is(supplier.provider(), identity) && supplier.owns(found, Some(request)));
                 (found, if is_owned { Standing::Settled } else { Standing::Differs })
@@ -89,7 +89,7 @@ impl<T: Native> Wanted<'_, T> {
     async fn submit(&self, supplier: &dyn Supplier<T>, request: Uuid) -> Result<Submission, ProviderError> {
         match self {
             Self::Created(input) => supplier.create(input.clone(), request).await,
-            Self::Adopted(identity) => supplier.adopt(&Recorded { identity: (*identity).clone(), owner: Some(request), account: None }).await,
+            Self::Adopted { identity, lost } => supplier.adopt(&Recorded { identity: (*identity).clone(), owner: Some(request), account: None }, *lost).await,
             Self::Released(held) => supplier.release(held).await,
             Self::Changed { held, change, .. } => supplier.change(held, change, request).await,
             Self::Removed(held) => supplier.remove(held, request).await,
@@ -99,7 +99,7 @@ impl<T: Native> Wanted<'_, T> {
     fn taken(&self, supplier: &dyn Supplier<T>) -> Option<Taken> {
         match self {
             Self::Created(_) => Some(Taken::Created),
-            Self::Adopted(_) => supplier.marks().then_some(Taken::Adopted),
+            Self::Adopted { .. } => supplier.marks().then_some(Taken::Adopted),
             Self::Released(_) | Self::Changed { .. } | Self::Removed(_) => None,
         }
     }
@@ -199,8 +199,8 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
         self.found(supplier, Wanted::Created(request)).await
     }
 
-    pub async fn adopt<T: Native>(&mut self, supplier: &dyn Supplier<T>, identity: &Identity) -> Result<Observation<T>, Failure<Address, ProviderError>> {
-        self.found(supplier, Wanted::Adopted(identity)).await
+    pub async fn adopt<T: Native>(&mut self, supplier: &dyn Supplier<T>, identity: &Identity, lost: Option<Uuid>) -> Result<Observation<T>, Failure<Address, ProviderError>> {
+        self.found(supplier, Wanted::Adopted { identity, lost }).await
     }
 
     pub async fn release<T: Native>(&mut self, supplier: &dyn Supplier<T>, held: &Recorded) -> Result<(), Failure<Address, ProviderError>> {
@@ -259,6 +259,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
                     Progress::Awaiting(step) => return Err(self.unfinished(Pending::Awaiting(step)).into()),
                     Progress::Failed { reason } => order.stage = Stage::Failed(reason),
                     Progress::Finished => order.stage = Stage::Accepted,
+                    Progress::Ending { .. } => order.stage = Stage::Passed,
                     Progress::Expired => order.stage = Stage::Unanswered,
                 }
             }

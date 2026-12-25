@@ -3,12 +3,14 @@ use std::env;
 use std::path::PathBuf;
 
 use futures::future::OptionFuture;
+use http::{HeaderMap, HeaderName, HeaderValue};
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
 use zirbana::app::App;
 use zirbana::app::source::{Base, Source};
 use zirbana::environment::Environment;
-use zirbana::names::{Endpoint, Name};
+use zirbana::errors::{Site, Subject};
+use zirbana::names::{Endpoint, Name, VariableName};
 use zirbana::project::Document;
 use zirbana::quantities::Size;
 use zirbana::reference::LOCAL;
@@ -19,6 +21,8 @@ use zirbana_telemetry::storage::{Export, ExportFailure};
 use zirbana_telemetry::{OtlpExporter, Protocol, ServiceIdentity, Signal, TelemetryStore};
 
 use crate::DeploymentError;
+use crate::accounts::credentials::Secret;
+use crate::accounts::requirements::unset;
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, Run};
 use crate::metrics::Collection;
@@ -56,7 +60,7 @@ pub async fn import_releases<'document>(
     let destination = format!("{}/{environment}", document.backend);
     run.bounded(async || {
         let imported = release::import(run, store, otlp.then_some(destination.as_str()), document, named, host).await?;
-        let exported = OptionFuture::from(otlp.then(|| deliver(store, settings(document, Some(named)), &destination))).await.transpose()?;
+        let exported = OptionFuture::from(otlp.then(|| deliver(store, document, Some(named), &destination))).await.transpose()?;
         Ok(release::Import { exported, ..imported })
     })
     .await
@@ -68,7 +72,7 @@ pub async fn publish(run: &Run, report: &Collection, document: &Document, target
         let destination = report.subject();
         store.record(&report.batch(), Timestamp::now(), None, otlp.then_some(destination.as_str()).as_slice()).await?;
         if otlp {
-            let Export { failures, refused, .. } = deliver(&store, settings(document, target.environment(document)?), &destination).await?;
+            let Export { failures, refused, .. } = deliver(&store, document, target.environment(document)?, &destination).await?;
             let failures = failures
                 .into_iter()
                 .map(|ExportFailure { error, .. }| error.into())
@@ -84,27 +88,35 @@ pub(crate) fn settings<'document>(document: &'document Document, environment: Op
     environment.and_then(|named| named.telemetry.as_ref()).or(document.telemetry.as_ref())
 }
 
-async fn deliver(store: &TelemetryStore, stated: Option<&Telemetry>, destination: &str) -> Result<Export, DeploymentError> {
-    let exporter = OtlpExporter::new(&destinations(stated), env::vars_os())?;
-    let export = store.deliver(&exporter, destination).await?;
+async fn deliver(store: &TelemetryStore, document: &Document, environment: Option<&Environment>, destination: &str) -> Result<Export, DeploymentError> {
+    let exporter = OtlpExporter::new(&destinations(document, environment, |secret| env::var(secret.as_ref()).ok())?, env::vars_os())?;
+    let export = store.deliver(&exporter, destination, Timestamp::now()).await?;
     export.warnings.iter().for_each(|warning| tracing::warn!(%warning, "OTLP receiver accepted telemetry with a warning"));
     Ok(export)
 }
 
-fn destinations(stated: Option<&Telemetry>) -> Destinations {
+pub(crate) fn destinations(document: &Document, environment: Option<&Environment>, secret: impl Fn(&VariableName) -> Option<String>) -> Result<Destinations, DeploymentError> {
     let destination = |url: &Endpoint, protocol: Option<Protocol>| Destination { endpoint: url.as_ref().clone(), protocol };
     let bytes = |limit: Option<Size>, default| limit.map_or(default, |Size(size)| NonZero::<usize>::try_from(size).unwrap_or(NonZero::<usize>::MAX));
     let defaults = Destinations::default();
-    stated.map_or_default(|Telemetry { endpoint, protocol, metrics, logs, traces, request, response }| {
+    let stated = settings(document, environment).map(|Telemetry { endpoint, protocol, metrics, logs, traces, headers, request, response }| {
         let signals = [(Signal::Metrics, metrics), (Signal::Logs, logs), (Signal::Traces, traces)];
-        Destinations {
+        let headers = headers.iter().map(|(name, held)| {
+            let unsent = || Site::from(Subject::Backend).refuse(format!("{held} holds text that no `{name}` header carries"));
+            let mut value = HeaderValue::try_from(secret(held).ok_or_else(|| unset(&Secret::Named(held.clone()), Subject::Backend))?).map_err(|_| unsent())?;
+            value.set_sensitive(true);
+            Ok::<_, DeploymentError>((HeaderName::try_from(name.as_ref()).map_err(|_| unsent())?, value))
+        });
+        Ok::<_, DeploymentError>(Destinations {
             base: Some(destination(endpoint, *protocol)),
             signals: signals.into_iter().filter_map(|(signal, target)| target.as_ref().map(|export| (signal, destination(&export.endpoint, export.protocol)))).collect(),
+            headers: headers.collect::<Result<HeaderMap, _>>()?,
             request_bytes: bytes(*request, defaults.request_bytes),
             response_bytes: bytes(*response, defaults.response_bytes),
             ..defaults
-        }
-    })
+        })
+    });
+    Ok(stated.transpose()?.unwrap_or_default())
 }
 
 pub(crate) fn identity(document: &Document, environment: Option<&Environment>, app: &App) -> ServiceIdentity {
@@ -112,7 +124,7 @@ pub(crate) fn identity(document: &Document, environment: Option<&Environment>, a
 }
 
 #[must_use]
-pub fn instrumentation(service: &ServiceIdentity, process: Option<&str>, settings: Option<&Telemetry>, source: &Source) -> Vec<(&'static str, String)> {
+pub fn instrumentation(service: &ServiceIdentity, process: Option<&str>, destinations: &Destinations, source: &Source) -> Vec<(&'static str, String)> {
     let runtime = match source {
         Source::Base(Base::Node(_)) => Some(("OTEL_NODE_RESOURCE_DETECTORS", "host,os,process,env".to_owned())),
         Source::Base(Base::Python(_)) => Some(("OTEL_PYTHON_LOG_CORRELATION", "true".to_owned())),
@@ -120,5 +132,5 @@ pub fn instrumentation(service: &ServiceIdentity, process: Option<&str>, setting
     };
     let name = service.name.clone().map(|name| ("OTEL_SERVICE_NAME", name));
     let attributes = resource_attributes(service.attributes().chain(process.map(|process| KeyValue::new(APPLICATION, process.to_owned()))));
-    name.into_iter().chain([(RESOURCE_ATTRIBUTES, attributes)]).chain(runtime).chain(destinations(settings).variables()).collect()
+    name.into_iter().chain([(RESOURCE_ATTRIBUTES, attributes)]).chain(runtime).chain(destinations.variables()).collect()
 }

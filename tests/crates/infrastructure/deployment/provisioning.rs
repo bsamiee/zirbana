@@ -42,6 +42,7 @@ use super::incus;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const VOLUMES: &str = "/1.0/storage-pools/fast/volumes/custom";
+const ELSEWHERE: Uuid = Uuid::from_u128(7);
 const CREATED: Timestamp = Timestamp::constant(1_795_592_607, 0);
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -343,8 +344,11 @@ async fn an_operator_decides_a_lost_order_and_the_next_apply_follows_the_decisio
     Ok(())
 }
 
+#[rstest]
+#[case::that_nobody_marked(None, json!({"adopt": "fast/ledger"}))]
+#[case::of_an_environment_whose_state_is_lost(Some(ELSEWHERE), json!({"adopt": "fast/ledger", "mark": ELSEWHERE}))]
 #[tokio::test]
-async fn a_disk_made_elsewhere_is_read_then_adopted_and_never_removed_unnamed() -> Result<(), Box<dyn Error>> {
+async fn a_disk_made_elsewhere_is_read_then_adopted_and_never_removed_unnamed(#[case] marked: Option<Uuid>, #[case] stated: Value) -> Result<(), Box<dyn Error>> {
     #[derive(Deserialize)]
     struct Marked {
         config: Config,
@@ -357,33 +361,34 @@ async fn a_disk_made_elsewhere_is_read_then_adopted_and_never_removed_unnamed() 
         Reply::Found(json!({"name": "ledger", "content_type": "block", "config": config, "created_at": CREATED, "description": ""}))
     };
     let owner = async || -> Result<Option<Uuid>, Box<dyn Error>> { Ok(studio.state().await?.held(&studio.disk)?.ok_or("the disk is not recorded")?.owner) };
-    let elsewhere = Uuid::from_u128(7);
-    studio.peer().volume = shown(Some(elsewhere));
+    studio.peer().volume = shown(Some(ELSEWHERE));
 
-    let refused = studio.apply(&declaring(Some(json!({"adopt": "fast/ledger", "size": "30GiB"})))?).await?;
-    assert_matches!(refusal(Ok(refused), &studio.disk)?, DeploymentError::Reported(_), "a disk another project owns is not taken over");
-    assert_eq!(studio.peer().writes, [], "a refused adoption sends nothing");
+    for foreign in [json!({"adopt": "fast/ledger", "size": "30GiB"}), json!({"adopt": "fast/ledger", "mark": Uuid::from_u128(8)})] {
+        let refused = studio.apply(&declaring(Some(foreign.clone()))?).await?;
+        assert_matches!(refusal(Ok(refused), &studio.disk)?, DeploymentError::Reported(_), "a disk another project owns is not taken over as {foreign}");
+        assert_eq!(studio.peer().writes, [], "a refused adoption sends nothing");
+    }
     let read = declaring(Some(json!({"existing": "fast/ledger"})))?;
     drop(studio.apply(&read).await?);
     assert_eq!((owner().await?, studio.peer().writes.len()), (None, 0), "reading records the disk of another owner and changes nothing");
 
-    studio.peer().volume = shown(None);
-    unconfirmed(studio.apply(&declaring(Some(json!({"adopt": "fast/ledger"})))?).await, &studio.disk)?;
+    studio.peer().volume = shown(marked);
+    unconfirmed(studio.apply(&declaring(Some(stated.clone()))?).await, &studio.disk)?;
     let request = studio.recorded().await?;
     assert_matches!(studio.peer().writes.as_slice(), [(Method::PUT, at, _)] if at == format!("{VOLUMES}/ledger?project=studio").as_str());
     studio.peer().volume = shown(Some(request.id));
-    drop(studio.apply(&declaring(Some(json!({"adopt": "fast/ledger"})))?).await?);
+    drop(studio.apply(&declaring(Some(stated.clone()))?).await?);
     assert_eq!((owner().await?, studio.peer().writes.len()), (Some(request.id), 1), "adoption marks the disk once");
 
     drop(studio.apply(&declaring(Some(json!({"size": "20GiB"})))?).await?);
     let origin = studio.state().await?.record(&studio.disk).and_then(|record| Some(record.outputs()?.values.get("origin")?.clone()));
-    assert_eq!(origin, Some(json!({"adopt": "fast/ledger"})), "an adopted disk stays adopted when `adopt` leaves the definition");
+    assert_eq!(origin, Some(stated), "an adopted disk stays adopted when `adopt` leaves the definition");
     studio.peer().writes.clear();
 
     let moved = studio.apply(&declaring(Some(json!({"existing": "fast/other"})))?).await?;
     assert!(moved.plan.is_partial(), "another ID is refused while the environment manages the first disk: {}", moved.plan);
     unconfirmed(studio.apply(&read).await, &studio.disk)?;
-    let released = studio.peer().writes.iter().map(|(_, _, body)| zirbana::decoding::read::<Marked>(body).map(|marked| marked.config.owner)).collect::<Result<Vec<_>, _>>()?;
+    let released = studio.peer().writes.iter().map(|(_, _, body)| zirbana::decoding::read::<Marked>(body).map(|written| written.config.owner)).collect::<Result<Vec<_>, _>>()?;
     assert_eq!((owner().await?, released), (Some(request.id), vec![Uuid::nil()]), "`existing` on the same disk takes the mark off first");
     studio.peer().volume = shown(Some(Uuid::nil()));
     drop(studio.apply(&read).await?);

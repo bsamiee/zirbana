@@ -39,7 +39,7 @@ use crate::services::Services;
 use crate::services::ports::{settle, start};
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::state::{Claim, sealed};
-use crate::worker::{awaited, routes};
+use crate::worker::{Relays, awaited};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -252,8 +252,8 @@ impl<'run> Starting<'run> {
     }
 
     async fn relay(&self) -> Result<(), DeploymentError> {
-        let LocalEnvironment { document, resources, project, bound, .. } = self.environment;
-        let (state, mut relay) = (self.claim.state(), routes(&resources.instances, &document.backend)?);
+        let LocalEnvironment { resources, project, bound, .. } = self.environment;
+        let (state, mut relay) = (self.claim.state(), Relays::new(&resources.instances));
         let runtime = (&self.engine()?.docker, project);
         let expecting = awaited(runtime, resources.instances.iter().map(Instance::name), &state.services, *bound).await?;
         relay.retain(runtime, &state.services, expecting, *bound).await?;
@@ -273,13 +273,13 @@ impl<'run> Starting<'run> {
                 Source::Base(_) | Source::Files(_) => {
                     let apps = document.apps.iter().collect::<Vec<_>>();
                     let sources = self.sources.get_or_try_init(async || Sources::open(host, &document.apps, &apps, *bound).await).await?;
-                    let written = sources.write(app).await?;
+                    let written = sources.write(&document.apps, app).await?;
                     self.session.lock().files.extend(written);
                     Some(sources.capture(&document.backend, app, nev![daemon.platform.clone()], Some((docker, &daemon.platform))).await?)
                 }
             };
             let source = capture.as_ref().map(|capture| capture.definition().digest());
-            let image = image((docker, daemon), host, (&self.project, app), capture, *bound).await?;
+            let image = image((docker, daemon), &host.registry(document, None)?, (&self.project, app), capture, *bound).await?;
             let source = source.unwrap_or_else(|| image.reference.digest.clone());
             Ok(Acquired { image, source })
         };

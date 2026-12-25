@@ -17,11 +17,13 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio::task;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
-use zirbana::project::Version;
+use zirbana::app::source::RegistryConnection;
+use zirbana::project::{Document, Version};
 use zirbana::quantities::Duration;
 use zirbana_accounts::look_once;
 use zirbana_placement::resources::Os;
-use zirbana_registry::AuthConfig;
+use zirbana_registry::credentials::InvalidHost;
+use zirbana_registry::{AuthConfig, Client, Connection};
 use zirbana_service_manager::supervision::Signal;
 use zirbana_ssh::ConnectionGroup;
 use zirbana_state::Holder;
@@ -77,7 +79,17 @@ pub struct Host {
 }
 
 impl Host {
-    pub(crate) fn registries(&self, stated: Option<&SecretString>) -> AuthConfig { AuthConfig { document: stated.or(self.auth_config.as_ref()).cloned(), ..AuthConfig::user(&self.home) } }
+    pub(crate) fn registry(&self, document: &Document, stated: Option<&SecretString>) -> Result<Client, InvalidHost> {
+        let connections = document.registries.iter().map(|(host, connection)| {
+            let connection = match connection {
+                RegistryConnection::Http => Connection::Http,
+                RegistryConnection::Authority(certificate) => Connection::Authority(certificate.to_string()),
+            };
+            Ok((host.as_ref().parse()?, connection))
+        });
+        let credentials = AuthConfig { document: stated.or(self.auth_config.as_ref()).cloned(), ..AuthConfig::user(&self.home) };
+        Ok(Client::new(credentials).with_connections(connections.collect::<Result<_, _>>()?))
+    }
 
     pub(crate) fn claimant(&self, command: impl Display) -> Holder { claimant(command, self.started) }
 }

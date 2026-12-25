@@ -22,9 +22,11 @@ Each declaration and each recorded part has one address, written as `<kind>:<nam
 |  [06]   | Service and workload     | `instance:primary`, `container:search`            |
 |  [07]   | Domain                   | `zone:example.com`, `route:shop.example.com`      |
 
+PostgreSQL reserves logins that begin with `pg_`, and each login of an app begins with the app's name. An app called `pg` is therefore refused once it asks for a database, queue or stream.
+
 Changing an address declares something new. A database under a new name is a new, empty database, and the old one stays behind with its data. So does a bucket without a name once you name it. `aliases` ties the new name to the old one.
 
-Backend and environment names have no alias, as they are part of every record and container name. Another name there starts a second deployment, and the first one keeps running without a definition. Previews of a renamed production environment end with its next [scheduled run](releases.md#061-previews).
+Backend and environment names have no alias, as they are part of every record and container name. Another name there starts a second deployment, and the first one keeps running without a definition. [Previews](releases.md#061-previews) of a renamed production environment run on, and deliveries under its new name take them over.
 
 ### [02.1]-[ALIASES]
 
@@ -56,12 +58,13 @@ Removing a declaration deletes no data but that of a cache, with or without `pro
 `protect: true` counts from the next `apply` on, for the declaration and everything below its address:
 - After its declaration is gone, the object keeps running, and so does the server of a protected database
 - `destroy` keeps it, also when `--delete` names it, and `retireMachine` refuses a protected machine
-- `backup remove` refuses the archives of a protected database
+- `backup remove` refuses the archives of a protected database or key-value store
+- Everything on the server of a protected `instance` stays as if protected itself, with its archives. Remove its protection to delete any of it
 - Plans that would remove a part of a protected object are refused whole, such as the peering of a protected network
 
 Protected apps cover their own databases, but not a named bucket or queue they use. Protection also guards the object and not its content. SQL of the app, `allow` in a [declared schema](postgresql.md#03-declarative_schema) and `expire` on a bucket delete as before.
 
-To release an object, keep its declaration, set `protect` to `false` or leave it out, and apply. Removing the declaration together with its `protect` releases nothing. If the declaration is already gone, declare it again first. Data on a machine that left the definition is released [without an `apply`](machines.md#07-loss).
+To release an object, keep the declaration that states `protect`, set `protect` to `false` or leave it out, and apply. Removing the declaration together with its `protect` releases nothing. If the declaration is already gone, declare it again first. Data on a machine that left the definition is released [without an `apply`](machines.md#07-loss).
 
 ## [03]-[EXISTING_OBJECTS]
 
@@ -77,13 +80,11 @@ With `existing`, the engine still runs containers on an existing machine, create
 
 Before the first `existing` or `adopt` in an account, `plan` lists what the account holds in that location, with the owner of each object. Where you stated an object, it also names the fields that would change or conflict. Read this list before you apply an `adopt`, as a machine of another size is stopped and resized.
 
-Objects with the [mark](providers.md#03-ownership) of another project are refused. Hostinger and Cloudflare keep no mark, nor do Google Cloud for networks and DigitalOcean for networks, zones and reserved addresses. There nothing stops another project from adopting the same object.
+Objects with the [mark](providers.md#03-ownership) of another project are refused, unless you [state that mark](#032-lost_state). Hostinger and Cloudflare keep no mark, nor do Google Cloud for networks and DigitalOcean for networks, zones and reserved addresses. There nothing stops another project from adopting the same object.
 
 State remembers that an object was adopted, also after `adopt` left the definition. A DNS zone is the exception. Without `adopt`, the engine lets go of it and reads the zone that serves the domain.
 
 To let go of an object, state its ID as `existing`. The next `apply` replaces its mark with one that names nobody, and any environment can then adopt it. Machines you own, and machines under `existing`, are forgotten by the next complete `apply` after they left the definition, unless state records data on them.
-
-To let go of an adopted object, state its ID as `existing`. Its mark `owning-request` stays at the supplier. Delete it there before any environment adopts the object again.
 
 ### [03.1]-[DATABASES_AND_BUCKETS]
 
@@ -103,9 +104,27 @@ export default backend('studio', orders, environment('production', web, primary,
 
 `existing` gives each app that uses the database a login of its own, which reads and writes the rows of every table. Tables made later need another `apply` before the app can use them. Once the app no longer reads the database, an `apply` of the whole environment ends that access after the release. This login cannot create tables, and a request with `structure`, `extensions`, `settings` or `tempFilePercent` is refused at that field. Queues and streams need tables of their own and therefore `adopt`. An existing bucket keeps its policies, and the app gets a key for its objects.
 
-`adopt` takes the database with its tables. Its login of the same name gets a new password, unless this environment already holds one for it. All tables go to that login, and their former owners lose access. Programs that used the database before stop working until they have the new password. The declared schema, extensions and settings then apply as to any other database.
+`adopt` takes the database with its tables. Its login of the same name gets a new password, unless this environment already holds one for it. All tables go to that login, and their former owners lose access. Programs that used the database before stop working until they have the new password. The declared schema, extensions and settings then apply as to any other database. `adopt` refuses `postgres` and names that begin with `pg_`, as PostgreSQL reserves these logins. `existing` takes such a database.
 
 Apps that already have a database of their own under that key cannot switch to another one. Use a new key, or remove the request and delete its data first.
+
+### [03.2]-[LOST_STATE]
+
+After the state of an environment is lost, its objects still carry the ID of their orders. `plan` prints that ID beside each object of an account in which you `adopt` one, and the supplier's console shows it too. State it as `mark` beside `adopt`:
+
+```ts
+import { machine } from 'zirbana';
+import { digitalocean } from 'zirbana/digitalocean';
+
+const size = { region: 'fra1', size: 's-1vcpu-1gb' };
+export const web = machine('web', digitalocean.droplet(size), { adopt: '481516234', mark: '0198c0de-6f1a-7c3e-9b2d-5a4f3e2d1c0b' });
+```
+
+- `apply` takes the object when it carries this mark or none, and puts the ID of its own order there. Under any other mark, it refuses the object
+- Environments that still have their state can no longer change or remove an object you take this way. Make sure that nobody runs them
+- `mark` works for machines, disks, snapshots, images, addresses, hosted servers and zones. Kinds that keep no mark need `adopt` alone
+- Networks take no `mark`. Under the former names of backend, environment and network, `apply` finds the ones it made without `adopt`
+- Databases, buckets and queues on a machine stay closed, as [the lost state held their passwords](machines.md#07-loss)
 
 ## [04]-[REFERENCES]
 
@@ -128,7 +147,7 @@ Run [`state move`](../../cli/README.md#014-state) before you name another store.
 
 ## [06]-[APP_ACCESS]
 
-Resources and settings reach an app as environment variables. `db` under `resources` gives `ZIRBANA_DB_URL`, `ZIRBANA_DB_POOL_URL` and further fields, and a setting `profile` gives `ZIRBANA_PROFILE`. `zirbana generate` writes a typed reader for them into each app. `up`, `exec` and image builds write it anew from the current definition.
+Resources and settings reach an app as environment variables. `db` under `resources` gives `ZIRBANA_DB_URL`, `ZIRBANA_DB_POOL_URL` and further fields, and a setting `profile` gives `ZIRBANA_PROFILE`. `zirbana generate` writes a typed reader for them into each app. `up`, `exec` and image builds write it anew from the current definition. `generate` names every refused SQL statement of the [queries](../SHAPE.md#03-app_access) at once.
 
 | [INDEX] | [SOURCE]              | [FILE]                      | [FOLDER]                                            |
 | :-----: | :-------------------- | :-------------------------- | :-------------------------------------------------- |
@@ -141,6 +160,10 @@ Resources and settings reach an app as environment variables. `db` under `resour
 
 Beside the file stands a `.gitignore` that keeps it out of the repository. To check the file in, delete that `.gitignore`, and it stays deleted. Delete it too if you build a wheel of the app with Poetry, which leaves ignored files out.
 
+When you remove an app, move it or run it from an image, the next `generate` deletes its former file with the `.gitignore`, and the folder if nothing else is in it. `up` and `exec` do the same when they write a file. `generate` lists what it deleted. A file whose text you changed and a folder with files of your own stay, and the command warns of them once.
+
+`.zirbana/generated.json` beside the definition lists the files the engine wrote, and git ignores it. Each checkout has its own, and it moves with the folder. Without that record, former files stay until you delete them.
+
 Readers such as `getDb()` check the variables of their own resource. `resources()` checks those of the whole app, so call it at the start of a program that must not run with a part of them.
 
 Printed records show `<hidden>` for credentials. A field on its own prints its real value in Node, and with `print` in Python.
@@ -149,8 +172,10 @@ Printed records show `<hidden>` for credentials. A field on its own prints its r
 
 ## [07]-[NOT_BUILT]
 
-- References to outputs of another project name its project, environment and recorded revision
-- Producers keep such an object while a consumer refers to it, as they cannot see who still needs it
+- References to outputs of another project are written `studio/production/app:shop/database:db@<revision>`, `RecordedAddress` in Rust
+- Fields of a definition take such a reference, and its values come from the producer's state at that revision
+- Such a reference stays at its revision until its own definition changes, so that no release of the producer reaches a consumer unseen
+- Producers keep object and revision while a consumer refers to them, as they cannot see who needs them. Until then, state `protect` there
 - Builds take public outputs alone, as images show them
 - Plans show an output that does not exist yet as its expression and type, and the changes that need it wait for its value
 - Definitions in C# and Rust write the same document and source positions as the present ones, so that one decoder finds the faults

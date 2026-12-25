@@ -2,6 +2,7 @@ use core::fmt::Display;
 use core::str::FromStr;
 
 use async_trait::async_trait;
+use itertools::Itertools;
 use jiff::Timestamp;
 use schemars::{JsonSchema, Schema};
 use serde::Serialize;
@@ -13,14 +14,16 @@ use zirbana::project::Document;
 use zirbana_terminal::process::ExitStatus;
 
 use self::access::{Connect, Exec, Logs};
-use self::backups::{BackupCreate, BackupList, BackupRemove, BackupTest};
+use self::backups::{BackupCreate, BackupList, BackupRemove, BackupRestore, BackupTest};
 use self::daemons::{Daemon, DaemonAction};
+use self::databases::Reindex;
 use self::development::{Config, Generate, Prune, Rebind, Up};
-use self::releases::{Apply, Delivery, Destroy, Plan, Rollback};
+use self::releases::{Apply, Delivery, Destroy, Plan, Repeat, Rollback};
 use self::state::{Adopt, Inspect, Move, Repair, Revisions, Settle, Share, Unlock};
-use self::telemetry::{Cost, Evaluation, Metrics, Probe, Query, ReleaseImport, Retention};
+use self::telemetry::{Cost, Evaluation, Metrics, Probe, Query, ReleaseImport, Retention, Thresholds};
 use crate::disclosure::Printable;
 use crate::host::{Host, Run};
+use crate::retirement::Selection;
 use crate::{Cancel, Definition, DeploymentError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -28,6 +31,7 @@ use crate::{Cancel, Definition, DeploymentError};
 pub mod access;
 pub mod backups;
 pub mod daemons;
+pub mod databases;
 pub mod development;
 pub mod releases;
 pub mod state;
@@ -56,14 +60,15 @@ pub trait Command: Operation {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
-#[display("{command} {environment}")]
+#[display("{command} {environment}{}", selection.iter().format(""))]
 pub struct Advice {
     pub command: &'static str,
     pub environment: Name,
+    pub selection: Option<Selection>,
 }
 
 impl Advice {
-    pub(crate) const fn of<O: Operation>(environment: Name) -> Self { Self { command: O::NAME, environment } }
+    pub(crate) const fn of<O: Operation>(environment: Name) -> Self { Self { command: O::NAME, environment, selection: None } }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -187,6 +192,7 @@ operations! {
         "plan" Change Plan => releases::plan, "Show placement, observed resources and proposed changes without applying them";
         "apply" Replace Apply => releases::apply, "Apply the definition or a saved plan locally or on the environment's machines";
         "rollback" Change Rollback => releases::rollback, "Plan the return to an earlier release of the apps, or restore it";
+        "repeat" Change Repeat => releases::repeat, "Show the last run of a task that failed or was lost, or run it again with the release of its app";
         "destroy" Change Destroy => releases::destroy, "Plan the removal of what an environment holds, or remove it";
         "daemon status" Read Daemon<{ DaemonAction::Status }> => daemons::operate, "Read the supervisor's state of an installed daemon";
         "daemon restart" Run Daemon<{ DaemonAction::Restart }> => daemons::operate, "Ask the supervisor to restart an installed daemon";
@@ -198,16 +204,19 @@ operations! {
         "state unlock" Replace Unlock => state::unlock, "Release the claim on an environment's state after the previous holder has stopped";
         "state move" Replace Move => state::transfer, "Move the state of every environment from the declared store to another one and close the old store";
         "state share" Replace Share => state::share, "Seal the state of every environment, and the plans saved after it, to the readers in a file";
-        "backup create" Run BackupCreate => backups::create, "Capture PostgreSQL databases, publish them to the declared backup bucket and delete the archives its schedule no longer keeps";
+        "reindex" Change Reindex => databases::reindex, "Rebuild the PostgreSQL indexes built before an update of their extension, beside reads and writes";
+        "backup create" Create BackupCreate => backups::create, "Capture databases and key-value stores and keep them in the declared backup bucket until you remove them";
         "backup list" Read BackupList => backups::list, "List archives for the environment, including databases removed from the definition";
-        "backup test" Create BackupTest => backups::test, "Restore an archive or a live database into a temporary PostgreSQL instance and compare its inventory";
+        "backup test" Create BackupTest => backups::test, "Restore an archive or a live database into a temporary server and check what it holds";
         "backup remove" Change BackupRemove => backups::remove, "Plan the removal of one archive by its ID, such as one nobody can read, or remove it";
+        "backup restore" Change BackupRestore => backups::restore, "List what the supplier of a hosted database holds, plan its return to a backup or a time on a new server, or carry it out";
         "delivery" Replace Delivery => releases::deliver, "Deliver an exact GitHub revision and reconcile preview lifetimes", Answers::Each;
         "metrics" Create Metrics => telemetry::sample, "Sample hosts, containers, PostgreSQL, Redis and declared Prometheus endpoints";
         "cost" Read Cost => telemetry::cost, "Report provider catalog tariffs and optional account billing evidence";
         "telemetry query" ReadLocal Query => telemetry::query, "Read retained OpenTelemetry evidence or project a service or error report";
         "telemetry probe" Create Probe => telemetry::probe, "Probe an HTTP, TCP or TLS endpoint from this machine and retain the result";
         "telemetry slo" Change Evaluation => telemetry::evaluate, "Evaluate a service level objective against stored independent probes";
+        "telemetry alert" Change Thresholds => telemetry::alert, "Judge the declared limits of an environment on its stored metrics, and end the alerts of a subject that is gone";
         "telemetry releases" Change ReleaseImport => telemetry::import, "Import recorded release operations from a named environment into observation history";
         "telemetry retention" Replace Retention => telemetry::retain, "Show or change how long the observation history keeps each signal and probe checks";
     }

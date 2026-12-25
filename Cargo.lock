@@ -4097,6 +4097,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "google-cloud-oslogin-common"
+version = "1.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "033b92009d496044b4f0db5ee767e0bacf5581ddb0b061549faaca972c718e70"
+dependencies = [
+ "bytes",
+ "google-cloud-wkt",
+ "serde",
+ "serde_json",
+ "serde_with",
+]
+
+[[package]]
+name = "google-cloud-oslogin-v1"
+version = "1.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2debec74e0d1e79f400e71f3f2119557b11d572015be73159b24231e78ee42c5"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "google-cloud-gax",
+ "google-cloud-gax-internal",
+ "google-cloud-oslogin-common",
+ "google-cloud-wkt",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "tracing",
+]
+
+[[package]]
 name = "google-cloud-rpc"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9588,6 +9619,7 @@ dependencies = [
  "jiff 1.1.1",
  "nonempty-collections",
  "oci-spec",
+ "percent-encoding",
  "petgraph",
  "regex",
  "schemars 1.2.3",
@@ -9600,6 +9632,7 @@ dependencies = [
  "strum 0.28.0",
  "thiserror 2.0.24",
  "url",
+ "uuid",
  "zirbana-postgres",
  "zirbana-service-manager",
  "zirbana-telemetry",
@@ -9751,6 +9784,7 @@ dependencies = [
  "bollard-buildkit-proto",
  "bytes",
  "cargo-lock",
+ "cargo_metadata",
  "derive_more",
  "fs-err",
  "futures",
@@ -9940,6 +9974,8 @@ dependencies = [
  "google-cloud-billing-v1",
  "google-cloud-compute-v1",
  "google-cloud-monitoring-v3",
+ "google-cloud-oslogin-common",
+ "google-cloud-oslogin-v1",
  "google-cloud-wkt",
  "itertools 0.16.0",
  "jiff 1.1.1",
@@ -9970,11 +10006,13 @@ dependencies = [
  "genco",
  "globset",
  "heck",
+ "hex",
  "itertools 0.16.0",
  "rstest",
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "sha2",
  "strum 0.28.0",
  "syn 3.0.10",
  "tempfile",
@@ -10422,6 +10460,7 @@ dependencies = [
  "futures",
  "google-cloud-gax",
  "google-cloud-sql-v1",
+ "google-cloud-wkt",
  "ipnet",
  "itertools 0.16.0",
  "jiff 1.1.1",
@@ -10505,6 +10544,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "sqlx-sqlite",
+ "strum 0.28.0",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
@@ -10617,6 +10657,7 @@ dependencies = [
  "proptest",
  "rand 0.10.5",
  "rstest",
+ "schemars 1.2.3",
  "secrecy",
  "serde",
  "serde_json",
@@ -10721,6 +10762,7 @@ dependencies = [
  "itertools 0.16.0",
  "oci-client",
  "oci-spec",
+ "rcgen",
  "reqwest",
  "rstest",
  "secrecy",
@@ -10733,6 +10775,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "uuid",
  "zirbana-docker-tests",

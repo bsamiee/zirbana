@@ -45,10 +45,13 @@ async fn prepare(mut machine: Machine) -> Result<Host, Box<dyn Error>> {
 - Where no Docker was, `docker::prepare` first writes the file you name as its receipt. An update writes none
 - `docker::remove` removes Docker's packages, its repository and the receipt. Images, volumes, settings and the group stay
 - Call `docker::remove` only where the receipt exists and the containers are gone. It can be repeated
+- `Registries::allow` lets Docker reach registries over HTTP or with a certificate of your authority, and keeps its other settings
 - `sysctl::reconcile` sets kernel settings and keeps them in `/etc/sysctl.d/<owner>.conf`
 - Kernel settings you take out leave that file, and keep their value until the host restarts
 
 Show `Installation::changes` before `prepare` runs them. `Update` replaces a Docker that is older than the release you state or lacks its client, which restarts it and stops the containers. `AddToGroup` lets the login act as root on that host through Docker.
+
+`Registries::allow` writes `/etc/docker/certs.d/<host>/ca.crt`, or `insecure-registries` into `/etc/docker/daemon.json`, which Docker reloads without a restart. When Docker does not take them up, the former `daemon.json` returns. Afterwards root alone reads that file, which can hold the password of a proxy. `Registries::missing` shows beforehand what a host lacks.
 
 When a step fails, `PreparationError` names it and earlier steps stay. Observe again and prepare what is left.
 

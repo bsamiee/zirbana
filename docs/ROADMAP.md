@@ -78,12 +78,11 @@ Done when a second developer runs `up` and a clean runner runs `apply` from the 
 
 Media pipeline needs `ffmpeg`, AI product needs native libraries, and companies with internal packages need a token during installation. Each has to build outside Zirbana.
 
-Works: Node with four package managers, Python with uv, .NET, Rust, static files and images by digest (`containers/build/ecosystems`), from the exact working tree and with one digest for equal inputs.
+Works: Node with four package managers, Python with uv, .NET, Rust, static files and images by digest (`containers/build/ecosystems`), from the exact working tree and with one digest for equal inputs. `secrets` of a source names the token of a private package registry, which install and build steps read and which stays out of image, definition and provenance.
 
-Within reach: `Application.secrets` mounts a secret into install and build steps and keeps it out of image, definition and provenance. `Application.images` replaces the base images. Neither has a field in the definition. `Builder::solve` accepts any Dockerfile.
+Within reach: `Application.images` replaces the base images and has no field in the definition. `Builder::solve` accepts any Dockerfile.
 
 Missing:
-- Build secrets, taken from the [secret sources](#013-secret_sources)
 - System packages, base images and a team's own Dockerfile as a source
 - Python projects locked by pip or Poetry
 - Faults in the folder of one app that hold back that app alone. They fail the plan of every app that needs a build
@@ -96,13 +95,13 @@ Ledger, analytics and every team with a growing database need data on a disk of 
 
 Works: declared disks are ordered, grown, captured and attached (`deployment/storage.rs`) and stay blank devices. All data lives on the root disk, whose size cannot be stated. Deployed processes keep files only in folders that their image declares as volumes. Each service reserves a fixed amount of memory (`infrastructure/placement/catalog.rs`). Containers have no limit, and placement does not count them.
 
-Within reach: `BlockDevice::observe` in `hosts/machine/facts/storage.rs` finds an attached disk on its host. `BootDisk` and `DiskKind` in `cloud/compute` hold size, type and throughput, and orders leave them at their defaults. `containers/docker` mounts volumes and limits memory and processors.
+Within reach: `BlockDevice::observe` in `hosts/machine/facts/storage.rs` finds an attached disk on its host. `BootDisk` in `cloud/compute` holds size, type and throughput, and orders leave it at its defaults. `containers/docker` mounts volumes and limits memory and processors.
 
 Missing:
 - Declared disks that are formatted, mounted at boot and grown together with their filesystem
 - Declared volumes on a disk, mounted in processes, containers and service instances, with placement that keeps them together
 - Memory, processors, settings and volume per service instance
-- Limits for containers, and memory and ports that other programs of a host hold, counted by placement
+- Limits for containers, counted by placement
 - Plans that name the files a container loses when it moves to another machine
 
 Done when PostgreSQL runs on a declared disk, the disk grows without a restart, and a replaced machine opens the same database from it.
@@ -124,17 +123,17 @@ Done when a killed process, a restarted Docker and a rebooted machine each serve
 
 Archives that nobody can put into service protect no company. Ledger, marketplace and tenant SaaS answer for their data to others.
 
-Works: timers on the machine archive PostgreSQL without a client, and `backup test` rehearses a restore in an isolated server (`deployment/continuity.rs`). No command returns an archive to service. `backup remove` deletes a chosen one. After a volume is lost, its service starts again only once `destroy --delete` gave its data up.
+Works: timers on the machine archive PostgreSQL and `kv()` without a client, and `backup test` rehearses a restore in an isolated server (`deployment/continuity.rs`). No command returns an archive to service. `backup remove` deletes a chosen one. After a volume is lost, its service starts again only once `destroy --delete` gave its data up.
 
-Within reach: `Server::recover` restores an archive beside the live database, and `Server::switch` exchanges both names in one transaction (`databases/postgres/docker/backup.rs`). `copy_dataset` in `databases/valkey/snapshot.rs` copies a live `kv()` server, and a new server starts from the copy. `Capture::retain_until` in `storage/backup` locks an archive. Every object at a supplier holds the ID of its order as a mark (`cloud/accounts/supplier.rs`).
+Within reach: `Server::recover` restores an archive beside the live database, and `Server::switch` exchanges both names in one transaction (`databases/postgres/docker/backup.rs`). `Engine::recover` puts an archive back into a `kv()` server and keeps its former data (`databases/valkey/container.rs`). `Capture::retain_until` in `storage/backup` locks an archive.
 
 Missing:
-- `backup restore`, which shows what differs, pauses writers and relay, exchanges the databases and keeps the former one until a stated end
+- `backup restore` for databases and `kv()`, which shows what differs, pauses writers and relay, exchanges the data and keeps the former one until a stated end
 - Restores onto a new machine after the old one is gone
-- Archives of `kv()`, declared volumes and buckets, and a warning for durable data without any
-- Retention by age, manual archives counted apart, a lock, and a credential for deletion that writers do not hold
-- Receipts of relayed messages kept as long as the oldest archive. They last one day, and an older restore can repeat or lose messages
-- Environments whose state is lost, taken back from the marks of their objects and from volumes without a known password
+- Archives of declared volumes and buckets, and a warning for durable data without any
+- Lock on archives, and a credential for deletion that writers do not hold
+- Refusal of an archive older than the receipts of relayed messages, which last the `retention` of their queue. It can repeat or lose messages
+- Volumes of an environment whose state is lost, opened without the passwords it held. `mark` takes back only the machines and disks under them
 
 Done when the only machine is deleted at its supplier, and one `apply` and one restore bring back every app with the data of the last archive.
 
@@ -201,7 +200,7 @@ Within reach: `Timing::Calendar` in `hosts/service-manager/schedule.rs` runs a p
 Missing:
 - Schedules for processes and daemons, with a time limit and rules for overlap and missed runs
 - One record per due time with exit status and output, readable after its container is gone
-- Processes and containers that run on request with the same record, a failed `release` or seed task among them
+- Processes and containers that run on request with the same record
 
 Done when an export runs at 02:00 in Vienna with no client, a run missed during a reboot follows it once, and one command lists the last ten runs with their output.
 
@@ -209,9 +208,9 @@ Done when an export runs at 02:00 in Vienna with no client, a run missed during 
 
 Nobody can say what happened last night, as nothing is collected while no client is attached.
 
-Works: `observability/telemetry` receives, stores and queries OTLP and keeps a sending queue across restarts. `metrics` takes one sample into a file on the operator's computer. Deployed apps get the variables of a declared collector. Each copy of an app keeps one log file of 50 MB, and `logs` cannot reach a replaced one.
+Works: `observability/telemetry` receives, stores and queries OTLP and keeps a sending queue across restarts. `metrics` takes one sample into a file on the operator's computer. Deployed apps get the variables of a declared collector, with headers whose values are secrets. `telemetry serve --otlp` passes on what it receives. Each copy of an app keeps one log file of 50 MB, and `logs` cannot reach a replaced one.
 
-Within reach: `Destinations::headers` authenticates to a receiver, and no definition can state a header, which Grafana Cloud, Datadog and Honeycomb require. `ServiceManager::logs` streams the journal of a daemon. `Schema::statistics` in `messaging/jobs` reads depth, age, lag and dead jobs in one query.
+Within reach: `ServiceManager::logs` streams the journal of a daemon. `Schema::statistics` in `messaging/jobs` reads depth, age, lag and dead jobs in one query.
 
 Missing:
 - Collector on each machine for samples, container output, journals and declared Prometheus endpoints, with a queue that survives a restart
@@ -228,12 +227,12 @@ Done when a colleague reads the log of a container that earlier releases replace
 
 Every company needs a call when a route, a backup or a payout fails.
 
-Works: `observability/monitoring` probes HTTP, TCP and TLS, evaluates availability and burn rates, and delivers to a webhook until it is accepted. All of it runs once for each `telemetry slo` that a person starts. Failed backups are a line in the journal of their machine.
+Works: `observability/monitoring` probes HTTP, TCP and TLS, evaluates availability and burn rates, and delivers to a webhook until it is accepted. `alert` in an environment states a limit on a stored metric, and `telemetry alert` judges it for each series. All of it runs once for each `telemetry slo` or `telemetry alert` that a person starts. Failed backups are a line in the journal of their machine.
 
-Within reach: `ThresholdRule` and `MonitoringStore::evaluate_series` judge any series above, below or absent. `Proxy::certificates` reads the certificate that each name serves. `RelayGroup::failures` holds what each relay cannot deliver, and nothing reads it.
+Within reach: `Proxy::certificates` reads the certificate that each name serves. `RelayGroup::failures` holds what each relay cannot deliver, and nothing reads it.
 
 Missing:
-- Objectives, rules and receivers in the definition, evaluated on the team's machines
+- Objectives and receivers in the definition, and evaluation on the team's machines
 - Rules that hold unless changed: unreachable route, late backup, ending certificate, full disk, dead job, stuck relay, process in a restart loop
 - Probes of public routes from another machine
 - PagerDuty, Slack and mail beside the webhook, by severity
@@ -263,7 +262,7 @@ Done when an operator finds a failed payout by its order, reads the cause and re
 
 Shop, marketplace and ledger may charge a card once, whatever crashes in between.
 
-Works: every SDK sends a job inside the app's transaction. In TypeScript, Python and Rust recorded steps are read back after a crash (`messaging/jobs/workflow.rs`). Keys prevent a second job only while the first one is unfinished.
+Works: every SDK sends a job inside the app's transaction. Recorded steps are read back by name after a crash, also side by side and inside one another (`messaging/jobs/workflow.rs`). Steps, signals, schedules and streams are the same in TypeScript, Python, .NET and Rust. Keys prevent a second job only while the first one is unfinished.
 
 Within reach: `Delivery::complete_in_transaction`, `step_in_transaction` and `idempotency_key` commit app data with a job and name an outside effect alike on every attempt. Rust alone offers them, over SQL that workers of every language may call.
 
@@ -271,7 +270,7 @@ Missing:
 - Those operations in TypeScript, Python and .NET
 - Keys that stay taken for a stated time after their job ended
 - Unknown outcome for a step whose reply was lost, with the supplier's receipt and a lookup before any repeat
-- Steps, signals, schedules and streams in .NET, and steps that run side by side
+- Records that name the enclosing step, so that an inner step can share its name with a later one
 
 Done when a worker is killed at each point between a charge and its record, and the supplier's test account shows one charge per order.
 
@@ -304,7 +303,6 @@ Missing:
 - Security and Docker updates and the reboot they need, in a stated window and one machine at a time
 - Host firewall from the same routes and operators as the provider's, which keeps the session that changes it
 - Packages, files and kernel settings that a team states
-- Releases that the state forgets once no rollback can reach them, as it keeps every one
 
 Needs the [controller](#022-controller) for the window and [lasting routes](#016-lasting_routes) for the reboot.
 
@@ -370,7 +368,6 @@ Within reach: `Server::dump`, `Server::recover` and `copy_dataset` copy a live d
 Missing:
 - Addresses per checkout and app, apart from the port a program listens on
 - Data of one checkout in another
-- Removal of generated files of an app that is gone
 
 Done when a second checkout of the example serves beside the first in one browser, with a copy of its data.
 
@@ -378,7 +375,7 @@ Done when a second checkout of the example serves beside the first in one browse
 
 Works: TypeScript, Python and .NET tests get an isolated PostgreSQL database with the declared schema, roles and extensions (`deployment/development/fixtures.rs`). It holds no queue, so a test cannot call `send`. Each test process starts its own server.
 
-Within reach: the lease protocol decodes every kind of request. `MemoryQueue` in `messaging/jobs` runs a handler without a database, and `Fixture` in `databases/postgres` serves Rust.
+Within reach: the lease protocol decodes every kind of request. `MemoryQueue` in `messaging/jobs` runs a handler without a database, and `Fixture` in `databases/postgres` serves Rust, also with a server that stops, crashes and starts again (`Isolation::Durable`).
 
 Missing:
 - Buckets, caches, `kv()`, queues and streams with the access of the deployed app
@@ -386,7 +383,7 @@ Missing:
 - One server for all processes of a test run
 - Docker or the Mac guest started on demand, as `up` does it
 - Rust fixtures from the generated resource
-- Fixtures that keep their data through a stop, for tests of a crash
+- Servers that keep their data through a stop or a crash, asked for in TypeScript, Python and .NET
 
 Done when the suite of an app with a queue, a bucket and a cache runs in parallel processes against one set of servers and leaves nothing behind.
 
@@ -394,14 +391,16 @@ Done when the suite of an app with a queue, a bucket and a cache runs in paralle
 
 TypeScript, Python, C# and Rust are the target languages of the brief. No company depends on one of them, so this entry waits for the others.
 
-Works: definitions in TypeScript and Python, app readers in five targets, named SQL queries in Node and Python. Payloads arrive without a type outside Rust.
+Works: definitions in TypeScript and Python, app readers in five targets, named SQL queries in Node and Python. `message` on a queue or stream states its type as a JSON Schema, and the readers of TypeScript, Python and C# apps give it to `send` and `job.payload` (`definition/configuration/messages.rs`).
 
 Within reach: `Project::from_json` compiles a document from any program, and no command accepts one. `statements::describe` in `databases/postgres` returns the types of a query without a language. `zirbana-resources` and the .NET package read a connection in a library that has no definition.
 
 Missing:
 - Definitions in C# and Rust, and a document as input for programs that create tenants or cells
 - Named queries in Rust and .NET
-- Message types on a queue, checked by sender and receiver
+- Every query of an app with a repeated column or a clashing row type, named by one run of `generate`
+- Messages checked against their declared type as they are sent and received. Today the type checker of an app alone refuses a wrong one
+- Message schemas with `$ref` and `additionalProperties`, and typed connections for Rust, JavaScript and browser apps
 - Shared connection types for TypeScript and Python libraries
 
 Done when a C# team declares, deploys and tests a backend with a typed queue without a file in another language.
@@ -469,7 +468,7 @@ Within reach: `Proxy::restore` returns the earlier routes. `observability/teleme
 
 Missing:
 - Observation after the switch, in which errors, latency or restarts return the app to its predecessor
-- Batches, for apps that cannot run twice at once because of memory, a GPU, a volume or database connections
+- Batches, for apps that cannot run twice at once because of memory, a GPU, a volume or database connections. Plans count the copies without a direct connection (`ServerSpec::unserved_copies`), and `deployment/apply/releases.rs` still starts all at once. It has to start as many as are served, and stop as many old ones before the next
 - Time to drain connections apart from the time to stop
 - Release of one environment as the input of another, with that environment's settings, routes and approval
 
@@ -483,7 +482,7 @@ Marketplace, tenant SaaS, shop and developer platform change tables that never r
 
 Works: `databases/postgres/schema` compares catalogs, shows each statement with the locks PostgreSQL took in a trial, builds indexes concurrently and validates constraints later. Renames count as a drop and a creation, and approving one loses the data. Approval covers a kind of change for the whole database. Any schema change ends the possibility to roll back.
 
-Within reach: `Server::repack` rewrites a table online, and `vacuum_priorities` lists what needs it. `extension_indexes` and `rebuild_indexes` find and rebuild what an extension update left behind (`databases/postgres/maintenance.rs`).
+Within reach: `Server::repack` rewrites a table online, and `vacuum_priorities` lists what needs it. Both are in `databases/postgres/maintenance.rs`.
 
 Missing:
 - Renames that keep the object, and approval for one object at a time
@@ -491,7 +490,7 @@ Missing:
 - Backfills in committed ranges that report progress and resume
 - Rollback across additions that the earlier release tolerates
 - Sizes, disk needs and a window for long work
-- Partitions that are made and retired, and indexes rebuilt after an extension update that asks for it
+- Partitions that are made and retired
 
 Done when a column of a large table is renamed and filled under load, no query waits longer than the stated lock time, and both releases work until the old one is gone.
 
@@ -514,11 +513,10 @@ Done when a table dropped at 14:03 is back as of 14:02, and a killed primary is 
 
 ### [04.7]-[QUEUES_ACROSS_MACHINES]
 
-Works: the relay moves committed messages between databases of one machine. `OutboxRelay::with_destination` in `messaging/jobs` accepts any PostgreSQL server with TLS, and `Binding` in `deployment/worker.rs` gives it a port without a host.
+Works: the relay moves committed messages between databases of one machine. It reads its routes from the queues of its source and follows a changed destination without a restart. `OutboxRelay::with_destination` in `messaging/jobs` accepts the login of any PostgreSQL server with TLS, and `Login` in `deployment/worker.rs` gives it a port without a host. A plan that parts a queue from a sender that stays is refused (`Schedule::parted` in `infrastructure/placement`).
 
 Missing:
 - Delivery between machines and to a hosted database
-- Routes that a relay reads from the queues of its databases, which already state them
 - Queues moved to another database with their receipts, steps, delays and positions
 
 Needs [private paths](#041-private_paths).
@@ -536,7 +534,6 @@ Within reach: `Build.cache` in `containers/build` reads and writes a cache in th
 Missing:
 - Builders apart from the serving machines: another machine, this computer or an address
 - Cache beside the declared `registry`
-- Registries on a company network, with a certificate of its own authority
 - Images kept in the registry while a release needs them, and removed afterwards
 - Copies into the registry of another environment
 
@@ -573,7 +570,7 @@ Within reach: `BucketSpec.versioned` keeps versions, and no field sets it.
 
 Missing:
 - Routes to buckets, and the public address among the values of the app
-- Allowed browser origins, signed uploads in parts and signed downloads
+- Signed uploads in parts and signed downloads
 - Second copy of each object on another disk
 
 Needs [program values](#012-program_values) and [entrances](#042-entrances).
@@ -717,16 +714,18 @@ Changing suppliers while the app keeps its request is a promise of the brief. No
 
 ### [06.1]-[HOSTED_POSTGRES]
 
-Works: `databases/managed-databases` orders, resizes, restores and removes servers at RDS, Cloud SQL, Azure and DigitalOcean. Definitions price all four and deploy DigitalOcean alone, without schema, queues, streams or extensions on a new server (`deployment/hosted.rs`). `operators` states the address ranges that reach it, and without them it is open to all.
+Works: `databases/managed-databases` orders, resizes, restores and removes servers at RDS, Cloud SQL, Azure and DigitalOcean. Definitions price and deploy all four, without schema, queues, streams or extensions on a new server (`deployment/hosted.rs`). Each server admits the machines of its apps, and `admits` adds ranges and the computer that applies. RDS admits by the security groups you state.
 
-Within reach: the same library admits a Droplet by its ID and takes a private network, standby nodes and disk size, lists backups and creates a server from one or from a moment. No deployment passes any of it.
+Within reach: the same library takes a private network, standby nodes and disk size. No deployment passes any of it.
 
 Missing:
-- Servers that admit the machines of their environment without a stated range, and nobody else
-- All four suppliers, with a pooler where the supplier has none and an administrator the engine draws and records
+- Pooler where the supplier has none, and a verified connection to Azure
+- Security groups for RDS that admit the machines of its apps
+- Password of the administrator for `existing` and `adopt` at Cloud SQL and Azure
 - Schema, queues and streams on a hosted server. Queues need PostgreSQL 19
-- Place where hosted schemas are compared: a server the engine starts elsewhere, or a scratch database on the same server. This is open
-- Restore of a hosted server, and its apps moved over
+- Comparison of a declared schema in a scratch database on the hosted server, as [decided](design/postgresql.md#08-not_built)
+- Former server of a `backup restore` (`deployment/continuity/restoration.rs`), removed with `destroy --delete`. State keeps its ID and nothing reads it. The plan also lacks the price of the new server and how far back its supplier's log reaches
+- Return of a server that is already deleted, from the final backup of Cloud SQL or RDS or within the five days of Azure
 - Databases that the team runs elsewhere, by address and secret
 - One trial of each operation on a real account
 
@@ -768,17 +767,16 @@ Done when a database under load moves to a hosted server and back, writers pause
 
 Teams that replace Terraform arrive with an account and have to begin with what is there.
 
-Works: `existing` and `adopt` take one object by its ID, after a plan that lists what the account holds. Orders of machines, disks, networks and databases follow the published interfaces of their suppliers, and none was ever sent to a real account.
+Works: `existing` and `adopt` take one object by its ID, after a plan that lists what the account holds. With `mark`, `adopt` takes back an object whose environment lost its state. Orders of machines, disks, networks and databases follow the published interfaces of their suppliers, and none was ever sent to a real account.
 
 Within reach: `Supplier::survey` in `cloud/accounts` and `Stock::survey` in `cloud/compute` list everything in an account with its owner, and only a first adoption calls them. `AssumeRole` in `cloud/accounts/aws.rs` reaches a role in another account.
 
 Missing:
 - Command that lists an account and writes declarations for it
-- Accounts by name, each with its kind of login. Another account cannot use the login of the computer, and no login is a user-assigned identity of Azure
+- Accounts by name, each with its kind of login. Another account cannot use the login of the computer
 - Resources that Zirbana has no model for, with plan, drift and removal
-- Rules of an organization: OS Login at Google Cloud, Trusted Launch at Azure, open capacity reservations at AWS
-- Regional disks and global addresses, which are listed and cannot be managed
-- Quotas of disks, addresses and snapshots before an order
+- Orders into a targeted capacity reservation at AWS
+- Quotas that the boot disk and public address of a new machine take, those that a growing disk or an image takes, and those of provisioned IOPS and throughput
 
 Done when an account with ten servers, a network and a zone becomes a definition whose first plan changes nothing.
 
@@ -786,12 +784,10 @@ Done when an account with ten servers, a network and a zone becomes a definition
 
 Media pipeline sells renditions and AI product sells answers. Both must know what one costs.
 
-Works: plans price machines and databases, and one unpriced disk makes the total unknown. `cost` reads the bill of whole accounts at AWS, Azure and DigitalOcean (`cloud/costs`). Neither was ever compared with a real bill.
-
-Within reach: `Catalog::storage_prices` in `cloud/compute` prices disks at AWS, Google Cloud and DigitalOcean. `cloud/costs/charges/google.rs` reads Google's export once a definition names its table. `set_renewal` ends or renews a prepaid term at Hostinger.
+Works: plans price machines, disks and databases, and one object without a price makes the total unknown. `cost` reads the bill of whole accounts at AWS, Azure, DigitalOcean and Google Cloud (`cloud/costs`). Neither was ever compared with a real bill.
 
 Missing:
-- Prices of disks, addresses, buckets, zones and traffic, and the difference that a resize or removal makes
+- Prices of addresses, buckets, IOPS and throughput of disks, zones and traffic, and the difference that a resize or removal makes
 - Charges joined with recorded objects, by app and environment, with the rest named
 - Budget with a forecast and an alert, checked in the plan
 - Cost per unit of use, joined with [metering](#055-payments_and_metering)
@@ -916,9 +912,12 @@ Tenant SaaS and ledger are complete.
 
 Works: each environment has its own machines, stores and secrets, and restates what it shares with others. Programs can create environments, as a definition is code. Nothing relates one to another.
 
+Within reach: `RecordedAddress` in `definition/project/reference.rs` names an object of another backend with its environment and revision.
+
 Missing:
 - One declaration for many cells, with what differs
-- References to an output of another backend, which its producer keeps while somebody refers to it
+- Field of a definition that takes such an address, with the output read from the producer's state at that revision
+- Record at the producer of who refers to an object, which keeps the object and its revision until the last reference is gone
 - Releases that proceed cell by cell and stop at the first that fails its judgment
 - Commands and reports over all cells
 
@@ -1014,21 +1013,21 @@ Done when a faulty update stops at its first stage, and the rest of the fleet ne
 
 No company of the brief needs these capabilities. Each waits for the event that brings it in.
 
-| [INDEX] | [CAPABILITY]                                         | [EVENT]                                              |
-| :-----: | :--------------------------------------------------- | :--------------------------------------------------- |
-|  [01]   | Kubernetes, K3s and hosted compute                   | Team that must run in a cluster it does not own      |
-|  [02]   | OVHcloud, Scaleway, Vultr, Linode                    | Team that orders there, as `ssh` runs their servers  |
-|  [03]   | SQS, Pub/Sub, Service Bus, Cloudflare Queues         | Consumer that already reads from one                 |
-|  [04]   | GitLab and Forgejo                                   | Team whose code is there                             |
-|  [05]   | SMS and feature flags                                | Company that names them                              |
-|  [06]   | Signed images, scans and their policy                | Audit that asks for evidence beyond a digest         |
-|  [07]   | Relationship authorization, child workflows          | Rights or runs that an app cannot keep in its tables |
-|  [08]   | Google Cloud Storage and Azure Blob for app buckets  | App that needs one, as both serve state and backups  |
-|  [09]   | ElastiCache, Memorystore, Upstash, cluster mode      | Cache larger than one server                         |
-|  [10]   | RFC 2136, zone transfer, DNSSEC                      | Domain that stays on a company's own name servers    |
-|  [11]   | IPv6 inside networks, NetBird routes, peering owners | Network that a team cannot address otherwise         |
-|  [12]   | Provider load balancers, private endpoints, Envoy    | Traffic beyond what entrances take                   |
-|  [13]   | RustFS, Garage, Neon, Supabase                       | Guarantee that a supported supplier lacks            |
-|  [14]   | Public status page                                   | Customer that asks for one                           |
+| [INDEX] | [CAPABILITY]                                        | [EVENT]                                              |
+| :-----: | :-------------------------------------------------- | :--------------------------------------------------- |
+|  [01]   | Kubernetes, K3s and hosted compute                  | Team that must run in a cluster it does not own      |
+|  [02]   | OVHcloud, Scaleway, Vultr, Linode                   | Team that orders there, as `ssh` runs their servers  |
+|  [03]   | SQS, Pub/Sub, Service Bus, Cloudflare Queues        | Consumer that already reads from one                 |
+|  [04]   | GitLab and Forgejo                                  | Team whose code is there                             |
+|  [05]   | SMS and feature flags                               | Company that names them                              |
+|  [06]   | Signed images, scans and their policy               | Audit that asks for evidence beyond a digest         |
+|  [07]   | Relationship authorization, child workflows         | Rights or runs that an app cannot keep in its tables |
+|  [08]   | Google Cloud Storage and Azure Blob for app buckets | App that needs one, as both serve state and backups  |
+|  [09]   | ElastiCache, Memorystore, Upstash, cluster mode     | Cache larger than one server                         |
+|  [10]   | RFC 2136, zone transfer, DNSSEC                     | Domain that stays on a company's own name servers    |
+|  [11]   | IPv6 in new subnets outside AWS, peering owners     | Network that a team cannot address otherwise         |
+|  [12]   | Provider load balancers, private endpoints, Envoy   | Traffic beyond what entrances take                   |
+|  [13]   | RustFS, Garage, Neon, Supabase                      | Guarantee that a supported supplier lacks            |
+|  [14]   | Public status page                                  | Customer that asks for one                           |
 
 Clusters are a target in the scope of the brief, and the code has no trace of them.

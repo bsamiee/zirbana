@@ -1,3 +1,4 @@
+use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 
@@ -75,7 +76,7 @@ impl Catalog for Account {
         Ok(offers.collect())
     }
 
-    async fn storage_prices(&self, kind: Option<&str>, _: Timestamp) -> Result<Vec<Price>, ProviderError> {
+    async fn storage_prices(&self, kind: Option<&str>, _: NonZero<u64>, _: Timestamp) -> Result<Vec<Price>, ProviderError> {
         let region = match self.location().zone.as_deref() {
             Some(name) => price_region(&zones(&Client::new(self.config())).await?, name)?.to_owned(),
             None => self.region()?.to_owned(),

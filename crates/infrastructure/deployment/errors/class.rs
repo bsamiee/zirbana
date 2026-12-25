@@ -100,7 +100,7 @@ pub(super) fn build(error: &BuildError) -> FailureClass {
         BuildError::Io(source) | BuildError::Source(SourceError::Io(source)) => source.into(),
         BuildError::Registry(source) => registry(source),
         BuildError::Docker(source) => docker(source),
-        BuildError::Source(_) | BuildError::Ecosystem(_) | BuildError::Secret { .. } | BuildError::Unoffered { .. } => FailureClass::Refused,
+        BuildError::Source(_) | BuildError::Ecosystem(_) | BuildError::Command { .. } | BuildError::Secret { .. } | BuildError::Unoffered { .. } => FailureClass::Refused,
         _ => FailureClass::Unavailable,
     }
 }
@@ -195,7 +195,7 @@ pub(super) fn export(error: &DeliveryError) -> FailureClass {
 
 pub(super) const fn removal(error: &RemovalError) -> FailureClass {
     match error {
-        RemovalError::Drift | RemovalError::Changed(_) | RemovalError::DifferentEngine { .. } => FailureClass::Retry,
+        RemovalError::Stale { .. } => FailureClass::Retry,
         RemovalError::Deploying(_) | RemovalError::Refused(_) => FailureClass::Refused,
     }
 }

@@ -3,6 +3,7 @@
 
 use core::error::Error;
 use core::mem::discriminant;
+use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
@@ -19,12 +20,12 @@ use itertools::Itertools;
 use reqwest::{Method, StatusCode, Url};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{Mutation, Native, Path};
-use zirbana_accounts::{Location, Observation, Provider, ProviderError, Scope, Supplier, azure, digitalocean, google, http};
+use zirbana_accounts::compute_engine::{self, Native, Path};
+use zirbana_accounts::{Location, Observation, Provider, ProviderError, Scope, azure, digitalocean, google, http};
 use zirbana_accounts_tests::{Bytes, Cloud, Internet, Loss, Outcome, Reply, Request, Shelf, bought, converges, google_key, keeps_the_contract, online, reply, swept};
 use zirbana_faults::{Fault, Line};
 use zirbana_virtual_networks::networks::Reach;
-use zirbana_virtual_networks::resources::{Connection, Firewall, IngressRule, NatGateway, Network, Peering, Ports, Protocol, Segment, Subnet, TimeoutSeconds, Translation};
+use zirbana_virtual_networks::resources::{Connection, Firewall, IngressRule, Network, Peering, Ports, Protocol, Segment, Subnet, TimeoutSeconds, Translation};
 use zirbana_virtual_networks::topology::{NatSpec, NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
 
@@ -34,7 +35,7 @@ const SETTLES: Duration = Duration::from_mins(5);
 const DENIED: [(&str, &[&str]); 4] = [("22", &["0.0.0.0/1", "128.0.0.0/1"]), ("443", &["198.51.100.9/32"]), ("8000-8050", &["0.0.0.0/0"]), ("8051-8100", &["0.0.0.0/0"])];
 
 fn spec(range: &str) -> Outcome<NetworkSpec> {
-    Ok(NetworkSpec { owner: Uuid::new_v4(), source: Source::Create, prefixes: BTreeSet::from([range.parse()?]), subnets: BTreeMap::new(), peers: BTreeSet::new(), ingress: None })
+    Ok(NetworkSpec { owner: Uuid::new_v4(), source: Source::Create, prefixes: BTreeSet::from([range.parse()?]), ipv6: false, subnets: BTreeMap::new(), peers: BTreeSet::new(), ingress: None })
 }
 
 fn rule(port: u16, source: &str) -> Outcome<IngressRule> { Ok(IngressRule { protocol: Protocol::Tcp(port.into()), source: source.parse()? }) }
@@ -45,6 +46,14 @@ fn shop(networks: Arc<dyn Networks>, subnets: &[&str]) -> Outcome<impl Fn(Option
     Ok(move |ingress: Option<&[IngressRule]>| {
         let ingress = ingress.map(|rules| rules.iter().copied().collect());
         Topology::new([("shop".to_owned(), Arc::clone(&networks), NetworkSpec { ingress, ..shop.clone() })], BTreeMap::new())
+    })
+}
+
+fn placed(networks: Arc<dyn Networks>, subnet: SubnetSpec) -> Outcome<impl Fn(&str) -> Outcome<Topology>> {
+    let shop = NetworkSpec { ingress: Some(BTreeSet::from([rule(22, "203.0.113.7/32")?])), ..spec("10.20.0.0/16")? };
+    Ok(move |range: &str| {
+        let subnets = BTreeMap::from([("10.20.1.0/24".parse()?, SubnetSpec::default()), (range.parse()?, subnet.clone())]);
+        Ok(Topology::new([("shop".to_owned(), Arc::clone(&networks), NetworkSpec { subnets, ..shop.clone() })], BTreeMap::new())?)
     })
 }
 
@@ -62,18 +71,34 @@ fn project() -> Outcome<google::Project> {
     Ok(google::Project { client, id: "shop".to_owned(), location: Location { region: Some("europe-west1".to_owned()), zone: None } })
 }
 
+fn translated(networks: &dyn Networks) -> Option<NatSpec> {
+    let size = (Scope::provider(networks) == Provider::Digitalocean).then_some(NonZero::<u64>::MIN);
+    networks.nat_gateways().map(|_| NatSpec { size, ..NatSpec::default() })
+}
+
 async fn network(networks: &dyn Networks, range: &str) -> Outcome<Observation<Network>> { bought::<Network>(networks, &spec(range)?, Uuid::new_v4()).await }
 
 async fn keep_the_contract(internet: &Internet, networks: &dyn Networks) -> Outcome {
     let prefix = "10.20.1.0/24".parse::<IpNet>()?;
     keeps_the_contract::<Network, _>(internet, networks, async || spec("10.20.0.0/16"), |spec| spec).await?;
-    keeps_the_contract::<Subnet, _>(internet, networks, async || network(networks, "10.20.0.0/16").await, |held| Segment { network: &held.identity.id, prefix, location: None }).await?;
+    keeps_the_contract::<Subnet, _>(internet, networks, async || network(networks, "10.20.0.0/16").await, |held| Segment { network: &held.identity.id, prefix, ipv6: false, location: None }).await?;
     let ends = async || Ok((network(networks, "10.20.0.0/16").await?, network(networks, "10.30.0.0/16").await?));
     keeps_the_contract::<Peering, _>(internet, networks, ends, |(near, far)| Connection { network: &near.identity.id, remote: &far.identity.id, peer: &far.observed, accepts: false }).await
 }
 
+async fn gateways_keep_the_contract(internet: &Internet, networks: &dyn Networks, size: Option<NonZero<u64>>, addresses: &BTreeSet<Ipv4Addr>) -> Outcome {
+    let place = async || {
+        let network = network(networks, "10.20.0.0/16").await?;
+        let subnet = bought::<Subnet>(networks, Segment { network: &network.identity.id, prefix: "10.20.1.0/24".parse()?, ipv6: false, location: None }, Uuid::new_v4()).await?;
+        Ok((network, subnet, addresses.clone()))
+    };
+    let gateways = networks.nat_gateways().ok_or("the provider has no NAT gateways")?;
+    let timeouts = TimeoutSeconds::default();
+    keeps_the_contract(internet, gateways, place, |(network, subnet, held)| Translation { network: &network.identity.id, subnet: &subnet.identity.id, size, addresses: held, timeouts }).await
+}
+
 async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
-    let nat = networks.nat_gateways().map(|_| NatSpec { size: NonZero::new(1), ..NatSpec::default() });
+    let nat = translated(&*networks);
     let place = |range: &str, outward: Option<NatSpec>, ingress| {
         Ok::<_, Box<dyn Error>>(NetworkSpec { subnets: BTreeMap::from([(range.replace("0.0/16", "1.0/24").parse()?, SubnetSpec { nat: outward, ..SubnetSpec::default() })]), ingress, ..spec(range)? })
     };
@@ -136,7 +161,7 @@ async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
     built().await?;
     let key = ResourceKey { part: Part::Network, network: "shop".to_owned() };
     let shop_id = declared.observe(declared.keys()).await?.get(&key).ok_or("the shop has no network")?.identity.id.clone();
-    let by_hand = bought::<Subnet>(&*networks, Segment { network: &shop_id, prefix: "10.20.9.0/24".parse()?, location: None }, Uuid::new_v4()).await?;
+    let by_hand = bought::<Subnet>(&*networks, Segment { network: &shop_id, prefix: "10.20.9.0/24".parse()?, ipv6: false, location: None }, Uuid::new_v4()).await?;
     internet.written();
     let kept = settle(&nothing, Some(&declared)).await;
     assert!(kept.is_err_and(|error| error.to_string().contains(&by_hand.identity.id)), "the refusal names what somebody else made inside the network");
@@ -146,7 +171,30 @@ async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
         "nothing goes while the network holds what somebody else made"
     );
     internet.reset().await?;
-    converges(internet, built, async |()| Ok(settle(&nothing, Some(&declared)).await.map(drop)?), async |()| held().await).await
+    converges(internet, built, async |()| Ok(settle(&nothing, Some(&declared)).await.map(drop)?), async |()| held().await).await?;
+    moves_a_range(internet, Arc::clone(&networks)).await
+}
+
+async fn moves_a_range(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
+    let declared = placed(Arc::clone(&networks), SubnetSpec { nat: translated(&*networks), ..SubnetSpec::default() })?;
+    let (former, moved, ssh) = (declared("10.20.2.0/24")?, declared("10.20.2.0/23")?, rule(22, "203.0.113.7/32")?);
+    let gives_way = async |line: &Arc<Line>| {
+        internet.reset().await?;
+        former.reconcile(None, SETTLES).await?;
+        let leaving = moved.removals(&former, &moved.observe(moved.keys()).await?).await?;
+        assert!(leaving.keys().any(|key| key.to_string() == "subnet 10.20.2.0/24 of shop"), "the plan names the subnet that leaves: {leaving:?}");
+        let cut = internet.losing_writes(line, Loss::Closed, moved.reconcile(Some(&former), SETTLES)).await;
+        let held = networks.discover().try_filter(|found| core::future::ready(found.owner.is_some())).map_ok(|found| found.observed).try_collect::<Vec<_>>().await?;
+        let ranges = held.iter().filter_map(|held| held.try_as_subnet_ref()).flat_map(|subnet| &subnet.prefixes);
+        let shared = ranges.array_combinations().filter(|[one, other]| one.contains(*other) || other.contains(*one)).collect::<Vec<_>>();
+        let closed = held.iter().filter_map(|held| held.try_as_firewall_ref()).filter(|firewall| !firewall.admits(&ssh)).collect::<Vec<_>>();
+        assert_eq!((shared, closed), (Vec::new(), Vec::new()), "{line}: subnets share a range, or operators are shut out, after {:?}", cut.err());
+        let settled = moved.reconcile(Some(&former), SETTLES).await?;
+        let left = moved.removals(&former, &settled).await?;
+        assert_eq!((moved.changes("shop", &settled)?, left), (Vec::new(), Observed::default()), "{line}: the next run finishes the move");
+        Ok(())
+    };
+    swept(Fault::Unanswered, gives_way).await
 }
 
 async fn tells_a_denial(internet: &Internet, networks: Arc<dyn Networks>, deny: impl AsyncFn(&str) -> Outcome) -> Outcome {
@@ -163,14 +211,14 @@ async fn tells_a_denial(internet: &Internet, networks: Arc<dyn Networks>, deny: 
         [false, true, false, true],
         "a rule is shut out by denials that cover it together, and not by those that leave a part: {held:?}"
     );
-    refuses(internet, &both, "by-hand").await?;
+    refuses(internet, &both, None, "by-hand").await?;
     narrowed.reconcile(Some(&both), SETTLES).await?;
-    refuses(internet, &both, "by-hand").await
+    refuses(internet, &both, None, "by-hand").await
 }
 
-async fn refuses(internet: &Internet, declared: &Topology, reason: &str) -> Outcome {
+async fn refuses(internet: &Internet, declared: &Topology, previous: Option<&Topology>, reason: &str) -> Outcome {
     internet.written();
-    let refused = Report::new(declared.reconcile(None, SETTLES).await.err().ok_or("a run settled what somebody else decides")?).to_string();
+    let refused = Report::new(declared.reconcile(previous, SETTLES).await.err().ok_or("a run settled what somebody else decides")?).to_string();
     assert!(refused.contains(reason), "the refusal names {reason}: {refused}");
     assert_eq!(internet.written(), 0, "nothing is written before the refusal");
     Ok(())
@@ -237,21 +285,7 @@ fn digitalocean_keeps_the_contract() -> Outcome {
         let team = &team()?;
         keep_the_contract(internet, team).await?;
         converge(internet, Arc::new(team.clone())).await?;
-        let prefix = "10.20.1.0/24".parse::<IpNet>()?;
-        let place = async || {
-            let network = network(team, "10.20.0.0/16").await?;
-            let subnet = bought::<Subnet>(team, Segment { network: &network.identity.id, prefix, location: None }, Uuid::new_v4()).await?;
-            Ok((network, subnet))
-        };
-        let gateways: &dyn Supplier<NatGateway> = team;
-        keeps_the_contract(internet, gateways, place, |(network, subnet)| Translation {
-            network: &network.identity.id,
-            subnet: &subnet.identity.id,
-            size: NonZero::new(1),
-            addresses: const { &BTreeSet::new() },
-            timeouts: TimeoutSeconds { tcp: None, udp: None, icmp: None },
-        })
-        .await
+        gateways_keep_the_contract(internet, team, NonZero::new(1), &BTreeSet::new()).await
     })
 }
 
@@ -287,11 +321,44 @@ fn azure_keeps_the_contract() -> Outcome {
     let shelf = Shelf::azure(|objects| {
         let place = "subscriptions/prod/resourcegroups/shop/providers/microsoft.network/virtualnetworks/other";
         objects.stock("virtualNetworks", place, &json!({ "id": format!("/{place}"), "name": "other", "location": "westus", "etag": "1", "properties": { "resourceGuid": "other" } }));
+        objects.publish("publicIPAddresses", &json!({ "properties": { "ipAddress": "203.0.113.9" } }));
     });
     online(shelf, async |internet| {
         let subscription = subscription()?;
         keep_the_contract(internet, &subscription).await?;
-        converge(internet, Arc::new(subscription)).await
+        gateways_keep_the_contract(internet, &subscription, None, &BTreeSet::new()).await?;
+        converge(internet, Arc::new(subscription.clone())).await?;
+        let left = subscription.resources::<Value>(azure::PUBLIC_ADDRESSES).map_ok(|native| native.id).try_collect::<Vec<_>>().await?;
+        assert_eq!(left, [], "a public IP address goes with the NAT gateway it was bought for");
+        Ok(())
+    })
+}
+
+#[test]
+fn an_azure_subnet_leads_out_through_its_nat_gateway_and_keeps_its_firewall() -> Outcome {
+    let shelf = Shelf::azure(|objects| objects.publish("publicIPAddresses", &json!({ "properties": { "ipAddress": "203.0.113.9" } })));
+    online(shelf, async |_| {
+        let networks: Arc<dyn Networks> = Arc::new(subscription()?);
+        let shop = NetworkSpec { ingress: Some(BTreeSet::new()), ..spec("10.20.0.0/16")? };
+        let prefix = "10.20.1.0/24".parse::<IpNet>()?;
+        let declared = |nat| {
+            let subnets = BTreeMap::from([(prefix, SubnetSpec { nat, ..SubnetSpec::default() })]);
+            Topology::new([("shop".to_owned(), Arc::clone(&networks), NetworkSpec { subnets, ..shop.clone() })], BTreeMap::new())
+        };
+        let (translated, bare) = (declared(Some(NatSpec::default()))?, declared(None)?);
+        let observed = translated.reconcile(None, SETTLES).await?;
+        let id = |part: Part| observed.get(&ResourceKey { part, network: "shop".to_owned() }).map(|found| found.identity.id.clone());
+        let (subnet, gateway) = id(Part::Subnet(prefix)).zip(id(Part::NatGateway(prefix))).ok_or("the shop has no subnet or no NAT gateway")?;
+        let url = Url::parse(&format!("https://management.azure.com{subnet}?api-version={}", azure::NETWORK_API))?;
+        let held = async || {
+            let native = subscription()?.client.resource::<Value>(&url).await?.and_then(|native| native.properties).ok_or("the subnet is gone")?;
+            Ok::<_, Box<dyn Error>>(["natGateway", "networkSecurityGroup"].map(|field| Some(native.get(field)?.get("id")?.as_str()?.to_owned())))
+        };
+        let [attached, guard] = held().await?;
+        assert_eq!((attached, guard.is_some()), (Some(gateway), true), "the subnet leads out through its gateway, behind its firewall");
+        bare.reconcile(Some(&translated), SETTLES).await?;
+        assert_eq!(held().await?, [None, guard], "the subnet lets go of its gateway alone");
+        Ok(())
     })
 }
 
@@ -302,11 +369,13 @@ fn google_keeps_the_contract() -> Outcome {
             "networks",
             "compute/v1/projects/shop/global/networks/other",
             &json!({ "name": "other", "id": "7000", "selfLink": "https://www.googleapis.com/compute/v1/projects/shop/global/networks/other" }),
-        )
+        );
+        objects.stock("addresses", "compute/v1/projects/shop/regions/europe-west1/addresses/outward", &json!({ "name": "outward", "id": "7001", "address": "203.0.113.9" }));
     });
     online(shelf, async |internet| {
         let project = project()?;
         keep_the_contract(internet, &project).await?;
+        gateways_keep_the_contract(internet, &project, None, &BTreeSet::from([Ipv4Addr::new(203, 0, 113, 9)])).await?;
         converge(internet, Arc::new(project)).await
     })
 }
@@ -351,7 +420,7 @@ fn google_tells_a_rule_that_somebody_else_denies() -> Outcome {
             for (port, sources) in DENIED {
                 let denied = Denied::new().set_ip_protocol("tcp").set_ports([port]);
                 let native = model::Firewall::new().set_network(network).set_priority(100).set_source_ranges(sources.iter().copied()).set_denied([denied]);
-                native.insert(Path { place: "", name: &format!("by-hand-{port}") }).submit(&project()?).await?;
+                native.insert(&project()?, Path { place: compute_engine::Location::Global, name: &format!("by-hand-{port}") }).await?;
             }
             Ok(())
         };
@@ -368,7 +437,45 @@ fn an_azure_subnet_behind_another_group_is_refused_before_any_is_covered() -> Ou
         let group = "/subscriptions/prod/resourceGroups/shop/providers/Microsoft.Network/networkSecurityGroups/by-hand";
         by_hand(group, "securityRules", |_| json!([])).await?;
         by_hand(&last.identity.id, "networkSecurityGroup", |_| json!({ "id": group })).await?;
-        refuses(internet, &declared(Some(&[]))?, "by-hand").await
+        refuses(internet, &declared(Some(&[]))?, None, "by-hand").await
+    })
+}
+
+#[test]
+fn a_subnet_that_somebody_uses_is_named_before_another_takes_its_range() -> Outcome {
+    online(Shelf::azure(|_| ()), async |internet| {
+        let declared = placed(Arc::new(subscription()?), SubnetSpec::default())?;
+        let (former, moved) = (declared("10.20.2.0/24")?, declared("10.20.2.0/23")?);
+        let key = ResourceKey { part: Part::Subnet("10.20.2.0/24".parse()?), network: "shop".to_owned() };
+        let subnet = former.reconcile(None, SETTLES).await?.remove(&key).ok_or("the network has no subnet")?.identity.id;
+        let endpoint = "/subscriptions/prod/resourceGroups/shop/providers/Microsoft.Network/privateEndpoints/by-hand";
+        by_hand(&subnet, "privateEndpoints", |_| json!([{ "id": endpoint }])).await?;
+        refuses(internet, &moved, Some(&former), "by-hand").await
+    })
+}
+
+#[test]
+fn a_network_stays_while_somebody_stands_in_its_default_subnet() -> Outcome {
+    let shelf = Shelf::digitalocean(|objects| ["vpcs", "subnets"].into_iter().for_each(|kind| objects.publish(kind, &json!({ "region": "fra1" }))));
+    online(shelf, async |internet| {
+        let team = team()?;
+        let former = shop(Arc::new(team.clone()), &["10.20.1.0/24"])?(None)?;
+        let settled = former.reconcile(None, SETTLES).await?;
+        let held = settled.values().find_map(|found| Some((&found.identity.id, found.observed.try_as_subnet_ref().filter(|subnet| subnet.default)?)));
+        let (id, subnet) = held.ok_or("the network has no default subnet")?;
+        team.client.submit(Method::POST, ["vpcs", &subnet.network, "subnets", id, "members"], Some(&json!({ "urn": "do:droplet:7" }))).await?;
+        refuses(internet, &Topology::new([], BTreeMap::new())?, Some(&former), "machine 7").await
+    })
+}
+
+#[test]
+fn a_google_gateway_stands_in_the_region_of_its_subnet() -> Outcome {
+    online(Shelf::google(|_| ()), async |_| {
+        let subnet = SubnetSpec { location: Some("us-central1".to_owned()), nat: Some(NatSpec::default()), ..SubnetSpec::default() };
+        let declared = placed(Arc::new(project()?), subnet)?("10.20.2.0/24")?;
+        let settled = declared.reconcile(None, SETTLES).await?;
+        assert_eq!(declared.changes("shop", &settled)?, [], "a gateway outside the region of the account is read as its subnet is");
+        Ok(())
     })
 }
 

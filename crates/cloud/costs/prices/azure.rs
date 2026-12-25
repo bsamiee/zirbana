@@ -38,8 +38,8 @@ struct Page {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn hourly(service: &str, region: &str, size: Option<&str>, at: Timestamp) -> Listing {
-    let (pages, failure) = pages(service, region, size).await.unwrap_or_else(|error| (Vec::new(), Some(error)));
+pub async fn on_demand(service: &str, region: &str, attribute: Option<(&str, &str)>, at: Timestamp) -> Listing {
+    let (pages, failure) = pages(service, region, attribute).await.unwrap_or_else(|error| (Vec::new(), Some(error)));
     let started = pages.into_iter().flat_map(|page| page.items).filter(|meter| meter.effective_start_date.is_none_or(|date| date <= at));
     let meters = started.into_group_map_by(|meter| (meter.sku_id.clone(), meter.id.clone(), meter.currency_code.clone())).into_iter().collect::<BTreeMap<_, _>>();
     let products = meters.into_values().flat_map(|rows| {
@@ -55,6 +55,7 @@ fn product(meter: Meter, is_flat: bool) -> Product {
     let product = format!("{} / {} / {} ({}, meter {}{effective})", meter.product_name, meter.sku_name, meter.name, meter.sku_id, meter.id);
     let measured = match meter.unit_of_measure.as_str() {
         "1 Hour" | "1/Hour" => Some((Measure::Item, Period::Hour)),
+        "1/Month" => Some((Measure::Item, Period::Month)),
         "1 GiB Hour" | "1 GiB/Hour" => Some((Measure::Gibibyte, Period::Hour)),
         _ => None,
     };
@@ -64,9 +65,9 @@ fn product(meter: Meter, is_flat: bool) -> Product {
     Product { attributes: attributes.map(|(name, value)| (name.to_owned(), value)).into(), rates: vec![rate] }
 }
 
-async fn pages(service: &str, region: &str, size: Option<&str>) -> Result<(Vec<Page>, Option<ProviderError>), ProviderError> {
-    let terms = [("serviceName", service.to_owned()), ("armRegionName", region.to_ascii_lowercase()), ("priceType", "Consumption".to_owned())];
-    let terms = terms.into_iter().chain(size.map(|size| ("tolower(armSkuName)", size.to_ascii_lowercase())));
+async fn pages(service: &str, region: &str, attribute: Option<(&str, &str)>) -> Result<(Vec<Page>, Option<ProviderError>), ProviderError> {
+    let terms = [("serviceName".to_owned(), service.to_owned()), ("armRegionName".to_owned(), region.to_ascii_lowercase()), ("priceType".to_owned(), "Consumption".to_owned())];
+    let terms = terms.into_iter().chain(attribute.map(|(name, value)| (format!("tolower({name})"), value.to_ascii_lowercase())));
     let filter = terms.map(|(field, value)| format!("{field} eq '{}'", value.replace('\'', "''"))).join(" and ");
     let client = Client::hosted(Provider::Azure, "https://prices.azure.com/api/retail")?;
     let mut first = client.url(["prices"])?;

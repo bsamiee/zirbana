@@ -25,7 +25,10 @@ pub enum StateFailure {
     Arriving { environment: String, from: String, holder: Box<Holder> },
     #[error("{store} cannot refuse a stale write, so it cannot keep state. Choose a store with conditional writes")]
     Unconditional { store: String },
-    #[error("{at} is damaged or in a format this version does not read. Nothing was changed. Continue with the version that wrote it, or restore all records of this environment from one copy")]
+    #[error(
+        "{at} is damaged or in a format this version does not read. Nothing was changed. Continue with the version that wrote it, or restore all records of this environment from one copy. \
+         Without either, begin with empty state, where `adopt` and `mark` take back what suppliers hold"
+    )]
     Unread { at: String, source: Box<dyn Error + Send + Sync> },
     #[error("{at} was changed or removed outside this program. Restore it from a copy")]
     Altered { at: String, source: Option<Box<dyn Error + Send + Sync>> },

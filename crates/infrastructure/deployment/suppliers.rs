@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use futures::future::OptionFuture;
 use zirbana::names::Name;
-use zirbana::reference::{Address, Id, Kind, Origin, Segment};
+use zirbana::reference::{Address, Adoption, Id, Kind, Origin, Segment};
 use zirbana::route::Ingress;
 use zirbana_accounts::{Lookup, Observation, Recorded, Standing, Supplier, is_same};
 use zirbana_docker::Docker;
@@ -101,7 +101,7 @@ pub(crate) async fn obtain<T: Native>(
             Ok((Recorded { identity: found.identity.clone(), ..held }, found))
         }
         (_, None, Some((left, former))) => recorded(left, former).await,
-        (Origin::Adopt(id), None, None) => recorded(step.adopt(supplier, &stated(id).await?.identity).await?, request).await,
+        (Origin::Adopt(Adoption { id, mark }), None, None) => recorded(step.adopt(supplier, &stated(id).await?.identity, *mark).await?, request).await,
         (Origin::Create, None, None) => recorded(create(step).await?, request).await,
     }
 }
@@ -136,18 +136,19 @@ impl Suppliers<'_> {
             }
             ([Segment::Machine(name), Segment::Forwarding], _) => Box::pin(topology.forward(&name.clone().try_into()?, login, step, state)).await,
             ([Segment::Instance(_), Segment::Runtime], Action::Remove) => Box::pin(hosted::remove(accounts, &leaving()?, step, state)).await,
-            ([Segment::Instance(_), Segment::Runtime], _) => Box::pin(hosted::acquire(accounts, step, state)).await,
+            ([Segment::Instance(_), Segment::Runtime], _) => Box::pin(hosted::acquire(self, step)).await,
             ([Segment::Zone(_)], Action::Remove) => Box::pin(dns::release(accounts, step, state)).await,
             ([Segment::Zone(_)], _) => Box::pin(dns::acquire(accounts, step, state)).await,
             ([Segment::Zone(_), Segment::Tunnel], Action::Remove) => Box::pin(edge::remove((environment, project), accounts, self.dockers.values(), &leaving()?, step)).await,
             ([Segment::Zone(_), Segment::Tunnel], _) => Box::pin(edge::create(environment, accounts, step, state)).await,
-            ([Segment::Route(_)], Action::Remove) => Box::pin(dns::withdraw(project, accounts, |machine| self.dockers.get(machine), step, state)).await,
+            ([Segment::Route(_)], Action::Remove) => Box::pin(dns::withdraw(project, accounts, |machine| self.dockers.get(machine), self.claim, step, state)).await,
             ([Segment::Route(_)], _) => Box::pin(dns::confirm(accounts, step)).await,
             ([Segment::App(_), Segment::Process(_)], _) => {
                 let Some(Attempt::Started(run)) = step.receipt()? else { return Err(refused(address, "has not started. Run `apply` to continue it")) };
                 let docker = run.machine.as_ref().and_then(|machine| self.dockers.get(machine)).ok_or_else(|| refused(address, "ran on a machine that is unavailable"))?;
                 Box::pin(task::resume(docker, run, step)).await
             }
+            ([Segment::Instance(_), Segment::Backup], _) => Box::pin(continuity::restoration::fulfil(accounts, step)).await,
             ([.., Segment::Backup], _) => {
                 let settled = Box::pin(continuity::settle((self.backend, environment.id.name()), accounts, self.claim, address, &step.request)).await?;
                 settled.ok_or_else(|| refused(address, "stored no archive, so its request is closed. Run `backup create` to capture the database again"))

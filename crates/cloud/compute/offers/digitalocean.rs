@@ -1,3 +1,4 @@
+use core::num::NonZero;
 use core::slice;
 use std::error::Report;
 
@@ -8,8 +9,8 @@ use jiff::Timestamp;
 use oci_spec::image::Arch;
 use rust_decimal::Decimal;
 use serde::Deserialize;
+use zirbana_accounts::ProviderError;
 use zirbana_accounts::digitalocean::Team;
-use zirbana_accounts::{ProviderError, Refusal};
 use zirbana_costs::prices::digitalocean::skus;
 use zirbana_costs::prices::{Charge, Period, Price};
 
@@ -46,13 +47,11 @@ impl Catalog for Team {
         Ok(listed.map(|listed| Offer { notes: notes.clone(), ..listed.offer(self.location.region.as_ref(), is_locked) }).collect())
     }
 
-    async fn storage_prices(&self, kind: Option<&str>, _: Timestamp) -> Result<Vec<Price>, ProviderError> {
-        let group = match kind {
-            None | Some("b1") => "volume-volumes",
-            Some("snapshot") => "volume-volume-snapshots",
-            Some(kind) => return Err(PROVIDER.refuse(kind, Refusal::Unsupported("the catalog prices standard volumes alone"))),
-        };
-        skus(&self.client, &[group]).await.prices()
+    async fn storage_prices(&self, kind: Option<&str>, _: NonZero<u64>, _: Timestamp) -> Result<Vec<Price>, ProviderError> {
+        match kind {
+            None | Some("b1") => skus(&self.client, &["volume-volumes"]).await.prices(),
+            Some(_) => Ok(Vec::new()),
+        }
     }
 }
 

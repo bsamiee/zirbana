@@ -48,11 +48,18 @@ impl Lifetime {
     }
 
     #[must_use]
-    pub fn deadline(&self, project: &Project, name: &str, observed: &[ContainerInspectResponse], deadlines: &BTreeMap<String, Deadline>, now: Timestamp) -> Timestamp {
+    pub fn deadline<'name>(
+        &self,
+        project: &Project,
+        names: impl IntoIterator<Item = &'name str>,
+        observed: &[ContainerInspectResponse],
+        deadlines: &BTreeMap<String, Deadline>,
+        now: Timestamp,
+    ) -> Timestamp {
         let namespace = &project.namespace;
         let own = self.labels(namespace, now);
         let has_this_lifetime = |held| [Label::Time, Label::Renew].into_iter().all(|label| namespace.value(labels(held), label) == namespace.value(Some(&own), label));
-        let predecessor = observed.iter().find(|&held| name_of(held) == Some(name) && project.owns(labels(held)) && has_this_lifetime(held));
+        let predecessor = names.into_iter().find_map(|name| observed.iter().find(|&held| name_of(held) == Some(name) && project.owns(labels(held)) && has_this_lifetime(held)));
         let standing = predecessor.and_then(|held| {
             let recorded = held.id.as_ref().and_then(|id| deadlines.get(id));
             recorded.map(|record| record.at).or_else(|| labelled(namespace, labels(held)))

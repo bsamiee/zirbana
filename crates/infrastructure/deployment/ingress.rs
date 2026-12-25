@@ -35,7 +35,7 @@ use self::gateway::{Entry, RESOLVER, running_proxy, serving};
 use self::publication::handed_over;
 use crate::accounts::Accounts;
 use crate::network::connectivity::Paths;
-use crate::state::{Snapshot, claimed};
+use crate::state::{Claim, Snapshot, claimed};
 use crate::{DeploymentError, ownership};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -114,6 +114,7 @@ pub(crate) struct Opened<'deployment> {
 
 pub(crate) struct Ingress<'deployment> {
     pub gateway: Gateway<'deployment>,
+    pub claim: &'deployment Claim,
     pub observed: &'deployment Observation,
     pub environment: &'deployment Environment,
     pub placement: &'deployment Placement,
@@ -283,6 +284,7 @@ impl<'deployment> Ingress<'deployment> {
         if *is_certified && dns::leaves(state, host, false)? {
             let early = Box::pin(serving.certify(RESOLVER, &hosts, step.remaining()? / 8)).await;
             early.map_or_else(|error| tracing::warn!(%host, %error, "no certificate came through the tunnel, so another is ordered once the records lead here"), drop);
+            self.claim.admit().await?;
         }
         let ttl = self.environment.ingress.as_ref().and_then(|entry| entry.ttl);
         let published = names.publish(dns::addresses(host, &exposure.public, ttl)?, step, state).await?;
@@ -290,7 +292,11 @@ impl<'deployment> Ingress<'deployment> {
             let certified = Box::pin(serving.certify(RESOLVER, &hosts, step.remaining()? / 2)).await;
             if let Err(error) = certified {
                 let earlier = dns::standing(state, &step.change.address)?.filter(|records| !records.is_empty());
-                let returned = OptionFuture::from(earlier.map(|records| names.publish(records, step, state))).await.transpose();
+                let returning = earlier.map(async |records| {
+                    self.claim.admit().await?;
+                    names.publish(records, step, state).await
+                });
+                let returned = OptionFuture::from(returning).await.transpose();
                 return DeploymentError::cleaned(Err(error), returned.map(drop));
             }
         }

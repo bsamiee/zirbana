@@ -35,6 +35,7 @@ use zirbana_postgres::PostgresError;
 use zirbana_provisioning::execution::{ChangeError, Failure, Fault};
 use zirbana_provisioning::graph::Invalid;
 use zirbana_registry::RegistryError;
+use zirbana_registry::credentials::InvalidHost;
 use zirbana_reverse_proxy::RouteError;
 use zirbana_service_manager::ServiceError;
 use zirbana_service_manager::supervision::Signal;
@@ -171,7 +172,7 @@ pub enum DeploymentError {
     Queues { database: String, source: JobsError },
     #[error("no retained archive for {0}")]
     NoArchive(Database),
-    #[error("the report lists PostgreSQL backups that failed")]
+    #[error("the report lists backups that failed")]
     IncompleteBackup,
     #[error(transparent)]
     Terminal(#[from] TerminalError),
@@ -224,7 +225,7 @@ impl DeploymentError {
             Self::Change(ChangeError { fault: Fault::Stale, .. }) => advised(Advice::of::<releases::Plan>),
             Self::Change(ChangeError { fault: Fault::Open, .. }) => advised(Advice::of::<Repair>),
             Self::Change(ChangeError { fault: Fault::Unresolved(_), .. }) | Self::Retirement(RemovalError::Deploying(_)) => advised(Advice::of::<Inspect>),
-            Self::Retirement(RemovalError::Drift | RemovalError::Changed(_) | RemovalError::DifferentEngine { .. }) => advised(Advice::of::<Destroy>),
+            Self::Retirement(RemovalError::Stale { selection, .. }) => outer.map(|environment| Advice { selection: Some(selection.clone()), ..Advice::of::<Destroy>(environment.clone()) }),
             Self::Repository(RepositoryError::Missing { .. } | RepositoryError::Damaged { .. } | RepositoryError::Description { .. })
             | Self::Unread(_)
             | Self::NoArchive(_)
@@ -417,6 +418,7 @@ foreign! {
     CheckoutError => CheckoutError::class,
     ReconcileError => class::delivery,
     Invalid<Address> => |_| FailureClass::Refused,
+    InvalidHost => |_| FailureClass::Refused,
     LimaError => class::lima,
     MachineError => class::machine,
     ProjectError => |error: &_| match error {

@@ -22,6 +22,7 @@ async fn a_subnet_names_the_machines_and_the_interfaces_of_others_in_it() -> Res
         owner: Uuid::new_v4(),
         source: Source::Create,
         prefixes: BTreeSet::from(["10.40.0.0/16".parse()?]),
+        ipv6: false,
         subnets: BTreeMap::from([("10.40.1.0/24".parse()?, subnet()), ("10.40.2.0/24".parse()?, subnet())]),
         peers: BTreeSet::new(),
         ingress: None,

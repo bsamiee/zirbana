@@ -20,7 +20,7 @@ use crate::accounts::credentials::is_app_variable;
 use crate::application::container::listening;
 use crate::development::{Lifetime, LocalEnvironment, Session};
 use crate::host::{Host, Run};
-use crate::observation::{EXPORT_PREFIX, identity, instrumentation};
+use crate::observation::{EXPORT_PREFIX, destinations, identity, instrumentation};
 use crate::plan::local_resources;
 use crate::requests::access::Exec;
 use crate::requests::{self, Streams, defined};
@@ -78,13 +78,16 @@ async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString
     let addresses = dependencies.needed(&app.id);
     let instances = &declared.instances;
     let needed = instances.iter().filter(|instance| addresses.contains(&instance.address())).cloned().collect::<Vec<_>>();
-    run.bounded(async || crate::configuration::write(&document.backend, [app], host, run.parallel).await).await?;
+    run.bounded(async || crate::configuration::write(document, [app], host, run.parallel).await).await?;
     let resources = Resources { instances: needed, containers: Vec::new(), daemons: Vec::new() };
     let mut session = Box::pin(LocalEnvironment::new(document, host, recorded, resources, Lifetime::Command, run.parallel).start(run)).await?;
     let started = DeploymentError::all(core::mem::take(&mut session.outcome.failures));
-    let connected = started.and_then(|()| Ok(Bindings::new(instances).connect(document, app, &crate::services::serving(&session.record.0), Access::Loopback, &BTreeMap::new())?));
-    let shares = match connected {
-        Ok(shares) => shares,
+    let connected = started.and_then(|()| {
+        let shares = Bindings::new(instances).connect(document, app, &crate::services::serving(&session.record.0), Access::Loopback, &BTreeMap::new())?;
+        Ok((shares, destinations(document, None, |secret| env::var(secret.as_ref()).ok())?))
+    });
+    let (shares, telemetry) = match connected {
+        Ok(connected) => connected,
         Err(error) => return session.finish(Err(error)).await,
     };
     let identity = ServiceIdentity { instance: Some(format!("{}.{}", app.id.name(), process::id())), ..identity(document, None, app) };
@@ -99,7 +102,7 @@ async fn prepare(run: &Run, document: &Document, app: &Name, command: &[OsString
         .current_dir(&folder)
         .env("PWD", &folder)
         .env("PATH", &host.path)
-        .envs(instrumentation(&identity, None, crate::observation::settings(document, None), &app.source).into_iter().filter(|(name, _)| exports(name.as_ref()) || env::var_os(name).is_none()))
+        .envs(instrumentation(&identity, None, &telemetry, &app.source).into_iter().filter(|(name, _)| exports(name.as_ref()) || env::var_os(name).is_none()))
         .envs(app.processes().filter_map(|(_, process)| app.serving_port(process)).exactly_one().map(listening))
         .envs(settings.iter().map(|(name, value)| (name.as_ref(), value)))
         .envs(shares.iter().map(|(name, value)| (name.as_ref(), value.expose_secret())));

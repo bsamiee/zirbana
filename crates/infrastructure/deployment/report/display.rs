@@ -86,7 +86,7 @@ impl Plan {
         named.into_iter().flat_map(|inventory| &inventory.unscheduled).chain(unread).try_for_each(|error| writeln!(out, "unresolved: {}", Report::new(error)))?;
         self.unconnected().try_for_each(|error| writeln!(out, "unresolved: {}", Report::new(error)))?;
         if self.backup_unavailable() {
-            writeln!(out, "unresolved: scheduled backups need a PostgreSQL database on a machine of this environment")?;
+            writeln!(out, "unresolved: scheduled backups need a PostgreSQL database or key-value store on a machine of this environment")?;
         }
         named.into_iter().flat_map(|inventory| &inventory.missing).try_for_each(|item| writeln!(out, "missing: {item}"))?;
         named.into_iter().flat_map(|inventory| &inventory.notes).try_for_each(|note| writeln!(out, "note: {note}"))
@@ -96,10 +96,10 @@ impl Plan {
 impl fmt::Display for Archiving {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { backup, coverage: Coverage { databases, excluded } } = self;
-        writeln!(out, "PostgreSQL archive bucket {}", backup.store.name())?;
+        writeln!(out, "Archive bucket {}", backup.store.name())?;
         match backup.schedule {
-            Some(policy) if !databases.is_empty() => writeln!(out, "Archive each covered database every {} within {}, retain {} per database", policy.every, policy.limit(), policy.keep)?,
-            None if databases.is_empty() => writeln!(out, "No host-managed PostgreSQL databases to archive")?,
+            Some(policy) if !databases.is_empty() => writeln!(out, "Archive each covered database every {} within {}, and keep the archives of this schedule for {}", policy.every, policy.limit(), policy.keep)?,
+            None if databases.is_empty() => writeln!(out, "No PostgreSQL database or key-value store on a machine to archive")?,
             Some(_) | None => (),
         }
         databases.iter().try_for_each(|database| writeln!(out, "  Archive {database}"))?;
@@ -157,13 +157,14 @@ impl fmt::Display for Service {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { instance: Instance { category, shares, placed: InstancePlacement { hosting, major }, .. }, bridge, proxy, ready, roles } = self;
         write!(out, "({category})")?;
-        if let Hosting::Machine { engine, .. } = hosting {
+        if let Hosting::Machine { engine, .. } | Hosting::Unserved(engine) = hosting {
             write!(out, " {engine}")?;
         }
         major.iter().try_for_each(|major| write!(out, " {major}"))?;
         match hosting {
             Hosting::Machine { on, .. } => on.iter().try_for_each(|on| write!(out, " on {}", on.name()))?,
             Hosting::Provider(offering) => write!(out, " at {offering}")?,
+            Hosting::Unserved(_) => out.write_str(", which no deployment can run")?,
         }
         if !bridge.is_empty() {
             write!(out, ", bridge {}", bridge.iter().format_with(", ", |(port, host), line| line(&format_args!("{host}:{port}"))))?;

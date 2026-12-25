@@ -12,15 +12,15 @@ Named environments change by these rules, also when a change stops halfway. The 
 - Recorded state of an address that the plan touches
 - Live databases, daemons and containers, as planning saw them
 
-Saved deployments, rollbacks and removals that stopped halfway can be applied again, as they accept their own progress. Applying a finished deployment or rollback again changes nothing. It is refused with the address once somebody changed a live object or a record since.
+Saved deployments, rollbacks and removals that stopped halfway can be applied again, as they accept their own progress. A deployment that continues keeps each workload on the machine of its review, and is refused when that machine can no longer take it. Applying a finished deployment or rollback again changes nothing. It is refused with the address once somebody changed a live object or a record since.
 
-| [INDEX] | [NOT_KNOWN]                                                   | [PLAN_SHOWS]                           |
-| :-----: | :------------------------------------------------------------ | :------------------------------------- |
-|  [01]   | Schema change on a managed or a stopped server                | Interruption `unknown`                 |
-|  [02]   | What a release task does to data                              | Data `unknown`                         |
-|  [03]   | Price of disks, snapshots, images, addresses and NAT gateways | Cost `unknown`, and an `unknown` total |
-|  [04]   | Charges of what already runs                                  | Nothing, `cost` reports them           |
-|  [05]   | Machine, account or price that does not answer                | `unresolved`, and it cannot be saved   |
+| [INDEX] | [NOT_KNOWN]                                            | [PLAN_SHOWS]                           |
+| :-----: | :----------------------------------------------------- | :------------------------------------- |
+|  [01]   | Schema change on a managed or a stopped server         | Interruption `unknown`                 |
+|  [02]   | What a release task does to data                       | Data `unknown`                         |
+|  [03]   | Price of snapshots, images, addresses and NAT gateways | Cost `unknown`, and an `unknown` total |
+|  [04]   | Charges of what already runs                           | Nothing, `cost` reports them           |
+|  [05]   | Machine, account or price that does not answer         | `unresolved`, and it cannot be saved   |
 
 Each command looks once at a supplier while it plans. If nobody can reach it, every address that needs it says so once. `apply` asks again when a change starts. When something is unresolved, `apply` still makes each change that does not depend on it. It then removes nothing that left the definition. If somebody deleted a disk, snapshot, image, reserved address or tunnel at its supplier, the plan says so and orders no other. Take its declaration out, run `destroy` to drop the record, then declare it again.
 
@@ -55,7 +55,7 @@ Ctrl-C, `SIGTERM` and the end of `timeout` stop a run in order. No further chang
 
 Run `apply` again to continue, also after an edit of the definition. If you cannot apply yet, `state repair` completes or undoes container replacements that were cut off and asks suppliers about open orders. It orders nothing.
 
-Release tasks that [failed or lost their container](processes.md#04-tasks) and [orders without a reply](providers.md#04-lost_replies) can need your decision first.
+Tasks that [failed or lost their container](processes.md#04-tasks) and [orders without a reply](providers.md#04-lost_replies) can need your decision first.
 
 ## [04]-[CLAIMS_AND_STATE]
 
@@ -65,13 +65,13 @@ With state in local files, a claim ends with its process. In a shared store, a r
 
 [`state unlock`](../../cli/README.md#042-another_run_holds_an_address) ends a claim at once. Make sure that its program has ended. Its writes to the state are refused from then on, and it starts no further step. In Docker it only removes the container it was starting. A request that it already sent to a machine or supplier takes effect.
 
-State holds the generated passwords of databases, the owner of each object and every release. Machines cannot replace it. Without its state, the engine refuses to start a server on an existing volume, and `adopt` refuses an object that carries the mark of a lost order. Backups of databases do not contain the state, so turn on versioning in the bucket that holds it. [Stores](definition.md#05-stores)
+State holds the generated passwords of databases, the owner of each object and the releases a [rollback](#05-rollback) can return to. Machines cannot replace it. Without its state, the engine refuses to start a server on an existing volume, and takes objects at suppliers back only [by their marks](definition.md#032-lost_state). Backups of databases do not contain the state, so turn on versioning in the bucket that holds it. [Stores](definition.md#05-stores)
 
 ## [05]-[ROLLBACK]
 
-`rollback production` plans the return to the release before the present one, or to the last complete one while a release is unfinished. After an interrupted rollback, it plans the same return again. Rollbacks make a release of their own, so a second one goes forward again.
+`rollback production` plans the return to the release before the present one, or to the last complete one while a release is unfinished. An interrupted rollback goes first: it plans the same return again for the apps of that rollback, also when a later `apply` of another app was cut off. The other apps stay as they run, and the next `rollback` takes up their unfinished release. Rollbacks make a release of their own, so a second one goes forward again.
 
-While the firewall of a network shuts the declared `operators` out, `rollback --apply` opens SSH first, as `apply` does, and stops before that if the state changed since its plan. Such a rollback cannot be saved. One saved earlier is refused then and changes nothing. Run `apply` first, which opens SSH, then plan the rollback again. If that `apply` released an app, name the release to return to with `--to`.
+While the firewall of a network shuts the declared `operators` out, `apply`, `rollback --apply` and a saved plan open SSH first. Each stops before that if the record of that firewall changed since its plan. `rollback --apply` also stops if anything else in the state did, and a saved plan if a record it depends on did. A computer that is shut out cannot save a plan. One saved elsewhere runs there: the opening is its own first step, also when the run was killed right behind it. A release of another app in between stops no saved plan of chosen apps.
 
 | [INDEX] | [PART]                                                         | [COMES_FROM]                      |
 | :-----: | :------------------------------------------------------------- | :-------------------------------- |
@@ -89,7 +89,14 @@ Rollbacks name the cause and change nothing in these cases:
 
 As each release runs its tasks, an app with one can hardly ever go back. After a task or a schema change, check out the earlier source and `apply` it as a new release. That runs its tasks again and returns the schema, where dropping what was added needs `structure.allow`. To return the data itself, see [backups](backup-and-movement.md).
 
-State keeps every release, so the images decide how far you can go back. Each machine keeps the containers and images of the running release and of the one it replaced. New machines have none. With a [`registry`](builds.md#04-delivery), you can return to each release that still has its image there.
+Images decide how far you can go back. Each machine keeps the containers and images of the running release and of the one it replaced. New machines have none. With a [`registry`](builds.md#04-delivery), you can return to each release that still has its image there.
+
+Each `apply` that completes, and each `rollback --apply`, forgets the releases of its apps that have no image left. `rollback --to` then answers that the state holds no such release. Nothing else ends a release, neither its age nor the number of later ones. In doubt, it stays:
+- Machine of the release was not reached, or the registry gave no answer. The next `apply` asks again
+- Release alone names a volume of a container, which the app gets back on its return to that machine
+- App runs a declared image, and its registry still has that image
+
+Without `registry` in the definition, only the images on the machines count. Copy releases with `telemetry releases` before they are forgotten if you want their record for longer.
 
 ## [06]-[DELIVERY]
 
@@ -134,7 +141,8 @@ Definitions come from the production branch, and the app files and schemas from 
 - Its images go with it, apart from names you gave them yourself and those in a `registry`
 - Tunnels and DNS names it made go as well. A tunnel under `adopt` stays
 - What could not be removed is named with its reason, and the job fails. Its preview stays listed, and the next delivery tries again
-- After production gets another name, the next scheduled run ends its previews. Pull requests get theirs again with the next commit
+- After production gets another name, its previews run on with their data. Deliveries under the new name update and end them
+- No delivery ends a preview of another production environment while the definition still has that environment
 - Without `preview` in the definition, the 5-minute schedule goes. Keep `drift`, or run `zirbana delivery drift` until the last preview has ended
 
 ## [07]-[REMOVAL]
@@ -158,6 +166,8 @@ Take a declaration out of the definition to remove it. `apply` for the whole env
 Servers you own [run on after they are emptied](machines.md#09-servers_you_keep). Provider machines are deleted once [`retireMachine`](machines.md#08-retirement) names them. If DNS records led to one, `destroy` first waits until their TTL has passed.
 
 `destroy --workloads` stops an environment, removes the images of its releases and keeps its machines, managed servers and volumes. It also gives an unfinished release up, which every other `destroy` refuses to touch.
+
+`destroy --apply` and saved removals leave alone what changed since they were planned. The `next:` line then names the `destroy` that plans the same removal again, with its `--workloads` or each `--delete`.
 
 Keep an ordered machine in the definition until nothing is left on it. If you took it out too early, `destroy` names what it holds, keeps service containers and provider machines, and exits with status 69. Declare the machine again to continue.
 

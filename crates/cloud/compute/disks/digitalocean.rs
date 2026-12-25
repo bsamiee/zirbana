@@ -73,8 +73,7 @@ impl Kind<Team> for Disk {
     }
 
     async fn create(team: &Team, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let is_plain = request.kind.is_none_or(|kind| kind.iops.is_none() && kind.throughput.is_none());
-        is_plain.ok_or_else(|| PROVIDER.refuse("the volume", Refusal::Unsupported("its performance class fixes its IOPS and throughput")))?;
+        (!request.kind.is_some_and(DiskKind::has_rates)).ok_or_else(|| PROVIDER.refuse("the volume", Refusal::Unsupported("its performance class fixes its IOPS and throughput")))?;
         let size = PROVIDER.gibibytes::<u64>(request.bytes)?;
         let body = json!({
             "name": Owner::name("volume", owner),

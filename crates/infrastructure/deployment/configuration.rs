@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 
 use futures::future::join_all;
 use itertools::Itertools;
+use validated::Validated;
 use zirbana::app::App;
 use zirbana::errors::Site;
-use zirbana::names::{Key, Name};
+use zirbana::names::Key;
+use zirbana::project::Document;
 use zirbana::resource::Request;
 use zirbana_configuration::queries::Query;
-use zirbana_configuration::{GeneratedFile, SourceTree, Toolchain};
+use zirbana_configuration::{GeneratedFile, SourceTree, Toolchain, Written};
 use zirbana_postgres::schema::read;
 
 use crate::development::checkouts::register;
@@ -25,15 +27,26 @@ pub(crate) fn source_tree<'root>(host: &'root Host, root: &'root Path, bound: No
     SourceTree { root, toolchain: Toolchain { path: Some(&host.path), compiler_root: Some(&host.root) }, bound: Some(bound) }
 }
 
-pub async fn write<'app>(backend: &Name, apps: impl IntoIterator<Item = &'app App>, host: &Host, bound: NonZero<usize>) -> Result<Vec<PathBuf>, DeploymentError> {
+pub async fn write<'app>(document: &Document, apps: impl IntoIterator<Item = &'app App>, host: &Host, bound: NonZero<usize>) -> Result<Written, DeploymentError> {
     let tree = source_tree(host, &host.root, bound);
     let located = tree.locate(apps).await?.into_iter().map(|(app, file)| file.map(|file| (app, file)).map_err(|error| DeploymentError::from((app.id.name().clone(), error))));
     let generated = render(host, &host.root, collected(located)?, bound).await?;
-    let files = tree.write(generated.into_iter().map(|(app, path, text)| (app.id.name(), path, text))).await?;
-    if !files.is_empty() {
-        register(host, &checkout(backend, &host.root)).await?;
+    let written = place(host, &document.apps, generated).await?;
+    if !written.files.is_empty() {
+        register(host, &checkout(&document.backend, &host.root)).await?;
     }
-    Ok(files)
+    Ok(written)
+}
+
+pub(crate) async fn place<'app>(host: &Host, declared: &[App], files: impl IntoIterator<Item = (&'app App, PathBuf, String)>) -> Result<Written, DeploymentError> {
+    let writing = SourceTree { root: &host.root, .. }.write(declared, files.into_iter().map(|(app, path, text)| (app.id.name(), path, text))).await;
+    let written = writing.map_err(|(app, error)| match app {
+        Some(app) => DeploymentError::from((app, error)),
+        None => error.into(),
+    })?;
+    written.removed.iter().for_each(|path| tracing::info!(path = %path.display(), "removed the generated file that no app needs"));
+    written.kept.iter().for_each(|path| tracing::warn!(path = %path.display(), "no app needs the file generated here, and what your team changed or added stays"));
+    Ok(written)
 }
 
 pub(crate) async fn render<'app>(host: &Host, root: &Path, located: Vec<(&'app App, GeneratedFile)>, bound: NonZero<usize>) -> Result<Vec<(&'app App, PathBuf, String)>, DeploymentError> {
@@ -76,5 +89,5 @@ fn statements(files: BTreeMap<PathBuf, Vec<u8>>) -> Result<BTreeMap<String, Stri
         let text = String::from_utf8(bytes).map_err(|error| format!("Cannot decode {} as UTF-8. {error}", path.display()))?;
         Ok((name.to_string(), text))
     });
-    named.collect()
+    named.collect::<Validated<_, String>>().ok().map_err(|refused| refused.iter().join(". "))
 }

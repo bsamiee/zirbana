@@ -18,6 +18,8 @@ PgBouncer lends a server connection for one transaction, so session state is gon
 
 Apply divides the connections of a server among its databases. Both logins of a database get one direct connection for each running copy of the app's processes, one for each copy a release starts beside them, and `limits.reservedConnections` more, which is 1 unless stated. Pools share the rest by number of copies. Apps that open more direct sessions take them from their own pool, and PostgreSQL refuses a session past the login's total. When a database has no pooled connection left, apply refuses it. Raise `max_connections` or give the database another server.
 
+When the server has too few direct connections for the copies a release starts, the plan counts those copies under `release` and names the `max_connections` that serves all. The release still starts them, and one that connects directly can fail. Copies that use the pool are not affected.
+
 ## [02]-[LOGINS]
 
 App `shop` with resource `db` gets the database `shop_db` and these logins:
@@ -74,10 +76,12 @@ That copy has no rows, so some failures show only in the apply: a `NOT NULL` col
 ### [03.3]-[EXECUTION]
 
 1. New enum values are added and unusable indexes dropped, one by one
-2. Everything else that needs no scan runs in one transaction
+2. Everything else that needs no scan runs in one transaction. A change that only adds new objects, as the first one does, commits every 64 statements
 3. Indexes build and constraints validate one by one, while reads and writes continue
 
 Some work cannot run beside writes and stays in the transaction: exclusion constraints, indexes on partitioned tables, column types that rewrite the table, and materialized views, which are built again when their query changes.
+
+PostgreSQL holds a lock on each new table until its transaction commits, and 2,000 tables in one can exceed `max_locks_per_transaction`. Commits in between let a folder of thousands of tables through without a change of that setting. Nothing uses the new objects yet, and they are created in the order they need each other, so a stopped change continues with the next apply. A change that also alters or drops something stays whole. If it exceeds the setting, PostgreSQL names it and nothing has changed. Add the new tables in an apply of their own then.
 
 `lockTimeout` bounds how long each statement waits for a lock that blocks the app, 3 seconds unless stated. Other queries on the table queue behind that wait. When it runs out, the apply fails and you repeat it. Index builds and validations block nobody, so they wait for the transactions that were open when they began, without that limit.
 
@@ -90,6 +94,7 @@ Apply refuses a change that loses data, or shows rows to more readers, until `al
 - `alter-column-type` casts every value of a column. Casts cut values without an error: `varchar(10)` keeps 10 characters, and `date` loses the time
 - `restart-sequence` restarts a sequence when its position lies outside its new limits
 - `expose-rows` shows rows to more readers: row security goes or is no longer forced, a view loses `security_invoker`, a restrictive policy goes or changes, a permissive one that reads comes or changes, or a function they call changes
+- Tables that stop inheriting drop the columns, constraints and indexes they had from that parent, unless their own statement names them. Columns need `drop-column`
 - Indexes, constraints, views, functions, triggers and permissive policies that the folder lacks are dropped without `allow`, those made by hand too
 - Some changes stay refused whatever `allow` says, such as removing an enum value while a column uses the type
 
@@ -103,7 +108,7 @@ Add what new code needs in the same apply. Drop a column in an apply of its own,
 
 | [INDEX] | [APPLY_STOPPED]                  | [DATABASE_HOLDS]                                                            |
 | :-----: | :------------------------------- | :-------------------------------------------------------------------------- |
-|  [01]   | Before the transaction committed | Former schema, with new enum values at most                                 |
+|  [01]   | Before the transaction committed | Former schema, with new enum values at most. A first one holds some tables  |
 |  [02]   | While an index was built         | New schema with an invalid index. Unique ones can already refuse duplicates |
 |  [03]   | While a constraint was validated | New schema with a constraint that binds new rows and not the old ones       |
 
@@ -113,7 +118,7 @@ All schema changes of one server have 45 minutes together, after which the apply
 
 ### [04.1]-[MEMORY]
 
-On a named machine, a server gets 512 MiB and an equal share of the memory that no workload claims. `shared_buffers` takes 25% of that, `effective_cache_size` 75% and `maintenance_work_mem` 6%. Processes without `memory` claim nothing, so state it for those beside a database, or both compete for it.
+On a named machine, a server gets 512 MiB and an equal share of the memory that no workload claims. `shared_buffers` takes 25% of that, `effective_cache_size` 75% and `maintenance_work_mem` 6%. Processes without `memory` claim nothing, so state it for those beside a database, or both compete for it. Memory that other projects or programs of the machine hold is not taken off, as each change of it would restart the server. State `shared_buffers` where projects share a machine.
 
 Shares change when a workload or server joins or leaves the machine. They are rounded down in steps of 6 to 12%, so most small changes restart nothing. Settings you state take precedence. Local servers keep PostgreSQL's own defaults.
 
@@ -140,33 +145,64 @@ Restarts end the sessions of every database on the server. Plans state the inter
 This [image](../../images/postgres/image.nix) shows the extensions a server on a machine holds. Dependencies come with the extension you list. `timescaledb`, `pg_repack` and `pg_squeeze` are not in it and are refused.
 
 - Extensions without a version follow the server's default. Newer images update them, and the plan calls the interruption `unknown`
-- After such an update, indexes and stored values that the extension computed stay as they were. Read its release notes for what to rebuild
+- After such an update, indexes and stored values that the extension computed stay as they were. Plans list the indexes under `outdatedIndexes`
+- `zirbana reindex production` rebuilds the listed indexes beside reads and writes. `--instance` and `--database` select one database
+- Read the release notes of the extension for whether its indexes need that
 - PostGIS is at 3.7.1 in the image. Its [notes](https://github.com/postgis/postgis/blob/3.7.1/NEWS) ask to `REINDEX` some `geography` indexes
 - Lines and areas with a vertex at ±180° or a pole need `UPDATE t SET g = g::geometry::geography` before that `REINDEX`
-- Those notes also name expression and partial indexes, generated columns and materialized views
+- Generated columns and materialized views can hold values from before the update. No list shows them, so write or refresh them yourself
 - `pg_cron` and `pg_net` work in one database of a server. Another database is refused, also after the first one stopped asking
 - Extensions you no longer list stay installed with their data and libraries
 - When a new image sorts text differently, apply rebuilds the affected indexes beside reads and writes
 - Rebuilding the index of an exclusion constraint blocks its table
 
-## [06]-[DIGITALOCEAN]
+## [06]-[HOSTED_SERVERS]
 
-`hosted: digitalocean.postgres({ region, size })` on an environment or an instance orders a Managed PostgreSQL cluster. It has one node and the newest major version offered, unless the instance states `major`. Logins, grants, extensions and database settings work as above, and each database gets a DigitalOcean pool in transaction mode.
+`hosted` on an environment or an instance orders a server at a supplier. It has one node and the newest major version offered, unless the instance states `major`. Logins, grants, extensions and database settings work as above.
 
-`operators: ['203.0.113.0/24']` names the IPv4 ranges that can connect. Include the machines of the apps and the computer that applies. Without it, a new cluster is open to every address, and passwords and TLS alone protect it. `plan` says so. Rules you set at DigitalOcean stay as long as you state none here. On a cluster under `existing`, the plan refuses ranges that differ from its rules.
+| [INDEX] | [CHOICE]                                                                    | [SERVER]           | [POOL_URL_REACHES]       |
+| :-----: | :-------------------------------------------------------------------------- | :----------------- | :----------------------- |
+|  [01]   | `digitalocean.postgres({ region, size })`                                   | Managed PostgreSQL | Pool in transaction mode |
+|  [02]   | `aws.rds({ region, class })`                                                | RDS                | Server                   |
+|  [03]   | `google.cloudSql({ project, region, tier })`                                | Cloud SQL          | Server                   |
+|  [04]   | `azure.flexibleServer({ subscription, region, resourceGroup, tier, size })` | Flexible Server    | Server                   |
 
-Apps connect through the public address. Their containers hold the cluster's certificate authority as `/etc/ssl/<instance>.pem`, and each URL ends in `sslmode=verify-full&sslrootcert=` with that path. Drivers that ignore both, such as `tokio-postgres`, need the file in their own TLS settings.
+Suppliers without a pool leave pooling to the driver of the app, and PostgreSQL refuses a session past the share of its login. No order was ever sent to a real account of AWS, Google Cloud or Azure, so try one before you depend on it.
 
-| [INDEX] | [REQUEST]                                | [RESULT]                                                      |
-| :-----: | :--------------------------------------- | :------------------------------------------------------------ |
-|  [01]   | `structure`, queues or streams           | Refused. App or migration tool creates the tables             |
-|  [02]   | Extension on a cluster not yet ordered   | Refused before the purchase. Apply without it, then add it    |
-|  [03]   | Another `size`                           | Resizes the cluster, which interrupts connections. Nodes stay |
-|  [04]   | Another region, account or major version | Refused, as is a move to or from a machine                    |
-|  [05]   | `postgres` settings of the environment   | Not applied                                                   |
-|  [06]   | Deletion of the cluster                  | Deletes DigitalOcean's own backups. Zirbana makes none        |
+DigitalOcean and RDS name the login of the administrator. For Cloud SQL and Azure, the engine draws its password before the order and keeps it in the state. Servers it did not order are refused there under `existing` and `adopt`, as nobody tells their password.
 
-Plans do not read databases on a cluster, so a change to one has the interruption `unknown`. [Shape](../SHAPE.md) lists other suppliers that a definition accepts and a deployment does not.
+### [06.1]-[ADMISSION]
+
+Machines of the environment that run an app of the server can connect to it, and nobody else. The engine admits them itself: a Droplet by its ID at DigitalOcean, any other machine by its public IPv4 addresses. Those of releases it can still return to stay admitted, so an app that moves keeps its connection.
+
+`admits: ['203.0.113.0/24', 'runner']` adds IPv4 ranges, and the public address of the computer that applies.
+
+- Changes show in the plan as `accepts` and `closes`, also after somebody edited the rules at the supplier. The next apply undoes such edits
+- For its own work the engine admits its address and withdraws it afterwards, so its address can change between runs. `destroy` does so while it plans. It asks `checkip.amazonaws.com` for the address
+- When a run is killed in between, its address stays until the next apply closes it, which the plan shows
+- `runner` keeps the address admitted between runs, as for `psql` on your computer. Every apply replaces it with the present one
+- Machines without a public IPv4 address are refused until `admits` states a range. State the address they connect from, such as that of their gateway
+- DigitalOcean opens a cluster without rules to everybody. When no machine uses it and `admits` is empty, the engine leaves its own address as the only rule
+- `0.0.0.0/0` admits every address, and the plan notes that passwords and TLS alone protect the server then
+- `adopt` closes everything else that could connect, and the plan names it. `existing` changes no rule, and refuses a range of `admits` that the server shuts out
+
+RDS admits by security group and has no `admits`. `securityGroups: ['sg-0a1b']` names groups you made, and one of them has to admit the machines and the computer that applies. Without it, the server joins the default group of the VPC, which admits its own members alone.
+
+### [06.2]-[CONNECTION]
+
+Apps connect through the public address. Their containers hold the certificate authority of the server as `/etc/ssl/<instance>.pem`, and each URL ends in `sslmode=verify-full&sslrootcert=` with that path. Cloud SQL is reached by an IP address, which its certificate does not name. Its URLs state `verify-ca`, and the authority belongs to that server alone. For Azure the engine has no authority, so its URLs state `require`, which encrypts and does not verify the server. Drivers that ignore both, such as `tokio-postgres`, need the file in their own TLS settings.
+
+| [INDEX] | [REQUEST]                                | [RESULT]                                                                            |
+| :-----: | :--------------------------------------- | :---------------------------------------------------------------------------------- |
+|  [01]   | `structure`, queues or streams           | Refused. App or migration tool creates the tables                                   |
+|  [02]   | Extension on a server not yet ordered    | Refused before the purchase. Apply without it, then add it                          |
+|  [03]   | Another size                             | Resizes the server, which interrupts connections. Nodes stay                        |
+|  [04]   | Another supplier, region, account, major | Refused, as is a move to or from a machine                                          |
+|  [05]   | `postgres` settings of the environment   | Not applied                                                                         |
+|  [06]   | Deletion of the server                   | Deletes the backups at DigitalOcean. The others keep a last copy                    |
+|  [07]   | Return to a backup or a time             | [`backup restore`](backup-and-movement.md#051-hosted_databases) orders a new server |
+
+Plans do not read databases on a hosted server, so a change to one has the interruption `unknown`.
 
 ## [07]-[NAMED_QUERIES]
 
@@ -180,8 +216,8 @@ Plans do not read databases on a cluster, so a change to one has the interruptio
 
 Nothing runs a standby, fails over, streams changes or moves a server to another major version. These decisions hold for whoever builds them and the missing parts of schema changes:
 - Renames are stated as a mapping from the former name. Guesses from similar columns can put values under the wrong name
-- Schemas on hosted servers are compared on a server the engine starts elsewhere, or in a scratch database on the same server. This is open
-- Versions, extensions and collations must match there, which speaks for the same server
+- Schemas on hosted servers are compared in a scratch database on the same server, which the engine creates for the plan and drops after it
+- Versions, extensions and collations match there. A server started elsewhere lacks the supplier's extensions, and can sort text differently
 - Standbys are promoted only after the former primary can no longer write. Neither an expired claim nor a lost connection proves that
 - Read URLs move to a replica only where the definition accepts its lag. Readers of their own writes wait for them or use the primary
 - Change streams acknowledge a commit after the consumer stored it. After a lost slot they start again from a snapshot

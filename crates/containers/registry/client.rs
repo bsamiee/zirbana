@@ -1,13 +1,13 @@
 use core::time::Duration;
 use core::{fmt, slice};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
 
 use futures::future;
 use http::header::WWW_AUTHENTICATE;
 use http_auth::parse_challenges;
-use oci_client::client::{ClientConfig, ClientProtocol};
+use oci_client::client::{Certificate, CertificateEncoding, ClientConfig, ClientProtocol};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Descriptor, Digest, Platform};
 use reqwest::Url;
@@ -76,6 +76,12 @@ impl fmt::Display for PinnedImage {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Connection {
+    Http,
+    Authority(String),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Access {
     Reading,
@@ -93,6 +99,7 @@ struct Transport {
 #[derive(derive_more::Debug, Clone)]
 pub struct Client {
     credentials: AuthConfig,
+    connections: Arc<BTreeMap<Host, Connection>>,
     #[debug(skip)]
     answers: Arc<Mutex<HashMap<Host, Arc<OnceCell<Result<Option<Credential>, CredentialError>>>>>>,
     token_services: Arc<Mutex<HashMap<Host, Url>>>,
@@ -107,8 +114,11 @@ impl Client {
     #[must_use]
     pub fn new(credentials: AuthConfig) -> Self {
         let [reads, writes, uploads] = [16, 16, 4].map(|limit| Arc::new(Semaphore::new(limit)));
-        Self { credentials, answers: Arc::default(), token_services: Arc::default(), transports: Arc::default(), reads, writes, uploads }
+        Self { credentials, connections: Arc::default(), answers: Arc::default(), token_services: Arc::default(), transports: Arc::default(), reads, writes, uploads }
     }
+
+    #[must_use]
+    pub fn with_connections(self, connections: BTreeMap<Host, Connection>) -> Self { Self { connections: Arc::new(connections), token_services: Arc::default(), transports: Arc::default(), ..self } }
 
     #[must_use]
     pub const fn credentials(&self) -> &AuthConfig { &self.credentials }
@@ -256,7 +266,7 @@ impl Client {
             let repository = self.repository(access, reference, credential.clone(), waits).await?;
             match Box::pin(operation(repository)).await {
                 Err(refused) if refused.is_untrusted() && !is_located => {
-                    let service = token_service(&host).await.ok_or(refused)?;
+                    let service = token_service(&host, self.connections.get(&host)).await.ok_or(refused)?;
                     self.token_services.lock().insert(host.clone(), service);
                 }
                 Err(refused) if (refused.is_unauthorized() || (refused.is_rate_limited() && !waits)) && sign_ins.next().is_some() => match self.credential(&host, credential.as_ref()).await {
@@ -294,9 +304,15 @@ impl Client {
         if let Some(held) = transports.iter().find(|held| held.host == host && held.access == access && held.credential == credential && held.token_service == token_service) {
             return Ok(held.client.clone());
         }
+        let (protocol, authority) = match self.connections.get(&host) {
+            Some(Connection::Authority(certificate)) => (ClientProtocol::Https, Some(Certificate { encoding: CertificateEncoding::Pem, data: certificate.clone().into_bytes() })),
+            Some(Connection::Http) => (ClientProtocol::Http, None),
+            None => (if host.is_loopback() { ClientProtocol::Http } else { ClientProtocol::Https }, None),
+        };
         let config = ClientConfig {
             platform_resolver: None,
-            protocol: if host.is_loopback() { ClientProtocol::Http } else { ClientProtocol::Https },
+            protocol,
+            extra_root_certificates: authority.into_iter().collect(),
             trusted_token_origins: HashMap::from([(host.to_string(), token_service.iter().cloned().collect())]),
             use_monolithic_push: true,
             connect_timeout: Some(Duration::from_secs(30)),
@@ -321,8 +337,13 @@ fn mirrored(reference: &Reference) -> Option<Reference> {
     (reference.digest().is_some() && Host::from(reference) == Host::DOCKER_HUB).then_some(mirror)
 }
 
-async fn token_service(host: &Host) -> Option<Url> {
-    let answered = reqwest::get(format!("https://{host}/v2/")).await.ok()?;
+async fn token_service(host: &Host, connection: Option<&Connection>) -> Option<Url> {
+    let certificates = match connection {
+        Some(Connection::Authority(certificate)) => reqwest::Certificate::from_pem_bundle(certificate.as_bytes()).ok()?,
+        Some(Connection::Http) | None => Vec::new(),
+    };
+    let client = reqwest::Client::builder().tls_certs_merge(certificates).build().ok()?;
+    let answered = client.get(format!("https://{host}/v2/")).send().await.ok()?;
     let challenges = parse_challenges(answered.headers().get(WWW_AUTHENTICATE)?.to_str().ok()?).ok()?;
     let (_, realm) = challenges.iter().flat_map(|challenge| &challenge.params).find(|(name, _)| name.eq_ignore_ascii_case("realm"))?;
     realm.to_unescaped().parse::<Url>().ok()?.join("/").ok()

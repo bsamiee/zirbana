@@ -261,6 +261,8 @@ impl Capacity {
     #[must_use]
     pub fn security_groups(&self) -> &[ProviderName] { if let Self::Aws(aws::Ec2 { launch: Some(launch), .. }) = self { &launch.security_groups } else { &[] } }
 
+    pub(crate) fn launch_subnet(&self) -> Option<&str> { self.offering()?.subnet }
+
     #[must_use]
     pub fn provider_scope(&self) -> Option<ProviderScope<'_>> { self.offering().map(|offering| offering.scope) }
 }
@@ -272,6 +274,7 @@ pub(crate) struct Offering<'machine> {
     pub(crate) lacks: Option<&'static str> = None,
     pub(crate) login: Login = Login::Any,
     pub(crate) unattached: bool = false,
+    pub(crate) subnet: Option<&'machine str> = None,
     pub(crate) private: bool = false,
     pub(crate) assets: &'static [Kind] = &[Kind::Disk, Kind::Snapshot, Kind::Address, Kind::Image],
     pub(crate) options: &'static [AssetOption] = &[],
@@ -301,6 +304,8 @@ impl Login {
 pub(crate) enum AssetOption {
     #[display("a resource group")]
     ResourceGroup,
+    #[display("a disk kind")]
+    DiskKind,
     #[display("a storage pool")]
     StoragePool,
     #[display("a device name")]
@@ -363,11 +368,11 @@ impl<'machine> ProviderLocation<'machine> {
 #[schemars(rename = "RetireMachine", description = "Server to remove from its provider account, declared where its machine was.", transform = builder(&["machine", "capacity", "providerId"]))]
 pub struct Retirement {
     pub machine: Id<{ Kind::Machine }>,
-    #[schemars(description = "Account and location of the server to retire.")]
+    #[schemars(description = "Account and location of the server to retire. At Hostinger, its renewal ends and it runs until its paid term is over.")]
     pub capacity: Capacity,
     #[schemars(description = "Provider-assigned ID of the server to retire. The environment must already manage it.")]
     pub provider_id: ProviderName,
-    #[schemars(description = "What becomes of its disks. DigitalOcean and Incus delete the root disk with the server, so state `delete` there.")]
+    #[schemars(description = "What becomes of its disks. DigitalOcean, Hostinger and Incus delete the root disk with the server, so state `delete` there.")]
     pub storage: StorageDisposition = StorageDisposition::Retain,
 }
 
@@ -375,9 +380,8 @@ impl Retirement {
     pub(crate) fn check(&self, at: &Site) -> Option<Refusal> {
         let (field, reason) = match (&self.capacity, self.storage) {
             (Capacity::Ssh(_), _) => ("capacity", "is reached over SSH, so no provider can retire it"),
-            (Capacity::Hostinger(_), _) => ("capacity", "ends with its Hostinger subscription, which the engine does not cancel"),
-            (Capacity::Digitalocean(_) | Capacity::Incus(_), StorageDisposition::Retain) => ("storage", "loses its root disk with the server. State `delete` to accept that"),
-            (Capacity::Digitalocean(_) | Capacity::Incus(_), StorageDisposition::Delete) | (Capacity::Aws(_) | Capacity::Azure(_) | Capacity::Google(_), _) => return None,
+            (Capacity::Digitalocean(_) | Capacity::Hostinger(_) | Capacity::Incus(_), StorageDisposition::Retain) => ("storage", "loses its root disk with the server. State `delete` to accept that"),
+            (Capacity::Digitalocean(_) | Capacity::Hostinger(_) | Capacity::Incus(_), StorageDisposition::Delete) | (Capacity::Aws(_) | Capacity::Azure(_) | Capacity::Google(_), _) => return None,
         };
         Some(at.key(field).refuse(format!("`{}` {reason}", self.machine)))
     }

@@ -29,7 +29,7 @@ use zirbana_placement::scheduling::Evidence;
 use zirbana_placement::selection::Change;
 use zirbana_placement::services::{Instance, NativeNames, ServicePlacement};
 use zirbana_registry::platforms::linux_architectures;
-use zirbana_registry::{Client, PinnedImage, platforms};
+use zirbana_registry::{PinnedImage, platforms};
 use zirbana_state::records::{Fingerprint, Revision};
 
 use crate::accounts::requirements::Scope;
@@ -79,7 +79,7 @@ pub(crate) enum Review<'plan> {
 }
 
 impl<'plan> Review<'plan> {
-    const fn saved(self) -> Option<&'plan Executable> { if let Self::Execute(saved) = self { Some(saved) } else { None } }
+    pub(crate) const fn saved(self) -> Option<&'plan Executable> { if let Self::Execute(saved) = self { Some(saved) } else { None } }
 }
 
 pub type Apps = BTreeSet<Id<{ Kind::App }>>;
@@ -108,7 +108,7 @@ impl<'project> Proposal<'project> {
         host: &'project Host,
         restored: &'project BTreeMap<Name, (Contents, Running)>,
         apps: &Apps,
-        review: Review<'_>,
+        review: Review<'project>,
     ) -> Result<Self, DeploymentError> {
         let named = environment(document, name)?;
         run.observing(async || Box::pin(observe(run, document, named, (apps, Some(restored)), host, review)).await).await
@@ -116,12 +116,12 @@ impl<'project> Proposal<'project> {
 
     pub(crate) fn into_report(self) -> Plan { self.plan }
 
-    pub(crate) async fn admitted(self, run: &Run, promotion: Option<Promotion>) -> Result<(Self, Option<Promotion>), DeploymentError> {
+    async fn admitted(self, run: &Run, promotion: Option<Promotion>) -> Result<(Self, Option<Promotion>), DeploymentError> {
         match self.opening {
             Some(opening) => {
                 let promotion = crate::apply::admit_operators(run, &self.plan, &opening, promotion).await?;
-                let Planner { operator: Operator { document, host, .. }, named, apps, restored, .. } = opening.planner;
-                Ok((run.observing(async || Box::pin(observe(run, document, named, (&apps, restored), host, Review::Direct)).await).await?, promotion))
+                let Planner { operator: Operator { document, host, .. }, named, apps, restored, review, .. } = opening.planner;
+                Ok((run.observing(async || Box::pin(observe(run, document, named, (&apps, restored), host, review)).await).await?, promotion))
             }
             None => Ok((self, promotion)),
         }
@@ -134,6 +134,11 @@ impl<'project> Proposal<'project> {
             None => Err(DeploymentError::PartialPlan(Box::new(plan))),
         }
     }
+
+    pub(crate) async fn apply_resolved(self, run: &Run, promotion: Option<Promotion>) -> Result<Applied, DeploymentError> {
+        let (proposal, promotion) = Box::pin(self.admitted(run, promotion)).await?;
+        if proposal.plan.is_partial() { Err(DeploymentError::PartialPlan(Box::new(proposal.plan))) } else { Box::pin(proposal.apply(run, promotion)).await }
+    }
 }
 
 pub(crate) struct Planner<'project> {
@@ -142,6 +147,7 @@ pub(crate) struct Planner<'project> {
     pub apps: Apps,
     pub restored: Option<&'project BTreeMap<Name, (Contents, Running)>>,
     pub bound: NonZero<usize>,
+    pub review: Review<'project>,
 }
 
 pub(crate) struct Artifacts<'project> {
@@ -152,7 +158,7 @@ pub(crate) struct Artifacts<'project> {
 
 pub(crate) struct Opening<'project> {
     pub planner: Planner<'project>,
-    pub basis: Fingerprint,
+    pub state: Snapshot,
 }
 
 pub(crate) struct Deployment<'project> {
@@ -199,6 +205,8 @@ fn unavailable(declaration: &Declaration<'_>, hosted: &BTreeSet<Address>) -> Opt
         (Kind::Daemon, Origin::Existing(_) | Origin::Adopt(_)) => "a service manager records no owner of a unit, so nothing can tell one made elsewhere from another tool's",
         (Kind::Instance, Origin::Existing(_) | Origin::Adopt(_)) if !hosted.contains(address) =>
             "a self-hosted server runs in a container, and Docker cannot hand over one made elsewhere. Name a hosted server",
+        (Kind::Network | Kind::Subnet | Kind::Gateway, origin) if origin.mark().is_some() =>
+            "`mark` takes back no network. Under the former names of backend, environment and network, the engine finds the ones it made without `adopt`",
         _ => return None,
     };
     Some(at.clone().refuse(reason))
@@ -214,7 +222,7 @@ async fn observe<'project>(
     named: &'project Environment,
     (chosen, restored): (&Apps, Option<&'project BTreeMap<Name, (Contents, Running)>>),
     host: &'project Host,
-    review: Review<'_>,
+    review: Review<'project>,
 ) -> Result<Proposal<'project>, DeploymentError> {
     let mut operator = Operator::open(run, document, Some(named), host, Scope::deploy(&placement(document, named, &NativeNames::default())?.resources.instances)).await?;
     let (stored, missing) = (operator.state().await, core::mem::take(&mut operator.missing));
@@ -222,7 +230,7 @@ async fn observe<'project>(
         saved.admit(document, host, state).await?;
     }
     let mut candidates = placement(document, named, &stored.as_ref().ok().map_or_default(Snapshot::native))?;
-    let planner = Planner { operator, named, apps: chosen.clone(), restored, bound: run.parallel };
+    let planner = Planner { operator, named, apps: chosen.clone(), restored, bound: run.parallel, review };
     let selected = candidates.dependencies.select(&planner.selecting(), &Evidence::default())?;
     let concerns = |subject: &Subject| planner.is_whole() || works::concerns(&selected, false, named, subject);
     let (mut inventory, mut artifacts, Observed { machines, state, majors }) =
@@ -238,15 +246,17 @@ async fn observe<'project>(
     if let Some(state) = &state {
         inventory.renamed.clone_from(&state.moving);
         let undeclared = crate::retirement::resources::undeclared(state, named, |address| crate::ingress::declares(&candidates, address));
+        let leaving = planner.operator.topology(named).obsolete(state);
+        let undeclared = undeclared.into_iter().filter(|address| !leaving.contains(address));
         let awaited = inventory.awaited.iter().map(|name| (state.services.address(name), Stays::Awaited));
         let former = state.former(named).map(|machine| ((&machine.id).into(), Stays::Former));
         let departed = state.departed(named).map(|machine| (machine, Stays::Read)).chain(former);
-        inventory.undeclared = undeclared.into_iter().map(|address| (address.clone(), Stays::of(state, &address))).chain(departed).chain(awaited).collect();
+        inventory.undeclared = undeclared.map(|address| (address.clone(), Stays::of(state, &address))).chain(departed).chain(awaited).collect();
     }
     let basis = state.as_ref().and_then(|state| inventory.settle(&named.id, state.basis()));
     if let Some(accepted) = assigned.as_ref().filter(|_| !inventory.is_blocked()) {
         let built = document.apps.iter().filter(|app| accepted.processes.iter().any(|placed| placed.process.app == app.id) && concerns(&Address::from(&app.id).into()));
-        let failed = planner.build(&mut artifacts.builds, built.collect(), accepted, &inventory, &machines, review).await;
+        let failed = planner.build(&mut artifacts.builds, built.collect(), accepted, &inventory, &machines).await;
         inventory.failures.extend(failed);
     }
     let mut plan = match assigned.as_ref() {
@@ -255,12 +265,13 @@ async fn observe<'project>(
     };
     plan.record_inputs(basis, &artifacts.builds, &artifacts.schemas);
     let nothing = |report, opening| Ok(Proposal { plan: report, deployment: None, opening });
-    let Some((state, basis)) = state.zip(basis) else { return nothing(plan, None) };
+    let Some(state) = state.filter(|_| basis.is_some()) else { return nothing(plan, None) };
     if !plan.backup_unavailable() && plan.inventory().is_some_and(Inventory::excludes_operators) {
-        return nothing(plan, Some(Opening { planner, basis }));
+        review.saved().map_or(Ok(()), |saved| saved.compare(None, &state))?;
+        return nothing(plan, Some(Opening { planner, state }));
     }
     match assigned.zip(plan.inventory().filter(|reviewed| !reviewed.is_blocked())) {
-        Some((placement, _)) => planner.propose(plan, artifacts, placement, machines, &state, review).await,
+        Some((placement, _)) => planner.propose(plan, artifacts, placement, machines, &state).await,
         None => nothing(plan, None),
     }
 }
@@ -295,7 +306,7 @@ impl<'project> Planner<'project> {
 
     async fn survey(&self, candidates: &Intent, stored: Result<Snapshot, DeploymentError>, missing: Vec<Refusal>) -> Result<(Inventory, Artifacts<'project>, Observed), DeploymentError> {
         let (operator, document, users) = (&self.operator, self.operator.document, self.images(candidates));
-        let registry = Client::new(operator.registries());
+        let registry = operator.registry()?;
         let applied = self.restored.and(stored.as_ref().ok()).map(|state| SchemaInputs::applied(&candidates.resources.instances, state));
         let schemas = async {
             match applied {
@@ -325,8 +336,8 @@ impl<'project> Planner<'project> {
 
     // --- [ARTIFACTS]
 
-    async fn build(&self, builds: &mut Builds<'project>, apps: Vec<&App>, accepted: &Placement, inventory: &Inventory, machines: &BTreeMap<Name, Reached>, review: Review<'_>) -> Vec<DeploymentError> {
-        let (operator, is_image) = (&self.operator, |app: &App| matches!(app.source, Source::Image(_)));
+    async fn build(&self, builds: &mut Builds<'project>, apps: Vec<&App>, accepted: &Placement, inventory: &Inventory, machines: &BTreeMap<Name, Reached>) -> Vec<DeploymentError> {
+        let (operator, review, is_image) = (&self.operator, self.review, |app: &App| matches!(app.source, Source::Image(_)));
         let engine = |name: &Name| machines.get(name).and_then(|machine| machine.engine.as_ref()).map(|(docker, daemon, _)| (docker, &daemon.platform));
         let hosts = |app: &App| {
             let on = accepted.processes.iter().filter(|placed| placed.process.app == app.id).flat_map(|placed| placed.on.keys()).map(Id::name).unique();
@@ -359,15 +370,8 @@ impl<'project> Planner<'project> {
         contents.collect()
     }
 
-    async fn propose(
-        self,
-        mut plan: Plan,
-        artifacts: Artifacts<'project>,
-        placement: Placement,
-        machines: BTreeMap<Name, Reached>,
-        state: &Snapshot,
-        review: Review<'_>,
-    ) -> Result<Proposal<'project>, DeploymentError> {
+    async fn propose(self, mut plan: Plan, artifacts: Artifacts<'project>, placement: Placement, machines: BTreeMap<Name, Reached>, state: &Snapshot) -> Result<Proposal<'project>, DeploymentError> {
+        let review = self.review;
         let evidence = plan.inventory().ok_or_else(|| DeploymentError::Unplanned { name: self.named.id.name().clone() })?;
         let key = state.key().or_else(|| review.saved()?.key.clone()).unwrap_or_else(Snapshot::fresh_key);
         let works = works::read(&self, &placement, evidence, &artifacts, state, &key).await?;
@@ -377,8 +381,8 @@ impl<'project> Planner<'project> {
         let scope = if assignment.is_whole() && assignment.restored.is_some() { crate::rollback::scope(&graph) } else { scope };
         let basis = state.parts(&scope)?;
         match review {
-            Review::Execute(saved) if !plan.is_partial() => saved.compare(&graph, &basis, state)?,
-            Review::Capture if !plan.is_partial() => plan.executable = Some(Kept(Box::new(Executable::capture(&assignment, &graph, &basis, state, key.clone()).await?))),
+            Review::Execute(saved) if !plan.is_partial() => saved.compare(Some(&graph), state)?,
+            Review::Capture if !plan.is_partial() => plan.executable = Some(Kept(Box::new(Executable::capture(&assignment, &graph, (&scope, &basis), state, key.clone()).await?))),
             Review::Direct | Review::Capture | Review::Execute(_) => (),
         }
         plan.propose(selection, graph);

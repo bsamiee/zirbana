@@ -74,6 +74,8 @@ export const placeOrder = (id: string) => sql.begin(async transaction => {
 
 `send` takes the transaction of Postgres.js or PGlite, or the `pg` client that ran `BEGIN`, also when Drizzle uses it. Other clients fit with a `query` function that returns `rows`. If you pass a pool, the job stays when your transaction rolls back.
 
+State the JSON Schema of the messages as `message` of the queue or stream in the definition. `send` then accepts that type alone, and `job.payload` has it. The types check your code, not the jobs a queue already holds. Without a schema, both are any JSON value.
+
 `work` runs a handler for each job of a queue the app receives. Here `deliver` is a function of the app.
 
 ```ts
@@ -96,6 +98,26 @@ Jobs run at least once, and attempts of one job can overlap. `job.id` is the sam
 - Pass `signal` on. Handlers that ignore it run on beside the next attempt
 - After SIGTERM, handlers have 8 seconds to finish, or the time in `grace`. Jobs that did not finish run again
 - `work` rejects when its database refuses it or its engine ends. Let the process exit, and its container starts again
+
+Record each effect of a job as a step. Steps run side by side, and an effect can take steps of its own. `charge`, `print` and `mail` are functions of the app.
+
+```ts
+await work(getReceipts(), async (job) => {
+    const [payment, label] = await Promise.all([
+        job.step('charge', () => charge(job.payload, `${job.id}/charge`)),
+        job.step('print', () => print(job.payload)),
+    ]);
+    await job.sleep('1h');
+    await job.step('mail', () => mail(payment, label, `${job.id}/mail`));
+});
+```
+
+Pass `job.id` with the name of the step as the key of an outside service, as an effect that was not recorded runs again.
+
+- After a retry the handler starts from its first line, and recorded steps return their result without running
+- Give an inner step a name that no other step of the job has
+- `sleep` and `wait` suspend the job once the steps before them are recorded. Inside an effect they are refused
+- When a step fails, the ones beside it are still recorded. Later calls of `step`, `sleep` and `wait` in that attempt fail too
 
 [Jobs and streams](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md) explains queues, workflows, schedules and streams. Read it before you change the [steps](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md#05-workflows) of a handler, as open jobs can fail.
 

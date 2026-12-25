@@ -49,7 +49,7 @@ begin
                     when matched and d.is_needed then update set expires_at = clock + d.retention
                     when matched then delete returning merge_action() as action)
     select count(*) filter (where j.action = 'DELETE') into deleted_signals from judged j;
-    with gone as (delete from jobs.outbox o where o.acknowledged_at < statement_timestamp() - interval '1 day' and o.id = any(array(
+    with gone as (delete from jobs.outbox o where o.acknowledged_at < statement_timestamp() - coalesce(o.retention, '0') and o.id = any(array(
                       select w.id from jobs.queue q cross join lateral (
                           select w.id from jobs.outbox w where w.queue = q.name and w.conflicted_at is null order by w.position limit 1000) w)) returning o.queue, o.position),
          pruned as (update jobs.queue q set pruned_through = greatest(q.pruned_through, g.position) from (select queue, max(position) as position from gone group by queue) g where q.name = g.queue)

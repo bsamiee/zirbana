@@ -15,9 +15,8 @@ use zirbana_costs::prices::Charge::{Cap, Usage};
 use zirbana_costs::prices::Measure::{Gibibyte, Gigabyte, Item};
 use zirbana_costs::prices::Period::{Hour, Month, Second};
 use zirbana_costs::prices::aws::on_demand;
-use zirbana_costs::prices::azure::hourly;
 use zirbana_costs::prices::digitalocean::skus;
-use zirbana_costs::prices::{Charge, Listing, Measure, Period, Product};
+use zirbana_costs::prices::{Charge, Listing, Measure, Period, Product, azure};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -56,6 +55,7 @@ fn azure(request: &Request<Bytes>) -> Option<Value> {
         ("Virtual Machines", "Standard_D2s_v5", "Standard_D2s_v5", "2027-02-01T00:00:00Z", "1 Hour", 0.0, 0.125),
         ("Virtual Machines", "Standard_D2s_v5 Spot", "Standard_D2s_v5", "2026-02-01T00:00:00Z", "1 Hour", 0.0, 0.021_252),
         ("Storage", "Premium LRS", "", "2022-11-01T00:00:00Z", "1 GiB/Hour", 0.0, 0.000_13),
+        ("Storage", "P10 LRS Disk", "", "2019-09-01T00:00:00Z", "1/Month", 0.0, 21.68),
         ("Storage", "Backup LRS", "", "2021-06-01T00:00:00Z", "1 GB/Month", 0.0, 0.1369),
         ("Automation", "Basic", "", "2017-09-01T00:00:00Z", "1 Hour", 0.0, 0.0),
         ("Automation", "Basic", "", "2017-09-01T00:00:00Z", "1 Hour", 744.0, 0.002),
@@ -143,15 +143,16 @@ fn a_whole_listing_tells_nothing_sold_from_a_rate_it_cannot_read() -> Outcome {
 }
 
 #[rstest]
-#[case::today_in_any_letter_case("Virtual Machines", Some("standard_D2S_v5"), "Standard_D2s_v5", &[("0.115", "USD", Usage, Item, Hour)])]
-#[case::spot_is_a_product_of_its_own("Virtual Machines", Some("Standard_D2s_v5"), "Standard_D2s_v5 Spot", &[("0.021252", "USD", Usage, Item, Hour)])]
+#[case::today_in_any_letter_case("Virtual Machines", Some(("armSkuName", "standard_D2S_v5")), "Standard_D2s_v5", &[("0.115", "USD", Usage, Item, Hour)])]
+#[case::spot_is_a_product_of_its_own("Virtual Machines", Some(("armSkuName", "Standard_D2s_v5")), "Standard_D2s_v5 Spot", &[("0.021252", "USD", Usage, Item, Hour)])]
 #[case::disk_capacity("Storage", None, "Premium LRS", &[("0.00013", "USD", Usage, Gibibyte, Hour)])]
-#[case::another_period("Storage", None, "Backup LRS", &[])]
+#[case::disk_of_one_tier("Storage", Some(("meterName", "P10 LRS Disk")), "P10 LRS Disk", &[("21.68", "USD", Usage, Item, Month)])]
+#[case::another_measure("Storage", None, "Backup LRS", &[])]
 #[case::tiers("Automation", None, "Basic", &[])]
-#[case::unlisted("Virtual Machines", Some("Standard_D2s_v9"), "Standard_D2s_v9", &[])]
-fn azure_charges_what_its_retail_prices_state(#[case] service: &str, #[case] size: Option<&str>, #[case] sku: &str, #[case] prices: &[Quoted<'_>]) -> Outcome {
+#[case::unlisted("Virtual Machines", Some(("armSkuName", "Standard_D2s_v9")), "Standard_D2s_v9", &[])]
+fn azure_charges_what_its_retail_prices_state(#[case] service: &str, #[case] attribute: Option<(&str, &str)>, #[case] sku: &str, #[case] prices: &[Quoted<'_>]) -> Outcome {
     online(Answers(azure), async |_| {
-        let listing = hourly(service, "WestEurope", size, "2026-12-24T00:00:00Z".parse::<Timestamp>()?).await;
+        let listing = azure::on_demand(service, "WestEurope", attribute, "2026-12-24T00:00:00Z".parse::<Timestamp>()?).await;
         assert_quoted(&listing, sku, |product| product.has("skuName", sku), prices)
     })
 }

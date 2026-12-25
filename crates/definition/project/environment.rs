@@ -17,14 +17,14 @@ use crate::machine::{Machine, Reach, Retirement, check_jumps};
 use crate::names::{Key, Name};
 use crate::network::{Subnet, Vpc};
 use crate::project::{Declaration, Document, cycles, index};
-use crate::provider::{DnsZone, Store};
+use crate::provider::{DnsZone, ProviderName, Store, google};
 use crate::quantities::{Duration, Interval};
-use crate::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
+use crate::reference::{Adoption, Address, Id, Kind, Origin, ProcessReference, Segment};
 use crate::resource::queue::Role;
 use crate::resource::{Request, postgres};
 use crate::route::{Addressed, Edge, Ingress, Route};
 use crate::schema::{builder, record};
-use crate::telemetry::{Scrape, Telemetry};
+use crate::telemetry::{Alert, Scrape, Telemetry};
 use crate::{hosting, network, route};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -51,6 +51,8 @@ pub struct Environment {
     pub images: Vec<Image> = Vec::new(),
     #[schemars(description = "Recorded machines to retire explicitly. Removing a machine from `machines` leaves it in place.")]
     pub retire_machines: Vec<Retirement> = Vec::new(),
+    #[schemars(description = "BigQuery table that receives the Cloud Billing export of each Google Cloud project, by project ID. `cost` reads the charges of the project there.")]
+    pub billing_exports: BTreeMap<ProviderName, google::BillingExport> = BTreeMap::new(),
     #[schemars(description = "Private address spaces, subnet membership and static routes. Each network has its own routing table.")]
     pub networks: Vec<Vpc> = Vec::new(),
     #[schemars(description = "Hosted service overrides by resource category. Categories omitted here inherit the backend defaults.")]
@@ -61,7 +63,7 @@ pub struct Environment {
     pub self_hosted: Vec<SelfHostedService> = Vec::new(),
     #[schemars(description = "Repository that receives images built for this environment and the source of each. Defaults to the backend's `registry`.")]
     pub registry: Option<ImageRepository> = None,
-    #[schemars(description = "Destination and schedule of database recovery copies.")]
+    #[schemars(description = "Destination and schedule of recovery copies of databases and key-value stores.")]
     pub backup: Option<Backups> = None,
     #[schemars(description = "Named service instances that can serve requests from more than one app.")]
     pub instances: Vec<Instance> = Vec::new(),
@@ -77,6 +79,8 @@ pub struct Environment {
     pub telemetry: Option<Telemetry> = None,
     #[schemars(description = "Prometheus endpoints to scrape while observing the environment.")]
     pub prometheus: Vec<Scrape> = Vec::new(),
+    #[schemars(description = "Limits on stored metrics, which `telemetry alert` judges.")]
+    pub alerts: Vec<Alert> = Vec::new(),
     #[schemars(description = "Settings and native resources of one app that differ in this environment.")]
     pub overrides: Vec<Override> = Vec::new(),
     #[schemars(description = "Containers deployed in this environment.")]
@@ -248,7 +252,7 @@ pub struct Override {
 }
 
 #[record]
-#[schemars(description = "Bucket and schedule for database recovery copies.", transform = builder(&["store"]))]
+#[schemars(description = "Bucket and schedule for recovery copies of databases and key-value stores.", transform = builder(&["store"]))]
 pub struct Backups {
     #[schemars(description = "Existing bucket, separate from the backend's state.")]
     pub store: Store,
@@ -257,14 +261,14 @@ pub struct Backups {
 }
 
 #[record(Copy)]
-#[schemars(description = "An explicit schedule and retention policy for database recovery copies in the selected bucket.")]
+#[schemars(description = "An explicit schedule and retention policy for recovery copies in the selected bucket.")]
 pub struct BackupSchedule {
-    #[schemars(description = "Time between scheduled backup attempts for one database.")]
+    #[schemars(description = "Time between scheduled backup attempts for one database or key-value store.")]
     pub every: Interval,
     #[schemars(description = "Longest time one run may take before it is ended, so that it holds no later one back. Defaults to `every`, which it cannot exceed.")]
     pub within: Option<Duration> = None,
-    #[schemars(description = "Number of completed recovery copies kept for each database.")]
-    pub keep: NonZero<usize>,
+    #[schemars(description = "Time to keep each copy the schedule made, such as `30d`. The newest one stays, and copies made on request stay until you remove them.")]
+    pub keep: Duration,
 }
 
 impl BackupSchedule {
@@ -294,6 +298,7 @@ pub(crate) fn check(scopes: &[Scope<'_>], apps: &[App]) -> Vec<Refusal> {
             .chain(scope.unaddressed.iter().cloned())
             .chain(route::check(scope))
             .chain(check_scrapes(scope))
+            .chain(check_alerts(scope))
             .chain(check_backups(scope))
     });
     iter::chain(route::hosts(scopes), within).collect()
@@ -344,6 +349,9 @@ fn check_override(at: &Site, Override { app, settings, resources }: &Override, f
                 let publishing = found.resources.keys().find(|&held| found.publishing_database(held) == Some(key))?;
                 format!("`{publishing}` keeps its messages in tables of `{key}`, and `existing` never changes a database. `adopt` takes it over")
             }
+            (Some(Request::Postgres(_)), Origin::Adopt(Adoption { id: login, .. })) if postgres::reserves_login(login) =>
+                format!("PostgreSQL reserves the login `{login}`, which `adopt` takes over with the database. `existing` gives the app a login of its own"),
+            (Some(Request::Postgres(_) | Request::Bucket(_)), origin) if origin.mark().is_some() => format!("`{key}` is stored on a server and carries no mark. State its name alone"),
             (Some(Request::Postgres(_) | Request::Bucket(_)), Origin::Existing(_) | Origin::Adopt(_)) => return None,
             (Some(Request::Postgres(_) | Request::Bucket(_)), Origin::Create) => format!("state the native ID of `{key}` as `existing` or `adopt`"),
             (Some(_), _) => format!("`{key}` is neither a database nor a bucket"),
@@ -440,6 +448,11 @@ fn check_scrapes(Scope { environment, site, .. }: &Scope<'_>) -> Vec<Refusal> {
     let endpoints = repeated(scrapes.clone().map(|(at, scrape)| (&scrape.endpoint, at.key("endpoint"))), |endpoint| format!("another entry already reads `{endpoint}`"));
     let services = repeated(scrapes.map(|(at, scrape)| (&scrape.service, at.key("service"))), |service| format!("another endpoint already reports as `{service}`"));
     iter::chain(endpoints, services).collect()
+}
+
+fn check_alerts(Scope { environment, site, .. }: &Scope<'_>) -> Vec<Refusal> {
+    let names = site.rows("alerts", &environment.alerts).filter_map(|(at, alert)| Some((alert.rule.as_ref().split_once('=')?.0, at.key("rule"))));
+    repeated(names, |name| format!("another rule is already named `{name}`"))
 }
 
 pub(crate) fn divided<K: Ord + Clone, V: PartialEq>(stated: impl IntoIterator<Item = (K, V, Site)>, reason: impl Fn(&K) -> String) -> Vec<Refusal> {

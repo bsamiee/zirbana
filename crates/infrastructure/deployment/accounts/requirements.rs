@@ -37,7 +37,7 @@ impl Secrets {
         Self { names: values.into_iter().filter(|(_, value)| !value.expose_secret().trim().is_empty()).collect(), ..Self::default() }
     }
 
-    fn inherited() -> Self { Self::stated(env::vars_os().filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?.into())))) }
+    pub(crate) fn inherited() -> Self { Self::stated(env::vars_os().filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?.into())))) }
 
     pub(crate) async fn managed(host: &Host, project: &Name, config: &Name) -> Result<Self, AccountError> {
         let unset = || AccountError::MissingCredential { target: format!("Doppler project {project}, config {config}"), credential: Secret::credential(None, DOPPLER) };
@@ -100,9 +100,13 @@ pub fn required(document: &Document, environment: &Environment, scope: Scope<'_>
             let scheduled = environment.backup.iter().filter(|backups| backups.schedule.is_some()).map(copies);
             let mesh = document.network.iter().map(|mesh| (Secret::from(mesh), Subject::Backend));
             let apps = document.apps.iter().filter(|app| environment.runs(&app.id));
+            let builds = apps.clone().filter_map(|app| Some((app, app.source.base()?.package())));
+            let builds = builds.flat_map(|(app, package)| package.secrets.iter().map(move |name| (Secret::Named(name.clone()), Subject::from(&app.id))));
             let settings = apps.flat_map(|app| app.secrets().map(move |key| (app, key)));
             let settings = settings.map(|(app, key)| (Secret::Named(app_variable(&app.id, key)), Subject::from(Address::from(&app.id).child(Segment::Setting(key.clone())))));
-            services.chain(scheduled).chain(mesh).chain(networks).chain(settings).collect()
+            let headers = crate::observation::settings(document, Some(environment)).into_iter().flat_map(|telemetry| telemetry.headers.values());
+            let headers = headers.map(|held| (Secret::Named(held.clone()), Subject::Backend));
+            services.chain(scheduled).chain(mesh).chain(networks).chain(builds).chain(settings).chain(headers).collect()
         }
     };
     logins.chain(capacities).chain(assets).chain(backing(document)).chain(zones).chain(tunnels).chain(operated).collect()

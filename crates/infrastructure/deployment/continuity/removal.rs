@@ -10,7 +10,8 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::provider::Store;
 use zirbana::reference::{Address, Origin};
-use zirbana_backup::{Hold, Repository, RepositoryError};
+use zirbana_backup::{Defect, Hold, Repository, RepositoryError};
+use zirbana_placement::catalog::ServiceEngine;
 use zirbana_provisioning::record::Request;
 
 use super::{Database, destination, storage};
@@ -20,6 +21,7 @@ use crate::changes::origin;
 use crate::disclosure::Withheld;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
+use crate::record::InstanceRecord;
 use crate::retirement::{RemovalError, protected};
 use crate::state::Snapshot;
 
@@ -34,17 +36,18 @@ pub struct Removal {
     database: Database,
     archive: Uuid,
     version: Option<String>,
-    bytes: u64,
+    bytes: Option<u64>,
     captured: Option<Timestamp>,
 }
 
 impl fmt::Display for Removal {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { store, database, archive, bytes, captured, .. } = self;
-        write!(out, "Delete archive {archive} of `{database}` from {store}, {}, ", bytesize::ByteSize(*bytes))?;
-        match captured {
-            Some(captured) => writeln!(out, "captured {captured}"),
-            None => writeln!(out, "which cannot be read"),
+        write!(out, "Delete archive {archive} of `{database}` from {store}, ")?;
+        match (bytes.map(bytesize::ByteSize), captured) {
+            (Some(size), Some(captured)) => writeln!(out, "{size}, captured {captured}"),
+            (Some(size), None) => writeln!(out, "{size}, which cannot be read"),
+            (None, _) => writeln!(out, "which the store refuses to describe. Its content can be whole, and a lock on it is not shown"),
         }
     }
 }
@@ -105,8 +108,11 @@ impl Removal {
 
 async fn planned(operator: &Operator<'_>, named: &Environment, storage: &Repository, state: &Snapshot, (database, archive): (&Database, Uuid)) -> Result<Option<Removal>, DeploymentError> {
     let stored = match storage.find(&database.subject(), archive).await {
-        Err(RepositoryError::Unread(unread)) => Some((unread.version, unread.bytes, unread.hold, None)),
-        read => read?.map(|read| (read.version, read.bytes, read.hold, Some(read.captured))),
+        Err(RepositoryError::Unread(unread)) => Some(match unread.defect {
+            Defect::Field { version, bytes, hold, .. } => (version, Some(bytes), hold, None),
+            Defect::Undescribed { .. } => (None, None, None, None),
+        }),
+        read => read?.map(|read| (read.version, Some(read.bytes), read.hold, Some(read.captured))),
     };
     let planned = stored.map(|(version, bytes, hold, captured)| {
         kept(state, database, hold, Timestamp::now()).map_or(Ok(()), |reason| Err(refused(database, archive, reason)))?;
@@ -117,11 +123,17 @@ async fn planned(operator: &Operator<'_>, named: &Environment, storage: &Reposit
 }
 
 fn kept(state: &Snapshot, database: &Database, hold: Option<Hold>, now: Timestamp) -> Option<String> {
-    let protection = owner(state, database).and_then(|owner| state.protection(owner)).map(protected);
-    protection.or_else(|| match hold.filter(|hold| hold.is_active(now))? {
+    protection(state, database).map(protected).or_else(|| match hold.filter(|hold| hold.is_active(now))? {
         Hold::Until(end) => Some(format!("a lock keeps it until {end}")),
         Hold::Indefinite => Some("a hold without an end keeps it. Lift that hold in the bucket first".to_owned()),
     })
+}
+
+fn protection<'state>(state: &'state Snapshot, database: &Database) -> Option<&'state Address> {
+    let server = &state.services.address(&database.instance);
+    let is_whole = state.services.stored(&database.instance).and_then(InstanceRecord::ownership).is_ok_and(|held| held.engine != ServiceEngine::Postgres);
+    let covering = |held: &&Address| is_whole || server.contains(held);
+    owner(state, database).and_then(|owner| state.protection(owner)).or_else(|| state.protections(server).find(covering))
 }
 
 fn owner<'state>(state: &'state Snapshot, Database { instance, name }: &Database) -> Option<&'state Address> {

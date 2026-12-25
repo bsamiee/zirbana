@@ -10,7 +10,7 @@ use zirbana_accounts::{Location, Lookup, ProviderError, Recorded, Refusal, Submi
 use zirbana_accounts_tests::{Internet, Moto, Outcome, bought, census, converges, keeps_the_contract, online, orders_once};
 use zirbana_compute::addresses::{self, Address, AddressFamily};
 use zirbana_compute::disks::{self, Disk, Snapshot};
-use zirbana_compute::machines::{self, BootDisk, Change, DiskDisposition, DiskRetention, Launch, Machine, Power, Size, aws};
+use zirbana_compute::machines::{self, BootDisk, Change, DiskDisposition, DiskRetention, Machine, Power, Size, aws};
 use zirbana_docker_tests::cloud;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -37,14 +37,14 @@ async fn opened(internet: &Internet) -> Outcome<(Account, Client, String)> {
     Ok((account, client, image))
 }
 
-async fn server(client: &Client, image: &str) -> Outcome<(Launch, Size)> {
+async fn server(client: &Client, image: &str) -> Outcome<(aws::Launch, Size)> {
     let subnets = client.describe_subnets().send().await?;
     let subnet = subnets.subnets().iter().find(|subnet| subnet.availability_zone() == Some(ZONE)).and_then(|subnet| subnet.subnet_id()).map(str::to_owned);
     let launch = aws::Launch { image: image.to_owned(), subnet, security_groups: Vec::new(), ssh_key: None, public_ip: None, user: "deploy".to_owned() };
-    Ok((launch.into(), Size::Named("t3.micro".to_owned())))
+    Ok((launch, Size::Named("t3.micro".to_owned())))
 }
 
-const fn ordered((launch, size): &(Launch, Size)) -> machines::Request<'_> {
+const fn ordered((launch, size): &(aws::Launch, Size)) -> machines::Request<'_> {
     let boot = BootDisk { bytes: Some(const { GIBIBYTE.saturating_mul(NonZero::new(8).unwrap()) }), kind: None };
     machines::Request { name: "web", size, boot, network: None, public_key: "ssh-ed25519 AAAA web", port: NonZero::new(2222), launch }
 }
@@ -125,7 +125,7 @@ fn a_spot_machine_is_removed_as_it_runs_and_its_order_buys_no_other() -> Outcome
         let id = open().await?.pop().ok_or("the order launched nothing")?;
         let found = machines.read(Lookup::Id(&id)).await?.ok_or("the instance is gone")?;
         let machine = Recorded { identity: found.identity, owner: Some(owner), account: None };
-        machines.adopt(&machine).await?;
+        machines.adopt(&machine, None).await?;
         machines.remove(&machine, Uuid::new_v4()).await?;
         assert_eq!((machines.read(Lookup::Id(&id)).await?, open().await?), (None, Vec::new()), "the running machine and the request that would replace it");
         Ok(())

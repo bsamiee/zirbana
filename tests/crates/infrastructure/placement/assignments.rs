@@ -1,5 +1,6 @@
 use core::cmp::Reverse;
 use core::iter;
+use core::net::{Ipv4Addr, SocketAddr};
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,6 +32,8 @@ use zirbana_project_tests::decode;
 use crate::{Failure, backend};
 
 // --- [VALUES] --------------------------------------------------------------------------
+
+const ELSEWHERE: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 7);
 
 const LOG_BYTES: u64 = 50_000_000;
 
@@ -107,12 +110,14 @@ impl Fleet {
         Ok(Evidence { machines, running, compute: compute.collect::<Result<_, Failure>>()?, ..Evidence::default() })
     }
 
-    fn schedule(&self) -> Result<Schedule, Failure> {
+    fn schedule(&self) -> Result<Schedule, Failure> { self.scheduled(self.evidence()?) }
+
+    fn scheduled(&self, evidence: Evidence) -> Result<Schedule, Failure> {
         let document = self.document()?;
         let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
         let chosen = self.work.iter().positions(|work| work.is_chosen).map(|index| format!("app:a{index}").parse::<Address>()).collect::<Result<_, _>>()?;
         let change = Change { chosen: NEBTreeSet::try_from_set(chosen), .. };
-        Ok(placed(&document, environment, &NativeNames::default()).map_err(PlanError::Refused)?.schedule(&document, environment, change, self.evidence()?))
+        Ok(placed(&document, environment, &NativeNames::default()).map_err(PlanError::Refused)?.schedule(&document, environment, change, evidence))
     }
 
     fn chosen(&self) -> BTreeSet<usize> {
@@ -158,7 +163,8 @@ impl Fleet {
             let taken = |resource: usize, is_new: bool| self.amounts(placed, (*host, resource), is_new).into_values().sum::<u64>();
             let short = capacity(held).into_iter().enumerate().any(|(resource, read)| taken(resource, true) > read.unwrap_or(0).saturating_sub(taken(resource, false)));
             let clashing = here.iter().array_combinations().any(|[(left, _, first), (right, _, second)]| left.port.is_some() && left.port == right.port && (*first || *second));
-            let shut_out = here.iter().any(|(work, _, is_new)| *is_new && work.port.is_some() && self.logins.get(*host) == Some(&work.port));
+            let is_taken = |port: u16| held.listeners.iter().any(|socket| socket.port() == port && socket.ip() != ELSEWHERE);
+            let shut_out = here.iter().any(|(work, _, is_new)| *is_new && work.port.is_some_and(|port| is_taken(port) || self.logins.get(*host) == Some(&Some(port))));
             here.iter().any(|(.., is_new)| *is_new) && (!held.available || short || clashing || shut_out)
         };
         self.hosts.iter().enumerate().filter(is_overloaded).map(|(host, _)| host).collect()
@@ -212,20 +218,26 @@ impl Fleet {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn capacity(held: &Limits) -> [Option<u64>; 4] { [held.cpus.map(u64::from), held.memory_bytes.map(|bytes| bytes >> 30), held.gpus.map(u64::from), held.disk_bytes.map(|bytes| bytes / LOG_BYTES)] }
+fn capacity(held: &Limits) -> [Option<u64>; 4] {
+    [held.cpus.map(u64::from), held.memory_bytes.map(|bytes| bytes.saturating_sub(held.reserved_bytes) >> 30), held.gpus.map(u64::from), held.disk_bytes.map(|bytes| bytes / LOG_BYTES)]
+}
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn hosts() -> impl Strategy<Value = Limits> {
     let priced = option::weighted(0.95, (select(vec!["EUR", "EUR", "EUR", "EUR", "EUR", "EUR", "EUR", "USD"]), 0_i64..=5));
     let amounts = (uniform3(option::weighted(0.95, 2_u32..=8)), option::weighted(0.8, 1_u64..=8));
-    let parts = (weighted(0.95), amounts, option::of(select(vec!["fra1", "nyc3"])), priced);
-    parts.prop_map(|(available, ([cpus, gibibytes, gpus], logs), location, price)| Limits {
+    let listeners = select(vec![(Ipv4Addr::UNSPECIFIED, 3000), (Ipv4Addr::LOCALHOST, 4000), (ELSEWHERE, 3000), (ELSEWHERE, 4000)]).prop_map(SocketAddr::from);
+    let others = (option::weighted(0.3, listeners), select(vec![0_u64, 0, 0, 1, 2]));
+    let parts = (weighted(0.95), amounts, option::of(select(vec!["fra1", "nyc3"])), priced, others);
+    parts.prop_map(|(available, ([cpus, gibibytes, gpus], logs), location, price, (listener, reserved))| Limits {
         available,
         cpus,
         memory_bytes: gibibytes.map(|count| u64::from(count) << 30),
+        reserved_bytes: reserved << 30,
         gpus,
         disk_bytes: logs.map(|count| count * LOG_BYTES),
+        listeners: listener.into_iter().collect(),
         failure_domain: location.map(|location| FailureDomain { provider: "aws".to_owned(), location: location.to_owned() }),
         cost: price.map(|(currency, rate)| Price { currency: currency.to_owned(), per_second: rate.into() }),
         ..Limits::default()
@@ -292,6 +304,18 @@ fn an_app_is_refused_only_when_it_does_not_fit_beside_the_placed_ones(#[strategy
     let refused = fleet.chosen().into_iter().filter(|index| !placed.contains_key(index));
     let fitting = refused.filter(|index| !fleet.answers(&fleet.with_calls(placed.keys().copied().chain([*index]))).is_empty()).collect::<Vec<_>>();
     prop_assert_eq!(fitting, Vec::<usize>::new(), "each of these fits beside {:?}", placed);
+}
+
+#[property_test]
+fn a_reviewed_assignment_that_keeps_every_limit_is_taken_as_it_is_also_where_a_better_one_exists(#[strategy = fleets()] (fleet, _): (Fleet, Vec<Limits>)) {
+    let Some(placement) = fleet.placement()?.filter(|_| fleet.work.iter().all(|work| work.calls.is_empty())) else { return Ok(()) };
+    let solved = fleet.placed(&placement).into_keys().collect();
+    let (answers, prices) = (fleet.answers(&solved), fleet.prices(&solved));
+    let Some(reviewed) = answers.iter().min_by_key(|answer| fleet.merit(answer, prices.as_ref())) else { return Ok(()) };
+    let on = |copies: &[usize]| copies.iter().enumerate().filter(|(_, count)| **count > 0).map(|(host, count)| Ok((format!("machine:m{host}").parse()?, *count))).collect::<Result<_, Failure>>();
+    let stated = reviewed.iter().map(|(index, copies)| Ok((format!("app:a{index}/process:web").parse()?, on(copies)?))).collect::<Result<_, Failure>>()?;
+    let resumed = fleet.scheduled(Evidence { reviewed: stated, ..fleet.evidence()? })?.solve(SolveOptions::default())?;
+    prop_assert_eq!(&fleet.placed(&resumed), reviewed, "the solver alone chose {:?}", fleet.placed(&placement));
 }
 
 #[property_test]
@@ -401,18 +425,25 @@ fn a_price_that_cannot_be_compared_decides_nothing(#[case] prices: [Option<(&'st
 
 #[rstest]
 #[case::three_that_fit_alone_and_not_together(
-    [r#"{"cpus":3}"#; 3], "", &["app:shop/process:p0", "app:shop/process:p1", "app:shop/process:p2"],
+    [r#"{"cpus":3}"#; 3], "", None, &["app:shop/process:p0", "app:shop/process:p1", "app:shop/process:p2"],
         |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Capacity { resource: Resource::Cpu, needed, observed: Some(4000),
         .. } if needed.values().copied().collect::<Vec<_>>() == [3000, 3000])
 )]
 #[case::a_port_that_the_ingress_opens(
     [r#"{"port":80}"#, "{}", "{}"], r#","ingress":{"machine":"machine:web","addresses":["203.0.113.7"]},"zone":{"cloudflare.zone":{"id":"zone:example.com"}},"routes":[{"target":"container:search"}],
         "containers":[{"id":"container:search","image":"busybox:1.37.0","port":8080}],"place":[{"workload":"app:shop/process:p0","on":"machine:web"}]"#,
-    &[], |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Port { port, .. } if port.get() == 80)
+    None, &[], |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Port { port, .. } if port.get() == 80)
+)]
+#[case::a_port_of_the_ingress_that_another_project_holds(
+    [r#"{"port":3000}"#, "{}", "{}"], r#","ingress":{"machine":"machine:web","addresses":["203.0.113.7"]},"zone":{"cloudflare.zone":{"id":"zone:example.com"}},
+        "routes":[{"target":"app:shop/process:p0"}],"place":[{"workload":"app:shop/process:p0","on":"machine:web"}]"#,
+    Some(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 80))), &[],
+    |conflict: &PlacementConflict| matches!(conflict, PlacementConflict::Taken { machine, port, .. } if machine.as_ref() == "web" && port.get() == 80)
 )]
 fn a_refusal_names_who_does_not_fit_together_and_what_is_short(
     #[case] processes: [&str; 3],
     #[case] fields: &str,
+    #[case] listener: Option<SocketAddr>,
     #[case] joint: &[&str],
     #[case] is_shortage: fn(&PlacementConflict) -> bool,
 ) -> Result<(), Failure> {
@@ -421,7 +452,7 @@ fn a_refusal_names_who_does_not_fit_together_and_what_is_short(
     let document = decode(&backend("", &["box", "web"], &[shop], fields))?;
     let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
     let mut evidence = observed(environment);
-    evidence.machines.values_mut().for_each(|limits| limits.cpus = Some(4));
+    evidence.machines.values_mut().for_each(|limits| (limits.cpus, limits.listeners) = (Some(4), listener.into_iter().collect()));
     let Err(PlanError::Conflicts(conflicts)) = changed(&document, environment, Change { chosen: Some(nebts!["app:shop".parse()?]), .. }, evidence) else { return Err(Failure::Missing("refusal")) };
     let together = conflicts.iter().filter_map(|conflict| if let PlacementConflict::Joint(workloads) = conflict { Some(workloads.iter().map(ToString::to_string)) } else { None });
     assert_eq!(together.flatten().collect::<Vec<_>>(), joint, "{conflicts:?}");

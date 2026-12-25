@@ -128,6 +128,11 @@ begin
     perform jobs.notify_workers('');
 end $$;
 
+create or replace function jobs.pause(queue text, paused boolean default true) returns boolean language sql as $$
+    with changed as (update jobs.queue q set paused = pause.paused where q.name = pause.queue and q.paused <> pause.paused returning jobs.notify_workers(q.name))
+    select exists (select from changed) from jobs.require_local_queue(pause.queue, null)
+$$;
+
 create or replace function jobs.forget_destination(name text) returns void language plpgsql as $$
 begin
     if (jobs.find_queue(forget_destination.name)).remote_app is null then
@@ -136,4 +141,5 @@ begin
     delete from jobs.outbox o where o.queue = forget_destination.name and o.acknowledged_at is not null;
     update jobs.outbox o set accepted_position = null where o.queue = forget_destination.name and o.accepted_position is not null;
     update jobs.queue q set remote_app = '', remote_database = null, receipts_pruned_through = q.pruned_through where q.name = forget_destination.name;
+    perform jobs.notify_workers('');
 end $$;

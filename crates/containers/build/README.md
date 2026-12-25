@@ -33,9 +33,9 @@ async fn publish(home: &Path, checkout: &Path, repository: &Reference) -> Result
     let docker = Docker::connect(Host::socket(Path::new("/var/run/docker.sock"))).map_err(BuildError::from)?;
     let platform = docker.daemon().await.map_err(BuildError::from)?.platform;
     let registry = Client::new(AuthConfig::user(home));
-    let evaluator = Evaluator { cache: Cache::new(home.join(".cache/shop"), checkout.to_owned()), namespace: Namespace::new("shop") };
+    let evaluator = Evaluator { cache: Cache::new(home.join(".cache/shop"), checkout.to_owned()), namespace: Namespace::new("shop"), .. };
 
-    let web = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "apps/web".into() }, .. };
+    let web = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "apps/web".into(), .. }, .. };
     let image = Image { content: Content::Application(web), platforms: NEVec::new(platform.clone()), .. };
     let working = WorkingTree::read(checkout).await.map_err(BuildError::from)?;
     let capture = working.capture(&image, async |evaluation| evaluator.run(&docker, &platform, evaluation).await).await?;
@@ -55,7 +55,7 @@ It returns the reference with its digest, which [zirbana-docker](../docker/READM
 
 `ImageDefinition::digest` names a build. It covers the files, build command, `arguments`, names of `secrets`, labels, platforms, base images and build steps. Base images and steps change with releases of this package. Another commit or checkout with the same inputs has the same digest.
 
-Nothing in a digest describes what comes out: builds that download unpinned packages can differ each time. To build the same inputs again, delete the tags `<digest>` and `<digest>-<platform>` first.
+Nothing in a digest describes what comes out: builds that download unpinned packages can differ each time. Each platform is built under the digest of the definition for it alone, as `<digest>-<platform>`, so images with other sets of platforms share it. To build the same inputs again, delete that tag and `<digest>` first.
 
 ## [02]-[CHOICES]
 
@@ -63,6 +63,7 @@ Nothing in a digest describes what comes out: builds that download unpinned pack
 - `Destination::Registry` publishes to `Build.repository`. `Destination::Engines` builds in the Docker Engines you name, without provenance
 - `Content::Files` makes an image of static files, which an application can build first
 - `Application.command` and `Application.images` replace the default build command and the pinned base images
+- `Ecosystem::Node.include_workspace_root` installs the root of a pnpm workspace too, whose tools a build script can then run
 - `Application.cache` keeps folders between builds with the same `project`. Their content is not part of the image
 - `Build.cache` names a repository in which builders share finished steps
 
@@ -78,8 +79,10 @@ State the name of a token in `Application.secrets` and its value in `Build.secre
 
 Repeat a call that failed or was interrupted. It continues from what exists.
 
-- `BuildError::Solve` names the failed step with the end of its output. Other platforms finish first and are kept
+- `BuildError::Command` has the exit code of a build step, its name and the end of its output. Other platforms finish first and are kept
+- `BuildError::Solve` is every other failure of BuildKit, such as a base image it could not pull
 - `BuildError::Unoffered` names a platform without a builder. The others are published, and a runner that has a builder completes the image
+- `BuildError::Unread` ends the reading of a .NET or Rust project whose own tool takes longer than `Evaluator.within`, 10 minutes by default
 - `<digest>` is written last, so it never names an incomplete image
 - Interrupted builds in an engine can leave an image under `<digest>-` and a random name, which you remove yourself
 

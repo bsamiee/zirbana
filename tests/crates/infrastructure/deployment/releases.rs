@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use axum::http::Method;
 use jiff::Timestamp;
+use proptest::collection::vec;
 use proptest::prelude::{ProptestConfig, any, prop_assert, prop_assert_eq};
 use proptest::property_test;
 use proptest::sample::{Index, select};
@@ -13,6 +14,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use zirbana::app::App;
+use zirbana::app::source::Source;
 use zirbana::decoding::read;
 use zirbana::environment::Environment;
 use zirbana::literal;
@@ -23,13 +25,14 @@ use zirbana_accounts_tests::{Shelf, connected};
 use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::observation::import_releases;
 use zirbana_deployment::plan::{Apps, Executable, Target, inspect};
-use zirbana_deployment::retirement::{self, RemovalError, Selection, report};
+use zirbana_deployment::retirement::{self, Difference, RemovalError, Selection, report};
 use zirbana_deployment::rollout::{Outcome, apply};
 use zirbana_deployment::state::{DeploymentIdentity, Snapshot};
 use zirbana_deployment::{DeploymentError, rollback};
 use zirbana_placement_tests::Backend;
 use zirbana_provisioning::execution::{self, Outputs};
 use zirbana_provisioning::graph::{Action, Graph};
+use zirbana_provisioning::record::Record;
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Scope, StateFailure};
 use zirbana_telemetry::signals::text;
@@ -103,13 +106,13 @@ fn guarded() -> Result<Document, Box<dyn Error>> {
     Ok(Project::from_json(document.to_string().as_bytes())?.into_document())
 }
 
-fn release(state: &mut Snapshot, app: &App, contents: &str) -> Result<(), Box<dyn Error>> {
-    let (fingerprint, whole) = (Fingerprint::of(&contents)?, BTreeSet::from([Address::from(Segment::Release)]));
+fn release(state: &mut Snapshot, app: &App, contents: &str, holder: Address) -> Result<(), Box<dyn Error>> {
+    let (fingerprint, covered) = (Fingerprint::of(&contents)?, BTreeSet::from([holder]));
     let record = state.records.entry(Address::from(&app.id).child(Segment::Release)).or_default();
     record.intend(Action::Update, json!({ "app": app, "place": [], "overrides": [], "routes": [], "schemas": [], "identity": fingerprint }), Value::Null);
     record.complete(Outputs::default().with("release", &running())?);
-    state.begin_release(&DeploymentIdentity { revision: Revision::new(Timestamp::now()), fingerprint, source: None, restores: None }, &whole)?;
-    Ok(state.commit_release(&whole).map(drop)?)
+    state.begin_release(&DeploymentIdentity { revision: Revision::new(Timestamp::now()), fingerprint, source: None, restores: None }, &covered)?;
+    Ok(state.commit_release(&covered).map(drop)?)
 }
 
 async fn left(backend: &Backend, state: Snapshot) -> Result<Checkout, Failure> {
@@ -213,6 +216,37 @@ fn an_import_adds_to_what_earlier_ones_recorded_and_repeats_without_a_write(#[st
             prop_assert!(released.collect::<BTreeSet<_>>().is_subset(&distinct.iter().map(|(request, ..)| request.clone()).collect()), "every app that was released after {:?}", step);
             known = distinct;
         }
+        Ok::<_, TestCaseError>(())
+    })?;
+}
+
+#[property_test(config = ProptestConfig::with_cases(16))]
+fn an_apply_forgets_the_releases_whose_images_are_gone_and_leaves_the_others_as_they_were(#[strategy = vec(any::<(bool, bool, bool)>(), 1..8)] steps: Vec<(bool, bool, bool)>) {
+    runtime()?.block_on(async {
+        let Document { apps, backend, environments, .. } = guarded().map_err(|error| TestCaseError::fail(error.to_string()))?;
+        let emptied = environments.into_iter().map(|Environment { id, .. }| Environment { id, .. }).collect();
+        let checkout = Checkout::of(Document { environments: emptied, ..Document::new(backend) })?;
+        let unanswering = apps.into_iter().next().ok_or(Failure::Missing("a declared app"))?;
+        let unheld = read::<Source>(br#"{ "files": { "folder": "public" } }"#)?;
+        let mut gone = BTreeSet::new();
+        for &(is_whole, is_first, is_gone) in &steps {
+            let id = if is_first { unanswering.id.clone() } else { literal!(Name, "wiki").try_into()? };
+            let app = App { id, source: if is_gone { unheld.clone() } else { unanswering.source.clone() }, ..unanswering.clone() };
+            let holder = if is_whole { Segment::Release.into() } else { Address::from(&app.id) };
+            checkout.update(|state| release(state, &app, "", holder)).await?.map_err(|error| TestCaseError::fail(error.to_string()))?;
+            gone.extend(checkout.state().await?.record(&Address::from(&app.id).child(Segment::Release)).and_then(Record::basis).filter(|_| is_gone));
+        }
+        let before = checkout.state().await?;
+        let (run, target) = (Run::new("apply", checkout.host.started), Target::Named(checkout.environment.clone()));
+        let outcome = Box::pin(apply(&run, &checkout.document, (&target, &Apps::new()), &checkout.host)).await?.outcome;
+        prop_assert!(outcome.failures.is_empty() && outcome.withheld.is_empty(), "{:?}", outcome);
+        let after = checkout.state().await?;
+        let [(left, returnable), (_, wanted)] = [after, before].map(|state| {
+            let earlier = state.history().filter(|committed| Some(&committed.release) != outcome.release.as_ref()).map(|committed| (committed.release.revision, committed.apps));
+            earlier.partition::<Vec<_>, _>(|(_, returned)| returned.values().any(|request| gone.contains(request)))
+        });
+        prop_assert_eq!(returnable, wanted, "a rollback finds each release that still has its images");
+        prop_assert!(left.is_empty() || steps.iter().any(|(is_whole, ..)| !is_whole), "whole releases without their images stay: {:?}", left);
         Ok::<_, TestCaseError>(())
     })?;
 }
@@ -331,7 +365,7 @@ fn a_saved_removal_holds_through_the_release_of_an_app_beside_it(#[strategy = pa
 
         checkout.update(|state| replace(state, &zone)).await?;
         let refused = Box::pin(saved.apply(&run, document, host)).await;
-        assert_matches!(refused, Err(DeploymentError::Retirement(failure)) if matches!(&*failure, RemovalError::Changed(address) if **address == zone), "the zone was recorded again");
+        assert_matches!(refused, Err(DeploymentError::Retirement(failure)) if matches!(&*failure, RemovalError::Stale { difference: Difference::Recorded(address), .. } if **address == zone), "the zone was recorded again");
 
         let beside = settled.after(&past.backend, &Step::Apply { chosen: chosen.clone(), changed: chosen.clone(), unfinished: Vec::new() })?;
         checkout.update(|state| *state = beside.state).await?;
@@ -364,7 +398,7 @@ fn a_rollback_opens_ssh_to_its_operators_while_the_state_it_was_planned_on_holds
         let before = opened().await?;
         let app = document.apps.first().ok_or("the document declares no app")?;
         for contents in ["first", "second"] {
-            checkout.update(|state| release(state, app, contents)).await??;
+            checkout.update(|state| release(state, app, contents, Segment::Release.into())).await??;
         }
         let firewall = supplier.list::<Value>(["firewalls"], []).await?.pop().ok_or("the network has no firewall")?;
         let id = firewall.get("id").and_then(Value::as_str).ok_or("the firewall has no ID")?;
@@ -377,6 +411,31 @@ fn a_rollback_opens_ssh_to_its_operators_while_the_state_it_was_planned_on_holds
         let is_attempted = matches!(restored, Err(DeploymentError::PartialPlan(_)));
         assert!(before > 0, "`apply` opens SSH to the operators");
         assert_eq!((opened().await?, is_attempted), (if is_changed { 0 } else { before }, !is_changed), "the server answers no login in either case: {restored:?}");
+        Ok::<_, Box<dyn Error>>(())
+    };
+    connected(shelf, |_, runtime| temp_env::with_var("DIGITALOCEAN_TOKEN", Some("token"), || runtime.block_on(returning())))
+}
+
+#[test]
+fn a_rollback_goes_on_with_the_one_of_an_app_after_a_later_apply_of_another_was_cut_off() -> Result<(), Box<dyn Error>> {
+    let shelf = Shelf::digitalocean(|objects| objects.stock("droplets", "droplets/7", &json!({ "id": 7 })));
+    let returning = async || {
+        let checkout = Checkout::of(guarded()?)?;
+        let Checkout { document, environment, host, .. } = &checkout;
+        let app = document.apps.first().ok_or("the document declares no app")?;
+        for contents in ["first", "second"] {
+            checkout.update(|state| release(state, app, contents, Segment::Release.into())).await??;
+        }
+        let history = checkout.state().await?.history().collect::<Vec<_>>();
+        let [second, first] = history.as_array().ok_or("the state records two releases")?;
+        for (holder, restores) in [("app:web", Some(first.release.revision.id)), ("app:wiki", None)] {
+            let identity = DeploymentIdentity { revision: Revision::new(Timestamp::now()), restores, ..second.release.clone() };
+            let covered = BTreeSet::from([holder.parse::<Address>()?]);
+            checkout.update(|state| state.begin_release(&identity, &covered)).await??;
+        }
+        let planned = Box::pin(rollback::plan(&Run::new("rollback", host.started), document, environment, host, None)).await?.to_string();
+        let [from, to] = [second, first].map(|held| held.apps.get(app.id.name()).map_or_default(ToString::to_string));
+        assert!(planned.contains(&format!("  web returns from release {from} to {to}\n")), "{planned}");
         Ok::<_, Box<dyn Error>>(())
     };
     connected(shelf, |_, runtime| temp_env::with_var("DIGITALOCEAN_TOKEN", Some("token"), || runtime.block_on(returning())))

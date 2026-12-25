@@ -96,7 +96,8 @@ impl<'definition> Inputs<'definition> {
         };
         let servers = state.services.instances.iter().filter(|(name, held)| held.address(name).contains(address));
         let shares = servers.flat_map(|(_, held)| &held.ownership).flat_map(|held| held.shares.values());
-        let disposed = iter::once(address).chain(shares).collect::<Vec<_>>();
+        let home = state.services.home(address).map(|(name, _)| state.services.address(name));
+        let disposed = iter::once(address).chain(shares).chain(&home).collect::<Vec<_>>();
         let is_disposed = |held: &&Address| disposed.iter().any(|part| held.contains(part) || part.contains(held));
         let is_lifted = |held: &Address| self.stated.of(held) == Some(false) && self.is_abandoned(state, held);
         state.protections(release.as_ref().unwrap_or(address)).find(|held| !is_lifted(held)).or_else(|| self.stated.protected().find(is_disposed))

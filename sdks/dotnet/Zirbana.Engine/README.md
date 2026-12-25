@@ -45,7 +45,7 @@ internal sealed class Receipts(Engine engine, ILogger<Receipts> logger) : Backgr
 
 Jobs run at least once, and attempts of one job can overlap. `job.Id` is the same on every attempt, so pass it to an outside service as its idempotency key.
 
-- Throw to repeat a job after a wait, and return `Outcome.Failed(reason)` to give up
+- Throw to repeat a job after a wait. Return `Outcome.Retry(delay)` to choose the wait, and `Outcome.Failed(reason)` to give up
 - After 5 failed attempts, which can take only 15 seconds, a job is a dead letter. Set `Retry` to survive longer outages
 - Queues delete their dead letters after 7 days, unless `retention` states otherwise
 - State a `Timeout`. Without one, a handler that hangs keeps its job and slot forever
@@ -55,8 +55,53 @@ Jobs run at least once, and attempts of one job can overlap. `job.Id` is the sam
 - `WorkAsync` throws when its database refuses it or its engine ends, which stops the host. Its container starts again
 - Set `Failed` to call your logger for a failed attempt. The worker ends if `Failed` throws
 - Add the `ActivitySource` named `Zirbana` to OpenTelemetry for one span per attempt
+- Queues that declare a `message` hand over a `Job<Order>` with an `Order` as `Payload`. The payload of others is a `JsonElement`
+- `Json` states how payloads, signals and results of steps are read. Trimmed apps set the options of their `JsonSerializerContext`
+- `Schedules` sends jobs at the times of a cron expression, as in `Schedules = [new("0 4 * * * [Europe/Vienna]", "digest")]`
 
-[Jobs and streams](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md) explains queues. This package has none of the workflows, schedules and streams described there.
+### [01.1]-[STEPS]
+
+Handlers of a job with more than one effect record each as a step, and suspend the job without holding a slot. Here `Charge`, `AuditAsync` and `MailAsync` belong to the app.
+
+```csharp
+await engine.WorkAsync(Resources.Receipts.Read(), async (job, cancelled) =>
+{
+    Task<Charge> charged = job.StepAsync("charge", () => ChargeAsync(job.Payload, $"{job.Id}/charge", cancelled));
+    await Task.WhenAll(charged, job.StepAsync("audit", () => AuditAsync(job.Payload, cancelled)));
+    try
+    {
+        await job.WaitAsync<JsonElement>($"approved {(await charged).Id}", TimeSpan.FromDays(2));
+    }
+    catch (TimeoutException)
+    {
+        return Outcome.Failed("Nobody approved the charge");
+    }
+
+    await job.SleepAsync(TimeSpan.FromHours(1));
+    await job.StepAsync("mail", () => MailAsync(job.Payload, $"{job.Id}/mail", cancelled));
+    return Outcome.Completed;
+}, stopping: stopping);
+```
+
+- After each retry, sleep and wait, the handler starts again from its first line, and recorded steps return their result without running
+- Steps run side by side, also inside the effect of another step. Sleeps and waits begin once the steps called before them are recorded
+- `SleepAsync` and `WaitAsync` end the attempt with an `OperationCanceledException`. Let it pass
+- When you catch the exception of a failed step, return `Outcome.Failed` or `Outcome.Retry`, as the attempt can no longer complete
+
+### [01.2]-[STREAMS]
+
+`SubscribeAsync` runs a handler for each record of a stream. Consumers with one name share the records, and each name gets all of them. A new name begins at `From`, and a known one where it stopped.
+
+```csharp
+await engine.SubscribeAsync(
+    Resources.Events.Read(),
+    "thumbnails",
+    (record, cancelled) => RenderAsync(record.Payload, record.Position, cancelled),
+    new() { From = InitialPosition.End },
+    stopping);
+```
+
+[Jobs and streams](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md) explains queues, workflows, schedules and streams. Read it before you change the [steps](https://github.com/bsamiee/zirbana/blob/main/docs/design/jobs-and-streams.md#05-workflows) of a handler, as open jobs can fail.
 
 ## [02]-[TEST]
 

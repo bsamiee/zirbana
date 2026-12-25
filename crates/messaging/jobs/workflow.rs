@@ -1,12 +1,15 @@
+use core::mem;
 use core::num::NonZero;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
+use std::collections::BTreeMap;
+use std::sync::nonpoison::Mutex;
 
 use md5::{Digest, Md5};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::duration::PositiveDuration;
@@ -22,19 +25,36 @@ pub struct Delivery<'worker> {
     pub(crate) worker: &'worker Worker,
     pub(crate) envelope: Envelope,
     pub(crate) cancelled: watch::Receiver<Option<CancellationReason>>,
-    pub(crate) turn: Mutex<Option<String>>,
+    pub(crate) steps: Mutex<Steps>,
     pub(crate) released: AtomicBool,
     pub(crate) cooperative: AtomicBool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
+#[derive(Debug, Default)]
+pub(crate) struct Steps {
+    last: BTreeMap<String, NonZero<u32>>,
+    unfinished: BTreeMap<(String, NonZero<u32>), bool>,
+}
+
+impl Steps {
+    pub(crate) fn begin(&mut self, name: &str) -> NonZero<u32> {
+        let failed = self.unfinished.iter().find(|((failed, _), is_running)| failed == name && !**is_running).map(|((_, number), _)| *number);
+        let number = failed.unwrap_or_else(|| *self.last.entry(name.to_owned()).and_modify(|last| *last = last.saturating_add(1)).or_insert(NonZero::<u32>::MIN));
+        self.unfinished.insert((name.to_owned(), number), true);
+        number
+    }
+
+    pub(crate) fn unfinished(&self) -> impl Iterator<Item = &str> { self.unfinished.keys().map(|(name, _)| name.as_str()) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
 #[display("{kind} {name}")]
 pub struct Operation {
     pub kind: OperationKind,
     pub name: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
 #[cfg_attr(feature = "postgres", derive(sqlx::Type), sqlx(type_name = "text", rename_all = "lowercase"))]
 #[display(rename_all = "lowercase")]
 pub enum OperationKind {
@@ -46,8 +66,9 @@ pub enum OperationKind {
 #[derive(Debug)]
 pub(crate) struct StepRequest {
     pub(crate) lease: Lease,
-    pub(crate) position: Option<NonZero<u32>>,
     pub(crate) operation: Operation,
+    pub(crate) number: NonZero<u32>,
+    pub(crate) is_concurrent: bool,
     pub(crate) result: Option<Box<RawValue>>,
     pub(crate) delay: Option<Duration>,
 }
@@ -62,19 +83,21 @@ pub enum SignalResult {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Worker {
-    pub async fn step(&self, lease: &Lease, name: &str, result: Option<Box<RawValue>>) -> Result<Option<Box<RawValue>>, JobsError> {
-        self.record(lease, (OperationKind::Step, name), result, None).await
+    pub async fn step(&self, lease: &Lease, name: &str, number: NonZero<u32>, result: Option<Box<RawValue>>) -> Result<Option<Box<RawValue>>, JobsError> {
+        self.record(lease, (OperationKind::Step, name, number), result, None).await
     }
 
-    pub async fn sleep(&self, lease: &Lease, duration: Duration) -> Result<bool, JobsError> { Ok(self.record(lease, (OperationKind::Sleep, "sleep"), None, Some(duration)).await?.is_some()) }
+    pub async fn sleep(&self, lease: &Lease, duration: Duration) -> Result<bool, JobsError> {
+        Ok(self.record(lease, (OperationKind::Sleep, "sleep", NonZero::<u32>::MIN), None, Some(duration)).await?.is_some())
+    }
 
     pub async fn wait(&self, lease: &Lease, name: &str, timeout: PositiveDuration) -> Result<Option<SignalResult>, JobsError> {
-        let received = self.record(lease, (OperationKind::Wait, name), None, Some(timeout.get())).await?;
+        let received = self.record(lease, (OperationKind::Wait, name, NonZero::<u32>::MIN), None, Some(timeout.get())).await?;
         Ok(received.map(|text| serde_path_to_error::deserialize(text.as_ref())).transpose()?)
     }
 
-    async fn record(&self, lease: &Lease, (kind, name): (OperationKind, &str), result: Option<Box<RawValue>>, delay: Option<Duration>) -> Recorded {
-        let request = StepRequest { lease: *lease, position: None, operation: Operation { kind, name: name.to_owned() }, result, delay };
+    async fn record(&self, lease: &Lease, (kind, name, number): (OperationKind, &str, NonZero<u32>), result: Option<Box<RawValue>>, delay: Option<Duration>) -> Recorded {
+        let request = StepRequest { lease: *lease, operation: Operation { kind, name: name.to_owned() }, number, is_concurrent: false, result, delay };
         self.answered(|reply| Input::StepRequested(request, reply)).await
     }
 }
@@ -98,31 +121,29 @@ impl Delivery<'_> {
     pub fn idempotency_key(&self, name: &str) -> Uuid { Uuid::from_bytes(Md5::digest(format!("{}/key:{name}", self.envelope.lease.id)).into()) }
 
     pub async fn step<R: Serialize + DeserializeOwned, E>(&self, name: &str, effect: impl AsyncFnOnce() -> Result<R, E>) -> Result<R, StepError<E>> {
-        self.once(name, async || {
+        self.once(name, async |number| {
             let result = effect().await.map_err(StepError::Handler)?;
-            self.worker.step(&self.envelope.lease, name, Some(to_raw_value(&result).map_err(JobsError::from)?)).await?;
+            self.worker.step(&self.envelope.lease, name, number, Some(to_raw_value(&result).map_err(JobsError::from)?)).await?;
             Ok(result)
         })
         .await
     }
 
-    pub(crate) async fn once<R: DeserializeOwned, E>(&self, name: &str, perform: impl AsyncFnOnce() -> Result<R, StepError<E>>) -> Result<R, StepError<E>> {
-        let mut unfinished = self.turn.lock().await;
-        let recorded = self.worker.step(&self.envelope.lease, name, None).await?;
-        *unfinished = recorded.is_none().then(|| name.to_owned());
-        match recorded {
-            Some(recorded) => Ok(serde_path_to_error::deserialize(recorded.as_ref()).map_err(JobsError::from)?),
-            None => perform().await.inspect(|_| *unfinished = None),
-        }
+    pub(crate) async fn once<R: DeserializeOwned, E>(&self, name: &str, perform: impl AsyncFnOnce(NonZero<u32>) -> Result<R, StepError<E>>) -> Result<R, StepError<E>> {
+        let number = self.steps.lock().begin(name);
+        let step = (name.to_owned(), number);
+        let running = mem::DropGuard::new(&step, |step| self.steps.lock().unfinished.get_mut(step).into_iter().for_each(|is_running| *is_running = false));
+        let result = match self.worker.step(&self.envelope.lease, name, number, None).await? {
+            Some(recorded) => serde_path_to_error::deserialize(recorded.as_ref()).map_err(JobsError::from)?,
+            None => perform(number).await?,
+        };
+        self.steps.lock().unfinished.remove(mem::DropGuard::dismiss(running));
+        Ok(result)
     }
 
-    pub async fn sleep(&self, duration: Duration) -> Result<bool, JobsError> {
-        let _turn = self.turn.lock().await;
-        self.worker.sleep(&self.envelope.lease, duration).await.inspect(|&woke| self.released.store(!woke, Ordering::Relaxed))
-    }
+    pub async fn sleep(&self, duration: Duration) -> Result<bool, JobsError> { self.worker.sleep(&self.envelope.lease, duration).await.inspect(|&woke| self.released.store(!woke, Ordering::Relaxed)) }
 
     pub async fn wait(&self, name: &str, timeout: PositiveDuration) -> Result<Option<SignalResult>, JobsError> {
-        let _turn = self.turn.lock().await;
         self.worker.wait(&self.envelope.lease, name, timeout).await.inspect(|received| self.released.store(received.is_none(), Ordering::Relaxed))
     }
 }
