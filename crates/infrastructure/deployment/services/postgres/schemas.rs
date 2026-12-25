@@ -86,7 +86,7 @@ impl SchemaInputs {
         instances: impl IntoIterator<Item = &'placement Instance<P>>,
         bound: NonZero<usize>,
     ) -> (Self, Vec<(Address, DeploymentError)>) {
-        let requested = instances
+        let users = instances
             .into_iter()
             .flat_map(|instance| {
                 instance.shares.iter().filter_map(move |share| match &share.kind {
@@ -95,7 +95,7 @@ impl SchemaInputs {
                 })
             })
             .collect::<Vec<_>>();
-        let folders = requested.iter().map(|&(_, _, sql)| &*sql.folder).collect::<BTreeSet<_>>();
+        let folders = users.iter().map(|&(_, _, sql)| &*sql.folder).collect::<BTreeSet<_>>();
         let (files, failed): (BTreeMap<_, _>, Vec<_>) = stream::iter(folders)
             .map(async |folder| read(&root.join(folder)).await.map(|files| (folder, Arc::new(files))).map_err(|error| (folder, Arc::new(error))))
             .buffered(bound.get())
@@ -103,8 +103,7 @@ impl SchemaInputs {
             .await
             .into_iter()
             .partition_result();
-        let users = requested.clone();
-        let inputs = requested.into_iter().filter_map(|(instance, owner, sql)| {
+        let inputs = users.iter().filter_map(|&(instance, owner, sql)| {
             let files = Arc::clone(files.get(&*sql.folder)?);
             Some((instance.clone(), [(owner.clone(), SchemaInput::Captured(Arc::new(CapturedSchema::new(files, sql))))]))
         });
