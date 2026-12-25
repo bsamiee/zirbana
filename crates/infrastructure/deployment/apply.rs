@@ -74,7 +74,7 @@ struct Deploying<'run> {
 
 // --- [ACCESS]
 
-pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_>, promotion: Option<Promotion>) -> Result<Option<Promotion>, DeploymentError> {
+pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_>) -> Result<(), DeploymentError> {
     let Opening { planner: Planner { operator, named, .. }, basis } = opening;
     let topology = operator.topology(named);
     let networks = plan.inventory().map(|evidence| &evidence.connectivity).into_iter().flatten();
@@ -91,11 +91,9 @@ pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_
             let access = excluded.get(&step.change.address).ok_or_else(|| DeploymentError::Unplanned { name: named.id.name().clone() })?;
             Box::pin(topology.converge(|_| access.desired.clone(), step, &state)).await
         });
-        completed(admitted.await)?;
-        Ok(claim.state().basis()?)
+        completed(admitted.await).map(drop)
     });
-    let current = admitting.await?;
-    Ok(promotion.map(|promotion| Promotion { expected: promotion.expected.map(|expected| if expected == *basis { current } else { expected }), ..promotion }))
+    admitting.await
 }
 
 // --- [APPLICATION]
@@ -106,9 +104,6 @@ pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>,
     let command = format_args!("apply {target}{}", apps.iter().format_with("", |app, out| out(&format_args!(" {app}")))).to_string();
     let graph = plan.graph.take().map(|Kept(graph)| graph).ok_or_else(|| DeploymentError::Unplanned { name: target.clone() })?;
     let applying = operator.claimed(run, deployment.scope.clone(), command, async |claim| {
-        if let Some(expected) = promotion.and_then(|promotion| promotion.expected) {
-            claim.require_basis(expected).await?;
-        }
         claim.require_parts(&deployment.basis).await?;
         let state = claim.state();
         if let Some(reviewed) = deployment.reviewed.filter(|_| graph.changes().next().is_none())

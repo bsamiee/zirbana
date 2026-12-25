@@ -116,7 +116,7 @@ impl Rollback {
         let (document, contents) = declared(document, &environment, &state, (&chosen, &selected))?;
         let source = release.and_then(|revision| state.history().find(|committed| committed.release.revision == revision)?.release.source);
         let restores = release.map(|release| release.id).or_else(|| apps.values().find(|app| app.from != app.to)?.to);
-        let promotion = Some(Promotion { source, restores, expected: None });
+        let promotion = Some(Promotion { source, restores });
         if let Some(saved) = reviewed {
             return saved.resume(run, &document, host, Some(&contents), promotion).await;
         }

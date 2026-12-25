@@ -12,7 +12,6 @@ use zirbana::project::Document;
 use zirbana::reference::Address;
 use zirbana_code_hosts::Commit;
 use zirbana_provisioning::execution::{ChangeError, Fault, Pending};
-use zirbana_state::records::Fingerprint;
 
 use crate::DeploymentError;
 use crate::application::process::Launch;
@@ -76,7 +75,6 @@ pub struct PublishedService {
 pub struct Promotion {
     pub source: Option<Commit>,
     pub restores: Option<Uuid>,
-    pub expected: Option<Fingerprint>,
 }
 
 impl fmt::Display for Applied {

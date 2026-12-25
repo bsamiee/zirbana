@@ -116,13 +116,13 @@ impl<'project> Proposal<'project> {
     pub(crate) fn into_report(self) -> Plan { self.plan }
 
     pub async fn apply(self, run: &Run, promotion: Option<crate::rollout::Promotion>) -> Result<crate::rollout::Applied, DeploymentError> {
-        let (Self { plan, deployment, .. }, promotion) = match self.opening {
+        let Self { plan, deployment, .. } = match self.opening {
             Some(opening) => {
-                let promotion = crate::apply::admit_operators(run, &self.plan, &opening, promotion).await?;
+                crate::apply::admit_operators(run, &self.plan, &opening).await?;
                 let Planner { operator: Operator { document, host, .. }, named, apps, restored, .. } = opening.planner;
-                (run.observing(async || Box::pin(observe(run, document, named, (&apps, restored), host, Review::Direct)).await).await?, promotion)
+                run.observing(async || Box::pin(observe(run, document, named, (&apps, restored), host, Review::Direct)).await).await?
             }
-            None => (self, promotion),
+            None => self,
         };
         match deployment {
             Some(deployment) => Box::pin(crate::apply::apply(run, plan, deployment, promotion)).await,

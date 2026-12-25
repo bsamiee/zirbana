@@ -112,10 +112,10 @@ export default backend('shop', app('site', files('./public')), production, stagi
 | :-----: | :------------------------------------------------ | :----------------------------------------------------------------- |
 |  [01]   | Push to the production branch                     | Applies the head of the branch, with every app                     |
 |  [02]   | Pull request opened or updated                    | Applies its preview                                                |
-|  [03]   | Pull request closed                               | Removes its preview. After a merge, applies the head of the branch |
+|  [03]   | Pull request closed                               | Removes its preview and the data in it                             |
 |  [04]   | `drift` schedule, or every 5 minutes for previews | Compares production with its last delivery, removes ended previews |
 
-Delivery always reads the head of the branch, so a late or repeated event never brings back an older commit. If the branch or the state moves while it prepares, it stops with status 75. After a rollback, the next push releases the head again.
+Delivery always reads the head of the branch, so a late or repeated event never brings back an older commit. If the branch or the state moves while it prepares, it stops with status 75. Pull requests that move meanwhile get the preview of their last commit. After a rollback, the next push releases the head again.
 
 Scheduled runs compare production with the commit of its last release, or with the head of the branch when that release names none, as after an `apply` by hand. They print the plan and change nothing in production. When the plan has changes, the job fails with status 65, the commit and the addresses that differ. When the plan is incomplete, for example because a machine does not answer, the job fails with status 69 and names no difference, as such a plan also has changes for what it could not read.
 
@@ -126,11 +126,15 @@ Previews are environments named `pr-<number>-<hash>` on the machines of their te
 Definitions come from the production branch, and the app files and schemas from the pull request. Edits of `backend.ts` therefore show only after the merge. As a definition is a program that runs with the credentials of the runner, no pull request supplies one, and one from a fork gets no preview.
 
 - Templates hold existing `ssh` machines and self-hosted services. Networks, disks, backups and daemons are refused
-- Template with a public route serves one pull request at a time. Another is refused with the number of the first
+- Templates whose apps read secrets need a hosted secret store, with another `secretConfig` than production
+- Template with a public route and no tunnel serves one pull request at a time, as it takes ports of its machine. Another is refused with its number
 - Preview ends when its pull request closes or moves to another branch, or `lifetime` after the pull request was opened
 - A run killed while it publishes the public address of a preview leaves one that a closed pull request cannot remove. Reopen the pull request within `lifetime`, let its delivery finish, and close it again. A merged one cannot be reopened, so its containers and DNS records are removed by hand
-- Its database volumes stay on the machine, where a reopened pull request finds them. `docker volume ls --filter name=.pr-` lists them
-- Its images go with it, apart from names you gave them yourself
+- Its volumes, databases and passwords go with it, also under `protect`, and a reopened one starts empty. The output names each volume
+- Its images go with it, apart from names you gave them yourself and those in a `registry`
+- Tunnels and DNS names it made go as well. A tunnel under `adopt` stays
+- What could not be removed is named with its reason, and the job fails. Its preview stays listed, and the next delivery tries again
+- Without `preview` in the definition, the 5-minute schedule goes. Keep `drift`, or run `zirbana delivery drift` until the last preview has ended
 
 ## [07]-[REMOVAL]
 
