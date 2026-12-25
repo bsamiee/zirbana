@@ -8,6 +8,7 @@ members = [
     "lib",
     "other",
     "studio",
+    "web",
 ]
 
 [[package]]
@@ -35,3 +36,14 @@ source = { editable = "packages/other" }
 name = "studio"
 version = "0.1.0"
 source = { virtual = "." }
+
+[[package]]
+name = "web"
+version = "0.1.0"
+source = { virtual = "apps/web" }
+dependencies = [
+    { name = "lib" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "lib", editable = "packages/lib" }]

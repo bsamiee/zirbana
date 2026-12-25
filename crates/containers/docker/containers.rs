@@ -8,7 +8,7 @@ pub mod ports;
 
 use core::fmt;
 use core::time::Duration;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bollard::container::StartContainerResult;
 use bollard::errors::Error;
@@ -31,6 +31,10 @@ use crate::errors::{Conflict, ConflictOwner, DockerError, found};
 use crate::projects::plan::Resource;
 use crate::projects::replacement::Retention;
 use crate::projects::{Label, Project, warn};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const ANONYMOUS: &str = "com.docker.volume.anonymous";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -169,8 +173,24 @@ impl Docker {
 
     pub async fn stop(&self, container: &str) -> Result<(), DockerError> { found(self.api().stop_container(container, None).await).map(drop) }
 
+    pub(crate) async fn stop_and_retire(&self, container: &str, carried: &BTreeSet<String>) -> Result<(), DockerError> {
+        let Some(held) = self.container(container).await? else { return Ok(()) };
+        let own = held.mounts.iter().flatten().filter_map(|mount| mount.name.as_deref()).filter(|&name| !carried.contains(name));
+        let own = future::join_all(own.map(async |name| Ok::<_, DockerError>(self.volume(name).await?.filter(|volume| volume.labels.contains_key(ANONYMOUS)).map(|volume| volume.name))));
+        let left = own.await.into_iter().filter_map(Result::transpose).collect::<Result<Vec<_>, _>>()?;
+        if left.is_empty() {
+            return self.stop_and_remove(container).await;
+        }
+        self.stop(container).await?;
+        tracing::warn!(
+            container = name_of(&held),
+            volumes = left.join(" "),
+            "the new version stores elsewhere, so these volumes keep what the previous one stored until `docker volume rm` removes them"
+        );
+        self.remove_with(container, false).await
+    }
+
     pub async fn stop_and_remove(&self, container: &str) -> Result<(), DockerError> {
-        const ANONYMOUS: &str = "com.docker.volume.anonymous";
         let Some(held) = self.container(container).await? else { return Ok(()) };
         let id = id_of(&held)?.to_owned();
         self.stop(&id).await?;
@@ -190,8 +210,10 @@ impl Docker {
         joined(removing.await)?
     }
 
-    pub async fn remove(&self, container: &str) -> Result<(), DockerError> {
-        let options = RemoveContainerOptions { force: true, v: true, ..RemoveContainerOptions::default() };
+    pub async fn remove(&self, container: &str) -> Result<(), DockerError> { self.remove_with(container, true).await }
+
+    async fn remove_with(&self, container: &str, volumes: bool) -> Result<(), DockerError> {
+        let options = RemoveContainerOptions { force: true, v: volumes, ..RemoveContainerOptions::default() };
         match self.api().remove_container(container, Some(options.clone())).await {
             Err(Error::DockerResponseServerError { status_code: 409, message }) if message.ends_with(" is already in progress") => {
                 let ended = self.api().wait_container(container, Some(WaitContainerOptions { condition: "removed".to_owned() })).try_for_each(async |_| Ok(())).await;
