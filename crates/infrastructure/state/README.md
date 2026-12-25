@@ -67,7 +67,7 @@ Addresses can be any ordered type that prints and serializes, and values any typ
 - `state` shows the claimed addresses, as they were at the claim, with your own writes. `found` shows the whole environment at that moment
 - `inspect` reads everything without a claim. It also lists claims of crashed programs, until another claim needs their addresses
 
-Claims protect the values, and nothing outside the store. A request that you already sent to a server takes effect, whoever holds the claim by then. Call `require_current` right before an effect that you cannot repeat. It refuses once the claim ended, but a takeover can still come between that answer and the effect.
+Claims protect the values, and nothing outside the store. A request that you already sent to a server takes effect, whoever holds the claim by then. Call `require_current` right before an effect that you cannot repeat. It refuses once the claim ended, but a takeover can still come between that answer and the effect. `fence` returns the same question as a closure for clients that ask before each request, such as `Docker::fenced` of [zirbana-docker](../../containers/docker/README.md#01-plans). It lets the request pass when the store does not answer.
 
 ### [02.1]-[END]
 
@@ -88,6 +88,8 @@ Nothing tells a holder that it lost its claim. It learns so from `StateFailure::
 ### [02.2]-[WRITES]
 
 `set` returns once the value is stored and the claim still stands. `update` stores all changes of its closure or none of them. Equal values are not written again.
+
+An `update` that changes nothing asks the store nothing, so it succeeds even after the claim ended. When you act on what you read inside it, call `require_current` on the draft.
 
 If `set` returns `StateFailure::Store`, the store did not answer or refused, and the value may be stored or not. The claim keeps it and sends it again before anything else, at your next write or at `release`. Repeat the call until it succeeds. If you want another value there by now, set that one: it is written after the first.
 

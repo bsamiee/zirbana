@@ -153,28 +153,27 @@ impl Capture {
         let exported = [target.registry(), target.repository()].join("/");
         let attempting = future::join_all(platforms.iter().map(async |platform| {
             let tag = tag(platform);
-            let image = match registry.find(&tag).await? {
-                Some(image) => image,
-                None => {
-                    let (_, builder) = self.nearest(builders.iter().enumerate(), platform)?;
-                    let digest = builder.image(&tag.whole(), &exported, &self.definition.clone().on(NEVec::new(platform.clone())), files.clone(), build).await?;
-                    PinnedImage::new(&target.clone_with_digest(digest.to_string()), digest, None)
-                }
+            let building = async || {
+                let (_, builder) = self.nearest(builders.iter().enumerate(), platform)?;
+                builder.image(&tag.whole(), &exported, &self.definition.clone().on(NEVec::new(platform.clone())), files.clone(), build).await
             };
-            Ok::<_, BuildError>(registry.claim(&image, &tag).await?.digest)
+            registry.claim(&tag, building).await
         }));
         let (capture, attempted) = future::join(self.publish(registry, build.repository), attempting).await;
         let capture = capture?;
         let settling = iter::zip(platforms, attempted).map(async |(platform, attempt)| match attempt {
-            Err(unoffered @ BuildError::Unoffered { .. }) => registry.find(&tag(platform)).await?.map(|image| image.digest).ok_or(unoffered),
+            Err(unoffered @ BuildError::Unoffered { .. }) => registry.claim(&tag(platform), async || Err(unoffered)).await,
             settled => settled,
         });
-        let (digests, failed): (Vec<_>, Vec<_>) = future::join_all(settling).await.into_iter().partition_result();
+        let (digests, failed): (Vec<_>, Vec<_>) = future::join_all(settling).await.into_iter().map_ok(|image| image.digest).partition_result();
         NEVec::try_from_vec(failed).map_or(Ok(()), Err)?;
         let named = async {
             let image = registry.join(target, &digests).await?;
             registry.attach(&image, &capture).await?;
-            registry.copy(&image, target).await
+            match registry.find(target).await? {
+                Some(named) => Ok(named),
+                None => registry.copy(&image, target).await,
+            }
         };
         Ok(named.await.map_err(BuildError::from)?)
     }

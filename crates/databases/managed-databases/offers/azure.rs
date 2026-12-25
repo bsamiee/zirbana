@@ -7,7 +7,7 @@ use zirbana_accounts::azure::{ResourceType, Subscription};
 use zirbana_accounts::{Provider, ProviderError, Refusal, Scope};
 use zirbana_costs::prices::azure::hourly;
 
-use super::{Catalog, Offer, Terms};
+use super::{Catalog, Doubt, Offer, Terms};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -52,14 +52,15 @@ impl Catalog for Subscription {
             let restriction = is_restricted.then(|| location.reason.clone().unwrap_or_else(|| format!("Subscription restricted in {region}")));
             Offer {
                 engine: terms.engine.clone(),
-                versions: available(&location.supported_server_versions).map(|version| version.name.clone()).collect(),
+                versions: Some(available(&location.supported_server_versions).map(|version| version.name.clone()).collect()),
                 zones: sku.supported_zones.iter().cloned().collect(),
                 storage: available(&edition.supported_storage_editions).map(|storage| storage.name.clone()).collect(),
                 high_availability: sku.supported_ha_mode.as_ref().map(|modes| !modes.is_empty()),
                 memory_bytes: sku.supported_memory_per_vcore_mb.zip(sku.v_cores).and_then(|(mebibytes, cores)| mebibytes.checked_mul(MIB)?.checked_mul(cores.into())),
                 vcpus: sku.v_cores,
                 prices,
-                warnings: restriction.into_iter().chain(unpriced).collect(),
+                notes: unpriced,
+                doubts: restriction.map(|reason| Doubt::Restricted { reason }).into_iter().collect(),
                 ..
             }
         }))

@@ -19,6 +19,13 @@ use crate::signals::unix_nanos;
 
 const POPULATION: [&str; 2] = ["_count", "_sum"];
 
+const SUMS: [(Instrument, AggregationTemporality, bool); 4] = [
+    (Instrument::Counter, AggregationTemporality::Cumulative, true),
+    (Instrument::UpDownCounter, AggregationTemporality::Cumulative, false),
+    (Instrument::Delta, AggregationTemporality::Delta, true),
+    (Instrument::UpDownDelta, AggregationTemporality::Delta, false),
+];
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -32,24 +39,14 @@ pub enum Instrument {
 }
 
 impl Instrument {
-    const fn sum(is_monotonic: bool, temporality: AggregationTemporality) -> Self {
-        match (temporality, is_monotonic) {
-            (AggregationTemporality::Cumulative, true) => Self::Counter,
-            (AggregationTemporality::Cumulative, false) => Self::UpDownCounter,
-            (AggregationTemporality::Delta, true) => Self::Delta,
-            (AggregationTemporality::Delta, false) => Self::UpDownDelta,
-            (AggregationTemporality::Unspecified, _) => Self::Gauge,
-        }
+    fn sum(is_monotonic: bool, temporality: AggregationTemporality) -> Self {
+        SUMS.into_iter().find(|(_, held, rises)| (*held, *rises) == (temporality, is_monotonic)).map_or(Self::Gauge, |(instrument, ..)| instrument)
     }
 
     fn data(self, data_points: Vec<NumberDataPoint>) -> Data {
-        let sum = |is_monotonic, temporality: AggregationTemporality, points| Data::Sum(Sum { data_points: points, is_monotonic, aggregation_temporality: temporality.into() });
-        match self {
-            Self::Counter => sum(true, AggregationTemporality::Cumulative, data_points),
-            Self::UpDownCounter => sum(false, AggregationTemporality::Cumulative, data_points),
-            Self::Gauge => Data::Gauge(Gauge { data_points }),
-            Self::Delta => sum(true, AggregationTemporality::Delta, data_points),
-            Self::UpDownDelta => sum(false, AggregationTemporality::Delta, data_points),
+        match SUMS.into_iter().find(|(instrument, ..)| *instrument == self) {
+            Some((_, temporality, is_monotonic)) => Data::Sum(Sum { data_points, aggregation_temporality: temporality.into(), is_monotonic }),
+            None => Data::Gauge(Gauge { data_points }),
         }
     }
 }
@@ -91,18 +88,15 @@ pub struct Point<'metric> {
     pub exemplars: &'metric [Exemplar],
     metric: &'metric Metric,
     instrument: Instrument,
-    flags: u32,
-    content: Content<'metric>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Content<'metric> {
-    Number(Option<Value>),
-    Population { count: u64, sum: Option<f64>, quantiles: &'metric [ValueAtQuantile] },
+    is_recorded: bool,
+    count: Option<u64>,
+    total: Option<Value>,
+    quantiles: &'metric [ValueAtQuantile],
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reading<'metric> {
+    pub point: Point<'metric>,
     pub name: Cow<'metric, str>,
     pub unit: &'metric str,
     pub instrument: Instrument,
@@ -113,7 +107,7 @@ pub struct Reading<'metric> {
 impl<'metric> Point<'metric> {
     fn nth(metric: &'metric Metric, index: usize) -> Option<Self> {
         macro_rules! read {
-            ($held:ident, $instrument:expr, $point:ident => $exemplars:expr, $content:expr) => {
+            ($held:ident, $instrument:expr, $point:ident => $exemplars:expr, $count:expr, $total:expr, $quantiles:expr) => {
                 $held.data_points.get(index).map(|$point| Self {
                     time_unix_nano: $point.time_unix_nano,
                     start_time_unix_nano: $point.start_time_unix_nano,
@@ -121,41 +115,41 @@ impl<'metric> Point<'metric> {
                     exemplars: $exemplars,
                     metric,
                     instrument: $instrument,
-                    flags: $point.flags,
-                    content: $content,
+                    is_recorded: $point.flags & DataPointFlags::NoRecordedValueMask as u32 == 0,
+                    count: $count,
+                    total: $total,
+                    quantiles: $quantiles,
                 })
             };
         }
         match metric.data.as_ref()? {
-            Data::Gauge(held) => read!(held, Instrument::Gauge, point => &point.exemplars, Content::Number(point.value)),
-            Data::Sum(held) => read!(held, Instrument::sum(held.is_monotonic, held.aggregation_temporality()), point => &point.exemplars, Content::Number(point.value)),
-            Data::Histogram(held) =>
-                read!(held, Instrument::sum(true, held.aggregation_temporality()), point => &point.exemplars, Content::Population { count: point.count, sum: point.sum, quantiles: &[] }),
-            Data::ExponentialHistogram(held) =>
-                read!(held, Instrument::sum(true, held.aggregation_temporality()), point => &point.exemplars, Content::Population { count: point.count, sum: point.sum, quantiles: &[] }),
-            Data::Summary(held) => read!(held, Instrument::Counter, point => &[], Content::Population { count: point.count, sum: Some(point.sum), quantiles: &point.quantile_values }),
+            Data::Gauge(held) => read!(held, Instrument::Gauge, point => &point.exemplars, None, point.value, &[]),
+            Data::Sum(held) => read!(held, Instrument::sum(held.is_monotonic, held.aggregation_temporality()), point => &point.exemplars, None, point.value, &[]),
+            Data::Histogram(held) => read!(held, Instrument::sum(true, held.aggregation_temporality()), point => &point.exemplars, Some(point.count), point.sum.map(Value::AsDouble), &[]),
+            Data::ExponentialHistogram(held) => read!(held, Instrument::sum(true, held.aggregation_temporality()), point => &point.exemplars, Some(point.count), point.sum.map(Value::AsDouble), &[]),
+            Data::Summary(held) => read!(held, Instrument::Counter, point => &[], Some(point.count), Some(Value::AsDouble(point.sum)), &point.quantile_values),
         }
     }
 
     #[expect(clippy::cast_precision_loss, reason = "A reading compares and averages as a double")]
     pub fn readings(self) -> impl Iterator<Item = Reading<'metric>> {
         let (metric, whole_unit) = (self.metric.name.as_str(), self.metric.unit.as_str());
-        let is_recorded = self.flags & DataPointFlags::NoRecordedValueMask as u32 == 0;
-        let reading = move |name, unit, instrument, quantile, value: Option<f64>| Reading { name, unit, instrument, quantile, value: value.filter(|_| is_recorded) };
-        let (whole, shares) = match self.content {
-            Content::Number(value) => {
-                let value = value.map(|value| match value {
-                    Value::AsDouble(value) => value,
-                    Value::AsInt(value) => value as f64,
-                });
-                ([Some(reading(Cow::Borrowed(metric), whole_unit, self.instrument, None, value)), None], <&[ValueAtQuantile]>::default())
-            }
-            Content::Population { count, sum, quantiles } => {
-                let [counted, summed] = POPULATION.map(|suffix| Cow::<str>::Owned(format!("{metric}{suffix}")));
-                ([(counted, "", Some(count as f64)), (summed, whole_unit, sum)].map(|(name, unit, value)| Some(reading(name, unit, self.instrument, None, value))), quantiles)
-            }
+        let reading = move |name, unit, instrument, quantile, value: Option<Value>| {
+            let value = value.filter(|_| self.is_recorded).map(|value| match value {
+                Value::AsDouble(value) => value,
+                Value::AsInt(value) => value as f64,
+            });
+            Reading { point: self, name, unit, instrument, quantile, value }
         };
-        whole.into_iter().flatten().chain(shares.iter().map(move |held| reading(Cow::Borrowed(metric), whole_unit, Instrument::Gauge, Some(held.quantile), Some(held.value))))
+        let whole = self.count.map_or_else(
+            || [Some(reading(Cow::Borrowed(metric), whole_unit, self.instrument, None, self.total)), None],
+            |count| {
+                let [counted, summed] = POPULATION.map(|suffix| Cow::<str>::Owned(format!("{metric}{suffix}")));
+                [(counted, "", Some(number(count))), (summed, whole_unit, self.total)].map(|(name, unit, value)| Some(reading(name, unit, self.instrument, None, value)))
+            },
+        );
+        let quantiles = self.quantiles.iter().map(move |held| reading(Cow::Borrowed(metric), whole_unit, Instrument::Gauge, Some(held.quantile), Some(Value::AsDouble(held.value))));
+        whole.into_iter().flatten().chain(quantiles)
     }
 }
 
@@ -167,10 +161,9 @@ pub fn number(value: u64) -> Value { i64::try_from(value).map_or(Value::AsDouble
 
 #[must_use]
 pub fn metrics(points: impl IntoIterator<Item = (Series, NumberDataPoint)>) -> Vec<Metric> {
-    let identity = |series: &Series| (series.name, series.unit, series.instrument);
     let mut grouped = Vec::<(Series, Vec<NumberDataPoint>)>::new();
     for (series, point) in points {
-        match grouped.iter_mut().find(|(held, _)| identity(held) == identity(&series)) {
+        match grouped.iter_mut().find(|(held, _)| (held.name, held.unit, held.instrument) == (series.name, series.unit, series.instrument)) {
             Some((_, held)) => held.push(point),
             None => grouped.push((series, vec![point])),
         }
@@ -181,4 +174,4 @@ pub fn metrics(points: impl IntoIterator<Item = (Series, NumberDataPoint)>) -> V
 pub fn points(metric: &Metric) -> impl Iterator<Item = Point<'_>> { (0..).map_while(move |index| Point::nth(metric, index)) }
 
 #[cfg(feature = "storage")]
-pub(crate) fn families(reading: &str) -> impl Iterator<Item = &str> { iter::chain([reading], POPULATION.iter().filter_map(|suffix| reading.strip_suffix(suffix))) }
+pub(crate) fn families(reading: &str) -> impl Iterator<Item = &str> { iter::once(reading).chain(POPULATION.iter().filter_map(|suffix| reading.strip_suffix(suffix))) }

@@ -1,4 +1,5 @@
 use core::iter;
+use core::mem::DropGuard;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeMap;
@@ -25,7 +26,7 @@ use zirbana_filesystem::locks::{Access, Lock};
 use super::containers::{self, PASSWORD};
 use super::helpers::draw;
 use super::{Configuration, Container, Ports};
-use crate::connection::{Endpoints, execute, execute_formatted, identifier, literal, milliseconds};
+use crate::connection::{Endpoints, LOCK_TIMEOUT, execute, execute_formatted, identifier, literal, milliseconds};
 use crate::databases::{DatabaseSpec, ServerSpec};
 use crate::errors::PostgresError;
 use crate::pgbouncer;
@@ -83,6 +84,7 @@ pub struct Fixture {
     pub ports: Ports,
     pub password: SecretString,
     pub reader_password: SecretString,
+    lock_timeout: Duration,
     allocation: Allocation,
 }
 
@@ -150,15 +152,16 @@ impl Fixture {
             }
         };
         let [password, reader_password] = passwords;
-        Ok(Self { database, ports, password, reader_password, allocation })
+        let lock_timeout = declared.schema.map_or(LOCK_TIMEOUT, |schema| schema.lock_timeout);
+        Ok(Self { database, ports, password, reader_password, lock_timeout, allocation })
     }
 
     pub async fn release(&mut self) -> Result<(), PostgresError> { self.allocation.release().await }
 
-    pub async fn describe(&self, statements: BTreeMap<String, String>, lock_timeout: Duration) -> Result<Vec<(String, Description)>, PostgresError> {
+    pub async fn describe(&self, statements: BTreeMap<String, String>) -> Result<Vec<(String, Description)>, PostgresError> {
         let Allocation { docker, project, .. } = &self.allocation;
         let endpoints = Endpoints { server: self.ports.server, password: &self.password, container: Some(Container { docker, project, name: NAME }), .. };
-        let limits = [("statement_timeout", STATEMENT_TIMEOUT), ("lock_timeout", lock_timeout.min(STATEMENT_TIMEOUT))].map(|(name, limit)| (name, format!("{}ms", milliseconds(limit))));
+        let limits = [("statement_timeout", STATEMENT_TIMEOUT), ("lock_timeout", self.lock_timeout.min(STATEMENT_TIMEOUT))].map(|(name, limit)| (name, format!("{}ms", milliseconds(limit))));
         let options = endpoints.login(&self.database, &self.password, &self.database)?.statement_cache_capacity(0).options(limits);
         let describing = endpoints.opened(options, async |connection| {
             let named = statements.iter().map(|(name, sql)| (name.as_str(), AssertSqlSafe(sql.as_str()))).collect::<Vec<_>>();
@@ -188,10 +191,9 @@ impl Drop for Allocation {
     fn drop(&mut self) {
         if let Some(held) = self.held.take() {
             let (docker, project) = (self.docker.clone(), self.project.clone());
-            drop(self.runtime.spawn(async move {
-                docker.finished().await;
+            self.docker.release_later(&self.runtime, async move {
                 released(&docker, &project, &held).await.unwrap_or_else(|error| tracing::warn!(error = %Report::new(error), "could not release the abandoned fixture"));
-            }));
+            });
         }
     }
 }
@@ -224,12 +226,14 @@ async fn reached(docker: &Docker, project: &Project, configuration: &Configurati
         return Ok(found);
     }
     drop(waiting);
-    let _starting = Lock::acquire_async(lock, Access::Exclusive).await?;
-    docker.finished().await;
-    match serving(docker, project, is_healthy).await? {
-        Some(found) => Ok(found),
-        None => start(docker, project, configuration).await,
-    }
+    let runtime = Handle::current();
+    let starting = DropGuard::new(Lock::acquire_async(lock, Access::Exclusive).await?, |lock| docker.release_later(&runtime, async move { drop(lock) }));
+    let found = match serving(docker, project, is_healthy).await? {
+        Some(found) => found,
+        None => start(docker, project, configuration).await?,
+    };
+    drop(DropGuard::dismiss(starting));
+    Ok(found)
 }
 
 async fn start(docker: &Docker, project: &Project, configuration: &Configuration<'_>) -> Result<Serving, PostgresError> {

@@ -44,8 +44,11 @@ type Reply =
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const attach = (engine: Engine) => {
-    const { child, closed, messages, send } = exchange(engine, 'hold');
+const attach = async (engine: Engine) => {
+    const { child, closed, messages, send } = await exchange(engine, 'hold').catch((error: unknown) => {
+        sessions.delete(engine);
+        throw error;
+    });
     const waiting = new Map<Reply['id'], (reply: Reply) => void>();
     const attend = (): void => {
         const refer = waiting.size > 0 ? process.ref : process.unref;
@@ -92,7 +95,7 @@ export function fixture<Resource extends object>(source: Fixture<Resource>, opti
 export function fixture(source: DatabaseRequest, options?: FixtureOptions): Promise<RelationalDatabase & AsyncDisposable>;
 export async function fixture(source: DatabaseRequest | Fixture<object>, { engine = local, instance }: FixtureOptions = {}): Promise<object> {
     const { request, read } = 'read' in source ? source : { ...fixtures.database, request: source };
-    const ask = sessions.getOrInsertComputed(engine, attach);
+    const ask = await sessions.getOrInsertComputed(engine, attach);
     const { handle, values } = await ask('fixture', { request, instance }) as { readonly handle: number; readonly values: Readonly<Record<string, string>> };
     let releasing: Promise<unknown> | undefined;
     const release = async (): Promise<void> => {

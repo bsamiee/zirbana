@@ -1,12 +1,4 @@
 {
-  "compilerOptions": {
-    "module": "nodenext",
-    "types": ["node"],
-    "exactOptionalPropertyTypes": true,
-    "noUncheckedIndexedAccess": true,
-    "erasableSyntaxOnly": true,
-    "verbatimModuleSyntax": true,
-    "noEmit": true
-  },
+  "extends": "../../../../tsconfig.base.json",
   "files": ["typescript.mts"]
 }

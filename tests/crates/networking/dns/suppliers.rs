@@ -10,6 +10,7 @@ use std::sync::Arc;
 use hickory_resolver::proto::rr::rdata::{CNAME, MX, NS, PTR, SRV, TXT};
 use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use itertools::Itertools;
+use jiff::Timestamp;
 use proptest::collection::vec;
 use proptest::prelude::{Just, Strategy, any};
 use proptest::sample::{select, subsequence};
@@ -145,7 +146,8 @@ fn stated(zone: &ZoneClient, previous: &[RecordSet], desired: &[RecordSet]) -> P
 
 async fn place(zone: &ZoneClient, sets: &[RecordSet], owner: Option<Uuid>) -> Outcome {
     let provider = zone.managed()?;
-    provider.change(zone.zone(), &sets.iter().cloned().map(RecordChange::Create).collect_vec(), &[], owner.unwrap_or_default()).await?;
+    let created = sets.iter().map(|set| RecordChange { key: set.key().clone(), previous: Vec::new(), desired: Some(set.clone()) }).collect_vec();
+    provider.change(zone.zone(), &created, &[], owner.unwrap_or_default()).await?;
     if provider.provider() == Provider::Cloudflare {
         let client = cloudflare::Client::connect("token")?;
         let comment = owner.map_or_else(|| NOTE.to_owned(), |owner| Owner::inscribe(Some(NOTE), owner));
@@ -299,6 +301,78 @@ fn a_plan_changes_our_rows_alone_or_refuses_a_key_another_holds(#[case] provider
             Ok(())
         };
         always(runtime, Config::default().cases / 8, &inputs, published)
+    })
+}
+
+#[rstest]
+#[case::a_ttl_of_two_addresses(300, "A", &["192.0.2.1", "192.0.2.2"])]
+#[case::another_address_family(600, "AAAA", &["2001:db8::1"])]
+fn a_failed_write_tells_what_stands_and_leaves_no_name_empty(#[case] seconds: u32, #[case] kind: &str, #[case] values: &[&str]) -> Outcome {
+    let previous = RecordSet::parse("www.example.com", "A", Ttl::Seconds(seconds), ["192.0.2.1", "192.0.2.2"])?;
+    let desired = RecordSet::parse("www.example.com", kind, TTL, values.iter().copied())?;
+    supplied(Provider::Digitalocean, |internet, runtime, zones| {
+        let served = async |zone: &ZoneClient| {
+            let rows = zone.records(None).await?.into_iter().filter(|row| row.observed.key.name == previous.key().name);
+            Ok::<_, DnsError>(stored(rows.filter_map(|row| row.observed.value).collect_vec().iter()))
+        };
+        let (before, after) = (stored([&previous]), stored([&desired]));
+        runtime.block_on(async {
+            for &(fault, loss) in internet.misreads() {
+                let cut = async |line: &Arc<_>| {
+                    internet.reset().await?;
+                    let zone = opened(zones).await?;
+                    place(&zone, from_ref(&previous), Some(SHOP)).await?;
+                    let publication = stated(&zone, from_ref(&previous), from_ref(&desired));
+                    let answer = internet.losing_writes(line, loss, zone.publish(&publication, false)).await;
+                    let now = served(&zone).await?;
+                    let is_told = match &answer {
+                        Ok(_) => now == after,
+                        Err(DnsError::Partial { .. }) => now != before && now != after,
+                        Err(error) => now == before && !matches!(error, DnsError::Stale(_)),
+                    };
+                    assert!(is_told && !now.is_empty(), "{line} {loss} is told as {answer:?} and leaves {now:?}");
+                    let plan = zone.plan(&publication, true).await?;
+                    let replaced = stored(plan.changes().iter().flat_map(|change| &change.previous));
+                    assert!(replaced.iter().all(|held| now.contains(held)), "{line} {loss} leaves {now:?}, and the plan replaces {replaced:?}");
+                    assert_eq!(plan.is_begun(), now != before, "{line} {loss} leaves {now:?}");
+                    zone.publish(&publication, true).await?;
+                    assert_eq!(served(&zone).await?, after, "{line} {loss}, and a resumed run finishes it");
+                    Ok(())
+                };
+                swept(fault, cut).await?;
+            }
+            Ok(())
+        })
+    })
+}
+
+#[rstest]
+fn addresses_of_two_lifetimes_are_taken_over_as_one_set(#[values(Provider::Cloudflare, Provider::Digitalocean)] provider: Provider) -> Outcome {
+    let set = |seconds, values: &[&str]| RecordSet::parse("www.example.com", "A", Ttl::Seconds(seconds), values.iter().copied());
+    let (held, desired) = ([set(300, &["192.0.2.1"])?, set(600, &["192.0.2.2"])?], set(600, &["192.0.2.1", "192.0.2.2"])?);
+    supplied(provider, |internet, runtime, zones| {
+        let stage = async |zone: &ZoneClient| place(zone, &held, None).await;
+        let plan = async |zone: &ZoneClient, resumed| zone.plan(&stated(zone, &held, from_ref(&desired)), resumed).await;
+        runtime.block_on(leaves(internet, zones, stage, plan, stored([&desired])))
+    })
+}
+
+#[rstest]
+fn a_proof_of_two_lifetimes_is_taken_back_whole(#[values(Provider::Cloudflare, Provider::Digitalocean)] provider: Provider) -> Outcome {
+    let set = |seconds, values: &[&str]| RecordSet::parse("_acme-challenge.example.com", "TXT", Ttl::Seconds(seconds), values.iter().copied());
+    let (proof, held, other) = (set(120, &["abc", "def"])?, [set(120, &["abc"])?, set(300, &["def"])?], set(300, &["other"])?);
+    supplied(provider, |internet, runtime, zones| {
+        let stage = async |zone: &ZoneClient| {
+            place(zone, from_ref(&other), Some(STRANGER)).await?;
+            place(zone, &held, Some(SHOP)).await
+        };
+        runtime.block_on(async {
+            let zone = opened(zones).await?;
+            stage(&zone).await?;
+            let taken = zone.clean_up_challenge(SHOP, &proof).await?.publication().clone().settled(Timestamp::UNIX_EPOCH);
+            assert_eq!(taken.cached_until(), Some(Timestamp::UNIX_EPOCH + held[1].ttl().lifetime()), "resolvers keep each value as long as its own TTL");
+            leaves(internet, zones, stage, async |zone, _| zone.clean_up_challenge(SHOP, &proof).await, stored([&other])).await
+        })
     })
 }
 

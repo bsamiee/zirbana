@@ -16,10 +16,11 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 pub use zirbana_service_manager::supervision::Check;
+use zirbana_terminal::process::line;
 
 use crate::client::{Docker, Host};
 use crate::containers::connections::{dial, seconds};
-use crate::containers::exec::{Attached, Exit, Limits, printed};
+use crate::containers::exec::{Attached, Exit, Limits, code, printed};
 use crate::containers::helpers::{HelperContainer, IMAGES};
 use crate::containers::ports::{ContainerPort, served};
 use crate::containers::{ContainerSpec, id_of, is_running, labels, name_of};
@@ -64,7 +65,7 @@ pub enum NotReady {
     #[display("no probe completed before the deadline")]
     Unprobed,
     #[display("`{command}` last exited {status}{}", output.as_deref().filter(|output| !output.is_empty()).map_or_default(|output| format!(": {output}")))]
-    Failed { command: String, status: i64, output: Option<String> },
+    Failed { command: String, status: u32, output: Option<String> },
     #[display("the host reached no server at published port {} before the deadline", _0.iter().join(", "))]
     Unpublished(BTreeSet<ContainerPort>),
     #[display("its caller stopped waiting")]
@@ -154,19 +155,21 @@ impl Waiting<'_> {
             Some(ContainerStateStatusEnum::RESTARTING) => Ok(Some(ended(held))),
             Some(ContainerStateStatusEnum::RUNNING) => match self.probed(held).await {
                 Ok(None) if matches!(self.docker.host(), Host::VirtualMachine(_)) => unpublished(held, self.probe.longest_answer()).await,
-                Err(error) if matches!(error.status(), Some(404 | 409)) || matches!(error, DockerError::TimedOut { .. }) || self.has_ended(held).await? => {
+                Err(error) => {
+                    let now = self.docker.container(self.id).await?;
+                    let is_unanswered = matches!(error.status(), Some(404 | 409)) || matches!(error, DockerError::TimedOut { .. });
+                    if !is_unanswered && now.as_ref().is_some_and(|now| is_running(now) && started(now) == started(held)) {
+                        return Err(error);
+                    }
                     tracing::debug!(container = self.name, error = %Report::new(&error), "a probe got no answer");
                     self.helper = None;
-                    Ok(Some(NotReady::Unprobed))
+                    let stopped = now.filter(|now| matches!(now.state.as_ref().and_then(|state| state.status), Some(ContainerStateStatusEnum::RESTARTING | ContainerStateStatusEnum::EXITED)));
+                    Ok(Some(stopped.as_ref().map_or(NotReady::Unprobed, ended)))
                 }
                 probed => probed,
             },
             _ => Err(self.failed(ended(held))),
         }
-    }
-
-    async fn has_ended(&self, held: &ContainerInspectResponse) -> Result<bool, DockerError> {
-        Ok(self.docker.container(self.id).await?.filter(is_running).is_none_or(|now| started(&now) != started(held)))
     }
 
     async fn probed(&mut self, held: &ContainerInspectResponse) -> Result<Option<NotReady>, DockerError> {
@@ -188,7 +191,7 @@ impl Waiting<'_> {
         match (held.state.as_ref().and_then(|state| state.health.as_ref()?.status), last_check(held)) {
             (Some(HealthStatusEnum::STARTING), last) => {
                 if let Some(HealthcheckResult { exit_code: Some(status), output, .. }) = last {
-                    self.last = NotReady::Failed { command: words.join(" "), status: *status, output: output.as_deref().map(|output| output.trim_end().to_owned()) };
+                    self.last = NotReady::Failed { command: line(&words), status: code(*status), output: output.as_deref().map(|output| output.trim_end().to_owned()) };
                 }
                 Ok(Some(NotReady::Unprobed))
             }
@@ -202,7 +205,7 @@ impl Waiting<'_> {
 
 impl Docker {
     async fn answer(&self, container: &str, words: Vec<String>) -> Result<Option<NotReady>, DockerError> {
-        let command = words.join(" ");
+        let command = line(&words);
         let Attached { id, output, .. } = self.attach_exec(container, ExecConfig { cmd: Some(words), ..ExecConfig::default() }).await?;
         let output = printed(output, 4096).await?;
         let status = self.exit_status(&id).await?;
@@ -281,7 +284,7 @@ fn last_check(held: &ContainerInspectResponse) -> Option<&HealthcheckResult> {
 fn ended(held: &ContainerInspectResponse) -> NotReady {
     held.state.as_ref().map_or(NotReady::Exited, |state| {
         let Exit { status, cause } = Exit::from(state);
-        let command = held.path.iter().chain(held.args.iter().flatten()).join(" ");
+        let command = line(held.path.iter().chain(held.args.iter().flatten()));
         NotReady::Failed { command, status, output: cause.map(|cause| cause.to_string()) }
     })
 }

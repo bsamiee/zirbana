@@ -13,10 +13,11 @@ use bollard::query_parameters::ListNetworksOptions;
 use futures::{StreamExt, TryFutureExt, future, stream};
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
+use serde::Serialize;
 use validated::Validated;
 
 use crate::client::Docker;
-use crate::containers::{names, summary_id};
+use crate::containers::{mounted_volumes, names, summary_id};
 use crate::errors::{ConflictOwner, DockerError};
 use crate::networks::members;
 
@@ -128,6 +129,8 @@ impl Project {
         self.owner.iter().flat_map(|owner| owner.labels(&self.namespace)).chain(self.namespace.keyed(own)).collect()
     }
 
+    pub(crate) fn volume_labels(&self, identity: &str) -> HashMap<String, String> { self.labels().into_iter().chain(self.namespace.keyed([(Label::Name, identity)])).collect() }
+
     #[must_use]
     pub fn network(&self) -> NetworkCreateRequest {
         let options = [("enable_icc", "true"), ("gateway_mode_ipv4", "nat"), ("gateway_mode_ipv6", "nat")].map(|(option, value)| (format!("com.docker.network.bridge.{option}"), value.to_owned()));
@@ -178,7 +181,21 @@ impl Observation {
     pub fn lacks_volume(&self, name: &str) -> bool { self.volumes_complete && self.volumes.iter().all(|held| held.name != name) }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Storage<'held> {
+    pub kept: BTreeSet<&'held str>,
+    pub removed: BTreeSet<&'held str>,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Observation {
+    #[must_use]
+    pub fn storage<'held>(&self, container: &'held ContainerInspectResponse) -> Storage<'held> {
+        let (kept, removed) = mounted_volumes(container).partition(|name| self.volumes.iter().any(|volume| volume.name == *name));
+        Storage { kept, removed }
+    }
+}
 
 impl Docker {
     pub async fn project_containers(&self, project: &Project) -> Result<Vec<ContainerSummary>, DockerError> { self.containers(project.filter()).await }

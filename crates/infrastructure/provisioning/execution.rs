@@ -4,6 +4,7 @@ use core::num::NonZero;
 use core::ops::ControlFlow;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Report;
 
 use futures::future::{BoxFuture, OptionFuture, join_all};
 use itertools::{Either, Itertools};
@@ -135,14 +136,6 @@ impl<Address: zirbana_state::Address> Ledger<Address> for zirbana_state::Claim<A
     }
 }
 
-pub trait Records<Address, E>: Ledger<Address> {
-    fn reason(&self, failure: &E) -> String;
-}
-
-impl<Address, E: Error, L: Ledger<Address>> Records<Address, E> for L {
-    fn reason(&self, failure: &E) -> String { std::error::Report::new(failure).to_string() }
-}
-
 // --- [RUNS]
 
 #[derive(Debug)]
@@ -159,7 +152,7 @@ pub struct Run<'run, Address, E> {
     pub limit: NonZero<usize>,
     pub stop: CancellationToken,
     pub limits: BTreeMap<Option<String>, NonZero<usize>> = BTreeMap::new(),
-    pub records: Option<&'run dyn Records<Address, E>> = None,
+    pub records: Option<&'run dyn Ledger<Address>> = None,
     pub events: Option<&'run (dyn Fn(&Address, Event<'_, Address, E>) + Send + Sync)> = None,
     pub settles: bool = false,
 }
@@ -201,7 +194,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
 
     pub fn secret(&self, name: &str) -> Result<&SecretString, ChangeError<Address>> { self.request.inputs.secrets.get(name).ok_or_else(|| self.missing(name)) }
 
-    fn decoded<T: DeserializeOwned>(&self, name: &str, value: Option<&Value>) -> Result<Option<T>, ChangeError<Address>> {
+    pub(crate) fn decoded<T: DeserializeOwned>(&self, name: &str, value: Option<&Value>) -> Result<Option<T>, ChangeError<Address>> {
         value.map(serde_path_to_error::deserialize).transpose().map_err(|source| self.refused(Fault::unusable(name, source)))
     }
 
@@ -302,7 +295,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<Address: Clone + Debug + Display + Ord, Work: Serialize> Graph<Address, Work> {
-    pub async fn execute<E: From<ChangeError<Address>>>(self, run: &Run<'_, Address, E>, apply: impl AsyncFn(&mut Step<'_, Address, E>, Work) -> Result<Outputs, E>) -> Execution<Address, E> {
+    pub async fn execute<E: Error + From<ChangeError<Address>>>(self, run: &Run<'_, Address, E>, apply: impl AsyncFn(&mut Step<'_, Address, E>, Work) -> Result<Outputs, E>) -> Execution<Address, E> {
         let split = |change: Change<Address, Work>| {
             let work = change.work;
             (Change { work: (), ..change }, work)
@@ -364,7 +357,7 @@ impl<Address: Clone + Debug + Display + Ord, Work: Serialize> Graph<Address, Wor
 impl<Address: Clone + Ord, E> Scheduler<'_, Address, E> {
     fn report(&self, address: &Address, event: Event<'_, Address, E>) { self.run.events.map_or((), |events| events(address, event)) }
 
-    fn records(&self, change: &Change<Address>) -> Option<&dyn Records<Address, E>> { self.run.records.filter(|_| change.recorded) }
+    fn records(&self, change: &Change<Address>) -> Option<&dyn Ledger<Address>> { self.run.records.filter(|_| change.recorded) }
 
     fn incomplete<'held>(&self, earlier: impl IntoIterator<Item = &'held Address>) -> BTreeSet<&'held Address>
     where Address: 'held {
@@ -435,7 +428,7 @@ impl<Address: Clone + Ord, E> Scheduler<'_, Address, E> {
     }
 }
 
-impl<Address: Clone + Ord, E: From<ChangeError<Address>>> Step<'_, Address, E> {
+impl<Address: Clone + Ord, E: Error + From<ChangeError<Address>>> Step<'_, Address, E> {
     async fn conclude(mut self, result: Result<Outputs, E>) -> Result<Outputs, E> {
         self.permit = None;
         let result = result.and_then(|outputs| match self.change.outputs.keys().find(|name| outputs.get(name).is_none()) {
@@ -448,8 +441,7 @@ impl<Address: Clone + Ord, E: From<ChangeError<Address>>> Step<'_, Address, E> {
                 self.settle(Ok(outputs.clone()), stands).await?;
             }
             (Err(failure), Request { outcome: None, receipt: None, .. }) => {
-                let reason = self.scheduler.records(self.change).map_or_default(|records| records.reason(failure));
-                drop(self.settle(Err(reason), false).await);
+                drop(self.settle(Err(Report::new(failure).to_string()), false).await);
             }
             _ => (),
         }
