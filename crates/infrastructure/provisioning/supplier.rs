@@ -137,10 +137,9 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
                     }
                     Progress::Awaiting(step) => return Err(self.unfinished(Pending::Awaiting(step)).into()),
                     Progress::Failed { reason } => failure = Some(reason),
-                    Progress::Expired if replay.is_some() => is_expired = true,
                     Progress::Expired => {
                         self.pause(looks.after(None)).await?;
-                        acted = None;
+                        is_expired = true;
                     }
                     Progress::Finished => (),
                 }
@@ -159,7 +158,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
             let is_due = match (standing, replay, &receipt) {
                 (Standing::Settled | Standing::Underway, ..) => false,
                 (Standing::Refused(_), ..) => accepted.is_none(),
-                (Standing::Differs, None, _) => acted.as_ref() != Some(&found),
+                (Standing::Differs, None, _) => is_expired || acted.as_ref() != Some(&found),
                 (Standing::Differs, Some(_), None) => true,
                 (Standing::Differs, Some(_), Some(_)) if accepted.is_some() && !is_expired => false,
                 (Standing::Differs, Some(replay), Some(Receipt { sent, .. })) => {
@@ -191,7 +190,8 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
                     self.submitted(submission.id.as_deref());
                     following.clone_from(&submission.operation);
                     receipt = Some(self.record(Receipt { call, sent, submission: Some(submission) }).await?);
-                    (acted, is_expired, looks) = (Some(found), false, Looks::default());
+                    looks = if acted.as_ref() == Some(&found) { looks } else { Looks::default() };
+                    (acted, is_expired) = (Some(found), false);
                 }
                 Err(error) => {
                     if error.rejected() && (is_first || replay.is_none()) {
