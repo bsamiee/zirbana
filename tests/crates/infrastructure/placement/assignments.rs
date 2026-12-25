@@ -277,7 +277,16 @@ fn packings() -> impl Strategy<Value = Fleet> {
 
 fn exchanging() -> Fleet {
     let host = |cpus, memory_bytes, gpus, disk_bytes| Limits { available: true, cpus, memory_bytes, gpus: Some(gpus), disk_bytes, ..Limits::default() };
-    let work = |demand, copies, on: &[usize], running: [usize; 3]| Work { demand, port: None, copies: Some(copies), on: on.to_vec(), calls: Vec::new(), running: running.to_vec(), limit: None, is_chosen: false };
+    let work = |demand, copies, on: &[usize], running: [usize; 3]| Work {
+        demand,
+        port: None,
+        copies: Some(copies),
+        on: on.to_vec(),
+        calls: Vec::new(),
+        running: running.to_vec(),
+        limit: None,
+        is_chosen: false,
+    };
     Fleet {
         hosts: vec![host(Some(2), Some(3 << 30), 5, Some(LOG_BYTES)), host(None, None, 2, None), host(None, None, 2, None)],
         logins: vec![None; 3],
@@ -317,7 +326,9 @@ fn an_app_is_refused_only_when_it_does_not_fit_beside_the_placed_ones(#[strategy
 }
 
 #[property_test]
-fn a_reviewed_assignment_that_keeps_every_limit_is_taken_as_it_is_also_where_a_better_one_exists(#[strategy = prop_oneof![7 => fleets().prop_map(|(fleet, _)| fleet), 1 => Just(exchanging())]] fleet: Fleet) {
+fn a_reviewed_assignment_that_keeps_every_limit_is_taken_as_it_is_also_where_a_better_one_exists(
+    #[strategy = prop_oneof![7 => fleets().prop_map(|(fleet, _)| fleet), 1 => Just(exchanging())]] fleet: Fleet,
+) {
     let Some(placement) = fleet.placement()?.filter(|_| fleet.work.iter().all(|work| work.calls.is_empty())) else { return Ok(()) };
     let solved = fleet.placed(&placement).into_keys().collect();
     let (answers, prices) = (fleet.answers(&solved), fleet.prices(&solved));

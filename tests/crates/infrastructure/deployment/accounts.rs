@@ -90,16 +90,7 @@ fn document(mut named: Value) -> Outcome<Document> {
 
 fn standing(at: Timestamp, work: Value, outputs: &[(&str, Value)]) -> Outcome<Record<Address>> {
     let outputs = outputs.iter().try_fold(Outputs::default(), |outputs, (name, value)| outputs.with(*name, value))?;
-    let request = Request {
-        id: ORDER,
-        at,
-        action: Action::Create,
-        work,
-        inputs: Outputs::default(),
-        basis: None,
-        outcome: Some(Ok(outputs)),
-        ..
-    };
+    let request = Request { id: ORDER, at, action: Action::Create, work, inputs: Outputs::default(), basis: None, outcome: Some(Ok(outputs)), .. };
     Ok(Record { standing: Some(request), latest: None, .. })
 }
 

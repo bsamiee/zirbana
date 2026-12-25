@@ -14,7 +14,7 @@ use tokio::sync::OnceCell;
 use tokio::time::sleep;
 use uuid::Uuid;
 
-use crate::errors::{ProviderError, Refusal};
+use crate::errors::{ProviderError, Refusal, present};
 use crate::provider::{Looks, Operation, Progress, Provider, Replay, Submission};
 use crate::resource::{Discovery, Identity, Location, Lookup, Observation, Owner, Recorded};
 use crate::survey::Records;
@@ -287,7 +287,7 @@ where
 
     async fn delete(&self, found: &Observation<T>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         T::check_removal(self, found).await?;
-        T::delete(self, found, request).await
+        Ok(present(T::delete(self, found, request).await)?.flatten())
     }
 }
 
