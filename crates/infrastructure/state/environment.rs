@@ -120,8 +120,8 @@ impl Environment {
 
     pub async fn readers(&self) -> Result<Option<Readers>, StateFailure> {
         match self.open().await? {
-            Some((_, head)) => head.vault.map(|vault| vault.proven(self.key.as_deref())).transpose(),
-            None => self.inherited().await,
+            Some((_, head)) if !head.is_plain() => head.vault.map(|vault| vault.proven(self.key.as_deref())).transpose(),
+            _ => self.inherited().await,
         }
     }
 
@@ -183,14 +183,7 @@ impl Environment {
         let id = Uuid::new_v4();
         let (presence, opened) = tokio::join!(self.attend(id), self.open());
         let presence = presence?;
-        let admitting = async {
-            let opened = match opened? {
-                Some((_, head)) if self.key.is_some() && head.is_plain() => self.encrypted::<A, V>(holder).await?,
-                opened => opened,
-            };
-            self.admit(id, &scope, holder, opened).await
-        };
-        match Box::pin(admitting).await {
+        match Box::pin(async { self.admit(id, &scope, holder, opened?).await }).await {
             Ok(Loaded { state, seal, .. }) => Ok(Claim::new(self.clone(), id, scope, (state, seal), presence)),
             Err(refused) => {
                 drop(self.store.remove(&self.mark(id)).await);
@@ -222,6 +215,10 @@ impl Environment {
                 opened = self.open().await?;
                 continue;
             };
+            if self.key.is_some() && head.is_plain() {
+                opened = self.encrypted::<A, V>(holder).await?;
+                continue;
+            }
             self.active(&head)?;
             for held in head.claims.iter_mut().filter(|held| held.id != id) {
                 if let Some(refused) = self.refusal(scope, held) {
@@ -318,7 +315,9 @@ impl Environment {
     // --- [TRANSFERS]
 
     pub async fn transfer<A: Address, V: Value>(&self, to: &Self, holder: &Holder) -> Result<(), StateFailure> {
-        match self.claim::<A, V>(Scope::everything(), holder).await {
+        let is_plain = self.open().await?.is_some_and(|(_, head)| head.is_plain());
+        let origin = Self { key: self.key.clone().filter(|_| !is_plain), ..self.clone() };
+        match origin.claim::<A, V>(Scope::everything(), holder).await {
             Ok(claim) =>
                 if let Err(refused) = Box::pin(self.depart(&claim, to, holder)).await {
                     drop(claim.release().await);
@@ -346,10 +345,10 @@ impl Environment {
             }
             None => None,
         };
-        let ((vault, seal), contents) = (Vault::create(readers)?, serde_json::to_vec(&claim.state().changes())?);
+        let ((vault, seal), contents) = (Vault::create(readers.clone())?, serde_json::to_vec(&claim.state().changes())?);
         loop {
             let Some((version, head)) = to.open().await? else {
-                to.initialize(None).await?;
+                to.initialize(readers.clone()).await?;
                 continue;
             };
             let is_free = match &head.standing {

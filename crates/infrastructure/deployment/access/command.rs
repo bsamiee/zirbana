@@ -20,7 +20,7 @@ use crate::accounts::credentials::is_app_variable;
 use crate::application::container::listening;
 use crate::development::{Lifetime, LocalEnvironment, Session};
 use crate::host::{Host, Run};
-use crate::observation::{EXPORT_PREFIX, identity, instrumentation, settings};
+use crate::observation::{EXPORT_PREFIX, identity, instrumentation};
 use crate::plan::local_resources;
 use crate::requests::access::Exec;
 use crate::requests::{self, Streams, defined};
