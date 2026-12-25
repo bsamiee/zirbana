@@ -57,11 +57,11 @@ google-cloud-wkt = { workspace = true, optional = true }
 async-trait.workspace = true
 bytesize.workspace = true
 derive_more = { workspace = true, features = ["display", "from", "try_into"] }
-futures = { workspace = true, features = ["async-await", "std"] }
+futures = { workspace = true, features = ["alloc", "async-await"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
-oci-spec.workspace = true
-reqwest = { workspace = true, features = ["json"] }
+oci-spec = { workspace = true, features = ["image"] }
+reqwest.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true

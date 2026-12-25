@@ -50,6 +50,8 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 - `google::Client::open` builds a Google Cloud SDK client once and shares it, and `cached` shares any other value
 - `cloudflare::Client` and `hostinger::Client` take an API token
 - `http::Client` sends JSON requests to any other API with the same retries and errors. `ask` posts a query and repeats it like a read
+- `http::Client::request` starts a request. Pass it to `send`, `query` or `ask`, which add the credential
+- `http::Client::issued` takes an `Issuer` for a credential that ends. It is renewed in time, and once more when the provider answers 401
 - `http::pages` follows the pages of a listing and refuses a repeated one
 
 ## [03]-[RESOURCES]
@@ -87,7 +89,7 @@ Each scope joins an account to the region and zone a caller selected. Without a 
 ## [04]-[OUTCOMES]
 
 - `ProviderError::rejected` is true when the provider refused a change or never received it. Otherwise read the resource before sending it again
-- A provider refused when it answers 4xx, a conflict included, or lacks capacity. Without a connection or a credential nothing was sent
+- An answer of 4xx, a conflict included, or lacks capacity. Without a connection or a credential nothing was sent
 - After a 408, any other 5xx or a lost answer the outcome is open
 - `present` turns the answer that a resource does not exist into `None`, for reads and for a deletion that somebody else finished
 - `ProviderError::retry_after` holds the pause a provider asked for. `Looks` spaces the reads of an operation, by that pause or its own
