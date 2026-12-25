@@ -82,7 +82,7 @@ pub struct Limits {
 impl Limits {
     pub(super) fn capacity(&self, resource: Resource) -> Option<u64> {
         match resource {
-            Resource::Cpu => self.cpus.map(u64::from),
+            Resource::Cpu => self.cpus.map(|count| u64::from(count) * 1000),
             Resource::Memory => self.memory_bytes,
             Resource::Gpu => self.gpus.map(u64::from),
             Resource::Disk => self.disk_bytes,
@@ -124,7 +124,7 @@ pub enum Resource {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Compute {
-    pub cpus: Option<NonZero<u16>> = None,
+    pub cpus: Option<Cpus> = None,
     pub memory: Option<Size> = None,
     pub gpus: Option<NonZero<u16>> = None,
     pub disk_bytes: u64 = 0,
@@ -137,7 +137,7 @@ impl Compute {
 
     pub(super) fn amount(self, resource: Resource) -> u64 {
         match resource {
-            Resource::Cpu => self.cpus.map_or(0, |count| count.get().into()),
+            Resource::Cpu => self.cpus.map_or(0, |count| count.thousandths().get().into()),
             Resource::Memory => self.memory.map_or(0, |Size(bytes)| bytes.get()),
             Resource::Gpu => self.gpus.map_or(0, |count| count.get().into()),
             Resource::Disk => self.disk_bytes,

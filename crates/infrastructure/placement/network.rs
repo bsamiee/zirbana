@@ -105,7 +105,7 @@ impl<'run> Attachments<'run> {
             _ if from.is_ipv4() != to.is_ipv4() => None,
             (None, None) => Some(path(None, Some(PathKind::Overlay))),
             (Some((network, _)), Some((remote, _))) if self.of(from.machine).iter().any(is_connected) => (is_connected(from) && network.id == remote.id).then(|| path(Some(network), None)),
-            (Some((network, near)), Some((remote, far))) if network.id == remote.id => match gateway(network, near, far, destination).filter(|via| ![from.machine, to.machine].contains(via)) {
+            (Some((network, near)), Some((remote, far))) if network.id == remote.id => match network.gateway(near, far, destination).filter(|via| ![from.machine, to.machine].contains(via)) {
                 Some(via) => self.forwards(via, network, to).then(|| path(Some(network), Some(PathKind::Gateway { machine: via.clone() }))),
                 None => Some(path(Some(network), None)),
             },
@@ -168,13 +168,3 @@ pub const fn private_address(address: IpAddr) -> bool {
 }
 
 fn accepts(range: IpNet, address: IpAddr) -> bool { range.contains(&address) && private_address(address) }
-
-fn gateway<'run>(network: &'run Vpc, near: &'run Subnet, far: &Subnet, destination: IpNet) -> Option<&'run Id<{ Kind::Machine }>> {
-    let local = match &network.provider {
-        Some(Provider::Google(_)) => None,
-        Some(Provider::Digitalocean(_)) => Some(&far.cidr),
-        None | Some(Provider::Aws(_) | Provider::Azure(_)) => network.blocks.iter().find(|block| block.contains(&far.cidr)),
-    }?;
-    let overriding = near.routes.iter().filter(|route| route.to.contains(&destination) && route.to.prefix_len() >= local.prefix_len());
-    overriding.max_by_key(|route| route.to.prefix_len()).map(|route| &route.via)
-}

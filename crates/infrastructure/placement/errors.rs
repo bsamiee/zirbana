@@ -104,11 +104,15 @@ const fn limit(reason: TerminationReason) -> &'static str {
     }
 }
 
+#[must_use]
+pub fn cpus(thousandths: u128) -> Decimal { Decimal::from(thousandths) / Decimal::ONE_THOUSAND }
+
 impl Resource {
     fn shares(self, held: &BTreeMap<Address, u128>) -> impl fmt::Display {
         let share = move |amount: u128| match self {
             Self::Memory | Self::Disk => Either::Left(ByteSize(u64::try_from(amount).unwrap_or(u64::MAX))),
-            Self::Cpu | Self::Gpu => Either::Right(amount),
+            Self::Cpu => Either::Right(Either::Left(cpus(amount))),
+            Self::Gpu => Either::Right(Either::Right(amount)),
         };
         let listed = held.iter().map(move |(workload, &amount)| format!("{workload} {}", share(amount))).join(", ");
         fmt::from_fn(move |out| if listed.is_empty() { Ok(()) } else { write!(out, " ({listed})") })
@@ -118,7 +122,8 @@ impl Resource {
         fmt::from_fn(move |out| match (self, amount) {
             (_, None) => out.write_str("none"),
             (Self::Memory | Self::Disk, Some(bytes)) => write!(out, "{} ({bytes} bytes)", ByteSize(u64::try_from(bytes).unwrap_or(u64::MAX))),
-            (Self::Cpu | Self::Gpu, Some(count)) => write!(out, "{count}"),
+            (Self::Cpu, Some(count)) => write!(out, "{}", cpus(count)),
+            (Self::Gpu, Some(count)) => write!(out, "{count}"),
         })
     }
 }

@@ -119,7 +119,7 @@ impl<'definition, P> Bindings<'definition, P> {
         });
         let (instance, share) = match (request.queue_role(), &granted) {
             (Some(Role::Sender), None) => {
-                let database = app.publishing_database(key).map_err(|refused| PlanError::Refused(NEVec::new(refused)))?.and_then(|database| app.address(database));
+                let database = app.publishing_database(key).and_then(|database| app.address(database));
                 held(&database.unwrap_or(sender))?
             }
             _ => home,

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use itertools::{Either, Itertools};
 use zirbana::app::process::Trigger;
 use zirbana::app::source::Source;
-use zirbana::app::{App, check_sharing};
+use zirbana::app::App;
 use zirbana::errors::{Refusal, Site, Subject, grouped};
 use zirbana::hosting::ServiceKind;
 use zirbana::names::{Key, Label};
@@ -89,7 +89,6 @@ pub(crate) fn owned(app: &App, key: &Key, request: &Request) -> Address {
 
 pub(super) fn requested<'app>(
     apps: impl IntoIterator<Item = &'app App>,
-    within: &Subject,
     native: &NativeNames,
     origins: &BTreeMap<Address, Origin>,
     weight: impl Fn(&App) -> usize,
@@ -98,11 +97,11 @@ pub(super) fn requested<'app>(
     let needs = apps.iter().flat_map(|&app| {
         let replicas = if matches!(app.source, Source::Files(_)) { 0 } else { weight(app) };
         app.resources.iter().map(move |(key, request)| {
-            let database = app.publishing_database(key)?.and_then(|database| app.address(database));
-            Ok::<_, Refusal>(Need { app, request, address: request.address(&app.id, key), owner: owned(app, key, request), database, replicas })
+            let database = app.publishing_database(key).and_then(|database| app.address(database));
+            Need { app, request, address: request.address(&app.id, key), owner: owned(app, key, request), database, replicas }
         })
     });
-    let (needs, unpublished): (Vec<_>, Vec<_>) = needs.partition_result();
+    let needs = needs.collect_vec();
     let sending = grouped::<_, _, Vec<_>>(needs.iter().filter(|need| need.request.queue_role() == Some(Role::Sender)).map(|need| (&need.address, [need])));
     let messages = needs.iter().flat_map(|need| {
         let bound = move |delivery| MessageBinding { name: need.address.clone(), native_name: native.resource(&need.address, need.request.into()), delivery };
@@ -134,10 +133,8 @@ pub(super) fn requested<'app>(
             let reason = format!("its name at the server, `{name}`, has {} bytes, where {} to {} fit", name.len(), lengths.start(), lengths.end());
             Site::from(owner.clone()).refuse(reason)
         });
-        let posted = share.kind.messages().next().filter(|_| share.is_read());
-        let posted = posted.map(|_| Site::from(share.owner.clone()).refuse("queues and streams need tables of their own, and `existing` never changes a database. `adopt` takes it over"));
-        misnamed.chain(posted)
+        misnamed.collect_vec()
     });
-    let refused = check_sharing(apps.iter().copied(), within).into_iter().chain(unpublished).chain(unfit).collect();
-    (shares, refused)
+    let unfit = unfit.collect();
+    (shares, unfit)
 }

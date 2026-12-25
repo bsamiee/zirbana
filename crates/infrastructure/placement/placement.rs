@@ -10,11 +10,10 @@ use zirbana::app::App;
 use zirbana::app::process::Start;
 use zirbana::container::Container;
 use zirbana::daemon::{Daemon, Scope};
-use zirbana::environment::{Environment, Scheduling};
+use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Site, Subject, grouped, repeated};
 use zirbana::hosting::{Place, Replicas, Workload};
 use zirbana::names::Name;
-use zirbana::network::check_operators;
 use zirbana::project::Document;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, Segment};
@@ -26,7 +25,7 @@ use crate::connection::{Binding, Bindings};
 use crate::dependencies::{Dependencies, Link, Relation};
 use crate::errors::PlacementConflict;
 use crate::network::{PrivatePath, Routes};
-use crate::resources::{Os, Resources, Run, duplicate_hosted_services};
+use crate::resources::{Os, Resources, Run};
 use crate::scheduling::{Choice, Workloads};
 use crate::selection::Selection;
 use crate::services::{Instance, InstancePlacement, NativeNames, ServicePlacement, collisions, connection_copies, duplicate_self_hosted_services, instances};
@@ -108,31 +107,28 @@ impl Candidates {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn placed(document: &Document, environment: &Environment, native: &NativeNames) -> Result<Placement<Candidates, Candidates>, NEVec<Refusal>> {
-    let (root, within) = (Site::from(&environment.id), Subject::from(&environment.id));
-    let here = document.apps.iter().filter(|app| environment.apps.as_ref().is_none_or(|runs| runs.contains(&app.id))).collect_vec();
+    let within = Subject::from(&environment.id);
+    let here = document.apps.iter().filter(|app| environment.runs(&app.id)).collect_vec();
     let on = |workload: Workload, most| Validated::from(candidates_for(environment, &workload, most));
     let containers = environment.containers.iter().map(|stated| container(stated).map2(on((&stated.id).into(), 1), |held, on| Container { on, ..held }));
     let daemons = environment.daemons.iter().map(|stated| {
-        let held = daemon(stated, &environment.daemons, Os::Linux, Scope::System);
+        let held = daemon(stated, Os::Linux, Scope::System);
         held.map2(on((&stated.id).into(), 1), |held, on| Daemon { on, ..held })
     });
     let resolving = here.iter().flat_map(|app| {
         app.processes().map(move |(name, process)| {
             let most = if process.run.is_task() { 1 } else { usize::MAX };
-            Run::of(app, name, process, Start::Boot).map2(on(Address::from(&app.id).child(Segment::Process(name.clone())).into(), most), |run, on| Run { on, ..run })
+            let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
+            let (process, on) = (environment.sized(&reference, process), on((&reference).into(), most));
+            Run::of(app, reference, &process, Start::Boot).map2(on, |run, on| Run { on, ..run })
         })
     });
     let runs = resolving.collect::<Validated<Vec<_>, _>>();
     let copies = grouped::<_, _, Vec<_>>(runs.iter().flatten().map(|run| (&run.process.app, [(&run.trigger, run.on.count())])));
     let (instances, placing) = instances(document, environment, native, here.iter().copied(), |app| connection_copies(copies.get(&app.id).into_iter().flatten().copied()));
-    let (routes, clashes) = routes(document, environment);
-    let clustered = (environment.scheduling == Scheduling::Cluster).then(|| root.key("scheduling").refuse("this release schedules on `machine` alone"));
-    let duplicates = duplicate_hosted_services(&Site::from(Subject::Backend), &document.hosted)
-        .into_iter()
-        .chain(duplicate_hosted_services(&root, &environment.hosted))
-        .chain(duplicate_self_hosted_services(&root, &environment.self_hosted));
-    let operators = check_operators(&root, environment, environment.public_ingress(&routes));
-    let refused = duplicates.chain(operators).chain(clustered).chain(placing).chain(clashes).chain(collisions(&instances, &within));
+    let (routes, unaddressed) = environment.addressed_routes(&document.apps);
+    let routes = routes.into_iter().map(|(_, route)| route).collect_vec();
+    let refused = placing.into_iter().chain(unaddressed).chain(collisions(&instances, &within));
     let refused = refused.map(Err).collect::<Validated<(), _>>();
     let resolved = refused.map4(containers.collect(), daemons.collect(), runs, |(), containers, daemons, processes| (Resources { containers, daemons, instances }, processes));
     let (resources, processes) = resolved.ok()?;
@@ -141,32 +137,10 @@ pub fn placed(document: &Document, environment: &Environment, native: &NativeNam
     dependencies.links.extend(routes.iter().flat_map(|routed| {
         let route = Segment::Route(routed.address.fqdn.clone());
         let entered = ingress.as_ref().map(|machine| Link::new(route.clone(), Relation::RunsOn, machine));
-        target(routed).map(|answering| Link::new(answering, Relation::Configures, route)).into_iter().chain(entered)
+        routed.route.target.declared().map(|answering| Link::new(answering, Relation::Configures, route)).into_iter().chain(entered)
     }));
     let (selection, paths, workloads) = (Selection::default(), Routes::default(), Workloads::default());
     Ok(Placement { resources, processes, routes, ingress, dependencies, selection, refused: BTreeMap::new(), choices: BTreeMap::new(), paths, termination: None, workloads })
-}
-
-fn routes(document: &Document, environment: &Environment) -> (Vec<Addressed>, Vec<Refusal>) {
-    let claim = |route: &Addressed| (route.route.visibility, route.address.fqdn.clone());
-    let (here, refused) = environment.addressed_routes(&document.apps);
-    let held = here.iter().map(|(at, route)| (claim(route), at)).rev().collect::<BTreeMap<_, _>>();
-    let elsewhere = document
-        .environments
-        .iter()
-        .filter(|other| other.id != environment.id)
-        .flat_map(|other| other.addressed_routes(&document.apps).0.into_iter().map(|(at, route)| (claim(&route), at)).collect::<BTreeMap<_, _>>());
-    let foreign = elsewhere.filter(|(host, _)| held.contains_key(host)).collect_vec();
-    let own = held.iter().map(|(host, at)| (host.clone(), (*at).clone()));
-    let across = repeated(iter::chain(foreign, own), |(_, host)| format!("`{host}` answers in more than one environment"));
-    (here.into_iter().map(|(_, route)| route).collect(), iter::chain(refused, across).collect())
-}
-
-pub(crate) fn target(Addressed { route, .. }: &Addressed) -> Option<Address> {
-    match &route.target {
-        Target::Declared(address) => Some(address.clone()),
-        Target::Identity => None,
-    }
 }
 
 fn candidates_for(environment: &Environment, workload: &Workload, most: usize) -> Result<Candidates, Refusal> {
