@@ -104,12 +104,14 @@ Run `apply` first, which moves the apps. `destroy production` then shows the rem
 
 After `destroy`, suppliers still bill these objects. Find them in the supplier's console by their [mark](providers.md#03-ownership).
 
-| [INDEX] | [OBJECT]                             | [TO_END_IT]                                                          |
-| :-----: | :----------------------------------- | :------------------------------------------------------------------- |
-|  [01]   | Boot disk of a retired server        | Delete it at the supplier, as state holds no record of it            |
-|  [02]   | Disk, snapshot or image              | Name it, as in `--delete disk:data`                                  |
-|  [03]   | Snapshots behind a deleted EC2 image | Delete them at AWS                                                   |
-|  [04]   | Address on a server that stays       | State `detached: true` and apply, then take it out and run `destroy` |
+| [INDEX] | [OBJECT]                             | [TO_END_IT]                                                     |
+| :-----: | :----------------------------------- | :-------------------------------------------------------------- |
+|  [01]   | Boot disk of a retired server        | Delete it at the supplier, as state holds no record of it       |
+|  [02]   | Disk, snapshot or image              | Name it, as in `--delete disk:data`                             |
+|  [03]   | Snapshots behind a deleted EC2 image | Delete them at AWS                                              |
+|  [04]   | Address on a server that stays       | Unassign it at the supplier, then take it out and run `destroy` |
+
+`detached: true` keeps a new disk or address from being attached. It takes none off a server that has it.
 
 ## [09]-[NOT_BUILT]
 
