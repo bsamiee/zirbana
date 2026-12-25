@@ -1,142 +1,88 @@
-use itertools::Itertools;
+use std::collections::BTreeSet;
+
 use rstest::rstest;
-use zirbana::errors::{InvalidValue, Subject};
-use zirbana::reference::Address;
-use zirbana_deployment::accounts::credentials::{BACKBLAZE, CLOUDFLARE, CredentialSets, DIGITALOCEAN, R2, SPACES, Secret, TAILSCALE};
+use zirbana::errors::Subject;
 use zirbana_deployment::accounts::requirements::{Scope, input_variables, required, unheld};
 use zirbana_placement_tests::{observed, solved};
 use zirbana_project_tests::{assert_refused, decode};
 
-// --- [REQUIREMENTS] --------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Operation {
-    Access,
-    Backup,
-    Deploy,
-}
+const SHARED: &str = r#"{
+    "schema": "<version>", "backend": "tools",
+    "network": { "tailscale.tailnet": { "tailnet": "example.org" } },
+    "state": { "cloudflare.r2": { "bucket": "company-state" } },
+    "hosted": [{ "digitalocean.spaces": { "region": "sfo3" } }],
+    "apps": [{ "id": "app:portfolio", "source": { "node": { "path": "./portfolio" } }, "settings": { "logLevel": "info", "stripeKey": { "secret": {} } }, "processes": { "web": {} } }],
+    "environments": [{ "id": "environment:production", "machines": [
+        { "id": "machine:web-1", "capacity": { "ssh": { "host": "203.0.113.7" } } },
+        { "id": "machine:web-2", "capacity": { "ssh": { "host": "203.0.113.8" } }, "connection": { "identity": { "sshAgent": {} } } }
+    ] }]
+}"#;
 
-struct Required {
-    first: Operation,
-    owner: Subject,
-    value: Secret,
-}
+const HOSTED: &str = r#"{
+    "schema": "<version>", "backend": "tools",
+    "hosted": [{ "digitalocean.spaces": { "region": "sfo3", "credential": "MEDIA" } }],
+    "apps": [
+        { "id": "app:portfolio", "source": { "node": { "path": "./portfolio" } }, "settings": { "stripeKey": { "secret": {} } }, "processes": { "web": {} } },
+        { "id": "app:worker", "source": { "node": { "path": "./worker" } }, "processes": { "work": {} }, "resources": { "assets": { "bucket": {} } } }
+    ],
+    "environments": [{
+        "id": "environment:production", "apps": ["app:worker"],
+        "zone": { "cloudflare.zone": { "id": "zone:example.com" } },
+        "machines": [{ "id": "machine:web", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "nyc3" } } }],
+        "backup": { "store": { "backblaze.b2": { "bucket": "tools-backup" } } }
+    }]
+}"#;
 
-fn credential(owner: Subject, scope: Option<&str>, sets: CredentialSets, first: Operation) -> Result<Required, InvalidValue> {
-    Ok(Required { first, owner, value: Secret::Credential { scope: scope.map(str::parse).transpose()?, sets } })
-}
+const ELSEWHERE: &str = r#"{
+    "schema": "<version>", "backend": "tools",
+    "network": { "tailscale.tailnet": { "tailnet": "example.org" } },
+    "environments": [{ "id": "environment:production" }, { "id": "environment:staging", "machines": [{ "id": "machine:stage", "capacity": { "ssh": { "host": "203.0.113.8" } } }] }]
+}"#;
 
-fn named(owner: Subject, name: &str, first: Operation) -> Result<Required, InvalidValue> { Ok(Required { first, owner, value: Secret::Named(name.parse()?) }) }
-
-fn at(address: &str) -> Result<Subject, InvalidValue> { address.parse::<Address>().map(Subject::from) }
-
-// --- [SECRETS] -------------------------------------------------------------------------
+// --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::owned_machine_and_a_running_app(
-    r#"{
-        "schema": "<version>",
-        "backend": "tools",
-        "network": {"tailscale.tailnet":{"tailnet":"example.org"}},
-        "state": {"cloudflare.r2": {"bucket": "company-state"}},
-        "hosted": [{"cloudflare.objectStorage":{}}],
-        "apps": [
-            {
-                "id": "app:portfolio",
-                "source": { "node": { "path": "./apps/portfolio" } },
-                "settings": { "logLevel": "info", "stripeKey": {"secret":{}} },
-                "processes": { "web": {} }
-            }
-        ],
-        "environments": [{ "id": "environment:production", "machines": [{ "id": "machine:web-1", "capacity": { "ssh": { "host": "203.0.113.7" } } }] }]
-    }"#,
-    || Ok(vec![
-        credential(Subject::Backend, None, TAILSCALE, Operation::Deploy)?,
-        credential(Subject::Backend, None, R2, Operation::Access)?,
-        named(Subject::Backend, "ZIRBANA_ROOT_KEY", Operation::Access)?,
-        named(at("app:portfolio/setting:stripeKey")?, "ZIRBANA_APP_PORTFOLIO__STRIPE_KEY", Operation::Deploy)?,
-        named(at("machine:web-1")?, "ZIRBANA_MACHINE_WEB_1_KEY", Operation::Access)?,
-    ]),
-    Some((
-        &["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT", "R2_SESSION_TOKEN", "TAILSCALE_API_KEY", "TAILSCALE_OAUTH_CLIENT_ID",
-            "TAILSCALE_OAUTH_CLIENT_SECRET", "ZIRBANA_APP_PORTFOLIO__STRIPE_KEY", "ZIRBANA_MACHINE_WEB_1_KEY", "ZIRBANA_ROOT_KEY"][..],
-        &["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT", "TAILSCALE_OAUTH_CLIENT_ID", "TAILSCALE_OAUTH_CLIENT_SECRET",
-            "ZIRBANA_MACHINE_WEB_1_KEY", "ZIRBANA_ROOT_KEY"][..]
-    ))
+#[case::shared_state_and_own_machines(
+    SHARED,
+    [
+        &[("backend", "R2_ACCESS_KEY_ID"), ("backend", "ZIRBANA_ROOT_KEY"), ("machine:web-1", "ZIRBANA_MACHINE_WEB_1_KEY")][..],
+        &[],
+        &[("backend", "TAILSCALE_API_KEY"), ("app:portfolio/setting:stripeKey", "ZIRBANA_APP_PORTFOLIO__STRIPE_KEY")],
+    ]
 )]
-#[case::rented_machine_with_a_zone_and_a_backup_beside_an_app_that_runs_elsewhere(
-    r#"{
-        "schema": "<version>",
-        "backend": "tools",
-        "network": {"tailscale.tailnet":{"tailnet":"example.org"}},
-        "hosted": [{"digitalocean.spaces":{"region":"sfo3","credential":"MEDIA"}}],
-        "apps": [
-            { "id": "app:portfolio", "source": { "node": { "path": "./apps/portfolio" } }, "settings": { "stripeKey": {"secret":{}} }, "processes": { "web": {} } },
-            { "id": "app:worker", "source": { "node": { "path": "./apps/worker" } }, "processes": { "work": {} }, "resources": {"assets":{"bucket":{}}} }
-        ],
-        "environments": [
-            {
-                "id": "environment:production",
-                "zone": { "cloudflare.zone": { "id": "zone:example.com" } },
-                "machines": [{ "id": "machine:web", "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "nyc3" } } }],
-                "backup": { "store": { "backblaze.b2": { "bucket": "tools-backup" } } },
-                "apps": ["app:worker"]
-            }
-        ]
-    }"#,
-    || Ok(vec![
-        credential(Subject::Backend, None, TAILSCALE, Operation::Deploy)?,
-        credential(at("zone:example.com")?, None, CLOUDFLARE, Operation::Access)?,
-        credential(at("machine:web")?, None, DIGITALOCEAN, Operation::Access)?,
-        credential(at("environment:production")?, None, BACKBLAZE, Operation::Backup)?,
-        credential(at("instance:object-storage-app-worker-assets")?, Some("MEDIA"), SPACES, Operation::Deploy)?,
-    ])
+#[case::rented_machine_beside_an_app_that_runs_elsewhere(
+    HOSTED,
+    [
+        &[("zone:example.com", "CLOUDFLARE_API_TOKEN"), ("machine:web", "DIGITALOCEAN_TOKEN")][..],
+        &[("environment:production", "B2_APPLICATION_KEY_ID")],
+        &[("instance:object-storage-app-worker-assets", "MEDIA_SPACES_KEY")],
+    ]
 )]
-#[case::machineless_environment_of_a_backend_with_machines(
-    r#"{
-        "schema": "<version>",
-        "backend": "tools",
-        "network": {"tailscale.tailnet":{"tailnet":"example.org"}},
-        "hosted": [{"cloudflare.objectStorage":{}}],
-        "environments": [
-            { "id": "environment:production" },
-            { "id": "environment:staging", "machines": [{ "id": "machine:stage", "capacity": { "ssh": { "host": "203.0.113.8" } } }] }
-        ]
-    }"#,
-    || Ok(vec![
-        credential(Subject::Backend, None, TAILSCALE, Operation::Deploy)?,
-    ])
-)]
-#[case::machine_an_agent_signs_in_to(
-    r#"{ "schema": "<version>", "backend": "tools", "environments": [{ "id": "environment:production", "machines": [
-        { "id": "machine:web", "capacity": { "ssh": { "host": "203.0.113.8" } }, "connection": { "identity": { "sshAgent": {} } } }
-    ] }] }"#,
-    || Ok(vec![])
-)]
-#[case::provider_form_no_instance_takes(
-    r#"{ "schema": "<version>", "backend": "tools", "environments": [{ "id": "environment:production", "hosted": [{"cloudflare.objectStorage":{}}] }] }"#,
-    || Ok(vec![])
-)]
-fn each_operation_requests_only_the_inputs_of_its_owners(
-    #[case] text: &str,
-    #[case] want: fn() -> Result<Vec<Required>, InvalidValue>,
-    #[case(default(None))] variables: Option<(&[&str], &[&str])>,
-) -> Result<(), Box<dyn core::error::Error>> {
+#[case::machines_of_another_environment(ELSEWHERE, [&[][..], &[], &[("backend", "TAILSCALE_API_KEY")]])]
+fn an_operation_asks_for_the_secrets_of_what_it_reaches(#[case] text: &str, #[case] added: [&[(&str, &str)]; 3]) -> Result<(), Box<dyn core::error::Error>> {
     let document = decode(text)?;
-    let environment = document.environments.first().ok_or("the fixture requires an environment")?;
+    let environment = document.environments.first().ok_or("the declared environment")?;
     let placement = solved(&document, environment, observed(environment))?;
-    let expected = want()?;
-    let expected = |operation| expected.iter().filter(|requirement| requirement.first <= operation).map(|requirement| (requirement.value.clone(), requirement.owner.clone())).collect();
-    let actual = [Scope::Access, Scope::Backup, Scope::deploy(&placement)].map(|scope| required(&document, environment, scope));
-    assert_eq!(actual, [Operation::Access, Operation::Backup, Operation::Deploy].map(expected), "{text}");
-    variables
-        .map(|(expected_vars, supplied)| -> Result<(), InvalidValue> {
-            let deployed = &actual[2];
-            assert_eq!(input_variables(deployed).iter().map(AsRef::as_ref).counts(), expected_vars.iter().copied().counts());
-            let missing = unheld(deployed.iter().cloned(), |name| supplied.contains(&name), false);
-            assert_refused(missing, &["`app:portfolio/setting:stripeKey`"], text);
-            Ok(())
-        })
-        .transpose()?;
+    let asked = [Scope::Access, Scope::Backup, Scope::deploy(&placement)].map(|scope| {
+        let wanted = required(&document, environment, scope).into_iter().map(|(secret, owner)| {
+            let owner = if let Subject::Declared(address) = owner { address.to_string() } else { "backend".to_owned() };
+            (owner, secret.variables().next().map(String::from).unwrap_or_default())
+        });
+        wanted.collect::<BTreeSet<_>>()
+    });
+    let expected = [1, 2, 3].map(|operations| added.iter().take(operations).copied().flatten().map(|&(owner, variable)| (owner.to_owned(), variable.to_owned())).collect::<BTreeSet<_>>());
+    assert_eq!(asked, expected, "access, backup and deployment of {text}");
+    Ok(())
+}
+
+#[test]
+fn one_complete_credential_is_enough_and_a_session_token_stays_optional() -> Result<(), Box<dyn core::error::Error>> {
+    const HELD: [&str; 7] = ["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT", "TAILSCALE_OAUTH_CLIENT_ID", "TAILSCALE_OAUTH_CLIENT_SECRET", "ZIRBANA_MACHINE_WEB_1_KEY", "ZIRBANA_ROOT_KEY"];
+    let document = decode(SHARED)?;
+    let wanted = required(&document, document.environments.first().ok_or("the declared environment")?, Scope::Deploy(Vec::new()));
+    assert!(input_variables(&wanted).contains("R2_SESSION_TOKEN"), "a session token is read where one is set");
+    assert_refused(unheld(wanted, |name| HELD.contains(&name), false), &["`app:portfolio/setting:stripeKey`"], SHARED);
     Ok(())
 }

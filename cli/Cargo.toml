@@ -56,6 +56,7 @@ aws-sdk-iam.workspace = true
 aws-sdk-s3.workspace = true
 aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"] }
 aws-types.workspace = true
+axum = { workspace = true, features = ["http1", "tokio"] }
 base64.workspace = true
 bollard.workspace = true
 bollard-stubs.workspace = true
@@ -90,6 +91,7 @@ tokio-util = { workspace = true, features = ["rt"] }
 toml.workspace = true
 url.workspace = true
 uuid = { workspace = true, features = ["std"] }
+walkdir.workspace = true
 zirbana-accounts.workspace = true
 zirbana-backup.workspace = true
 zirbana-bindings.workspace = true
