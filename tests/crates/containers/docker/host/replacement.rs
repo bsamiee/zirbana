@@ -15,6 +15,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::containers::ports::published;
@@ -95,7 +96,11 @@ impl Trial {
     async fn held(&self) -> Outcome<Held> {
         let observed = self.engine.observe_project(&self.project, BOUND).await.map_err(shown)?;
         let revision = |held: &ContainerInspectResponse| held.config.as_ref()?.env.as_ref()?.iter().find_map(|entry| entry.strip_prefix("REVISION=")).map(str::to_owned);
-        Ok(observed.containers.iter().map(|held| (name_of(held).unwrap_or_default().to_owned(), (revision(held).unwrap_or_default(), is_running(held)))).collect())
+        let serves = |held: &ContainerInspectResponse| {
+            let endpoint = held.network_settings.as_ref().and_then(|settings| settings.networks.as_ref()?.get(&self.project.network().name));
+            is_running(held) && endpoint.and_then(|endpoint| endpoint.aliases.as_deref()).is_some_and(|aliases| self.names().iter().any(|name| aliases.iter().any(|alias| alias == name)))
+        };
+        Ok(observed.containers.iter().map(|held| (name_of(held).unwrap_or_default().to_owned(), (revision(held).unwrap_or_default(), serves(held)))).collect())
     }
 
     async fn id(&self, name: &str) -> Outcome<String> {
@@ -111,7 +116,7 @@ impl Trial {
         let (refusing, _wire) = cut(self.home.path(), &Arc::new(Line::new(Fault::Unsent, 0)))?;
         self.converge(&refusing, "second", identity).await.map_err(|failures| format!("a run that has nothing to do writes: {failures:?}"))?;
         if self.shape == Shape::InTurn {
-            assert_eq!(self.engine.read_file(&self.project.container_name("store"), STORED, 64).await?.as_deref(), Some(ORDERS), "the volume after {line}");
+            assert_eq!(self.engine.read_file(&self.project.container_name("store"), STORED, Limits { .. }).await?.as_deref(), Some(ORDERS), "the volume after {line}");
         }
         Ok(())
     }
@@ -124,6 +129,9 @@ impl Trial {
         }
         let (docker, _wire) = cut(self.home.path(), line)?;
         drop(line.until_killed(Box::pin(self.converge(&docker, "second", identity))).await);
+        if line.lives() {
+            docker.finished().await;
+        }
         self.held().await
     }
 
@@ -208,6 +216,18 @@ async fn a_kept_predecessor_stays_until_its_handover_ends_as_asked_though_it_is_
         Ok(())
     };
     swept(Fault::KilledAfter, async |line| Box::pin(trial(line)).await).await
+}
+
+#[tokio::test]
+async fn an_archived_version_answers_to_its_names_once_it_starts_again() -> Outcome<()> {
+    let trial = Trial::new(Shape::Beside)?;
+    let [first, _] = trial.kept().await?;
+    trial.engine.settle(&trial.project, &trial.project.container_name("web"), Handover::Archive).await.map_err(shown)?;
+    trial.engine.launch(&first).await?;
+    let networks = trial.engine.container(&first).await?.and_then(|held| held.network_settings?.networks).unwrap_or_default();
+    let aliases = networks.into_values().filter_map(|endpoint| endpoint.aliases).flatten().collect::<Vec<_>>();
+    assert!(aliases.iter().any(|alias| alias == "web"), "{aliases:?}");
+    Ok(())
 }
 
 #[rstest]
