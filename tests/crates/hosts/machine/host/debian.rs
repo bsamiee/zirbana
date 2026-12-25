@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use futures::StreamExt;
-use hmac_sha256::Hash;
 use rstest::rstest;
+use sha2::{Digest, Sha256};
 use tokio::time::timeout;
 use zirbana_filesystem::Download;
 use zirbana_machine::commands::{Privilege, shell};
@@ -53,7 +53,7 @@ async fn a_bare_host_takes_a_package_a_program_and_a_kernel_setting() -> Result<
         ("file:///srv/program", b"later", "755\nlaterprogram\n"),
         ("file:///srv/never", b"later", "755\nlaterprogram\n"),
     ] {
-        let installed = machine.install(&Download { url, sha256: Hash::hash(body) }, path, Privilege::Root).await;
+        let installed = machine.install(&Download { url, sha256: Sha256::digest(body).0 }, path, Privilege::Root).await;
         assert_eq!((String::from_utf8(held().await?)?.as_str(), installed.is_ok()), (want, want.starts_with("755")), "`{url}`: {installed:?}");
     }
 
