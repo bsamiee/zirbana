@@ -174,12 +174,16 @@ fn a_network_of_another_account_is_never_ordered_a_second_time() -> Outcome {
 #[case::with_another_object_under_the_number_of_that_machine(&["droplet:7", "loadbalancer:7"], Some("loadbalancer:7"))]
 fn a_subnet_outlasts_a_removal_while_somebody_else_is_in_it(#[case] members: &[&str], #[case] stranger: Option<&str>) -> Outcome {
     let shelf = Shelf::digitalocean(|objects| {
+        objects.publish("subnets", &json!({ "region": "fra1" }));
         objects.stock("droplets", "droplets/7", &json!({ "id": 7, "status": "off", "region": { "slug": "fra1" }, "tags": [owner_tag(ORDER)] }));
     });
     connected(shelf, |_, runtime| {
-        let office = |subnets: Value| json!({ "id": "network:office", "blocks": ["10.30.0.0/16"], "provider": { "digitalocean.vpc": { "region": "fra1" } }, "subnets": subnets });
+        let office = |ranges: &[&str]| {
+            let subnets = ranges.iter().map(|range| json!({ "cidr": range })).collect::<Vec<_>>();
+            json!({ "id": "network:office", "blocks": ["10.30.0.0/16"], "provider": { "digitalocean.vpc": { "region": "fra1" } }, "subnets": subnets })
+        };
         let work = async {
-            let mut trial = Trial::of(json!({ "networks": [office(json!([{ "cidr": "10.30.1.0/24" }]))] }), |_, _| Ok(())).await?;
+            let mut trial = Trial::of(json!({ "networks": [office(&["10.30.1.0/24", "10.30.2.0/24"])] }), |_, _| Ok(())).await?;
             let proposal = Box::pin(Proposal::prepare(&Run::new("plan", Timestamp::now()), &trial.document, &trial.environment, &Apps::new(), &trial.host)).await?;
             let applied = Box::pin(proposal.apply(&Run::new("apply", Timestamp::now()), None)).await?;
             applied.outcome.failures.into_iter().next().map_or(Ok(()), Err)?;
@@ -198,7 +202,7 @@ fn a_subnet_outlasts_a_removal_while_somebody_else_is_in_it(#[case] members: &[&
             }
 
             let droplet = json!({ "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1" } });
-            trial.document = document(json!({ "networks": [office(json!([]))], "retireMachines": [{ "machine": "machine:web", "capacity": droplet, "providerId": "7", "storage": "delete" }] }))?;
+            trial.document = document(json!({ "networks": [office(&["10.30.1.0/24"])], "retireMachines": [{ "machine": "machine:web", "capacity": droplet, "providerId": "7", "storage": "delete" }] }))?;
             let recorded = |state: &mut Snapshot, at| {
                 let object = json!({ "identity": { "id": "7", "immutable": "7" }, "owner": ORDER, "account": "token" });
                 let scope = json!({ "credential": null, "location": { "digitalocean": { "region": "fra1" } } });
