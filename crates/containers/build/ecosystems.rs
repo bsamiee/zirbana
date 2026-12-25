@@ -91,10 +91,10 @@ impl Application {
     pub async fn inputs<E>(&self, manifests: &BTreeMap<String, Vec<u8>>, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<BuildInputs, E>
     where E: From<EcosystemError> {
         match &self.ecosystem {
-            Ecosystem::Node { folder, .. } => Ok(node::read(self, &Workspace::new(folder, &node::LOCKS, manifests)?)?),
-            Ecosystem::Python { folder } => Ok(python::read(self, &Workspace::new(folder, &[python::LOCK], manifests)?)?),
-            Ecosystem::Rust { folder, binary } => rust::read(self, binary.as_deref(), &Workspace::new(folder, &[rust::LOCK], manifests)?, run).await,
-            Ecosystem::Dotnet { project } => dotnet::read(self, &Workspace::new(project, &[dotnet::GLOBAL], manifests)?, run).await,
+            Ecosystem::Node { folder, .. } => Ok(node::read(self, folder, manifests)?),
+            Ecosystem::Python { folder } => Ok(python::read(self, folder, manifests)?),
+            Ecosystem::Rust { folder, binary } => rust::read(self, folder, binary.as_deref(), manifests, run).await,
+            Ecosystem::Dotnet { project } => dotnet::read(self, project, manifests, run).await,
         }
     }
 
@@ -146,7 +146,7 @@ pub enum EcosystemError {
     #[error(transparent)]
     Argument(#[from] shlex::QuoteError),
     #[error("the source holds no {} at or above `{}`. Write one with the package manager, and do not ignore it in version control", lockfiles.iter().format(" or "), named(folder))]
-    Unlocked { folder: PathBuf, lockfiles: &'static [&'static str] },
+    Unlocked { folder: PathBuf, lockfiles: Vec<&'static str> },
     #[error("`{}` holds {}, each written by another package manager. Keep the one you install with", named(folder), lockfiles.iter().format(" and "))]
     Contested { folder: PathBuf, lockfiles: Vec<&'static str> },
     #[error("the workspace at `{}` has no `{}`. Correct the path, or add it to the members of the workspace", named(root), named(folder))]
@@ -158,7 +158,7 @@ pub enum EcosystemError {
     #[error("`{}` states Node {range}, which none of {} satisfies", path.display(), offered.iter().format(", "))]
     Unsatisfied { path: PathBuf, range: Box<Range>, offered: Vec<Version> },
     #[error("`{}` pins no exact release of {manager} at `{field}`", path.display())]
-    Unmanaged { path: PathBuf, manager: &'static str, field: &'static str },
+    Unmanaged { path: PathBuf, manager: PackageManager, field: &'static str },
     #[error("`{}` states SDK {version} under `rollForward` {roll}, which none of {} satisfies", path.display(), offered.iter().format(", "))]
     Unrolled { path: PathBuf, version: semver::Version, roll: RollForward, offered: Vec<semver::Version> },
 }
@@ -170,6 +170,18 @@ impl EcosystemError {
     }
 }
 
+struct Marker<'held, T> {
+    tool: T,
+    path: &'held str,
+    text: &'held str,
+}
+
+impl<'held, T> Marker<'held, T> {
+    fn read<V, F: Into<Box<dyn core::error::Error + Send + Sync>>>(&self, parse: impl FnOnce(&'held str) -> Result<V, F>) -> Result<V, EcosystemError> {
+        parse(self.text).map_err(EcosystemError::malformed(self.path))
+    }
+}
+
 struct Workspace<'held> {
     root: String,
     folder: String,
@@ -178,32 +190,37 @@ struct Workspace<'held> {
 }
 
 impl<'held> Workspace<'held> {
-    fn new(path: &Path, markers: &[&str], held: &'held BTreeMap<String, Vec<u8>>) -> Result<Self, EcosystemError> {
-        let folder = join_within("", path)?;
-        let marked = |at: &&str| markers.iter().any(|marker| held.contains_key(&join(at, marker)));
-        let root = Path::new(&folder).ancestors().filter_map(Path::to_str).find(marked).unwrap_or_default().to_owned();
-        let member = folder.strip_prefix(&root).unwrap_or_default().trim_start_matches('/').to_owned();
-        Ok(Self { root, folder, member, held })
+    fn new<T: Copy>(project: &Path, markers: &[(&'static str, T)], held: &'held BTreeMap<String, Vec<u8>>) -> Result<(Self, Option<Marker<'held, T>>), EcosystemError> {
+        let folder = join_within("", project)?;
+        let marking = |at: &str| markers.iter().filter_map(|&(name, tool)| Some((name, (tool, held.get_key_value(&join(at, name))?)))).collect::<Vec<_>>();
+        let nearest = Path::new(&folder).ancestors().filter_map(Path::to_str).map(|at| (at, marking(at))).find(|(_, found)| !found.is_empty());
+        let (root, found) = nearest.unwrap_or_default();
+        let marker = uncontested(Path::new(root), found)?.map(|(tool, (path, bytes))| {
+            let stated = str::from_utf8(text(bytes)).map_err(EcosystemError::malformed(path));
+            stated.map(|text| Marker { tool, path, text })
+        });
+        let member = folder.strip_prefix(root).unwrap_or_default().trim_start_matches('/').to_owned();
+        Ok((Self { root: root.to_owned(), folder, member, held }, marker.transpose()?))
     }
 
-    fn lock(&self, lockfiles: &'static [&'static str]) -> Result<(&'static str, &'held [u8]), EcosystemError> {
-        let found = lockfiles.iter().filter_map(|&lockfile| Some((lockfile, text(self.held.get(&join(&self.root, lockfile))?))));
-        uncontested(Path::new(&self.root), found)?.ok_or_else(|| EcosystemError::Unlocked { folder: PathBuf::from(&self.folder), lockfiles })
+    fn locked<T: Copy>(project: &Path, lockfiles: &[(&'static str, T)], held: &'held BTreeMap<String, Vec<u8>>) -> Result<(Self, Marker<'held, T>), EcosystemError> {
+        let (workspace, lock) = Self::new(project, lockfiles, held)?;
+        let lock = lock.ok_or_else(|| EcosystemError::Unlocked { folder: PathBuf::from(&workspace.folder), lockfiles: lockfiles.iter().map(|&(lockfile, _)| lockfile).collect() })?;
+        Ok((workspace, lock))
     }
 
     fn unlisted(&self) -> EcosystemError { EcosystemError::Unlisted { folder: PathBuf::from(&self.folder), root: PathBuf::from(&self.root) } }
 
-    fn present(&self, names: &[&str]) -> BTreeSet<String> { names.iter().map(|name| join(&self.root, name)).filter(|path| self.held.contains_key(path)).collect() }
-
-    fn above(&self, from: &str, names: &[&str]) -> Vec<String> {
+    fn above(&self, from: &str, names: &[&str]) -> impl Iterator<Item = &'held str> {
+        let held = self.held;
         let folders = Path::new(from).ancestors().filter_map(Path::to_str);
-        folders.flat_map(|folder| names.iter().map(move |name| join(folder, name))).filter(|path| self.held.contains_key(path)).collect()
+        folders.flat_map(move |folder| names.iter().filter_map(move |name| Some(held.get_key_value(&join(folder, name))?.0.as_str())))
     }
 
     fn quoted(&self) -> Result<Cow<'_, str>, shlex::QuoteError> { shlex::try_quote(if self.member.is_empty() { "." } else { &self.member }) }
 
-    fn evaluation<'asked>(&'asked self, image: &'asked PinnedImage, reads: impl Fn(&Path) -> bool, script: &str, arguments: impl IntoIterator<Item = String>) -> Evaluation<'asked> {
-        let files = self.held.iter().filter(|(path, _)| reads(Path::new(path))).map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect();
+    fn evaluation<'asked>(&'asked self, image: &'asked PinnedImage, reads: impl Fn(&str) -> bool, script: &str, arguments: impl IntoIterator<Item = String>) -> Evaluation<'asked> {
+        let files = self.held.iter().filter(|(path, _)| reads(path)).map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect();
         let command = ["sh", "-ec", script, "sh"].map(str::to_owned).into_iter().chain(arguments).collect();
         Evaluation { image, files, folder: in_repository(&self.root), command, .. }
     }
@@ -215,8 +232,10 @@ impl<'held> Workspace<'held> {
 
 pub(crate) fn is_manifest(path: &Path) -> bool { node::is_input(path) || python::is_input(path) || rust::is_input(path) || dotnet::is_input(path) }
 
-fn uncontested<Held>(folder: &Path, found: impl Iterator<Item = (&'static str, Held)>) -> Result<Option<(&'static str, Held)>, EcosystemError> {
-    found.at_most_one().map_err(|several| EcosystemError::Contested { folder: folder.to_owned(), lockfiles: several.map(|(lockfile, _)| lockfile).collect() })
+fn uncontested<T>(folder: &Path, found: impl IntoIterator<Item = (&'static str, T)>) -> Result<Option<T>, EcosystemError> {
+    let only = found.into_iter().at_most_one();
+    let only = only.map_err(|several| EcosystemError::Contested { folder: folder.to_owned(), lockfiles: several.map(|(lockfile, _)| lockfile).collect() })?;
+    Ok(only.map(|(_, held)| held))
 }
 
 fn named(path: &Path) -> impl fmt::Display { if path.as_os_str().is_empty() { Path::new(".") } else { path }.display() }

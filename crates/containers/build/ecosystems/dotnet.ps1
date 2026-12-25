@@ -1,4 +1,4 @@
-param([string] $sdk, [string] $project, [string] $response)
+$sdk, $project, $response = $args
 trap {
     $failed = $_.Exception.GetBaseException()
     $failed.InnerExceptions ?? $failed | ForEach-Object { [Console]::Error.WriteLine("$($_.ErrorCode) $($_.Message)".Trim()) }

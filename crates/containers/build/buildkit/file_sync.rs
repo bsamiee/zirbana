@@ -75,17 +75,14 @@ impl FileSync for FileTree {
 fn stat(git: &Repository, Entry { mode, filepath, oid }: &Entry) -> Result<Stat, SourceError> {
     const DIRECTORY: u32 = 1 << 31;
     const SYMLINK: u32 = 1 << 27;
-    let stat = Stat { path: utf8(filepath)?, mod_time: modified(*oid), ..Stat::default() };
+    const APRIL_1988: i64 = 1 << 59;
+    let content = oid.as_slice().first_chunk().map_or(0, |bytes| u64::from_be_bytes(*bytes) >> 8);
+    let stat = Stat { path: utf8(filepath)?, mod_time: content.cast_signed() | APRIL_1988, ..Stat::default() };
     Ok(match mode.kind() {
         EntryKind::Tree | EntryKind::Commit => Stat { mode: DIRECTORY | 0o755, ..stat },
         EntryKind::Link => Stat { mode: SYMLINK | 0o777, linkname: utf8(&git.find_blob(*oid)?.data)?, ..stat },
         kind @ (EntryKind::Blob | EntryKind::BlobExecutable) => Stat { mode: permissions(kind), size: i64::try_from(git.find_header(*oid)?.size()).map_err(io::Error::other)?, ..stat },
     })
-}
-
-fn modified(object: ObjectId) -> i64 {
-    const APRIL_1988: i64 = 1 << 59;
-    object.as_slice().iter().take(7).fold(0, |time, &byte| (time << 8) | i64::from(byte)) | APRIL_1988
 }
 
 fn utf8(bytes: &[u8]) -> Result<String, SourceError> { bytes.to_str().map(str::to_owned).map_err(|_| SourceError::NonUtf8 { path: PathBuf::from(bytes.to_str_lossy().into_owned()) }) }

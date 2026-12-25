@@ -15,8 +15,8 @@ use tracing::Span;
 use tracing_opentelemetry::{OpenTelemetrySpanExt, SetParentError};
 use uuid::Uuid;
 
-use crate::duration::{FixedLength, PositiveDuration};
 use crate::errors::JobsError;
+use crate::schedule::{FixedLength, PositiveDuration};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

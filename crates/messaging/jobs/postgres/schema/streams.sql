@@ -102,6 +102,7 @@ create or replace function jobs.move_group(stream text, group_name text, target 
 declare
     idle uuid[];
 begin
+    perform jobs.require_local_queue(move_group.stream, true);
     perform from jobs.consumer_group g where g.stream = move_group.stream and g.name = move_group.group_name for update;
     if not found then
         return 'absent';

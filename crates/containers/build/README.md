@@ -73,7 +73,7 @@ Nothing in a digest describes what comes out: builds that download unpinned pack
 
 `Destination::Registry` publishes the source files with their build steps under the tag `<digest>-capture`. Whoever can pull the image can read that source, so keep the repository private for closed code. `Build.cache` holds files with the source too.
 
-State the name of a token in `Application.secrets` and its value in `Build.secrets`. Build steps get it as an environment variable, and image and capture hold the name alone, unless your command writes the value into a file. A command that prints it shows it in the events and in the error of its step. Values of `Application.arguments` are public to every reader.
+State the name of a token in `Application.secrets` and its value in `Build.secrets`, which can hold others that BuildKit never gets. Build steps get it as an environment variable, and image and capture hold the name alone, unless your command writes the value into a file. A command that prints it shows it in the events and in the error of its step. Values of `Application.arguments` are public to every reader.
 
 ## [04]-[FAILURES]
 

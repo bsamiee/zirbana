@@ -32,8 +32,8 @@ pub enum RegistryError {
     Decode { subject: String, source: serde_path_to_error::Error<serde_json::Error> },
     #[error("the OCI layout lacks `{entry}`")]
     Layout { entry: String },
-    #[error("the image has no variant that runs on {required} among {}", available.iter().format(", "))]
-    Platform { required: String, available: Vec<String> },
+    #[error("the image has no variant that runs on {} among {}", platforms::display(required), available.iter().map(|variant| platforms::display(&variant.platform)).format(", "))]
+    Platform { required: Box<Platform>, available: Vec<Variant> },
     #[error("`{image}` is no artifact with one layer of files")]
     Artifact { image: String },
     #[error(transparent)]
@@ -59,25 +59,17 @@ impl RegistryError {
 
     pub(crate) fn is_rate_limited(&self) -> bool { self.status() == Some(StatusCode::TOO_MANY_REQUESTS) }
 
-    pub(crate) fn is_missing(&self) -> bool { self.status() == Some(StatusCode::NOT_FOUND) }
-
     pub(crate) fn is_untrusted(&self) -> bool { matches!(self, Self::Request { source, .. } if matches!(source.as_ref(), OciDistributionError::UntrustedTokenRealm { .. })) }
 
     pub(crate) fn is_transient(&self) -> bool {
         match (self.status(), self) {
-            (Some(StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS), _) => true,
-            (Some(status), _) => status.is_server_error() && status != StatusCode::NOT_IMPLEMENTED,
+            (Some(status), _) => matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS) || (status.is_server_error() && status != StatusCode::NOT_IMPLEMENTED),
             (None, Self::Request { source, .. }) => match source.as_ref() {
                 OciDistributionError::RequestError(broken) => !(broken.is_builder() || broken.is_redirect() || broken.is_connect()),
-                OciDistributionError::TransportError(_) => true,
-                _ => false,
+                other => matches!(other, OciDistributionError::TransportError(_)),
             },
             (None, _) => false,
         }
-    }
-
-    pub(crate) fn platform(required: &Platform, variants: &[Variant]) -> Self {
-        Self::Platform { required: platforms::display(required).to_string(), available: variants.iter().map(|variant| platforms::display(&variant.platform).to_string()).collect() }
     }
 }
 

@@ -3,4 +3,4 @@ mod python;
 mod schema;
 mod typescript;
 
-pub use builders::{Artifact, Bindings, DeclarationError, Language};
+pub use builders::{Bindings, DeclarationError, Language};

@@ -12,9 +12,9 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-use crate::duration::PositiveDuration;
 use crate::errors::JobsError;
 use crate::job::{DeadLetter, DeadLetterCause, Envelope, Lease, NewJob, Replay};
+use crate::schedule::PositiveDuration;
 use crate::worker::driver::Store;
 use crate::worker::state_machine::{DeliveryChange, LeaseRequest, LeaseStatus, Leased, Occurrence, Recorded};
 use crate::worker::{Worker, WorkerConfig};

@@ -11,8 +11,8 @@ use tokio::process::Command;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::record::Instance;
-use zirbana_jobs::postgres::schema::{Definition, Destination, Schema};
-use zirbana_jobs::postgres::{OutboxRelay, RelayGroup};
+use zirbana_jobs::postgres::OutboxRelay;
+use zirbana_jobs::postgres::schema::{Definition, Schema, StoredQueue};
 use zirbana_jobs::{InitialPosition, JobsError, NewJob, Outcome, Postgres, Worker, WorkerConfig};
 use zirbana_jobs_tests::work;
 use zirbana_placement::catalog::Generated;
@@ -57,16 +57,15 @@ impl Database {
     fn worker(&self, queue: &str) -> Worker { Postgres::new(self.app.clone(), Schema::default()).queue(queue.to_owned(), WorkerConfig::default()) }
 
     async fn relay(&self, home: &Self, queue: &str) -> Result<(), Box<dyn Error>> {
-        let mut relays = RelayGroup::default();
-        let work = Schema::default().relay_work(&self.admin).await?;
-        let destination = work.queues.get(queue).and_then(|held| held.destination.clone()).ok_or("a queue of another database")?;
-        relays.start("source", OutboxRelay::new(self.mover.clone(), Schema::default()).with_destination(Destination::from(destination), home.mover.clone(), Schema::default())).await;
+        let stored = Schema::default().queues(&self.admin).await?;
+        let destination = stored.get(queue).and_then(StoredQueue::destination).ok_or("a queue of another database")?;
+        let relaying = OutboxRelay::new(self.mover.clone(), Schema::default()).with_destination(destination.to_owned(), home.mover.clone(), Schema::default()).spawn();
         let settled = format!(
             "NOT EXISTS (SELECT FROM jobs.outbox WHERE queue = '{queue}' AND acknowledged_at IS NULL)
              AND NOT EXISTS (SELECT FROM jobs.queue WHERE name = '{queue}' AND pruned_through > receipts_pruned_through)"
         );
         let outcome = until(&self.admin, settled).await;
-        let failures = relays.close().await;
+        let failures = relaying.close().await;
         outcome.map_err(|late| format!("{late}, {failures:?}").into())
     }
 
@@ -80,7 +79,7 @@ impl Database {
 
     async fn uploads(&self) -> Result<(Option<String>, bool, Vec<i32>), sqlx::Error> {
         let uploads = sqlx::query_as(
-            "SELECT remote_database->>'name', retired, ARRAY(
+            "SELECT split_part(remote_database, '/', 2), retired, ARRAY(
                  SELECT (message #>> '{}')::int FROM jobs.outbox WHERE acknowledged_at IS NULL
                  UNION ALL SELECT (message #>> '{}')::int FROM jobs.job WHERE finished_at IS NULL ORDER BY 1)
              FROM jobs.queue WHERE name = $1",

@@ -12,10 +12,9 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::{RetryPolicy, WorkerConfig, WorkerEvent};
-use crate::duration::PositiveDuration;
 use crate::errors::JobsError;
 use crate::job::{Cancellation, CancellationReason, Completion, DeadLetterCause, Envelope, Lease, Outcome};
-use crate::schedule::{MissedTimes, Schedule};
+use crate::schedule::{MissedTimes, PositiveDuration, Schedule};
 use crate::workflow::{Operation, OperationKind, StepRequest};
 
 // --- [TYPES] ---------------------------------------------------------------------------

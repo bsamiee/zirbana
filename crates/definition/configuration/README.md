@@ -67,17 +67,17 @@ Generated files need no package, except for SQL queries and [messages](#04-messa
 
 ## [04]-[MESSAGES]
 
-When a queue or stream states a `message`, the file declares its type, named after the queue or else the key of the resource, and a connection that holds it. Keys of one named queue share the type. With it, a type checker refuses a wrong message in `send`, and handlers get their payload typed.
+When a queue or stream states a `message`, the file declares its type and a connection that holds it. The type is named after the queue, or else the key of the resource, with `Message` at the end. Keys of one named queue share it. With it, a type checker refuses a wrong message in `send`, and handlers get their payload typed.
 
-| [INDEX] | [LANGUAGE] | [TYPE]                      | [CONNECTION_OF_A_RECEIVER]                     | [PACKAGE] |
-| :-----: | :--------- | :-------------------------- | :--------------------------------------------- | :-------- |
-|  [01]   | TypeScript | `type Receipts`             | `QueueReceiver & jobs.QueueReceiver<Receipts>` | `zirbana` |
-|  [02]   | Python     | `TypedDict` or `type` alias | `QueueReceiver[Receipts]`                      | `zirbana` |
-|  [03]   | C#         | `record`, or the plain type | `QueueReceiverConnection<Receipts>`            | `Zirbana` |
+| [INDEX] | [LANGUAGE] | [TYPE]                      | [CONNECTION_OF_A_RECEIVER]                                    | [PACKAGE] |
+| :-----: | :--------- | :-------------------------- | :------------------------------------------------------------ | :-------- |
+|  [01]   | TypeScript | `type ReceiptsMessage`      | `QueueReceiver & jobs.QueueReceiver<ReceiptsMessage>`         | `zirbana` |
+|  [02]   | Python     | `TypedDict` or `type` alias | `QueueReceiver[ReceiptsMessage]`                              | `zirbana` |
+|  [03]   | C#         | `record`, or the plain type | `MessageConnection<QueueReceiverConnection, ReceiptsMessage>` | `Zirbana` |
 
 - `message` takes the JSON Schema keywords `type`, `properties`, `required`, `items`, `enum`, `const`, `anyOf`, `oneOf` and `description` alone
 - Each schema has to state one type, so an object needs `properties` and an array `items`
-- Nested objects are named after their place, as `ReceiptsLinesItem`. A name the file already uses gets `Message` or a number, as `QueueMessage`
+- Nested objects are named after their place, as `ReceiptsMessageLinesItem`. A second type of one name gets a number
 - C# reads a value of more than one kind as `JsonElement`, and an `enum` as the type of its values
 - Only C# checks a message when it arrives, and only for its required fields
 - JavaScript, Rust and browser apps get the connection without a type, and so do C# apps without the package

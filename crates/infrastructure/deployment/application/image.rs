@@ -1,4 +1,5 @@
 use core::cmp::Ordering;
+use core::iter;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, ErrorKind};
@@ -6,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::future::{OptionFuture, join_all};
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use http::StatusCode;
-use itertools::{Either, Itertools};
+use itertools::Itertools;
 use nonempty_collections::{NEVec, NonEmptyIterator, nev};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
@@ -22,7 +23,7 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind, Segment};
 use zirbana_build::ecosystems::evaluation::{Evaluation, Evaluator};
-use zirbana_build::{Application, Artifact, Build, Builder, Capture, Content, Destination, Ecosystem, EcosystemError, VariableName, WorkingTree};
+use zirbana_build::{Application, Artifact, Build, Builder, Capture, Content, Destination, Ecosystem, EcosystemError, WorkingTree};
 use zirbana_configuration::{GeneratedFile, ProjectError};
 use zirbana_docker::images::Image;
 use zirbana_docker::{Daemon, Docker, DockerError, Project};
@@ -172,31 +173,21 @@ impl Builds<'_> {
         (reviewed, saves): (impl Fn(&Name) -> Option<Digest>, bool),
         bound: NonZero<usize>,
     ) -> Vec<(Name, DeploymentError)> {
-        let recalled = stream::iter(apps).map(async |(app, platforms, engine)| match self.recalled(reviewed(app.id.name())).await.transpose() {
-            Some(found) => Either::Left((app.id.name().clone(), found.map(Some))),
-            None => Either::Right((app, platforms, engine)),
-        });
-        let (recalled, unread): (Vec<_>, Vec<_>) = recalled.buffered(bound.get()).collect::<Vec<_>>().await.into_iter().partition_map(core::convert::identity);
-        let built = unread.iter().map(|(app, ..)| *app).collect::<Vec<_>>();
+        let recalling = stream::iter(&apps).map(async |(app, ..)| self.recalled(reviewed(app.id.name())).await.transpose());
+        let recalled = recalling.buffered(bound.get()).collect::<Vec<_>>().await;
+        let built = iter::zip(&apps, &recalled).filter(|(_, found)| found.is_none()).map(|((app, ..), _)| *app).collect::<Vec<_>>();
         let opened = OptionFuture::from((!built.is_empty()).then(|| Sources::open(host, &self.document.apps, &built, bound))).await.transpose();
-        let (sources, unopened) = match opened {
-            Ok(sources) => (sources, None),
-            Err(error) => (None, Some(Arc::new(error))),
-        };
-        self.sources = sources;
+        let unopened = opened.map(|sources| self.sources = sources).err().map(Arc::new);
         let builds = &*self;
-        let capturing = stream::iter(unread).map(async |(app, platforms, engine)| {
-            let captured = match &unopened {
-                Some(error) => Err(DeploymentError::foreign(error.class(), Arc::clone(error))),
-                None => builds.captured(app, platforms, engine, saves).await,
+        let planning = stream::iter(iter::zip(apps, recalled)).map(async |((app, platforms, engine), found)| {
+            let planned = match (found, &unopened) {
+                (Some(found), _) => found.map(Some),
+                (None, Some(error)) => Err(Arc::clone(error).into()),
+                (None, None) => builds.captured(app, platforms, engine, saves).await,
             };
-            (app.id.name().clone(), captured)
+            planned.map(|planned| (app.id.name().clone(), planned)).map_err(|error| (app.id.name().clone(), error))
         });
-        let captured = capturing.buffered(bound.get()).collect::<Vec<_>>().await;
-        let (planned, failed) = recalled.into_iter().chain(captured).partition_map(|(app, outcome)| match outcome {
-            Ok(planned) => Either::Left((app, planned)),
-            Err(error) => Either::Right((app, error)),
-        });
+        let (planned, failed) = planning.buffered(bound.get()).collect::<Vec<_>>().await.into_iter().partition_result();
         self.planned = planned;
         failed
     }
@@ -216,15 +207,12 @@ impl Builds<'_> {
             Err(error) => return Err(error),
         };
         let capture = source.definition().digest();
-        let Some(repository) = self.repository else { return Ok(Some(Planned { capture, artifact: Artifact::Capture(Box::new(source)) })) };
-        let artifact = match self.registry.find(&source.definition().published_in(repository)).await? {
-            Some(image) => Artifact::Image(image),
-            None => {
-                OptionFuture::from(saves.then(|| source.publish(&self.registry, repository))).await.transpose()?;
-                Artifact::Capture(Box::new(source))
-            }
-        };
-        Ok(Some(Planned { capture, artifact }))
+        let finding = self.repository.map(async |repository| self.registry.find(&source.definition().published_in(repository)).await);
+        let published = OptionFuture::from(finding).await.transpose()?.flatten();
+        if let Some(repository) = self.repository.filter(|_| saves && published.is_none()) {
+            source.publish(&self.registry, repository).await?;
+        }
+        Ok(Some(Planned { capture, artifact: published.map_or_else(|| Artifact::Capture(Box::new(source)), Artifact::Image) }))
     }
 
     pub(crate) fn identities(&self, app: &Name) -> Result<Vec<Value>, serde_json::Error> {
@@ -242,56 +230,43 @@ impl Builds<'_> {
     where
         E: IntoIterator<Item = (&'held Name, Option<(&'held Docker, &'held Platform)>)>,
     {
-        let repository = self.repository;
-        let releases = apps.into_iter().map(|(app, (contents, running), engines)| ((app, contents), engines.into_iter().map(move |(machine, engine)| (app, machine, engine, &running.images))));
-        let (requested, machines): (Vec<_>, Vec<_>) = releases.unzip();
-        let searching = machines.into_iter().flatten().map(async |(app, machine, engine, images)| {
-            let digests = images.get(machine).into_iter().chain(images.values()).unique().collect::<Vec<_>>();
-            let looking = engine.map(|(docker, platform)| join_all(digests.iter().map(|digest| docker.image(digest.as_ref(), Some(platform)))));
-            let found = OptionFuture::from(looking).await.map(|answers| answers.into_iter().collect::<Result<Vec<_>, _>>()).transpose();
-            let held = found.map(|found| found.into_iter().flatten().flatten().next().map(|image| image.reference()));
-            (app, machine, engine.map(|(_, platform)| platform.clone()).or_else(|| offered(machine)), digests, held)
+        let apps = apps.into_iter().collect::<Vec<_>>();
+        let (registry, repository) = (&self.registry, self.repository);
+        let published = apps.iter().flat_map(|(_, (_, running), _)| running.images.values()).unique().filter_map(|digest| {
+            let reference = repository?.clone_with_digest(digest.to_string());
+            Some((digest, async move { registry.resolve(&reference).await.map_err(Arc::new) }.shared()))
         });
-        let searched = join_all(searching).await;
-        let unheld = searched.iter().filter(|(.., held)| matches!(held, Ok(None))).flat_map(|(.., digests, _)| digests).copied().unique();
-        let resolving = unheld.filter_map(|digest| Some((digest, repository?.clone_with_digest(digest.to_string()))));
-        let resolving = resolving.map(async |(digest, reference)| (digest, self.registry.resolve(&reference).await.map_err(Arc::new)));
-        let published = join_all(resolving).await.into_iter().collect::<HashMap<_, _>>();
-        let pulled = |machine: &Name, platform: Option<Platform>, digests: Vec<&Digest>| {
-            let (kept, failed): (Vec<_>, Vec<_>) = digests.iter().filter_map(|digest| published.get(digest)).map(Result::as_ref).partition_result();
-            let runs = |variant: &Platform| platform.as_ref().is_none_or(|running| platforms::compare(running, variant).is_some_and(Ordering::is_ge));
-            match (kept.iter().find(|(_, variants)| variants.iter().any(runs)), failed.into_iter().find(|error| error.status() != Some(StatusCode::NOT_FOUND)), repository) {
-                (Some((image, _)), ..) => Ok(image.clone()),
-                (None, Some(unread), _) => Err(DeploymentError::from(Arc::clone(unread)).at(Segment::Machine(machine.clone()))),
-                (None, None, repository) => {
-                    let variants = kept.iter().flat_map(|(_, variants)| variants).map(|variant| platforms::display(variant).to_string()).unique().join(", ");
-                    let reason = match repository {
-                        None => "the definition names no `registry`, which keeps every image".to_owned(),
-                        Some(repository) if variants.is_empty() => format!("`{}/{}` does not hold it either", repository.registry(), repository.repository()),
-                        Some(repository) => format!("`{}/{}` holds it for {variants} alone", repository.registry(), repository.repository()),
-                    };
-                    Err(DeploymentError::Unsupported { target: machine.clone(), reason: format!("holds no image {} of this release, and {reason}", digests.iter().format(" or ")) })
+        let published = published.collect::<HashMap<_, _>>();
+        let restoring = apps.into_iter().map(async |(app, (contents, running), engines)| {
+            let settling = engines.into_iter().map(async |(machine, engine)| {
+                let at = |error: DeploymentError| error.at(Segment::Machine(machine.clone()));
+                let digests = running.images.get(machine).into_iter().chain(running.images.values()).unique().collect::<Vec<_>>();
+                let looking = engine.map(|(docker, platform)| join_all(digests.iter().map(|digest| docker.image(digest.as_ref(), Some(platform)))));
+                let found = OptionFuture::from(looking).await.into_iter().flatten().collect::<Result<Vec<_>, _>>().map_err(|error| at(error.into()))?;
+                if let Some(image) = found.into_iter().flatten().next() {
+                    return Ok((machine.clone(), image.reference()));
                 }
-            }
-        };
-        let settled = searched.into_iter().map(|(app, machine, platform, digests, held)| {
-            let image = match held {
-                Ok(held) => held.map_or_else(|| pulled(machine, platform, digests), Ok),
-                Err(error) => Err(DeploymentError::from(error).at(Segment::Machine(machine.clone()))),
-            };
-            (app, (machine, image))
-        });
-        let mut settled = settled.into_group_map();
-        let (restored, failed) = requested.into_iter().partition_map(|(app, contents)| {
-            let (images, failed): (BTreeMap<_, _>, Vec<_>) = settled.remove(app).into_iter().flatten().partition_map(|(machine, image)| match image {
-                Ok(image) => Either::Left((machine.clone(), image)),
-                Err(error) => Either::Right(error),
+                let platform = engine.map(|(_, platform)| platform.clone()).or_else(|| offered(machine));
+                let runs = |variant: &Platform| platform.as_ref().is_none_or(|own| platforms::compare(own, variant).is_some_and(Ordering::is_ge));
+                let (kept, failed): (Vec<_>, Vec<_>) = join_all(digests.iter().filter_map(|digest| published.get(digest).cloned())).await.into_iter().partition_result();
+                match (kept.iter().find(|(_, variants)| variants.iter().any(runs)), failed.into_iter().find(|error| error.status() != Some(StatusCode::NOT_FOUND))) {
+                    (Some((image, _)), _) => Ok((machine.clone(), image.clone())),
+                    (None, Some(unread)) => Err(at(unread.into())),
+                    (None, None) => {
+                        let variants = kept.iter().flat_map(|(_, variants)| variants).map(|variant| platforms::display(variant).to_string()).unique().join(", ");
+                        let reason = match repository {
+                            None => "the definition names no `registry`, which keeps every image".to_owned(),
+                            Some(repository) if variants.is_empty() => format!("`{}/{}` does not hold it either", repository.registry(), repository.repository()),
+                            Some(repository) => format!("`{}/{}` holds it for {variants} alone", repository.registry(), repository.repository()),
+                        };
+                        Err(DeploymentError::Unsupported { target: machine.clone(), reason: format!("holds no image {} of this release, and {reason}", digests.iter().format(" or ")) })
+                    }
+                }
             });
-            match DeploymentError::all(failed) {
-                Ok(()) => Either::Left((app.clone(), (contents.clone(), images))),
-                Err(error) => Either::Right((app.clone(), error)),
-            }
+            let (images, failed): (BTreeMap<_, _>, Vec<_>) = join_all(settling).await.into_iter().partition_result();
+            DeploymentError::all(failed).map(|()| (app.clone(), (contents.clone(), images))).map_err(|error| (app.clone(), error))
         });
+        let (restored, failed) = join_all(restoring).await.into_iter().partition_result();
         self.restored = restored;
         failed
     }
@@ -311,7 +286,7 @@ impl Builds<'_> {
         match self.repository {
             Some(repository) => {
                 let builders = join_all(builders.map(|engine| Builder::docker(engine.docker))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-                Ok(Box::pin(capture.build(&Build { registry: &self.registry, repository, destination: Destination::Registry(&builders), secrets: supplied(&capture, held), .. })).await?)
+                Ok(Box::pin(capture.build(&Build { registry: &self.registry, repository, destination: Destination::Registry(&builders), secrets: held, .. })).await?)
             }
             None => loaded(&capture, &self.registry, (&self.project, app), &engines.nonempty_iter().map(|engine| engine.docker).collect(), held).await,
         }
@@ -354,38 +329,24 @@ fn application(backend: &Name, base: &Base) -> Result<Application, EcosystemErro
     })
 }
 
-pub(crate) async fn image(
-    (docker, daemon): (&Docker, &Daemon),
-    registry: &Client,
-    (project, app): (&Project, &App),
-    capture: Option<Capture>,
-    bound: NonZero<usize>,
-) -> Result<Runnable, DeploymentError> {
-    let platform = &daemon.platform;
+pub(crate) async fn image((docker, platform): (&Docker, &Platform), registry: &Client, (project, app): (&Project, &App), capture: Option<Capture>) -> Result<Runnable, DeploymentError> {
     let image = match (&app.source, capture) {
         (_, Some(capture)) => loaded(&capture, registry, (project, app), &nev![docker], &Secrets::inherited().names).await?,
         (Source::Image(source), None) => {
             let reference = &source.reference.reference;
-            resolve_images((docker, platform), [reference], registry, bound).await?.remove(reference).ok_or_else(|| missing(reference))??
+            resolve_images((docker, platform), [reference], registry, NonZero::<usize>::MIN).await?.remove(reference).ok_or_else(|| missing(reference))??
         }
         (_, None) => return Err(missing(&app.id).into()),
     };
     Ok(docker.acquire(&image, Some(platform)).await?.into())
 }
 
-fn local(project: &Project, app: &Name) -> Reference { Reference::with_tag(zirbana_registry::Host::DOCKER_HUB.to_string(), format!("{NAMESPACE}/{}/{app}", project.name), String::new()) }
-
-fn built_app(project: &Project, image: &str) -> Option<Name> {
-    let image = image.parse::<Reference>().ok()?;
-    image.repository().strip_prefix(&format!("{NAMESPACE}/{}/", project.name))?.parse().ok()
-}
-
 pub(crate) async fn discard_unneeded(docker: &Docker, project: &Project, known: &[Digest], needed: &[Digest], is_whole: bool, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let is_one_of = |held: &Image, among: &[Digest]| among.iter().any(|digest| held.has_digest(digest));
-    let is_pulled = |held: &Image, image: &str| image == held.id.as_ref() || image.parse::<Reference>().is_ok_and(|name| name.digest().is_some());
-    let is_ours = |held: &Image, image: &str| match built_app(project, image) {
-        Some(_) => is_whole || is_one_of(held, known),
-        None => is_pulled(held, image) && is_one_of(held, known),
+    let folder = format!("{NAMESPACE}/{}/", project.name);
+    let is_ours = |held: &Image, image: &str| match image.parse::<Reference>() {
+        Ok(name) if name.repository().strip_prefix(&*folder).is_some_and(|app| app.parse::<Name>().is_ok()) => is_whole || is_one_of(held, known),
+        name => (image == held.id.as_ref() || name.is_ok_and(|name| name.digest().is_some())) && is_one_of(held, known),
     };
     let pruned = docker.prune_images(None, |held, image| !is_ours(held, image) || is_one_of(held, needed), bound).await?;
     tracing::info!(project = project.name, images = pruned.len(), "removed what no release or session needs");
@@ -393,10 +354,7 @@ pub(crate) async fn discard_unneeded(docker: &Docker, project: &Project, known: 
 }
 
 async fn loaded(capture: &Capture, registry: &Client, (project, app): (&Project, &App), engines: &NEVec<&Docker>, held: &BTreeMap<String, SecretString>) -> Result<PinnedImage, DeploymentError> {
-    let repository = local(project, app.id.name());
-    Ok(Box::pin(capture.build(&Build { registry, repository: &repository, destination: Destination::Engines(engines), secrets: supplied(capture, held), .. })).await?)
-}
-
-fn supplied(capture: &Capture, held: &BTreeMap<String, SecretString>) -> BTreeMap<VariableName, SecretString> {
-    capture.definition().secrets.iter().filter_map(|name| Some((name.clone(), held.get::<str>(name.as_ref())?.clone()))).collect()
+    let folder = format!("{NAMESPACE}/{}/{}", project.name, app.id.name());
+    let repository = &Reference::with_tag(zirbana_registry::Host::DOCKER_HUB.to_string(), folder, String::new());
+    Ok(Box::pin(capture.build(&Build { registry, repository, destination: Destination::Engines(engines), secrets: held, .. })).await?)
 }

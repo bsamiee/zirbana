@@ -10,53 +10,55 @@ use itertools::{Either, Itertools};
 use zirbana::names::python_identifier;
 use zirbana::schema::Annotation;
 
-use crate::builders::{Bindings, Builder, Child, Conversion, Language, Parameter, ParameterKind, Site, formatted, homed, is_identifier};
-use crate::schema::{Field, SchemaNode, SchemaType};
+use crate::builders::{Bindings, Builder, Child, Conversion, Language, Parameter, Site, formatted, homed, is_identifier};
+use crate::schema::{SchemaNode, SchemaType};
 
-// --- [VALUES] --------------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) const LANGUAGE: Language = Language {
-    header: r#""""Builders of a definition, and the types they accept.
+impl Language {
+    pub const PYTHON: Self = Self {
+        header: r#""""Builders of a definition, and the types they accept.
 
 `zirbana-bindings` writes this file from the schema of the definition. Change a type or a description
 where the schema declares it, and the form of this file in the generator's `python.rs`.
 """
 
 "#,
-    name: "Python",
-    parameters,
-    files,
-};
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
+        name: "Python",
+        identifier: python_identifier,
+        options: None,
+        files,
+    };
+}
 
 // --- [MODULES]
 
 fn files(site: Site<'_, '_>) -> Vec<(PathBuf, String)> {
     let apart = Site { module: Some("_records"), ..site };
     let defined = definitions(site.read).into_iter().filter(|(name, _)| homed(name).0 == site.module);
-    let (records, types): (Vec<_>, Vec<_>) = defined.partition(|(name, node)| site.module.is_none() && node.name.as_ref() == Some(name));
-    let records = records.iter().map(|(name, node)| definition(apart, name, node)).collect::<Vec<_>>();
-    let types = types.iter().map(|(name, node)| definition(site, name, node));
+    let (records, types): (Vec<_>, Vec<_>) = defined.partition_map(|(name, node)| {
+        let is_apart = site.module.is_none() && node.name.as_ref() == Some(&name);
+        if is_apart { Either::Left(definition(apart, &name, &node)) } else { Either::Right(definition(site, &name, &node)) }
+    });
     let handles = site.children().map(|child| class(site, &child.handle, &format!("One of the {} of `{}()`, for builders that take one.", child.field, python_identifier(&child.builder)), None));
     let builders = site.builders().flat_map(|built| [class(site, &made(site, built), &summary(site.read, built), built.child()), (python_identifier(&built.name), function(site, built))]);
-    let declared = types.chain(handles).chain(builders).collect::<Vec<_>>();
-    let providers = site.read.modules().into_iter().flatten().filter(|_| site.module.is_none()).map(str::to_owned).collect();
-    let deferred = vec![(site.package.to_owned(), providers), (format!("{}._records", site.package), records.iter().map(|(name, _)| name.clone()).collect())];
-    iter::once(module(site, &declared, deferred)).chain((!records.is_empty()).then(|| module(apart, &records, Vec::new()))).collect()
+    let declared = types.into_iter().chain(handles).chain(builders).collect::<Vec<_>>();
+    iter::once(module(site, &declared, &records)).chain((!records.is_empty()).then(|| module(apart, &records, &[]))).collect()
 }
 
-fn module(site: Site<'_, '_>, declared: &[(String, python::Tokens)], deferred: Vec<(String, Vec<String>)>) -> (PathBuf, String) {
+fn module(site: Site<'_, '_>, declared: &[(String, python::Tokens)], records: &[(String, python::Tokens)]) -> (PathBuf, String) {
     let blank: python::Tokens = quote!($['\n']$("\n"));
     let body: python::Tokens = quote!($(for (_, item) in declared join ($(&blank)) => $item));
     let text = body.to_string().unwrap_or_default();
-    let annotations = [("typing".to_owned(), vec!["Literal", "NotRequired"]), (format!("{}._lists", site.package), vec!["ListOf"])];
-    let annotations = annotations.map(|(source, names)| (source, names.into_iter().filter(|name| text.contains(&format!("{name}["))).map(str::to_owned).collect()));
-    let deferred = deferred.into_iter().chain(annotations).filter(|(_, names)| !names.is_empty()).collect::<Vec<_>>();
-    let passed = deferred.iter().filter(|(source, _)| site.module.is_none() && source != "typing").flat_map(|(_, names)| names);
-    let exports = declared.iter().map(|(name, _)| name).chain(passed).collect::<BTreeSet<_>>().into_iter().map(|name| quote!($(quoted(name)))).collect::<Vec<python::Tokens>>();
+    let subscripted = |names: &[&'static str]| names.iter().copied().filter(|name| text.contains(&format!("{name}["))).collect::<Vec<_>>();
+    let providers = site.read.modules().into_iter().flatten().filter(|_| site.module.is_none()).collect();
+    let records = records.iter().map(|(name, _)| name.as_str()).collect();
+    let deferred = [(site.package, "", providers), (site.package, "._records", records), ("typing", "", subscripted(&["Literal", "NotRequired"])), (site.package, "._lists", subscripted(&["ListOf"]))];
+    let deferred = deferred.into_iter().filter(|(.., names)| !names.is_empty()).collect::<Vec<_>>();
+    let passed = deferred.iter().filter(|(source, ..)| site.module.is_none() && *source != "typing").flat_map(|(.., names)| names).copied();
+    let exports = declared.iter().map(|(name, _)| name.as_str()).chain(passed).collect::<BTreeSet<_>>().into_iter().map(|name| quote!($(quoted(name)))).collect::<Vec<python::Tokens>>();
     let source: python::Tokens = quote! {
-        $(for (source, names) in &deferred join ($['\r']) => lazy from $source import $(for name in names join (, ) => $name))
+        $(for (source, module, names) in &deferred join ($['\r']) => lazy from $(*source)$(*module) import $(for name in names join (, ) => $(*name)))
 
         $(listed(0, &quote!($("__all__ = [")), &exports, "]"))
         $blank
@@ -136,7 +138,7 @@ fn docstring(text: &str) -> python::Tokens {
 }
 
 fn prose(read: &Bindings<'_>, doc: &str) -> String {
-    let is_name = |word: &str| read.builders.iter().any(|built| built.name == word || built.qualified(&built.name) == word || built.parameters.iter().any(|parameter| parameter.key == word));
+    let is_name = |word: &str| read.builders.iter().any(|built| built.name == word || built.qualified(&built.name) == word || built.fields.contains(&word));
     let translated = |word: &str| match word {
         "true" | "false" => word.to_upper_camel_case(),
         _ if is_name(word) => word.split('.').map(python_identifier).join("."),
@@ -152,7 +154,7 @@ fn summary(read: &Bindings<'_>, built: &Builder<'_>) -> String {
 fn documented(read: &Bindings<'_>, built: &Builder<'_>, parameters: &[&Parameter<'_>]) -> String {
     let described = parameters.iter().filter_map(|parameter| {
         let text = prose(read, parameter.node.doc?).lines().join("\n        ");
-        Some(format!("    {}: {text}", python_identifier(parameter.argument())))
+        Some(format!("    {}: {text}", python_identifier(parameter.argument)))
     });
     let described = described.collect::<Vec<_>>();
     iter::once(summary(read, built)).chain((!described.is_empty()).then(|| format!("Args:\n{}", described.join("\n")))).join("\n\n")
@@ -161,14 +163,12 @@ fn documented(read: &Bindings<'_>, built: &Builder<'_>, parameters: &[&Parameter
 // --- [TYPES]
 
 fn definitions<'description>(read: &Bindings<'description>) -> BTreeMap<String, SchemaNode<'description>> {
-    let accepted = |built: &Builder<'description>| iter::chain(built.of(ParameterKind::Argument), built.of(ParameterKind::Option)).map(|parameter| read.accepted(built, parameter)).collect::<Vec<_>>();
-    let mut pending = read.builders.iter().flat_map(accepted).collect::<Vec<_>>();
+    let mut pending = read.builders.iter().flat_map(|built| built.parameters().map(|parameter| read.accepted(built, parameter).0)).collect::<Vec<_>>();
     let mut declared = BTreeMap::new();
     while let Some(node) = pending.pop() {
         if read.maker(&node).is_none() {
-            let name = node.shape.named().map(str::to_owned).or_else(|| node.name.clone());
-            let whole = node.shape.named().and_then(|held| read.expanded(held)).unwrap_or(node);
-            let is_new = name.is_none_or(|name| declared.insert(name, whole.clone()).is_none());
+            let whole = node.shape.named().and_then(|name| read.expanded(name)).unwrap_or_else(|| node.clone());
+            let is_new = node.shape.named().map(str::to_owned).or(node.name).is_none_or(|name| declared.insert(name, whole.clone()).is_none());
             let within = whole.children().into_iter().chain(whole.shape.named().map(|_| &whole));
             pending.extend(within.filter(|_| is_new && read.maker(&whole).is_none()).cloned());
         }
@@ -181,7 +181,7 @@ fn definition(site: Site<'_, '_>, name: &str, node: &SchemaNode<'_>) -> (String,
     let text = |doc: Option<&str>| docstring(&prose(site.read, doc.unwrap_or_default()));
     let declared = if let Some(fields) = node.shape.record().filter(|_| node.name.as_deref() == Some(name)) {
         let (summary, typed_dict) = (text(node.doc), python::import("typing", "TypedDict"));
-        let stated = |field: &Field<'_>| -> python::Tokens { quote!($(if field.required { $(annotated(site, &field.node)) } else { NotRequired[$(annotated(site, &field.node))] })) };
+        let stated = |field: &SchemaNode<'_>| -> python::Tokens { quote!($(if field.required { $(annotated(site, field)) } else { NotRequired[$(annotated(site, field))] })) };
         if !fields.is_empty() && fields.keys().all(|key| is_identifier(key) && !python_identifier(key).ends_with('_')) {
             quote! {
                 class $local($typed_dict):
@@ -189,7 +189,7 @@ fn definition(site: Site<'_, '_>, name: &str, node: &SchemaNode<'_>) -> (String,
                     $(if !summary.is_empty() { $['\n'] })
                     $(for (key, field) in fields join ($['\r']) =>
                         $(*key): $(stated(field))
-                        $(text(field.node.doc))
+                        $(text(field.doc))
                     )
             }
         } else {
@@ -210,11 +210,6 @@ fn definition(site: Site<'_, '_>, name: &str, node: &SchemaNode<'_>) -> (String,
 }
 
 // --- [BUILDERS]
-
-fn parameters(built: &Builder<'_>) -> Vec<String> {
-    let stated = iter::chain(built.of(ParameterKind::Argument), built.of(ParameterKind::Option)).map(|parameter| python_identifier(parameter.argument()));
-    stated.chain(built.declarations().next().map(|_| "declarations".to_owned())).collect()
-}
 
 fn class(site: Site<'_, '_>, name: &str, summary: &str, child: Option<Child<'_>>) -> (String, python::Tokens) {
     let local = homed(name).1;
@@ -241,21 +236,16 @@ fn class(site: Site<'_, '_>, name: &str, summary: &str, child: Option<Child<'_>>
 
 fn function<'description>(site: Site<'_, 'description>, built: &Builder<'description>) -> python::Tokens {
     let read = site.read;
-    let arguments = built.of(ParameterKind::Argument).collect::<Vec<_>>();
-    let options = built.of(ParameterKind::Option).sorted_by_key(|parameter| !parameter.required).collect::<Vec<_>>();
-    let every = iter::chain(&arguments, &options).copied().collect::<Vec<_>>();
+    let every = built.arguments.iter().chain(built.options.iter().sorted_by_key(|parameter| !parameter.node.required)).collect::<Vec<_>>();
     let helper = |item: &str| {
         let import = value(site, item);
-        if every.iter().any(|parameter| python_identifier(parameter.argument()) == item) { import.qualified() } else { import }
+        if every.iter().any(|parameter| python_identifier(parameter.argument) == item) { import.qualified() } else { import }
     };
     let address = |kind: &str, name: &str| -> python::Tokens { quote!(f$(quoted(format!("{kind}:{{{name}}}")))) };
-    let stated = |parameter: &&Parameter<'description>| -> python::Tokens {
-        quote!($(python_identifier(parameter.argument())): $(annotated(site, &read.accepted(built, parameter)))$(if !parameter.required { $[' ']| None = None }))
-    };
-    let entry = |parameter: &&Parameter<'description>| -> python::Tokens {
-        let name = python_identifier(parameter.argument());
-        let given: python::Tokens = match (&parameter.node.role, read.conversion(&parameter.node)) {
-            (Some(Annotation::Kind { word, .. }), _) => address(word, &name),
+    let (stated, fields): (Vec<_>, Vec<_>) = every.iter().map(|parameter| -> (python::Tokens, python::Tokens) {
+        let (name, (accepted, conversion)) = (&python_identifier(parameter.argument), read.accepted(built, parameter));
+        let given: python::Tokens = match (&parameter.node.role, conversion) {
+            (Some(Annotation::Kind { word, .. }), _) => address(word, name),
             (_, Some(Conversion::Sole(_))) => quote!($(helper("sole"))($name)),
             (_, Some(Conversion::Linked { tag, child, .. })) => quote!($(helper("linked"))($name, $(quoted(tag)), $(named(site, &child.handle)))),
             (_, Some(Conversion::Copied { dropped, .. })) => {
@@ -263,17 +253,17 @@ fn function<'description>(site: Site<'_, 'description>, built: &Builder<'descrip
             }
             (_, Some(Conversion::Children(_)) | None) => quote!($name),
         };
-        quote!($(quoted(parameter.key)): $given)
-    };
-    let members = built.declarations().map(|(field, shape, single)| (annotated(site, &SchemaNode::bare(SchemaType::Named(shape))), field, single)).collect::<Vec<_>>();
+        (quote!($name: $(annotated(site, &accepted))$(if !parameter.node.required { $[' ']| None = None })), quote!($(quoted(parameter.key)): $given))
+    }).unzip();
+    let fields = fields.into_iter().chain(built.constants.iter().map(|parameter| quote!($(quoted(parameter.key)): $(quoted(site.version))))).collect::<Vec<_>>();
+    let members = built.declarations.iter().map(|&(field, shape, single)| (annotated(site, &SchemaNode::bare(SchemaType::Named(shape))), field, single)).collect::<Vec<_>>();
     let rest = match members.as_slice() {
-        [] => options.first().map(|_| quote!(*)),
+        [] => built.options.first().map(|_| quote!(*)),
         members => Some(quote!(*declarations: $(for (member, ..) in members join ($[' ']|$[' ']) => $member))),
     };
+    let (arguments, options) = stated.split_at(built.arguments.len());
     let slash = arguments.first().map(|_| quote!(/));
-    let parameters = arguments.iter().map(stated).chain(slash).chain(rest).chain(options.iter().map(stated)).collect::<Vec<python::Tokens>>();
-    let constants = built.of(ParameterKind::Version).map(|parameter| quote!($(quoted(parameter.key)): $(quoted(site.version))));
-    let fields = every.iter().map(entry).chain(constants).collect::<Vec<python::Tokens>>();
+    let parameters = arguments.iter().cloned().chain(slash).chain(rest).chain(options.iter().cloned()).collect::<Vec<_>>();
     let kinds = |word: &str, wanted: bool| {
         let rows = members.iter().filter(|(.., single)| *single == wanted).map(|(member, field, _)| quote!($member: $(quoted(*field)))).collect::<Vec<python::Tokens>>();
         (!rows.is_empty()).then(|| listed(8, &quote!($word=$("{")), &rows, "}"))
