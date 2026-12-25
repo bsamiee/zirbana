@@ -2,18 +2,23 @@ mod occupancy;
 mod transactions;
 
 use core::iter;
+use core::mem::DropGuard;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Report;
 use std::path::Path;
+use std::sync::nonpoison::Mutex;
 
 use bollard::container::StartContainerResult;
 use bollard::models::{
     ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, ContainerUpdateBody, EndpointSettings, Mount, MountPoint, MountType, MountVolumeOptions, RestartPolicy,
     RestartPolicyNameEnum,
 };
-use futures::future::{self, OptionFuture};
+use futures::FutureExt;
+use futures::future::{self, BoxFuture, OptionFuture};
 use nonempty_collections::{NEVec, NonEmptyIterator};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use validated::Validated;
 
 pub(crate) use self::occupancy::Occupancy;
@@ -28,6 +33,10 @@ use crate::errors::{Conflict, ConflictOwner, DockerError, all};
 use crate::networks::aliased;
 use crate::projects::plan::Resource;
 use crate::projects::{Label, Project};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+static ORPHANS: Mutex<BTreeMap<String, TaskTracker>> = Mutex::new(BTreeMap::new());
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -116,10 +125,10 @@ impl Docker {
         if let Some(Candidate { spec, .. }) = candidates.iter().find(cannot_stay) {
             return Err(DockerError::Unretainable { name: spec.name.clone() }.into());
         }
-        let replacement = Replacement { project, transaction, retention, candidates };
+        let replacement = Replacement { project: project.clone(), transaction, retention, candidates };
         let (docker, abandoned) = (self.clone(), CancellationToken::new());
         let _caller = abandoned.clone().drop_guard();
-        self.finishing(Box::pin(async move { docker.perform(&replacement, &abandoned).await })).await
+        self.finishing_for(&project, Box::pin(async move { docker.perform(&replacement, &abandoned).await })).await
     }
 
     async fn candidate(&self, Member { spec, predecessor, .. }: Member, receipt: String) -> Result<Candidate, DockerError> {
@@ -174,7 +183,7 @@ impl Docker {
     async fn perform(&self, replacement: &Replacement, abandoned: &CancellationToken) -> Result<Vec<String>, NEVec<DockerError>> {
         let Replacement { project, transaction, retention, .. } = replacement;
         let settle = async |docker: &Self, handover| {
-            let performed = docker.transactions(project).await?.into_iter().find(|held| held.id == *transaction);
+            let performed = docker.read_transactions(project).await?.into_iter().find(|held| held.id == *transaction);
             OptionFuture::from(performed.as_ref().map(|performed| docker.settled(project, performed, handover))).await.unwrap_or(Ok(()))
         };
         match self.install(replacement, abandoned).await {
@@ -273,6 +282,34 @@ async fn awaited(abandoned: &CancellationToken, spec: &ContainerSpec, starting: 
     started.unwrap_or_else(|| Err(DockerError::NotReady { name: spec.name.clone(), reason: NotReady::Abandoned }))
 }
 
+// --- [ORPHANS]
+
+impl Docker {
+    async fn finishing_for<T: Send + 'static>(&self, project: &Project, effect: BoxFuture<'static, Result<T, NEVec<DockerError>>>) -> Result<T, NEVec<DockerError>> {
+        let (caller, gone) = oneshot::channel();
+        let orphaning = DropGuard::new(caller, |caller| drop(caller.send(project.orphans().token())));
+        let done = self.finishing(Box::pin(effect.inspect(move |_| drop(gone)))).await;
+        drop(DropGuard::dismiss(orphaning));
+        done
+    }
+}
+
+impl Project {
+    fn orphans(&self) -> TaskTracker {
+        let closed = || {
+            let tracker = TaskTracker::new();
+            _ = tracker.close();
+            tracker
+        };
+        ORPHANS.lock().entry(self.container_name("")).or_insert_with(closed).clone()
+    }
+
+    pub(crate) async fn orphans_finished(&self) {
+        let orphans = ORPHANS.lock().get(&self.container_name("")).cloned();
+        OptionFuture::from(orphans.as_ref().map(TaskTracker::wait)).await;
+    }
+}
+
 // --- [SETTLEMENT]
 
 impl Docker {
@@ -299,13 +336,13 @@ impl Docker {
     }
 
     pub(super) async fn settle_each(&self, project: &Project, asked: impl Fn(&Transaction) -> Option<Handover>) -> Result<(), NEVec<DockerError>> {
-        let settling = self.transactions(project).await?.into_iter().filter_map(|transaction| asked(&transaction).map(|handover| (transaction, handover))).collect::<Vec<_>>();
-        let (docker, project) = (self.clone(), project.clone());
-        let finishing = async move {
-            let settled = settling.iter().map(|(transaction, handover)| docker.settled(&project, transaction, *handover));
+        let concerned = self.transactions(project).await?.into_iter().filter_map(|transaction| asked(&transaction).map(|handover| (transaction, handover))).collect::<Vec<_>>();
+        let (docker, owner) = (self.clone(), project.clone());
+        let settling = async move {
+            let settled = concerned.iter().map(|(transaction, handover)| docker.settled(&owner, transaction, *handover));
             all(future::join_all(settled).await.into_iter().filter_map(Result::err).flatten().collect())
         };
-        self.finishing(Box::pin(finishing)).await
+        self.finishing_for(project, Box::pin(settling)).await
     }
 
     async fn settled(&self, project: &Project, transaction: &Transaction, handover: Handover) -> Result<(), NEVec<DockerError>> {

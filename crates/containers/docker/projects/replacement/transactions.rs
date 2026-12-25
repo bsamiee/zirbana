@@ -177,6 +177,11 @@ pub(super) fn retained_address(project: &Project, id: &str) -> String { format!(
 
 impl Docker {
     pub(super) async fn transactions(&self, project: &Project) -> Result<Vec<Transaction>, DockerError> {
+        project.orphans_finished().await;
+        self.read_transactions(project).await
+    }
+
+    pub(super) async fn read_transactions(&self, project: &Project) -> Result<Vec<Transaction>, DockerError> {
         let containers = self.project_containers(project).await?;
         let own = containers.iter().filter(|held| project.matches(held.labels.as_ref())).filter_map(|held| held.id.as_ref()).collect::<BTreeSet<_>>();
         let mut transactions = Transaction::read(project, containers.iter().flat_map(Named::listed));

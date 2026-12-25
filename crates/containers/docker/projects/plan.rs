@@ -512,6 +512,7 @@ impl Docker {
     }
 
     pub async fn advance_plan(&self, project: &Project, plan: Plan, bound: NonZero<usize>) -> Progress<DockerError> {
+        project.orphans_finished().await;
         plan.execute(bound, async |change| Box::pin(self.apply(project, change)).await).await
     }
 
@@ -523,10 +524,8 @@ impl Docker {
             Change::Install(members) => match members.as_ref().as_slice() {
                 [Member { spec, predecessor: None, .. }] if spec.uploads.is_empty() => {
                     let id = self.create(spec).await?;
-                    match self.start(spec, &id).await {
-                        Err(failure) => Ok(DockerError::cleaned(Err(failure), self.unfenced().stop_and_remove(&id).await)?),
-                        Ok(()) => Ok(vec![id]),
-                    }
+                    self.start(spec, &id).await?;
+                    Ok(vec![id])
                 }
                 _ => self.replace(members).await,
             },

@@ -8,16 +8,17 @@ use bollard::models::ContainerSummary;
 use futures::future::{OptionFuture, join_all};
 use itertools::Itertools;
 use oci_spec::image::Digest;
+use uuid::Uuid;
 use zirbana::app::App;
 use zirbana::reference::ProcessReference;
-use zirbana_docker::containers::{is_running, names, ports};
+use zirbana_docker::containers::{is_running, labels, names, ports};
 use zirbana_docker::projects::plan::{Change, Plan, Resource};
 use zirbana_docker::{ContainerSpec, DockerError};
 
 use super::container::{ProcessContainer, Workload};
 use super::{AppHost, application};
 use crate::DeploymentError;
-use crate::ownership::has_same_owner;
+use crate::ownership::{NAMESPACE, WorkloadLabel, has_same_owner, labelled};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -83,12 +84,23 @@ impl AppHost<'_> {
         Ok(join_all(launching).await.into_iter().partition_result())
     }
 
-    async fn replace(self, ProcessContainer { reference, replica, spec, port }: ProcessContainer) -> Result<Launch, DeploymentError> {
+    async fn replace(self, ProcessContainer { reference, replica, mut spec, port }: ProcessContainer) -> Result<Launch, DeploymentError> {
         let Self { docker, project, observed, bound, .. } = self;
+        let launch = Uuid::new_v4().to_string();
+        spec.provenance.labels.insert(NAMESPACE.key(WorkloadLabel::Launch), launch.clone());
         let name = spec.name.as_str();
         let plan = Plan::new(project, slice::from_ref(&*spec), &[], observed)?;
         let installs = plan.steps.iter().any(|step| matches!(step.change, Change::Install(_)));
-        let applied = Box::pin(docker.apply_plan(project, plan, bound)).await?;
+        let applied = match Box::pin(docker.apply_plan(project, plan, bound)).await {
+            Ok(applied) => applied,
+            Err(failures) => {
+                let removing = async {
+                    let made = docker.container(name).await?.filter(|held| labelled(labels(held), WorkloadLabel::Launch) == Some(&launch));
+                    OptionFuture::from(made.and_then(|held| held.id).map(async |id| docker.stop_and_remove(&id).await)).await.transpose().map(drop)
+                };
+                return DeploymentError::cleaned(Err(failures.into()), removing.await.map_err(DeploymentError::from));
+            }
+        };
         let id = applied.get(&Resource::Container(name.to_owned())).cloned().ok_or_else(|| missing(name))?;
         let endpoint = match OptionFuture::from(port.map(|target| self.endpoint(name, &id, target, installs))).await.transpose() {
             Err(failure) if installs => DeploymentError::cleaned(Err(failure), docker.withdraw(project, &id).await.map_err(DeploymentError::from)),
