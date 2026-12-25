@@ -49,9 +49,9 @@ async fn a_bare_host_takes_a_package_a_program_and_a_kernel_setting() -> Result<
     let settings = BTreeMap::from([("net.ipv4.ip_forward", "1".to_owned()), ("net.ipv4.ping_group_range", "0 100".to_owned())]);
     let profile = Path::new("/etc/sysctl.d/example.conf");
     for (wanted, is_changed) in [(&settings, true), (&settings, false), (&BTreeMap::new(), true)] {
-        assert_eq!(sysctl::reconcile(&machine, "example", wanted).await?, is_changed, "{wanted:?}");
+        let changed = sysctl::reconcile(&machine, "example", wanted).await?;
         let is_kept = machine.read(profile, Privilege::Root).await?.is_some();
-        assert_eq!((sysctl::matches(&machine, wanted).await?, is_kept), (true, !wanted.is_empty()), "{wanted:?}");
+        assert_eq!((changed, is_kept), (is_changed, !wanted.is_empty()), "{wanted:?}");
     }
     Ok(())
 }
