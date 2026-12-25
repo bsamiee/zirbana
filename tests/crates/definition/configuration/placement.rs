@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana::app::App;
 use zirbana::app::source::Source;
-use zirbana_configuration::{ProjectError, SourceTree, Toolchain};
+use zirbana_configuration::{Library, ProjectError, SourceTree, Target, Toolchain};
 
 use super::{DOTNET_FRAMEWORK, Failure, ROOT, dotnet, passed, write_csproj};
 
@@ -223,6 +223,20 @@ async fn csharp_namespaces_allow_an_app_to_reference_the_binding() -> Result<(),
     write_csproj(&project, "Exe", "")?;
     let names = passed(&mut dotnet(&project)?)?;
     assert_eq!(names.lines().collect::<Vec<_>>(), cases.map(|(_, _, _, runtime)| runtime), "{cases:?}");
+    Ok(())
+}
+
+#[rstest]
+#[case::none("", Library::Embedded)]
+#[case::connections(r#"<ItemGroup><PackageReference Include="Zirbana" Version="1.0.0" /></ItemGroup>"#, Library::Referenced)]
+#[case::engine_which_brings_the_connections(r#"<ItemGroup><ProjectReference Include="../Zirbana.Engine/Zirbana.Engine.csproj" /></ItemGroup>"#, Library::Referenced)]
+#[tokio::test]
+async fn csharp_shares_the_connection_types_an_app_already_references(#[case] references: &str, #[case] shared: Library) -> Result<(), Failure> {
+    let (_temp, root) = project_tree(&[])?;
+    write_csproj(&root.join("Api.csproj"), "Library", references)?;
+    let source: Source = serde_path_to_error::deserialize(json!({"dotnet": {"path": "Api.csproj"}}))?;
+    let located = source_tree(&root).locate(&source).await?.map(|file| file.target);
+    assert_eq!(located, Some(Target::CSharp { namespace: "@Api".to_owned(), library: shared }), "{references}");
     Ok(())
 }
 
