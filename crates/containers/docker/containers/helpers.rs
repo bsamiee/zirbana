@@ -102,9 +102,5 @@ impl Docker {
 }
 
 fn was_removed(id: &str, failure: &DockerError) -> bool {
-    match failure {
-        DockerError::Operation { source: Error::DockerResponseServerError { status_code: 404, message }, .. } => message.ends_with(id),
-        DockerError::Operation { source: Error::DockerResponseServerError { status_code: 409, message }, .. } => message.contains("is marked for removal"),
-        _ => false,
-    }
+    matches!(failure, DockerError::Operation { source: Error::DockerResponseServerError { status_code: 404 | 409, message }, .. } if message.ends_with(id) || message.contains("is marked for removal"))
 }

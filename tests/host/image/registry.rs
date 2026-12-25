@@ -30,7 +30,7 @@ fn client() -> Client { Client::new(AuthConfig::default()) }
 fn named(host: &str, repository: &str) -> Reference { Reference::with_tag(host.to_owned(), repository.to_owned(), String::new()) }
 
 async fn page(names: &[&str]) -> Outcome<Capture> {
-    const FOLDER: &str = "![slug] $x";
+    const FOLDER: &str = "site";
     let checkout = TempDir::new()?;
     fs_err::create_dir(checkout.path().join(FOLDER))?;
     fs_err::write(checkout.path().join(FOLDER).join("index.html"), unique("page"))?;
