@@ -7,7 +7,7 @@ use reqwest::{Method, RequestBuilder};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::errors::ProviderError;
+use crate::errors::{ProviderError, present};
 use crate::http;
 use crate::provider::Provider;
 
@@ -26,7 +26,7 @@ impl Client {
 
     pub async fn find<'path, T>(&self, path: impl IntoIterator<Item = &'path str>) -> Result<Option<T>, ProviderError>
     where T: DeserializeOwned {
-        http::present(self.read(self.request(Method::GET, path)?).await)
+        present(self.read(self.request(Method::GET, path)?).await)
     }
 
     pub async fn write<T>(&self, request: RequestBuilder) -> Result<T, ProviderError>
@@ -55,7 +55,7 @@ impl Client {
             (true, Err(source)) => Err(ProviderError::Undecoded { call: response.call, source }),
             (_, Ok(Envelope { errors: Some(problems), .. })) if !problems.is_empty() => {
                 let body = problems.into_iter().map(|Problem { code, message }| code.map_or_else(|| message.clone(), |code| format!("{code}: {message}"))).join(", ");
-                Err(ProviderError::Answered { call: response.call, status: response.status, after: None, body })
+                Err(ProviderError::Answered { after: response.retry_after(), call: response.call, status: response.status, body })
             }
             _ => Err(response.refused()),
         }

@@ -19,7 +19,9 @@ path = "main.rs"
 postgres = ["zirbana-jobs/postgres"]
 
 [dependencies]
+futures.workspace = true
 jiff = { workspace = true, features = ["serde", "std"] }
+proptest.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error.workspace = true
@@ -28,17 +30,14 @@ tokio = { workspace = true, features = ["time"] }
 zirbana-jobs.workspace = true
 
 [dev-dependencies]
-croner.workspace = true
-insta.workspace = true
 opentelemetry = { workspace = true, features = ["trace"] }
 opentelemetry_sdk = { workspace = true, features = ["trace"] }
-proptest.workspace = true
 rstest.workspace = true
-schemars = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util"] }
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
 tracing-subscriber = { workspace = true, features = ["registry"] }
+zirbana-faults.workspace = true
 zirbana-jobs = { workspace = true, features = ["bindings"] }
 
 [lints]

@@ -22,7 +22,6 @@ use zirbana_docker::{Docker, Label, Project};
 use zirbana_placement::placement::{AddressedRoute, Placement};
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_reverse_proxy::traefik::Routes;
-use zirbana_reverse_proxy::traefik::proxy::Switch;
 use zirbana_reverse_proxy::traefik::runtime::LoadedConfiguration;
 use zirbana_reverse_proxy::{Listener, Route};
 
@@ -222,20 +221,14 @@ impl<'deployment> Ingress<'deployment> {
         if let Some(held) = standing.filter(|held| is_served && is_wanted(held)) {
             return Ok(held);
         }
-        let publication = match open.filter(|held| held.gateway == *owner) {
-            Some(held) if is_wanted(&held) && (installed == configured || installed == held.change.previous) => held,
-            earlier => {
-                let prepared = serving.prepare(file, &configured).await?;
-                let change = Switch { previous: earlier.map_or(prepared.previous, |held| held.change.previous), ..prepared };
-                let publication = Publication { gateway: owner.clone(), proxy: proxy.clone(), change, routes: configured, backends: serves };
-                record(&publication).await?;
-                publication
-            }
-        };
+        let unfinished = open.as_ref().filter(|held| held.gateway == *owner).map(|held| &held.change);
+        let change = serving.prepare(file, &configured, unfinished).await?;
+        let publication = Publication { gateway: owner.clone(), proxy: proxy.clone(), change, routes: configured, backends: serves };
+        record(&publication).await?;
         let drain_for = routes.iter().filter_map(|route| self.drains(route)).max().unwrap_or(LEAVES_WITHIN);
         let switched = match self.gateway.probe(proxy, &publication.routes).await {
             Ok(()) => handed_over(&serving, &publication.change, &publication.routes, drain_for).await,
-            Err(error) => DeploymentError::cleaned(Err(error), serving.restore(&publication.change, &publication.routes, LOADS_WITHIN).await),
+            Err(error) => DeploymentError::cleaned(Err(error), serving.restore(&publication.change, LOADS_WITHIN).await),
         };
         switched.map(|()| publication)
     }
@@ -294,8 +287,7 @@ impl<'deployment> Ingress<'deployment> {
         if self.certificates().is_none() {
             return Ok(published);
         }
-        let held = serving(self.gateway.docker, &self.opened()?.0).certificates(&BTreeSet::from([host.to_string()]), within).await;
-        match held.and_then(|held| held.ok_or_else(|| refused(owner.name(), format!("the proxy holds no certificate for {host} yet")))) {
+        match serving(self.gateway.docker, &self.opened()?.0).certify(RESOLVER, &BTreeSet::from([host.to_string()]), within).await {
             Ok(_) => Ok(published),
             Err(error) => {
                 let earlier = dns::standing(state, &step.change.address)?.filter(|records| !records.is_empty());
@@ -312,7 +304,7 @@ fn configured(upstreams: &[Upstreams<'_>], certificates: Option<&Acme>) -> Resul
             (Visibility::Private, _, _) => Listener::Http { entry_point: Entry::Private.into() },
             (Visibility::Public, Some(_), _) => Listener::Http { entry_point: Entry::Edge.into() },
             (Visibility::Public, None, None) => Listener::Http { entry_point: Entry::Public.into() },
-            (Visibility::Public, None, Some(_)) => Listener::Https { entry_point: Entry::Tls.into(), resolver: RESOLVER },
+            (Visibility::Public, None, Some(_)) => Listener::Https { entry_point: Entry::Tls.into() },
         };
         Route { host: address.fqdn.as_ref(), path: route.path.as_ref().map(AsRef::as_ref), listener, backends: endpoints, response_timeout: route.timeout.map(Duration::from) }
     });

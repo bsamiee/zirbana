@@ -57,6 +57,10 @@ async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
     };
     converges(internet, async || Ok(()), async |()| Ok(settle(&declared, None).await.map(drop)?), left).await?;
     let built = async || Ok(settle(&declared, None).await.map(drop)?);
+    let wide = NetworkSpec { ingress: Some(BTreeSet::from([rule(443, "0.0.0.0/0")?, rule(22, "203.0.113.0/24")?])), ..specs[0].1.clone() };
+    let wide = Topology::new([("shop".to_owned(), Arc::clone(&networks), wide), ("warehouse".to_owned(), Arc::clone(&networks), specs[1].1.clone())], BTreeMap::new())?;
+    let widened = async || Ok(settle(&wide, None).await.map(drop)?);
+    converges(internet, widened, async |()| Ok(settle(&declared, Some(&wide)).await.map(drop)?), left).await?;
     let unguarded = Topology::new(specs.map(|(name, spec)| (name.to_owned(), Arc::clone(&networks), NetworkSpec { ingress: None, ..spec })), BTreeMap::new())?;
     let closed = async |(): &()| {
         let open = networks.discover().try_collect::<Vec<_>>().await?.into_iter().filter_map(|found| found.observed.try_as_firewall()).flat_map(|firewall| firewall.ingress).collect::<Vec<_>>();

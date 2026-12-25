@@ -36,7 +36,7 @@ fn route53_orders_and_publishes_once() -> Result<(), Box<dyn Error>> {
         let (held, wanted) =
             (sets(&[("www", "A", &["203.0.113.7", "203.0.113.8"]), ("old", "TXT", &["\"proof\""])])?, sets(&[("www", "A", &["203.0.113.9"]), ("shop", "CNAME", &["www.example.com."])])?);
         let publish = async |zone: &ZoneClient, [previous, desired]: [&[RecordSet]; 2], resumed| {
-            zone.publish(&Publication { zone: zone.zone().clone(), owner: OWNER, previous: previous.to_vec(), desired: desired.to_vec() }, resumed).await
+            zone.publish(&Publication { previous: previous.to_vec(), ..Publication::new(zone.zone().clone(), OWNER, desired.to_vec()) }, resumed).await
         };
         let opened = async || {
             let id = zones.create(DOMAIN, OWNER).await?.id;

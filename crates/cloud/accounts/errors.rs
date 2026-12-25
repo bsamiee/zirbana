@@ -1,6 +1,7 @@
 use core::time::Duration;
 use core::{error, fmt, iter};
 
+use hyper_util::client::legacy;
 use itertools::Itertools;
 use reqwest::{StatusCode, Url};
 use serde::Serialize;
@@ -50,7 +51,7 @@ pub enum ProviderError {
     Answered { call: Call, status: StatusCode, after: Option<Duration>, body: String },
     #[error("{call} answered unreadable JSON: {source}")]
     Undecoded { call: Call, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("{provider} failed to {operation}: {}", causes(source.as_ref()))]
+    #[error("{provider} failed to {operation}: {}", causes(source.as_ref()).format(": "))]
     Sdk { provider: Provider, operation: &'static str, status: Option<StatusCode>, after: Option<Duration>, source: Box<dyn error::Error + Send + Sync> },
 }
 
@@ -59,7 +60,7 @@ impl ProviderError {
     where E: Into<Box<dyn error::Error + Send + Sync>> {
         move |source| {
             let source = source.into();
-            let Answer { status, after, .. } = answer(source.as_ref());
+            let Answer { status, after, .. } = Answer::of(source.as_ref());
             Self::Sdk { provider, operation, status, after, source }
         }
     }
@@ -83,13 +84,13 @@ impl ProviderError {
 
     #[must_use]
     pub fn mutation(self) -> Self {
-        let rejected = match &self {
+        let is_rejected = match &self {
             Self::Unconfirmed(_) | Self::Client(_) | Self::Refused { .. } => true,
-            Self::Exchange { source, .. } if source.is_connect() => true,
-            Self::Sdk { source, .. } if answer(source.as_ref()).unsent => true,
-            _ => self.status().is_some_and(|status| status.is_client_error() && !matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT)),
+            Self::Exchange { source, .. } if Answer::of(source).is_unsent => true,
+            Self::Sdk { source, .. } if Answer::of(source.as_ref()).is_unsent => true,
+            _ => self.status().is_some_and(|status| status == StatusCode::NOT_IMPLEMENTED || status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT),
         };
-        if rejected { self } else { self.unconfirmed() }
+        if is_rejected { self } else { self.unconfirmed() }
     }
 
     #[must_use]
@@ -110,22 +111,43 @@ impl ProviderError {
     fn origin(&self) -> &Self { if let Self::Unconfirmed(source) | Self::Unread { source, .. } = self { source.origin() } else { self } }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Answer {
     pub status: Option<StatusCode>,
     pub after: Option<Duration>,
-    pub unsent: bool,
+    pub is_unsent: bool,
+}
+
+impl Answer {
+    pub(crate) fn of(source: &(dyn error::Error + 'static)) -> Self {
+        let readers: [fn(&(dyn error::Error + 'static)) -> Option<Self>; _] = [
+            Self::unconnected,
+            #[cfg(feature = "aws-sdk")]
+            crate::aws_sdk::answer,
+            #[cfg(feature = "azure")]
+            crate::azure::answer,
+            #[cfg(feature = "google")]
+            crate::google::answer,
+        ];
+        causes(source).find_map(|cause| readers.iter().find_map(|read| read(cause))).unwrap_or_default()
+    }
+
+    fn unconnected(cause: &(dyn error::Error + 'static)) -> Option<Self> {
+        let is_unsent = cause.downcast_ref().is_some_and(reqwest::Error::is_builder) || cause.downcast_ref().is_some_and(legacy::Error::is_connect);
+        is_unsent.then(|| Self { is_unsent, ..Self::default() })
+    }
+
+    #[cfg(any(feature = "aws-sdk", feature = "azure", feature = "google"))]
+    pub(crate) fn unissued(is_refused: bool) -> Self { Self { status: is_refused.then_some(StatusCode::UNAUTHORIZED), after: None, is_unsent: true } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn answer(source: &(dyn error::Error + 'static)) -> Answer {
-    let providers: [fn(&(dyn error::Error + 'static)) -> Option<Answer>; _] = [
-        |failure| Some(Answer { unsent: failure.downcast_ref::<reqwest::Error>()?.is_builder(), ..Answer::default() }),
-        #[cfg(feature = "google")]
-        crate::google::answer,
-    ];
-    providers.into_iter().find_map(|read| read(source)).unwrap_or_default()
+pub fn present<T>(answer: Result<T, ProviderError>) -> Result<Option<T>, ProviderError> {
+    match answer {
+        Err(error) if error.status() == Some(StatusCode::NOT_FOUND) => Ok(None),
+        found => found.map(Some),
+    }
 }
 
-fn causes(source: &(dyn error::Error + 'static)) -> impl fmt::Display { fmt::from_fn(move |line| write!(line, "{}", iter::successors(Some(source), |&cause| cause.source()).format(": "))) }
+pub(crate) fn causes<'chain>(source: &'chain (dyn error::Error + 'static)) -> impl Iterator<Item = &'chain (dyn error::Error + 'static)> { iter::successors(Some(source), |cause| cause.source()) }

@@ -1,6 +1,6 @@
 # [RESOURCES]
 
-Connections an app reads from its environment, as types a library can accept. It has no dependencies and builds on stable Rust.
+Connections a program reads from its environment, as types a library can accept. It has no dependencies and builds on stable Rust.
 
 ```rust
 use zirbana_resources::{RelationalDatabase, Resource, Unset};
@@ -18,12 +18,40 @@ fn main() -> Result<(), Unset> {
 
 `zirbana generate` writes these constants for each resource an app declares. Add this crate to share the types between an app and its libraries.
 
-- `Resource::read` takes the process environment and `read_from` any other source. `Unset` holds one `Fault` per variable missing or malformed
-- `Value` reads a type from the variables at a name. Implement it for a record to read its fields together
-- `Secret` derefs to `str` and prints as `<hidden>`
-- `SOURCE` is the text of these types, for a generator writing them into an app without this dependency
+- `Resource::read` takes the process environment and `read_from` any other source, such as a map in a test
+- `Unset` holds one `Fault` per variable that is missing or malformed, with the name of the variable and the `Reason`
+- `Secret` derefs to `str`, prints as `<hidden>` and is built from text with `Secret::from`, so a test can write a connection out
+- `Option<T>` is `None` when none of the variables of `T` is set. A connection that is set in part is a fault
+- `SOURCE` is the text of the reading types, for a generator writing them into an app without this dependency
 
-## [01]-[POSTGRESQL_URLS]
+## [01]-[RECORDS_OF_YOUR_OWN]
+
+Implement `Value` to read a type from the variables that start with a name. Read every field before the first `?`, so the error names all faults together.
+
+```rust
+use core::time::Duration;
+
+use zirbana_resources::{RelationalDatabase, Secret, Value, Variables};
+
+struct Search {
+    database: RelationalDatabase,
+    token: Option<Secret>,
+    timeout: Duration,
+}
+
+impl Value for Search {
+    fn read(variables: &mut Variables<'_>) -> Option<Self> {
+        let database = variables.property("DATABASE");
+        let token = variables.property("TOKEN");
+        let timeout = variables.at("TIMEOUT").parsed("a number of seconds", |text| text.parse().ok());
+        Some(Self { database: database?, token: token?, timeout: Duration::from_secs(timeout?) })
+    }
+}
+```
+
+`Resource::<Search>::new("shop", "SEARCH")` reads `SEARCH_DATABASE_HOST`, `SEARCH_TOKEN` and `SEARCH_TIMEOUT`. `property` reads any `Value`, and `at` with `parsed` any other type. The message of a malformed value shows the value, so read a credential as `Secret`.
+
+## [02]-[POSTGRESQL_URLS]
 
 | [INDEX] | [FIELD]    | [USE]                                                            |
 | :-----: | :--------- | :--------------------------------------------------------------- |

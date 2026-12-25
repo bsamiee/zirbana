@@ -1,6 +1,7 @@
 use core::borrow::Borrow;
 use core::time::Duration;
 
+use bollard::errors::Error;
 use bollard::models::{ContainerState, ContainerStateStatusEnum, DeviceRequest};
 use futures::future::OptionFuture;
 use itertools::{Either, Itertools};
@@ -176,6 +177,10 @@ pub(crate) async fn settle_interrupted(docker: &Docker, claim: &Claim, app: Opti
     let open = state.records.iter().filter(|(address, _)| of_app(address)).filter_map(|(address, record)| Some((address, record.open()?, Attempt::latest(record)?)));
     for (address, request, attempt) in open.filter(|(.., attempt)| attempt.exit != Some(0)) {
         let Some(container) = &attempt.container else { continue };
+        match OptionFuture::from(is_over.then(|| docker.api().kill_container(container, None))).await {
+            None | Some(Ok(()) | Err(Error::DockerResponseServerError { status_code: 404 | 409, .. })) => (),
+            Some(Err(refused)) => return Err(refused.into()),
+        }
         let held = docker.container(container).await?.and_then(|held| held.state);
         let settled = match held.as_ref().map(|held| (held.status, Exit::from(held))) {
             Some((Some(ContainerStateStatusEnum::EXITED), Exit { status: 0, cause: None })) => Attempt { exit: Some(0), ..attempt },

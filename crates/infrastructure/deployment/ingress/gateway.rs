@@ -92,6 +92,8 @@ impl Host for ProxyContainer<'_> {
             _ => Ok(BTreeSet::new()),
         }
     }
+
+    async fn log(&self) -> Result<Vec<u8>, DeploymentError> { Ok(self.docker.tail_logs(&self.container, 1_000, 1 << 20, LOADS_WITHIN).await?.into_bytes()) }
 }
 
 pub(crate) struct Gateway<'deployment> {
@@ -123,7 +125,7 @@ impl<'deployment> Gateway<'deployment> {
                 self.docker.api().restart_container(&proxy, None).await.map_err(DockerError::from)?;
             }
             let loaded = serving(self.docker, &proxy).answering(LOADS_WITHIN).await?;
-            loaded.map(|loaded| (proxy, loaded)).ok_or_else(|| refused(self.owner.name(), "the ingress proxy did not answer in time"))
+            Ok((proxy, loaded))
         };
         match Box::pin(answered).await {
             Ok(listening) if observed.replacing(self.project).is_empty() && self.held(observed).is_some_and(|held| held.id.as_ref() == Some(&listening.0)) => Ok(listening),
@@ -193,9 +195,9 @@ impl<'deployment> Gateway<'deployment> {
 
     // --- [BACKENDS]
 
-    pub(crate) async fn restore(&self, Publication { change, routes, .. }: &Publication) -> Result<(), DeploymentError> {
+    pub(crate) async fn restore(&self, Publication { change, .. }: &Publication) -> Result<(), DeploymentError> {
         match retained_proxy(self.docker, self.project).await? {
-            Some(proxy) => serving(self.docker, &proxy).restore(change, routes, LOADS_WITHIN).await,
+            Some(proxy) => serving(self.docker, &proxy).restore(change, LOADS_WITHIN).await,
             None => Ok(()),
         }
     }

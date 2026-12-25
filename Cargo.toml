@@ -322,7 +322,6 @@ shlex = { version = "2.0.1", default-features = false, features = ["std"] }
 
 # --- [TESTING]
 
-insta = { version = "1.49.0", default-features = false }
 proptest = { version = "1.12.0", default-features = false, features = ["attr-macro", "std"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 rstest = { version = "0.29.1", default-features = false }
