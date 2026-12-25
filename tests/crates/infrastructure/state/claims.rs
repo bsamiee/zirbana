@@ -22,6 +22,10 @@ use zirbana_state_tests::{Memory, Step, follows, holder, keeps, over};
 
 use crate::Claim;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const EXACT: u64 = 1 << f64::MANTISSA_DIGITS;
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, derive_more::Display)]
@@ -85,6 +89,8 @@ fn programs_in_any_order_never_hold_one_address_together(#[strategy = vec(any::<
         let beside = holding.borrow().values().copied().collect::<Vec<&str>>();
         holding.borrow_mut().insert(id, address);
         claim.set(address.to_owned(), Some("x".to_owned())).await?;
+        let rival = environment.claim::<String, String>(Scope::write([address]), &holder("eve")).await;
+        assert_matches!(rival, Err(StateFailure::Held { .. }), "{address} is held");
         holding.borrow_mut().remove(&id);
         claim.release().await?;
         Ok::<_, StateFailure>(Some((address, beside)))
@@ -125,13 +131,13 @@ fn a_takeover_at_any_moment_keeps_every_acknowledged_write_and_admits_no_later_o
 
 #[property_test]
 fn a_plan_runs_while_its_addresses_hold_what_it_saw_or_what_it_wrote(
-    #[strategy = btree_map(select(vec!["app/api", "app/web", "db"]), 0_u8..3, 0..4)] planned: BTreeMap<&'static str, u8>,
-    #[strategy = btree_map(select(vec!["app/api", "app/web", "db"]), 0_u8..3, 0..4)] now: BTreeMap<&'static str, u8>,
+    #[strategy = btree_map(select(vec!["app/api", "app/web", "db"]), EXACT..EXACT + 3, 0..4)] planned: BTreeMap<&'static str, u64>,
+    #[strategy = btree_map(select(vec!["app/api", "app/web", "db"]), EXACT..EXACT + 3, 0..4)] now: BTreeMap<&'static str, u64>,
 ) {
-    let within = |state: &BTreeMap<&'static str, u8>| state.iter().filter(|(address, _)| address.starts_with("app/")).map(|(address, value)| (*address, *value)).collect::<BTreeMap<_, _>>();
+    let within = |state: &BTreeMap<&'static str, u64>| state.iter().filter(|(address, _)| address.starts_with("app/")).map(|(address, value)| (*address, *value)).collect::<BTreeMap<_, _>>();
     let answer = paused(async {
         let environment = over(Memory::default());
-        let setup = environment.claim::<String, u8>(Scope::everything(), &holder("ann")).await?;
+        let setup = environment.claim::<String, u64>(Scope::everything(), &holder("ann")).await?;
         for (address, value) in &planned {
             setup.set((*address).to_owned(), Some(*value)).await?;
         }
@@ -140,11 +146,11 @@ fn a_plan_runs_while_its_addresses_hold_what_it_saw_or_what_it_wrote(
             setup.set(address.to_owned(), now.get(address).copied()).await?;
         }
         setup.release().await?;
-        let claim = environment.claim::<String, u8>(Scope::write(["app"]), &holder("bob")).await?;
-        Ok::<_, StateFailure>(claim.require_basis(&basis, |_, value| *value == 2).await)
+        let claim = environment.claim::<String, u64>(Scope::write(["app"]), &holder("bob")).await?;
+        Ok::<_, StateFailure>(claim.require_basis(&basis, |_, value| *value == EXACT + 2).await)
     })??;
     let (planned, now) = (within(&planned), within(&now));
-    let changed = planned.keys().chain(now.keys()).filter(|address| planned.get(*address) != now.get(*address) && now.get(*address) != Some(&2)).copied().collect::<BTreeSet<_>>();
+    let changed = planned.keys().chain(now.keys()).filter(|address| planned.get(*address) != now.get(*address) && now.get(*address) != Some(&(EXACT + 2))).copied().collect::<BTreeSet<_>>();
     let named = match answer {
         Err(StateFailure::Changed { address, .. }) => Some(address),
         other => other.map(|()| None)?,
