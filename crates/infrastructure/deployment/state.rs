@@ -387,28 +387,20 @@ impl Snapshot {
     }
 
     fn objects(&self, is_included: impl Fn(&Address) -> bool) -> BTreeMap<Address, Self> {
-        let at = |address: Address| Some(address).filter(&is_included);
-        let records = self.records.iter().filter_map(|(address, held)| Some((at(address.clone())?, Self { records: [(address.clone(), held.clone())].into(), ..Self::default() })));
-        let hosts = self.hosts.iter().filter_map(|(name, key)| Some((at(Segment::Machine(name.clone()).into())?, Self { hosts: [(name.clone(), key.clone())].into(), ..Self::default() })));
-        let volumes = self.volumes.iter().filter_map(|(name, on)| Some((at(self.services.address(name))?, Self { volumes: [(name.clone(), on.clone())].into(), ..Self::default() })));
-        let services = self.services.instances.iter().filter_map(|(name, held)| {
-            let services = record::Record { instances: [(name.clone(), held.clone())].into() };
-            Some((at(held.address(name))?, Self { services, ..Self::default() }))
-        });
-        let last_runs = self.last_runs.iter().filter_map(|(task, run)| Some((at(task.clone())?, Self { last_runs: [(task.clone(), run.clone())].into(), ..Self::default() })));
+        let records = entries(&self.records, &is_included, |address, _| address.clone(), |records| Self { records, ..Self::default() });
+        let hosts = entries(&self.hosts, &is_included, |name, _| Segment::Machine(name.clone()).into(), |hosts| Self { hosts, ..Self::default() });
+        let volumes = entries(&self.volumes, &is_included, |name, _| self.services.address(name), |volumes| Self { volumes, ..Self::default() });
+        let services = entries(&self.services.instances, &is_included, |name, held| held.address(name), |instances| Self { services: record::Record { instances }, ..Self::default() });
+        let last_runs = entries(&self.last_runs, &is_included, |task, _| task.clone(), |last_runs| Self { last_runs, ..Self::default() });
         records.chain(hosts).chain(volumes).chain(services).chain(last_runs).fold(BTreeMap::new(), placed)
     }
 
     fn split(&self, is_included: impl Fn(&Address) -> bool) -> BTreeMap<Address, Self> {
-        let at = |address: Address| Some(address).filter(&is_included);
-        let pending = self.pending.iter().filter_map(|(holder, held)| Some((at(holder.clone())?, Self { pending: [(holder.clone(), held.clone())].into(), ..Self::default() })));
-        let releases = self.releases.iter().filter_map(|(holder, held)| Some((at(holder.clone())?, Self { releases: [(holder.clone(), Arc::clone(held))].into(), ..Self::default() })));
+        let pending = entries(&self.pending, &is_included, |holder, _| holder.clone(), |pending| Self { pending, ..Self::default() });
+        let releases = entries(&self.releases, &is_included, |holder, _| holder.clone(), |releases| Self { releases, ..Self::default() });
         let is_stated = self.declared.is_some() || self.checkout.is_some() || self.release_key.is_some();
-        let own = is_stated.then(environment).and_then(at).map(|address| {
-            let (declared, checkout, release_key) = (self.declared.clone(), self.checkout.clone(), self.release_key.clone());
-            (address, Self { declared, checkout, release_key, ..Self::default() })
-        });
-        pending.chain(releases).chain(own).fold(self.objects(&is_included), placed)
+        let own = is_stated.then(|| (environment(), Self { declared: self.declared.clone(), checkout: self.checkout.clone(), release_key: self.release_key.clone(), ..Self::default() }));
+        pending.chain(releases).chain(own.filter(|(address, _)| is_included(address))).fold(self.objects(&is_included), placed)
     }
 
     fn join(&mut self, Self { records, hosts, volumes, services, declared, checkout, pending, releases, last_runs, release_key, released: _, moving: _ }: Self) {
@@ -423,6 +415,16 @@ impl Snapshot {
         self.last_runs.extend(last_runs);
         self.release_key = release_key.or_else(|| self.release_key.take());
     }
+}
+
+fn entries<K: Clone + Ord, V: Clone>(
+    held: &BTreeMap<K, V>,
+    is_included: impl Fn(&Address) -> bool,
+    address: impl Fn(&K, &V) -> Address,
+    part: impl Fn(BTreeMap<K, V>) -> Snapshot,
+) -> impl Iterator<Item = (Address, Snapshot)> {
+    let addressed = held.iter().map(move |(key, value)| (address(key, value), key, value)).filter(move |(at, ..)| is_included(at));
+    addressed.map(move |(at, key, value)| (at, part([(key.clone(), value.clone())].into())))
 }
 
 fn placed(mut parts: BTreeMap<Address, Snapshot>, (address, part): (Address, Snapshot)) -> BTreeMap<Address, Snapshot> {
