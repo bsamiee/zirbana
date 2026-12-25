@@ -69,6 +69,7 @@ pub enum Label {
     Uploads,
     Manager,
     Replacement,
+    Predecessor,
     Time,
     Renew,
     Deadline,

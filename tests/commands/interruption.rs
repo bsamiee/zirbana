@@ -1,3 +1,4 @@
+use core::error::Error;
 use std::io;
 use std::os::unix::net::UnixListener;
 use std::process::{Child, Stdio};
@@ -69,7 +70,7 @@ fn a_definition_ends_with_the_command_that_evaluates_it(#[values(Signal::INT, Si
 
 #[rstest]
 #[case::environment(r#"environments: [{ id: "environment:production", machines: [{ id: "machine:web", capacity: { ssh: { host: "127.0.0.1", port: 1 } } }] }]"#, &["state", "adopt", "production", "machine:web"], "production")]
-fn the_command_a_refused_claim_advises_ends_that_claim(#[case] definition: &str, #[case] claiming: &[&str], #[case] environment: &str) -> io::Result<()> {
+fn the_command_a_refused_claim_advises_ends_that_claim(#[case] definition: &str, #[case] claiming: &[&str], #[case] environment: &str) -> Result<(), Box<dyn Error>> {
     let project = Project::declaring(definition)?;
     project.claim(environment)?;
     let refused = Answer::of(&mut project.engine(claiming))?;
@@ -79,4 +80,15 @@ fn the_command_a_refused_claim_advises_ends_that_claim(#[case] definition: &str,
     let again = Answer::of(&mut project.engine(claiming))?;
     assert_ne!(again.status, Some(75), "`{}` answered {advised:?}, and then: {}", next.join(" "), again.stderr);
     Ok(())
+}
+
+#[rstest]
+fn a_command_ends_with_the_exec_that_started_it(#[values(Signal::TERM, Signal::HUP)] signal: Signal) -> io::Result<()> {
+    let project = Project::declaring(HOLDING)?;
+    let lifeline = Lifeline::new(project.folder.path())?;
+    let engine = project.engine(&["exec", "app:site", "--", "sh", "-c", "exec 3>alive; echo holding >&3; exec sleep 600"]).spawn()?;
+    let holders = lifeline.held()?;
+    send(&engine, signal)?;
+    engine.wait_with_output()?;
+    released(holders)
 }
