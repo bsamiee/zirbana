@@ -35,6 +35,7 @@ zirbana.workspace = true
 fs-err.workspace = true
 rstest.workspace = true
 tempfile.workspace = true
+zirbana-project-tests.workspace = true
 
 [lints]
 workspace = true
