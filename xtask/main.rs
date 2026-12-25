@@ -19,7 +19,7 @@ mod packages;
 #[derive(Debug, Parser)]
 #[command(about)]
 enum Command {
-    #[command(about = "Regenerate the TypeScript and Python declarations")]
+    #[command(about = "Regenerate the declarations, connection types and worker protocol of the SDKs")]
     Generate,
     #[command(about = "Update image pins from their registry tags")]
     PinImages {

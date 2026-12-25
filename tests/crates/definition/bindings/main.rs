@@ -9,7 +9,7 @@ use std::{io, thread};
 
 use itertools::Itertools;
 use rstest::rstest;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use zirbana::project::{Document, Version};
 use zirbana_bindings::Bindings;
@@ -249,4 +249,29 @@ fn every_value_no_document_holds_is_reported_in_one_run_at_its_line(#[case] lang
     let wanted = (0..values.len()).map(|index| format!("{}:{}: the value at `apps[0].settings.s{index}", language.file("backend"), first + rows * index));
     let reported = printed.as_ref().map_err(|text| text.lines().map(ToOwned::to_owned).collect_vec());
     assert!(reported.as_ref().is_err_and(|lines| lines.len() == values.len() && iter::zip(lines, wanted).all(|(found, wanted)| found.contains(&wanted))), "{reported:?}");
+}
+
+#[rstest]
+#[case::names_nothing_declares_and_two_builders_share(
+    json!({
+        "title": "Backend",
+        "properties": { "owner": { "type": "string", "x-builder": { "reference": ["proces"] } }, "region": { "$ref": "#/$defs/Region" } },
+        "$defs": {
+            "App": { "x-builder": { "builder": ["nmae"] }, "properties": { "name": { "type": "string" } } },
+            "Cache": { "x-builder": { "builder": [] }, "properties": {} },
+            "cache": { "x-builder": { "builder": [] }, "properties": {} },
+        },
+    }),
+    &["`App` takes `nmae` by position", "`cache` makes a second builder", "`Backend` refers to `proces`", "`Backend` refers to `Region`"]
+)]
+#[case::fields_beside_flattened_variants(
+    json!({ "title": "Backend", "properties": {}, "$defs": { "App": { "properties": { "name": { "type": "string" } }, "anyOf": [{ "type": "string" }] } } }),
+    &["`$defs.App` states no type or more than one"]
+)]
+#[case::text_or_null(json!({ "title": "Backend", "properties": { "region": { "type": ["string", "null"] } } }), &["`properties.region.type` "])]
+fn a_schema_whose_builders_would_lose_a_field_is_refused_at_each_place(#[case] schema: Value, #[case] wanted: &[&str]) -> Result<(), Failure> {
+    let schema = schemars::Schema::try_from(schema)?;
+    let faults = Bindings::compile(&schema).map(|_| ()).map_err(|errors| errors.iter().map(ToString::to_string).collect_vec());
+    assert!(faults.as_ref().is_err_and(|found| found.len() == wanted.len() && iter::zip(found, wanted).all(|(found, start)| found.starts_with(start))), "{faults:?}");
+    Ok(())
 }

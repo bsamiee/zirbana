@@ -171,6 +171,7 @@ def test_every_delivery_is_settled_once_with_the_outcome_of_its_handler(exchange
     )
 
     opening, *settled, closed = received
+    assert f'"{opening.pop("protocol")}"' in (ROOT / "sdks/dotnet/Zirbana.Engine/Protocol.g.cs").read_text(encoding="utf-8")
     assert opening == {"source": {"url": "postgresql://direct", "pool_url": "postgresql://pool", "name": "receipts"}, "slots": 5, "worker": {"timeout": "120000000us", "retry": {"jitter": False}}}
     assert closed == "closed"
     assert "shutdown" in settled

@@ -10,17 +10,21 @@ use futures::FutureExt;
 use object_store::path::Path;
 use object_store::{Result, UpdateVersion};
 use proptest::collection::{btree_map, vec};
-use proptest::prelude::{Just, ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, prop_oneof};
+use proptest::prelude::{Just, ProptestConfig, Strategy, prop_assert, prop_assert_eq, prop_oneof};
 use proptest::property_test;
 use proptest::sample::{Index, select};
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_faults::{Line, interleaved, paused};
+use zirbana_faults::{Line, interleaved, order, paused};
 use zirbana_state::store::Stored;
 use zirbana_state::{Files, Scope, StateFailure, Store};
 use zirbana_state_tests::{Memory, Step, follows, holder, keeps, over};
 
 use crate::Claim;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const EXACT: u64 = 1 << f64::MANTISSA_DIGITS;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -75,7 +79,7 @@ fn local_files_answer_alike_and_end_a_claim_with_its_process(#[strategy = steps(
 }
 
 #[property_test]
-fn programs_in_any_order_never_hold_one_address_together(#[strategy = vec(any::<Index>(), 0..200)] order: Vec<Index>, #[strategy = vec(select(vec!["app", "app/web", "app/api", "db"]), 2..4)] scopes: Vec<&'static str>) {
+fn programs_in_any_order_never_hold_one_address_together(#[strategy = order()] order: Vec<Index>, #[strategy = vec(select(vec!["app", "app/web", "app/api", "db"]), 2..4)] scopes: Vec<&'static str>) {
     let (environment, holding) = (over(Memory::default()), RefCell::new(BTreeMap::new()));
     let program = async |(id, address): (usize, &'static str)| {
         let claim: Claim = match environment.claim(Scope::write([address]), &holder(address)).await {
@@ -85,18 +89,23 @@ fn programs_in_any_order_never_hold_one_address_together(#[strategy = vec(any::<
         let beside = holding.borrow().values().copied().collect::<Vec<&str>>();
         holding.borrow_mut().insert(id, address);
         claim.set(address.to_owned(), Some("x".to_owned())).await?;
+        let rival = environment.claim::<String, String>(Scope::write([address]), &holder("eve")).await;
+        assert_matches!(rival, Err(StateFailure::Held { .. }), "{address} is held");
         holding.borrow_mut().remove(&id);
         claim.release().await?;
         Ok::<_, StateFailure>(Some((address, beside)))
     };
-    let ended = paused(interleaved(&order, scopes.iter().copied().enumerate().map(|named| program(named).boxed_local())))?.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let ended = paused(async {
+        environment.claim::<String, String>(Scope::everything(), &holder("ann")).await?.release().await?;
+        interleaved(&order, scopes.iter().copied().enumerate().map(|named| program(named).boxed_local())).await.into_iter().collect::<Result<Vec<_>, _>>()
+    })??;
     prop_assert!(ended.iter().any(Option::is_some), "one of {:?} proceeds", scopes);
     let met = |(address, beside): &(&str, Vec<&str>)| beside.iter().any(|held| held.starts_with(address) || address.starts_with(held));
     prop_assert!(!ended.iter().flatten().any(met), "{:?}", ended);
 }
 
 #[property_test]
-fn a_takeover_at_any_moment_keeps_every_acknowledged_write_and_admits_no_later_one(#[strategy = vec(any::<Index>(), 0..200)] order: Vec<Index>) {
+fn a_takeover_at_any_moment_keeps_every_acknowledged_write_and_admits_no_later_one(#[strategy = order()] order: Vec<Index>) {
     let (told, found, kept) = paused(async {
         let (environment, told) = (over(Memory::default()), Cell::new(0));
         let lost = environment.claim::<String, u8>(Scope::write(["web"]), &holder("ann")).await?;
@@ -125,13 +134,13 @@ fn a_takeover_at_any_moment_keeps_every_acknowledged_write_and_admits_no_later_o
 
 #[property_test]
 fn a_plan_runs_while_its_addresses_hold_what_it_saw_or_what_it_wrote(
-    #[strategy = btree_map(select(vec!["app/api", "app/web", "db"]), 0_u8..3, 0..4)] planned: BTreeMap<&'static str, u8>,
-    #[strategy = btree_map(select(vec!["app/api", "app/web", "db"]), 0_u8..3, 0..4)] now: BTreeMap<&'static str, u8>,
+    #[strategy = btree_map(select(vec!["app/api", "app/web", "db"]), EXACT..EXACT + 3, 0..4)] planned: BTreeMap<&'static str, u64>,
+    #[strategy = btree_map(select(vec!["app/api", "app/web", "db"]), EXACT..EXACT + 3, 0..4)] now: BTreeMap<&'static str, u64>,
 ) {
-    let within = |state: &BTreeMap<&'static str, u8>| state.iter().filter(|(address, _)| address.starts_with("app/")).map(|(address, value)| (*address, *value)).collect::<BTreeMap<_, _>>();
+    let within = |state: &BTreeMap<&'static str, u64>| state.iter().filter(|(address, _)| address.starts_with("app/")).map(|(address, value)| (*address, *value)).collect::<BTreeMap<_, _>>();
     let answer = paused(async {
         let environment = over(Memory::default());
-        let setup = environment.claim::<String, u8>(Scope::everything(), &holder("ann")).await?;
+        let setup = environment.claim::<String, u64>(Scope::everything(), &holder("ann")).await?;
         for (address, value) in &planned {
             setup.set((*address).to_owned(), Some(*value)).await?;
         }
@@ -140,11 +149,11 @@ fn a_plan_runs_while_its_addresses_hold_what_it_saw_or_what_it_wrote(
             setup.set(address.to_owned(), now.get(address).copied()).await?;
         }
         setup.release().await?;
-        let claim = environment.claim::<String, u8>(Scope::write(["app"]), &holder("bob")).await?;
-        Ok::<_, StateFailure>(claim.require_basis(&basis, |_, value| *value == 2).await)
+        let claim = environment.claim::<String, u64>(Scope::write(["app"]), &holder("bob")).await?;
+        Ok::<_, StateFailure>(claim.require_basis(&basis, |_, value| *value == EXACT + 2).await)
     })??;
     let (planned, now) = (within(&planned), within(&now));
-    let changed = planned.keys().chain(now.keys()).filter(|address| planned.get(*address) != now.get(*address) && now.get(*address) != Some(&2)).copied().collect::<BTreeSet<_>>();
+    let changed = planned.keys().chain(now.keys()).filter(|address| planned.get(*address) != now.get(*address) && now.get(*address) != Some(&(EXACT + 2))).copied().collect::<BTreeSet<_>>();
     let named = match answer {
         Err(StateFailure::Changed { address, .. }) => Some(address),
         other => other.map(|()| None)?,
@@ -154,10 +163,9 @@ fn a_plan_runs_while_its_addresses_hold_what_it_saw_or_what_it_wrote(
 }
 
 #[tokio::test]
-async fn files_and_memory_meet_what_an_environment_asks_of_a_store() -> Result<(), Box<dyn Error + Send + Sync>> {
+async fn local_files_meet_what_an_environment_asks_of_a_store() -> Result<(), Box<dyn Error + Send + Sync>> {
     let folder = TempDir::new()?;
-    keeps(&over(Files::new(folder.path().to_owned()))).await?;
-    Ok(keeps(&over(Memory::default())).await?)
+    Ok(keeps(&over(Files::new(folder.path().to_owned()))).await?)
 }
 
 #[rstest]

@@ -8,7 +8,7 @@ use google_cloud_compute_v1::{client, model};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::errors::{ProviderError, Refusal};
+use crate::errors::{ProviderError, Refusal, present};
 use crate::google::{self, Client, Project, Service, items, optional, write_error};
 use crate::kind::Natives;
 use crate::provider::{Operation, Progress, Provider, Submission};
@@ -91,7 +91,7 @@ impl<N: Native> Natives<N> for Project {
         native.mark(path, owner)?.submit(self).await.map(Some)
     }
 
-    async fn erase<T: Sync>(&self, _: &'static str, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> { N::delete(N::at(self, found)?).submit(self).await.map(Some) }
+    async fn erase<T: Sync>(&self, _: &'static str, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> { present(N::delete(N::at(self, found)?).submit(self).await) }
 }
 
 impl Project {

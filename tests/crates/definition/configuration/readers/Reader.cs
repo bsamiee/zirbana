@@ -44,9 +44,13 @@ static void Print(params string[] cells) => Console.Write(string.Join('\x1F', ce
 
 namespace _3d.my_api.@event.server
 {
+    enum Connections;
+
     enum Environment;
 
     enum Fault;
+
+    enum Secret;
 
     enum Uri;
 
@@ -54,7 +58,7 @@ namespace _3d.my_api.@event.server
 
     static class Typed
     {
-        internal static (string, int, bool, long, Secret, IJobReceiver) Read(ResourceValues found) =>
+        internal static (string, int, bool, long, Zirbana.Secret, IJobReceiver) Read(ResourceValues found) =>
             (found.Db.Host, found.Db.Port, found.Db.Tls, found.Retries, found.Login.ClientSecret, found.Inbox);
     }
 }

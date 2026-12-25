@@ -3,6 +3,7 @@ use std::error::Report;
 
 use futures::future::join_all;
 use serde_json::{Value, json};
+use zirbana::app::process::Start;
 use zirbana::daemon::OUTBOX_RELAY;
 use zirbana::errors::{Subject, grouped};
 use zirbana::literal;
@@ -13,6 +14,7 @@ use zirbana_docker::projects::Observation;
 use zirbana_docker::projects::plan::Change;
 use zirbana_docker::{Docker, Label};
 use zirbana_placement::catalog::ServiceEngine;
+use zirbana_placement::resources::runs;
 use zirbana_provisioning::graph::{Action, Graph};
 use zirbana_state::records::Fingerprint;
 
@@ -97,7 +99,7 @@ impl LocalEnvironment<'_> {
     }
 
     fn apps(&self) -> Result<Vec<Wanted>, DeploymentError> {
-        let wanted = changes::apps(&self.resources.dependencies(self.document), &self.document.apps, &local::runs(self.document)?, |_| Ok(true))?;
+        let wanted = changes::apps(&self.resources.dependencies(self.document), &self.document.apps, &runs(&self.document.apps, Start::Manual).collect::<Vec<_>>(), |_| Ok(true))?;
         let released = self.document.apps.iter().map(|app| Address::from(&app.id).child(Segment::Release)).chain([here(Some(Segment::Release))]);
         Ok(wanted.into_iter().chain(released.map(|address| Wanted::step(address, Action::Remove))).collect())
     }
@@ -146,11 +148,18 @@ impl LocalEnvironment<'_> {
             effects: grouped(prepared.chain(contained).map(|(address, effect)| (address, [effect]))),
             live: databases.into_iter().chain(daemons).chain(unread).collect(),
             leaving: leaving.into_iter().filter(|address| !declared.declares(address)).collect(),
-            refusals: if withholds { grouped::<_, _, Vec<_>>(refused.iter().map(|(owner, error)| (owner.clone(), [Report::new(error).to_string()]))).into_iter().map(|(owner, reasons)| (owner, reasons.join("\n"))).collect() } else { BTreeMap::new() },
+            refusals: if withholds {
+                grouped::<_, _, Vec<_>>(refused.iter().map(|(owner, error)| (owner.clone(), [Report::new(error).to_string()])))
+                    .into_iter()
+                    .map(|(owner, reasons)| (owner, reasons.join("\n")))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            },
         };
         let graph = self.graph(state, is_docker_used, &reading)?;
         let failures = refused.into_iter().map(|(owner, error)| error.at(owner)).collect();
-        Ok(Plan::local(document, resources, graph, engine.as_ref().map(|(_, observed)| observed))?.unresolved(failures))
+        Ok(Plan::local(document, resources, graph, engine.as_ref().map(|(_, observed)| observed)).unresolved(failures))
     }
 
     async fn databases(&self, state: &Snapshot, inputs: &SchemaInputs, reached: Option<(&Docker, &Observation, &Operations)>) -> (BTreeMap<Address, Live>, Vec<(Address, DeploymentError)>) {

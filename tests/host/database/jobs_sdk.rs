@@ -1,15 +1,82 @@
+use core::time::Duration;
 use std::io;
+use std::os::unix::process::ExitStatusExt;
+use std::process::Stdio;
 
 use rstest::rstest;
+use rustix::process::{Pid, Signal, kill_process};
+use serde_json::json;
 use sqlx::ConnectOptions;
+use tempfile::TempDir;
 use tokio::process::Command;
+use tokio::time::{sleep, timeout};
+use zirbana_jobs::NewJob;
+use zirbana_jobs::postgres::schema::Schema;
 
 use super::worker::{Failed, on, stored};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const LOCAL: (&str, &str) = ("uploads", "jobs.job");
+const PATIENCE: Duration = Duration::from_secs(30);
 const REMOTE: (&str, &str) = ("transcoded", "jobs.outbox");
+
+const TYPESCRIPT: [&str; 4] = [
+    "node",
+    "--input-type=module",
+    "--eval",
+    "import { appendFileSync } from 'node:fs';
+import { Engine } from 'zirbana/engine';
+import { work } from 'zirbana/jobs';
+
+const [url, executable, log] = process.argv.slice(1);
+const noted = line => appendFileSync(log, `${line}\\n`);
+await work({ role: 'receiver', name: 'uploads', url, poolUrl: url }, async job => {
+    if (job.payload.kind === 'reject') return { failed: { reason: 'no such upload' } };
+    if (job.payload.kind === 'settle') return;
+    const quote = await job.step('quote', () => { noted('quote'); return { amount: 7 }; });
+    await job.step('charge', () => {
+        noted(`charge ${quote.amount}`);
+        if (job.attempt === 1) process.kill(process.pid, 'SIGKILL');
+    });
+}, { engine: new Engine({ executable }), retry: { initial: '10ms' } });",
+];
+const PYTHON: [&str; 4] = [
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../.venv/bin/python"),
+    "-B",
+    "-c",
+    "import asyncio, os, signal, sys
+from datetime import timedelta
+from types import SimpleNamespace
+from zirbana.engine import Engine
+from zirbana.jobs import Failed, work
+
+url, executable, log = sys.argv[1:]
+
+def noted(line):
+    with open(log, 'a') as notes:
+        print(line, file=notes)
+
+async def handle(job):
+    async def quote():
+        noted('quote')
+        return {'amount': 7}
+
+    async def charge():
+        noted(f'charge {quoted[\"amount\"]}')
+        if job.attempt == 1:
+            os.kill(os.getpid(), signal.SIGKILL)
+
+    match job.payload['kind']:
+        case 'reject':
+            return Failed('no such upload')
+        case 'steps':
+            quoted = await job.step('quote', quote)
+            await job.step('charge', charge)
+
+queue = SimpleNamespace(role='receiver', name='uploads', url=url, pool_url=url)
+asyncio.run(work(queue, handle, engine=Engine(executable=executable), retry={'initial': timedelta(milliseconds=10)}))",
+];
 
 async fn publish((queue, table): (&str, &str), body: &str) -> Result<(), Failed> {
     let app = [
@@ -218,5 +285,59 @@ async fn values_outside_jsonb_abort_the_order_at_either_destination(#[case] queu
           assert.deepEqual(await orders(), [{ id: 29 }]);
           assert.deepEqual(await messages(), [{ id: receipt.id, queue: name, message: { id: 29, note }, headers: {} }]);",
     )
+    .await
+}
+
+#[rstest]
+#[case::typescript("typescript", TYPESCRIPT)]
+#[case::python("python", PYTHON)]
+#[tokio::test]
+async fn a_killed_worker_resumes_after_its_last_recorded_step_and_every_job_ends_once(#[case] language: &str, #[case] command: [&str; 4]) -> Result<(), Failed> {
+    const ENDED: &str = "SELECT message->>'kind', outcome::text, failure, attempt FROM jobs.job WHERE finished_at IS NOT NULL ORDER BY enqueued_at";
+    type Ended = Vec<(String, String, Option<String>, i32)>;
+
+    let [program, arguments @ ..] = command;
+    Box::pin(on(language, async |server| {
+        stored(server, language, async |pool| {
+            for kind in ["settle", "reject", "steps"] {
+                Schema::default().send(pool, LOCAL.0, &NewJob::new(&json!({ "kind": kind }))?).await?;
+            }
+            let (folder, mut url) = (TempDir::new()?, pool.connect_options().to_url_lossy());
+            url.set_query(None);
+            let log = folder.path().join("effects");
+            let worker = || {
+                let mut started = Command::new(program);
+                started.args(arguments).args((program == "node").then_some("--")).args([url.as_str(), env!("CARGO_BIN_EXE_zirbana")]).arg(&log);
+                started.current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/typescript/zirbana"));
+                started.env("PYTHONPATH", concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/python/zirbana/python")).stdin(Stdio::null()).kill_on_drop(true).spawn()
+            };
+            let killed = timeout(PATIENCE, worker()?.wait()).await??;
+            assert_eq!(killed.signal(), Some(Signal::KILL.as_raw()), "the first worker dies in the effect of its second step");
+
+            let mut second = worker()?;
+            let ended = async {
+                loop {
+                    match sqlx::query_as(ENDED).fetch_all(pool).await? {
+                        rows if Ended::len(&rows) == 3 => break Ok::<_, sqlx::Error>(rows),
+                        _ => sleep(Duration::from_millis(20)).await,
+                    }
+                }
+            };
+            let ended = timeout(PATIENCE, ended).await??;
+            let process = second.id().and_then(|id| Pid::from_raw(id.cast_signed())).ok_or_else(|| io::Error::other("the second worker ended by itself"))?;
+            kill_process(process, Signal::TERM).map_err(io::Error::from)?;
+            assert!(timeout(PATIENCE, second.wait()).await??.success(), "SIGTERM drains the worker");
+
+            let row = |kind: &str, outcome: &str, failure: Option<&str>, attempt| (kind.to_owned(), outcome.to_owned(), failure.map(str::to_owned), attempt);
+            assert_eq!(ended.iter().map(|(kind, outcome, failure, attempt)| row(kind, outcome, failure.as_deref().filter(|_| outcome != "done"), *attempt)).collect::<Vec<_>>(), [
+                row("settle", "done", None, 1),
+                row("reject", "failed", Some("no such upload"), 1),
+                row("steps", "done", None, 2)
+            ]);
+            assert_eq!(fs_err::read_to_string(&log)?, "quote\ncharge 7\ncharge 7\n", "a recorded step gives its result back, and the one cut off runs again");
+            Ok(())
+        })
+        .await
+    }))
     .await
 }
