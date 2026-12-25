@@ -247,7 +247,8 @@ impl Environment {
     }
 
     fn refusal(&self, scope: &Scope, held: &Claimed) -> Option<StateFailure> {
-        let address = scope.contested(&held.scope).filter(|_| !held.ended)?.to_owned();
+        let contested = scope.contested(&held.scope).filter(|_| !held.ended)?;
+        let address = (!contested.is_empty()).then(|| contested.to_owned());
         Some(StateFailure::Held { environment: self.name(), address, holder: Box::new(held.holder.clone()) })
     }
 

@@ -76,7 +76,7 @@ async fn the_first_claim_with_a_key_seals_an_environment_that_began_without_one(
         let plain: Claim = over(memory.clone()).claim(Scope::write(["database"]), &holder("bob")).await?;
         plain.set("database".into(), Some("correct horse".into())).await?;
         let beside = sealing(&memory).claim::<String, String>(Scope::write(["app"]), &holder("ann")).await;
-        assert_matches!(beside, Err(StateFailure::Held { address, .. }) if address == "database", "{line}: a claim that writes in the clear is waited for");
+        assert_matches!(beside, Err(StateFailure::Held { address: Some(address), .. }) if address == "database", "{line}: a claim that writes in the clear is waited for");
         plain.release().await?;
 
         line.until_killed(sealing(&memory.behind(line)).claim::<String, String>(Scope::write(["app"]), &holder("ann"))).await;

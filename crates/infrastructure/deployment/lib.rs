@@ -43,4 +43,4 @@ pub use application::process::Launch;
 pub use definition::{Definition, DefinitionError, Language};
 pub use delivery::ReconcileError;
 pub use errors::class::FailureClass;
-pub use errors::{Cancel, DeploymentError, Exchange, Foreign, RecordError, Recovery};
+pub use errors::{Cancel, DeploymentError, Exchange, Foreign, RecordError};
