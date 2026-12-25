@@ -28,12 +28,13 @@ use crate::application::image::is_built_for;
 use crate::application::seeds::Contents;
 use crate::application::{application, launching};
 use crate::containers::ContainerHost;
+use crate::changes::{self, within};
 use crate::ingress::{ContainerScope, Gateway};
 use crate::inventory::ssh::GpuWorkloads;
 use crate::inventory::{Inventory, Provision, Reached, demand, ssh};
 use crate::machines::bootstrap::{Destination, destination, install_remote};
 use crate::machines::connections::enrolled;
-use crate::machines::daemons::{located, supervise};
+use crate::machines::daemons::{located, manager, supervise};
 use crate::machines::{Target, servers};
 use crate::network::connectivity::{Connectivity, Paths};
 use crate::record::Record;
@@ -42,7 +43,6 @@ use crate::services::Services;
 use crate::services::containers::ServiceLifetime;
 use crate::services::ports::{Operations, settle, start};
 use crate::storage::refused;
-use crate::suppliers::expected;
 use crate::{DeploymentError, continuity, worker};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -109,7 +109,7 @@ impl<'run> Deploying<'run> {
         let (host, project) = (self.host(name)?, &self.operator.project);
         let (connection, recorded) = (self.login(host).await?.clone(), self.claim.state());
         let trusted = enrolled(host.machine, &recorded, &connection)?;
-        let connection = servers::initialized(host.machine, connection, &recorded, expected(Kind::Runtime).unwrap_or_default()).await?;
+        let connection = servers::initialized(host.machine, connection, &recorded, within(&changes::machine(name, Some(Segment::Runtime)))).await?;
         if recorded.contents.hosts.get(name) != Some(&trusted) {
             servers::record_host(self.claim, name, trusted).await?;
         }
@@ -311,7 +311,7 @@ impl<'run> Deploying<'run> {
         let supervising = async {
             let machine = zirbana_machine::Machine::from(runtime.connection.clone());
             let wanted = located(&machine, Manager::Systemd.default_path().as_ref(), wanted, Some(target), self.bound).await?;
-            supervise((machine, home), &self.host.root, (project, Some(target)), (&wanted, &is_included), self.bound).await
+            supervise(&manager(machine, home), &self.host.root, project, Some(target), &wanted, &is_included, self.bound).await
         };
         let scheduling = continuity::schedule::schedule((&runtime.connection, home), (&self.operator.document.backend, target), archived, record, secrets);
         let (supervised, scheduled) = tokio::join!(Box::pin(supervising), scheduling);
@@ -348,7 +348,7 @@ impl<'run> Deploying<'run> {
         DeploymentError::all(removed.into_iter().map(DeploymentError::from))?;
         let (known, needed) = (images(&earlier, name), images(&kept, name));
         let is_one_of = |held: &Image, digests: &[Digest]| digests.iter().any(|digest| held.has_digest(digest));
-        let is_candidate = |held: &Image| self.planning.is_whole && is_built_for(self.operator.document.backend.as_ref(), held) || is_one_of(held, &known);
+        let is_candidate = |held: &Image| self.planning.is_whole() && is_built_for(self.operator.document.backend.as_ref(), held) || is_one_of(held, &known);
         let is_needed = |held: &Image| !is_candidate(held) || is_one_of(held, &needed) || held.tagged.is_some_and(|tagged| tagged >= self.host.started);
         let pruned = docker.prune_images(is_needed, self.bound).await?;
         tracing::info!(machine = %name, images = pruned.len(), "removed what no release needs");
@@ -365,7 +365,7 @@ impl<'run> Deploying<'run> {
             return Box::pin(self.contents(on.name(), name, false, settled)).await;
         }
         let change = self.plan.inventory().and_then(|inventory| inventory.managed.get(name)).ok_or_else(|| PlanError::unrecorded(name))?;
-        let (endpoint, failed) = Box::pin(crate::hosted::share(change, instance, &self.operator.accounts, self.claim, (&|owner| self.planning.includes(owner), self.bound))).await?;
+        let (endpoint, failed) = Box::pin(crate::hosted::share(change, instance, &self.operator.accounts, self.claim, &|owner| self.planning.includes(owner), self.bound)).await?;
         self.databases.get(name).into_iter().for_each(|cell| drop(cell.set(endpoint.clone())));
         failed.into_iter().for_each(|(owner, error)| settled(&owner, Err(error)));
         Ok(())

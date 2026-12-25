@@ -82,6 +82,7 @@ Workloads outside the change keep the machines `Evidence` finds them on. They ho
 - `Placement::termination` is set where the solver stopped before it proved the best assignment
 - `Placement::admit` compares a placement with newer evidence and returns its private paths
 - `Placement::dependencies` orders app starts with `waves`
+- `Placement::connections` lists the instances that each machine reaches on another machine
 - `Limits::disk_bytes` is the space left to write, which excludes what neighbors store
 - Solver units are at most a millionth of a machine's capacity. An assignment within one unit per workload of a full machine can be refused
 

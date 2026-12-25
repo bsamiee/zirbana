@@ -142,7 +142,7 @@ pub(super) async fn generate(_: Generate, lifetime: &Run, host: &Host, reply: &m
 
 pub(super) async fn plan(Plan { environment, selected, out }: Plan, lifetime: &Run, host: &Host, reply: &mut dyn Reply) -> Result<(), DeploymentError> {
     declared(lifetime, host, environment.name(), async |run, document| {
-        let plan = crate::plan::inspect(run, document, (&environment, &selected.apps.into_iter().collect()), host, out.is_some()).await?;
+        let plan = crate::plan::inspect(run, document, &environment, &selected.apps.into_iter().collect(), host, out.is_some()).await?;
         let readers = sealing(environment.name().filter(|_| out.is_some()), run, document, host).await;
         reply.send_partial(plan, |plan| match (out, plan) {
             (_, plan) if plan.partial() => Some(DeploymentError::PartialPlan(Box::new(plan))),

@@ -211,8 +211,10 @@ pub(crate) fn owned(app: &App, key: &Key, request: &Request) -> Address {
 
 pub(super) fn requested<'app>(
     apps: impl IntoIterator<Item = &'app App>,
-    (within, native): (&Subject, &NativeNames),
-    (origins, weight): (&BTreeMap<Address, Origin>, impl Fn(&App) -> usize),
+    within: &Subject,
+    native: &NativeNames,
+    origins: &BTreeMap<Address, Origin>,
+    weight: impl Fn(&App) -> usize,
 ) -> (Vec<RequestedShare<'app>>, Vec<Refusal>) {
     let apps = apps.into_iter().collect_vec();
     let needs = apps.iter().flat_map(|&app| {

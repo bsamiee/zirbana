@@ -10,7 +10,7 @@ use zirbana_deployment::{Definition, DeploymentError};
 async fn preview(host: &Host, environment: &Target) -> Result<String, DeploymentError> {
     let run = Run::new("plan", host.started).with_signals()?;
     let definition = Definition::load(&run, host).await?;
-    let plan = inspect(&run.within(definition.document().timeout), definition.document(), (environment, &Apps::new()), host, false).await?;
+    let plan = inspect(&run.within(definition.document().timeout), definition.document(), environment, &Apps::new(), host, false).await?;
     Ok(plan.to_string())
 }
 ```

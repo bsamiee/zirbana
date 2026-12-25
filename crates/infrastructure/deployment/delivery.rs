@@ -174,7 +174,7 @@ async fn promote(checkout: &Checkout<'_>, branch: &str, environment: &Name, sour
     let state = prepared.state(environment, checkout.github.id()).await?;
     (checkout.head(run, branch).await? == source).ok_or(DeliveryError::RevisionAdvanced)?;
     let applied = async {
-        let proposal = Proposal::prepare(run, prepared.definition.document(), (environment, &Apps::new()), &prepared.host).await?;
+        let proposal = Proposal::prepare(run, prepared.definition.document(), environment, &Apps::new(), &prepared.host).await?;
         deployed(Box::pin(proposal.apply(run, Some(Promotion { source: Some(source), expected: Some(state.basis) }))).await, reply)
     };
     Box::pin(applied).await.map_err(|error| prepared.definition.with_source(error))
@@ -263,7 +263,7 @@ async fn watch(run: &Run, checkout: &Checkout<'_>, branch: &str, environment: &N
         let applied = checkout.reuse_or_prepare(state.applied.ok_or(DeliveryError::UnrecordedRelease)?, Some(trusted)).await?;
         let actual = &applied.definition.document().backend;
         (*actual == state.backend).ok_or_else(|| DeliveryError::CheckoutBackend { expected: state.backend.clone(), actual: actual.clone() })?;
-        let plan = crate::plan::inspect(&applied.run, applied.definition.document(), (&Target::Named(environment.clone()), &Apps::new()), &applied.host, false)
+        let plan = crate::plan::inspect(&applied.run, applied.definition.document(), &Target::Named(environment.clone()), &Apps::new(), &applied.host, false)
             .await
             .map_err(|error| applied.definition.with_source(error))?;
         reply.send_partial(plan, |plan| plan.partial().then(|| DeploymentError::PartialPlan(Box::new(plan))))

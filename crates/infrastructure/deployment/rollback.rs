@@ -60,7 +60,7 @@ impl Rollback {
         let chosen = self.apps.iter().filter_map(|(name, app)| Some((name.clone(), app.to?))).collect();
         let (document, contents) = declared(document, &self.environment, &state, &chosen)?;
         let source = self.release.and_then(|revision| state.history().find(|committed| committed.release.revision == revision)?.release.source);
-        let proposal = Proposal::restoring(run, &document, &self.environment, host, (&contents, &selected)).await?;
+        let proposal = Proposal::restoring(run, &document, &self.environment, host, &contents, &selected).await?;
         proposal.basis().is_none_or(is_based).ok_or_else(changed)?;
         if proposal.report().partial() { Err(DeploymentError::PartialPlan(Box::new(proposal.into_report()))) } else { Box::pin(proposal.apply(run, Some(Promotion { source, expected: None }))).await }
     }
@@ -114,7 +114,7 @@ pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Hos
     let standing = standing.collect::<BTreeMap<_, _>>();
     let apps = standing.keys().chain(chosen.keys()).map(|app| (app.clone(), Restored { from: standing.get(app).copied(), to: chosen.get(app).copied() })).collect();
     let selected = selected(&state, release, &apps)?;
-    let proposal = Proposal::restoring(run, &restored, environment, host, (&contents, &selected)).await?;
+    let proposal = Proposal::restoring(run, &restored, environment, host, &contents, &selected).await?;
     let moved = contents.iter().map(|(app, (earlier, _))| (Address::from(Segment::App(app.clone())), earlier)).filter(|(id, _)| scope(&selected).writes(id));
     let changed = moved.into_iter().find_map(|(id, earlier)| {
         let current = proposal.report().schemas().iter().filter(|schema| id.contains(&schema.owner)).collect::<Vec<_>>();
