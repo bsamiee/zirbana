@@ -160,7 +160,10 @@ impl Client {
             self.0.api.send(stating(request, body)).await.and_then(Response::accepted)
         };
         let waits = ExponentialBuilder::default().with_jitter().without_max_times().with_max_delay(Duration::from_secs(10)).with_total_delay(Some(Duration::from_mins(2)));
-        let answer = send.retry(waits).when(|error| matches!(error, ProviderError::Answered { body: answer, .. } if answer.contains("AnotherOperationInProgress"))).await;
+        let answer = send
+            .retry(waits)
+            .when(|error| matches!(error, ProviderError::Answered { body: answer, .. } if ["AnotherOperationInProgress", "ServerIsBusy"].iter().any(|code| answer.contains(code))))
+            .await;
         let answer = if method == Method::Delete { present(answer) } else { answer.map(Some) };
         answer.map_err(ProviderError::mutation)?.map_or(Ok(None), |response| operations::started(method, &response).map_err(ProviderError::unconfirmed))
     }
