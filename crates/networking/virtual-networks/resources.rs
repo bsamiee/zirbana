@@ -36,10 +36,6 @@ pub enum State {
     Deleting,
 }
 
-impl State {
-    const fn removal(self) -> Standing { if matches!(self, Self::Deleting) { Standing::Underway } else { Standing::Differs } }
-}
-
 const fn standing(refusal: Option<Refusal>, ready: bool, is_met: bool) -> Standing {
     match (refusal, ready, is_met) {
         (Some(refusal), ..) => Standing::Refused(refusal),
@@ -71,7 +67,7 @@ impl zirbana_accounts::Resource for Network {
         standing((!is_kept).then_some(Refusal::Unsupported("its address ranges can grow and not shrink")), found.ready, is_whole)
     }
 
-    fn removal(found: &Observation<Self>) -> Standing { if found.observed.default { Standing::Settled } else { Standing::Differs } }
+    fn removal(found: &Observation<Self>) -> Standing { standing(None, true, found.observed.default) }
 }
 
 impl From<&NetworkSpec> for &'static str {
@@ -104,15 +100,12 @@ impl zirbana_accounts::Resource for Subnet {
     fn compare(found: &Observation<Self>, wanted: &Segment<'_>, _: Provider) -> Standing {
         let held = [&found.location.region, &found.location.zone, &found.observed.location].into_iter().flatten().collect::<BTreeSet<_>>();
         let is_placed = held.is_empty() || wanted.location.is_none_or(|place| held.iter().any(|held| *held == place));
-        let refusal = match (is_placed, found.observed.prefixes.contains(&wanted.prefix)) {
-            (true, true) => None,
-            (_, false) => Some(Refusal::Unsupported("its address range cannot change")),
-            (false, true) => Some(Refusal::Unsupported("it is in another zone or region, which cannot change")),
-        };
+        let is_ranged = found.observed.prefixes.contains(&wanted.prefix);
+        let refusal = (!is_ranged).then_some("its address range cannot change").or((!is_placed).then_some("it is in another zone or region, which cannot change")).map(Refusal::Unsupported);
         standing(refusal, found.ready, true)
     }
 
-    fn removal(found: &Observation<Self>) -> Standing { if found.observed.default { Standing::Settled } else { Standing::Differs } }
+    fn removal(found: &Observation<Self>) -> Standing { standing(None, true, found.observed.default) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,14 +128,11 @@ impl zirbana_accounts::Resource for Peering {
     type Request<'input> = Connection<'input>;
 
     fn compare(found: &Observation<Self>, wanted: &Connection<'_>, _: Provider) -> Standing {
-        match (found.observed.state, wanted.accepts) {
-            (State::Active, _) | (State::Pending, false) => Standing::Settled,
-            (State::Stale, _) | (State::Pending, true) => Standing::Differs,
-            (State::Deleting, _) => Standing::Underway,
-        }
+        let state = found.observed.state;
+        standing(None, state != State::Deleting, state == State::Active || state == State::Pending && !wanted.accepts)
     }
 
-    fn removal(found: &Observation<Self>) -> Standing { found.observed.state.removal() }
+    fn removal(found: &Observation<Self>) -> Standing { standing(None, found.observed.state != State::Deleting, false) }
 }
 
 // --- [FIREWALLS]
@@ -176,15 +166,19 @@ impl zirbana_accounts::Resource for Firewall {
 }
 
 impl Firewall {
-    #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
-    pub(crate) fn new(owner: Option<uuid::Uuid>, subnets: Option<BTreeSet<IpNet>>, rules: impl IntoIterator<Item = (Option<uuid::Uuid>, Result<IngressRule, String>)>) -> Self {
+    #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
+    pub(crate) fn new(
+        owner: Option<uuid::Uuid>,
+        subnets: Option<BTreeSet<IpNet>>,
+        natives: impl IntoIterator<Item = (Option<uuid::Uuid>, Result<impl IntoIterator<Item = IngressRule>, String>)>,
+    ) -> Self {
         let mut firewall = Self { subnets, ..Self::default() };
-        for (mark, rule) in rules {
-            match rule {
-                Ok(rule) if mark.is_some() && mark == owner => firewall.ingress.insert(rule),
-                Ok(rule) => firewall.unmanaged.insert(rule),
-                Err(text) => firewall.undecoded.insert(text),
-            };
+        for (mark, native) in natives {
+            match native {
+                Ok(rules) if mark.is_some() && mark == owner => firewall.ingress.extend(rules),
+                Ok(rules) => firewall.unmanaged.extend(rules),
+                Err(text) => firewall.undecoded.extend([text]),
+            }
         }
         firewall
     }
@@ -323,11 +317,13 @@ impl zirbana_accounts::Resource for NatGateway {
     fn compare(found: &Observation<Self>, wanted: &Translation<'_>, _: Provider) -> Standing {
         let held = &found.observed;
         let is_served = held.placements.iter().any(|place| place.network == wanted.network && place.subnet.as_deref().is_none_or(|subnet| subnet == wanted.subnet));
-        let refusal = (!is_served || !wanted.addresses.is_subset(&held.addresses)).then_some(Refusal::State("the NAT gateway belongs to another subnet or fixed address"));
-        standing(refusal, held.state == State::Active, wanted.size.is_none_or(|size| held.size == Some(size)) && wanted.timeouts.or(held.timeouts) == held.timeouts)
+        let is_active = held.state == State::Active;
+        let is_other = !is_served || is_active && !wanted.addresses.is_subset(&held.addresses);
+        let refusal = is_other.then_some(Refusal::State("the NAT gateway belongs to another subnet or fixed address"));
+        standing(refusal, is_active, wanted.size.is_none_or(|size| held.size == Some(size)) && wanted.timeouts.or(held.timeouts) == held.timeouts)
     }
 
-    fn removal(found: &Observation<Self>) -> Standing { found.observed.state.removal() }
+    fn removal(found: &Observation<Self>) -> Standing { standing(None, found.observed.state != State::Deleting, false) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -393,7 +389,7 @@ impl zirbana_accounts::Resource for RouteTable {
             (None, Some(hop)) => leads(&table.inherited, destination, hop),
             (held, None) => held.is_none(),
         };
-        let is_kept = table.routes.iter().all(|route| !route.owned || wanted.routes.contains_key(&route.destination));
+        let is_kept = table.routes.iter().all(|route| !route.owned || wanted.routes.get(&route.destination) == Some(&route.next_hop));
         standing(None, found.ready, table.subnets.contains(wanted.subnet) && is_kept && wanted.routes.iter().all(is_routed))
     }
 }
@@ -445,5 +441,5 @@ impl zirbana_accounts::Resource for IpForwarding {
 
     fn compare(found: &Observation<Self>, _: &Forwarder<'_>, _: Provider) -> Standing { standing(None, found.ready, found.observed.enabled) }
 
-    fn removal(found: &Observation<Self>) -> Standing { if found.observed.enabled { Standing::Differs } else { Standing::Settled } }
+    fn removal(found: &Observation<Self>) -> Standing { standing(None, true, !found.observed.enabled) }
 }

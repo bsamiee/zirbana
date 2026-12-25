@@ -1,13 +1,15 @@
+use core::convert::identity;
 use core::future::ready;
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use aws_sdk_ec2::Client;
 use aws_sdk_ec2::types::{self, AttributeBooleanValue, NetworkInterface, ResourceType, RouteOrigin, RouteState, RouteTableAssociation, RouteTableAssociationStateCode as AssociationCode};
+use futures::future::OptionFuture;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use ipnet::IpNet;
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, write_error};
 use zirbana_accounts::ec2::{self, Native, Regional, filter, made, owner_tags};
@@ -31,21 +33,17 @@ impl Kind<Account> for RouteTable {
     async fn observe(_: &Account, native: Regional<types::RouteTable>) -> Result<Observation<Self>, ProviderError> {
         let (id, network) = native.route_table_id().zip(native.vpc_id()).ok_or_else(|| missing("a route table"))?;
         let is_marked = ec2::owner(native.tags()).is_some();
-        let is_stated = |route: &types::Route| route.origin() == Some(&RouteOrigin::CreateRoute) && !is_internet(route);
         let read = |route: &types::Route| {
             let destination = destination(route)?;
+            let is_stated = route.origin() == Some(&RouteOrigin::CreateRoute) && !is_internet(route);
             let ready = route.state() == Some(&RouteState::Active);
-            Some(Route { destination, id: format!("{id}/{destination}"), next_hop: next_hop(route), owned: is_marked && is_stated(route), ready })
+            let route = Route { destination, id: format!("{id}/{destination}"), next_hop: next_hop(route), owned: is_marked && is_stated, ready };
+            Some(if is_stated { Either::Left(route) } else { Either::Right(route) })
         };
-        let (stated, inherited): (Vec<_>, Vec<_>) = native.routes().iter().partition(|route| is_stated(route));
+        let (routes, inherited) = native.routes().iter().filter_map(read).partition_map(identity);
         let failed = native.associations().iter().filter_map(RouteTableAssociation::association_state).find(|held| held.state() == Some(&AssociationCode::Failed));
         let is_changing = native.associations().iter().any(|held| matches!(association(held), Some(AssociationCode::Associating | AssociationCode::Disassociating)));
-        let table = Self {
-            network: network.to_owned(),
-            subnets: associations(&native).map(|(subnet, _)| subnet.to_owned()).collect(),
-            routes: stated.into_iter().filter_map(read).collect(),
-            inherited: inherited.into_iter().filter_map(read).collect(),
-        };
+        let table = Self { network: network.to_owned(), subnets: associations(&native).map(|(subnet, _)| subnet.to_owned()).collect(), routes, inherited };
         let failure = failed.map(|held| held.status_message().unwrap_or(AssociationCode::Failed.as_str()).to_owned());
         Ok(Observation { failure, ..native.observation(!is_changing, table)? })
     }
@@ -53,16 +51,14 @@ impl Kind<Account> for RouteTable {
     async fn recover(account: &Account, wanted: &Routing<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
         let tables = tables(account, wanted.network).await?;
         let marked = PROVIDER.unique(owner, tables.iter().filter(|table| ec2::owner(table.tags()) == Some(Owner::Request(owner))))?;
-        match marked.or_else(|| tables.iter().find(|table| is_associated(table, wanted.subnet))) {
-            Some(native) => Self::observe(account, native.clone()).await.map(Some),
-            None => Ok(None),
-        }
+        let found = marked.or_else(|| tables.iter().find(|table| is_associated(table, wanted.subnet)));
+        OptionFuture::from(found.map(|native| Self::observe(account, native.clone()))).await.transpose()
     }
 
     async fn create(account: &Account, wanted: Routing<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let tables = tables(account, wanted.network).await?;
         let main = tables.iter().find(|table| is_main(table)).ok_or_else(|| missing(wanted.network))?;
-        let is_stated = |route: &types::Route| destination(route).is_some_and(|destination| matches!(wanted.routes.get(&destination), Some(Some(_))));
+        let is_stated = |route: &types::Route| destination(route).is_some_and(|destination| wanted.routes.contains_key(&destination));
         let is_kept = main.routes().iter().all(|route| route.origin() == Some(&RouteOrigin::CreateRouteTable) || is_internet(route) || is_stated(route));
         is_kept.ok_or_else(|| PROVIDER.refuse(wanted.subnet, Refusal::State("a route table of its own would take routes of the main table from it")))?;
         let creation = account.writer(account.location()).create_route_table().vpc_id(wanted.network).tag_specifications(owner_tags(ResourceType::RouteTable, owner));
@@ -79,27 +75,25 @@ impl Kind<Account> for RouteTable {
         let carried = main.filter(|route| is_internet(route) && route.state() == Some(&RouteState::Active)).filter_map(|route| Some((destination(route)?, next_hop(route))));
         let stated = wanted.routes.iter().filter(|(_, hop)| hop.is_some()).map(|(destination, hop)| (*destination, hop.clone()));
         let routes = held.filter_map(destination).map(|destination| (destination, None)).chain(carried).chain(stated).collect::<BTreeMap<_, _>>();
-        let led = routes.iter().filter_map(|(destination, hop)| Some((*destination, hop.as_ref()?, route_at(native, *destination))));
-        let led = led.filter(|(_, hop, current)| current.and_then(next_hop).as_ref() != Some(*hop)).map(|(destination, hop, current)| write(client, id, destination, hop, current.is_some()));
-        let is_begun = each(false, led).await?;
+        let led = routes.iter().filter(|(destination, hop)| hop.is_some() && route_at(native, **destination).and_then(next_hop) != **hop);
+        let is_begun = each(false, led.map(|(destination, hop)| write(client, native, *destination, hop.as_ref()))).await?;
         let association = async { client.associate_route_table().route_table_id(id).subnet_id(wanted.subnet).send().await.map(drop).map_err(write_error("associate the subnet's route table")) };
         let is_begun = each(is_begun, (!is_associated(native, wanted.subnet)).then_some(association)).await?;
-        let withdrawn = routes.iter().filter(|(_, hop)| hop.is_none()).map(|(destination, _)| withdraw(client, id, *destination));
+        let withdrawn = routes.iter().filter(|(_, hop)| hop.is_none()).map(|(destination, _)| write(client, native, *destination, None));
         each(is_begun, withdrawn).await.map(|_| None)
     }
 
     async fn delete(account: &Account, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let native = Natives::<Regional<types::RouteTable>>::fetch(account, <Self as Kind<Account>>::ENDPOINT, &found.identity.id).await?;
         let held = native.iter().flat_map(|native| associations(native)).filter_map(|(_, held)| held.route_table_association_id()).collect_vec();
-        match (held.as_slice(), found.ready) {
-            ([], true) => present(Natives::<Regional<types::RouteTable>>::erase(account, <Self as Kind<Account>>::ENDPOINT, found, request).await).map(Option::flatten),
-            ([], false) => Ok(None),
-            (held, _) => {
-                let client = &account.writer(&found.location);
-                let detached =
-                    held.iter().map(async |association| present(client.disassociate_route_table().association_id(*association).send().await.map_err(write_error("detach the route table"))).map(drop));
-                each(false, detached).await.map(|_| None)
-            }
+        let client = &account.writer(&found.location);
+        let detached =
+            held.iter().map(async |association| present(client.disassociate_route_table().association_id(*association).send().await.map_err(write_error("detach the route table"))).map(drop));
+        let is_detaching = each(false, detached).await?;
+        if is_detaching || !found.ready {
+            Ok(None)
+        } else {
+            present(Natives::<Regional<types::RouteTable>>::erase(account, <Self as Kind<Account>>::ENDPOINT, found, request).await).map(Option::flatten)
         }
     }
 }
@@ -128,37 +122,30 @@ pub(super) fn destination(route: &types::Route) -> Option<IpNet> { route.destina
 pub(super) fn is_internet(route: &types::Route) -> bool { matches!(next_hop(route), Some(NextHop::InternetGateway(_))) }
 
 fn next_hop(route: &types::Route) -> Option<NextHop> {
-    let gateway = || route.gateway_id().filter(|id| id.starts_with("igw-")).map(|id| NextHop::InternetGateway(id.to_owned()));
-    let peering = route.vpc_peering_connection_id().map(|id| NextHop::Peering(id.to_owned()));
-    let interface = || route.network_interface_id().map(|id| NextHop::Interface(id.to_owned()));
-    let nat = || route.nat_gateway_id().map(|id| NextHop::NatGateway(id.to_owned()));
-    peering.or_else(interface).or_else(nat).or_else(gateway)
+    let hops: [(Option<&str>, fn(String) -> NextHop); _] = [
+        (route.vpc_peering_connection_id(), NextHop::Peering),
+        (route.network_interface_id(), NextHop::Interface),
+        (route.nat_gateway_id(), NextHop::NatGateway),
+        (route.gateway_id().filter(|id| id.starts_with("igw-")), NextHop::InternetGateway),
+    ];
+    hops.into_iter().find_map(|(id, hop)| id.map(str::to_owned).map(hop))
 }
 
-pub(super) async fn write(client: &Client, table: &str, destination: IpNet, hop: &NextHop, is_held: bool) -> Result<(), ProviderError> {
-    let (ipv4, ipv6) = blocks(destination);
-    let (interface, peering, gateway) = (hop.try_as_interface_ref().cloned(), hop.try_as_peering_ref().cloned(), hop.try_as_internet_gateway_ref().cloned());
-    if is_held {
-        let request = client.replace_route().route_table_id(table).set_destination_cidr_block(ipv4).set_destination_ipv6_cidr_block(ipv6);
-        let request = request.set_network_interface_id(interface).set_vpc_peering_connection_id(peering).set_gateway_id(gateway);
-        request.send().await.map(drop).map_err(write_error("replace the route"))
-    } else {
-        let request = client.create_route().route_table_id(table).set_destination_cidr_block(ipv4).set_destination_ipv6_cidr_block(ipv6);
-        let request = request.set_network_interface_id(interface).set_vpc_peering_connection_id(peering).set_gateway_id(gateway);
-        request.send().await.map(drop).map_err(write_error("create the route"))
+pub(super) async fn write(client: &Client, table: &types::RouteTable, destination: IpNet, hop: Option<&NextHop>) -> Result<(), ProviderError> {
+    let block = Some(destination.to_string());
+    let (ipv4, ipv6) = if destination.addr().is_ipv4() { (block, None) } else { (None, block) };
+    macro_rules! sent {
+        ($call:ident, $operation:literal $(, $hop:ident)?) => {{
+            let request = client.$call().set_route_table_id(table.route_table_id.clone()).set_destination_cidr_block(ipv4).set_destination_ipv6_cidr_block(ipv6);
+            $(let request = request.set_network_interface_id($hop.try_as_interface_ref().cloned()).set_vpc_peering_connection_id($hop.try_as_peering_ref().cloned());
+            let request = request.set_gateway_id($hop.try_as_internet_gateway_ref().cloned());)?
+            request.send().await.map(drop).map_err(write_error($operation))
+        }};
     }
-}
-
-pub(super) async fn withdraw(client: &Client, table: &str, destination: IpNet) -> Result<(), ProviderError> {
-    let (ipv4, ipv6) = blocks(destination);
-    let deletion = client.delete_route().route_table_id(table).set_destination_cidr_block(ipv4).set_destination_ipv6_cidr_block(ipv6);
-    present(deletion.send().await.map_err(write_error("delete the route"))).map(drop)
-}
-
-fn blocks(destination: IpNet) -> (Option<String>, Option<String>) {
-    match destination {
-        IpNet::V4(prefix) => (Some(prefix.to_string()), None),
-        IpNet::V6(prefix) => (None, Some(prefix.to_string())),
+    match (hop, route_at(table, destination)) {
+        (None, _) => present(sent!(delete_route, "delete the route")).map(drop),
+        (Some(hop), Some(_)) => sent!(replace_route, "replace the route", hop),
+        (Some(hop), None) => sent!(create_route, "create the route", hop),
     }
 }
 

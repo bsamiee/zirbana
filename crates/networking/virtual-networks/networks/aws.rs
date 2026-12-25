@@ -1,4 +1,4 @@
-use core::net::{IpAddr, Ipv4Addr};
+use core::net::IpAddr;
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
@@ -14,7 +14,7 @@ use zirbana_accounts::aws::{Account, write_error};
 use zirbana_accounts::ec2::{Native, Regional, made, owner_tags};
 use zirbana_accounts::{Kind, Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
-use super::{Networks, Reach, each};
+use super::{Networks, Reach, each, looped};
 use crate::resources::{Connection, Network, Peering, Segment, State, Subnet};
 use crate::topology::{NetworkSpec, Source};
 
@@ -27,25 +27,21 @@ mod routes;
 
 const PROVIDER: Provider = Provider::Aws;
 
-const PRIVATE: [IpNet; 3] =
-    [IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8), IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 0)), 12), IpNet::new_assert(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 0)), 16)];
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Networks for Account {
     fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
-        let created = || spec.prefixes.iter().filter(|_| spec.source == Source::Create);
-        let refusal = match () {
-            () if spec.source == Source::Create && spec.prefixes.is_empty() || created().any(|range| matches!(range, IpNet::V6(_))) => Some(Refusal::Unsupported("a VPC is made of IPv4 ranges alone")),
-            () if !created().all(is_block) => Some(Refusal::Invalid("a VPC range is a /16 to a /28 and starts at its first address")),
-            () if !created().filter_map(private_block).all_equal() => Some(Refusal::Unsupported("a VPC holds ranges of one private block, 10/8, 172.16/12 or 192.168/16")),
-            () => None,
-        };
-        refusal.map_or(Ok(()), |refusal| Err(PROVIDER.refuse(spec.prefixes.iter().format(", "), refusal)))?;
+        let ranges = &spec.prefixes;
+        let faults = [
+            (ranges.is_empty() || ranges.iter().any(|range| range.addr().is_ipv6())).then_some(Refusal::Unsupported("a VPC is made of IPv4 ranges alone")),
+            (!ranges.iter().all(is_block)).then_some(Refusal::Invalid("a VPC range is a /16 to a /28 and starts at its first address")),
+            (!ranges.iter().filter_map(private_block).all_equal()).then_some(Refusal::Unsupported("a VPC holds ranges of one private block, 10/8, 172.16/12 or 192.168/16")),
+        ];
+        let fault = faults.into_iter().flatten().next().filter(|_| spec.source == Source::Create).map(|refusal| PROVIDER.refuse(ranges.iter().format(", "), refusal));
         let mut subnets = spec.subnets.iter().filter(|(_, subnet)| subnet.source == Source::Create).map(|(range, _)| range);
-        let misplaced = subnets.find(|range| !is_block(range) || !spec.prefixes.iter().any(|held| held.contains(*range)));
-        misplaced
-            .map_or(Ok(()), |range| Err(PROVIDER.refuse(range, Refusal::Invalid("a subnet is a /16 to a /28 inside its VPC and starts at its first address, or an IPv6 /44 to /64 in steps of four"))))
+        let misfit = subnets.find(|range| !is_block(range));
+        let misfit = misfit.map(|range| PROVIDER.refuse(range, Refusal::Invalid("a subnet is a /16 to a /28 that starts at its first address, or an IPv6 /44 to /64 in steps of four")));
+        fault.or(misfit).or_else(|| looped(PROVIDER, spec)).map_or(Ok(()), Err)
     }
 
     fn routes_peerings(&self) -> bool { true }
@@ -61,10 +57,23 @@ fn is_block(range: &IpNet) -> bool {
     is_sized && *range == range.trunc()
 }
 
-fn private_block(range: &IpNet) -> Option<&'static IpNet> { PRIVATE.iter().find(|block| block.contains(range)) }
+fn private_block(range: &IpNet) -> Option<u8> {
+    match range.addr() {
+        IpAddr::V4(address) if address.is_private() => Some(address.octets()[0]),
+        _ => None,
+    }
+}
 
 fn prefixes<'range>(ranges: impl IntoIterator<Item = &'range str>) -> Result<BTreeSet<IpNet>, ProviderError> {
     ranges.into_iter().map(str::parse).collect::<Result<_, _>>().map_err(ProviderError::sdk(PROVIDER, "decode address ranges"))
+}
+
+fn held_ranges(subnet: &types::Subnet) -> impl Iterator<Item = &str> {
+    let held = subnet.ipv6_cidr_block_association_set().iter().filter(|held| {
+        let code = held.ipv6_cidr_block_state().and_then(|state| state.state());
+        matches!(code, Some(SubnetCidrBlockStateCode::Associated | SubnetCidrBlockStateCode::Associating))
+    });
+    subnet.cidr_block().into_iter().chain(held.filter_map(|held| held.ipv6_cidr_block()))
 }
 
 fn missing(resource: impl core::fmt::Display) -> ProviderError { ProviderError::incomplete(PROVIDER, resource) }
@@ -117,28 +126,24 @@ impl Kind<Account> for Subnet {
     const REPLAY: Replay = Replay::Mark;
 
     async fn observe(account: &Account, native: Regional<types::Subnet>) -> Result<Observation<Self>, ProviderError> {
-        let ipv6 = native.ipv6_cidr_block_association_set().iter().filter_map(|held| Some((held.ipv6_cidr_block()?, held.ipv6_cidr_block_state()?.state()?)));
-        let ipv6 = ipv6.filter(|(_, code)| matches!(code, SubnetCidrBlockStateCode::Associated | SubnetCidrBlockStateCode::Associating)).collect_vec();
-        let is_ready = native.state() == Some(&SubnetState::Available) && ipv6.iter().all(|(_, code)| **code == SubnetCidrBlockStateCode::Associated);
+        let mut associations = native.ipv6_cidr_block_association_set().iter().filter_map(|held| held.ipv6_cidr_block_state()?.state());
+        let is_ready = native.state() == Some(&SubnetState::Available) && !associations.any(|code| *code == SubnetCidrBlockStateCode::Associating);
         let failure = native.state().filter(|state| matches!(state, SubnetState::Failed | SubnetState::FailedInsufficientCapacity)).map(|state| state.as_str().to_owned());
         let zones = [native.availability_zone_id(), native.availability_zone()];
         let zone = account.zone(zones);
         let subnet = Self {
             network: native.vpc_id().ok_or_else(|| missing(native.subnet_id().unwrap_or("a subnet")))?.to_owned(),
-            prefixes: prefixes(native.cidr_block().into_iter().chain(ipv6.iter().map(|(range, _)| *range)))?,
+            prefixes: prefixes(held_ranges(&native))?,
             location: zones.into_iter().flatten().find(|name| zone.as_deref() != Some(*name)).map(str::to_owned),
             default: false,
         };
-        let found = native.observation(is_ready, subnet)?;
-        Ok(Observation { location: Location { zone, ..found.location }, failure, ..found })
+        Ok(Observation { location: Location { region: Some(native.region.clone()), zone }, failure, ..native.observation(is_ready, subnet)? })
     }
 
     async fn create(account: &Account, Segment { network, prefix, location }: Segment<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let region = account.region()?;
-        let (name, id) = match location.map(str::to_owned).or_else(|| account.location().zone.clone()) {
-            Some(zone) if zone.starts_with(region) => (Some(zone), None),
-            id => (None, id),
-        };
+        let zone = location.or(account.location().zone.as_deref()).filter(|zone| *zone != region).map(str::to_owned);
+        let (name, id) = if zone.as_deref().is_some_and(|zone| zone.starts_with(region)) { (zone, None) } else { (None, zone) };
         let creation = account.writer(account.location()).create_subnet().vpc_id(network).set_availability_zone(name).set_availability_zone_id(id);
         let creation = match prefix {
             IpNet::V4(range) => creation.cidr_block(range.to_string()),
@@ -158,16 +163,26 @@ impl Kind<Account> for Peering {
     const ENDPOINT: &'static str = "vpc-peering-connection-id";
     const REPLAY: Replay = Replay::Mark;
 
-    async fn observe(_: &Account, native: Regional<VpcPeeringConnection>) -> Result<Observation<Self>, ProviderError> { peering(&native, None) }
+    async fn observe(_: &Account, native: Regional<VpcPeeringConnection>) -> Result<Observation<Self>, ProviderError> {
+        let id = native.vpc_peering_connection_id().unwrap_or("a VPC peering");
+        let [requester, accepter] = [native.requester_vpc_info(), native.accepter_vpc_info()].map(|end| end.and_then(|end| end.vpc_id.clone()).ok_or_else(|| missing(id)));
+        let state = match code(&native) {
+            Some(PeeringCode::Active | PeeringCode::Provisioning) => State::Active,
+            Some(PeeringCode::Deleting) => State::Deleting,
+            _ => State::Pending,
+        };
+        native.observation(code(&native) == Some(&PeeringCode::Active), Self { network: requester?, remote: accepter?, state })
+    }
 
     async fn recover(account: &Account, wanted: &Connection<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
         let ends = ["requester-vpc-info.vpc-id", "accepter-vpc-info.vpc-id"].map(|end| Filter::builder().name(end).values(wanted.network).values(wanted.remote).build());
         let natives = VpcPeeringConnection::list(&Client::new(account.config()), Some(ends.into())).try_collect::<Vec<_>>().await?;
         let is_visible = |native: &VpcPeeringConnection| !wanted.accepts || code(native) != Some(&PeeringCode::InitiatingRequest);
         let Some(native) = PROVIDER.unique(owner, natives)?.filter(is_visible) else { return Ok(None) };
-        let found = peering(&Regional { region: account.region()?.to_owned(), native }, Some(wanted.network))?;
-        let is_asked = wanted.accepts && found.observed.state == State::Pending;
-        Ok(Some(Observation { owner: found.owner.clone().or_else(|| is_asked.then_some(Owner::Request(owner))), ..found }))
+        let found = Self::observe(account, Regional { region: account.region()?.to_owned(), native }).await?;
+        let asked = (wanted.accepts && found.observed.state == State::Pending).then_some(Owner::Request(owner));
+        let observed = Self { network: wanted.network.to_owned(), remote: wanted.remote.to_owned(), ..found.observed };
+        Ok(Some(Observation { owner: found.owner.or(asked), observed, ..found }))
     }
 
     async fn create(account: &Account, Connection { network, remote, peer, accepts }: Connection<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -186,18 +201,4 @@ impl Kind<Account> for Peering {
     }
 }
 
-// --- [OBSERVATIONS]
-
 fn code(native: &VpcPeeringConnection) -> Option<&PeeringCode> { native.status()?.code() }
-
-fn peering(native: &Regional<VpcPeeringConnection>, seen_from: Option<&str>) -> Result<Observation<Peering>, ProviderError> {
-    let ends = native.requester_vpc_info().and_then(|end| end.vpc_id()).zip(native.accepter_vpc_info().and_then(|end| end.vpc_id()));
-    let (requester, accepter) = ends.ok_or_else(|| missing(native.vpc_peering_connection_id().unwrap_or("a VPC peering")))?;
-    let (network, remote) = if seen_from == Some(accepter) { (accepter, requester) } else { (requester, accepter) };
-    let state = match code(native) {
-        Some(PeeringCode::Active | PeeringCode::Provisioning) => State::Active,
-        Some(PeeringCode::Deleting) => State::Deleting,
-        _ => State::Pending,
-    };
-    native.observation(code(native) == Some(&PeeringCode::Active), Peering { network: network.to_owned(), remote: remote.to_owned(), state })
-}

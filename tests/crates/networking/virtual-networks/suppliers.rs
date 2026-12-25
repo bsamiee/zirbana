@@ -84,14 +84,19 @@ async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
     let wide = Topology::new([("shop".to_owned(), Arc::clone(&networks), wide), ("warehouse".to_owned(), Arc::clone(&networks), specs[1].1.clone())], BTreeMap::new())?;
     let widened = async || Ok(settle(&wide, None).await.map(drop)?);
     converges(internet, widened, async |()| Ok(settle(&declared, Some(&wide)).await.map(drop)?), left).await?;
-    let unguarded = Topology::new(specs.map(|(name, spec)| (name.to_owned(), Arc::clone(&networks), NetworkSpec { ingress: None, ..spec })), BTreeMap::new())?;
     let closed = async |(): &()| {
         let firewalls = networks.discover().try_collect::<Vec<_>>().await?.into_iter().filter_map(|found| found.observed.try_as_firewall());
         let open = firewalls.flat_map(|found| found.ingress).filter(|admitted| admitted.protocol != Protocol::Any).collect::<Vec<_>>();
         assert_eq!(open, [], "ports nobody declares any more stay open");
         held().await
     };
-    converges(internet, built, async |()| Ok(settle(&unguarded, Some(&declared)).await.map(drop)?), closed).await?;
+    converges(internet, built, async |()| Ok(settle(&bare, Some(&declared)).await.map(drop)?), closed).await?;
+    let renamed = specs.clone().map(|(name, spec)| (format!("old {name}"), Arc::clone(&networks), NetworkSpec { peers: spec.peers.iter().map(|peer| format!("old {peer}")).collect(), ..spec }));
+    let renamed = Topology::new(renamed, BTreeMap::new())?;
+    settle(&renamed, None).await?;
+    internet.written();
+    settle(&declared, Some(&renamed)).await?;
+    assert_eq!(internet.written(), 0, "a network keeps its owner under another name, and nothing of it is written or removed");
     converges(internet, built, async |()| Ok(settle(&nothing, Some(&declared)).await.map(drop)?), async |()| held().await).await
 }
 
