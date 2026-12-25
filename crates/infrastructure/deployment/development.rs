@@ -22,7 +22,7 @@ use zirbana_docker::containers::ports::{self, published};
 use zirbana_docker::containers::{labels, name_of};
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Daemon, Docker, DockerError, Label, Owner, Project};
-use zirbana_jobs::postgres::RelayGroup;
+use zirbana_jobs::postgres::RunningRelay;
 use zirbana_leases::{Client, LeaseKey};
 use zirbana_machine::Machine;
 use zirbana_placement::catalog::{ServiceEngine, service_memory};
@@ -92,7 +92,7 @@ pub struct Session {
     #[serde(skip)]
     held: Kept<Option<Client<UnixStream>>>,
     #[serde(skip)]
-    relays: Kept<Option<RelayGroup<String>>>,
+    relays: Kept<Vec<RunningRelay>>,
     #[serde(skip)]
     home: PathBuf,
     pub files: Vec<PathBuf>,
@@ -161,10 +161,7 @@ impl Session {
 
     pub(crate) async fn finish<T>(self, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         let result = DeploymentError::cleaned(result, DeploymentError::all(self.outcome.failures));
-        match self.relays.0 {
-            Some(relays) => finish(relays, result).await,
-            None => result,
-        }
+        finish(self.relays.0, result).await
     }
 }
 

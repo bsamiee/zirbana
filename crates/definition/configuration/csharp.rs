@@ -1,29 +1,70 @@
-use std::collections::HashSet;
-
-use genco::lang::csharp;
+use genco::lang::{Csharp, csharp};
 use genco::quote;
 use genco::tokens::quoted;
 use heck::AsUpperCamelCase;
 use itertools::Itertools;
 use serde_json::Value;
+use zirbana::app;
 use zirbana::resource::connection::{Encoding, Interface, Property};
 use zirbana::resource::postgres::Setting;
 
 use crate::location::Library;
-use crate::messages::{Body, Definition, Type, distinct};
+use crate::messages::{Body, Messages, Syntax, distinct};
 use crate::variables::{LIBRARY, Record, Typed, Variables, WHOLE, formatted, passage};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const fn scalar(encoding: Encoding) -> &'static str {
-    match encoding {
-        Encoding::Text => "string",
-        Encoding::Secret => "Secret",
-        Encoding::Port => "int",
-        Encoding::Flag => "bool",
-        Encoding::Integer => "long",
+impl Syntax for Csharp {
+    const NUMBER: &'static str = "double";
+    const NULL: &'static str = "JsonElement?";
+
+    fn scalar(encoding: Encoding) -> &'static str {
+        match encoding {
+            Encoding::Text => "string",
+            Encoding::Secret => "Secret",
+            Encoding::Port => "int",
+            Encoding::Flag => "bool",
+            Encoding::Integer => "long",
+        }
+    }
+
+    fn constant(values: &[Setting]) -> csharp::Tokens {
+        let kinds = values.iter().map(|value| quote!($(Self::scalar(Encoding::from(&app::Setting::Plain(value.clone()))))));
+        Self::union(kinds.collect(), false)
+    }
+
+    fn list(item: csharp::Tokens) -> csharp::Tokens { quote!(IReadOnlyList<$item>) }
+
+    fn union(members: Vec<csharp::Tokens>, is_nullable: bool) -> csharp::Tokens {
+        let held = members.into_iter().all_equal_value().unwrap_or_else(|_| quote!(JsonElement));
+        if is_nullable { optional(held) } else { held }
+    }
+
+    fn definition(name: &str, description: Option<String>, body: Body<'_, Self>) -> Option<csharp::Tokens> {
+        const MEMBERS: [&str; 10] = ["Clone", "EqualityContract", "Equals", "Finalize", "GetHashCode", "GetType", "MemberwiseClone", "PrintMembers", "ReferenceEquals", "ToString"];
+        let Body::Record(fields) = body else { return None };
+        let summary = |text: Option<String>| text.map(|text| format!("/// <summary>{}</summary>", text.replace('&', "&amp;").replace('<', "&lt;")));
+        let mut taken = MEMBERS.into_iter().chain([name]).map(ToOwned::to_owned).collect();
+        let properties = fields.into_iter().map(|field| {
+            let property = AsUpperCamelCase(field.key).to_string();
+            let property = if property.starts_with(char::is_alphabetic) { property } else { format!("_{property}") };
+            (distinct(&mut taken, &property), field)
+        });
+        Some(quote! {
+            $(summary(description))
+            public sealed record $name
+            {
+                $(for (property, field) in properties join ($['\n']) =>
+                    $(summary(field.description))
+                    [JsonPropertyName($(Value::from(field.key).to_string()))$(if !field.is_required { , JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull) })]
+                    public $(if field.is_required { required $(field.typed) } else { $(optional(field.typed)) }) $property { get; init; }
+                )
+            }
+        })
     }
 }
+
+fn optional(typed: csharp::Tokens) -> csharp::Tokens { if typed.to_string().is_ok_and(|text| text.ends_with('?')) { typed } else { quote!($typed?) } }
 
 fn declaration(record: Record) -> csharp::Tokens {
     let Record { interface, is_public } = record;
@@ -42,7 +83,7 @@ fn declaration(record: Record) -> csharp::Tokens {
         $(format!("/// <summary>{}</summary>", interface.description()))
         $(for (property, field) in fields => $(field.doc.map(|doc| format!(r#"/// <param name="{property}">{doc}</param>"#)))$['\r'])
         public sealed record $name(
-            $(for (property, field) in fields join (,$['\r']) => $(scalar(field.encoding)) $property))$roles
+            $(for (property, field) in fields join (,$['\r']) => $(Csharp::scalar(field.encoding)) $property))$roles
         {
             $(for (property, route, is_pooled) in urls =>
                 public Secret $(route)ConnectionString => PostgresKeywords.$(if is_pooled { Pooled } else { Direct })($property, Tls);
@@ -52,59 +93,6 @@ fn declaration(record: Record) -> csharp::Tokens {
                 $(for (_, field) in fields join (,$['\r']) => variables.$(field.encoding.to_string())($$$(quoted(format!("{{name}}_{}", field.property))))));
         }
     }
-}
-
-fn annotated(typed: &Type<'_>) -> String {
-    let sole = |names: Vec<String>| names.into_iter().unique().exactly_one().unwrap_or_else(|_| "JsonElement".to_owned());
-    match typed {
-        Type::String => "string".to_owned(),
-        Type::Number => "double".to_owned(),
-        Type::Integer => "long".to_owned(),
-        Type::Boolean => "bool".to_owned(),
-        Type::Null => "JsonElement?".to_owned(),
-        Type::Constant(values) => {
-            let kinds = values.iter().map(|value| match value {
-                Setting::Text(_) => "string".to_owned(),
-                Setting::Integer(_) => "long".to_owned(),
-                Setting::Boolean(_) => "bool".to_owned(),
-            });
-            sole(kinds.collect())
-        }
-        Type::List(item) => format!("IReadOnlyList<{}>", annotated(item)),
-        Type::Union(members) => {
-            let (nulls, stated): (Vec<_>, Vec<_>) = members.iter().partition(|member| matches!(member, Type::Null));
-            let held = sole(stated.into_iter().map(annotated).collect());
-            if nulls.is_empty() { held } else { optional(held) }
-        }
-        Type::Record(name) => name.clone(),
-        Type::Alias { target, .. } => annotated(target),
-    }
-}
-
-fn optional(typed: String) -> String { if typed.ends_with('?') { typed } else { format!("{typed}?") } }
-
-fn definition(Definition { name, description, body }: &Definition<'_>) -> Option<csharp::Tokens> {
-    const MEMBERS: [&str; 10] = ["Clone", "EqualityContract", "Equals", "Finalize", "GetHashCode", "GetType", "MemberwiseClone", "PrintMembers", "ReferenceEquals", "ToString"];
-    let Body::Record(fields) = body else { return None };
-    let summary = |text: &Option<String>| text.as_ref().map(|text| format!("/// <summary>{}</summary>", text.replace('&', "&amp;").replace('<', "&lt;")));
-    let mut taken = MEMBERS.into_iter().chain([name.as_str()]).map(ToOwned::to_owned).collect::<HashSet<_>>();
-    let properties = fields.iter().map(|field| {
-        let property = AsUpperCamelCase(field.key).to_string();
-        let property = if property.starts_with(char::is_alphabetic) { property } else { format!("_{property}") };
-        (distinct(&mut taken, &property), field)
-    });
-    let properties = &properties.collect_vec();
-    Some(quote! {
-        $(summary(description))
-        public sealed record $name
-        {
-            $(for (property, field) in properties join ($['\n']) =>
-                $(summary(&field.description))
-                [JsonPropertyName($(Value::from(field.key).to_string()))$(if !field.is_required { , JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull) })]
-                public $(if field.is_required { required $(annotated(&field.typed)) } else { $(optional(annotated(&field.typed))) }) $property { get; init; }
-            )
-        }
-    })
 }
 
 fn file(heading: &str, body: csharp::Tokens) -> String {
@@ -133,31 +121,31 @@ pub(crate) fn render(variables: &Variables<'_>, library: Library) -> String {
     let app = &quote!($(quoted(variables.app.as_ref())));
     let (_, records) = variables.shared_and_own(library);
     let (imports, reading): (Vec<_>, Vec<_>) = match library {
-        Library::Referenced if variables.definitions.is_empty() => (vec!["using System;"], Vec::new()),
+        Library::Referenced if variables.entries.iter().all(|entry| entry.message.is_none()) => (vec!["using System;"], Vec::new()),
         Library::Referenced => (vec!["using System;", "using System.Collections.Generic;", "using System.Text.Json;", "using System.Text.Json.Serialization;"], Vec::new()),
         Library::Embedded => include_str!("csharp/Reading.cs").lines().filter(|line| !line.starts_with("namespace ")).partition(|line| line.starts_with("using ")),
     };
+    let mut messages = Messages::default();
     let entries = variables.entries.iter().map(|entry| {
-        let (typed, read) = match entry.typed {
-            Typed::Value(encoding) => (scalar(encoding).to_owned(), format!("static (variables, name) => variables.{encoding}(name)")),
-            Typed::Record(Record { interface, .. }) => {
-                let message = entry.message.as_ref().filter(|_| library == Library::Referenced).map(|message| format!("<{}>", annotated(message)));
-                let connection = format!("{interface}Connection{}", message.unwrap_or_default());
-                (connection.clone(), format!("{connection}.Read"))
-            }
+        let (typed, read): (csharp::Tokens, csharp::Tokens) = match (entry.typed, entry.message.as_ref().filter(|_| library == Library::Referenced)) {
+            (Typed::Value(encoding), _) => (quote!($(Csharp::scalar(encoding))), quote!(static (variables, name) => variables.$(encoding.to_string())(name))),
+            (Typed::Record(Record { interface, .. }), None) => (quote!($(interface.to_string())Connection), quote!($(interface.to_string())Connection.Read)),
+            (Typed::Record(Record { interface, .. }), Some(message)) => (
+                quote!(MessageConnection<$(interface.to_string())Connection, $(messages.annotate(message))>),
+                quote!(static (variables, name) => new($(interface.to_string())Connection.Read(variables, name))),
+            ),
         };
         let fixture = entry.fixture.as_ref().filter(|_| library == Library::Referenced).map(|request| format!("\"\"\"\n{request}\n\"\"\""));
         (AsUpperCamelCase(entry.key.as_ref()).to_string(), typed, entry.variable.as_ref(), read, fixture)
     });
     let entries = &entries.collect_vec();
-    let messages = variables.definitions.iter().filter(|_| library == Library::Referenced).filter_map(definition);
     let body: csharp::Tokens = quote! {
         namespace Zirbana.$(AsUpperCamelCase(variables.app.as_ref()).to_string())App;
         $['\n']
         $(passage(imports))
         $['\n']
         $(for record in records => $(declaration(record))$['\n'])
-        $(for message in messages => $message$['\n'])
+        $(for definition in messages.definitions => $definition$['\n'])
         $(format!("/// <summary>{}</summary>", variables.description()))
         public sealed record ResourceValues(
             $(for (key, typed, ..) in entries join (,$['\r']) => $typed $key));

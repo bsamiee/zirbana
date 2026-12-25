@@ -1,3 +1,4 @@
+create or replace function jobs.statistics() returns json language sql stable as $$
 WITH moment AS MATERIALIZED (SELECT jobs.now() AS now),
 held AS MATERIALIZED (
     SELECT q.name AS queue, q.paused, q.retired, g.name AS stream_group, g.position, g.dropped_records, open.*,
@@ -37,3 +38,4 @@ SELECT json_build_object(
         ) counts
     )
 )
+$$;

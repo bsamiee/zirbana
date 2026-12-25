@@ -12,9 +12,9 @@ use serde_json::value::{RawValue, to_raw_value};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::duration::PositiveDuration;
 use crate::errors::{JobsError, StepError};
 use crate::job::{CancellationReason, Envelope, Lease};
+use crate::schedule::PositiveDuration;
 use crate::worker::Worker;
 use crate::worker::state_machine::{Input, Recorded};
 

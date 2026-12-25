@@ -229,7 +229,7 @@ Every company needs a call when a route, a backup or a payout fails.
 
 Works: `observability/monitoring` probes HTTP, TCP and TLS, evaluates availability and burn rates, and delivers to a webhook until it is accepted. `alert` in an environment states a limit on a stored metric, and `telemetry alert` judges it for each series. All of it runs once for each `telemetry slo` or `telemetry alert` that a person starts. Failed backups are a line in the journal of their machine.
 
-Within reach: `Proxy::certificates` reads the certificate that each name serves. `RelayGroup::failures` holds what each relay cannot deliver, and nothing reads it.
+Within reach: `Proxy::certificates` reads the certificate that each name serves. `RunningRelay::failures` holds what each relay cannot deliver, and nothing reads it.
 
 Missing:
 - Objectives and receivers in the definition, and evaluation on the team's machines

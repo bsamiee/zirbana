@@ -3,6 +3,7 @@ use core::time::Duration;
 use jiff::Timestamp;
 use sqlx::postgres::PgBindIterExt;
 use sqlx::{FromRow, Row, ValueRef};
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use super::{Postgres, REQUEST_LIMIT, RESPONSE_LIMIT, ask, until_answered};
@@ -21,32 +22,22 @@ pub(crate) struct QueueConsumer {
     pub(super) name: String,
     pub(super) group: String,
     pub(super) from: Option<InitialPosition>,
+    pub(super) heard: watch::Receiver<bool>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-macro_rules! envelopes {
-    ($function:literal, $due:literal) => {
-        concat!(
-            "SELECT id, delivery, attempt, enqueued_at AS enqueued, headers, message AS payload, stream_position AS position, CASE WHEN id IS NULL THEN ",
-            $due,
-            " END AS due FROM (SELECT) asked LEFT JOIN jobs.",
-            $function,
-            " ON true"
-        )
-    };
-}
 
 impl Store for QueueConsumer {
     async fn lease(&self, LeaseRequest { deliveries, is_repeated }: &LeaseRequest, config: &WorkerConfig) -> Result<Leased, JobsError> {
         let (lease, version) = (config.lease.get(), config.version.as_deref());
         let named = |text| sqlx::query(self.postgres.schema().sql(text)).bind(&self.name).bind(deliveries).bind(lease).bind(&self.group);
         let leasing = if *is_repeated {
-            named(envelopes!("recover_lease($1, $2, $3, $4)", "0::bigint"))
+            named("SELECT l.*, CASE WHEN l.id IS NULL THEN 0::bigint END AS due FROM (SELECT) asked LEFT JOIN jobs.recover_lease($1, $2, $3, $4) l ON true")
         } else {
             let attempts = i32::try_from(config.retry.attempts.get()).unwrap_or(i32::MAX);
             let (from_start, position) = self.from.map(InitialPosition::parameters).unzip();
-            named(envelopes!("lease($1, $2, $5, $3, $6, $4, $7, $8)", "jobs.next_visible($1, $6, $4)")).bind(attempts).bind(version).bind(from_start).bind(position.flatten())
+            let leasing = named("SELECT l.*, CASE WHEN l.id IS NULL THEN jobs.next_visible($1, $6, $4) END AS due FROM (SELECT) asked LEFT JOIN jobs.lease($1, $2, $5, $3, $6, $4, $7, $8) l ON true");
+            leasing.bind(attempts).bind(version).bind(from_start).bind(position.flatten())
         };
         let asking = ask(self.postgres.leases(), limit(config), async |connection| Ok::<_, sqlx::Error>((Instant::now() + lease, leasing.fetch_all(connection).await?)));
         let (deadline, rows) = asking.await?;
@@ -58,7 +49,7 @@ impl Store for QueueConsumer {
             ..0 => Duration::from_micros(due.unsigned_abs()).min(config.poll_interval.get()),
             0.. => Duration::from_micros(due.unsigned_abs()),
         });
-        let polled = (!self.postgres.hears(&self.name)).then_some(config.poll_interval.get());
+        let polled = (!*self.heard.borrow()).then_some(config.poll_interval.get());
         let present = version.map(|_| lease / 2);
         Ok(Leased { envelopes, deadline, again: [due, polled, present].into_iter().flatten().min().map(|wait| Instant::now() + wait) })
     }

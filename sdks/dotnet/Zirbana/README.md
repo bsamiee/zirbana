@@ -74,7 +74,7 @@ internal sealed record Order(string Id);
 - Without an open transaction, the job is sent at once and stays when a later statement fails
 - With Entity Framework Core, pass `context.Database.GetDbConnection()` after `BeginTransactionAsync`
 - Payloads keep the property names of C#, here `Id`. Pass `JsonSerializerOptions.Web` for a handler that expects `id`
-- Queues and streams that declare a `message` have connections such as `QueueSenderConnection<Order>`, and `SendAsync` takes that type alone
+- When a queue declares a `message`, its connection is a `MessageConnection<QueueSenderConnection, Order>`, and `SendAsync` takes an `Order` alone
 - Trimmed apps and those compiled ahead of time pass the options of their own `JsonSerializerContext`, such as `ShopJson.Default.Options`
 - Streams take records with the same call. Records with one `Key` are handled one after another
 

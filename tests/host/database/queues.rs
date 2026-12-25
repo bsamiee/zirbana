@@ -10,7 +10,7 @@ use rstest::rstest;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use tokio::time::timeout;
-use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, RemoteDatabase, RemoteQueue, Schema, StreamStorage};
+use zirbana_jobs::postgres::schema::{Contents, QueueDefinition, QueueLocation, Schema, StreamStorage};
 use zirbana_jobs::{ErrorCode, JobsError, NewJob, Outcome, Postgres, Replay, Schedule, WorkerConfig};
 use zirbana_jobs_tests::versions::an_older_version_finishes_its_runs_and_takes_no_new_job;
 use zirbana_jobs_tests::work;
@@ -25,14 +25,13 @@ use crate::support::shared;
 const ORDERS: &str = "orders";
 
 fn purposes(name: &str) -> [QueueDefinition; 4] {
-    let elsewhere = RemoteQueue { app: "mail".to_owned(), database: Some(RemoteDatabase { instance: "main".to_owned(), name: "spare".to_owned() }) };
-    let moved = QueueDefinition { location: QueueLocation::Remote { destination: elsewhere, is_stream: false }, ..local(name) };
+    let moved = QueueDefinition { location: QueueLocation::Remote { app: "mail".to_owned(), database: Some("main/spare".to_owned()), is_stream: false }, ..local(name) };
     [local(name), stream(name, StreamStorage::default()), remote(name), moved]
 }
 
 fn code<T>(answer: Result<T, JobsError>) -> Option<ErrorCode> { answer.err().and_then(|refusal| refusal.code()) }
 
-async fn defined(pool: &PgPool, name: &str) -> Result<Option<QueueDefinition>, JobsError> { Ok(Schema::default().queues(pool).await?.into_iter().find(|queue| queue.name == name)) }
+async fn defined(pool: &PgPool, name: &str) -> Result<Option<QueueDefinition>, JobsError> { Ok(Schema::default().queues(pool).await?.remove(name).map(|queue| queue.definition)) }
 
 async fn pid(connection: &mut PgConnection) -> Result<i32, sqlx::Error> { sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(connection).await }
 
@@ -122,13 +121,14 @@ async fn a_retired_queue_refuses_sends_and_schedules_drains_what_it_took_and_reo
     let pool = installed(&server, "retired", &[local(ORDERS)]).await?;
     let jobs = Postgres::new(pool.clone(), Schema::default());
     let scheduled = || Ok::<_, Box<dyn Error>>(jobs.queue(ORDERS.to_owned(), WorkerConfig { schedules: vec!["0 3 * * *".parse::<zirbana_jobs::Cron>()?.into()], ..WorkerConfig::default() }));
+    let holds_work = async || Ok::<_, JobsError>(schema.queues(&pool).await?.values().any(|queue| queue.holds(Contents::Work)));
     let opening = scheduled()?;
     let due = work(&opening).await?;
     let waiting = schema.send(&pool, ORDERS, &NewJob::new(&1)?).await?;
     assert!(schema.retire(&pool, ORDERS).await?, "retiring the queue");
     assert_eq!(code(schema.send(&pool, ORDERS, &NewJob::new(&2)?).await), Some(ErrorCode::QueueRetired), "a send after retirement");
     sqlx::query("UPDATE jobs.schedule SET last_scheduled_at = last_scheduled_at - interval '1 day'").execute(&pool).await?;
-    assert!(schema.has_worker_work(&pool).await?, "a leased and a waiting job remain");
+    assert!(holds_work().await?, "a leased and a waiting job remain");
     opening.complete(due.lease.completion(Outcome::Completed)).await?;
     opening.close().await?;
     let draining = scheduled()?;
@@ -136,7 +136,7 @@ async fn a_retired_queue_refuses_sends_and_schedules_drains_what_it_took_and_reo
     let last = work(&draining).await?;
     assert_eq!(last.lease.id, waiting, "the job taken before retirement");
     draining.complete(last.lease.completion(Outcome::Completed)).await?;
-    assert!(!schema.has_worker_work(&pool).await?, "the time that passed while retired sent a job");
+    assert!(!holds_work().await?, "the time that passed while retired sent a job");
     schema.define(&pool, &local(ORDERS)).await?;
     let marker = schema.send(&pool, ORDERS, &NewJob::new(&3)?).await?;
     let reopened = scheduled()?;
@@ -451,8 +451,8 @@ async fn a_batch_of_large_messages_stays_within_the_memory_of_one_operation() ->
     let large = NewJob::new(&"a".repeat(100_000))?;
     schema.send_batch(&pool, (0..200).map(|number| (if number % 2 == 0 { ORDERS } else { "mail" }, &large))).await?;
     let sizes = sqlx::query_as::<_, (i64, i64, i64)>(
-        r#"SELECT (SELECT sum(octet_length(message::text)) FROM jobs.lease('orders', ARRAY(SELECT uuidv7() FROM generate_series(1, 100)), 5, '1 min', NULL)),
-                  octet_length(jobs.read_outbox('{"queues":[{"name":"mail","stream":false}]}')::text)::bigint,
+        r#"SELECT (SELECT sum(octet_length(payload::text)) FROM jobs.lease('orders', ARRAY(SELECT uuidv7() FROM generate_series(1, 100)), 5, '1 min', NULL)),
+                  (SELECT octet_length(batch::text) FROM jobs.next_batch('{"queues":[{"name":"mail","stream":false}]}', '[]'))::bigint,
                   pg_size_bytes(current_setting('work_mem'))"#,
     );
     let (leased, relayed, most) = sizes.fetch_one(&pool).await?;

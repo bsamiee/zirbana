@@ -24,10 +24,9 @@ use tracing::Instrument;
 use uuid::Uuid;
 
 use self::state_machine::{Input, Recorded, Reply};
-use crate::duration::PositiveDuration;
 use crate::errors::JobsError;
 use crate::job::{Cancellation, CancellationReason, Completion, Envelope, Outcome};
-use crate::schedule::Schedule;
+use crate::schedule::{PositiveDuration, Schedule};
 use crate::workflow::Delivery;
 
 // --- [TYPES] ---------------------------------------------------------------------------

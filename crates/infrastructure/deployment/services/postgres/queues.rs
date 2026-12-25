@@ -7,7 +7,7 @@ use itertools::Itertools;
 use sqlx::{Connection, PgConnection};
 use zirbana::errors::grouped;
 use zirbana::hosting::{ResourceKind, ServiceKind};
-use zirbana_jobs::postgres::schema::{Installed, QueueDefinition, QueueLocation, RelayWork, RemoteDatabase, RemoteQueue, Schema, StreamStorage};
+use zirbana_jobs::postgres::schema::{Contents, Installed, QueueDefinition, QueueLocation, Schema, StoredQueue, StreamStorage};
 use zirbana_jobs::postgres::{OutboxRelay, Postgres};
 use zirbana_jobs::{JobsError, PositiveDuration};
 use zirbana_placement::catalog::{Generated, ServiceEngine};
@@ -23,6 +23,7 @@ use zirbana_postgres::{PostgresError, Server};
 
 use super::DatabaseRequest;
 use crate::DeploymentError;
+use crate::continuity::Database;
 use crate::record::Instance;
 use crate::worker::Transfers;
 
@@ -43,11 +44,13 @@ pub(super) struct QueueWork<'request> {
     roles: &'request RoleNames,
     wanted: &'request [QueueDefinition],
     is_draining: bool,
-    current: Option<RelayWork>,
+    current: Option<BTreeMap<String, StoredQueue>>,
 }
 
 impl QueueWork<'_> {
-    fn is_retained(&self) -> bool { self.current.as_ref().is_none_or(|relay| relay.local || relay.queues.values().any(|queue| queue.retained || !queue.retired || queue.destination.is_none())) }
+    fn is_retained(&self) -> bool {
+        self.current.as_ref().is_none_or(|held| held.values().any(|queue| queue.holds(Contents::Records) || queue.holds(Contents::Expiring) || !queue.is_retired || queue.destination().is_none()))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -68,9 +71,8 @@ impl QueueRequest {
                     let (instance, share) = bindings
                         .work_database(name)
                         .ok_or_else(|| DeploymentError::Resource { address: Box::new(name.clone()), reason: format!("has no receiving database on the same machine as {database}") })?;
-                    let home = RemoteDatabase { instance: instance.name().to_string(), name: share.native_name.clone() };
-                    let destination = RemoteQueue { app: app.name().to_string(), database: Some(home) };
-                    (vec![database.to_owned()], QueueLocation::Remote { destination, is_stream })
+                    let home = Database { instance: instance.name().clone(), name: share.native_name.clone() };
+                    (vec![database.to_owned()], QueueLocation::Remote { app: app.name().to_string(), database: Some(home.to_string()), is_stream })
                 }
             };
             Ok(QueueDefinition { name: native_name.clone(), senders, location })
@@ -130,7 +132,7 @@ pub(super) async fn review<'request>(
                 Installed::Absent | Installed::Foreign if wanted.is_empty() => return Ok(None),
                 Installed::Foreign => return Err(PostgresError::UnmanagedSchema { schema: SCHEMA.to_owned() }.into()),
                 Installed::Absent | Installed::Behind => None,
-                Installed::Current(work) => Some(work),
+                Installed::Current(queues) => Some(queues),
             };
             Ok(Some((database, QueueWork { roles, wanted, is_draining: transfers.draining.contains(database), current })))
         };
@@ -157,14 +159,14 @@ pub(super) async fn apply(server: &Server<'_>, database: &str, work: &QueueWork<
             Box::pin(schema.reconcile_owned(&mut transaction, relay)).await?;
         }
         let held = schema.queues(&mut *transaction).await?;
-        for retired in held.iter().filter(|queue| !wanted.iter().any(|wanted| wanted.name == queue.name)) {
-            schema.retire(&mut *transaction, &retired.name).await?;
+        for (retired, _) in held.iter().filter(|(name, queue)| !queue.is_retired && !wanted.iter().any(|wanted| wanted.name == **name)) {
+            schema.retire(&mut *transaction, retired).await?;
         }
-        for defined in wanted.iter().filter(|queue| !held.contains(queue)) {
+        for defined in wanted.iter().filter(|wanted| held.get(&wanted.name).is_none_or(|queue| queue.is_retired || queue.definition != **wanted)) {
             schema.define(&mut *transaction, defined).await?;
         }
         let is_declared = is_draining || wanted.iter().any(|queue| matches!(queue.location, QueueLocation::Local { .. }));
-        let receives = is_declared || schema.has_worker_work(&mut *transaction).await?;
+        let receives = is_declared || held.values().any(|queue| queue.holds(Contents::Work));
         let granted = expected.iter().map(|&role| (role, Schema::PRODUCER)).chain(receives.then_some((writer, Schema::WORKER))).collect::<BTreeMap<_, _>>();
         grant_schema(&mut transaction, SCHEMA, server.owner, (&granted, &roles.iter().collect::<Vec<_>>())).await?;
         Ok(transaction.commit().await?)

@@ -76,19 +76,37 @@ create or replace function jobs.is_ready_for(waiting jobs.job, version text) ret
                     and (other.version = waiting.run_version or other.first_leased_at > own.first_leased_at)))
 $$;
 
-create or replace function jobs.holds_records(held jobs.queue) returns boolean language sql stable as $$
-    select held.pruned_through > held.receipts_pruned_through or exists (
+create or replace function jobs.has_work(held jobs.queue) returns boolean language sql stable as $$
+    select exists (
         select from jobs.job j where j.queue = held.name and j.finished_at is null
-        union all select from jobs.job j where j.queue = held.name and j.outcome >= 'failed'
+        union all select from jobs.job j where j.queue = held.name and j.outcome >= 'failed' and j.finished_at > statement_timestamp() - held.retention
+        union all select from jobs.stream_buffer b where b.stream = held.name
+        union all select from jobs.stream_partition p join jobs.stream s on s.name = p.stream where p.stream = held.name and p.first_position < s.next_position)
+$$;
+
+create or replace function jobs.holds_records(held jobs.queue) returns boolean language sql stable as $$
+    select held.pruned_through > held.receipts_pruned_through or jobs.has_work(held) or exists (
+        select from jobs.job j where j.queue = held.name and j.outcome >= 'failed'
         union all select from jobs.signal s where s.queue = held.name
         union all select from jobs.outbox o where o.queue = held.name
         union all select from jobs.inbox r where r.queue = held.name
-        union all select from jobs.stream_buffer b where b.stream = held.name
-        union all select from jobs.stream_partition p join jobs.stream s on s.name = p.stream where p.stream = held.name and p.first_position < s.next_position
         union all select from jobs.job j where j.queue = held.name and j.outcome < 'failed' and not held.retired
         union all select from jobs.schedule s where s.queue = held.name and not held.retired
         union all select from jobs.stream s where s.name = held.name and s.next_position > 0 and not held.retired
         union all select from jobs.consumer_group g where g.stream = held.name and not held.retired)
+$$;
+
+create or replace function jobs.queues() returns json language sql stable as $$
+    select coalesce(json_object_agg(q.name, json_build_object(
+               'name', q.name, 'senders', q.senders, 'app', q.remote_app, 'database', q.remote_database, 'is_stream', q.stream,
+               'retention', (extract(epoch from q.retention) * 1000000)::bigint || 'us', 'stream', to_json(s), 'is_retired', q.retired, 'contents', array(
+                   select c.contents from (values
+                       ('work', jobs.has_work(q)), ('records', jobs.holds_records(q)),
+                       ('expiring', exists (select from jobs.job j where j.queue = q.name and j.outcome < 'failed' union all select from jobs.job j where j.queue = q.name and j.outcome >= 'failed'
+                                            union all select from jobs.signal g where g.queue = q.name)),
+                       ('undelivered', exists (select from jobs.outbox o where o.queue = q.name and o.acknowledged_at is null and o.conflicted_at is null))
+                   ) c (contents, is_held) where c.is_held))), '{}')
+    from jobs.queue q left join jobs.stream s on s.name = q.name
 $$;
 
 create or replace function jobs.drop_partitions(relations regclass[]) returns void language plpgsql as $$
@@ -100,21 +118,21 @@ begin
     end loop;
 end $$;
 
-create or replace function jobs.define_queue(name text, stream boolean, retention interval, senders text[], remote_app text, partition_size bigint, max_bytes bigint, remote_database jsonb)
-    returns void language plpgsql as $$
-#variable_conflict use_column
+create or replace function jobs.define_queue(definition jsonb) returns void language plpgsql as $$
 declare
+    given record;
     held jobs.queue;
 begin
+    select d.*, coalesce(d.is_stream, d.stream is not null) as streams into given
+        from jsonb_to_record(definition) d (name text, senders text[], app text, database text, is_stream boolean, retention interval, stream jsonb);
     insert into jobs.queue as q (name, stream, retention, senders, remote_app, remote_database)
-        values (define_queue.name, define_queue.stream, define_queue.retention, define_queue.senders, define_queue.remote_app, define_queue.remote_database)
+        values (given.name, given.streams, given.retention, given.senders, given.app, given.database)
         on conflict (name) do update set stream = excluded.stream, retention = coalesce(excluded.retention, q.retention), senders = excluded.senders,
                                          remote_app = excluded.remote_app, remote_database = excluded.remote_database, retired = false
         returning old.* into held;
-    if (held.stream, coalesce(held.remote_database, to_jsonb(held.remote_app))) is distinct from (define_queue.stream, coalesce(define_queue.remote_database, to_jsonb(define_queue.remote_app)))
-       and held.name is not null then
+    if held.name is not null and (held.stream, coalesce(held.remote_database, held.remote_app)) is distinct from (given.streams, coalesce(given.database, given.app)) then
         perform from jobs.queue q where q.name = held.name for update;
-        if (held.stream, held.remote_app, define_queue.remote_app is null) is distinct from (define_queue.stream, '', false) and jobs.holds_records(held) then
+        if (held.stream, held.remote_app, given.app is null) is distinct from (given.streams, '', false) and jobs.holds_records(held) then
             raise exception 'queue or stream % cannot change kind or destination while it holds records', held.name using errcode = 'JB005';
         end if;
         delete from jobs.schedule s where s.queue = held.name;
@@ -123,7 +141,7 @@ begin
         delete from jobs.stream s where s.name = held.name;
     end if;
     insert into jobs.stream (name, partition_size, max_bytes)
-        select define_queue.name, define_queue.partition_size, define_queue.max_bytes where define_queue.stream and define_queue.remote_app is null
+        select given.name, (given.stream->>'partition_size')::bigint, (given.stream->>'max_bytes')::bigint where given.stream is not null
         on conflict (name) do update set partition_size = excluded.partition_size, max_bytes = excluded.max_bytes;
     perform jobs.notify_workers('');
 end $$;
@@ -131,6 +149,12 @@ end $$;
 create or replace function jobs.pause(queue text, paused boolean default true) returns boolean language sql as $$
     with changed as (update jobs.queue q set paused = pause.paused where q.name = pause.queue and q.paused <> pause.paused returning jobs.notify_workers(q.name))
     select exists (select from changed) from jobs.require_local_queue(pause.queue, null)
+$$;
+
+create or replace function jobs.retire(queue text) returns boolean language sql as $$
+    with held as (select q.name from jobs.queue q where q.name = retire.queue and not q.retired for update),
+         changed as (update jobs.queue q set retired = true, paused = false from held h where q.name = h.name returning jobs.notify_workers(q.name))
+    select exists (select from changed) from jobs.find_queue(retire.queue)
 $$;
 
 create or replace function jobs.forget_destination(name text) returns void language plpgsql as $$
