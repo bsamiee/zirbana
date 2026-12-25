@@ -64,7 +64,22 @@ impl DnsError {
     pub fn status(&self) -> Option<StatusCode> { self.answered().and_then(ProviderError::status) }
 
     #[must_use]
-    pub fn retry_after(&self) -> Option<Duration> { self.answered().and_then(ProviderError::retry_after) }
+    pub fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Unfinished { progress: Progress::Pending { after }, .. } => *after,
+            _ => self.answered().and_then(ProviderError::retry_after),
+        }
+    }
+
+    #[must_use]
+    pub fn is_pending(&self) -> bool {
+        match self {
+            Self::Unfinished { progress, .. } => progress.is_pending(),
+            Self::Unconfirmed { .. } => true,
+            Self::Provider(source) => source.retry_after().is_some(),
+            Self::Protocol { .. } | Self::Exchange { .. } | Self::Refused { .. } | Self::Stale(_) | Self::Partial { .. } => false,
+        }
+    }
 
     fn answered(&self) -> Option<&ProviderError> {
         match self {

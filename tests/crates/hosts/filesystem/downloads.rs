@@ -4,7 +4,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use hmac_sha256::Hash;
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -45,7 +45,7 @@ async fn a_program_is_installed_once_and_a_wrong_digest_leaves_it_in_place() -> 
     let folder = TempDir::new()?;
     let program = folder.path().join("bin/tool");
     served(b"tool\n", 2, async |url| {
-        let release = Download { url, sha256: Hash::hash(b"tool\n") };
+        let release = Download { url, sha256: Sha256::digest(b"tool\n").into() };
         release.install(Artifact::Executable(&program)).await?;
         release.install(Artifact::Executable(&program)).await?;
         let other = Download { url, sha256: [7; 32] }.install(Artifact::Executable(&program)).await;
@@ -64,7 +64,7 @@ async fn an_archive_is_placed_only_with_the_program_it_promises() -> Result<(), 
         let body = archive(member, mode)?;
         let root = folder.path().join("release");
         let artifact = Artifact::Archive { root: &root, executable: Path::new("bin/tool") };
-        served(&body, 1, async |url| Download { url, sha256: Hash::hash(&body) }.install(artifact).await).await
+        served(&body, 1, async |url| Download { url, sha256: Sha256::digest(&body).into() }.install(artifact).await).await
     };
     assert_matches!(installed("bin/tool", 0o644).await?, Err(DownloadError::MissingExecutable { .. }));
     assert!(!fs_err::exists(folder.path().join("release/bin"))?);

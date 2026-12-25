@@ -16,7 +16,6 @@ pub enum Directory {
     Fixture,
     Store,
     Readings,
-    Snapshots,
     Checkouts,
     Lima,
 }

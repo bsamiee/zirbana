@@ -7,9 +7,9 @@ use google_cloud_compute_v1::model::networks::{AddPeeringRequest, RemovePeeringR
 use google_cloud_compute_v1::model::subnetwork::State as SubnetworkState;
 use google_cloud_compute_v1::model::{self, NetworkPeering, NetworksAddPeeringRequest, NetworksRemovePeeringRequest, Subnetwork};
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{Kind, Mutation, Native, last, resource_path};
+use zirbana_accounts::compute_engine::{Mutation, Native, last, region_of, resource_path};
 use zirbana_accounts::google::Project;
-use zirbana_accounts::{Discovery, Location, Observation, Operation, Progress, Provider, ProviderError, Refusal, Submission, Supplier};
+use zirbana_accounts::{Discovery, Kind, Observation, Operation, Provider, ProviderError, Refusal, Submission, Supplier};
 
 use super::{NAME, Networks, named, named_owner};
 use crate::resources::{Connection, Network, Peering, Segment, State, Subnet};
@@ -35,23 +35,30 @@ impl Networks for Project {
 // --- [NETWORKS]
 
 #[async_trait]
-impl Kind for Network {
+impl Kind<Project> for Network {
     type Native = model::Network;
 
-    const PREFIX: &'static str = NAME;
+    const ENDPOINT: &'static str = NAME;
+    const MARKS: bool = false;
 
     async fn observe(_: &Project, native: model::Network) -> Result<Observation<Self>, ProviderError> { native.observation(true, Self::default()) }
 
-    async fn body(_: &Project, _: &str, _: &NetworkSpec, owner: Uuid) -> Result<model::Network, ProviderError> { Ok(model::Network::new().set_description(owner).set_auto_create_subnetworks(false)) }
+    async fn create(project: &Project, _: &NetworkSpec, owner: Uuid) -> Result<Submission, ProviderError> {
+        project.insert(named(owner), model::Network::new().set_description(owner).set_auto_create_subnetworks(false)).await
+    }
 }
 
 #[async_trait]
-impl Kind for Subnet {
+impl Kind<Project> for Subnet {
     type Native = Subnetwork;
 
-    const PREFIX: &'static str = NAME;
+    const ENDPOINT: &'static str = NAME;
+    const MARKS: bool = false;
 
-    fn location(project: &Project, wanted: &Segment<'_>) -> Location { Location { region: wanted.location.map(str::to_owned).or_else(|| project.location.region.clone()), zone: None } }
+    fn id(project: &Project, wanted: &Segment<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
+        let region = wanted.location.map_or_else(|| region_of(project, &project.location), Ok)?;
+        Ok(Some(format!("projects/{}/regions/{region}/subnetworks/{}", project.id, named(owner))))
+    }
 
     async fn observe(_: &Project, native: Subnetwork) -> Result<Observation<Self>, ProviderError> {
         let own = [&native.ip_cidr_range, &native.internal_ipv_6_prefix, &native.external_ipv_6_prefix].into_iter().flatten();
@@ -62,8 +69,9 @@ impl Kind for Subnet {
         native.observation(ready, Self { network, prefixes, location: last(native.region.as_deref()), default: false })
     }
 
-    async fn body(_: &Project, _: &str, wanted: Segment<'_>, owner: Uuid) -> Result<Subnetwork, ProviderError> {
-        Ok(Subnetwork::new().set_description(owner).set_network(wanted.network).set_ip_cidr_range(wanted.prefix.to_string()))
+    async fn create(project: &Project, wanted: Segment<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
+        let id = <Self as Kind<Project>>::id(project, &wanted, owner)?.unwrap_or_default();
+        project.insert(id, Subnetwork::new().set_description(owner).set_network(wanted.network).set_ip_cidr_range(wanted.prefix.to_string())).await
     }
 }
 
@@ -89,7 +97,7 @@ impl Supplier<Peering> for Project {
         let name = named(owner);
         let peering = NetworkPeering::new().set_name(&name).set_network(wanted.remote).set_exchange_subnet_routes(true);
         let call = AddPeeringRequest::new().set_network(model::Network::path(self, &self.location, wanted.network)?.name);
-        let operation = call.set_body(NetworksAddPeeringRequest::new().set_network_peering(peering)).submit(self, Uuid::new_v4()).await?;
+        let operation = call.set_body(NetworksAddPeeringRequest::new().set_network_peering(peering)).submit(self).await?;
         Ok(Submission::new(format!("{}/{name}", wanted.network), operation))
     }
 
@@ -97,12 +105,10 @@ impl Supplier<Peering> for Project {
 
     async fn apply(&self, _: &Observation<Peering>, _: &Connection<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Ok(None) }
 
-    async fn delete(&self, found: &Observation<Peering>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    async fn delete(&self, found: &Observation<Peering>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let call = RemovePeeringRequest::new().set_network(model::Network::path(self, &self.location, &found.observed.network)?.name);
-        call.set_body(NetworksRemovePeeringRequest::new().set_or_clear_name(found.name.clone())).submit(self, request).await.map(Some)
+        call.set_body(NetworksRemovePeeringRequest::new().set_or_clear_name(found.name.clone())).submit(self).await.map(Some)
     }
-
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> { self.client.status(operation).await }
 }
 
 fn peering(network: &str, native: &NetworkPeering) -> Observation<Peering> {
