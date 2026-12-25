@@ -83,6 +83,10 @@ impl App {
         }
     }
 
+    pub(crate) fn queues(&self) -> impl Iterator<Item = (&Key, Role, Address)> + Clone {
+        self.resources.iter().filter_map(|(key, request)| Some((key, request.queue_role()?, request.address(&self.id, key))))
+    }
+
     pub(crate) fn request_site(&self, key: &Key) -> Site { Site::from(&self.id).key("resources").key(key) }
 
     #[must_use]
@@ -205,6 +209,12 @@ pub(crate) fn check(apps: &[App]) -> Vec<Refusal> {
             let ready = process.keep.ready.as_ref().map(|_| at.keys(&["keep", "ready"]).refuse("a task is ready when it exits"));
             [unseeded, port, ready].into_iter().flatten()
         });
+        let kept = app.processes.iter().filter(|(_, process)| !process.run.is_task()).filter_map(|(name, process)| {
+            let reason = process.keep.ready.as_ref()?.unanswered(app.serving_port(process))?;
+            Some(root.key("processes").key(name).keys(&["keep", "ready"]).refuse(format!("the process {reason}")))
+        });
+        let served = app.processes.iter().filter(|(_, process)| matches!(app.source, Source::Files(_)) && process.entry.is_some());
+        let served = served.map(|(name, _)| root.key("processes").key(name).key("entry").refuse("a file server runs its own program"));
         let requests = app.resources.iter().filter_map(|(key, request)| match request {
             Request::Postgres(Postgres { queries: Some(_), .. }) if !matches!(&app.source, Source::Base(Base::Node(_) | Base::Python(_))) =>
                 Some(app.request_site(key).keys(&["postgres", "queries"]).refuse("named SQL queries require a Node or Python application")),
@@ -222,7 +232,7 @@ pub(crate) fn check(apps: &[App]) -> Vec<Refusal> {
         let unsafe_numbers = app.settings.iter().filter_map(|(key, value)| if let Setting::Plain(value) = value { Some(setting(key).refuse(app.unreadable(value)?)) } else { None });
         let owned = app.source.base().into_iter().flat_map(|base| base.package().env.keys()).filter(|name| [SOURCE, SOURCE_DATE_EPOCH].contains(&name.as_ref()));
         let owned = owned.map(|name| root.key("source").refuse(format!("the engine sets `{name}` in every build")));
-        variables.into_iter().chain(keys).chain(members).chain(owned).chain(databases).chain(tasks).chain(requests).chain(unpublished).chain(unsafe_numbers).collect_vec()
+        variables.into_iter().chain(keys).chain(members).chain(owned).chain(databases).chain(tasks).chain(kept).chain(served).chain(requests).chain(unpublished).chain(unsafe_numbers).collect_vec()
     });
     within.chain(check_sharing(apps, &Subject::Backend)).chain(folders).collect()
 }
