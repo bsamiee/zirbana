@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::error::Report;
 
 use futures::future::Either;
-use futures::{StreamExt, stream};
-use jsonrpsee_types::{ErrorCode, ErrorObjectOwned, Id};
+use futures::{FutureExt, StreamExt};
+use jsonrpsee_types::{ErrorCode, ErrorObjectOwned};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -15,12 +15,14 @@ use tokio::time::timeout;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_util::sync::CancellationToken;
 
-use super::connections::{Requests, disconnected, framed};
+use super::connections::{Call, Requests};
 use crate::client::{Handle, Lease, LeaseRequest, Return};
 use crate::protocol::{self, Method};
 use crate::{LeaseError, LeaseKey};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [SERVER]
 
 #[derive(Debug, Clone, Copy)]
 pub struct Exclusive {
@@ -50,70 +52,39 @@ impl Exclusive {
         V: Serialize,
         E: core::error::Error,
     {
-        let Self { concurrency, frame_limit: limit, max_pending } = self;
-        let (acquiring, releasing, requests) = (Semaphore::new(concurrency.get()), Semaphore::new(concurrency.get()), Requests::default());
-        let keep = async |id: Id<'static>, handle: Handle, request: LeaseRequest<R>, cancelled: CancellationToken, answer: oneshot::Sender<_>, returns: mpsc::UnboundedReceiver<oneshot::Sender<_>>| {
-            let ttl = request.ttl_ms.map_or(Duration::MAX, |ttl| Duration::from_millis(ttl.get()));
-            let acquired = {
-                let _slot = cancelled.run_until_cancelled(acquiring.acquire()).await?;
-                acquire(request, cancelled.clone()).await
-            };
-            let (granted, resource) = match acquired {
-                Ok((resource, values)) => (protocol::success(&id, &Lease { handle, values }, limit), Some(resource)),
-                Err(error) => (Err(failure(handle, Method::Fixture, &error)), None),
-            };
-            let lifetime = granted.as_ref().map_or(Duration::ZERO, |_| ttl);
-            drop(answer.send(granted));
-            let mut resource = resource?;
-            let ending = stream::once(timeout(lifetime, cancelled.cancelled())).map(|_| None);
-            let mut attempts = pin!(stream::select(UnboundedReceiverStream::new(returns).map(Some), ending).take_until(requests.closed.cancelled()));
-            loop {
-                let attempt = attempts.next().await;
-                let _slot = releasing.acquire().await;
-                match (release(&mut resource).await, attempt) {
-                    (Ok(()), _) => break None,
-                    (Err(error), None) => break Some((handle, resource, error)),
-                    (Err(error), Some(refuse)) => {
-                        let refusal = failure(handle, Method::Release, &error);
-                        drop(refuse.map(|refuse| refuse.send(refusal)));
-                    }
-                }
-            }
-        };
+        let requests = Requests::new(self.frame_limit, self.max_pending, true);
+        let slots = || Semaphore::new(self.concurrency.get());
+        let provider = Provider { acquire, release, acquiring: slots(), releasing: slots(), closed: &requests.closed };
         let (accepted, accepting) = mpsc::unbounded_channel();
         let (mut held, mut next) = (BTreeMap::<Handle, mpsc::UnboundedSender<_>>::new(), NonZero::<u64>::MIN);
-        let (sink, lines) = framed(stream, limit, None).split();
-        let answers = requests.answers(lines, (limit, concurrency.saturating_add(max_pending.get()).get()), |method, params, id, cancelled| match method {
+        let answers = requests.serve(stream, None, Some(key), |method, params, call| match method {
             Method::Fixture => {
                 let (handle, request) = (Handle(next), protocol::params(params, &decode)?);
-                let ((answer, answered), (returning, returns)) = (oneshot::channel(), mpsc::unbounded_channel());
+                let ((answer, answered), (returning, returns), cancelled) = (oneshot::channel(), mpsc::unbounded_channel(), call.cancelled.clone());
                 next = next.saturating_add(1);
                 held.retain(|_, lease| !lease.is_closed());
                 held.insert(handle, returning);
-                accepted.send(keep(id.clone(), handle, request, cancelled.clone(), answer, returns)).unwrap_or_default();
+                accepted.send(provider.keep(Allocation { handle, request, call, answer, returns })).unwrap_or_default();
                 Ok(Either::Left(async move {
-                    let granted = tokio::select! {
+                    tokio::select! {
                         biased;
-                        () = cancelled.cancelled() => None,
-                        granted = answered => granted.ok(),
-                    };
-                    granted.unwrap_or_else(|| Err(protocol::cancelled()))
+                        () = cancelled.cancelled() => Err(protocol::cancelled()),
+                        granted = answered => granted.map_err(|_| protocol::cancelled()).flatten(),
+                    }
                 }))
             }
             Method::Release => {
                 let Return { handle } = protocol::fields(params)?;
-                let ((refuse, refused), id) = (oneshot::channel(), id.clone());
+                let (refuse, refused) = oneshot::channel();
                 held.get(&handle).and_then(|lease| lease.send(refuse).ok()).ok_or_else(|| protocol::invalid("handle"))?;
-                Ok(Either::Right(async move { refused.await.map_or_else(|_| protocol::success(&id, &(), limit), Err) }))
+                Ok(Either::Right(async move { refused.await.map_or_else(|_| call.success(&()), Err) }))
             }
             _ => Err(ErrorCode::MethodNotFound.into()),
         });
-        let greeting = Id::Number(0);
-        let greeting = stream::once(ready(protocol::response(&greeting, protocol::success(&greeting, key, limit), limit)));
         let serving = async {
             let result = tokio::select! {
                 biased;
-                served = greeting.chain(answers).forward(sink) => disconnected(served),
+                served = answers => served,
                 error = lost => Err(LeaseError::LeaseLost(Box::new(error))),
             };
             requests.closed.cancel();
@@ -123,6 +94,68 @@ impl Exclusive {
         let (result, mut unreleased) = tokio::join!(serving, keeping);
         unreleased.sort_by_key(|&(handle, ..)| handle);
         ExclusiveOutcome { result, unreleased }
+    }
+}
+
+// --- [ALLOCATIONS]
+
+struct Allocation<R> {
+    handle: Handle,
+    request: LeaseRequest<R>,
+    call: Call,
+    answer: oneshot::Sender<Result<String, ErrorObjectOwned>>,
+    returns: mpsc::UnboundedReceiver<oneshot::Sender<ErrorObjectOwned>>,
+}
+
+struct Provider<'server, A, D> {
+    acquire: A,
+    release: D,
+    acquiring: Semaphore,
+    releasing: Semaphore,
+    closed: &'server CancellationToken,
+}
+
+impl<A, D> Provider<'_, A, D> {
+    async fn keep<R, L, V, E>(&self, Allocation { handle, request, call, answer, mut returns }: Allocation<R>) -> Option<(Handle, L, E)>
+    where
+        A: AsyncFn(LeaseRequest<R>, CancellationToken) -> Result<(L, V), E>,
+        D: AsyncFn(&mut L) -> Result<(), E>,
+        V: Serialize,
+        E: core::error::Error,
+    {
+        let ttl = request.ttl_ms.map_or(Duration::MAX, |ttl| Duration::from_millis(ttl.get()));
+        let acquired = {
+            let _slot = call.cancelled.run_until_cancelled(self.acquiring.acquire()).await?;
+            (self.acquire)(request, call.cancelled.clone()).await
+        };
+        let (granted, resource) = match acquired {
+            Ok((resource, values)) => (call.success(&Lease { handle, values }), Some(resource)),
+            Err(error) => (Err(failure(handle, Method::Fixture, &error)), None),
+        };
+        let lifetime = granted.as_ref().map_or(Duration::ZERO, |_| ttl);
+        drop(answer.send(granted));
+        let mut resource = resource?;
+        let mut ended = pin!(timeout(lifetime, call.cancelled.cancelled()).fuse());
+        loop {
+            let (refuse, closed) = tokio::select! {
+                biased;
+                Some(refuse) = returns.recv() => (Some(refuse), false),
+                () = self.closed.cancelled() => (None, true),
+                _ = &mut ended => (None, false),
+            };
+            let released = {
+                let _slot = self.releasing.acquire().await;
+                (self.release)(&mut resource).await
+            };
+            match released {
+                Ok(()) => break None,
+                Err(error) if closed => break Some((handle, resource, error)),
+                Err(error) => {
+                    let refusal = failure(handle, Method::Release, &error);
+                    drop(refuse.map(|refuse| refuse.send(refusal)));
+                }
+            }
+        }
     }
 }
 
