@@ -1,7 +1,7 @@
 use core::future::poll_fn;
 use core::mem::DropGuard;
 use core::num::NonZero;
-use core::pin::pin;
+use core::pin::{Pin, pin};
 use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::collections::VecDeque;
@@ -14,7 +14,6 @@ use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Sig};
 use tokio::io::{AsyncRead, AsyncWrite, duplex, sink};
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_util::task::TaskTracker;
 use zirbana_terminal::TerminalError;
@@ -29,7 +28,7 @@ use crate::errors::{NoExitStatus, SshError};
 
 pub(crate) struct Sessions {
     limit: Option<Arc<Semaphore>>,
-    spare: Mutex<Option<JoinHandle<Result<DropGuard<Session, fn(Session)>, russh::Error>>>>,
+    spare: Mutex<Option<Pin<Box<dyn Future<Output = Result<DropGuard<Session, fn(Session)>, russh::Error>> + Send>>>>,
     closing: TaskTracker,
 }
 
@@ -210,8 +209,7 @@ impl Client {
             });
             let reserved = self.0.state.ended.run_until_cancelled(reserving).await;
             let (opening, is_spare) = reserved.and_then(Result::ok).ok_or_else(|| failed(russh::Error::Disconnect))?;
-            let opened = opening.await.unwrap_or(Err(russh::Error::Disconnect));
-            match opened {
+            match opening.await {
                 Ok(mut session) =>
                     if !is_spare || !session.is_closed() {
                         break session;
@@ -229,9 +227,9 @@ impl Client {
         Ok(session)
     }
 
-    fn opening(&self, permit: Option<OwnedSemaphorePermit>) -> JoinHandle<Result<DropGuard<Session, fn(Session)>, russh::Error>> {
+    fn opening(&self, permit: Option<OwnedSemaphorePermit>) -> Pin<Box<dyn Future<Output = Result<DropGuard<Session, fn(Session)>, russh::Error>> + Send>> {
         let Self(connection) = self.clone();
-        tokio::spawn(async move {
+        let opening = tokio::spawn(async move {
             connection.handle.channel_open_session().await.map(|channel| {
                 let (read, write) = channel.split();
                 let session = Session {
@@ -247,6 +245,7 @@ impl Client {
                 };
                 DropGuard::new(session, Session::abandon as fn(Session))
             })
-        })
+        });
+        Box::pin(async move { opening.await.unwrap_or(Err(russh::Error::Disconnect)) })
     }
 }

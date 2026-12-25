@@ -151,7 +151,7 @@ impl<'environment> Connections<'environment> {
             Some(Identity::Agent { key: stated, socket }) => {
                 let stated = stated.as_deref().map(|text| public_key(machine, text)).transpose()?;
                 let listing = timeout(machine.connection.timeout.into(), agent_identities(socket.as_deref().map(Path::new))).await;
-                let listed = listing.map_err(|elapsed| SshError::from(io::Error::from(elapsed))).flatten();
+                let listed = listing.map_err(|elapsed| russh::keys::Error::IO(elapsed.into())).flatten();
                 let held = listed.map_err(|error| unsupported(machine, format!("the SSH agent did not list its identities: {error}")))?;
                 let matching = held.into_iter().filter(|identity| stated.as_ref().is_none_or(|stated| stated.key_data() == identity.public_key().key_data()));
                 let certified = matching.sorted_by_key(|identity| matches!(identity, AgentIdentity::PublicKey { .. })).unique_by(|identity| identity.public_key().key_data().clone());
