@@ -10412,6 +10412,7 @@ dependencies = [
  "itertools 0.16.0",
  "microlp",
  "nonempty-collections",
+ "proptest",
  "rstest",
  "rust_decimal",
  "secrecy",
