@@ -94,7 +94,8 @@ impl Inputs<'_> {
         let (leaving, stranded) = self.free(state, effects.keys().cloned().collect(), &defaults);
         let gone = &(&leaving | &defaults) | &self.retiring();
         let refused = refused.into_iter().map(|(target, settlement)| {
-            let settlement = consumer(state, &target, &gone).map_or(settlement, |consumer| Settlement::Kept(needed_by(&consumer)));
+            let others = consumer(state, &target, &(&gone | &BTreeSet::from([target.clone()])));
+            let settlement = others.map_or(settlement, |consumer| Settlement::Kept(needed_by(&consumer)));
             Outcome { target: Target::Resource(target), settlement }
         });
         let retained = defaults.into_iter().filter(|subnet| !leaving.iter().any(|target| target.contains(subnet)));
