@@ -19,6 +19,8 @@ shop = app(
     settings={"region": "eu", "retries": 3, "beta": False},
     processes={"web": {"port": 3000}, "fill": {"run": {"seed": orders}}},
 )
+letters = queue("letters")
+mail = app("mail", node("./apps/mail"), resources={"letters": receive(letters)})
 primary = machine("primary", aws.ec2(instance_type="c8g.large", region="us-east-1", zone="us-east-1a"))
 
 production = environment(
@@ -27,13 +29,13 @@ production = environment(
     instance(
         "postgres",
         "accounts",
-        serves=[billing, invoices],
+        serves=[billing, letters],
         hosted=azure.flexible_server(subscription="data-team", region="westus2", tier="GeneralPurpose", size="Standard_D2s_v3"),
     ),
     place(billing, on=primary),
     route(shop["processes"]["web"]),
     zone=cloudflare.zone("example.com"),
-    apps=[billing, shop],
+    apps=[billing, shop, mail],
 )
 
 project = backend(
@@ -41,6 +43,7 @@ project = backend(
     billing,
     local(instance("postgres", "development", serves=[billing, shop])),
     shop,
+    mail,
     production,
     state=cloudflare.r2("studio-state"),
     hosted=[aws.object_storage(region="eu-west-1")],

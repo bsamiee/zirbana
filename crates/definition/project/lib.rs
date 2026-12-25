@@ -1,4 +1,4 @@
-#![feature(adt_const_params, default_field_values, macro_attr, macro_metavar_expr)]
+#![feature(adt_const_params, default_field_values, macro_attr, macro_metavar_expr, type_changing_struct_update)]
 
 pub mod app;
 pub mod container;

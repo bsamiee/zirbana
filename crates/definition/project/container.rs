@@ -9,7 +9,8 @@ use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_with::DeserializeAs;
 
-use crate::app::process::Supervision;
+use crate::app::process::{Attempts, Restart, Start, Supervision};
+use crate::errors::{Refusal, Site};
 use crate::names::ContainerVariable;
 use crate::quantities::{Duration, Size};
 use crate::reference::{Id, Kind, Origin, ResourceOptions};
@@ -50,6 +51,32 @@ pub struct Container<K = Supervision, O = (), I = Reference> {
     #[serde(skip_deserializing, skip_serializing_if = "is_undeclared")]
     #[schemars(skip)]
     pub on: O,
+}
+
+impl Container {
+    #[must_use]
+    pub fn supervision(&self) -> Supervision<Start, Restart> {
+        let (start, restart) = match self.lifetime {
+            Lifetime::Ephemeral => (Start::Manual, Restart::Never),
+            Lifetime::Expiring { .. } | Lifetime::Stable => (Start::Boot, Restart::Always),
+        };
+        Supervision { start: self.keep.start.unwrap_or(start), restart: self.keep.restart.unwrap_or(restart), ..self.keep.clone() }
+    }
+
+    pub(crate) fn check(&self, at: &Site) -> impl Iterator<Item = Refusal> + use<> {
+        let Supervision { start, restart, attempts, ready, .. } = self.supervision();
+        let started = match (start, restart) {
+            (Start::Login, _) => Some("starts at `login`, which Docker does not know. State `boot` or `manual`"),
+            (Start::Boot, Restart::Never | Restart::OnFailure) => Some("starts at `boot`, which Docker does for a container that restarts `always`. State `start` as `manual`"),
+            (Start::Boot, Restart::Always) | (Start::Manual, _) => None,
+        };
+        let restarted = (self.lifetime == Lifetime::Ephemeral && restart != Restart::Never).then_some("is ephemeral and restarts `never`");
+        let counted = (matches!(attempts, Attempts::Count(_)) && restart != Restart::OnFailure).then_some("counts attempts, which Docker does when `restart` is `on-failure`");
+        let ready = ready.and_then(|ready| ready.unanswered(self.port));
+        let faults = [("start", started), ("restart", restarted), ("attempts", counted), ("ready", ready)];
+        let (id, keep) = (self.id.clone(), at.key("keep"));
+        faults.into_iter().filter_map(move |(field, reason)| Some(keep.key(field).refuse(format!("`{id}` {}", reason?))))
+    }
 }
 
 #[record]
