@@ -273,7 +273,7 @@ async fn refer(account: &Subscription, kind: ResourceType, holder: &str, subnet:
 // --- [OBSERVATIONS]
 
 fn observed<T>(native: Native<Value>, observed: T) -> Result<Observation<T>, ProviderError> {
-    let Provisioned { provisioning_state, resource_guid } = found.decode()?;
+    let Provisioned { provisioning_state, resource_guid } = native.decode()?;
     let id = native.path()?.to_ascii_lowercase();
     let guid = resource_guid.or_else(|| Some(id.clone()));
     let found = Native { id: Some(id), ..native }.observe(guid, provisioning_state.as_ref(), observed)?;
