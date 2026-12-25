@@ -6,7 +6,8 @@ use core::task::{Context, Poll, Waker};
 use core::time::Duration;
 use std::collections::VecDeque;
 use std::ffi::OsStr;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::nonpoison::Mutex;
+use std::sync::{Arc, Weak};
 
 use nix::sys::signal::Signal;
 use russh::client::{Config, Msg};
@@ -192,7 +193,6 @@ impl Client {
     pub(crate) async fn session(&self) -> Result<DropGuard<Session, fn(Session)>, SshError> {
         let failed = |source| self.failure("open a session", source);
         let Sessions { limit, spare, .. } = &self.0.sessions;
-        let held = || spare.lock().unwrap_or_else(PoisonError::into_inner);
         let session = loop {
             let mut acquiring = pin!(async {
                 match limit {
@@ -201,7 +201,7 @@ impl Client {
                 }
             });
             let reserving = poll_fn(|cx| {
-                let mut waiting = held();
+                let mut waiting = spare.lock();
                 match waiting.take() {
                     Some(opening) => Poll::Ready(Ok((opening, true))),
                     None => acquiring.as_mut().poll(cx).map_ok(|permit| (self.opening(permit), false)),
@@ -214,11 +214,11 @@ impl Client {
                     if !is_spare || !session.is_closed() {
                         break session;
                     },
-                Err(russh::Error::ChannelOpenFailure(_)) if is_spare || held().is_some() => (),
+                Err(russh::Error::ChannelOpenFailure(_)) if is_spare || spare.lock().is_some() => (),
                 Err(source) => return Err(failed(source)),
             }
         };
-        let mut next = held();
+        let mut next = spare.lock();
         if next.is_none()
             && let Ok(permit) = limit.clone().map(Semaphore::try_acquire_owned).transpose()
         {
