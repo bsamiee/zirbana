@@ -21,8 +21,9 @@ async fn preview(host: &Host, environment: &Target) -> Result<String, Deployment
 - Name apps in `Apps` to plan and apply those alone. An empty set covers the environment
 - `rollout::apply` plans and applies a change from the document
 - `plan::Proposal::prepare` keeps a named deployment in memory. Read `report()` and consume the proposal with `apply` in the same process
-- Save any complete plan from `Plan::executable`. Read as `plan::Executable` and call `apply` to start or resume
-- Pass `true` to `inspect` when saving, which publishes the captured source a second runner needs
+- Pass `true` to `inspect` to save a plan. A complete one is in `Plan::executable`, and the captured source a second runner needs is published. Read it as `plan::Executable` and call `apply` to start or resume
+- A saved plan carries its release. While that release is unfinished, `apply` continues what its own run did. Once it is applied, each live change is refused by address and reason
+- `Plan::executable` stays out of the JSON of a report. Before the first apply of an environment it holds the key of the digests in it, so keep that file as you keep the state
 - `rollback` and `retirement` support saved plans. A rollback applies recorded releases of the apps
 - `continuity` archives and restores data separately
 - `requests` states each operation once, with its arguments and answer. The CLI and the MCP server read their commands and tools from `requests::each`

@@ -185,17 +185,25 @@ snapshots:
 		"dedupeInjectedDeps": true,
 		"excludeLinksFromLockfile": false,
 		"linkWorkspacePackages": false,
+		"catalogs": {
+			"default": {
+				"@opentelemetry/api": "1.10.0",
+				"@types/node": "26.6.12",
+				"postgres": "4.3.0",
+				"typescript": "7.2.0-dev.20261217.1",
+			},
+		},
 	},
 
 	"projects": {
 		".": {
 			"devDependencies": {
-				"@opentelemetry/api": "1.10.0",
-				"@types/node": "26.6.12",
+				"@opentelemetry/api": "catalog:",
+				"@types/node": "catalog:",
 				"oxlint": "1.99.0",
 				"oxlint-tsgolint": "7.1.2000",
-				"postgres": "4.3.0",
-				"typescript": "7.2.0-dev.20261217.1",
+				"postgres": "catalog:",
+				"typescript": "catalog:",
 				"zirbana": "workspace:*",
 			},
 		},
@@ -209,10 +217,10 @@ snapshots:
 		"sdks/typescript/zirbana": {
 			"name": "zirbana",
 			"devDependencies": {
-				"@opentelemetry/api": "1.10.0",
-				"@types/node": "26.6.12",
-				"postgres": "4.3.0",
-				"typescript": "7.2.0-dev.20261217.1",
+				"@opentelemetry/api": "catalog:",
+				"@types/node": "catalog:",
+				"postgres": "catalog:",
+				"typescript": "catalog:",
 			},
 		},
 	},

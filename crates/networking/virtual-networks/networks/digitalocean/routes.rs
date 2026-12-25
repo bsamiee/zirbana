@@ -1,4 +1,3 @@
-use core::future::ready;
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
@@ -39,17 +38,17 @@ impl Supplier<RouteTable> for Team {
     fn list(&self) -> Discovery<'_, RouteTable> {
         let tables = Supplier::<Subnet>::list(self).map_ok(async |subnet| {
             let found = table(self, &subnet.observed.network, &subnet.identity.id, None).await;
-            found.map(|found| found.map(|found| Observation { location: subnet.location, ..found }))
+            found.map(|found| Observation { location: subnet.location, ..found })
         });
-        tables.try_buffered(CONCURRENT_READS).try_filter_map(|found| ready(Ok(found))).boxed()
+        tables.try_buffered(CONCURRENT_READS).boxed()
     }
 
     async fn recover(&self, wanted: &Routing<'_>, owner: Uuid) -> Result<Option<Observation<RouteTable>>, ProviderError> {
-        Ok(table(self, wanted.network, wanted.subnet, Some((owner, wanted))).await?.and_then(|found| held(found, wanted, PROVIDER)))
+        Ok(held(table(self, wanted.network, wanted.subnet, Some((owner, wanted))).await?, wanted, PROVIDER))
     }
 
     async fn create(&self, wanted: Routing<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let found = table(self, wanted.network, wanted.subnet, Some((owner, &wanted))).await?.ok_or_else(|| PROVIDER.refuse(wanted.subnet, Refusal::Absent))?;
+        let found = table(self, wanted.network, wanted.subnet, Some((owner, &wanted))).await?;
         Supplier::<RouteTable>::apply(self, &found, &wanted, owner).await.map(|operation| Submission::new(wanted.subnet, operation))
     }
 
@@ -58,14 +57,13 @@ impl Supplier<RouteTable> for Team {
     async fn apply(&self, found: &Observation<RouteTable>, wanted: &Routing<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let table = &found.observed;
         let path = ["vpcs", wanted.network, "subnets", wanted.subnet, "routes"];
-        let targets = wanted.routes.values().map(|hop| match hop {
-            Some(NextHop::Machine(id)) => Ok(Some(format!("{DROPLET}:{id}"))),
-            Some(NextHop::NatGateway(id)) => Ok(Some(format!("{NAT_GATEWAY}:{id}"))),
-            Some(_) => Err(PROVIDER.refuse(wanted.subnet, Refusal::Unsupported("a route needs a machine or NAT gateway"))),
-            None => Ok(None),
-        });
-        let targets = targets.collect::<Result<Vec<_>, _>>()?;
-        let writes = wanted.routes.iter().zip(&targets).map(async |((destination, hop), target)| {
+        let writes = wanted.routes.iter().map(async |(destination, hop)| {
+            let target = match hop {
+                Some(NextHop::Machine(id)) => Some(format!("{DROPLET}:{id}")),
+                Some(NextHop::NatGateway(id)) => Some(format!("{NAT_GATEWAY}:{id}")),
+                Some(_) => return Err(PROVIDER.refuse(wanted.subnet, Refusal::Unsupported("a route needs a machine or NAT gateway"))),
+                None => None,
+            };
             let leads = |route: &Route| route.destination == *destination && route.next_hop == *hop;
             match (table.at(*destination), target) {
                 (route, Some(_)) if route.map_or_else(|| table.inherited.iter().any(leads), leads) => Ok(()),
@@ -85,7 +83,7 @@ impl Supplier<RouteTable> for Team {
     }
 }
 
-async fn table(team: &Team, network: &str, subnet: &str, asked: Option<(Uuid, &Routing<'_>)>) -> Result<Option<Observation<RouteTable>>, ProviderError> {
+async fn table(team: &Team, network: &str, subnet: &str, asked: Option<(Uuid, &Routing<'_>)>) -> Result<Observation<RouteTable>, ProviderError> {
     let read = |Native { id, destination_cidr: destination, target_urns, modifiable }: Native| {
         let next_hop = target_urns.iter().exactly_one().ok().and_then(|urn| match urn.rsplit_once(':')? {
             (DROPLET, machine) => Some(NextHop::Machine(machine.to_owned())),
@@ -97,12 +95,10 @@ async fn table(team: &Team, network: &str, subnet: &str, asked: Option<(Uuid, &R
         let route = Route { destination, id, next_hop, owned, ready: true };
         if is_own { Either::Left(route) } else { Either::Right(route) }
     };
-    let natives = present(team.client.list(["vpcs", network, "subnets", subnet, "routes"], []).await)?;
-    Ok(natives.map(|natives| {
-        let (routes, inherited): (BTreeSet<_>, BTreeSet<_>) = natives.into_iter().partition_map(read);
-        let owner = asked.filter(|_| routes.iter().any(|route| route.owned)).map(|(owner, _)| Owner::Request(owner));
-        Observation::new(subnet, subnet, owner, true, RouteTable { network: network.to_owned(), subnets: [subnet.to_owned()].into(), routes, inherited })
-    }))
+    let natives = present(team.client.list(["vpcs", network, "subnets", subnet, "routes"], []).await)?.unwrap_or_default();
+    let (routes, inherited): (BTreeSet<_>, BTreeSet<_>) = natives.into_iter().partition_map(read);
+    let owner = asked.filter(|_| routes.iter().any(|route| route.owned)).map(|(owner, _)| Owner::Request(owner));
+    Ok(Observation::new(subnet, subnet, owner, true, RouteTable { network: network.to_owned(), subnets: [subnet.to_owned()].into(), routes, inherited }))
 }
 
 #[async_trait]

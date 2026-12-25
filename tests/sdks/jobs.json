@@ -172,6 +172,21 @@
   ],
   "asked": [
     {
+      "name": "a step runs its effect once and gives back what the engine recorded",
+      "turns": [
+        {
+          "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "step": "quote", "returns": { "amount": 9 } }, { "step": "mail", "returns": null }]] } }],
+          "worker": [{ "step": { "delivery": "a1", "name": "quote" } }]
+        },
+        { "engine": [{ "recorded": { "delivery": "a1", "result": { "amount": 7 } } }], "worker": [{ "step": { "delivery": "a1", "name": "mail" } }] },
+        { "engine": [{ "recorded": { "delivery": "a1" } }], "worker": [{ "step": { "delivery": "a1", "name": "mail", "result": null } }] },
+        { "engine": [{ "recorded": { "delivery": "a1", "result": null } }], "worker": [{ "id": "a", "delivery": "a1", "outcome": "completed" }] },
+        { "engine": ["shutdown"], "worker": [] }
+      ],
+      "effects": ["mail"],
+      "results": [{ "amount": 7 }, null]
+    },
+    {
       "name": "a step whose effect fails ends the attempt with the reason",
       "turns": [
         {

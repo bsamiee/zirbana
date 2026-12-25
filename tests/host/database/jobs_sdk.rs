@@ -1,6 +1,7 @@
 use core::time::Duration;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
 use std::process::Stdio;
 
 use rstest::rstest;
@@ -21,7 +22,7 @@ const LOCAL: (&str, &str) = ("uploads", "jobs.job");
 const PATIENCE: Duration = Duration::from_secs(30);
 const REMOTE: (&str, &str) = ("transcoded", "jobs.outbox");
 
-const TYPESCRIPT: [&str; 4] = [
+const TYPESCRIPT: &[&str] = &[
     "node",
     "--input-type=module",
     "--eval",
@@ -40,8 +41,9 @@ await work({ role: 'receiver', name: 'uploads', url, poolUrl: url }, async job =
         if (job.attempt === 1) process.kill(process.pid, 'SIGKILL');
     });
 }, { engine: new Engine({ executable }), retry: { initial: '10ms' } });",
+    "--",
 ];
-const PYTHON: [&str; 4] = [
+const PYTHON: &[&str] = &[
     concat!(env!("CARGO_MANIFEST_DIR"), "/../.venv/bin/python"),
     "-B",
     "-c",
@@ -76,6 +78,39 @@ async def handle(job):
 
 queue = SimpleNamespace(role='receiver', name='uploads', url=url, pool_url=url)
 asyncio.run(work(queue, handle, engine=Engine(executable=executable), retry={'initial': timedelta(milliseconds=10)}))",
+];
+
+const CSHARP: &[&str] = &["dotnet", "bin/Debug/net11.0/Worker.dll"];
+const CSHARP_FILES: [(&str, &str); 2] = [
+    (
+        "Worker.csproj",
+        concat!(
+            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net11.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+            <ItemGroup><ProjectReference Include=""#,
+            env!("CARGO_MANIFEST_DIR"),
+            r#"/../sdks/dotnet/Zirbana.Engine/Zirbana.Engine.csproj" /></ItemGroup></Project>"#
+        ),
+    ),
+    (
+        "Program.cs",
+        r#"using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Zirbana;
+
+QueueConnection queue = new("postgres", args[0], args[0], "uploads", false);
+using CancellationTokenSource stop = new();
+using PosixSignalRegistration drain = PosixSignalRegistration.Create(PosixSignal.SIGTERM, signal => { signal.Cancel = true; stop.Cancel(); });
+WorkerOptions options = new() { Retry = new(Initial: TimeSpan.FromMilliseconds(10)) };
+await new Engine { Executable = args[1] }.WorkAsync(queue, async (job, cancelled) =>
+{
+    if (job.Payload.GetProperty("kind").GetString() == "reject") return Outcome.Failed("no such upload");
+    if (job.Payload.GetProperty("kind").GetString() == "settle") return Outcome.Completed;
+    await File.AppendAllTextAsync(args[2], "charge 7\n", cancelled);
+    if (job.Attempt == 1) Process.GetCurrentProcess().Kill();
+    return Outcome.Completed;
+}, options, stop.Token);
+"#,
+    ),
 ];
 
 async fn publish((queue, table): (&str, &str), body: &str) -> Result<(), Failed> {
@@ -289,30 +324,36 @@ async fn values_outside_jsonb_abort_the_order_at_either_destination(#[case] queu
 }
 
 #[rstest]
-#[case::typescript("typescript", TYPESCRIPT)]
-#[case::python("python", PYTHON)]
+#[case::typescript("typescript", TYPESCRIPT, "quote\ncharge 7\ncharge 7\n")]
+#[case::python("python", PYTHON, "quote\ncharge 7\ncharge 7\n")]
+#[case::csharp_without_steps("csharp", CSHARP, "charge 7\ncharge 7\n")]
 #[tokio::test]
-async fn a_killed_worker_resumes_after_its_last_recorded_step_and_every_job_ends_once(#[case] language: &str, #[case] command: [&str; 4]) -> Result<(), Failed> {
+async fn a_killed_worker_resumes_after_its_last_recorded_step_and_every_job_ends_once(#[case] language: &str, #[case] command: &[&str], #[case] effects: &str) -> Result<(), Failed> {
     const ENDED: &str = "SELECT message->>'kind', outcome::text, failure, attempt FROM jobs.job WHERE finished_at IS NOT NULL ORDER BY enqueued_at";
     type Ended = Vec<(String, String, Option<String>, i32)>;
 
-    let [program, arguments @ ..] = command;
+    let (program, arguments) = command.split_first().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let (folder, sdk) = (TempDir::new()?, Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks")));
+    let home = if command == CSHARP { folder.path().to_owned() } else { sdk.join("typescript/zirbana") };
+    if command == CSHARP {
+        CSHARP_FILES.into_iter().try_for_each(|(file, text)| fs_err::write(folder.path().join(file), text))?;
+        Command::new("dotnet").args(["build", "--nologo", "--disable-build-servers"]).current_dir(folder.path()).status().await?.exit_ok().map_err(io::Error::other)?;
+    }
     Box::pin(on(language, async |server| {
         stored(server, language, async |pool| {
             for kind in ["settle", "reject", "steps"] {
                 Schema::default().send(pool, LOCAL.0, &NewJob::new(&json!({ "kind": kind }))?).await?;
             }
-            let (folder, mut url) = (TempDir::new()?, pool.connect_options().to_url_lossy());
+            let mut url = pool.connect_options().to_url_lossy();
             url.set_query(None);
             let log = folder.path().join("effects");
             let worker = || {
                 let mut started = Command::new(program);
-                started.args(arguments).args((program == "node").then_some("--")).args([url.as_str(), env!("CARGO_BIN_EXE_zirbana")]).arg(&log);
-                started.current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/typescript/zirbana"));
-                started.env("PYTHONPATH", concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/python/zirbana/python")).stdin(Stdio::null()).kill_on_drop(true).spawn()
+                started.args(arguments).args([url.as_str(), env!("CARGO_BIN_EXE_zirbana")]).arg(&log);
+                started.current_dir(&home).env("PYTHONPATH", sdk.join("python/zirbana/python")).stdin(Stdio::null()).kill_on_drop(true).spawn()
             };
             let killed = timeout(PATIENCE, worker()?.wait()).await??;
-            assert_eq!(killed.signal(), Some(Signal::KILL.as_raw()), "the first worker dies in the effect of its second step");
+            assert_eq!(killed.signal(), Some(Signal::KILL.as_raw()), "the first worker dies in the middle of its job");
 
             let mut second = worker()?;
             let ended = async {
@@ -334,7 +375,7 @@ async fn a_killed_worker_resumes_after_its_last_recorded_step_and_every_job_ends
                 row("reject", "failed", Some("no such upload"), 1),
                 row("steps", "done", None, 2)
             ]);
-            assert_eq!(fs_err::read_to_string(&log)?, "quote\ncharge 7\ncharge 7\n", "a recorded step gives its result back, and the one cut off runs again");
+            assert_eq!(fs_err::read_to_string(&log)?, effects, "a recorded step gives its result back, and the one cut off runs again");
             Ok(())
         })
         .await
