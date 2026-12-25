@@ -91,7 +91,20 @@ impl MonitoringStore {
 
     pub async fn pending(&self, destination: Option<&str>) -> Result<Vec<Queued<Notification>>, StoreError> { self.database.pending("alerts", destination).await }
 
-    pub async fn acknowledge(&self, notification: &Queued<Notification>) -> Result<(), StoreError> { self.database.settle(notification.sequence).await }
+    pub async fn acknowledge(&self, notification: &Queued<Notification>) -> Result<(), StoreError> {
+        let mut transaction = self.database.writer().await?.begin().await?;
+        sqlx::query(
+            "
+            UPDATE delivery SET settled = TRUE WHERE sequence = ?1;
+            DELETE FROM delivery WHERE (topic, destination, item -> 'alert') = (SELECT topic, destination, item -> 'alert' FROM delivery WHERE sequence = ?1)
+                AND (sequence < ?1 OR sequence = ?1 AND NOT item ->> 'firing');
+            ",
+        )
+        .bind(notification.sequence)
+        .execute(&mut *transaction)
+        .await?;
+        Ok(transaction.commit().await?)
+    }
 
     pub async fn deliver(&self, destination: &str, webhook: &Webhook) -> Result<Deliveries, StoreError> {
         let mut deliveries = Deliveries::default();

@@ -8,6 +8,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use axum::Router;
 use jiff::Timestamp;
 use reqwest::StatusCode;
+use sqlx::Connection;
+use sqlx_sqlite::{SqliteConnectOptions, SqliteConnection};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::task::JoinSet;
@@ -76,6 +78,21 @@ async fn an_alert_ends_when_its_rule_leaves_the_definition_and_waits_while_the_r
     assert_eq!(ended().await?, ["ticket"]);
     store.record_alerts("shop", &[], nothing(), &[], Timestamp::from_second(400_002)?).await?;
     assert_eq!(ended().await?, ["ticket", "page"], "a definition without rules ends its own alerts alone");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_incident_continues_in_a_file_whose_alert_table_an_earlier_release_declared() -> Result<(), Box<dyn Error>> {
+    let directory = TempDir::new()?;
+    let path = directory.path().join("checks.sqlite");
+    let alert = |firing| [Alert { identity: AlertIdentity { rule: "availability".to_owned(), subject: BTreeMap::new() }, firing: Some(firing), evidence: () }];
+    MonitoringStore::new(&path).record_alerts("shop", &["availability"], alert(true), &["oncall"], Timestamp::from_second(24)?).await?;
+    let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path)).await?;
+    sqlx::raw_sql("ALTER TABLE monitoring_alert DROP COLUMN definition").execute(&mut file).await?;
+    let store = MonitoringStore::new(&path);
+    assert_eq!(store.pending(None).await?.len(), 1, "the notification queued before is read");
+    store.record_alerts("shop", &["availability"], alert(false), &["oncall"], Timestamp::from_second(25)?).await?;
+    assert_eq!(store.pending(None).await?.iter().map(|held| held.item.firing).collect::<Vec<_>>(), [true, false]);
     Ok(())
 }
 

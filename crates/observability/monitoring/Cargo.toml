@@ -55,6 +55,7 @@ fs-err.workspace = true
 proptest.workspace = true
 rcgen.workspace = true
 rstest.workspace = true
+sqlx-sqlite.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt"] }
 
