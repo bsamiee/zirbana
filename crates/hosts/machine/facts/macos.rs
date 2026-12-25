@@ -64,7 +64,7 @@ pub(super) fn observe(machine: &Machine) -> Host {
                     device: disk.name().display().to_string(),
                     kind: disk.file_system().display().to_string(),
                     mount: disk.mount_point().to_owned(),
-                    options: if disk.is_read_only() { "ro" } else { "rw" }.to_owned(),
+                    read_only: disk.is_read_only(),
                     capacity_bytes: disk.total_space(),
                     free_bytes: disk.available_space(),
                     available_bytes: disk.available_space(),
