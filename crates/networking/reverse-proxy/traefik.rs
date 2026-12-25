@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::SignedDuration;
 
 use self::configuration::{ForwardingTimeouts, LoadBalancer, RespondingTimeouts, Router, Server, Service, Timeout, Tls, Transport, host_name, host_rule, routing_path, segment_rule};
+use sha2::{Digest, Sha256};
 use crate::routes::{Listener, Route, RouteError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -62,7 +63,7 @@ impl Routes {
                 path => Err(RouteError::Path { host: host.to_owned(), path: path.to_owned() }),
             }?;
             let (name, compared) = (host_name(host), routing_path(path));
-            let identified = |content: &[u8]| format!("{entry_point}_{name}_{}", hex::encode(hmac_sha256::Hash::hash(content)));
+            let identified = |content: &[u8]| format!("{entry_point}_{name}_{}", hex::encode(Sha256::digest(content)));
             let limit = response_timeout.filter(|limit| !limit.is_zero()).and_then(|limit| i64::try_from(limit.as_nanos()).ok());
             let response_header = limit.map(|nanos| Timeout(SignedDuration::from_nanos(nanos)));
             let limits = ForwardingTimeouts { response_header, idle_connection: Some(Timeout(SignedDuration::from_secs(1))) };
