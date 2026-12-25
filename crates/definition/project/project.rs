@@ -26,7 +26,7 @@ use crate::quantities::Duration;
 use crate::reference::{Address, Kind, Origin, ResourceOptions, Segment};
 use crate::resource::Request;
 use crate::resource::postgres::check_settings;
-use crate::schema::{Annotation, omit_null, builder, record};
+use crate::schema::{Annotation, builder, omit_null, record};
 use crate::telemetry::Telemetry;
 use crate::{app, environment, hosting, local};
 
@@ -43,7 +43,9 @@ impl Version {
 impl FromStr for Version {
     type Err = InvalidValue;
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> { (s == Self::VERSION).then_some(Self).ok_or_else(|| InvalidValue::new(format!("`{}`, the schema this engine reads. Install the SDK and the engine of one version", Self::VERSION), s)) }
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        (s == Self::VERSION).then_some(Self).ok_or_else(|| InvalidValue::new(format!("`{}`, the schema this engine reads. Install the SDK and the engine of one version", Self::VERSION), s))
+    }
 }
 
 #[record]

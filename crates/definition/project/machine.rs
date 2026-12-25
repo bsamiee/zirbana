@@ -117,7 +117,8 @@ impl Ssh {
 #[record(Default)]
 #[schemars(rename = "MachineConnection", description = "SSH authentication, host verification, and connection settings.")]
 pub struct Connection {
-    #[schemars(description = "Login on a provider's server. Defaults to `root`. AWS needs it stated. Azure, DigitalOcean and Google need one other than `root`, which Hostinger creates only by a post-install script.")]
+    #[schemars(description = "Login on a provider's server. Defaults to `root`. AWS needs it stated. Azure, DigitalOcean and Google need one other than `root`, \
+                              which Hostinger creates only by a post-install script.")]
     pub user: Option<UserName> = None,
     #[schemars(description = "SSH port on a provider's server. Defaults to 22. New servers listen on it from their first boot, on Hostinger only by a post-install script.")]
     pub port: Option<NonZero<u16>> = None,

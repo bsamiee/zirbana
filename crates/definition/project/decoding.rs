@@ -181,7 +181,9 @@ pub fn read<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_path_to_error:
     serde_path_to_error::deserialize(stated).map_err(|refused| serde_path_to_error::Error::new(refused.path().clone(), Error::custom(refused.into_inner())))
 }
 
-fn keyed<'de>(fields: Vec<(String, Json)>) -> MapDeserializer<'de, impl Iterator<Item = (Json, Json)>, Malformed> { MapDeserializer::new(fields.into_iter().map(|(key, value)| (Json::Key(key), value))) }
+fn keyed<'de>(fields: Vec<(String, Json)>) -> MapDeserializer<'de, impl Iterator<Item = (Json, Json)>, Malformed> {
+    MapDeserializer::new(fields.into_iter().map(|(key, value)| (Json::Key(key), value)))
+}
 
 fn form(expected: &dyn Expected) -> Cow<'static, str> {
     let stated = expected.to_string();
