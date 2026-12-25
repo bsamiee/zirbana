@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
 use aws_sdk_s3::types::{DefaultRetention, ObjectLockConfiguration, ObjectLockRetentionMode, ServerSideEncryption};
 use futures::{StreamExt, TryStreamExt, stream};
-use reqwest::{Method, RequestBuilder};
-use serde::de::{DeserializeOwned, IgnoredAny};
+use reqwest::{Method, RequestBuilder, Url};
+use serde::de::{DeserializeOwned, IgnoredAny, IntoDeserializer, value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
@@ -22,6 +22,8 @@ use crate::client::{AccessKey, ObjectStorage, settled};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Cloudflare;
+
+const HOST: &str = ".r2.cloudflarestorage.com";
 
 const RULE: &str = "retention";
 
@@ -60,7 +62,17 @@ impl Buckets {
             Jurisdiction::Default => account.clone(),
             restricted => format!("{account}.{restricted}"),
         };
-        Self { storage: ObjectStorage::cloudflare(&format!("https://{host}.r2.cloudflarestorage.com"), key), client, account, jurisdiction }
+        Self { storage: ObjectStorage::cloudflare(&format!("https://{host}{HOST}"), key), client, account, jurisdiction }
+    }
+
+    pub fn at(client: Client, endpoint: &str, key: AccessKey<'_>) -> Result<Self, ProviderError> {
+        let host = Url::parse(endpoint).ok().and_then(|url| url.host_str()?.strip_suffix(HOST).map(str::to_owned));
+        let named = host.and_then(|host| match host.split_once('.') {
+            None => Some((host, Jurisdiction::Default)),
+            Some((account, restricted)) => Some((account.to_owned(), Jurisdiction::deserialize(restricted.into_deserializer()).ok::<value::Error>()?)),
+        });
+        let (account, jurisdiction) = named.ok_or_else(|| PROVIDER.refuse(endpoint, Refusal::Invalid("an R2 endpoint is `https://<account>.r2.cloudflarestorage.com`, with the jurisdiction after the account")))?;
+        Ok(Self::new(client, account, jurisdiction, key))
     }
 }
 

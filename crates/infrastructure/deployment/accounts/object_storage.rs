@@ -15,9 +15,9 @@ use sqlx::postgres::PgConnectOptions;
 use tokio::sync::Mutex;
 use zirbana::hosting::HostedService;
 use zirbana::provider::Store;
-use zirbana_accounts::{Location, Provider, ProviderError, aws, azure, google};
+use zirbana_accounts::{Location, Provider, ProviderError, Supplier, aws, azure, google};
 use zirbana_backup::{Objects, S3};
-use zirbana_object_storage::buckets::backblaze::Buckets;
+use zirbana_object_storage::buckets::{Bucket, backblaze, cloudflare};
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
 use zirbana_state::{Postgres, StateFailure};
 
@@ -100,17 +100,17 @@ fn fixed(AccessKey { id, secret, session_token }: AccessKey<'_>) -> AwsCredentia
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Accounts {
-    pub(crate) async fn service_storage(&self, offering: &HostedService) -> Result<Option<ObjectStorage>, DeploymentError> {
+    pub(crate) async fn service_storage(&self, offering: &HostedService) -> Result<Option<Box<dyn Supplier<Bucket>>>, DeploymentError> {
         let accounts = self.scope(offering.credential_scope());
         Ok(match offering {
-            HostedService::AwsObjectStorage(spec) => Some(ObjectStorage::aws(&accounts.aws(&spec.region, offering).await?, Location { region: Some(spec.region.clone()), zone: None })),
+            HostedService::AwsObjectStorage(spec) => Some(Box::new(ObjectStorage::aws(&accounts.aws(&spec.region, offering).await?, Location { region: Some(spec.region.clone()), zone: None }))),
             HostedService::DigitaloceanSpaces(spec) => {
                 let [id, secret] = accounts.keys(SPACES, offering)?;
-                Some(ObjectStorage::digitalocean(&spec.region, AccessKey { id, secret, session_token: None }))
+                Some(Box::new(ObjectStorage::digitalocean(&spec.region, AccessKey { id, secret, session_token: None })))
             }
             HostedService::CloudflareR2 {} => {
                 let (endpoint, key) = accounts.r2(offering)?;
-                Some(ObjectStorage::cloudflare(endpoint, key))
+                Some(Box::new(cloudflare::Buckets::at(accounts.cloudflare(offering)?, endpoint, key)?))
             }
             HostedService::AwsRds(_) | HostedService::AzurePostgres(_) | HostedService::GoogleCloudSql(_) | HostedService::DigitaloceanPostgres(_) | HostedService::DopplerProject {} => None,
         })
@@ -148,7 +148,7 @@ impl Accounts {
             }
             Store::Backblaze(_) => {
                 let [id, secret] = accounts.keys(BACKBLAZE, store)?;
-                let storage = Buckets::open(AccessKey { id, secret, session_token: None }).await?.storage;
+                let storage = backblaze::Buckets::open(AccessKey { id, secret, session_token: None }).await?.storage;
                 Opened { state: None, archives: Some(Arc::new(S3 { storage, bucket: name.to_owned() })) }
             }
             Store::Google(_) => {

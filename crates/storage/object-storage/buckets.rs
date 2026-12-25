@@ -105,7 +105,7 @@ impl Bucket {
     fn access_change(&self, name: &str, spec: Option<BucketSpec>, provider: Provider) -> Result<Option<BucketChange>, ProviderError> {
         let refused = |refusal: Refusal| provider.refuse(name, refusal);
         let public = spec.is_some_and(|spec| spec.public);
-        let is_changed = match known(&self.access, public).map_err(refused)? {
+        let is_changed = match known(&self.access, spec.is_some() && (public || !is_lacking(&self.access))).map_err(refused)? {
             Some(Access::Switch(is_public)) => Ok(*is_public != public),
             Some(Access::Served(domain)) if spec.is_some() && !public =>
                 Err(provider.refuse(format_args!("{name} at {domain}"), Refusal::State("the custom domain serves it to everyone. Disable the domain first"))),

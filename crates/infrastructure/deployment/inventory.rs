@@ -17,7 +17,7 @@ use zirbana::hosting::{HostedService, Replicas};
 use zirbana::names::Name;
 use zirbana::network::{Mesh, Vpc};
 use zirbana::reference::{Address, Kind, Origin, Segment};
-use zirbana_accounts::{Observation, Resource, Scope, Standing};
+use zirbana_accounts::{Lookup, Observation, Resource, Standing};
 use zirbana_compute::machines;
 use zirbana_dns::zones::Zone;
 use zirbana_docker::Project;
@@ -339,7 +339,7 @@ async fn buckets<'placed>(
     let read = async |share: &Share, &BucketPolicy { public, expire, lock }: &BucketPolicy| {
         let expiration_days = expire.map(|days| NonZero::<u32>::try_from(days.0).unwrap_or(NonZero::<u32>::MAX));
         let spec = BucketSpec { public, expiration_days, append_only: lock, ..BucketSpec::default() };
-        match (Box::pin(storage.bucket(share.object())).await?, share.origin.id()) {
+        match (storage.find(Lookup::Id(share.object())).await?, share.origin.id()) {
             (Some(found), _) => {
                 let standing = Bucket::compare(&found, &spec, storage.provider());
                 Ok(Some(BucketEvidence { owner: share.owner.clone(), offering: offering.clone(), name: share.object().to_owned(), standing, bucket: found.observed }))

@@ -32,7 +32,7 @@ Each store is a `Supplier<Bucket>` of [`zirbana-accounts`](../../cloud/accounts/
 |  [04]   | Backblaze B2    | `buckets::backblaze::Buckets`  | Bucket info | Bucket type               | Object Lock |
 |  [05]   | Other S3 stores | `ObjectStorage::compatible`    | None        | Bucket policy             | Object Lock |
 
-- `cloudflare::Buckets::new` takes a client, the account ID, a `Jurisdiction` and an access key. `backblaze::Buckets::open` takes one application key
+- `cloudflare::Buckets::new` takes a client, the account ID, a `Jurisdiction` and an access key. `cloudflare::Buckets::at` reads the account and the jurisdiction from an R2 endpoint. `ObjectStorage::cloudflare` moves objects and cannot tell who reads a bucket, so a comparison through it is refused. `backblaze::Buckets::open` takes one application key
 - `configured` changes timeouts, retries, checksums or the HTTP client of any store
 - `made` finds a bucket by its name after a lost answer. A store without an owner mark cannot tell who made it, so look at the bucket and adopt it
 - `Bucket` holds each setting as a `Result`. `unresolved` lists what the store refused to show, and only a change that needs such a setting is refused

@@ -11,10 +11,13 @@ use proptest::collection::btree_map;
 use proptest::prelude::*;
 use proptest::sample::{select, subsequence};
 use proptest::{option, property_test};
+use rstest::rstest;
 use serde_json::{Value, json};
-use zirbana_accounts::{Provider, ProviderError, Refusal};
+use zirbana_accounts::cloudflare::Client;
+use zirbana_accounts::{Provider, ProviderError, Refusal, Scope};
 use zirbana_object_storage::AccessKey;
 use zirbana_object_storage::buckets::access::{Access, public_policies, public_read};
+use zirbana_object_storage::buckets::cloudflare::Buckets;
 use zirbana_object_storage::buckets::lifecycle::expiring;
 use zirbana_object_storage::buckets::{Bucket, BucketChange, BucketSpec, Retained};
 use zirbana_object_storage::seaweedfs::{Grant, Identity, Tenancy, Tenant, TenantChange};
@@ -308,6 +311,32 @@ fn a_login_writes_to_its_bucket_and_deletes_unless_the_bucket_is_locked(#[strate
 }
 
 // --- [BUCKETS]
+
+#[rstest]
+#[case::the_default_jurisdiction("https://0a1b.r2.cloudflarestorage.com", Some("0a1b"))]
+#[case::a_jurisdiction_of_two_words("https://0a1b.fedramp-high.r2.cloudflarestorage.com/", Some("0a1b"))]
+#[case::no_known_jurisdiction("https://0a1b.moon.r2.cloudflarestorage.com", None)]
+#[case::another_store("https://0a1b.example.com", None)]
+#[tokio::test]
+async fn an_r2_endpoint_names_the_account_that_says_who_reads_its_buckets(#[case] endpoint: &str, #[case] account: Option<&str>) -> Result<(), ProviderError> {
+    let buckets = Buckets::at(Client::connect("token")?, endpoint, AccessKey { id: KEY, secret: "secret", session_token: None });
+    assert_eq!(buckets.is_ok(), account.is_some(), "{endpoint}");
+    let Ok(buckets) = buckets else { return Ok(()) };
+    assert_eq!(buckets.account().await?.as_deref(), account);
+    Ok(())
+}
+
+#[rstest]
+#[case::the_store_has_no_such_setting(Refusal::Unsupported("it has no policies"), Ok(Vec::new()))]
+#[case::another_api_states_it(Refusal::State("another API states it"), Err(1))]
+#[case::the_key_may_not_read_it(Refusal::Foreign, Err(1))]
+fn a_bucket_whose_readers_are_unknown_never_passes_for_a_private_one(#[case] unread: Refusal, #[case] private: Result<Vec<BucketChange>, usize>) {
+    let provider = Provider::S3Compatible;
+    let bucket = Bucket { access: Err(provider.refuse("files", unread)), .. };
+    let planned = |spec: Option<BucketSpec>| bucket.changes("files", spec, provider).map_err(|refused| refused.len().get());
+    let public = Some(BucketSpec { public: true, ..BucketSpec::default() });
+    assert_eq!([planned(Some(BucketSpec::default())), planned(public), planned(None)], [private, Err(1), Ok(Vec::new())], "private, public and no longer stated");
+}
 
 #[property_test]
 fn a_login_that_reads_the_bucket_of_another_changes_none_of_its_settings(#[strategy = finishable(Just(true))] change: Change) {
