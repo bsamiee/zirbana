@@ -173,7 +173,9 @@ impl Task<'_> {
         spec.name = format!("{}.{}", spec.name, Uuid::new_v4().simple());
         spec.identity.clone_from(&spec.name);
         step.remaining()?;
-        let run = TaskRun { purpose, machine: self.machine, container: docker.create(&spec).await?, timeout: self.process.timeout, exit: None, cause: None };
+        let container = docker.create(&spec).await?;
+        docker.upload(&container, &spec.uploads).await?;
+        let run = TaskRun { purpose, machine: self.machine, container, timeout: self.process.timeout, exit: None, cause: None };
         step.submit(&Attempt::Started(run.clone())).await?;
         docker.launch(&run.container).await?;
         let limit = run.timeout.map(Duration::from);

@@ -134,17 +134,17 @@ fn built(folder: &Path, target: &Target, apps: &[App], variables: &[Variable<'_>
             passed(&mut compiler)?;
             Command::new(folder.join("reader"))
         }
-        Target::CSharp { library, .. } => {
-            let (shared, reference) = match library {
-                Library::Embedded => ("_3d.my_api.@event.server.Zirbana", ""),
+        Target::CSharp { library } => {
+            let reference = match library {
+                Library::Embedded => "",
                 Library::Referenced => {
                     fs_err::create_dir(folder.join("library"))?;
                     write_csproj(&folder.join("library/Zirbana.csproj"), "Library", SHARED_CSHARP)?;
-                    ("Zirbana", r#"<Compile Remove="library/**" /><ProjectReference Include="library/Zirbana.csproj" />"#)
+                    r#"<Compile Remove="library/**" /><ProjectReference Include="library/Zirbana.csproj" />"#
                 }
             };
             let project = folder.join("Reader.csproj");
-            write_csproj(&project, "Exe", &format!(r#"<ItemGroup><Compile Include="{READERS}/Reader.cs" /><Using Include="{shared}" />{reference}</ItemGroup>"#))?;
+            write_csproj(&project, "Exe", &format!(r#"<ItemGroup><Compile Include="{READERS}/Reader.cs" />{reference}</ItemGroup>"#))?;
             dotnet(&project)?
         }
     };
@@ -172,7 +172,7 @@ fn spelled(name: &str) -> String { name.replace('_', "").to_lowercase() }
 fn row(app: &str, form: &str, name: &str, text: String) -> Row { [app.to_owned(), form.to_owned(), spelled(name), text] }
 
 fn wanted(target: &Target, apps: &[App], held: &[(&Variable<'_>, Given)]) -> BTreeSet<Row> {
-    let has_fixtures = !matches!(target, Target::Rust { .. } | Target::CSharp { library: Library::Embedded, .. });
+    let has_fixtures = !matches!(target, Target::Rust { .. } | Target::CSharp { library: Library::Embedded });
     let has_secret_type = !matches!(target, Target::TypeScript | Target::JavaScript);
     let requests = apps.iter().filter(|app| has_fixtures && app.id.name().as_ref() == "server").flat_map(|app| app.resources.iter().map(move |(key, request)| (app, key, request)));
     let fixtures = requests.filter_map(|(app, key, request)| match request {
@@ -238,8 +238,8 @@ fn read(program: &mut Command, held: &[(&Variable<'_>, Given)]) -> Result<BTreeS
 #[case::python(Target::Python)]
 #[case::rust(Target::Rust { library: Library::Embedded })]
 #[case::rust_with_a_shared_library(Target::Rust { library: Library::Referenced })]
-#[case::csharp(Target::CSharp { namespace: String::new(), library: Library::Embedded })]
-#[case::csharp_with_a_shared_library(Target::CSharp { namespace: String::new(), library: Library::Referenced })]
+#[case::csharp(Target::CSharp { library: Library::Embedded })]
+#[case::csharp_with_a_shared_library(Target::CSharp { library: Library::Referenced })]
 fn an_app_reads_what_the_engine_supplies_names_what_it_does_not_and_prints_no_secret(#[case] target: Target) -> Result<(), Failure> {
     let (is_reserved, whole): (fn(&Key) -> bool, _) = match target {
         Target::CSharp { .. } => (Key::is_dotnet_member, i64::MIN..=i64::MAX),

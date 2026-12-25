@@ -192,7 +192,7 @@ async fn a_rust_app_finds_its_module_beside_the_crate_it_runs(#[case] manifest: 
 #[tokio::test]
 async fn an_app_shares_the_connection_types_it_can_always_import(#[case] project: &str, #[case] text: &str, #[case] want: Library) -> Result<(), Failure> {
     let target = located(&[(project, text), ("src/main.rs", "")], &source(project)).await?.target;
-    assert_matches!(target, Target::Rust { library } | Target::CSharp { library, .. } if library == want, "{text}");
+    assert_matches!(target, Target::Rust { library } | Target::CSharp { library } if library == want, "{text}");
     Ok(())
 }
 
@@ -211,10 +211,6 @@ async fn an_app_shares_the_connection_types_it_can_always_import(#[case] project
 #[case::compile_item_one_framework_removes(
     &[("Api.csproj", csproj!("net10.0;net11.0", r#"<ItemGroup Condition="'$(TargetFramework)' == 'net10.0'"><Compile Remove="zirbana/Zirbana.g.cs" /></ItemGroup>"#))],
     &["apps/portfolio/zirbana/Zirbana.g.cs", "net10.0"]
-)]
-#[case::namespace_of_each_framework(
-    &[("Api.csproj", csproj!("net10.0;net11.0", "<PropertyGroup><RootNamespace>Studio.$(TargetFramework.Replace('.', '_'))</RootNamespace></PropertyGroup>"))],
-    &["Studio.net10_0", "Studio.net11_0"]
 )]
 #[tokio::test]
 async fn a_project_that_fits_no_app_file_is_refused_by_name_with_the_reason(#[case] files: &[(&str, &str)], #[case] words: &[&str]) {

@@ -188,12 +188,12 @@ async fn a_failed_replacement_stays_on_record_until_removed_and_a_corrected_plan
         let (memory, cloud) = (Memory::default(), cloud(Replay::Name));
         let environment = over(memory.clone());
         let claimed = async || environment.claim::<_, Record<String>>(Scope::everything(), &holder("ann")).await;
-        let claim = claimed().await?;
+        let former = claimed().await?;
         cloud.end_operations(earlier.clone(), true);
-        ordered(&claim, &cloud, wanted(Act::Create(1)), None, false).await?;
-        let basis = record(&claim).basis();
-        claim.release().await?;
-        let replacing = |act| Change { action: Action::Replace, basis, ..wanted(act) };
+        ordered(&former, &cloud, wanted(Act::Create(1)), None, false).await?;
+        let basis = record(&former).basis();
+        former.release().await?;
+        let replacing = |next| Change { action: Action::Replace, basis, ..wanted(next) };
         cloud.end_operations(if matches!(act, Act::Create(_)) { Progress::Failed { reason: "no capacity".to_owned() } } else { Progress::Finished }, true);
         let cut = async { ordered(&over(memory.behind(line)).claim(Scope::everything(), &holder("ann")).await?, &cloud.behind(line), replacing(act), None, false).await };
         drop(line.until_killed(cut).await);

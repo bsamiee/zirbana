@@ -308,9 +308,38 @@ async fn a_stream_past_its_size_drops_its_oldest_records_and_tells_the_reader_ho
     Ok(server.dropped(&pool).await?)
 }
 
+#[tokio::test]
+async fn a_new_group_begins_at_the_first_record_though_it_opens_while_that_one_is_being_stored() -> Result<(), Box<dyn Error>> {
+    const HOLD: &str = "DO $$ BEGIN EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', (SELECT relation FROM jobs.stream_partition WHERE stream = 'other')); END $$";
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let small = |name| stream(name, StreamStorage { partition_size: const { NonZero::new(10).unwrap() }, max_bytes: None });
+    let pool = installed(&server, "opening", &[small("events"), small("other")]).await?;
+    let job = NewJob::new(&1)?;
+    schema.send(&pool, "other", &job).await?;
+    schema.maintain(&pool).await?;
+    schema.send_batch(&pool, core::iter::repeat_n(("events", &job), 10)).await?;
+    let mut storing = pool.begin().await?;
+    let storer = pid(&mut storing).await?;
+    sqlx::raw_sql(HOLD).execute(&mut *storing).await?;
+    schema.maintain(&mut *storing).await?;
+    let reader = Postgres::new(pool.clone(), Schema::default()).stream("events".to_owned(), "mail".to_owned(), zirbana_jobs::InitialPosition::Start, WorkerConfig::default());
+    let opened = {
+        let mut opening = pin!(work(&reader));
+        tokio::select! {
+            early = &mut opening => return Err(format!("{early:?} before the records were stored").into()),
+            waiting = until(&pool, format!("EXISTS (SELECT FROM pg_stat_activity WHERE query LIKE '%jobs.lease(%' AND {storer} = ANY(pg_blocking_pids(pid)))")) => waiting?,
+        }
+        storing.commit().await?;
+        schema.send(&pool, "events", &job).await?;
+        opening.await?
+    };
+    let dropped = schema.statistics(&pool).await?.consumer_groups.iter().map(|group| group.dropped).sum::<u64>();
+    assert_eq!((opened.position, dropped), (Some(0), 0), "the first position a new group reads, and what it counts as dropped");
+    Ok(server.dropped(&pool).await?)
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Planned {
-    NewGroup,
     GroupAtTheEnd,
     Retention,
 }
@@ -318,7 +347,7 @@ enum Planned {
 #[rstest]
 #[tokio::test]
 async fn records_stored_between_the_plan_and_the_snapshot_of_a_statement_are_neither_passed_over_nor_deleted(
-    #[values(Planned::NewGroup, Planned::GroupAtTheEnd, Planned::Retention)] planned: Planned,
+    #[values(Planned::GroupAtTheEnd, Planned::Retention)] planned: Planned,
 ) -> Result<(), Box<dyn Error>> {
     const READING: &str = "CREATE OR REPLACE FUNCTION jobs.now() RETURNS timestamptz LANGUAGE plpgsql IMMUTABLE AS
         $$ BEGIN PERFORM pg_advisory_xact_lock_shared(1); RETURN clock_timestamp(); END $$";
@@ -331,7 +360,6 @@ async fn records_stored_between_the_plan_and_the_snapshot_of_a_statement_are_nei
     let pool = installed(&server, "planned", &[stream("events", StreamStorage { partition_size: const { NonZero::new(10).unwrap() }, max_bytes: None })]).await?;
     let job = NewJob::new(&1)?;
     let (held, statement, first) = match planned {
-        Planned::NewGroup => (READING, FEED, 0),
         Planned::GroupAtTheEnd => (READING, FEED, 10),
         Planned::Retention => (DELETING, "SELECT jobs.maintain()", 0),
     };
