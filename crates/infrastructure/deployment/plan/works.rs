@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use futures::TryStreamExt;
 use futures::future::join_all;
@@ -23,31 +23,29 @@ use zirbana_placement::placement::Placement;
 use zirbana_placement::selection::{Role, Selection};
 use zirbana_placement::services::{Instance, InstancePlacement, ServicePlacement};
 use zirbana_postgres::installation::Installation;
-use zirbana_registry::PinnedImage;
 use zirbana_state::records::Fingerprint;
 
 use crate::DeploymentError;
 use crate::accounts::credentials::app_variable;
-use crate::application::image::Builds;
 use crate::changes::{self, above, joined};
 use crate::containers::pinned;
-use crate::host::Host;
 use crate::inventory::Inventory;
 use crate::network::Topology;
-use crate::operator::Operator;
-use crate::services::postgres::schemas::SchemaInputs;
+use crate::plan::{Artifacts, Planner};
 use crate::state::Snapshot;
 use crate::worker::Duty;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn read(
-    (operator, named, host): (&Operator<'_>, &Environment, &Host),
+    Planner { operator, named, .. }: &Planner<'_>,
     placement: &Placement,
-    (inventory, images): (&Inventory, &HashMap<Reference, PinnedImage>),
-    (builds, schemas): (&Builds<'_>, &SchemaInputs),
-    (state, key): (&Snapshot, &SecretString),
+    inventory: &Inventory,
+    Artifacts { builds, images, schemas }: &Artifacts<'_>,
+    state: &Snapshot,
+    key: &SecretString,
 ) -> Result<BTreeMap<Address, Value>, DeploymentError> {
+    let host = operator.host;
     let sealed = |value: Value| Fingerprint::of(&(key.expose_secret(), value)).map(|digest| digest.to_string());
     let image = |reference: &Reference| images.get(reference).map(|image| image.reference.clone());
     let platform = |machine: &Name| inventory.machines.get(machine).and_then(|held| held.architectures().iter().exactly_one().ok()).map(|architecture| format!("linux/{architecture}"));
@@ -131,7 +129,7 @@ fn installed(instance: &Instance<InstancePlacement>, state: &Snapshot) -> Result
     requested.map_err(crate::services::postgres::invalid(instance.name()))
 }
 
-pub(super) fn unusable(placement: &Placement, state: &Snapshot, topology: &Topology<'_>) -> Vec<DeploymentError> {
+pub(crate) fn unusable(placement: &Placement, state: &Snapshot, topology: &Topology<'_>) -> Vec<DeploymentError> {
     let instances = &placement.resources.instances;
     let moved = instances.iter().filter_map(|instance| {
         let on = instance.placed.machine()?;
@@ -149,7 +147,7 @@ pub(crate) fn owned(placement: &Placement) -> impl Iterator<Item = (&Instance<In
     placement.resources.instances.iter().map(|instance| (instance, instance.placed.engine().unwrap_or(ServiceEngine::Postgres)))
 }
 
-pub(super) fn concerns(reached: &Selection, is_placed: bool, named: &Environment, subject: &Subject) -> bool {
+pub(crate) fn concerns(reached: &Selection, is_placed: bool, named: &Environment, subject: &Subject) -> bool {
     let Subject::Declared(address) = subject else { return true };
     let is_reached = |held: &Address| matches!(reached.role(held), Some(Role::Included | Role::Required));
     let is_host = |machine: &Id<{ Kind::Machine }>| !is_placed || is_reached(&machine.into());

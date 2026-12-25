@@ -7,7 +7,7 @@ use itertools::Itertools;
 use serde_json::{Value, json};
 use zirbana::app::App;
 use zirbana::app::process::Trigger;
-use zirbana::environment::{AddressedRoute, Environment};
+use zirbana::environment::AddressedRoute;
 use zirbana::errors::grouped;
 use zirbana::machine::{Asset, Capacity};
 use zirbana::names::Name;
@@ -31,8 +31,8 @@ use crate::ingress::{Publication, ROUTES, dns, edge, publications, retained_back
 use crate::inventory::{Inventory, Provision, Reached};
 use crate::machines::servers;
 use crate::network::Topology;
-use crate::operator::Operator;
 use crate::ownership::{WorkloadLabel, labelled, unit};
+use crate::plan::Planner;
 use crate::release::{Contents, Running, evidence, is_resumed};
 use crate::state::{Snapshot, claimed, environment};
 use crate::{DeploymentError, storage};
@@ -50,10 +50,10 @@ pub(crate) struct Proposed {
     pub refusals: BTreeMap<Address, String>,
 }
 
+#[derive(derive_more::Deref)]
 pub(crate) struct Assignment<'project> {
-    pub operator: Operator<'project>,
-    pub named: &'project Environment,
-    pub apps: BTreeSet<Id<{ Kind::App }>>,
+    #[deref]
+    pub planner: Planner<'project>,
     pub placement: Placement,
     pub machines: BTreeMap<Name, Reached>,
     pub works: BTreeMap<Address, Value>,
@@ -74,8 +74,8 @@ pub(crate) struct Planning<'plan> {
 
 impl<'plan> Planning<'plan> {
     pub(crate) fn new(assignment: &'plan Assignment<'plan>, inventory: &'plan Inventory, state: &'plan Snapshot) -> Result<Self, DeploymentError> {
-        let Assignment { operator, named, placement, .. } = assignment;
-        Ok(Self { assignment, topology: operator.topology(named), inventory, state, gateway: crate::ingress::owner(named, placement, state)? })
+        let gateway = crate::ingress::owner(assignment.named, &assignment.placement, state)?;
+        Ok(Self { assignment, topology: assignment.operator.topology(assignment.named), inventory, state, gateway })
     }
 
     pub(crate) fn proposed(&self) -> Result<Proposed, DeploymentError> {
@@ -133,8 +133,6 @@ impl<'plan> Planning<'plan> {
     }
 
     // --- [FACTS]
-
-    pub(crate) fn is_whole(&self) -> bool { self.apps.is_empty() }
 
     pub(crate) fn includes(&self, address: &Address) -> bool { self.is_whole() || self.placement.selection.role(address) == Some(Role::Included) }
 
@@ -370,7 +368,8 @@ impl<'plan> Relations<'plan> {
     // --- [DECLARATIONS]
 
     fn traffic(&self) -> Result<Vec<Wanted>, DeploymentError> {
-        let Self { planning: Planning { gateway, assignment: Assignment { named, .. }, .. }, routes: owners, withdrawn, .. } = self;
+        let Self { planning, routes: owners, withdrawn, .. } = self;
+        let (named, gateway) = (planning.named, &planning.gateway);
         let Some(gateway) = gateway.as_ref().filter(|_| !owners.is_empty() || !withdrawn.is_empty()) else { return Ok(Vec::new()) };
         let is_proxied =
             |zone: &Address| owners.values().flatten().any(|route| route.route.visibility == Visibility::Public && route.route.edge.is_some() && Address::from(&route.address.zone) == *zone);
@@ -437,7 +436,8 @@ impl<'plan> Relations<'plan> {
     }
 
     fn order(&self, of: &Wanted, on: &Wanted) -> Option<Order> {
-        let Self { planning: Planning { topology, gateway, assignment: Assignment { named, .. }, .. }, running, routes, callers, restoring, leaving, .. } = self;
+        let Self { planning, running, routes, callers, restoring, leaving, .. } = self;
+        let (topology, gateway, named) = (&planning.topology, &planning.gateway, planning.named);
         let (needs, after) = (|holds: bool| holds.then_some(Order::Needs), |holds: bool| holds.then_some(Order::After));
         let (is_same, is_leaving) = (of.address.segments().first() == on.address.segments().first(), of.is_leaving());
         let jump = |host: &Name| named.machines.iter().find(|machine| machine.id.name() == host).and_then(|machine| machine.connection.jump.as_ref()).map(Id::name);

@@ -22,6 +22,7 @@ use zirbana_postgres::{Endpoints, PostgresError, Server, ServerSpec};
 
 use super::{Inventory, Reached, each};
 use crate::containers::pinned;
+use crate::plan::Planner;
 use crate::services::ServiceTarget;
 use crate::services::postgres::{DatabaseRequest, InstalledServer, invalid, passwords, recorded_roles};
 use crate::state::Snapshot;
@@ -169,15 +170,8 @@ impl Machine<'_> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Inventory {
-    pub(crate) async fn rollout(
-        &mut self,
-        project: &Project,
-        placement: &Placement,
-        settings: &BTreeMap<String, Setting>,
-        machines: &BTreeMap<Name, Reached>,
-        state: &Snapshot,
-        bound: NonZero<usize>,
-    ) {
+    pub(crate) async fn rollout(&mut self, planner: &Planner<'_>, placement: &Placement, machines: &BTreeMap<Name, Reached>, state: &Snapshot) {
+        let (project, settings, bound) = (&planner.operator.project, &planner.named.postgres, planner.bound);
         let servers = placement.resources.instances.iter().filter(|instance| instance.placed.engine() == Some(ServiceEngine::Postgres)).filter_map(|instance| instance.placed.machine()).counts();
         let managed = placement.resources.instances.iter().filter_map(|instance| {
             let (engine, on) = instance.placed.engine().zip(instance.placed.machine())?;

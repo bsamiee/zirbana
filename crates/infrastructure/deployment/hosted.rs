@@ -38,7 +38,7 @@ use zirbana_provisioning::record::Record;
 use crate::DeploymentError;
 use crate::accounts::Accounts;
 use crate::changes::acquisition;
-use crate::operator::Operator;
+use crate::plan::Planner;
 use crate::record::{CredentialKind, InstanceRecord, draw_credentials};
 use crate::services::postgres::{self, DatabaseRequest};
 use crate::state::{Claim, Snapshot, object};
@@ -89,7 +89,7 @@ pub(crate) struct Change {
 }
 
 impl Change {
-    pub(crate) async fn observe(operator: &Operator<'_>, named: &Environment, instance: &Instance<InstancePlacement>, state: &Snapshot) -> Result<Self, DeploymentError> {
+    pub(crate) async fn observe(Planner { operator, named, .. }: &Planner<'_>, instance: &Instance<InstancePlacement>, state: &Snapshot) -> Result<Self, DeploymentError> {
         let (name, address, backend) = (instance.name(), instance.address().child(Segment::Runtime), &operator.document.backend);
         let refuse = |reason: &str| unsupported_by(name, reason);
         let (provider, origin) = (managed(instance).ok_or_else(|| refuse("names no managed PostgreSQL"))?, origin(named, instance));

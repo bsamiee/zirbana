@@ -3,14 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 use microlp::SolveOptions;
-use oci_spec::distribution::Reference;
 use oci_spec::image::Arch;
 use tokio::time::Instant;
-use zirbana::environment::Environment;
 use zirbana::errors::grouped;
 use zirbana::machine::Capacity;
 use zirbana::names::Name;
-use zirbana::project::Document;
 use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana_accounts::Observation;
@@ -19,13 +16,14 @@ use zirbana_docker::containers::{is_running, labels};
 use zirbana_mesh_networks::peers::Peer;
 use zirbana_placement::placement::{Candidates, Placement};
 use zirbana_placement::scheduling::{Compute, Evidence, FailureDomain, Limits, Price, Quota};
-use zirbana_placement::selection::{Change, Role};
+use zirbana_placement::selection::Role;
 use zirbana_postgres::installation::Installation;
 
 use super::{Demand, Inventory, Machine, Provision, Reached, ssh, unread};
 use crate::DeploymentError;
 use crate::accounts::compute::provider;
 use crate::ownership::{WorkloadLabel, labelled};
+use crate::plan::{Planner, works};
 use crate::state::Snapshot;
 
 impl Demand {
@@ -147,21 +145,20 @@ impl Machine {
 impl Inventory {
     pub(crate) async fn assign(
         &mut self,
+        planner: &Planner<'_>,
         requested: &Placement<Candidates, Candidates>,
-        (document, environment, change): (&Document, &Environment, Change),
-        users: &[(Address, &Reference)],
-        (state, reached): (Option<&Snapshot>, &BTreeMap<Name, Reached>),
+        state: Option<&Snapshot>,
+        reached: &BTreeMap<Name, Reached>,
         deadline: Option<Instant>,
     ) -> Option<Placement> {
+        let Planner { operator, named, .. } = planner;
         let allocating = self.machines.iter().filter(|(_, machine)| machine.provision == Some(Provision::Allocate)).map(|(name, _)| name.clone()).collect();
         let (quotas, diagnostics) = self.quotas(&allocating);
         self.quota_diagnostics = diagnostics;
         let (observed, shared) = evidence(self.machines.iter().filter_map(|(name, machine)| Some((name, machine.host.as_ref()?))), &self.peers);
         self.failures.extend(shared.iter().flat_map(|(name, reasons)| reasons.iter().map(move |reason| unread(Segment::Machine(name.clone()), reason.as_str()))));
-        let process = |app: &Address| requested.processes.iter().map(|run| Address::from(&run.process)).filter(|process| app.contains(process)).collect::<Vec<_>>();
-        let images = users.iter().flat_map(|(user, image)| if user.kind() == Kind::App { process(user) } else { vec![user.clone()] }.into_iter().map(|user| (user, image.whole())));
-        let images = images.collect::<BTreeMap<_, _>>();
-        let machines = environment
+        let images = planner.images(requested).into_iter().map(|(user, image)| (user, image.whole())).collect::<BTreeMap<_, _>>();
+        let machines = named
             .machines
             .iter()
             .filter_map(|declaration| {
@@ -183,7 +180,7 @@ impl Inventory {
         let pending_network = self.machines.iter().filter(|(_, machine)| is_starting(machine)).map(|(name, _)| name.clone()).collect();
         let mut evidence = Evidence { machines, addresses, pending_network, quotas, allocating, compute: compute(reached), ..observed };
         state.iter().for_each(|state| recorded(&mut evidence, state));
-        let schedule = requested.schedule(document, environment, change, evidence);
+        let schedule = requested.schedule(operator.document, named, planner.selecting(), evidence);
         let solving = tokio::task::spawn_blocking(move || {
             let mut options = SolveOptions::default();
             options.time_limit = deadline.map(|end| end.saturating_duration_since(Instant::now()));
@@ -205,7 +202,13 @@ impl Inventory {
                 machine.requested = demand;
             }
         }
-        accepted
+        let accepted = accepted?;
+        if !planner.is_whole() {
+            self.narrow(|subject| works::concerns(&accepted.selection, true, named, subject));
+        }
+        self.failures.extend(crate::ingress::unreachable(named, &accepted).into_iter().map(|(subject, error)| error.at(subject)));
+        self.failures.extend(state.into_iter().flat_map(|state| works::unusable(&accepted, state, &operator.topology(named))));
+        Some(accepted)
     }
 
     fn quotas(&self, allocating: &BTreeSet<Name>) -> (Vec<Quota>, Vec<String>) {

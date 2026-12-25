@@ -11,12 +11,10 @@ use jiff::Timestamp;
 use oci_spec::image::Arch;
 use serde::Serialize;
 use serde_with::{DisplayFromStr, serde_as};
-use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Subject};
 use zirbana::hosting::{HostedService, Replicas, ServiceKind};
 use zirbana::names::Name;
 use zirbana::network::Vpc;
-use zirbana::project::Document;
 use zirbana::reference::{Address, Kind, Origin, Segment};
 use zirbana_accounts::{Observation, Recorded};
 use zirbana_compute::machines;
@@ -32,7 +30,7 @@ use self::holdings::Surveying;
 use crate::accounts::{AccountError, Accounts, AssetDetails, Offering};
 use crate::ingress::{dns, edge};
 use crate::machines::servers::Access;
-use crate::operator::Operator;
+use crate::plan::Planner;
 use crate::report::outcomes::ErrorReport;
 use crate::state::Snapshot;
 use crate::{DeploymentError, hosted, storage};
@@ -237,7 +235,8 @@ pub(crate) async fn each<Subject, Found>(subjects: impl IntoIterator<Item = Subj
     stream::iter(subjects).map(|subject| read(subject)).buffered(bound.get()).collect().await
 }
 
-pub(crate) async fn inventory(document: &Document, named: &Environment, placement: &Placement<Candidates, Candidates>, accounts: &Accounts, bound: NonZero<usize>, missing: Vec<Refusal>) -> Inventory {
+pub(crate) async fn inventory(Planner { operator, named, bound, .. }: &Planner<'_>, placement: &Placement<Candidates, Candidates>, missing: Vec<Refusal>) -> Inventory {
+    let (document, accounts, bound) = (operator.document, &operator.accounts, *bound);
     let (at, instances) = (Timestamp::now(), &placement.resources.instances);
     let hosted = instances.iter().filter_map(|instance| Some((instance, instance.placed.provider()?)));
     let buckets = hosted.clone().flat_map(|(instance, offering)| {
@@ -333,13 +332,13 @@ impl Inventory {
 
     pub(crate) async fn observe(
         &mut self,
-        operator: &Operator<'_>,
-        (named, requested): (&Environment, &mut Placement<Candidates, Candidates>),
+        planner: &Planner<'_>,
+        requested: &mut Placement<Candidates, Candidates>,
         access: BTreeMap<Name, Result<Access, DeploymentError>>,
         state: Option<&Snapshot>,
-        bound: NonZero<usize>,
     ) -> Result<BTreeMap<Name, Reached>, DeploymentError> {
-        let (accounts, topology) = (&operator.accounts, operator.topology(named));
+        let Planner { operator, named, bound, .. } = planner;
+        let (accounts, topology, bound) = (&operator.accounts, operator.topology(named), *bound);
         if let Some(state) = state {
             for instance in &mut requested.resources.instances {
                 let major = hosted::major(instance, named, accounts, &self.databases, state).await;
@@ -372,7 +371,7 @@ impl Inventory {
         if let Some(state) = state {
             self.standing.extend(topology.standing(&self.connectivity, state)?);
             let databases = requested.resources.instances.iter().filter_map(|instance| Some((instance.address(), hosted::managed(instance)?))).collect();
-            let (holdings, conflicts) = Box::pin(Surveying { named, accounts, topology, state, databases }.read(bound)).await;
+            let (holdings, conflicts) = Box::pin(Surveying { planner, topology, state, databases }.read()).await;
             self.holdings = holdings;
             self.failures.extend(conflicts);
             for (address, _, origin) in dns::adopted(named) {
@@ -396,9 +395,9 @@ impl Inventory {
         connection.map(|connection| (name, Reached { connection, engine: engine.flatten() }))
     }
 
-    pub(crate) async fn manage(&mut self, operator: &Operator<'_>, (named, placement): (&Environment, &Placement), concerns: impl Fn(&Subject) -> bool, state: &Snapshot, bound: NonZero<usize>) {
+    pub(crate) async fn manage(&mut self, planner: &Planner<'_>, placement: &Placement, concerns: impl Fn(&Subject) -> bool, state: &Snapshot) {
         let managed = placement.resources.instances.iter().filter(|instance| hosted::managed(instance).is_some() && concerns(&instance.address().into()));
-        let observed = each(managed, bound, async |instance| (instance, hosted::Change::observe(operator, named, instance, state).await)).await;
+        let observed = each(managed, planner.bound, async |instance| (instance, hosted::Change::observe(planner, instance, state).await)).await;
         for (instance, change) in observed {
             let Some(change) = self.settle(instance.address(), change) else { continue };
             self.standing.extend((change.action == Action::Keep).then(|| instance.address().child(Segment::Runtime)));

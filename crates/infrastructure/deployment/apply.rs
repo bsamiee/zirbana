@@ -44,7 +44,7 @@ use crate::machines::servers;
 use crate::network::Topology;
 use crate::operator::Operator;
 use crate::plan::works::{owned, service_image};
-use crate::plan::{Deployment, Opening};
+use crate::plan::{Artifacts, Deployment, Opening, Planner};
 use crate::release::{Contents, Release};
 use crate::report::Plan;
 use crate::rollout::{Applied, MachineApplied, Outcome, Promotion, PublishedService};
@@ -101,7 +101,7 @@ pub(crate) async fn access(
 }
 
 pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_>, promotion: Option<Promotion>) -> Result<Option<Promotion>, DeploymentError> {
-    let Opening { operator, named, basis, .. } = opening;
+    let Opening { planner: Planner { operator, named, .. }, basis } = opening;
     let topology = operator.topology(named);
     let current = operator
         .claimed(run, (Scope::everything(), format_args!("apply {}", named.id.name())), async |claim| {
@@ -128,7 +128,7 @@ pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_
 // --- [APPLICATION]
 
 pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>, promotion: Option<Promotion>) -> Result<Applied, DeploymentError> {
-    let Assignment { operator, named, apps, .. } = &deployment.assignment;
+    let Planner { operator, named, apps, .. } = &deployment.assignment.planner;
     let target = named.id.name();
     let storage = run.bounded(async || operator.store().await).await?;
     let command = format_args!("apply {target}{}", apps.iter().format_with("", |app, out| out(&format_args!(" {app}")))).to_string();
@@ -151,8 +151,8 @@ pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>,
 }
 
 async fn deploy(run: &Run, deployment: Deployment<'_>, (plan, graph): (&Plan, Graph<Address, Value>), source: Option<ReleaseSource>, claim: &Claim) -> Result<Outcome, DeploymentError> {
-    let Deployment { assignment, images, builds, schemas: captured, key, refusals, .. } = deployment;
-    let Assignment { operator, named, apps, placement, machines, contents, .. } = &assignment;
+    let Deployment { assignment, artifacts: Artifacts { builds, images, schemas: captured }, key, refusals, .. } = deployment;
+    let Assignment { planner: Planner { operator, named, apps, .. }, placement, machines, contents, .. } = &assignment;
     let authenticated = Host { auth_config: operator.held.docker_auth_config.clone(), ..operator.host.clone() };
     let inventory = plan.inventory().ok_or_else(|| DeploymentError::Unplaced { environment: named.id.name().clone() })?;
     let (state, protected) = (claim.state(), protected(operator.document, Some(named)));
@@ -401,7 +401,7 @@ async fn begin<'run>(
     (source, key): (Option<ReleaseSource>, &SecretString),
     claim: &Claim,
 ) -> Result<Release<'run>, DeploymentError> {
-    let Assignment { operator, named, placement, contents, .. } = &**planning;
+    let Assignment { planner: Planner { operator, named, .. }, placement, contents, .. } = &**planning;
     let document = operator.document;
     let (images, schemas) = (images.iter().map(|(reference, image)| (reference.to_string(), &image.digest)).collect::<BTreeMap<_, _>>(), captured.digests().collect::<Vec<_>>());
     let beginning = claim.update(|state| {
