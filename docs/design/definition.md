@@ -158,7 +158,7 @@ Credentials are the [variables of the supplier](providers.md#01-accounts), and `
 
 - `AZURE_ACCESS_TOKEN` must be issued for `https://storage.azure.com`, which does not cover Azure machines. Use a prefix to hold both
 - `aws.s3` without `region` takes that of the AWS configuration, and asks the bucket when it is absent or `us-east-1`
-- `postgresStore` needs PostgreSQL 18 or later. Its URL names the user and holds no password
+- `postgresStore` needs PostgreSQL 13 or later. Its URL names the user and holds no password
 - On first use `postgresStore` creates the table `public.state_records`, for which its login needs `CREATE` on that schema
 
 `state` also needs `ZIRBANA_ROOT_KEY`, which encrypts it. Records stand under `<backend>/<environment>`, so backends with different names can share a store. The first claim on an environment proves that its store refuses a conflicting write, and stops when it does not.

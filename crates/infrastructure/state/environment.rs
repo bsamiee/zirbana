@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures::future::join_all;
+use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, TryStreamExt, stream};
 use jiff::SignedDuration;
 use object_store::UpdateVersion;
@@ -68,6 +68,8 @@ pub(crate) struct Head {
 
 impl Head {
     pub(crate) fn is_held(&self, claim: Uuid) -> bool { self.claims.iter().any(|held| held.id == claim && !held.ended) }
+
+    fn is_plain(&self) -> bool { self.vault.is_none() && self.standing == Standing::Active }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,7 +181,14 @@ impl Environment {
         let id = Uuid::new_v4();
         let (presence, opened) = tokio::join!(self.attend(id), self.open());
         let presence = presence?;
-        match Box::pin(self.admit(id, &scope, holder, opened)).await {
+        let admitting = async {
+            let opened = match opened? {
+                Some((_, head)) if self.key.is_some() && head.is_plain() => self.encrypted::<A, V>(holder).await?,
+                opened => opened,
+            };
+            self.admit(id, &scope, holder, opened).await
+        };
+        match Box::pin(admitting).await {
             Ok(Loaded { state, seal, .. }) => Ok(Claim::new(self.clone(), id, scope, (state, seal), presence)),
             Err(refused) => {
                 drop(self.store.remove(&self.mark(id)).await);
@@ -204,8 +213,7 @@ impl Environment {
         Ok(ended.into_values().collect())
     }
 
-    async fn admit<A: Address, V: Value>(&self, id: Uuid, scope: &Scope, holder: &Holder, opened: Result<Option<(UpdateVersion, Head)>, StateFailure>) -> Result<Loaded<A, V>, StateFailure> {
-        let mut opened = opened?;
+    async fn admit<A: Address, V: Value>(&self, id: Uuid, scope: &Scope, holder: &Holder, mut opened: Option<(UpdateVersion, Head)>) -> Result<Loaded<A, V>, StateFailure> {
         loop {
             let Some((version, mut head)) = opened else {
                 self.initialize(self.inherited().await?).await?;
@@ -282,6 +290,20 @@ impl Environment {
     pub async fn share<A: Address, V: Value>(&self, readers: &Readers, holder: &Holder) -> Result<(), StateFailure> {
         let is_reader = self.key.as_deref().is_some_and(|key| readers.shares(key));
         is_reader.ok_or_else(|| StateFailure::Key(KeyFault::Departing))?;
+        self.reseal::<A, V>(readers, holder).await
+    }
+
+    async fn encrypted<A: Address, V: Value>(&self, holder: &Holder) -> Result<Option<(UpdateVersion, Head)>, StateFailure> {
+        let (plain, readers) = (Self { key: None, ..self.clone() }, self.inherited().await?);
+        let sealing = OptionFuture::from(readers.as_ref().map(|readers| Box::pin(plain.reseal::<A, V>(readers, holder)))).await;
+        let opened = self.open().await?;
+        match sealing {
+            Some(Err(refused)) if opened.as_ref().is_some_and(|(_, head)| head.is_plain()) => Err(refused),
+            _ => Ok(opened),
+        }
+    }
+
+    async fn reseal<A: Address, V: Value>(&self, readers: &Readers, holder: &Holder) -> Result<(), StateFailure> {
         let claim = self.claim::<A, V>(Scope::everything(), holder).await?;
         let shared = claim.fold(Some(readers)).await;
         if shared.is_err() {

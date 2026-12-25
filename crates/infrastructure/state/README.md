@@ -146,7 +146,7 @@ Values, their addresses and releases are encrypted. Everybody who can read the s
 - Public keys of the readers, and the store that the state moved to
 
 Rules for keys:
-- State that began without a key stays plain when you set `key` later. `readers` then returns `None`. Call `share` to encrypt it
+- State that began without a key is encrypted by the first `claim` that brings one. That claim is refused with `Held` while another one stands, and from then on every program needs a key
 - `share(&readers, &holder)` replaces the list of public keys and writes the state again under a new data key. No other claim can stand meanwhile
 - Lists without your own key are refused, so that you cannot lock yourself out
 - Removed readers can open nothing written from then on. Old versions in the bucket stay open to them, so change the passwords in it
