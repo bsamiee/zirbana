@@ -1,9 +1,35 @@
 use core::error;
 
-use object_store::{Error, RetryError};
+use async_trait::async_trait;
+use object_store::client::{HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector};
+use object_store::{ClientOptions, Error, Result, RetryError};
 use reqwest::StatusCode;
 
 use crate::errors::Answer;
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+pub struct RedactingConnector;
+
+impl HttpConnector for RedactingConnector {
+    fn connect(&self, options: &ClientOptions) -> Result<HttpClient> { ReqwestConnector::default().connect(options).map(|client| HttpClient::new(Redacting(client))) }
+}
+
+#[derive(Debug)]
+struct Redacting(HttpClient);
+
+#[async_trait]
+impl HttpService for Redacting {
+    async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let token = request.headers().get("x-amz-security-token").and_then(|token| token.to_str().ok()).map(str::to_owned);
+        let answer = self.0.execute(request).await?;
+        let Some(token) = token.filter(|_| !answer.status().is_success()) else { return Ok(answer) };
+        let (head, body) = answer.into_parts();
+        let body = String::from_utf8_lossy(&body.bytes().await?).replace(&token, "…");
+        Ok(HttpResponse::from_parts(head, body.into()))
+    }
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

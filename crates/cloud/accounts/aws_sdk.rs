@@ -44,9 +44,9 @@ impl ClassifyRetry for ThrottledAlone {
 }
 
 #[derive(Debug)]
-struct Unechoed(SharedHttpConnector);
+struct Redacting(SharedHttpConnector);
 
-impl HttpConnector for Unechoed {
+impl HttpConnector for Redacting {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
         let token = request.headers().get("x-amz-security-token").map(str::to_owned);
         let answered = self.0.call(request);
@@ -74,7 +74,7 @@ pub fn http_client() -> SharedHttpClient {
     };
     let shared = || {
         let pooled = Builder::new().build_with_connector_fn(connector);
-        http_client_fn(move |settings, components| SharedHttpConnector::new(Unechoed(pooled.http_connector(settings, components))))
+        http_client_fn(move |settings, components| SharedHttpConnector::new(Redacting(pooled.http_connector(settings, components))))
     };
     CLIENT.get_or_init(shared).clone()
 }
