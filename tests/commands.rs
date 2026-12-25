@@ -2,6 +2,7 @@ mod definition;
 mod exec;
 mod generate;
 mod interruption;
+mod logs;
 mod mcp;
 mod objectives;
 mod outcomes;
