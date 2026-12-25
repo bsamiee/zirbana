@@ -3,9 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use strum::VariantArray;
 use zirbana::app::source::ImageDigest;
 use zirbana::resource::postgres::{Extension, Setting};
-use zirbana_postgres::installation::{Installation, InvalidSettings};
-use zirbana_postgres::roles::RoleNames;
-use zirbana_postgres::server::MAX_IDENTIFIER_LENGTH;
+use zirbana_postgres::installation::{Installation, InvalidSettings, MAX_IDENTIFIER_LENGTH, RoleNames};
 
 use crate::catalog::{IMAGES, ServiceEngine};
 

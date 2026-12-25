@@ -15,15 +15,16 @@ use sqlx::{Connection, FromRow, PgConnection};
 
 use crate::connection::{execute, identifier};
 use crate::errors::PostgresError;
+use crate::installation::{MAX_IDENTIFIER_LENGTH, RoleNames};
 use crate::maintenance::refresh_collations;
 use crate::ownership::{Cluster, HeldDatabase, Mark, unowned};
 use crate::pgbouncer::PoolerLimits;
 use crate::roles::connection_limits::{ConnectionLimits, required_roles};
 use crate::roles::privileges::Reach;
-use crate::roles::{self, LoginSpec, Role, RoleNames, RoleState};
+use crate::roles::{self, LoginSpec, Role, RoleState};
 use crate::schema::changes::HazardKind;
 use crate::schema::{Comparison, Declaration, Desired, Pending};
-use crate::server::{LiveState, MAX_IDENTIFIER_LENGTH, Server};
+use crate::server::{LiveState, Server};
 use crate::{database_settings, extensions};
 
 // --- [TYPES] ---------------------------------------------------------------------------

@@ -15,10 +15,11 @@ use sqlx::{Connection, PgConnection};
 use walkdir::WalkDir;
 
 use self::changes::{Catalog, Changes, HazardKind, Lock, Online};
-use crate::connection::{LOCK_TIMEOUT, execute, milliseconds};
+use crate::connection::{execute, milliseconds};
 use crate::databases::{Database, DatabaseChange};
 use crate::errors::PostgresError;
 use crate::extensions::ExtensionChange;
+use crate::installation::LOCK_TIMEOUT;
 use crate::server::Server;
 
 // --- [MODULES] -------------------------------------------------------------------------

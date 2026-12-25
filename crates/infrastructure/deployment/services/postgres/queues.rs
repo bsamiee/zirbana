@@ -13,8 +13,9 @@ use zirbana_placement::connection::Bindings;
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{DeliveryMode, MessageBinding, Share, resource_name};
 use zirbana_postgres::databases::Claim;
+use zirbana_postgres::installation::RoleNames;
 use zirbana_postgres::roles::privileges::grant_schema;
-use zirbana_postgres::roles::{LoginSpec, RoleNames};
+use zirbana_postgres::roles::LoginSpec;
 use zirbana_postgres::server::LiveState;
 use zirbana_postgres::{PostgresError, Server};
 

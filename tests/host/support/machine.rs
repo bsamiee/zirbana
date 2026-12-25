@@ -33,7 +33,7 @@ use zirbana_docker::{Docker, DockerError, Host, Label, Project};
 use zirbana_docker_tests::{Object, docker as native};
 use zirbana_faults::{Line, wire};
 use zirbana_placement::catalog::Generated;
-use zirbana_postgres::server::PORT;
+use zirbana_postgres::installation::PORT;
 use zirbana_state::Files;
 
 use crate::database::server::login;

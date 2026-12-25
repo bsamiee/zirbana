@@ -17,7 +17,7 @@ use zirbana_docker_tests::{Store, docker as native, store};
 use zirbana_faults::{Broken, Fault, Line, sweep};
 use zirbana_object_storage::{AccessKey, AddressingStyle, ObjectStorage};
 use zirbana_placement::catalog::{ServiceEngine, requirements};
-use zirbana_postgres::server::PORT;
+use zirbana_postgres::installation::PORT;
 
 use crate::database::server::{login, sqlstate};
 use crate::support::machine::{Machine, app, with};

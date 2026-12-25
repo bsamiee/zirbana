@@ -6,7 +6,7 @@ use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_untagged::UntaggedEnumVisitor;
 use serde_with::DeserializeAs;
-use zirbana_postgres::installation::KEPT_SETTINGS;
+use zirbana_postgres::installation::{KEPT_SETTINGS, LOCK_TIMEOUT};
 
 use crate::decoding::Either;
 use crate::errors::{InvalidValue, Refusal, Site, grouped};
@@ -176,4 +176,5 @@ pub fn check_settings(settings: &BTreeMap<String, Setting>) -> impl Iterator<Ite
     })
 }
 
-const fn lock_timeout() -> Duration { const { Duration::from_secs(NonZero::new(3).unwrap()) } }
+#[expect(clippy::expect_used, reason = "A definition states every time in whole seconds")]
+fn lock_timeout() -> Duration { Duration::try_from(LOCK_TIMEOUT).expect("three seconds") }

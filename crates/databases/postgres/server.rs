@@ -5,14 +5,12 @@ use std::collections::BTreeMap;
 use crate::connection::Endpoints;
 use crate::databases::Database;
 use crate::extensions::ExtensionChange;
-use crate::pgbouncer::{DRAIN, PoolerLimits};
+use crate::pgbouncer::PoolerLimits;
 use crate::roles::Role;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub const MAX_IDENTIFIER_LENGTH: usize = 63;
-
-pub const PORT: NonZero<u16> = NonZero::new(5432).unwrap();
+pub(crate) const DRAIN: Duration = Duration::from_secs(30);
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

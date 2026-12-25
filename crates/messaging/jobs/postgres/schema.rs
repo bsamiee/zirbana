@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 use sqlx::types::Json;
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgExecutor, SqlSafeStr, SqlStr};
 use zirbana_postgres::PostgresError;
+use zirbana_postgres::installation::MAX_IDENTIFIER_LENGTH;
 use zirbana_postgres::roles::privileges::SchemaGrant;
 use zirbana_postgres::schema::installation::{self, IdentityColumn, SchemaChange, SchemaObjects};
-use zirbana_postgres::server::MAX_IDENTIFIER_LENGTH;
 
 use crate::duration::PositiveDuration;
 use crate::errors::JobsError;

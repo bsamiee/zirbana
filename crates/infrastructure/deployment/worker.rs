@@ -25,7 +25,7 @@ use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{DeliveryMode, Instance, Share, ShareKind};
 use zirbana_postgres::Endpoints;
-use zirbana_postgres::server::PORT;
+use zirbana_postgres::installation::PORT;
 use zirbana_provisioning::execution::Exposed;
 use zirbana_service_manager::supervision::{Restart, Scope, Start, Stop};
 

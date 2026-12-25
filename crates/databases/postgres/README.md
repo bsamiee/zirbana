@@ -17,7 +17,7 @@ zirbana-registry = "0.0.0"
 |  [02]   | `docker`        | Servers in containers, archives, `switch`, declared schemas and disposable databases |
 |  [03]   | `opentelemetry` | Metrics from the samples of a server and its pools                                   |
 
-Without `client`, `installation` still states the settings a server keeps for itself and the libraries its extensions load. Containers run PostgreSQL 19 alone. Other servers need version 17, `schema::installation` needs 18, and `statistics`, `repack` and `vacuum_priorities` need 19. Every session is refused while `PGOPTIONS` is set in the environment of your program.
+Without `client`, `installation` and `pgbouncer` still state the names, ports, limits and kept settings of a server, and the libraries its extensions load. Containers run PostgreSQL 19 alone. Other servers need version 17, `schema::installation` needs 18, and `statistics`, `repack` and `vacuum_priorities` need 19. Every session is refused while `PGOPTIONS` is set in the environment of your program.
 
 ## [01]-[SERVER_ON_DOCKER]
 
@@ -34,7 +34,7 @@ use secrecy::SecretString;
 use zirbana_docker::projects::Namespace;
 use zirbana_docker::{Docker, Host, Project};
 use zirbana_postgres::docker::{Configuration, Container, rehearse};
-use zirbana_postgres::roles::RoleNames;
+use zirbana_postgres::installation::RoleNames;
 use zirbana_postgres::schema::{Declaration, read};
 use zirbana_postgres::{DatabaseSpec, Endpoints, Server, ServerSpec};
 use zirbana_registry::PinnedImage;

@@ -20,24 +20,6 @@ pub mod privileges;
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RoleNames {
-    pub writer: String,
-    pub reader: String,
-    pub owner: String,
-    pub additional: Vec<String>,
-}
-
-impl RoleNames {
-    #[must_use]
-    pub fn derived(database: &str) -> Self { Self { writer: database.to_owned(), reader: format!("{database}_read"), owner: format!("{database}_owner"), additional: Vec::new() } }
-
-    pub fn iter(&self) -> impl Iterator<Item = &str> { [&self.writer, &self.reader, &self.owner].into_iter().chain(&self.additional).map(String::as_str) }
-
-    #[must_use]
-    pub fn runtime(&self) -> [&str; 2] { [&self.writer, &self.reader] }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoginSpec<'spec> {
     pub role: &'spec str,
     pub direct_connections: u64,

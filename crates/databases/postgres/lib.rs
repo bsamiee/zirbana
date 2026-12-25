@@ -1,6 +1,7 @@
 #![cfg_attr(feature = "client", feature(default_field_values, error_reporter, nonpoison_mutex, sync_nonpoison))]
 
 pub mod installation;
+pub mod pgbouncer;
 
 cfg_select! {
     feature = "client" => {
@@ -17,7 +18,6 @@ cfg_select! {
         #[cfg(feature = "opentelemetry")]
         mod metrics;
         mod ownership;
-        pub mod pgbouncer;
         #[cfg(feature = "docker")]
         mod replica;
         pub mod roles;
