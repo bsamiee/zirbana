@@ -77,9 +77,6 @@ impl<Stdout, Stderr> OutputStreams<Stdout, Stderr> {
 
     #[must_use]
     pub const fn any_closed(&self) -> bool { self.stdout.is_none() || self.stderr.is_none() }
-
-    #[must_use]
-    pub const fn all_closed(&self) -> bool { self.stdout.is_none() && self.stderr.is_none() }
 }
 
 impl<Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> OutputStreams<Stdout, Stderr> {

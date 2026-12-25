@@ -7,17 +7,19 @@ use std::collections::HashMap;
 use bollard::container::LogOutput;
 use bollard::errors::Error;
 use bollard::exec::{CreateExecResults, StartExecOptions, StartExecResults};
-use bollard::models::{ContainerState, ExecConfig, ExecInspectResponse};
+use bollard::models::{ContainerState, ExecConfig, ExecInspectResponse, HostConfig};
 use bollard::query_parameters::{EventsOptions, LogsOptions, WaitContainerOptions};
 use futures::future::{self, Either, OptionFuture};
 use futures::{Stream, TryStreamExt};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::time::timeout;
 use zirbana_terminal::capture::Capture;
 use zirbana_terminal::process::{CommandOutput, ExitStatus, is_closed, line};
 
 use crate::client::{Docker, within};
 use crate::containers::is_active;
 use crate::errors::DockerError;
+use crate::projects::Namespace;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -121,6 +123,33 @@ impl Docker {
                 status.ok_or_else(|| DockerError::missing(format!("exit status of command {id}")))
             }
             _ => Err(DockerError::missing(format!("exit status of command {id}"))),
+        }
+    }
+
+    pub async fn end_exec(&self, namespace: &Namespace, id: &str) -> Result<u32, DockerError> {
+        const GRACE: Duration = Duration::from_secs(10);
+        let ended_by = async |signal: &str| {
+            let ExecInspectResponse { running: Some(true), pid: Some(leader), container_id: Some(container), .. } = self.api().inspect_exec(id).await? else {
+                return self.exit_status(id).await.map(Some);
+            };
+            let host = HostConfig {
+                pid_mode: Some("host".to_owned()),
+                userns_mode: Some("host".to_owned()),
+                security_opt: Some(vec!["apparmor=unconfined".to_owned()]),
+                cap_drop: Some(vec!["ALL".to_owned()]),
+                cap_add: Some(vec!["KILL".to_owned()]),
+                ..HostConfig::default()
+            };
+            let command = ["kill", "-s", signal, &format!("-{leader}")].map(str::to_owned).into();
+            let sent = self.run_beside(namespace, &container, host, command, Limits { .. }).await;
+            match timeout(GRACE, self.exit_status(id)).await {
+                Ok(ended) => ended.map(Some),
+                Err(_) => sent.map(|_| None),
+            }
+        };
+        match ended_by("HUP").await? {
+            Some(status) => Ok(status),
+            None => ended_by("KILL").await?.ok_or_else(|| DockerError::missing(format!("exit status of command {id}"))),
         }
     }
 
