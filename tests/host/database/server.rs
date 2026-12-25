@@ -1,15 +1,18 @@
 use core::error::Error;
+use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::BTreeSet;
+use std::net::TcpListener;
 
 use secrecy::{ExposeSecret, SecretString};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use tokio::time::{sleep, timeout};
 use zirbana_postgres::PostgresError;
+use zirbana_postgres::errors::Cause;
 
-use crate::support::shared::Shared;
+use crate::support::shared::{self, Shared};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -85,4 +88,24 @@ pub(crate) async fn cut_at_each_statement<T>(
 pub(crate) async fn described(server: &Shared, database: &str, schemas: &str) -> Result<BTreeSet<String>, Box<dyn Error>> {
     let dump = server.dump(database, schemas).await?.replace(database, "declared");
     Ok(dump.lines().filter(|line| !line.starts_with("COMMENT ON SCHEMA")).map(|line| line.trim_end_matches(',').to_owned()).collect())
+}
+
+// --- [TESTS] ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_failure_says_whether_to_wait_to_sign_in_or_to_correct_the_statement() -> Result<(), Box<dyn Error>> {
+    let server = shared::postgres().await?;
+    let pool = server.pool("causes").await?;
+    let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|listener| listener.local_addr())?.port();
+    let stopped = PgConnection::connect_with(&pool.connect_options().as_ref().clone().port(closed)).await;
+    let stale = PgConnection::connect_with(&pool.connect_options().as_ref().clone().password("stale")).await;
+    let mut holder = pool.begin().await?;
+    sqlx::raw_sql("CREATE TABLE note (); LOCK TABLE pg_class IN SHARE MODE").execute(&mut *holder).await?;
+    let mut waiting = pool.acquire().await?;
+    let blocked = sqlx::raw_sql("SET lock_timeout = '1ms'; CREATE TABLE late ()").execute(&mut *waiting).await;
+    let misspelled = sqlx::raw_sql("SELEC 1").execute(&mut *waiting).await;
+    let causes = [stopped.err(), stale.err(), blocked.err(), misspelled.err()].map(|failure| failure.as_ref().map(Cause::from));
+    assert_eq!(causes, [Cause::Unreachable, Cause::Forbidden, Cause::Busy, Cause::Refused].map(Some));
+    holder.rollback().await?;
+    Ok(server.dropped(&pool).await?)
 }

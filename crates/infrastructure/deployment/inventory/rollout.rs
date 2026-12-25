@@ -8,6 +8,7 @@ use nonempty_collections::NEVec;
 use serde::Serialize;
 use serde_with::skip_serializing_none;
 use zirbana::names::Name;
+use zirbana::quantities::Size;
 use zirbana::resource::postgres::Setting;
 use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Project};
@@ -82,7 +83,7 @@ struct Machine<'host> {
     settings: &'host BTreeMap<String, Setting>,
     docker: &'host Docker,
     observed: &'host Observation,
-    memory: (Option<u64>, usize),
+    memory: Option<Size>,
     bound: NonZero<usize>,
 }
 
@@ -172,11 +173,11 @@ impl Machine<'_> {
 impl Inventory {
     pub(crate) async fn rollout(&mut self, planner: &Planner<'_>, placement: &Placement, machines: &BTreeMap<Name, Reached>, state: &Snapshot) {
         let (project, settings, bound) = (&planner.operator.project, &planner.named.postgres, planner.bound);
-        let servers = placement.resources.instances.iter().filter(|instance| instance.placed.engine() == Some(ServiceEngine::Postgres)).filter_map(|instance| instance.placed.machine()).counts();
         let managed = placement.resources.instances.iter().filter_map(|instance| {
             let (engine, on) = instance.placed.engine().zip(instance.placed.machine())?;
             requirements(instance.category, engine)?;
-            let memory = (self.machines.get(on.name())?.host.as_ref()?.docker.as_ref().ok()?.memory_bytes, servers.get(on).copied().unwrap_or_default());
+            let capacity = self.machines.get(on.name())?.host.as_ref()?.docker.as_ref().ok()?.memory_bytes;
+            let memory = placement.service_memory(&instance.address(), capacity.and_then(NonZero::new).map(Size));
             let (docker, _, observed) = machines.get(on.name())?.engine.as_ref()?;
             Some((instance, engine, on, Machine { project, state, settings, docker, observed, memory, bound }))
         });

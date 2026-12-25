@@ -157,7 +157,7 @@ async fn place(case: &LocalServices, receiver: Option<(&str, &str)>) -> Result<(
 // --- [UPGRADE]
 
 const FORMER: &str = "
-drop function jobs.enqueue_scheduled;
+drop function jobs.holds_records, jobs.enqueue_scheduled;
 create function jobs.enqueue_scheduled(name text, due timestamptz, first boolean) returns timestamptz language sql as 'select due';
 ";
 

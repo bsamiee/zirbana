@@ -17,7 +17,7 @@ use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::connection::Bindings;
 use zirbana_placement::services::{DeliveryMode, Hosting};
 use zirbana_placement_tests::{Backend, backends, observed, solved};
-use zirbana_project_tests::assert_refused;
+use zirbana_project_tests::{assert_refused, decode};
 
 use crate::{Failure, app, backend, planned, production, realized, sending_database};
 
@@ -161,10 +161,6 @@ fn the_nearest_statement_chooses_who_serves_a_request(#[case] text: String, #[ca
 #[case::an_engine_no_machine_can_run(production(&[app("shop", FILES)], r#","selfHosted":["rustfs"]"#), &["`app:shop/bucket:files`"])]
 #[case::an_engine_whose_category_a_supplier_serves(backend(R2, &["web"], &[app("shop", FILES)], r#","selfHosted":["rustfs"]"#), &["`environment:production` selfHosted[0]"])]
 #[case::copies_at_a_supplier(production(&[app("shop", DB)], r#","hosted":[{"aws.rds":{"region":"eu-west-1","class":"db.t4g.medium"}}],"place":[{"workload":"postgres","replicas":2}]"#), &["`environment:production` place[0].replicas"])]
-#[case::a_server_of_two_rows(
-    production(&[], r#","instances":[{"service":"postgres","id":"instance:main"}],"place":[{"workload":"postgres","on":"machine:web"},{"workload":"instance:main","on":"machine:web"}]"#),
-    &["`environment:production` place[1] <- `environment:production` place[0]"]
-)]
 #[case::workloads_without_a_machine(backend("", &[], &[app("shop", DB)], ""), &["`environment:production` machines", "`environment:production` machines"])]
 #[case::every_fault_of_one_environment(
     production(&[app("shop", &format!(r#""{}":{{"postgres":{{}}}}"#, "d".repeat(53)))], r#","scheduling":"cluster","daemons":[{"id":"daemon:sync","command":["sync"],"keep":{"start":"login"}}]"#),
@@ -177,7 +173,10 @@ fn a_choice_nothing_can_honor_is_refused_where_it_is_stated(#[case] text: String
 
 #[rstest]
 #[case::the_only_process_that_listens(r#"{"web":{"port":3000},"work":{}}"#, "", &[("example.com", "app:shop/process:web")])]
-#[case::none_of_two_that_listen(r#"{"web":{"port":3000},"admin":{"port":4000}}"#, "", &[])]
+#[case::none_of_two_that_listen(
+    r#"{"web":{"port":3000},"admin":{"port":4000}}"#, r#","routes":[{"target":"container:search","subdomain":"search"}]"#, &[("search.example.com", "container:search")]
+)]
+#[case::where_its_own_route_leads(r#"{"web":{"port":3000}}"#, r#","routes":[{"target":"app:shop/process:web","subdomain":"www"}]"#, &[("www.example.com", "app:shop/process:web")])]
 #[case::beside_a_route_at_another_host(
     r#"{"web":{"port":3000}}"#, r#","routes":[{"target":"container:search","subdomain":"search"}]"#, &[("example.com", "app:shop/process:web"), ("search.example.com", "container:search")]
 )]
@@ -189,5 +188,22 @@ fn an_app_answers_at_its_zone_until_a_route_takes_the_host(#[case] processes: &s
     let routes = realized(&production(&[shop], &format!("{surroundings}{fields}")))?.routes;
     let got = routes.iter().filter_map(|routed| if let Target::Declared(target) = &routed.route.target { Some((routed.address.fqdn.to_string(), target.to_string())) } else { None });
     assert_eq!(got.sorted().collect::<Vec<_>>(), want.iter().map(|(host, target)| ((*host).to_owned(), (*target).to_owned())).collect::<Vec<_>>(), "{processes}{fields}");
+    Ok(())
+}
+
+#[rstest]
+#[case::alone(DB, "", &[32])]
+#[case::beside_a_large_app(DB, r#""memory":"28GiB""#, &[4])]
+#[case::two_servers_beside_a_large_app(r#""db":{"postgres":{}},"ledger":{"postgres":{}}"#, r#""memory":"28GiB""#, &[2, 2])]
+fn a_database_server_takes_what_its_machine_has_left(#[case] resources: &str, #[case] process: &str, #[case] want: &[u64]) -> Result<(), Failure> {
+    let stated = format!(r#"{{"id":"app:shop","source":{{"node":{{"path":"shop"}}}},"resources":{{{resources}}},"processes":{{"web":{{{process}}}}}}}"#);
+    let document = decode(&production(&[stated], ""))?;
+    let environment = document.environments.first().ok_or(Failure::Missing("environment"))?;
+    let mut evidence = observed(environment);
+    evidence.machines.values_mut().for_each(|limits| limits.memory_bytes = Some(32 << 30));
+    let placement = solved(&document, environment, evidence)?;
+    let capacity = Some("32GiB".parse()?);
+    let got = placement.resources.instances.iter().filter_map(|instance| Some(placement.service_memory(&instance.address(), capacity)?.0.get() >> 30)).collect::<Vec<_>>();
+    assert_eq!(got, want, "{resources} beside {process}");
     Ok(())
 }

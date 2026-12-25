@@ -1,16 +1,15 @@
-use core::future::ready;
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
 use aws_sdk_ec2::Client;
-use aws_sdk_ec2::types::{self, Filter, ResourceType, SubnetCidrBlockStateCode, SubnetState, VpcCidrBlockStateCode, VpcPeeringConnection, VpcPeeringConnectionStateReasonCode as Code, VpcState};
-use futures::{Stream, StreamExt, TryStreamExt};
+use aws_sdk_ec2::types::{self, ResourceType, SubnetCidrBlockStateCode, SubnetState, VpcCidrBlockStateCode, VpcPeeringConnection, VpcPeeringConnectionStateReasonCode as Code, VpcState};
+use futures::TryStreamExt;
 use ipnet::{IpNet, Ipv4Net};
 use itertools::Itertools;
 use uuid::Uuid;
-use zirbana_accounts::aws::{Account, items, write_error};
-use zirbana_accounts::ec2::{Kind, filter, observation, owner_tags};
-use zirbana_accounts::{Discovery, Location, Observation, Owner, Provider, ProviderError, Refusal};
+use zirbana_accounts::aws::{Account, write_error};
+use zirbana_accounts::ec2::{Native, Regional, filter, made, owner_tags};
+use zirbana_accounts::{Kind, Location, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
 use super::Networks;
 use crate::resources::{Connection, Network, Peering, Segment, State, Subnet};
@@ -40,147 +39,112 @@ impl Networks for Account {
     fn routes_peerings(&self) -> bool { true }
 }
 
-// --- [LISTINGS]
-
-macro_rules! listings {
-    ($($name:ident($describe:ident) -> $native:ident, $operation:literal;)+) => {$(
-        fn $name(client: &Client, filters: Option<Vec<Filter>>) -> impl Stream<Item = Result<types::$native, ProviderError>> + Send + use<> {
-            items(client.$describe().set_filters(filters).into_paginator().items().send(), $operation)
-        }
-    )+};
-}
-
-listings! {
-    vpcs(describe_vpcs) -> Vpc, "describe VPCs";
-    subnets(describe_subnets) -> Subnet, "describe subnets";
-    route_tables(describe_route_tables) -> RouteTable, "describe route tables";
-    security_groups(describe_security_groups) -> SecurityGroup, "describe security groups";
-    internet_gateways(describe_internet_gateways) -> InternetGateway, "describe internet gateways";
-    vpc_peerings(describe_vpc_peering_connections) -> VpcPeeringConnection, "describe VPC peerings";
-    interfaces(describe_network_interfaces) -> NetworkInterface, "describe network interfaces";
-}
-
 // --- [NETWORKS]
 
 #[async_trait]
-impl Kind for Network {
-    const FILTER: &'static str = "vpc-id";
+impl Kind<Account> for Network {
+    type Native = Regional<types::Vpc>;
 
-    fn list(_: &Account, client: Client, filters: Option<Vec<Filter>>) -> Discovery<'_, Self> {
-        let region = client.config().region().map(ToString::to_string);
-        vpcs(&client, filters).map(move |native| vpc(&native?, region.clone())).boxed()
+    const ENDPOINT: &'static str = "vpc-id";
+    const REPLAY: Replay = Replay::Mark;
+
+    async fn observe(_: &Account, native: Regional<types::Vpc>) -> Result<Observation<Self>, ProviderError> {
+        let ipv4 = native.cidr_block_association_set().iter().filter(|range| range.cidr_block_state().and_then(|state| state.state()) == Some(&VpcCidrBlockStateCode::Associated));
+        let ipv6 = native.ipv6_cidr_block_association_set().iter().filter(|range| range.ipv6_cidr_block_state().and_then(|state| state.state()) == Some(&VpcCidrBlockStateCode::Associated));
+        let prefixes = prefixes(native.cidr_block().into_iter().chain(ipv4.filter_map(|range| range.cidr_block())).chain(ipv6.filter_map(|range| range.ipv6_cidr_block())))?;
+        native.observation(native.state() == Some(&VpcState::Available), Self { prefixes, account: native.owner_id().map(str::to_owned), region: Some(native.region.clone()) })
     }
 
-    async fn create(_: &Account, client: &Client, spec: &NetworkSpec, owner: Uuid) -> Result<Option<String>, ProviderError> {
+    async fn create(account: &Account, spec: &NetworkSpec, owner: Uuid) -> Result<Submission, ProviderError> {
         let range = ranges(spec).next().ok_or_else(|| PROVIDER.refuse(owner, "a VPC needs an IPv4 range"))?;
-        let creation = client.create_vpc().cidr_block(range.to_string()).tag_specifications(owner_tags(ResourceType::Vpc, owner));
-        creation.send().await.map(|created| created.vpc.and_then(|vpc| vpc.vpc_id)).map_err(write_error("create the VPC"))
+        let creation = account.writer(account.location()).create_vpc().cidr_block(range.to_string()).tag_specifications(owner_tags(ResourceType::Vpc, owner));
+        made(creation.send().await.map_err(write_error("create the VPC"))?.vpc.and_then(|vpc| vpc.vpc_id), owner)
     }
 
-    async fn apply(_: &Account, client: &Client, found: &Observation<Self>, spec: &&NetworkSpec) -> Result<(), ProviderError> {
+    async fn apply(account: &Account, found: &Observation<Self>, spec: &&NetworkSpec, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let client = account.writer(&found.location);
         for range in ranges(spec).filter(|range| !found.observed.prefixes.contains(&IpNet::V4(*range))) {
             let addition = client.associate_vpc_cidr_block().vpc_id(&found.identity.id).cidr_block(range.to_string());
             addition.send().await.map_err(write_error("add an address range to the VPC"))?;
         }
-        Ok(())
-    }
-
-    async fn delete(_: &Account, client: &Client, found: &Observation<Self>) -> Result<(), ProviderError> {
-        client.delete_vpc().vpc_id(&found.identity.id).send().await.map(drop).map_err(write_error("delete the VPC"))
+        Ok(None)
     }
 }
 
 #[async_trait]
-impl Kind for Subnet {
-    const FILTER: &'static str = "subnet-id";
+impl Kind<Account> for Subnet {
+    type Native = Regional<types::Subnet>;
 
-    fn list(_: &Account, client: Client, filters: Option<Vec<Filter>>) -> Discovery<'_, Self> { subnets(&client, filters).map(|native| subnet(&native?)).boxed() }
+    const ENDPOINT: &'static str = "subnet-id";
+    const REPLAY: Replay = Replay::Mark;
 
-    async fn create(_: &Account, client: &Client, Segment { network, prefix, location }: Segment<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
+    async fn observe(_: &Account, native: Regional<types::Subnet>) -> Result<Observation<Self>, ProviderError> {
+        let ipv6 = native.ipv6_cidr_block_association_set().iter().filter(|range| range.ipv6_cidr_block_state().and_then(|state| state.state()) == Some(&SubnetCidrBlockStateCode::Associated));
+        let prefixes = prefixes(native.cidr_block().into_iter().chain(ipv6.filter_map(|range| range.ipv6_cidr_block())))?;
+        let network = native.vpc_id().ok_or_else(|| missing(native.subnet_id().unwrap_or("a subnet")))?.to_owned();
+        let subnet = Self { network, prefixes, location: native.availability_zone_id().map(str::to_owned), default: false };
+        let found = native.observation(native.state() == Some(&SubnetState::Available), subnet)?;
+        Ok(Observation { location: Location { zone: native.availability_zone().map(str::to_owned), ..found.location }, ..found })
+    }
+
+    async fn create(account: &Account, Segment { network, prefix, location }: Segment<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let zone = location.ok_or_else(|| PROVIDER.refuse(prefix, "a subnet needs an Availability Zone"))?;
-        let creation = client.create_subnet().vpc_id(network).tag_specifications(owner_tags(ResourceType::Subnet, owner));
+        let creation = account.writer(account.location()).create_subnet().vpc_id(network).tag_specifications(owner_tags(ResourceType::Subnet, owner));
         let is_zone_id = zone.rsplit_once('-').is_some_and(|(_, last)| last.starts_with("az"));
         let creation = if is_zone_id { creation.availability_zone_id(zone) } else { creation.availability_zone(zone) };
         let creation = match prefix {
             IpNet::V4(range) => creation.cidr_block(range.to_string()),
             IpNet::V6(range) => creation.ipv6_cidr_block(range.to_string()).ipv6_native(true),
         };
-        creation.send().await.map(|created| created.subnet.and_then(|subnet| subnet.subnet_id)).map_err(write_error("create the subnet"))
-    }
-
-    async fn delete(_: &Account, client: &Client, found: &Observation<Self>) -> Result<(), ProviderError> {
-        client.delete_subnet().subnet_id(&found.identity.id).send().await.map(drop).map_err(write_error("delete the subnet"))
+        made(creation.send().await.map_err(write_error("create the subnet"))?.subnet.and_then(|subnet| subnet.subnet_id), owner)
     }
 }
 
 // --- [PEERINGS]
 
 #[async_trait]
-impl Kind for Peering {
-    const FILTER: &'static str = "vpc-peering-connection-id";
+impl Kind<Account> for Peering {
+    type Native = Regional<VpcPeeringConnection>;
 
-    fn list(_: &Account, client: Client, filters: Option<Vec<Filter>>) -> Discovery<'_, Self> {
-        vpc_peerings(&client, filters).try_filter(|native| ready(is_live(native))).map(|native| peering(&native?, false)).boxed()
-    }
+    const ENDPOINT: &'static str = "vpc-peering-connection-id";
+    const REPLAY: Replay = Replay::Mark;
+
+    async fn observe(_: &Account, native: Regional<VpcPeeringConnection>) -> Result<Observation<Self>, ProviderError> { peering(&native, false) }
 
     async fn recover(account: &Account, &Connection { network, remote, accepts, .. }: &Connection<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
         let (requester, accepter) = if accepts { (remote, network) } else { (network, remote) };
         let ends = vec![filter("requester-vpc-info.vpc-id", requester), filter("accepter-vpc-info.vpc-id", accepter)];
-        let found = vpc_peerings(&Client::new(account.config()), Some(ends)).try_filter(|native| ready(is_live(native))).try_collect::<Vec<_>>().await?;
-        let found = PROVIDER.unique(owner, found)?.map(|native| peering(&native, accepts)).transpose()?;
+        let found = VpcPeeringConnection::list(&Client::new(account.config()), Some(ends)).try_collect::<Vec<_>>().await?;
+        let region = account.location().region.clone().unwrap_or_default();
+        let found = PROVIDER.unique(owner, found)?.map(|native| peering(&Regional { region, native }, accepts)).transpose()?;
         Ok(found.map(|found| Observation { owner: found.owner.clone().or_else(|| accepts.then_some(Owner::Request(owner))), ..found }))
     }
 
-    async fn create(_: &Account, client: &Client, Connection { network, remote, peer, accepts }: Connection<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> {
+    async fn create(account: &Account, Connection { network, remote, peer, accepts }: Connection<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         (!accepts).ok_or_else(|| PROVIDER.refuse(network, Refusal::State("the other network has not requested the peering yet")))?;
         let region = peer.region.as_deref().ok_or_else(|| PROVIDER.refuse(remote, "a peering needs the region of both networks"))?;
-        let creation = client.create_vpc_peering_connection().vpc_id(network).peer_vpc_id(remote).peer_region(region).set_peer_owner_id(peer.account.clone());
+        let creation = account.writer(account.location()).create_vpc_peering_connection().vpc_id(network).peer_vpc_id(remote).peer_region(region).set_peer_owner_id(peer.account.clone());
         let created = creation.tag_specifications(owner_tags(ResourceType::VpcPeeringConnection, owner)).send().await.map_err(write_error("request the VPC peering"))?;
-        Ok(created.vpc_peering_connection.and_then(|native| native.vpc_peering_connection_id))
+        made(created.vpc_peering_connection.and_then(|native| native.vpc_peering_connection_id), owner)
     }
 
-    async fn apply(_: &Account, client: &Client, found: &Observation<Self>, _: &Connection<'_>) -> Result<(), ProviderError> {
-        client.accept_vpc_peering_connection().vpc_peering_connection_id(&found.identity.id).send().await.map(drop).map_err(write_error("accept the VPC peering"))
-    }
-
-    async fn delete(_: &Account, client: &Client, found: &Observation<Self>) -> Result<(), ProviderError> {
-        client.delete_vpc_peering_connection().vpc_peering_connection_id(&found.identity.id).send().await.map(drop).map_err(write_error("delete the VPC peering"))
+    async fn apply(account: &Account, found: &Observation<Self>, _: &Connection<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let call = account.writer(&found.location).accept_vpc_peering_connection().vpc_peering_connection_id(&found.identity.id);
+        call.send().await.map(|_| None).map_err(write_error("accept the VPC peering"))
     }
 }
 
-fn peering(native: &VpcPeeringConnection, is_accepter: bool) -> Result<Observation<Peering>, ProviderError> {
+fn peering(native: &Regional<VpcPeeringConnection>, is_accepter: bool) -> Result<Observation<Peering>, ProviderError> {
     let ends = [native.requester_vpc_info(), native.accepter_vpc_info()].map(|end| end.and_then(|end| end.vpc_id()).unwrap_or_default().to_owned());
     let [network, remote] = ends;
     let (network, remote) = if is_accepter { (remote, network) } else { (network, remote) };
-    let state = match code(native) {
+    let state = match native.status().and_then(|status| status.code()) {
         Some(Code::Active) => State::Active,
         Some(Code::PendingAcceptance | Code::Provisioning | Code::InitiatingRequest) => State::Pending,
         Some(Code::Deleting) => State::Deleting,
         code => State::Other(code.map_or_default(|code| code.as_str().to_owned())),
     };
-    observation(native.vpc_peering_connection_id(), native.tags(), state == State::Active, Peering { network, remote, state })
-}
-
-fn is_live(native: &VpcPeeringConnection) -> bool { !matches!(code(native), Some(Code::Deleted | Code::Rejected | Code::Expired | Code::Failed)) }
-
-fn code(native: &VpcPeeringConnection) -> Option<&Code> { native.status().and_then(|status| status.code()) }
-
-// --- [OBSERVATIONS]
-
-fn vpc(native: &types::Vpc, region: Option<String>) -> Result<Observation<Network>, ProviderError> {
-    let ipv4 = native.cidr_block_association_set().iter().filter(|range| range.cidr_block_state().and_then(|state| state.state()) == Some(&VpcCidrBlockStateCode::Associated));
-    let ipv6 = native.ipv6_cidr_block_association_set().iter().filter(|range| range.ipv6_cidr_block_state().and_then(|state| state.state()) == Some(&VpcCidrBlockStateCode::Associated));
-    let prefixes = prefixes(native.cidr_block().into_iter().chain(ipv4.filter_map(|range| range.cidr_block())).chain(ipv6.filter_map(|range| range.ipv6_cidr_block())))?;
-    observation(native.vpc_id(), native.tags(), native.state() == Some(&VpcState::Available), Network { prefixes, account: native.owner_id().map(str::to_owned), region })
-}
-
-fn subnet(native: &types::Subnet) -> Result<Observation<Subnet>, ProviderError> {
-    let ipv6 = native.ipv6_cidr_block_association_set().iter().filter(|range| range.ipv6_cidr_block_state().and_then(|state| state.state()) == Some(&SubnetCidrBlockStateCode::Associated));
-    let prefixes = prefixes(native.cidr_block().into_iter().chain(ipv6.filter_map(|range| range.ipv6_cidr_block())))?;
-    let network = native.vpc_id().ok_or_else(|| missing(native.subnet_id().unwrap_or("a subnet")))?.to_owned();
-    let subnet = Subnet { network, prefixes, location: native.availability_zone_id().map(str::to_owned), default: false };
-    let location = Location { region: None, zone: native.availability_zone().map(str::to_owned) };
-    Ok(Observation { location, ..observation(native.subnet_id(), native.tags(), native.state() == Some(&SubnetState::Available), subnet)? })
+    native.observation(state == State::Active, Peering { network, remote, state })
 }
 
 fn ranges(spec: &NetworkSpec) -> impl Iterator<Item = Ipv4Net> {

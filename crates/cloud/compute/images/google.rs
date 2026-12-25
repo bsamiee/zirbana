@@ -1,9 +1,9 @@
 use async_trait::async_trait;
 use google_cloud_compute_v1::model::{self, image};
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{Kind, Native, marks, zone_of};
+use zirbana_accounts::compute_engine::{Native, marks, zone_of};
 use zirbana_accounts::google::Project;
-use zirbana_accounts::{Observation, ProviderError, Refusal};
+use zirbana_accounts::{Kind, Observation, Owner, ProviderError, Refusal, Submission};
 
 use super::Image;
 use crate::disks::bytes;
@@ -15,13 +15,16 @@ use crate::machines::google::PROVIDER;
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
-impl Kind for Image {
+impl Kind<Project> for Image {
     type Native = model::Image;
 
-    async fn body(project: &Project, _: &str, machine: &Observation<Machine>, owner: Uuid) -> Result<model::Image, ProviderError> {
+    const ENDPOINT: &'static str = "resource";
+
+    async fn create(project: &Project, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {
         let boot = machine.observed.disks.iter().find(|disk| disk.boot).and_then(|disk| disk.id.as_deref());
         let boot = boot.ok_or_else(|| PROVIDER.refuse(&machine.identity.id, Refusal::Unsupported("an image needs a persistent boot disk")))?;
-        Ok(model::Image::new().set_source_disk(source(project, zone_of(project, &machine.location)?, boot)).set_labels(marks(owner)))
+        let image = model::Image::new().set_source_disk(source(project, zone_of(project, &machine.location)?, boot)).set_labels(marks(owner));
+        project.insert(Owner::name(<Self as Kind<Project>>::ENDPOINT, owner), image).await
     }
 
     async fn observe(_: &Project, native: model::Image) -> Result<Observation<Self>, ProviderError> {

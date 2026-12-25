@@ -20,7 +20,7 @@ use crate::support::shared::{self, Shared};
 const SEND: &str = "SELECT jobs.send('orders', to_json($1::text), $1)";
 
 const FORMER: &str = "
-DROP FUNCTION jobs.enqueue_scheduled;
+DROP FUNCTION jobs.holds_records, jobs.enqueue_scheduled;
 CREATE FUNCTION jobs.enqueue_scheduled(name text, due timestamptz, first boolean) RETURNS timestamptz LANGUAGE sql AS 'SELECT due';
 CREATE FUNCTION jobs.refund(int) RETURNS int LANGUAGE sql AS 'SELECT 0';
 ";

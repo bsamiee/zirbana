@@ -18,7 +18,7 @@ use russh::keys::ssh_key::certificate::{Builder, CertType};
 use russh::keys::{Algorithm, PrivateKey};
 use rustix::process::Signal;
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, empty};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, copy, empty, repeat};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::Command;
 use tokio::time::timeout;
@@ -27,7 +27,7 @@ use zirbana_ssh::authentication::Auth;
 use zirbana_ssh::{Client, ClientConfig, SshError};
 use zirbana_ssh_tests::Container;
 use zirbana_terminal::console::Console;
-use zirbana_terminal::process::{CommandError, CommandOutput, ExitStatus};
+use zirbana_terminal::process::{CommandError, CommandOutput, ExitStatus, is_closed};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -131,7 +131,7 @@ async fn a_command_keeps_its_words_its_streams_and_its_end(#[case] ending: &str,
     assert_eq!(run?, want);
     assert_eq!(CommandOutput { status: attached?, stdout, stderr }, want, "attached to a console");
     let Err(SshError::Command { host, source: CommandError { status: ended, stderr: diagnostic, .. } }) = checked else { return Err(format!("the command passed: {checked:?}").into()) };
-    assert_eq!((host.as_str(), ended, diagnostic.as_bytes()), (client.host(), status, want.stderr.as_slice()));
+    assert_eq!((host.as_str(), ended, diagnostic.as_str()), (client.host(), status, "diagnostic"));
     Ok(())
 }
 
@@ -178,4 +178,35 @@ async fn a_closed_local_forward_ends_its_relays_and_leaves_its_connection_open()
         Ok::<_, Box<dyn Error>>(())
     };
     timeout(DEADLINE, work).await?
+}
+
+#[tokio::test]
+async fn a_far_end_that_hangs_up_ends_a_forward_that_still_has_data_to_send() -> Result<(), Box<dyn Error>> {
+    let (_container, client) = Container::start().await?;
+    let work = async {
+        let listener = TcpListener::bind(ANY).await?;
+        let there = client.forward_remote(ANY, Some(listener.local_addr()?)).await?;
+        let here = client.forward_local(ANY, there.address().into()).await?;
+        let mut sender = TcpStream::connect(here.address()).await?;
+        drop(listener.accept().await?);
+        let sent = copy(&mut repeat(0), &mut sender).await;
+        assert_matches!(sent, Err(ended) if is_closed(&ended));
+        Ok::<_, Box<dyn Error>>(())
+    };
+    timeout(DEADLINE, work).await?
+}
+
+#[tokio::test]
+async fn a_host_that_falls_silent_ends_an_upload_and_holds_back_no_goodbye() -> Result<(), Box<dyn Error>> {
+    let (container, _) = Container::start().await?;
+    let watched = Client::open(ClientConfig { keepalive: Some((Duration::from_millis(500), const { NonZero::new(2).unwrap() })), ..container.options.clone() }).await?;
+    let silent = Client::open(ClientConfig { timeout: Some(Duration::from_secs(1)), ..container.options.clone() }).await?;
+    container.pause()?;
+    let work = async {
+        let uploaded = watched.exec(["sh", "-c", "cat >/dev/null"], repeat(0)).await;
+        assert_matches!(uploaded, Err(lost) if lost.is_transport_loss());
+        silent.disconnect().await;
+        assert!(silent.is_closed(), "the connection is cut");
+    };
+    Ok(timeout(DEADLINE, work).await?)
 }

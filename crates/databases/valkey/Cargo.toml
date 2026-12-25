@@ -24,6 +24,7 @@ opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:zirbana-te
 
 [dependencies]
 bollard = { workspace = true, optional = true }
+bytesize = { workspace = true, features = ["std"] }
 derive_more = { workspace = true, features = ["from"] }
 futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true

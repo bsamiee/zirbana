@@ -884,7 +884,7 @@ declare class Environment {
     readonly telemetry?: Telemetry;
     /** Docker volumes that outlive the containers using them. */
     readonly volumes?: ReadonlyArray<Volume>;
-    /** Default DNS zone for routes that omit their own zone. */
+    /** Default DNS zone for routes that omit their own zone. The only process that listens in this environment answers at the zone itself until a route names it. */
     readonly zone?: Zone;
 }
 
@@ -1248,7 +1248,7 @@ export function backups(...stated: unknown[]): unknown {
 }
 
 /**
- * A package folder of a pnpm workspace.
+ * A package folder of a Node project locked by pnpm, npm, Yarn or Bun.
  *
  * @param path Package folder, or a .NET project file, relative to the repository root.
  */

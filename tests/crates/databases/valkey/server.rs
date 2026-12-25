@@ -19,7 +19,7 @@ async fn a_server_that_falls_silent_is_given_up_at_the_deadline_of_its_caller() 
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let (port, password) = (NonZero::new(listener.local_addr()?.port()).ok_or("the listener has no port")?, SecretString::from("administrator"));
     let (silent, opening) = tokio::join!(listener.accept(), Server::connect(port, &password, LIMIT));
-    assert_matches!(opening, Err(ValkeyError::Connection { port: subject, source }) if subject == port && source.is_timeout());
+    assert_matches!(opening, Err(ValkeyError::Connection { port: subject, failure }) if subject == port && failure.is_timeout());
 
     let greeting = async {
         let (mut peer, _) = listener.accept().await?;
@@ -29,7 +29,7 @@ async fn a_server_that_falls_silent_is_given_up_at_the_deadline_of_its_caller() 
     };
     let (greeted, server) = tokio::join!(greeting, Server::connect(port, &password, LIMIT));
     let outcome = server?.reconcile(&BTreeMap::new()).await.map_err(Vec::from);
-    assert_matches!(outcome.as_ref().map_err(Vec::as_slice), Err([ValkeyError::Command { user, command: "ACL LIST", source }]) if user == "default" && source.is_timeout());
+    assert_matches!(outcome.as_ref().map_err(Vec::as_slice), Err([ValkeyError::Command { user, command: "COMMAND", failure }]) if user == "default" && failure.is_timeout());
     drop((silent?, greeted?));
     Ok(())
 }

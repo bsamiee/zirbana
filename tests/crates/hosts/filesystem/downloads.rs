@@ -44,12 +44,11 @@ fn archive(member: &str, mode: u32) -> io::Result<Vec<u8>> {
 async fn a_program_is_installed_once_and_a_wrong_digest_leaves_it_in_place() -> Result<(), Box<dyn Error>> {
     let folder = TempDir::new()?;
     let program = folder.path().join("bin/tool");
-    let client = reqwest::Client::new();
     served(b"tool\n", 2, async |url| {
         let release = Download { url, sha256: Hash::hash(b"tool\n") };
-        release.install(&client, Artifact::Executable(&program)).await?;
-        release.install(&client, Artifact::Executable(&program)).await?;
-        let other = Download { url, sha256: [7; 32] }.install(&client, Artifact::Executable(&program)).await;
+        release.install(Artifact::Executable(&program)).await?;
+        release.install(Artifact::Executable(&program)).await?;
+        let other = Download { url, sha256: [7; 32] }.install(Artifact::Executable(&program)).await;
         assert_matches!(other, Err(DownloadError::Digest { expected, .. }) if expected == [7; 32]);
         Ok::<_, DownloadError>(())
     })
@@ -61,12 +60,11 @@ async fn a_program_is_installed_once_and_a_wrong_digest_leaves_it_in_place() -> 
 #[tokio::test]
 async fn an_archive_is_placed_only_with_the_program_it_promises() -> Result<(), Box<dyn Error>> {
     let folder = TempDir::new()?;
-    let client = reqwest::Client::new();
     let installed = async |member, mode| {
         let body = archive(member, mode)?;
         let root = folder.path().join("release");
         let artifact = Artifact::Archive { root: &root, executable: Path::new("bin/tool") };
-        served(&body, 1, async |url| Download { url, sha256: Hash::hash(&body) }.install(&client, artifact).await).await
+        served(&body, 1, async |url| Download { url, sha256: Hash::hash(&body) }.install(artifact).await).await
     };
     assert_matches!(installed("bin/tool", 0o644).await?, Err(DownloadError::MissingExecutable { .. }));
     assert!(!fs_err::exists(folder.path().join("release/bin"))?);

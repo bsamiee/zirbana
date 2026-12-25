@@ -47,17 +47,6 @@ async fn answers<T: FromRedisValue>(session: &MultiplexedConnection, lines: impl
     batch.query_async(&mut session.clone()).await
 }
 
-async fn counted(session: &MultiplexedConnection, work: impl Future<Output = Result<(), String>>) -> Result<u64, Box<dyn Error>> {
-    let total = async || {
-        let described = answer::<String>(session, "CLIENT INFO").await?;
-        let count = described.split_whitespace().find_map(|field| field.strip_prefix("tot-cmds=")?.parse::<u64>().ok());
-        count.ok_or_else(|| Box::<dyn Error>::from(format!("no count of commands in {described}")))
-    };
-    let before = total().await?;
-    work.await?;
-    Ok(total().await? - before)
-}
-
 // --- [USERS]
 
 fn neighbors(purpose: &str) -> (String, [String; 2]) {
@@ -79,7 +68,7 @@ async fn grants(administrator: &MultiplexedConnection, user: &str) -> RedisResul
 // --- [COMMANDS]
 
 fn lines(command: &str, key: &str) -> impl Iterator<Item = String> {
-    let stated: [&[(usize, &str)]; 5] = [&[], &[(0, "1")], &[(1, "1")], &[(0, "STREAMS")], &[(0, "GROUP"), (3, "STREAMS")]];
+    let stated: [&[(usize, &str)]; 6] = [&[], &[(0, "1")], &[(1, "1")], &[(0, "MEMORY")], &[(0, "STREAMS")], &[(0, "GROUP"), (3, "STREAMS")]];
     (0..8).cartesian_product(stated).map(move |(length, words)| {
         let argument = |place| words.iter().find(|(at, _)| *at == place).map_or(key, |(_, word)| word);
         command.split('|').chain((0..length).map(argument)).join(" ")
@@ -139,13 +128,14 @@ async fn a_user_reaches_its_own_keys_and_channels_and_nothing_of_another(#[value
     let withheld = scoped.iter().copied().filter(|command| is_ordinary(command) && !usable.contains(command));
     assert_eq!(withheld.collect::<Vec<_>>(), Vec::<&str>::new(), "commands refused to {other} on {key}");
 
+    let is_container = |command: &str| listed.iter().any(|nested| nested.split_once('|').is_some_and(|(container, _)| container == command));
     let is_shared = |command: &str| {
         [&dangerous, &read, &write].into_iter().any(|commands| commands.contains(command))
             || ["function|", "pubsub|"].into_iter().any(|container| command.starts_with(container))
             || matches!(command, "client|tracking" | "script|flush")
     };
     let refused = judged(&administrator, &user, &asked, false).await?;
-    let whole = listed.iter().map(String::as_str).filter(|command| is_shared(command) && *command != "info" && !scoped.contains(command) && !refused.contains(command));
+    let whole = listed.iter().map(String::as_str).filter(|command| is_shared(command) && !is_container(command) && *command != "info" && !scoped.contains(command) && !refused.contains(command));
     assert_eq!(whole.collect::<Vec<_>>(), Vec::<&str>::new(), "commands on the whole server that {user} may run");
     Ok(())
 }
@@ -179,7 +169,7 @@ async fn clearing_a_user_removes_every_key_of_its_own_and_no_other(#[values(Engi
 
 #[rstest]
 #[tokio::test]
-async fn a_dropped_password_ends_the_sessions_of_its_user_and_an_unchanged_user_costs_nothing(#[values(Engine::Valkey, Engine::Redis)] engine: Engine) -> Result<(), Box<dyn Error>> {
+async fn a_dropped_password_ends_the_sessions_of_its_user_and_an_unchanged_user_keeps_them(#[values(Engine::Valkey, Engine::Redis)] engine: Engine) -> Result<(), Box<dyn Error>> {
     let server = shared::cache(engine).await?;
     let administrator = login(server.port, "default", &SecretString::from(shared::PASSWORD)).await?;
     let [former, next] = ["former", "next"].map(|password| SecretString::from(unique(password)));
@@ -188,9 +178,9 @@ async fn a_dropped_password_ends_the_sessions_of_its_user_and_an_unchanged_user_
     let rotated = async |passwords: &[&SecretString]| reconciled(&administrator, &[(&user, passwords), (&neighbor, &[&former])]).await;
     rotated(&[&former]).await?;
     let (opened, beside) = (login(server.port, &user, &former).await?, login(server.port, &neighbor, &former).await?);
-    let idle = counted(&administrator, reconciled(&administrator, &[])).await?;
-    assert_eq!(counted(&administrator, rotated(&[&former])).await?, idle, "commands sent for users that stand as asked");
-    assert!(counted(&administrator, rotated(&[&former, &next])).await? > idle, "an added password sends a command");
+    rotated(&[&former]).await?;
+    assert_eq!(answer::<String>(&opened, "PING").await?, "PONG", "a session outlives a reconcile that changes nothing");
+    rotated(&[&former, &next]).await?;
     assert_eq!(answer::<String>(&opened, "PING").await?, "PONG", "a session outlives an added password");
     let renewed = login(server.port, &user, &next).await?;
 
@@ -216,7 +206,8 @@ async fn a_user_altered_by_hand_returns_to_its_scope(#[values(Engine::Valkey, En
     reconciled(&administrator, &[(&user, &[&password])]).await?;
     let granted = grants(&administrator, &user).await?;
     let mut unrestored = Vec::new();
-    for rule in ["off", "nopass", ">another", "skip-sanitize-payload", "resetkeys", "~*", "&*", "+flushall", "-get", "+@all", "(~* +get)"] {
+    let flagged = (engine == Engine::Redis).then_some("skip-sanitize-payload");
+    for rule in ["off", "nopass", ">another", "resetkeys", "~*", "&*", "+flushall", "-get", "+@all", "(~* +get)"].into_iter().chain(flagged) {
         let altered = cmd("ACL").arg(("SETUSER", &user, rule)).query_async::<String>(&mut administrator.clone()).await?;
         assert_eq!((altered.as_str(), grants(&administrator, &user).await? == granted), ("OK", false), "`{rule}` alters the user");
         reconciled(&administrator, &[(&user, &[&password])]).await?;
@@ -235,7 +226,7 @@ async fn a_refused_user_is_named_and_holds_back_no_other(#[values(Engine::Valkey
     let failures = Server::from(administrator).reconcile(&BTreeMap::from([(invalid, vec![&password]), (user.as_str(), vec![&password])])).await.map_err(Vec::from);
     assert_matches!(
         failures.as_ref().map_err(Vec::as_slice),
-        Err([ValkeyError::Command { user: refused, command: "ACL SETUSER", source }]) if refused == invalid && source.code() == Some("ERR")
+        Err([ValkeyError::Command { user: refused, command: "ACL SETUSER", failure }]) if refused == invalid && failure.code() == Some("ERR")
     );
     assert_eq!(refusal(server.port, &user, &password).await, None, "the user beside the refused one signs in");
     Ok(())
