@@ -205,7 +205,7 @@ pub(crate) async fn acquire(accounts: &Accounts, step: &mut Step<'_, Address, De
     let address = &step.change.address.clone();
     let (bound, origin) = recorded(accounts, address, &step.request.work).await?;
     let created = async |_: &mut Step<'_, Address, DeploymentError>| Err(refused(address, "is found by its domain, and nothing adopts it"));
-    let held = obtain::<Zone>(bound.managed()?, (address, &origin, state.acquired(address, &origin)?), step, created).await?;
+    let (held, _) = obtain::<Zone>(bound.managed()?, address, &origin, state.acquired(address, &origin)?, step, created).await?;
     Ok(object(&held, &origin)?)
 }
 

@@ -19,7 +19,7 @@ use super::resources::{is_retired, retirable};
 use super::{RemovalError, Selection, unavailable};
 use crate::DeploymentError;
 use crate::accounts::Accounts;
-use crate::accounts::requirements::{Scope, required};
+use crate::accounts::requirements::{Scope, load_inputs, required};
 use crate::host::{Host, Run};
 use crate::ingress::dns;
 use crate::machines::connections::Connections;
@@ -170,6 +170,6 @@ async fn accounts(document: &Document, named: &Environment, recorded: &Environme
     let offerings = offerings.collect::<Result<Vec<_>, _>>()?;
     let mut wanted = required(document, recorded, Scope::Deploy(offerings.iter().map(|(name, offering)| (*name, offering)).collect()));
     wanted.extend(required(document, named, Scope::Access));
-    let (held, _, native) = crate::inventory::load_inputs(document, recorded, wanted, host).await;
+    let (held, _, native) = load_inputs(document, recorded, wanted, host).await;
     Ok(Accounts::new(&held.names, native))
 }

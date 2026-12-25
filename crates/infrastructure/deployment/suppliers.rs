@@ -1,26 +1,26 @@
 use core::num::NonZero;
-use core::time::Duration;
 use std::collections::BTreeMap;
 
-use jiff::SignedDuration;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use zirbana::errors::Subject;
+use zirbana::names::Name;
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::route::Ingress;
 use zirbana_accounts::{Lookup, Observation, Recorded, Supplier};
 use zirbana_docker::{Docker, Project};
 use zirbana_provisioning::execution::{Execution, Failure, Outputs, Run, Step};
-use zirbana_provisioning::graph::{Action, Change, Graph, Reason};
-use zirbana_provisioning::record::Record;
+use zirbana_provisioning::graph::{Action, Change, Graph};
 use zirbana_provisioning::supplier::Native;
 
 use crate::application::task::{self, Attempt};
+use crate::changes::within;
 use crate::ingress::{dns, edge};
 use crate::machines::connections::Connections;
 use crate::machines::servers;
 use crate::network::Topology;
-use crate::state::{Claim, Snapshot};
+use crate::network::internet_access::rules;
+use crate::state::Claim;
 use crate::storage::{AssetWork, refused};
 use crate::{DeploymentError, hosted};
 
@@ -38,62 +38,25 @@ pub(crate) struct Suppliers<'run> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn change(state: &Snapshot, address: Address, action: Action, work: Value) -> Change<Address, Value> {
-    let record = state.record(&address);
-    let open = record.and_then(Record::open);
-    let action = open.filter(|request| request.receipt.is_some()).map_or(action, |request| request.action);
-    let kind = match address.segments() {
-        [Segment::Network(_), Segment::Ingress, ..] => Kind::Membership,
-        [Segment::Instance(_), Segment::Runtime] => Kind::Instance,
-        _ => address.kind(),
-    };
-    let within = expected(kind).and_then(|within| SignedDuration::try_from(within).ok());
-    let reason = match (open, action) {
-        (Some(_), _) => Reason::Unfinished,
-        (None, Action::Remove) => Reason::Undeclared,
-        (None, Action::Create) => Reason::Missing,
-        (None, _) => Reason::Requested,
-    };
-    Change { address, action, reason, work, basis: record.and_then(Record::basis), within, .. }
-}
-
-pub(crate) const fn acquisition(origin: &Origin) -> Action {
-    match origin {
-        Origin::Create => Action::Create,
-        Origin::Existing(_) => Action::Read,
-        Origin::Adopt(_) => Action::Adopt,
-    }
-}
-
-pub(crate) const fn expected(kind: Kind) -> Option<Duration> {
-    match kind {
-        Kind::Image | Kind::Snapshot => Some(Duration::from_hours(1)),
-        Kind::Instance => Some(Duration::from_mins(45)),
-        Kind::Machine | Kind::Runtime | Kind::Gateway | Kind::Route => Some(Duration::from_mins(15)),
-        Kind::Network | Kind::Subnet | Kind::Peering | Kind::Disk | Kind::Attachment => Some(Duration::from_mins(10)),
-        Kind::Address | Kind::RouteTable | Kind::Forwarding | Kind::Tunnel | Kind::Membership => Some(Duration::from_mins(5)),
-        _ => None,
-    }
-}
+pub(crate) fn unsupported_by(target: &Name, reason: impl Into<String>) -> DeploymentError { DeploymentError::Unsupported { target: target.clone(), reason: reason.into() } }
 
 pub(crate) async fn obtain<T: Native>(
     supplier: &dyn Supplier<T>,
-    (address, origin, held): (&Address, &Origin, Option<Recorded>),
+    address: &Address,
+    origin: &Origin,
+    held: Option<Recorded>,
     step: &mut Step<'_, Address, DeploymentError>,
     create: impl AsyncFnOnce(&mut Step<'_, Address, DeploymentError>) -> Result<Observation<T>, DeploymentError>,
-) -> Result<Recorded, DeploymentError> {
+) -> Result<(Recorded, Observation<T>), DeploymentError> {
     let stated = async |id| supplier.read(Lookup::Id(id)).await?.ok_or_else(|| refused(address, "was not found at its declared native identity"));
     let owner = Some(step.request.id);
-    let (identity, owner) = match (origin, held) {
-        (Origin::Existing(id), _) => (stated(id).await?.identity, None),
-        (_, Some(held)) => (supplier.require(&held).await?.identity, held.owner),
-        (Origin::Adopt(id), None) => {
-            let found = stated(id).await?;
-            (step.adopt(supplier, &found.identity).await?.identity, owner)
-        }
-        (Origin::Create, None) => (create(step).await?.identity, owner),
+    let (found, owner) = match (origin, &held) {
+        (Origin::Existing(id), _) => (stated(id).await?, None),
+        (_, Some(held)) => (supplier.require(held).await?, held.owner),
+        (Origin::Adopt(id), None) => (step.adopt(supplier, &stated(id).await?.identity).await?, owner),
+        (Origin::Create, None) => (create(step).await?, owner),
     };
-    Ok(Recorded { identity, owner })
+    Ok((Recorded { identity: found.identity.clone(), owner }, found))
 }
 
 impl Suppliers<'_> {
@@ -104,7 +67,7 @@ impl Suppliers<'_> {
             (_, Action::Remove) if state.is_borrowed(address) => Ok(Outputs::default()),
             ([Segment::Network(network), Segment::Ingress, Segment::Release], _) => Box::pin(self.topology.close(network, self.ingress, step, state)).await,
             ([Segment::Network(_), ..], Action::Remove) => Box::pin(self.topology.retire(step, state)).await,
-            ([Segment::Network(_), ..], _) => Box::pin(self.topology.converge(self.ingress, step, state)).await,
+            ([Segment::Network(_), ..], _) => Box::pin(self.topology.converge(|network| rules(environment, network, self.ingress), step, state)).await,
             ([asset @ (Segment::Disk(_) | Segment::Snapshot(_) | Segment::Address(_) | Segment::Image(_)), part @ ..], _) => {
                 let asset = Box::pin(AssetWork::open(&asset.clone().into(), environment, accounts, state)).await?;
                 match (part, action) {
@@ -131,10 +94,7 @@ impl Suppliers<'_> {
             ([Segment::Zone(_)], _) => Box::pin(dns::acquire(accounts, step, state)).await,
             ([Segment::Zone(_), Segment::Tunnel], Action::Remove) => Box::pin(edge::remove((environment, self.project), accounts, self.dockers.values(), step, state)).await,
             ([Segment::Zone(_), Segment::Tunnel], _) => Box::pin(edge::create(environment, accounts, step, state)).await,
-            ([Segment::Route(_)], Action::Remove) => {
-                let within = expected(Kind::Route).unwrap_or_default();
-                Box::pin(dns::withdraw(environment, self.project, accounts, |machine| self.dockers.get(machine), step, state, within)).await
-            }
+            ([Segment::Route(_)], Action::Remove) => Box::pin(dns::withdraw(environment, self.project, accounts, |machine| self.dockers.get(machine), step, state, within(address))).await,
             ([Segment::Route(_)], _) => Box::pin(dns::confirm(environment, accounts, step)).await,
             ([Segment::App(_), Segment::Process(_)], _) => {
                 let machine = state.record(address).and_then(Attempt::latest).and_then(|attempt| attempt.machine);

@@ -1,110 +1,108 @@
-use core::iter;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use futures::TryStreamExt;
+use futures::future::join_all;
 use hmac_sha256::Hash;
 use itertools::Itertools;
 use oci_spec::distribution::Reference;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use tokio_util::io::ReaderStream;
-use zirbana::app::source::Source;
+use zirbana::app::process::Trigger;
+use zirbana::app::source::{ImageDigest, Source};
 use zirbana::app::{App, Setting};
 use zirbana::daemon::{Binary, OUTBOX_RELAY};
 use zirbana::environment::Environment;
 use zirbana::errors::Subject;
 use zirbana::names::Name;
 use zirbana::network::Vpc;
-use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::route::Target;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::placement::Placement;
 use zirbana_placement::selection::{Role, Selection};
-use zirbana_placement::services::{Hosting, Instance, InstancePlacement};
+use zirbana_placement::services::{Instance, InstancePlacement, ServicePlacement};
 use zirbana_postgres::installation::Installation;
-use zirbana_registry::PinnedImage;
 use zirbana_state::records::Fingerprint;
 
 use crate::DeploymentError;
 use crate::accounts::credentials::app_variable;
-use crate::application::image::Builds;
+use crate::changes::{self, above, joined};
 use crate::containers::pinned;
-use crate::host::Host;
 use crate::inventory::Inventory;
 use crate::network::Topology;
-use crate::services::postgres::schemas::SchemaInputs;
+use crate::plan::{Artifacts, Planner};
 use crate::state::Snapshot;
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-pub(crate) struct Works {
-    pub known: BTreeMap<Address, Value>,
-    pub key: SecretString,
-}
+use crate::worker::Duty;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl Works {
-    pub(super) async fn read(
-        (document, named, host): (&Document, &Environment, &Host),
-        placement: &Placement,
-        (inventory, images): (&Inventory, &HashMap<Reference, PinnedImage>),
-        (builds, schemas): (&Builds<'_>, &SchemaInputs),
-        (state, secrets, key): (&Snapshot, &BTreeMap<String, SecretString>, SecretString),
-    ) -> Result<Self, DeploymentError> {
-        let sealed = |value: Value| Fingerprint::of(&(key.expose_secret(), value)).map(|digest| digest.to_string());
-        let image = |reference: &Reference| images.get(reference).map(|image| image.reference.clone());
-        let platform = |machine: &Name| inventory.machines.get(machine).and_then(|held| held.architectures().iter().exactly_one().ok()).map(|architecture| format!("linux/{architecture}"));
-        let mut known = BTreeMap::new();
-        for app in &document.apps {
-            let source = match &app.source {
-                Source::Image(source) => json!({ "image": image(source.reference()) }),
-                Source::Base(_) | Source::Files(_) if let Some((_, restored)) = builds.restored.get(app.id.name()) => json!({ "image": restored.values().next().map(|held| held.digest.to_string()) }),
-                Source::Base(_) | Source::Files(_) => match builds.planned.get(app.id.name()).and_then(Option::as_ref) {
-                    Some(planned) => json!({ "source": planned.capture.to_string() }),
-                    None => json!({ "checkout": builds.sources.as_ref().map(|sources| sources.tree().to_string()) }),
-                },
-            };
-            let overrides = named.overrides.iter().find(|stated| stated.app == app.id);
-            let configured = json!({ "stated": app.settings, "secrets": held(app, secrets), "overrides": overrides, "telemetry": named.telemetry.as_ref().or(document.telemetry.as_ref()) });
-            known.insert(Address::from(&app.id).child(Segment::Artifacts), source);
-            known.insert(Address::from(&app.id), json!({ "settings": sealed(configured)? }));
-        }
-        for instance in &placement.resources.instances {
-            let Hosting::Machine { engine, .. } = &instance.placed.hosting else { continue };
-            let service = installed(instance, state).ok().flatten().map_or_else(|| engine.image().clone(), |installation| zirbana_placement::postgres::image(&installation));
-            let settings = (*engine == ServiceEngine::Postgres).then_some(&named.postgres);
-            known.insert(instance.address().child(Segment::Runtime), json!({ "image": pinned(&service).reference, "major": instance.placed.major, "settings": settings }));
-        }
-        known.extend(schemas.digests().map(|schema| (schema.owner, json!({ "schema": schema.digest }))));
-        for container in &placement.resources.containers {
-            known.insert((&container.id).into(), json!({ "image": image(&container.image), "environment": sealed(serde_json::to_value(&container.env)?)? }));
-        }
-        for daemon in &placement.resources.daemons {
-            let program = match &daemon.binary {
-                Binary::Present => None,
-                Binary::File(file) => Some(digest(&host.root.join(file)).await.map_err(|error| DeploymentError::from(error).at(Address::from(&daemon.id)))?),
-            };
-            known.insert((&daemon.id).into(), json!({ "digest": program, "platform": platform(daemon.on.name()), "environment": sealed(serde_json::to_value(&daemon.env)?)? }));
-        }
-        let engine = hex::encode(host.engine.digest().await?);
-        for machine in named.machines.iter().map(|machine| machine.id.name()) {
-            let here = placement.resources.instances.iter().filter(|instance| instance.placed.machine().is_some_and(|on| on.name() == machine));
-            let messaging = here.clone().flat_map(|instance| &instance.shares).filter(|share| share.kind.messages().next().is_some()).map(|share| &share.owner).collect::<Vec<_>>();
-            let archived =
-                here.filter(|instance| matches!(instance.placed.hosting, Hosting::Machine { engine: ServiceEngine::Postgres, .. })).flat_map(|instance| &instance.shares).map(|share| &share.owner);
-            let archived = archived.collect::<Vec<_>>();
-            let program = |duty: &str, stated: Value| {
-                let address = Address::from(Segment::Machine(machine.clone())).child(Segment::Daemon(duty.parse().ok()?));
-                Some((address, json!({ "command": crate::worker::Duty::command(), "digest": engine, "platform": platform(machine), "scope": "system", "for": stated })))
-            };
-            known.extend(program(OUTBOX_RELAY, json!(messaging)).filter(|_| !messaging.is_empty()));
-            let backups = named.backup.as_ref().and_then(|backups| Some((backups.store.name(), backups.schedule?))).filter(|_| !archived.is_empty());
-            known.extend(backups.and_then(|(store, schedule)| program("backup", json!({ "databases": archived, "every": schedule.every, "keep": schedule.keep, "store": store }))));
-        }
-        Ok(Self { known, key })
-    }
+pub(super) async fn read(
+    Planner { operator, named, .. }: &Planner<'_>,
+    placement: &Placement,
+    inventory: &Inventory,
+    Artifacts { builds, images, schemas }: &Artifacts<'_>,
+    state: &Snapshot,
+    key: &SecretString,
+) -> Result<BTreeMap<Address, Value>, DeploymentError> {
+    let host = operator.host;
+    let sealed = |value: Value| Fingerprint::of(&(key.expose_secret(), value)).map(|digest| digest.to_string());
+    let image = |reference: &Reference| images.get(reference).map(|image| image.reference.clone());
+    let platform = |machine: &Name| inventory.machines.get(machine).and_then(|held| held.architectures().iter().exactly_one().ok()).map(|architecture| format!("linux/{architecture}"));
+    let resources = &placement.resources;
+    let apps = operator.document.apps.iter().map(|app| {
+        let name = app.id.name();
+        let source = match (&app.source, builds.restored.get(name), builds.planned.get(name).and_then(Option::as_ref)) {
+            (Source::Image(source), ..) => json!({ "image": image(source.reference()) }),
+            (_, Some((_, restored)), _) => json!({ "image": restored.values().next().map(|held| held.digest.to_string()) }),
+            (_, None, Some(planned)) => json!({ "source": planned.capture.to_string() }),
+            (_, None, None) => json!({ "checkout": builds.sources.as_ref().map(|sources| sources.tree().to_string()) }),
+        };
+        let overrides = named.overrides.iter().find(|stated| stated.app == app.id);
+        let telemetry = named.telemetry.as_ref().or(operator.document.telemetry.as_ref());
+        let settings = sealed(json!({ "stated": app.settings, "secrets": held(app, &operator.held.names), "overrides": overrides, "telemetry": telemetry }))?;
+        let runs = placement.processes.iter().filter(|run| run.process.app == app.id && !matches!(run.trigger, Trigger::Seed(_)));
+        let configured = joined(source.clone(), json!({ "settings": settings }));
+        Ok(runs.map(|run| (Address::from(&run.process), configured.clone())).chain([(Address::from(&app.id).child(Segment::Artifacts), source)]).collect::<Vec<_>>())
+    });
+    let services = resources.instances.iter().filter_map(|instance| {
+        let service = service_image(instance, state)?;
+        let settings = (instance.placed.engine() == Some(ServiceEngine::Postgres)).then_some(&named.postgres);
+        Some((instance.address().child(Segment::Runtime), json!({ "image": pinned(&service).reference, "major": instance.placed.major, "settings": settings })))
+    });
+    let containers = resources.containers.iter().map(|container| {
+        let environment = sealed(serde_json::to_value(&container.env)?)?;
+        Ok((Address::from(&container.id), json!({ "image": image(&container.image), "environment": environment })))
+    });
+    let daemons = resources.daemons.iter().map(async |daemon| {
+        let program = match &daemon.binary {
+            Binary::Present => None,
+            Binary::File(file) => Some(digest(&host.root.join(file)).await.map_err(|error| DeploymentError::from(error).at(&daemon.id))?),
+        };
+        Ok((Address::from(&daemon.id), json!({ "digest": program, "platform": platform(daemon.on.name()), "environment": sealed(serde_json::to_value(&daemon.env)?)? })))
+    });
+    let (engine, scheduled) = (hex::encode(host.engine.digest().await?), named.backup.as_ref().and_then(|backups| Some((backups.store.name(), backups.schedule?))));
+    let duties = named.machines.iter().map(|machine| machine.id.name()).flat_map(|machine| {
+        let here = resources.instances.iter().filter(|instance| instance.placed.machine().is_some_and(|on| on.name() == machine));
+        let messaging = here.clone().flat_map(|instance| &instance.shares).filter(|share| share.kind.messages().next().is_some()).map(|share| &share.owner).collect::<Vec<_>>();
+        let archived = here.filter(|instance| instance.placed.engine() == Some(ServiceEngine::Postgres)).flat_map(|instance| &instance.shares).map(|share| &share.owner).collect::<Vec<_>>();
+        let relayed = (!messaging.is_empty()).then(|| (OUTBOX_RELAY, json!(messaging)));
+        let archiving = scheduled.filter(|_| !archived.is_empty());
+        let archiving = archiving.map(|(store, schedule)| ("backup", json!({ "databases": archived, "every": schedule.every, "keep": schedule.keep, "store": store })));
+        [relayed, archiving]
+            .into_iter()
+            .flatten()
+            .filter_map(|(duty, stated)| {
+                let work = json!({ "command": Duty::command(), "digest": engine, "platform": platform(machine), "scope": "system", "for": stated });
+                Some((changes::machine(machine, Some(Segment::Daemon(duty.parse().ok()?))), work))
+            })
+            .collect::<Vec<_>>()
+    });
+    let schemas = schemas.digests().map(|schema| (schema.owner, json!({ "schema": schema.digest })));
+    let apps = apps.collect::<Result<Vec<_>, serde_json::Error>>()?.into_iter().flatten();
+    let containers = containers.collect::<Result<Vec<_>, serde_json::Error>>()?;
+    let daemons = join_all(daemons).await.into_iter().collect::<Result<Vec<_>, DeploymentError>>()?;
+    Ok(apps.chain(services).chain(schemas).chain(containers).chain(daemons).chain(duties).collect())
 }
 
 fn held<'held>(app: &App, secrets: &'held BTreeMap<String, SecretString>) -> BTreeMap<String, Option<&'held str>> {
@@ -120,14 +118,18 @@ async fn digest(file: &std::path::Path) -> std::io::Result<String> {
     Ok(hex::encode(hash.await?.finalize()))
 }
 
-pub(crate) fn installed(instance: &Instance<InstancePlacement>, state: &Snapshot) -> Result<Option<Installation>, DeploymentError> {
-    let stored = state.services.instances.get(instance.name()).and_then(|held| held.postgres.as_deref());
-    let requested = instance.placed.machine().and_then(|_| instance.postgres_installation().transpose()).transpose();
-    let installation = requested.and_then(|requested| requested.map(|requested| if stored.is_some() { requested.preserving(stored) } else { Ok(requested) }).transpose());
-    installation.map_err(crate::services::postgres::invalid(instance.name()))
+pub(crate) fn service_image(instance: &Instance<InstancePlacement>, state: &Snapshot) -> Option<ImageDigest> {
+    let installed = installed(instance, state).ok().flatten().map(|installation| zirbana_placement::postgres::image(&installation));
+    installed.or_else(|| Some(instance.placed.engine()?.image().clone()))
 }
 
-pub(super) fn unusable(placement: &Placement, state: &Snapshot, topology: &Topology<'_>) -> Vec<DeploymentError> {
+fn installed(instance: &Instance<InstancePlacement>, state: &Snapshot) -> Result<Option<Installation>, DeploymentError> {
+    let stored = state.services.instances.get(instance.name()).and_then(|held| held.postgres.as_deref());
+    let requested = instance.postgres_installation().and_then(|requested| requested.map(|requested| if stored.is_some() { requested.preserving(stored) } else { Ok(requested) }).transpose());
+    requested.map_err(crate::services::postgres::invalid(instance.name()))
+}
+
+pub(crate) fn unusable(placement: &Placement, state: &Snapshot, topology: &Topology<'_>) -> Vec<DeploymentError> {
     let instances = &placement.resources.instances;
     let moved = instances.iter().filter_map(|instance| {
         let on = instance.placed.machine()?;
@@ -142,21 +144,22 @@ pub(super) fn unusable(placement: &Placement, state: &Snapshot, topology: &Topol
 }
 
 pub(crate) fn owned(placement: &Placement) -> impl Iterator<Item = (&Instance<InstancePlacement>, ServiceEngine)> {
-    placement.resources.instances.iter().map(|instance| (instance, if let Hosting::Machine { engine, .. } = instance.placed.hosting { engine } else { ServiceEngine::Postgres }))
+    placement.resources.instances.iter().map(|instance| (instance, instance.placed.engine().unwrap_or(ServiceEngine::Postgres)))
 }
 
-pub(super) fn concerns(reached: &Selection, is_placed: bool, named: &Environment, subject: &Subject) -> bool {
+pub(crate) fn concerns(reached: &Selection, is_placed: bool, named: &Environment, subject: &Subject) -> bool {
     let Subject::Declared(address) = subject else { return true };
     let is_reached = |held: &Address| matches!(reached.role(held), Some(Role::Included | Role::Required));
     let is_host = |machine: &Id<{ Kind::Machine }>| !is_placed || is_reached(&machine.into());
+    let is_covered = || above(address).any(|above| is_reached(&above));
     let is_member = |network: &Vpc| address.segments().first() == Some(&Segment::Network(network.id.name().clone())) && network.subnets.iter().flat_map(|subnet| &subnet.machines).any(is_host);
     match address.segments() {
         [Segment::Environment(_), ..] => true,
-        [Segment::Machine(_), ..] => !is_placed || iter::successors(Some(address.clone()), Address::parent).any(|above| is_reached(&above)),
+        [Segment::Machine(_), ..] => !is_placed || is_covered(),
         [Segment::Network(_), ..] => named.networks.iter().any(is_member),
         [Segment::Zone(_), ..] => named.routes.iter().any(|route| matches!(&route.target, Target::Declared(target) if is_reached(target))),
         [Segment::Disk(_) | Segment::Snapshot(_) | Segment::Address(_) | Segment::Image(_), ..] =>
             named.assets().any(|asset| asset.address().contains(address) && asset.attachment().or(asset.machine()).is_some_and(is_host)),
-        _ => iter::successors(Some(address.clone()), Address::parent).any(|above| is_reached(&above)),
+        _ => is_covered(),
     }
 }

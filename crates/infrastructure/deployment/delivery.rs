@@ -291,7 +291,7 @@ impl Delivery<'_> {
         let state = self.state(&prepared).await?;
         (self.head(&prepared.run).await? == source).ok_or(ReconcileError::RevisionAdvanced)?;
         let applied = async {
-            let proposal = Proposal::prepare(&prepared.run, prepared.definition.document(), (&self.environment, &Apps::new()), &prepared.host).await?;
+            let proposal = Proposal::prepare(&prepared.run, prepared.definition.document(), &self.environment, &Apps::new(), &prepared.host).await?;
             deployed(Box::pin(proposal.apply(&prepared.run, Some(Promotion { source: Some(source), expected: Some(state.basis) }))).await, reply)
         };
         Box::pin(applied).await.map_err(|error| prepared.definition.with_source(error))
@@ -356,7 +356,7 @@ impl Delivery<'_> {
             let applied = self.prepare(state.applied.ok_or(ReconcileError::UnrecordedRelease)?, Some(trusted)).await?;
             let (document, actual) = (applied.definition.document(), &applied.definition.document().backend);
             (*actual == state.backend).ok_or_else(|| ReconcileError::CheckoutBackend { expected: state.backend.clone(), actual: actual.clone() })?;
-            let inspected = crate::plan::inspect(&applied.run, document, (&Target::Named(self.environment.clone()), &Apps::new()), &applied.host, false).await;
+            let inspected = crate::plan::inspect(&applied.run, document, &Target::Named(self.environment.clone()), &Apps::new(), &applied.host, false).await;
             let plan = inspected.map_err(|error| applied.definition.with_source(error))?;
             reply.send_partial(plan, |plan| plan.partial().then(|| DeploymentError::PartialPlan(Box::new(plan))))
         };

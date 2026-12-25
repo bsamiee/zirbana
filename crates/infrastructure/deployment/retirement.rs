@@ -28,12 +28,13 @@ use self::resources::Stored;
 use crate::DeploymentError;
 use crate::accounts::AccountError;
 use crate::apply::execute;
+use crate::changes::{self, change};
 use crate::host::{Host, Run, processors};
 use crate::machines::connections::Connections;
-use crate::machines::daemons::supervise;
+use crate::machines::daemons::{manager, supervise};
 use crate::ownership::{WorkloadLabel, labelled};
 use crate::state::{Claim, Snapshot, claimed, environment, is_released};
-use crate::suppliers::{Suppliers, change};
+use crate::suppliers::Suppliers;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -204,7 +205,7 @@ impl Retirement {
 
     fn graph(&self, inputs: &Inputs<'_>, state: &Snapshot, machines: &BTreeMap<Name, Runtime>) -> Result<Graph<Address, Value>, DeploymentError> {
         let is_serving = |runtime: &Runtime| runtime.view.containers.iter().any(|held| labelled(labels(held), WorkloadLabel::Ingress).is_some() && is_running(held));
-        let served = machines.iter().filter(|(_, runtime)| self.is_whole() && is_serving(runtime)).map(|(machine, _)| part(machine, Segment::Ingress));
+        let served = machines.iter().filter(|(_, runtime)| self.is_whole() && is_serving(runtime)).map(|(machine, _)| changes::machine(machine, Some(Segment::Ingress)));
         let selected = self.actions.iter().map(|(target, effect)| changed(target, effect));
         let addresses = served.chain(selected).collect::<BTreeSet<_>>();
         let all = |is_chosen: fn(&[Segment]) -> bool| addresses.iter().filter(|address| is_chosen(address.segments())).cloned().collect::<BTreeSet<_>>();
@@ -259,7 +260,7 @@ impl Removing<'_> {
                 let home = machine.home().await?;
                 let is_included = |daemon: &_| state.protection(&Address::from(daemon)).is_none();
                 match part {
-                    Segment::Daemons => supervise((machine, &home), Path::new("/"), (project, None), (&[], &is_included), processors()).await?,
+                    Segment::Daemons => supervise(&manager(machine, &home), Path::new("/"), project, None, &[], &is_included, processors()).await?,
                     _ => crate::continuity::schedule::unschedule(&machine, &home, project).await?,
                 }
                 Ok(Outputs::default())
@@ -333,13 +334,11 @@ impl fmt::Display for Applied {
 fn changed(target: &Target, effect: &Effect) -> Address {
     match (target, effect) {
         (Target::Resource(address), _) => address.clone(),
-        (Target::Container { machine, .. }, Effect::Container { stage: Stage::ServiceFrontend | Stage::Service, .. }) => part(machine.name(), Segment::Services),
-        (Target::Container { machine, .. } | Target::Volume { machine, .. }, _) => part(machine.name(), Segment::Release),
-        (Target::Network { machine, .. }, _) => part(machine.name(), Segment::Runtime),
+        (Target::Container { machine, .. }, Effect::Container { stage: Stage::ServiceFrontend | Stage::Service, .. }) => changes::machine(machine.name(), Some(Segment::Services)),
+        (Target::Container { machine, .. } | Target::Volume { machine, .. }, _) => changes::machine(machine.name(), Some(Segment::Release)),
+        (Target::Network { machine, .. }, _) => changes::machine(machine.name(), Some(Segment::Runtime)),
     }
 }
-
-fn part(machine: &Name, part: Segment) -> Address { Address::from(Segment::Machine(machine.clone())).child(part) }
 
 fn in_use() -> RemovalError { RemovalError::refused("cannot retire a service while another workload could still be using it") }
 

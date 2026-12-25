@@ -19,17 +19,13 @@ use zirbana_mesh_networks::tailscale;
 pub(crate) mod compute;
 mod costs;
 pub mod credentials;
-mod databases;
-pub(crate) mod dns;
-mod edge;
-mod networks;
 pub(crate) mod object_storage;
+pub(crate) mod providers;
 pub mod requirements;
-mod secrets;
 
 pub use compute::{AssetDetails, Offering};
 pub use costs::BillingScope;
-pub use secrets::Secrets;
+pub use requirements::Secrets;
 
 use self::credentials::{CredentialSets, Secret, credential_variable};
 

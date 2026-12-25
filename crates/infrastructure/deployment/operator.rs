@@ -12,14 +12,14 @@ use zirbana_placement::PlanError;
 use zirbana_registry::AuthConfig;
 
 use crate::DeploymentError;
-use crate::accounts::requirements::{Scope, required};
+use crate::accounts::requirements::{Scope, load_inputs, required};
 use crate::accounts::{Accounts, Secrets};
 use crate::development::guest;
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run};
-use crate::inventory::load_inputs;
 use crate::machines::connections::Connections;
 use crate::machines::servers;
+use crate::network::Topology;
 use crate::ownership::{checkout, project};
 use crate::state::{Claim, ClaimStore, Snapshot};
 
@@ -63,11 +63,20 @@ impl<'project> Operator<'project> {
 
     pub(crate) async fn state(&self) -> Result<Snapshot, DeploymentError> { Ok(self.store().await?.read(&self.name()).await?) }
 
-    pub(crate) async fn claimed<T>(&self, run: &Run, scope: zirbana_state::Scope, command: impl Display, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+    pub(crate) async fn claimed<T>(
+        &self,
+        run: &Run, scope: zirbana_state::Scope,
+        command: impl Display,
+        work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>,
+    ) -> Result<T, DeploymentError> {
         run.bounded(async || self.store().await).await?.claimed(&self.name(), scope, &self.host.claimant(command), work).await
     }
 
     pub(crate) fn connections<'opened>(&'opened self, named: &'opened Environment) -> Connections<'opened> { Connections::new(&self.host.home, &self.project, named, &self.accounts, &self.held.names) }
+
+    pub(crate) const fn topology<'opened>(&'opened self, named: &'opened Environment) -> Topology<'opened> {
+        Topology { backend: &self.document.backend, environment: named, accounts: &self.accounts }
+    }
 
     pub(crate) async fn docker(&self, machine: Option<&Name>, state: &Snapshot) -> Result<Docker, DeploymentError> {
         match self.environment.zip(machine) {

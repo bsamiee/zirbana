@@ -23,16 +23,17 @@ use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana::route::Target;
 use zirbana_code_hosts::Commit;
 use zirbana_placement::connection::HostedEndpoint;
-use zirbana_placement::services::Hosting;
+use zirbana_placement::services::{Hosting, ServicePlacement};
 use zirbana_provisioning::execution::{ChangeError, Event, Execution, Failure, Fault, Outputs, Run as Execute, Step};
 use zirbana_provisioning::graph::{Action, Graph};
 use zirbana_state::records::Revision;
 use zirbana_state::{Scope, StateFailure};
 
-use self::graph::{CONTAINERS, Planning};
+use self::graph::{Assignment, CONTAINERS, Planning};
 use self::hosts::Host;
 use self::releases::AppRelease;
 use crate::DeploymentError;
+use crate::changes::{change, protected};
 use crate::host::Run;
 use crate::ingress::{Ingress, dns};
 use crate::inventory::{Stays, ssh};
@@ -40,13 +41,13 @@ use crate::machines::connections::Connections;
 use crate::machines::servers;
 use crate::network::Topology;
 use crate::operator::Operator;
-use crate::plan::works::{installed, owned};
-use crate::plan::{Deployment, Opening};
+use crate::plan::works::{owned, service_image};
+use crate::plan::{Deployment, Opening, Planner};
 use crate::release::{Contents, is_resumed, is_switched, without_apps};
 use crate::report::Plan;
 use crate::rollout::{Applied, MachineApplied, Outcome, Promotion, PublishedService};
 use crate::state::{Claim, DeploymentIdentity, Snapshot, covers, environment};
-use crate::suppliers::{Suppliers, change, failed};
+use crate::suppliers::{Suppliers, failed};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -54,7 +55,6 @@ use crate::suppliers::{Suppliers, change, failed};
 struct Deploying<'run> {
     #[deref]
     planning: Planning<'run>,
-    run: &'run Run,
     deployment: &'run Deployment<'run>,
     host: &'run crate::host::Host,
     release: DeploymentIdentity,
@@ -86,8 +86,8 @@ pub(crate) async fn access(
 }
 
 pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_>, promotion: Option<Promotion>) -> Result<Option<Promotion>, DeploymentError> {
-    let Opening { operator, named, basis, .. } = opening;
-    let topology = Topology { backend: &operator.document.backend, environment: named, accounts: &operator.accounts };
+    let Opening { planner: Planner { operator, named, .. }, basis } = opening;
+    let topology = operator.topology(named);
     let networks = plan.inventory().map(|evidence| &evidence.connectivity).into_iter().flatten();
     let excluded = networks
         .filter_map(|(name, network)| Some((Address::from(Segment::Network(name.clone())).child(Segment::Ingress), network.internet_access.as_ref().filter(|access| !access.admits_operators())?)));
@@ -100,7 +100,7 @@ pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_
         let graph = Graph::new(changes, &state.records).map_err(|invalid| DeploymentError::Reported(invalid.to_string()))?;
         let (admitted, ended) = execute(run, graph, BTreeMap::new(), claim, false, pending(), async |step| {
             let access = excluded.get(&step.change.address).ok_or_else(|| DeploymentError::Unplaced { environment: named.id.name().clone() })?;
-            Box::pin(topology.admit(&access.desired, step, &claim.state())).await
+            Box::pin(topology.converge(|_| access.desired.clone(), step, &claim.state())).await
         })
         .await;
         ended.map_or_else(|| failed(admitted), Err)?;
@@ -113,11 +113,12 @@ pub(crate) async fn admit_operators(run: &Run, plan: &Plan, opening: &Opening<'_
 // --- [APPLICATION]
 
 pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>, promotion: Option<Promotion>) -> Result<Applied, DeploymentError> {
-    let target = deployment.named.id.name();
-    let command = format_args!("apply {target}{}", deployment.apps.iter().format_with("", |app, out| out(&format_args!(" {app}")))).to_string();
+    let Planner { operator, named, apps, .. } = &deployment.assignment.planner;
+    let target = named.id.name();
+    let command = format_args!("apply {target}{}", apps.iter().format_with("", |app, out| out(&format_args!(" {app}")))).to_string();
     let is_reviewed = plan.executable.take().is_some();
     let graph = plan.changes.clone().ok_or_else(|| DeploymentError::Unplaced { environment: target.clone() })?;
-    let applying = deployment.operator.claimed(run, deployment.scope.clone(), command, async |claim| {
+    let applying = operator.claimed(run, deployment.scope.clone(), command, async |claim| {
         if let Some(expected) = promotion.and_then(|promotion| promotion.expected) {
             claim.require_basis(expected).await?;
         }
@@ -133,39 +134,23 @@ pub(crate) async fn apply(run: &Run, mut plan: Plan, deployment: Deployment<'_>,
 }
 
 async fn deploy(run: &Run, deployment: &Deployment<'_>, plan: &Plan, graph: Graph<Address, Value>, source: Option<Commit>, claim: &Claim) -> Result<Outcome, DeploymentError> {
-    let Deployment { operator, named, apps, placement, machines, works, contents, refusals, .. } = deployment;
-    let document = operator.document;
+    let Deployment { assignment, refusals, .. } = deployment;
+    let Assignment { planner: Planner { operator, named, apps, .. }, placement, contents, .. } = assignment;
     let host = crate::host::Host { auth_config: operator.held.docker_auth_config.clone(), ..operator.host.clone() };
-    let state = claim.state();
-    let protected = crate::changes::protected(document, Some(named));
-    let planning = Planning {
-        document,
-        named,
-        project: &operator.project,
-        topology: Topology { backend: &document.backend, environment: named, accounts: &operator.accounts },
-        placement,
-        inventory: plan.inventory().ok_or_else(|| DeploymentError::Unplaced { environment: named.id.name().clone() })?,
-        machines,
-        state: &state,
-        works: &works.known,
-        contents,
-        gateway: crate::ingress::owner(named, placement, &state)?,
-        protected: &protected,
-        is_whole: apps.is_empty(),
-    };
-    let hosts = named.machines.iter().map(|machine| (machine.id.name(), Host::new(machine, &planning, refusals))).collect::<BTreeMap<_, _>>();
+    let (state, protected) = (claim.state(), protected(operator.document, Some(named)));
+    let planning = Planning::new(assignment, plan.inventory().ok_or_else(|| DeploymentError::Unplaced { environment: named.id.name().clone() })?, &state)?;
+    let hosts = named.machines.iter().map(|machine| (machine.id.name(), Host::new(machine, assignment, &planning, refusals))).collect::<BTreeMap<_, _>>();
     let covered = if apps.is_empty() { BTreeSet::from([environment()]) } else { apps.iter().map(Address::from).collect() };
     claim.retain().await?;
     let release = begin(&planning, deployment, Revision::new(host.started), source, &covered, claim).await?;
     let begun = claim.state();
     let releases = planning.deployed().filter_map(|app| Some((app.id.name().clone(), Some(app), Some(contents.get(app.id.name())?))));
     let releases = releases.chain(planning.undeclared().into_iter().map(|name| (name, None, None)));
-    let releases = releases.map(|(name, app, held)| Ok((name.clone(), AppRelease::new(&name, app, held, &planning, &begun)?))).collect::<Result<_, DeploymentError>>()?;
+    let releases = releases.map(|(name, app, held)| Ok((name.clone(), AppRelease::new(&name, app, held, assignment, &protected, &begun)?))).collect::<Result<_, DeploymentError>>()?;
     let workloads = graph.iter().map(|change| (change.address.clone(), planning.units(&change.address))).filter(|(_, units)| !units.is_empty()).collect::<BTreeMap<_, _>>();
     let hosted = placement.resources.instances.iter().filter(|instance| matches!(instance.placed.hosting, Hosting::Provider(_)));
     let deploying = Deploying {
         planning,
-        run,
         deployment,
         host: &host,
         release,
@@ -263,7 +248,7 @@ impl Deploying<'_> {
         performed.map(|()| Outputs::default())
     }
 
-    fn owns(&self, unit: &str) -> bool { self.is_whole || self.units.contains(unit) }
+    fn owns(&self, unit: &str) -> bool { self.is_whole() || self.units.contains(unit) }
 
     async fn supply(&self, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let gateway = match step.change.address.segments() {
@@ -274,7 +259,7 @@ impl Deploying<'_> {
         let suppliers = Suppliers {
             topology: self.topology,
             connections: &self.connections,
-            project: self.project,
+            project: &self.operator.project,
             ingress: self.named.public_ingress(&self.placement.routes),
             claim: self.claim,
             dockers: &BTreeMap::new(),
@@ -285,7 +270,7 @@ impl Deploying<'_> {
     async fn recover(&self, execution: &mut Execution<Address, DeploymentError>) {
         let within = Some(Duration::from(Ready::within()));
         let recovering = self.hosts.iter().filter_map(|(name, host)| Some((name, host.runtime.get()?))).map(async |(machine, runtime)| {
-            if let Err(errors) = runtime.docker(within).recover_replacements(self.project, |unit| self.owns(unit)).await {
+            if let Err(errors) = runtime.docker(within).recover_replacements(&self.operator.project, |unit| self.owns(unit)).await {
                 errors.iter().for_each(|error| tracing::error!(%machine, %error, "container recovery failed"));
             }
         });
@@ -308,9 +293,9 @@ impl Deploying<'_> {
     }
 
     async fn conclude(&self, finished: Option<&BTreeSet<Address>>, workloads: &BTreeMap<Address, BTreeSet<String>>) -> Result<(), DeploymentError> {
-        let listed = join_all(self.hosts.values().filter_map(|host| host.runtime.get()).map(async |runtime| runtime.docker.project_containers(self.project).await));
+        let listed = join_all(self.hosts.values().filter_map(|host| host.runtime.get()).map(async |runtime| runtime.docker.project_containers(&self.operator.project).await));
         let listed = listed.await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        let running = listed.iter().flat_map(|containers| ssh::current(self.project, containers)).filter_map(|(name, held)| Some((name.into_owned(), held.id.clone()?))).collect::<BTreeMap<_, _>>();
+        let running = listed.iter().flat_map(|containers| ssh::current(&self.operator.project, containers)).filter_map(|(name, held)| Some((name.into_owned(), held.id.clone()?))).collect::<BTreeMap<_, _>>();
         let held = workloads.iter().filter(|(address, _)| self.claim.writes(address));
         let held = held.map(|(address, units)| Ok((address, serde_json::to_value(units.iter().filter_map(|unit| running.get_key_value(unit)).collect::<BTreeMap<_, _>>())?)));
         let held = held.collect::<Result<Vec<_>, serde_json::Error>>()?;
@@ -364,19 +349,14 @@ async fn begin(
     covered: &BTreeSet<Address>,
     claim: &Claim,
 ) -> Result<DeploymentIdentity, DeploymentError> {
-    let Planning { document, named, placement, inventory, contents, .. } = planning;
-    let images = deployment.images.iter().map(|(reference, image)| (reference.to_string(), &image.digest)).collect::<BTreeMap<_, _>>();
-    let schemas = deployment.schemas.digests().collect::<Vec<_>>();
+    let Assignment { planner: Planner { operator, named, .. }, placement, contents, .. } = &deployment.assignment;
+    let (document, artifacts) = (operator.document, &deployment.artifacts);
+    let images = artifacts.images.iter().map(|(reference, image)| (reference.to_string(), &image.digest)).collect::<BTreeMap<_, _>>();
+    let schemas = artifacts.schemas.digests().collect::<Vec<_>>();
     let beginning = claim.update(|state| {
         let services = placement.resources.instances.iter().map(|instance| {
-            let location = match &instance.placed.hosting {
-                Hosting::Machine { engine, on } => {
-                    let image = installed(instance, state).ok().flatten().map_or_else(|| engine.image().clone(), |installation| zirbana_placement::postgres::image(&installation));
-                    Some((*engine, on, crate::containers::pinned(&image).reference))
-                }
-                Hosting::Provider(_) => None,
-            };
-            (instance.name(), instance.placed.major, location, inventory.managed.get(instance.name()).map(|change| &change.configuration))
+            let location = instance.placed.engine().zip(instance.placed.machine()).and_then(|(engine, on)| Some((engine, on, crate::containers::pinned(&service_image(instance, state)?).reference)));
+            (instance.name(), instance.placed.major, location, planning.inventory.managed.get(instance.name()).map(|change| &change.configuration))
         });
         let services = serde_json::to_value(services.collect::<Vec<_>>())?;
         let declared = (&document.schema, &document.backend, &document.hosted, &document.network, &document.telemetry, without_apps(named));
@@ -384,11 +364,11 @@ async fn begin(
         let beside = beside.filter_map(|app| Some((app, Contents::read(state.record(&Address::from(Segment::App(app.clone())).child(Segment::Release))?.standing.as_ref()?).ok()?.identity)));
         let identities = beside.chain(contents.iter().map(|(app, held)| (app, held.identity))).collect::<BTreeMap<_, _>>();
         if claim.writes(&environment()) {
-            state.keep_key(&deployment.works.key);
+            state.keep_key(&deployment.key);
             state.declared = Some(Box::new(state.declaration(named)));
         }
         let stated = (declared, services, &placement.ingress, &schemas, &images);
-        let fingerprint = state.fingerprint(&(stated, identities, deployment.builds.repository.map(ToString::to_string)))?;
+        let fingerprint = state.fingerprint(&(stated, identities, artifacts.builds.repository.map(ToString::to_string)))?;
         let held = state.resumed(covered).filter(|held| held.fingerprint == fingerprint && source.is_none_or(|source| held.source == Some(source)));
         let identity = held.cloned().unwrap_or(DeploymentIdentity { revision, fingerprint, source });
         for (address, record) in state.records.iter_mut().filter(|(address, _)| covers(covered, address) && claim.writes(address)) {

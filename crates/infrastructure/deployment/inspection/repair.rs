@@ -23,6 +23,7 @@ use crate::DeploymentError;
 use crate::accounts::requirements::Scope;
 use crate::application::task::Attempt;
 use crate::apply::{execute, is_unfinished};
+use crate::changes::change;
 use crate::host::{Host, Run};
 use crate::machines::connections::{Connections, enrolled};
 use crate::machines::servers;
@@ -31,7 +32,7 @@ use crate::operator::Operator;
 use crate::release::Running;
 use crate::state::{Claim, DeploymentIdentity, Snapshot, claimed, is_released};
 use crate::storage::refused;
-use crate::suppliers::{Suppliers, change};
+use crate::suppliers::Suppliers;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
