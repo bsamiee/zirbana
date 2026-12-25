@@ -1,15 +1,16 @@
 use async_trait::async_trait;
-use bytesize::GIB;
+use futures::future::OptionFuture;
+use futures::{StreamExt, TryStreamExt};
 use jiff::Timestamp;
-use rust_decimal::Decimal;
-use rust_decimal::prelude::ToPrimitive;
+use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::digitalocean::{Endpoint, Team, marked, owner_tag};
-use zirbana_accounts::{Kind, Location, Observation, Operation, Owner, ProviderError, Refusal, Replay, Scope, Submission};
+use zirbana_accounts::digitalocean::{Answer, Endpoint, Team, marked, owner_tag};
+use zirbana_accounts::http::stated;
+use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Owner, ProviderError, Refusal, Replay, Scope, Submission};
 
-use super::{Attachment, Change, Disk, Request, Snapshot, bytes};
+use super::{Attachment, Change, Disk, DiskKind, Request, Snapshot, bytes};
 use crate::machines::digitalocean::{PROVIDER, RegionSlug, numeric};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -19,6 +20,7 @@ struct Volume {
     id: String,
     name: String,
     size_gigabytes: u64,
+    performance_class: Option<String>,
     region: RegionSlug,
     droplet_ids: Option<Vec<u64>>,
     tags: Option<Vec<String>>,
@@ -33,7 +35,6 @@ pub(crate) struct Taken {
     pub(crate) created_at: Option<Timestamp>,
     regions: Option<Vec<String>>,
     pub(crate) min_disk_size: Option<u64>,
-    size_gigabytes: Option<Decimal>,
     tags: Option<Vec<String>>,
 }
 
@@ -55,27 +56,38 @@ impl Kind<Team> for Disk {
     type Native = Value;
 
     const ENDPOINT: Endpoint = Endpoint { collection: |_| "volumes", listings: &[("volumes", &[])], tagged_as: Some("volume") };
-    const REPLAY: Replay = Replay::Mark;
 
     async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let volume = PROVIDER.decode::<Volume>(native)?;
         let attached = volume.droplet_ids.into_iter().flatten().map(|droplet| Attachment { machine: droplet.to_string(), interface: None }).collect();
-        let observed = Self { bytes: bytes(Some(volume.size_gigabytes)), kind: None, attached };
+        let kind = volume.performance_class.map(|name| DiskKind { name, iops: None, throughput: None });
+        let owner = marked(volume.tags.iter().flatten()).or_else(|| Owner::named("volume", &volume.name));
+        let observed = Self { bytes: bytes(Some(volume.size_gigabytes)), kind, attached };
         let location = Location { region: Some(volume.region.slug), zone: None };
-        Ok(Observation { name: Some(volume.name), location, ..Observation::new(volume.id.clone(), volume.id, marked(volume.tags.iter().flatten()), true, observed) })
+        Ok(Observation { name: Some(volume.name), location, ..Observation::new(volume.id.clone(), volume.id, owner, true, observed) })
+    }
+
+    async fn recover(team: &Team, _: &Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+        let named = team.client.rows(["volumes"], [("name", Owner::name("volume", owner).as_str())]).and_then(|native| Self::observe(team, native));
+        Lookup::Owner(owner).select(PROVIDER, named.boxed()).await
     }
 
     async fn create(team: &Team, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let name = Owner::name("volume", owner);
-        request.kind.is_none().ok_or_else(|| PROVIDER.refuse(&name, Refusal::Unsupported("DigitalOcean sells one kind of volume")))?;
+        let is_plain = request.kind.is_none_or(|kind| kind.iops.is_none() && kind.throughput.is_none());
+        is_plain.ok_or_else(|| PROVIDER.refuse("the volume", Refusal::Unsupported("its performance class fixes its IOPS and throughput")))?;
+        let size = PROVIDER.gibibytes::<u64>(request.bytes)?;
         let body = json!({
-            "name": name,
+            "name": Owner::name("volume", owner),
             "region": team.region()?,
             "tags": [owner_tag(owner)],
-            "size_gigabytes": PROVIDER.gibibytes::<u64>(request.bytes)?,
+            "size_gigabytes": size,
+            "performance_class": request.kind.map(|kind| &kind.name),
             "snapshot_id": request.snapshot.map(|snapshot| &snapshot.id),
         });
-        team.post(&["volumes"], body).await
+        let made = team.client.write::<Answer<Volume>>(Method::POST, ["volumes"], &stated(body)).await?.item;
+        let grown = OptionFuture::from((made.size_gigabytes < size).then(|| team.act::<Self>(&made.id, json!({ "type": "resize", "size_gigabytes": size }))));
+        let operation = grown.await.transpose().map_err(ProviderError::unconfirmed)?;
+        Ok(Submission::new(made.id, operation))
     }
 
     async fn apply(team: &Team, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -100,7 +112,7 @@ impl Kind<Team> for Snapshot {
     const REPLAY: Replay = Replay::Mark;
 
     async fn observe(team: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
-        let describe = |taken: &Taken| Self { bytes: taken.size_gigabytes.and_then(|size| (size * Decimal::from(GIB)).to_u64()), source: taken.resource_id.clone(), created_at: taken.created_at };
+        let describe = |taken: &Taken| Self { bytes: bytes(taken.min_disk_size), source: taken.resource_id.clone(), created_at: taken.created_at };
         PROVIDER.decode::<Taken>(native)?.observe(team, ("volume", "volume"), describe)
     }
 

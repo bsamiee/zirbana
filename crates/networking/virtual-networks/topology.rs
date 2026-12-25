@@ -1,9 +1,9 @@
 use core::error::Error;
-use core::iter;
 use core::mem::discriminant;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
 use core::time::Duration;
+use core::{iter, ptr};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
@@ -123,13 +123,6 @@ pub enum Part {
 #[serde(transparent)]
 pub struct Observed(#[serde_as(as = "Vec<(_, _)>")] pub(crate) BTreeMap<ResourceKey, Observation<Resource>>);
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
-#[display("{key}")]
-struct Target {
-    goal: Goal,
-    key: ResourceKey,
-}
-
 #[derive(Debug, Clone)]
 struct Place {
     networks: Arc<dyn Networks>,
@@ -146,7 +139,7 @@ pub struct Topology {
 
 #[async_trait]
 pub(crate) trait Wanted: Send + Sync {
-    fn claim(&self) -> (&Source, Uuid);
+    fn claim(&self) -> (*const (), &Source, Uuid);
 
     async fn read(&self) -> Result<Option<Observation<Resource>>, ProviderError>;
 
@@ -177,7 +170,7 @@ where
     Request: Clone + Send + Sync,
     Resource: From<T>,
 {
-    fn claim(&self) -> (&Source, Uuid) { (self.source, self.owner) }
+    fn claim(&self) -> (*const (), &Source, Uuid) { (ptr::from_ref(self.supplier).cast::<()>(), self.source, self.owner) }
 
     async fn read(&self) -> Result<Option<Observation<Resource>>, ProviderError> {
         let found = match (self.source, &self.request) {
@@ -207,7 +200,7 @@ where
             (Standing::Differs, _) if self.key.part == Part::Firewall && found.owner.is_none() => Ok(Some(Action::Create)),
             (Standing::Refused(refusal), _) => refused(refusal),
             (standing, Source::Create | Source::Adopt(_)) if !(found.is_owned_by(self.owner) || standing == Standing::Settled && found.owner.is_none()) => refused(Refusal::Foreign),
-            _ if let Some(reason) = &found.failure => Err(ProviderError::sdk(provider, "provide a network resource")(format!("{} has failed: {reason}", self.key))),
+            _ if let Some(reason) = &found.failure => Err(ProviderError::sdk(provider, "provide a network resource")(format!("{}: {reason}", self.key))),
             _ if self.known().is_none() => Ok(Some(Action::Update)),
             (Standing::Settled, _) => Ok(None),
             (Standing::Differs, Source::Read(_)) => refused(Refusal::Foreign),
@@ -339,17 +332,17 @@ impl Topology {
 
     // --- [OBSERVATION]
 
-    pub async fn observe(&self, keys: impl IntoIterator<Item = ResourceKey>) -> Result<Observed, ProviderError> { self.observe_beside(None, keys).await }
+    pub async fn observe(&self, keys: impl IntoIterator<Item = ResourceKey>) -> Result<Observed, ProviderError> { self.observe_beside(Observed::default(), keys).await }
 
-    pub(crate) async fn observe_beside(&self, known: Option<&Observed>, keys: impl IntoIterator<Item = ResourceKey>) -> Result<Observed, ProviderError> {
+    pub(crate) async fn observe_beside(&self, mut observed: Observed, keys: impl IntoIterator<Item = ResourceKey>) -> Result<Observed, ProviderError> {
         let (mut waiting, mut asked) = (BTreeSet::new(), keys.into_iter().collect_vec());
         while let Some(key) = asked.pop() {
-            let is_open = |needed: &ResourceKey| if needed.part == Part::Firewall { key.part == Part::Ingress } else { known.is_none_or(|known| !known.contains_key(needed)) };
+            let is_open = |needed: &ResourceKey| if needed.part == Part::Firewall { key.part == Part::Ingress } else { !observed.contains_key(needed) };
             let is_read = |needed: &ResourceKey| !waiting.contains(needed) && is_open(needed);
             asked.extend(self.dependencies(&key).into_iter().filter(is_read));
             waiting.insert(key);
         }
-        let mut observed = Observed(known.into_iter().flat_map(|known| known.iter()).filter(|(key, _)| !waiting.contains(key)).map(|(key, found)| (key.clone(), found.clone())).collect());
+        observed.retain(|key, _| !waiting.contains(key));
         while !waiting.is_empty() {
             let (rank, later) = waiting.iter().cloned().partition::<BTreeSet<_>, _>(|key| self.dependencies(key).is_disjoint(&waiting));
             let found = join_all(rank.iter().map(async |key| self.read(key, &observed).await)).await.into_iter().collect::<Result<Vec<_>, ProviderError>>()?;
@@ -393,11 +386,12 @@ impl Topology {
     pub(crate) fn supplier(&self, network: &str) -> Option<&dyn Networks> { self.places.get(network).map(|place| &*place.networks) }
 
     pub async fn reconcile(&self, previous: Option<&Self>, limit: Duration) -> Result<Observed, ProviderError> {
-        let nothing = Self::default();
+        let (nothing, unread) = (Self::default(), Observed::default());
         let earlier = previous.unwrap_or(&nothing);
         let stated = self.succeeding(earlier);
         let kept = stated.keys();
-        let is_left = |key: &ResourceKey| key.part != Part::Ingress && !kept.iter().any(|held| stated.claims(held, earlier, key));
+        let is_claimed = |left: Box<dyn Wanted + '_>| kept.iter().filter_map(|key| stated.wanted(key, &unread)).any(|held| held.claim() == left.claim());
+        let is_left = |key: &ResourceKey| key.part != Part::Ingress && !earlier.wanted(key, &unread).is_some_and(is_claimed);
         let left = earlier.keys().into_iter().filter(is_left).flat_map(|key| key.enclosed().filter(is_left).into_iter().chain([key])).collect::<BTreeSet<_>>();
         let (observed, leaving) = join(stated.observe(kept.iter().cloned()), earlier.observe(left.iter().cloned())).await;
         let (observed, leaving) = (observed?, leaving?);
@@ -416,46 +410,45 @@ impl Topology {
             return Ok(observed);
         }
 
+        stated.converge(Goal::Stated, &pending, observed, limit).await?;
+        earlier.converge(Goal::Absent, &dropped, leaving, limit).await?;
+        if dropped.is_empty() { stated.observe(kept).await } else { Box::pin(stated.reconcile(None, limit)).await }
+    }
+
+    async fn converge(&self, goal: Goal, keys: &BTreeSet<ResourceKey>, observed: Observed, limit: Duration) -> Result<(), ProviderError> {
         let within = Some(SignedDuration::try_from(limit).unwrap_or(SignedDuration::MAX));
-        let change = |address: Target, dependencies| Change { address, action: Action::Update, reason: Reason::Requested, work: (), dependencies, recorded: false, within, .. };
-        let stands = |key: &ResourceKey| Target { goal: Goal::Stated, key: key.clone() };
-        let leaves = |key: &ResourceKey| Target { goal: Goal::Absent, key: key.clone() };
-        let changed = pending.iter().map(|key| change(stands(key), stated.dependencies(key).intersection(&pending).map(stands).collect()));
-        let removed = dropped.iter().map(|key| {
-            let users = dropped.iter().filter(|user| earlier.dependencies(user).contains(key));
-            change(leaves(key), users.map(leaves).chain(pending.iter().map(stands)).collect())
+        let changes = keys.iter().map(|key| {
+            let dependencies = match goal {
+                Goal::Absent => keys.iter().filter(|user| self.dependencies(user).contains(key)).cloned().collect::<BTreeSet<_>>(),
+                Goal::Stated | Goal::Usable => &self.dependencies(key) & keys,
+            };
+            Change { address: key.clone(), action: Action::Update, reason: Reason::Requested, work: (), dependencies, recorded: false, within, .. }
         });
-        let topology = |goal: Goal| if goal == Goal::Absent { earlier } else { &stated };
-        let settled = Mutex::new(observed);
-        let converge = async |step: &mut Step<'_, Target, _>, ()| {
-            let Target { goal, key } = step.change.address.clone();
-            let known = if goal == Goal::Absent { leaving.clone() } else { settled.lock().clone() };
-            if let Some(group) = Group::new(topology(goal), [key], goal).map(|group| group.beside(known)) {
+        let known = Mutex::new(observed);
+        let advance = async |step: &mut Step<'_, ResourceKey, _>, ()| {
+            if let Some(mut group) = Group::new(self, [step.change.address.clone()], goal) {
+                group.known = known.lock().clone();
                 let held = group.recorded(None, step.request.id);
                 match goal {
                     Goal::Absent => step.remove(&group as &dyn Supplier<Members>, &held).await?,
                     Goal::Stated | Goal::Usable => {
                         let members = step.change(&group as &dyn Supplier<Members>, &held, (), None).await?.observed;
-                        settled.lock().extend(members.found.0);
+                        known.lock().extend(members.found.0);
                     }
                 }
             }
-            Ok::<_, Failure<Target, ProviderError>>(Outputs::default())
+            Ok::<_, Failure<ResourceKey, ProviderError>>(Outputs::default())
         };
-        let unfinished = |Target { goal, key }: &Target, error: Box<dyn Error + Send + Sync>| {
-            let provider = topology(*goal).provider(&key.network)?;
-            Some(ProviderError::sdk(provider, "reconcile the networks")(error).unconfirmed())
-        };
+        let unfinished = |key: &ResourceKey, error: Box<dyn Error + Send + Sync>| Some(ProviderError::sdk(self.provider(&key.network)?, "reconcile the networks")(error).unconfirmed());
         let run = Run { limit: NonZero::<usize>::MAX, stop: CancellationToken::new(), .. };
-        let failed = match Graph::new(changed.chain(removed), []) {
-            Ok(graph) => graph.execute(&run, converge).await.failed.into_iter().find_map(|(target, failure)| match failure {
+        let failed = match Graph::new(changes, []) {
+            Ok(graph) => graph.execute(&run, advance).await.failed.into_iter().find_map(|(key, failure)| match failure {
                 Failure::Effect(error) => Some(error),
-                Failure::Change(error) => unfinished(&target, error.into()),
+                Failure::Change(error) => unfinished(&key, error.into()),
             }),
-            Err(invalid) => pending.first().map(stands).or_else(|| dropped.first().map(leaves)).and_then(|target| unfinished(&target, invalid.into())),
+            Err(invalid) => keys.first().and_then(|key| unfinished(key, invalid.into())),
         };
-        failed.map_or(Ok(()), Err)?;
-        if dropped.is_empty() { stated.observe(kept).await } else { Box::pin(stated.reconcile(None, limit)).await }
+        failed.map_or(Ok(()), Err)
     }
 
     fn succeeding(&self, earlier: &Self) -> Self {
@@ -472,12 +465,6 @@ impl Topology {
             (name.clone(), Place { networks: Arc::clone(networks), spec })
         });
         Self { places: places.collect(), machines: self.machines.clone() }
-    }
-
-    fn claims(&self, key: &ResourceKey, earlier: &Self, held: &ResourceKey) -> bool {
-        let is_one_account = self.places.get(&key.network).zip(earlier.places.get(&held.network)).is_some_and(|(place, before)| Arc::ptr_eq(&place.networks, &before.networks));
-        let nothing = Observed::default();
-        is_one_account && self.wanted(key, &nothing).zip(earlier.wanted(held, &nothing)).is_some_and(|(wanted, held)| wanted.claim() == held.claim())
     }
 
     // --- [DECLARATIONS]
