@@ -48,12 +48,12 @@ pub(crate) async fn lease(docker: &Docker, home: EngineHome<'_>, owner: &project
     }
 }
 
-async fn schema(root: &Path, postgres: &Postgres) -> Result<Option<SchemaInput>, DeploymentError> {
+async fn schema(root: &Path, postgres: &Postgres) -> Result<Option<CapturedSchema>, DeploymentError> {
     let reading = postgres.structure.as_ref().map(async |structure| read(&root.join(&*structure.folder)).await.map(|files| CapturedSchema::new(Arc::new(files), structure)));
     Ok(OptionFuture::from(reading).await.transpose()?)
 }
 
- async fn database(docker: &Docker, home: EngineHome<'_>, owner: &projects::Owner, postgres: &Postgres, schema: Option<&SchemaInput>, instance: Isolation) -> Result<Fixture, DeploymentError> {
+async fn database(docker: &Docker, home: EngineHome<'_>, owner: &projects::Owner, postgres: &Postgres, schema: Option<&CapturedSchema>, instance: Isolation) -> Result<Fixture, DeploymentError> {
     let name = self::instance(ServiceKind::RelationalDatabase);
     let invalid = postgres::invalid(&name);
     let requested = installation([(DATABASE, &postgres.extensions)]).map_err(&invalid)?;
