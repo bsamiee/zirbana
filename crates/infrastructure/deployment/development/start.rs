@@ -261,7 +261,7 @@ impl<'run> Starting<'run> {
             };
             image((docker, daemon), host, (&self.project, app), capture, *bound).await
         };
-        let (acquired, settled) = tokio::join!(Box::pin(acquiring), settle_interrupted(docker, self.claim, Some(slice::from_ref(held.app)), false));
+        let (acquired, settled) = tokio::join!(Box::pin(acquiring), settle_interrupted(docker, self.claim, Some(slice::from_ref(*app)), false));
         let (acquired, ()) = both(acquired, settled)?;
         drop(held.set(acquired));
         Ok(())
