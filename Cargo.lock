@@ -10492,7 +10492,6 @@ dependencies = [
 name = "zirbana-provisioning"
 version = "0.0.0"
 dependencies = [
- "backon",
  "derive_more",
  "futures",
  "itertools 0.16.0",
