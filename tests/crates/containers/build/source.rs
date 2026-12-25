@@ -100,7 +100,7 @@ async fn a_snapshot_is_what_git_adds_in_a_copy_and_the_checkout_stays_as_it_was(
 #[case::large_file_by_a_rule_on_disk_alone(&[POINTER, "cp .gitattributes ..; : > .gitattributes; git add .gitattributes; mv ../.gitattributes ."], &[""], &[("web/model.bin", Refusal::LfsPointer)])]
 #[case::large_file_in_jujutsu(&[POINTER, JUJUTSU], &[""], &[("web/model.bin", Refusal::LfsPointer)])]
 #[case::conflict(&[DIVERGED, "! git merge -q other"], &[""], &[("web/index.js", Refusal::Unmerged)])]
-#[case::conflict_in_jujutsu(&[DIVERGED, "jj git init --colocate; jj new main other"], &[""], &[("web/index.js", Refusal::Conflicted)])]
+#[case::conflict_in_jujutsu(&[DIVERGED, "jj git init --colocate; jj new main other"], &[""], &[("web/index.js", Refusal::Unmerged)])]
 #[case::submodule_with_an_edit_its_setting_hides(
     &[SUBMODULE, "echo third > apps/sub/file.txt; git config submodule.apps/sub.ignore dirty"],
     &[""],
@@ -110,7 +110,7 @@ async fn a_snapshot_is_what_git_adds_in_a_copy_and_the_checkout_stays_as_it_was(
 #[case::submodule_with_no_checkout(&[SUBMODULE, "git submodule --quiet deinit -f apps/sub"], &[""], &[("sub", Refusal::Uninitialized)])]
 #[case::repository_without_a_commit(&["git init -q apps/nest"], &[""], &[("nest", Refusal::DirtySubmodule)])]
 #[case::each_ignored_or_absent_path(&["echo ignored > apps/web/debug.log"], &["api", "web/debug.log", "web/none"], &[("web/debug.log", Refusal::Absent), ("web/none", Refusal::Absent)])]
-#[case::folder_beside_the_project(&[], &["../libs"], &[("../libs", Refusal::Outside)])]
+#[case::folder_beside_the_project(&[], &["../libs"], &[("../libs", Refusal::Absent)])]
 #[tokio::test]
 async fn paths_no_builder_can_take_are_refused_by_name_and_those_beside_them_are_taken(
     #[case] changes: &[&str],

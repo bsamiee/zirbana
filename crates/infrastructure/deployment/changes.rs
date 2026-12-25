@@ -436,7 +436,7 @@ pub(crate) fn apps<'app, On: Serialize>(
     dependencies: &Dependencies,
     apps: impl IntoIterator<Item = &'app App>,
     runs: &[Run<On>],
-    is_due: impl Fn(&Run<On>) -> Result<bool, DeploymentError>,
+    is_due: impl Fn(&Run<On>) -> bool,
 ) -> Result<Vec<Wanted>, DeploymentError> {
     let waves = dependencies.waves().into_iter().enumerate().flat_map(|(wave, ready)| ready.into_iter().map(move |app| (app, wave))).collect::<BTreeMap<_, _>>();
     let wanted = apps.into_iter().flat_map(|declared| {
@@ -450,7 +450,7 @@ pub(crate) fn apps<'app, On: Serialize>(
             let address = Address::from(&run.process);
             let earlier = tasks.iter().take_while(|task| **task != address).cloned().collect::<Vec<_>>();
             let work = if matches!(run.trigger, Trigger::Seed(_)) { Value::Null } else { stated(run, &["process"])? };
-            let goal = if run.trigger.is_task() { Goal::Task { is_due: is_due(run)? } } else { Goal::Workload };
+            let goal = if run.trigger.is_task() { Goal::Task { is_due: is_due(run) } } else { Goal::Workload };
             Ok(Wanted::new(address, goal, work).needing(common.iter().cloned().chain(earlier)))
         });
         processes.collect::<Vec<_>>().into_iter().chain([Ok(Wanted::new(artifacts, Goal::Workload, Value::Null))])
