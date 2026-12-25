@@ -151,8 +151,8 @@ async fn protected_data_of_a_lost_machine_is_given_up_by_name_and_its_app_starts
     let declare = |id: &str, protect: bool| machine.define(&json!([holding("web", &json!({ "db": { "postgres": { "protect": protect } } }))]), &json!({ "machines": [machine.named(id)] }));
     declare("machine:web", true)?;
     machine.converge().await?;
-    for unit in machine.running().await?.keys() {
-        machine.docker.remove(unit).await?;
+    for id in machine.docker.project_containers(&machine.project).await?.into_iter().filter_map(|held| held.id) {
+        machine.docker.remove(&id).await?;
     }
     for volume in &machine.volumes().await? {
         native(&["volume", "rm", volume], "")?;

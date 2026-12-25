@@ -171,6 +171,7 @@ impl<'definition> Inputs<'definition> {
             let reason = match (state.held(machine)?, holding.get(machine)) {
                 (Some(Recorded { identity, owner: Some(_), .. }), _) => Reason::Unretired(identity.id),
                 (None, _) if allocated.contains(machine) => Reason::Ordered,
+                (_, Some(holding)) if holding.iter().all(|held| held.kind() != Kind::Instance && self.declares(held)) => Reason::Moving(holding.clone()),
                 (_, Some(holding)) => Reason::Holding(holding.clone()),
                 (_, None) => Reason::Undeclared,
             };

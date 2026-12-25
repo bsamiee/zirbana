@@ -93,7 +93,7 @@ fn record(state: &mut Snapshot, address: &str, protected: bool, (work, outputs):
 fn object(id: &str, owner: Option<Uuid>) -> Value { json!({ "identity": { "id": id, "immutable": id }, "owner": owner }) }
 
 fn data_on(state: &mut Snapshot, machine: &str, (address, is_protected): (&str, bool)) -> Result<(), Box<dyn Error>> {
-    let (category, engine) = if address == BUCKET { ("object-storage", "seaweedfs") } else { ("relational-database", "postgres") };
+    let (category, engine) = if address == BUCKET { ("bucket", "seaweedfs") } else { ("postgres", "postgres") };
     let held = json!({ "store": {
         "secrets": {}, "ports": {}, "shares": {}, "system_identifier": 7,
         "ownership": { "category": category, "engine": engine, "declared": null, "shares": { "shop": address } },

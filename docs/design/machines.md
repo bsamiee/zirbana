@@ -74,9 +74,11 @@ Processes and daemons reserve the memory and processors they state, and each ser
 ## [07]-[LOSS]
 
 When a supplier no longer holds a server, `plan` says that it does not exist. Credentials of another account give the same answer, so check them first. On AWS, Azure and Google Cloud, look for the boot disk too, as it can outlive its server with every volume on it. To replace the server:
-1. Declare the new machine under another name, and state [`retireMachine`](#08-retirement) for the lost one. A server you own only has to leave the definition
-2. Run `destroy production --apply` with `--delete app:shop/database:db` for each database, bucket and key-value store that is lost. State forgets the server and this data. Nothing is deleted on a machine that left the definition, so a volume stays there if the machine still exists
+1. Declare the new machine under another name. State [`retireMachine`](#08-retirement) for a lost server that `apply` had ordered
+2. Run `destroy production --apply` with `--delete app:shop/database:db` for each lost database, bucket and key-value store, which forgets them
 3. Run `apply`. The apps start on the new machine, and their databases are empty until you [load an archive](backup-and-movement.md#05-recovery)
+
+A server you own only has to leave the definition. `destroy` deletes nothing on a machine that left it, so a volume stays there if the machine still exists.
 
 Data under `protect: true` is kept. Once its machine left the definition, set `protect` to `false` on the declaration of the data, and `destroy --delete` forgets it without an `apply` in between. While the machine is declared and only its volume is gone, apply `protect: false`. This `apply` lifts the protection, although it cannot start the service.
 
