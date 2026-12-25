@@ -89,6 +89,8 @@ Nothing tells a holder that it lost its claim. It learns so from `StateFailure::
 
 `set` returns once the value is stored and the claim still stands. `update` stores all changes of its closure or none of them. Equal values are not written again.
 
+An `update` that changes nothing asks the store nothing, so it succeeds even after the claim ended. When you act on what you read inside it, call `require_current` on the draft.
+
 If `set` returns `StateFailure::Store`, the store did not answer or refused, and the value may be stored or not. The claim keeps it and sends it again before anything else, at your next write or at `release`. Repeat the call until it succeeds. If you want another value there by now, set that one: it is written after the first.
 
 ## [03]-[STORES]
