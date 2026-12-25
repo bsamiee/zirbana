@@ -1,8 +1,7 @@
 use core::iter;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use bollard::models::ContainerSummary;
 use itertools::Itertools;
 use serde_json::{Value, json};
 use zirbana::app::App;
@@ -103,7 +102,7 @@ impl<'plan> Planning<'plan> {
         let graph = decisions.graph(self.named.id.name(), wanted, |of, on| relations.order(of, on), stays, priced)?;
         let running = relations.running.iter().filter(|(name, _)| self.includes(&Segment::App((*name).clone()).into())).flat_map(|(_, on)| on);
         let placed = self.placement.processes.iter().filter(|run| self.includes(&(&run.process.app).into())).flat_map(|run| run.on.keys()).map(Id::name);
-        let serving = running.chain(placed).collect::<BTreeSet<_>>();
+        let serving = running.chain(placed).chain(&relations.restoring).collect::<BTreeSet<_>>();
         let (graph, _) = graph.select(|change| match change.address.segments() {
             _ if self.is_whole() => true,
             [Segment::Machine(name), Segment::Runtime | Segment::Artifacts] => serving.contains(name),
@@ -210,8 +209,12 @@ impl<'plan> Planning<'plan> {
 
     pub(crate) fn leaving(&self) -> Result<BTreeSet<Name>, DeploymentError> {
         let published = publications(self.state)?.into_iter().map(|(_, held)| held.gateway).collect::<BTreeSet<_>>();
-        let is_entrance = |held: &ContainerSummary| self.operator.project.owns(held.labels.as_ref()) && labelled(held.labels.as_ref(), WorkloadLabel::Ingress).is_some();
-        let serves = |name: &Name| self.machines.get(name).and_then(|reached| reached.engine.as_ref()).is_some_and(|(_, _, observed)| observed.listed.iter().any(is_entrance));
+        let is_entrance = |labels: Option<&HashMap<String, String>>| self.operator.project.owns(labels) && labelled(labels, WorkloadLabel::Ingress).is_some();
+        let serves = |name: &Name| {
+            let observed = self.machines.get(name).and_then(|reached| reached.engine.as_ref()).map(|(_, _, observed)| observed);
+            let mut held = observed.into_iter().flat_map(|observed| observed.listed.iter().map(|held| held.labels.as_ref()).chain(observed.volumes.iter().map(|held| Some(&held.labels))));
+            held.any(is_entrance)
+        };
         let is_entered = |name: &Name| !self.placement.routes.is_empty() && self.gateway.as_ref().is_some_and(|gateway| gateway.name() == name);
         Ok(self.hosts().filter(|name| !is_entered(name) && (published.contains(*name) || serves(name))).cloned().collect())
     }
@@ -482,7 +485,7 @@ impl<'plan> Relations<'plan> {
             ([Segment::Machine(host), Segment::Runtime], [Segment::Network(network), Segment::Subnet(cidr), Segment::RouteTable]) =>
                 needs(topology.is_member(network, cidr, host) && !topology.routes_through(network, cidr, host)),
             ([Segment::Machine(host), Segment::Runtime], [asset, Segment::Attachment]) => needs(self.is_attached(asset, host) && !self.moves_to(asset, host)),
-            ([Segment::Machine(_), Segment::Runtime], [Segment::Machine(earlier), Segment::Runtime]) => after(restoring.contains(earlier)),
+            ([Segment::Machine(host), Segment::Runtime], [Segment::Machine(earlier), Segment::Runtime]) => after(restoring.contains(earlier) && !restoring.contains(host)),
             ([Segment::Machine(host), Segment::Services], [Segment::Machine(caller), Segment::Runtime]) =>
                 after(!is_same && !self.planning.is_known(caller) && callers.get(host).is_some_and(|callers| callers.contains(caller))),
             ([Segment::App(app), Segment::Artifacts], [Segment::Machine(host), Segment::Runtime]) => needs(self.runs_on(app, None, host)),
