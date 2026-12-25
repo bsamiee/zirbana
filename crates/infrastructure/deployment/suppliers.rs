@@ -76,10 +76,11 @@ pub(crate) async fn obtain<T: Native>(
     let stated = async |id| supplier.read(Lookup::Id(id)).await?.ok_or_else(|| refused(address, "was not found at its declared native identity"));
     let recorded = async |found: Observation<T>, owner| Ok::<_, DeploymentError>((supplier.record(found.identity.clone(), owner).await?, found));
     let left = step.abandoned(supplier).await?.into_iter().find(|(_, left)| T::removal(left) != Standing::Settled).map(|(former, left)| {
-        let is_stated = origin.id().is_none_or(|id| [&left.identity.id, &left.identity.immutable].into_iter().any(|native| is_same(supplier.provider(), native, id)));
-        match left.failure.clone().or_else(|| (!is_stated).then(|| "the declaration names another object".to_owned())) {
+        let is_named = |id: &str| [&left.identity.id, &left.identity.immutable].into_iter().any(|native| is_same(supplier.provider(), native, id));
+        let refusal = origin.id().map_or_else(|| left.failure.clone(), |id| (!is_named(id)).then(|| "the declaration names another object".to_owned()));
+        match refusal {
             None => Ok((left, Some(former))),
-            Some(reason) => Err(refused(address, format!("still holds {} of an earlier order: {reason}. Delete it at its supplier first", left.identity.id))),
+            Some(reason) => Err(refused(address, format!("still holds {} of an earlier order: {reason}. Delete it at its supplier, or take it as it is with `adopt` and that ID", left.identity.id))),
         }
     });
     let left = left.transpose()?;

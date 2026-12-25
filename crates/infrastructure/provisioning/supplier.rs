@@ -22,6 +22,7 @@ pub struct Receipt {
     pub account: Option<String>,
     pub submission: Option<Submission>,
     pub object: Option<Recorded>,
+    pub failure: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -145,7 +146,7 @@ impl<T: Native> Order<T> {
             }
             recorded => {
                 let stage = if recorded.is_some_and(|receipt| receipt.call > call) { Stage::Passed } else { Stage::Unsent };
-                (stage, Receipt { call, sent: wall, account: None, submission: None, object: None })
+                (stage, Receipt { call, sent: wall, account: None, submission: None, object: None, failure: None })
             }
         };
         let heard = now.checked_sub(Duration::try_from(wall.duration_since(receipt.sent)).unwrap_or_default());
@@ -222,12 +223,12 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
 
     pub async fn abandoned<T: Native>(&mut self, supplier: &dyn Supplier<T>) -> Result<Vec<(Uuid, Observation<T>)>, Failure<Address, ProviderError>> {
         let looking = self.standing.iter().chain(&self.left).map(async |earlier| {
-            let Some(object) = earlier.object().map_err(|fault| self.refused(fault))? else { return Ok(None) };
+            let Some(Receipt { object: Some(object), failure, .. }) = earlier.rejected().map_err(|fault| self.refused(fault))? else { return Ok(None) };
             let found = match supplier.recorded(&object).await {
                 Err(error) if matches!(error.refusal(), Some(Refusal::Replaced | Refusal::Foreign)) => None,
                 found => found.map_err(Failure::Effect)?,
             };
-            Ok(found.map(|found| (earlier.id, found)))
+            Ok(found.map(|found| (earlier.id, Observation { failure: found.failure.clone().or(failure), ..found })))
         });
         let found = join_all(looking).await.into_iter().filter_map(Result::transpose).collect::<Result<Vec<_>, Failure<Address, ProviderError>>>()?;
         self.left.retain(|request| found.iter().any(|(id, _)| *id == request.id));
@@ -365,12 +366,13 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
     }
 
     async fn reject<T: Native>(&mut self, supplier: &dyn Supplier<T>, reason: String, left: Option<Identity>) -> Result<(), Failure<Address, ProviderError>> {
+        let failure = left.as_ref().map(|_| reason.clone());
         let Some((taken, identity)) = self.calls.taken.clone().or_else(|| left.map(|identity| (Taken::Created, identity))) else {
             return Ok(self.settle(Err(reason), false).await?);
         };
         let id = self.request.id;
         let object = supplier.record(identity, Some(id)).await.map_err(Failure::Effect)?;
-        let receipt = self.receipt::<Receipt>()?.map(|receipt| Receipt { object: Some(object), ..receipt });
+        let receipt = self.receipt::<Receipt>()?.map(|receipt| Receipt { object: Some(object), failure, ..receipt });
         self.request.receipt = receipt.map(serde_json::to_value).transpose().map_err(|source| self.refused(Fault::unusable("receipt", source)))?;
         if matches!(taken, Taken::Created) && self.standing.as_ref().is_some_and(|earlier| earlier.id != id) {
             self.request.settle(Err(reason));
@@ -392,11 +394,12 @@ fn is_within(reviewed: &Value, live: &Value) -> bool {
 }
 
 impl<Address> Request<Address> {
-    pub fn object(&self) -> Result<Option<Recorded>, Fault> {
+    fn rejected(&self) -> Result<Option<Receipt>, Fault> {
         let failed = self.receipt.as_ref().filter(|_| matches!(self.outcome, Some(Err(_))));
-        let receipt = failed.map(serde_path_to_error::deserialize::<_, Receipt>).transpose().map_err(|source| Fault::unusable("receipt", source))?;
-        Ok(receipt.and_then(|receipt| receipt.object))
+        failed.map(serde_path_to_error::deserialize).transpose().map_err(|source| Fault::unusable("receipt", source))
     }
+
+    pub fn object(&self) -> Result<Option<Recorded>, Fault> { Ok(self.rejected()?.and_then(|receipt| receipt.object)) }
 }
 
 impl<Address> Record<Address> {
@@ -405,7 +408,7 @@ impl<Address> Record<Address> {
         let sent = open.receipt.as_ref().map(serde_path_to_error::deserialize::<_, Receipt>).transpose().map_err(|source| Fault::unusable("receipt", source));
         let next = match (object, sent) {
             (Some(object), sent) => {
-                let receipt = sent?.unwrap_or(Receipt { call: 0, sent: open.at, account: None, submission: None, object: None });
+                let receipt = sent?.unwrap_or(Receipt { call: 0, sent: open.at, account: None, submission: None, object: None, failure: None });
                 Some(Receipt { submission: Some(Submission::new(object, None)), ..receipt })
             }
             (None, Ok(Some(receipt))) => receipt.call.checked_sub(1).map(|call| Receipt { call, sent: open.at, submission: None, ..receipt }),
