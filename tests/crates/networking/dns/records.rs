@@ -26,6 +26,13 @@ const TTL: Ttl = Ttl::Seconds(120);
 const PARAMETERS: [(&str, [&str; 2]); 5] =
     [("alpn", ["h2", "h3"]), ("port", ["8443", "443"]), ("ipv4hint", ["192.0.2.1", "192.0.2.2"]), ("ipv6hint", ["2001:db8::1", "2001:db8::2"]), ("key667", ["hello", "world"])];
 
+fn after(seconds: u32) -> Timestamp { Timestamp::UNIX_EPOCH + Duration::from_secs(seconds.into()) }
+
+fn published(desired: Vec<RecordSet>) -> Publication {
+    let zone = Zone { domain: "example.com".to_owned(), provider: None, account: None, status: None, visibility: None, name_servers: BTreeSet::new() };
+    Publication::new(Observation::new("held", "held", None, true, zone), Uuid::from_u128(4), desired)
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [VALUES]
@@ -80,12 +87,21 @@ fn a_set_no_zone_can_serve_is_refused(#[case] set: fn() -> Result<RecordSet, Dns
 
 #[property_test]
 fn a_moved_address_stays_cached_as_long_as_any_ttl_it_was_served_with(#[strategy = 1_u32..200_000] first: u32, #[strategy = 1_u32..200_000] lowered: u32, #[strategy = 0_u32..200_000] waited: u32) {
-    let after = |seconds: u32| Timestamp::UNIX_EPOCH + Duration::from_secs(seconds.into());
     let served = |address, seconds| RecordSet::parse(OWNER, "A", Ttl::Seconds(seconds), [address]).map(|set| vec![set]);
-    let zone = Zone { domain: "example.com".to_owned(), provider: None, account: None, status: None, visibility: None, name_servers: BTreeSet::new() };
-    let publication = Publication::new(Observation::new("held", "held", None, true, zone), Uuid::from_u128(4), served("192.0.2.1", first)?);
-    let publication = publication.next(served("192.0.2.1", lowered)?).settled(after(0));
+    let publication = published(served("192.0.2.1", first)?).next(served("192.0.2.1", lowered)?).settled(after(0));
     prop_assert_eq!(publication.cached_until(), None, "resolvers hold the address that is still served");
     let moved = publication.next(served("192.0.2.2", lowered)?).settled(after(waited));
     prop_assert_eq!(moved.cached_until(), Some(after(first.max(waited + lowered))));
+}
+
+#[property_test]
+fn an_answer_stays_cached_after_a_name_moves_behind_the_proxy_or_out_of_it(#[strategy = 1_u32..200_000] seconds: u32, #[strategy = 0_u32..200_000] waited: u32) {
+    let direct = vec![RecordSet::parse(OWNER, "A", Ttl::Seconds(seconds), ["192.0.2.1"])?];
+    let proxied = |target| RecordSet::parse(OWNER, "CNAME", Ttl::Automatic, [target])?.proxied().map(|set| vec![set]);
+    let behind = published(direct.clone()).next(proxied("one.example.net")?).settled(after(0));
+    prop_assert_eq!(behind.cached_until(), Some(after(seconds)), "resolvers hold the address of the origin");
+    let retargeted = behind.next(proxied("two.example.net")?).settled(after(seconds + waited));
+    prop_assert_eq!(retargeted.cached_until(), None, "the addresses of the proxy stay the same");
+    let direct = retargeted.next(direct).settled(after(seconds + waited));
+    prop_assert_eq!(direct.cached_until(), Some(after(seconds + waited + 300)), "Cloudflare serves its own addresses with a TTL of 300 seconds");
 }

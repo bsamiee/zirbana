@@ -21,6 +21,7 @@ use zirbana_docker::projects::replacement::{Handover, Retention};
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Label, Project};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_provisioning::graph::{DataEffect, Interruption};
+use zirbana_reverse_proxy::Listener;
 use zirbana_reverse_proxy::traefik::runtime::LoadedConfiguration;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Resolver, Startup};
 use zirbana_reverse_proxy::traefik::{Host, Proxy, Routes};
@@ -57,6 +58,15 @@ impl Entry {
             Self::Edge => 8082,
             Self::Public => Ingress::HTTP_PORT,
             Self::Tls => Ingress::HTTPS_PORT,
+        }
+    }
+
+    pub(super) const fn through(is_proxied: bool) -> &'static [Self] { if is_proxied { &[Self::Edge] } else { &[Self::Public, Self::Tls] } }
+
+    pub(super) fn listener(self) -> Listener<'static> {
+        match self {
+            Self::Tls => Listener::Https { entry_point: self.into() },
+            Self::Private | Self::Edge | Self::Public => Listener::Http { entry_point: self.into() },
         }
     }
 }
@@ -117,8 +127,19 @@ impl<'deployment> Gateway<'deployment> {
 
     // --- [CONTAINERS]
 
-    pub(super) async fn listening(&self, observed: &Observation, exposure: &Exposure, public: Option<&Ingress>, account: Option<&[u8]>) -> Result<(String, LoadedConfiguration), DeploymentError> {
-        let proxy = Box::pin(self.container(observed, exposure, public)).await?;
+    pub(super) async fn listening(
+        &self,
+        observed: &Observation,
+        exposure: &Exposure,
+        public: Option<&Ingress>,
+        account: Option<&[u8]>,
+        keeps: bool,
+    ) -> Result<(String, LoadedConfiguration), DeploymentError> {
+        let standing = self.held(observed).filter(|held| keeps && is_running(held)).and_then(|held| held.id.clone());
+        let proxy = match standing {
+            Some(running) => running,
+            None => Box::pin(self.container(observed, exposure, public)).await?,
+        };
         let answered = async {
             if let Some(account) = account.filter(|_| public.is_some_and(|public| public.certificates.is_some())) {
                 self.adopt(&proxy, account).await?;

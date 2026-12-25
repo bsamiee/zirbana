@@ -88,7 +88,7 @@ Pass `resumed` as `true` only if a request for this publication may have been se
 
 Cloudflare can answer a `CNAME` with addresses. `settle` then takes any address as proof, also the one of an earlier record.
 
-After `settle`, every name server is right, but resolvers can keep the old answer until its TTL has passed. Keep the old address serving until `cached_until` of the returned publication, or visitors get no response.
+After `settle`, every name server is right, but resolvers can keep the old answer until its TTL has passed. Keep the old address serving until `cached_until` of the returned publication, or visitors get no response. For a record that leaves Cloudflare's proxy this is five minutes, in which your server has to stay reachable through the proxy.
 
 If you lower the TTL before a move, wait until the old, longer one has passed. A new name can stay unknown for a while to a resolver that asked for it before.
 

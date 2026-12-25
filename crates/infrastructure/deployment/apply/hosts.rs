@@ -28,6 +28,7 @@ use zirbana_ssh::forwarding::Forward;
 
 use super::Deploying;
 use super::graph::{Assignment, Planning};
+use super::releases::outlast;
 use crate::application::image::discard_unneeded;
 use crate::application::{application, launching};
 use crate::changes::{self, within};
@@ -369,7 +370,7 @@ impl<'run> Deploying<'run> {
     // --- [CONTAINERS]
 
     pub(super) async fn finish_containers(&self, name: &Name, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
-        self.outlast(step, |address| matches!(address.segments(), [Segment::Route(_)])).await?;
+        outlast(step, self.expiry(&self.claim.state(), |address| matches!(address.segments(), [Segment::Route(_)]))?).await?;
         let (host, project) = (self.host(name)?, &self.operator.project);
         let docker = &host.ready()?.docker;
         let finishing = async {

@@ -41,7 +41,7 @@ impl Cloud for Digitalocean {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn supplied<C: Cloud + 'static>(purpose: &str, cloud: impl FnOnce(&Machine) -> C, credential: &str, run: impl AsyncFnOnce(&Machine) -> Outcome) -> Outcome {
+pub(super) fn supplied<C: Cloud + 'static>(purpose: &str, cloud: impl FnOnce(&Machine) -> C, credential: &str, run: impl AsyncFnOnce(&Machine) -> Outcome) -> Outcome {
     let beside = Runtime::new()?;
     let machine = beside.block_on(Machine::start(purpose))?;
     let known = fs_err::read(env::var_os("SSL_CERT_FILE").unwrap_or_else(|| "/etc/ssl/certs/ca-certificates.crt".into()))?;
@@ -60,7 +60,7 @@ fn answering(word: &str, port: u16) -> Value {
 
 fn texts(plan: &Value, field: &str) -> Vec<String> { plan.get(field).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect() }
 
-fn interruptions(plan: &Value) -> BTreeMap<&str, &str> {
+pub(super) fn interruptions(plan: &Value) -> BTreeMap<&str, &str> {
     let changes = plan.get("changes").and_then(Value::as_array).into_iter().flatten();
     let changes = changes.filter(|change| !matches!(change.get("action").and_then(Value::as_str), Some("check" | "keep")));
     changes.filter_map(|change| Some((change.get("address")?.as_str()?, change.get("interruption")?.as_str()?))).collect()

@@ -71,6 +71,8 @@ impl<Address> Record<Address> {
     #[must_use]
     pub fn outputs(&self) -> Option<&Outputs> { self.standing.as_ref()?.outcome.as_ref()?.as_ref().ok() }
 
+    pub fn outputs_mut(&mut self) -> Option<&mut Outputs> { self.standing.as_mut()?.outcome.as_mut()?.as_mut().ok() }
+
     pub fn intend(&mut self, action: Action, work: Value, receipt: Value) -> Uuid
     where Address: Ord {
         let open = self.latest.take_if(|open| open.outcome.is_none() && (open.action, &open.work) == (action, &work));
