@@ -8252,7 +8252,6 @@ dependencies = [
  "indexmap 2.15.0",
  "toml_datetime",
  "toml_parser",
- "toml_writer",
  "winnow",
 ]
 
@@ -9322,17 +9321,13 @@ dependencies = [
  "clap",
  "fs-err",
  "itertools 0.16.0",
- "oci-spec",
  "serde_json",
  "serde_path_to_error",
- "tokio",
- "toml_edit",
  "zirbana",
  "zirbana-bindings",
  "zirbana-configuration",
  "zirbana-filesystem",
  "zirbana-jobs",
- "zirbana-registry",
 ]
 
 [[package]]

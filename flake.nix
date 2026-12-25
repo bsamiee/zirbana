@@ -50,6 +50,7 @@
             pins.packages = [
               pkgs.gh-actions-lock
               pkgs.jactionlint
+              pkgs.renovate
             ];
             regctl.packages = [ pkgs.regclient.regctl ];
             default = sdk // {

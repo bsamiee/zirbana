@@ -1,0 +1,52 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "enabledManagers": [
+    "custom.regex"
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "crates/*/*/images.toml"
+      ],
+      "matchStrings": [
+        "\"(?<depName>[^:\"\\s]+):(?<currentValue>[^@\"]+)@(?<currentDigest>sha256:[0-9a-f]+)\""
+      ],
+      "datasourceTemplate": "docker"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchPackageNames": [
+        "*"
+      ],
+      "groupName": "images"
+    },
+    {
+      "matchPackageNames": [
+        "public.ecr.aws/docker/library/node",
+        "mcr.microsoft.com/dotnet/**"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "enabled": false
+    },
+    {
+      "matchPackageNames": [
+        "ghcr.io/bsamiee/zirbana-postgres"
+      ],
+      "matchUpdateTypes": [
+        "major",
+        "minor",
+        "patch"
+      ],
+      "enabled": false
+    },
+    {
+      "matchCurrentValue": "/-(alpha|beta|rc)\\./",
+      "ignoreUnstable": false,
+      "versioning": "regex:^v?(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)(?:-(?<prerelease>(?:alpha|beta|rc)[.\\d]+))?(?:-(?<compatibility>.+))?$"
+    }
+  ]
+}

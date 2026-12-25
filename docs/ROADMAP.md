@@ -302,7 +302,6 @@ Within reach: `Machine::ensure_program` installs a package with six package mana
 
 Missing:
 - Security and Docker updates and the reboot they need, in a stated window and one machine at a time
-- Service images that follow upstream releases. Their pins in `*/images.toml` move by hand
 - Host firewall from the same routes and operators as the provider's, which keeps the session that changes it
 - Packages, files and kernel settings that a team states
 - Releases that the state forgets once no rollback can reach them, as it keeps every one

@@ -71,6 +71,13 @@ jobs:
                   permission-contents: write
                   permission-pull-requests: write
                   permission-workflows: write
+            - name: Propose newer images
+              shell: nix develop --no-update-lock-file .#pins --command bash --noprofile --norc -eo pipefail {0}
+              timeout-minutes: 15
+              env:
+                  RENOVATE_DRY_RUN: ${{ case(inputs.dry-run, 'full', '') }}
+                  RENOVATE_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
+              run: renovate "$GITHUB_REPOSITORY"
             - name: Refresh the pins pull request
               if: ${{ !inputs.dry-run }}
               uses: peter-evans/create-pull-request@v8.1.4
