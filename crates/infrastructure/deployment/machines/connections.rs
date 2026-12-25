@@ -5,9 +5,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use itertools::Itertools;
+use russh::Preferred;
 use russh::keys::agent::AgentIdentity;
 use russh::keys::{Certificate, PublicKey};
-use russh::{Preferred, keys};
 use secrecy::SecretString;
 use tokio::sync::Mutex;
 use tokio::time::timeout;
