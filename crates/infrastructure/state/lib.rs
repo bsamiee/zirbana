@@ -10,7 +10,7 @@ pub mod store;
 pub use claim::{Claim, Holder, Scope};
 pub use encryption::{Readers, StateKey};
 pub use environment::{Environment, Inspection};
-pub use errors::StateFailure;
+pub use errors::{KeyFault, StateFailure};
 pub use records::{Address, Snapshot, Value};
 #[cfg(feature = "postgres")]
 pub use store::Postgres;
